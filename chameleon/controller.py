@@ -1,0 +1,508 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Portable experiment orchestration for a single provisioned lab."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from threading import Event
+from time import monotonic
+from typing import Protocol, TypeVar
+from uuid import uuid4
+
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+class LabBusy(RuntimeError):
+    """Another controller is operating on the same lab journal."""
+
+
+class RecoveryRequired(RuntimeError):
+    """The lab has a durable pending run that must be reconciled."""
+
+
+class ContainmentRejected(RuntimeError):
+    """The backend could not affirm the containment required for execution."""
+
+
+class RunCancelled(RuntimeError):
+    """A user cancellation interrupted the operation."""
+
+
+class Outcome(StrEnum):
+    COMPLETED = "completed"
+    REJECTED = "rejected"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    TIMED_OUT = "timed-out"
+    INTERRUPTED = "interrupted"
+
+
+class EvidenceStatus(StrEnum):
+    UNAVAILABLE = "unavailable"
+    PARTIAL = "partial"
+    COMPLETE = "complete"
+
+
+class CleanupStatus(StrEnum):
+    NOT_REQUIRED = "not-required"
+    VERIFIED = "verified"
+    FAILED = "failed"
+
+
+class Phase(StrEnum):
+    VALIDATE = "validate"
+    VERIFY_IDLE = "verify-idle"
+    RESTORE = "restore"
+    APPLY_WORLD = "apply-world"
+    PREPARE_COLLECTION = "prepare-collection"
+    VERIFY_LIVE = "verify-live"
+    EXECUTE = "execute"
+    STOP = "stop"
+    FINALIZE = "finalize"
+    RESET = "reset"
+    RECOVER = "recover"
+    FINISH = "finish"
+
+
+@dataclass(frozen=True)
+class RunSpec:
+    fixture_id: str
+    fixture_sha256: str
+    world_sha256: str
+    timeout_seconds: int = 60
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.fixture_id, str) or not re.fullmatch(
+            r"[a-z0-9][a-z0-9_-]{0,63}", self.fixture_id
+        ):
+            raise ValueError("fixture ID must be a bounded inventory identifier")
+        for digest in (self.fixture_sha256, self.world_sha256):
+            if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+                raise ValueError("expected lowercase SHA-256 digest")
+        if type(self.timeout_seconds) is not int or not 1 <= self.timeout_seconds <= 3600:
+            raise ValueError("execution timeout must be an integer between 1 and 3600 seconds")
+
+
+@dataclass(frozen=True)
+class Budget:
+    """Deadline in the host monotonic clock domain and cooperative cancellation."""
+
+    run_id: str
+    deadline: float
+    cancellation: Event | None = None
+
+    def check(self) -> None:
+        if self.cancellation is not None and self.cancellation.is_set():
+            raise RunCancelled("cancellation requested")
+        if monotonic() >= self.deadline:
+            raise TimeoutError("stage deadline elapsed")
+
+
+@dataclass(frozen=True)
+class ContainmentReceipt:
+    run_id: str
+    lab_id: str
+    lab_binding_sha256: str
+    fixture_sha256: str
+    world_sha256: str
+    verified: bool
+
+
+class ExperimentBackend(Protocol):
+    """Trusted backend for one dedicated lab, with bounded cooperative operations.
+
+    Validate is read-only. Restore and world setup preserve a blocked guest
+    execution state. Prepare start verifies effective containment while that
+    state still holds, and binds its receipt to the verified deployment digest.
+    Observe consumes the fresh receipt, enforces the final
+    startup gate, starts the reviewed fixture and returns its observed exit status.
+    Stop and reset are idempotent and recheck ownership before any mutation,
+    including during recovery. Stop confirms the dedicated guest is powered off
+    before returning. Finalize is idempotent and only reads or publishes
+    run-scoped, host-owned artifacts. After interruption it may confirm partial
+    evidence based on retained artifacts. A missing preparation returns unavailable.
+    """
+
+    def validate(self, spec: RunSpec, budget: Budget) -> None: ...
+    def verify_idle(self, budget: Budget) -> bool: ...
+    def restore(self, spec: RunSpec, budget: Budget) -> None: ...
+    def apply_world(self, spec: RunSpec, budget: Budget) -> None: ...
+    def prepare_collection(self, spec: RunSpec, budget: Budget) -> None: ...
+    def prepare_start(self, spec: RunSpec, budget: Budget) -> ContainmentReceipt: ...
+    def observe(self, spec: RunSpec, receipt: ContainmentReceipt, budget: Budget) -> int: ...
+    def stop(self, spec: RunSpec, budget: Budget) -> None: ...
+    def finalize(self, spec: RunSpec, budget: Budget, *, interrupted: bool) -> EvidenceStatus: ...
+    def reset(self, spec: RunSpec, budget: Budget) -> None: ...
+
+
+@dataclass(frozen=True)
+class RunRecord:
+    run_id: str
+    lab_id: str
+    lab_binding_sha256: str
+    spec: RunSpec
+    start_utc: str
+    end_utc: str | None
+    outcome: Outcome | None
+    exit_code: int | None
+    evidence: EvidenceStatus
+    cleanup: CleanupStatus
+    pending: bool
+
+    @property
+    def recovery_required(self) -> bool:
+        return self.pending and self.end_utc is not None
+
+
+@dataclass(frozen=True)
+class LifecycleEvent:
+    phase: Phase
+    timestamp_utc: str
+    error: str | None
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS lab (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    lab_id TEXT NOT NULL,
+    lab_binding_sha256 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    fixture_id TEXT NOT NULL,
+    fixture_sha256 TEXT NOT NULL,
+    world_sha256 TEXT NOT NULL,
+    timeout_seconds INTEGER NOT NULL,
+    start_utc TEXT NOT NULL,
+    end_utc TEXT,
+    outcome TEXT,
+    exit_code INTEGER,
+    evidence TEXT NOT NULL DEFAULT 'unavailable',
+    cleanup TEXT NOT NULL DEFAULT 'not-required',
+    pending INTEGER NOT NULL DEFAULT 1 CHECK (pending IN (0, 1)),
+    reset_required INTEGER NOT NULL DEFAULT 0 CHECK (reset_required IN (0, 1)),
+    collection_attempted INTEGER NOT NULL DEFAULT 0 CHECK (collection_attempted IN (0, 1))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_pending_run ON runs (pending) WHERE pending = 1;
+CREATE TABLE IF NOT EXISTS events (
+    sequence INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs (run_id),
+    phase TEXT NOT NULL,
+    timestamp_utc TEXT NOT NULL,
+    error TEXT
+);
+"""
+
+
+T = TypeVar("T")
+
+
+class Controller:
+    """Run and reconcile experiments using a private local journal per lab.
+
+    The journal and its sibling lease file require one stable path per provisioned
+    lab. Keep both on the same trusted local filesystem. The SQLite writer lock
+    is exclusive across processes and operating-system released on process death.
+    The journal tracks possibly unfinished mutations across process restarts.
+    """
+
+    def __init__(
+        self,
+        journal_path: Path,
+        lab_id: str,
+        backend: ExperimentBackend,
+        *,
+        lab_binding_sha256: str,
+        operation_timeout_seconds: float = 30,
+        cleanup_timeout_seconds: float = 30,
+    ) -> None:
+        if not isinstance(lab_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", lab_id):
+            raise ValueError("lab ID must be a bounded provisioned identifier")
+        if not isinstance(lab_binding_sha256, str) or not _SHA256.fullmatch(lab_binding_sha256):
+            raise ValueError("lab binding must have a lowercase SHA-256 digest")
+        for duration in (operation_timeout_seconds, cleanup_timeout_seconds):
+            if type(duration) not in (float, int) or not 0 < duration <= 3600:
+                raise ValueError("operation and cleanup budgets must be between 0 and 3600 seconds")
+        self._journal = Path(journal_path).resolve()
+        self._lock_path = self._journal.with_name(f"{self._journal.name}.lease")
+        self._lab_id = lab_id
+        self._lab_binding_sha256 = lab_binding_sha256
+        self._backend = backend
+        self._operation_timeout = operation_timeout_seconds
+        self._cleanup_timeout = cleanup_timeout_seconds
+        with self._database() as db:
+            db.executescript(_SCHEMA)
+            db.execute(
+                "INSERT OR IGNORE INTO lab (singleton, lab_id, lab_binding_sha256) VALUES (1, ?, ?)",
+                (lab_id, lab_binding_sha256),
+            )
+            identity = db.execute("SELECT lab_id, lab_binding_sha256 FROM lab").fetchone()
+            if identity["lab_id"] != lab_id:
+                raise ValueError("journal is bound to a different lab")
+            if identity["lab_binding_sha256"] != lab_binding_sha256:
+                raise ValueError("journal is bound to a different deployment identity")
+
+    @contextmanager
+    def _database(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self._journal)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
+            yield db
+
+    @contextmanager
+    def _lease(self) -> Iterator[None]:
+        with closing(sqlite3.connect(self._lock_path, timeout=0)) as lock:
+            try:
+                lock.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise LabBusy("lab already has a controller operation in progress") from exc
+                raise
+            yield
+
+    def _pending(self) -> sqlite3.Row | None:
+        with self._database() as db:
+            return db.execute("SELECT * FROM runs WHERE pending = 1").fetchone()
+
+    def _record_event(self, run_id: str, phase: Phase, error: str | None = None) -> None:
+        with self._database() as db:
+            db.execute(
+                "INSERT INTO events (run_id, phase, timestamp_utc, error) VALUES (?, ?, ?, ?)",
+                (run_id, phase, _now(), error),
+            )
+
+    def _stage(self, phase: Phase, budget: Budget, operation: Callable[[Budget], T]) -> T:
+        self._record_event(budget.run_id, phase)
+        try:
+            budget.check()
+            result = operation(budget)
+            budget.check()
+            return result
+        except Exception as exc:
+            self._record_event(budget.run_id, phase, type(exc).__name__)
+            raise
+
+    def _budget(self, run_id: str, cancellation: Event | None = None) -> Budget:
+        return Budget(run_id, monotonic() + self._operation_timeout, cancellation)
+
+    def _cleanup_budget(self, run_id: str) -> Budget:
+        return Budget(run_id, monotonic() + self._cleanup_timeout)
+
+    @staticmethod
+    def _spec(row: sqlite3.Row) -> RunSpec:
+        return RunSpec(row["fixture_id"], row["fixture_sha256"], row["world_sha256"], row["timeout_seconds"])
+
+    def _record(self, row: sqlite3.Row) -> RunRecord:
+        outcome = row["outcome"]
+        return RunRecord(
+            row["run_id"],
+            self._lab_id,
+            self._lab_binding_sha256,
+            self._spec(row),
+            row["start_utc"],
+            row["end_utc"],
+            Outcome(outcome) if outcome is not None else None,
+            row["exit_code"],
+            EvidenceStatus(row["evidence"]),
+            CleanupStatus(row["cleanup"]),
+            bool(row["pending"]),
+        )
+
+    def get(self, run_id: str) -> RunRecord | None:
+        with self._database() as db:
+            row = db.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        return self._record(row) if row is not None else None
+
+    def events(self, run_id: str) -> tuple[LifecycleEvent, ...]:
+        with self._database() as db:
+            events = db.execute(
+                "SELECT phase, timestamp_utc, error FROM events WHERE run_id = ? ORDER BY sequence",
+                (run_id,),
+            ).fetchall()
+        return tuple(LifecycleEvent(Phase(row["phase"]), row["timestamp_utc"], row["error"]) for row in events)
+
+    def _require_idle(self, budget: Budget) -> None:
+        if self._backend.verify_idle(budget) is not True:
+            raise ContainmentRejected("idle containment could not be verified")
+
+    def _require_receipt(self, spec: RunSpec, budget: Budget) -> ContainmentReceipt:
+        receipt = self._backend.prepare_start(spec, budget)
+        expected = ContainmentReceipt(
+            budget.run_id,
+            self._lab_id,
+            self._lab_binding_sha256,
+            spec.fixture_sha256,
+            spec.world_sha256,
+            True,
+        )
+        if type(receipt) is not ContainmentReceipt or receipt.verified is not True or receipt != expected:
+            raise ContainmentRejected("live containment receipt is absent or does not match the run")
+        return receipt
+
+    def _finish(self, run_id: str, outcome: Outcome, cleanup: CleanupStatus) -> RunRecord:
+        with self._database() as db:
+            timestamp = _now()
+            db.execute(
+                "UPDATE runs SET outcome = ?, cleanup = ?, pending = ?, end_utc = COALESCE(end_utc, ?) WHERE run_id = ?",
+                (outcome, cleanup, cleanup is CleanupStatus.FAILED, timestamp, run_id),
+            )
+            db.execute(
+                "INSERT INTO events (run_id, phase, timestamp_utc) VALUES (?, ?, ?)",
+                (run_id, Phase.FINISH, timestamp),
+            )
+            row = db.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        return self._record(row)
+
+    def _cleanup(
+        self,
+        spec: RunSpec,
+        run_id: str,
+        *,
+        collect: bool,
+        evidence: EvidenceStatus = EvidenceStatus.UNAVAILABLE,
+        interrupted: bool = False,
+    ) -> tuple[CleanupStatus, EvidenceStatus]:
+        try:
+            self._stage(Phase.STOP, self._cleanup_budget(run_id), lambda budget: self._backend.stop(spec, budget))
+        except Exception:
+            return CleanupStatus.FAILED, evidence
+        if collect and evidence is not EvidenceStatus.COMPLETE:
+            try:
+                reported = self._stage(
+                    Phase.FINALIZE,
+                    self._cleanup_budget(run_id),
+                    lambda budget: self._finalize(spec, budget, interrupted=interrupted),
+                )
+            except Exception:
+                pass
+            else:
+                if reported is not EvidenceStatus.UNAVAILABLE:
+                    evidence = reported
+            with self._database() as db:
+                db.execute("UPDATE runs SET evidence = ? WHERE run_id = ?", (evidence, run_id))
+        try:
+            self._stage(Phase.RESET, self._cleanup_budget(run_id), lambda budget: self._backend.reset(spec, budget))
+            self._stage(Phase.VERIFY_IDLE, self._cleanup_budget(run_id), self._require_idle)
+        except Exception:
+            return CleanupStatus.FAILED, evidence
+        return CleanupStatus.VERIFIED, evidence
+
+    def _finalize(self, spec: RunSpec, budget: Budget, *, interrupted: bool) -> EvidenceStatus:
+        evidence = self._backend.finalize(spec, budget, interrupted=interrupted)
+        if not isinstance(evidence, EvidenceStatus):
+            raise TypeError("backend must return an explicit evidence status")
+        if interrupted and evidence is EvidenceStatus.COMPLETE:
+            raise ValueError("interrupted collection requires previously recorded complete evidence")
+        return evidence
+
+    def _observe(self, spec: RunSpec, receipt: ContainmentReceipt, budget: Budget) -> int:
+        exit_code = self._backend.observe(spec, receipt, budget)
+        if type(exit_code) is not int or not -(2**31) <= exit_code < 2**31:
+            raise TypeError("backend must return a bounded observed exit status")
+        return exit_code
+
+    def run(self, spec: RunSpec, *, cancellation: Event | None = None) -> RunRecord:
+        with self._lease():
+            if self._pending() is not None:
+                raise RecoveryRequired("reconcile the pending run before starting another")
+            run_id = uuid4().hex
+            with self._database() as db:
+                db.execute(
+                    "INSERT INTO runs (run_id, fixture_id, fixture_sha256, world_sha256, timeout_seconds, start_utc) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (run_id, spec.fixture_id, spec.fixture_sha256, spec.world_sha256, spec.timeout_seconds, _now()),
+                )
+            return self._run(spec, run_id, cancellation)
+
+    def _run(self, spec: RunSpec, run_id: str, cancellation: Event | None) -> RunRecord:
+        phase = Phase.VALIDATE
+        collecting = False
+        reset_required = False
+        outcome = Outcome.FAILED
+        cleanup = CleanupStatus.NOT_REQUIRED
+        try:
+            self._stage(phase, self._budget(run_id, cancellation), lambda budget: self._backend.validate(spec, budget))
+            phase = Phase.VERIFY_IDLE
+            self._stage(phase, self._budget(run_id, cancellation), self._require_idle)
+            phase = Phase.RESTORE
+            with self._database() as db:
+                db.execute("UPDATE runs SET reset_required = 1 WHERE run_id = ?", (run_id,))
+            reset_required = True
+            self._stage(phase, self._budget(run_id, cancellation), lambda budget: self._backend.restore(spec, budget))
+            phase = Phase.APPLY_WORLD
+            self._stage(phase, self._budget(run_id, cancellation), lambda budget: self._backend.apply_world(spec, budget))
+            phase = Phase.PREPARE_COLLECTION
+            with self._database() as db:
+                db.execute("UPDATE runs SET collection_attempted = 1 WHERE run_id = ?", (run_id,))
+            collecting = True
+            self._stage(
+                phase, self._budget(run_id, cancellation), lambda budget: self._backend.prepare_collection(spec, budget)
+            )
+            phase = Phase.VERIFY_LIVE
+            receipt = self._stage(
+                phase, self._budget(run_id, cancellation), lambda budget: self._require_receipt(spec, budget)
+            )
+            phase = Phase.EXECUTE
+            exit_code = self._stage(
+                phase,
+                Budget(run_id, monotonic() + spec.timeout_seconds, cancellation),
+                lambda budget: self._observe(spec, receipt, budget),
+            )
+            with self._database() as db:
+                db.execute("UPDATE runs SET exit_code = ? WHERE run_id = ?", (exit_code, run_id))
+            outcome = Outcome.COMPLETED
+        except RunCancelled:
+            outcome = Outcome.CANCELLED
+        except TimeoutError:
+            outcome = Outcome.TIMED_OUT
+        except ContainmentRejected:
+            outcome = Outcome.REJECTED
+        except Exception:
+            if phase in (Phase.VALIDATE, Phase.VERIFY_IDLE):
+                outcome = Outcome.REJECTED
+
+        if reset_required:
+            cleanup, evidence = self._cleanup(
+                spec, run_id, collect=collecting, interrupted=outcome is not Outcome.COMPLETED
+            )
+            if outcome is Outcome.COMPLETED and (cleanup is CleanupStatus.FAILED or evidence is not EvidenceStatus.COMPLETE):
+                outcome = Outcome.FAILED
+        elif phase is Phase.VERIFY_IDLE:
+            # An idle result never arrived. Require explicit reconciliation.
+            cleanup = CleanupStatus.FAILED
+        return self._finish(run_id, outcome, cleanup)
+
+    def recover(self) -> RunRecord | None:
+        with self._lease():
+            row = self._pending()
+            if row is None:
+                return None
+            run_id = row["run_id"]
+            self._record_event(run_id, Phase.RECOVER)
+            if row["reset_required"]:
+                cleanup, _ = self._cleanup(
+                    self._spec(row),
+                    run_id,
+                    collect=bool(row["collection_attempted"]),
+                    evidence=EvidenceStatus(row["evidence"]),
+                    interrupted=True,
+                )
+            else:
+                try:
+                    self._stage(Phase.VERIFY_IDLE, self._cleanup_budget(run_id), self._require_idle)
+                    cleanup = CleanupStatus.VERIFIED
+                except Exception:
+                    cleanup = CleanupStatus.FAILED
+            outcome = Outcome(row["outcome"]) if row["outcome"] is not None else Outcome.INTERRUPTED
+            return self._finish(run_id, outcome, cleanup)
