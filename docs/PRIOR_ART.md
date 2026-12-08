@@ -1,0 +1,37 @@
+# Prior art
+
+Reviewed 8 December 2026. This is a desk review of upstream documentation and original publications. Provider behavior, package availability, and resource use still need qualification on the dedicated Ubuntu host.
+
+## Existing systems and research
+
+| Precedent | What overlaps with Chameleon | Design implication |
+| --- | --- | --- |
+| Cuckoo Sandbox | Cuckoo 1.2 already let analysts compare runs of the same or different samples and summarized event categories graphically. | Make repeatable experiments and evidence-level differences central to the workflow. [Cuckoo 1.2 release notes](https://cuckoosandbox.org/2015-03-04-cuckoo-sandbox-12.html) |
+| CAPE Sandbox | CAPE collects dynamic behavior and artifacts and supports per-analysis drop and INetSim routing. | Isolated network mode and simulated services are established capabilities. Focus on versioned conditions, repeat cohorts, and explainable evidence across runs. [CAPE project](https://github.com/kevoreilly/CAPEv2) [CAPE routing documentation](https://capev2.readthedocs.io/en/latest/installation/host/routing.html) |
+| DRAKVUF Sandbox | Its reports expose process trees, DNS, HTTP, connections, file activity, and downloadable packet captures. | Treat collector scope and downloadable raw artifacts as baseline expectations. Preserve how each normalized observation was derived. [DRAKVUF Sandbox basic usage](https://drakvuf-sandbox.readthedocs.io/en/stable/usage/basic_usage.html) |
+| Toxiproxy | Test environments can vary TCP latency and timeout behavior on proxied streams. | Borrow the practice of explicit impairment definitions. Prefer a packet-level mechanism for experiments covering both TCP and UDP DNS. [Shopify Toxiproxy](https://github.com/shopify/toxiproxy) |
+| BareCloud, Kirat et al. (2014) | Compared profiles of the same software across execution environments using hierarchical similarity. | Cross-environment comparison has precedent. Chameleon can hold the VM image and fixture fixed while deliberately changing one declared world factor. [USENIX Security paper](https://www.usenix.org/conference/usenixsecurity14/technical-sessions/presentation/kirat) |
+| Differential Slicing, Johnson-Walls (2013) | Uses execution tracing to build causal difference graphs for paired runs. | Chameleon's initial observation streams support comparisons and uncertainty reporting. Trace-based causal attribution would require additional instrumentation and separate validation. [UC Berkeley technical report](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2013/EECS-2013-77.html) |
+| Variable program behavior, Avllazagaj et al. (2021) | Measured variation across a large collection of Windows execution traces, including benign programs. | Use repeated controls and report eligible-run counts and within-world variability. The paper's Windows field measurements do not quantify variability for the planned Linux fixtures. [USENIX Security paper](https://www.usenix.org/conference/usenixsecurity21/presentation/avllazagaj) |
+
+An earlier operating-systems research project also used the name Chameleon. Use the name with a descriptive subtitle, such as “Chameleon — differential software behaviour analysis,” in research materials where the projects could be confused. [USENIX project description](https://www.usenix.org/publications/login/aug15/sun)
+
+## Network simulation options
+
+- **INetSim** provides simulated DNS and HTTP, configurable service behavior, and request and response logs. Upstream documents privileged startup followed by privilege dropping. It also supports redirection and NAT, which Chameleon's offline worlds exclude. Qualify it in the dedicated simulation environment with only the necessary services. Check that the chosen version produces the precise DNS response codes, HTTP statuses, and fixed bodies in the world contract. The feature documentation establishes service availability and logging, with exact world behavior pending a lab test. [INetSim features](https://www.inetsim.org/features.html) [INetSim documentation](https://www.inetsim.org/documentation.html)
+- **CoreDNS with a fixed-response HTTP service** is an alternative if INetSim cannot satisfy the world contract. CoreDNS documents file-backed DNS data and explicit return codes including NXDOMAIN. NGINX documents returning a fixed status and text. Restrict both to fixture endpoints in the dedicated simulator, omit forwarding and proxying, and run the same wire-level acceptance checks. This option adds two services to pin and qualify. [CoreDNS file plugin](https://coredns.io/plugins/file/) [CoreDNS template plugin](https://coredns.io/plugins/template/) [NGINX return directive](https://nginx.org/en/docs/http/ngx_http_rewrite_module.html#return)
+- **Linux netem** provides packet delay and loss and documents seeding on implementations with that option. Apply it only to dedicated test interfaces when authorized. Specify direction and record requested settings, actual link configuration, tool and kernel versions, and the seed when supported. Validate measured delay and loss with tolerances. The kernel's timing granularity and differences in packet order limit replay fidelity. [iproute2 netem manual](https://github.com/iproute2/iproute2/blob/main/man/man8/tc-netem.8)
+
+Qualify each world before fixture launch. Blackout needs a topology check for the absence of a guest network path. Ghost needs positive DNS and HTTP controls. Broken needs separate probes for NXDOMAIN and HTTP 503 so a DNS failure cannot mask HTTP behavior. Slow needs measured delay and loss under a known probe workload. In every connected world, validate the expected simulation peer and exercise the separately approved containment controls and negative probes. Libvirt documents that its default network firewall zone can allow guest access to several host services, so the presence of an isolated libvirt network does not establish host isolation. [Libvirt network XML](https://www.libvirt.org/formatnetwork.html)
+
+## Chameleon's proposed contribution
+
+The contribution to validate is an integrated workflow for comparing benign software under controlled, offline conditions:
+
+1. Preserve the fixture digest, immutable world configuration, VM and snapshot identity, provider versions, and actual applied settings in each experiment record.
+2. Run repeated baseline and treatment cohorts on the same image and collector configuration. Change one declared factor when an experiment is intended to isolate that factor. Record run order so analysts can detect drift across the series.
+3. Compute differences using named normalization rules. Keep raw values separately and attach source references from each reported observation to the normalized event and raw artifact.
+4. Report the observed frequency across eligible runs and the coverage of each evidence type. Emit a finding of observed absence only for an adequately observed time window and scope.
+5. Make comparison and replay inspectable from recorded inputs. Replay should reconstruct the supported configuration and produce a new run with its own evidence and eligibility status.
+
+A defensible v0.1 demonstration would run the same known fixture repeatedly in two versioned worlds, predict a specific observable difference, reproduce it within the measured baseline variation, inspect its supporting raw artifacts, and show that the comparison abstains when the relevant observation channel is incomplete. These are design objectives pending validation.

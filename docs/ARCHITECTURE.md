@@ -1,0 +1,78 @@
+# Architecture
+
+This specification describes the planned v0.1 architecture. Deployment and verification results belong in [STATUS.md](STATUS.md) and [experiments/](experiments/).
+
+Chameleon runs reviewed, deterministic Linux fixtures under controlled network conditions and records the evidence needed to compare executions. A dedicated KVM/libvirt guest serves as the first execution backend. Milestone 1 starts with one fixture and the Blackout world. Networked worlds require a separately qualified simulator topology.
+
+## Module contracts
+
+The controller owns orchestration. Modules exchange typed records through Python interfaces and versioned schemas. Hypervisor handles, XML, packet decoders, and database connections stay inside their respective adapters. Every side-effecting operation reports a result or an explicit failure and has a bounded deadline. Cleanup operations are idempotent, including after a caller loses the result of a request.
+
+| Module | Contract | Responsibility |
+| --- | --- | --- |
+| Controller | Accept a `RunSpec`, assign a `RunId`, emit lifecycle records, support cancellation and recovery. | Hold the lab lease, authorize the transition to execution, and persist run, cleanup, and evidence outcomes. |
+| Virtualization adapter | Inspect an owned `LabBinding`, restore the selected baseline, inspect post-restore state, start, observe, stop, and verify reset. | Check UUID, storage, snapshot, resources, and effective device identity. Map provider-specific errors into typed results. |
+| World engine | Validate a versioned configuration, resolve it to a `WorldPlan`, report capability and verification results, and release applied resources. | Retain the resolved declarative configuration and digest. Reject configurations the selected backend cannot enforce. |
+| Evidence collectors | Declare a collector identity, version, and observed event classes. Prepare, begin, stop, and finalize evidence with coverage and loss counters. | Preserve bounded raw artifacts and produce observations that reference the source. |
+| Evidence store | Reserve a run, append lifecycle and observation records, register checksummed artifacts, and publish a manifest. | Own storage names, bounds, access rules, atomic publication, and incomplete-run detection. |
+| Comparison engine | Read manifests and normalized observations under a versioned normalization policy and emit a `ComparisonReport`. | Compare recorded, compatible executions. Link results to source observations and explain uncertainty. |
+| Interface | Submit validated requests, query state, cancel runs, compare runs, inspect evidence, and create replay requests. | Keep CLI, API, and future research UI clients of the same controller and read-side contracts. |
+
+`RunSpec` includes a fixture ID and expected SHA-256, a resolved world, a bounded timeout, and a provisioned lab binding. `LabBinding` identifies the dedicated local hypervisor connection, allowed domain UUID, snapshot identity, approved baseline and storage, device policy, and a resource budget. The operator provisions this binding separately. Experiment requests cannot select arbitrary host paths, commands, or hypervisor objects. A capability mismatch or missing containment evidence rejects the run.
+
+## Lifecycle and recovery
+
+Each exclusive lease is scoped to a provisioned lab. One run is admitted at a time, including across controller processes. The controller persists the run identity and intended side effects before operations whose result may be lost on interruption.
+
+1. **Validate.** Validate the fixture, world, host capability, selected target, approved snapshot, and resource limits. Acquire the lab lease and reject a pending recovery or an unverified idle state.
+2. **Restore.** Restore the approved powered-off baseline. Re-read the inactive device, storage, and baseline state. Require a match with policy before startup and reject saved-state resumes.
+3. **Apply world.** Realize the declared supported topology and settings, then verify the resulting configuration. Blackout requires zero guest NICs.
+4. **Prepare collection.** Open bounded, run-scoped destinations and record each collector's intended coverage. For live collectors, confirm readiness before allowing the fixture to run.
+5. **Start and observe.** Check actual startup state while guest execution remains blocked. A candidate path is libvirt paused start followed by inspection and resume. Execute the reviewed fixture only after the checks pass. Use a host monotonic deadline and record UTC timestamps for correlation.
+6. **Stop and finalize.** Stop execution at fixture exit, the host deadline, cancellation, or a collection failure that invalidates the run. Bound shutdown and verify the dedicated guest is off before finalizing its outputs. Record missing frames and artifact limits explicitly.
+7. **Restore and verify.** Reset the owned lab to the approved idle baseline and verify cleanup. Retain a durable quarantine state when a reset fails or its outcome is uncertain. Recover through reconciliation of the same owned lab before accepting another run.
+8. **Publish.** Publish a manifest and report, including failure, rejection, timeout, cancellation, or interrupted status when applicable. If publication fails, startup recovery identifies the incomplete run from the reservation and journal.
+
+Run lifecycle, fixture outcome, evidence coverage, and cleanup status are independent. A captured nonzero fixture exit is an execution observation. A failed required collector or unverified cleanup prevents a successful run result. A run can preserve useful partial evidence even when its experiment failed.
+
+The concrete libvirt path must verify snapshot identity, full restore metadata, inactive end state, and storage ownership before any restore. Snapshot reversion replaces guest state, so runtime binding and operator authorization are specific to the dedicated disposable domain. [libvirt snapshot commands](https://www.libvirt.org/manpages/virsh.html#snapshot-revert)
+
+## Worlds and fixtures
+
+A versioned schema validates supported keys, types, sizes, timeout ranges, and combinations. Start with strict JSON input and reject duplicate keys. Add YAML after choosing a safe parser that enforces the same duplicate-key and input limits. Hash the canonical resolved document, including defaults and schema version, and preserve the submitted document when supplied. The resolved plan must always prohibit external connectivity and require baseline restoration.
+
+| World | Planned behavior |
+| --- | --- |
+| Blackout | Zero guest NICs. The guest can still report socket calls and their outcomes through qualified in-guest collection. |
+| Ghost Internet | A dedicated simulator returns deterministic DNS records and harmless local HTTP content. |
+| Broken Internet | A dedicated simulator returns declared DNS failures and HTTP errors. A fixture can use distinct configured lookups and a known simulator address to exercise both conditions without requiring a successful lookup first. |
+| Slow Internet | A qualified simulator applies a bounded latency, loss, and timeout profile. Record the observed impairment and seed where supported. Treat stochastic conditions as distributions across repeated runs. |
+| Custom World | A strict composition of supported options that preserves the same containment policy. |
+
+The simulator is a second, separately owned guest confined to the experiment's private layer-2 segment. It serves responses locally. Validate the selected topology on the deployment host before enabling any network world. Evaluate INetSim against the required deterministic DNS and HTTP response matrix with the same containment checks. See [prior art](PRIOR_ART.md).
+
+The first guest baseline will contain a reviewed fixture and its local launcher. Its fixture manifest binds the payload SHA-256 to the pinned image provenance. Selecting a fixture is an ID lookup in that reviewed inventory. Fixture installation, image construction, and refresh are separate operator workflows. Evidence export is an output-only, bounded channel. One candidate is a serial file backend with a host-enforced hard quota on dedicated storage. Fixture completion and observer completeness require explicit records. [libvirt character device backends](https://www.libvirt.org/formatdomain.html#host-interface)
+
+On the stated 16 GB host, start measurement with one guest at 2 vCPUs and 3 GiB RAM, plus a 1 vCPU and 512 MiB simulator when required. Set a wall-clock timeout, host-controlled disk and capture caps, and a concurrency limit of one. Validate those budgets alongside representative host load before setting release defaults.
+
+## Evidence and provenance
+
+Use bounded JSON Lines for normalized records and raw streams where appropriate, and preserve original binary captures separately. A manifest indexes artifact IDs, content hashes, and sizes. Metadata can move into SQLite when query requirements justify it. The manifest and artifact checksums remain the portable representation, and an index can be rebuilt from them. Publish finalized metadata atomically and preserve partial, explicitly marked data after interruption.
+
+Each record includes schema version, experiment ID, event ID, event type, source and collector version, source sequence, observation timestamp and clock basis, and a raw artifact reference with a byte range or record locator where possible. The event payload is specific to the observation type. Guest-provided timestamps, identity, and measured values retain their attributed source and confidence limits. UTC supports alignment across providers. Monotonic elapsed time within the same clock domain supports duration calculations.
+
+The initial schema covers lifecycle events, process start and exit with parent relationships, file create/modify/delete, DNS query and response, HTTP request and response, connection attempts and outcomes, fixture exit status, and resource measurements. Provider coverage defines what can be claimed. Process IDs and operating-system user IDs require source context. A filesystem before/after snapshot cannot represent short-lived files, a packet capture cannot see a failed socket call that emitted no packet, and encrypted traffic does not provide plain HTTP content without a qualified observer.
+
+The manifest preserves experiment ID, fixture SHA-256, submitted and resolved world configurations and digest, VM and snapshot identity, baseline image digest, collector versions, intended and actual observation windows, raw artifacts and hashes, per-source collection status, execution and cleanup outcomes, known limitations, and errors. Collection status is evaluated for each event class and time window. An empty, complete observation window supports observed absence within that scope. Missing, interrupted, or limited sources yield unavailable or partial coverage.
+
+## Comparison and replay
+
+Compare normalized records only after checking fixture hash, baseline and collector compatibility, schema, and coverage. Record meaningful differences in world configuration while surfacing other configuration drift. Normalize process identity with observed image and parent lineage, retaining ambiguous matches. Normalize temporary names through explicit fixture rules. Retain original values, counts, and raw references. Version the normalization policy and report any ignored fields. Group comparable activity across runs and retain the per-run evidence for shared events, unique observations, process trees, file and network activity, outcomes, timing, and resource usage.
+
+Repeated baseline runs establish observed variability. Show baseline denominators, use comparable collection windows, and report sample size. A single contrast supports a descriptive observation. The report separates what was observed, where it was observed, and the strength of the comparison. Timing summaries describe measured distributions and clock limitations.
+
+Replay submits a new experiment from the saved resolved configuration, fixture digest, baseline identity, limits, and supported seeds. It links the new run to its source and uses the same validation and containment gates as any other run. Missing fixture versions or backend capabilities produce a rejection. A successful replay reproduces the declared conditions within documented tolerances.
+
+## Interfaces and sequencing
+
+Prioritize a CLI for validate, run, inspect, compare, and replay. Keep privileged VM actions behind the controller and its adapter. The planned API and research workspace read the same lifecycle, comparison, and evidence models. Substantial frontend work depends on validation of the end-to-end core workflow. SQLite, FastAPI, React, and React Flow remain candidates tied to later milestones and measured requirements.
