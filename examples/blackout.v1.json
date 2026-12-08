@@ -1,0 +1,13 @@
+{
+  "name": "blackout",
+  "version": 1,
+  "network": {
+    "external_access": false,
+    "dns": { "mode": "disabled" },
+    "http": { "enabled": false }
+  },
+  "experiment": {
+    "timeout_seconds": 60,
+    "restore_snapshot": true
+  }
+}

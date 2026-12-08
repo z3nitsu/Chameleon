@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from chameleon.__main__ import main
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+
+
+class CommandLineTests(unittest.TestCase):
+    def test_world_command_reports_canonical_hash(self) -> None:
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            result = main(["world", "validate", str(EXAMPLES / "blackout.v1.json")])
+        self.assertEqual(result, 0)
+        report = json.loads(stdout.getvalue())
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["world"]["name"], "blackout")
+        self.assertRegex(report["world_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_static_preflight_output_never_implies_live_containment(self) -> None:
+        stdout = io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            patch("chameleon.virtualization.StaticPreflight") as preflight,
+        ):
+            preflight.return_value.check.return_value.to_dict.return_value = {
+                "scope": "static-blackout",
+                "live_containment_verified": False,
+            }
+            result = main(["preflight", str(EXAMPLES / "lab-binding.example.json")])
+        self.assertEqual(result, 0)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["scope"], "static-blackout")
+        self.assertFalse(report["live_containment_verified"])
+        binding = preflight.return_value.check.call_args.args[0]
+        self.assertEqual(str(binding.domain_uuid), "12345678-1234-4234-8234-123456789abc")
+        self.assertEqual(report["lab_binding_sha256"], binding.sha256)
+
+    def test_unsafe_input_exits_nonzero_and_does_not_call_hypervisor(self) -> None:
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            contextlib.redirect_stderr(stderr),
+            contextlib.redirect_stdout(stdout),
+            patch("chameleon.virtualization.StaticPreflight") as preflight,
+        ):
+            path = Path(folder) / "invalid.json"
+            binding = json.loads((EXAMPLES / "lab-binding.example.json").read_text(encoding="utf-8"))
+            binding["domain_uuid"] = "--help"
+            path.write_text(json.dumps(binding), encoding="utf-8")
+            self.assertNotEqual(main(["preflight", str(path)]), 0)
+        preflight.assert_not_called()
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertFalse(json.loads(stderr.getvalue())["ok"])
