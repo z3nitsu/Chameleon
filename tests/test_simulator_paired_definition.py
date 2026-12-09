@@ -3,8 +3,13 @@
 import unittest
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import PurePosixPath
+from unittest.mock import Mock, call, patch
 from xml.etree import ElementTree as ET
 
+from chameleon import simulator_paired_definition as definition
+from chameleon.boot_artifacts import BootArtifactError, BootArtifactReceipt, BootArtifactsReceipt
+from chameleon.console_capture import ConsoleCaptureError, LogIdentity
 from chameleon.probe_profile import SIMULATOR_PAIRED_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE
 from chameleon.simulator_boot import SimulatorImageReceipt, enroll_simulator_boot
 from chameleon.simulator_link import LinkRole, render_interface_xml
@@ -55,6 +60,17 @@ def active_view(inactive):
     if devices.find("console") is not None:
         ET.SubElement(devices.find("console"), "alias", name="serial0")
     return ET.tostring(root)
+
+
+def inspected_boot():
+    kernel = BOOT_POLICY.kernel
+    initrd = BOOT_POLICY.initrd
+    owner = BOOT_POLICY.directory_owner_uid
+    return BootArtifactsReceipt(
+        BOOT_POLICY.directory, 7, 31, owner, 1000, 0o711,
+        BootArtifactReceipt(kernel.path, 7, 32, kernel.owner_uid, 1000, 0o444, 20, kernel.sha256, 1, 2),
+        BootArtifactReceipt(initrd.path, 7, 33, initrd.owner_uid, 1000, 0o444, IMAGE.archive_bytes, initrd.sha256, 1, 2),
+    )
 
 
 class PairedSimulatorDefinitionTests(unittest.TestCase):
@@ -179,3 +195,74 @@ class PairedSimulatorDefinitionTests(unittest.TestCase):
                 self.binding, baseline_xml=BASELINE, snapshot_xml=SNAPSHOT, boot_policy=BOOT_POLICY,
                 run_id=RUN_ID, observed_xml=self.inactive,
             )
+
+    def test_prepares_validated_paired_xml_and_boot_before_reserving_the_same_console(self):
+        boot = inspected_boot()
+        output = LogIdentity(7, 34)
+        calls = Mock()
+        calls.build.side_effect = build_paired_simulator_definition
+        calls.inspect.return_value = boot
+        calls.reserve.return_value = output
+        with (
+            patch.object(definition, "build_paired_simulator_definition", calls.build),
+            patch.object(definition, "inspect_boot_artifacts", calls.inspect),
+            patch.object(definition, "_reserve_smoke_console", calls.reserve),
+        ):
+            prepared = definition.prepare_paired_simulator_definition(self.binding, **enrollment())
+        self.assertEqual(calls.mock_calls, [
+            call.build(self.binding, **enrollment()), call.inspect(BOOT_POLICY),
+            call.reserve(BOOT_POLICY, PurePosixPath(CONSOLE), LogIdentity(7, 31)),
+        ])
+        self.assertIsInstance(prepared, definition.PreparedPairedSimulatorDefinition)
+        self.assertEqual((prepared.run_id, prepared.output_path, prepared.output_identity), (RUN_ID, CONSOLE, output))
+        self.assertEqual(prepared.submitted_xml, self.inactive)
+        self.assertEqual(prepared.submitted_sha256, sha256(self.inactive).hexdigest())
+        self.assertIs(prepared.boot, boot)
+        self.assertIs(prepared.image, IMAGE)
+
+    def test_bad_xml_or_unbound_image_prevents_boot_inspection_and_reservation(self):
+        with (
+            patch.object(definition, "inspect_boot_artifacts") as inspect,
+            patch.object(definition, "_reserve_smoke_console") as reserve,
+        ):
+            for fields, error in (({"snapshot_xml": SNAPSHOT + b"\n"}, "reviewed digest"),
+                                  ({"image": replace(IMAGE, peer_enrollment_sha256=None)}, "image receipt")):
+                with self.subTest(fields=tuple(fields)), self.assertRaisesRegex(PairedSimulatorDefinitionError, error):
+                    definition.prepare_paired_simulator_definition(self.binding, **enrollment(**fields))
+            inspect.assert_not_called()
+            reserve.assert_not_called()
+
+    def test_enrolled_initrd_extent_and_digest_are_checked_before_reserving(self):
+        boot = inspected_boot()
+        for changes in ({"file_bytes": IMAGE.archive_bytes + 1}, {"sha256": "f" * 64}):
+            measured = replace(boot, initrd=replace(boot.initrd, **changes))
+            with (
+                self.subTest(changes=changes),
+                patch.object(definition, "inspect_boot_artifacts", return_value=measured) as inspect,
+                patch.object(definition, "_reserve_smoke_console") as reserve,
+                self.assertRaisesRegex(PairedSimulatorDefinitionError, "inspected initrd"),
+            ):
+                definition.prepare_paired_simulator_definition(self.binding, **enrollment())
+            inspect.assert_called_once_with(BOOT_POLICY)
+            reserve.assert_not_called()
+
+    def test_boot_inspection_and_console_reservation_failures_remain_typed(self):
+        boot_error = BootArtifactError("pinned boot file changed")
+        with (
+            patch.object(definition, "inspect_boot_artifacts", side_effect=boot_error),
+            patch.object(definition, "_reserve_smoke_console") as reserve,
+            self.assertRaisesRegex(PairedSimulatorDefinitionError, "boot files") as caught,
+        ):
+            definition.prepare_paired_simulator_definition(self.binding, **enrollment())
+        self.assertIs(caught.exception.__cause__, boot_error)
+        reserve.assert_not_called()
+
+        console_error = ConsoleCaptureError("reserved console already exists")
+        with (
+            patch.object(definition, "inspect_boot_artifacts", return_value=inspected_boot()),
+            patch.object(definition, "_reserve_smoke_console", side_effect=console_error) as reserve,
+            self.assertRaisesRegex(PairedSimulatorDefinitionError, "console") as caught,
+        ):
+            definition.prepare_paired_simulator_definition(self.binding, **enrollment())
+        self.assertIs(caught.exception.__cause__, console_error)
+        reserve.assert_called_once_with(BOOT_POLICY, PurePosixPath(CONSOLE), LogIdentity(7, 31))

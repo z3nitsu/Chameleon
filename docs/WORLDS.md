@@ -66,6 +66,12 @@ For a reviewed kernel with modular netem, supply its decompressed `sch_netem.ko`
 
 The guest emits the raw qdisc listing before its service readiness frame. The host parser binds both observations to the enrolled world and peer, verifies the listing against the compiled plan, and retains their original byte ranges. The paired lab still requires independent host containment, peer delivery, and measured packet effects. [Paired console parser](../chameleon/simulator_paired_console.py)
 
+### Paired host observations
+
+`prepare_paired_simulator_definition` verifies the fixed paired definition and the measured boot files before reserving its private run console. Record the provider's exact inactive XML digest after defining the domain. Under the deployment lease, `PairedSimulatorObserver.check_paused` checks the current baseline, complete paired XML, QEMU task confinement, boot files, virtlogd, and the empty console. Both samples must match the enrolled Linux boot. [Paired preparation](../chameleon/simulator_paired_definition.py) · [Host observer](../chameleon/simulator_paired_observation.py)
+
+After the caller durably acknowledges simulator resume, `poll_startup` checks the same active domain, QEMU leader generation, TAP launch and descriptor facts, and logger around each console read. Read-only provider requests use the current stage deadline and cancellation. Pass the prior poll for every subsequent read to retain the observed prefix. Each QEMU sample checks its own thread group, allowing worker threads to change after resume. The caller must establish who writes the console, prove the actual TAP attachment, and verify the host boundary before treating the startup records as run evidence. [Host observer](../chameleon/simulator_paired_observation.py)
+
 ### Host probe observations
 
 The offline definition builder adds the fixed simulator command line and a run-specific serial file to the reviewed blank domain. Host preparation checks the reviewed image receipt against the requested boot enrollment and the measured initrd digest and size before reserving the private console. The caller holds the lab lease and records the exact provider XML digest after definition. [Probe definition](../chameleon/simulator_probe_definition.py)

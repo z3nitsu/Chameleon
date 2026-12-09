@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build and verify the paired simulator's enrolled libvirt XML offline."""
+"""Build the enrolled paired simulator XML and prepare its private console."""
 
 from dataclasses import dataclass
 from hashlib import sha256
+from pathlib import PurePosixPath
 from xml.etree import ElementTree as ET
 
-from .boot_artifacts import BootArtifactsPolicy
+from .boot_artifacts import BootArtifactReceipt, BootArtifactsPolicy, BootArtifactsReceipt, inspect_boot_artifacts
+from .console_capture import ConsoleCaptureError, LogIdentity
 from .probe_profile import SIMULATOR_PAIRED_KERNEL_COMMAND_LINE, _check_paths_and_active_id, _validate_from_baseline
 from .simulator_boot import SimulatorBootEnrollment, SimulatorImageReceipt, _valid_digest
 from .simulator_link import LinkEndpointProjection, LinkRole, LinkView, SimulatorLinkPolicy, _inspect_endpoint, render_interface_xml
 from .simulator_peer_enrollment import SimulatorPeerEnrollment, enroll_simulator_peer
 from .simulator_probe_definition import simulator_probe_console_path
-from .smoke_definition import _direct_boot_xml
+from .smoke_definition import _PreparedProbeDefinition, _direct_boot_xml, _reserve_smoke_console
 from .virtualization import LabBinding, PreflightError, _MAX_XML_BYTES, _element, _parse_pinned_xml, _parse_xml
 
 
@@ -26,6 +28,13 @@ class PairedSimulatorDefinitionFacts:
     output_path: str
     inactive: LinkEndpointProjection
     active: LinkEndpointProjection | None
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedPairedSimulatorDefinition(_PreparedProbeDefinition):
+    """Locally verified boot files, prepared XML, and the enrolled console."""
+
+    image: SimulatorImageReceipt
 
 
 def _enrolled_output(
@@ -51,6 +60,15 @@ def _enrolled_output(
         return simulator_probe_console_path(boot_policy, run_id)
     except PreflightError as exc:
         raise PairedSimulatorDefinitionError(str(exc)) from exc
+
+
+def _require_paired_archive(image: SimulatorImageReceipt, boot: BootArtifactsReceipt) -> None:
+    if type(image) is not SimulatorImageReceipt or type(boot) is not BootArtifactsReceipt or (
+        type(boot.initrd) is not BootArtifactReceipt
+    ):
+        raise PairedSimulatorDefinitionError("Paired archive verification requires typed image and initrd receipts")
+    if boot.initrd.sha256 != image.archive_sha256 or boot.initrd.file_bytes != image.archive_bytes:
+        raise PairedSimulatorDefinitionError("The inspected initrd differs from the paired simulator image receipt")
 
 
 def _validate_xml(
@@ -120,3 +138,31 @@ def validate_paired_simulator_definition(
         binding, baseline_xml, snapshot_xml, (boot_policy.kernel.path, boot_policy.initrd.path, output),
         link_policy, inactive_xml, inactive_sha256, active_xml, active_id,
     )
+
+
+def prepare_paired_simulator_definition(
+    binding: LabBinding, *, baseline_xml: bytes, snapshot_xml: bytes, boot_policy: BootArtifactsPolicy, run_id: str,
+    link_policy: SimulatorLinkPolicy, simulator_boot: SimulatorBootEnrollment, peer_enrollment: SimulatorPeerEnrollment,
+    image: SimulatorImageReceipt,
+) -> PreparedPairedSimulatorDefinition:
+    """Verify pinned boot files and reserve a fresh console under the caller's lab lease.
+
+    The caller holds the exclusive lease and records the returned file identity
+    before submitting the definition to the provider.
+    """
+    submitted = build_paired_simulator_definition(
+        binding, baseline_xml=baseline_xml, snapshot_xml=snapshot_xml, boot_policy=boot_policy, run_id=run_id,
+        link_policy=link_policy, simulator_boot=simulator_boot, peer_enrollment=peer_enrollment, image=image,
+    )
+    output = simulator_probe_console_path(boot_policy, run_id)
+    try:
+        boot = inspect_boot_artifacts(boot_policy)
+    except (OSError, PreflightError) as exc:
+        raise PairedSimulatorDefinitionError("The paired simulator boot files could not be verified") from exc
+    _require_paired_archive(image, boot)
+    try:
+        directory = LogIdentity(boot.directory_filesystem_device, boot.directory_inode)
+        identity = _reserve_smoke_console(boot_policy, PurePosixPath(output), directory)
+    except (OSError, PreflightError, ConsoleCaptureError) as exc:
+        raise PairedSimulatorDefinitionError("The paired simulator console could not be enrolled") from exc
+    return PreparedPairedSimulatorDefinition(run_id, output, identity, boot, submitted, sha256(submitted).hexdigest(), image)

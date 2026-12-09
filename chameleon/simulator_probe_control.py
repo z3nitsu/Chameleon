@@ -2,19 +2,17 @@
 """Manage one reviewed zero-NIC simulator probe under the lab lease."""
 
 from collections.abc import Callable
-from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from functools import partial
 from hashlib import sha256
 from math import isfinite
 from pathlib import PurePosixPath
-import sys
 from time import monotonic, sleep
 
 from .console_capture import ConsoleCaptureResult
 from .controller import Budget, ContainmentRejected
 from .evidence_manifest import canonical_json
-from .host_link_identity import _boot_id, _open_directory, _require_procfs
+from .host_link_identity import read_host_boot_id as _read_host_boot_id
 from .libvirt_control import CommandRunner, _run_virsh
 from .probe_profile import validate_simulator_probe_from_baseline
 from .qemu_runtime import QemuRuntimeFacts, inspect_simulator_probe_runtime
@@ -37,15 +35,6 @@ from .virtualization import PreflightError
 
 _BEFORE_RESUME = (Mutation.RESTORE, Mutation.DEFINE_SIMULATOR_PROBE, Mutation.START_PAUSED)
 _AFTER_RESUME = (*_BEFORE_RESUME, Mutation.RESUME)
-
-
-def _read_host_boot_id() -> str:
-    if sys.platform != "linux":
-        raise PreflightError("Managed simulator probes require the enrolled Linux host")
-    with ExitStack() as stack:
-        proc = _open_directory(stack, "/proc")
-        _require_procfs(proc)
-        return _boot_id(proc)
 
 
 @dataclass(frozen=True, slots=True)

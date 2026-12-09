@@ -96,6 +96,16 @@ def _boot_id(proc: int) -> str:
     return value[:-1].decode("ascii")
 
 
+def read_host_boot_id() -> str:
+    """Read the current Linux boot identity through the fixed proc mount."""
+    if sys.platform != "linux":
+        raise HostLinkIdentityError("Host boot identity inspection requires Linux")
+    with ExitStack() as stack:
+        proc = _open_directory(stack, "/proc")
+        _require_procfs(proc)
+        return _boot_id(proc)
+
+
 def _open_namespace(proc: int, holder: ExitStack) -> int:
     # Resolve the known thread-self link to exact numeric proc directories.
     # A proc mount from a different PID namespace is not supported.
