@@ -4,7 +4,7 @@
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from hashlib import sha256
-from time import monotonic, sleep
+from time import monotonic, monotonic_ns, sleep
 from typing import Literal
 
 from .config import ConfigurationError
@@ -27,11 +27,15 @@ from .paired_domain_control import (
     PairedAnalysisLab, PairedDomainControl, PairedResumeAuthorization, PairedResumeRequest, PairedSimulatorLab,
 )
 from .paired_network_smoke_evidence import PairedNetworkSmokeProvenance, PairedNetworkSmokeRole
+from .paired_resource_evidence import PairedResourceCapture, QemuResourceSample
 from .paired_run_journal import PairedBeforeStart, PairedRunJournal, PairedSimulatorReady
 from .paired_startup import PairedStartupObservation, observe_paired_startup
 from .paired_state import PairedStateEnrollment
+from .qemu_resource_capture import MAX_QEMU_RESOURCE_SAMPLES, QemuResourceCaptureError, encode_qemu_resource_capture
+from .qemu_resources import QemuResourceError, inspect_qemu_resources
 from .simulator_link import LinkRole
 from .simulator_paired_observation import PausedPairedSimulatorFacts
+from .smoke_evidence import SmokeResourceWriteError
 from .worlds import WorldPlan, validate_connected_world_plan
 
 
@@ -111,7 +115,7 @@ class PairedNetworkSmokeBackend:
         self, lab: PairedNetworkSmokeLab, analysis: PairedDomainControl, simulator: PairedDomainControl,
         journal: PairedRunJournal, evidence: NetworkSmokeEvidenceStore, *, operator_authorized: bool,
         runner: CommandRunner = _run_virsh, replay_of: str | None = None, capture_dns: bool = False, capture_tcp: bool = False,
-        capture_http: bool = False,
+        capture_http: bool = False, capture_resources: bool = False,
     ) -> None:
         if (
             operator_authorized is not True or type(capture_dns) is not bool
@@ -122,6 +126,8 @@ class PairedNetworkSmokeBackend:
             raise ContainmentRejected("TCP control capture requires the authorized paired packet collector")
         if type(capture_http) is not bool:
             raise ContainmentRejected("Paired HTTP access collection requires an explicit selection")
+        if type(capture_resources) is not bool:
+            raise ContainmentRejected("Paired QEMU resource collection requires an explicit selection")
         if capture_http and lab.world.settings()["network"]["http"]["enabled"] is not True:
             raise ContainmentRejected("Paired HTTP access collection requires an enabled HTTP simulator")
         self.lab = lab
@@ -144,6 +150,7 @@ class PairedNetworkSmokeBackend:
         self._http_simulator: PausedPairedSimulatorFacts | None = None
         self._http_result: PairedHttpEvidence | None = None
         self._http_export_rejected = False
+        self._capture_resources = capture_resources
 
     def validate(self, spec: RunSpec, budget: Budget) -> None:
         budget.check()
@@ -196,6 +203,7 @@ class PairedNetworkSmokeBackend:
             dns_scope=self._dns_scope,
             include_tcp=self._capture_tcp,
             capture_http=self._capture_http,
+            capture_resources=self._capture_resources,
         )
 
     def _receipt(self, facts: PairedStartupObservation) -> ContainmentReceipt:
@@ -299,10 +307,8 @@ class PairedNetworkSmokeBackend:
         analysis = first.paused.analysis
         self._resumed = analysis
         self._analysis.resume(budget, analysis, authorize=authorize_analysis)
-        if self._dns is None:
-            graceful = self._analysis.wait_for_shutdown(budget, analysis)
-        else:
-            graceful = self._analysis.wait_for_shutdown(budget, analysis, poll=self._dns.drain)
+        graceful = self._wait_for_analysis(budget, first.paused)
+        if self._dns is not None:
             self._finish_dns(budget)
             self._stage_dns(budget)
         capture = self._analysis.capture_admitted(budget, analysis)
@@ -310,6 +316,68 @@ class PairedNetworkSmokeBackend:
         if not graceful or observed.exit_code is None:
             raise RuntimeError("Paired network smoke exit could not be confirmed after shutdown")
         return observed.exit_code
+
+    def _wait_for_analysis(self, budget: Budget, paused: PairedPausedObservation) -> bool:
+        dns = self._dns
+        if not self._capture_resources:
+            if dns is None:
+                return self._analysis.wait_for_shutdown(budget, paused.analysis)
+            return self._analysis.wait_for_shutdown(budget, paused.analysis, poll=dns.drain)
+
+        analysis = paused.analysis.qemu
+        simulator = paused.simulator.qemu
+        pins = ((analysis.pid, analysis.start_ticks), (simulator.pid, simulator.start_ticks))
+        samples: tuple[tuple[QemuResourceSample, ...], tuple[QemuResourceSample, ...]] = ((), ())
+        next_sample_ns: int | None = 0
+
+        def poll(current: Budget) -> None:
+            nonlocal samples, next_sample_ns
+            if dns is not None:
+                dns.drain(current)
+            if next_sample_ns is None or monotonic_ns() < next_sample_ns:
+                return
+            prior = samples[0] or samples[1]
+            units = (prior[0][1].clock_ticks_per_second, prior[0][1].page_size_bytes) if prior else None
+            updated: list[tuple[QemuResourceSample, ...]] = []
+            for (pid, start_ticks), retained in zip(pins, samples, strict=True):
+                current.check()
+                if len(retained) < MAX_QEMU_RESOURCE_SAMPLES:
+                    try:
+                        observation = inspect_qemu_resources(pid=pid, start_ticks=start_ticks)
+                        if (observation.pid, observation.start_ticks) != (pid, start_ticks):
+                            raise QemuResourceError("Resource observation differs from the admitted QEMU generation")
+                        observed_units = (observation.clock_ticks_per_second, observation.page_size_bytes)
+                        if units is not None and observed_units != units:
+                            raise QemuResourceError("Resource observation reports inconsistent host counter units")
+                        candidate = (*retained, (monotonic_ns(), observation))
+                        encode_qemu_resource_capture(candidate, experiment_id=current.run_id)
+                        retained = candidate
+                        units = observed_units
+                    except (QemuResourceError, QemuResourceCaptureError):
+                        # A failed read or invalid sample for one role does not affect the other.
+                        pass
+                updated.append(retained)
+            next_sample_ns = monotonic_ns() + 1_000_000_000
+            additions = (updated[0], updated[1])
+            if additions == samples:
+                return
+            current.check()
+            capture = PairedResourceCapture(
+                run_id=current.run_id, deployment_sha256=self.lab.sha256,
+                analysis_generation=pins[0], simulator_generation=pins[1],
+                analysis_samples=additions[0], simulator_samples=additions[1],
+            )
+            try:
+                self._evidence.stage_resources(current.run_id, capture)
+            except SmokeResourceWriteError:
+                # An atomic replace can commit before the caller receives its acknowledgement.
+                next_sample_ns = None
+                return
+            samples = additions
+            if all(len(series) == MAX_QEMU_RESOURCE_SAMPLES for series in samples):
+                next_sample_ns = None
+
+        return self._analysis.wait_for_shutdown(budget, paused.analysis, poll=poll)
 
     def stop(self, spec: RunSpec, budget: Budget) -> None:
         try:
@@ -419,7 +487,12 @@ class PairedNetworkSmokeBackend:
         """Keep publication pending until durable readiness reaches the evidence store."""
         if record.run_id != budget.run_id:
             raise ContainmentRejected("Paired publication requires the terminal record's same-run journal")
-        self._stage_readiness(budget)
+        ready = self._stage_readiness(budget)
         self._stage_dns(budget)
         self._stage_http(budget)
+        generations = None
+        if ready is not None:
+            analysis, simulator = ready.analysis.process, ready.simulator.process
+            generations = (analysis.pid, analysis.start_ticks), (simulator.pid, simulator.start_ticks)
+        self._evidence.verify_resource_generations(budget.run_id, generations=generations)
         return self._evidence.publish_terminal(record, budget)

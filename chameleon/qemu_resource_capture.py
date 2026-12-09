@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from itertools import islice
 from struct import Struct
 
@@ -34,6 +35,16 @@ MAX_QEMU_RESOURCE_CAPTURE_BYTES = _HEADER.size + MAX_QEMU_RESOURCE_SAMPLES * (
 
 class QemuResourceCaptureError(ValueError):
     """The resource capture or evidence identity failed validation."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ResourceRecord:
+    timestamp_ns: int
+    observation: QemuResourceObservation
+    offset: int
+    length: int
+    cpu_time_ns: int
+    memory_bytes: int
 
 
 def _run_bytes(experiment_id: str) -> bytes:
@@ -123,6 +134,35 @@ def encode_qemu_resource_capture(
     return bytes(output)
 
 
+def _decode_resource_records(raw: bytes, run: bytes) -> tuple[_ResourceRecord, ...]:
+    """Validate a full capture against its canonical run bytes before exposing records."""
+    if type(raw) is not bytes or not _HEADER.size <= len(raw) <= MAX_QEMU_RESOURCE_CAPTURE_BYTES:
+        raise QemuResourceCaptureError("Invalid resource capture byte extent")
+    magic, stored_run, count = _HEADER.unpack_from(raw)
+    if magic != _MAGIC or stored_run != run or not 0 < count <= MAX_QEMU_RESOURCE_SAMPLES:
+        raise QemuResourceCaptureError("Invalid resource capture format, experiment identity, or sample count")
+    records: list[_ResourceRecord] = []
+    offset = _HEADER.size
+    previous_timestamp, previous = -1, None
+    for _ in range(count):
+        start = offset
+        offset += _RECORD.size
+        if offset > len(raw):
+            raise QemuResourceCaptureError("QEMU resource record header is truncated")
+        pid, start_ticks, clock_rate, page_size, timestamp, stat_length = _RECORD.unpack_from(raw, start)
+        end = offset + stat_length
+        if not 0 < stat_length <= MAX_QEMU_RESOURCE_STAT_BYTES or end > len(raw):
+            raise QemuResourceCaptureError("QEMU resource stat length exceeds the capture or the record limit")
+        observation = _observation(raw[offset:end], pid, start_ticks, clock_rate, page_size)
+        cpu_time, memory = _check_sample(timestamp, observation, previous_timestamp, previous)
+        records.append(_ResourceRecord(timestamp, observation, start, end - start, cpu_time, memory))
+        offset = end
+        previous_timestamp, previous = timestamp, observation
+    if offset != len(raw):
+        raise QemuResourceCaptureError("QEMU resource capture has trailing bytes")
+    return tuple(records)
+
+
 def normalize_qemu_resource_capture(
     raw: bytes, *, experiment_id: str, artifact_id: str, source_sequence_start: int = 1,
 ) -> tuple[Event, ...]:
@@ -137,41 +177,17 @@ def normalize_qemu_resource_capture(
         check_artifact_id(artifact_id)
     except EvidenceError as exc:
         raise QemuResourceCaptureError("Invalid resource capture artifact identity") from exc
-    if type(raw) is not bytes or not _HEADER.size <= len(raw) <= MAX_QEMU_RESOURCE_CAPTURE_BYTES:
-        raise QemuResourceCaptureError("Invalid resource capture byte extent")
-    magic, stored_run, count = _HEADER.unpack_from(raw)
-    if magic != _MAGIC or stored_run != run or not 0 < count <= MAX_QEMU_RESOURCE_SAMPLES:
-        raise QemuResourceCaptureError("Invalid resource capture format, experiment identity, or sample count")
-    if type(source_sequence_start) is not int or not 1 <= source_sequence_start <= MAX_COUNTER - count + 1:
+    records = _decode_resource_records(raw, run)
+    if type(source_sequence_start) is not int or not 1 <= source_sequence_start <= MAX_COUNTER - len(records) + 1:
         raise QemuResourceCaptureError("Invalid resource capture source sequence")
-
-    events: list[Event] = []
-    offset = _HEADER.size
-    previous_timestamp, previous = -1, None
-    for sequence in range(source_sequence_start, source_sequence_start + count):
-        start = offset
-        offset += _RECORD.size
-        if offset > len(raw):
-            raise QemuResourceCaptureError("QEMU resource record header is truncated")
-        pid, start_ticks, clock_rate, page_size, timestamp, stat_length = _RECORD.unpack_from(raw, start)
-        end = offset + stat_length
-        if not 0 < stat_length <= MAX_QEMU_RESOURCE_STAT_BYTES or end > len(raw):
-            raise QemuResourceCaptureError("QEMU resource stat length exceeds the capture or the record limit")
-        observation = _observation(raw[offset:end], pid, start_ticks, clock_rate, page_size)
-        cpu_time, memory = _check_sample(timestamp, observation, previous_timestamp, previous)
-        events.append(Event.from_mapping({
-            "schema_version": 1,
-            "experiment_id": experiment_id,
-            "event_id": f"host-qemu-stat-{sequence}",
-            "event_type": "resource-sample",
-            "collector": QEMU_RESOURCE_COLLECTOR.to_dict(),
-            "source_sequence": sequence,
-            "observed_at": {"clock_domain": QEMU_RESOURCE_CLOCK_DOMAIN, "basis": "monotonic", "timestamp": timestamp},
-            "raw_ref": {"artifact_id": artifact_id, "offset": start, "length": end - start},
-            "payload": {"scope": "host", "cpu_time_ns": cpu_time, "memory_bytes": memory},
-        }))
-        offset = end
-        previous_timestamp, previous = timestamp, observation
-    if offset != len(raw):
-        raise QemuResourceCaptureError("QEMU resource capture has trailing bytes")
-    return tuple(events)
+    return tuple(Event.from_mapping({
+        "schema_version": 1,
+        "experiment_id": experiment_id,
+        "event_id": f"host-qemu-stat-{sequence}",
+        "event_type": "resource-sample",
+        "collector": QEMU_RESOURCE_COLLECTOR.to_dict(),
+        "source_sequence": sequence,
+        "observed_at": {"clock_domain": QEMU_RESOURCE_CLOCK_DOMAIN, "basis": "monotonic", "timestamp": record.timestamp_ns},
+        "raw_ref": {"artifact_id": artifact_id, "offset": record.offset, "length": record.length},
+        "payload": {"scope": "host", "cpu_time_ns": record.cpu_time_ns, "memory_bytes": record.memory_bytes},
+    }) for sequence, record in enumerate(records, source_sequence_start))

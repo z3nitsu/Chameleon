@@ -56,6 +56,6 @@ Use the original paired enrollment and state directory on the authorized lab. Pa
 python3 -m chameleon paired replay "$source_id" --lab "$lab" --state "$state"
 ```
 
-Replay checks the source manifest, paired deployment, world digest, timeout, and collector policy before executing. It also reparses the sealed simulator readiness and any selected packet and HTTP artifacts. A successful replay seals a new bundle linked to the source. [Paired operator procedure](experiments/paired-preflight.md#run-recover-and-replay)
+Replay checks the source manifest, paired deployment, world digest, timeout, and collector policy before executing. It also reparses the sealed simulator readiness and any selected packet, HTTP, and QEMU resource artifacts. Paired resource observations retain separate analysis and simulator series. A successful replay seals a new bundle linked to the source. [Paired operator procedure](experiments/paired-preflight.md#run-recover-and-replay) · [Host resource observations](COLLECTION.md#host-qemu-resource-observations)
 
 To share just the world, run `python -m chameleon world export examples/ghost-internet.v1.json`. Its output is a standalone effective world document and can be loaded by `world validate` or `world compile`.

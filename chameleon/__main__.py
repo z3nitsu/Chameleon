@@ -48,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
             operation.add_argument("--capture-dns", action="store_true", help="Collect scoped IPv4 UDP DNS packets")
             operation.add_argument("--capture-tcp", action="store_true", help="Include TCP control evidence with DNS capture")
             operation.add_argument("--capture-http", action="store_true", help="Collect enrolled simulator HTTP access rows")
+            operation.add_argument("--capture-resources", action="store_true", help="Sample the two enrolled host QEMU processes")
 
     blackout = commands.add_parser("blackout", help="Run or recover the fixed Blackout smoke on an enrolled lab")
     blackout_actions = blackout.add_subparsers(dest="action", required=True)
@@ -138,6 +139,7 @@ def main(argv: list[str] | None = None) -> int:
                     source_experiment_id=getattr(args, "experiment_id", None),
                     capture_dns=getattr(args, "capture_dns", False), capture_tcp=getattr(args, "capture_tcp", False),
                     capture_http=getattr(args, "capture_http", False),
+                    capture_resources=getattr(args, "capture_resources", False),
                 )
                 print(json.dumps(output, indent=2, sort_keys=True))
                 return exit_code

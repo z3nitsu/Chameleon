@@ -56,10 +56,11 @@ class PairedControllerCliTests(unittest.TestCase):
                 code = exc.code
         return code, output.getvalue(), errors.getvalue()
 
-    def assert_session(self, *, dns=False, tcp=False, http=False):
+    def assert_session(self, *, dns=False, tcp=False, http=False, resources=False):
         self.load.assert_called_once_with(LAB)
         self.session_type.assert_called_once_with(
             sentinel.lab, STATE, operator_authorized=True, capture_dns=dns, capture_tcp=tcp, capture_http=http,
+            capture_resources=resources,
         )
 
     def assert_cancellable(self, operation, *args):
@@ -71,23 +72,23 @@ class PairedControllerCliTests(unittest.TestCase):
         self.assertFalse(event.is_set())
 
     def test_run_forwards_capture_selection_and_preserves_a_nonzero_fixture_exit(self):
-        code, output, errors = self.invoke("run", "--capture-dns", "--capture-tcp", "--capture-http")
+        code, output, errors = self.invoke("run", "--capture-dns", "--capture-tcp", "--capture-http", "--capture-resources")
         self.assertEqual((code, errors), (0, ""))
         report = json.loads(output)
         self.assertIs(report["ok"], True)
         self.assertEqual(report["status"], "completed")
         self.assertEqual(report["record"]["exit_code"], 1)
         self.assertEqual(report["record"]["outcome"], "completed")
-        self.assert_session(dns=True, tcp=True, http=True)
+        self.assert_session(dns=True, tcp=True, http=True, resources=True)
         self.assert_cancellable(self.session.run)
         self.session.recover.assert_not_called()
         self.session.replay.assert_not_called()
 
     def test_replay_forwards_exact_source_and_independent_capture_flags(self):
-        code, output, errors = self.invoke("replay", "--capture-http", source=SOURCE_ID)
+        code, output, errors = self.invoke("replay", "--capture-http", "--capture-resources", source=SOURCE_ID)
         self.assertEqual((code, errors), (0, ""))
         self.assertEqual(json.loads(output)["replay_of"], SOURCE_ID)
-        self.assert_session(http=True)
+        self.assert_session(http=True, resources=True)
         self.assert_cancellable(self.session.replay, SOURCE_ID)
         self.session.run.assert_not_called()
         self.session.recover.assert_not_called()
@@ -137,6 +138,7 @@ class PairedControllerCliTests(unittest.TestCase):
             ("run", ("--capture-tcp",), None),
             ("recover", ("--capture-dns",), None),
             ("recover", ("--capture-http",), None),
+            ("recover", ("--capture-resources",), None),
             ("run", ("--world", "other-world.json"), None),
             ("replay", ("--capture-tcp",), SOURCE_ID),
             ("replay", (), None),
@@ -159,8 +161,9 @@ class PairedControllerCliTests(unittest.TestCase):
         self.session_type.assert_not_called()
 
     def test_programmatic_recovery_cannot_override_the_staged_collector_profile(self):
-        with self.assertRaisesRegex(ConfigurationError, "staged collector profile"):
-            paired_cli.run_paired_command("recover", lab_path=LAB, state_path=STATE, capture_http=True)
+        for flag in ("capture_http", "capture_resources"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ConfigurationError, "staged collector profile"):
+                paired_cli.run_paired_command("recover", lab_path=LAB, state_path=STATE, **{flag: True})
         self.load.assert_not_called()
         self.session_type.assert_not_called()
 

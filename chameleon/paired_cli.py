@@ -40,14 +40,14 @@ def run_paired_preflight(lab_path: Path) -> dict[str, object]:
 
 def run_paired_command(
     action: str, *, lab_path: Path, state_path: Path, source_experiment_id: str | None = None,
-    capture_dns: bool = False, capture_tcp: bool = False, capture_http: bool = False,
+    capture_dns: bool = False, capture_tcp: bool = False, capture_http: bool = False, capture_resources: bool = False,
 ) -> tuple[int, dict[str, object]]:
     """Dispatch the fixed fixture through the enrolled pair's controller."""
     if action not in ("run", "recover", "replay"):
         raise ConfigurationError("Unsupported paired controller action")
     if (action == "replay") != (source_experiment_id is not None):
         raise ConfigurationError("Supply the sealed source experiment for paired replay")
-    selections = capture_dns, capture_tcp, capture_http
+    selections = capture_dns, capture_tcp, capture_http, capture_resources
     if any(type(selected) is not bool for selected in selections):
         raise ConfigurationError("Paired capture selections must be explicit booleans")
     if action == "recover" and any(selections):
@@ -61,7 +61,7 @@ def run_paired_command(
         lab = load_paired_lab(lab_path)
         session = PairedNetworkSmokeSession(
             lab, state_path, operator_authorized=True, capture_dns=capture_dns, capture_tcp=capture_tcp,
-            capture_http=capture_http,
+            capture_http=capture_http, capture_resources=capture_resources,
         )
         if action == "recover":
             record = session.recover()

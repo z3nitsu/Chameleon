@@ -16,13 +16,16 @@ from .controller import Controller, RunRecord
 from .evidence import EvidenceBundle
 from .http_log import HTTP_LOG_COLLECTOR
 from .network_smoke_evidence import network_smoke_collection_profile
-from .network_smoke_store import NetworkSmokeEvidenceStore, read_paired_dns_capture_evidence, read_paired_http_evidence
+from .network_smoke_store import (
+    NetworkSmokeEvidenceStore, read_paired_dns_capture_evidence, read_paired_http_evidence, read_paired_resource_evidence,
+)
 from .paired_domain_control import PairedDomainControl
 from .paired_network_smoke_backend import PairedNetworkSmokeBackend, PairedNetworkSmokeLab
 from .paired_network_smoke_evidence import (
     PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR, read_paired_network_smoke_provenance,
     verify_paired_network_smoke_readiness,
 )
+from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from .paired_run_journal import PairedRunJournal
 from .paired_state import (
     _ANALYSIS_DB, _PAIRED_RUN_DB, _ROLE_FILES, _SIMULATOR_DB, paired_lifecycle_bootstrap, register_paired_state,
@@ -85,7 +88,7 @@ class PairedNetworkSmokeSession:
 
     def __init__(
         self, lab: PairedNetworkSmokeLab, state_root: Path, *, operator_authorized: bool, capture_dns: bool = False,
-        capture_tcp: bool = False, capture_http: bool = False,
+        capture_tcp: bool = False, capture_http: bool = False, capture_resources: bool = False,
     ) -> None:
         if operator_authorized is not True or type(lab) is not PairedNetworkSmokeLab or type(capture_dns) is not bool:
             raise ConfigurationError("Paired network smoke requires an explicitly authorized lab")
@@ -93,6 +96,8 @@ class PairedNetworkSmokeSession:
             raise ConfigurationError("TCP control capture requires explicit paired DNS capture selection")
         if type(capture_http) is not bool:
             raise ConfigurationError("Paired HTTP access collection requires an explicit selection")
+        if type(capture_resources) is not bool:
+            raise ConfigurationError("Paired QEMU resource collection requires an explicit selection")
         if capture_http and lab.world.settings()["network"]["http"]["enabled"] is not True:
             raise ConfigurationError("Paired HTTP access collection requires an enabled HTTP simulator")
         _require_linux()
@@ -100,6 +105,7 @@ class PairedNetworkSmokeSession:
         self._capture_dns = capture_dns
         self._capture_tcp = capture_tcp
         self._capture_http = capture_http
+        self._capture_resources = capture_resources
         self._state = _private_path(state_root, "paired network smoke state")
         policy = lab.analysis.log
         mounts = (policy.provider.logs.serial, policy.simulator_serial, policy.provider.logs.diagnostics)
@@ -164,7 +170,8 @@ class PairedNetworkSmokeSession:
             evidence = NetworkSmokeEvidenceStore(state / "evidence")
             backend = PairedNetworkSmokeBackend(lab, analysis, simulator, journal, evidence,
                                                 operator_authorized=True, replay_of=replay_of, capture_dns=self._capture_dns,
-                                                capture_tcp=self._capture_tcp, capture_http=self._capture_http)
+                                                capture_tcp=self._capture_tcp, capture_http=self._capture_http,
+                                                capture_resources=self._capture_resources)
             controller = Controller(state / _CONTROLLER_DB, lab.lab_id, backend,
                                     lab_binding_sha256=lab.sha256, publisher=backend)
             os.fsync(fd)
@@ -191,14 +198,14 @@ class PairedNetworkSmokeSession:
         expected_lab = ReplayLab(self._lab.sha256, binding.domain_uuid, binding.snapshot_name, binding.snapshot_xml_sha256)
         spec = self._lab.run_spec
         profile = network_smoke_collection_profile(spec.fixture_sha256)
-        collectors = tuple(sorted((source.id, source.version) for source in (
-            *profile.collectors, PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR,
-        )))
+        sources = [*profile.collectors, PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR]
         if self._capture_dns:
-            source = PAIRED_TRANSPORT_PCAP_COLLECTOR if self._capture_tcp else PCAP_COLLECTOR
-            collectors = tuple(sorted((*collectors, (source.id, source.version))))
+            sources.append(PAIRED_TRANSPORT_PCAP_COLLECTOR if self._capture_tcp else PCAP_COLLECTOR)
         if self._capture_http:
-            collectors = tuple(sorted((*collectors, (HTTP_LOG_COLLECTOR.id, HTTP_LOG_COLLECTOR.version))))
+            sources.append(HTTP_LOG_COLLECTOR)
+        if self._capture_resources:
+            sources.extend(PAIRED_RESOURCE_COLLECTORS)
+        collectors = tuple(sorted((source.id, source.version) for source in sources))
         if plan.lab != expected_lab or plan.run_spec() != spec or (
             plan.collectors != collectors or plan.required_coverage != profile.required_coverage
         ):
@@ -214,4 +221,6 @@ class PairedNetworkSmokeSession:
             )
         if self._capture_http:
             read_paired_http_evidence(bundle)
+        if self._capture_resources:
+            read_paired_resource_evidence(bundle)
         return controller.run(spec, cancellation=cancellation)
