@@ -60,7 +60,8 @@ class _QemuEthernetEnvironment:
 
     def __init__(
         self, environment: NetworkEnvironmentBindings, admitted: tuple[tuple[DnsEthernetSession, QemuStreamAttachment], ...],
-        *, service_batch: object | None = None, tcp_peers: bool = False, tcp_services: bool = False, shaping: bool = False,
+        *, service_batch: object | None = None, service_batch_size: int = 1,
+        tcp_peers: bool = False, tcp_services: bool = False, shaping: bool = False,
     ) -> None:
         self._instance_id = environment.instance_id
         self._environment_sha256 = environment.plan.sha256
@@ -85,6 +86,7 @@ class _QemuEthernetEnvironment:
         self._lifecycle = Lock()
         self._service_reserved = False
         self._service_batch = object() if service_batch is None else service_batch
+        self._service_batch_size = service_batch_size
 
     @property
     def instance_id(self) -> str:
@@ -259,7 +261,8 @@ def open_enrolled_qemu_ethernet_environments(
         batch = object()
         runtimes = tuple(
             _QemuEthernetEnvironment(
-                environment, sessions, service_batch=batch, tcp_peers=scope != "udp-qualification-v1",
+                environment, sessions, service_batch=batch, service_batch_size=len(groups),
+                tcp_peers=scope != "udp-qualification-v1",
                 tcp_services=scope == "complete", shaping=scope == "complete",
             )
             for (environment, _), sessions in zip(groups, admitted, strict=True)

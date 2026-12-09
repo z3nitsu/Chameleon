@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Serve concurrently admitted private Ethernet ports with bounded retention."""
 
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -132,14 +133,19 @@ def _serve_port(
 
 def serve_qemu_ethernet_environments(
     runtimes: tuple[_QemuEthernetEnvironment, ...], *, budget: Budget, max_ports: int, max_frames_per_port: int,
+    before_traffic: Callable[[], None] | None = None,
 ) -> tuple[EthernetServiceResult, ...]:
     """Serve a jointly admitted set until the stage ends or each environment retires.
 
     Each port has one bounded worker and a separate capture limit. This owns
     frame I/O and retires the streams before returning. Completion times share
     one host monotonic clock and an inclusive start, exclusive end window.
+    The optional hook runs on the supervisor thread after worker submission and
+    before opening the start gate. Its caller is responsible for bounded work.
     The caller holds the admission contexts and verifies VM shutdown separately.
     """
+    if before_traffic is not None and not callable(before_traffic):
+        raise QemuFrameStreamError("Ethernet service requires a callable before-traffic hook")
     if (
         type(runtimes) is not tuple or not 1 <= len(runtimes) <= MAX_MACHINES
         or any(type(runtime) is not _QemuEthernetEnvironment for runtime in runtimes)
@@ -147,6 +153,8 @@ def serve_qemu_ethernet_environments(
         or any(runtime._service_batch is not runtimes[0]._service_batch for runtime in runtimes)
     ):
         raise QemuFrameStreamError("Ethernet service requires distinct environments from one admission batch")
+    if before_traffic is not None and any(runtime._service_batch_size != len(runtimes) for runtime in runtimes):
+        raise QemuFrameStreamError("Ethernet launch requires the complete admitted batch")
     port_count = sum(len(runtime.ports) for runtime in runtimes)
     if (
         type(max_ports) is not int or not 1 <= port_count <= max_ports <= MAX_MACHINES
@@ -172,7 +180,7 @@ def serve_qemu_ethernet_environments(
                 for environment in environments
             )
         else:
-            captures = _serve_environments(environments, budget, port_count, max_frames_per_port)
+            captures = _serve_environments(environments, budget, port_count, max_frames_per_port, before_traffic)
     last_completion_ns = max(
         (capture.completed_ns[-1] for group in captures for capture in group if capture.completed_ns),
         default=window_start_ns,
@@ -187,6 +195,7 @@ def serve_qemu_ethernet_environments(
 
 def _serve_environments(
     environments: tuple[_ServiceEnvironment, ...], budget: Budget, port_count: int, frame_limit: int,
+    before_traffic: Callable[[], None] | None,
 ) -> tuple[tuple[EthernetPortCapture, ...], ...]:
     start = Event()
     with ThreadPoolExecutor(max_workers=port_count, thread_name_prefix="chameleon-ethernet") as workers:
@@ -196,6 +205,10 @@ def _serve_environments(
                       for port in environment.runtime.ports)
                 for environment in environments
             )
+            if before_traffic is not None:
+                budget.check()
+                before_traffic()
+                budget.check()
             start.set()
             pending = {task for group in tasks for task in group}
             while pending:
