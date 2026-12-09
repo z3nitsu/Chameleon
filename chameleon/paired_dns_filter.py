@@ -7,10 +7,13 @@ from struct import unpack_from
 from typing import NamedTuple
 
 from .link_topology import LinkTopologyError, LinkTopologyPolicy
+from .network_smoke_enrollment import AnalysisPeerEnrollment
+from .packet_capture_pcap import PCAP_SNAPLEN
 from .simulation import ANALYSIS_ADDRESS, DNS_PORT, SIMULATOR_ADDRESS
+from .simulator_peer_enrollment import SimulatorPeerEnrollment
 
 
-PAIRED_DNS_CAPTURE_BYTES = 576
+PAIRED_DNS_CAPTURE_BYTES = PCAP_SNAPLEN
 
 _ETHERNET_BYTES = 14
 _IPV4_BYTES = 20
@@ -76,9 +79,13 @@ def _endpoints(topology: LinkTopologyPolicy) -> tuple[_Endpoint, _Endpoint]:
     if type(topology) is not LinkTopologyPolicy:
         raise LinkTopologyError("Paired DNS requires the exact enrolled link topology")
     link = topology.link
+    return _peer_endpoints(link.analysis.mac_address, link.simulator.mac_address)
+
+
+def _peer_endpoints(analysis_mac: str, simulator_mac: str) -> tuple[_Endpoint, _Endpoint]:
     return (
-        _Endpoint(int(IPv4Address(ANALYSIS_ADDRESS)), bytes.fromhex(link.analysis.mac_address.replace(":", ""))),
-        _Endpoint(int(IPv4Address(SIMULATOR_ADDRESS)), bytes.fromhex(link.simulator.mac_address.replace(":", ""))),
+        _Endpoint(int(IPv4Address(ANALYSIS_ADDRESS)), bytes.fromhex(analysis_mac.replace(":", ""))),
+        _Endpoint(int(IPv4Address(SIMULATOR_ADDRESS)), bytes.fromhex(simulator_mac.replace(":", ""))),
     )
 
 
@@ -153,7 +160,20 @@ def matches_paired_dns_frame(topology: LinkTopologyPolicy, frame: bytes) -> bool
     the byte-only match. Header checks do not establish a DNS transaction or
     delivery. Parse DNS solely within the declared UDP payload extent.
     """
-    analysis, simulator = _endpoints(topology)
+    return _matches_frame(*_endpoints(topology), frame)
+
+
+def matches_enrolled_dns_frame(analysis: AnalysisPeerEnrollment, simulator: SimulatorPeerEnrollment, frame: bytes) -> bool:
+    """Recheck retained Ethernet bytes using the recorded guest identities."""
+    if (
+        type(analysis) is not AnalysisPeerEnrollment or type(simulator) is not SimulatorPeerEnrollment
+        or analysis.link_policy_sha256 != simulator.link_policy_sha256 or analysis.analysis_mac == simulator.simulator_mac
+    ):
+        raise LinkTopologyError("Paired DNS requires distinct peers on the same enrolled link")
+    return _matches_frame(*_peer_endpoints(analysis.analysis_mac, simulator.simulator_mac), frame)
+
+
+def _matches_frame(analysis: _Endpoint, simulator: _Endpoint, frame: bytes) -> bool:
     if type(frame) is not bytes or not _ETHERNET_BYTES + _MIN_IP_BYTES <= len(frame) <= PAIRED_DNS_CAPTURE_BYTES:
         return False
     ip_bytes = unpack_from("!H", frame, _IP_TOTAL_LENGTH)[0]
