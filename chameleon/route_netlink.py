@@ -62,6 +62,7 @@ _XDP_ATTACHED_MULTI = 4
 _IFLA_INFO_KIND = 1
 _IFLA_INFO_DATA = 2
 _IFLA_TUN_TYPE = 3
+_IFLA_TUN_PI = 4
 _IFLA_TUN_PERSIST = 6
 _IFF_TUN = 1
 _IFF_TAP = 2
@@ -100,7 +101,7 @@ class RouteNetlinkError(LinkTopologyError):
 
 @dataclass(frozen=True, slots=True)
 class LinkIdentity:
-    """Kernel link fields, with None for unavailable XDP and TX queue data."""
+    """Kernel link fields, with None for unavailable optional metadata."""
 
     ifindex: int
     name: str
@@ -111,6 +112,7 @@ class LinkIdentity:
     persistent: bool | None
     xdp_attached: bool | None = None
     num_tx_queues: int | None = None
+    tun_packet_info: bool | None = None
 
 
 def _attribute_entries(data: memoryview) -> Iterator[tuple[int, int, memoryview]]:
@@ -153,9 +155,9 @@ def _ascii_attribute(data: memoryview | None, pattern: re.Pattern[bytes], maximu
 
 def _kind_and_tun_fields(
     data: memoryview | None,
-) -> tuple[str | None, Literal["tun", "tap"] | None, bool | None]:
+) -> tuple[str | None, Literal["tun", "tap"] | None, bool | None, bool | None]:
     if data is None:
-        return None, None, None
+        return None, None, None, None
     info = _attributes(data, scalars=(_IFLA_INFO_KIND,), nests=(_IFLA_INFO_DATA,))
     kind_data = info.get(_IFLA_INFO_KIND)
     kind = _ascii_attribute(kind_data, _KIND, 32) if kind_data is not None else None
@@ -163,17 +165,22 @@ def _kind_and_tun_fields(
     if kind is None and tun_data is not None:
         raise RouteNetlinkError("Linux returned link-specific data without a link kind.")
     if kind != "tun":
-        return kind, None, None
+        return kind, None, None, None
     if tun_data is None:
         raise RouteNetlinkError("Linux did not report TUN/TAP attributes.")
-    tun = _attributes(tun_data, scalars=(_IFLA_TUN_TYPE, _IFLA_TUN_PERSIST))
+    tun = _attributes(tun_data, scalars=(_IFLA_TUN_TYPE, _IFLA_TUN_PERSIST, _IFLA_TUN_PI))
     mode = tun.get(_IFLA_TUN_TYPE)
     persistent = tun.get(_IFLA_TUN_PERSIST)
+    packet_info = tun.get(_IFLA_TUN_PI)
     if mode is None or len(mode) != 1 or mode[0] not in (_IFF_TUN, _IFF_TAP):
         raise RouteNetlinkError("Linux did not report a supported TUN/TAP mode.")
     if persistent is None or len(persistent) != 1 or persistent[0] not in (0, 1):
         raise RouteNetlinkError("Linux did not report valid TUN/TAP persistence.")
-    return kind, "tap" if mode[0] == _IFF_TAP else "tun", bool(persistent[0])
+    if packet_info is not None and (len(packet_info) != 1 or packet_info[0] not in (0, 1)):
+        raise RouteNetlinkError("Linux did not report a valid TUN/TAP packet information setting.")
+    return kind, "tap" if mode[0] == _IFF_TAP else "tun", bool(persistent[0]), (
+        None if packet_info is None else bool(packet_info[0])
+    )
 
 
 def _xdp_attachment(data: memoryview | None) -> bool | None:
@@ -233,7 +240,7 @@ def _link_identity(payload: bytes, ifindex: int | None = None, expected_name: st
         if not 0 < master_index <= _MAX_IFINDEX or master_index == observed_index:
             raise RouteNetlinkError("Linux returned an invalid interface master index.")
 
-    kind, tun_mode, persistent = _kind_and_tun_fields(attributes.get(_IFLA_LINKINFO))
+    kind, tun_mode, persistent, packet_info = _kind_and_tun_fields(attributes.get(_IFLA_LINKINFO))
     xdp = _xdp_attachment(attributes.get(_IFLA_XDP))
     queues = attributes.get(_IFLA_NUM_TX_QUEUES)
     num_tx_queues = None
@@ -243,7 +250,9 @@ def _link_identity(payload: bytes, ifindex: int | None = None, expected_name: st
         num_tx_queues = _U32.unpack(queues)[0]
         if num_tx_queues == 0:
             raise RouteNetlinkError("Linux returned an invalid TX queue count.")
-    return LinkIdentity(observed_index, name, admin_up, master_index, kind, tun_mode, persistent, xdp, num_tx_queues)
+    return LinkIdentity(
+        observed_index, name, admin_up, master_index, kind, tun_mode, persistent, xdp, num_tx_queues, packet_info,
+    )
 
 
 def _remaining(deadline: float) -> float:

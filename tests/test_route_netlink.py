@@ -125,6 +125,16 @@ class SyntheticLinkTests(unittest.TestCase):
                 self.reply(packet(NAME_ATTRIBUTE + attrs))
                 self.inspect()
 
+    def test_distinguishes_missing_and_explicit_tun_packet_info(self) -> None:
+        fields = TAP_MODE + PERSISTENT
+        for value, expected in ((b"", None), (attribute(4, b"\0"), False), (attribute(4, b"\1"), True)):
+            self.reply(packet(NAME_ATTRIBUTE + attribute(18, TUN_KIND + attribute(2, fields + value))))
+            self.assertIs(self.inspect().tun_packet_info, expected)
+        for value in (attribute(4, b"\2"), attribute(4, b"\0\0"), attribute(4, b"\0") * 2):
+            with self.subTest(value=value), self.assertRaisesRegex(RouteNetlinkError, "packet information|Duplicate"):
+                self.reply(packet(NAME_ATTRIBUTE + attribute(18, TUN_KIND + attribute(2, fields + value))))
+                self.inspect()
+
     def test_absent_values_and_explicit_nonpersistent_tun_are_distinct(self) -> None:
         self.reply(packet(NAME_ATTRIBUTE, link_flags=0x40))  # IFF_RUNNING without IFF_UP
         self.assertEqual(self.inspect(), LinkIdentity(INDEX, NAME, False, None, None, None, None))
