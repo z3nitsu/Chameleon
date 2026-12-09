@@ -162,17 +162,41 @@ class LinkRuntimeTests(unittest.TestCase):
             with self.assertRaises(LinkRuntimeError):
                 self.inspect(_argv().replace(previous, changed, 1))
 
+    def test_requires_the_explicit_reviewed_sandbox_option(self):
+        raw = _argv()
+        sandbox = b"-sandbox\0on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny\0"
+        self.assertIn(sandbox, raw)
+        with self.assertRaisesRegex(LinkRuntimeError, "explicit sandbox"):
+            self.inspect(raw.replace(sandbox, b"", 1))
+        for label, altered in (
+            ("disabled", raw.replace(sandbox, b"-sandbox\0off\0", 1)),
+            ("partial", raw.replace(sandbox, b"-sandbox\0on\0", 1)),
+            ("duplicate", raw + sandbox),
+        ):
+            with self.subTest(label=label), self.assertRaises(LinkRuntimeError):
+                self.inspect(altered)
+
     def test_fdinfo_must_have_the_exact_enrolled_name_and_descriptor_label(self):
         for data in (
             b"", b" " * 513, _FDINFO[:-1], _FDINFO.replace(b"chana0", b"chans0"), _FDINFO.replace(b"iff:", b"other:"),
             _FDINFO.replace(b"pos:\t0\n", b""), _FDINFO + b"iff:\tchana0\n",
-            _FDINFO.replace(b"iff:\tchana0", b"iff:\tchana0\x00"),
+            _FDINFO.replace(b"iff:\tchana0", b"iff:\tchana0\x00"), _FDINFO.replace(b"02104002", b"02104008"),
         ):
             with self.subTest(data=data[-100:]), self.assertRaises(LinkRuntimeError):
                 inspect_link_runtime(self.pair.analysis, BINDING, argv=_argv(), fdinfo_fd=_TAP_FD, fdinfo=data, **self.inputs)
         for label in (_TAP_FD + 1, str(_TAP_FD), True):
             with self.assertRaisesRegex(LinkRuntimeError, "descriptor differs"):
                 inspect_link_runtime(self.pair.analysis, BINDING, argv=_argv(), fdinfo_fd=label, fdinfo=_FDINFO, **self.inputs)
+
+    def test_fdinfo_requires_read_write_access(self):
+        for flags in (b"02104000", b"02104001", b"02104003"):
+            fdinfo = _FDINFO.replace(b"02104002", flags)
+            with self.subTest(flags=flags), self.assertRaisesRegex(LinkRuntimeError, "read-write"):
+                inspect_link_runtime(
+                    self.pair.analysis, BINDING, argv=_argv(), fdinfo_fd=_TAP_FD, fdinfo=fdinfo, **self.inputs,
+                )
+        fdinfo = _FDINFO.replace(b"02104002", b"02")
+        inspect_link_runtime(self.pair.analysis, BINDING, argv=_argv(), fdinfo_fd=_TAP_FD, fdinfo=fdinfo, **self.inputs)
 
     def test_requires_bounded_nul_bytes_and_an_active_projection(self):
         for raw in (b"", b"x" * 65537, _argv()[:-1], _argv() + b"\0", b"\xff" + _argv(),

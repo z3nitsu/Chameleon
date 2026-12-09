@@ -18,6 +18,9 @@ from .virtualization import LabBinding, PreflightError, _IDENTIFIER, _MAX_XML_BY
 
 
 _MAX_FDINFO = 512
+# Linux fcntl UAPI access bits for the reviewed x86-64 provider.
+_LINUX_O_ACCMODE = 0o3
+_LINUX_O_RDWR = 0o2
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _NIC_ALIAS = "net0"
 _NETDEV_ALIAS = "hostnet0"
@@ -116,6 +119,7 @@ def _project_argv(
     tap_fd: int | None = None
     device_seen = False
     port_seen = False
+    sandbox_seen = False
     monitor_fds: set[int] = set()
     bus = expected_port["id"]
     nic = {
@@ -164,9 +168,14 @@ def _project_argv(
         if option == "-chardev" and value.startswith("socket,"):
             monitor = _properties(value.split(",")[1:])
             monitor_fds.add(_integer(monitor.get("fd", ""), minimum=3))
+        elif option == "-sandbox":
+            # The shared argv check verifies the exact value and rejects duplicates.
+            sandbox_seen = True
         projected.extend((option, value))
     if tap_fd is None or not device_seen or not port_seen:
         raise LinkRuntimeError("Connected QEMU arguments are missing the enrolled TAP, NIC or root port")
+    if not sandbox_seen:
+        raise LinkRuntimeError("Connected QEMU requires the explicit sandbox launch option")
     return "\0".join((*projected, "")).encode("ascii"), tap_fd, monitor_fds
 
 
@@ -179,6 +188,7 @@ def inspect_link_argv(
     The caller independently verifies the active projection, boot bytes, and
     process generation. The first profile accepts libvirt 12's native JSON forms
     and a Q35 PCIe root port on the root bus with explicitly disabled hotplug.
+    The explicit reviewed QEMU sandbox launch option is required.
     Legacy syntax, additional TAP queues, vhost, host paths and scripts are
     outside this profile.
     """
@@ -223,9 +233,12 @@ def _check_fdinfo(raw: bytes, tap_name: str) -> None:
     if not isinstance(raw, bytes) or not 0 < len(raw) <= _MAX_FDINFO:
         raise LinkRuntimeError("TAP fdinfo must be bounded nonempty bytes")
     # Linux prints four generic headers before the tun driver's exact iff field.
-    pattern = rb"pos:\t0\nflags:\t0[0-7]{1,11}\nmnt_id:\t[0-9]{1,10}\nino:\t[0-9]{1,20}\niff:\t"
-    if not re.fullmatch(pattern + re.escape(tap_name.encode("ascii")) + rb"\n", raw):
+    pattern = rb"pos:\t0\nflags:\t(?P<flags>0[0-7]{1,11})\nmnt_id:\t[0-9]{1,10}\nino:\t[0-9]{1,20}\niff:\t"
+    match = re.fullmatch(pattern + re.escape(tap_name.encode("ascii")) + rb"\n", raw)
+    if match is None:
         raise LinkRuntimeError("The saved TAP fdinfo does not name the enrolled interface in the reviewed kernel format")
+    if (int(match["flags"], 8) & _LINUX_O_ACCMODE) != _LINUX_O_RDWR:
+        raise LinkRuntimeError("The saved TAP fdinfo must report read-write descriptor access")
 
 
 def inspect_link_runtime(
