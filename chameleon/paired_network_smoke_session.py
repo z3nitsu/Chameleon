@@ -15,10 +15,10 @@ from .console_capture import LogIdentity
 from .controller import Controller, RunRecord
 from .evidence import EvidenceBundle
 from .http_log import HTTP_LOG_COLLECTOR
-from .network_smoke_evidence import NETWORK_SMOKE_COLLECTORS, NETWORK_SMOKE_REQUIRED_COVERAGE
+from .network_smoke_evidence import network_smoke_collection_profile
 from .network_smoke_store import NetworkSmokeEvidenceStore, read_paired_dns_capture_evidence, read_paired_http_evidence
 from .paired_domain_control import PairedDomainControl
-from .paired_network_smoke_backend import PairedNetworkSmokeBackend, PairedNetworkSmokeLab, paired_network_smoke_run_spec
+from .paired_network_smoke_backend import PairedNetworkSmokeBackend, PairedNetworkSmokeLab
 from .paired_network_smoke_evidence import (
     PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR, read_paired_network_smoke_provenance,
     verify_paired_network_smoke_readiness,
@@ -39,9 +39,6 @@ from .smoke_journal import SmokeJournal
 
 _PAIR_JOURNALS = frozenset((_CONTROLLER_DB, _ANALYSIS_DB, _SIMULATOR_DB, _PAIRED_RUN_DB))
 _ROLE_ACTIVITY = ("mutations", "enrollments", "simulator_host_boots", "simulator_ready_records")
-_PAIR_COLLECTORS = tuple(sorted((source.id, source.version) for source in (
-    *NETWORK_SMOKE_COLLECTORS, PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR,
-)))
 
 
 def _check_lifecycle_journals(
@@ -177,12 +174,12 @@ class PairedNetworkSmokeSession:
 
     def run(self, *, cancellation: Event | None = None) -> RunRecord:
         """Start the reviewed fixture with any explicitly selected collectors."""
-        spec = paired_network_smoke_run_spec(self._lab.world)
+        spec = self._lab.run_spec
         return self._controller(allow_new=True).run(spec, cancellation=cancellation)
 
     def recover(self) -> RunRecord | None:
         """Reconcile a pending paired run without resuming either guest."""
-        spec = paired_network_smoke_run_spec(self._lab.world)
+        spec = self._lab.run_spec
         return self._controller(allow_new=False).recover(expected_spec=spec)
 
     def replay(self, source_experiment_id: str, *, cancellation: Event | None = None) -> RunRecord:
@@ -192,15 +189,18 @@ class PairedNetworkSmokeSession:
         plan = prepare_bundle_replay(bundle)
         binding = self._lab.analysis.binding
         expected_lab = ReplayLab(self._lab.sha256, binding.domain_uuid, binding.snapshot_name, binding.snapshot_xml_sha256)
-        spec = paired_network_smoke_run_spec(self._lab.world)
-        collectors = _PAIR_COLLECTORS
+        spec = self._lab.run_spec
+        profile = network_smoke_collection_profile(spec.fixture_sha256)
+        collectors = tuple(sorted((source.id, source.version) for source in (
+            *profile.collectors, PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR,
+        )))
         if self._capture_dns:
             source = PAIRED_TRANSPORT_PCAP_COLLECTOR if self._capture_tcp else PCAP_COLLECTOR
             collectors = tuple(sorted((*collectors, (source.id, source.version))))
         if self._capture_http:
             collectors = tuple(sorted((*collectors, (HTTP_LOG_COLLECTOR.id, HTTP_LOG_COLLECTOR.version))))
         if plan.lab != expected_lab or plan.run_spec() != spec or (
-            plan.collectors != collectors or plan.required_coverage != NETWORK_SMOKE_REQUIRED_COVERAGE
+            plan.collectors != collectors or plan.required_coverage != profile.required_coverage
         ):
             raise ReplayError("The source differs from the enrolled paired deployment, world or collector policy")
         provenance = read_paired_network_smoke_provenance(bundle)

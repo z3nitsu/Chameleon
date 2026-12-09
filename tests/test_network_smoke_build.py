@@ -11,7 +11,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from chameleon.network_smoke_enrollment import AnalysisPeerEnrollment, decode_network_smoke_image_receipt
+from chameleon.network_smoke_enrollment import (
+    NETWORK_SMOKE_FILES_FIXTURE_SHA256, AnalysisPeerEnrollment, decode_network_smoke_image_receipt,
+)
 from test_blackout_probe_build import archive_entries, synthetic_elf
 from test_blackout_smoke_build import ENCODINGS, LIBC, LOADER, PYTHON, STRACE, runtime_elf, sha256
 from tools import build_network_smoke as smoke
@@ -20,6 +22,8 @@ from tools import build_network_smoke as smoke
 REPOSITORY = Path(__file__).resolve().parents[1]
 GUEST_PACKAGE = "usr/lib/python3.14/chameleon"
 FIXTURE = "fixture/network_smoke.py"
+FILES_FIXTURE = "fixture/network_smoke_files.py"
+PROTOCOL = f"{GUEST_PACKAGE}/network_smoke_protocol.py"
 SUPERVISOR = f"{GUEST_PACKAGE}/network_smoke_supervisor.py"
 PEER = "etc/chameleon/analysis-peer.v1.json"
 IP = "usr/sbin/ip"
@@ -59,11 +63,12 @@ class NetworkSmokeBuildTests(unittest.TestCase):
         self.manifest.write_bytes(data)
         return sha256(data)
 
-    def build(self, *, paired: bool = False, output: Path | None = None, digest: str | None = None):
+    def build(self, *, paired: bool = False, output: Path | None = None, digest: str | None = None, fixture_version: str = "v1"):
         manifest_digest = self.write_manifest() if digest is None else digest
         return smoke.build_network_smoke(
             self.busybox, sha256(self.busybox_bytes), self.stage, self.manifest, manifest_digest,
             self.output if output is None else output, peer_enrollment=self.peer_path if paired else None,
+            fixture_version=fixture_version,
         )
 
     def test_zero_nic_archive_has_fixed_inputs_and_complete_project_import_closure(self) -> None:
@@ -75,6 +80,8 @@ class NetworkSmokeBuildTests(unittest.TestCase):
         self.assertIsNone(receipt.peer_enrollment_sha256)
         self.assertNotIn(PEER, entries)
         self.assertNotIn(IP, entries)
+        self.assertNotIn(FILES_FIXTURE, entries)
+        self.assertNotIn(PROTOCOL, entries)
         self.assertEqual(entries[FIXTURE][1], (REPOSITORY / "fixtures" / "network_smoke.py").read_bytes())
         self.assertEqual(entries[SUPERVISOR][1], (REPOSITORY / "fixtures" / "blackout_smoke_supervisor.py").read_bytes())
         self.assertEqual(entries["init"][1], (REPOSITORY / "fixtures" / "network_smoke_init.sh").read_bytes())
@@ -205,6 +212,21 @@ class NetworkSmokeBuildTests(unittest.TestCase):
             self.build()
         self.assertFalse(self.output.exists())
 
+    def test_v2_refuses_a_changed_wrapper_or_protocol_source(self) -> None:
+        read_source = smoke.probe._read_source
+        for name in ("network_smoke.py", "network_smoke_files.py"):
+            def substituted(path: Path, maximum: int, label: str) -> bytes:
+                if path == REPOSITORY / "fixtures" / name:
+                    return b"# different bytes\n"
+                return read_source(path, maximum, label)
+
+            with (
+                self.subTest(name=name), patch.object(smoke.probe, "_read_source", side_effect=substituted),
+                self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "fixture SHA-256 differs"),
+            ):
+                self.build(fixture_version="v2")
+            self.assertFalse(self.output.exists())
+
     def test_paired_cli_emits_exact_archive_receipt(self) -> None:
         self.stage_file(IP, runtime_elf(INTERPRETER))
         command = [
@@ -217,6 +239,7 @@ class NetworkSmokeBuildTests(unittest.TestCase):
         receipt = json.loads(result.stdout)
         loaded = decode_network_smoke_image_receipt(result.stdout)
         self.assertEqual(receipt["mode"], "paired")
+        self.assertEqual(loaded.fixture_sha256, smoke.FIXTURE_SHA256)
         self.assertEqual(loaded.kernel_command_line, receipt["kernel_command_line"])
         self.assertEqual(loaded.archive_sha256, receipt["archive_sha256"])
         self.assertEqual(receipt["peer_enrollment_sha256"], self.peer.sha256)
@@ -228,6 +251,26 @@ class NetworkSmokeBuildTests(unittest.TestCase):
         ):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 decode_network_smoke_image_receipt(json.dumps(changed).encode("utf-8"))
+
+        output = self.root / "paired-v2.cpio.gz"
+        v2_result = subprocess.run(
+            [*command[:-1], str(output), "--fixture-version", "v2"],
+            cwd=REPOSITORY, capture_output=True, timeout=10, check=True,
+        )
+        v2 = decode_network_smoke_image_receipt(v2_result.stdout)
+        self.assertEqual(v2.mode, "paired")
+        self.assertEqual(v2.peer_enrollment_sha256, self.peer.sha256)
+        self.assertEqual(v2.fixture_sha256, NETWORK_SMOKE_FILES_FIXTURE_SHA256)
+        entries = archive_entries(gzip.decompress(output.read_bytes()))
+        self.assertNotIn(FIXTURE, entries)
+        for name, source in ((FILES_FIXTURE, "network_smoke_files.py"), (PROTOCOL, "network_smoke.py")):
+            self.assertEqual(entries[name][0][1:4], (stat.S_IFREG | 0o444, 0, 0))
+            self.assertEqual(entries[name][1], (REPOSITORY / "fixtures" / source).read_bytes())
+        self.assertEqual(sha256(entries[FILES_FIXTURE][1]), v2.fixture_sha256)
+        self.assertEqual(sha256(entries[PROTOCOL][1]), smoke.FIXTURE_SHA256)
+        repeated = self.root / "paired-v2-repeat.cpio.gz"
+        self.assertEqual(self.build(paired=True, output=repeated, fixture_version="v2"), v2)
+        self.assertEqual(repeated.read_bytes(), output.read_bytes())
 
 
 if __name__ == "__main__":

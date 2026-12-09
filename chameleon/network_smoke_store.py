@@ -21,13 +21,12 @@ from .events import Event, EventType, ObservationTime, RawReference
 from .fixture_receipts import FixtureId
 from .http_log import HTTP_LOG_COLLECTOR
 from .link_topology import NetworkNamespaceIdentity
-from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
+from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS
 from .network_smoke_evidence import (
-    NETWORK_SMOKE_COLLECTORS,
-    NETWORK_SMOKE_REQUIRED_COVERAGE,
     _NetworkCaptureAssessment,
     _assess_network_smoke_capture,
     _require_capture,
+    network_smoke_collection_profile,
 )
 from .packet_capture_pcap import MAX_MANAGED_PCAP_BYTES
 from .paired_dns_capture_evidence import (
@@ -121,7 +120,8 @@ class _Reservation:
     capture_http: bool = False
 
     def initial(self) -> dict[str, object]:
-        collectors = NETWORK_SMOKE_COLLECTORS
+        profile = network_smoke_collection_profile(self.spec.fixture_sha256)
+        collectors = profile.collectors
         if self.paired is not None:
             collectors += (PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR)
         if self.dns_scope is not None:
@@ -139,7 +139,7 @@ class _Reservation:
             },
             "collectors": [collector.to_dict() for collector in collectors],
             "required_coverage": [
-                {"collector_id": collector, "event_type": kind.value} for collector, kind in NETWORK_SMOKE_REQUIRED_COVERAGE
+                {"collector_id": collector, "event_type": kind.value} for collector, kind in profile.required_coverage
             ],
             "replay_of": self.replay_of,
         }
@@ -176,7 +176,7 @@ def _make_reservation(
         raise NetworkSmokeStoreError("The reserved world plan is invalid") from exc
     settings = resolved.settings()
     if (
-        spec.fixture_id != FixtureId.NETWORK or spec.fixture_sha256 != NETWORK_SMOKE_FIXTURE_SHA256
+        spec.fixture_id != FixtureId.NETWORK or spec.fixture_sha256 not in NETWORK_SMOKE_FIXTURE_DIGESTS
         or resolved != world or spec.world_sha256 != resolved.sha256
         or spec.timeout_seconds != resolved.timeout_seconds
         or (paired is None and settings["name"] != "blackout")
@@ -186,6 +186,7 @@ def _make_reservation(
         raise NetworkSmokeStoreError("Paired network smoke evidence requires the pinned fixture and effective world")
     if paired is not None and (type(paired) is not PairedNetworkSmokeProvenance or (
         paired.simulator_boot.world != resolved
+        or paired.analysis_image.fixture_sha256 != spec.fixture_sha256
         or (lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256)
         != (paired.deployment_sha256, paired.analysis.vm_uuid, paired.analysis.snapshot_name, paired.analysis.baseline_sha256)
         or len(paired.encoded()) > MAX_PAIRED_ENROLLMENT_BYTES
@@ -392,6 +393,7 @@ def _assessment(
         reservation.run_id, staged.capture if staged is not None else None,
         interrupted=interrupted or (staged is not None and staged.interrupted)
         or (paired is not None and startup is None and staged is not None),
+        fixture_sha256=reservation.spec.fixture_sha256,
     )
     if paired is None:
         return assessment

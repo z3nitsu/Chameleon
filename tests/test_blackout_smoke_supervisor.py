@@ -45,6 +45,7 @@ class TestBlackoutSmokeSupervisor(unittest.TestCase):
         capture = supervisor._Capture(outcome="exited", returncode=1)
         with (
             patch.object(supervisor, "_capture", return_value=capture) as collect,
+            patch.object(supervisor.os, "lstat", side_effect=FileNotFoundError),
             patch.object(supervisor, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=console))),
         ):
             self.assertEqual(supervisor.run_network_smoke(), 0)
@@ -52,6 +53,48 @@ class TestBlackoutSmokeSupervisor(unittest.TestCase):
         decoded = decode_network_smoke_capture(console.getvalue(), artifact_id="console")
         self.assertIsNone(decoded.problem)
         self.assertEqual(decode_smoke_wait(decoded.frames[-1].data).returncode, 1)
+
+    def test_network_supervisor_selects_only_installed_v2_and_retains_close(self):
+        fixture = Path(supervisor.__file__).with_name("network_smoke_files.py")
+        expected = sha256(fixture.read_bytes()).hexdigest()
+        sink = Path("/tmp/.chameleon-smoke-test/trace")
+        console = BytesIO()
+        with (
+            patch.object(supervisor, "_capture", return_value=supervisor._Capture()) as capture,
+            patch.object(supervisor.os, "lstat", side_effect=(object(), FileNotFoundError)),
+            patch.object(supervisor, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=console))),
+            patch.object(supervisor.subprocess, "Popen") as create,
+        ):
+            supervisor.run_network_smoke()
+            supervisor._launch(sink, "/fixture/network_smoke_files.py")
+        capture.assert_called_once_with("/fixture/network_smoke_files.py", expected)
+        argv = create.call_args.args[0]
+        self.assertEqual(argv[argv.index("-e") + 1], f"trace={supervisor._SYSCALLS},close")
+        self.assertEqual(argv[-5:], [supervisor.PYTHON, "-I", "-S", "-B", "/fixture/network_smoke_files.py"])
+
+    def test_network_supervisor_refuses_both_installed_paths_before_launch(self):
+        console = BytesIO()
+        with (
+            patch.object(supervisor, "_capture") as collect,
+            patch.object(supervisor.os, "lstat", return_value=object()),
+            patch.object(supervisor, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=console))),
+        ):
+            self.assertEqual(supervisor.run_network_smoke(), 0)
+        collect.assert_not_called()
+        frames = decode_network_smoke_capture(console.getvalue(), artifact_id="console").frames
+        self.assertEqual(json.loads(frames[-1].data)["failure"], {"stage": "guest-layout", "kind": "layout", "errno": None})
+        self.assertEqual(decode_smoke_wait(frames[-1].data).outcome, WaitOutcome.UNAVAILABLE)
+
+    def test_v2_guest_layout_rechecks_the_reviewed_protocol_digest(self):
+        with (
+            patch.object(supervisor, "_check_program"),
+            patch.object(supervisor, "_check_fixture_source", side_effect=(None, supervisor.SupervisionError("changed"))) as check,
+            self.assertRaisesRegex(supervisor.SupervisionError, "changed"),
+        ):
+            supervisor._check_guest_layout(supervisor._NETWORK_FILES_FIXTURE, supervisor._NETWORK_FILES_FIXTURE_SHA256)
+        path, digest = check.call_args.args
+        self.assertEqual(path.as_posix(), "/usr/lib/python3.14/chameleon/network_smoke_protocol.py")
+        self.assertEqual(digest, supervisor._NETWORK_FIXTURE_SHA256)
 
     def test_fixture_pin_and_absolute_unprivileged_launch(self):
         fixture = Path(supervisor.__file__).with_name("blackout_smoke.py")

@@ -15,7 +15,7 @@ from .fixture_receipts import FixtureId
 from .libvirt_control import CommandRunner, _run_virsh
 from .link_upper_state import SysfsNetworkView
 from .network_smoke_direct_logs import NetworkSmokeDirectProvider
-from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
+from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS, NETWORK_SMOKE_FIXTURE_SHA256
 from .network_smoke_paired_observation import PausedPairedNetworkSmokeFacts
 from .network_smoke_store import NetworkSmokeEvidenceStore
 from .paired_admission import PairedPausedObservation, _read_only_provider, _require_visible_pair, observe_paused_pair
@@ -38,13 +38,15 @@ from .worlds import WorldPlan, validate_connected_world_plan
 _HTTP_RELAY_GRACE_SECONDS = 0.5
 
 
-def paired_network_smoke_run_spec(world: WorldPlan) -> RunSpec:
+def paired_network_smoke_run_spec(world: WorldPlan, *, fixture_sha256: str = NETWORK_SMOKE_FIXTURE_SHA256) -> RunSpec:
     """Bind the reviewed fixture to the exact enrolled connected world."""
     try:
         world = validate_connected_world_plan(world)
     except ConfigurationError as exc:
         raise ContainmentRejected("Paired network smoke requires a canonical connected world") from exc
-    return RunSpec(FixtureId.NETWORK, NETWORK_SMOKE_FIXTURE_SHA256, world.sha256, world.timeout_seconds)
+    if type(fixture_sha256) is not str or fixture_sha256 not in NETWORK_SMOKE_FIXTURE_DIGESTS:
+        raise ContainmentRejected("Paired network smoke requires an exact reviewed fixture digest")
+    return RunSpec(FixtureId.NETWORK, fixture_sha256, world.sha256, world.timeout_seconds)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -66,11 +68,15 @@ class PairedNetworkSmokeLab:
             or a.log != s.log or a.boot != s.peer_boot or s.boot != a.peer_boot or a.deployment_sha256 != s.deployment_sha256
         ):
             raise ContainmentRejected("The paired roles differ in provider, host link or boot enrollment")
-        paired_network_smoke_run_spec(self.world)
+        _ = self.run_spec
 
     @property
     def world(self) -> WorldPlan:
         return self.simulator.simulator_boot.world
+
+    @property
+    def run_spec(self) -> RunSpec:
+        return paired_network_smoke_run_spec(self.world, fixture_sha256=self.analysis.image.fixture_sha256)
 
     @property
     def sha256(self) -> str:
@@ -125,7 +131,7 @@ class PairedNetworkSmokeBackend:
         self._evidence = evidence
         self._runner = runner
         self._replay_of = replay_of
-        self._spec = paired_network_smoke_run_spec(lab.world)
+        self._spec = lab.run_spec
         self._startup: PairedStartupObservation | None = None
         self._resumed: PausedPairedNetworkSmokeFacts | None = None
         topology = lab.analysis.topology

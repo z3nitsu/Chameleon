@@ -16,6 +16,7 @@ from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
 from chameleon.replay import ReplayError, ReplayLab, prepare_replay
 from chameleon.worlds import load_world
 from test_network_smoke_evidence import result, transcript
+from test_network_smoke_definition import ZERO_NIC_IMAGE
 from test_smoke_admission import BINDING
 
 
@@ -31,7 +32,7 @@ class NetworkSmokeBackendTests(unittest.TestCase):
         self.evidence = NetworkSmokeEvidenceStore(self.root)
         self.world = load_world(_EXAMPLES / "blackout.v1.json")
         self.spec = network_smoke_run_spec(self.world)
-        self.lab = SimpleNamespace(lab_id="network-test", sha256="9" * 64, binding=BINDING)
+        self.lab = SimpleNamespace(lab_id="network-test", sha256="9" * 64, binding=BINDING, image=ZERO_NIC_IMAGE)
         self.control = Mock()
         self.control.lab = self.lab
         self.control.verify_idle.return_value = True

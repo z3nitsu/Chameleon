@@ -7,21 +7,16 @@ from typing import cast
 from .collection import FIXTURE_STDOUT_COLLECTOR
 from .comparison import MAX_REPORT_BYTES, ComparisonError, ComparisonLimitError, _check_cohort_limits, _timeout
 from .evidence import EvidenceBundle
-from .evidence_manifest import MAX_EVENT_BYTES, EvidenceError, canonical_json
+from .evidence_manifest import EvidenceError, canonical_json
 from .events import Event, EventType, FixtureExit, RawReference
 from .fixture_receipts import (
     MAX_FIXTURE_STDOUT_BYTES, FixtureId, FixtureReceipt, FixtureReceiptReport, ReceiptEvent, decode_fixture_receipts,
 )
-from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
-from .network_smoke_evidence import NETWORK_SMOKE_TRACE_COLLECTOR
-from .network_smoke_trace import normalize_network_smoke_trace
-from .smoke_capture import MAX_TRACE_BYTES
+from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS
+from .network_smoke_evidence import NetworkSmokeTraceLimitError, network_smoke_collection_profile, verify_network_smoke_trace
 
 
-_FIXTURE = {"id": FixtureId.NETWORK.value, "sha256": NETWORK_SMOKE_FIXTURE_SHA256}
 _STDOUT_ARTIFACT = "fixture-stdout"
-_TRACE_ARTIFACT = "network-smoke-trace"
-_PROCESS_TYPES = (EventType.PROCESS_START, EventType.PROCESS_EXIT)
 _PROBES = ("dns", "http")
 _RECEIPT_EVENTS = {
     "dns": (ReceiptEvent.DNS_REPLY,),
@@ -39,7 +34,8 @@ _LIMITATIONS = (
 
 def _identity(bundle: EvidenceBundle) -> dict[str, object]:
     metadata = bundle.manifest.run.to_dict()
-    if metadata["fixture"] != _FIXTURE:
+    fixture = cast(dict[str, str], metadata["fixture"])
+    if fixture["id"] != FixtureId.NETWORK.value or fixture["sha256"] not in NETWORK_SMOKE_FIXTURE_DIGESTS:
         raise ComparisonError("Fixture profile reports require the exact reviewed network-smoke fixture")
     identity = {key: metadata[key] for key in ("fixture", "world", "world_sha256", "lab", "collectors", "required_coverage")}
     identity["timeout_seconds"] = _timeout(metadata)
@@ -105,24 +101,17 @@ def _fixture_receipts(bundle: EvidenceBundle) -> dict[str, object]:
 
 
 def _trace_references(bundle: EvidenceBundle, events: tuple[Event, ...]) -> dict[str, object]:
-    recorded = [event for event in events if event.collector == NETWORK_SMOKE_TRACE_COLLECTOR]
-    processes = [event for event in recorded if event.event_type in _PROCESS_TYPES]
+    fixture = cast(dict[str, str], bundle.manifest.run.to_dict()["fixture"])
+    profile = network_smoke_collection_profile(fixture["sha256"])
+    recorded = [event for event in events if event.collector == profile.trace]
+    observations = [event for event in recorded if event.event_type in profile.kinds]
     exits = [event for event in recorded if event.event_type is EventType.FIXTURE_EXIT]
-    if not processes and not exits:
+    if not observations and not exits:
         return {"references": [], "recorded_exit_reference": None}
-    artifact = next((item for item in bundle.manifest.artifacts if item.artifact_id == _TRACE_ARTIFACT), None)
-    if artifact is None or artifact.collector_id != NETWORK_SMOKE_TRACE_COLLECTOR.id:
-        raise EvidenceError("Reviewed process records require their original network smoke trace artifact")
-    if artifact.size_bytes > MAX_TRACE_BYTES:
-        raise ComparisonLimitError("Retained trace exceeds the reviewed trace bound")
-    raw = b"".join(
-        bundle.inspect(RawReference(artifact.artifact_id, offset, min(MAX_EVENT_BYTES, artifact.size_bytes - offset)))
-        for offset in range(0, artifact.size_bytes, MAX_EVENT_BYTES)
-    )
-    run_id = bundle.manifest.run.experiment_id
-    parsed = normalize_network_smoke_trace(raw, experiment_id=run_id, artifact_id=artifact.artifact_id)
-    if any(event not in parsed.events for event in processes):
-        raise EvidenceError("A sealed process record differs from the positive observations in its original trace")
+    try:
+        parsed = verify_network_smoke_trace(bundle, observations, profile=profile)
+    except NetworkSmokeTraceLimitError as exc:
+        raise ComparisonLimitError(str(exc)) from exc
     recorded_exit = None
     if exits:
         terminal = parsed.events[-1] if parsed.events else None
@@ -138,7 +127,7 @@ def _trace_references(bundle: EvidenceBundle, events: tuple[Event, ...]) -> dict
         if controller_exit is not None and controller_exit != first.payload.exit_code:
             raise EvidenceError("The recorded controller exit contradicts its retained fixture exit reference")
         recorded_exit = first.to_dict()
-    return {"references": [event.to_dict() for event in processes], "recorded_exit_reference": recorded_exit}
+    return {"references": [event.to_dict() for event in observations], "recorded_exit_reference": recorded_exit}
 
 
 def _cohort_report(bundles: Sequence[EvidenceBundle], identity: dict[str, object]) -> dict[str, object]:
@@ -178,14 +167,20 @@ def report_fixture_profiles(baseline: Sequence[EvidenceBundle], candidate: Seque
     """
     _check_cohort_limits(baseline, candidate)
     before, after = _cohort_identity(baseline), _cohort_identity(candidate)
+    if before["fixture"] != after["fixture"]:
+        raise ComparisonError("Fixture profile cohorts require the same reviewed fixture digest")
+    fixture = cast(dict[str, str], before["fixture"])
+    limitations = list(_LIMITATIONS)
+    if network_smoke_collection_profile(fixture["sha256"]).filesystem:
+        limitations.append("Filesystem references match the reviewed scratch-file operations in the retained guest trace.")
     report = {
         "schema_version": 1,
         "scope": "descriptive-fixture-profiles",
-        "fixture": dict(_FIXTURE),
+        "fixture": fixture,
         "baseline": _cohort_report(baseline, before),
         "candidate": _cohort_report(candidate, after),
         "differences": _differences(before, after),
-        "limitations": list(_LIMITATIONS),
+        "limitations": limitations,
     }
     if len(canonical_json(report)) > MAX_REPORT_BYTES:
         raise ComparisonLimitError("Fixture profile report exceeds the report budget")

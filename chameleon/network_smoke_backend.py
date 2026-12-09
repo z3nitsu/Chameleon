@@ -4,37 +4,40 @@
 from .controller import Budget, ContainmentReceipt, ContainmentRejected, EvidenceStatus, RunSpec
 from .fixture_receipts import FixtureId
 from .network_smoke_control import NetworkSmokeLibvirtControl, PausedNetworkSmokeFacts
-from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
-from .network_smoke_evidence import NETWORK_SMOKE_COLLECTORS, NETWORK_SMOKE_REQUIRED_COVERAGE
+from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS, NETWORK_SMOKE_FIXTURE_SHA256
+from .network_smoke_evidence import network_smoke_collection_profile
 from .network_smoke_store import NetworkSmokeEvidenceStore
 from .replay import ReplayError, ReplayLab, ReplayPlan
 from .worlds import WorldPlan, validate_world
 
 
-_REPLAY_COLLECTORS = tuple(sorted((collector.id, collector.version) for collector in NETWORK_SMOKE_COLLECTORS))
-
-
-def network_smoke_run_spec(world: WorldPlan) -> RunSpec:
+def network_smoke_run_spec(world: WorldPlan, *, fixture_sha256: str = NETWORK_SMOKE_FIXTURE_SHA256) -> RunSpec:
     """Authorize the pinned network fixture in a canonical Blackout world."""
     if not isinstance(world, WorldPlan):
         raise ContainmentRejected("Zero-NIC network smoke requires a validated world")
     effective = world.settings()
     if validate_world(effective) != world or effective["name"] != "blackout":
         raise ContainmentRejected("Zero-NIC network smoke requires the canonical Blackout profile")
-    return RunSpec(FixtureId.NETWORK, NETWORK_SMOKE_FIXTURE_SHA256, world.sha256, world.timeout_seconds)
+    if type(fixture_sha256) is not str or fixture_sha256 not in NETWORK_SMOKE_FIXTURE_DIGESTS:
+        raise ContainmentRejected("Network smoke requires an exact reviewed fixture digest")
+    return RunSpec(FixtureId.NETWORK, fixture_sha256, world.sha256, world.timeout_seconds)
 
 
-def network_smoke_replay_spec(plan: ReplayPlan, lab: ReplayLab) -> RunSpec:
+def network_smoke_replay_spec(
+    plan: ReplayPlan, lab: ReplayLab, *, fixture_sha256: str = NETWORK_SMOKE_FIXTURE_SHA256,
+) -> RunSpec:
     """Check a verified source against the enrolled deployment and collection policy."""
     if plan.lab != lab:
         raise ReplayError("The source experiment requires a different network smoke deployment or baseline")
     try:
-        spec = network_smoke_run_spec(plan.world)
+        spec = network_smoke_run_spec(plan.world, fixture_sha256=fixture_sha256)
     except (ContainmentRejected, ValueError) as exc:
         raise ReplayError("The source world is unavailable in the zero-NIC network smoke profile") from exc
     if plan.run_spec() != spec:
         raise ReplayError("The source fixture differs from the pinned network smoke fixture")
-    if plan.collectors != _REPLAY_COLLECTORS or plan.required_coverage != NETWORK_SMOKE_REQUIRED_COVERAGE:
+    profile = network_smoke_collection_profile(fixture_sha256)
+    collectors = tuple(sorted((collector.id, collector.version) for collector in profile.collectors))
+    if plan.collectors != collectors or plan.required_coverage != profile.required_coverage:
         raise ReplayError("The source collectors or coverage differ from the network smoke policy")
     return spec
 
@@ -49,7 +52,7 @@ class NetworkSmokeBackend:
         self._control = control
         self._evidence = evidence
         self._world = world
-        self._spec = network_smoke_run_spec(world)
+        self._spec = network_smoke_run_spec(world, fixture_sha256=control.lab.image.fixture_sha256)
         self._replay_of = replay_of
         self._paused: PausedNetworkSmokeFacts | None = None
         self._resumed: PausedNetworkSmokeFacts | None = None

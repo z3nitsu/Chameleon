@@ -79,13 +79,13 @@ class NetworkSmokeSession:
 
     def run(self, world: WorldPlan, *, cancellation: Event | None = None) -> RunRecord:
         """Start an explicit run on the registered zero-NIC deployment."""
-        spec = network_smoke_run_spec(world)
+        spec = network_smoke_run_spec(world, fixture_sha256=self._lab.image.fixture_sha256)
         self._register(allow_new=True)
         return self._controller(world).run(spec, cancellation=cancellation)
 
     def recover(self, world: WorldPlan) -> RunRecord | None:
         """Reconcile a pending run with its original world, without resuming it."""
-        spec = network_smoke_run_spec(world)
+        spec = network_smoke_run_spec(world, fixture_sha256=self._lab.image.fixture_sha256)
         self._register(allow_new=False)
         return self._controller(world).recover(expected_spec=spec)
 
@@ -94,7 +94,6 @@ class NetworkSmokeSession:
         self._register(allow_new=False)
         plan = prepare_replay(self._state / "evidence", source_experiment_id)
         binding = self._lab.binding
-        spec = network_smoke_replay_spec(plan, ReplayLab(
-            self._lab.sha256, binding.domain_uuid, binding.snapshot_name, binding.snapshot_xml_sha256,
-        ))
+        lab = ReplayLab(self._lab.sha256, binding.domain_uuid, binding.snapshot_name, binding.snapshot_xml_sha256)
+        spec = network_smoke_replay_spec(plan, lab, fixture_sha256=self._lab.image.fixture_sha256)
         return self._controller(plan.world, replay_of=plan.source_experiment_id).run(spec, cancellation=cancellation)

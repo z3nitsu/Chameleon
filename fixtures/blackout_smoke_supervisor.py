@@ -36,6 +36,9 @@ _PREFIX = b"CHAMELEON_BLACKOUT_SMOKE_V1 "
 _NETWORK_PREFIX = b"CHAMELEON_NETWORK_SMOKE_V1 "
 _NETWORK_FIXTURE = "/fixture/network_smoke.py"
 _NETWORK_FIXTURE_SHA256 = "123c5139036b523dd4801eebf775ccafd42703a6519178bae40b5a9f4283091c"
+_NETWORK_FILES_FIXTURE = "/fixture/network_smoke_files.py"
+_NETWORK_FILES_FIXTURE_SHA256 = "c60e310bb9ba417181d3cdfd2b7ff9a3c613046f7c84767d5a84ee588522f6ac"
+_NETWORK_PROTOCOL = "/usr/lib/python3.14/chameleon/network_smoke_protocol.py"
 _SYSCALLS = "execve,clone,clone3,fork,vfork,openat,write,unlink,unlinkat,exit,exit_group"
 
 
@@ -107,15 +110,20 @@ def _check_program(path: Path, *, required_mode: int) -> None:
         raise SupervisionError("Program file is outside the reviewed root-owned layout")
 
 
-def _check_guest_layout(fixture_path: str = FIXTURE, digest: str = FIXTURE_SHA256) -> None:
-    fixture = Path(fixture_path)
-    _check_program(Path(PYTHON), required_mode=stat.S_IXOTH)
-    _check_program(Path(STRACE), required_mode=stat.S_IXOTH)
-    _check_program(fixture, required_mode=stat.S_IROTH)
-    with fixture.open("rb") as source:
+def _check_fixture_source(path: Path, digest: str) -> None:
+    _check_program(path, required_mode=stat.S_IROTH)
+    with path.open("rb") as source:
         data = source.read(_FIXTURE_SOURCE_LIMIT + 1)
     if len(data) > _FIXTURE_SOURCE_LIMIT or sha256(data).hexdigest() != digest:
         raise SupervisionError("Fixture bytes do not match the reviewed digest")
+
+
+def _check_guest_layout(fixture_path: str = FIXTURE, digest: str = FIXTURE_SHA256) -> None:
+    _check_program(Path(PYTHON), required_mode=stat.S_IXOTH)
+    _check_program(Path(STRACE), required_mode=stat.S_IXOTH)
+    _check_fixture_source(Path(fixture_path), digest)
+    if fixture_path == _NETWORK_FILES_FIXTURE:
+        _check_fixture_source(Path(_NETWORK_PROTOCOL), _NETWORK_FIXTURE_SHA256)
     info = SCRATCH.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o1777:
         raise SupervisionError("Guest scratch directory is outside the reviewed layout")
@@ -146,10 +154,11 @@ def _apply_guest_limits() -> None:
 
 
 def _launch(trace_path: Path, fixture_path: str = FIXTURE) -> subprocess.Popen:
+    syscalls = _SYSCALLS + ",close" if fixture_path == _NETWORK_FILES_FIXTURE else _SYSCALLS
     return subprocess.Popen(
         [
             STRACE, "-f", "-ttt", "-y", "-s", "128", "-q", "--kill-on-exit",
-            "-e", f"trace={_SYSCALLS}", "-o", str(trace_path), "--",
+            "-e", f"trace={syscalls}", "-o", str(trace_path), "--",
             PYTHON, "-I", "-S", "-B", fixture_path,
         ],
         cwd="/",
@@ -302,9 +311,27 @@ def main() -> int:
     return 0
 
 
+def _network_fixture() -> tuple[str, str]:
+    try:
+        os.lstat(_NETWORK_FILES_FIXTURE)
+    except FileNotFoundError:
+        return _NETWORK_FIXTURE, _NETWORK_FIXTURE_SHA256
+    try:
+        os.lstat(_NETWORK_FIXTURE)
+    except FileNotFoundError:
+        return _NETWORK_FILES_FIXTURE, _NETWORK_FILES_FIXTURE_SHA256
+    raise SupervisionError("The guest contains both reviewed network fixture paths")
+
+
 def run_network_smoke() -> int:
-    """Emit independent trace, wait and fixture streams for the fixed network fixture."""
-    _emit(sys.stdout.buffer, _capture(_NETWORK_FIXTURE, _NETWORK_FIXTURE_SHA256), prefix=_NETWORK_PREFIX)
+    """Emit independent trace, wait and fixture streams for the installed network fixture."""
+    try:
+        fixture, digest = _network_fixture()
+    except (SupervisionError, OSError) as error:
+        capture = _Capture.unavailable(_Failure.from_error("guest-layout", error))
+    else:
+        capture = _capture(fixture, digest)
+    _emit(sys.stdout.buffer, capture, prefix=_NETWORK_PREFIX)
     return 0
 
 

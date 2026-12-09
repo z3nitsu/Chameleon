@@ -21,6 +21,8 @@ from .events import (
     ProcessStart,
     ResourceSample,
 )
+from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
+from .network_smoke_trace import COLLECTOR_ID as NETWORK_TRACE_ID, FILES_COLLECTOR_VERSION
 
 NORMALIZATION_VERSION = 1
 MAX_KEY_BYTES = 32 * 1024
@@ -28,6 +30,7 @@ MAX_LINEAGE_DEPTH = 16
 MAX_LINEAGE_BYTES = 4096
 
 _BLACKOUT_TEMP = re.compile(r"/tmp/chameleon-blackout-[a-z0-9_]{8}(?P<file>/activity\.txt)?")
+_NETWORK_TEMP_FILE = re.compile(r"/tmp/chameleon-network-[a-z0-9_]{8}/activity\.txt")
 _DNS_LABEL = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?")
 
 
@@ -47,6 +50,7 @@ class NormalizedObservation:
 class _Process:
     lineage: tuple[str, ...] = ()
     limitation: str = ""
+    anchor: str = "observed-parent-pid-zero"
 
 
 _NO_PROCESS = _Process(limitation="No active process start was observed for this PID in its collector stream")
@@ -96,7 +100,7 @@ def _bounded_lineage(lineage: tuple[str, ...]) -> _Process:
 
 def _process_key(process: _Process, key: dict[str, object], limitations: list[str]) -> None:
     if process.lineage:
-        key["process"] = {"anchor": "observed-parent-pid-zero", "lineage": process.lineage}
+        key["process"] = {"anchor": process.anchor, "lineage": process.lineage}
     else:
         limitations.append(process.limitation)
 
@@ -120,14 +124,24 @@ def _link_prior(
     return link
 
 
-def _normalize_event(event: Event, fixture_id: str, source: _Source) -> NormalizedObservation:
+def _normalize_event(event: Event, fixture_id: str, source: _Source, fixture_sha256: str | None) -> NormalizedObservation:
     payload = event.payload
     key_payload = cast(dict[str, object], event.to_dict()["payload"])
     limitations: list[str] = []
     process = None
+    reviewed_network_source = (
+        fixture_id == "network-smoke" and fixture_sha256 == NETWORK_SMOKE_FILES_FIXTURE_SHA256
+        and (event.collector.id, event.collector.version) == (NETWORK_TRACE_ID, FILES_COLLECTOR_VERSION)
+    )
 
     if isinstance(payload, ProcessStart):
-        process = _start_identity(payload, source.active)
+        if (
+            reviewed_network_source and event.source_sequence == 1
+            and payload.parent_pid is None and payload.executable == "/usr/bin/python3.14"
+        ):
+            process = _Process((payload.executable,), anchor="reviewed-network-fixture-root")
+        else:
+            process = _start_identity(payload, source.active)
         source.active[payload.pid] = process
         if process.lineage:
             key_payload.pop("executable", None)
@@ -145,6 +159,8 @@ def _normalize_event(event: Event, fixture_id: str, source: _Source) -> Normaliz
         match = _BLACKOUT_TEMP.fullmatch(payload.path)
         if match is not None:
             key_payload["path"] = {"fixture_temp": "activity.txt" if match.group("file") else ""}
+    elif isinstance(payload, FileActivity) and reviewed_network_source and _NETWORK_TEMP_FILE.fullmatch(payload.path):
+        key_payload["path"] = {"fixture_temp": "activity.txt"}
     elif isinstance(payload, (DnsQuery, DnsResponse)):
         key_payload["name"] = _dns_name(payload.name)
     elif isinstance(payload, HttpResponse):
@@ -176,7 +192,9 @@ def _normalize_event(event: Event, fixture_id: str, source: _Source) -> Normaliz
     return NormalizedObservation(event, key, not limitations, tuple(limitations))
 
 
-def normalize_events(events: tuple[Event, ...], fixture_id: str) -> tuple[NormalizedObservation, ...]:
+def normalize_events(
+    events: tuple[Event, ...], fixture_id: str, *, fixture_sha256: str | None = None,
+) -> tuple[NormalizedObservation, ...]:
     """Build canonical payload keys in verified stream order and retain every original event.
 
     Compare keys only within one event kind and compatible collector scope. Process
@@ -203,5 +221,5 @@ def normalize_events(events: tuple[Event, ...], fixture_id: str) -> tuple[Normal
         if source.sequence and event.source_sequence > source.sequence + 1:
             source.active.clear()
         source.sequence = event.source_sequence
-        normalized.append(_normalize_event(event, fixture_id, source))
+        normalized.append(_normalize_event(event, fixture_id, source, fixture_sha256))
     return tuple(normalized)

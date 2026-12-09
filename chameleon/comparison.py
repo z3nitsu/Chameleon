@@ -12,6 +12,8 @@ from typing import cast
 from .controller import Outcome
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceManifest, canonical_json
+from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
+from .network_smoke_evidence import NetworkSmokeTraceLimitError, network_smoke_collection_profile, verify_network_smoke_trace
 from .events import ClockBasis, Event, EventType, ResourceSample
 from .normalization import NORMALIZATION_VERSION, NormalizationError, normalize_events
 
@@ -264,8 +266,19 @@ def _read_run(bundle: EvidenceBundle) -> _Run:
         events = bundle.verify()
     except EvidenceError as exc:
         raise ComparisonError(f"Evidence verification failed for experiment {manifest.run.experiment_id}") from exc
+    fixture = cast(dict[str, str], manifest.run.to_dict()["fixture"])
+    if manifest.run.fixture_id == "network-smoke" and fixture["sha256"] == NETWORK_SMOKE_FILES_FIXTURE_SHA256:
+        profile = network_smoke_collection_profile(fixture["sha256"])
+        reviewed = [event for event in events if event.collector == profile.trace and event.event_type in profile.kinds]
+        if reviewed:
+            try:
+                verify_network_smoke_trace(bundle, reviewed, profile=profile)
+            except NetworkSmokeTraceLimitError as exc:
+                raise ComparisonLimitError(str(exc)) from exc
+            except EvidenceError as exc:
+                raise ComparisonError(f"Trace verification failed for experiment {manifest.run.experiment_id}") from exc
     try:
-        observations = normalize_events(events, manifest.run.fixture_id)
+        observations = normalize_events(events, manifest.run.fixture_id, fixture_sha256=fixture["sha256"])
     except NormalizationError as exc:
         raise ComparisonError(f"Evidence normalization failed for experiment {manifest.run.experiment_id}") from exc
     run = _Run(bundle, {(record.collector_id, record.event_type): record for record in manifest.coverage})

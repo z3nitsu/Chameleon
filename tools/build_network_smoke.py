@@ -11,7 +11,7 @@ from typing import Literal
 
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from chameleon.network_smoke_enrollment import (
-    MAX_ANALYSIS_PEER_BYTES, NETWORK_SMOKE_FIXTURE_SHA256 as FIXTURE_SHA256,
+    MAX_ANALYSIS_PEER_BYTES, NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_SHA256 as FIXTURE_SHA256,
     NetworkSmokeBuildReceipt, decode_analysis_peer,
 )
 from chameleon.probe_profile import NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE, NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE
@@ -24,6 +24,8 @@ _ROOT = Path(__file__).resolve().parents[1]
 _STDLIB = "usr/lib/python3.14"
 _PACKAGE = f"{_STDLIB}/chameleon"
 _FIXTURE = "fixture/network_smoke.py"
+_FILES_FIXTURE = "fixture/network_smoke_files.py"
+_NETWORK_PROTOCOL = f"{_PACKAGE}/network_smoke_protocol.py"
 _SUPERVISOR = f"{_PACKAGE}/network_smoke_supervisor.py"
 _PEER_FILE = "etc/chameleon/analysis-peer.v1.json"
 _PAIRED_PROGRAMS = frozenset({"usr/sbin/ip"})
@@ -60,10 +62,12 @@ def _require_unreserved_paths(expected: dict[str, str]) -> None:
 
 def build_network_smoke(
     busybox: Path, busybox_sha256: str, runtime_root: Path, runtime_manifest: Path, runtime_manifest_sha256: str,
-    output: Path, *, peer_enrollment: Path | None = None,
+    output: Path, *, peer_enrollment: Path | None = None, fixture_version: Literal["v1", "v2"] = "v1",
 ) -> NetworkSmokeBuildReceipt:
-    """Assemble one new zero-NIC or paired image with identical fixture bytes."""
+    """Assemble one reviewed fixture version in a new zero-NIC or paired image."""
     try:
+        if type(fixture_version) is not str or fixture_version not in ("v1", "v2"):
+            raise NetworkSmokeBuildError("Select one reviewed network fixture version, v1 or v2")
         runtime._check_digest(busybox_sha256, "BusyBox")
         runtime._check_digest(runtime_manifest_sha256, "Network smoke runtime manifest")
         binary = probe._read_source(busybox, probe.MAX_BUSYBOX_BYTES, "BusyBox")
@@ -97,6 +101,17 @@ def build_network_smoke(
         fixture = probe._read_source(_ROOT / "fixtures" / "network_smoke.py", probe.MAX_INIT_BYTES, "Network fixture")
         if runtime._sha256(fixture) != FIXTURE_SHA256:
             raise NetworkSmokeBuildError("Network fixture SHA-256 differs from the reviewed baseline")
+        fixture_sha256 = FIXTURE_SHA256
+        read_only = frozenset({_PEER_FILE})
+        if fixture_version == "v2":
+            wrapper = probe._read_source(_ROOT / "fixtures" / "network_smoke_files.py", probe.MAX_INIT_BYTES, "Network filesystem fixture")
+            if runtime._sha256(wrapper) != NETWORK_SMOKE_FILES_FIXTURE_SHA256:
+                raise NetworkSmokeBuildError("Network filesystem fixture SHA-256 differs from the reviewed baseline")
+            files.update({_FILES_FIXTURE: wrapper, _NETWORK_PROTOCOL: fixture})
+            read_only |= {_FILES_FIXTURE, _NETWORK_PROTOCOL}
+            fixture_sha256 = NETWORK_SMOKE_FILES_FIXTURE_SHA256
+        else:
+            files[_FIXTURE] = fixture
         init = probe._read_source(_ROOT / "fixtures" / "network_smoke_init.sh", probe.MAX_INIT_BYTES, "Network smoke init")
         if not init.startswith(b"#!/bin/busybox sh\n") or not init.endswith(b"\n") or b"\r" in init or b"\0" in init:
             raise NetworkSmokeBuildError("Network smoke init requires the reviewed BusyBox shebang and LF line endings")
@@ -106,17 +121,17 @@ def build_network_smoke(
         files.update({f"{_PACKAGE}/{module}": probe._read_source(
             _ROOT / "chameleon" / module, _MAX_MODULE_BYTES, "Reviewed network smoke source",
         ) for module in _PROJECT_MODULES})
-        files.update({"bin/busybox": binary, "init": init, _FIXTURE: fixture, _SUPERVISOR: supervisor})
+        files.update({"bin/busybox": binary, "init": init, _SUPERVISOR: supervisor})
         if peer_raw is not None:
             files[_PEER_FILE] = peer_raw
         directories.update({"dev", "proc", "sys", "tmp"})
         directories.update(parent.as_posix() for name in files for parent in PurePosixPath(name).parents if parent.parts)
-        archive = runtime._archive(files, directories, runtime_executables=executables, read_only=frozenset({_PEER_FILE}))
+        archive = runtime._archive(files, directories, runtime_executables=executables, read_only=read_only)
         if len(archive) >= MAX_BOOT_ARTIFACT_BYTES:
             raise NetworkSmokeBuildError("The compressed network smoke image exceeds the boot artifact byte limit")
         probe._write_new(output, archive)
         return NetworkSmokeBuildReceipt(
-            mode, _KERNEL_COMMAND_LINES[mode], busybox_sha256, FIXTURE_SHA256,
+            mode, _KERNEL_COMMAND_LINES[mode], busybox_sha256, fixture_sha256,
             runtime._sha256(init), runtime._sha256(supervisor),
             runtime_manifest_sha256, len(expected), runtime_bytes, runtime._sha256(archive), len(archive), peer_sha256,
         )
@@ -135,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runtime-manifest-sha256", required=True)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--peer-enrollment", type=Path)
+    parser.add_argument("--fixture-version", choices=("v1", "v2"), default="v1")
     args = parser.parse_args(argv)
     try:
         receipt = build_network_smoke(**vars(args))

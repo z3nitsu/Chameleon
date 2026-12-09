@@ -10,6 +10,8 @@ The command verifies stored evidence before comparing it. It groups normalized o
 
 Process keys use observed parent relationships and preceding lifetimes within the same source. Ambiguous or missing lineage remains visible in the scope report. Blackout fixture scratch paths have an explicit normalization rule. DNS names are matched across ordinary case and qualification differences. HTTP responses and connection outcomes require attributable request or attempt references for matching. The original normalized event and raw locator remain available through `chameleon evidence inspect`.
 
+For network smoke v2, strict comparison reparses the retained trace before identifying the reviewed fixture root. It matches the one scratch file across the randomized temporary directory names. The original path and byte range stay on each event. Use the same reviewed fixture digest in both cohorts. [Filesystem evidence profile](COLLECTION.md#network-smoke-filesystem-control)
+
 The comparison includes observed exit status, recorded experiment wall duration, and available resource extrema with raw references. The wall duration includes orchestration. Resource extrema describe available non-process samples. Each finding has bounded reference examples and omitted-reference counts. Each cohort may contain up to eight runs. The combined comparison budget is 20,000 events, 32 MiB of event logs, and 512 MiB of raw artifacts. The canonical report has a 2 MiB limit and reports truncation of its bounded sections. The CLI adds a small JSON success envelope. See the [evidence contract](EVIDENCE.md) for coverage and integrity semantics.
 
 ## Fixture profile reports
@@ -24,7 +26,7 @@ The positional path is the baseline evidence root. With `--candidate-root` omitt
 
 In the browser workspace, choose **Fixture profiles** on the Compare screen. Start the research service with `--candidate-root` to compare directly against a second deployment's evidence directory. The workspace shows the configuration differences and opens the original fixture receipts and trace spans. [Workspace and service](RESEARCH.md#browser-workspace)
 
-The report shows fixture-origin DNS, HTTP and terminal receipts, positive process observations re-decoded from the retained trace, and any exit status recorded by the controller. Each receipt and process observation links to the run, raw artifact, byte offset and length. Counts distinguish a missing stdout artifact, a missing receipt in retained stdout, and an explicit `unavailable` outcome with the fixture's reported error. The report also shows stream decoding issues that can prevent later receipts from being read.
+The report shows fixture-origin DNS, HTTP and terminal receipts, positive process observations re-decoded from the retained trace, and any exit status recorded by the controller. Network smoke v2 reports also include reviewed filesystem observations. Each receipt and trace observation links to the run, raw artifact, byte offset and length. Counts distinguish a missing stdout artifact, a missing receipt in retained stdout, and an explicit `unavailable` outcome with the fixture's reported error. The report also shows stream decoding issues that can prevent later receipts from being read.
 
 Use `chameleon evidence inspect` with a trace event ID to read its original bytes. For a fixture receipt, pass its `raw_ref` through `RawReference.from_mapping` and read it with `EvidenceBundle.inspect`.
 

@@ -14,6 +14,8 @@ from .simulator_link import SimulatorLinkPolicy, _MAC_ADDRESS
 
 MAX_ANALYSIS_PEER_BYTES = 2048
 NETWORK_SMOKE_FIXTURE_SHA256 = "123c5139036b523dd4801eebf775ccafd42703a6519178bae40b5a9f4283091c"
+NETWORK_SMOKE_FILES_FIXTURE_SHA256 = "c60e310bb9ba417181d3cdfd2b7ff9a3c613046f7c84767d5a84ee588522f6ac"
+NETWORK_SMOKE_FIXTURE_DIGESTS = frozenset({NETWORK_SMOKE_FIXTURE_SHA256, NETWORK_SMOKE_FILES_FIXTURE_SHA256})
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _FIELDS = {"version", "analysis_mac", "link_policy_sha256"}
 _IMAGE_FIELDS = {
@@ -51,8 +53,8 @@ class NetworkSmokeBuildReceipt:
         )
         if self.peer_enrollment_sha256 is not None:
             digests += (self.peer_enrollment_sha256,)
-        if self.fixture_sha256 != NETWORK_SMOKE_FIXTURE_SHA256 or any(
-            type(value) is not str or not _SHA256.fullmatch(value) for value in digests
+        if any(type(value) is not str or not _SHA256.fullmatch(value) for value in digests) or (
+            self.fixture_sha256 not in NETWORK_SMOKE_FIXTURE_DIGESTS
         ):
             raise ValueError("The analysis image requires reviewed fixture and artifact digests")
         if (

@@ -161,7 +161,7 @@ def _read_lines(raw: bytes, artifact: str, issues: list[TraceIssue]) -> list[_Li
 
 
 def _calls_and_exits(
-    lines: list[_Line], artifact: str, issues: list[TraceIssue]
+    lines: list[_Line], artifact: str, issues: list[TraceIssue], *, syscalls: frozenset[bytes] = _SYSCALLS,
 ) -> tuple[list[_Call], list[_Exit]]:
     pending: dict[int, tuple[_Line, bytes]] = {}
     calls: list[_Call] = []
@@ -182,7 +182,7 @@ def _calls_and_exits(
         else:
             if body.endswith(_UNFINISHED):
                 name = _CALL_NAME.match(body)
-                if name is None or name[1] not in _SYSCALLS or line.pid in pending:
+                if name is None or name[1] not in syscalls or line.pid in pending:
                     issues.append(TraceIssue("ambiguous-unfinished-call", line.reference(artifact)))
                     return calls, exits
                 pending[line.pid] = (line, name[1])
@@ -200,7 +200,7 @@ def _calls_and_exits(
                 issues.append(TraceIssue("unfinished-call", pending[line.pid][0].reference(artifact)))
                 return calls, exits
             match = _CALL.fullmatch(body)
-            if match is None or match[1] not in _SYSCALLS:
+            if match is None or match[1] not in syscalls:
                 issues.append(TraceIssue("unsupported-trace-record", line.reference(artifact)))
                 return calls, exits
             calls.append(_Call(line, match[1], match[2], match[3]))

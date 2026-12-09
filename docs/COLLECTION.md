@@ -40,6 +40,12 @@ Set `capture_tcp=True` together with `capture_dns=True` to collect TCP setup for
 
 The combined profile records `host-pcap` version 2 and seals its own transport PCAP and capture metadata. Replay requires the original profile and verifies the reconstructed observations from the retained frames. Positive DNS and TCP observations carry partial coverage over their recorded timestamp extent. Native KVM qualification remains pending.
 
+## Network smoke filesystem control
+
+Images built with `--fixture-version v2` enroll `network-smoke-strace` version 2. Alongside the reviewed process start and exit, this collector records successful creation, modification, and deletion of the fixture's one scratch file. It attributes writes to the descriptor returned by the reviewed create call and requires a verified close before attributing deletion. Each event retains the exact syscall byte range. The v2 profile requires all three filesystem observations for complete required evidence. Interrupted or incomplete traces can retain independently attributable positive events. [Trace parser](../chameleon/network_smoke_trace.py) · [Fixture build](../fixtures/README.md#network-smoke)
+
+The fixture digest selects the trace version and required coverage in the reservation and replay checks. Version 1 uses its original process-only profile. The v2 trace covers the reviewed file under the guest strace clock. Native filesystem and connected-world qualification remain pending.
+
 ## Paired simulator HTTP access rows
 
 A relay-capable simulator image exports bounded NGINX access rows over its existing output-only serial console. The supervisor pins the private log inode before launch and verifies an empty source at startup. The configured NGINX access log uses unbuffered writes and includes requests from the enrolled analysis address. [Guest relay](../chameleon/simulator_guest.py) · [NGINX access logging](https://nginx.org/en/docs/http/ngx_http_log_module.html#access_log)
