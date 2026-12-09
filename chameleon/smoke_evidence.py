@@ -44,11 +44,11 @@ _MAX_RESERVATION_BYTES = 8192
 _MAX_CAPTURE_HEADER = 1024
 _CONSOLE_ID = "smoke-console"
 _STREAM_IDS = {Stream.STDOUT: "fixture-stdout", Stream.TRACE: "smoke-trace", Stream.WAIT: "smoke-wait"}
-_COLLECTORS = (SMOKE_CONSOLE_COLLECTOR, FIXTURE_STDOUT_COLLECTOR, SMOKE_TRACE_COLLECTOR, SMOKE_WAIT_COLLECTOR)
-_SCOPES = (
+SMOKE_COLLECTORS = (SMOKE_CONSOLE_COLLECTOR, FIXTURE_STDOUT_COLLECTOR, SMOKE_TRACE_COLLECTOR, SMOKE_WAIT_COLLECTOR)
+SMOKE_REQUIRED_COVERAGE = tuple((SMOKE_TRACE_COLLECTOR.id, kind) for kind in (
     EventType.PROCESS_START, EventType.PROCESS_EXIT,
     EventType.FILE_CREATE, EventType.FILE_MODIFY, EventType.FILE_DELETE,
-)
+))
 
 
 class SmokeEvidenceError(EvidenceError):
@@ -84,9 +84,9 @@ class _Reservation:
                 "binding_sha256": self.lab_binding_sha256, "vm_uuid": self.vm_uuid,
                 "snapshot_name": self.snapshot_name, "baseline_sha256": self.baseline_sha256,
             },
-            "collectors": [collector.to_dict() for collector in _COLLECTORS],
+            "collectors": [collector.to_dict() for collector in SMOKE_COLLECTORS],
             "required_coverage": [
-                {"collector_id": SMOKE_TRACE_COLLECTOR.id, "event_type": kind.value} for kind in _SCOPES
+                {"collector_id": collector, "event_type": kind.value} for collector, kind in SMOKE_REQUIRED_COVERAGE
             ],
             "replay_of": self.replay_of,
         }
@@ -257,7 +257,8 @@ def _coverage(
     kinds = {event.event_type for event in events}
     times = [datetime.fromisoformat(str(event.observed_at.timestamp)) for event in events]
     comparable = bool(times) and times == sorted(times) and times[-1] < datetime.max.replace(tzinfo=times[-1].tzinfo)
-    complete = credible and comparable and set(_SCOPES) <= kinds
+    expected_kinds = tuple(kind for _, kind in SMOKE_REQUIRED_COVERAGE)
+    complete = credible and comparable and set(expected_kinds) <= kinds
     if events and not comparable:
         limitations.append("Trace clock order cannot support a scoped observation window.")
     window_start, window_end = None, None
@@ -274,7 +275,7 @@ def _coverage(
             window_start if kind in kinds else None, window_end if kind in kinds else None,
             _STREAM_IDS[Stream.TRACE] if kind in kinds else None,
         )
-        for kind in _SCOPES if kind not in kinds or comparable
+        for kind in expected_kinds if kind not in kinds or comparable
     ), complete
 
 

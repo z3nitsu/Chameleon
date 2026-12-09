@@ -64,15 +64,24 @@ def main(argv: list[str] | None = None) -> int:
     prepare = replay_actions.add_parser("prepare", help="Verify and export a replay plan without starting a run")
     prepare.add_argument("root", type=Path, help="Private evidence root directory")
     prepare.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    execute = replay_actions.add_parser("execute", help="Replay an eligible source in its enrolled Blackout lab")
+    execute.add_argument("experiment_id", help="Sealed source UUID as 32 lowercase hex characters")
+    execute.add_argument("--lab", required=True, type=Path, help="Private operator enrollment JSON")
+    execute.add_argument("--state", required=True, type=Path, help="Existing state directory containing source evidence")
 
     args = parser.parse_args(argv)
     try:
-        if args.command == "blackout":
+        if args.command == "blackout" or (args.command == "replay" and args.action == "execute"):
             from .smoke_cli import run_blackout_command
 
-            exit_code, output = run_blackout_command(
-                args.action, lab_path=args.lab, state_path=args.state, world_path=args.world,
-            )
+            if args.command == "blackout":
+                exit_code, output = run_blackout_command(
+                    args.action, lab_path=args.lab, state_path=args.state, world_path=args.world,
+                )
+            else:
+                exit_code, output = run_blackout_command(
+                    "replay", lab_path=args.lab, state_path=args.state, replay_source=args.experiment_id,
+                )
             print(json.dumps(output, indent=2, sort_keys=True))
             return exit_code
         if args.command == "world":

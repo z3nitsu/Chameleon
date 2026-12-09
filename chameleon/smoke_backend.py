@@ -3,9 +3,10 @@
 
 from .controller import Budget, ContainmentReceipt, ContainmentRejected, EvidenceStatus, RunSpec
 from .fixture_receipts import FixtureId
+from .replay import ReplayError, ReplayLab, ReplayPlan
 from .smoke_admission import PausedSmokeFacts
-from .smoke_control import SmokeLibvirtControl
-from .smoke_evidence import FIXTURE_SHA256, SmokeEvidenceStore
+from .smoke_control import SmokeLab, SmokeLibvirtControl
+from .smoke_evidence import FIXTURE_SHA256, SMOKE_COLLECTORS, SMOKE_REQUIRED_COVERAGE, SmokeEvidenceStore
 from .worlds import WorldPlan, validate_world
 
 
@@ -17,6 +18,25 @@ def smoke_run_spec(world: WorldPlan) -> RunSpec:
     if validate_world(effective) != world or effective["name"] != "blackout":
         raise ContainmentRejected("Blackout smoke accepts the canonical zero-NIC world only")
     return RunSpec(FixtureId.BLACKOUT, FIXTURE_SHA256, world.sha256, world.timeout_seconds)
+
+
+def smoke_replay_spec(plan: ReplayPlan, lab: SmokeLab) -> RunSpec:
+    """Verify that the deployed smoke backend can reproduce the recorded inputs."""
+    expected_lab = ReplayLab(
+        lab.sha256, lab.binding.domain_uuid, lab.binding.snapshot_name, lab.binding.snapshot_xml_sha256,
+    )
+    if plan.lab != expected_lab:
+        raise ReplayError("The source experiment requires a different Blackout deployment or baseline")
+    try:
+        approved = smoke_run_spec(plan.world)
+    except (ContainmentRejected, ValueError) as exc:
+        raise ReplayError("The source world is unavailable in the enrolled Blackout backend") from exc
+    if plan.run_spec() != approved:
+        raise ReplayError("The source fixture differs from the reviewed Blackout smoke fixture")
+    collectors = tuple(sorted((collector.id, collector.version) for collector in SMOKE_COLLECTORS))
+    if plan.collectors != collectors or plan.required_coverage != tuple(sorted(SMOKE_REQUIRED_COVERAGE)):
+        raise ReplayError("The source collector versions or coverage policy differ from the current deployment")
+    return approved
 
 
 class SmokeBackend:

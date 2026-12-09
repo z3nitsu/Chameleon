@@ -151,7 +151,7 @@ class SmokeCommandTests(unittest.TestCase):
         self.journal.assert_called_once_with(self.state / "mutations.sqlite3", deployment_sha256=self.record.lab_binding_sha256)
         self.control.assert_called_once_with(self.load_lab.return_value, self.journal.return_value)
         self.evidence.assert_called_once_with(self.state / "evidence")
-        self.backend.assert_called_once_with(self.control.return_value, self.evidence.return_value, WORLD)
+        self.backend.assert_called_once_with(self.control.return_value, self.evidence.return_value, WORLD, replay_of=None)
         self.controller.assert_called_once_with(
             self.state / "controller.sqlite3",
             self.record.lab_id,
@@ -202,6 +202,38 @@ class SmokeCommandTests(unittest.TestCase):
         self.journal.assert_not_called()
         self.controller.assert_not_called()
 
+    def test_replay_checks_the_sealed_source_before_registering_or_opening_journals(self) -> None:
+        from chameleon.replay import ReplayError
+
+        source = "e" * 32
+        with (
+            patch("chameleon.replay.prepare_replay") as prepare,
+            patch("chameleon.smoke_backend.smoke_replay_spec", side_effect=ReplayError("Source collectors differ")),
+        ):
+            with self.assertRaisesRegex(ConfigurationError, "Source collectors differ"):
+                smoke_cli.run_blackout_command("replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source)
+        prepare.assert_called_once_with(self.state / "evidence", source)
+        self.prepare.assert_called_once_with(self.state, recover=True)
+        self.register.assert_not_called()
+        self.journal.assert_not_called()
+        self.controller.assert_not_called()
+
+    def test_replay_passes_recorded_world_and_source_link_without_opening_a_world_file(self) -> None:
+        source = "e" * 32
+        plan = SimpleNamespace(world=WORLD)
+        with (
+            patch("chameleon.replay.prepare_replay", return_value=plan),
+            patch("chameleon.smoke_backend.smoke_replay_spec", return_value=self.record.spec) as validate,
+        ):
+            code, result = smoke_cli.run_blackout_command(
+                "replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source,
+            )
+        validate.assert_called_once_with(plan, self.load_lab.return_value)
+        self.read.assert_not_called()
+        self.backend.assert_called_once_with(self.control.return_value, self.evidence.return_value, WORLD, replay_of=source)
+        self.assertEqual(self.controller.return_value.run.call_args.args, (self.record.spec,))
+        self.assertEqual((code, result["replay_of"]), (0, source))
+
     def test_unacknowledged_provider_call_does_not_enter_controller_recovery(self) -> None:
         self.journal.return_value.require_settled.side_effect = RecoveryRequired("Provider call is unacknowledged")
         code, result = self.command("recover")
@@ -246,6 +278,16 @@ class SmokeCLIEntryTests(unittest.TestCase):
         self.assertEqual(status, 1)
         command.assert_called_once_with("recover", lab_path=Path("l"), state_path=Path("s"), world_path=Path("w"))
         self.assertEqual(json.loads(output.getvalue()), {"ok": False, "status": "pending"})
+
+    def test_replay_execute_routes_the_source_to_the_same_private_controller(self) -> None:
+        output = io.StringIO()
+        source = "e" * 32
+        with patch.object(smoke_cli, "run_blackout_command", return_value=(0, {"ok": True})) as command:
+            with redirect_stdout(output):
+                status = main(["replay", "execute", source, "--lab", "l", "--state", "s"])
+        self.assertEqual(status, 0)
+        command.assert_called_once_with("replay", lab_path=Path("l"), state_path=Path("s"), replay_source=source)
+        self.assertEqual(json.loads(output.getvalue()), {"ok": True})
 
 
 class StateRegistryTests(unittest.TestCase):

@@ -321,28 +321,44 @@ def _run_cancellable(controller: Controller, spec: RunSpec) -> RunRecord:
 
 
 def run_blackout_command(
-    action: str, *, lab_path: Path, state_path: Path, world_path: Path,
+    action: str, *, lab_path: Path, state_path: Path, world_path: Path | None = None,
+    replay_source: str | None = None,
 ) -> tuple[int, dict[str, object]]:
-    """Run the one enrolled fixture or reconcile the current controller record."""
-    if action not in ("run", "recover"):
+    """Run or replay the one enrolled fixture, or reconcile the current controller record."""
+    if action not in ("run", "recover", "replay"):
         raise ConfigurationError("Unsupported Blackout controller action")
+    replaying = action == "replay"
+    if replaying != (replay_source is not None) or replaying != (world_path is None):
+        raise ConfigurationError("Supply the sealed source for replay or the world file for run and recovery")
     _require_linux()
     recover = action == "recover"
     try:
         lab = load_smoke_lab(lab_path)
-        world = validate_world(decode_json_object(
-            _read_operator_file(world_path, limit=MAX_CONFIG_BYTES, label="Blackout world configuration")
-        ))
-        if world.settings()["name"] != "blackout":
-            raise ConfigurationError("The fixed Blackout smoke requires a Blackout v1 world")
+        from .replay import prepare_replay
+        from .smoke_backend import SmokeBackend, smoke_replay_spec, smoke_run_spec
+
         state = _private_path(state_path, "Blackout state")
-        state_identity = _prepare_state(state, recover=recover)
+        if replay_source is not None:
+            state_identity = _prepare_state(state, recover=True)
+            if state_identity is None:
+                raise ConfigurationError("Replay requires an existing state root with the sealed source experiment")
+            plan = prepare_replay(state / "evidence", replay_source)
+            spec = smoke_replay_spec(plan, lab)
+            world = plan.world
+        else:
+            assert world_path is not None
+            world = validate_world(decode_json_object(
+                _read_operator_file(world_path, limit=MAX_CONFIG_BYTES, label="Blackout world configuration")
+            ))
+            if world.settings()["name"] != "blackout":
+                raise ConfigurationError("The fixed Blackout smoke requires a Blackout v1 world")
+            spec = smoke_run_spec(world)
+            state_identity = _prepare_state(state, recover=recover)
         if state_identity is None:
             return 0, {"ok": True, "status": "no-pending-run", "record": None}
         _register_state(lab, state, state_identity)
 
         from .controller import Controller
-        from .smoke_backend import SmokeBackend, smoke_run_spec
         from .smoke_control import SmokeLibvirtControl
         from .smoke_evidence import SmokeEvidenceStore
         from .smoke_journal import SmokeJournal
@@ -351,7 +367,7 @@ def run_blackout_command(
         journal.require_settled()
         control = SmokeLibvirtControl(lab, journal)
         evidence = SmokeEvidenceStore(state / "evidence")
-        backend = SmokeBackend(control, evidence, world)
+        backend = SmokeBackend(control, evidence, world, replay_of=replay_source)
         controller = Controller(
             state / _CONTROLLER_DB, lab.lab_id, backend, lab_binding_sha256=lab.sha256, publisher=evidence,
         )
@@ -360,8 +376,11 @@ def run_blackout_command(
             if result is None:
                 return 0, {"ok": True, "status": "no-pending-run", "record": None}
         else:
-            result = _run_cancellable(controller, smoke_run_spec(world))
-        return _record_result(result, recover=recover)
+            result = _run_cancellable(controller, spec)
+        code, response = _record_result(result, recover=recover)
+        if replay_source is not None:
+            response["replay_of"] = replay_source
+        return code, response
     except (LabBusy, RecoveryRequired) as exc:
         status = "busy" if isinstance(exc, LabBusy) else "recovery-required"
         return 1, {"ok": False, "status": status, "error": str(exc)[:_MAX_ERROR_CHARS]}
