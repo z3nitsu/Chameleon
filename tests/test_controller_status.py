@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+from contextlib import closing, redirect_stderr, redirect_stdout
+from dataclasses import asdict
+from datetime import datetime, timedelta
+import io
+import json
+import multiprocessing
+import os
+from pathlib import Path
+from queue import Queue
+import sqlite3
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+import unittest
+from unittest.mock import patch
+
+from chameleon.__main__ import main
+from chameleon.controller import CleanupStatus, Controller, Outcome, Phase
+import test_controller as fixture
+
+
+class ControllerStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.journal = self.root / "controller.sqlite3"
+        self.lease = self.root / "controller.sqlite3.lease"
+        self.backend = fixture.RecordingBackend()
+        self.publisher = fixture.RecordingPublisher()
+        self.controller = Controller(self.journal, fixture.LAB_ID, self.backend,
+                                     lab_binding_sha256=fixture.LAB_BINDING_SHA256, publisher=self.publisher)
+
+    @staticmethod
+    def _command(state, *, run_id=None):
+        argv = ["status", str(state)]
+        if run_id is not None:
+            argv.extend(("--run", run_id))
+        output, errors = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            code = main(argv)
+        return code, output.getvalue(), errors.getvalue()
+
+    def _files(self):
+        snapshot = {}
+        for path in self.root.iterdir():
+            info = path.lstat()
+            # Closing a separate descriptor for a POSIX lease can release this process's lock.
+            contents = None if path == self.lease else path.read_bytes()
+            snapshot[path.name] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, contents)
+        return snapshot
+
+    def _status(self, *, run_id=None):
+        before = self._files(), self.backend.calls.copy(), self.publisher.records.copy()
+        code, output, errors = self._command(self.root, run_id=run_id)
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual((self._files(), self.backend.calls, self.publisher.records), before)
+        result = json.loads(output)
+        self.assertEqual(set(result), {"ok", "status", "lease", "record", "latest_event"})
+        self.assertIs(result["ok"], True)
+        return result
+
+    def _assert_record(self, result, record, status, phase):
+        self.assertEqual(result["status"], status)
+        self.assertEqual(result["record"], asdict(record))
+        event = self.controller.events(record.run_id)[-1]
+        self.assertEqual(event.phase, phase)
+        self.assertEqual(result["latest_event"], asdict(event))
+        self.assertEqual(datetime.fromisoformat(result["latest_event"]["timestamp_utc"]).utcoffset(), timedelta(0))
+
+    def test_idle_existing_controller_does_not_create_a_lease_or_other_files(self):
+        self.assertFalse(self.lease.exists())
+        self.assertEqual(self._status(), {
+            "ok": True, "status": "no-pending-run", "lease": "unavailable", "record": None, "latest_event": None,
+        })
+        self.assertFalse(self.lease.exists())
+        self.assertEqual(self.backend.calls, [])
+
+    def test_held_controller_and_repeated_lease_observation_gate_in_progress_status(self):
+        entered, finished = Queue(), Queue()
+        release = Event()
+
+        def hold(budget):
+            entered.put(budget.run_id)
+            if not release.wait(20):
+                raise RuntimeError("status test did not release the owned controller")
+
+        self.backend.hooks["prepare_collection"] = hold
+        worker = Thread(target=lambda: finished.put(self.controller.run(fixture.SPEC)), daemon=True)
+        worker.start()
+        try:
+            run_id = entered.get(timeout=10)
+            self.assertTrue(self.lease.exists())
+            record = self.controller.get(run_id)
+            self.assertTrue(record.pending and record.publication_pending)
+            self.assertIsNone(record.outcome)
+            self.assertIsNone(record.exit_code)
+            token = object()
+            with patch("chameleon.controller_status.observe_controller_lease", return_value=("observed", token)):
+                result = self._status()
+            self.assertEqual(result["lease"], "observed")
+            self._assert_record(result, record, "in-progress", Phase.PREPARE_COLLECTION)
+
+            with patch("chameleon.controller_status.observe_controller_lease",
+                       side_effect=(("observed", token), ("observed", object()))):
+                changed = self._status(run_id=run_id)
+            self.assertEqual(changed["lease"], "unavailable")
+            self._assert_record(changed, record, "pending", Phase.PREPARE_COLLECTION)
+        finally:
+            release.set()
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(finished.get(timeout=1).outcome, Outcome.COMPLETED)
+
+    def test_abruptly_dead_controller_remains_pending_for_an_operator(self):
+        context = multiprocessing.get_context("spawn")
+        child = context.Process(target=fixture._crash_in_collection, args=(self.journal, True))
+        child.start()
+        try:
+            child.join(15)
+            self.assertFalse(child.is_alive())
+            self.assertEqual(child.exitcode, 23)
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join(5)
+            child.close()
+        self.assertTrue(self.lease.exists())
+        result = self._status()
+        self.assertIn(result["lease"], ("not-observed", "unavailable"))
+        if os.name == "nt":
+            self.assertEqual(result["lease"], "unavailable")
+        record = self.controller.get(result["record"]["run_id"])
+        self.assertIsNone(record.outcome)
+        self.assertTrue(record.pending and record.publication_pending)
+        self._assert_record(result, record, "pending", Phase.PREPARE_COLLECTION)
+        self.assertEqual(self.backend.calls, [])
+
+    def test_failed_cleanup_requires_recovery_without_triggering_it(self):
+        self.backend.hooks["reset"] = fixture._fail
+        record = self.controller.run(fixture.SPEC)
+        self.assertIs(record.cleanup, CleanupStatus.FAILED)
+        self.assertIs(record.outcome, Outcome.FAILED)
+        self.assertTrue(record.recovery_required)
+        self._assert_record(self._status(), record, "recovery-required", Phase.FINISH)
+        self._assert_record(self._status(run_id=record.run_id), record, "recovery-required", Phase.FINISH)
+
+    def test_verified_cleanup_reports_publication_pending_and_last_error(self):
+        def fail_publication(_record, _budget):
+            raise RuntimeError("synthetic publisher failure")
+
+        self.publisher.hook = fail_publication
+        record = self.controller.run(fixture.SPEC)
+        self.assertIs(record.cleanup, CleanupStatus.VERIFIED)
+        self.assertIs(record.outcome, Outcome.COMPLETED)
+        self.assertTrue(record.pending and record.publication_pending)
+        result = self._status()
+        self._assert_record(result, record, "publication-pending", Phase.PUBLISH)
+        self.assertEqual(result["latest_event"]["error"], "RuntimeError")
+
+    def test_historical_finished_record_is_only_selected_by_its_id(self):
+        older = self.controller.run(fixture.SPEC)
+        newer = self.controller.run(fixture.SPEC)
+        self.assertNotEqual(older.run_id, newer.run_id)
+        self.assertEqual(self._status()["status"], "no-pending-run")
+        result = self._status(run_id=older.run_id)
+        self._assert_record(result, older, "finished", Phase.PUBLISH)
+        self.assertEqual(result["record"]["exit_code"], 7)
+
+    def test_legacy_run_without_publication_column_can_be_read_without_migration(self):
+        record = self.controller.run(fixture.SPEC)
+        with closing(sqlite3.connect(self.journal)) as writer:
+            writer.execute("ALTER TABLE runs DROP COLUMN publication_pending")
+        self.assertEqual(self._status()["status"], "no-pending-run")
+        self._assert_record(self._status(run_id=record.run_id), record, "finished", Phase.PUBLISH)
+
+    def test_invalid_or_unknown_run_and_missing_state_do_not_create_files(self):
+        before = self._files()
+        missing = self.root / "uninitialized"
+        for state, run_id in ((self.root, "../other"), (self.root, "f" * 32), (missing, None)):
+            with self.subTest(state=state.name, run_id=run_id):
+                code, output, errors = self._command(state, run_id=run_id)
+                self.assertEqual((code, output), (1, ""))
+                error = json.loads(errors)
+                self.assertIs(error["ok"], False)
+                self.assertNotIn(str(self.root), error["error"])
+        self.assertFalse(missing.exists())
+        self.assertFalse(self.lease.exists())
+        self.assertEqual(self._files(), before)
+        self.assertEqual(self.backend.calls, [])
+
+    def test_wal_header_without_sidecars_is_refused_without_creating_either(self):
+        with closing(sqlite3.connect(self.journal)) as writer:
+            mode, = writer.execute("PRAGMA journal_mode=WAL").fetchone()
+            self.assertEqual(mode, "wal")
+        before = self._files()
+        self.assertEqual(set(before), {self.journal.name})
+
+        code, output, errors = self._command(self.root)
+
+        self.assertEqual((code, output), (1, ""))
+        self.assertIs(json.loads(errors)["ok"], False)
+        self.assertEqual(self._files(), before)
+        self.assertEqual(self.backend.calls, [])

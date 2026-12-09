@@ -18,6 +18,19 @@ Results serialize with `to_dict()` or, for fixture profiles, as a report diction
 
 Keep the root, its ancestors, and evidence writers under trusted operator control. Bundle hashes verify integrity against stored metadata. Evidence and replay provenance can contain private data. Display observed payloads and inspected bytes as data in any client.
 
+## Managed run status
+
+Give `chameleon status` the private Blackout or paired state directory containing `controller.sqlite3`. Select an exact experiment with `--run` to inspect a recorded outcome after it leaves the pending slot.
+
+```sh
+chameleon status /path/to/private-state
+chameleon status /path/to/private-state --run EXPERIMENT_ID
+```
+
+The command reports the controller's latest recorded phase and its durable cleanup and evidence status. `publication-pending` means cleanup was verified and evidence publication still needs to finish. `recovery-required` means reconciliation of a terminal record remains pending. An unfinished record is `in-progress` when a matching Linux lease is observed around the journal read and `pending` when that observation is inconclusive. A phase is recorded before its operation. Treat `no-pending-run` as a journal observation and use the enrolled preflight for VM state. [Controller recovery](experiments/blackout-controller.md#recover-a-pending-run)
+
+The lease field describes a point-in-time observation. Linux can report `observed` or `not-observed`, and unsupported or inconsistent observations are `unavailable`. Linux limits the visibility of `/proc/locks` by PID namespace. A successful read exits zero for every reported state. [Linux lock visibility](https://www.man7.org/linux/man-pages/man5/proc_locks.5.html) · [SQLite writer locking](https://www.sqlite.org/lockingv3.html)
+
 ## Loopback HTTP service
 
 ```sh

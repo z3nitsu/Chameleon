@@ -61,6 +61,10 @@ def main(argv: list[str] | None = None) -> int:
         operation.add_argument("--state", required=True, type=Path, help="Existing private state directory")
         operation.add_argument("--world", required=True, type=Path, help="Reviewed Blackout v1 world JSON")
 
+    status = commands.add_parser("status", help="Read an existing managed controller journal")
+    status.add_argument("state", type=Path, help="Private Blackout or paired controller state directory")
+    status.add_argument("--run", metavar="EXPERIMENT_ID", help="Inspect an exact recorded experiment instead of the pending run")
+
     evidence = commands.add_parser("evidence", help="Verify and inspect local evidence bundles")
     operations = evidence.add_subparsers(dest="action", required=True)
     verify = operations.add_parser("verify", help="Verify integrity and print the experiment manifest")
@@ -162,6 +166,14 @@ def main(argv: list[str] | None = None) -> int:
             except ReportVerificationError as exc:
                 raise ConfigurationError(str(exc)) from exc
             output = {"ok": True, **verified.to_dict()}
+        elif args.command == "status":
+            from .controller_status import ControllerStatusError, inspect_controller_status
+
+            try:
+                observed = inspect_controller_status(args.state, run_id=args.run)
+            except ControllerStatusError as exc:
+                raise ConfigurationError(str(exc)) from exc
+            output = {"ok": True, **observed.to_dict()}
         else:
             from .evidence import EvidenceError
             from .replay import prepare_replay
