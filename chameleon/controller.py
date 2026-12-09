@@ -13,7 +13,7 @@ from enum import StrEnum
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from typing import Protocol, TypeVar
+from typing import Literal, Protocol, TypeVar
 from uuid import uuid4
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -169,9 +169,11 @@ class TerminalEvidencePublisher(Protocol):
     The same pending record can be supplied again after an exception, a timeout,
     or controller death. Use the run ID and persisted facts for idempotency.
     A run can reach this operation with an incomplete evidence reservation.
+    Return PARTIAL only to reconcile independently verified staged evidence
+    after finalization left the run's evidence status unavailable.
     """
 
-    def publish_terminal(self, record: RunRecord, budget: Budget) -> None: ...
+    def publish_terminal(self, record: RunRecord, budget: Budget) -> Literal[EvidenceStatus.PARTIAL] | None: ...
 
 
 @dataclass(frozen=True)
@@ -395,15 +397,25 @@ class Controller:
         if publisher is None:
             self._record_event(record.run_id, Phase.PUBLISH, "PublisherUnavailable")
             return record
+
+        def publish(budget: Budget) -> EvidenceStatus:
+            reported = publisher.publish_terminal(record, budget)
+            if reported is None:
+                return record.evidence
+            if record.evidence is EvidenceStatus.UNAVAILABLE and reported is EvidenceStatus.PARTIAL:
+                return reported
+            raise ValueError("Publisher returned an invalid evidence reconciliation")
+
         try:
-            self._stage(
-                Phase.PUBLISH, self._budget(record.run_id), lambda budget: publisher.publish_terminal(record, budget)
-            )
+            evidence = self._stage(Phase.PUBLISH, self._budget(record.run_id), publish)
         except Exception:
             # The durable run stays reserved for retry, even if the receipt was lost.
             return record
         with self._database() as db:
-            db.execute("UPDATE runs SET publication_pending = 0, pending = 0 WHERE run_id = ?", (record.run_id,))
+            db.execute(
+                "UPDATE runs SET evidence = ?, publication_pending = 0, pending = 0 WHERE run_id = ?",
+                (evidence, record.run_id),
+            )
             row = db.execute("SELECT * FROM runs WHERE run_id = ?", (record.run_id,)).fetchone()
         return self._record(row)
 

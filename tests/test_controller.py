@@ -98,11 +98,12 @@ class RecordingPublisher:
         self.records: list[RunRecord] = []
         self.hook = None
 
-    def publish_terminal(self, record: RunRecord, budget: Budget) -> None:
+    def publish_terminal(self, record: RunRecord, budget: Budget) -> EvidenceStatus | None:
         self.records.append(record)
         budget.check()
         if self.hook is not None:
-            self.hook(record, budget)
+            return self.hook(record, budget)
+        return None
 
 
 class MarkerPublisher:
@@ -486,6 +487,56 @@ class PublicationTests(unittest.TestCase):
         self.assertFalse(finished.publication_pending)
         self.assertEqual(self.publisher.records, [replace(finished, publication_pending=True, pending=True)])
         self.assertNotIn("observe", self.backend.calls)
+
+    def test_timeout_after_publication_reconciles_staged_partial_evidence_on_retry(self) -> None:
+        expired = None
+        original_check = Budget.check
+
+        def check(budget):
+            if budget is expired:
+                raise TimeoutError("test deadline passed after the publisher committed")
+            original_check(budget)
+
+        def report_partial(record, budget):
+            nonlocal expired
+            self.assertIs(record.evidence, EvidenceStatus.UNAVAILABLE)
+            if len(self.publisher.records) == 1:
+                expired = budget
+            return EvidenceStatus.PARTIAL
+
+        self.backend.hooks["finalize"] = _fail
+        self.publisher.hook = report_partial
+        with patch.object(Budget, "check", check):
+            pending = self.controller.run(SPEC)
+            self.assertTrue(pending.publication_pending)
+            self.assertIs(pending.evidence, EvidenceStatus.UNAVAILABLE)
+            self.assertEqual(self.controller.events(pending.run_id)[-1].error, "TimeoutError")
+
+            self.backend.calls.clear()
+            finished = self.controller.recover()
+
+        self.assertEqual(self.publisher.records, [pending, pending])
+        self.assertEqual(finished, replace(
+            pending, evidence=EvidenceStatus.PARTIAL, pending=False, publication_pending=False,
+        ))
+        self.assertEqual(self.controller.get(pending.run_id), finished)
+        self.assertEqual(self.backend.calls, [])
+
+    def test_publisher_cannot_upgrade_complete_or_replace_existing_evidence_status(self) -> None:
+        for initial, reported in (
+            (EvidenceStatus.UNAVAILABLE, EvidenceStatus.COMPLETE),
+            (EvidenceStatus.UNAVAILABLE, "partial"),
+            (EvidenceStatus.COMPLETE, EvidenceStatus.PARTIAL),
+        ):
+            with self.subTest(initial=initial, reported=reported):
+                self.backend.evidence = initial
+                self.publisher.hook = lambda record, budget: reported
+                run = self.controller.run(SPEC)
+                self.assertIs(run.evidence, initial)
+                self.assertTrue(run.publication_pending)
+                self.assertEqual(self.controller.events(run.run_id)[-1].error, "ValueError")
+                self.publisher.hook = None
+                self.assertFalse(self.controller.recover().pending)
 
     def test_pre_collection_failure_requires_no_publication(self) -> None:
         self.backend.hooks["restore"] = _fail
