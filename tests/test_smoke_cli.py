@@ -345,6 +345,20 @@ class SmokeCommandTests(unittest.TestCase):
 
 
 class NativeSignalTests(unittest.TestCase):
+    def test_nested_cancellation_scopes_restore_the_surrounding_handlers(self) -> None:
+        signals = (signal.SIGINT, signal.SIGTERM)
+        previous = tuple(map(signal.getsignal, signals))
+        with smoke_cli._cancellation_signals() as outer:
+            enclosing = tuple(map(signal.getsignal, signals))
+            with smoke_cli._cancellation_signals() as inner:
+                signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                self.assertTrue(inner.is_set())
+                self.assertFalse(outer.is_set())
+            self.assertEqual(tuple(map(signal.getsignal, signals)), enclosing)
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            self.assertTrue(outer.is_set())
+        self.assertEqual(tuple(map(signal.getsignal, signals)), previous)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux process signals")
     def test_sigterm_delivered_to_a_subprocess_with_a_stub_controller(self) -> None:
         child_code = """

@@ -87,11 +87,11 @@ class PairedPreflightCliTests(unittest.TestCase):
                 self.inspect.side_effect = error
                 self.assert_json_error(message)
 
-    def test_parser_exposes_only_preflight_and_has_no_state_argument(self):
+    def test_preflight_has_no_state_argument_and_unknown_actions_fail(self):
         for args in (
             ("paired", "preflight"),
             ("paired", "preflight", "--lab", str(LAB_PATH), "--state", "unowned-state"),
-            ("paired", "run", "--lab", str(LAB_PATH)),
+            ("paired", "start", "--lab", str(LAB_PATH)),
         ):
             with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
                 main(list(args))

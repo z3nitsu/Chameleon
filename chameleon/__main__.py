@@ -30,10 +30,24 @@ def main(argv: list[str] | None = None) -> int:
     preflight_mode.add_argument("--paused", action="store_true", help="Inspect an already-paused Blackout domain")
     preflight_mode.add_argument("--storage-policy", type=Path, help="Also verify the enrolled offline QCOW2 file")
 
-    paired = commands.add_parser("paired", help="Inspect a dedicated connected lab")
+    paired = commands.add_parser("paired", help="Inspect and operate an enrolled connected lab")
     paired_actions = paired.add_subparsers(dest="action", required=True)
     paired_preflight = paired_actions.add_parser("preflight", help="Verify the enrolled provider, link and idle domains")
     paired_preflight.add_argument("--lab", required=True, type=Path, help="Private paired operator enrollment JSON")
+    for action, description in (
+        ("run", "Run the reviewed paired network fixture"),
+        ("recover", "Recover the paired lab's pending controller record"),
+        ("replay", "Replay a sealed paired run in its original deployment"),
+    ):
+        operation = paired_actions.add_parser(action, help=description)
+        operation.add_argument("--lab", required=True, type=Path, help="Private paired operator enrollment JSON")
+        operation.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
+        if action == "replay":
+            operation.add_argument("experiment_id", help="Sealed source UUID as 32 lowercase hex characters")
+        if action != "recover":
+            operation.add_argument("--capture-dns", action="store_true", help="Collect scoped IPv4 UDP DNS packets")
+            operation.add_argument("--capture-tcp", action="store_true", help="Include TCP control evidence with DNS capture")
+            operation.add_argument("--capture-http", action="store_true", help="Collect enrolled simulator HTTP access rows")
 
     blackout = commands.add_parser("blackout", help="Run or recover the fixed Blackout smoke on an enrolled lab")
     blackout_actions = blackout.add_subparsers(dest="action", required=True)
@@ -113,9 +127,19 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "preflight":
             output = _check_lab(args.binding, paused=args.paused, storage_policy=args.storage_policy)
         elif args.command == "paired":
-            from .paired_cli import run_paired_preflight
+            from .paired_cli import run_paired_command, run_paired_preflight
 
-            output = run_paired_preflight(args.lab)
+            if args.action == "preflight":
+                output = run_paired_preflight(args.lab)
+            else:
+                exit_code, output = run_paired_command(
+                    args.action, lab_path=args.lab, state_path=args.state,
+                    source_experiment_id=getattr(args, "experiment_id", None),
+                    capture_dns=getattr(args, "capture_dns", False), capture_tcp=getattr(args, "capture_tcp", False),
+                    capture_http=getattr(args, "capture_http", False),
+                )
+                print(json.dumps(output, indent=2, sort_keys=True))
+                return exit_code
         elif args.command == "evidence":
             output = _check_evidence(args.root, args.experiment_id, args.action, getattr(args, "event_id", None))
         elif args.command == "compare":

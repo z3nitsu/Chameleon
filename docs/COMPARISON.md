@@ -44,4 +44,14 @@ python -m chameleon replay execute SOURCE_ID --lab /path/to/lab.json --state /pa
 
 The command reads the source from the enrolled state's evidence directory and verifies the original manifest, event log, and raw artifacts. It checks the recorded fixture, VM, snapshot, baseline digest, collector versions, and required coverage against the available Blackout backend. Execution uses the recorded effective world and timeout. The controller allocates a fresh run ID, verifies paused admission, and records `replay_of` in the new evidence bundle. Keep the deployment and private state root enrolled for the whole replay, including cleanup. [Blackout operator procedure](experiments/blackout-controller.md)
 
+### Execute a paired replay
+
+Use the original paired enrollment and state directory on the authorized lab. Pass the same optional collector flags used for the source run.
+
+```sh
+python3 -m chameleon paired replay "$source_id" --lab "$lab" --state "$state"
+```
+
+Replay checks the source manifest, paired deployment, world digest, timeout, and collector policy before executing. It also reparses the sealed simulator readiness and any selected packet and HTTP artifacts. A successful replay seals a new bundle linked to the source. [Paired operator procedure](experiments/paired-preflight.md#run-recover-and-replay)
+
 To share just the world, run `python -m chameleon world export examples/ghost-internet.v1.json`. Its output is a standalone effective world document and can be loaded by `world validate` or `world compile`.

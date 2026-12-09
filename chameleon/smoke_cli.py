@@ -400,12 +400,14 @@ def _record_result(record: RunRecord, *, recover: bool) -> tuple[int, dict[str, 
     return (0 if ok else 1), {"ok": ok, "status": status, "record": asdict(record)}
 
 
-def _run_cancellable(controller: Controller, spec: RunSpec) -> RunRecord:
-    """Request cooperative cancellation during a managed run or replay."""
+@contextmanager
+def _cancellation_signals() -> Iterator[Event]:
+    """Give the caller a cooperative cancellation event for one managed operation."""
     cancellation = Event()
     if current_thread() is not main_thread():
         # Process signal handlers can only be installed from the main thread.
-        return controller.run(spec, cancellation=cancellation)
+        yield cancellation
+        return
 
     requested = False
 
@@ -421,9 +423,15 @@ def _run_cancellable(controller: Controller, spec: RunSpec) -> RunRecord:
         for signum in (signal.SIGINT, signal.SIGTERM):
             previous = signal.getsignal(signum)
             if previous is None:
-                raise ConfigurationError("Cannot preserve a native Blackout cancellation signal handler")
+                raise ConfigurationError("Cannot preserve a native cancellation signal handler")
             signal.signal(signum, request_cancellation)
             handlers.callback(signal.signal, signum, previous)
+        yield cancellation
+
+
+def _run_cancellable(controller: Controller, spec: RunSpec) -> RunRecord:
+    """Request cooperative cancellation during a managed run or replay."""
+    with _cancellation_signals() as cancellation:
         return controller.run(spec, cancellation=cancellation)
 
 
