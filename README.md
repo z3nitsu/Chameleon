@@ -2,7 +2,7 @@
 
 Chameleon is a differential software behaviour research project. Its goal is to run reviewed test programs in controlled, offline virtual worlds and compare what was observed across repeatable experiments. Reports will link observations to raw evidence and identify where telemetry was incomplete.
 
-The first target is a single Ubuntu 26.04 LTS host with KVM/QEMU and libvirt. The initial containment design uses a dedicated analysis VM with no virtual network interface. Guest execution, evidence collection, comparison, and the research interface are tracked in the [roadmap](docs/ROADMAP.md).
+The first target is a single Ubuntu 26.04 LTS host with KVM/QEMU and libvirt. The initial containment design uses a dedicated analysis VM with no virtual network interface. Guest execution, evidence collection, comparison, and the research interface are tracked in the [roadmap](docs/ROADMAP.md). Build and install a local development wheel for the CLI and optional browser workspace using the [installation guide](docs/INSTALL.md).
 
 ## Foundation CLI
 

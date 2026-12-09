@@ -10,16 +10,21 @@ from __future__ import annotations
 
 import hmac
 import logging
+import os
 import re
 import secrets
 import socket
+import stat
+import tomllib
 from http import HTTPStatus
+from itertools import islice
 from pathlib import Path
 from socketserver import BaseRequestHandler, TCPServer
 from time import monotonic
 
-from .config import ConfigurationError, decode_json_object
-from .evidence_manifest import canonical_json
+from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
+from .evidence import _read_regular
+from .evidence_manifest import EvidenceError, canonical_json
 from .research_api import MAX_EVENT_PAGE, MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
 from .worlds import validate_world
 
@@ -46,6 +51,9 @@ _WORKSPACE_FILES = {
     b"/workspace/app": ("workspace.js", b"text/javascript; charset=utf-8"),
     b"/workspace/style": ("workspace.css", b"text/css; charset=utf-8"),
 }
+_WORKSPACE_NAMES = frozenset(filename for filename, _ in _WORKSPACE_FILES.values())
+_WORKSPACE_DISTRIBUTION = "chameleon-research"
+_WORKSPACE_DIST_INFO = re.compile(r"chameleon_research-.+\.dist-info", re.IGNORECASE)
 _WORKSPACE_CSP = (
     b"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
     b"base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
@@ -98,22 +106,85 @@ def _integer(values: dict[str, str], field: str, default: int) -> int:
     return int(value)
 
 
-def _workspace_assets() -> dict[bytes, tuple[bytes, bytes]]:
-    directory = Path(__file__).resolve().parents[1] / "web" / "dist"
+def _check_workspace_path(path: Path, *, directory: bool) -> None:
+    metadata = path.lstat()
+    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+    if (
+        not expected_type(metadata.st_mode)
+        or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        or path.resolve(strict=True) != path
+    ):
+        raise OSError("Workspace path must be canonical and unlinked")
+
+
+def _read_workspace_file(path: Path, maximum: int) -> bytes:
+    _check_workspace_path(path, directory=False)
+    with _read_regular(path, maximum) as stream:
+        data = stream.read(maximum + 1)
+    if not 0 < len(data) <= maximum:
+        raise OSError("Workspace file violates size limits")
+    return data
+
+
+def _read_workspace_assets(directory: Path, *, packaged: bool) -> dict[bytes, tuple[bytes, bytes]]:
+    _check_workspace_path(directory, directory=True)
+    if packaged:
+        with os.scandir(directory) as entries:
+            names = {entry.name for entry in islice(entries, len(_WORKSPACE_NAMES) + 1)}
+        if names != _WORKSPACE_NAMES:
+            raise OSError("Packaged workspace files do not match the release layout")
     assets = {}
-    try:
-        for route, (filename, media_type) in _WORKSPACE_FILES.items():
-            path = directory / filename
-            if path.resolve(strict=True) != path or not path.is_file():
-                raise OSError("Workspace asset is not a regular checkout file")
-            with path.open("rb") as asset:
-                data = asset.read(MAX_RESPONSE_BYTES + 1)
-            if not 0 < len(data) <= MAX_RESPONSE_BYTES:
-                raise OSError("Workspace asset violates the response limits")
-            assets[route] = data, media_type
-    except OSError as exc:
-        raise ConfigurationError("Build the research workspace in web/dist before enabling it") from exc
+    for route, (filename, media_type) in _WORKSPACE_FILES.items():
+        assets[route] = _read_workspace_file(directory / filename, MAX_RESPONSE_BYTES), media_type
     return assets
+
+
+def _checkout_workspace(root: Path) -> Path:
+    with os.scandir(root) as entries:
+        if any(_WORKSPACE_DIST_INFO.fullmatch(entry.name) for entry in entries):
+            raise OSError("A local installed distribution cannot use the checkout workspace")
+    pyproject = _read_workspace_file(root / "pyproject.toml", MAX_CONFIG_BYTES)
+    project = tomllib.loads(pyproject.decode("utf-8")).get("project")
+    if not isinstance(project, dict) or project.get("name") != _WORKSPACE_DISTRIBUTION:
+        raise OSError("Source project marker does not match Chameleon")
+    web = root / "web"
+    _check_workspace_path(web, directory=True)
+    manifest = decode_json_object(_read_workspace_file(web / "package.json", MAX_CONFIG_BYTES))
+    if manifest.get("name") != "chameleon-workspace" or manifest.get("private") is not True:
+        raise OSError("Source workspace marker does not match Chameleon")
+    _check_workspace_path(web / "build.mjs", directory=False)
+    return web / "dist"
+
+
+def _workspace_assets() -> dict[bytes, tuple[bytes, bytes]]:
+    module = Path(__file__)
+    if not module.is_absolute():
+        raise ConfigurationError("Research workspace package path must be absolute")
+    package = module.parent
+    bundled = package / "_workspace"
+    try:
+        _check_workspace_path(package, directory=True)
+    except (OSError, RuntimeError) as exc:
+        raise ConfigurationError("Research workspace package path is invalid") from exc
+    try:
+        bundled.lstat()
+    except FileNotFoundError:
+        pass
+    except (OSError, RuntimeError) as exc:
+        raise ConfigurationError("Packaged research workspace assets are invalid or incomplete") from exc
+    else:
+        try:
+            return _read_workspace_assets(bundled, packaged=True)
+        except (EvidenceError, OSError, RuntimeError) as exc:
+            raise ConfigurationError("Packaged research workspace assets are invalid or incomplete") from exc
+    try:
+        directory = _checkout_workspace(package.parent)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigurationError("This installation does not include the research workspace") from exc
+    try:
+        return _read_workspace_assets(directory, packaged=False)
+    except (EvidenceError, OSError, RuntimeError) as exc:
+        raise ConfigurationError("Build the research workspace in web/dist before enabling it") from exc
 
 
 class ResearchHTTPServer(TCPServer):

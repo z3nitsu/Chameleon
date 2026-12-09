@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import errno
+import os
+import subprocess
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from tools import build_package as package
+
+
+_TRACKED = (
+    "LICENSE", "README.md", "pyproject.toml", "chameleon/__init__.py", "chameleon/__main__.py", "chameleon/core.py",
+)
+_WHEEL = "chameleon_research-0.1.0.dev0-py3-none-any.whl"
+
+
+def _git_rows(names: tuple[str, ...], *, mode: str = "100644", stage: str = "0") -> bytes:
+    return b"".join(f"{mode} {'a' * 40} {stage}\t{name}\0".encode("ascii") for name in names)
+
+
+class PackageBuildTests(unittest.TestCase):
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.source = root / "source"
+        self.output = root / "output"
+        self.output.mkdir(mode=0o700)
+        for name in (*_TRACKED, "chameleon/private.py", "chameleon/dev.json", "lab/notes.txt", "dist/old.whl",
+                     "chameleon_research.egg-info/PKG-INFO", "tests/test_dev.py", "web/dist/extra.js",
+                     "web/node_modules/react/LICENSE", *(f"web/dist/{name}" for name in package._WORKSPACE)):
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode("ascii"))
+        self.index = self.enterContext(patch.object(
+            package, "_index", return_value=_git_rows((*_TRACKED, "chameleon/dev.json")),
+        ))
+        self.enterContext(patch.object(package, "_ROOT", self.source))
+
+    def test_stages_only_selected_tracked_working_files_and_optional_workspace(self) -> None:
+        for workspace in (False, True):
+            with self.subTest(workspace=workspace), tempfile.TemporaryDirectory(dir=self.output) as temporary:
+                stage = Path(temporary)
+                package._stage_project(self.source, stage, workspace=workspace)
+                found = {path.relative_to(stage).as_posix() for path in stage.rglob("*") if path.is_file()}
+                expected = set(_TRACKED)
+                if workspace:
+                    expected.update(f"chameleon/_workspace/{asset}" for asset in package._WORKSPACE)
+                    self.assertEqual((stage / "chameleon/_workspace/workspace.js").read_bytes(), b"web/dist/workspace.js")
+                self.assertEqual(found, expected)
+                self.assertEqual((stage / "chameleon/core.py").read_bytes(), b"chameleon/core.py")
+
+    def test_rejects_unmerged_linked_and_untracked_required_inputs(self) -> None:
+        for row in (_git_rows(("pyproject.toml",), mode="120000"), _git_rows(("pyproject.toml",), stage="2"), b""):
+            with self.subTest(row=row):
+                self.index.return_value = _git_rows(tuple(name for name in _TRACKED if name != "pyproject.toml")) + row
+                with self.assertRaises(package.PackageBuildError):
+                    package._stage_project(self.source, self.output, workspace=False)
+                self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_missing_workspace_asset_leaves_output_empty(self) -> None:
+        (self.source / "web" / "dist" / "workspace.js").unlink()
+        with patch.object(package, "_run_pip") as pip:
+            with self.assertRaisesRegex(package.PackageBuildError, "three regular browser workspace assets"):
+                package.build_package(self.output, workspace=True)
+        pip.assert_not_called()
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_build_publishes_only_one_complete_wheel_without_overwriting(self) -> None:
+        def offline_build(stage, artifacts):
+            self.assertTrue((stage / "pyproject.toml").is_file())
+            (stage / "build").mkdir()
+            with ZipFile(artifacts / _WHEEL, "w") as wheel:
+                wheel.writestr("chameleon/__init__.py", b"built package")
+
+        with patch.object(package, "_run_pip", side_effect=offline_build):
+            result = package.build_package(self.output)
+            self.assertEqual(result, self.output / _WHEEL)
+            original = result.read_bytes()
+            with self.assertRaisesRegex(package.PackageBuildError, "already exists"):
+                package.build_package(self.output)
+            self.assertEqual(result.read_bytes(), original)
+        self.assertEqual(list(self.output.iterdir()), [result])
+        self.assertFalse((self.source / "build").exists())
+
+    def test_failure_cleans_partial_output_and_publish_error_never_creates_destination(self) -> None:
+        def partial_build(_stage, artifacts):
+            (artifacts / _WHEEL).write_bytes(b"unfinished")
+            raise package.PackageBuildError("offline build failed")
+
+        with patch.object(package, "_run_pip", side_effect=partial_build):
+            with self.assertRaisesRegex(package.PackageBuildError, "offline build failed"):
+                package.build_package(self.output)
+        self.assertEqual(list(self.output.iterdir()), [])
+
+        def offline_build(_stage, artifacts):
+            with ZipFile(artifacts / _WHEEL, "w") as wheel:
+                wheel.writestr("chameleon/__init__.py", b"built package")
+
+        publish = "rename" if os.name == "nt" else "link"
+        with (patch.object(package, "_run_pip", side_effect=offline_build),
+              patch.object(package.os, publish, side_effect=OSError(errno.ENOSPC, "test output capacity"))):
+            with self.assertRaisesRegex(package.PackageBuildError, "publish the complete wheel"):
+                package.build_package(self.output)
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_offline_pip_command_does_not_create_an_environment_or_resolve_dependencies(self) -> None:
+        with patch.object(package.subprocess, "run", return_value=subprocess.CompletedProcess((), 0)) as run:
+            package._run_pip(self.source, self.output)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[1:5], ("-I", "-B", "-m", "pip"))
+        for option in ("--no-index", "--no-deps", "--no-build-isolation", "--no-cache-dir", "--disable-pip-version-check"):
+            self.assertIn(option, argv)
+        self.assertEqual(run.call_args.kwargs["cwd"], self.source)
+        for name in ("TMPDIR", "TEMP", "TMP"):
+            self.assertEqual(run.call_args.kwargs["env"][name], str(self.source.parent))
+
+    def test_project_metadata_matches_the_distribution_contract(self) -> None:
+        path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        document = tomllib.loads(path.read_text(encoding="utf-8"))
+        project = document["project"]
+        self.assertEqual((project["name"], project["version"], project["requires-python"]),
+                         ("chameleon-research", "0.1.0.dev0", ">=3.12"))
+        self.assertEqual(project["scripts"], {"chameleon": "chameleon.__main__:main"})
+        self.assertEqual((project["license"], project["license-files"], project["dependencies"]),
+                         ("GPL-3.0-or-later", ["LICENSE"], []))
+        setuptools = document["tool"]["setuptools"]
+        self.assertEqual(setuptools["packages"], ["chameleon"])
+        self.assertEqual(setuptools["package-data"], {"chameleon": [f"_workspace/{name}" for name in package._WORKSPACE]})
+
+
+if __name__ == "__main__":
+    unittest.main()

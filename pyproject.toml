@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chameleon-research"
+version = "0.1.0.dev0"
+description = "Differential software behaviour research in controlled offline worlds"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.scripts]
+chameleon = "chameleon.__main__:main"
+
+[tool.setuptools]
+packages = ["chameleon"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+chameleon = ["_workspace/workspace.html", "_workspace/workspace.css", "_workspace/workspace.js"]

@@ -3,18 +3,25 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const python = process.env.CHAMELEON_PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3');
-const pythonOptions = { cwd: repository, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }, windowsHide: true };
+const pythonEnvironment = Object.fromEntries(Object.entries(process.env)
+  .filter(([key]) => !/^python|^__pyvenv_launcher__$/i.test(key)));
+const pythonOptions = {
+  cwd: repository, env: { ...pythonEnvironment, PYTHONDONTWRITEBYTECODE: '1', PYTHONNOUSERSITE: '1' }, windowsHide: true,
+};
+const installedCli = process.env.CHAMELEON_CLI;
+assert.ok(installedCli === undefined || isAbsolute(installedCli), 'CHAMELEON_CLI must be an absolute executable path.');
 const tempRoot = await realpath(tmpdir());
 const temporary = await mkdtemp(join(tempRoot, 'chameleon-browser-'));
+const primaryRoot = join(temporary, 'primary');
 const candidateRoot = join(temporary, 'candidate');
 const evidenceSeed = `
 from pathlib import Path
@@ -103,10 +110,33 @@ builder.bundle(world='broken-internet', fixture_exit=0, paired=True)
 let server;
 let browser;
 try {
-  const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, temporary, candidateRoot], { ...pythonOptions, encoding: 'utf8', timeout: 10000 });
+  await mkdir(primaryRoot, { mode: 0o700 });
+  const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, primaryRoot, candidateRoot], { ...pythonOptions, encoding: 'utf8', timeout: 10000 });
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
-  server = spawn(python, ['-B', '-m', 'chameleon', 'research', 'serve', temporary, '--candidate-root', candidateRoot, '--workspace'], {
-    ...pythonOptions, stdio: ['ignore', 'pipe', 'pipe'],
+
+  let serverOptions = pythonOptions;
+  if (installedCli !== undefined) {
+    const cwd = join(temporary, 'working');
+    await mkdir(cwd, { mode: 0o700 });
+    serverOptions = {
+      ...pythonOptions, cwd,
+      env: { ...pythonOptions.env, PYTHONSAFEPATH: '1' },
+    };
+    for (const [root, id] of [[primaryRoot, 'a'.repeat(32)], [candidateRoot, 'd'.repeat(32)]]) {
+      const verified = spawnSync(installedCli, ['evidence', 'verify', root, id], {
+        ...serverOptions, encoding: 'utf8', timeout: 10000,
+      });
+      assert.equal(verified.status, 0, verified.error?.message ?? verified.stderr);
+      const evidence = JSON.parse(verified.stdout);
+      assert.equal(evidence.ok, true);
+      assert.equal(evidence.manifest.run.experiment_id, id);
+      assert.ok(evidence.manifest.events.size_bytes > 0);
+    }
+  }
+
+  const serve = ['research', 'serve', primaryRoot, '--candidate-root', candidateRoot, '--workspace'];
+  server = spawn(installedCli ?? python, installedCli === undefined ? ['-B', '-m', 'chameleon', ...serve] : serve, {
+    ...serverOptions, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';
   server.stderr.setEncoding('utf8');
@@ -348,7 +378,8 @@ try {
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
   assert.deepEqual(errors, []);
-  console.log('Browser checks passed for authentication, scoped evidence and process lineage, finding timelines, comparison across evidence roots, replay preparation, and world export.');
+  const source = installedCli === undefined ? 'checkout' : 'installed console';
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, finding timelines, comparison across evidence roots, replay preparation, and world export.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {
