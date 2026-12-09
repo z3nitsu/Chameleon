@@ -19,7 +19,8 @@ from chameleon.qemu_stream_network import QemuFrameStreamError
 from chameleon.unix_stream_diag import UnixSocketIdentity
 from chameleon.unix_stream_peer import UnixStreamPair, _ObservedUnixStream
 from test_network_dns_port import OTHER_MAC, frame_with_length, register_port, udp_query
-from test_network_policy import BROKEN, policy_fixture
+from test_network_policy import BROKEN, SLOW, machine_settings, policy_fixture
+from test_qemu_dns_environment import UDP_SCOPE
 from test_qemu_runtime import BINDING, CMDLINE, DOMAIN, INITRD, KERNEL, PROBE_KERNEL_COMMAND_LINE, UUID
 from test_qemu_stream_launch import BACKEND_FD, GUEST_MAC, PCI_SLOT, stream_argv
 
@@ -61,14 +62,16 @@ class QemuDnsSessionTests(unittest.TestCase):
         )
         return channel, receipt, _ObservedUnixStream(identity, 6, 7)
 
-    def open_port(self, channel, **changes):
+    def open_port(self, channel, *, scope=UDP_SCOPE, **changes):
+        scope_option = {} if scope is None else {"scope": scope}
         return open_enrolled_qemu_dns_session(channel, **{
             "policy": self.policy, "enrollment": self.enrollment, "process_dir": 25, "profile": self.profile,
             "pid": 20, "start_ticks": 40, "executable": self.executable, "namespace": self.namespace,
-            "budget": self.budget, "operator_authorized": True, **changes,
+            "budget": self.budget, "operator_authorized": True, **scope_option, **changes,
         })
 
     def test_two_environments_use_separate_enrolled_streams_with_equal_guest_addresses(self):
+        self.assertGreater(machine_settings(self.primary, SLOW)["world"]["network"]["latency_ms"], 0)
         a_channel, a_receipt, a_observed = self.channel(11)
         other_name = "chameleon-peer"
         other_binding = replace(BINDING, domain_uuid=OTHER_DOMAIN, disk_path="/var/lib/chameleon/lab/peer.qcow2")
@@ -124,6 +127,16 @@ class QemuDnsSessionTests(unittest.TestCase):
     def changed_attachment(self, **changes):
         port = self.enrollment.port
         return replace(self.enrollment, port=replace(port, attachment=replace(port.attachment, **changes)))
+
+    def test_default_invalid_and_shaped_source_scopes_refuse_before_inspection(self):
+        channel, _, _ = self.channel(11)
+        shaped = replace(self.enrollment, port=register_port(self.primary, SLOW, guest_mac=GUEST_MAC))
+        for options in ({"scope": None}, {"scope": "udp"}, {"scope": True}, {"enrollment": shaped}):
+            with self.subTest(options=options), self.assertRaises(QemuFrameStreamError), self.open_port(channel, **options):
+                self.fail("Unsupported DNS source exposed a session")
+        self.inspect.assert_not_called()
+        self.observe.assert_not_called()
+        self.assertEqual(channel.mock_calls, [])
 
     def test_inspection_failure_leaves_broker_with_caller(self):
         channel, _, _ = self.channel(11)

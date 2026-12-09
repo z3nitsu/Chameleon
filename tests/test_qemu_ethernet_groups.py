@@ -23,7 +23,7 @@ from test_network_dns_port import QUESTION, frame_with_length, recv_exact, udp_q
 from test_network_environment import grant
 from test_network_peer_port import UDP_PORT
 from test_network_policy import BROKEN, DNS_FRONTEND, GHOST, machine_settings
-from test_qemu_dns_environment import NAMESPACE, candidate, environment, receipt
+from test_qemu_dns_environment import NAMESPACE, UDP_SCOPE, candidate, environment, receipt, with_machine_world
 
 
 def group_environments():
@@ -84,10 +84,11 @@ class QemuEthernetGroupTests(unittest.TestCase):
     def all_candidates(self):
         return (*self.right_ports, *self.left_ports)
 
-    def open_groups(self, groups=None):
+    def open_groups(self, groups=None, *, scope=UDP_SCOPE):
+        scope_option = {} if scope is None else {"scope": scope}
         return open_enrolled_qemu_ethernet_environments(
             self.groups if groups is None else groups, namespace=self.namespace, budget=self.budget,
-            operator_authorized=True,
+            operator_authorized=True, **scope_option,
         )
 
     def prove_broker(self, broker, **_kwargs):
@@ -221,6 +222,21 @@ class QemuEthernetGroupTests(unittest.TestCase):
         self.assertEqual(self.prove.call_count, len(self.all_candidates()))
         self.assert_no_activation_or_owned_brokers()
 
+    def test_later_group_shaping_and_default_complete_scope_refuse_before_touching_any_broker(self):
+        shaped_left = with_machine_world(self.left, GHOST, "slow-internet")
+        settings = shaped_left.plan.settings()
+        source = next(machine for machine in settings["machines"] if machine["id"] == GHOST)
+        source["world"]["network"]["latency_ms"] = 0
+        shaped_left = replace(shaped_left, plan=validate_network_environment(settings))
+        groups = ((self.right, self.right_ports), (shaped_left, self.left_ports))
+        for options in ({"groups": groups}, {"scope": None}, {"scope": "udp"}):
+            with self.subTest(options=options), self.assertRaises(QemuFrameStreamError), self.open_groups(**options):
+                self.fail("Unsupported group exposed a runtime")
+        self.prove.assert_not_called()
+        self.assert_no_activation_or_owned_brokers()
+        for item in self.all_candidates():
+            item.broker.fileno.assert_not_called()
+
     def test_later_group_proof_failure_leaves_earlier_group_brokers_caller_owned(self):
         last = self.left_ports[-1].broker
         failure = QemuStreamAttachmentError("scripted final peer refused")
@@ -289,7 +305,7 @@ class NativeQemuEthernetGroupTests(unittest.TestCase):
             with (
                 patch("chameleon.qemu_dns_session.inspect_pinned_qemu_stream", side_effect=prove_owned_fixture),
                 open_enrolled_qemu_ethernet_environments(((left, left_ports), (right, right_ports)), namespace=pinned,
-                                                        budget=budget, operator_authorized=True) as (a, b),
+                                                        budget=budget, operator_authorized=True, scope=UDP_SCOPE) as (a, b),
             ):
                 left_guest.sendall(datagram + query)
                 right_guest.sendall(datagram + query)

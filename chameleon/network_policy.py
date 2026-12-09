@@ -136,6 +136,11 @@ class NetworkPolicy:
         self._attributor = NetworkAttributor(environments)
         self._instances = {environment.instance_id: _instance(environment) for environment in environments}
 
+    def environment_plan(self, instance_id: str) -> NetworkEnvironmentPlan | None:
+        """Return the immutable plan behind an enrolled environment's policy."""
+        instance = self._instances.get(instance_id) if type(instance_id) is str else None
+        return instance.plan if instance is not None else None
+
     def has_attachment(self, instance_id: str, attachment: NetworkAttachment) -> bool:
         """Check the logical and observed identity of a port before reading ingress."""
         if type(attachment) is not NetworkAttachment:

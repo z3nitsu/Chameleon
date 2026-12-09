@@ -12,6 +12,7 @@ from .host_link_identity import PinnedNetworkNamespace
 from .network_dns_port import DnsEthernetPort, DnsEthernetSession
 from .network_policy import NetworkPolicy
 from .qemu_executable import QemuExecutableFacts
+from .qemu_network_scope import QemuNetworkScope, require_qemu_network_scope
 from .qemu_stream_attachment import QemuStreamAttachment, inspect_pinned_qemu_stream
 from .qemu_stream_launch import QemuStreamLaunchProfile
 from .qemu_stream_network import QemuFrameStream, QemuFrameStreamError
@@ -76,6 +77,7 @@ def open_enrolled_qemu_dns_session(
     broker: socket.socket, *, policy: NetworkPolicy, enrollment: QemuDnsPortEnrollment,
     process_dir: int, profile: QemuStreamLaunchProfile, pid: int, start_ticks: int,
     executable: QemuExecutableFacts, namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool,
+    scope: QemuNetworkScope = "complete",
 ) -> Iterator[tuple[DnsEthernetSession, QemuStreamAttachment]]:
     """Open one DNS qualification port and transfer broker ownership on admission.
 
@@ -84,6 +86,12 @@ def open_enrolled_qemu_dns_session(
     enrollment. It revokes the session before a change of attachment generation.
     Failed admission leaves the broker with the caller.
     """
+    if type(policy) is not NetworkPolicy or type(enrollment) is not QemuDnsPortEnrollment:
+        raise QemuFrameStreamError("QEMU DNS admission requires an enrolled network policy and port")
+    plan = policy.environment_plan(enrollment.port.instance_id)
+    if plan is None or not policy.has_attachment(enrollment.port.instance_id, enrollment.port.attachment):
+        raise QemuFrameStreamError("QEMU launch does not match the enrolled DNS port")
+    require_qemu_network_scope(plan, scope=scope, peer_routing=False, source_machine_id=enrollment.port.attachment.machine_id)
     attachment = _inspect_enrolled_qemu_dns_port(
         broker, policy=policy, enrollment=enrollment, process_dir=process_dir, profile=profile,
         pid=pid, start_ticks=start_ticks, executable=executable, namespace=namespace, budget=budget,

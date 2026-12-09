@@ -28,6 +28,9 @@ def main(argv: list[str] | None = None) -> int:
     network_actions = network.add_subparsers(dest="action", required=True)
     validate_network = network_actions.add_parser("validate", help="Print the effective topology and SHA-256")
     validate_network.add_argument("config", type=Path, help="Path to a versioned JSON network environment")
+    check_adapter = network_actions.add_parser("check-adapter", help="Check whether an adapter implements the topology")
+    check_adapter.add_argument("config", type=Path, help="Path to a versioned JSON network environment")
+    check_adapter.add_argument("--adapter", required=True, choices=("qemu-ethernet", "qemu-dns"))
     verify_udp_probe = network_actions.add_parser("verify-udp-probe", help="Verify retained UDP probe captures offline")
     verify_udp_probe.add_argument("config", type=Path, help="Path to the probe's network environment JSON")
     verify_udp_probe.add_argument("--enrollment", required=True, type=Path, help="Independent adapter enrollment JSON")
@@ -162,6 +165,18 @@ def main(argv: list[str] | None = None) -> int:
                 from .network_environment import validate_network_environment
 
                 environment = validate_network_environment(read_json_object(args.config))
+                if args.action == "check-adapter":
+                    from dataclasses import asdict
+
+                    from .qemu_network_scope import unsupported_qemu_network_requirements
+
+                    missing = unsupported_qemu_network_requirements(environment, peer_routing=args.adapter == "qemu-ethernet")
+                    output = {
+                        "ok": not missing, "scope": "declared-network-capabilities", "adapter": args.adapter,
+                        "environment_sha256": environment.sha256, "missing": [asdict(item) for item in missing],
+                    }
+                    print(json.dumps(output, indent=2, sort_keys=True))
+                    return 1 if missing else 0
                 output = {"ok": True, "environment_sha256": environment.sha256, "environment": environment.settings()}
         elif args.command == "preflight":
             output = _check_lab(args.binding, paused=args.paused, storage_policy=args.storage_policy)

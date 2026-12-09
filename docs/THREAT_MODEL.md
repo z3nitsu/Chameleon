@@ -95,6 +95,8 @@ The broker records a drop only after consuming a complete ingress frame. End-of-
 
 The offline UDP report takes the topology, port enrollment, and capture paths directly from the operator. It limits reads to bounded regular files and rejects detectable changes during a read. The operator protects the enrollment and uses the original lifecycle record to establish that all three captures came from the same run. [Offline capture verification](WORLDS.md#verify-retained-udp-probe-captures)
 
+The QEMU stream admission check rejects unsupported full topologies before observing broker sockets. Use the explicit UDP scope only with reviewed unshaped fixtures. The qualification scope excludes general connected-world execution and still requires the operator's paused provider and containment checks. A group with an unsupported member leaves every candidate channel with the caller. [QEMU adapter checks](adr/0006-multi-network-simulation.md#dns-over-private-ethernet-streams)
+
 The HTTP relay uses the existing output-only console. The host pins the simulator writer at admission and requires the same run's stopped console before reading the export. Guest log and serial bounds limit retained bytes and work. The verifier checks row framing, digest and order against the exact prior startup prefix. The simulator supplies these server-side records. Their source and exact bytes support attribution within the enrolled deployment, while coverage remains partial. [HTTP collection](COLLECTION.md#paired-simulator-http-access-rows)
 
 ## Residual risks and release gates

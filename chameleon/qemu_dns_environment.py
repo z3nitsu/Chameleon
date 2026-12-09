@@ -14,6 +14,7 @@ from .network_dns_port import DnsEthernetSession
 from .network_policy import NetworkPolicy
 from .qemu_dns_session import QemuDnsPortEnrollment, _inspect_enrolled_qemu_dns_port, _open_verified_dns_session
 from .qemu_executable import QemuExecutableFacts
+from .qemu_network_scope import QemuNetworkScope, require_qemu_network_scope
 from .qemu_stream_attachment import QemuStreamAttachment
 from .qemu_stream_launch import QemuStreamLaunchProfile
 from .qemu_stream_network import QemuFrameStreamError
@@ -66,7 +67,7 @@ def _check_runtime_claims(ports: tuple[QemuDnsPortCandidate, ...]) -> None:
 @contextmanager
 def open_enrolled_qemu_dns_environment(
     environment: NetworkEnvironmentBindings, ports: tuple[QemuDnsPortCandidate, ...], *,
-    namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool,
+    namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, scope: QemuNetworkScope = "complete",
 ) -> Iterator[tuple[tuple[DnsEthernetSession, QemuStreamAttachment], ...]]:
     """Admit every assigned port before exposing any DNS sessions.
 
@@ -78,7 +79,8 @@ def open_enrolled_qemu_dns_environment(
     controller coordinates enrollment across environments.
     """
     with _open_enrolled_qemu_frame_ports(
-        environment, ports, namespace=namespace, budget=budget, operator_authorized=operator_authorized, duplex=False,
+        environment, ports, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
+        duplex=False, scope=scope,
     ) as admitted:
         yield admitted
 
@@ -86,11 +88,11 @@ def open_enrolled_qemu_dns_environment(
 @contextmanager
 def _open_enrolled_qemu_frame_ports(
     environment: NetworkEnvironmentBindings, ports: tuple[QemuDnsPortCandidate, ...], *,
-    namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, duplex: bool,
+    namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, duplex: bool, scope: QemuNetworkScope,
 ) -> Iterator[_AdmittedPorts]:
     with _open_enrolled_qemu_frame_groups(
         ((environment, ports),), namespace=namespace, budget=budget,
-        operator_authorized=operator_authorized, duplex=duplex,
+        operator_authorized=operator_authorized, duplex=duplex, scope=scope,
     ) as groups:
         yield groups[0]
 
@@ -98,7 +100,7 @@ def _open_enrolled_qemu_frame_ports(
 @contextmanager
 def _open_enrolled_qemu_frame_groups(
     groups: tuple[_FrameGroup, ...], *, namespace: PinnedNetworkNamespace,
-    budget: Budget, operator_authorized: bool, duplex: bool,
+    budget: Budget, operator_authorized: bool, duplex: bool, scope: QemuNetworkScope,
 ) -> Iterator[tuple[_AdmittedPorts, ...]]:
     if (
         operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace or type(budget) is not Budget
@@ -112,7 +114,9 @@ def _open_enrolled_qemu_frame_groups(
     ):
         raise QemuFrameStreamError("QEMU admission requires a bounded tuple of complete environments")
     for environment, ports in groups:
+        budget.check()
         _check_inventory(environment, ports)
+        require_qemu_network_scope(environment.plan, scope=scope, peer_routing=duplex)
     _check_runtime_claims(tuple(candidate for _, ports in groups for candidate in ports))
     try:
         policy = NetworkPolicy(tuple(environment for environment, _ in groups))

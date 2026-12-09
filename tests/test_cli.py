@@ -57,6 +57,26 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(main(["network", "validate", str(path)]), 0)
             self.assertEqual(json.loads(rerun.getvalue()), report)
 
+    def test_network_adapter_check_reports_machine_scoped_execution_gaps(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(["network", "check-adapter", str(EXAMPLES / "enterprise-network.v1.json"),
+                         "--adapter", "qemu-ethernet"])
+        self.assertEqual((code, stderr.getvalue()), (1, ""))
+        report = json.loads(stdout.getvalue())
+        self.assertIs(report["ok"], False)
+        self.assertEqual(report["scope"], "declared-network-capabilities")
+        self.assertEqual(report["adapter"], "qemu-ethernet")
+        self.assertRegex(report["environment_sha256"], r"^[0-9a-f]{64}$")
+        scopes = {(item["machine_id"], item["capability"]) for item in report["missing"]}
+        self.assertIn(("application-server", "latency"), scopes)
+        self.assertIn(("application-server", "seeded-loss"), scopes)
+        self.assertIn(("workstation-b", "dns-tcp"), scopes)
+        self.assertIn(("workstation-b", "http-tcp"), scopes)
+        self.assertEqual([(item["peer_id"], item["destination_port"]) for item in report["missing"]
+                          if item["capability"] == "peer-tcp"], [("application-server", 8443)])
+        self.assertFalse(any(machine == "offline-control" or capability == "dns-udp" for machine, capability in scopes))
+
     def test_world_compile_reports_broken_profile_without_deployment(self) -> None:
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):

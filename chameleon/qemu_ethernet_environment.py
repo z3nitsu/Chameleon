@@ -18,6 +18,7 @@ from .network_policy import NetworkDecision, NetworkPolicy
 from .qemu_dns_environment import (
     QemuDnsPortCandidate, _FrameGroup, _open_enrolled_qemu_frame_groups, _open_enrolled_qemu_frame_ports,
 )
+from .qemu_network_scope import QemuNetworkScope
 from .qemu_stream_attachment import QemuStreamAttachment
 from .qemu_stream_network import QemuFrameStreamError
 
@@ -119,7 +120,7 @@ class _QemuEthernetEnvironment:
 @contextmanager
 def open_enrolled_qemu_ethernet_environment(
     environment: NetworkEnvironmentBindings, ports: tuple[QemuDnsPortCandidate, ...], *,
-    namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool,
+    namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, scope: QemuNetworkScope = "complete",
 ) -> Iterator[_QemuEthernetEnvironment]:
     """Open the verified private ports under the caller's environment lease.
 
@@ -128,7 +129,8 @@ def open_enrolled_qemu_ethernet_environment(
     and write deadlines, with verification and revocation under the lease.
     """
     with _open_enrolled_qemu_frame_ports(
-        environment, ports, namespace=namespace, budget=budget, operator_authorized=operator_authorized, duplex=True,
+        environment, ports, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
+        duplex=True, scope=scope,
     ) as admitted:
         runtime = _QemuEthernetEnvironment(environment, admitted)
         try:
@@ -140,7 +142,7 @@ def open_enrolled_qemu_ethernet_environment(
 @contextmanager
 def open_enrolled_qemu_ethernet_environments(
     groups: tuple[_FrameGroup, ...], *,
-    namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool,
+    namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, scope: QemuNetworkScope = "complete",
 ) -> Iterator[tuple[_QemuEthernetEnvironment, ...]]:
     """Admit a supervisor's full concurrent inventory under its held leases.
 
@@ -150,7 +152,7 @@ def open_enrolled_qemu_ethernet_environments(
     Each runtime handles frames within its own environment.
     """
     with _open_enrolled_qemu_frame_groups(
-        groups, namespace=namespace, budget=budget, operator_authorized=operator_authorized, duplex=True,
+        groups, namespace=namespace, budget=budget, operator_authorized=operator_authorized, duplex=True, scope=scope,
     ) as admitted:
         runtimes = tuple(
             _QemuEthernetEnvironment(environment, sessions)

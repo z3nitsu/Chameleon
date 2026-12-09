@@ -26,7 +26,7 @@ from chameleon.qemu_stream_network import QemuFrameStream, QemuFrameStreamError
 from chameleon.unix_stream_diag import UnixSocketIdentity
 from chameleon.unix_stream_peer import UnixStreamPair, _ObservedUnixStream
 from test_network_dns_port import frame_with_length, register_port, udp_query
-from test_network_environment import enterprise, machine
+from test_network_environment import enterprise, machine, world
 from test_network_policy import BROKEN, GHOST, machine_settings, policy_fixture
 from test_qemu_runtime import BINDING, PROBE_KERNEL_COMMAND_LINE
 
@@ -34,6 +34,7 @@ from test_qemu_runtime import BINDING, PROBE_KERNEL_COMMAND_LINE
 NAMESPACE = NetworkNamespaceIdentity(boot_id="ad6651c6-486e-44e6-aaee-8c5ac81c64f4", device=7, inode=8)
 NAMESPACE_COOKIE = 0x21BE7857
 EXECUTABLE = QemuExecutableFacts("/usr/bin/qemu-system-x86_64", "a" * 64, 31, 210, 4096, 0, 0, 0o755, 12, 13)
+UDP_SCOPE = "udp-qualification-v1"
 
 
 def environment(instance):
@@ -50,6 +51,27 @@ def environment(instance):
             for machine_id in (GHOST, BROKEN)
         ),
     )
+
+
+def with_machine_world(binding, machine_id, profile):
+    document = binding.plan.settings()
+    selected = next(machine for machine in document["machines"] if machine["id"] == machine_id)
+    selected["world"] = world(profile)
+    return replace(binding, plan=validate_network_environment(document))
+
+
+def without_shaping(binding):
+    """Keep the test services and peer rules while removing fixture impairment."""
+    document = binding.plan.settings()
+    for machine in document["machines"]:
+        profile = machine["world"]
+        if profile["name"] == "slow-internet":
+            machine["world"] = world("ghost-internet")
+        elif profile["name"] == "custom":
+            network = profile["network"]
+            network.update(latency_ms=0, packet_loss_percent=0)
+            network.pop("loss_seed", None)
+    return replace(binding, plan=validate_network_environment(document))
 
 
 def candidate(binding, machine_id, identity):
@@ -119,8 +141,9 @@ class QemuDnsEnvironmentTests(unittest.TestCase):
         finally:
             self.closed.append(broker)
 
-    def open_environment(self, ports=None, **changes):
-        inputs = {"namespace": self.namespace, "budget": self.budget, "operator_authorized": True} | changes
+    def open_environment(self, ports=None, *, scope=UDP_SCOPE, **changes):
+        scope_option = {} if scope is None else {"scope": scope}
+        inputs = {"namespace": self.namespace, "budget": self.budget, "operator_authorized": True} | scope_option | changes
         return open_enrolled_qemu_dns_environment(self.binding, self.ports if ports is None else ports, **inputs)
 
     def frame_for(self, port):
@@ -157,7 +180,8 @@ class QemuDnsEnvironmentTests(unittest.TestCase):
             port.broker.close.assert_called_once_with()
 
     def test_one_environment_accepts_more_than_two_ports_across_distinct_segments(self):
-        _, self.binding, _ = policy_fixture()
+        _, primary, _ = policy_fixture()
+        self.binding = without_shaping(primary)
         attachments = self.binding.attachments
         self.assertGreater(len(attachments), 2)
         self.assertGreater(len({attachment.segment_id for attachment in attachments}), 1)
@@ -169,6 +193,24 @@ class QemuDnsEnvironmentTests(unittest.TestCase):
             for session, _ in ports:
                 self.assertTrue(session.policy.has_attachment(self.binding.instance_id, session.port.attachment))
         self.assertEqual(self.closed, [port.broker for port in reversed(self.ports)])
+
+    def test_complete_scope_and_invalid_scope_refuse_before_touching_brokers(self):
+        for scope in (None, "udp", True):
+            with self.subTest(scope=scope), self.assertRaises(QemuFrameStreamError), self.open_environment(scope=scope):
+                self.fail("Unsupported admission scope exposed sessions")
+        self.prove.assert_not_called()
+        self.activate.assert_not_called()
+        for port in self.ports:
+            self.assertEqual(port.broker.mock_calls, [])
+
+    def test_explicit_qualification_refuses_any_shaped_active_source_before_inspection(self):
+        self.binding = with_machine_world(self.binding, BROKEN, "slow-internet")
+        with self.assertRaises(QemuFrameStreamError), self.open_environment():
+            self.fail("An unsupported shaped source exposed sessions")
+        self.prove.assert_not_called()
+        self.activate.assert_not_called()
+        for port in self.ports:
+            self.assertEqual(port.broker.mock_calls, [])
 
     def test_refuses_missing_duplicate_stale_and_foreign_attachments_before_opening_any(self):
         foreign = candidate(environment("separate"), BROKEN, 23)

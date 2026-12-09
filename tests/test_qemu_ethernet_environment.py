@@ -17,19 +17,21 @@ from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.network_dns_port import DnsEthernetSession
 from chameleon.network_environment import validate_network_environment
 from chameleon.network_policy import NetworkPolicy
+from chameleon.qemu_dns_environment import _open_enrolled_qemu_frame_ports
 from chameleon.qemu_ethernet_environment import EthernetExchange, open_enrolled_qemu_ethernet_environment
 from chameleon.qemu_stream_network import QemuFrameStream, QemuFrameStreamError
 from test_network_dns_port import QUESTION, arp_request, checksum, frame_with_length, udp_query
 from test_network_environment import grant
 from test_network_peer_port import PAYLOAD, ROUTER_MACS, UDP_PORT
 from test_network_policy import BROKEN, FINANCE, GHOST, machine_settings, policy_fixture
-from test_qemu_dns_environment import NAMESPACE, candidate, receipt
+from test_qemu_dns_environment import NAMESPACE, UDP_SCOPE, candidate, receipt, without_shaping
 
 
 class QemuEthernetEnvironmentTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(socket, "AF_UNIX", getattr(socket, "AF_UNIX", 1), create=True))
         _, primary, self.independent = policy_fixture()
+        primary = without_shaping(primary)
         document = primary.plan.settings()
         document["allow"].append(grant(GHOST, FINANCE, "udp", UDP_PORT))
         self.binding = replace(primary, plan=validate_network_environment(document))
@@ -52,22 +54,33 @@ class QemuEthernetEnvironmentTests(unittest.TestCase):
         return replace(item, enrollment=replace(item.enrollment, port=port))
 
     @contextmanager
-    def open_scripted_ports(self, binding, candidates, *, namespace, budget, operator_authorized, duplex):
+    def open_scripted_ports(self, binding, candidates, *, namespace, budget, operator_authorized, duplex, scope):
         self.assertIs(binding, self.binding)
         self.assertEqual(candidates, self.candidates)
         self.assertIs(namespace, self.namespace)
         self.assertIs(budget, self.budget)
         self.assertIs(operator_authorized, True)
         self.assertIs(duplex, True)
+        self.assertEqual(scope, UDP_SCOPE)
         policy = NetworkPolicy((binding,))
         with ExitStack() as stack:
             streams = tuple(stack.enter_context(QemuFrameStream(item.broker, duplex=duplex)) for item in candidates)
             yield tuple((DnsEthernetSession(policy, item.enrollment.port, stream), observed)
                         for item, stream, observed in zip(candidates, streams, self.receipts, strict=True))
 
-    def open_environment(self):
+    def open_environment(self, *, scope=UDP_SCOPE):
+        scope_option = {} if scope is None else {"scope": scope}
         return open_enrolled_qemu_ethernet_environment(self.binding, self.candidates, namespace=self.namespace,
-                                                       budget=self.budget, operator_authorized=True)
+                                                       budget=self.budget, operator_authorized=True, **scope_option)
+
+    def test_complete_default_does_not_admit_any_port_of_unsupported_topology(self):
+        self.admit.side_effect = _open_enrolled_qemu_frame_ports
+        with patch("chameleon.qemu_dns_environment._inspect_enrolled_qemu_dns_port") as proof:
+            with self.assertRaises(QemuFrameStreamError), self.open_environment(scope=None):
+                self.fail("The default scope exposed a UDP-only runtime for this topology")
+        proof.assert_not_called()
+        for port in self.candidates:
+            self.assertEqual(port.broker.mock_calls, [])
 
     def port(self, machine):
         return self.by_machine[machine].enrollment.port
