@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""World configuration validation for the Blackout foundation."""
+"""Versioned world configuration validation and canonicalization."""
 
 import hashlib
 import json
@@ -10,6 +10,11 @@ from .config import ConfigurationError, read_json_object
 
 DEFAULT_TIMEOUT_SECONDS = 60
 MAX_TIMEOUT_SECONDS = 300
+MAX_LATENCY_MS = 2000
+MAX_LOSS_PERCENT = 100
+DEFAULT_LOSS_SEED = 1
+MAX_LOSS_SEED = 2**32 - 1
+WORLD_NAMES = ("blackout", "ghost-internet", "broken-internet", "slow-internet", "custom")
 
 
 @dataclass(frozen=True)
@@ -41,34 +46,103 @@ def _object(
     return value
 
 
+def _bounded_int(value: object, label: str, minimum: int, maximum: int) -> int:
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ConfigurationError(f"{label} must be an integer from {minimum} to {maximum}")
+    return value
+
+
+def _validate_dns(value: object) -> dict[str, object]:
+    dns = _object(value, "network.dns", {"mode"}, frozenset({"response"}))
+    if dns["mode"] == "disabled":
+        if "response" in dns:
+            raise ConfigurationError("network.dns.response requires simulated DNS")
+    elif dns["mode"] == "simulated":
+        if dns.get("response") not in ("address", "nxdomain"):
+            raise ConfigurationError("Simulated DNS requires network.dns.response to be address or nxdomain")
+    else:
+        raise ConfigurationError("network.dns.mode must be disabled or simulated")
+    return dns
+
+
+def _validate_http(value: object) -> dict[str, object]:
+    http = _object(value, "network.http", {"enabled"}, frozenset({"status_code"}))
+    if http["enabled"] is True:
+        status = http.get("status_code")
+        if type(status) is not int or status not in (200, 503):
+            raise ConfigurationError("Enabled HTTP requires network.http.status_code to be 200 or 503")
+    elif http["enabled"] is False:
+        if "status_code" in http:
+            raise ConfigurationError("network.http.status_code requires enabled HTTP")
+    else:
+        raise ConfigurationError("network.http.enabled must be a boolean")
+    return http
+
+
+def _validate_network(value: object, name: str) -> dict[str, object]:
+    # Blackout's v1 canonical representation predates shaping controls.
+    shaping_fields = frozenset({"latency_ms", "packet_loss_percent", "loss_seed"})
+    network = _object(
+        value, "network", {"external_access", "dns", "http"}, shaping_fields if name != "blackout" else frozenset()
+    )
+    if network["external_access"] is not False:
+        raise ConfigurationError("Worlds require network.external_access=false")
+    dns = _validate_dns(network["dns"])
+    http = _validate_http(network["http"])
+    resolved: dict[str, object] = {"external_access": False, "dns": dns, "http": http}
+    if name == "blackout":
+        if dns["mode"] != "disabled" or http["enabled"] is not False:
+            raise ConfigurationError("Blackout requires disabled DNS and HTTP simulation")
+        return resolved
+
+    latency = _bounded_int(network.get("latency_ms", 0), "network.latency_ms", 0, MAX_LATENCY_MS)
+    loss = _bounded_int(network.get("packet_loss_percent", 0), "network.packet_loss_percent", 0, MAX_LOSS_PERCENT)
+    resolved.update(latency_ms=latency, packet_loss_percent=loss)
+    if loss:
+        resolved["loss_seed"] = _bounded_int(
+            network.get("loss_seed", DEFAULT_LOSS_SEED), "network.loss_seed", 1, MAX_LOSS_SEED
+        )
+    elif "loss_seed" in network:
+        raise ConfigurationError("network.loss_seed requires nonzero packet loss")
+
+    if name == "custom":
+        if dns["mode"] == "disabled" and http["enabled"] is False:
+            raise ConfigurationError("Custom requires at least one simulated service")
+        return resolved
+
+    dns_response, http_status = ("nxdomain", 503) if name == "broken-internet" else ("address", 200)
+    if dns.get("response") != dns_response or http.get("status_code") != http_status:
+        raise ConfigurationError(f"{name} requires simulated DNS {dns_response} and HTTP {http_status}")
+    if name == "slow-internet":
+        if not (latency or loss):
+            raise ConfigurationError("slow-internet requires nonzero latency or packet loss")
+    elif latency or loss:
+        raise ConfigurationError(f"{name} requires zero latency and packet loss")
+    return resolved
+
+
 def validate_world(value: object) -> WorldPlan:
     root = _object(value, "world", {"name", "version", "network", "experiment"})
     if type(root["version"]) is not int or root["version"] != 1:
         raise ConfigurationError("Only world schema version 1 is supported")
-    if root["name"] != "blackout":
-        raise ConfigurationError("Only the Blackout world is supported in this foundation")
-
-    network = _object(root["network"], "network", {"external_access", "dns", "http"})
-    dns = _object(network["dns"], "network.dns", {"mode"})
-    http = _object(network["http"], "network.http", {"enabled"})
-    if network["external_access"] is not False:
-        raise ConfigurationError("Blackout requires network.external_access=false")
-    if dns["mode"] != "disabled" or http["enabled"] is not False:
-        raise ConfigurationError("Blackout requires disabled DNS and HTTP simulation")
+    name = root["name"]
+    if type(name) is not str or name not in WORLD_NAMES:
+        raise ConfigurationError(f"world.name must be one of {', '.join(WORLD_NAMES)}")
+    network = _validate_network(root["network"], name)
 
     experiment = _object(
         root["experiment"], "experiment", {"restore_snapshot"}, frozenset({"timeout_seconds"})
     )
     if experiment["restore_snapshot"] is not True:
-        raise ConfigurationError("Blackout requires experiment.restore_snapshot=true")
-    timeout = experiment.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
-    if type(timeout) is not int or not 1 <= timeout <= MAX_TIMEOUT_SECONDS:
-        raise ConfigurationError(f"experiment.timeout_seconds must be an integer from 1 to {MAX_TIMEOUT_SECONDS}")
+        raise ConfigurationError("Worlds require experiment.restore_snapshot=true")
+    timeout = _bounded_int(
+        experiment.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS), "experiment.timeout_seconds", 1, MAX_TIMEOUT_SECONDS
+    )
 
     resolved = {
-        "name": "blackout",
+        "name": name,
         "version": 1,
-        "network": {"external_access": False, "dns": {"mode": "disabled"}, "http": {"enabled": False}},
+        "network": network,
         "experiment": {"timeout_seconds": timeout, "restore_snapshot": True},
     }
     return WorldPlan(json.dumps(resolved, sort_keys=True, separators=(",", ":")).encode("utf-8"), timeout)

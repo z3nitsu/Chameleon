@@ -1,0 +1,16 @@
+{
+  "name": "slow-internet",
+  "version": 1,
+  "network": {
+    "external_access": false,
+    "dns": { "mode": "simulated", "response": "address" },
+    "http": { "enabled": true, "status_code": 200 },
+    "latency_ms": 150,
+    "packet_loss_percent": 5,
+    "loss_seed": 1
+  },
+  "experiment": {
+    "timeout_seconds": 60,
+    "restore_snapshot": true
+  }
+}

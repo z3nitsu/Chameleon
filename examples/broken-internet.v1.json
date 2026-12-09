@@ -1,0 +1,13 @@
+{
+  "name": "broken-internet",
+  "version": 1,
+  "network": {
+    "external_access": false,
+    "dns": { "mode": "simulated", "response": "nxdomain" },
+    "http": { "enabled": true, "status_code": 503 }
+  },
+  "experiment": {
+    "timeout_seconds": 60,
+    "restore_snapshot": true
+  }
+}

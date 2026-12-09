@@ -1,0 +1,13 @@
+{
+  "name": "ghost-internet",
+  "version": 1,
+  "network": {
+    "external_access": false,
+    "dns": { "mode": "simulated", "response": "address" },
+    "http": { "enabled": true, "status_code": 200 }
+  },
+  "experiment": {
+    "timeout_seconds": 60,
+    "restore_snapshot": true
+  }
+}

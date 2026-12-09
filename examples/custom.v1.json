@@ -1,0 +1,14 @@
+{
+  "name": "custom",
+  "version": 1,
+  "network": {
+    "external_access": false,
+    "dns": { "mode": "disabled" },
+    "http": { "enabled": true, "status_code": 503 },
+    "latency_ms": 100
+  },
+  "experiment": {
+    "timeout_seconds": 60,
+    "restore_snapshot": true
+  }
+}
