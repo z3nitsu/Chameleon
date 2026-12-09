@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Load real enrollment-shaped sidecars without contacting a provider."""
+
+from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import asdict, replace
+from hashlib import sha256
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from chameleon import paired_lab_config as config, paired_state, smoke_cli
+from chameleon.config import ConfigurationError
+from chameleon.evidence_manifest import canonical_json
+from chameleon.simulator_boot import enroll_simulator_boot
+from chameleon.simulator_peer_enrollment import enroll_simulator_peer
+from chameleon.worlds import load_world
+from test_network_smoke_store import EXAMPLES
+import test_paired_idle_preflight as idle_fixture
+
+
+class PairedLabConfigTests(unittest.TestCase):
+    def setUp(self):
+        fixture = idle_fixture.PairedIdlePreflightTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        self.lab = fixture.lab
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.reads = []
+        self._populate()
+
+    def _write(self, name, raw):
+        path = self.root / name
+        path.write_bytes(raw)
+        path.chmod(0o600)
+
+    def _json(self, name, value):
+        self._write(name, canonical_json(value) + b"\n")
+
+    def _populate(self, lab=None, *, native=False):
+        self.prefix = self.root.as_posix() if native else "/private/chameleon-pair"
+        lab = self.lab if lab is None else lab
+        a, s = lab.analysis, lab.simulator
+        roles = {}
+        for name, role in (("analysis", a), ("simulator", s)):
+            self._write(f"{name}.xml", role.baseline_xml)
+            self._json(f"{name}-image.json", asdict(role.image))
+            roles[name] = {
+                "lab_id": role.lab_id, "binding": asdict(role.binding), "storage": asdict(role.storage),
+                "baseline_xml": f"{self.prefix}/{name}.xml", "boot": asdict(role.boot), "qemu_uid": role.qemu.uid,
+                "image_receipt": f"{self.prefix}/{name}-image.json",
+            }
+        self._write("simulator-boot.json", s.simulator_boot.canonical_json)
+        roles["simulator"]["boot_enrollment"] = f"{self.prefix}/simulator-boot.json"
+        view = asdict(lab.view)
+        del view["namespace"]
+        self.document = {
+            "schema_version": 1, "lab_id": lab.lab_id, "deployment_sha256": a.deployment_sha256,
+            "topology": asdict(a.topology), "sysfs_view": view, "logging": asdict(a.log), **roles,
+        }
+        self._json("pair.json", self.document)
+
+    def _read(self, path, *, limit, label):
+        location = path.as_posix()
+        self.reads.append((location, limit, label))
+        names = {"pair.json", "analysis.xml", "simulator.xml", "analysis-image.json", "simulator-image.json", "simulator-boot.json"}
+        self.assertIn(location, {f"{self.prefix}/{name}" for name in names})
+        raw = (self.root / path.name).read_bytes()
+        if not 0 < len(raw) <= limit:
+            raise ConfigurationError("Fixture file is outside the protected read bound")
+        return raw
+
+    def _load(self, *, native=False):
+        with ExitStack() as stack:
+            for module, name in (
+                (subprocess, "Popen"), (sqlite3, "connect"),
+                (paired_state, "register_paired_state"), (smoke_cli, "_prepare_state"),
+            ):
+                stack.enter_context(patch.object(module, name, side_effect=AssertionError(f"Unexpected {name} operation")))
+            if not native:
+                stack.enter_context(patch.object(config, "_require_linux"))
+                stack.enter_context(patch.object(config, "_read_operator_file", side_effect=self._read))
+            return config.load_paired_lab(Path(f"{self.prefix}/pair.json"))
+
+    def test_versioned_round_trip_loads_only_enrollment_artifacts(self):
+        loaded = self._load()
+        self.assertEqual(loaded, self.lab)
+        self.assertEqual(loaded.sha256, self.lab.sha256)
+        self.assertEqual(loaded.provenance, self.lab.provenance)
+        self.assertEqual(loaded.enrollment, self.lab.enrollment)
+        self.assertCountEqual([Path(location).name for location, _, _ in self.reads], [
+            "pair.json", "analysis.xml", "simulator.xml", "analysis-image.json", "simulator-image.json", "simulator-boot.json",
+        ])
+        self.assertTrue(all(limit > 0 and label for _, limit, label in self.reads))
+        self.assertEqual({item.name for item in self.root.iterdir()}, {
+            "pair.json", "analysis.xml", "simulator.xml", "analysis-image.json", "simulator-image.json", "simulator-boot.json",
+        })
+
+    def test_loads_a_differently_enrolled_connected_world_with_its_own_receipt(self):
+        world = load_world(EXAMPLES / "broken-internet.v1.json")
+        old = self.lab.simulator
+        boot = enroll_simulator_boot(world, old.simulator_boot.pins)
+        peer = enroll_simulator_peer(boot, old.topology.link)
+        archive_digest = sha256(boot.canonical_json + peer.canonical_json).hexdigest()
+        image = replace(old.image, enrollment_sha256=boot.sha256, peer_enrollment_sha256=peer.sha256, archive_sha256=archive_digest)
+        paths = replace(old.boot, initrd=replace(old.boot.initrd, sha256=archive_digest))
+        simulator = replace(old, simulator_boot=boot, peer_enrollment=peer, image=image, boot=paths)
+        expected = replace(self.lab, simulator=simulator, analysis=replace(self.lab.analysis, peer_boot=paths))
+        self._populate(expected)
+        self.assertEqual(self._load(), expected)
+        self.assertEqual(self._load().world, world)
+        self.assertNotEqual(expected.sha256, self.lab.sha256)
+
+    def test_rejects_malformed_unknown_and_duplicate_fields(self):
+        original = (self.root / "pair.json").read_bytes()
+        for raw in (b"[1]\n", b"{incomplete\n", original[:-2] + b',"lab_id":"again"}\n'):
+            with self.subTest(raw=raw[:14]), self.assertRaises(ConfigurationError):
+                self._write("pair.json", raw)
+                self._load()
+        for fields in ((), ("analysis",), ("topology", "link", "simulator"), ("logging",)):
+            document = deepcopy(self.document)
+            target = document
+            for name in fields:
+                target = target[name]
+            target["unexpected"] = 1
+            with self.subTest(fields=fields), self.assertRaises(ConfigurationError):
+                self._json("pair.json", document)
+                self._load()
+        for version in (True, 2, "1"):
+            with self.subTest(version=version), self.assertRaises(ConfigurationError):
+                self._json("pair.json", self.document | {"schema_version": version})
+                self._load()
+        self._json("pair.json", self.document)
+        receipt = (self.root / "analysis-image.json").read_bytes()
+        self._write("analysis-image.json", receipt[:-2] + b',"mode":"paired"}\n')
+        with self.assertRaises(ConfigurationError):
+            self._load()
+
+    def test_rejects_receipt_link_and_boot_archive_drift(self):
+        document = deepcopy(self.document)
+        document["topology"]["link"]["analysis"]["mac_address"] = "02:00:00:00:77:91"
+        with self.assertRaises(ConfigurationError):
+            self._json("pair.json", document)
+            self._load()
+        for role in ("analysis", "simulator"):
+            with self.subTest(role=role):
+                document = deepcopy(self.document)
+                document[role]["boot"]["initrd"]["sha256"] = "9" * 64
+                self._json("pair.json", document)
+                with self.assertRaises(ConfigurationError):
+                    self._load()
+        self._json("pair.json", self.document)
+        altered = asdict(self.lab.analysis.image) | {"fixture_sha256": "8" * 64}
+        self._json("analysis-image.json", altered)
+        with self.assertRaises(ConfigurationError):
+            self._load()
+
+    def test_rejects_swapped_world_noncanonical_boot_record_and_baseline_drift(self):
+        original_boot = self.lab.simulator.simulator_boot
+        broken = enroll_simulator_boot(load_world(EXAMPLES / "broken-internet.v1.json"), original_boot.pins)
+        for boot in (broken.canonical_json, original_boot.canonical_json + b"\n"):
+            with self.subTest(sha256=sha256(boot).hexdigest()), self.assertRaises(ConfigurationError):
+                self._write("simulator-boot.json", boot)
+                self._load()
+        self._write("simulator-boot.json", original_boot.canonical_json)
+        self._write("simulator.xml", self.lab.simulator.baseline_xml + b"\n")
+        with self.assertRaises(ConfigurationError):
+            self._load()
+
+    def test_rejects_noncanonical_sidecar_and_boot_pin_paths(self):
+        for role, key, path in (
+            ("analysis", "baseline_xml", "analysis.xml"),
+            ("analysis", "image_receipt", f"{self.prefix}/../analysis-image.json"),
+            ("simulator", "boot_enrollment", f"{self.prefix}//simulator-boot.json"),
+            ("simulator", "image_receipt", "C:\\other\\receipt.json"),
+        ):
+            with self.subTest(role=role, key=key), self.assertRaises(ConfigurationError):
+                document = deepcopy(self.document)
+                document[role][key] = path
+                self._json("pair.json", document)
+                self._load()
+        document = deepcopy(self.document)
+        document["analysis"]["boot"]["kernel"]["path"] = f"{self.lab.analysis.boot.directory}/./vmlinuz"
+        self._json("pair.json", document)
+        with self.assertRaises(ConfigurationError):
+            self._load()
+
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux protected file inspection")
+    def test_native_loader_refuses_unprotected_sidecar_and_symlink(self):
+        self._populate(native=True)
+        self.assertEqual(self._load(native=True), self.lab)
+        baseline = self.root / "simulator.xml"
+        baseline.chmod(0o620)
+        with self.assertRaisesRegex(ConfigurationError, "protected regular file"):
+            self._load(native=True)
+        baseline.chmod(0o600)
+        receipt = self.root / "analysis-image.json"
+        original = receipt.with_suffix(".original")
+        receipt.rename(original)
+        receipt.symlink_to(original.name)
+        with self.assertRaisesRegex(ConfigurationError, "protected regular file"):
+            self._load(native=True)

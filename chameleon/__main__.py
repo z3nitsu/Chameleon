@@ -30,6 +30,11 @@ def main(argv: list[str] | None = None) -> int:
     preflight_mode.add_argument("--paused", action="store_true", help="Inspect an already-paused Blackout domain")
     preflight_mode.add_argument("--storage-policy", type=Path, help="Also verify the enrolled offline QCOW2 file")
 
+    paired = commands.add_parser("paired", help="Inspect a dedicated connected lab")
+    paired_actions = paired.add_subparsers(dest="action", required=True)
+    paired_preflight = paired_actions.add_parser("preflight", help="Verify the enrolled provider, link and idle domains")
+    paired_preflight.add_argument("--lab", required=True, type=Path, help="Private paired operator enrollment JSON")
+
     blackout = commands.add_parser("blackout", help="Run or recover the fixed Blackout smoke on an enrolled lab")
     blackout_actions = blackout.add_subparsers(dest="action", required=True)
     for action, description in (
@@ -107,6 +112,10 @@ def main(argv: list[str] | None = None) -> int:
                 output = {"ok": True, "world_sha256": plan.sha256, "world": plan.settings()}
         elif args.command == "preflight":
             output = _check_lab(args.binding, paused=args.paused, storage_policy=args.storage_policy)
+        elif args.command == "paired":
+            from .paired_cli import run_paired_preflight
+
+            output = run_paired_preflight(args.lab)
         elif args.command == "evidence":
             output = _check_evidence(args.root, args.experiment_id, args.action, getattr(args, "event_id", None))
         elif args.command == "compare":
