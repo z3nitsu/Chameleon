@@ -3,13 +3,14 @@
 
 from dataclasses import replace
 from hashlib import sha256
+from struct import pack
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from chameleon.config import decode_json_object
 from chameleon.evidence_manifest import canonical_json
-from chameleon.events import EventType, RawReference
+from chameleon.events import Event, EventType, RawReference
 from chameleon.link_topology import NetworkNamespaceIdentity
 from chameleon.network_smoke_enrollment import AnalysisPeerEnrollment
 from chameleon.packet_capture_pcap import (
@@ -17,12 +18,14 @@ from chameleon.packet_capture_pcap import (
 )
 from chameleon.packet_socket_observation import PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity
 from chameleon.paired_dns_capture_evidence import (
-    MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES, PairedDnsCaptureEvidence, PairedDnsCaptureEvidenceError,
+    MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES, PAIRED_TRANSPORT_PCAP_COLLECTOR, PairedDnsCaptureEvidence, PairedDnsCaptureEvidenceError,
     decode_paired_dns_capture_evidence,
 )
-from chameleon.pcap import PcapIssue, PcapStatus
+from chameleon.pcap import PCAP_COLLECTOR, PcapIssue, PcapStatus
+from chameleon.simulation import HTTP_PORT
 from chameleon.simulator_peer_enrollment import SimulatorPeerEnrollment
-from test_pcap import A_RECORD, dns, frame
+from chameleon.tcp_control_observation import normalize_tcp_control_pcap
+from test_pcap import A_RECORD, CLIENT, CLIENT_PORT, SERVER, dns, frame
 
 
 RUN = "a" * 32
@@ -32,6 +35,10 @@ SOCKET = PacketSocketIdentity(ifindex=18, inode=1234567, uid=1000)
 BEFORE = PacketSocketExclusivity(NAMESPACE, 100, 110, SOCKET)
 AFTER = PacketSocketExclusivity(NAMESPACE, 200, 210, SOCKET)
 CLOSED = PacketSocketAbsence(NAMESPACE, 210, 220)
+ANALYSIS = AnalysisPeerEnrollment("02:00:00:00:00:11", "e" * 64)
+SIMULATOR = SimulatorPeerEnrollment("02:00:00:00:00:22", "e" * 64, "f" * 64)
+ANALYSIS_MAC = bytes.fromhex("020000000011")
+SIMULATOR_MAC = bytes.fromhex("020000000022")
 
 
 def capture(*packets: bytes) -> PacketCapturePcap:
@@ -47,6 +54,18 @@ def envelope(encoder: PacketCapturePcap, **overrides) -> PairedDnsCaptureEvidenc
         "run_id": RUN, "before": BEFORE, "after": AFTER, "closed": CLOSED, "pcap": encoder.to_bytes(),
         "packet_records": encoder.record_count, "kernel_packets": received, "kernel_drops": 0, "limit": encoder.limit,
     } | overrides))
+
+
+def tcp_control(
+    flags: int, sequence: int, acknowledgment: int = 0, *, reply: bool = False,
+    service_port: int = HTTP_PORT, payload: bytes = b"",
+) -> bytes:
+    source, destination = (SERVER, CLIENT) if reply else (CLIENT, SERVER)
+    macs = ANALYSIS_MAC + SIMULATOR_MAC if reply else SIMULATOR_MAC + ANALYSIS_MAC
+    sport, dport = (service_port, CLIENT_PORT) if reply else (CLIENT_PORT, service_port)
+    tcp = pack("!HHIIBBHHH", sport, dport, sequence, acknowledgment, 0x50, flags, 4096, 0, 0) + payload
+    ip = pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), 1, 0x4000, 64, 6, 0, source, destination)
+    return macs + b"\x08\x00" + ip + tcp
 
 
 class PairedDnsCaptureEvidenceTests(unittest.TestCase):
@@ -89,6 +108,7 @@ class PairedDnsCaptureEvidenceTests(unittest.TestCase):
             packet_records=2, kernel_packets=4, kernel_drops=1, limit=None,
         )
         self.assertEqual(PairedDnsCaptureEvidence.from_capture(result), self.evidence)
+        self.assertEqual(PairedDnsCaptureEvidence.from_capture(result, include_tcp=True), replace(self.evidence, include_tcp=True))
 
     def test_peer_frame_check_rejects_foreign_ethernet_that_decodes_as_dns(self):
         analysis = AnalysisPeerEnrollment("02:00:00:00:00:11", "e" * 64)
@@ -103,6 +123,85 @@ class PairedDnsCaptureEvidenceTests(unittest.TestCase):
         self.assertEqual(len(foreign.normalize(artifact_id=ARTIFACT).events), 2)
         with self.assertRaisesRegex(PairedDnsCaptureEvidenceError, "outside the enrolled guest pair"):
             foreign.require_peer_frames(analysis, simulator)
+
+    def test_combined_metadata_adds_only_version_and_scope_to_the_exact_v1_profile(self):
+        old = decode_json_object(self.metadata)
+        self.assertEqual(old["schema_version"], 1)
+        self.assertNotIn("protocol_scope", old)
+        combined = replace(self.evidence, include_tcp=True)
+        current = old | {"schema_version": 2, "protocol_scope": ["udp-dns", "tcp-http-control"]}
+        self.assertEqual(combined.metadata_bytes, canonical_json(current) + b"\n")
+        self.assertEqual(self.decode(combined.metadata_bytes), combined)
+        self.assertEqual(combined.pcap_sha256, self.evidence.pcap_sha256)
+        self.assertEqual(self.evidence.transport_events(artifact_id=ARTIFACT), self.evidence.normalize(artifact_id=ARTIFACT).events)
+        self.assertTrue(all(event.collector == PCAP_COLLECTOR for event in self.evidence.transport_events(artifact_id=ARTIFACT)))
+        empty = envelope(capture(), include_tcp=True)
+        self.assertEqual(empty.transport_events(artifact_id=ARTIFACT), ())
+        self.assertEqual(decode_json_object(empty.metadata_bytes)["capture_completeness"], "unknown")
+        for invalid in (
+            old | {"protocol_scope": current["protocol_scope"]}, old | {"schema_version": 2},
+            current | {"protocol_scope": ["tcp-http-control", "udp-dns"]},
+            current | {"protocol_scope": ["udp-dns", "tcp-dns"]}, current | {"include_tcp": True},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(PairedDnsCaptureEvidenceError):
+                self.decode(canonical_json(invalid) + b"\n")
+        with self.assertRaisesRegex(PairedDnsCaptureEvidenceError, "Boolean selection"):
+            replace(self.evidence, include_tcp=1)
+
+    def test_combined_frames_still_require_exact_peer_macs_and_payload_free_tcp_http_port(self):
+        syn = tcp_control(0x02, 10)
+        query = SIMULATOR_MAC + ANALYSIS_MAC + self.query[12:]
+        combined = envelope(capture(query, syn), include_tcp=True)
+        combined.require_peer_frames(ANALYSIS, SIMULATOR)
+        with self.assertRaisesRegex(PairedDnsCaptureEvidenceError, "outside the enrolled guest pair"):
+            replace(combined, include_tcp=False).require_peer_frames(ANALYSIS, SIMULATOR)
+        for frame_bytes in (
+            syn[:6] + bytes.fromhex("020000000035") + syn[12:],
+            tcp_control(0x02, 10, service_port=53), tcp_control(0x02, 10, service_port=80),
+            tcp_control(0x02, 10, payload=b"fixture payload"),
+        ):
+            with self.subTest(frame=frame_bytes), self.assertRaisesRegex(PairedDnsCaptureEvidenceError, "protocol scope"):
+                envelope(capture(query, frame_bytes), include_tcp=True).require_peer_frames(ANALYSIS, SIMULATOR)
+        with self.assertRaisesRegex(PairedDnsCaptureEvidenceError, "original guest enrollments"):
+            envelope(capture(), include_tcp=True).require_peer_frames(ANALYSIS, replace(SIMULATOR, link_policy_sha256="d" * 64))
+
+    def test_combined_order_uses_raw_record_offsets_and_preserves_protocol_ids_and_references(self):
+        combined = envelope(capture(
+            SIMULATOR_MAC + ANALYSIS_MAC + self.query[12:], tcp_control(0x02, 10), tcp_control(0x12, 30, 11, reply=True),
+            ANALYSIS_MAC + SIMULATOR_MAC + self.reply[12:], tcp_control(0x10, 11, 31),
+        ), include_tcp=True)
+        combined.require_peer_frames(ANALYSIS, SIMULATOR)
+        reopened = self.decode(combined.metadata_bytes, combined.pcap)
+        dns = reopened.normalize(artifact_id=ARTIFACT)
+        tcp = normalize_tcp_control_pcap(reopened.pcap, experiment_id=RUN, artifact_id=ARTIFACT)
+        events = reopened.transport_events(artifact_id=ARTIFACT)
+        self.assertEqual([event.event_id for event in events], ["pcap-1", "pcap-tcp-2", "pcap-4", "pcap-tcp-5"])
+        self.assertEqual([event.event_type for event in events], [
+            EventType.DNS_QUERY, EventType.CONNECTION_ATTEMPT, EventType.DNS_RESPONSE, EventType.CONNECTION_OUTCOME,
+        ])
+        self.assertEqual([event.source_sequence for event in events], [1, 2, 3, 4])
+        self.assertEqual([event.raw_ref for event in events], [
+            dns.events[0].raw_ref, tcp.events[0].raw_ref, dns.events[1].raw_ref, tcp.events[1].raw_ref,
+        ])
+        self.assertTrue(all(event.collector == PAIRED_TRANSPORT_PCAP_COLLECTOR for event in events))
+        self.assertEqual(events[-1].payload.attempt_event_id, events[1].event_id)
+        self.assertEqual((dns.health.capture_completeness, tcp.health.capture_completeness), ("unknown", "unknown"))
+
+    def test_combined_refuses_decoder_record_and_locator_disagreement(self):
+        combined = envelope(capture(tcp_control(0x02, 10)), include_tcp=True)
+        tcp = normalize_tcp_control_pcap(combined.pcap, experiment_id=RUN, artifact_id=ARTIFACT)
+        first = tcp.events[0]
+        for broken in (
+            replace(tcp, health=replace(tcp.health, packet_records=0)),
+            replace(tcp, events=(Event.from_mapping(first.to_dict() | {"source_sequence": 2}),)),
+            replace(tcp, events=(Event.from_mapping(first.to_dict() | {"raw_ref": dict(first.raw_ref.to_dict(), offset=25)}),)),
+        ):
+            with (
+                self.subTest(broken=broken),
+                patch("chameleon.paired_dns_capture_evidence.normalize_tcp_control_pcap", return_value=broken),
+                self.assertRaises(PairedDnsCaptureEvidenceError),
+            ):
+                combined.transport_events(artifact_id=ARTIFACT)
 
     def test_empty_dropped_and_unmatched_observations_keep_unknown_completeness(self):
         empty = envelope(capture(), kernel_packets=2, kernel_drops=2)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Portable evidence from one completed, attributed paired DNS socket sample."""
+"""Portable evidence from one completed, attributed paired packet socket sample."""
 
 from __future__ import annotations
 
@@ -9,19 +9,22 @@ from typing import Protocol
 
 from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import EvidenceError, canonical_json, experiment_id
-from .events import MAX_COUNTER
+from .events import MAX_COUNTER, Event
 from .link_topology import LinkTopologyError, NetworkNamespaceIdentity
 from .network_smoke_enrollment import AnalysisPeerEnrollment
 from .packet_capture_pcap import (
-    MAX_MANAGED_PCAP_BYTES, MAX_MANAGED_PCAP_RECORDS, PCAP_SNAPLEN, _ETHERNET_HEADER_BYTES,
-    _FILE_HEADER, _NANOSECONDS_PER_SECOND, _RECORD_HEADER,
+    MAX_MANAGED_PCAP_BYTES, MAX_MANAGED_PCAP_RECORDS, PCAP_SNAPLEN, PacketCapturePcapError, _RECORD_HEADER,
+    iter_managed_pcap,
 )
 from .packet_socket_observation import PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity, _MAX_OBSERVATION_NS
 from .paired_dns_filter import matches_enrolled_dns_frame
 from .pcap import PcapError, PcapIssue, PcapResult, PcapStatus, normalize_pcap
 from .simulator_peer_enrollment import SimulatorPeerEnrollment
+from .tcp_control_observation import TCP_CONTROL_COLLECTOR as PAIRED_TRANSPORT_PCAP_COLLECTOR
+from .tcp_control_observation import normalize_tcp_control_pcap
 
 MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES = 2048
+_COMBINED_PROTOCOL_SCOPE = ("udp-dns", "tcp-http-control")
 _U32_MAX = 2**32 - 1
 _LIMITS = {"pcap_bytes": MAX_MANAGED_PCAP_BYTES, "packet_records": MAX_MANAGED_PCAP_RECORDS, "frame_bytes": PCAP_SNAPLEN}
 _LIMIT_REASONS = (PcapIssue.RECORD_LIMIT, PcapIssue.CAPTURE_LIMIT)
@@ -103,21 +106,11 @@ def _check_brackets(before: PacketSocketExclusivity, after: PacketSocketExclusiv
 
 
 def _check_pcap(pcap: bytes, packet_records: int) -> None:
-    if type(pcap) is not bytes or len(pcap) > MAX_MANAGED_PCAP_BYTES or not pcap.startswith(_FILE_HEADER):
-        raise PairedDnsCaptureEvidenceError("Paired DNS capture requires the bounded managed Ethernet PCAP format")
-    offset = len(_FILE_HEADER)
-    for _ in range(packet_records):
-        if len(pcap) - offset < _RECORD_HEADER.size:
-            raise PairedDnsCaptureEvidenceError("The managed PCAP ended before the declared packet records")
-        _, fraction, captured, wire_bytes = _RECORD_HEADER.unpack_from(pcap, offset)
-        offset += _RECORD_HEADER.size
-        if (
-            fraction >= _NANOSECONDS_PER_SECOND or captured != wire_bytes
-            or not _ETHERNET_HEADER_BYTES <= captured <= PCAP_SNAPLEN or captured > len(pcap) - offset
-        ):
-            raise PairedDnsCaptureEvidenceError("The managed PCAP contains a malformed or incomplete packet record")
-        offset += captured
-    if offset != len(pcap):
+    try:
+        actual = sum(1 for _ in iter_managed_pcap(pcap))
+    except PacketCapturePcapError as exc:
+        raise PairedDnsCaptureEvidenceError(str(exc)) from exc
+    if actual != packet_records:
         raise PairedDnsCaptureEvidenceError("The managed PCAP extent differs from its declared packet count")
 
 
@@ -138,10 +131,13 @@ class PairedDnsCaptureEvidence:
     kernel_packets: int
     kernel_drops: int
     limit: PcapIssue | None
+    include_tcp: bool = False
     pcap_sha256: str = field(init=False)
 
     def __post_init__(self) -> None:
         _require_run_id(self.run_id)
+        if type(self.include_tcp) is not bool:
+            raise PairedDnsCaptureEvidenceError("Paired TCP control capture requires an explicit Boolean selection")
         _check_brackets(self.before, self.after, self.closed)
         if (
             not _bounded_integer(self.packet_records, MAX_MANAGED_PCAP_RECORDS)
@@ -163,40 +159,49 @@ class PairedDnsCaptureEvidence:
         object.__setattr__(self, "pcap_sha256", sha256(self.pcap).hexdigest())
 
     @classmethod
-    def from_capture(cls, result: _CaptureResult) -> PairedDnsCaptureEvidence:
+    def from_capture(cls, result: _CaptureResult, *, include_tcp: bool = False) -> PairedDnsCaptureEvidence:
         """Validate a transport's completed capture without using a native backend."""
         return cls(
             run_id=result.run_id, before=result.before, after=result.after, closed=result.closed, pcap=result.pcap,
             packet_records=result.packet_records, kernel_packets=result.kernel_packets, kernel_drops=result.kernel_drops,
-            limit=result.limit,
+            limit=result.limit, include_tcp=include_tcp,
         )
 
     @property
     def metadata_bytes(self) -> bytes:
-        """Serialize canonical version 1 metadata, excluding the separate raw PCAP."""
+        """Serialize canonical metadata, excluding the separate raw PCAP."""
         brackets = {name: {"before_ns": sample.before_ns, "after_ns": sample.after_ns} for name, sample in (
             ("before", self.before), ("after", self.after), ("closed", self.closed),
         )}
-        return canonical_json({
+        metadata = {
             "schema_version": 1, "run_id": self.run_id, "namespace": asdict(self.before.namespace),
             "socket": asdict(self.before.identity), **brackets, "pcap_sha256": self.pcap_sha256, "pcap_bytes": len(self.pcap),
             "packet_records": self.packet_records, "kernel_packets": self.kernel_packets, "kernel_drops": self.kernel_drops,
             "limit": None if self.limit is None else self.limit.value, "limits": _LIMITS, "capture_completeness": "unknown",
-        }) + b"\n"
+        }
+        if self.include_tcp:
+            metadata.update(schema_version=2, protocol_scope=list(_COMBINED_PROTOCOL_SCOPE))
+        return canonical_json(metadata) + b"\n"
 
     def require_peer_frames(self, analysis: AnalysisPeerEnrollment, simulator: SimulatorPeerEnrollment) -> None:
         """Verify every raw frame against the enrolled paired endpoints."""
-        offset = len(_FILE_HEADER)
-        for _ in range(self.packet_records):
-            _, _, frame_bytes, _ = _RECORD_HEADER.unpack_from(self.pcap, offset)
-            start = offset + _RECORD_HEADER.size
-            offset = start + frame_bytes
-            try:
-                accepted = matches_enrolled_dns_frame(analysis, simulator, self.pcap[start:offset])
-            except LinkTopologyError as exc:
-                raise PairedDnsCaptureEvidenceError("Paired DNS capture requires the original guest enrollments") from exc
-            if not accepted:
-                raise PairedDnsCaptureEvidenceError("A retained DNS packet is outside the enrolled guest pair")
+        if self.include_tcp and (
+            type(analysis) is not AnalysisPeerEnrollment or type(simulator) is not SimulatorPeerEnrollment
+            or analysis.link_policy_sha256 != simulator.link_policy_sha256 or analysis.analysis_mac == simulator.simulator_mac
+        ):
+            raise PairedDnsCaptureEvidenceError("Paired transport capture requires the original guest enrollments")
+        options = {"include_tcp": True} if self.include_tcp else {}
+        try:
+            for record in iter_managed_pcap(self.pcap):
+                if not matches_enrolled_dns_frame(analysis, simulator, record.frame, **options):
+                    if self.include_tcp:
+                        raise PairedDnsCaptureEvidenceError("A retained packet is outside the enrolled guest pair or protocol scope")
+                    raise PairedDnsCaptureEvidenceError("A retained DNS packet is outside the enrolled guest pair")
+        except LinkTopologyError as exc:
+            profile = "Paired transport capture" if self.include_tcp else "Paired DNS capture"
+            raise PairedDnsCaptureEvidenceError(f"{profile} requires the original guest enrollments") from exc
+        except PacketCapturePcapError as exc:
+            raise PairedDnsCaptureEvidenceError(str(exc)) from exc
 
     def normalize(self, *, artifact_id: str, source_sequence_start: int = 1) -> PcapResult:
         """Decode eligible DNS events and verify the parser saw every PCAP record."""
@@ -214,6 +219,39 @@ class PairedDnsCaptureEvidence:
             raise PairedDnsCaptureEvidenceError("The DNS PCAP decoder disagrees with the managed capture envelope")
         return result
 
+    def transport_events(self, *, artifact_id: str) -> tuple[Event, ...]:
+        """Return positive packet events, using one captured-order sequence for v2."""
+        dns_events = self.normalize(artifact_id=artifact_id).events
+        if not self.include_tcp:
+            return dns_events
+
+        try:
+            tcp = normalize_tcp_control_pcap(self.pcap, experiment_id=self.run_id, artifact_id=artifact_id)
+        except PcapError as exc:
+            raise PairedDnsCaptureEvidenceError("Could not normalize the retained paired TCP control packets") from exc
+        if (
+            tcp.health.packet_records != self.packet_records or tcp.health.timestamp_resolution != "nanoseconds"
+            or tcp.health.capture_completeness != "unknown"
+        ):
+            raise PairedDnsCaptureEvidenceError("The TCP control decoder disagrees with the managed capture envelope")
+
+        records = {record.offset: (record.length, ordinal) for ordinal, record in enumerate(iter_managed_pcap(self.pcap), start=1)}
+        ordered = sorted((*dns_events, *tcp.events), key=lambda event: event.raw_ref.offset)
+        if (
+            len({event.event_id for event in ordered}) != len(ordered)
+            or len({event.raw_ref.offset for event in ordered}) != len(ordered)
+            or any(
+                event.experiment_id != self.run_id or event.raw_ref.artifact_id != artifact_id
+                or records.get(event.raw_ref.offset) != (event.raw_ref.length, event.source_sequence)
+                for event in ordered
+            )
+        ):
+            raise PairedDnsCaptureEvidenceError("Combined transport events lack distinct and exact managed PCAP records")
+        collector = PAIRED_TRANSPORT_PCAP_COLLECTOR.to_dict()
+        return tuple(Event.from_mapping(
+            event.to_dict() | {"collector": collector, "source_sequence": sequence},
+        ) for sequence, event in enumerate(ordered, start=1))
+
 
 def _fields(value: object, *names: str) -> dict[str, object]:
     if type(value) is not dict or value.keys() != set(names):
@@ -227,9 +265,14 @@ def decode_paired_dns_capture_evidence(metadata: bytes, pcap: bytes, *, expected
     if type(metadata) is not bytes or not 0 < len(metadata) <= MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES:
         raise PairedDnsCaptureEvidenceError("Paired DNS capture metadata exceeds its bounded extent")
     try:
-        data = _fields(decode_json_object(metadata), *_FIELDS)
-        if type(data["schema_version"]) is not int or data["schema_version"] != 1 or data["run_id"] != run:
+        data = decode_json_object(metadata)
+        version = data.get("schema_version")
+        if type(version) is not int or version not in (1, 2) or data.get("run_id") != run:
             raise PairedDnsCaptureEvidenceError("Paired DNS capture metadata belongs to another run or schema")
+        include_tcp = version == 2
+        _fields(data, *(_FIELDS | {"protocol_scope"} if include_tcp else _FIELDS))
+        if include_tcp and data["protocol_scope"] != list(_COMBINED_PROTOCOL_SCOPE):
+            raise PairedDnsCaptureEvidenceError("Paired transport capture metadata has an unsupported protocol scope")
         if (
             type(pcap) is not bytes or len(pcap) > MAX_MANAGED_PCAP_BYTES or type(data["pcap_bytes"]) is not int
             or data["pcap_bytes"] != len(pcap) or data["pcap_sha256"] != sha256(pcap).hexdigest()
@@ -244,6 +287,7 @@ def decode_paired_dns_capture_evidence(metadata: bytes, pcap: bytes, *, expected
             run_id=run, before=before, after=after, closed=closed, pcap=pcap, packet_records=data["packet_records"],
             kernel_packets=data["kernel_packets"], kernel_drops=data["kernel_drops"],
             limit=None if data["limit"] is None else PcapIssue(data["limit"]),
+            include_tcp=include_tcp,
         )
     except PairedDnsCaptureEvidenceError:
         raise
