@@ -398,13 +398,16 @@ class Controller:
             raise ContainmentRejected("live containment receipt is absent or does not match the run")
         return receipt
 
-    def _finish(self, run_id: str, outcome: Outcome, cleanup: CleanupStatus) -> RunRecord:
+    def _finish(
+        self, run_id: str, outcome: Outcome, cleanup: CleanupStatus, *, evidence: EvidenceStatus | None,
+    ) -> RunRecord:
         with self._database() as db:
             timestamp = _now()
             db.execute(
-                "UPDATE runs SET outcome = ?, cleanup = ?, pending = (? OR publication_pending), "
+                "UPDATE runs SET outcome = ?, cleanup = ?, evidence = COALESCE(?, evidence), "
+                "pending = (? OR publication_pending), "
                 "end_utc = COALESCE(end_utc, ?) WHERE run_id = ?",
-                (outcome, cleanup, cleanup is CleanupStatus.FAILED, timestamp, run_id),
+                (outcome, cleanup, evidence, cleanup is CleanupStatus.FAILED, timestamp, run_id),
             )
             db.execute(
                 "INSERT INTO events (run_id, phase, timestamp_utc) VALUES (?, ?, ?)",
@@ -475,8 +478,13 @@ class Controller:
             else:
                 if reported is not EvidenceStatus.UNAVAILABLE:
                     evidence = reported
-            with self._database() as db:
-                db.execute("UPDATE runs SET evidence = ? WHERE run_id = ?", (evidence, run_id))
+            try:
+                with self._database() as db:
+                    db.execute("UPDATE runs SET evidence = ? WHERE run_id = ?", (evidence, run_id))
+            except (OSError, sqlite3.Error) as exc:
+                if not is_storage_capacity_error(exc):
+                    raise
+                # The terminal transaction can retry this status write after the journaled reset.
         try:
             self._stage(Phase.RESET, self._cleanup_budget(run_id), lambda budget: self._backend.reset(spec, budget))
             self._stage(Phase.VERIFY_IDLE, self._cleanup_budget(run_id), self._require_idle)
@@ -517,6 +525,7 @@ class Controller:
         reset_required = False
         outcome = Outcome.FAILED
         cleanup = CleanupStatus.NOT_REQUIRED
+        evidence: EvidenceStatus | None = None
         try:
             self._stage(phase, self._budget(run_id, cancellation), lambda budget: self._backend.validate(spec, budget))
             phase = Phase.VERIFY_IDLE
@@ -570,7 +579,7 @@ class Controller:
         elif phase is Phase.VERIFY_IDLE:
             # An idle result never arrived. Require explicit reconciliation.
             cleanup = CleanupStatus.FAILED
-        return self._finish(run_id, outcome, cleanup)
+        return self._finish(run_id, outcome, cleanup, evidence=evidence)
 
     def recover(self, *, expected_spec: RunSpec | None = None) -> RunRecord | None:
         """Reconcile the pending run, optionally requiring its exact enrolled inputs."""
@@ -587,8 +596,9 @@ class Controller:
                 with self._database() as db:
                     record = self._record(db, row)
                 return self._publish(record)
+            evidence = None
             if row["reset_required"]:
-                cleanup, _ = self._cleanup(
+                cleanup, evidence = self._cleanup(
                     spec,
                     run_id,
                     collect=bool(row["collection_attempted"]),
@@ -602,4 +612,4 @@ class Controller:
                 except Exception:
                     cleanup = CleanupStatus.FAILED
             outcome = Outcome(row["outcome"]) if row["outcome"] is not None else Outcome.INTERRUPTED
-            return self._finish(run_id, outcome, cleanup)
+            return self._finish(run_id, outcome, cleanup, evidence=evidence)

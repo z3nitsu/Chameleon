@@ -35,6 +35,8 @@ Each exclusive lease is scoped to a provisioned lab. One run is admitted at a ti
 
 Run lifecycle, fixture outcome, evidence coverage, and cleanup status are independent. A captured nonzero fixture exit is an execution observation. A failed required collector or unverified cleanup prevents a successful run result. A run can preserve useful partial evidence even when its experiment failed.
 
+If capacity prevents the controller from recording intermediate evidence status after stop, reset and idle verification still require their normal journal writes. The terminal transaction can then save the evidence status together with cleanup and outcome. If that transaction fails, the run remains pending for reconciliation.
+
 The concrete libvirt path must verify snapshot identity, full restore metadata, inactive end state, and storage ownership before any restore. Snapshot reversion replaces guest state, so runtime binding and operator authorization are specific to the dedicated disposable domain. [libvirt snapshot commands](https://www.libvirt.org/manpages/virsh.html#snapshot-revert)
 
 The Blackout preflight can inspect an operator-enrolled offline QCOW2 disk and separately compare an already-paused domain with its pinned inactive definition. Both return structural receipts. The Blackout controller binds live paused admission, a same-run resume receipt, and verified reset to one durable deployment. [Ubuntu probe results](experiments/ubuntu-blackout-qualification.md) · [Controller qualification](experiments/blackout-controller.md)
