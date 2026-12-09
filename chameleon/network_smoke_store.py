@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Durably stage and publish evidence for the zero-NIC network smoke run."""
+"""Durably stage and publish evidence for the enrolled network smoke profiles."""
 
 import os
 from collections.abc import Callable
@@ -15,7 +15,7 @@ from .config import decode_json_object
 from .console_capture import ConsoleCaptureResult
 from .controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RunRecord, RunSpec
 from .evidence import EvidenceBundle, EvidenceWriter, _sync_directory
-from .evidence_manifest import RunMetadata, canonical_json, experiment_id
+from .evidence_manifest import EvidenceError, RunMetadata, canonical_json, experiment_id
 from .fixture_receipts import FixtureId
 from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
 from .network_smoke_evidence import (
@@ -25,6 +25,20 @@ from .network_smoke_evidence import (
     _assess_network_smoke_capture,
     _require_capture,
 )
+from .paired_network_smoke_evidence import (
+    MAX_PAIRED_ENROLLMENT_BYTES,
+    MAX_STAGED_STARTUP_BYTES,
+    PAIRED_ENROLLMENT_ARTIFACT,
+    PAIRED_ENROLLMENT_COLLECTOR,
+    PAIRED_STARTUP_ARTIFACT,
+    PAIRED_STARTUP_COLLECTOR,
+    PAIRED_STARTUP_INDEX,
+    PairedNetworkSmokeProvenance,
+    PairedNetworkSmokeRole as PairedNetworkSmokeRole,
+    _StagedSimulatorStartup,
+    read_paired_network_smoke_provenance as read_paired_network_smoke_provenance,
+)
+from .simulator_paired_console import PairedSimulatorConsoleReadiness, SimulatorPairedConsoleError
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES
 from .smoke_evidence import (
     SmokeEvidenceError,
@@ -43,6 +57,8 @@ from .worlds import WorldPlan, validate_world
 
 
 _CAPTURE_BYTES = MAX_SMOKE_CONSOLE_BYTES + _MAX_CAPTURE_HEADER
+_PAIRED_RESERVATION_BYTES = _MAX_RESERVATION_BYTES + MAX_PAIRED_ENROLLMENT_BYTES
+_STARTUP_STAGE = "simulator-startup.stage"
 
 
 class NetworkSmokeStoreError(SmokeEvidenceError):
@@ -59,8 +75,12 @@ class _Reservation:
     snapshot_name: str
     baseline_sha256: str
     replay_of: str | None
+    paired: PairedNetworkSmokeProvenance | None = None
 
     def initial(self) -> dict[str, object]:
+        collectors = NETWORK_SMOKE_COLLECTORS
+        if self.paired is not None:
+            collectors += (PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR)
         return {
             "experiment_id": self.run_id,
             "fixture": {"id": self.spec.fixture_id, "sha256": self.spec.fixture_sha256},
@@ -70,7 +90,7 @@ class _Reservation:
                 "binding_sha256": self.lab_binding_sha256, "vm_uuid": self.vm_uuid,
                 "snapshot_name": self.snapshot_name, "baseline_sha256": self.baseline_sha256,
             },
-            "collectors": [collector.to_dict() for collector in NETWORK_SMOKE_COLLECTORS],
+            "collectors": [collector.to_dict() for collector in collectors],
             "required_coverage": [
                 {"collector_id": collector, "event_type": kind.value} for collector, kind in NETWORK_SMOKE_REQUIRED_COVERAGE
             ],
@@ -78,12 +98,15 @@ class _Reservation:
         }
 
     def encoded(self) -> bytes:
-        return canonical_json({"schema_version": 1, **self.initial()}) + b"\n"
+        if self.paired is None:
+            return canonical_json({"schema_version": 1, **self.initial()}) + b"\n"
+        return canonical_json({"schema_version": 2, **self.initial(), "paired": self.paired.to_dict()}) + b"\n"
 
 
 def _make_reservation(
     run_id: str, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str,
     vm_uuid: str, snapshot_name: str, baseline_sha256: str, replay_of: str | None,
+    paired: PairedNetworkSmokeProvenance | None = None,
 ) -> _Reservation:
     run_id = experiment_id(run_id)
     if (
@@ -98,10 +121,20 @@ def _make_reservation(
         raise NetworkSmokeStoreError("The reserved world plan is invalid") from exc
     if (
         spec.fixture_id != FixtureId.NETWORK or spec.fixture_sha256 != NETWORK_SMOKE_FIXTURE_SHA256
-        or settings["name"] != "blackout" or resolved != world or spec.world_sha256 != resolved.sha256
+        or resolved != world or spec.world_sha256 != resolved.sha256
         or spec.timeout_seconds != resolved.timeout_seconds
+        or (paired is None and settings["name"] != "blackout")
     ):
-        raise NetworkSmokeStoreError("Network smoke evidence requires the pinned fixture and effective Blackout world")
+        if paired is None:
+            raise NetworkSmokeStoreError("Network smoke evidence requires the pinned fixture and effective Blackout world")
+        raise NetworkSmokeStoreError("Paired network smoke evidence requires the pinned fixture and effective world")
+    if paired is not None and (type(paired) is not PairedNetworkSmokeProvenance or (
+        settings["name"] != "ghost-internet" or paired.simulator_boot.world != resolved
+        or (lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256)
+        != (paired.deployment_sha256, paired.analysis.vm_uuid, paired.analysis.snapshot_name, paired.analysis.baseline_sha256)
+        or len(paired.encoded()) > MAX_PAIRED_ENROLLMENT_BYTES
+    )):
+        raise NetworkSmokeStoreError("Paired evidence requires the exact Ghost Internet world and deployment enrollment")
     if not all(type(value) is str and _DIGEST.fullmatch(value) for value in (lab_binding_sha256, baseline_sha256)):
         raise NetworkSmokeStoreError("Network smoke evidence requires enrolled lab and baseline digests")
     if type(snapshot_name) is not str or not _SNAPSHOT.fullmatch(snapshot_name):
@@ -113,7 +146,7 @@ def _make_reservation(
         raise NetworkSmokeStoreError("Network smoke evidence requires a canonical lab VM UUID") from exc
     if replay_of is not None and experiment_id(replay_of) == run_id:
         raise NetworkSmokeStoreError("A network smoke run cannot replay itself")
-    return _Reservation(run_id, spec, resolved, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of)
+    return _Reservation(run_id, spec, resolved, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of, paired)
 
 
 def _decode_reservation(payload: bytes) -> _Reservation:
@@ -122,16 +155,21 @@ def _decode_reservation(payload: bytes) -> _Reservation:
         world = validate_world(saved["world"])
         fixture, lab = saved["fixture"], saved["lab"]
         spec = RunSpec(fixture["id"], fixture["sha256"], saved["world_sha256"], world.timeout_seconds)
+        paired = None
+        if saved["schema_version"] == 2:
+            paired = PairedNetworkSmokeProvenance.decode(canonical_json(saved["paired"]) + b"\n")
+        elif len(payload) > _MAX_RESERVATION_BYTES:
+            raise NetworkSmokeStoreError("The zero-NIC reservation exceeds its byte limit")
         reservation = _make_reservation(
             saved["experiment_id"], spec, world, lab["binding_sha256"], lab["vm_uuid"],
-            lab["snapshot_name"], lab["baseline_sha256"], saved["replay_of"],
+            lab["snapshot_name"], lab["baseline_sha256"], saved["replay_of"], paired,
         )
         if reservation.encoded() != payload:
             raise NetworkSmokeStoreError("Network smoke reservation differs from its canonical enrollment")
         return reservation
     except NetworkSmokeStoreError:
         raise
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
         raise NetworkSmokeStoreError("Network smoke reservation is invalid") from exc
 
 
@@ -147,13 +185,44 @@ def _capture(directory: Path) -> _StagedCapture | None:
     return _StagedCapture.decode(_bounded_file(path, _CAPTURE_BYTES)) if _present(path) else None
 
 
-def _assessment(run_id: str, staged: _StagedCapture | None, *, interrupted: bool) -> _NetworkCaptureAssessment:
+def _startup(directory: Path, reservation: _Reservation) -> _StagedSimulatorStartup | None:
+    path = directory / _STARTUP_STAGE
+    if not _present(path):
+        return None
+    if reservation.paired is None:
+        raise NetworkSmokeStoreError("Unexpected simulator startup evidence for a zero-NIC run")
+    try:
+        return _StagedSimulatorStartup.decode(reservation.run_id, reservation.paired, _bounded_file(path, MAX_STAGED_STARTUP_BYTES))
+    except (EvidenceError, SimulatorPairedConsoleError) as exc:
+        raise NetworkSmokeStoreError("The staged paired simulator startup is invalid") from exc
+
+
+def _assessment(
+    reservation: _Reservation, staged: _StagedCapture | None, startup: _StagedSimulatorStartup | None, *, interrupted: bool,
+) -> _NetworkCaptureAssessment:
     if type(interrupted) is not bool:
         raise NetworkSmokeStoreError("Network smoke interruption must be an explicit Boolean")
-    return _assess_network_smoke_capture(
-        run_id, staged.capture if staged is not None else None,
-        interrupted=interrupted or (staged is not None and staged.interrupted),
+    paired = reservation.paired
+    assessment = _assess_network_smoke_capture(
+        reservation.run_id, staged.capture if staged is not None else None,
+        interrupted=interrupted or (staged is not None and staged.interrupted)
+        or (paired is not None and startup is None and staged is not None),
     )
+    if paired is None:
+        return assessment
+    artifacts = assessment.artifacts + ((PAIRED_ENROLLMENT_ARTIFACT, PAIRED_ENROLLMENT_COLLECTOR.id, paired.encoded()),)
+    limitations = assessment.observation.limitations + (
+        "Simulator startup bytes describe guest-local configuration and readiness.",
+        "Fixture network receipts are self-reports. Independent packet and server-side HTTP coverage are unavailable.",
+    )
+    if startup is None:
+        limitations += ("No complete paired simulator startup prefix was committed for this experiment.",)
+    else:
+        artifacts += (
+            (PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_COLLECTOR.id, startup.prefix),
+            (PAIRED_STARTUP_INDEX, PAIRED_STARTUP_COLLECTOR.id, startup.index(reservation.run_id)),
+        )
+    return replace(assessment, observation=replace(assessment.observation, limitations=limitations), artifacts=artifacts)
 
 
 def _observation(assessment: _NetworkCaptureAssessment) -> SmokeEvidenceObservation:
@@ -175,17 +244,17 @@ class NetworkSmokeEvidenceStore:
 
     def _reservation(self, run_id: str) -> tuple[Path, _Reservation]:
         directory = self._run_directory(run_id)
-        reservation = _decode_reservation(_bounded_file(directory / "reservation.json", _MAX_RESERVATION_BYTES))
+        reservation = _decode_reservation(_bounded_file(directory / "reservation.json", _PAIRED_RESERVATION_BYTES))
         if reservation.run_id != run_id:
             raise NetworkSmokeStoreError("Network smoke reservation belongs to a different experiment")
         return directory, reservation
 
     def reserve(
         self, run_id: str, *, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str, vm_uuid: str,
-        snapshot_name: str, baseline_sha256: str, replay_of: str | None = None,
+        snapshot_name: str, baseline_sha256: str, replay_of: str | None = None, paired: PairedNetworkSmokeProvenance | None = None,
     ) -> None:
         reservation = _make_reservation(
-            run_id, spec, world, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of,
+            run_id, spec, world, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of, paired,
         )
         if _present(self._root / reservation.run_id):
             directory, existing = self._reservation(reservation.run_id)
@@ -193,11 +262,28 @@ class NetworkSmokeEvidenceStore:
                 raise NetworkSmokeStoreError("A published network smoke run has a different reservation")
         else:
             directory = self._run_directory(reservation.run_id, create=True)
-            _commit_once(directory / "reservation.json", reservation.encoded(), _MAX_RESERVATION_BYTES)
+            limit = _PAIRED_RESERVATION_BYTES if paired is not None else _MAX_RESERVATION_BYTES
+            _commit_once(directory / "reservation.json", reservation.encoded(), limit)
         # An earlier attempt may have created the directories or file before
         # its directory sync was acknowledged. Confirm their bindings on retry.
         for ancestor in (directory, self._spool, self._root):
             _confirm_directory(ancestor)
+
+    def stage_simulator_readiness(self, run_id: str, prefix: bytes) -> PairedSimulatorConsoleReadiness:
+        """Durably retain the first verified startup prefix before analysis capture."""
+        directory, reservation = self._reservation(run_id)
+        if reservation.paired is None:
+            raise NetworkSmokeStoreError("Simulator readiness requires a paired network smoke reservation")
+        try:
+            startup = _StagedSimulatorStartup.from_prefix(reservation.paired, prefix)
+        except (EvidenceError, SimulatorPairedConsoleError) as exc:
+            raise NetworkSmokeStoreError("The paired simulator console does not establish local readiness") from exc
+        path = directory / _STARTUP_STAGE
+        if not _present(path) and (_present(directory / "console.stage") or _present(self._root / run_id)):
+            raise NetworkSmokeStoreError("Simulator readiness must be staged before paired analysis capture or publication")
+        _commit_once(path, startup.encoded(run_id), MAX_STAGED_STARTUP_BYTES)
+        _confirm_directory(directory)
+        return startup.readiness
 
     def stage_capture(
         self, run_id: str, capture: ConsoleCaptureResult, *, interrupted: bool = False,
@@ -207,14 +293,15 @@ class NetworkSmokeEvidenceStore:
         path = directory / "console.stage"
         if not _present(path) and _present(self._root / run_id):
             raise NetworkSmokeStoreError("A capture cannot be added after network smoke publication")
-        staged = _StagedCapture(capture, interrupted)
+        startup = _startup(directory, reservation)
+        staged = _StagedCapture(capture, interrupted or (reservation.paired is not None and startup is None))
         _commit_once(path, staged.encoded(), _CAPTURE_BYTES)
         _confirm_directory(directory)
-        return _observation(_assessment(reservation.run_id, staged, interrupted=interrupted))
+        return _observation(_assessment(reservation, staged, startup, interrupted=interrupted))
 
     def observation(self, run_id: str, *, interrupted: bool = False) -> SmokeEvidenceObservation:
         directory, reservation = self._reservation(run_id)
-        return _observation(_assessment(reservation.run_id, _capture(directory), interrupted=interrupted))
+        return _observation(_assessment(reservation, _capture(directory), _startup(directory, reservation), interrupted=interrupted))
 
     def has_capture(self, run_id: str) -> bool:
         directory, _ = self._reservation(run_id)
@@ -239,7 +326,7 @@ class NetworkSmokeEvidenceStore:
             directory = self._run_directory(run_id)
             if _present(directory / "reservation.json"):
                 return True
-            if _present(directory / "console.stage"):
+            if _present(directory / "console.stage") or _present(directory / _STARTUP_STAGE):
                 raise NetworkSmokeStoreError("A staged network smoke capture has no reservation")
         if _present(self._root / run_id):
             raise NetworkSmokeStoreError("A published network smoke bundle has no reservation")
@@ -258,7 +345,7 @@ class NetworkSmokeEvidenceStore:
         metadata = RunMetadata.from_mapping({**reservation.initial(), "started_at": record.start_utc})
         staged = _capture(directory)
         assessment = _assessment(
-            reservation.run_id, staged,
+            reservation, staged, _startup(directory, reservation),
             interrupted=record.evidence is not EvidenceStatus.COMPLETE or record.outcome not in (Outcome.COMPLETED, Outcome.FAILED),
         )
         observed = assessment.observation

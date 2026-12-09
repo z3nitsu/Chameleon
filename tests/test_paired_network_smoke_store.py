@@ -1,0 +1,276 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Seal synthetic paired evidence through the real private spool and bundle."""
+
+import unittest
+from dataclasses import replace
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
+from unittest.mock import patch
+
+from chameleon import network_smoke_store as storage
+from chameleon.config import decode_json_object
+from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RunRecord, RunSpec
+from chameleon.evidence import EvidenceBundle, EvidenceWriter
+from chameleon.evidence_manifest import MAX_EVENT_BYTES, EvidenceError, canonical_json
+from chameleon.events import EventType, RawReference
+from chameleon.fixture_receipts import FixtureId
+from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
+from chameleon.paired_network_smoke_evidence import (
+    PAIRED_ENROLLMENT_ARTIFACT,
+    PAIRED_ENROLLMENT_COLLECTOR,
+    PAIRED_STARTUP_ARTIFACT,
+    PAIRED_STARTUP_COLLECTOR,
+    PAIRED_STARTUP_INDEX,
+    verify_paired_network_smoke_readiness,
+)
+from chameleon.simulator_console import MAX_SIMULATOR_STARTUP_BYTES
+from chameleon.worlds import load_world
+from test_network_smoke_definition import BOOT as ANALYSIS_BOOT, PAIRED_IMAGE, PEER as ANALYSIS_PEER, ZERO_NIC_IMAGE, inputs
+from test_network_smoke_evidence import result, transcript
+from test_network_smoke_store import DEPLOYMENT, EXAMPLES, RUN
+from test_simulator_paired_console import link_frame, ready_frame
+from test_simulator_paired_definition import BOOT, BOOT_POLICY, IMAGE, PEER, bind
+
+
+def _read_artifact(bundle, artifact_id):
+    artifact = next(item for item in bundle.manifest.artifacts if item.artifact_id == artifact_id)
+    return bundle.inspect(RawReference(artifact_id, 0, artifact.size_bytes))
+
+
+class PairedNetworkSmokeStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.store = storage.NetworkSmokeEvidenceStore(self.root)
+        self.stage = self.root / ".network-smoke" / RUN
+        analysis_binding, _ = inputs(paired=True)
+        self.provenance = storage.PairedNetworkSmokeProvenance(
+            deployment_sha256=DEPLOYMENT, pair_enrollment_sha256="3" * 64,
+            analysis=storage.PairedNetworkSmokeRole.from_binding(analysis_binding, ANALYSIS_BOOT),
+            simulator=storage.PairedNetworkSmokeRole.from_binding(bind(), BOOT_POLICY),
+            analysis_image=PAIRED_IMAGE, analysis_peer=ANALYSIS_PEER, simulator_image=IMAGE, simulator_boot=BOOT, simulator_peer=PEER,
+        )
+        self.world = self.provenance.simulator_boot.world
+        self.spec = RunSpec(FixtureId.NETWORK, NETWORK_SMOKE_FIXTURE_SHA256, self.world.sha256, self.world.timeout_seconds)
+        self.reservation = {
+            "spec": self.spec, "world": self.world, "lab_binding_sha256": DEPLOYMENT,
+            "vm_uuid": analysis_binding.domain_uuid, "snapshot_name": analysis_binding.snapshot_name,
+            "baseline_sha256": analysis_binding.snapshot_xml_sha256, "paired": self.provenance,
+        }
+        self.link = link_frame()[:-1] + b"\r\n"
+        self.service = ready_frame()
+        self.prefix = b"\xff boot\n" + self.link + b"guest chatter\n" + self.service + b"later output"
+
+    def terminal(self, **changes):
+        item = RunRecord(
+            RUN, "paired-analysis-lab", DEPLOYMENT, self.spec, "2026-12-08T00:00:00Z", "2026-12-08T00:00:02Z",
+            Outcome.COMPLETED, 0, EvidenceStatus.COMPLETE, CleanupStatus.VERIFIED, True, True,
+        )
+        return replace(item, **changes)
+
+    def _seal_startup_only(self, prefix):
+        self.store.reserve(RUN, **self.reservation)
+        ready = self.store.stage_simulator_readiness(RUN, prefix)
+        record = self.terminal(outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE)
+        return self.store.publish(record), ready
+
+    def _reseal_startup(
+        self, original, *, prefix, index, prefix_source=PAIRED_STARTUP_COLLECTOR.id, source_version="1", coverage=(),
+    ):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        manifest = original.manifest
+        metadata = manifest.run.to_dict()
+        for collector in metadata["collectors"]:
+            if collector["id"] == PAIRED_STARTUP_COLLECTOR.id:
+                collector["version"] = source_version
+        writer = EvidenceWriter(root, metadata)
+        writer.add_artifact(PAIRED_ENROLLMENT_ARTIFACT, PAIRED_ENROLLMENT_COLLECTOR.id, BytesIO(self.provenance.encoded()))
+        if prefix is not None:
+            writer.add_artifact(PAIRED_STARTUP_ARTIFACT, prefix_source, BytesIO(prefix))
+        if index is not None:
+            writer.add_artifact(PAIRED_STARTUP_INDEX, PAIRED_STARTUP_COLLECTOR.id, BytesIO(index))
+        writer.seal(
+            ended_at=manifest.ended_at, outcome=manifest.outcome.value, exit_code=manifest.exit_code,
+            cleanup=manifest.cleanup.value, coverage=list(coverage), limitations=list(manifest.limitations),
+        )
+        bundle = EvidenceBundle.open(root, RUN)
+        bundle.verify()
+        return bundle
+
+    def test_seals_exact_roles_prefix_locators_and_reported_replies_without_network_events(self):
+        self.store.reserve(RUN, **self.reservation)
+        ready = self.store.stage_simulator_readiness(RUN, self.prefix)
+        raw, _, stdout = transcript(0)
+        stage = self.store.stage_capture(RUN, result(raw))
+        self.assertEqual((stage.exit_code, stage.evidence_status), (0, EvidenceStatus.COMPLETE))
+        reopened = storage.NetworkSmokeEvidenceStore(self.root)
+        self.assertEqual(reopened.stage_simulator_readiness(RUN, self.prefix), ready)
+        self.assertEqual(reopened.observation(RUN), stage)
+        record = self.terminal()
+        self.assertIsNone(reopened.publish_terminal(record, Budget(RUN, monotonic() + 5)))
+        bundle = EvidenceBundle.open(self.root, RUN)
+        self.assertEqual(storage.read_paired_network_smoke_provenance(bundle), self.provenance)
+        self.assertEqual(verify_paired_network_smoke_readiness(bundle, self.provenance), ready)
+        self.assertEqual(_read_artifact(bundle, PAIRED_ENROLLMENT_ARTIFACT), self.provenance.encoded())
+        self.assertEqual(_read_artifact(bundle, PAIRED_STARTUP_ARTIFACT), self.prefix)
+        self.assertEqual(_read_artifact(bundle, "fixture-stdout"), stdout)
+        dns, http, _ = map(decode_json_object, stdout.splitlines())
+        self.assertEqual((dns["rcode"], http["status_code"]), (3, 503))
+        index = decode_json_object(_read_artifact(bundle, PAIRED_STARTUP_INDEX))
+        self.assertEqual((index["scope"], index["experiment_id"], index["prefix_sha256"]),
+                         ("simulator-guest-local-startup", RUN, sha256(self.prefix).hexdigest()))
+        self.assertEqual(bundle.inspect(RawReference.from_mapping(index["link"])), self.link)
+        self.assertEqual(bundle.inspect(RawReference.from_mapping(index["service"])), self.service)
+        self.assertEqual([event.event_type for event in bundle.verify()],
+                         [EventType.PROCESS_START, EventType.PROCESS_EXIT, EventType.FIXTURE_EXIT])
+        self.assertEqual(set(item.event_type for item in bundle.manifest.coverage), {EventType.PROCESS_START, EventType.PROCESS_EXIT})
+        self.assertTrue(any("Independent packet" in item for item in bundle.manifest.limitations))
+        self.assertEqual(reopened.publish(record).manifest, bundle.manifest)
+
+    def test_enrollment_rejects_crossed_profile_identity_and_world(self):
+        for change in ({"analysis_image": ZERO_NIC_IMAGE}, {"simulator": self.provenance.analysis},
+                       {"simulator_image": replace(IMAGE, peer_enrollment_sha256="9" * 64)}):
+            with self.subTest(change=tuple(change)), self.assertRaises(EvidenceError):
+                replace(self.provenance, **change)
+        broken = load_world(EXAMPLES / "broken-internet.v1.json")
+        for change in ({"paired": None}, {"lab_binding_sha256": "9" * 64},
+                       {"world": broken, "spec": replace(self.spec, world_sha256=broken.sha256)}):
+            with self.subTest(change=tuple(change)), self.assertRaises(EvidenceError):
+                self.store.reserve(RUN, **(self.reservation | change))
+        self.assertFalse(self.stage.exists())
+        self.store.reserve(RUN, **self.reservation)
+        changed = replace(self.provenance, simulator_image=replace(IMAGE, archive_sha256="8" * 64))
+        with self.assertRaisesRegex(EvidenceError, "differs"):
+            self.store.reserve(RUN, **(self.reservation | {"paired": changed}))
+
+    def test_readiness_rejects_scope_drift_oversize_and_different_valid_retry(self):
+        self.store.reserve(RUN, **self.reservation)
+        for raw in (self.link, link_frame(link_policy_sha256="6" * 64) + self.service,
+                    b"a" * (MAX_SIMULATOR_STARTUP_BYTES + 1)):
+            with self.subTest(length=len(raw)), self.assertRaisesRegex(EvidenceError, "does not establish"):
+                self.store.stage_simulator_readiness(RUN, raw)
+        self.assertFalse((self.stage / "simulator-startup.stage").exists())
+        self.store.stage_simulator_readiness(RUN, self.prefix)
+        with self.assertRaisesRegex(EvidenceError, "differs"):
+            self.store.stage_simulator_readiness(RUN, self.prefix + b" added")
+
+    def test_ready_only_restart_retains_bytes_without_analysis_coverage_or_exit(self):
+        self.store.reserve(RUN, **self.reservation)
+        self.store.stage_simulator_readiness(RUN, self.prefix)
+        reopened = storage.NetworkSmokeEvidenceStore(self.root)
+        self.assertFalse(reopened.has_capture(RUN))
+        self.assertEqual(reopened.observation(RUN).evidence_status, EvidenceStatus.UNAVAILABLE)
+        record = self.terminal(outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE)
+        self.assertIsNone(reopened.publish_terminal(record, Budget(RUN, monotonic() + 5)))
+        bundle = reopened.publish(record)
+        self.assertIs(bundle.manifest.evidence_status, EvidenceStatus.UNAVAILABLE)
+        self.assertIsNone(bundle.manifest.exit_code)
+        self.assertEqual(bundle.verify(), ())
+        self.assertEqual(_read_artifact(bundle, PAIRED_STARTUP_ARTIFACT), self.prefix)
+
+    def test_retains_analysis_bytes_without_ready_and_forbids_late_upgrade(self):
+        self.store.reserve(RUN, **self.reservation)
+        raw, _, _ = transcript(0)
+        observed = self.store.stage_capture(RUN, result(raw))
+        self.assertEqual(observed.evidence_status, EvidenceStatus.PARTIAL)
+        self.assertEqual(observed.exit_code, 0)
+        with self.assertRaisesRegex(EvidenceError, "before paired analysis capture"):
+            self.store.stage_simulator_readiness(RUN, self.prefix)
+        with self.assertRaisesRegex(EvidenceError, "terminal controller record disagree"):
+            self.store.publish(self.terminal())
+        bundle = self.store.publish(self.terminal(outcome=Outcome.FAILED, exit_code=None, evidence=EvidenceStatus.PARTIAL))
+        self.assertEqual(_read_artifact(bundle, "network-smoke-console"), raw)
+        self.assertEqual(storage.read_paired_network_smoke_provenance(bundle), self.provenance)
+        self.assertFalse(any(item.artifact_id == PAIRED_STARTUP_ARTIFACT for item in bundle.manifest.artifacts))
+
+    def test_detects_committed_prefix_digest_change_even_with_valid_frames(self):
+        self.store.reserve(RUN, **self.reservation)
+        self.store.stage_simulator_readiness(RUN, self.prefix)
+        path = self.stage / "simulator-startup.stage"
+        path.write_bytes(path.read_bytes() + b" unsolicited")
+        with self.assertRaisesRegex(EvidenceError, "staged paired simulator startup is invalid"):
+            self.store.publish(self.terminal(outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE))
+        self.assertFalse((self.root / RUN).exists())
+
+    def test_lost_readiness_sync_acknowledgement_can_retry_exact_prefix(self):
+        self.store.reserve(RUN, **self.reservation)
+        with patch("chameleon.smoke_evidence._sync_directory", side_effect=OSError("sync acknowledgement lost")):
+            with self.assertRaisesRegex(EvidenceError, "durably stage"):
+                self.store.stage_simulator_readiness(RUN, self.prefix)
+        reopened = storage.NetworkSmokeEvidenceStore(self.root)
+        self.assertEqual(reopened.stage_simulator_readiness(RUN, self.prefix).prefix_sha256, sha256(self.prefix).hexdigest())
+
+    def test_pair_publication_requires_verified_cleanup(self):
+        self.store.reserve(RUN, **self.reservation)
+        self.store.stage_simulator_readiness(RUN, self.prefix)
+        self.store.stage_capture(RUN, result(transcript(0)[0]))
+        with self.assertRaisesRegex(EvidenceError, "verified cleanup"):
+            self.store.publish(self.terminal(cleanup=CleanupStatus.FAILED))
+        self.assertFalse((self.root / RUN).exists())
+
+    def test_lost_bundle_sync_reopens_the_original_paired_bundle(self):
+        self.store.reserve(RUN, **self.reservation)
+        self.store.stage_simulator_readiness(RUN, self.prefix)
+        self.store.stage_capture(RUN, result(transcript(0)[0]))
+        original_confirm = storage._confirm_directory
+
+        def lose_ack(path):
+            if path == self.root and (self.root / RUN).exists():
+                raise storage.NetworkSmokeStoreError("lost paired publication sync acknowledgement")
+            original_confirm(path)
+
+        record = self.terminal()
+        with patch.object(storage, "_confirm_directory", side_effect=lose_ack):
+            with self.assertRaisesRegex(EvidenceError, "lost paired publication sync"):
+                self.store.publish_terminal(record, Budget(RUN, monotonic() + 5))
+        first = EvidenceBundle.open(self.root, RUN)
+        reopened = storage.NetworkSmokeEvidenceStore(self.root)
+        self.assertIsNone(reopened.publish_terminal(record, Budget(RUN, monotonic() + 5)))
+        self.assertEqual(reopened.publish(record).manifest, first.manifest)
+        self.assertEqual(_read_artifact(first, PAIRED_STARTUP_ARTIFACT), self.prefix)
+
+    def test_verifies_a_prefix_larger_than_one_evidence_inspection(self):
+        large = b"x" * MAX_EVENT_BYTES + b"\n" + self.prefix
+        bundle, ready = self._seal_startup_only(large)
+        self.assertEqual(verify_paired_network_smoke_readiness(bundle, self.provenance), ready)
+        self.assertEqual(ready.prefix_sha256, sha256(large).hexdigest())
+        foreign = replace(self.provenance, pair_enrollment_sha256="6" * 64)
+        with self.assertRaisesRegex(EvidenceError, "expected paired provenance"):
+            verify_paired_network_smoke_readiness(bundle, foreign)
+
+    def test_rejects_resealed_missing_misattributed_or_repurposed_startup_artifacts(self):
+        original, _ = self._seal_startup_only(self.prefix)
+        index = _read_artifact(original, PAIRED_STARTUP_INDEX)
+        for changes in ({"prefix": None}, {"index": None}, {"prefix_source": PAIRED_ENROLLMENT_COLLECTOR.id},
+                        {"source_version": "2"}, {"coverage": ({
+                            "collector_id": PAIRED_STARTUP_COLLECTOR.id, "event_type": EventType.DNS_QUERY.value,
+                            "status": "unavailable", "window_start": None, "window_end": None, "artifact_id": None,
+                        },)}):
+            with self.subTest(changes=tuple(changes)):
+                bundle = self._reseal_startup(original, **({"prefix": self.prefix, "index": index} | changes))
+                with self.assertRaisesRegex(EvidenceError, "reviewed .*collector"):
+                    verify_paired_network_smoke_readiness(bundle, self.provenance)
+
+    def test_rejects_resealed_wrong_ranges_foreign_run_stale_digest_or_invalid_prefix(self):
+        original, _ = self._seal_startup_only(self.prefix)
+        index = _read_artifact(original, PAIRED_STARTUP_INDEX)
+        mapping = decode_json_object(index)
+        shifted = mapping | {"link": mapping["link"] | {"offset": mapping["link"]["offset"] + 1}}
+        swapped = mapping | {"service": mapping["link"]}
+        foreign = mapping | {"experiment_id": "f" * 32}
+        for mapping in (shifted, swapped, foreign):
+            bundle = self._reseal_startup(original, prefix=self.prefix, index=canonical_json(mapping) + b"\n")
+            with self.assertRaisesRegex(EvidenceError, "prefix digest or locators"):
+                verify_paired_network_smoke_readiness(bundle, self.provenance)
+        changed = self._reseal_startup(original, prefix=self.prefix + b" additional chatter", index=index)
+        with self.assertRaisesRegex(EvidenceError, "prefix digest or locators"):
+            verify_paired_network_smoke_readiness(changed, self.provenance)
+        incomplete = self._reseal_startup(original, prefix=self.link, index=index)
+        with self.assertRaisesRegex(EvidenceError, "does not establish paired guest-local readiness"):
+            verify_paired_network_smoke_readiness(incomplete, self.provenance)
+
+
+if __name__ == "__main__":
+    unittest.main()

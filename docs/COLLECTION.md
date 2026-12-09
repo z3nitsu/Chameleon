@@ -28,6 +28,12 @@ The decoder retains earlier validated frames when later framing fails and report
 
 The trace parser supports the fixed launch paths and arguments and the reviewed `activity.txt` scratch path. It requires successful calls for file effects, terminal wait markers for process exits, and matching fork and exec records for parent links. It leaves unsupported and ambiguous observations explicit. Event locators refer to the retained strace bytes, including the original fork and exec span for an attributed child. Wait receipts describe the supervisor's direct child, strace. Observed tracee exit and fixture self-report are recorded separately. [Ubuntu Blackout smoke results](experiments/ubuntu-blackout-smoke.md)
 
+## Paired network smoke startup
+
+Paired evidence records the two domain and disk enrollments, image digests, simulator boot enrollment, and enrolled peers. The simulator readiness collector retains the first accepted console prefix and an index of the exact link and service records. Reopening startup evidence checks the collector and both artifacts, decodes the prefix against the sealed boot and peer enrollment, and recomputes the digest and byte ranges. [Paired evidence verifier](../chameleon/paired_network_smoke_evidence.py)
+
+These startup records describe simulator-local checks. Guest packet delivery, analysis-side TCP, and server-side HTTP require separate observations. The analysis console uses the network smoke trace and wait receipts to establish process coverage and the observed fixture exit.
+
 ## Host QEMU resource observations
 
 The Linux stat reader takes the enrolled QEMU leader PID and start ticks. It reads bounded records from one pinned process directory, verifies the leader and generation, and retains the final raw stat record with byte ranges for CPU counters and RSS. Keep raw stat private because privileged reads can include host process addresses. The caller establishes the observation window and checks the provider generation under its lease in the same boot and PID/time namespace.
