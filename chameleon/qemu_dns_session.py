@@ -34,6 +34,43 @@ class QemuDnsPortEnrollment:
             raise ValueError("QEMU DNS qualification requires a canonical non-nil domain UUID")
 
 
+def _inspect_enrolled_qemu_dns_port(
+    broker: socket.socket, *, policy: NetworkPolicy, enrollment: QemuDnsPortEnrollment,
+    process_dir: int, profile: QemuStreamLaunchProfile, pid: int, start_ticks: int,
+    executable: QemuExecutableFacts, namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool,
+) -> QemuStreamAttachment:
+    if (
+        type(policy) is not NetworkPolicy or type(enrollment) is not QemuDnsPortEnrollment
+        or type(profile) is not QemuStreamLaunchProfile or type(profile.binding) is not LabBinding
+        or profile.binding.domain_uuid != enrollment.domain_uuid or profile.expected_mac != enrollment.port.guest_mac
+        or not policy.has_attachment(enrollment.port.instance_id, enrollment.port.attachment)
+    ):
+        raise QemuFrameStreamError("QEMU launch does not match the enrolled DNS port")
+    return inspect_pinned_qemu_stream(
+        broker=broker, process_dir=process_dir, profile=profile, pid=pid, start_ticks=start_ticks,
+        executable=executable, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
+    )
+
+
+@contextmanager
+def _open_verified_dns_session(
+    broker: socket.socket, *, policy: NetworkPolicy, enrollment: QemuDnsPortEnrollment,
+    attachment: QemuStreamAttachment, namespace: PinnedNetworkNamespace, budget: Budget,
+) -> Iterator[tuple[DnsEthernetSession, QemuStreamAttachment]]:
+    budget.check()
+    namespace.recheck()
+    broker_now = _observe_stream(broker)
+    if (
+        attachment.pair.namespace != namespace.identity
+        or broker_now.identity != attachment.pair.broker
+        or broker_now.namespace_cookie != attachment.pair.namespace_cookie
+    ):
+        raise QemuFrameStreamError("The enrolled broker socket changed during DNS admission")
+    budget.check()
+    with QemuFrameStream(broker) as stream:
+        yield DnsEthernetSession(policy, enrollment.port, stream), attachment
+
+
 @contextmanager
 def open_enrolled_qemu_dns_session(
     broker: socket.socket, *, policy: NetworkPolicy, enrollment: QemuDnsPortEnrollment,
@@ -47,26 +84,12 @@ def open_enrolled_qemu_dns_session(
     enrollment. It revokes the session before a change of attachment generation.
     Failed admission leaves the broker with the caller.
     """
-    if (
-        type(policy) is not NetworkPolicy or type(enrollment) is not QemuDnsPortEnrollment
-        or type(profile) is not QemuStreamLaunchProfile or type(profile.binding) is not LabBinding
-        or profile.binding.domain_uuid != enrollment.domain_uuid or profile.expected_mac != enrollment.port.guest_mac
-        or not policy.has_attachment(enrollment.port.instance_id, enrollment.port.attachment)
-    ):
-        raise QemuFrameStreamError("QEMU launch does not match the enrolled DNS port")
-    attachment = inspect_pinned_qemu_stream(
-        broker=broker, process_dir=process_dir, profile=profile, pid=pid, start_ticks=start_ticks,
-        executable=executable, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
+    attachment = _inspect_enrolled_qemu_dns_port(
+        broker, policy=policy, enrollment=enrollment, process_dir=process_dir, profile=profile,
+        pid=pid, start_ticks=start_ticks, executable=executable, namespace=namespace, budget=budget,
+        operator_authorized=operator_authorized,
     )
-    budget.check()
-    namespace.recheck()
-    broker_now = _observe_stream(broker)
-    if (
-        attachment.pair.namespace != namespace.identity
-        or broker_now.identity != attachment.pair.broker
-        or broker_now.namespace_cookie != attachment.pair.namespace_cookie
-    ):
-        raise QemuFrameStreamError("The enrolled broker socket changed during DNS admission")
-    budget.check()
-    with QemuFrameStream(broker) as stream:
-        yield DnsEthernetSession(policy, enrollment.port, stream), attachment
+    with _open_verified_dns_session(
+        broker, policy=policy, enrollment=enrollment, attachment=attachment, namespace=namespace, budget=budget,
+    ) as admitted:
+        yield admitted
