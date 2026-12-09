@@ -1,0 +1,328 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Attribute a dedicated, already-running virtqemud's explicit local endpoint.
+
+The operator enrolls a socket created by this daemon and excludes concurrent
+privileged provider, socket, mount and FD changes during admission and use.
+One bounded probe sends no application bytes. Its kernel credentials describe
+the listener at listen time. The receipt also checks the daemon still holds a
+matching listener. It covers the daemon leader's root and mount namespace, its
+main executable and argv, and the two observed tmpfs caps. Loaded code and
+configuration, exclusive access to the daemon, and the actual QEMU log writers
+require independent checks. A bare qemu:///system URI may select another route.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+import socket
+import stat
+import struct
+from contextlib import ExitStack
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import PurePosixPath
+from threading import get_native_id
+from time import monotonic
+
+from .boot_artifacts import _check_chain, _directory_chain, _entry_stat, _linux_flags, _state
+from .connected_qemu_runtime import _require_caller_pid_namespace
+from .console_capture import LogIdentity
+from .controller import Budget
+from .direct_log_storage import DirectLogStorageFacts, DirectLogStoragePolicy, _pin_mount_namespace, inspect_direct_log_storage
+from .host_link_identity import _boot_id, _descend, _identity, _open_directory, _read_entry, _require_procfs
+from .link_upper_state import _mount_id
+from .qemu_executable import _check_file, _hash_executable, _native_abi
+from .qemu_runtime import _MAX_ARGV, _MAX_STAT, _MAX_STATUS, _start_ticks
+from .virtualization import PreflightError, _DIGEST
+
+_VIRTQEMUD = "/usr/sbin/virtqemud"
+_SOCKET_PATHS = frozenset(("/run/libvirt/virtqemud-sock", "/run/libvirt/virtqemud-sock-ro"))
+_DIAGNOSTIC_DIRECTORY = "/var/log/libvirt/qemu"
+_MAX_UNIX_TABLE = 512 * 1024
+_MAX_OPEN_FDS = 2048
+_MAX_PROBE_SECONDS = 2.0
+_SYS_PIDFD_GETFD = 438  # Native x86-64 Linux.
+_UCRED = struct.Struct("=iII")
+_UNIX_HEADER = b"Num       RefCount Protocol Flags    Type St Inode Path"
+_DECIMAL = re.compile(rb"[1-9][0-9]{0,19}")
+
+
+class DirectLogProviderError(PreflightError):
+    """The dedicated virtqemud generation, storage view or endpoint was not established."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DirectLogProviderPolicy:
+    """Operator enrollment of one daemon generation and its dedicated socket."""
+
+    pid: int
+    start_ticks: int
+    executable_sha256: str
+    argv_sha256: str
+    socket_path: str
+    socket_identity: LogIdentity
+
+    def __post_init__(self) -> None:
+        if type(self.pid) is not int or not 1 < self.pid < 2**31 or type(self.start_ticks) is not int or not 0 < self.start_ticks < 2**64:
+            raise DirectLogProviderError("Provider enrollment requires a bounded daemon process generation")
+        for digest in (self.executable_sha256, self.argv_sha256):
+            if type(digest) is not str or _DIGEST.fullmatch(digest) is None:
+                raise DirectLogProviderError("Provider enrollment requires canonical executable and argv digests")
+        if type(self.socket_path) is not str or self.socket_path not in _SOCKET_PATHS or type(self.socket_identity) is not LogIdentity:
+            raise DirectLogProviderError("Provider enrollment requires an explicit modular virtqemud socket and inode")
+
+
+@dataclass(frozen=True, slots=True)
+class DirectLogProviderFacts:
+    """Current provider sample, scoped to the returned explicit URI and caps."""
+
+    uri: str
+    pid: int
+    start_ticks: int
+    root_identity: LogIdentity
+    root_mount_id: int
+    mount_namespace_identity: LogIdentity
+    executable_identity: LogIdentity
+    socket_identity: LogIdentity
+    listener_inode: int
+    serial_storage: DirectLogStorageFacts
+    diagnostics_storage: DirectLogStorageFacts
+
+
+def _require_generation(process: int, policy: DirectLogProviderPolicy) -> None:
+    if _start_ticks(_read_entry(process, "stat", _MAX_STAT), policy.pid) != policy.start_ticks:
+        raise DirectLogProviderError("The active provider process generation differs from enrollment")
+    status = _read_entry(process, "status", _MAX_STATUS).split(b"\n")
+    pid = str(policy.pid).encode("ascii")
+    for field, expected in ((b"Tgid:", [pid]), (b"NSpid:", [pid]), (b"Uid:", [b"0"] * 4)):
+        values = [line[len(field):].split() for line in status if line.startswith(field)]
+        if values != [expected]:
+            raise DirectLogProviderError("The active provider is not the enrolled root daemon leader")
+    argv = _read_entry(process, "cmdline", _MAX_ARGV)
+    if not argv.startswith(_VIRTQEMUD.encode("ascii") + b"\0") or not argv.endswith(b"\0") or sha256(argv).hexdigest() != policy.argv_sha256:
+        raise DirectLogProviderError("The active provider argv differs from enrollment")
+
+
+def _executable_at(process: int, expected: os.stat_result) -> None:
+    if os.readlink("exe", dir_fd=process) != _VIRTQEMUD or _state(os.stat("exe", dir_fd=process), exact=True) != _state(expected, exact=True):
+        raise DirectLogProviderError("The mapped virtqemud executable differs from the enrolled file")
+
+
+def _measure_executable(stack: ExitStack, process: int, policy: DirectLogProviderPolicy, budget: Budget) -> os.stat_result:
+    if os.readlink("exe", dir_fd=process) != _VIRTQEMUD:
+        raise DirectLogProviderError("The mapped executable is outside the reviewed virtqemud path")
+    exe = os.open("exe", os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY, dir_fd=process)
+    stack.callback(os.close, exe)
+    measured = os.fstat(exe)
+    _check_file(measured)
+    _executable_at(process, measured)
+    if _hash_executable(exe, measured.st_size, budget) != policy.executable_sha256:
+        raise DirectLogProviderError("The mapped virtqemud digest differs from enrollment")
+    if _state(os.fstat(exe), exact=True) != _state(measured, exact=True):
+        raise DirectLogProviderError("The mapped virtqemud file changed while being hashed")
+    _executable_at(process, measured)
+    return measured
+
+
+def _require_root(process: int, fdinfo: int, expected: LogIdentity, mount_id: int) -> None:
+    # The final fixed proc magic link exposes the daemon's actual root view.
+    root = os.open("root", os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY, dir_fd=process)
+    try:
+        info = os.fstat(root)
+        if (
+            _identity(info) != (expected.device, expected.inode) or _mount_id(fdinfo, root, info.st_ino) != mount_id
+            or _identity(os.stat("root", dir_fd=process)) != _identity(info)
+        ):
+            raise DirectLogProviderError("The daemon's root view differs from the capped-storage observer")
+    finally:
+        os.close(root)
+
+
+def _socket_at(parent: int, path: str, identity: LogIdentity) -> os.stat_result:
+    info = _entry_stat(path, parent)
+    if (
+        not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+        or _identity(info) != (identity.device, identity.inode)
+    ):
+        raise DirectLogProviderError("The dedicated provider socket path differs from its enrolled root-owned inode")
+    return info
+
+
+def _listener_inode(raw: bytes, path: str) -> int:
+    lines = raw.split(b"\n")
+    if not raw.endswith(b"\n") or lines[0] != _UNIX_HEADER:
+        raise DirectLogProviderError("The daemon UNIX socket table has invalid framing")
+    name = path.encode("ascii")
+    found = []
+    for line in lines[1:-1]:
+        fields = line.split(None, 7)
+        if len(fields) == 8 and fields[7] == name and fields[2:6] == [b"00000000", b"00010000", b"0001", b"01"]:
+            candidate = fields[6]
+            if _DECIMAL.fullmatch(candidate) is None or int(candidate) >= 2**64:
+                raise DirectLogProviderError("A named provider listener has an invalid kernel inode")
+            found.append(int(candidate))
+    if len(found) != 1:
+        raise DirectLogProviderError("The daemon namespace has no unique listener at the dedicated socket path")
+    return found[0]
+
+
+def _find_listener_fd(directory: int, inode: int, budget: Budget) -> int:
+    reference = f"socket:[{inode}]"
+    with os.scandir(directory) as entries:
+        for index, entry in enumerate(entries):
+            budget.check()
+            if index >= _MAX_OPEN_FDS:
+                raise DirectLogProviderError("The dedicated provider descriptor inventory exceeded its bound")
+            if not entry.name.isascii() or not entry.name.isdecimal() or len(entry.name) > 10:
+                raise DirectLogProviderError("The provider descriptor inventory is not a kernel FD directory")
+            try:
+                if os.readlink(entry.name, dir_fd=directory) == reference:
+                    info = os.stat(entry.name, dir_fd=directory)
+                    if stat.S_ISSOCK(info.st_mode) and info.st_ino == inode:
+                        return int(entry.name)
+            except FileNotFoundError:
+                continue  # An unrelated worker FD can close during normal provider activity.
+    raise DirectLogProviderError("The active daemon does not hold the dedicated listening socket")
+
+
+def _require_owned_listener(process: int, policy: DirectLogProviderPolicy, slot: int, inode: int, budget: Budget) -> None:
+    with ExitStack() as stack:
+        pidfd = os.pidfd_open(policy.pid, 0)
+        stack.callback(os.close, pidfd)
+        _require_generation(process, policy)
+        budget.check()
+        syscall = ctypes.CDLL(None, use_errno=True).syscall
+        syscall.argtypes = (ctypes.c_long,)
+        syscall.restype = ctypes.c_long
+        duplicate = syscall(_SYS_PIDFD_GETFD, ctypes.c_int(pidfd), ctypes.c_int(slot), ctypes.c_uint(0))
+        if duplicate < 0:
+            raise DirectLogProviderError("Linux would not provide the dedicated listener for read-only metadata checks")
+        try:
+            listener = socket.socket(fileno=duplicate)
+        except OSError:
+            os.close(duplicate)
+            raise
+        with listener:
+            info = os.fstat(duplicate)
+            if (
+                os.get_inheritable(duplicate) or not stat.S_ISSOCK(info.st_mode) or info.st_ino != inode
+                or listener.family != socket.AF_UNIX or listener.type != socket.SOCK_STREAM
+                or listener.getsockname() != policy.socket_path or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
+            ):
+                raise DirectLogProviderError("The daemon FD is not the exact named UNIX stream listener")
+        budget.check()
+
+
+def _check_peer(policy: DirectLogProviderPolicy, budget: Budget) -> None:
+    budget.check()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        remaining = budget.deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Provider endpoint probe deadline elapsed")
+        probe.settimeout(min(_MAX_PROBE_SECONDS, remaining))
+        probe.connect(policy.socket_path)
+        credentials = probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _UCRED.size)
+        if len(credentials) != _UCRED.size or _UCRED.unpack(credentials)[:2] != (policy.pid, 0):
+            raise DirectLogProviderError("The dedicated provider socket did not authenticate the enrolled root daemon")
+    budget.check()
+
+
+def inspect_direct_log_provider(
+    policy: DirectLogProviderPolicy, *, serial_storage: DirectLogStoragePolicy, diagnostics_storage: DirectLogStoragePolicy,
+    budget: Budget,
+) -> DirectLogProviderFacts:
+    """Check the running provider and one exact endpoint before controller traffic."""
+    if not _native_abi() or type(policy) is not DirectLogProviderPolicy:
+        raise DirectLogProviderError("Provider verification requires native x86-64 Linux and an exact enrollment")
+    if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -float("inf") < budget.deadline < float("inf"):
+        raise DirectLogProviderError("Provider verification requires a finite stage deadline")
+    if (
+        type(serial_storage) is not DirectLogStoragePolicy or type(diagnostics_storage) is not DirectLogStoragePolicy
+        or serial_storage.host_boot_id != diagnostics_storage.host_boot_id
+        or serial_storage.mount_namespace_identity != diagnostics_storage.mount_namespace_identity
+        or serial_storage.mount_id == diagnostics_storage.mount_id
+        or serial_storage.directory_identity.device == diagnostics_storage.directory_identity.device
+        or diagnostics_storage.directory != _DIAGNOSTIC_DIRECTORY
+    ):
+        raise DirectLogProviderError("Provider verification requires separate enrolled serial and diagnostics caps in the same host namespace")
+
+    try:
+        budget.check()
+        serial = inspect_direct_log_storage(serial_storage, budget)
+        diagnostics = inspect_direct_log_storage(diagnostics_storage, budget)
+        namespace = serial_storage.mount_namespace_identity
+        with ExitStack() as stack:
+            proc = _open_directory(stack, "/proc")
+            _require_procfs(proc)
+            _require_caller_pid_namespace(proc)
+            process_name = str(policy.pid)
+            process = _open_directory(stack, process_name, parent=proc)
+            initial_process = _identity(os.fstat(process))
+            thread = _descend(stack, proc, str(os.getpid()), "task", str(get_native_id()))
+            fdinfo = _open_directory(stack, "fdinfo", parent=thread)
+            caller_ns = _open_directory(stack, "ns", parent=thread)
+            provider_ns = _open_directory(stack, "ns", parent=process)
+            daemon_fd = _open_directory(stack, "fd", parent=process)
+            daemon_net = _open_directory(stack, "net", parent=process)
+            proc_mount = _mount_id(fdinfo, proc, os.fstat(proc).st_ino)
+            for fd in (process, thread, fdinfo, caller_ns, provider_ns, daemon_fd, daemon_net):
+                if _mount_id(fdinfo, fd, os.fstat(fd).st_ino) != proc_mount:
+                    raise DirectLogProviderError("The delegated daemon proc paths cross the pinned proc mount")
+            _pin_mount_namespace(stack, caller_ns, namespace)
+            _pin_mount_namespace(stack, provider_ns, namespace)
+
+            path = PurePosixPath(policy.socket_path)
+            flags, _ = _linux_flags()
+            chain = _directory_chain(str(path.parent), 0, flags, stack)
+            caller_root, socket_parent = chain[0].fd, chain[-1].fd
+            root = LogIdentity(*_identity(os.fstat(caller_root)))
+            root_mount = _mount_id(fdinfo, caller_root, root.inode)
+
+            def require_current_daemon(holder: ExitStack) -> None:
+                budget.check()
+                if (
+                    _boot_id(proc) != serial_storage.host_boot_id
+                    or _identity(os.stat("/proc", follow_symlinks=False)) != _identity(os.fstat(proc))
+                    or _identity(_entry_stat(process_name, proc)) != initial_process
+                ):
+                    raise DirectLogProviderError("The host boot, proc mount or daemon process entry changed")
+                _require_caller_pid_namespace(proc)
+                _require_generation(process, policy)
+                _pin_mount_namespace(holder, caller_ns, namespace)
+                _pin_mount_namespace(holder, provider_ns, namespace)
+                _require_root(process, fdinfo, root, root_mount)
+
+            def require_listener() -> int:
+                with ExitStack() as sample:
+                    require_current_daemon(sample)
+                    _check_chain(chain)
+                    _socket_at(socket_parent, path.name, policy.socket_identity)
+                    current = _listener_inode(_read_entry(daemon_net, "unix", _MAX_UNIX_TABLE), policy.socket_path)
+                    slot = _find_listener_fd(daemon_fd, current, budget)
+                    _require_owned_listener(process, policy, slot, current, budget)
+                    return current
+
+            with ExitStack() as sample:
+                require_current_daemon(sample)
+                executable = _measure_executable(stack, process, policy, budget)
+            listener_inode = require_listener()
+            _check_peer(policy, budget)
+            if require_listener() != listener_inode:
+                raise DirectLogProviderError("The dedicated listener changed across endpoint verification")
+            if inspect_direct_log_storage(serial_storage, budget) != serial or inspect_direct_log_storage(diagnostics_storage, budget) != diagnostics:
+                raise DirectLogProviderError("The enrolled log storage caps changed across endpoint verification")
+            with ExitStack() as sample:
+                require_current_daemon(sample)
+            _executable_at(process, executable)
+            budget.check()
+    except (DirectLogProviderError, TimeoutError):
+        raise
+    except (AttributeError, OSError, ValueError) as exc:
+        raise DirectLogProviderError("Could not establish the enrolled direct-log provider and its exact endpoint") from exc
+
+    return DirectLogProviderFacts(
+        f"qemu+unix:///system?mode=direct&socket={policy.socket_path}", policy.pid, policy.start_ticks, root, root_mount,
+        namespace, LogIdentity(*_identity(executable)), policy.socket_identity, listener_inode, serial, diagnostics,
+    )

@@ -1,0 +1,265 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Passive provider qualification and bounded peer probe tests without Linux I/O."""
+
+import stat
+import unittest
+from dataclasses import replace
+from hashlib import sha256
+from threading import Event
+from time import monotonic
+from types import SimpleNamespace
+from unittest.mock import MagicMock, call, patch
+
+from chameleon import direct_log_provider as provider
+from chameleon.console_capture import LogIdentity
+from chameleon.controller import Budget, RunCancelled
+from chameleon.direct_log_storage import DirectLogStorageFacts, DirectLogStoragePolicy
+
+BOOT = "aaaaaaaa-0000-4000-8000-000000000001"
+NAMESPACE = LogIdentity(4, 4026531840)
+ARGV = b"/usr/sbin/virtqemud\x00--timeout\x00120\x00"
+POLICY = provider.DirectLogProviderPolicy(
+    pid=411, start_ticks=567, executable_sha256="a" * 64, argv_sha256=sha256(ARGV).hexdigest(),
+    socket_path="/run/libvirt/virtqemud-sock", socket_identity=LogIdentity(8, 772),
+)
+SERIAL = DirectLogStoragePolicy(
+    directory="/var/tmp/chameleon-serial", directory_owner_uid=1000, directory_identity=LogIdentity(42, 1),
+    host_boot_id=BOOT, mount_namespace_identity=NAMESPACE, mount_id=41, capacity_bytes=1024**2, inode_capacity=10,
+)
+DIAGNOSTICS = replace(SERIAL, directory=provider._DIAGNOSTIC_DIRECTORY, directory_owner_uid=0,
+                      directory_identity=LogIdentity(43, 1), mount_id=42)
+LISTENER = b"0000000000000000: 00000002 00000000 00010000 0001 01 1977 /run/libvirt/virtqemud-sock\n"
+UNIX_TABLE = provider._UNIX_HEADER + b"\n" + LISTENER
+PROC_STATUS = b"Name:\tvirtqemud\nTgid:\t411\nNSpid:\t411\nUid:\t0\t0\t0\t0\n"
+PROC_STAT = b"411 (virtqemud) S " + b"0 " * 18 + b"567\n"
+
+
+def stage():
+    return Budget("run", monotonic() + 10)
+
+
+class ProviderProfileTests(unittest.TestCase):
+    def test_refuses_proxy_bare_and_noncanonical_socket_policies(self):
+        for different in (
+            {"socket_path": "/run/libvirt/libvirt-sock"}, {"socket_path": "/var/run/libvirt/virtqemud-sock"},
+            {"socket_path": "qemu:///system"}, {"socket_identity": (8, 772)}, {"pid": 1}, {"start_ticks": True},
+            {"executable_sha256": "A" * 64}, {"argv_sha256": "z" * 64},
+        ):
+            with self.subTest(different=different), self.assertRaises(provider.DirectLogProviderError):
+                replace(POLICY, **different)
+
+    def test_exact_live_root_daemon_generation_and_raw_argv(self):
+        with patch.object(provider, "_read_entry", side_effect=[PROC_STAT, PROC_STATUS, ARGV]):
+            provider._require_generation(10, POLICY)
+        for events in (
+            [PROC_STAT.replace(b"567", b"568")],
+            [PROC_STAT, PROC_STATUS.replace(b"0\t0\t0\t0", b"0\t1000\t0\t0")],
+            [PROC_STAT, PROC_STATUS.replace(b"NSpid:\t411", b"NSpid:\t411\t7")],
+            [PROC_STAT, PROC_STATUS + b"Uid:\t0\t0\t0\t0\n"],
+            [PROC_STAT, PROC_STATUS, ARGV[:-1]],
+            [PROC_STAT, PROC_STATUS, ARGV + b"--extra\x00"],
+        ):
+            with self.subTest(events=events), patch.object(provider, "_read_entry", side_effect=events):
+                with self.assertRaises(provider.DirectLogProviderError):
+                    provider._require_generation(10, POLICY)
+
+    def test_named_listener_identifies_only_bound_stream_listener(self):
+        self.assertEqual(provider._listener_inode(UNIX_TABLE, POLICY.socket_path), 1977)
+        for raw in (
+            UNIX_TABLE[:-1], UNIX_TABLE.replace(b"00010000", b"00000000"), UNIX_TABLE + LISTENER,
+            UNIX_TABLE.replace(b"1977", b"0"), UNIX_TABLE.replace(b"1977", b"18446744073709551616"),
+            UNIX_TABLE.replace(b"virtqemud-sock", b"virtqemud-sock-admin"),
+        ):
+            with self.subTest(raw=raw), self.assertRaises(provider.DirectLogProviderError):
+                provider._listener_inode(raw, POLICY.socket_path)
+
+    def test_matching_root_inode_on_different_mount_is_rejected(self):
+        root = SimpleNamespace(st_dev=9, st_ino=9, st_mode=stat.S_IFDIR)
+        with (
+            patch.object(provider.os, "O_CLOEXEC", 0o2000000, create=True),
+            patch.object(provider.os, "O_DIRECTORY", 0o200000, create=True),
+            patch.object(provider.os, "open", return_value=51),
+            patch.object(provider.os, "close") as close,
+            patch.object(provider.os, "fstat", return_value=root),
+            patch.object(provider, "_mount_id", return_value=12),
+        ):
+            with self.assertRaisesRegex(provider.DirectLogProviderError, "root view differs"):
+                provider._require_root(20, 21, LogIdentity(9, 9), 11)
+            close.assert_called_once_with(51)
+
+
+class ListenerTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(provider.socket, "AF_UNIX", 1, create=True))
+        self.pidfd = self.enterContext(patch.object(provider.os, "pidfd_open", return_value=19, create=True))
+        self.close = self.enterContext(patch.object(provider.os, "close"))
+        self.generation = self.enterContext(patch.object(provider, "_require_generation"))
+        self.syscall = MagicMock(return_value=29)
+        self.enterContext(patch.object(provider.ctypes, "CDLL", return_value=SimpleNamespace(syscall=self.syscall)))
+        self.fstat = self.enterContext(patch.object(provider.os, "fstat", return_value=SimpleNamespace(st_ino=1977, st_mode=stat.S_IFSOCK)))
+        self.inheritable = self.enterContext(patch.object(provider.os, "get_inheritable", return_value=False))
+        self.socket = MagicMock()
+        self.socket.family = provider.socket.AF_UNIX
+        self.socket.type = provider.socket.SOCK_STREAM
+        self.socket.getsockname.return_value = POLICY.socket_path
+        self.socket.getsockopt.return_value = 1
+        self.create = self.enterContext(patch.object(provider.socket, "socket", return_value=self.socket))
+
+    def test_checks_natively_duplicated_listener_metadata_without_connecting(self):
+        provider._require_owned_listener(11, POLICY, 8, 1977, stage())
+        self.pidfd.assert_called_once_with(POLICY.pid, 0)
+        self.generation.assert_called_once_with(11, POLICY)
+        arguments = self.syscall.call_args.args
+        self.assertEqual((arguments[0], *(arg.value for arg in arguments[1:])), (438, 19, 8, 0))
+        self.create.assert_called_once_with(fileno=29)
+        self.socket.getsockopt.assert_called_once_with(provider.socket.SOL_SOCKET, provider.socket.SO_ACCEPTCONN)
+        self.socket.connect.assert_not_called()
+        self.socket.__exit__.assert_called_once()
+        self.close.assert_called_once_with(19)
+
+    def test_unprivileged_duplicate_and_bad_listener_refuse_qualification(self):
+        self.syscall.return_value = -1
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "would not provide"):
+            provider._require_owned_listener(11, POLICY, 8, 1977, stage())
+        self.create.assert_not_called()
+        self.syscall.return_value = 29
+        self.socket.getsockname.return_value = "/run/libvirt/libvirt-sock"
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "not the exact named"):
+            provider._require_owned_listener(11, POLICY, 8, 1977, stage())
+        self.socket.__exit__.assert_called_once()
+        self.assertEqual(self.close.call_args_list, [call(19), call(19)])
+
+
+class PeerCredentialTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(provider.socket, "AF_UNIX", 1, create=True))
+        self.transport = MagicMock()
+        self.transport.__enter__.return_value = self.transport
+        self.transport.getsockopt.return_value = provider._UCRED.pack(POLICY.pid, 0, 0)
+        self.create = self.enterContext(patch.object(provider.socket, "socket", return_value=self.transport))
+        self.enterContext(patch.object(provider.socket, "SO_PEERCRED", 17, create=True))
+
+    def test_probe_uses_only_fixed_registered_path_and_credentials(self):
+        provider._check_peer(POLICY, stage())
+        self.create.assert_called_once_with(provider.socket.AF_UNIX, provider.socket.SOCK_STREAM)
+        self.transport.connect.assert_called_once_with(POLICY.socket_path)
+        self.transport.getsockopt.assert_called_once_with(provider.socket.SOL_SOCKET, 17, 12)
+        self.assertLessEqual(self.transport.settimeout.call_args.args[0], 2.0)
+        self.transport.send.assert_not_called()
+        self.transport.recv.assert_not_called()
+        self.transport.__exit__.assert_called_once()
+
+    def test_systemd_proxy_nonroot_and_malformed_credentials_fail_closed(self):
+        for response in (provider._UCRED.pack(1, 0, 0), provider._UCRED.pack(901, 0, 0),
+                         provider._UCRED.pack(POLICY.pid, 1000, 0), b"\0" * 11):
+            with self.subTest(response=response), self.assertRaisesRegex(provider.DirectLogProviderError, "did not authenticate"):
+                self.transport.getsockopt.return_value = response
+                provider._check_peer(POLICY, stage())
+        self.assertEqual(self.transport.__exit__.call_count, 4)
+
+
+def measured_storage(policy, _budget):
+    return DirectLogStorageFacts(policy.directory, policy.directory_identity, policy.host_boot_id,
+                                 policy.mount_namespace_identity, policy.mount_id, policy.capacity_bytes, policy.inode_capacity)
+
+
+class ProviderObservationTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(provider, "_native_abi", return_value=True))
+        self.storage = self.enterContext(patch.object(provider, "inspect_direct_log_storage", side_effect=measured_storage))
+        self.enterContext(patch.object(provider, "_require_procfs"))
+        self.enterContext(patch.object(provider, "_require_caller_pid_namespace"))
+        self.enterContext(patch.object(provider, "_open_directory", side_effect=[11, 12, 14, 15, 16, 17, 18]))
+        self.enterContext(patch.object(provider, "_descend", return_value=13))
+        self.pin = self.enterContext(patch.object(provider, "_pin_mount_namespace"))
+        self.enterContext(patch.object(provider, "_linux_flags", return_value=(1, 2)))
+        self.enterContext(patch.object(provider, "_directory_chain", return_value=[SimpleNamespace(fd=8), SimpleNamespace(fd=9)]))
+        self.entry = self.enterContext(patch.object(provider, "_entry_stat", return_value=SimpleNamespace(st_dev=9, st_ino=12)))
+        self.enterContext(patch.object(provider, "_check_chain"))
+        self.enterContext(patch.object(provider.os, "fstat", side_effect=lambda fd: SimpleNamespace(st_dev=9, st_ino=fd)))
+        self.enterContext(patch.object(provider.os, "stat", return_value=SimpleNamespace(st_dev=9, st_ino=11)))
+        self.enterContext(patch.object(provider, "_mount_id", side_effect=lambda _, fd, _ino: 5 if fd == 8 else 99))
+        self.root = self.enterContext(patch.object(provider, "_require_root"))
+        self.enterContext(patch.object(provider, "_boot_id", return_value=BOOT))
+        self.generation = self.enterContext(patch.object(provider, "_require_generation"))
+        self.path = self.enterContext(patch.object(provider, "_socket_at"))
+        self.table = self.enterContext(patch.object(provider, "_read_entry", return_value=UNIX_TABLE))
+        self.enterContext(patch.object(provider, "_find_listener_fd", return_value=7))
+        self.listener = self.enterContext(patch.object(provider, "_require_owned_listener"))
+        self.exe = self.enterContext(patch.object(provider, "_measure_executable", return_value=SimpleNamespace(st_dev=9, st_ino=5)))
+        self.exe_end = self.enterContext(patch.object(provider, "_executable_at"))
+        self.peer = self.enterContext(patch.object(provider, "_check_peer"))
+
+    def observe(self, budget=None, diagnostics=DIAGNOSTICS):
+        return provider.inspect_direct_log_provider(POLICY, serial_storage=SERIAL, diagnostics_storage=diagnostics,
+                                                    budget=budget or stage())
+
+    def test_success_brackets_explicit_endpoint_with_root_generation_listener_and_caps(self):
+        launch = stage()
+        order = MagicMock()
+        for name in ("root", "listener", "exe", "peer", "exe_end"):
+            order.attach_mock(getattr(self, name), name)
+        got = self.observe(launch)
+        self.assertEqual(got.uri, f"qemu+unix:///system?mode=direct&socket={POLICY.socket_path}")
+        self.assertEqual((got.root_identity, got.root_mount_id, got.listener_inode), (LogIdentity(9, 8), 5, 1977))
+        self.assertEqual((got.serial_storage.mount_id, got.diagnostics_storage.mount_id), (41, 42))
+        self.assertEqual((got.executable_identity, got.mount_namespace_identity), (LogIdentity(9, 5), NAMESPACE))
+        self.assertEqual(self.storage.call_args_list, [call(SERIAL, launch), call(DIAGNOSTICS, launch)] * 2)
+        self.assertEqual([item[0] for item in order.mock_calls], ["root", "exe", "root", "listener", "peer", "root", "listener", "root", "exe_end"])
+        self.assertEqual(self.path.call_args_list, [call(9, "virtqemud-sock", POLICY.socket_identity)] * 2)
+
+    def test_changed_mount_namespace_refuses_to_probe(self):
+        self.pin.side_effect = [None, provider.DirectLogProviderError("provider namespace differs")]
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "namespace differs"):
+            self.observe()
+        self.peer.assert_not_called()
+
+    def test_wrong_root_wrong_executable_and_unowned_listener_all_prevent_probe(self):
+        for boundary in (self.root, self.exe, self.listener):
+            with self.subTest(boundary=boundary), patch.object(boundary, "side_effect", provider.DirectLogProviderError("refused")):
+                with patch.object(provider, "_open_directory", side_effect=[11, 12, 14, 15, 16, 17, 18]):
+                    with self.assertRaisesRegex(provider.DirectLogProviderError, "refused"):
+                        self.observe()
+        self.peer.assert_not_called()
+
+    def test_changed_listener_after_peer_prevents_receipt(self):
+        self.table.side_effect = [UNIX_TABLE, UNIX_TABLE.replace(b"1977", b"1978")]
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "listener changed"):
+            self.observe()
+        self.peer.assert_called_once()
+
+    def test_changed_executable_after_peer_prevents_receipt(self):
+        self.exe_end.side_effect = provider.DirectLogProviderError("executable changed")
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "executable changed"):
+            self.observe()
+        self.peer.assert_called_once()
+
+    def test_lost_hard_cap_after_probe_refuses_receipt(self):
+        serial = measured_storage(SERIAL, None)
+        diagnostics = measured_storage(DIAGNOSTICS, None)
+        self.storage.side_effect = [serial, diagnostics, serial, replace(diagnostics, capacity_bytes=1024)]
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "caps changed"):
+            self.observe()
+        self.peer.assert_called_once()
+
+    def test_requires_independent_diagnostics_mount_and_same_namespace(self):
+        for different in (replace(DIAGNOSTICS, mount_id=SERIAL.mount_id),
+                          replace(DIAGNOSTICS, mount_namespace_identity=LogIdentity(4, NAMESPACE.inode + 1))):
+            with self.subTest(different=different), self.assertRaisesRegex(provider.DirectLogProviderError, "separate enrolled"):
+                self.observe(diagnostics=different)
+        self.storage.assert_not_called()
+        self.peer.assert_not_called()
+
+    def test_cancellation_and_timeout_propagate_without_probe(self):
+        cancellation = Event()
+        cancellation.set()
+        with self.assertRaises(RunCancelled):
+            self.observe(Budget("run", monotonic() + 3, cancellation))
+        with self.assertRaises(TimeoutError):
+            self.observe(Budget("run", monotonic() - 2))
+        self.storage.assert_not_called()
+        self.peer.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

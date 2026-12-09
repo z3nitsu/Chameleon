@@ -31,7 +31,7 @@ from .virtualization import (
 
 
 @dataclass(frozen=True, slots=True)
-class _DirectBootLab:
+class _DirectBootLab[LogPolicyT]:
     """Physical domain, storage, and boot policy shared by zero-NIC profiles."""
 
     lab_id: str
@@ -40,7 +40,7 @@ class _DirectBootLab:
     baseline_xml: bytes
     boot: BootArtifactsPolicy
     qemu: QemuProcessPolicy
-    log: VirtlogdPolicy
+    log: LogPolicyT
 
     def __post_init__(self) -> None:
         if not isinstance(self.lab_id, str) or not re.fullmatch("[a-z0-9][a-z0-9_-]{0,63}", self.lab_id):
@@ -63,7 +63,7 @@ class _DirectBootLab:
 
 
 @dataclass(frozen=True, slots=True)
-class SmokeLab(_DirectBootLab):
+class SmokeLab(_DirectBootLab[VirtlogdPolicy]):
     """Operator-pinned deployment used for the fixed Blackout smoke profile."""
 
     @property
@@ -72,7 +72,7 @@ class SmokeLab(_DirectBootLab):
         return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def _define_xml(payload: bytes, budget: Budget) -> bytes:
+def _define_xml(payload: bytes, budget: Budget, *, connection_uri: str = _VIRSH[2]) -> bytes:
     """Pass the exact submitted bytes through a sealed, inherited Linux file."""
     if sys.platform != "linux" or not hasattr(os, "memfd_create"):
         raise PreflightError("Blackout definition requires Linux sealed-file support")
@@ -85,7 +85,8 @@ def _define_xml(payload: bytes, budget: Budget) -> bytes:
         stream.flush()
         os.lseek(fd, 0, os.SEEK_SET)
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
-        return _run_virsh((*_VIRSH, "define", f"/proc/self/fd/{fd}"), _MAX_INFO_BYTES, budget, pass_fds=(fd,))
+        endpoint = (*_VIRSH[:2], connection_uri, *_VIRSH[3:])
+        return _run_virsh((*endpoint, "define", f"/proc/self/fd/{fd}"), _MAX_INFO_BYTES, budget, pass_fds=(fd,))
 
 
 def _generation(runtime: QemuRuntimeFacts) -> ProcessGeneration:
@@ -209,7 +210,7 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
 
     @abstractmethod
     def _enroll(
-        self, budget: Budget, prepared: _PreparedProbeDefinition, digest: str, logger: VirtlogdFacts,
+        self, budget: Budget, prepared: _PreparedProbeDefinition, digest: str, logger: object,
     ) -> EnrollmentT:
         raise NotImplementedError
 
@@ -250,8 +251,11 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
         ):
             raise ContainmentRejected("Offline storage changed during direct-boot transition")
 
-    def _inspect_logger(self, budget: Budget) -> VirtlogdFacts:
+    def _inspect_logger(self, budget: Budget) -> object:
+        """Sample stable provider logging facts for the concrete lab profile."""
         budget.check()
+        if not isinstance(self.lab.log, VirtlogdPolicy):
+            raise PreflightError("The enrolled logging policy requires its qualified observer")
         return inspect_virtlogd(self.lab.log)
 
     @abstractmethod
@@ -381,18 +385,19 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
     def _recover_console(self, budget: Budget, identity: SmokeRunIdentity) -> ConsoleCaptureResult:
         raise NotImplementedError
 
-    def capture(self, budget: Budget, *, expected_log: VirtlogdFacts | None = None) -> ConsoleCaptureResult | None:
+    def capture(self, budget: Budget, *, expected_log: object | None = None) -> ConsoleCaptureResult | None:
         self._journal.require_settled()
         identity = self._journal.identity(budget.run_id)
         if identity is None:
             return None
         self._require_off(budget)
+        label = "Virtlogd" if isinstance(self.lab.log, VirtlogdPolicy) else "Logging provider"
         if expected_log is not None and self._inspect_logger(budget) != expected_log:
-            raise ContainmentRejected("Virtlogd identity changed before console capture")
+            raise ContainmentRejected(f"{label} identity changed before console capture")
         capture = self._recover_console(budget, identity)
         self._require_off(budget)
         if expected_log is not None and self._inspect_logger(budget) != expected_log:
-            raise ContainmentRejected("Virtlogd identity changed during console capture")
+            raise ContainmentRejected(f"{label} identity changed during console capture")
         return capture
 
     def reset(self, budget: Budget) -> None:

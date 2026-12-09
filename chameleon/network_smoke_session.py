@@ -11,6 +11,7 @@ from .network_smoke_backend import NetworkSmokeBackend, network_smoke_replay_spe
 from .network_smoke_control import (
     NetworkSmokeConsoleAttribution, NetworkSmokeConsoleContext, NetworkSmokeLab, NetworkSmokeLibvirtControl,
 )
+from .network_smoke_direct_logs import NetworkSmokeDirectProviderPolicy
 from .network_smoke_store import NetworkSmokeEvidenceStore
 from .replay import ReplayLab, prepare_replay
 from .smoke_cli import (
@@ -23,32 +24,48 @@ from .worlds import WorldPlan
 class NetworkSmokeSession:
     """Bind a reviewed provider and a private state root for explicit operations.
 
-    The caller supplies an independently qualified console observer for this
-    deployment and owns authorization for its dedicated VM. Construction
-    performs no provider operations. Each action acquires the ordinary
-    controller lease through the same physical-domain registry as Blackout.
+    The caller owns authorization for its dedicated VM. The virtlogd profile
+    takes an independent console observer. The dedicated direct-file profile
+    uses its native observation policy. Each action uses the ordinary controller
+    lease and physical-domain registry.
     """
 
     def __init__(
         self, lab: NetworkSmokeLab, state_root: Path, *, operator_authorized: bool,
-        observe_console: Callable[[NetworkSmokeConsoleContext, Budget], NetworkSmokeConsoleAttribution],
+        observe_console: Callable[[NetworkSmokeConsoleContext, Budget], NetworkSmokeConsoleAttribution] | None = None,
     ) -> None:
-        if type(lab) is not NetworkSmokeLab or operator_authorized is not True or not callable(observe_console):
+        if type(lab) is not NetworkSmokeLab or operator_authorized is not True:
             raise ConfigurationError("Network smoke requires an authorized deployment and its qualified console observer")
         _require_linux()
         self._lab = lab
         self._state = _private_path(state_root, "network smoke state")
+        if type(lab.log) is NetworkSmokeDirectProviderPolicy:
+            if observe_console is not None:
+                raise ConfigurationError("The direct profile requires its native console observer")
+            if any(self._state.is_relative_to(log.directory) for log in (lab.log.logs.serial, lab.log.logs.diagnostics)):
+                raise ConfigurationError("Network smoke state must be outside both bounded log mounts")
+        elif not callable(observe_console):
+            raise ConfigurationError("Network smoke requires the enrolled independent virtlogd console observer")
         self._observe_console = observe_console
+
+    def _check_state_device(self, device: int) -> None:
+        policy = self._lab.log
+        if type(policy) is NetworkSmokeDirectProviderPolicy and device in (
+            policy.logs.serial.directory_identity.device, policy.logs.diagnostics.directory_identity.device,
+        ):
+            raise ConfigurationError("Network smoke state must be outside both bounded log filesystems")
 
     def _register(self, *, allow_new: bool) -> None:
         identity = _prepare_state(self._state, recover=True)
         if identity is not None:
+            self._check_state_device(identity.device)
             _register_domain_state(self._lab.binding, self._lab.sha256, self._state, identity, registration="existing")
             return
         if not allow_new:
             raise ConfigurationError("Network smoke requires existing registered controller and mutation journals")
         identity = _prepare_state(self._state, recover=False)
         assert identity is not None
+        self._check_state_device(identity.device)
         _register_domain_state(self._lab.binding, self._lab.sha256, self._state, identity, registration="new")
 
     def _controller(self, world: WorldPlan, *, replay_of: str | None = None) -> Controller:

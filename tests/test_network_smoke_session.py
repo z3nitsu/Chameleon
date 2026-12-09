@@ -12,15 +12,24 @@ from chameleon import smoke_admission, smoke_control
 from chameleon.config import ConfigurationError
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome, RecoveryRequired
+from chameleon.direct_log_config import DirectLogConfigFacts
+from chameleon.direct_log_provider import DirectLogProviderFacts, DirectLogProviderPolicy
 from chameleon.evidence import EvidenceBundle
 from chameleon.network_smoke_definition import PreparedNetworkSmokeDefinition, build_network_smoke_definition
+from chameleon.network_smoke_direct_logs import (
+    NetworkSmokeDirectLogPolicy, NetworkSmokeDirectLogs, NetworkSmokeDirectProvider, NetworkSmokeDirectProviderPolicy,
+)
+from chameleon.qemu_console_attachment import NetworkSmokeDirectConsoleAttachment
+from chameleon.qemu_diagnostic_log import QemuDiagnosticLog
 from chameleon.smoke_journal import Mutation
 from chameleon.worlds import load_world, validate_world
 from test_libvirt_control import POLICY, STORAGE
 from test_network_smoke_control import ASSOCIATION_PIN, HOST, IMAGE, POLICY_PIN, _NetworkProvider
 from test_network_smoke_evidence import result, transcript
-from test_smoke_admission import BINDING, BOOT, BOOT_POLICY, ENROLLED, LOGGER
-from test_smoke_control import OUTPUT_ID, RESUME
+from test_network_smoke_direct_logs import capacity, facts
+from test_qemu_console_attachment import EXECUTABLE
+from test_smoke_admission import BINDING, BOOT, BOOT_POLICY, ENROLLED, LOGGER, QEMU
+from test_smoke_control import DIRECTORY_ID, OUTPUT_ID, RESUME
 from test_virtualization import DOMAIN_XML
 
 
@@ -61,7 +70,8 @@ class NetworkSmokeSessionTests(unittest.TestCase):
             self.provider = _NetworkProvider(self, journal)
         else:
             self.provider.journal = journal
-        return control.NetworkSmokeLibvirtControl(lab, journal, runner=self.run_provider, define=self.provider.define, **options)
+        define = None if type(lab.log) is NetworkSmokeDirectProviderPolicy else self.provider.define
+        return control.NetworkSmokeLibvirtControl(lab, journal, runner=self.run_provider, define=define, **options)
 
     def run_provider(self, argv, limit, budget):
         observed = self.provider.run(argv, limit, budget)
@@ -123,3 +133,84 @@ class NetworkSmokeSessionTests(unittest.TestCase):
                 action(argument)
         self.registration.assert_not_called()
         self.assertIsNone(self.provider)
+
+    def use_dedicated_provider(self):
+        diagnostic_dir = LogIdentity(13, 100)
+        log_policy = NetworkSmokeDirectLogPolicy(
+            replace(capacity(BOOT_POLICY.directory, BOOT_POLICY.directory_owner_uid, DIRECTORY_ID, 32, 96 * 1024 * 1024),
+                    host_boot_id=HOST),
+            replace(capacity("/var/log/libvirt/qemu", 0, diagnostic_dir, 33, 8 * 1024 * 1024), host_boot_id=HOST),
+            EXECUTABLE.sha256,
+        )
+        daemon = DirectLogProviderPolicy(pid=123, start_ticks=789, executable_sha256="2" * 64, argv_sha256="3" * 64,
+                                         socket_path="/run/libvirt/virtqemud-sock", socket_identity=LogIdentity(20, 9))
+        policy = NetworkSmokeDirectProviderPolicy(log_policy, daemon, "6" * 64)
+        self.lab = replace(self.lab, log=policy, console_attribution_policy_sha256=None)
+        self.session = session.NetworkSmokeSession(self.lab, self.state, operator_authorized=True)
+        receipt = NetworkSmokeDirectProvider(
+            DirectLogProviderFacts(policy.uri, daemon.pid, daemon.start_ticks, LogIdentity(3, 20), 31,
+                                   policy.logs.serial.mount_namespace_identity, LogIdentity(3, 21), daemon.socket_identity,
+                                   40, facts(policy.logs.serial), facts(policy.logs.diagnostics)),
+            DirectLogConfigFacts(daemon.pid, daemon.start_ticks, HOST, policy.driver_config_sha256, LogIdentity(3, 22),
+                                 23, 0o644, 30, 31),
+        )
+        self.endpoint = self.enterContext(patch.object(control, "inspect_network_smoke_direct_provider", return_value=receipt))
+        self.transport = []
+        self.definition_endpoints = []
+        self.inventory = BINDING.domain_uuid.encode("ascii") + b"\n"
+
+        def attribute(_policy, storage, binding, *, budget, output, directory, **_parameters):
+            serial = NetworkSmokeDirectConsoleAttachment(
+                budget.run_id, HOST, binding.sha256, QEMU, EXECUTABLE, directory, output, (40, 41), 32,
+            )
+            diagnostics = QemuDiagnosticLog(budget.run_id, HOST, QEMU, diagnostic_dir, LogIdentity(13, 101), 33)
+            return NetworkSmokeDirectLogs(storage, serial, diagnostics)
+
+        self.attribution = self.enterContext(patch.object(control, "inspect_network_smoke_direct_logs", side_effect=attribute))
+
+        def define_at_endpoint(payload, budget, *, connection_uri):
+            self.assertEqual(connection_uri, policy.uri)
+            self.definition_endpoints.append(connection_uri)
+            return self.provider.define(payload, budget)
+
+        self.enterContext(patch.object(control, "_define_xml", side_effect=define_at_endpoint))
+        legacy_provider = self.run_provider
+
+        def run_explicit(argv, limit, budget):
+            self.assertEqual(argv[2], policy.uri)
+            self.endpoint.assert_called()
+            self.transport.append(argv)
+            if argv[-3:] == ("list", "--all", "--uuid"):
+                self.assertIn("--readonly", argv)
+                return self.inventory
+            return legacy_provider((*argv[:2], "qemu:///system", *argv[3:]), limit, budget)
+
+        self.run_provider = run_explicit
+        return policy
+
+    def test_direct_provider_keeps_routing_scoped_and_attribution_stable(self):
+        self.use_dedicated_provider()
+        run = self.session.run(self.world)
+        self.assertEqual((run.outcome, run.evidence, run.exit_code, run.cleanup, run.pending),
+                         (Outcome.COMPLETED, EvidenceStatus.COMPLETE, 1, CleanupStatus.VERIFIED, False))
+        self.assertEqual(self.attribution.call_count, 2)
+        self.assertTrue(EvidenceBundle.open(self.root, run.run_id).verify())
+        self.assertTrue(all(command[2] == self.lab.log.uri for command in self.transport))
+        self.assertEqual(self.definition_endpoints, [self.lab.log.uri, self.lab.log.uri])
+        self.assertEqual(self.provider.reason, b"shut off (from snapshot)")
+
+    def test_direct_provider_rejects_an_additional_registered_domain_before_mutation(self):
+        self.use_dedicated_provider()
+        self.inventory += b"12345678-1234-4234-8234-123456789abc\n"
+        record = self.session.run(self.world)
+        self.assertEqual((record.outcome, record.pending), (Outcome.REJECTED, True))
+        self.assertEqual(self.provider.writes, [])
+        self.attribution.assert_not_called()
+
+    def test_direct_provider_refuses_journal_filesystem_on_either_log_mount(self):
+        policy = self.use_dedicated_provider()
+        self.prepare.return_value = policy.logs.serial.directory_identity
+        with self.assertRaisesRegex(ConfigurationError, "outside both bounded log filesystems"):
+            self.session.run(self.world)
+        self.registration.assert_not_called()
+        self.endpoint.assert_not_called()

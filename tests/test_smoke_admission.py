@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import PurePosixPath
 from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from chameleon import smoke_admission as admission
 from chameleon.boot_artifacts import BootArtifactPin, BootArtifactReceipt, BootArtifactsPolicy, BootArtifactsReceipt
 from chameleon.console_capture import ConsoleCaptureError, LogIdentity
 from chameleon.controller import Budget
+from chameleon.probe_profile import validate_probe_from_baseline
 from chameleon.qemu_runtime import QemuProcessPolicy, QemuRuntimeFacts
 from chameleon.virtlogd import VirtlogdFacts, VirtlogdPolicy
 from chameleon.virtualization import LabBinding, PreflightError
@@ -41,10 +42,16 @@ ENROLLED = admission.SmokeEnrollment(
 )
 
 
+@dataclass(frozen=True)
+class _AlternateLogFacts:
+    mount_id: int
+
+
 class PausedSmokeAdmissionTests(unittest.TestCase):
     def run_gate(
         self, *, enrolled=ENROLLED, run=RUN, active=PAUSED, final=PAUSED,
         snapshot_name=BINDING.snapshot_name, boot=BOOT, log=LOGGER, last_qemu=QEMU, console_error=None,
+        inspect_log=None,
     ):
         argv = []
         snapshot_name = snapshot_name.encode("ascii")
@@ -62,10 +69,19 @@ class PausedSmokeAdmissionTests(unittest.TestCase):
         with (
             patch.object(admission, "inspect_qemu_runtime", side_effect=(QEMU, last_qemu)) as runtime,
             patch("chameleon.boot_artifacts._inspect_boot_artifacts", return_value=boot),
-            patch.object(admission, "inspect_virtlogd", return_value=log),
+            patch.object(admission, "inspect_virtlogd", return_value=log) as default_log,
             patch.object(admission, "verify_empty_console", side_effect=console_error) as console,
         ):
-            actual = admission.PausedSmokeAdmission(runner).check(enrolled, Budget(run, monotonic() + 5))
+            budget = Budget(run, monotonic() + 5)
+            observer = admission.PausedSmokeAdmission(runner)
+            if inspect_log is None:
+                actual = observer.check(enrolled, budget)
+                default_log.assert_called_once_with(enrolled.log_policy)
+            else:
+                actual = observer._check(enrolled, budget, validate_profile=validate_probe_from_baseline,
+                                         inspect_runtime=runtime, inspect_log=inspect_log)
+                inspect_log.assert_called_once_with(budget)
+                default_log.assert_not_called()
             self.assertEqual(len(argv), 12)
             self.assertEqual(runtime.call_count, 2)
             self.assertEqual(runtime.call_args.kwargs["active_id"], QEMU.active_id)
@@ -78,6 +94,17 @@ class PausedSmokeAdmissionTests(unittest.TestCase):
                          (RUN, BINDING.sha256, QEMU))
         self.assertEqual(receipt.active_xml_sha256, sha256(PAUSED).hexdigest())
         self.assertEqual(receipt.output_identity, ENROLLED.output_identity)
+
+    def test_alternate_logging_observation_matches_its_typed_enrollment_under_the_stage_budget(self):
+        expected = _AlternateLogFacts(31)
+        enrolled = replace(ENROLLED, log_policy="alternate-policy", log=expected)
+        log_observer = Mock(return_value=expected)
+        self.assertEqual(self.run_gate(enrolled=enrolled, inspect_log=log_observer).log, expected)
+        for changed in (_AlternateLogFacts(32), LOGGER, None):
+            with self.subTest(changed=changed), self.assertRaisesRegex(PreflightError, "Logging identity or bounds changed"):
+                self.run_gate(enrolled=enrolled, inspect_log=Mock(return_value=changed))
+        with self.assertRaisesRegex(PreflightError, "requires an observer"):
+            self.run_gate(enrolled=enrolled)
 
     def test_rejects_another_run_or_directory_and_stale_provider_facts(self):
         for args, detail in (

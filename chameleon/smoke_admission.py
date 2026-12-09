@@ -7,6 +7,7 @@ from hashlib import sha256
 from math import isfinite
 from pathlib import Path, PurePosixPath
 import re
+from typing import cast
 
 from .boot_artifacts import BootArtifactsPolicy, BootArtifactsReceipt, inspect_paused_boot_artifacts
 from .console_capture import ConsoleCaptureError, LogIdentity, verify_empty_console
@@ -20,7 +21,7 @@ from .virtualization import (
 
 
 @dataclass(frozen=True, slots=True)
-class _ProbeEnrollment:
+class _ProbeEnrollment[LogPolicyT, LogFactsT]:
     """Trusted records captured before the caller's paused-start mutation."""
 
     run_id: str
@@ -30,30 +31,30 @@ class _ProbeEnrollment:
     boot_policy: BootArtifactsPolicy
     boot: BootArtifactsReceipt
     qemu_policy: QemuProcessPolicy
-    log_policy: VirtlogdPolicy
-    log: VirtlogdFacts
+    log_policy: LogPolicyT
+    log: LogFactsT
     output_path: str
     output_identity: LogIdentity
 
 
 @dataclass(frozen=True, slots=True)
-class SmokeEnrollment(_ProbeEnrollment):
+class SmokeEnrollment(_ProbeEnrollment[VirtlogdPolicy, VirtlogdFacts]):
     """The enrolled Blackout smoke artifacts and process policy."""
 
 
 @dataclass(frozen=True, slots=True)
-class _PausedProbeFacts:
+class _PausedProbeFacts[LogFactsT]:
     run_id: str
     binding_sha256: str
     active_xml_sha256: str
     qemu: QemuRuntimeFacts
     boot: BootArtifactsReceipt
-    log: VirtlogdFacts
+    log: LogFactsT
     output_identity: LogIdentity
 
 
 @dataclass(frozen=True, slots=True)
-class PausedSmokeFacts(_PausedProbeFacts):
+class PausedSmokeFacts(_PausedProbeFacts[VirtlogdFacts]):
     """Observed paused Blackout smoke profile."""
 
 
@@ -74,10 +75,12 @@ class _ProbeObserver(_ReadOnlyPreflight):
     controller. A successful check does not independently attest a cold boot.
     """
 
-    def _check(
-        self, enrolled: _ProbeEnrollment, budget: Budget, *,
+    def _check[LogPolicyT, LogFactsT](
+        self, enrolled: _ProbeEnrollment[LogPolicyT, LogFactsT], budget: Budget, *,
         validate_profile: Callable[..., None], inspect_runtime: Callable[..., QemuRuntimeFacts],
-    ) -> _PausedProbeFacts:
+        inspect_log: Callable[[Budget], LogFactsT] | None = None,
+    ) -> _PausedProbeFacts[LogFactsT]:
+        """Check prepared logging identities under the same stage budget as the domain."""
         if not isfinite(budget.deadline):
             raise PreflightError("Paused smoke admission requires a finite stage deadline")
         budget.check()
@@ -99,9 +102,16 @@ class _ProbeObserver(_ReadOnlyPreflight):
         budget.check()
         boot = inspect_paused_boot_artifacts(enrolled.boot_policy, enrolled.boot, qemu_uid=runtime.uid)
         budget.check()
-        log = inspect_virtlogd(enrolled.log_policy)
-        if log != enrolled.log:
-            raise PreflightError("Virtlogd identity or bounds changed after run preparation")
+        if inspect_log is None:
+            if not isinstance(enrolled.log_policy, VirtlogdPolicy) or not isinstance(enrolled.log, VirtlogdFacts):
+                raise PreflightError("Paused admission requires an observer for the enrolled logging policy")
+            log = cast(LogFactsT, inspect_virtlogd(enrolled.log_policy))
+            if log != enrolled.log:
+                raise PreflightError("Virtlogd identity or bounds changed after run preparation")
+        else:
+            log = inspect_log(budget)
+            if log is None or type(log) is not type(enrolled.log) or log != enrolled.log:
+                raise PreflightError("Logging identity or bounds changed after run preparation")
         budget.check()
         try:
             verify_empty_console(
