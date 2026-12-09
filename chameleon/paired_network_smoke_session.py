@@ -2,8 +2,11 @@
 """Operator-started paired network smoke runs, recovery and local replay."""
 
 import os
+import sqlite3
 import stat
+from contextlib import closing
 from functools import partial
+from os import scandir
 from pathlib import Path
 from threading import Event
 
@@ -21,21 +24,63 @@ from .paired_network_smoke_evidence import (
     verify_paired_network_smoke_readiness,
 )
 from .paired_run_journal import PairedRunJournal
-from .paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _ROLE_FILES, _SIMULATOR_DB, register_paired_state
+from .paired_state import (
+    _ANALYSIS_DB, _PAIRED_RUN_DB, _ROLE_FILES, _SIMULATOR_DB, paired_lifecycle_bootstrap, register_paired_state,
+)
 from .paired_dns_capture_evidence import PAIRED_TRANSPORT_PCAP_COLLECTOR
 from .pcap import PCAP_COLLECTOR
 from .replay import ReplayError, ReplayLab, prepare_bundle_replay
 from .smoke_cli import (
-    _CONTROLLER_DB, _MUTATION_DB, _STATE_FILES, _entry_if_present, _private_database, _private_path, _require_linux,
-    _state_bootstrap_lock,
+    _CONTROLLER_DB, _MUTATION_DB, _SQLITE_SUFFIXES, _STATE_FILES, _entry_if_present, _private_database, _private_path,
+    _require_linux, _state_bootstrap_lock,
 )
 from .smoke_journal import SmokeJournal
 
 
 _PAIR_JOURNALS = frozenset((_CONTROLLER_DB, _ANALYSIS_DB, _SIMULATOR_DB, _PAIRED_RUN_DB))
+_ROLE_ACTIVITY = ("mutations", "enrollments", "simulator_host_boots", "simulator_ready_records")
 _PAIR_COLLECTORS = tuple(sorted((source.id, source.version) for source in (
     *NETWORK_SMOKE_COLLECTORS, PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR,
 )))
+
+
+def _check_lifecycle_journals(
+    state: Path, lab: PairedNetworkSmokeLab, present: set[str], *, initializing: bool,
+) -> None:
+    """Verify existing files before any schema-creating constructor can open them."""
+    analysis, simulator = lab.analysis.sha256, lab.simulator.sha256
+    checks = (
+        (_CONTROLLER_DB, "lab", "lab_id, lab_binding_sha256", (lab.lab_id, lab.sha256), ("runs", "events")),
+        (_ANALYSIS_DB, "deployment", "sha256", (analysis,), _ROLE_ACTIVITY),
+        (_SIMULATOR_DB, "deployment", "sha256", (simulator,), _ROLE_ACTIVITY),
+        (_PAIRED_RUN_DB, "paired_deployment", "deployment_sha256, analysis_sha256, simulator_sha256",
+         (lab.sha256, analysis, simulator), ("paired_before_start", "paired_simulator_ready")),
+    )
+    for name, identity_table, columns, expected, activity in checks:
+        if name not in present:
+            continue
+        try:
+            # Allow SQLite to roll back a hot journal, while forbidding creation.
+            uri = f"{(state / name).as_uri()}?mode=rw"
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                required = (identity_table, *activity)
+                placeholders = ",".join("?" for _ in required)
+                tables = {row[0] for row in db.execute(
+                    f"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})", required,
+                )}
+                recorded = []
+                if identity_table in tables:
+                    recorded = db.execute(f"SELECT singleton, {columns} FROM {identity_table}").fetchmany(2)
+                if recorded != [(1, *expected)] and (recorded or not initializing):
+                    raise ConfigurationError("An existing paired journal lacks its exact deployment identity")
+                if not initializing and tables != set(required):
+                    raise ConfigurationError("An existing paired journal lacks its lifecycle tables")
+                if initializing and any(
+                    db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in activity if table in tables
+                ):
+                    raise ConfigurationError("An initializing paired journal already contains lifecycle activity")
+        except sqlite3.Error as exc:
+            raise ConfigurationError("Could not verify an existing paired journal") from exc
 
 
 class PairedNetworkSmokeSession:
@@ -74,8 +119,10 @@ class PairedNetworkSmokeSession:
         identity = LogIdentity(info.st_dev, info.st_ino)
         if identity.device in self._log_devices:
             raise ConfigurationError("Paired state and evidence must be outside the capped log filesystems")
-        register_paired_state(lab.enrollment, state, identity, existing_only=not allow_new)
+        enrollment = lab.enrollment
+        register_paired_state(enrollment, state, identity, existing_only=not allow_new)
         with _state_bootstrap_lock(state, identity) as fd:
+            phase = paired_lifecycle_bootstrap(enrollment, state, identity, fd)
             present = set()
             for name in (*_STATE_FILES, *_ROLE_FILES):
                 entry = _entry_if_present(name, fd)
@@ -84,15 +131,30 @@ class PairedNetworkSmokeSession:
                         raise ConfigurationError("The paired state contains an unsafe or single-domain journal or sidecar")
                     present.add(name)
             evidence_info = _entry_if_present("evidence", fd)
-            if present or evidence_info is not None or not allow_new:
-                if not _PAIR_JOURNALS <= present or evidence_info is None:
-                    raise ConfigurationError("Existing paired state requires the complete original journal and evidence set")
-                if (
-                    not stat.S_ISDIR(evidence_info.st_mode) or stat.S_IMODE(evidence_info.st_mode) != 0o700
-                    or evidence_info.st_uid != account or evidence_info.st_dev != identity.device
+            if evidence_info is not None and (
+                not stat.S_ISDIR(evidence_info.st_mode) or stat.S_IMODE(evidence_info.st_mode) != 0o700
+                or evidence_info.st_uid != account or evidence_info.st_dev != identity.device
+            ):
+                raise ConfigurationError("Paired evidence requires an operator-owned local 0700 directory")
+            if phase is None and allow_new and not present and evidence_info is None:
+                phase = paired_lifecycle_bootstrap(enrollment, state, identity, fd, phase="initializing")
+            initializing = phase == "initializing"
+            if initializing:
+                if not allow_new:
+                    raise ConfigurationError("Retry paired run to finish initializing this enrolled state")
+                if any(name.startswith(f"{_CONTROLLER_DB}.lease") for name in present) or any(
+                    any(f"{name}{suffix}" in present for suffix in _SQLITE_SUFFIXES[1:])
+                    for name in _PAIR_JOURNALS - present
                 ):
-                    raise ConfigurationError("Paired evidence requires an operator-owned local 0700 directory")
-            else:
+                    raise ConfigurationError("Initializing paired state contains a controller lease or orphaned journal sidecar")
+                if evidence_info is not None:
+                    with scandir(state / "evidence") as entries:
+                        if next(entries, None) is not None:
+                            raise ConfigurationError("Initializing paired state already contains evidence")
+            elif not _PAIR_JOURNALS <= present or evidence_info is None:
+                raise ConfigurationError("Existing paired state requires the complete original journal and evidence set")
+            _check_lifecycle_journals(state, lab, present, initializing=initializing)
+            if evidence_info is None:
                 os.mkdir("evidence", mode=0o700, dir_fd=fd)
 
             analysis_journal = SmokeJournal(state / _ANALYSIS_DB, deployment_sha256=lab.analysis.sha256)
@@ -109,6 +171,8 @@ class PairedNetworkSmokeSession:
             controller = Controller(state / _CONTROLLER_DB, lab.lab_id, backend,
                                     lab_binding_sha256=lab.sha256, publisher=backend)
             os.fsync(fd)
+            if phase != "ready":
+                paired_lifecycle_bootstrap(enrollment, state, identity, fd, phase="ready")
         return controller
 
     def run(self, *, cancellation: Event | None = None) -> RunRecord:

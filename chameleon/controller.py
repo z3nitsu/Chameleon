@@ -285,6 +285,7 @@ class Controller:
     def _database(self) -> Iterator[sqlite3.Connection]:
         with closing(sqlite3.connect(self._journal)) as db, db:
             db.row_factory = sqlite3.Row
+            db.execute("PRAGMA synchronous = FULL")
             db.execute("PRAGMA foreign_keys = ON")
             yield db
 

@@ -13,18 +13,20 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import Literal, cast
 
 from . import boot_artifacts
 from .config import ConfigurationError
 from .console_capture import LogIdentity
 from .smoke_cli import (
     _PAIR_REGISTRY, _SQLITE_SUFFIXES, _STATE_FILES, _domain_registry_name, _entry_if_present, _private_path,
-    _register_state_registry, _state_bootstrap_lock,
+    _register_state_registry, _registry_file, _state_bootstrap_lock, _verify_state_root,
 )
 from .storage import StoragePolicy
 from .virtualization import LabBinding, _DIGEST
@@ -34,6 +36,14 @@ _ANALYSIS_DB = "paired-analysis-mutations.sqlite3"
 _SIMULATOR_DB = "paired-simulator-mutations.sqlite3"
 _PAIRED_RUN_DB = "paired-runs.sqlite3"
 _ROLE_FILES = tuple(name + suffix for name in (_ANALYSIS_DB, _SIMULATOR_DB, _PAIRED_RUN_DB) for suffix in _SQLITE_SUFFIXES)
+_LIFECYCLE_SCHEMA = """
+CREATE TABLE paired_lifecycle_bootstrap (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    phase TEXT NOT NULL CHECK (phase IN ('initializing', 'ready'))
+)
+"""
+
+type _LifecyclePhase = Literal["initializing", "ready"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -158,3 +168,89 @@ def register_paired_state(
         digest, enrollment.deployment_sha256, state, state_identity,
         enrollment.analysis_binding.domain_uuid, enrollment.simulator_binding.domain_uuid,
     )
+
+
+def _lifecycle_phase(db: sqlite3.Connection) -> _LifecyclePhase | None:
+    table = db.execute(
+        "SELECT name, type FROM sqlite_master WHERE name = 'paired_lifecycle_bootstrap' COLLATE NOCASE"
+    ).fetchone()
+    if table is None:
+        return None
+    if table != ("paired_lifecycle_bootstrap", "table"):
+        raise ConfigurationError("The paired lifecycle bootstrap table is invalid")
+    rows = db.execute("SELECT singleton, phase FROM paired_lifecycle_bootstrap LIMIT 2").fetchall()
+    if len(rows) != 1 or rows[0][0] != 1 or rows[0][1] not in ("initializing", "ready"):
+        raise ConfigurationError("The paired lifecycle bootstrap record is invalid")
+    return cast(_LifecyclePhase, rows[0][1])
+
+
+def paired_lifecycle_bootstrap(
+    enrollment: PairedStateEnrollment, state_root: Path, identity: LogIdentity, directory_fd: int, *,
+    phase: _LifecyclePhase | None = None,
+) -> _LifecyclePhase | None:
+    """Read or advance the lifecycle bootstrap under the caller's held lock.
+
+    A missing marker in the completed registry identifies legacy state. The
+    caller validates lifecycle files before marking legacy state ready or
+    finishing initialization. The existing database may recover its own
+    rollback journal when reopened after an interruption.
+    """
+    if (
+        type(enrollment) is not PairedStateEnrollment or not isinstance(state_root, Path)
+        or type(identity) is not LogIdentity or type(directory_fd) is not int or directory_fd < 0
+        or (phase is not None and (type(phase) is not str or phase not in ("initializing", "ready")))
+    ):
+        raise ConfigurationError("Paired lifecycle bootstrap requires the enrolled root, descriptor and phase")
+    state = _private_path(state_root, "paired state")
+    try:
+        directory_flags, _ = boot_artifacts._linux_flags()
+        account = os.geteuid()
+        initial = os.fstat(directory_fd)
+        if (
+            not stat.S_ISDIR(initial.st_mode) or stat.S_IMODE(initial.st_mode) != 0o700 or initial.st_uid != account
+            or (initial.st_dev, initial.st_ino) != (identity.device, identity.inode)
+        ):
+            raise ConfigurationError("Paired lifecycle bootstrap requires the original private state directory descriptor")
+        _verify_state_root(state, identity, account, directory_flags)
+        anchor = boot_artifacts._Directory(state.name, None, directory_fd, initial, True)
+        registry = _registry_file(_PAIR_REGISTRY, anchor, account)
+        if registry is None:
+            raise ConfigurationError("Paired lifecycle bootstrap requires the existing completed pair registry")
+
+        uri = f"{(state / _PAIR_REGISTRY).as_uri()}?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True)) as db, db:
+            db.execute("PRAGMA synchronous = FULL")
+            db.execute("BEGIN" if phase is None else "BEGIN IMMEDIATE")
+            expected = (1, f"paired:{enrollment.sha256}", str(state), str(identity.device), str(identity.inode))
+            rows = db.execute(
+                "SELECT singleton, deployment_sha256, state_path, state_device, state_inode FROM state_registration LIMIT 2"
+            ).fetchall()
+            if rows != [expected]:
+                raise ConfigurationError("The pair registry belongs to a different deployment or private state root")
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'paired_registration_complete'"
+            ).fetchone() != (1,):
+                raise ConfigurationError("Paired lifecycle bootstrap requires a completed pair registration")
+            current = _lifecycle_phase(db)
+            if phase is not None and phase != current:
+                if current == "ready":
+                    raise ConfigurationError("A ready paired lifecycle cannot return to initialization")
+                if current is None:
+                    db.execute(_LIFECYCLE_SCHEMA)
+                    db.execute("INSERT INTO paired_lifecycle_bootstrap VALUES (1, ?)", (phase,))
+                else:
+                    db.execute("UPDATE paired_lifecycle_bootstrap SET phase = ? WHERE singleton = 1", (phase,))
+                current = _lifecycle_phase(db)
+                if current != phase:
+                    raise ConfigurationError("The paired lifecycle bootstrap change did not take effect")
+
+        latest = _registry_file(_PAIR_REGISTRY, anchor, account)
+        if latest is None or boot_artifacts._identity(latest) != boot_artifacts._identity(registry):
+            raise ConfigurationError("The pair registry changed identity during lifecycle bootstrap")
+        if boot_artifacts._identity(os.fstat(directory_fd)) != boot_artifacts._identity(initial):
+            raise ConfigurationError("The private state directory changed during lifecycle bootstrap")
+        os.fsync(directory_fd)
+        _verify_state_root(state, identity, account, directory_flags)
+        return current
+    except (OSError, sqlite3.DatabaseError, boot_artifacts.BootArtifactError) as exc:
+        raise ConfigurationError("Could not verify or persist the paired lifecycle bootstrap record") from exc

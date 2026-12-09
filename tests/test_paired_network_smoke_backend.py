@@ -179,6 +179,8 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.enterContext(patch.object(session, "_private_path", side_effect=lambda path, _: path))
         self.registration = self.enterContext(patch.object(session, "register_paired_state"))
         self.enterContext(patch.object(session, "_state_bootstrap_lock", return_value=nullcontext(31)))
+        self.bootstrap_phase = None
+        self.bootstrap = self.enterContext(patch.object(session, "paired_lifecycle_bootstrap", side_effect=self.lifecycle_bootstrap))
         self.enterContext(patch.object(session, "_entry_if_present", side_effect=self.state_entry))
         self.enterContext(patch.object(session, "os", SimpleNamespace(
             geteuid=lambda: 1000, mkdir=self.mkdir_evidence, fsync=lambda fd: self.assertEqual(fd, 31),
@@ -212,6 +214,12 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
             return self.private_stat((self.root / name).lstat())
         except FileNotFoundError:
             return None
+
+    def lifecycle_bootstrap(self, enrollment, state, identity, fd, *, phase=None):
+        self.assertEqual((enrollment, state, identity.inode, fd), (self.lab.enrollment, self.root, self.root.stat().st_ino, 31))
+        if phase is not None:
+            self.bootstrap_phase = phase
+        return self.bootstrap_phase
 
     def mkdir_evidence(self, name, *, mode, dir_fd):
         self.assertEqual((name, mode, dir_fd), ("evidence", 0o700, 31))
