@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 from .controller import RecoveryRequired
 from .network_attribution import _LOGICAL_ID
 from .network_environment import MAX_MACHINES
+from .qemu_guard_identity import QemuGuardIdentity
 
 
 _HEX_ID = re.compile(r"[0-9a-f]{32}")
@@ -61,6 +62,14 @@ _START_DISPATCH_SCHEMA = """CREATE TABLE IF NOT EXISTS batch_start_dispatch (
     launch_id TEXT PRIMARY KEY NOT NULL REFERENCES batch_members(launch_id),
     run_id TEXT NOT NULL REFERENCES batch_runs(run_id),
     claimed INTEGER NOT NULL DEFAULT 0 CHECK (claimed IN (0, 1))
+)"""
+_NATIVE_GUARD_SCHEMA = """CREATE TABLE IF NOT EXISTS batch_native_guard_dispatch (
+    launch_id TEXT PRIMARY KEY NOT NULL REFERENCES batch_start_dispatch(launch_id),
+    run_id TEXT NOT NULL REFERENCES batch_runs(run_id),
+    protocol INTEGER NOT NULL CHECK (protocol = 1),
+    identity BLOB,
+    argv_sha256 TEXT,
+    CHECK ((identity IS NULL) = (argv_sha256 IS NULL))
 )"""
 
 
@@ -171,6 +180,18 @@ class BatchMemberState:
     generation: BatchGeneration | None
     pending: BatchIntent | None
     phase: BatchPhase
+
+
+@dataclass(frozen=True, slots=True)
+class NativeGuardDispatch:
+    """An exact guarded dispatch with an optional durable pre-exec receipt."""
+
+    identity: QemuGuardIdentity | None
+    argv_sha256: str | None
+
+
+def _guard_identity_bytes(identity: QemuGuardIdentity) -> bytes:
+    return json.dumps(asdict(identity), sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
 def _row_generation(row: sqlite3.Row) -> BatchGeneration | None:
@@ -386,7 +407,7 @@ class QemuBatchJournal:
             self._store_state(db, replace(state, pending=intent))
             return intent
 
-    def claim_start_dispatch(self, intent: BatchIntent) -> None:
+    def claim_start_dispatch(self, intent: BatchIntent, *, native_guard_required: bool = False) -> None:
         """Consume the launch's durable dispatch claim before a provider effect.
 
         Only fresh reservations receive claims. An unused or missing claim
@@ -394,6 +415,8 @@ class QemuBatchJournal:
         """
         if type(intent) is not BatchIntent:
             raise ValueError("QEMU batch START dispatch requires a typed intent")
+        if type(native_guard_required) is not bool:
+            raise ValueError("QEMU batch START dispatch requires an explicit guard protocol selection")
         if intent.operation is not BatchOperation.START_PAUSED:
             raise RecoveryRequired("QEMU batch START dispatch requires an exact pending start")
         with self._database(write=True) as db:
@@ -410,6 +433,79 @@ class QemuBatchJournal:
             )
             if updated.rowcount != 1:
                 raise RecoveryRequired("QEMU batch launch START dispatch claim is absent or already consumed")
+            if native_guard_required:
+                db.execute(_NATIVE_GUARD_SCHEMA)
+                db.execute(
+                    "INSERT INTO batch_native_guard_dispatch (launch_id, run_id, protocol) VALUES (?, ?, 1)",
+                    (state.owner.launch_id, state.owner.run_id),
+                )
+
+    @staticmethod
+    def _native_guard_dispatch(db: sqlite3.Connection, state: BatchMemberState) -> NativeGuardDispatch | None:
+        if db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name = 'batch_native_guard_dispatch' AND type = 'table' LIMIT 1",
+        ).fetchone() is None:
+            return None
+        rows = db.execute(
+            "SELECT guard.protocol, guard.run_id, claim.run_id AS claim_run, claim.claimed, guard.identity, guard.argv_sha256 "
+            "FROM batch_native_guard_dispatch AS guard LEFT JOIN batch_start_dispatch AS claim USING (launch_id) "
+            "WHERE guard.launch_id = ? LIMIT 2",
+            (state.owner.launch_id,),
+        ).fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise RecoveryRequired("QEMU batch journal has competing native guard receipts")
+        row = rows[0]
+        raw, digest = row["identity"], row["argv_sha256"]
+        if (row["protocol"], row["run_id"], row["claim_run"], row["claimed"]) != (
+            1, state.owner.run_id, state.owner.run_id, 1,
+        ):
+            raise RecoveryRequired("QEMU native guard marker does not match the exact dispatch claim")
+        if raw is None and digest is None and state.generation is None:
+            return NativeGuardDispatch(None, None)
+        try:
+            _require_format(digest, _SHA256, "native guard argv digest")
+            if type(raw) is not bytes or len(raw) > 1024:
+                raise ValueError("Invalid native guard identity bytes")
+            identity = QemuGuardIdentity(**json.loads(raw))
+            if identity.boot_id != state.owner.boot_id or _guard_identity_bytes(identity) != raw:
+                raise ValueError("Noncanonical or mismatched guard identity")
+            if state.generation is not None and state.generation != BatchGeneration(identity.pid, identity.start_ticks, digest):
+                raise ValueError("Native guard identity does not match the acknowledged generation")
+        except (TypeError, ValueError) as exc:
+            raise RecoveryRequired("QEMU batch journal has an invalid native guard receipt") from exc
+        return NativeGuardDispatch(identity, digest)
+
+    def native_guard_dispatch(self, owner: BatchOwner) -> NativeGuardDispatch | None:
+        """Read the guard marker and any receipt for the exact active owner."""
+        if type(owner) is not BatchOwner:
+            raise ValueError("QEMU native guard inspection requires a typed owner")
+        with self._database() as db:
+            state, _ = self._owner_state(db, owner)
+            return self._native_guard_dispatch(db, state)
+
+    def record_native_guard(self, intent: BatchIntent, *, identity: QemuGuardIdentity, argv_sha256: str) -> None:
+        """Commit the exact guard receipt before releasing its private exec pipe."""
+        if type(intent) is not BatchIntent or type(identity) is not QemuGuardIdentity:
+            raise ValueError("QEMU native guard recording requires a typed intent and identity")
+        _require_format(argv_sha256, _SHA256, "native guard argv digest")
+        with self._database(write=True) as db:
+            state, _ = self._owner_state(db, intent.owner)
+            if (
+                intent.operation is not BatchOperation.START_PAUSED or state.pending != intent
+                or identity.boot_id != state.owner.boot_id
+            ):
+                raise RecoveryRequired("QEMU native guard receipt requires the exact pending start and host boot")
+            if self._native_guard_dispatch(db, state) != NativeGuardDispatch(None, None):
+                raise RecoveryRequired("QEMU native guard dispatch is absent or already has a receipt")
+            updated = db.execute(
+                "UPDATE batch_native_guard_dispatch SET identity = ?, argv_sha256 = ? "
+                "WHERE run_id = ? AND launch_id = ? AND identity IS NULL AND argv_sha256 IS NULL",
+                (_guard_identity_bytes(identity), argv_sha256, state.owner.run_id, state.owner.launch_id),
+            )
+            if updated.rowcount != 1:
+                raise RecoveryRequired("Could not persist the exact QEMU native guard receipt")
 
     def acknowledge(self, intent: BatchIntent, *, generation: BatchGeneration | None = None) -> None:
         """Commit exactly one current provider acknowledgement and any new generation."""
@@ -424,6 +520,13 @@ class QemuBatchJournal:
             state, states = self._owner_state(db, intent.owner)
             if state.pending != intent:
                 raise RecoveryRequired("QEMU batch acknowledgement differs from the durable pending intent")
+            if generation is not None:
+                guard = self._native_guard_dispatch(db, state)
+                if guard is not None and (
+                    guard.identity is None or guard.argv_sha256 is None
+                    or generation != BatchGeneration(guard.identity.pid, guard.identity.start_ticks, guard.argv_sha256)
+                ):
+                    raise RecoveryRequired("QEMU batch start acknowledgement differs from its durable native guard receipt")
             if generation is not None and any(
                 member.generation is not None and member.generation.pid == generation.pid
                 and member.phase is not BatchPhase.RETIRED for member in states

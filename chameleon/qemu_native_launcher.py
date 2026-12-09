@@ -24,11 +24,12 @@ from .host_link_identity import PinnedNetworkNamespace, _open_directory, _read_e
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings
 from .network_environment import MAX_MACHINES
 from .network_ethernet import EthernetPort
-from .qemu_batch_journal import BatchGeneration, BatchIntent, BatchOperation, BatchOwner, QemuBatchJournal
+from .qemu_batch_journal import BatchGeneration, BatchIntent, BatchOperation, BatchOwner, NativeGuardDispatch, QemuBatchJournal
 from .qemu_direct_launch import _BOOT_COMMAND_LINES, build_direct_qemu_argv
 from .qemu_dns_environment import QemuDnsPortCandidate
 from .qemu_dns_session import QemuDnsPortEnrollment
 from .qemu_exec_guard import spawn_guarded_qemu
+from .qemu_guard_identity import read_qemu_guard_identity
 from .qemu_executable import QemuExecutableFacts, _recheck_qemu_executable, open_qemu_launch_executable
 from .qemu_launch_inputs import open_qemu_boot_inputs
 from .qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
@@ -46,6 +47,7 @@ _APPARMOR_NAME = re.compile(r"chameleon-[A-Za-z0-9._-]{1,83}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _CLEANUP_SECONDS = 5
 _CHECK_INTERVAL_SECONDS = 0.025
+_WAIT_SAME_THREAD = 0x20000000  # Linux __WNOTHREAD excludes other threads' children.
 
 
 def _integer(value: object, minimum: int, maximum: int) -> bool:
@@ -113,9 +115,12 @@ def _require_native_launch(namespace: PinnedNetworkNamespace, policy: NativeQemu
     budget.check()
     if (
         not _native_abi() or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal")
+        or not hasattr(os, "waitid") or not hasattr(os, "P_PIDFD")
         or not hasattr(os, "pipe2") or not hasattr(select, "poll") or os.getresuid() != (policy.uid,) * 3
     ):
         raise ContainmentRejected("Direct QEMU launch requires the enrolled unprivileged Linux process and pidfds")
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise ContainmentRejected("Direct QEMU launch requires the default Linux child exit disposition")
     namespace.recheck()
     require_loopback_only()
     namespace.recheck()
@@ -253,7 +258,7 @@ def _retire_owned_child(child: subprocess.Popen[bytes], pidfd: int) -> None:
 
 @contextmanager
 def _open_direct_qemu_guest(
-    intent: BatchIntent, *, guest: NativeQemuGuest, policy: NativeQemuLaunchPolicy,
+    intent: BatchIntent, *, journal: QemuBatchJournal, guest: NativeQemuGuest, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, serial_fd: int, budget: Budget,
 ) -> Iterator[QemuLaunchedGuest]:
     """Start one guest after the managed provider consumes the durable launch claim."""
@@ -265,6 +270,8 @@ def _open_direct_qemu_guest(
         != (guest.port.instance_id, guest.port.attachment.machine_id, guest.binding.domain_uuid)
     ):
         raise ContainmentRejected("The native QEMU launch differs from the original batch owner")
+    if journal.native_guard_dispatch(owner) != NativeGuardDispatch(None, None):
+        raise RecoveryRequired("Native QEMU launch requires a fresh durable guard marker")
     _require_native_launch(namespace, policy, budget)
     serial_identity = _check_serial(serial_fd, policy.uid)
     with ExitStack() as handles:
@@ -286,6 +293,8 @@ def _open_direct_qemu_guest(
         argv = build_direct_qemu_argv(
             owner, profile, serial_fd=serial_fd, vcpus=guest.vcpus, memory_mib=guest.memory_mib,
         )
+        expected = "\0".join((*argv, "")).encode("ascii")
+        expected_digest = sha256(expected).hexdigest()
         inherited = (kernel_fd, initrd_fd, serial_fd, ethernet_child.fileno(), monitor_child.fileno())
         namespace.recheck()
         if _check_serial(serial_fd, policy.uid) != serial_identity:
@@ -306,18 +315,37 @@ def _open_direct_qemu_guest(
                 _reap_owned_child(child)
                 raise RecoveryRequired("The dispatched guard did not yield an exact pidfd and was never authorized to exec") from exc
             handles.callback(os.close, pidfd)
+            try:
+                event = os.waitid(os.P_PIDFD, pidfd, os.WEXITED | os.WNOHANG | os.WNOWAIT | _WAIT_SAME_THREAD)
+            except OSError as exc:
+                raise RecoveryRequired("The guard pidfd was not proved waitable by its creating thread") from exc
+            if event is not None:
+                writer.close()
+                _reap_owned_child(child)
+                raise ContainmentRejected("The owned native QEMU guard exited before authorization")
             handles.callback(_retire_owned_child, child, pidfd)
             ethernet_child.close()
             monitor_child.close()
             if os.get_inheritable(pidfd):
                 raise RecoveryRequired("The owned QEMU pidfd is inheritable")
             budget.check()
+            process = _open_directory(handles, str(child.pid), parent=namespace._proc_fd)
+            proc_info = os.fstat(process)
+            mount_info = os.fstat(namespace._proc_fd)
+            guard = read_qemu_guard_identity(child.pid, pidfd, budget)
+            if (
+                guard.pid != child.pid or guard.boot_id != owner.boot_id
+                or (proc_info.st_dev, proc_info.st_ino) != (guard.process_device, guard.process_inode)
+                or (mount_info.st_dev, mount_info.st_ino) != (guard.proc_mount_device, guard.proc_mount_inode)
+            ):
+                raise RecoveryRequired("The native QEMU guard identity differs from the active launch")
+            namespace.recheck()
+            journal.record_native_guard(intent, identity=guard, argv_sha256=expected_digest)
+            budget.check()
             if os.write(authorize_fd, b"\x01") != 1:
                 raise RecoveryRequired("The owned QEMU guard did not accept its launch authorization")
-        process = _open_directory(handles, str(child.pid), parent=namespace._proc_fd)
-        expected = "\0".join((*argv, "")).encode("ascii")
         generation = _await_confined_qemu(child, pidfd, process, expected, executable, policy, namespace, budget)
-        if generation.pid != child.pid or generation.argv_sha256 != sha256(expected).hexdigest():
+        if generation != BatchGeneration(guard.pid, guard.start_ticks, expected_digest):
             raise ContainmentRejected("The direct QEMU process differs from the dispatched command")
         namespace.recheck()
         candidate = QemuDnsPortCandidate(
@@ -338,6 +366,7 @@ def open_native_qemu_ethernet_batch(
     Console contexts supply fresh, owned serial descriptors in protected storage.
     Opening the provider is inert. The managed service consumes each dispatch
     claim before the provider starts that guest, and cleanup runs in this scope.
+    The controller process exclusively reaps its children and has no tracer.
     """
     if (
         operator_authorized is not True or type(policy) is not NativeQemuLaunchPolicy
@@ -366,11 +395,12 @@ def open_native_qemu_ethernet_batch(
         member = intent.owner.member
         guest = roster[member.instance_id, member.machine_id, member.domain_uuid]
         with open_console(intent.owner, budget) as serial_fd, _open_direct_qemu_guest(
-            intent, guest=guest, policy=policy, namespace=namespace, serial_fd=serial_fd, budget=budget,
+            intent, journal=journal, guest=guest, policy=policy, namespace=namespace, serial_fd=serial_fd, budget=budget,
         ) as child:
             yield child
 
     with open_qmp_ethernet_batch_provider(
         journal, namespace=namespace, launch=launch, expected_version=_QEMU_VERSION, operator_authorized=True,
+        native_guard_required=True,
     ) as provider:
         yield ManagedQemuEthernetBatch(journal, provider, environments)

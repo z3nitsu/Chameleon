@@ -30,13 +30,14 @@ class _QmpEthernetBatchProvider:
     def __init__(
         self, journal: QemuBatchJournal, namespace: PinnedNetworkNamespace,
         launch: Callable[[BatchIntent, Budget], AbstractContextManager[QemuLaunchedGuest]],
-        expected_version: tuple[int, int, int], handles: ExitStack,
+        expected_version: tuple[int, int, int], handles: ExitStack, *, native_guard_required: bool,
     ) -> None:
         self._journal = journal
         self._namespace = namespace
         self._launch = launch
         self._version = expected_version
         self._handles = handles
+        self._native_guard_required = native_guard_required
         self._guests: dict[BatchOwner, tuple[BatchGeneration, QemuGuestControl]] = {}
         self._open = True
 
@@ -66,7 +67,7 @@ class _QmpEthernetBatchProvider:
         if intent.owner.boot_id != self.read_boot_id(budget):
             raise RecoveryRequired("QEMU start requires the original host boot")
         budget.check()
-        self._journal.claim_start_dispatch(intent)
+        self._journal.claim_start_dispatch(intent, native_guard_required=self._native_guard_required)
         guest = self._handles.enter_context(self._launch(intent, budget))
         if type(guest) is not QemuLaunchedGuest or type(guest.started) is not StartedBatchPort:
             raise ContainmentRejected("The QEMU launcher did not return a controlled paused candidate")
@@ -117,6 +118,7 @@ def open_qmp_ethernet_batch_provider(
     journal: QemuBatchJournal, *, namespace: PinnedNetworkNamespace,
     launch: Callable[[BatchIntent, Budget], AbstractContextManager[QemuLaunchedGuest]],
     expected_version: tuple[int, int, int], operator_authorized: bool,
+    native_guard_required: bool = False,
 ) -> Iterator[_QmpEthernetBatchProvider]:
     """Hold the trusted launcher's anchors through batch service and cleanup.
 
@@ -125,7 +127,10 @@ def open_qmp_ethernet_batch_provider(
     its exact children. The journal authorizes one launcher dispatch per
     launch ID. The caller holds the exclusive deployment lease.
     """
-    if operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace or not callable(launch):
+    if (
+        operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace
+        or not callable(launch) or type(native_guard_required) is not bool
+    ):
         raise ContainmentRejected("QMP batch control requires an authorized private launcher and namespace")
     if (
         type(expected_version) is not tuple or len(expected_version) != 3
@@ -133,7 +138,9 @@ def open_qmp_ethernet_batch_provider(
     ):
         raise ContainmentRejected("QMP batch control requires an exact enrolled QEMU version")
     with ExitStack() as handles:
-        provider = _QmpEthernetBatchProvider(journal, namespace, launch, expected_version, handles)
+        provider = _QmpEthernetBatchProvider(
+            journal, namespace, launch, expected_version, handles, native_guard_required=native_guard_required,
+        )
         try:
             yield provider
         finally:

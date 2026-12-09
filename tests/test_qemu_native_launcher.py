@@ -11,6 +11,7 @@ import socket
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, call, patch
 
@@ -20,6 +21,7 @@ from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.network_environment import validate_network_environment
 from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE
 from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, QemuBatchJournal
+from chameleon.qemu_guard_identity import QemuGuardIdentity
 from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch
 from chameleon.qemu_native_launcher import NativeQemuGuest, NativeQemuLaunchPolicy, _open_direct_qemu_guest, open_native_qemu_ethernet_batch
 from test_boot_artifacts import UID, policy as boot_policy
@@ -53,8 +55,8 @@ class NativeQemuLauncherTests(unittest.TestCase):
         ) for item in candidates)
         members = tuple(BatchMember(guest.port.instance_id, guest.port.attachment.machine_id, guest.binding.domain_uuid)
                         for guest in self.guests)
-        path = Path(self.enterContext(TemporaryDirectory())) / "batch.sqlite3"
-        self.journal = QemuBatchJournal(path, deployment_sha256=DEPLOYMENT, members=members)
+        self.journal_path = Path(self.enterContext(TemporaryDirectory())) / "batch.sqlite3"
+        self.journal = QemuBatchJournal(self.journal_path, deployment_sha256=DEPLOYMENT, members=members)
         self.policy = NativeQemuLaunchPolicy(EXECUTABLE.sha256, UID, "chameleon-qemu", 64 * 1024, 2, 1024)
         self.open_console = Mock(side_effect=AssertionError("Factory must not acquire a console before launch"))
         self.budget = Budget(RUN, monotonic() + 10)
@@ -135,9 +137,29 @@ class NativeQemuLauncherTests(unittest.TestCase):
                                                    side_effect=(self.channels[:2], self.channels[2:])))
         self.spawn = self.enterContext(patch("chameleon.qemu_native_launcher.spawn_guarded_qemu", side_effect=self.spawn_child))
         self.enterContext(patch("chameleon.qemu_native_launcher._open_directory", return_value=_PROCESS_DIR))
+        self.guard = QemuGuardIdentity(
+            pid=_PID, boot_id=NAMESPACE.boot_id, start_ticks=_START_TICKS,
+            process_device=22, process_inode=77, pid_namespace_device=4, pid_namespace_inode=605,
+            time_namespace_device=4, time_namespace_inode=606, proc_mount_device=22, proc_mount_inode=1,
+            pidfd_device=28, pidfd_inode=2**32 + 911,
+        )
+        real_fstat = os.fstat
+
+        def fstat(descriptor):
+            if descriptor == _PROCESS_DIR:
+                return SimpleNamespace(st_dev=self.guard.process_device, st_ino=self.guard.process_inode)
+            if descriptor == _PROC_ROOT:
+                return SimpleNamespace(st_dev=self.guard.proc_mount_device, st_ino=self.guard.proc_mount_inode)
+            return real_fstat(descriptor)
+
+        self.enterContext(patch("chameleon.qemu_native_launcher.os.fstat", side_effect=fstat))
+        self.read_guard = self.enterContext(patch("chameleon.qemu_native_launcher.read_qemu_guard_identity", return_value=self.guard))
         self.enterContext(patch.object(os, "O_CLOEXEC", getattr(os, "O_CLOEXEC", 0o2000000), create=True))
         self.pipe2 = self.enterContext(patch("chameleon.qemu_native_launcher.os.pipe2", return_value=(_GATE_READER, _GATE_WRITER), create=True))
         self.pidfd_open = self.enterContext(patch("chameleon.qemu_native_launcher.os.pidfd_open", side_effect=self.open_owned_pidfd, create=True))
+        for flag, value in (("P_PIDFD", 3), ("WEXITED", 4), ("WNOHANG", 1), ("WNOWAIT", 0x01000000)):
+            self.enterContext(patch.object(os, flag, value, create=True))
+        self.waitid = self.enterContext(patch.object(os, "waitid", side_effect=self.prove_waitable_guard, create=True))
         self.inheritable = self.enterContext(patch("chameleon.qemu_native_launcher.os.get_inheritable", side_effect=self.inheritable_fd))
         self.close_fd = self.enterContext(patch("chameleon.qemu_native_launcher.os.close", side_effect=self.close_descriptor))
         self.release = self.enterContext(patch("chameleon.qemu_native_launcher.os.write", side_effect=self.release_guard))
@@ -156,6 +178,11 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.trace.append("pidfd-open")
         return _PIDFD
 
+    def prove_waitable_guard(self, which, descriptor, options):
+        self.trace.append("waitid")
+        self.assertEqual((which, descriptor, options), (os.P_PIDFD, _PIDFD, 0x21000005))
+        self.assertIn("pidfd-open", self.trace)
+
     def inheritable_fd(self, descriptor):
         if descriptor == _PIDFD:
             self.trace.append("pidfd-checked")
@@ -167,10 +194,18 @@ class NativeQemuLauncherTests(unittest.TestCase):
     def release_guard(self, descriptor, value):
         self.trace.append("release")
         self.assertIn("pidfd-open", self.trace)
+        self.assertIn("waitid", self.trace)
         self.assertIn("pidfd-checked", self.trace)
         self.assertIn(f"close-fd-{_GATE_READER}", self.trace)
         self.assertNotIn(f"close-fd-{_GATE_WRITER}", self.trace)
         self.assertEqual((descriptor, value), (_GATE_WRITER, b"\x01"))
+        self.read_guard.assert_called_once_with(_PID, _PIDFD, self.budget)
+        journal = QemuBatchJournal(self.journal_path, deployment_sha256=DEPLOYMENT,
+                                   members=self.journal.members, existing_only=True)
+        receipt = journal.native_guard_dispatch(self.owner)
+        argv, = self.spawn.call_args.args
+        self.assertEqual(receipt.identity, self.guard)
+        self.assertEqual(receipt.argv_sha256, sha256("\0".join((*argv, "")).encode("ascii")).hexdigest())
         return 1
 
     def wait_for_child(self, *, timeout):
@@ -192,12 +227,13 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.assertEqual(expected_argv, self.expected_argv)
         return BatchGeneration(_PID, _START_TICKS, sha256(expected_argv).hexdigest())
 
-    def open_guest(self):
+    def open_guest(self, *, native_guard_required=True):
         owners = self.journal.reserve(RUN, NAMESPACE.boot_id)
         role = self.guests[0].port.attachment.machine_id
-        owner = next(item for item in owners if item.member.machine_id == role)
-        intent = self.journal.begin(owner, BatchOperation.START_PAUSED)
-        return _open_direct_qemu_guest(intent, guest=self.guests[0], policy=self.policy, namespace=self.namespace,
+        self.owner = next(item for item in owners if item.member.machine_id == role)
+        intent = self.journal.begin(self.owner, BatchOperation.START_PAUSED)
+        self.journal.claim_start_dispatch(intent, native_guard_required=native_guard_required)
+        return _open_direct_qemu_guest(intent, journal=self.journal, guest=self.guests[0], policy=self.policy, namespace=self.namespace,
                                        serial_fd=_SERIAL_FD, budget=self.budget)
 
     def assert_child_reaped_through_owned_pidfd(self):
@@ -287,6 +323,31 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.signal_pidfd.assert_not_called()
         self.assert_unreleased_guard_reaped()
 
+    def test_non_waitable_pidfd_allows_neither_signaling_nor_guard_release(self):
+        self.script_native_launch()
+        self.waitid.side_effect = ChildProcessError("another thread's child")
+        with self.assertRaisesRegex(RecoveryRequired, "not proved waitable"), self.open_guest():
+            self.fail("A pidfd without creating-thread ownership authorized QEMU execution")
+        self.assertIsNone(self.journal.native_guard_dispatch(self.owner).identity)
+        self.signal_pidfd.assert_not_called()
+        self.raw_pid_kill.assert_not_called()
+        self.release.assert_not_called()
+        self.read_guard.assert_not_called()
+        self.child.wait.assert_not_called()
+        self.close_fd.assert_any_call(_GATE_WRITER)
+        self.close_fd.assert_any_call(_PIDFD)
+
+    def test_observed_guard_exit_is_reaped_without_signaling_or_recording(self):
+        self.script_native_launch()
+        self.waitid.side_effect = None
+        self.waitid.return_value = object()
+        with self.assertRaisesRegex(ContainmentRejected, "exited before authorization"), self.open_guest():
+            self.fail("An exited guard authorized QEMU execution")
+        self.assertIsNone(self.journal.native_guard_dispatch(self.owner).identity)
+        self.signal_pidfd.assert_not_called()
+        self.read_guard.assert_not_called()
+        self.assert_unreleased_guard_reaped()
+
     def test_inheritable_pidfd_is_not_sufficient_to_release_the_guard(self):
         self.script_native_launch()
         self.inheritable.side_effect = lambda descriptor: descriptor == _PIDFD
@@ -309,6 +370,46 @@ class NativeQemuLauncherTests(unittest.TestCase):
         with self.assertRaises(RunCancelled), self.open_guest():
             self.fail("Cancelled launch reached batch control")
         self.spawn.assert_called_once()
+        self.assert_unreleased_guard_reaped()
+
+    def test_generic_claim_cannot_start_a_native_guard(self):
+        self.script_native_launch()
+        with self.assertRaisesRegex(RecoveryRequired, "durable guard marker"), self.open_guest(native_guard_required=False):
+            self.fail("An unguarded dispatch claim launched the native shim")
+        self.spawn.assert_not_called()
+
+    def test_failure_to_record_guard_closes_gate_without_releasing_guest(self):
+        self.script_native_launch()
+        failure = RecoveryRequired("scripted durable guard commit failure")
+        with patch.object(self.journal, "record_native_guard", side_effect=failure):
+            with self.assertRaises(RecoveryRequired) as caught, self.open_guest():
+                self.fail("The guard crossed a failed journal commit")
+        self.assertIs(caught.exception, failure)
+        self.assertIsNone(self.journal.native_guard_dispatch(self.owner).identity)
+        self.assert_unreleased_guard_reaped()
+
+    def test_cancellation_after_guard_commit_preserves_receipt_without_release(self):
+        self.script_native_launch()
+        cancelled = Event()
+        self.budget = replace(self.budget, cancellation=cancelled)
+        record = self.journal.record_native_guard
+
+        def record_then_cancel(*args, **kwargs):
+            record(*args, **kwargs)
+            cancelled.set()
+
+        with patch.object(self.journal, "record_native_guard", side_effect=record_then_cancel):
+            with self.assertRaises(RunCancelled), self.open_guest():
+                self.fail("A cancelled guard crossed the release gate")
+        self.assertEqual(self.journal.native_guard_dispatch(self.owner).identity, self.guard)
+        self.assert_unreleased_guard_reaped()
+
+    def test_mismatched_proc_root_refuses_receipt_and_release(self):
+        self.script_native_launch()
+        self.read_guard.return_value = replace(self.guard, proc_mount_inode=self.guard.proc_mount_inode + 1)
+        with self.assertRaisesRegex(RecoveryRequired, "identity differs"), self.open_guest():
+            self.fail("A receipt used a different proc mount than the launcher")
+        self.assertIsNone(self.journal.native_guard_dispatch(self.owner).identity)
         self.assert_unreleased_guard_reaped()
 
 

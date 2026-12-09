@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Durable QEMU batch ownership using temporary SQLite and synthetic identities."""
 
-from contextlib import closing
-from dataclasses import replace
+from contextlib import closing, contextmanager
+from dataclasses import asdict, replace
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from chameleon.controller import RecoveryRequired
 from chameleon.qemu_batch_journal import BatchGeneration, BatchIntent, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
+from chameleon.qemu_guard_identity import QemuGuardIdentity
 
 
 RUN = "a" * 32
@@ -24,6 +27,12 @@ ROSTER = (SIBLING, SERVICE, INGRESS)
 START = BatchOperation.START_PAUSED
 RESUME = BatchOperation.RESUME
 STOP = BatchOperation.STOP
+_GUARD = QemuGuardIdentity(
+    pid=60231, boot_id=BOOT, start_ticks=2**64 - 1, process_device=17, process_inode=322,
+    pid_namespace_device=4, pid_namespace_inode=906, time_namespace_device=4, time_namespace_inode=907,
+    proc_mount_device=17, proc_mount_inode=1, pidfd_device=28, pidfd_inode=2**32 + 712,
+)
+_GUARD_ARGV = "3" * 64
 
 
 class QemuBatchJournalTests(unittest.TestCase):
@@ -136,6 +145,129 @@ class QemuBatchJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryRequired, "absent or already consumed"):
             journal.claim_start_dispatch(start)
         self.assertEqual(self.read(first).pending, start)
+
+    def test_native_dispatch_and_exact_guard_receipt_survive_reopen_and_bind_start_ack(self):
+        owner, *_ = self.reserve()
+        start = self.open().begin(owner, START)
+        self.assertIsNone(self.open().native_guard_dispatch(owner))
+        self.open().claim_start_dispatch(start, native_guard_required=True)
+
+        pending = self.open(existing_only=True).native_guard_dispatch(owner)
+        self.assertIsNotNone(pending)
+        self.assertEqual((pending.identity, pending.argv_sha256), (None, None))
+        generation = BatchGeneration(_GUARD.pid, _GUARD.start_ticks, _GUARD_ARGV)
+        with self.assertRaises(RecoveryRequired):
+            self.open().acknowledge(start, generation=generation)
+        self.assertEqual(self.read(owner).pending, start)
+        self.open().record_native_guard(start, identity=_GUARD, argv_sha256=_GUARD_ARGV)
+
+        recorded = self.open(existing_only=True).native_guard_dispatch(owner)
+        self.assertEqual((recorded.identity, recorded.argv_sha256), (_GUARD, _GUARD_ARGV))
+        self.assertEqual(self.read(owner).pending, start)
+        for mismatched in (
+            replace(generation, pid=generation.pid + 1), replace(generation, start_ticks=generation.start_ticks - 1),
+            replace(generation, argv_sha256="4" * 64),
+        ):
+            with self.subTest(generation=mismatched), self.assertRaises(RecoveryRequired):
+                self.open().acknowledge(start, generation=mismatched)
+            self.assertEqual(self.read(owner).pending, start)
+        self.open().acknowledge(start, generation=generation)
+        self.assertEqual(self.read(owner).generation, generation)
+        self.assertEqual(self.open(existing_only=True).native_guard_dispatch(owner), recorded)
+        for state in self.open().states(RUN):
+            self.open().mark_retired(state)
+        self.open().finish(RUN)
+        with self.assertRaises(RecoveryRequired):
+            self.open().native_guard_dispatch(owner)
+
+    def test_unguarded_dispatch_cannot_gain_native_authority_after_reopen(self):
+        owner, *_ = self.reserve()
+        start = self.open().begin(owner, START)
+        with self.assertRaises(RecoveryRequired):
+            self.open().record_native_guard(start, identity=_GUARD, argv_sha256=_GUARD_ARGV)
+        self.open().claim_start_dispatch(start)
+
+        reopened = self.open(existing_only=True)
+        self.assertIsNone(reopened.native_guard_dispatch(owner))
+        with self.assertRaises(RecoveryRequired):
+            reopened.claim_start_dispatch(start, native_guard_required=True)
+        with self.assertRaises(RecoveryRequired):
+            reopened.record_native_guard(start, identity=_GUARD, argv_sha256=_GUARD_ARGV)
+        self.assertIsNone(self.open(existing_only=True).native_guard_dispatch(owner))
+
+    def test_native_guard_refuses_wrong_owner_boot_and_repeated_receipt(self):
+        owner, sibling, _ = self.reserve()
+        start = self.open().begin(owner, START)
+        self.open().claim_start_dispatch(start, native_guard_required=True)
+        for wrong in (replace(owner, run_id=NEXT_RUN), replace(owner, launch_id=sibling.launch_id),
+                      replace(owner, boot_id=NEXT_BOOT)):
+            with self.subTest(owner=wrong):
+                with self.assertRaises(RecoveryRequired):
+                    self.open().native_guard_dispatch(wrong)
+                with self.assertRaises(RecoveryRequired):
+                    self.open().record_native_guard(replace(start, owner=wrong), identity=_GUARD, argv_sha256=_GUARD_ARGV)
+        self.assertIsNone(self.open().native_guard_dispatch(sibling))
+        with self.assertRaises(RecoveryRequired):
+            self.open().record_native_guard(start, identity=replace(_GUARD, boot_id=NEXT_BOOT), argv_sha256=_GUARD_ARGV)
+        self.assertIsNone(self.open().native_guard_dispatch(owner).identity)
+
+        self.open().record_native_guard(start, identity=_GUARD, argv_sha256=_GUARD_ARGV)
+        recorded = self.open().native_guard_dispatch(owner)
+        for identity, argv in (
+            (_GUARD, _GUARD_ARGV), (replace(_GUARD, process_inode=_GUARD.process_inode + 1), _GUARD_ARGV), (_GUARD, "4" * 64),
+        ):
+            with self.subTest(identity=identity, argv=argv), self.assertRaises(RecoveryRequired):
+                self.open().record_native_guard(start, identity=identity, argv_sha256=argv)
+            self.assertEqual(self.open().native_guard_dispatch(owner), recorded)
+
+    def test_malformed_persisted_guard_cannot_acknowledge_a_native_start(self):
+        owner, *_ = self.reserve()
+        journal = self.open()
+        start = journal.begin(owner, START)
+        journal.claim_start_dispatch(start, native_guard_required=True)
+        journal.record_native_guard(start, identity=_GUARD, argv_sha256=_GUARD_ARGV)
+        generation = BatchGeneration(_GUARD.pid, _GUARD.start_ticks, _GUARD_ARGV)
+        corrupt = asdict(_GUARD) | {"process_inode": True}
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "UPDATE batch_native_guard_dispatch SET identity = ? WHERE launch_id = ?",
+                (json.dumps(corrupt, sort_keys=True, separators=(",", ":")).encode("ascii"), owner.launch_id),
+            )
+        with self.assertRaisesRegex(RecoveryRequired, "invalid native guard receipt"):
+            self.open(existing_only=True).native_guard_dispatch(owner)
+        with self.assertRaisesRegex(RecoveryRequired, "invalid native guard receipt"):
+            journal.acknowledge(start, generation=generation)
+        self.assertEqual(self.read(owner).pending, start)
+
+    def test_guard_dispatch_and_identity_write_failures_roll_back_atomically(self):
+        owner, *_ = self.reserve()
+        journal = self.open(existing_only=True)
+        start = journal.begin(owner, START)
+        original_database = QemuBatchJournal._database
+
+        @contextmanager
+        def interrupt_before_commit(instance, **kwargs):
+            with original_database(instance, **kwargs) as db:
+                yield db
+                if kwargs.get("write"):
+                    raise sqlite3.OperationalError("scripted guard transaction failure")
+
+        with patch.object(QemuBatchJournal, "_database", interrupt_before_commit), self.assertRaises(RecoveryRequired):
+            journal.claim_start_dispatch(start, native_guard_required=True)
+        self.assertIsNone(self.open(existing_only=True).native_guard_dispatch(owner))
+        self.assertEqual(self.read(owner).pending, start)
+        journal.claim_start_dispatch(start, native_guard_required=True)
+
+        with patch.object(QemuBatchJournal, "_database", interrupt_before_commit), self.assertRaises(RecoveryRequired):
+            journal.record_native_guard(start, identity=_GUARD, argv_sha256=_GUARD_ARGV)
+
+        reopened = self.open(existing_only=True)
+        unsettled = reopened.native_guard_dispatch(owner)
+        self.assertIsNotNone(unsettled)
+        self.assertEqual((unsettled.identity, unsettled.argv_sha256), (None, None))
+        self.assertEqual(self.read(owner).pending, start)
+        reopened.record_native_guard(start, identity=_GUARD, argv_sha256=_GUARD_ARGV)
+        self.assertEqual(self.open().native_guard_dispatch(owner).identity, _GUARD)
 
     def test_legacy_active_run_stays_readable_without_seed_and_next_run_can_claim(self):
         owners = self.reserve()
