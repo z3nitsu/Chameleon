@@ -34,7 +34,8 @@ _REQUIRED = _PROGRAMS | {"usr/lib/python3.14/encodings/__init__.py"}
 _PROVIDER_FILES = ("usr/bin/coredns", "usr/sbin/nginx")
 _PROJECT_MODULES = (
     "__init__.py", "boot_artifacts.py", "config.py", "console_capture.py", "controller.py", "events.py",
-    "evidence_manifest.py", "host_link_identity.py", "link_topology.py", "link_upper_state.py", "netem_module.py", "pcap.py",
+    "evidence_manifest.py", "host_link_identity.py", "link_topology.py", "link_upper_state.py", "netem_module.py",
+    "paired_http_console.py", "pcap.py",
     "route_netlink.py", "simulation.py", "simulator_boot.py", "simulator_dns.py", "simulator_entry.py",
     "simulator_guest.py", "simulator_http.py", "simulator_init.py", "simulator_link.py", "simulator_listeners.py",
     "simulator_local_probe.py", "simulator_local_route.py", "simulator_netem.py", "simulator_peer.py",

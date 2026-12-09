@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import stat
 import subprocess
 import unittest
 from contextlib import nullcontext
@@ -58,6 +59,11 @@ class SimulatorSupervisorTests(unittest.TestCase):
         self.workspace = self.enterContext(patch.object(supervisor, "open_simulator_workspace", return_value=nullcontext(10)))
         self.stage = self.enterContext(patch.object(supervisor, "stage_simulator_service_plan", side_effect=self.plan))
         self.channel = self.enterContext(patch.object(supervisor, "_open_log", side_effect=lambda fd, name: nullcontext(name)))
+        self.http_access = Mock()
+        self.http_access.read_prefix.return_value = b""
+        self.open_http_access = self.enterContext(patch.object(
+            supervisor, "_open_http_access_reader", return_value=nullcontext(self.http_access),
+        ))
         self.pin_provider = self.enterContext(patch.object(supervisor, "open_simulator_provider", side_effect=(
             nullcontext(31), nullcontext(32),
         )))
@@ -80,6 +86,10 @@ class SimulatorSupervisorTests(unittest.TestCase):
         return True
 
     def test_start_waits_for_owned_listeners_and_rechecks_after_real_frame_validation(self):
+        effects = Mock()
+        for name, effect in (("reader", self.open_http_access), ("launch", self.launch), ("probe", self.probe),
+                             ("prefix", self.http_access.read_prefix)):
+            effects.attach_mock(effect, name)
         self.listeners.side_effect = [SimulatorListenersPending("binding pending"), None, None, None, None]
         self.probe.side_effect = [SimulatorLocalUnready("binding starting"), self.frame]
         with supervise_simulator(self.world, **self.args) as active:
@@ -94,11 +104,24 @@ class SimulatorSupervisorTests(unittest.TestCase):
             call(SimulatorProvider.DNS, 31, 10, stdout="dns.log", stderr="dns-error.log"),
             call(SimulatorProvider.HTTP, 32, 10, stdout="http-access.log", stderr="http-error.log"),
         ])
+        self.open_http_access.assert_called_once_with(10, "http-access.log", LogIdentity(7, 11), self.args["expected_uid"])
+        self.assertEqual([item[0] for item in effects.mock_calls], ["launch", "reader", "launch", "probe", "probe", "prefix"])
         self.assertEqual(self.listeners.call_args_list, [call(self.pinned, dns_pid=501, http_pid=502)] * 5)
         self.assertEqual([item.kwargs["deadline"] for item in self.probe.call_args_list], [self.args["budget"].deadline] * 2)
         self.assertEqual(self.pause.call_count, 2)
         self.dns.terminate.assert_called_once_with()
         self.http.send_signal.assert_called_once_with(3)
+
+    def test_nonempty_access_log_after_local_readiness_never_yields_services(self):
+        self.http_access.read_prefix.return_value = b"unexpected row\n"
+        with (
+            self.assertRaisesRegex(SimulatorSupervisorError, "not empty after local readiness"),
+            supervise_simulator(self.world, **self.args),
+        ):
+            self.fail("local readiness supplied a prior access row")
+        self.probe.assert_called_once()
+        self.dns.wait.assert_called()
+        self.http.wait.assert_called()
 
     def test_partial_launch_failure_reaps_the_started_child(self):
         self.launch.side_effect = [self.dns, OSError("could not start HTTP")]
@@ -172,6 +195,75 @@ class SimulatorSupervisorTests(unittest.TestCase):
         with self.assertRaisesRegex(SimulatorListenerError, "prior listener"), supervise_simulator(self.world, **self.args):
             self.fail("prior listener reached launch")
         self.launch.assert_not_called()
+
+
+class SimulatorAccessLogTests(unittest.TestCase):
+    def setUp(self):
+        self.content = b""
+        self.file = SimpleNamespace(st_dev=7, st_ino=21, st_uid=1000, st_mode=stat.S_IFREG | 0o600, st_nlink=1)
+        self.workspace = SimpleNamespace(st_dev=7, st_ino=11, st_uid=1000, st_mode=stat.S_IFDIR | 0o700)
+        self.named = self.file
+        self.os = SimpleNamespace(
+            O_RDONLY=0, O_NONBLOCK=0x800, O_CLOEXEC=0x80000, O_NOFOLLOW=0x20000,
+            open=Mock(return_value=32), close=Mock(), fstat=Mock(side_effect=self.fstat), stat=Mock(side_effect=self.stat),
+            pread=Mock(side_effect=lambda _, extent, offset: self.content[offset:offset + extent]),
+        )
+        self.enterContext(patch.object(supervisor, "os", self.os))
+
+    def fstat(self, fd):
+        if fd == 10:
+            return self.workspace
+        self.assertIn(fd, (31, 32))
+        return SimpleNamespace(**vars(self.file), st_size=len(self.content))
+
+    def stat(self, name, *, dir_fd, follow_symlinks):
+        self.assertEqual((name, dir_fd, follow_symlinks), ("http-access.log", 10, False))
+        return SimpleNamespace(**vars(self.named), st_size=len(self.content))
+
+    def reader(self):
+        return supervisor._open_http_access_reader(10, SimpleNamespace(fileno=lambda: 31), LogIdentity(7, 11), 1000)
+
+    def test_anchors_before_launch_and_preserves_a_bounded_append_prefix(self):
+        with self.reader() as reader:
+            self.os.open.assert_called_once_with("http-access.log", 0xA0800, dir_fd=10)
+            self.assertEqual(reader.read_prefix(), b"")
+            self.content = b"first line\npartial"
+            self.assertEqual(reader.read_prefix(), self.content)
+            self.content += b" remainder\n"
+            self.assertEqual(reader.read_prefix(), self.content)
+            self.content += b"x" * 24000
+            self.assertEqual(reader.read_prefix(), self.content[:16 * 1024 + 1])
+            self.os.close.assert_not_called()
+        self.os.close.assert_called_once_with(32)
+
+    def test_rejects_truncation_or_rewrite_after_observing_bytes(self):
+        for data in (b"first", b"other line\n"):
+            with self.subTest(data=data):
+                self.content = b""
+                with self.reader() as reader:
+                    self.content = b"first line\n"
+                    self.assertEqual(reader.read_prefix(), self.content)
+                    self.content = data
+                    with self.assertRaisesRegex(SimulatorSupervisorError, "rewritten|truncated"):
+                        reader.read_prefix()
+
+    def test_rejects_foreign_path_symlink_or_replaced_workspace(self):
+        for changes in ({"st_ino": 22}, {"st_mode": stat.S_IFLNK | 0o777}):
+            with self.subTest(changes=changes), self.reader() as reader:
+                self.named = SimpleNamespace(**(vars(self.file) | changes))
+                with self.assertRaisesRegex(SimulatorSupervisorError, "private enrolled inode"):
+                    reader.read_prefix()
+                self.named = self.file
+        with self.reader() as reader:
+            self.workspace.st_ino += 1
+            with self.assertRaisesRegex(SimulatorSupervisorError, "workspace changed"):
+                reader.read_prefix()
+
+    def test_rejects_wrong_initial_inode_and_releases_open_reader(self):
+        self.named = SimpleNamespace(**(vars(self.file) | {"st_ino": 22}))
+        with self.assertRaisesRegex(SimulatorSupervisorError, "private enrolled inode"), self.reader():
+            self.fail("a replacement output file became the HTTP source")
+        self.os.close.assert_called_once_with(32)
 
 
 class SimulatorCredentialTests(unittest.TestCase):

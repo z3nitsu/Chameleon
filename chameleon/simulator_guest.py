@@ -8,6 +8,7 @@ import select
 import stat
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from math import ceil, isfinite
 from pathlib import Path
 from time import monotonic, sleep
@@ -15,6 +16,10 @@ from time import monotonic, sleep
 from .controller import Budget
 from .host_link_identity import pin_network_namespace
 from .link_topology import NetworkNamespaceIdentity
+from .paired_http_console import (
+    MAX_PAIRED_HTTP_BYTES, MAX_PAIRED_HTTP_RECORDS, MAX_PAIRED_HTTP_ROW_BYTES, encode_http_console_limit,
+    encode_http_console_row, encode_http_console_source,
+)
 from .simulator_boot import decode_simulator_boot
 from .simulator_supervisor import supervise_simulator
 
@@ -31,6 +36,28 @@ _CONSOLE_FAILURES = select.POLLERR | select.POLLHUP | select.POLLNVAL if sys.pla
 
 class SimulatorGuestError(RuntimeError):
     """The simulator guest launch or startup output could not be verified."""
+
+
+@dataclass(slots=True)
+class _HttpConsoleRelay:
+    offset: int = 0
+    records: int = 0
+    limited: bool = False
+
+    def publish(self, prefix: bytes, emit: Callable[[bytes], None]) -> None:
+        while not self.limited and self.offset < len(prefix):
+            end = min(self.offset + MAX_PAIRED_HTTP_ROW_BYTES, MAX_PAIRED_HTTP_BYTES)
+            newline = prefix.find(b"\n", self.offset, end)
+            if self.records >= MAX_PAIRED_HTTP_RECORDS or (newline < 0 and len(prefix) >= end):
+                emit(encode_http_console_limit(offset=self.offset))
+                self.limited = True
+                return
+            if newline < 0:
+                return
+            next_offset = newline + 1
+            emit(encode_http_console_row(prefix[self.offset:next_offset], offset=self.offset))
+            self.offset = next_offset
+            self.records += 1
 
 
 def _console_writer(descriptor: int):
@@ -116,9 +143,24 @@ def run_simulator_guest(
             services.plan.configuration_sha256 != enrollment.configuration_sha256
         ):
             raise SimulatorGuestError("Active simulator configuration differs from the boot enrollment")
-        _publish_readiness(console_fd, writer, services.readiness_frame, budget, services.check_running)
+        relay = _HttpConsoleRelay() if services.plan.http_enabled else None
+        readiness_check = services.check_running
+        if relay is not None:
+            def emit_http(frame: bytes) -> None:
+                _write_console_frame(console_fd, writer, frame, budget, check_running=services.check_running)
+
+            def check_empty_http_source() -> None:
+                services.check_running()
+                if services.http_access_prefix():
+                    raise SimulatorGuestError("The simulator HTTP access log was not empty at readiness")
+
+            readiness_check = check_empty_http_source
+            _write_console_frame(console_fd, writer, encode_http_console_source(enrollment), budget, check_running=readiness_check)
+        _publish_readiness(console_fd, writer, services.readiness_frame, budget, readiness_check)
         while True:
             budget.check()
             sleep(min(_CHECK_INTERVAL_SECONDS, max(0.0, budget.deadline - monotonic())))
             budget.check()
             services.check_running()
+            if relay is not None:
+                relay.publish(services.http_access_prefix(), emit_http)

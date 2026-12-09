@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -21,6 +22,7 @@ from .console_capture import LogIdentity
 from .controller import Budget
 from .host_link_identity import PinnedNetworkNamespace, _descend, _open_directory, _read_entry, _require_procfs
 from .link_topology import LinkTopologyError
+from .paired_http_console import MAX_PAIRED_HTTP_BYTES
 from .simulator_listeners import SimulatorListenersPending, require_clean_simulator_listeners, require_simulator_listeners
 from .simulator_local_probe import SimulatorLocalUnready, probe_local_simulator
 from .simulator_provider import SimulatorProvider, launch_simulator_provider, open_simulator_provider
@@ -38,9 +40,10 @@ _MAX_STATUS_BYTES = 16 * 1024
 _STARTUP_SECONDS = 12.0
 _POLL_SECONDS = 0.1
 _STOP_SECONDS = 2.0
+_HTTP_ACCESS_LOG = "http-access.log"
 _PROVIDER_LOGS = {
     SimulatorProvider.DNS: ("dns.log", "dns-error.log"),
-    SimulatorProvider.HTTP: ("http-access.log", "http-error.log"),
+    SimulatorProvider.HTTP: (_HTTP_ACCESS_LOG, "http-error.log"),
 }
 
 
@@ -63,6 +66,58 @@ class _Child:
     process: subprocess.Popen
 
 
+@dataclass(slots=True)
+class _HttpAccessLog:
+    workspace: int
+    workspace_identity: LogIdentity
+    reader: int
+    identity: LogIdentity
+    owner_uid: int
+    _previous: bytes = field(default=b"", init=False, repr=False)
+    _extent: int = field(default=0, init=False)
+
+    def _verify_inode(self, info: os.stat_result) -> None:
+        if (
+            not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1 or info.st_uid != self.owner_uid
+            or LogIdentity(info.st_dev, info.st_ino) != self.identity
+            or info.st_dev != self.workspace_identity.device
+        ):
+            raise SimulatorSupervisorError("The simulator HTTP access log differs from the private enrolled inode")
+
+    def _size(self) -> int:
+        workspace = os.fstat(self.workspace)
+        if (
+            not stat.S_ISDIR(workspace.st_mode) or stat.S_IMODE(workspace.st_mode) != 0o700
+            or workspace.st_uid != self.owner_uid or LogIdentity(workspace.st_dev, workspace.st_ino) != self.workspace_identity
+        ):
+            raise SimulatorSupervisorError("The simulator HTTP access log workspace changed")
+        info = os.fstat(self.reader)
+        self._verify_inode(info)
+        self._verify_inode(os.stat(_HTTP_ACCESS_LOG, dir_fd=self.workspace, follow_symlinks=False))
+        return info.st_size
+
+    def read_prefix(self) -> bytes:
+        try:
+            initial_extent = self._size()
+            if initial_extent < self._extent:
+                raise SimulatorSupervisorError("The simulator HTTP access log was truncated")
+            extent = min(initial_extent, MAX_PAIRED_HTTP_BYTES + 1)
+            prefix = os.pread(self.reader, extent, 0)
+            confirmed = os.pread(self.reader, extent, 0)
+            final_extent = self._size()
+        except OSError as exc:
+            raise SimulatorSupervisorError("The simulator HTTP access log could not be safely sampled") from exc
+        if (
+            len(prefix) != extent or confirmed != prefix or final_extent < initial_extent
+            or not prefix.startswith(self._previous)
+        ):
+            raise SimulatorSupervisorError("The simulator HTTP access log was rewritten or truncated")
+        self._previous = prefix
+        self._extent = final_extent
+        return prefix
+
+
 @dataclass(frozen=True, slots=True)
 class SimulatorServices:
     """Verified startup record and state of the owned provider children."""
@@ -71,6 +126,7 @@ class SimulatorServices:
     readiness_frame: bytes = field(repr=False)
     _pinned: PinnedNetworkNamespace = field(repr=False)
     _children: tuple[_Child, ...] = field(repr=False)
+    _http_access: _HttpAccessLog | None = field(default=None, repr=False)
 
     def check_running(self) -> None:
         """Verify provider liveness, executable identity and listener ownership."""
@@ -78,6 +134,12 @@ class SimulatorServices:
         if not _executables_ready(self._children):
             raise SimulatorSupervisorError("An active simulator provider changed executable identity")
         _require_provider_listeners(self._pinned, self._children)
+
+    def http_access_prefix(self) -> bytes:
+        """Read the bounded original append stream from the owned HTTP child."""
+        if self._http_access is None:
+            raise SimulatorSupervisorError("The simulator HTTP access log is not enrolled")
+        return self._http_access.read_prefix()
 
 
 def _require_service_credentials(uid: int, gid: int) -> None:
@@ -97,13 +159,34 @@ def _require_service_credentials(uid: int, gid: int) -> None:
 
 @contextmanager
 def _open_log(workspace: int, name: str) -> Iterator[BinaryIO]:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
     fd = os.open(name, flags, 0o600, dir_fd=workspace)
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb", closefd=False) as stream:
             yield stream
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _open_http_access_reader(
+    workspace: int, stdout: BinaryIO, workspace_identity: LogIdentity, owner_uid: int,
+) -> Iterator[_HttpAccessLog]:
+    """Hold a read descriptor for the exact new stdout before provider launch."""
+    with ExitStack() as stack:
+        try:
+            output = os.fstat(stdout.fileno())
+            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
+            reader = os.open(_HTTP_ACCESS_LOG, flags, dir_fd=workspace)
+            stack.callback(os.close, reader)
+            log = _HttpAccessLog(workspace, workspace_identity, reader, LogIdentity(output.st_dev, output.st_ino), owner_uid)
+            log._verify_inode(output)
+            if output.st_size != 0 or log._size() != 0:
+                raise SimulatorSupervisorError("The simulator HTTP access log must be empty before provider launch")
+        except OSError as exc:
+            raise SimulatorSupervisorError("The simulator HTTP access log could not be enrolled") from exc
+        yield log
 
 
 def _require_alive(children: tuple[_Child, ...]) -> None:
@@ -253,16 +336,23 @@ def supervise_simulator(
         budget.check()
         require_clean_simulator_listeners(pinned)
         children: list[_Child] = []
+        http_access = None
         try:
             for role, descriptor in executables:
                 budget.check()
                 pinned.recheck()
                 output, errors = _PROVIDER_LOGS[role]
                 with _open_log(workspace_fd, output) as stdout, _open_log(workspace_fd, errors) as stderr:
+                    if role is SimulatorProvider.HTTP:
+                        http_access = owners.enter_context(_open_http_access_reader(
+                            workspace_fd, stdout, plan.workspace_identity, expected_uid,
+                        ))
                     process = launch_simulator_provider(role, descriptor, workspace_fd, stdout=stdout, stderr=stderr)
                     children.append(_Child(role, descriptor, process))
             active = tuple(children)
             frame = _await_readiness(world, pinned, active, budget)
-            yield SimulatorServices(plan, frame, pinned, active)
+            if http_access is not None and http_access.read_prefix():
+                raise SimulatorSupervisorError("The simulator HTTP access log was not empty after local readiness")
+            yield SimulatorServices(plan, frame, pinned, active, http_access)
         finally:
             _stop_children(children)

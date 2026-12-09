@@ -13,6 +13,10 @@ from unittest.mock import Mock, patch
 from chameleon import simulator_guest as guest
 from chameleon.controller import Budget, RunCancelled
 from chameleon.link_topology import NetworkNamespaceIdentity
+from chameleon.paired_http_console import (
+    MAX_PAIRED_HTTP_BYTES, MAX_PAIRED_HTTP_RECORDS, MAX_PAIRED_HTTP_ROW_BYTES, encode_http_console_limit,
+    encode_http_console_row, encode_http_console_source,
+)
 from chameleon.simulator_boot import SimulatorBootError, enroll_simulator_boot
 from chameleon.simulator_supervisor import SimulatorProviderPins, SimulatorSupervisorError
 from chameleon.worlds import load_world
@@ -30,9 +34,11 @@ class SimulatorGuestTests(unittest.TestCase):
             budget=self.budget, operator_authorized=True,
         )
         self.events = []
+        self.http_frames = []
         self.service = SimpleNamespace(
-            plan=SimpleNamespace(world_sha256=world.sha256, configuration_sha256=self.enrollment.configuration_sha256),
-            readiness_frame=b"ready\n", check_running=Mock(),
+            plan=SimpleNamespace(world_sha256=world.sha256, configuration_sha256=self.enrollment.configuration_sha256,
+                                 http_enabled=True),
+            readiness_frame=b"ready\n", check_running=Mock(), http_access_prefix=Mock(return_value=b""),
         )
 
         @contextmanager
@@ -48,11 +54,17 @@ class SimulatorGuestTests(unittest.TestCase):
         self.pin = self.enterContext(patch.object(guest, "pin_network_namespace", return_value=nullcontext("pinned")))
         self.supervise = self.enterContext(patch.object(guest, "supervise_simulator", side_effect=supervisor))
         self.publish = self.enterContext(patch.object(guest, "_publish_readiness", side_effect=self.publish_frame))
+        self.emit = self.enterContext(patch.object(guest, "_write_console_frame", side_effect=self.write_http_frame))
         self.wait = self.enterContext(patch.object(guest, "sleep", side_effect=lambda _: self.cancel.set()))
 
     def publish_frame(self, descriptor, writer, frame, budget, check_running):
         check_running()
         self.events.append("published")
+
+    def write_http_frame(self, descriptor, writer, frame, budget, *, check_running):
+        check_running()
+        self.http_frames.append(frame)
+        self.events.append("http")
 
     def test_emits_readiness_once_and_cancellation_reaps_services(self):
         with self.assertRaises(RunCancelled):
@@ -63,10 +75,10 @@ class SimulatorGuestTests(unittest.TestCase):
             expected_uid=guest.SIMULATOR_UID, expected_gid=guest.SIMULATOR_GID,
             operator_authorized=True, budget=self.budget,
         )
-        self.publish.assert_called_once_with(
-            6, self.writer.return_value, b"ready\n", self.budget, self.service.check_running,
-        )
-        self.assertEqual(self.events, ["running", "published", "stopped"])
+        self.publish.assert_called_once()
+        self.assertEqual(self.publish.call_args.args[:4], (6, self.writer.return_value, b"ready\n", self.budget))
+        self.assertEqual(self.http_frames, [encode_http_console_source(self.enrollment)])
+        self.assertEqual(self.events, ["running", "http", "published", "stopped"])
 
     def test_rejects_unapproved_expired_or_overlong_execution_before_launch(self):
         for kwargs, error in (
@@ -89,11 +101,71 @@ class SimulatorGuestTests(unittest.TestCase):
 
     def test_continues_checking_provider_liveness_after_startup(self):
         self.wait.side_effect = None
-        self.service.check_running.side_effect = [None, SimulatorSupervisorError("provider exited")]
+        self.service.check_running.side_effect = [None, None, SimulatorSupervisorError("provider exited")]
         with self.assertRaisesRegex(SimulatorSupervisorError, "provider exited"):
             guest.run_simulator_guest(**self.arguments)
-        self.assertEqual(self.service.check_running.call_count, 2)
+        self.assertEqual(self.service.check_running.call_count, 3)
+        self.assertEqual(self.events, ["running", "http", "published", "stopped"])
+
+    def test_refuses_prior_http_log_bytes_before_source_or_readiness(self):
+        self.service.http_access_prefix.return_value = b"unexpected row\n"
+        with self.assertRaisesRegex(guest.SimulatorGuestError, "not empty at readiness"):
+            guest.run_simulator_guest(**self.arguments)
+        self.assertEqual(self.http_frames, [])
+        self.publish.assert_not_called()
+        self.assertEqual(self.events, ["running", "stopped"])
+
+    def test_relays_new_complete_rows_only_after_readiness_and_propagates_source_drift(self):
+        self.wait.side_effect = None
+        first, second = b"first row\n", b"second row\n"
+        self.service.http_access_prefix.side_effect = (
+            b"", b"", first[:-1], first + second[:-1], first + second, first + second,
+            SimulatorSupervisorError("source changed"),
+        )
+        with self.assertRaisesRegex(SimulatorSupervisorError, "source changed"):
+            guest.run_simulator_guest(**self.arguments)
+        self.assertEqual(self.http_frames, [
+            encode_http_console_source(self.enrollment), encode_http_console_row(first, offset=0),
+            encode_http_console_row(second, offset=len(first)),
+        ])
+        self.assertEqual(self.events, ["running", "http", "published", "http", "http", "stopped"])
+
+    def test_disabled_http_does_not_inspect_source_or_emit_an_http_record(self):
+        self.service.plan.http_enabled = False
+        with self.assertRaises(RunCancelled):
+            guest.run_simulator_guest(**self.arguments)
+        self.service.http_access_prefix.assert_not_called()
+        self.assertEqual(self.http_frames, [])
         self.assertEqual(self.events, ["running", "published", "stopped"])
+
+
+class SimulatorHttpRelayTests(unittest.TestCase):
+    def test_too_long_partial_row_emits_one_limit_at_last_retained_offset(self):
+        relay = guest._HttpConsoleRelay()
+        frames = []
+        first = b"first\n"
+        long_row = b"x" * MAX_PAIRED_HTTP_ROW_BYTES
+        relay.publish(first + long_row[:-1], frames.append)
+        self.assertEqual(frames, [encode_http_console_row(first, offset=0)])
+        relay.publish(first + long_row, frames.append)
+        relay.publish(first + long_row + b"\n", frames.append)
+        self.assertEqual(frames, [encode_http_console_row(first, offset=0), encode_http_console_limit(offset=len(first))])
+
+    def test_record_and_byte_bounds_emit_limit_only_when_more_bytes_arrive(self):
+        row = b"x" * (MAX_PAIRED_HTTP_ROW_BYTES - 1) + b"\n"
+        for prefix, records in (
+            (b"x\n" * MAX_PAIRED_HTTP_RECORDS, MAX_PAIRED_HTTP_RECORDS),
+            (row * (MAX_PAIRED_HTTP_BYTES // len(row)), MAX_PAIRED_HTTP_BYTES // len(row)),
+        ):
+            with self.subTest(records=records):
+                relay = guest._HttpConsoleRelay()
+                frames = []
+                relay.publish(prefix, frames.append)
+                self.assertEqual(len(frames), records)
+                relay.publish(prefix + b"x", frames.append)
+                relay.publish(prefix + b"x\n", frames.append)
+                self.assertEqual(len(frames), records + 1)
+                self.assertEqual(frames[-1], encode_http_console_limit(offset=len(prefix)))
 
 
 class SimulatorConsoleOutputTests(unittest.TestCase):
