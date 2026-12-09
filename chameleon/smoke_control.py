@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Bound libvirt lifecycle for the reviewed, zero-NIC Blackout smoke guest."""
+"""Bound libvirt lifecycle for reviewed zero-NIC direct-boot guests."""
 
+from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from functools import partial
@@ -17,11 +18,11 @@ from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .libvirt_control import BoundLibvirtControl, CommandRunner, _READ_VIRSH, _VIRSH, _run_virsh
 from .probe_profile import validate_probe_from_baseline
 from .qemu_runtime import QemuProcessPolicy, QemuRuntimeFacts, inspect_qemu_runtime
-from .smoke_admission import PausedSmokeAdmission, PausedSmokeFacts, SmokeEnrollment
+from .smoke_admission import PausedSmokeAdmission, PausedSmokeFacts, SmokeEnrollment, _PausedProbeFacts, _ProbeEnrollment
 from .smoke_definition import (
-    prepare_smoke_definition, recover_smoke_console, smoke_console_path, verify_defined_smoke_xml,
+    _PreparedProbeDefinition, prepare_smoke_definition, recover_smoke_console, smoke_console_path, verify_defined_smoke_xml,
 )
-from .smoke_journal import Mutation, ProcessGeneration, SmokeJournal, SmokeRunIdentity
+from .smoke_journal import Mutation, MutationIntent, ProcessGeneration, SmokeJournal, SmokeRunIdentity
 from .storage import StoragePolicy, StorageReceipt
 from .virtlogd import VirtlogdFacts, VirtlogdPolicy, inspect_virtlogd
 from .virtualization import (
@@ -30,8 +31,8 @@ from .virtualization import (
 
 
 @dataclass(frozen=True, slots=True)
-class SmokeLab:
-    """Operator-pinned deployment used for the fixed Blackout smoke profile."""
+class _DirectBootLab:
+    """Physical domain, storage, and boot policy shared by zero-NIC profiles."""
 
     lab_id: str
     binding: LabBinding
@@ -50,10 +51,8 @@ class SmokeLab:
             raise PreflightError("The pinned blank XML must be bounded nonempty bytes")
         _parse_pinned_xml(self.baseline_xml, self.binding.domain_xml_sha256, "blank baseline")
 
-    @property
-    def sha256(self) -> str:
-        payload = {
-            "profile": "blackout-smoke-v1",
+    def _policy_document(self) -> dict[str, object]:
+        return {
             "lab_id": self.lab_id,
             "binding": asdict(self.binding),
             "storage": asdict(self.storage),
@@ -61,6 +60,15 @@ class SmokeLab:
             "qemu": asdict(self.qemu),
             "log": asdict(self.log),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class SmokeLab(_DirectBootLab):
+    """Operator-pinned deployment used for the fixed Blackout smoke profile."""
+
+    @property
+    def sha256(self) -> str:
+        payload = {"profile": "blackout-smoke-v1", **self._policy_document()}
         return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
@@ -84,24 +92,27 @@ def _generation(runtime: QemuRuntimeFacts) -> ProcessGeneration:
     return ProcessGeneration(runtime.active_id, runtime.pid, runtime.start_ticks)
 
 
-class SmokeLibvirtControl:
-    """Operate one enrolled domain while the caller holds the controller lease."""
+class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollment, FactsT: _PausedProbeFacts](ABC):
+    """Operate one enrolled direct-boot domain while the caller holds its lease."""
+
+    _definition_operation: Mutation
 
     def __init__(
         self,
-        lab: SmokeLab,
+        lab: LabT,
         journal: SmokeJournal,
         *,
+        deployment_sha256: str,
         runner: CommandRunner = _run_virsh,
         define: Callable[[bytes, Budget], bytes] = _define_xml,
     ) -> None:
-        if journal.deployment_sha256 != lab.sha256:
-            raise ValueError("Blackout mutation journal does not match the lab policy")
+        if journal.deployment_sha256 != deployment_sha256:
+            raise ValueError("The mutation journal does not match the direct-boot lab policy")
         self.lab = lab
         self._journal = journal
         self._runner = runner
         self._define = define
-        self._prepared: tuple[SmokeEnrollment, PausedSmokeFacts] | None = None
+        self._prepared: tuple[EnrollmentT, FactsT] | None = None
 
     def _read(self, args: tuple[str, ...], budget: Budget, limit: int = _MAX_INFO_BYTES) -> bytes:
         budget.check()
@@ -114,25 +125,47 @@ class SmokeLibvirtControl:
     def _domain(self, args: tuple[str, ...], budget: Budget, limit: int = _MAX_INFO_BYTES) -> bytes:
         return self._read((args[0], "--domain", self.lab.binding.domain_uuid, *args[1:]), budget, limit)
 
-    def _change(self, operation: Mutation, budget: Budget, call: Callable[[], bytes]) -> bytes:
+    def _before_mutation(self, budget: Budget) -> None:
         budget.check()
+
+    def _change(self, operation: Mutation, budget: Budget, call: Callable[[], bytes]) -> bytes:
+        self._before_mutation(budget)
         intent = self._journal.begin(budget.run_id, operation)
         result = call()
         self._journal.acknowledge(intent)
         budget.check()
         return result
 
-    def _baseline(self, operation: Mutation | None = None) -> BoundLibvirtControl:
+    def _baseline(self) -> BoundLibvirtControl:
+        def read(argv: tuple[str, ...], limit: int, budget: Budget) -> bytes:
+            if argv[:len(_READ_VIRSH)] != _READ_VIRSH:
+                raise ContainmentRejected("The direct-boot baseline observation permits only read-only queries")
+            return self._runner(argv, limit, budget)
+
+        return BoundLibvirtControl(self.lab.binding, self.lab.storage, runner=read)
+
+    def _restore_baseline(
+        self, operation: Mutation, budget: Budget, *, expected_storage: StorageReceipt | None = None,
+    ) -> None:
         expected = (*_VIRSH, "snapshot-revert", self.lab.binding.domain_uuid, self.lab.binding.snapshot_name)
+        intent: MutationIntent | None = None
 
-        def run(argv: tuple[str, ...], limit: int, budget: Budget) -> bytes:
+        def run(argv: tuple[str, ...], limit: int, current_budget: Budget) -> bytes:
+            nonlocal intent
             if argv[:len(_READ_VIRSH)] == _READ_VIRSH:
-                return self._runner(argv, limit, budget)
-            if operation in (Mutation.RESTORE, Mutation.RESET) and argv == expected:
-                return self._change(operation, budget, lambda: self._runner(argv, limit, budget))
-            raise ContainmentRejected("Unexpected libvirt call from the Blackout baseline adapter")
+                return self._runner(argv, limit, current_budget)
+            if operation not in (Mutation.RESTORE, Mutation.RESET) or argv != expected or intent is not None:
+                raise ContainmentRejected("Unexpected libvirt call from the direct-boot baseline adapter")
+            self._before_mutation(current_budget)
+            intent = self._journal.begin(current_budget.run_id, operation)
+            return self._runner(argv, limit, current_budget)
 
-        return BoundLibvirtControl(self.lab.binding, self.lab.storage, runner=run)
+        control = BoundLibvirtControl(self.lab.binding, self.lab.storage, runner=run)
+        control.restore_offline(budget, expected_qcow2=None if expected_storage is None else expected_storage.qcow2)
+        if intent is None:
+            raise ContainmentRejected("The direct-boot baseline restore has no durable intent")
+        self._journal.acknowledge(intent)
+        budget.check()
 
     def verify_idle(self, budget: Budget) -> bool:
         self._journal.require_settled()
@@ -142,14 +175,14 @@ class SmokeLibvirtControl:
     def restore(self, budget: Budget) -> None:
         self._prepared = None
         self._journal.require_settled()
-        self._baseline(Mutation.RESTORE).restore_offline(budget)
+        self._restore_baseline(Mutation.RESTORE, budget)
 
     def _snapshot(self, budget: Budget) -> bytes:
         binding = self.lab.binding
         current = self._domain(("snapshot-current", "--name"), budget)
         expected = binding.snapshot_name.encode("ascii")
         if current not in (expected, expected + b"\n"):
-            raise ContainmentRejected("The original Blackout snapshot is no longer current")
+            raise ContainmentRejected("The original direct-boot snapshot is no longer current")
         return self._domain(("snapshot-dumpxml", "--snapshotname", binding.snapshot_name), budget, _MAX_XML_BYTES)
 
     def _inactive(self, budget: Budget) -> bytes:
@@ -166,13 +199,21 @@ class SmokeLibvirtControl:
         name, active = _check_domain_info(info, self.lab.binding.domain_uuid, state=state)
         return reason, name, None if state == "shut off" else int(active)
 
+    @abstractmethod
     def _digest_definition(self, budget: Budget, inactive: bytes, snapshot: bytes) -> str:
-        return verify_defined_smoke_xml(
-            self.lab.binding, baseline_xml=self.lab.baseline_xml, snapshot_xml=snapshot,
-            boot_policy=self.lab.boot, run_id=budget.run_id, observed_xml=inactive,
-        )
+        raise NotImplementedError
 
-    def prepare_start(self, budget: Budget) -> PausedSmokeFacts:
+    @abstractmethod
+    def _prepare_definition(self, budget: Budget, snapshot: bytes) -> _PreparedProbeDefinition:
+        raise NotImplementedError
+
+    @abstractmethod
+    def _enroll(
+        self, budget: Budget, prepared: _PreparedProbeDefinition, digest: str, logger: VirtlogdFacts,
+    ) -> EnrollmentT:
+        raise NotImplementedError
+
+    def prepare_start(self, budget: Budget) -> FactsT:
         self._prepared = None
         self._journal.require_settled()
         if not self._journal.acknowledged(budget.run_id, Mutation.RESTORE):
@@ -181,14 +222,11 @@ class SmokeLibvirtControl:
         before = blank._offline_storage(budget)
         snapshot = self._snapshot(budget)
         logger = self._inspect_logger(budget)
-        prepared = prepare_smoke_definition(
-            self.lab.binding, baseline_xml=self.lab.baseline_xml, snapshot_xml=snapshot,
-            boot_policy=self.lab.boot, run_id=budget.run_id,
-        )
+        prepared = self._prepare_definition(budget, snapshot)
         directory = LogIdentity(prepared.boot.directory_filesystem_device, prepared.boot.directory_inode)
         self._journal.enroll(budget.run_id, output=prepared.output_identity, directory=directory)
         self._same_storage(before, blank._offline_storage(budget))
-        self._change(Mutation.DEFINE_SMOKE, budget, lambda: self._define(prepared.submitted_xml, budget))
+        self._change(self._definition_operation, budget, lambda: self._define(prepared.submitted_xml, budget))
         reason, _, active = self._status(budget)
         if active is not None or not reason.startswith(b"shut off ("):
             raise ContainmentRejected("The direct-boot definition did not preserve cold startup")
@@ -196,10 +234,7 @@ class SmokeLibvirtControl:
         digest = self._digest_definition(budget, self._inactive(budget), snapshot)
         self._journal.pin_definition(budget.run_id, digest)
         self._same_storage(before, blank._inspect_storage(self.lab.binding, self.lab.storage))
-        enrolled = SmokeEnrollment(
-            budget.run_id, self.lab.binding, self.lab.baseline_xml, digest, self.lab.boot, prepared.boot,
-            self.lab.qemu, self.lab.log, logger, prepared.output_path, prepared.output_identity,
-        )
+        enrolled = self._enroll(budget, prepared, digest, logger)
         self._change(Mutation.START_PAUSED, budget, lambda: self._runner(
             (*_VIRSH, "start", "--domain", self.lab.binding.domain_uuid, "--paused"), _MAX_INFO_BYTES, budget,
         ))
@@ -213,20 +248,24 @@ class SmokeLibvirtControl:
         if (after.qcow2, after.filesystem_device, after.inode, after.owner_uid) != (
             before.qcow2, before.filesystem_device, before.inode, before.owner_uid
         ):
-            raise ContainmentRejected("Offline Blackout storage changed during direct-boot preparation")
+            raise ContainmentRejected("Offline storage changed during direct-boot transition")
 
     def _inspect_logger(self, budget: Budget) -> VirtlogdFacts:
         budget.check()
         return inspect_virtlogd(self.lab.log)
 
-    def _admission(self, enrolled: SmokeEnrollment, budget: Budget) -> PausedSmokeFacts:
+    @abstractmethod
+    def _observe_paused(self, enrolled: EnrollmentT, budget: Budget) -> FactsT:
+        raise NotImplementedError
+
+    def _admission(self, enrolled: EnrollmentT, budget: Budget) -> FactsT:
         try:
-            return PausedSmokeAdmission(partial(self._runner, budget=budget)).check(enrolled, budget)
+            return self._observe_paused(enrolled, budget)
         except PreflightError as exc:
             budget.check()
-            raise ContainmentRejected("The paused Blackout smoke admission check failed") from exc
+            raise ContainmentRejected("The paused direct-boot admission check failed") from exc
 
-    def resume(self, budget: Budget, facts: PausedSmokeFacts) -> None:
+    def _resume(self, budget: Budget, facts: FactsT) -> tuple[EnrollmentT, FactsT]:
         prepared, self._prepared = self._prepared, None
         self._journal.require_settled()
         if prepared is None or prepared[1] != facts or facts.run_id != budget.run_id:
@@ -236,6 +275,10 @@ class SmokeLibvirtControl:
         self._change(Mutation.RESUME, budget, lambda: self._runner(
             (*_VIRSH, "resume", self.lab.binding.domain_uuid), _MAX_INFO_BYTES, budget,
         ))
+        return prepared
+
+    def resume(self, budget: Budget, facts: FactsT) -> None:
+        self._resume(budget, facts)
 
     def wait_for_shutdown(
         self, budget: Budget, *, on_running: Callable[[ProcessGeneration], None] | None = None,
@@ -256,7 +299,7 @@ class SmokeLibvirtControl:
             if active != identity.process.active_id or not (
                 reason.startswith(b"running (") or reason == b"paused (shutting down)"
             ):
-                raise ContainmentRejected("The observed smoke run changed identity or stopped running")
+                raise ContainmentRejected("The observed direct-boot run changed identity or stopped running")
             budget.check()
             if on_running is not None and reason.startswith(b"running ("):
                 on_running(identity.process)
@@ -269,14 +312,24 @@ class SmokeLibvirtControl:
         snapshot = self._snapshot(budget)
         digest = self._digest_definition(budget, inactive, snapshot)
         if identity.definition_sha256 is not None and digest != identity.definition_sha256:
-            raise ContainmentRejected("The run-specific inactive Blackout definition changed")
+            raise ContainmentRejected("The run-specific inactive direct-boot definition changed")
         if active is not None:
-            validate_probe_from_baseline(
-                self.lab.binding, baseline_xml=self.lab.baseline_xml, snapshot_xml=snapshot,
-                inactive_xml=inactive, inactive_sha256=digest, kernel_path=self.lab.boot.kernel.path,
-                initrd_path=self.lab.boot.initrd.path, output_path=smoke_console_path(self.lab.boot, budget.run_id),
-                active_xml=self._domain(("dumpxml",), budget, _MAX_XML_BYTES), active_id=active,
+            self._verify_active_definition(
+                budget, inactive, snapshot, digest, self._domain(("dumpxml",), budget, _MAX_XML_BYTES), active,
             )
+
+    @abstractmethod
+    def _verify_active_definition(
+        self, budget: Budget, inactive: bytes, snapshot: bytes, digest: str, active_xml: bytes, active_id: int,
+    ) -> None:
+        raise NotImplementedError
+
+    def _verify_stopped_probe(self, budget: Budget, identity: SmokeRunIdentity) -> None:
+        self._require_off(budget)
+        self._check_owned_profile(budget, identity, self._inactive(budget))
+        self._baseline()._inspect_storage(self.lab.binding, self.lab.storage)
+        self._require_off(budget)
+        self._check_owned_profile(budget, identity, self._inactive(budget))
 
     def stop(self, budget: Budget) -> None:
         self._prepared = None
@@ -287,45 +340,46 @@ class SmokeLibvirtControl:
             self.verify_idle(budget)
             return
         identity = self._journal.identity(budget.run_id)
-        if identity is None or not self._journal.acknowledged(budget.run_id, Mutation.DEFINE_SMOKE):
-            raise RecoveryRequired("The observed domain has no acknowledged same-run smoke definition")
-        self._check_owned_profile(budget, identity, inactive, active=active)
+        if identity is None or not self._journal.acknowledged(budget.run_id, self._definition_operation):
+            raise RecoveryRequired("The observed domain has no acknowledged same-run probe definition")
         if active is None:
+            self._verify_stopped_probe(budget, identity)
             return
+        self._check_owned_profile(budget, identity, inactive, active=active)
         if not self._journal.acknowledged(budget.run_id, Mutation.START_PAUSED):
             raise RecoveryRequired("The active domain has no acknowledged same-run startup")
         if identity.process is None and (
             reason != b"paused (user)" or self._journal.acknowledged(budget.run_id, Mutation.RESUME)
         ):
-            raise RecoveryRequired("An unpinned Blackout process may be stopped only while initially paused")
+            raise RecoveryRequired("An unpinned probe process may be stopped only while initially paused")
         runtime = self._active_runtime(name, active, budget)
         process = _generation(runtime)
         if identity.process is not None and process != identity.process:
             raise RecoveryRequired("The active QEMU generation differs from the enrolled run")
         final, last_name, last_active = self._status(budget)
         if last_active is None:
-            self._check_owned_profile(budget, identity, self._inactive(budget))
+            self._verify_stopped_probe(budget, identity)
             return
         if (final, last_name, last_active) != (reason, name, active) or self._active_runtime(name, active, budget) != runtime:
-            raise RecoveryRequired("The smoke domain changed during stop verification")
+            raise RecoveryRequired("The probe domain changed during stop verification")
         if identity.process is None:
             self._journal.pin_process(budget.run_id, process)
         self._change(Mutation.STOP, budget, lambda: self._runner(
             (*_VIRSH, "destroy", self.lab.binding.domain_uuid), _MAX_INFO_BYTES, budget,
         ))
-        self._require_off(budget)
-        self._check_owned_profile(budget, identity, self._inactive(budget))
+        self._verify_stopped_probe(budget, identity)
 
     def _require_off(self, budget: Budget) -> None:
         if self._status(budget)[2] is not None:
-            raise RecoveryRequired("Blackout cleanup requires a powered-off owned domain")
+            raise RecoveryRequired("Direct-boot cleanup requires a powered-off owned domain")
 
+    @abstractmethod
     def _active_runtime(self, name: str, active: int, budget: Budget) -> QemuRuntimeFacts:
-        budget.check()
-        return inspect_qemu_runtime(
-            self.lab.binding, domain_name=name, active_id=active,
-            kernel_path=self.lab.boot.kernel.path, initrd_path=self.lab.boot.initrd.path, policy=self.lab.qemu,
-        )
+        raise NotImplementedError
+
+    @abstractmethod
+    def _recover_console(self, budget: Budget, identity: SmokeRunIdentity) -> ConsoleCaptureResult:
+        raise NotImplementedError
 
     def capture(self, budget: Budget, *, expected_log: VirtlogdFacts | None = None) -> ConsoleCaptureResult | None:
         self._journal.require_settled()
@@ -335,9 +389,7 @@ class SmokeLibvirtControl:
         self._require_off(budget)
         if expected_log is not None and self._inspect_logger(budget) != expected_log:
             raise ContainmentRejected("Virtlogd identity changed before console capture")
-        capture = recover_smoke_console(
-            self.lab.boot, budget.run_id, expected_identity=identity.output, directory_identity=identity.directory,
-        )
+        capture = self._recover_console(budget, identity)
         self._require_off(budget)
         if expected_log is not None and self._inspect_logger(budget) != expected_log:
             raise ContainmentRejected("Virtlogd identity changed during console capture")
@@ -347,12 +399,70 @@ class SmokeLibvirtControl:
         self._journal.require_settled()
         self._require_off(budget)
         inactive = self._inactive(budget)
-        blank = self._baseline(Mutation.RESET)
+        blank = self._baseline()
+        before = None
         if sha256(inactive).hexdigest() != self.lab.binding.domain_xml_sha256:
             identity = self._journal.identity(budget.run_id)
-            if identity is None or not self._journal.acknowledged(budget.run_id, Mutation.DEFINE_SMOKE):
-                raise RecoveryRequired("Reset requires the owned smoke definition or the pinned blank baseline")
+            if identity is None or not self._journal.acknowledged(budget.run_id, self._definition_operation):
+                raise RecoveryRequired("Reset requires the owned probe definition or the pinned blank baseline")
             self._check_owned_profile(budget, identity, inactive)
-            blank._inspect_storage(self.lab.binding, self.lab.storage)
+            before = blank._inspect_storage(self.lab.binding, self.lab.storage)
             self._change(Mutation.DEFINE_BLANK, budget, lambda: self._define(self.lab.baseline_xml, budget))
-        blank.restore_offline(budget)
+        self._restore_baseline(Mutation.RESET, budget, expected_storage=before)
+
+
+class SmokeLibvirtControl(_DirectBootLibvirtControl[SmokeLab, SmokeEnrollment, PausedSmokeFacts]):
+    """Operate the fixed Blackout smoke profile under the controller lease."""
+
+    _definition_operation = Mutation.DEFINE_SMOKE
+
+    def __init__(
+        self, lab: SmokeLab, journal: SmokeJournal, *, runner: CommandRunner = _run_virsh,
+        define: Callable[[bytes, Budget], bytes] = _define_xml,
+    ) -> None:
+        super().__init__(lab, journal, deployment_sha256=lab.sha256, runner=runner, define=define)
+
+    def _digest_definition(self, budget: Budget, inactive: bytes, snapshot: bytes) -> str:
+        return verify_defined_smoke_xml(
+            self.lab.binding, baseline_xml=self.lab.baseline_xml, snapshot_xml=snapshot,
+            boot_policy=self.lab.boot, run_id=budget.run_id, observed_xml=inactive,
+        )
+
+    def _prepare_definition(self, budget: Budget, snapshot: bytes) -> _PreparedProbeDefinition:
+        return prepare_smoke_definition(
+            self.lab.binding, baseline_xml=self.lab.baseline_xml, snapshot_xml=snapshot,
+            boot_policy=self.lab.boot, run_id=budget.run_id,
+        )
+
+    def _enroll(
+        self, budget: Budget, prepared: _PreparedProbeDefinition, digest: str, logger: VirtlogdFacts,
+    ) -> SmokeEnrollment:
+        return SmokeEnrollment(
+            budget.run_id, self.lab.binding, self.lab.baseline_xml, digest, self.lab.boot, prepared.boot,
+            self.lab.qemu, self.lab.log, logger, prepared.output_path, prepared.output_identity,
+        )
+
+    def _observe_paused(self, enrolled: SmokeEnrollment, budget: Budget) -> PausedSmokeFacts:
+        return PausedSmokeAdmission(partial(self._runner, budget=budget)).check(enrolled, budget)
+
+    def _verify_active_definition(
+        self, budget: Budget, inactive: bytes, snapshot: bytes, digest: str, active_xml: bytes, active_id: int,
+    ) -> None:
+        validate_probe_from_baseline(
+            self.lab.binding, baseline_xml=self.lab.baseline_xml, snapshot_xml=snapshot,
+            inactive_xml=inactive, inactive_sha256=digest, kernel_path=self.lab.boot.kernel.path,
+            initrd_path=self.lab.boot.initrd.path, output_path=smoke_console_path(self.lab.boot, budget.run_id),
+            active_xml=active_xml, active_id=active_id,
+        )
+
+    def _active_runtime(self, name: str, active: int, budget: Budget) -> QemuRuntimeFacts:
+        budget.check()
+        return inspect_qemu_runtime(
+            self.lab.binding, domain_name=name, active_id=active,
+            kernel_path=self.lab.boot.kernel.path, initrd_path=self.lab.boot.initrd.path, policy=self.lab.qemu,
+        )
+
+    def _recover_console(self, budget: Budget, identity: SmokeRunIdentity) -> ConsoleCaptureResult:
+        return recover_smoke_console(
+            self.lab.boot, budget.run_id, expected_identity=identity.output, directory_identity=identity.directory,
+        )

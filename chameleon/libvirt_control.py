@@ -71,11 +71,13 @@ class BoundLibvirtControl:
     def requires_reconciliation(self) -> bool:
         return self._unverified_mutation is not None
 
-    def restore_offline(self, budget: Budget) -> StorageReceipt:
+    def restore_offline(self, budget: Budget, *, expected_qcow2: Qcow2Metadata | None = None) -> StorageReceipt:
         """Restore only the named internal snapshot of the verified off domain."""
         self._restored = None
         self._begin(budget)
         prior = self._offline_storage(budget)
+        if expected_qcow2 is not None and prior.qcow2 != expected_qcow2:
+            raise LibvirtControlError("The enrolled QCOW2 snapshot metadata changed before restore")
 
         def verify(current_budget: Budget) -> StorageReceipt:
             after = self._offline_storage(current_budget)

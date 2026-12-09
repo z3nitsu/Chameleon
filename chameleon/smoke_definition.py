@@ -25,13 +25,18 @@ class SmokeDefinitionError(PreflightError):
 
 
 @dataclass(frozen=True, slots=True)
-class PreparedSmokeDefinition:
+class _PreparedProbeDefinition:
     run_id: str
     output_path: str
     output_identity: LogIdentity
     boot: BootArtifactsReceipt
     submitted_xml: bytes
     submitted_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedSmokeDefinition(_PreparedProbeDefinition):
+    """Prepared XML and console identity for one Blackout smoke run."""
 
 
 def smoke_console_path(boot_policy: BootArtifactsPolicy, run_id: str) -> str:
@@ -200,7 +205,23 @@ def recover_smoke_console(
     max_bytes: int = MAX_SMOKE_CONSOLE_BYTES,
 ) -> ConsoleCaptureResult:
     """Read bounded bytes after verified shutdown using the caller's durable enrollment."""
-    path = PurePosixPath(smoke_console_path(boot_policy, run_id))
+    return _recover_probe_console(
+        boot_policy, PurePosixPath(smoke_console_path(boot_policy, run_id)),
+        expected_identity=expected_identity, directory_identity=directory_identity, max_bytes=max_bytes,
+    )
+
+
+def _recover_probe_console(
+    boot_policy: BootArtifactsPolicy, path: PurePosixPath, *, expected_identity: LogIdentity,
+    directory_identity: LogIdentity, max_bytes: int,
+) -> ConsoleCaptureResult:
+    """Read a named, durably enrolled probe console after verified shutdown."""
+    if (
+        not isinstance(boot_policy, BootArtifactsPolicy) or not isinstance(path, PurePosixPath)
+        or not boot_artifacts._canonical_path(str(path)) or path.parent != PurePosixPath(boot_policy.directory)
+        or str(path) in (boot_policy.kernel.path, boot_policy.initrd.path)
+    ):
+        raise SmokeDefinitionError("Probe console recovery requires a distinct file in its enrolled boot directory")
     if (
         not isinstance(expected_identity, LogIdentity) or not isinstance(directory_identity, LogIdentity)
         or expected_identity.device != directory_identity.device

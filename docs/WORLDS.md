@@ -64,3 +64,9 @@ The read-only paused check requires the owned snapshot and matches the inactive 
 
 The caller owns lifecycle mutations and shutdown. Native qualification must establish the live connection between the QEMU serial backend, its virtlogd handler, and the enrolled console file. [Libvirt character-device backend](https://raw.githubusercontent.com/libvirt/libvirt/v12.0.0/src/qemu/qemu_process.c#L6904) · [Virtlogd write path](https://raw.githubusercontent.com/libvirt/libvirt/v12.0.0/src/logging/log_handler.c#L104)
 
+### Managed zero-NIC qualification
+
+Under a uniquely registered domain lease, `SimulatorProbeLibvirtControl.qualify` restores the reviewed blank snapshot, starts the simulator paused, checks the paused state again before resume, and waits for the first verified startup frame. Provider mutations require durable intent. Snapshot restores are acknowledged after a verified postcondition. A pending call quarantines the lab for independent reconciliation.
+
+The journal binds the run to the current host boot and pins its QEMU generation. The first accepted startup prefix is persisted with its digest and frame byte range before stop. On shutdown the retained console must still contain those exact prefix bytes. The independent cleanup budget covers stop, console capture, and blank snapshot restoration, including cancellation during startup. The qualification result describes local simulator readiness and verified cleanup. Paired guest execution and native qualification remain separate release gates. [Managed simulator probe](../chameleon/simulator_probe_control.py) · [Mutation journal](../chameleon/smoke_journal.py)
+

@@ -11,7 +11,7 @@ from .boot_artifacts import BootArtifactsPolicy, BootArtifactsReceipt, inspect_b
 from .console_capture import ConsoleCaptureError, LogIdentity
 from .probe_profile import SIMULATOR_PROBE_KERNEL_COMMAND_LINE, validate_simulator_probe_from_baseline
 from .simulator_boot import SimulatorBootEnrollment, SimulatorImageReceipt
-from .smoke_definition import _direct_boot_xml, _reserve_smoke_console
+from .smoke_definition import _PreparedProbeDefinition, _direct_boot_xml, _reserve_smoke_console
 from .virtualization import LabBinding, PreflightError, _MAX_XML_BYTES
 
 
@@ -20,13 +20,7 @@ class SimulatorProbeDefinitionError(PreflightError):
 
 
 @dataclass(frozen=True, slots=True)
-class PreparedSimulatorProbeDefinition:
-    run_id: str
-    output_path: str
-    output_identity: LogIdentity
-    boot: BootArtifactsReceipt
-    submitted_xml: bytes
-    submitted_sha256: str
+class PreparedSimulatorProbeDefinition(_PreparedProbeDefinition):
     image: SimulatorImageReceipt
 
 

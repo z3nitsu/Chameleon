@@ -3,20 +3,24 @@
 
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
 import re
 import sqlite3
+from uuid import UUID
 
 from .console_capture import LogIdentity
 from .controller import RecoveryRequired
+from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 
 
 _DIGEST = re.compile("[0-9a-f]{64}")
 _RUN_ID = re.compile("[0-9a-f]{32}")
-_SCHEMA = """
+_MAX_ACKNOWLEDGED_OPERATIONS = 32
+_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS deployment (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     sha256 TEXT NOT NULL
@@ -45,17 +49,36 @@ CREATE TABLE IF NOT EXISTS enrollments (
         (definition_sha256 IS NOT NULL AND active_id IS NOT NULL AND pid IS NOT NULL AND start_ticks IS NOT NULL)
     )
 );
+CREATE TABLE IF NOT EXISTS simulator_host_boots (
+    run_id TEXT PRIMARY KEY,
+    boot_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS simulator_ready_records (
+    run_id TEXT PRIMARY KEY,
+    boot_enrollment_sha256 TEXT NOT NULL,
+    world_sha256 TEXT NOT NULL,
+    prefix BLOB NOT NULL CHECK (
+        typeof(prefix) = 'blob' AND length(prefix) BETWEEN 1 AND {MAX_SIMULATOR_STARTUP_BYTES}
+    ),
+    prefix_sha256 TEXT NOT NULL,
+    frame_offset INTEGER NOT NULL CHECK (frame_offset >= 0),
+    frame_length INTEGER NOT NULL CHECK (frame_length > 0 AND frame_offset + frame_length <= length(prefix))
+);
 """
 
 
 class Mutation(StrEnum):
     RESTORE = "restore"
     DEFINE_SMOKE = "define-smoke"
+    DEFINE_SIMULATOR_PROBE = "define-simulator-probe"
     START_PAUSED = "start-paused"
     RESUME = "resume"
     STOP = "stop"
     DEFINE_BLANK = "define-blank"
     RESET = "reset"
+
+
+_SIMULATOR_READY_SEQUENCE = (Mutation.RESTORE, Mutation.DEFINE_SIMULATOR_PROBE, Mutation.START_PAUSED, Mutation.RESUME)
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +108,31 @@ class SmokeRunIdentity:
     process: ProcessGeneration | None
 
 
+@dataclass(frozen=True, slots=True)
+class SimulatorReadyRecord:
+    """The first retained startup prefix and frame range for one simulator run."""
+
+    run_id: str
+    boot_enrollment_sha256: str
+    world_sha256: str
+    prefix: bytes = field(repr=False)
+    offset: int
+    length: int
+    prefix_sha256: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        _run(self.run_id)
+        _digest(self.boot_enrollment_sha256)
+        _digest(self.world_sha256)
+        if type(self.prefix) is not bytes or not 0 < len(self.prefix) <= MAX_SIMULATOR_STARTUP_BYTES:
+            raise ValueError("Simulator readiness requires a bounded startup byte prefix")
+        if type(self.offset) is not int or type(self.length) is not int or not (
+            0 <= self.offset < len(self.prefix) and 0 < self.length <= len(self.prefix) - self.offset
+        ):
+            raise ValueError("Simulator readiness frame range is outside the startup prefix")
+        object.__setattr__(self, "prefix_sha256", sha256(self.prefix).hexdigest())
+
+
 def _run(run_id: str) -> str:
     if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise ValueError("Invalid Blackout controller run ID")
@@ -95,6 +143,77 @@ def _digest(digest: str) -> str:
     if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
         raise ValueError("Expected a lowercase SHA-256 digest")
     return digest
+
+
+def _host_boot_id(boot_id: str) -> str:
+    if type(boot_id) is str and len(boot_id) == 36:
+        try:
+            parsed = UUID(boot_id)
+        except ValueError:
+            pass
+        else:
+            if parsed.int and str(parsed) == boot_id:
+                return boot_id
+    raise ValueError("Simulator host boot ID must be a canonical nonzero UUID")
+
+
+def _acknowledged_operations(db: sqlite3.Connection, run_id: str) -> tuple[Mutation, ...]:
+    rows = db.execute(
+        "SELECT operation FROM mutations WHERE run_id = ? AND acknowledged_utc IS NOT NULL ORDER BY sequence LIMIT ?",
+        (run_id, _MAX_ACKNOWLEDGED_OPERATIONS + 1),
+    ).fetchall()
+    if len(rows) > _MAX_ACKNOWLEDGED_OPERATIONS:
+        raise RecoveryRequired("The run exceeds its acknowledged mutation inspection limit")
+    try:
+        return tuple(Mutation(row["operation"]) for row in rows)
+    except ValueError as exc:
+        raise RecoveryRequired("The durable run contains an unrecognized mutation") from exc
+
+
+def _read_simulator_ready(db: sqlite3.Connection, run_id: str) -> SimulatorReadyRecord | None:
+    row = db.execute(
+        "SELECT boot_enrollment_sha256, world_sha256, prefix_sha256, frame_offset, frame_length, "
+        "CASE WHEN typeof(prefix) = 'blob' AND length(prefix) <= ? THEN prefix END AS prefix "
+        "FROM simulator_ready_records WHERE run_id = ?",
+        (MAX_SIMULATOR_STARTUP_BYTES, run_id),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        record = SimulatorReadyRecord(
+            run_id, row["boot_enrollment_sha256"], row["world_sha256"], row["prefix"],
+            row["frame_offset"], row["frame_length"],
+        )
+    except ValueError as exc:
+        raise RecoveryRequired("The durable simulator readiness record is invalid") from exc
+    if record.prefix_sha256 != row["prefix_sha256"]:
+        raise RecoveryRequired("The durable simulator readiness prefix differs from its recorded digest")
+    return record
+
+
+def _require_simulator_ready_phase(db: sqlite3.Connection, run_id: str) -> None:
+    boot = db.execute("SELECT boot_id FROM simulator_host_boots WHERE run_id = ?", (run_id,)).fetchone()
+    if boot is None:
+        raise RecoveryRequired("Simulator readiness requires a bound host boot")
+    try:
+        _host_boot_id(boot["boot_id"])
+    except ValueError as exc:
+        raise RecoveryRequired("The durable simulator host boot binding is invalid") from exc
+    if db.execute("SELECT 1 FROM mutations WHERE acknowledged_utc IS NULL").fetchone() is not None:
+        raise RecoveryRequired("Simulator readiness requires all provider calls to be acknowledged")
+    if _acknowledged_operations(db, run_id) != _SIMULATOR_READY_SEQUENCE:
+        raise RecoveryRequired("Simulator readiness requires the reviewed startup mutation sequence")
+
+    row = db.execute(
+        "SELECT definition_sha256, active_id, pid, start_ticks FROM enrollments WHERE run_id = ?", (run_id,),
+    ).fetchone()
+    if row is None or row["active_id"] is None:
+        raise RecoveryRequired("Simulator readiness requires a pinned run generation")
+    try:
+        _digest(row["definition_sha256"])
+        ProcessGeneration(row["active_id"], row["pid"], int(row["start_ticks"]))
+    except (TypeError, ValueError) as exc:
+        raise RecoveryRequired("The durable simulator run generation is invalid") from exc
 
 
 class SmokeJournal:
@@ -174,6 +293,53 @@ class SmokeJournal:
                 "AND acknowledged_utc IS NOT NULL LIMIT 1",
                 (_run(run_id), operation),
             ).fetchone() is not None
+
+    def acknowledged_operations(self, run_id: str) -> tuple[Mutation, ...]:
+        """Return the run's acknowledged mutations in order within the fixed inspection limit."""
+        with self._database() as db:
+            return _acknowledged_operations(db, _run(run_id))
+
+    def bind_host_boot(self, run_id: str, boot_id: str) -> None:
+        """Bind one simulator run to its original host boot."""
+        run, boot = _run(run_id), _host_boot_id(boot_id)
+        with self._database() as db:
+            db.execute("INSERT OR IGNORE INTO simulator_host_boots VALUES (?, ?)", (run, boot))
+            row = db.execute("SELECT boot_id FROM simulator_host_boots WHERE run_id = ?", (run,)).fetchone()
+            if row is None or row["boot_id"] != boot:
+                raise RecoveryRequired("The simulator run is bound to a different host boot")
+
+    def require_host_boot(self, run_id: str, boot_id: str) -> None:
+        """Require the current host boot to match the durable simulator run."""
+        run, boot = _run(run_id), _host_boot_id(boot_id)
+        with self._database() as db:
+            row = db.execute("SELECT boot_id FROM simulator_host_boots WHERE run_id = ?", (run,)).fetchone()
+            if row is None or row["boot_id"] != boot:
+                raise RecoveryRequired("The simulator run lacks a binding to this host boot")
+
+    def record_simulator_ready(
+        self, run_id: str, *, boot_enrollment_sha256: str, world_sha256: str, prefix: bytes, offset: int, length: int,
+    ) -> None:
+        """Persist the first caller-verified readiness frame and its original prefix."""
+        record = SimulatorReadyRecord(run_id, boot_enrollment_sha256, world_sha256, prefix, offset, length)
+        with self._database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            recorded = _read_simulator_ready(db, run_id)
+            if recorded is not None:
+                if recorded != record:
+                    raise RecoveryRequired("The simulator run already has a different readiness observation")
+                return
+            _require_simulator_ready_phase(db, run_id)
+            db.execute(
+                "INSERT INTO simulator_ready_records "
+                "(run_id, boot_enrollment_sha256, world_sha256, prefix, prefix_sha256, frame_offset, frame_length) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (run_id, boot_enrollment_sha256, world_sha256, prefix, record.prefix_sha256, offset, length),
+            )
+
+    def simulator_ready(self, run_id: str) -> SimulatorReadyRecord | None:
+        """Read the immutable startup observation, checking its retained bytes."""
+        with self._database() as db:
+            return _read_simulator_ready(db, _run(run_id))
 
     def enroll(self, run_id: str, *, output: LogIdentity, directory: LogIdentity) -> None:
         _run(run_id)

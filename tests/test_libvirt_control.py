@@ -92,6 +92,13 @@ class BoundControlTests(unittest.TestCase):
         self.assertEqual(control.restore_offline(self.budget), after)
         self.assertFalse(control.requires_reconciliation)
 
+    def test_restore_checks_the_prior_snapshot_metadata_before_calling_provider(self):
+        changed = replace(STORAGE, qcow2=replace(STORAGE.qcow2, snapshot_id="2"))
+        control = self.control(offline(changed))
+        with self.assertRaisesRegex(LibvirtControlError, "snapshot metadata changed before restore"):
+            control.restore_offline(self.budget, expected_qcow2=STORAGE.qcow2)
+        self.assertFalse(control.requires_reconciliation)
+
     def test_current_snapshot_accepts_only_the_exact_name_with_optional_single_newline(self):
         control = self.control([*offline(), (REVERT, b""), *offline(), (CURRENT, EXPECTED_CURRENT + b"\n")])
         self.assertEqual(control.restore_offline(self.budget), STORAGE)

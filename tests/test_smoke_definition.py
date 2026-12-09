@@ -2,19 +2,20 @@
 
 from hashlib import sha256
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, sentinel
 from xml.etree import ElementTree as ET
 
 from chameleon.boot_artifacts import BootArtifactPin, BootArtifactsPolicy
 from chameleon.console_capture import CaptureEnd, LogIdentity
 from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE
+from chameleon.smoke_capture import MAX_SMOKE_CONSOLE_BYTES
 from chameleon.smoke_definition import (
-    SmokeDefinitionError, build_smoke_definition, prepare_smoke_definition, recover_smoke_console,
+    SmokeDefinitionError, _recover_probe_console, build_smoke_definition, prepare_smoke_definition, recover_smoke_console,
     smoke_console_path, verify_defined_smoke_xml,
 )
 from chameleon.virtualization import LabBinding
@@ -119,6 +120,31 @@ class SmokeDefinitionTests(unittest.TestCase):
         )
         with self.assertRaises(SmokeDefinitionError):
             smoke_console_path(collision, RUN_ID)
+
+    def test_blackout_recovery_retains_the_run_path_identities_and_default_limit(self):
+        boot = self.fields["boot_policy"]
+        output, directory = LogIdentity(4, 20), LogIdentity(4, 21)
+        with patch("chameleon.smoke_definition._recover_probe_console", return_value=sentinel.capture) as recover:
+            result = recover_smoke_console(boot, RUN_ID, expected_identity=output, directory_identity=directory)
+        self.assertIs(result, sentinel.capture)
+        recover.assert_called_once_with(
+            boot, PurePosixPath(f"{boot.directory}/smoke-{RUN_ID}.log"),
+            expected_identity=output, directory_identity=directory, max_bytes=MAX_SMOKE_CONSOLE_BYTES,
+        )
+
+    def test_shared_recovery_rejects_paths_outside_enrolled_console_scope_before_io(self):
+        boot = self.fields["boot_policy"]
+        for path in (boot.kernel.path, boot.initrd.path, f"{boot.directory}/../console.log", "/other/console.log",
+                     f"{boot.directory}/child/console.log"):
+            with (
+                self.subTest(path=path), patch("chameleon.smoke_definition.boot_artifacts._linux_flags") as filesystem,
+                self.assertRaisesRegex(SmokeDefinitionError, "distinct file"),
+            ):
+                _recover_probe_console(
+                    boot, PurePosixPath(path), expected_identity=LogIdentity(4, 20), directory_identity=LogIdentity(4, 21),
+                    max_bytes=MAX_SMOKE_CONSOLE_BYTES,
+                )
+            filesystem.assert_not_called()
 
 
 @unittest.skipUnless(sys.platform == "linux", "native Linux anchor, mode and fsync checks")
