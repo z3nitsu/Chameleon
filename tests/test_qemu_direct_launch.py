@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+from dataclasses import replace
+from hashlib import sha256
+import json
+import unittest
+
+from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE
+from chameleon.qemu_batch_journal import BatchMember, BatchOwner
+from chameleon.qemu_direct_launch import build_direct_qemu_argv
+from chameleon.qemu_stream_launch import QemuStreamLaunchError, QemuStreamLaunchProfile
+from test_qemu_runtime import BINDING, INITRD, KERNEL, UUID, argv_bytes
+from test_qemu_stream_launch import ACTIVE_ID, BACKEND, BACKEND_FD, GUEST_MAC, MONITOR_FD, NIC, PCI_SLOT
+
+
+_OWNER = BatchOwner("a" * 32, "b0835684-ecdd-43fc-9ef3-d8a65dca06d7", BatchMember("lab", "guest", UUID), "b" * 32)
+_SERIAL = 33
+_PROFILE = QemuStreamLaunchProfile(
+    BINDING, "chameleon-" + _OWNER.launch_id, ACTIVE_ID, KERNEL, INITRD, UDP_PEER_PROBE_KERNEL_COMMAND_LINE,
+    GUEST_MAC, BACKEND_FD, PCI_SLOT, MONITOR_FD,
+)
+
+
+class DirectQemuLaunchTests(unittest.TestCase):
+    def _build(self, owner=_OWNER, profile=_PROFILE, *, serial_fd=_SERIAL, vcpus=1, memory_mib=512):
+        return build_direct_qemu_argv(owner, profile, serial_fd=serial_fd, vcpus=vcpus, memory_mib=memory_mib)
+
+    def test_exact_kvm_diskless_argv_round_trips_via_live_launch_profile(self):
+        options = self._build(vcpus=2, memory_mib=1024)
+        self.assertIs(type(options), tuple)
+        self.assertEqual(options[:4], ("/usr/bin/qemu-system-x86_64", "-S", "-nodefaults", "-no-user-config"))
+        self.assertEqual(options[4::2], (
+            "-display", "-name", "-uuid", "-machine", "-accel", "-cpu", "-m", "-smp", "-sandbox", "-kernel",
+            "-initrd", "-append", "-add-fd", "-chardev", "-device", "-chardev", "-mon", "-netdev", "-device",
+        ))
+        self.assertEqual(options[5:29:2], (
+            "none", "guest=chameleon-" + _OWNER.launch_id, _OWNER.member.domain_uuid,
+            "pc-q35-11.0,usb=off,vmport=off,dump-guest-core=off,acpi=on", "kvm", "host", "size=1024M",
+            "2,sockets=1,cores=2,threads=1", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+            KERNEL, INITRD, UDP_PEER_PROBE_KERNEL_COMMAND_LINE,
+        ))
+        self.assertEqual(options[29:38:2], (
+            f"set=0,fd={_SERIAL},opaque=serial0-source", "file,id=charserial0,path=/dev/fdset/0,append=on",
+            '{"driver":"isa-serial","id":"serial0","chardev":"charserial0"}',
+            f"socket,id=charmonitor,fd={MONITOR_FD},server=off", "chardev=charmonitor,id=monitor,mode=control",
+        ))
+        self.assertEqual((json.loads(options[-3]), json.loads(options[-1])), (BACKEND, NIC))
+        raw = argv_bytes(options)
+        launch = _PROFILE.inspect(raw)
+        self.assertEqual((launch.domain_uuid, launch.argv_sha256, launch.backend_fd, launch.monitor_fd),
+                         (UUID, sha256(raw).hexdigest(), BACKEND_FD, MONITOR_FD))
+        self.assertNotIn(_PROFILE.binding.disk_path, options)
+
+    def test_accepts_both_enrolled_boot_modes_and_resource_boundaries(self):
+        for cmdline, memory, cpus in (
+            (SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, 128, 1), (UDP_PEER_PROBE_KERNEL_COMMAND_LINE, 3072, 2),
+        ):
+            with self.subTest(cmdline=cmdline):
+                profile = replace(_PROFILE, kernel_cmdline=cmdline)
+                argv = self._build(profile=profile, memory_mib=memory, vcpus=cpus)
+                self.assertEqual(argv[argv.index("-append") + 1], cmdline)
+                self.assertEqual(argv[argv.index("-m") + 1], f"size={memory}M")
+                self.assertEqual(argv[argv.index("-smp") + 1], f"{cpus},sockets=1,cores={cpus},threads=1")
+                self.assertEqual(profile.inspect(argv_bytes(argv)).guest_mac, GUEST_MAC)
+
+    def test_rejects_reused_or_unenrolled_descriptor_numbers(self):
+        for serial_fd, backend_fd, monitor_fd in (
+            (MONITOR_FD, BACKEND_FD, MONITOR_FD), (BACKEND_FD, BACKEND_FD, MONITOR_FD),
+            (_SERIAL, BACKEND_FD, BACKEND_FD), (_SERIAL, BACKEND_FD, None),
+            (True, BACKEND_FD, MONITOR_FD), (_SERIAL, 2, MONITOR_FD), (_SERIAL, BACKEND_FD, 2**31),
+            (_SERIAL, str(BACKEND_FD), MONITOR_FD),
+        ):
+            with self.subTest(descriptors=(serial_fd, backend_fd, monitor_fd)), self.assertRaises(QemuStreamLaunchError):
+                profile = replace(_PROFILE, expected_backend_fd=backend_fd, expected_monitor_fd=monitor_fd)
+                self._build(profile=profile, serial_fd=serial_fd)
+
+    def test_rejects_wrong_launch_name_domain_or_resource_request(self):
+        different_owner = replace(_OWNER, member=replace(_OWNER.member, domain_uuid="17aa2b1e-146a-4b6c-8874-0ef25760e051"))
+        for owner, profile in ((different_owner, _PROFILE), (replace(_OWNER, launch_id="c" * 32), _PROFILE),
+                               (_OWNER, replace(_PROFILE, domain_name="another-guest"))):
+            with self.subTest(owner=owner, profile=profile), self.assertRaises(QemuStreamLaunchError):
+                self._build(owner=owner, profile=profile)
+        for resources in ({"vcpus": 0}, {"vcpus": 3}, {"vcpus": True}, {"vcpus": 1.0},
+                          {"memory_mib": 127}, {"memory_mib": 3073}, {"memory_mib": False}, {"memory_mib": "512"}):
+            with self.subTest(resources=resources), self.assertRaises(QemuStreamLaunchError):
+                self._build(**resources)
+
+    def test_rejects_invalid_boot_source_and_device_profile(self):
+        for changes in (
+            {"kernel_path": "relative/kernel"}, {"kernel_path": "/private/../kernel"},
+            {"initrd_path": KERNEL}, {"initrd_path": "/private/initrd\0-extra"}, {"initrd_path": "/private/café"},
+            {"kernel_path": _PROFILE.binding.disk_path}, {"kernel_path": None},
+            {"kernel_cmdline": "console=ttyS0 rdinit=/bin/sh"},
+            {"kernel_cmdline": UDP_PEER_PROBE_KERNEL_COMMAND_LINE + " init=/bin/sh"},
+            {"expected_mac": b"\xff" * 6}, {"pci_slot": 0}, {"pci_slot": 31}, {"active_id": 0},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(QemuStreamLaunchError):
+                self._build(profile=replace(_PROFILE, **changes))
+
+
+if __name__ == "__main__":
+    unittest.main()
