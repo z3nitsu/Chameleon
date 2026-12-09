@@ -10,7 +10,7 @@ import signal
 import sqlite3
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
@@ -31,7 +31,8 @@ from .worlds import validate_world
 
 if TYPE_CHECKING:
     from .controller import Controller
-    from .smoke_control import SmokeLab
+    from .smoke_control import SmokeLab, SmokeLibvirtControl
+    from .smoke_journal import SmokeJournal
 
 _LAB_FIELDS = frozenset({
     "schema_version", "lab_id", "binding", "storage", "baseline_xml", "boot", "qemu_uid", "virtlogd_sha256",
@@ -568,10 +569,16 @@ def _run_cancellable(controller: Controller, spec: RunSpec) -> RunRecord:
 def run_blackout_command(
     action: str, *, lab_path: Path, state_path: Path, world_path: Path | None = None,
     replay_source: str | None = None,
+    control_factory: Callable[[SmokeLab, SmokeJournal, RunSpec], SmokeLibvirtControl] | None = None,
+    expected_run_id: str | None = None,
 ) -> tuple[int, dict[str, object]]:
-    """Run or replay the one enrolled fixture, or reconcile the current controller record."""
+    """Manage the enrolled fixture, with an optional internal qualification factory for a run."""
     if action not in ("run", "recover", "replay"):
         raise ConfigurationError("Unsupported Blackout controller action")
+    if control_factory is not None and (action != "run" or not callable(control_factory)):
+        raise ConfigurationError("A Blackout qualification factory requires an original run")
+    if expected_run_id is not None and action != "recover":
+        raise ConfigurationError("An expected pending run ID requires Blackout recovery")
     replaying = action == "replay"
     if replaying != (replay_source is not None) or replaying != (world_path is None):
         raise ConfigurationError("Supply the sealed source for replay or the world file for run and recovery")
@@ -623,7 +630,12 @@ def run_blackout_command(
 
             journal = SmokeJournal(state / _MUTATION_DB, deployment_sha256=lab.sha256)
             journal.require_settled()
-            control = SmokeLibvirtControl(lab, journal)
+            if control_factory is None:
+                control = SmokeLibvirtControl(lab, journal)
+            else:
+                control = control_factory(lab, journal, spec)
+                if not isinstance(control, SmokeLibvirtControl) or control.lab is not lab or control._journal is not journal:
+                    raise ConfigurationError("The Blackout qualification control must use the enrolled lab and mutation journal")
             if storage is None:
                 evidence = SmokeEvidenceStore(evidence_root)
             else:
@@ -634,7 +646,10 @@ def run_blackout_command(
             )
         if recover:
             # Reconciliation uses the controller's independent recovery budgets.
-            result = controller.recover(expected_spec=spec)
+            if expected_run_id is None:
+                result = controller.recover(expected_spec=spec)
+            else:
+                result = controller.recover(expected_spec=spec, expected_run_id=expected_run_id)
             if result is None:
                 return 0, {"ok": True, "status": "no-pending-run", "record": None}
         else:

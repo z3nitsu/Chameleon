@@ -581,16 +581,22 @@ class Controller:
             cleanup = CleanupStatus.FAILED
         return self._finish(run_id, outcome, cleanup, evidence=evidence)
 
-    def recover(self, *, expected_spec: RunSpec | None = None) -> RunRecord | None:
-        """Reconcile the pending run, optionally requiring its exact enrolled inputs."""
+    def recover(self, *, expected_spec: RunSpec | None = None, expected_run_id: str | None = None) -> RunRecord | None:
+        """Reconcile the pending run, optionally requiring its exact ID and enrolled inputs."""
+        if expected_run_id is not None and (
+            type(expected_run_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", expected_run_id)
+        ):
+            raise ValueError("Expected recovery run ID must be lowercase 32-digit hexadecimal")
         with self._lease():
             row = self._pending()
             if row is None:
                 return None
+            run_id = row["run_id"]
+            if expected_run_id is not None and expected_run_id != run_id:
+                raise RecoveryRequired("Recovery requires the expected pending run ID")
             spec = self._spec(row)
             if expected_spec is not None and expected_spec != spec:
                 raise RecoveryRequired("Recovery requires the original run specification")
-            run_id = row["run_id"]
             self._record_event(run_id, Phase.RECOVER)
             if row["publication_pending"] and row["cleanup"] == CleanupStatus.VERIFIED:
                 with self._database() as db:

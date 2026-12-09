@@ -400,6 +400,26 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(other_backend.calls, [])
         self.assertTrue(self.controller.get(failed.run_id).recovery_required)
 
+    def test_recovery_checks_exact_pending_run_id_before_any_effect(self) -> None:
+        self.backend.hooks["reset"] = _fail
+        pending = self.controller.run(SPEC)
+        self.assertTrue(pending.pending)
+        events = self.controller.events(pending.run_id)
+        self.backend.hooks.clear()
+        self.backend.calls.clear()
+        wrong_run_id = ("b" if pending.run_id.startswith("a") else "a") + pending.run_id[1:]
+
+        with self.assertRaisesRegex(RecoveryRequired, "expected pending run ID"):
+            self.controller.recover(expected_spec=SPEC, expected_run_id=wrong_run_id)
+        self.assertEqual(self.backend.calls, [])
+        self.assertEqual(self.controller.events(pending.run_id), events)
+        self.assertEqual(self.controller.get(pending.run_id), pending)
+
+        recovered = self.controller.recover(expected_spec=SPEC, expected_run_id=pending.run_id)
+        self.assertEqual(recovered.run_id, pending.run_id)
+        self.assertFalse(recovered.pending)
+        self.assertIsNone(self.controller.recover(expected_spec=SPEC, expected_run_id=pending.run_id))
+
     def test_invalid_deployment_digest_is_rejected_without_creating_a_journal(self) -> None:
         path = self.journal_path.with_name("invalid.sqlite3")
         for digest in ("", "F" * 64, "g" * 64, "f" * 63):

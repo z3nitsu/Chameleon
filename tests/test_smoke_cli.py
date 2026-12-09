@@ -24,6 +24,7 @@ from chameleon.config import ConfigurationError
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome, RecoveryRequired, RunRecord
 from chameleon.smoke_backend import smoke_run_spec
+from chameleon.smoke_control import SmokeLibvirtControl
 from chameleon.smoke_evidence import SMOKE_COLLECTORS, SMOKE_REQUIRED_COVERAGE, SMOKE_RESOURCE_COLLECTORS
 from chameleon.virtualization import LabBinding
 from chameleon.worlds import load_world
@@ -309,6 +310,57 @@ class SmokeCommandTests(unittest.TestCase):
         self.assertFalse(self.controller.return_value.run.call_args.kwargs["cancellation"].is_set())
         self.controller.return_value.recover.assert_not_called()
 
+    def test_run_qualification_factory_uses_the_registered_lab_and_settled_journal(self) -> None:
+        class QualificationControl(SmokeLibvirtControl):
+            pass
+
+        self.journal.return_value.deployment_sha256 = self.record.lab_binding_sha256
+        expected_control = QualificationControl(self.load_lab.return_value, self.journal.return_value)
+
+        def enrolled_factory(lab, journal, spec):
+            self.assertIs(lab, self.load_lab.return_value)
+            self.assertIs(journal, self.journal.return_value)
+            self.assertEqual(spec, self.record.spec)
+            self.register.assert_called_once_with(lab, self.state, self.state_identity)
+            journal.require_settled.assert_called_once_with()
+            return expected_control
+
+        factory = Mock(side_effect=enrolled_factory)
+        with patch("chameleon.smoke_control.SmokeLibvirtControl", SmokeLibvirtControl):
+            code, result = smoke_cli.run_blackout_command(
+                "run", lab_path=LAB_PATH, state_path=STATE_PATH, world_path=WORLD_PATH, control_factory=factory,
+            )
+        self.assertEqual((code, result["status"]), (0, "completed"))
+        factory.assert_called_once_with(self.load_lab.return_value, self.journal.return_value, self.record.spec)
+        self.evidence.assert_called_once_with(self.state / "evidence")
+        self.backend.assert_called_once_with(
+            expected_control, self.evidence.return_value, WORLD, replay_of=None, resource_capture=True,
+        )
+        self.controller.return_value.run.assert_called_once()
+
+    def test_qualification_factory_cannot_change_replay_or_recovery(self) -> None:
+        factory = Mock()
+        for action, options in (("recover", {"world_path": WORLD_PATH}), ("replay", {"replay_source": "e" * 32})):
+            with self.subTest(action=action), self.assertRaisesRegex(ConfigurationError, "requires an original run"):
+                smoke_cli.run_blackout_command(
+                    action, lab_path=LAB_PATH, state_path=STATE_PATH, control_factory=factory, **options,
+                )
+        factory.assert_not_called()
+        self.load_lab.assert_not_called()
+        self.journal.assert_not_called()
+
+    def test_qualification_factory_cannot_substitute_the_enrolled_journal(self) -> None:
+        substitute = Mock(deployment_sha256=self.record.lab_binding_sha256)
+        control = SmokeLibvirtControl(self.load_lab.return_value, substitute)
+        with patch("chameleon.smoke_control.SmokeLibvirtControl", SmokeLibvirtControl):
+            with self.assertRaisesRegex(ConfigurationError, "enrolled lab and mutation journal"):
+                smoke_cli.run_blackout_command(
+                    "run", lab_path=LAB_PATH, state_path=STATE_PATH, world_path=WORLD_PATH,
+                    control_factory=Mock(return_value=control),
+                )
+        self.backend.assert_not_called()
+        self.controller.assert_not_called()
+
     def test_pending_and_nonzero_exit_are_nonzero_cli_results(self) -> None:
         for record, expected in (
             (replace(self.record, pending=True, publication_pending=True), "pending"),
@@ -329,6 +381,17 @@ class SmokeCommandTests(unittest.TestCase):
         self.prepare.assert_called_once_with(self.state, recover=True)
         self.controller.return_value.recover.assert_called_once_with(expected_spec=self.record.spec)
         self.controller.return_value.run.assert_not_called()
+
+    def test_programmatic_recovery_passes_the_expected_pending_run_identity(self) -> None:
+        self.controller.return_value.recover.return_value = None
+        code, result = smoke_cli.run_blackout_command(
+            "recover", lab_path=LAB_PATH, state_path=STATE_PATH, world_path=WORLD_PATH,
+            expected_run_id=self.record.run_id,
+        )
+        self.controller.return_value.recover.assert_called_once_with(
+            expected_spec=self.record.spec, expected_run_id=self.record.run_id,
+        )
+        self.assertEqual((code, result["status"]), (0, "no-pending-run"))
 
     def test_recovery_without_journal_and_world_mismatch_have_no_side_effects(self) -> None:
         self.prepare.return_value = None
