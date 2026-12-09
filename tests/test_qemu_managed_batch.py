@@ -12,6 +12,7 @@ from unittest.mock import Mock
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
 from chameleon.network_environment import validate_network_environment
 from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
+from chameleon.qemu_ethernet_batch import QemuBatchStartup
 from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
 import test_qemu_ethernet_groups as group_fixture
 from test_network_dns_port import frame_with_length, udp_query
@@ -73,11 +74,11 @@ class ManagedQemuBatchTests(unittest.TestCase):
     def _budget(self):
         return Budget(_RUN, monotonic() + 10)
 
-    def _serve(self, *, authorized=True, budget=None):
+    def _serve(self, *, authorized=True, budget=None, startup=None):
         return self._managed().serve(
             self.group.namespace, budget=self._budget() if budget is None else budget,
             max_ports=len(self.members), max_frames_per_port=3,
-            operator_authorized=authorized,
+            operator_authorized=authorized, startup=startup,
         )
 
     def _stop(self):
@@ -204,6 +205,64 @@ class ManagedQemuBatchTests(unittest.TestCase):
         self.assertTrue(all(self.live[sibling] == "retired" for sibling in siblings))
         self.assertEqual(self._states()[uncertain].pending, original)
         self.assertEqual(self._journal().active_run_id(), _RUN)
+
+    def test_ordered_callbacks_observe_durable_ack_before_later_resume_and_traffic(self):
+        budget = self._budget()
+        order = tuple(reversed(sorted(self.members)))
+        ports = tuple(self.candidates[member].enrollment.port for member in order)
+        observed = []
+
+        def after_resume(port, current_budget):
+            self.assertIs(current_budget, budget)
+            index = len(observed)
+            self.assertEqual(port, ports[index])
+            self.assertEqual(self._effects(BatchOperation.RESUME), list(order[:index + 1]))
+            self._assert_no_traffic()
+            states = self._states()
+            for member in order[:index + 1]:
+                self.assertIs(states[member].phase, BatchPhase.RUNNING)
+                self.assertIsNone(states[member].pending)
+            for member in order[index + 1:]:
+                self.assertIs(states[member].phase, BatchPhase.PAUSED)
+                self.assertIsNone(states[member].pending)
+            observed.append(port)
+
+        def receive(_limit):
+            self.assertEqual(tuple(observed), ports)
+            return b""
+
+        for candidate in self.candidates.values():
+            candidate.broker.recv.side_effect = receive
+        results = self._serve(budget=budget, startup=QemuBatchStartup(ports, after_resume))
+        self.assertTrue(all(result.reason == "ports-closed" for result in results))
+        self.assertEqual(self._effects(BatchOperation.RESUME), list(order))
+        self._stop()
+
+    def test_stale_startup_attachment_refuses_before_reservation_or_provider_queries(self):
+        first, *rest = (candidate.enrollment.port for candidate in self.candidates.values())
+        startup = QemuBatchStartup((replace(first, attachment=replace(first.attachment, generation="stale")), *rest),
+                                   Mock(return_value=None))
+        with self.assertRaisesRegex(ContainmentRejected, "enrolled attachments"):
+            self._serve(startup=startup)
+        self.assertEqual(self.provider.mock_calls, [])
+        self._assert_no_traffic()
+        self.assertIsNone(self._journal(existing_only=True).active_run_id())
+
+    def test_first_paused_port_mismatch_prevents_later_starts_and_preserves_cleanup(self):
+        first, *rest = sorted(self.members)
+        exact = self.candidates[first].enrollment.port
+        stale = replace(exact, guest_mac=b"\x02\x10\x20\x30\x40\x50")
+        startup = QemuBatchStartup((stale, *(self.candidates[member].enrollment.port for member in rest)),
+                                   Mock(return_value=None))
+        with self.assertRaisesRegex(ContainmentRejected, "acknowledged paused guest"):
+            self._serve(startup=startup)
+        self.assertEqual(self._effects(BatchOperation.START_PAUSED), [first])
+        self.provider.verify_paused.assert_not_called()
+        self.provider.resume.assert_not_called()
+        self.assertIs(self._states()[first].phase, BatchPhase.PAUSED)
+        self._assert_no_traffic()
+        self._stop()
+        self.assertIsNone(self._journal(existing_only=True).active_run_id())
 
     def test_ambiguous_second_start_prevents_admission_and_known_first_can_stop_after_restart(self):
         self.lost_at = BatchOperation.START_PAUSED

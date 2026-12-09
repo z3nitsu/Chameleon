@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from chameleon import qemu_ethernet_service
 from chameleon.controller import ContainmentRejected, RecoveryRequired, RunCancelled
 from chameleon.network_environment import validate_network_environment
-from chameleon.qemu_ethernet_batch import serve_paused_qemu_ethernet_batch
+from chameleon.qemu_ethernet_batch import QemuBatchStartup, serve_paused_qemu_ethernet_batch
 from chameleon.qemu_stream_network import QemuFrameStreamError
 import test_qemu_ethernet_groups as group_fixture
 from test_network_dns_port import frame_with_length, udp_query
@@ -72,18 +72,19 @@ class PausedEthernetBatchTests(unittest.TestCase):
         self.acknowledged.append(port)
         return True
 
-    def _serve(self, runtimes):
+    def _serve(self, runtimes, *, startup=None):
         return serve_paused_qemu_ethernet_batch(
             runtimes, control=self.control, budget=self.budget, max_ports=len(self.ports), max_frames_per_port=2,
+            startup=startup,
         )
 
     def _initial_proofs(self):
         return [("verify", port) for port in self.ports]
 
-    def _expect_gate_failure(self, error):
+    def _expect_gate_failure(self, error, *, startup=None):
         with self.group.open_groups(scope=None) as runtimes:
             with self.assertRaises(error) as raised:
-                self._serve(runtimes)
+                self._serve(runtimes, startup=startup)
             # Retirement must precede the outer context's own cleanup.
             self._assert_retired()
             self._assert_no_traffic()
@@ -151,6 +152,32 @@ class PausedEthernetBatchTests(unittest.TestCase):
         self._expect_gate_failure(ContainmentRejected)
         self.assertEqual(self.calls, self._initial_proofs())
         self.control.resume_journaled.assert_not_called()
+
+    def test_startup_requires_complete_exact_admitted_ports_before_proof(self):
+        previous = self.ports[0]
+        wrong_port = replace(previous, guest_mac=b"\x02\x10\x20\x30\x40\x50")
+        callback = Mock(return_value=None)
+        startup = QemuBatchStartup((wrong_port, *self.ports[1:]), callback)
+        self._expect_gate_failure(ContainmentRejected, startup=startup)
+        self.assertEqual(self.calls, [])
+        callback.assert_not_called()
+
+    def test_callback_cancellation_blocks_fresh_proof_and_every_later_resume(self):
+        order = self.ports[::-1]
+        first = order[0]
+
+        def after_resume(port, budget):
+            self.assertIs(budget, self.budget)
+            self.assertEqual(port, first)
+            self.assertEqual(self.acknowledged, [first])
+            self._assert_no_traffic()
+            self.calls.append(("after-resume", port))
+            self.cancel.set()
+
+        self._expect_gate_failure(RunCancelled, startup=QemuBatchStartup(order, after_resume))
+        self.assertEqual(self.calls, self._initial_proofs() + [
+            ("verify", first), ("resume", first), ("after-resume", first),
+        ])
 
     def test_rejects_subset_before_taking_traffic_or_provider_authority(self):
         with self.group.open_groups(scope=None) as runtimes:

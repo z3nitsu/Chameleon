@@ -12,14 +12,17 @@ from chameleon.network_environment import validate_network_environment
 from chameleon.network_ethernet import EthernetPort
 from chameleon.network_frames import route_udp_frame
 from chameleon.network_peer_port import EthernetPeerRouter
+from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange
+from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.scoped_route_probe_console import expected_scoped_route_readiness
 from chameleon.udp_peer_probe import encode_udp_peer_probe_record
+from chameleon.udp_peer_probe_capture import project_udp_peer_probe_trace
 from chameleon.udp_peer_probe_enrollment import (
     CONTROL_PAYLOAD, CONTROL_PORT, DENIED_PAYLOAD, PROBE_PAYLOAD, RECEIVER_PORT, SENDER_PORT,
 )
 from chameleon.udp_peer_probe_evidence import UdpPeerProbeEvidenceError, verify_udp_peer_probe_evidence
-from chameleon.udp_peer_probe_trace import UdpProbeTraceRecord, encode_udp_peer_probe_trace
-from test_network_dns_port import checksum, udp_pseudo_header, udp_query
+from chameleon.udp_peer_probe_trace import UdpPeerProbeTraceError, UdpProbeTraceRecord, encode_udp_peer_probe_trace
+from test_network_dns_port import arp_request, checksum, udp_pseudo_header, udp_query
 from test_network_peer_port import ROUTER_MACS, with_ttl
 from test_network_policy import FINANCE, GHOST
 from test_udp_peer_probe import (
@@ -104,6 +107,51 @@ class UdpPeerProbeEvidenceTests(unittest.TestCase):
             self.assertEqual(exchange.egress_sha256, egress_sha256)
             offset += len(row)
         self.assertEqual(offset, len(self.trace))
+
+    def completed_capture(self):
+        exchanges = []
+        for record in self.records:
+            routed = self.router.route(record.ingress, record.ingress_frame)
+            delivery = None if routed is None else EthernetDelivery(
+                record.ingress, routed.egress, routed.decision, routed.kind, routed.frame,
+            )
+            exchanges.append(EthernetExchange(record.ingress, record.ingress_frame, delivery))
+        arp = EthernetExchange(self.sender, arp_request(source=SENDER_IP, target=RECEIVER_IP, source_mac=self.sender.guest_mac), None)
+        # The sender worker can record completion after both responses are already captured.
+        return EthernetServiceResult(
+            self.environment.instance_id, "ports-closed", None,
+            (EthernetPortCapture(self.receiver, tuple(exchanges[1:]), True, (30, 40)),
+             EthernetPortCapture(self.sender, (arp, exchanges[0]), True, (10, 50))),
+            False, 5, 55, self.environment.plan.sha256,
+        )
+
+    def project(self, result):
+        return project_udp_peer_probe_trace(result, environment=self.environment, sender=self.sender, receiver=self.receiver)
+
+    def test_broker_projection_retains_exact_bytes_in_protocol_order_without_sorting_completion_times(self):
+        raw = self.project(self.completed_capture())
+        self.assertEqual(raw, self.trace)
+        self.assertEqual(self.verify(broker_trace=raw), self.verify())
+
+    def test_broker_projection_requires_closed_exact_ports_and_every_datagram(self):
+        result = self.completed_capture()
+        receiver, sender = result.captures
+        stale = replace(self.receiver, attachment=replace(self.receiver.attachment, generation="stale-receiver"))
+        for changes in (
+            dict(reason="deadline"), dict(cleanup_failed=True), dict(environment_sha256="1" * 64),
+            dict(captures=(replace(receiver, eof=False), sender)), dict(captures=(replace(receiver, port=stale), sender)),
+            dict(captures=(replace(receiver, exchanges=receiver.exchanges[:1]), sender)),
+            dict(captures=(receiver, replace(sender, exchanges=sender.exchanges * 2))),
+        ):
+            with self.subTest(changes=tuple(changes)), self.assertRaises(UdpPeerProbeTraceError):
+                self.project(replace(result, **changes))
+
+    def test_broker_projection_preserves_receiver_ingress_order_for_policy_verification(self):
+        result = self.completed_capture()
+        receiver, sender = result.captures
+        raw = self.project(replace(result, captures=(replace(receiver, exchanges=receiver.exchanges[::-1]), sender)))
+        with self.assertRaises(UdpPeerProbeEvidenceError):
+            self.verify(broker_trace=raw)
 
     def test_rejects_wrong_ingress_or_stale_generation_independent_of_ethernet_bytes(self):
         first, denied, control = self.records

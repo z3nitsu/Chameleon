@@ -17,7 +17,7 @@ from .qemu_batch_journal import (
 )
 from .qemu_dns_environment import QemuDnsPortCandidate
 from .qemu_dns_session import QemuDnsPortEnrollment
-from .qemu_ethernet_batch import serve_paused_qemu_ethernet_batch
+from .qemu_ethernet_batch import QemuBatchStartup, serve_paused_qemu_ethernet_batch
 from .qemu_ethernet_environment import open_enrolled_qemu_ethernet_environments
 from .qemu_ethernet_service import EthernetServiceResult, require_ethernet_service_budget
 from .qemu_network_scope import require_qemu_network_scope
@@ -135,13 +135,23 @@ class ManagedQemuEthernetBatch:
 
     def serve(
         self, namespace: PinnedNetworkNamespace, *, budget: Budget, max_ports: int, max_frames_per_port: int,
-        operator_authorized: bool,
+        operator_authorized: bool, startup: QemuBatchStartup | None = None,
     ) -> tuple[EthernetServiceResult, ...]:
         """Start a fresh batch paused, admit its entire roster, then run the broker."""
         if operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace:
             raise ContainmentRejected("Managed Ethernet launch requires an authorized pinned network namespace")
         if self._recovery_only:
             raise RecoveryRequired("Open the enrolled native state for a new run after recovery")
+        startup_ports: dict[tuple[str, str], EthernetPort] = {}
+        if startup is not None:
+            if type(startup) is not QemuBatchStartup:
+                raise ContainmentRejected("Ethernet startup requires a typed startup plan")
+            startup_ports = {(port.instance_id, port.attachment.machine_id): port for port in startup.order}
+            if (
+                len(startup_ports) != len(startup.order)
+                or {role: port.attachment for role, port in startup_ports.items()} != self._attachments
+            ):
+                raise ContainmentRejected("Ethernet startup order differs from the enrolled attachments")
         require_ethernet_service_budget(
             budget, port_count=len(self._attachments), max_ports=max_ports, max_frames_per_port=max_frames_per_port,
         )
@@ -174,6 +184,10 @@ class ManagedQemuEthernetBatch:
                     raise
                 except Exception as exc:
                     raise RecoveryRequired("An enrolled QEMU guest has an unacknowledged paused start") from exc
+                if startup is not None:
+                    role = owner.member.instance_id, owner.member.machine_id
+                    if startup_ports[role] != candidate.enrollment.port:
+                        raise ContainmentRejected("Ethernet startup port differs from the acknowledged paused guest")
             groups = tuple(
                 (environment, tuple(candidates[environment.instance_id, entry.machine_id] for entry in environment.attachments))
                 for environment in self._environments
@@ -184,6 +198,7 @@ class ManagedQemuEthernetBatch:
             ) as runtimes:
                 return serve_paused_qemu_ethernet_batch(
                     runtimes, control=control, budget=budget, max_ports=max_ports, max_frames_per_port=max_frames_per_port,
+                    startup=startup,
                 )
 
     def _record_start(
