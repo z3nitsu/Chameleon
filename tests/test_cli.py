@@ -24,6 +24,17 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(report["world"]["name"], "blackout")
         self.assertRegex(report["world_sha256"], r"^[0-9a-f]{64}$")
 
+    def test_world_compile_reports_broken_profile_without_deployment(self) -> None:
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            result = main(["world", "compile", str(EXAMPLES / "broken-internet.v1.json")])
+        self.assertEqual(result, 0)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["scope"], "configuration-only")
+        self.assertEqual(report["services"]["dns"]["response"], "nxdomain")
+        self.assertEqual(report["services"]["http"]["status_code"], 503)
+        self.assertIn("return 503", report["files"]["nginx.conf"])
+
     def test_static_preflight_output_never_implies_live_containment(self) -> None:
         stdout = io.StringIO()
         with (

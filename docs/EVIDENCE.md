@@ -1,0 +1,18 @@
+# Local evidence bundles
+
+Each bundle is a direct child of a private, operator-owned local evidence root. Its directory name is the controller experiment ID. The writer records initial run metadata, retains raw bytes, and appends normalized observations. It publishes `manifest.json` after verifying the file contents, collection scopes, and event locators. Consumers see a sealed bundle when the final manifest is available.
+
+## Provenance and coverage
+
+- The initial record binds the experiment ID, fixture SHA-256, effective world and hash, lab binding digest, VM UUID, snapshot, baseline image digest, start timestamp, collector versions, required collection scopes, and optional replay source.
+- Each event records a collector, a positive source sequence, its clock basis and domain, and an exact byte range of a raw artifact from that collector. Events cover process, filesystem, DNS, HTTP, connections, fixture exit, resource measurements, and lifecycle. A UTC timestamp retains its supplied precision and spelling. Monotonic timestamps use nanoseconds in the identified source clock domain.
+- Collection status is declared by collector and event class. Complete and partial scopes refer to a collector-owned raw artifact and a half-open observation window in one clock domain. Unavailable and unsupported scopes carry no window. An empty complete window records observed absence only for its declared scope. Missing coverage carries no absence claim.
+- A successful `completed` outcome requires verified cleanup, an observed fixture exit code, and complete coverage of every required scope recorded before the run. Required coverage can be complete even when an optional scope is unavailable. An interrupted or failed outcome can still retain observed events and partial coverage.
+
+## Integrity and limits
+
+`chameleon.evidence.EvidenceWriter` accepts validated run metadata and bounded raw streams, then appends normalized event mappings. `EvidenceBundle.open` reads the sealed manifest and checks its initial run identity. `verify` checks file sizes, SHA-256, event counts, attribution, and byte ranges. `inspect` expects a locator resolved from an event in the same bundle and verifies the referenced artifact before reading its bytes. Hashes detect changes relative to the recorded manifest. They carry no independent attestation of a guest or collector's truthfulness.
+
+Each bundle can retain up to 128 raw artifacts, 64 MiB per artifact, 256 MiB total raw evidence, and 25,000 normalized events with a 32 MiB total event log. Individual serialized events and returned raw spans are bounded to 32 KiB. The evidence root must be private and stable during writes and reads. Readers reject linked files, invalid IDs, unexpected fields, duplicate JSON keys, and oversized input.
+
+An unsealed directory can retain initial metadata and bytes after interruption. It remains unavailable to normal readers until a qualified recovery path reconstructs and records the retained evidence. Host-wide quota and retention policy, a durable pending artifact index, and integration with production collectors are pending.

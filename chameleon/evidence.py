@@ -1,0 +1,384 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Bounded, checksummed experiment bundles on a private local filesystem."""
+
+from __future__ import annotations
+
+import os
+import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
+from hashlib import sha256
+from pathlib import Path
+from typing import BinaryIO
+
+from .config import ConfigurationError, decode_json_object
+from .controller import Outcome
+from .events import Event, FixtureExit, RawReference
+from .evidence_manifest import (
+    MAX_ARTIFACT_BYTES,
+    MAX_ARTIFACTS,
+    MAX_EVENT_BYTES,
+    MAX_EVENT_LOG_BYTES,
+    MAX_EVENTS,
+    MAX_MANIFEST_BYTES,
+    MAX_RAW_BYTES,
+    ArtifactRecord,
+    CoverageRecord,
+    EvidenceError,
+    EvidenceManifest,
+    RunMetadata,
+    artifact_id,
+    canonical_json,
+    clock_key,
+    experiment_id,
+)
+
+_CHUNK_BYTES = 64 * 1024
+_EVENT_FILE = "events.jsonl"
+_MANIFEST_FILE = "manifest.json"
+
+
+def _sync_directory(path: Path) -> None:
+    if os.name == "posix":
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def _write_new(path: Path, payload: bytes) -> None:
+    with path.open("xb") as stream:
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _directory(root: Path, run_id: str, *, create: bool) -> Path:
+    try:
+        root = root.resolve(strict=True)
+        if not root.is_dir():
+            raise EvidenceError("Evidence root must be a private directory")
+        path = root / experiment_id(run_id)
+        if create:
+            path.mkdir(mode=0o700)
+            _sync_directory(root)
+        else:
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or path.is_junction() or path.resolve(strict=True) != path:
+                raise EvidenceError("Evidence bundle must be a direct, unlinked directory")
+        return path
+    except FileExistsError as exc:
+        raise EvidenceError("An evidence bundle already exists for this experiment") from exc
+    except (OSError, RuntimeError) as exc:
+        raise EvidenceError("Evidence directory is unavailable") from exc
+
+
+@contextmanager
+def _read_regular(path: Path, maximum: int) -> Iterator[BinaryIO]:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        declared = path.lstat()
+        if not stat.S_ISREG(declared.st_mode) or declared.st_nlink != 1 or declared.st_size > maximum:
+            raise EvidenceError("Evidence file is linked, irregular, or oversized")
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (
+                (opened.st_dev, opened.st_ino) != (declared.st_dev, declared.st_ino)
+                or not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or opened.st_size > maximum
+            ):
+                raise EvidenceError("Evidence file changed during inspection")
+            yield stream
+    except OSError as exc:
+        raise EvidenceError("Could not read evidence file") from exc
+
+
+@contextmanager
+def _checked_file(path: Path, record: ArtifactRecord) -> Iterator[BinaryIO]:
+    with _read_regular(path, record.size_bytes) as stream:
+        checksum = sha256()
+        size = 0
+        while chunk := stream.read(min(_CHUNK_BYTES, record.size_bytes + 1 - size)):
+            size += len(chunk)
+            if size > record.size_bytes:
+                raise EvidenceError("Evidence file exceeds its recorded size")
+            checksum.update(chunk)
+        if size != record.size_bytes or checksum.hexdigest() != record.sha256:
+            raise EvidenceError("Evidence file failed integrity verification")
+        stream.seek(0)
+        yield stream
+
+
+def _raw_path(bundle: Path, name: str) -> Path:
+    return bundle / f"artifact-{artifact_id(name)}.raw"
+
+
+class _EventIndex:
+    def __init__(self, run: RunMetadata, artifacts: dict[str, ArtifactRecord]) -> None:
+        self._run = run
+        self._sources = dict(run.collectors)
+        self._artifacts = artifacts
+        self._ids: set[str] = set()
+        self._sequences: dict[str, int] = {}
+
+    def check(self, event: Event) -> None:
+        if event.experiment_id != self._run.experiment_id:
+            raise EvidenceError("Event belongs to a different experiment")
+        if event.collector.version != self._sources.get(event.collector.id):
+            raise EvidenceError("Event collector or version does not match run metadata")
+        artifact = self._artifacts.get(event.raw_ref.artifact_id)
+        if artifact is None or artifact.collector_id != event.collector.id:
+            raise EvidenceError("Event does not reference an artifact from its collector")
+        if event.raw_ref.offset + event.raw_ref.length > artifact.size_bytes or event.raw_ref.length > MAX_EVENT_BYTES:
+            raise EvidenceError("Event locator exceeds its raw artifact or inspection limit")
+        if event.event_id in self._ids:
+            raise EvidenceError("Duplicate event ID")
+        if event.source_sequence <= self._sequences.get(event.collector.id, 0):
+            raise EvidenceError("Collector events must have increasing source sequence numbers")
+        if isinstance(event.payload, FixtureExit) and event.payload.fixture_id != self._run.fixture_id:
+            raise EvidenceError("Fixture exit observation belongs to a different fixture")
+
+    def record(self, event: Event) -> None:
+        self._ids.add(event.event_id)
+        self._sequences[event.collector.id] = event.source_sequence
+
+
+def _check_coverage(
+    event: Event, coverage: dict[tuple[str, str], CoverageRecord]
+) -> None:
+    scope = coverage.get((event.collector.id, event.event_type.value))
+    if scope is None:
+        return
+    start = scope.window_start
+    end = scope.window_end
+    observed = event.observed_at
+    if start is None or end is None:
+        raise EvidenceError("An observed event contradicts declared unavailable or unsupported coverage")
+    if (
+        observed.clock_domain != start.clock_domain
+        or observed.basis != start.basis
+        or not clock_key(start) <= clock_key(observed) < clock_key(end)
+    ):
+        raise EvidenceError("Observed event falls outside its declared collection window")
+
+
+class EvidenceWriter:
+    """Assemble one bundle. A single controller owns this writer and its private root."""
+
+    def __init__(self, root: Path, run_metadata: object) -> None:
+        self._run = RunMetadata.from_mapping(run_metadata)
+        self._path = _directory(root, self._run.experiment_id, create=True)
+        self._sources = dict(self._run.collectors)
+        self._artifacts: dict[str, ArtifactRecord] = {}
+        self._index = _EventIndex(self._run, self._artifacts)
+        self._raw_size = 0
+        self._event_count = 0
+        self._event_size = 0
+        self._event_digest = sha256()
+        self._sealed = False
+        self._write_failed = False
+        try:
+            _write_new(self._path / "run.json", canonical_json(self._run.to_dict()) + b"\n")
+            _write_new(self._path / _EVENT_FILE, b"")
+            _sync_directory(self._path)
+        except OSError as exc:
+            raise EvidenceError("Could not initialize the evidence bundle") from exc
+
+    def _require_pending(self) -> None:
+        if self._sealed or self._write_failed:
+            raise EvidenceError("Evidence bundle is sealed or requires recovery after a write failure")
+
+    def add_artifact(self, name: str, collector_id: str, source: BinaryIO) -> ArtifactRecord:
+        """Persist bounded raw bytes before recording events that reference them."""
+        self._require_pending()
+        path = _raw_path(self._path, name)
+        if name in self._artifacts or collector_id not in self._sources or len(self._artifacts) >= MAX_ARTIFACTS:
+            raise EvidenceError("Duplicate artifact, unknown collector, or artifact count limit reached")
+        limit = min(MAX_ARTIFACT_BYTES, MAX_RAW_BYTES - self._raw_size)
+        checksum = sha256()
+        size = 0
+        created = False
+        try:
+            with path.open("xb") as destination:
+                created = True
+                while True:
+                    requested = min(_CHUNK_BYTES, limit + 1 - size)
+                    chunk = source.read(requested)
+                    if not isinstance(chunk, bytes) or len(chunk) > requested:
+                        raise EvidenceError("Artifact input must be a bounded binary stream")
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > limit:
+                        raise EvidenceError("Raw evidence exceeds its size limit")
+                    destination.write(chunk)
+                    checksum.update(chunk)
+                destination.flush()
+                os.fsync(destination.fileno())
+        except Exception as exc:
+            if created:
+                try:
+                    path.unlink()
+                except OSError as cleanup_error:
+                    self._write_failed = True
+                    raise EvidenceError("Could not roll back the uncommitted artifact write") from cleanup_error
+            if isinstance(exc, OSError):
+                raise EvidenceError("Raw artifact could not be written") from exc
+            raise
+        record = ArtifactRecord(name, collector_id, size, checksum.hexdigest())
+        self._artifacts[name] = record
+        self._raw_size += size
+        return record
+
+    def add_event(self, value: object) -> Event:
+        """Validate a v1 event mapping and append it to the event log."""
+        self._require_pending()
+        try:
+            event = Event.from_mapping(value)
+        except ValueError as exc:
+            raise EvidenceError("Invalid normalized event") from exc
+        self._index.check(event)
+        line = event.canonical_json() + b"\n"
+        if (
+            len(line) > MAX_EVENT_BYTES
+            or self._event_count >= MAX_EVENTS
+            or self._event_size + len(line) > MAX_EVENT_LOG_BYTES
+        ):
+            raise EvidenceError("Normalized evidence exceeds its limit")
+        try:
+            with (self._path / _EVENT_FILE).open("ab") as stream:
+                stream.write(line)
+        except OSError as exc:
+            self._write_failed = True
+            raise EvidenceError("Normalized event could not be written") from exc
+        self._index.record(event)
+        self._event_count += 1
+        self._event_size += len(line)
+        self._event_digest.update(line)
+        return event
+
+    def seal(
+        self,
+        *,
+        ended_at: str,
+        outcome: str,
+        exit_code: int | None,
+        cleanup: str,
+        coverage: list[dict[str, object]],
+        limitations: list[str],
+    ) -> EvidenceManifest:
+        """Publish the manifest after validating events, coverage, and artifact integrity."""
+        self._require_pending()
+        manifest = EvidenceManifest.from_mapping({
+            "schema_version": 1,
+            "run": self._run.to_dict(),
+            "ended_at": ended_at,
+            "outcome": outcome,
+            "exit_code": exit_code,
+            "cleanup": cleanup,
+            "coverage": coverage,
+            "limitations": limitations,
+            "artifacts": [record.to_dict() for record in self._artifacts.values()],
+            "events": {"count": self._event_count, "size_bytes": self._event_size, "sha256": self._event_digest.hexdigest()},
+        })
+        reader = EvidenceBundle(self._path, manifest)
+        reader.verify()
+        temporary = self._path / "manifest.pending"
+        data = canonical_json(manifest.to_dict()) + b"\n"
+        if len(data) > MAX_MANIFEST_BYTES:
+            raise EvidenceError("Evidence manifest exceeds its size limit")
+        try:
+            with (self._path / _EVENT_FILE).open("rb+") as stream:
+                os.fsync(stream.fileno())
+            _write_new(temporary, data)
+            os.replace(temporary, self._path / _MANIFEST_FILE)
+            self._sealed = True
+            _sync_directory(self._path)
+        except OSError as exc:
+            self._write_failed = True
+            raise EvidenceError("Evidence manifest could not be durably published") from exc
+        return manifest
+
+
+class EvidenceBundle:
+    """Read a sealed bundle from an operator-controlled directory."""
+
+    def __init__(self, path: Path, manifest: EvidenceManifest) -> None:
+        self._path = path
+        self.manifest = manifest
+        self._artifacts = {record.artifact_id: record for record in manifest.artifacts}
+
+    @classmethod
+    def open(cls, root: Path, run_id: str) -> EvidenceBundle:
+        path = _directory(root, run_id, create=False)
+        try:
+            manifest = EvidenceManifest.from_mapping(_read_metadata(path / _MANIFEST_FILE))
+        except EvidenceError as exc:
+            if isinstance(exc.__cause__, FileNotFoundError):
+                raise EvidenceError("Experiment evidence has no sealed manifest") from exc
+            raise
+        initial = RunMetadata.from_mapping(_read_metadata(path / "run.json"))
+        if manifest.run.experiment_id != run_id or initial.experiment_id != run_id:
+            raise EvidenceError("Evidence manifest belongs to a different experiment")
+        if initial != manifest.run:
+            raise EvidenceError("Sealed experiment metadata differs from its initial record")
+        return cls(path, manifest)
+
+    def events(self) -> tuple[Event, ...]:
+        index = _EventIndex(self.manifest.run, self._artifacts)
+        coverage = {(record.collector_id, record.event_type.value): record for record in self.manifest.coverage}
+        events: list[Event] = []
+        with _checked_file(self._path / _EVENT_FILE, self.manifest.events) as stream:
+            while line := stream.readline(MAX_EVENT_BYTES + 1):
+                if len(line) > MAX_EVENT_BYTES or not line.endswith(b"\n") or len(events) >= self.manifest.event_count:
+                    raise EvidenceError("Invalid normalized event framing or count")
+                try:
+                    event = Event.from_mapping(decode_json_object(line))
+                except ValueError as exc:
+                    raise EvidenceError("Invalid normalized event in bundle") from exc
+                index.check(event)
+                _check_coverage(event, coverage)
+                if (
+                    self.manifest.outcome is Outcome.COMPLETED
+                    and isinstance(event.payload, FixtureExit)
+                    and event.payload.exit_code != self.manifest.exit_code
+                ):
+                    raise EvidenceError("Fixture exit evidence contradicts the completed run outcome")
+                index.record(event)
+                events.append(event)
+        if len(events) != self.manifest.event_count:
+            raise EvidenceError("Normalized event count does not match the manifest")
+        return tuple(events)
+
+    def verify(self) -> None:
+        self.events()
+        for name, record in self._artifacts.items():
+            with _checked_file(_raw_path(self._path, name), record):
+                pass
+
+    def inspect(self, reference: RawReference) -> bytes:
+        """Read the original bytes at a bounded, verified event locator."""
+        try:
+            reference = RawReference.from_mapping(reference.to_dict())
+        except ValueError as exc:
+            raise EvidenceError("Invalid raw evidence locator") from exc
+        record = self._artifacts.get(reference.artifact_id)
+        if record is None or reference.offset + reference.length > record.size_bytes or reference.length > MAX_EVENT_BYTES:
+            raise EvidenceError("Raw evidence locator exceeds the artifact or inspection limit")
+        with _checked_file(_raw_path(self._path, reference.artifact_id), record) as stream:
+            stream.seek(reference.offset)
+            payload = stream.read(reference.length)
+        if len(payload) != reference.length:
+            raise EvidenceError("Raw evidence changed during inspection")
+        return payload
+
+
+def _read_metadata(path: Path) -> dict[str, object]:
+    with _read_regular(path, MAX_MANIFEST_BYTES) as stream:
+        payload = stream.read(MAX_MANIFEST_BYTES + 1)
+    if len(payload) > MAX_MANIFEST_BYTES:
+        raise EvidenceError("Evidence metadata exceeds its size limit")
+    try:
+        return decode_json_object(payload)
+    except ConfigurationError as exc:
+        raise EvidenceError("Invalid evidence metadata JSON") from exc

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Command-line entry point for foundation validation and inspection."""
+"""Local experiment configuration and evidence inspection commands."""
 
 import argparse
+import base64
 import json
 import sys
 from pathlib import Path
@@ -18,17 +19,36 @@ def main(argv: list[str] | None = None) -> int:
     actions = world.add_subparsers(dest="action", required=True)
     validate = actions.add_parser("validate", help="Print the effective settings and SHA-256")
     validate.add_argument("config", type=Path, help="Path to a versioned JSON world")
+    compile_world = actions.add_parser("compile", help="Print a deterministic simulator configuration export")
+    compile_world.add_argument("config", type=Path, help="Path to a versioned JSON world")
 
     preflight = commands.add_parser("preflight", help="Inspect one dedicated Blackout VM without changing it")
     preflight.add_argument("binding", type=Path, help="Path to the operator's JSON lab binding")
+
+    evidence = commands.add_parser("evidence", help="Verify and inspect sealed evidence bundles")
+    operations = evidence.add_subparsers(dest="action", required=True)
+    verify = operations.add_parser("verify", help="Verify integrity and print the experiment manifest")
+    verify.add_argument("root", type=Path, help="Private evidence root directory")
+    verify.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    inspect = operations.add_parser("inspect", help="Print one event and its original bytes encoded as base64")
+    inspect.add_argument("root", type=Path, help="Private evidence root directory")
+    inspect.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    inspect.add_argument("event_id", help="Normalized event identifier")
 
     args = parser.parse_args(argv)
     try:
         if args.command == "world":
             plan = load_world(args.config)
-            output = {"ok": True, "world_sha256": plan.sha256, "world": plan.settings()}
-        else:
+            if args.action == "compile":
+                from .simulation import compile_simulation
+
+                output = {"ok": True, **compile_simulation(plan).to_dict()}
+            else:
+                output = {"ok": True, "world_sha256": plan.sha256, "world": plan.settings()}
+        elif args.command == "preflight":
             output = _check_lab(args.binding)
+        else:
+            output = _check_evidence(args.root, args.experiment_id, getattr(args, "event_id", None))
     except ConfigurationError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
@@ -45,6 +65,27 @@ def _check_lab(path: Path) -> dict[str, object]:
     except PreflightError as exc:
         raise ConfigurationError(str(exc)) from exc
     return {"ok": True, "lab_binding_sha256": binding.sha256, **receipt.to_dict()}
+
+
+def _check_evidence(root: Path, experiment_id: str, event_id: str | None) -> dict[str, object]:
+    from .evidence import EvidenceBundle, EvidenceError
+
+    try:
+        bundle = EvidenceBundle.open(root, experiment_id)
+        if event_id is None:
+            bundle.verify()
+            return {
+                "ok": True,
+                "evidence_status": bundle.manifest.evidence_status.value,
+                "manifest": bundle.manifest.to_dict(),
+            }
+        for event in bundle.events():
+            if event.event_id == event_id:
+                original = base64.b64encode(bundle.inspect(event.raw_ref)).decode("ascii")
+                return {"ok": True, "event": event.to_dict(), "raw_base64": original}
+        raise EvidenceError("Event was not found in the evidence bundle")
+    except EvidenceError as exc:
+        raise ConfigurationError(str(exc)) from exc
 
 
 if __name__ == "__main__":

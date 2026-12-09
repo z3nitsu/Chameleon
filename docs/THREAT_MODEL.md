@@ -39,6 +39,8 @@ Failure to prove a safe idle state quarantines the lab. Preserve the lifecycle t
 
 ## Residual risks and release gates
 
+World compilation fixes simulator addresses and ports and emits provider configuration as data. The analysis guest must still be physically constrained to an independently verified lab topology. For evidence reading, the operator must keep storage private and prevent concurrent modification by untrusted processes. The bundle validates normalized records and file digests and treats raw bytes as inert data. A writer interrupted before sealing can leave retained files that require reconciliation. [World export](WORLDS.md) · [Evidence bundles](EVIDENCE.md)
+
 Virtualization and host confinement leave residual risk from hypervisor or kernel defects, compromised images and dependencies, local privileged changes, CPU side channels, and flawed instrumentation. Guest-origin evidence can be inaccurate even when its stored bytes pass integrity checks. Resource limits need empirical validation on the target hardware; time budgets and storage bounds can alter which activity is observed.
 
 v0.1 scope is reviewed deterministic fixtures, a dedicated lab, controlled simulation, and operator-owned qualification. Before release, demonstrate the full lifecycle and recovery on the target KVM environment, review least-privilege scope and effective confinement, verify that guest-controlled output stays bounded, and publish reproducible positive and negative controls together with the operating limits and residual risks.

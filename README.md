@@ -10,10 +10,13 @@ Use Python 3.12 or newer from the repository root.
 
 ```sh
 python -m chameleon world validate examples/blackout.v1.json
+python -m chameleon world compile examples/broken-internet.v1.json
 python -m unittest discover -s tests -v
 ```
 
-World validation prints the effective Blackout configuration and its SHA-256. The default execution timeout is 60 seconds. This foundation accepts version 1 Blackout JSON, with an optional timeout from 1 to 300 seconds.
+World validation prints the effective configuration and its SHA-256. Compilation prints deterministic provider files and shaping parameters for the dedicated simulator. See the [world schema and presets](docs/WORLDS.md).
+
+For a sealed local evidence bundle, `python -m chameleon evidence verify <root> <experiment_id>` verifies integrity and prints the manifest. Use `python -m chameleon evidence inspect <root> <experiment_id> <event_id>` to inspect an event and read its original bytes in base64. See the [bundle and coverage format](docs/EVIDENCE.md).
 
 On an authorized Linux host with a dedicated lab binding, `python -m chameleon preflight <binding.json>` checks the inactive VM and snapshot with read-only libvirt access. Configure it using the [binding template](examples/lab-binding.example.json) and the [preflight contract](docs/experiments/blackout-preflight.md). A passing result covers static inspection only. Fixture execution requires live qualification.
 

@@ -49,6 +49,11 @@ def read_json_object(path: Path) -> dict[str, object]:
         raise ConfigurationError(f"Cannot read configuration file ({exc.strerror})") from exc
     if len(payload) > MAX_CONFIG_BYTES:
         raise ConfigurationError(f"Configuration exceeds {MAX_CONFIG_BYTES} bytes")
+    return decode_json_object(payload)
+
+
+def decode_json_object(payload: bytes) -> dict[str, object]:
+    """Decode strict UTF-8 JSON after the caller enforces its input size limit."""
     try:
         value = json.loads(
             payload.decode("utf-8"),
@@ -59,7 +64,7 @@ def read_json_object(path: Path) -> dict[str, object]:
     except ConfigurationError:
         raise
     except (ValueError, RecursionError) as exc:
-        raise ConfigurationError("Configuration must be valid UTF-8 JSON") from exc
+        raise ConfigurationError("Input must be valid UTF-8 JSON") from exc
     if not isinstance(value, dict):
-        raise ConfigurationError("Configuration must be a JSON object")
+        raise ConfigurationError("Input must be a JSON object")
     return value

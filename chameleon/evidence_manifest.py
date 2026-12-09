@@ -1,0 +1,344 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Version-one run metadata, integrity records, and declared observation coverage."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from uuid import UUID
+
+from .config import ConfigurationError
+from .controller import CleanupStatus, EvidenceStatus, Outcome
+from .events import Collector, EventType, ObservationTime
+from .worlds import validate_world
+
+_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+_RUN_ID = re.compile(r"[0-9a-f]{32}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_SNAPSHOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+MAX_ARTIFACTS = 128
+MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+MAX_RAW_BYTES = 256 * 1024 * 1024
+MAX_EVENTS = 25_000
+MAX_EVENT_BYTES = 32 * 1024
+MAX_EVENT_LOG_BYTES = 32 * 1024 * 1024
+MAX_COVERAGE = 256
+MAX_MANIFEST_BYTES = 1024 * 1024
+
+
+class EvidenceError(ValueError):
+    """An evidence operation failed validation or integrity checks."""
+
+
+class CoverageStatus(StrEnum):
+    COMPLETE = "complete"
+    PARTIAL = "partial"
+    UNAVAILABLE = "unavailable"
+    UNSUPPORTED = "unsupported"
+
+
+def canonical_json(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _fields(value: object, label: str, keys: set[str]) -> dict[str, object]:
+    if not isinstance(value, dict) or value.keys() != keys:
+        raise EvidenceError(f"Invalid {label} fields")
+    return value
+
+
+def _matching(value: object, label: str, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise EvidenceError(f"Invalid {label}")
+    return value
+
+
+def experiment_id(value: object) -> str:
+    return _matching(value, "experiment ID", _RUN_ID)
+
+
+def artifact_id(value: object) -> str:
+    return _matching(value, "artifact ID", _ID)
+
+
+def _unsigned(value: object, label: str, maximum: int) -> int:
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise EvidenceError(f"Invalid {label}")
+    return value
+
+
+def _items(value: object, label: str, limit: int) -> list[object]:
+    if not isinstance(value, list) or len(value) > limit:
+        raise EvidenceError(f"Invalid {label} list")
+    return value
+
+
+def _utc(value: object) -> str:
+    try:
+        time = ObservationTime.from_mapping({"clock_domain": "controller", "basis": "utc", "timestamp": value})
+    except ValueError as exc:
+        raise EvidenceError("Invalid controller timestamp") from exc
+    return str(time.timestamp)
+
+
+def clock_key(time: ObservationTime) -> int | datetime:
+    if isinstance(time.timestamp, int):
+        return time.timestamp
+    return datetime.fromisoformat(time.timestamp)
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactRecord:
+    artifact_id: str
+    collector_id: str
+    size_bytes: int
+    sha256: str
+
+    @classmethod
+    def from_mapping(cls, value: object) -> ArtifactRecord:
+        data = _fields(value, "artifact", {"artifact_id", "collector_id", "size_bytes", "sha256"})
+        return cls(
+            artifact_id(data["artifact_id"]),
+            _matching(data["collector_id"], "artifact collector ID", _ID),
+            _unsigned(data["size_bytes"], "artifact size", MAX_ARTIFACT_BYTES),
+            _matching(data["sha256"], "artifact digest", _SHA256),
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "artifact_id": self.artifact_id,
+            "collector_id": self.collector_id,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CoverageRecord:
+    collector_id: str
+    event_type: EventType
+    status: CoverageStatus
+    window_start: ObservationTime | None
+    window_end: ObservationTime | None
+    artifact_id: str | None
+
+    @classmethod
+    def from_mapping(cls, value: object) -> CoverageRecord:
+        data = _fields(
+            value, "coverage", {"collector_id", "event_type", "status", "window_start", "window_end", "artifact_id"}
+        )
+        try:
+            event_type = EventType(data["event_type"])
+            status = CoverageStatus(data["status"])
+        except ValueError as exc:
+            raise EvidenceError("Invalid coverage status or event type") from exc
+        source = _matching(data["collector_id"], "coverage collector ID", _ID)
+        if status in (CoverageStatus.UNAVAILABLE, CoverageStatus.UNSUPPORTED):
+            if any(data[key] is not None for key in ("window_start", "window_end", "artifact_id")):
+                raise EvidenceError("Unavailable or unsupported coverage cannot claim an observed window")
+            return cls(source, event_type, status, None, None, None)
+        try:
+            start = ObservationTime.from_mapping(data["window_start"])
+            end = ObservationTime.from_mapping(data["window_end"])
+        except ValueError as exc:
+            raise EvidenceError("Invalid observation window") from exc
+        if start.clock_domain != end.clock_domain or start.basis != end.basis or clock_key(start) >= clock_key(end):
+            raise EvidenceError("Coverage requires an increasing window in one clock domain")
+        return cls(source, event_type, status, start, end, artifact_id(data["artifact_id"]))
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "collector_id": self.collector_id,
+            "event_type": self.event_type.value,
+            "status": self.status.value,
+            "window_start": self.window_start.to_dict() if self.window_start is not None else None,
+            "window_end": self.window_end.to_dict() if self.window_end is not None else None,
+            "artifact_id": self.artifact_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RunMetadata:
+    experiment_id: str
+    fixture_id: str
+    started_at: str
+    collectors: tuple[tuple[str, str], ...]
+    required_coverage: tuple[tuple[str, EventType], ...]
+    _canonical: bytes
+
+    @classmethod
+    def from_mapping(cls, value: object) -> RunMetadata:
+        data = _fields(
+            value, "run metadata", {
+                "experiment_id", "fixture", "world", "world_sha256", "lab", "started_at",
+                "collectors", "required_coverage", "replay_of"
+            }
+        )
+        run_id = experiment_id(data["experiment_id"])
+        fixture = _fields(data["fixture"], "fixture", {"id", "sha256"})
+        fixture_id = _matching(fixture["id"], "fixture ID", _ID)
+        _matching(fixture["sha256"], "fixture digest", _SHA256)
+        lab = _fields(data["lab"], "lab", {"binding_sha256", "vm_uuid", "snapshot_name", "baseline_sha256"})
+        _matching(lab["binding_sha256"], "lab binding digest", _SHA256)
+        _matching(lab["baseline_sha256"], "baseline digest", _SHA256)
+        _matching(lab["snapshot_name"], "snapshot name", _SNAPSHOT)
+        try:
+            vm = lab["vm_uuid"]
+            if not isinstance(vm, str) or str(UUID(vm)) != vm or UUID(vm).int == 0:
+                raise ValueError
+        except ValueError as exc:
+            raise EvidenceError("Invalid lab VM UUID") from exc
+        try:
+            world = validate_world(data["world"])
+        except ConfigurationError as exc:
+            raise EvidenceError("Invalid recorded world") from exc
+        if world.sha256 != data["world_sha256"]:
+            raise EvidenceError("World digest does not match the effective configuration")
+        replay_of = data["replay_of"]
+        if replay_of is not None and experiment_id(replay_of) == run_id:
+            raise EvidenceError("An experiment cannot replay itself")
+        sources: dict[str, str] = {}
+        for entry in _items(data["collectors"], "collector", MAX_ARTIFACTS):
+            try:
+                collector = Collector.from_mapping(entry)
+            except ValueError as exc:
+                raise EvidenceError("Invalid collector identity") from exc
+            if collector.id in sources:
+                raise EvidenceError("Duplicate collector ID")
+            sources[collector.id] = collector.version
+        required = set()
+        for entry in _items(data["required_coverage"], "required coverage", MAX_COVERAGE):
+            scope = _fields(entry, "required coverage", {"collector_id", "event_type"})
+            source = _matching(scope["collector_id"], "required collector ID", _ID)
+            try:
+                key = (source, EventType(scope["event_type"]))
+            except ValueError as exc:
+                raise EvidenceError("Invalid required event type") from exc
+            if key in required or source not in sources:
+                raise EvidenceError("Duplicate required scope or unknown required collector")
+            required.add(key)
+        start = _utc(data["started_at"])
+        ordered = tuple(sorted(sources.items()))
+        scopes = tuple(sorted(required))
+        canonical = canonical_json({
+            **data,
+            "world": world.settings(),
+            "collectors": [{"id": key, "version": version} for key, version in ordered],
+            "required_coverage": [{"collector_id": source, "event_type": kind.value} for source, kind in scopes],
+        })
+        return cls(run_id, fixture_id, start, ordered, scopes, canonical)
+
+    def to_dict(self) -> dict[str, object]:
+        return json.loads(self._canonical)
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceManifest:
+    run: RunMetadata
+    ended_at: str
+    outcome: Outcome
+    exit_code: int | None
+    cleanup: CleanupStatus
+    limitations: tuple[str, ...]
+    artifacts: tuple[ArtifactRecord, ...]
+    coverage: tuple[CoverageRecord, ...]
+    events: ArtifactRecord
+    event_count: int
+
+    @property
+    def evidence_status(self) -> EvidenceStatus:
+        """Summarize declared coverage under the collector policy captured before the run."""
+        complete = {
+            (record.collector_id, record.event_type)
+            for record in self.coverage if record.status is CoverageStatus.COMPLETE
+        }
+        if self.run.required_coverage and complete.issuperset(self.run.required_coverage):
+            return EvidenceStatus.COMPLETE
+        if self.event_count or any(record.artifact_id is not None for record in self.coverage):
+            return EvidenceStatus.PARTIAL
+        return EvidenceStatus.UNAVAILABLE
+
+    @classmethod
+    def from_mapping(cls, value: object) -> EvidenceManifest:
+        data = _fields(value, "evidence manifest", {
+            "schema_version", "run", "ended_at", "outcome", "exit_code", "cleanup", "limitations", "artifacts", "coverage", "events"
+        })
+        if type(data["schema_version"]) is not int or data["schema_version"] != 1:
+            raise EvidenceError("Unsupported evidence schema version")
+        run = RunMetadata.from_mapping(data["run"])
+        ended_at = _utc(data["ended_at"])
+        if datetime.fromisoformat(ended_at) < datetime.fromisoformat(run.started_at):
+            raise EvidenceError("Run ended before its recorded start")
+        try:
+            outcome = Outcome(data["outcome"])
+            cleanup = CleanupStatus(data["cleanup"])
+        except ValueError as exc:
+            raise EvidenceError("Invalid execution or cleanup status") from exc
+        exit_code = data["exit_code"]
+        if exit_code is not None and (type(exit_code) is not int or not -(2**31) <= exit_code < 2**31):
+            raise EvidenceError("Invalid fixture exit code")
+        if outcome is Outcome.COMPLETED and (cleanup is not CleanupStatus.VERIFIED or exit_code is None):
+            raise EvidenceError("A completed experiment requires an observed exit code and verified cleanup")
+        limitations = _items(data["limitations"], "limitation", 64)
+        if any(not isinstance(text, str) or not text.strip() or len(text) > 512 for text in limitations):
+            raise EvidenceError("Invalid known limitation")
+
+        sources = dict(run.collectors)
+        artifacts: dict[str, ArtifactRecord] = {}
+        for entry in _items(data["artifacts"], "artifact", MAX_ARTIFACTS):
+            artifact = ArtifactRecord.from_mapping(entry)
+            if artifact.artifact_id in artifacts or artifact.collector_id not in sources:
+                raise EvidenceError("Duplicate artifact or unknown artifact collector")
+            artifacts[artifact.artifact_id] = artifact
+        if sum(artifact.size_bytes for artifact in artifacts.values()) > MAX_RAW_BYTES:
+            raise EvidenceError("Total raw evidence exceeds the bundle limit")
+
+        coverage: dict[tuple[str, EventType], CoverageRecord] = {}
+        for entry in _items(data["coverage"], "coverage", MAX_COVERAGE):
+            record = CoverageRecord.from_mapping(entry)
+            key = (record.collector_id, record.event_type)
+            if key in coverage or record.collector_id not in sources:
+                raise EvidenceError("Duplicate coverage scope or unknown coverage collector")
+            if record.artifact_id is not None:
+                artifact = artifacts.get(record.artifact_id)
+                if artifact is None or artifact.collector_id != record.collector_id:
+                    raise EvidenceError("Coverage must refer to an artifact from the stated collector")
+            start, end = record.window_start, record.window_end
+            if start is not None and end is not None and start.clock_domain == "controller" and start.basis == "utc":
+                if clock_key(start) < datetime.fromisoformat(run.started_at) or clock_key(end) > datetime.fromisoformat(ended_at):
+                    raise EvidenceError("Controller coverage extends outside the experiment")
+            coverage[key] = record
+
+        event_data = _fields(data["events"], "event log", {"count", "size_bytes", "sha256"})
+        events = ArtifactRecord(
+            "events", "chameleon", _unsigned(event_data["size_bytes"], "event log size", MAX_EVENT_LOG_BYTES),
+            _matching(event_data["sha256"], "event log digest", _SHA256)
+        )
+        count = _unsigned(event_data["count"], "event count", MAX_EVENTS)
+        if (count == 0) != (events.size_bytes == 0):
+            raise EvidenceError("Event log size and count disagree")
+        manifest = cls(
+            run, ended_at, outcome, exit_code, cleanup, tuple(limitations),
+            tuple(artifacts[key] for key in sorted(artifacts)),
+            tuple(coverage[key] for key in sorted(coverage)), events, count
+        )
+        if outcome is Outcome.COMPLETED and manifest.evidence_status is not EvidenceStatus.COMPLETE:
+            raise EvidenceError("A completed experiment requires verified coverage for all required scopes")
+        return manifest
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "run": self.run.to_dict(),
+            "ended_at": self.ended_at,
+            "outcome": self.outcome.value,
+            "exit_code": self.exit_code,
+            "cleanup": self.cleanup.value,
+            "limitations": list(self.limitations),
+            "artifacts": [artifact.to_dict() for artifact in self.artifacts],
+            "coverage": [record.to_dict() for record in self.coverage],
+            "events": {"count": self.event_count, "sha256": self.events.sha256, "size_bytes": self.events.size_bytes},
+        }

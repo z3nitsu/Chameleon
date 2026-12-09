@@ -1,0 +1,253 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import base64
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from chameleon.evidence import EvidenceBundle, EvidenceError, EvidenceWriter
+from chameleon.worlds import load_world
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+RUN_ID = "a" * 32
+ARTIFACT = b"start\nexecute\nfinish\n"
+
+
+def metadata() -> dict:
+    world = load_world(REPOSITORY / "examples" / "blackout.v1.json")
+    return {
+        "experiment_id": RUN_ID,
+        "fixture": {"id": "test-fixture", "sha256": "1" * 64},
+        "world": world.settings(),
+        "world_sha256": world.sha256,
+        "lab": {
+            "binding_sha256": "2" * 64,
+            "vm_uuid": "12345678-1234-4234-8234-123456789abc",
+            "snapshot_name": "blackout-baseline",
+            "baseline_sha256": "3" * 64,
+        },
+        "started_at": "2026-12-08T15:00:00+00:00",
+        "collectors": [{"id": "test-source", "version": "0.1"}],
+        "required_coverage": [{"collector_id": "test-source", "event_type": "lifecycle"}],
+        "replay_of": None,
+    }
+
+
+def clock(timestamp: str) -> dict:
+    return {"clock_domain": "test-clock", "basis": "utc", "timestamp": timestamp}
+
+
+def observed() -> dict:
+    return {
+        "schema_version": 1,
+        "experiment_id": RUN_ID,
+        "event_id": "first-event",
+        "event_type": "lifecycle",
+        "collector": {"id": "test-source", "version": "0.1"},
+        "source_sequence": 1,
+        "observed_at": clock("2026-12-08T15:00:00.5Z"),
+        "raw_ref": {"artifact_id": "source-log", "offset": 6, "length": 8},
+        "payload": {"phase": "execute"},
+    }
+
+
+def coverage(status: str = "complete", event_type: str = "lifecycle") -> dict:
+    has_window = status in ("complete", "partial")
+    return {
+        "collector_id": "test-source",
+        "event_type": event_type,
+        "status": status,
+        "window_start": clock("2026-12-08T15:00:00Z") if has_window else None,
+        "window_end": clock("2026-12-08T15:00:01Z") if has_window else None,
+        "artifact_id": "source-log" if has_window else None,
+    }
+
+
+def seal(writer: EvidenceWriter, entries: list[dict], **overrides):
+    return writer.seal(**{
+        "ended_at": "2026-12-08T15:00:02Z",
+        "outcome": "completed",
+        "exit_code": 0,
+        "cleanup": "verified",
+        "coverage": entries,
+        "limitations": ["Synthetic storage integration test"],
+        **overrides,
+    })
+
+
+class BundleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.run_path = self.root / RUN_ID
+        self.writer = EvidenceWriter(self.root, metadata())
+
+    def _write_event(self) -> None:
+        self.writer.add_artifact("source-log", "test-source", io.BytesIO(ARTIFACT))
+        self.writer.add_event(observed())
+
+    def test_sealed_bundle_preserves_raw_bytes_typed_events_and_coverage(self) -> None:
+        self._write_event()
+        sealed = seal(self.writer, [coverage("complete"), coverage("unsupported", "dns-query")])
+        bundle = EvidenceBundle.open(self.root, RUN_ID)
+        self.assertEqual(bundle.manifest, sealed)
+        self.assertEqual(bundle.manifest.evidence_status.value, "complete")
+        bundle.verify()
+        self.assertEqual(bundle.events()[0].to_dict(), observed())
+        self.assertEqual(bundle.inspect(bundle.events()[0].raw_ref), b"execute\n")
+        self.assertEqual({c.event_type.value: c.status.value for c in bundle.manifest.coverage}, {
+            "lifecycle": "complete", "dns-query": "unsupported"
+        })
+        with self.assertRaisesRegex(EvidenceError, "sealed"):
+            self.writer.add_event(observed())
+
+    def test_pending_bundle_is_exclusive_and_never_read_as_sealed(self) -> None:
+        self._write_event()
+        with self.assertRaisesRegex(EvidenceError, "no sealed manifest"):
+            EvidenceBundle.open(self.root, RUN_ID)
+        with self.assertRaisesRegex(EvidenceError, "already exists"):
+            EvidenceWriter(self.root, metadata())
+        self.assertEqual((self.run_path / "artifact-source-log.raw").read_bytes(), ARTIFACT)
+
+    def test_invalid_locator_provenance_and_sequence_are_rejected_before_append(self) -> None:
+        self.writer.add_artifact("source-log", "test-source", io.BytesIO(ARTIFACT))
+        cases = (
+            {"experiment_id": "b" * 32},
+            {"collector": {"id": "test-source", "version": "0.2"}},
+            {"raw_ref": {"artifact_id": "missing", "offset": 0, "length": 1}},
+            {"raw_ref": {"artifact_id": "source-log", "offset": len(ARTIFACT), "length": 1}},
+        )
+        for change in cases:
+            with self.subTest(change=change), self.assertRaises(EvidenceError):
+                self.writer.add_event(observed() | change)
+        self.writer.add_event(observed())
+        with self.assertRaisesRegex(EvidenceError, "Duplicate event"):
+            self.writer.add_event(observed())
+        with self.assertRaisesRegex(EvidenceError, "source sequence"):
+            self.writer.add_event(observed() | {"event_id": "second-event"})
+        manifest = seal(self.writer, [coverage()])
+        self.assertEqual(manifest.event_count, 1)
+
+    def test_inconsistent_coverage_or_outcome_cannot_be_sealed(self) -> None:
+        self._write_event()
+        with self.assertRaisesRegex(EvidenceError, "required scopes"):
+            seal(self.writer, [])
+        with self.assertRaisesRegex(EvidenceError, "contradicts"):
+            seal(self.writer, [coverage("unavailable")], outcome="failed")
+        with self.assertRaisesRegex(EvidenceError, "outside"):
+            seal(self.writer, [coverage() | {"window_end": clock("2026-12-08T15:00:00.5Z")}])
+        with self.assertRaisesRegex(EvidenceError, "verified cleanup"):
+            seal(self.writer, [coverage()], cleanup="failed")
+        result = seal(self.writer, [coverage("partial")], outcome="interrupted", cleanup="failed", exit_code=None)
+        self.assertEqual(result.outcome.value, "interrupted")
+        self.assertEqual(result.evidence_status.value, "partial")
+        self.assertEqual(result.coverage[0].status.value, "partial")
+        self.assertEqual(EvidenceBundle.open(self.root, RUN_ID).events()[0].to_dict(), observed())
+
+    def test_empty_observation_windows_remain_distinguishable_from_missing_data(self) -> None:
+        self.writer.add_artifact("source-log", "test-source", io.BytesIO(b""))
+        manifest = seal(self.writer, [coverage(), coverage("complete", "file-create"), coverage("unavailable", "dns-query")])
+        bundle = EvidenceBundle.open(self.root, RUN_ID)
+        bundle.verify()
+        self.assertEqual(bundle.events(), ())
+        self.assertEqual({c.event_type.value: c.status.value for c in manifest.coverage}, {
+            "lifecycle": "complete", "file-create": "complete", "dns-query": "unavailable"
+        })
+
+    def test_raw_quota_rolls_back_new_copy_without_losing_prior_artifacts(self) -> None:
+        self.writer.add_artifact("source-log", "test-source", io.BytesIO(ARTIFACT))
+        with patch("chameleon.evidence.MAX_RAW_BYTES", len(ARTIFACT) + 4):
+            with self.assertRaisesRegex(EvidenceError, "size limit"):
+                self.writer.add_artifact("second-log", "test-source", io.BytesIO(b"12345"))
+            self.assertFalse((self.run_path / "artifact-second-log.raw").exists())
+            self.writer.add_artifact("second-log", "test-source", io.BytesIO(b"1234"))
+        self.assertEqual((self.run_path / "artifact-source-log.raw").read_bytes(), ARTIFACT)
+        seal(self.writer, [coverage()])
+
+    def test_conflicting_fixture_exit_is_preserved_only_with_explicit_noncompletion(self) -> None:
+        self._write_event()
+        event = observed() | {
+            "event_id": "exit-event", "event_type": "fixture-exit", "source_sequence": 2,
+            "payload": {"fixture_id": "test-fixture", "exit_code": 17},
+        }
+        self.writer.add_event(event)
+        with self.assertRaisesRegex(EvidenceError, "contradicts the completed"):
+            seal(self.writer, [coverage()])
+        seal(self.writer, [coverage()], outcome="failed")
+        self.assertEqual(EvidenceBundle.open(self.root, RUN_ID).events()[1].to_dict(), event)
+
+    def test_modified_raw_and_event_log_fail_verified_reads(self) -> None:
+        self._write_event()
+        seal(self.writer, [coverage()])
+        bundle = EvidenceBundle.open(self.root, RUN_ID)
+        locator = bundle.events()[0].raw_ref
+        (self.run_path / "artifact-source-log.raw").write_bytes(b"x" * len(ARTIFACT))
+        with self.assertRaisesRegex(EvidenceError, "integrity verification"):
+            bundle.inspect(locator)
+        log = self.run_path / "events.jsonl"
+        log.write_bytes(log.read_bytes().replace(b"execute", b"invalid"))
+        with self.assertRaisesRegex(EvidenceError, "integrity verification"):
+            bundle.events()
+
+    def test_rejects_bad_identifiers(self) -> None:
+        with self.assertRaisesRegex(EvidenceError, "artifact ID"):
+            self.writer.add_artifact("../outside", "test-source", io.BytesIO(b""))
+        with self.assertRaisesRegex(EvidenceError, "experiment ID"):
+            EvidenceBundle.open(self.root, "../outside")
+
+    @unittest.skipUnless(os.name == "posix", "Native hard-link test requires the Linux lab filesystem")
+    def test_rejects_native_hardlinked_files(self) -> None:
+        self._write_event()
+        seal(self.writer, [coverage()])
+        linked = self.root / "artifact-link.raw"
+        os.link(self.run_path / "artifact-source-log.raw", linked)
+        with self.assertRaisesRegex(EvidenceError, "linked"):
+            EvidenceBundle.open(self.root, RUN_ID).verify()
+
+    def test_rejects_linked_file_metadata(self) -> None:
+        self._write_event()
+        seal(self.writer, [coverage()])
+        original = Path.lstat
+
+        def linked_metadata(path: Path):
+            values = list(original(path))
+            if path.name == "artifact-source-log.raw":
+                values[stat.ST_NLINK] = 2
+            return os.stat_result(values)
+
+        with patch.object(Path, "lstat", linked_metadata), self.assertRaisesRegex(EvidenceError, "linked"):
+            EvidenceBundle.open(self.root, RUN_ID).verify()
+
+    def test_sealed_provenance_must_match_initial_metadata(self) -> None:
+        self._write_event()
+        seal(self.writer, [coverage()])
+        path = self.run_path / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["run"]["fixture"]["sha256"] = "6" * 64
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(EvidenceError, "initial record"):
+            EvidenceBundle.open(self.root, RUN_ID)
+
+    def test_cli_verifies_and_inspects_a_real_bundle(self) -> None:
+        self._write_event()
+        seal(self.writer, [coverage()])
+        for operation, suffix in (("verify", []), ("inspect", ["first-event"])):
+            with self.subTest(operation=operation):
+                response = subprocess.run(
+                    [sys.executable, "-B", "-m", "chameleon", "evidence", operation, str(self.root), RUN_ID, *suffix],
+                    cwd=REPOSITORY, capture_output=True, timeout=10, check=True,
+                )
+                report = json.loads(response.stdout)
+                if operation == "verify":
+                    self.assertEqual(report["manifest"]["events"]["count"], 1)
+                    self.assertEqual(report["evidence_status"], "complete")
+                else:
+                    self.assertEqual(base64.b64decode(report["raw_base64"]), b"execute\n")

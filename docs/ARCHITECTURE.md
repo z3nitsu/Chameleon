@@ -51,11 +51,15 @@ A versioned schema validates supported keys, types, sizes, timeout ranges, and c
 
 The simulator is a second, separately owned guest confined to the experiment's private layer-2 segment. It serves responses locally. Validate the selected topology on the deployment host before enabling any network world. Evaluate INetSim against the required deterministic DNS and HTTP response matrix with the same containment checks. See [prior art](PRIOR_ART.md).
 
+The current world layer validates all five v1 profiles and compiles fixed CoreDNS and NGINX settings and a structured Linux netem plan. Applying that plan depends on separate provider and containment qualification. [World schema and export](WORLDS.md)
+
 The first guest baseline will contain a reviewed fixture and its local launcher. Its fixture manifest binds the payload SHA-256 to the pinned image provenance. Selecting a fixture is an ID lookup in that reviewed inventory. Fixture installation, image construction, and refresh are separate operator workflows. Evidence export is an output-only, bounded channel. One candidate is a serial file backend with a host-enforced hard quota on dedicated storage. Fixture completion and observer completeness require explicit records. [libvirt character device backends](https://www.libvirt.org/formatdomain.html#host-interface)
 
 On the stated 16 GB host, start measurement with one guest at 2 vCPUs and 3 GiB RAM, plus a 1 vCPU and 512 MiB simulator when required. Set a wall-clock timeout, host-controlled disk and capture caps, and a concurrency limit of one. Validate those budgets alongside representative host load before setting release defaults.
 
 ## Evidence and provenance
+
+The local v1 bundle writer seals a validated manifest and a normalized event log alongside checksummed raw artifacts. The CLI verifies sealed bundles and looks up an event's raw byte range. A deployable collector stack and reconciliation of unsealed bundles remain pending. [Evidence format and limits](EVIDENCE.md)
 
 Use bounded JSON Lines for normalized records and raw streams where appropriate, and preserve original binary captures separately. A manifest indexes artifact IDs, content hashes, and sizes. Metadata can move into SQLite when query requirements justify it. The manifest and artifact checksums remain the portable representation, and an index can be rebuilt from them. Publish finalized metadata atomically and preserve partial, explicitly marked data after interruption.
 
