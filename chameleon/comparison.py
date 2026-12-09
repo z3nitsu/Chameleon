@@ -11,7 +11,7 @@ from typing import cast
 
 from .controller import Outcome
 from .evidence import EvidenceBundle, EvidenceError
-from .evidence_manifest import CoverageRecord, CoverageStatus, canonical_json
+from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceManifest, canonical_json
 from .events import ClockBasis, Event, EventType, ResourceSample
 from .normalization import NORMALIZATION_VERSION, NormalizationError, normalize_events
 
@@ -215,9 +215,9 @@ def _timeout(metadata: dict[str, object]) -> int:
     return experiment["timeout_seconds"]
 
 
-def _check_compatibility(
-    baseline: Sequence[EvidenceBundle], candidate: Sequence[EvidenceBundle]
-) -> tuple[dict[str, object], str, str]:
+def _check_cohort_limits(
+    baseline: Sequence[EvidenceBundle], candidate: Sequence[EvidenceBundle],
+) -> list[EvidenceManifest]:
     if not 1 <= len(baseline) <= MAX_RUNS_PER_COHORT or not 1 <= len(candidate) <= MAX_RUNS_PER_COHORT:
         raise ComparisonError(f"Each cohort requires between one and {MAX_RUNS_PER_COHORT} evidence bundles")
     manifests = [bundle.manifest for group in (baseline, candidate) for bundle in group]
@@ -230,7 +230,13 @@ def _check_compatibility(
         raise ComparisonLimitError("Comparison exceeds the combined event log budget")
     if sum(artifact.size_bytes for manifest in manifests for artifact in manifest.artifacts) > MAX_COMPARISON_RAW_BYTES:
         raise ComparisonLimitError("Comparison exceeds the combined raw evidence budget")
+    return manifests
 
+
+def _check_compatibility(
+    baseline: Sequence[EvidenceBundle], candidate: Sequence[EvidenceBundle],
+) -> tuple[dict[str, object], str, str]:
+    manifests = _check_cohort_limits(baseline, candidate)
     reference = manifests[0].run.to_dict()
     timeout = _timeout(reference)
     world_hashes = []

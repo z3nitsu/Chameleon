@@ -3,14 +3,29 @@
 import contextlib
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch, sentinel
 
 from chameleon.__main__ import main
+from chameleon.evidence import EvidenceBundle, EvidenceWriter
+from chameleon.evidence_manifest import EvidenceError
+from chameleon.events import EventType, RawReference
+from chameleon.network_smoke_evidence import ingest_network_smoke_capture
+from test_network_smoke_evidence import metadata, result, transcript
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+
+
+@contextlib.contextmanager
+def fixture_profile_report_stub(**options):
+    report = Mock(**options)
+    module = SimpleNamespace(report_fixture_profiles=report)
+    with patch.dict(sys.modules, {"chameleon.fixture_profile_report": module}):
+        yield report
 
 
 class CommandLineTests(unittest.TestCase):
@@ -100,6 +115,113 @@ class CommandLineTests(unittest.TestCase):
         preflight.assert_not_called()
         self.assertEqual(stdout.getvalue(), "")
         self.assertFalse(json.loads(stderr.getvalue())["ok"])
+
+    def test_compare_fixture_profiles_uses_the_requested_cohorts_and_candidate_root(self) -> None:
+        baseline, candidate = "1" * 32, "2" * 32
+        root = Path("baseline-evidence")
+        report = {"scope": "fixture-profiles", "observations": [{"baseline": baseline, "candidate": candidate}]}
+        for alternate in (None, Path("candidate-evidence")):
+            with self.subTest(candidate_root=alternate):
+                output = io.StringIO()
+                argv = ["compare", str(root), "--fixture-profiles", "--baseline", baseline, "--candidate", candidate]
+                if alternate is not None:
+                    argv.extend(["--candidate-root", str(alternate)])
+                with (
+                    contextlib.redirect_stdout(output),
+                    patch("chameleon.evidence.EvidenceBundle.open", side_effect=[sentinel.baseline, sentinel.candidate]) as opened,
+                    fixture_profile_report_stub(return_value=report) as profiles,
+                    patch("chameleon.comparison.compare_bundles") as strict,
+                ):
+                    self.assertEqual(main(argv), 0)
+                self.assertEqual(opened.call_args_list, [call(root, baseline), call(alternate or root, candidate)])
+                profiles.assert_called_once_with([sentinel.baseline], [sentinel.candidate])
+                strict.assert_not_called()
+                self.assertEqual(json.loads(output.getvalue()), {"ok": True, **report})
+
+    def test_compare_without_fixture_profiles_keeps_strict_comparison(self) -> None:
+        output = io.StringIO()
+        with (
+            contextlib.redirect_stdout(output),
+            patch("chameleon.evidence.EvidenceBundle.open", side_effect=[sentinel.baseline, sentinel.candidate]),
+            fixture_profile_report_stub() as profiles,
+            patch("chameleon.comparison.compare_bundles") as strict,
+        ):
+            strict.return_value.to_dict.return_value = {"findings": []}
+            self.assertEqual(main(["compare", "evidence", "--baseline", "1" * 32, "--candidate", "2" * 32]), 0)
+        strict.assert_called_once_with([sentinel.baseline], [sentinel.candidate])
+        profiles.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue()), {"ok": True, "findings": []})
+
+    def test_compare_fixture_profiles_uses_the_error_envelope_for_an_invalid_bundle(self) -> None:
+        output, errors = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(errors),
+            patch("chameleon.evidence.EvidenceBundle.open", side_effect=EvidenceError("Could not open sealed evidence")),
+            fixture_profile_report_stub() as profiles,
+        ):
+            self.assertEqual(main([
+                "compare", "evidence", "--fixture-profiles", "--baseline", "1" * 32, "--candidate", "2" * 32,
+            ]), 1)
+        profiles.assert_not_called()
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(json.loads(errors.getvalue()), {"ok": False, "error": "Could not open sealed evidence"})
+
+    def test_compare_fixture_profiles_reads_sealed_bundles_across_deployments(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            sources = {}
+            for side, run_id, world, pin, exit_code in (
+                ("baseline", "1" * 32, "blackout", "a" * 64, 1),
+                ("candidate", "2" * 32, "broken-internet", "b" * 64, 0),
+            ):
+                root = base / side
+                root.mkdir()
+                run = metadata(run_id, world)
+                run["lab"]["binding_sha256"] = pin
+                capture, trace, stdout = transcript(exit_code)
+                writer = EvidenceWriter(root, run)
+                observed = ingest_network_smoke_capture(writer, result(capture))
+                writer.seal(
+                    ended_at="2026-12-08T00:00:02Z", outcome="completed", exit_code=observed.exit_code, cleanup="verified",
+                    coverage=[item.to_dict() for item in observed.coverage], limitations=list(observed.limitations),
+                )
+                sources[side] = (root, run_id, trace, stdout)
+
+            before, after = sources["baseline"], sources["candidate"]
+            argv = ["compare", str(before[0]), "--baseline", before[1], "--candidate", after[1], "--candidate-root", str(after[0])]
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(main([*argv, "--fixture-profiles"]), 0)
+
+            report = json.loads(output.getvalue())
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["scope"], "descriptive-fixture-profiles")
+            self.assertNotIn("findings", report)
+            for side, (root, run_id, trace, stdout) in sources.items():
+                run = report[side]["runs"][0]
+                self.assertEqual(run["experiment_id"], run_id)
+                receipts = run["fixture_receipts"]
+                expected_outcome = "unavailable" if side == "baseline" else "observed"
+                self.assertEqual((receipts["dns"]["outcome"], receipts["http"]["outcome"]), (expected_outcome,) * 2)
+                bundle = EvidenceBundle.open(root, run_id)
+                for probe, raw in zip(("dns", "http"), stdout.splitlines(keepends=True)[:2], strict=True):
+                    self.assertEqual(bundle.inspect(RawReference.from_mapping(receipts[probe]["raw_ref"])), raw)
+                trace_exit = run["trace"]["references"][-1]
+                self.assertEqual(bundle.inspect(RawReference.from_mapping(trace_exit["raw_ref"])), trace.splitlines(keepends=True)[-1])
+                self.assertEqual(trace_exit["event_type"], EventType.PROCESS_EXIT.value)
+                self.assertEqual(run["trace"]["recorded_exit_reference"]["raw_ref"], trace_exit["raw_ref"])
+                self.assertEqual(run["recorded_exit_code"], 1 if side == "baseline" else 0)
+            candidate = report["candidate"]["runs"][0]["fixture_receipts"]
+            self.assertEqual((candidate["dns"]["rcode"], candidate["http"]["status_code"]), (3, 503))
+
+            output, errors = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                self.assertEqual(main(argv), 1)
+            self.assertEqual(output.getvalue(), "")
+            failure = json.loads(errors.getvalue())
+            self.assertFalse(failure["ok"])
+            self.assertIn("incompatible lab", failure["error"])
 
     def test_research_service_publishes_endpoint_and_closes_on_interrupt(self) -> None:
         output = io.StringIO()

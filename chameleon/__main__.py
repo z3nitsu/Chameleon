@@ -54,10 +54,12 @@ def main(argv: list[str] | None = None) -> int:
     pending.add_argument("root", type=Path, help="Private evidence root directory")
     pending.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
 
-    compare = commands.add_parser("compare", help="Compare compatible cohorts of sealed evidence bundles")
-    compare.add_argument("root", type=Path, help="Private evidence root directory")
+    compare = commands.add_parser("compare", help="Compare cohorts of sealed evidence bundles")
+    compare.add_argument("root", type=Path, help="Private evidence root for baseline runs and, by default, candidate runs")
     compare.add_argument("--baseline", required=True, nargs="+", metavar="EXPERIMENT_ID", help="Baseline runs")
     compare.add_argument("--candidate", required=True, nargs="+", metavar="EXPERIMENT_ID", help="Candidate runs")
+    compare.add_argument("--candidate-root", type=Path, help="Private evidence root for candidate runs")
+    compare.add_argument("--fixture-profiles", action="store_true", help="Report reviewed network fixture observations across deployments")
 
     research = commands.add_parser("research", help="Serve the private loopback research API")
     research_actions = research.add_subparsers(dest="action", required=True)
@@ -108,7 +110,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "evidence":
             output = _check_evidence(args.root, args.experiment_id, args.action, getattr(args, "event_id", None))
         elif args.command == "compare":
-            output = _compare(args.root, args.baseline, args.candidate)
+            output = _compare(
+                args.root, args.baseline, args.candidate, candidate_root=args.candidate_root, fixture_profiles=args.fixture_profiles,
+            )
         else:
             from .evidence import EvidenceError
             from .replay import prepare_replay
@@ -197,7 +201,9 @@ def _check_evidence(root: Path, experiment_id: str, action: str, event_id: str |
         raise ConfigurationError(str(exc)) from exc
 
 
-def _compare(root: Path, baseline: list[str], candidate: list[str]) -> dict[str, object]:
+def _compare(
+    root: Path, baseline: list[str], candidate: list[str], *, candidate_root: Path | None = None, fixture_profiles: bool = False,
+) -> dict[str, object]:
     from .comparison import MAX_RUNS_PER_COHORT, ComparisonError, compare_bundles
     from .evidence import EvidenceBundle, EvidenceError
 
@@ -205,7 +211,11 @@ def _compare(root: Path, baseline: list[str], candidate: list[str]) -> dict[str,
         raise ConfigurationError(f"Each cohort supports up to {MAX_RUNS_PER_COHORT} runs")
     try:
         baseline_bundles = [EvidenceBundle.open(root, run_id) for run_id in baseline]
-        candidate_bundles = [EvidenceBundle.open(root, run_id) for run_id in candidate]
+        candidate_bundles = [EvidenceBundle.open(candidate_root or root, run_id) for run_id in candidate]
+        if fixture_profiles:
+            from .fixture_profile_report import report_fixture_profiles
+
+            return {"ok": True, **report_fixture_profiles(baseline_bundles, candidate_bundles)}
         return {"ok": True, **compare_bundles(baseline_bundles, candidate_bundles).to_dict()}
     except (ComparisonError, EvidenceError) as exc:
         raise ConfigurationError(str(exc)) from exc

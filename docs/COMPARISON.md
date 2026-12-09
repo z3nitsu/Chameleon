@@ -12,6 +12,22 @@ Process keys use observed parent relationships and preceding lifetimes within th
 
 The comparison includes observed exit status, recorded experiment wall duration, and available resource extrema with raw references. The wall duration includes orchestration. Resource extrema describe available non-process samples. Each finding has bounded reference examples and omitted-reference counts. Each cohort may contain up to eight runs. The combined comparison budget is 20,000 events, 32 MiB of event logs, and 512 MiB of raw artifacts. The canonical report has a 2 MiB limit and reports truncation of its bounded sections. The CLI adds a small JSON success envelope. See the [evidence contract](EVIDENCE.md) for coverage and integrity semantics.
 
+## Fixture profile reports
+
+Use a fixture profile report to inspect what the same pinned `network-smoke` fixture reported across enrolled profiles, such as zero-NIC Blackout and paired Ghost. Supply sealed evidence bundles from the exact same fixture identity and source hash. Within each cohort, the runs must share one effective world, lab deployment and collector policy. The report surfaces differences in the recorded world, deployment and collection metadata between cohorts.
+
+```sh
+python -m chameleon compare BLACKOUT_EVIDENCE --fixture-profiles --baseline ID1 ID2 --candidate ID3 --candidate-root PAIRED_EVIDENCE
+```
+
+The positional path is the baseline evidence root. With `--candidate-root` omitted, both cohorts use that root. The command reads and verifies the sealed bundles. It can inspect the two sessions' evidence directories in place.
+
+The report shows fixture-origin DNS, HTTP and terminal receipts, positive process observations re-decoded from the retained trace, and any exit status recorded by the controller. Each receipt and process observation links to the run, raw artifact, byte offset and length. Counts distinguish a missing stdout artifact, a missing receipt in retained stdout, and an explicit `unavailable` outcome with the fixture's reported error. The report also shows stream decoding issues that can prevent later receipts from being read.
+
+Use `chameleon evidence inspect` with a trace event ID to read its original bytes. For a fixture receipt, pass its `raw_ref` through `RawReference.from_mapping` and read it with `EvidenceBundle.inspect`.
+
+This descriptive report establishes neither protocol coverage nor observed absence, and recorded differences do not establish a causal effect of the world. The strict comparison without `--fixture-profiles` keeps its existing compatibility and coverage rules. Live paired execution and source observations for this cross-profile report remain pending qualification. [Evidence contract](EVIDENCE.md) · [Verification status](STATUS.md)
+
 ## Preparing a replay
 
 ```sh
