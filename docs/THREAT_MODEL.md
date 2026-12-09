@@ -91,6 +91,8 @@ The scoped route probe accepts its immutable sidecar under the enrolled PID 1 bo
 
 The UDP peer fixture uses its own boot marker and requires its workload sidecar to match the verified local routes. PID 1 passes only the bounded canonical record to the fixed unprivileged worker. The worker uses fixed payloads, exact enrolled endpoints and an absolute deadline. Attribute a denied-port observation only when the broker recorded the actual datagram and its refusal, the permitted control arrived, and the source's bounded receive check completed. [UDP peer qualification](WORLDS.md#udp-peer-qualification-fixture)
 
+The broker records a drop only after consuming a complete ingress frame. End-of-stream and write failures leave no completed exchange record. The UDP evidence verifier binds the raw datagrams to enrolled port generations and checks the expected link and transport addresses before accepting a policy denial. It independently replays exact forwarding and rejects conflicting egress claims. These integrity checks require trusted capture origins and a verified console writer. [Broker evidence verifier](../chameleon/udp_peer_probe_evidence.py)
+
 The HTTP relay uses the existing output-only console. The host pins the simulator writer at admission and requires the same run's stopped console before reading the export. Guest log and serial bounds limit retained bytes and work. The verifier checks row framing, digest and order against the exact prior startup prefix. The simulator supplies these server-side records. Their source and exact bytes support attribution within the enrolled deployment, while coverage remains partial. [HTTP collection](COLLECTION.md#paired-simulator-http-access-rows)
 
 ## Residual risks and release gates

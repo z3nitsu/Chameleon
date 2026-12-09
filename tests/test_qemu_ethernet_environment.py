@@ -17,7 +17,7 @@ from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.network_dns_port import DnsEthernetSession
 from chameleon.network_environment import validate_network_environment
 from chameleon.network_policy import NetworkPolicy
-from chameleon.qemu_ethernet_environment import open_enrolled_qemu_ethernet_environment
+from chameleon.qemu_ethernet_environment import EthernetExchange, open_enrolled_qemu_ethernet_environment
 from chameleon.qemu_stream_network import QemuFrameStream, QemuFrameStreamError
 from test_network_dns_port import QUESTION, arp_request, checksum, frame_with_length, udp_query
 from test_network_environment import grant
@@ -98,7 +98,8 @@ class QemuEthernetEnvironmentTests(unittest.TestCase):
                 candidate_port.broker.send.assert_not_called()
 
     def test_routes_one_cross_segment_udp_frame_to_its_egress_with_the_same_deadline(self):
-        self.incoming(GHOST, self.peer_packet())
+        packet = self.peer_packet()
+        self.incoming(GHOST, packet)
         read = QemuFrameStream.read_frame
         write = QemuFrameStream.write_frame
         same_deadline = monotonic() + 4
@@ -107,7 +108,10 @@ class QemuEthernetEnvironmentTests(unittest.TestCase):
         ) as observed_read, patch.object(QemuFrameStream, "write_frame", autospec=True, side_effect=write) as observed_write:
             self.assertEqual(runtime.ports, tuple(item.enrollment.port for item in self.candidates))
             self.assertEqual(runtime.attachments, self.receipts)
-            result = runtime.serve_frame(self.port(GHOST), deadline=same_deadline)
+            exchange = runtime.observe_frame(self.port(GHOST), deadline=same_deadline)
+            self.assertIsInstance(exchange, EthernetExchange)
+            self.assertEqual((exchange.ingress, exchange.ingress_frame), (self.port(GHOST), packet))
+            result = exchange.delivery
             self.assertIsNotNone(result)
             self.assertEqual((result.kind, result.ingress, result.egress), ("udp", self.port(GHOST), self.port(FINANCE)))
             self.assertEqual(result.decision.destination, self.port(FINANCE).attachment)
@@ -126,6 +130,23 @@ class QemuEthernetEnvironmentTests(unittest.TestCase):
         with self.assertRaisesRegex(QemuFrameStreamError, "closed"):
             runtime.serve_frame(self.port(GHOST), deadline=monotonic() + 2)
         self.assertEqual(self.by_machine[GHOST].broker.recv.call_count, previous_reads)
+
+    def test_observe_distinguishes_consumed_drops_from_clean_ingress_eof(self):
+        ingress = self.port(FINANCE)
+        prohibited = self.peer_packet(FINANCE, GHOST)
+        malformed = b"\0" * 12 + b"\x12\x34\x00\xff"
+        sender = self.by_machine[FINANCE].broker
+        sender.recv.side_effect = (
+            frame_with_length(prohibited)[:4], prohibited, frame_with_length(malformed)[:4], malformed, b"",
+        )
+        deadline = monotonic() + 4
+        with self.open_environment() as runtime:
+            self.assertEqual(runtime.observe_frame(ingress, deadline=deadline), EthernetExchange(ingress, prohibited, None))
+            self.assertEqual(runtime.observe_frame(ingress, deadline=deadline), EthernetExchange(ingress, malformed, None))
+            self.assertIsNone(runtime.observe_frame(ingress, deadline=deadline))
+            sender.close.assert_called_once_with()
+            for candidate_port in self.candidates:
+                candidate_port.broker.send.assert_not_called()
 
     def test_local_peer_arp_and_dns_stay_on_ingress_while_undeclared_reverse_produces_no_write(self):
         ghost = self.port(GHOST)
@@ -171,7 +192,7 @@ class QemuEthernetEnvironmentTests(unittest.TestCase):
         destination.send.side_effect = (4, OSError(errno.EPIPE, "scripted destination closed after frame length"))
         with self.open_environment() as runtime:
             with self.assertRaises(QemuFrameStreamError):
-                runtime.serve_frame(self.port(GHOST), deadline=monotonic() + 4)
+                runtime.observe_frame(self.port(GHOST), deadline=monotonic() + 4)
             self.assertEqual(destination.send.call_count, 2)
             whole_record, remainder = [bytes(args.args[0]) for args in destination.send.call_args_list]
             self.assertEqual(remainder, whole_record[4:])

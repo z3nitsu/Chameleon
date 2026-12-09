@@ -34,6 +34,15 @@ class EthernetDelivery:
 
 
 @dataclass(frozen=True, slots=True)
+class EthernetExchange:
+    """One consumed ingress frame and its completed delivery, when allowed."""
+
+    ingress: EthernetPort
+    ingress_frame: bytes
+    delivery: EthernetDelivery | None
+
+
+@dataclass(frozen=True, slots=True)
 class _PortWorker:
     session: DnsEthernetSession
     active: LockType = field(default_factory=Lock)
@@ -74,6 +83,11 @@ class _QemuEthernetEnvironment:
 
     def serve_frame(self, ingress: EthernetPort, *, deadline: float) -> EthernetDelivery | None:
         """Read one selected ingress and write any eligible egress within one deadline."""
+        exchange = self.observe_frame(ingress, deadline=deadline)
+        return exchange.delivery if exchange is not None else None
+
+    def observe_frame(self, ingress: EthernetPort, *, deadline: float) -> EthernetExchange | None:
+        """Return the consumed frame and outcome, or None at clean ingress EOF."""
         if self._revoked.is_set():
             raise QemuFrameStreamError("The Ethernet environment is closed")
         worker = self._workers.get(ingress) if type(ingress) is EthernetPort else None
@@ -91,12 +105,13 @@ class _QemuEthernetEnvironment:
                 egress, reply = peer.egress, peer
             else:
                 egress, reply = ingress, respond_to_dns_frame(self._policy, ingress, frame)
-            if reply is None:
-                return None
             if self._revoked.is_set():
                 raise QemuFrameStreamError("The Ethernet environment is closed")
+            if reply is None:
+                return EthernetExchange(ingress, frame, None)
             self._workers[egress].session.stream.write_frame(reply.frame, deadline=deadline)
-            return EthernetDelivery(ingress, egress, reply.decision, reply.kind, reply.frame)
+            delivery = EthernetDelivery(ingress, egress, reply.decision, reply.kind, reply.frame)
+            return EthernetExchange(ingress, frame, delivery)
         finally:
             worker.active.release()
 

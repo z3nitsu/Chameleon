@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Verify exact broker frames against the enrolled UDP probe's guest records."""
+
+import unittest
+from dataclasses import replace
+from hashlib import sha256
+from struct import pack
+
+from chameleon.guest_route_enrollment import compile_scoped_guest_routes
+from chameleon.network_attribution import NetworkAttachment, NetworkEnvironmentBindings
+from chameleon.network_environment import validate_network_environment
+from chameleon.network_ethernet import EthernetPort
+from chameleon.network_frames import route_udp_frame
+from chameleon.network_peer_port import EthernetPeerRouter
+from chameleon.scoped_route_probe_console import expected_scoped_route_readiness
+from chameleon.udp_peer_probe import encode_udp_peer_probe_record
+from chameleon.udp_peer_probe_enrollment import (
+    CONTROL_PAYLOAD, CONTROL_PORT, DENIED_PAYLOAD, PROBE_PAYLOAD, RECEIVER_PORT, SENDER_PORT,
+)
+from chameleon.udp_peer_probe_evidence import UdpPeerProbeEvidenceError, verify_udp_peer_probe_evidence
+from chameleon.udp_peer_probe_trace import UdpProbeTraceRecord, encode_udp_peer_probe_trace
+from test_network_dns_port import checksum, udp_pseudo_header, udp_query
+from test_network_peer_port import ROUTER_MACS, with_ttl
+from test_network_policy import FINANCE, GHOST
+from test_udp_peer_probe import (
+    FORWARD, RECEIVER_IP, RECEIVER_MAC, REVERSE_CONTROL, SENDER_IP, SENDER_MAC, compile_probes, document,
+)
+
+
+def binding():
+    settings = document(FORWARD, REVERSE_CONTROL)
+    segments = {"engineering", "finance"}
+    settings["networks"] = [item for item in settings["networks"] if item["id"] in segments]
+    settings["machines"] = [item for item in settings["machines"] if item["id"] in (GHOST, FINANCE, "vault")]
+    for service in settings["services"]:
+        service["frontends"] = [frontend for frontend in service["frontends"] if frontend["network"] in segments]
+    attachments = tuple(NetworkAttachment(machine, network, "adapter-1", f"enrolled-{network}", f"port-{machine}", "generation-1")
+                        for machine, network in ((GHOST, "engineering"), (FINANCE, "finance")))
+    return NetworkEnvironmentBindings("enrolled", validate_network_environment(settings), attachments)
+
+
+def packet(port, source, target, source_port, target_port, payload):
+    frame = udp_query(source=source, target=target, source_mac=port.guest_mac,
+                      dest_mac=port.frontend_mac, port=target_port, question=payload)
+    udp = pack("!H", source_port) + frame[36:40] + b"\0\0" + frame[42:]
+    check = checksum(udp_pseudo_header(frame[26:30], frame[30:34], len(udp)) + udp) or 0xFFFF
+    return frame[:34] + udp[:6] + pack("!H", check) + udp[8:]
+
+
+def transcript(routes, probe):
+    return (b"\xffkernel startup\r\n" + expected_scoped_route_readiness(routes)
+            + encode_udp_peer_probe_record(probe, phase="started") + b"guest status\n"
+            + encode_udp_peer_probe_record(probe, phase="success") + b"poweroff\n")
+
+
+class UdpPeerProbeEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.environment = binding()
+        sender_attachment, receiver_attachment = self.environment.attachments
+        self.sender = EthernetPort(self.environment.instance_id, sender_attachment, bytes.fromhex(SENDER_MAC.replace(":", "")),
+                                   ROUTER_MACS[sender_attachment.network_id])
+        self.receiver = EthernetPort(self.environment.instance_id, receiver_attachment, bytes.fromhex(RECEIVER_MAC.replace(":", "")),
+                                     ROUTER_MACS[receiver_attachment.network_id])
+        self.router = EthernetPeerRouter(self.environment, (self.sender, self.receiver))
+        self.sender_probe, self.receiver_probe = compile_probes(self.environment.plan)
+        sender_routes = compile_scoped_guest_routes(self.environment.plan, GHOST, SENDER_MAC)
+        receiver_routes = compile_scoped_guest_routes(self.environment.plan, FINANCE, RECEIVER_MAC)
+        self.sender_console = transcript(sender_routes, self.sender_probe)
+        self.receiver_console = transcript(receiver_routes, self.receiver_probe)
+        self.records = (
+            self.replay(self.sender, packet(self.sender, SENDER_IP, RECEIVER_IP, SENDER_PORT, RECEIVER_PORT, PROBE_PAYLOAD)),
+            self.replay(self.receiver, packet(self.receiver, RECEIVER_IP, SENDER_IP, RECEIVER_PORT, SENDER_PORT, DENIED_PAYLOAD)),
+            self.replay(self.receiver, packet(self.receiver, RECEIVER_IP, SENDER_IP, RECEIVER_PORT, CONTROL_PORT, CONTROL_PAYLOAD)),
+        )
+        self.trace = encode_udp_peer_probe_trace(self.records)
+
+    def replay(self, port, raw):
+        delivery = self.router.route(port, raw)
+        egress = (delivery.egress, delivery.frame) if delivery is not None else (None, None)
+        return UdpProbeTraceRecord(port, raw, *egress)
+
+    def verify(self, **changes):
+        fields = {
+            "sender": self.sender, "receiver": self.receiver,
+            "sender_console": self.sender_console, "receiver_console": self.receiver_console, "broker_trace": self.trace,
+        }
+        return verify_udp_peer_probe_evidence(self.environment, **(fields | changes))
+
+    def test_positive_replays_two_exact_deliveries_and_one_denial_with_raw_locators(self):
+        evidence = self.verify()
+        self.assertEqual((evidence.environment_sha256, evidence.instance_id), (self.environment.plan.sha256, self.environment.instance_id))
+        self.assertEqual((evidence.sender.role, evidence.sender.probe_sha256), ("sender", self.sender_probe.sha256))
+        self.assertEqual((evidence.receiver.role, evidence.receiver.probe_sha256), ("receiver", self.receiver_probe.sha256))
+        self.assertEqual(evidence.sender.route.console_sha256, sha256(self.sender_console).hexdigest())
+        self.assertEqual(evidence.receiver.route.console_sha256, sha256(self.receiver_console).hexdigest())
+        self.assertEqual(evidence.broker_sha256, sha256(self.trace).hexdigest())
+        self.assertEqual(tuple(item.outcome for item in evidence.exchanges), ("probe-forwarded", "reply-denied", "control-forwarded"))
+        offset = 0
+        for exchange, row, raw in zip(evidence.exchanges, self.trace.splitlines(keepends=True), self.records, strict=True):
+            self.assertEqual((exchange.offset, exchange.length), (offset, len(row)))
+            self.assertEqual(self.trace[exchange.offset:exchange.offset + exchange.length], row)
+            self.assertEqual(exchange.ingress_sha256, sha256(raw.ingress_frame).hexdigest())
+            egress_sha256 = sha256(raw.egress_frame).hexdigest() if raw.egress_frame is not None else None
+            self.assertEqual(exchange.egress_sha256, egress_sha256)
+            offset += len(row)
+        self.assertEqual(offset, len(self.trace))
+
+    def test_rejects_wrong_ingress_or_stale_generation_independent_of_ethernet_bytes(self):
+        first, denied, control = self.records
+        stale = replace(self.sender, attachment=replace(self.sender.attachment, generation="old-generation"))
+        for altered in (replace(first, ingress=self.receiver, egress=self.sender), replace(first, ingress=stale),
+                        replace(first, ingress=replace(self.sender, instance_id="foreign"),
+                                egress=replace(self.receiver, instance_id="foreign"))):
+            with self.subTest(ingress=altered.ingress), self.assertRaises(UdpPeerProbeEvidenceError):
+                self.verify(broker_trace=encode_udp_peer_probe_trace((altered, denied, control)))
+        with self.assertRaises(UdpPeerProbeEvidenceError):
+            self.verify(sender=stale)
+
+    def test_rejects_router_valid_datagrams_with_the_wrong_probe_payload_or_udp_source_port(self):
+        _, denied, control = self.records
+        for source_port, payload in ((SENDER_PORT, b"other payload"), (CONTROL_PORT, PROBE_PAYLOAD)):
+            with self.subTest(source_port=source_port, payload=payload):
+                ingress = packet(self.sender, SENDER_IP, RECEIVER_IP, source_port, RECEIVER_PORT, payload)
+                forwarded = self.replay(self.sender, ingress)
+                self.assertEqual(forwarded.egress, self.receiver)
+                self.assertIsNotNone(forwarded.egress_frame)
+                with self.assertRaises(UdpPeerProbeEvidenceError):
+                    self.verify(broker_trace=encode_udp_peer_probe_trace((forwarded, denied, control)))
+
+    def test_rejects_forged_egress_bytes_wrong_destination_and_false_denial_or_forwarding(self):
+        first, denied, control = self.records
+        false_egress = route_udp_frame(denied.ingress_frame, router_mac=self.sender.frontend_mac, guest_mac=self.sender.guest_mac)
+        wrong_port = replace(self.receiver, attachment=replace(self.receiver.attachment, port_id="different-port"))
+        self.assertIsNotNone(false_egress)
+        self.assertIsNotNone(first.egress_frame)
+        for label, records in (
+            ("valid packet with wrong routed TTL", (replace(first, egress_frame=with_ttl(first.egress_frame, 61)), denied, control)),
+            ("wrong egress port", (replace(first, egress=wrong_port), denied, control)),
+            ("denied packet falsely forwarded", (first, replace(denied, egress=self.sender, egress_frame=false_egress), control)),
+            ("required control falsely denied", (first, denied, replace(control, egress=None, egress_frame=None))),
+            ("expired input is not a policy denial", (first, replace(denied, ingress_frame=with_ttl(denied.ingress_frame, 1)), control)),
+        ):
+            with self.subTest(label=label), self.assertRaises(UdpPeerProbeEvidenceError):
+                self.verify(broker_trace=encode_udp_peer_probe_trace(records))
+
+    def test_rejects_wrong_order_or_noncanonical_broker_trace(self):
+        first, denied, control = self.records
+        for trace in (encode_udp_peer_probe_trace((first, control, denied)), self.trace[:-1], self.trace + b"\n",
+                      self.trace.replace(b'"version":1', b'"version": 1', 1)):
+            with self.subTest(extent=len(trace)), self.assertRaises(UdpPeerProbeEvidenceError):
+                self.verify(broker_trace=trace)
+
+    def test_valid_broker_trace_does_not_override_foreign_or_failed_guest_evidence(self):
+        for consoles in (
+            {"sender_console": self.receiver_console},
+            {"receiver_console": self.receiver_console + b"CHAMELEON_SCOPED_PROBE BOOT_FAILURE network\n"},
+            {"sender_console": self.sender_console[:self.sender_console.index(b"guest status")]},
+        ):
+            with self.subTest(roles=tuple(consoles)), self.assertRaises(UdpPeerProbeEvidenceError):
+                self.verify(**consoles)
+
+
+if __name__ == "__main__":
+    unittest.main()

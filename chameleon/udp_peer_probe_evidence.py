@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Verify the complete guest and broker evidence for one enrolled UDP exchange."""
+
+from dataclasses import dataclass
+from hashlib import sha256
+from typing import Literal
+
+from .guest_route_enrollment import GuestRouteEnrollmentError, compile_scoped_guest_routes
+from .network_attribution import NetworkEnvironmentBindings
+from .network_ethernet import EthernetPort
+from .network_frames import UdpFrame, decode_network_frame, route_udp_frame
+from .network_peer_port import EthernetPeerRouter
+from .udp_peer_probe_console import UdpPeerProbeConsoleError, UdpPeerProbeObservation, verify_udp_peer_probe_console
+from .udp_peer_probe_enrollment import (
+    CONTROL_PAYLOAD, CONTROL_PORT, DENIED_PAYLOAD, PROBE_PAYLOAD, RECEIVER_PORT, SENDER_PORT, UdpPeerProbeEnrollment,
+    UdpPeerProbeEnrollmentError, compile_udp_peer_probe,
+)
+from .udp_peer_probe_trace import UdpPeerProbeTraceError, UdpProbeTraceRecord, decode_udp_peer_probe_trace
+
+
+_Outcome = Literal["probe-forwarded", "reply-denied", "control-forwarded"]
+
+
+class UdpPeerProbeEvidenceError(ValueError):
+    """The captured material could not establish the enrolled UDP exchange."""
+
+
+@dataclass(frozen=True, slots=True)
+class UdpBrokerExchangeEvidence:
+    """Verified disposition and its original broker trace locator."""
+
+    outcome: _Outcome
+    offset: int
+    length: int
+    ingress_sha256: str
+    egress_sha256: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class UdpPeerProbeEvidence:
+    """The guest claims and broker observations for one exact environment."""
+
+    environment_sha256: str
+    instance_id: str
+    sender: UdpPeerProbeObservation
+    receiver: UdpPeerProbeObservation
+    broker_sha256: str
+    exchanges: tuple[UdpBrokerExchangeEvidence, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Expectation:
+    outcome: _Outcome
+    ingress: EthernetPort
+    peer: EthernetPort
+    probe: UdpPeerProbeEnrollment
+    source_port: int
+    destination_port: int
+    payload: bytes
+
+
+def _verify_exchange(router: EthernetPeerRouter, record: UdpProbeTraceRecord, expected: _Expectation) -> None:
+    frame = decode_network_frame(record.ingress_frame)
+    if (
+        record.ingress != expected.ingress or not isinstance(frame, UdpFrame)
+        or (frame.source_mac, frame.destination_mac) != (expected.ingress.guest_mac, expected.ingress.frontend_mac)
+        or (frame.source_address, frame.destination_address) != (expected.probe.local_address, expected.probe.peer_address)
+        or (frame.source_port, frame.destination_port, frame.payload) != (
+            expected.source_port, expected.destination_port, expected.payload,
+        )
+    ):
+        raise UdpPeerProbeEvidenceError("The broker recorded a different ingress, endpoint, or UDP fixture datagram")
+    replay = router.route(record.ingress, record.ingress_frame)
+    if expected.outcome == "reply-denied":
+        if (
+            replay is not None or record.egress is not None or record.egress_frame is not None
+            or route_udp_frame(
+                record.ingress_frame, router_mac=expected.peer.frontend_mac, guest_mac=expected.peer.guest_mac,
+            ) is None
+        ):
+            raise UdpPeerProbeEvidenceError("The denied reply must be a routable datagram refused by the enrolled policy")
+    elif (
+        replay is None or replay.kind != "udp" or replay.egress != expected.peer
+        or (record.egress, record.egress_frame) != (replay.egress, replay.frame)
+    ):
+        raise UdpPeerProbeEvidenceError("The forwarded datagram differs from the enrolled policy egress")
+
+
+def verify_udp_peer_probe_evidence(
+    environment: NetworkEnvironmentBindings, *, sender: EthernetPort, receiver: EthernetPort,
+    sender_console: bytes, receiver_console: bytes, broker_trace: bytes,
+) -> UdpPeerProbeEvidence:
+    """Tie both guest consoles to the recorded, policy-replayed data path.
+
+    The caller verifies the admitted ports, capture origin and guest shutdown.
+    This verifier operates on their retained bytes.
+    """
+    try:
+        router = EthernetPeerRouter(environment, (sender, receiver))
+        sender_id, receiver_id = sender.attachment.machine_id, receiver.attachment.machine_id
+        sender_mac, receiver_mac = sender.guest_mac.hex(":"), receiver.guest_mac.hex(":")
+        sender_probe, receiver_probe = compile_udp_peer_probe(
+            environment.plan, sender=sender_id, receiver=receiver_id, sender_mac=sender_mac, receiver_mac=receiver_mac,
+        )
+        sender_routes = compile_scoped_guest_routes(environment.plan, sender_id, sender_mac)
+        receiver_routes = compile_scoped_guest_routes(environment.plan, receiver_id, receiver_mac)
+        sent = verify_udp_peer_probe_console(sender_console, routes=sender_routes, probe=sender_probe)
+        received = verify_udp_peer_probe_console(receiver_console, routes=receiver_routes, probe=receiver_probe)
+        records = decode_udp_peer_probe_trace(broker_trace)
+    except (GuestRouteEnrollmentError, UdpPeerProbeEnrollmentError, UdpPeerProbeConsoleError, UdpPeerProbeTraceError) as exc:
+        raise UdpPeerProbeEvidenceError(str(exc)) from exc
+    except ValueError as exc:
+        raise UdpPeerProbeEvidenceError("The UDP probe requires its complete enrolled Ethernet inventory") from exc
+
+    expected = (
+        _Expectation("probe-forwarded", sender, receiver, sender_probe, SENDER_PORT, RECEIVER_PORT, PROBE_PAYLOAD),
+        _Expectation("reply-denied", receiver, sender, receiver_probe, RECEIVER_PORT, SENDER_PORT, DENIED_PAYLOAD),
+        _Expectation("control-forwarded", receiver, sender, receiver_probe, RECEIVER_PORT, CONTROL_PORT, CONTROL_PAYLOAD),
+    )
+    exchanges = []
+    offset = 0
+    for record, case, line in zip(records, expected, broker_trace.splitlines(keepends=True), strict=True):
+        _verify_exchange(router, record, case)
+        exchanges.append(UdpBrokerExchangeEvidence(
+            case.outcome, offset, len(line), sha256(record.ingress_frame).hexdigest(),
+            sha256(record.egress_frame).hexdigest() if record.egress_frame is not None else None,
+        ))
+        offset += len(line)
+    return UdpPeerProbeEvidence(environment.plan.sha256, environment.instance_id, sent, received,
+                                sha256(broker_trace).hexdigest(), tuple(exchanges))
