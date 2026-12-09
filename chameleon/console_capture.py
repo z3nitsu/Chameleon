@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read a bounded prefix of an enrolled output-only console log after shutdown."""
+"""Check an enrolled output-only console log and retain bounded bytes after shutdown."""
 
 import os
 import stat
 import sys
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+from . import boot_artifacts, virtlogd
 
 
 DEFAULT_CONSOLE_BYTES = 64 * 1024
@@ -109,3 +112,81 @@ def read_console_log(
 
     end = CaptureEnd.OVERFLOW if initial.size > max_bytes else CaptureEnd.EOF
     return ConsoleCaptureResult(data, end, initial.size, initial.identity)
+
+
+def _console_directory(
+    path: PurePosixPath, directory_identity: LogIdentity, owner_uid: int, flags: int, stack: ExitStack
+) -> list[boot_artifacts._Directory]:
+    chain = boot_artifacts._directory_chain(str(path.parent), owner_uid, flags, stack)
+    parent = chain[-1].initial
+    if LogIdentity(parent.st_dev, parent.st_ino) != directory_identity:
+        raise ConsoleCaptureError("The console directory differs from the verified boot directory")
+    return chain
+
+
+def _empty_console_state(info: os.stat_result, expected_identity: LogIdentity, owner_uid: int) -> _FileState:
+    state = _FileState.from_stat(info)
+    if state.identity != expected_identity:
+        raise ConsoleCaptureError("The console log differs from its enrolled identity")
+    if info.st_uid != owner_uid or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ConsoleCaptureError("The console log must have its enrolled owner and mode 0600")
+    if state.size != 0:
+        raise ConsoleCaptureError("The enrolled console log must be empty")
+    return state
+
+
+def _check_rollovers(name: str, parent_fd: int) -> None:
+    # Libvirt 12.0.0 indexes the reviewed backup names from zero.
+    for index in range(virtlogd._BACKUPS):
+        try:
+            boot_artifacts._entry_stat(f"{name}.{index}", parent_fd)
+        except FileNotFoundError:
+            continue
+        raise ConsoleCaptureError("A prior console rollover exists for the reviewed virtlogd profile")
+
+
+def verify_empty_console(
+    path: Path, *, expected_identity: LogIdentity, directory_identity: LogIdentity, owner_uid: int
+) -> None:
+    """Check an existing paused-admission sink in the verified boot directory."""
+    if not isinstance(path, Path) or not boot_artifacts._canonical_path(path.as_posix()):
+        raise ConsoleCaptureError("The enrolled console requires a canonical absolute Linux path")
+    canonical_path = PurePosixPath(path.as_posix())
+    if canonical_path.parent == PurePosixPath("/"):
+        raise ConsoleCaptureError("The enrolled console requires a canonical absolute Linux path")
+    if (
+        not isinstance(expected_identity, LogIdentity) or not isinstance(directory_identity, LogIdentity)
+        or expected_identity.device != directory_identity.device or not boot_artifacts._valid_uid(owner_uid)
+    ):
+        raise ConsoleCaptureError(
+            "The console requires enrolled identities on the boot directory filesystem and a numeric owner"
+        )
+    try:
+        directory_flags, file_flags = boot_artifacts._linux_flags()
+        with ExitStack() as stack:
+            chain = _console_directory(canonical_path, directory_identity, owner_uid, directory_flags, stack)
+            parent_fd = chain[-1].fd
+            name = canonical_path.name
+            initial = _empty_console_state(
+                boot_artifacts._entry_stat(name, parent_fd), expected_identity, owner_uid
+            )
+            _check_rollovers(name, parent_fd)
+            descriptor = os.open(name, file_flags, dir_fd=parent_fd)
+            stack.callback(os.close, descriptor)
+            if _empty_console_state(os.fstat(descriptor), expected_identity, owner_uid) != initial:
+                raise ConsoleCaptureError("The empty console log changed while being opened")
+            if os.read(descriptor, 1):
+                raise ConsoleCaptureError("The enrolled console log must be empty")
+            _check_rollovers(name, parent_fd)
+            if (
+                _empty_console_state(os.fstat(descriptor), expected_identity, owner_uid) != initial
+                or _empty_console_state(
+                    boot_artifacts._entry_stat(name, parent_fd), expected_identity, owner_uid
+                ) != initial
+            ):
+                raise ConsoleCaptureError("The console log changed during admission inspection")
+            boot_artifacts._check_chain(chain)
+    except boot_artifacts.BootArtifactError as exc:
+        raise ConsoleCaptureError(str(exc)) from exc
+    except OSError as exc:
+        raise ConsoleCaptureError("The enrolled empty console could not be safely inspected") from exc

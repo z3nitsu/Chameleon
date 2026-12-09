@@ -156,14 +156,14 @@ def _check_directory(info: os.stat_result, *, owner_uid: int, private: bool) -> 
             raise BootArtifactError("Boot artifact path has a writable or untrusted ancestor directory")
 
 
-def _directory_chain(policy: BootArtifactsPolicy, flags: int, stack: ExitStack) -> list[_Directory]:
-    names = PurePosixPath(policy.directory).parts
+def _directory_chain(directory: str, owner_uid: int, flags: int, stack: ExitStack) -> list[_Directory]:
+    names = PurePosixPath(directory).parts
     chain = []
     parent_fd = None
     for index, name in enumerate(names):
         private = index == len(names) - 1
         initial = _entry_stat(name, parent_fd)
-        _check_directory(initial, owner_uid=policy.directory_owner_uid, private=private)
+        _check_directory(initial, owner_uid=owner_uid, private=private)
         fd = os.open(name, flags, dir_fd=parent_fd)
         stack.callback(os.close, fd)
         if _state(os.fstat(fd), exact=private) != _state(initial, exact=private):
@@ -219,7 +219,7 @@ def inspect_boot_artifacts(policy: BootArtifactsPolicy) -> BootArtifactsReceipt:
     directory_flags, file_flags = _linux_flags()
     try:
         with ExitStack() as stack:
-            chain = _directory_chain(policy, directory_flags, stack)
+            chain = _directory_chain(policy.directory, policy.directory_owner_uid, directory_flags, stack)
             parent = chain[-1]
             pins = (policy.kernel, policy.initrd)
             names = tuple(PurePosixPath(pin.path).name for pin in pins)

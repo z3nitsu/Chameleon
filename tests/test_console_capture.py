@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import os
+import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from chameleon import console_capture
-from chameleon.console_capture import CaptureEnd, ConsoleCaptureError, LogIdentity, read_console_log
+from chameleon.console_capture import CaptureEnd, ConsoleCaptureError, LogIdentity, read_console_log, verify_empty_console
 
 
 class ConsoleLogTests(unittest.TestCase):
@@ -132,3 +134,136 @@ class ConsoleLogAdmissionTests(unittest.TestCase):
                 with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "byte limit"):
                     read_console_log(Path("unopened"), expected_identity=LogIdentity(0, 1), max_bytes=limit)
             open_fd.assert_not_called()
+
+
+class EmptyConsoleAdmissionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.path = Path("/lab/console.log")
+        self.by_name = {(None, "/"): 10, (10, "lab"): 11, (11, "console.log"): 12}
+        self.by_fd = {
+            10: self.info(10, owner=0, mode=stat.S_IFDIR | 0o755),
+            11: self.info(11, mode=stat.S_IFDIR | 0o700),
+            12: self.info(12, mode=stat.S_IFREG | 0o600),
+        }
+        self.fake_os = SimpleNamespace(
+            open=Mock(side_effect=lambda name, flags, *, dir_fd: self.by_name[dir_fd, name]),
+            close=Mock(), fstat=Mock(side_effect=self.by_fd.__getitem__),
+            stat=Mock(side_effect=self.lookup), read=Mock(return_value=b""),
+        )
+        self.enterContext(patch.object(console_capture, "os", self.fake_os))
+        self.enterContext(patch.object(console_capture.boot_artifacts, "os", self.fake_os))
+        self.enterContext(patch.object(console_capture.boot_artifacts, "_linux_flags", return_value=(111, 222)))
+
+    @staticmethod
+    def info(inode: int, *, mode: int, owner: int = 1000):
+        return SimpleNamespace(
+            st_dev=7, st_ino=inode, st_uid=owner, st_gid=owner, st_mode=mode,
+            st_nlink=1, st_size=0, st_ctime_ns=100, st_mtime_ns=90,
+        )
+
+    def lookup(self, name, *, dir_fd, follow_symlinks):
+        self.assertFalse(follow_symlinks)
+        if (dir_fd, name) not in self.by_name:
+            raise FileNotFoundError
+        return self.by_fd[self.by_name[dir_fd, name]]
+
+    def verify(self, **overrides) -> None:
+        verify_empty_console(self.path, **({
+            "expected_identity": LogIdentity(7, 12), "directory_identity": LogIdentity(7, 11), "owner_uid": 1000,
+        } | overrides))
+
+    def test_empty_log_uses_anchored_open_and_one_bounded_byte_read(self) -> None:
+        self.verify()
+        self.fake_os.open.assert_called_with("console.log", 222, dir_fd=11)
+        self.fake_os.read.assert_called_once_with(12, 1)
+        names = [entry.args[0] for entry in self.fake_os.stat.call_args_list]
+        self.assertEqual(
+            [name for name in names if name.startswith("console.log.")],
+            ["console.log.0", "console.log.1", "console.log.2"] * 2,
+        )
+        self.assertEqual([entry.args[0] for entry in self.fake_os.close.call_args_list], [12, 11, 10])
+
+    def test_verified_directory_identity_and_owner_must_still_match(self) -> None:
+        with self.assertRaisesRegex(ConsoleCaptureError, "differs from the verified boot directory"):
+            self.verify(directory_identity=LogIdentity(7, 99))
+        self.by_fd[11].st_uid = 1001
+        with self.assertRaisesRegex(ConsoleCaptureError, "enrolled owner"):
+            self.verify()
+        self.assertNotIn("console.log", [entry.args[0] for entry in self.fake_os.open.call_args_list])
+
+    def test_console_owner_mode_identity_and_size_must_match(self) -> None:
+        cases = (
+            ("st_uid", 1001, "enrolled owner"),
+            ("st_mode", stat.S_IFREG | 0o640, "0600"),
+            ("st_mode", stat.S_IFLNK | 0o777, "regular file"),
+            ("st_nlink", 2, "hard link"),
+            ("st_ino", 20, "enrolled identity"),
+            ("st_size", 1, "must be empty"),
+        )
+        for attribute, value, reason in cases:
+            with self.subTest(attribute=attribute, value=value), self.assertRaisesRegex(ConsoleCaptureError, reason):
+                self.by_fd[12] = self.info(12, mode=stat.S_IFREG | 0o600)
+                setattr(self.by_fd[12], attribute, value)
+                self.verify()
+        self.fake_os.read.assert_not_called()
+
+    def test_any_reviewed_rollover_entry_including_symlink_is_refused(self) -> None:
+        self.by_fd[13] = self.info(13, mode=stat.S_IFLNK | 0o777)
+        for number in range(3):
+            name = (11, f"console.log.{number}")
+            self.by_name[name] = 13
+            with self.subTest(number=number), self.assertRaisesRegex(ConsoleCaptureError, "prior console rollover"):
+                self.verify()
+            del self.by_name[name]
+        self.fake_os.read.assert_not_called()
+        self.by_name[(11, "console.log.3")] = 13
+        self.verify()
+
+    def test_appearing_rollover_or_replaced_inode_during_inspection_is_refused(self) -> None:
+        self.by_fd[13] = self.info(13, mode=stat.S_IFREG | 0o600)
+
+        def replace_on_read(name):
+            def read(fd, size):
+                self.by_name[(11, name)] = 13
+                return b""
+            return read
+
+        self.fake_os.read.side_effect = replace_on_read("console.log.2")
+        with self.assertRaisesRegex(ConsoleCaptureError, "prior console rollover"):
+            self.verify()
+        del self.by_name[(11, "console.log.2")]
+        self.fake_os.read.side_effect = replace_on_read("console.log")
+        with self.assertRaisesRegex(ConsoleCaptureError, "enrolled identity"):
+            self.verify()
+
+    def test_unknown_rollover_state_fails_closed(self) -> None:
+        def inaccessible(name, *, dir_fd, follow_symlinks):
+            if name == "console.log.0":
+                raise PermissionError
+            return self.lookup(name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+        self.fake_os.stat.side_effect = inaccessible
+        with self.assertRaisesRegex(ConsoleCaptureError, "safely inspected"):
+            self.verify()
+
+
+@unittest.skipUnless(sys.platform == "linux", "Native empty-console admission requires Linux")
+class NativeEmptyConsoleAdmissionTests(unittest.TestCase):
+    def test_existing_empty_file_and_real_dangling_rollover(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            path = directory / "console.log"
+            path.write_bytes(b"")
+            path.chmod(0o600)
+            log = path.lstat()
+            parent = directory.lstat()
+            arguments = {
+                "expected_identity": LogIdentity(log.st_dev, log.st_ino),
+                "directory_identity": LogIdentity(parent.st_dev, parent.st_ino),
+                "owner_uid": log.st_uid,
+            }
+            verify_empty_console(path, **arguments)
+            self.assertEqual(path.read_bytes(), b"")
+            path.with_name("console.log.0").symlink_to("missing")
+            with self.assertRaisesRegex(ConsoleCaptureError, "prior console rollover"):
+                verify_empty_console(path, **arguments)

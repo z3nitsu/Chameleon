@@ -39,6 +39,8 @@ The concrete libvirt path must verify snapshot identity, full restore metadata, 
 
 The Blackout preflight can inspect an operator-enrolled offline QCOW2 disk and separately compare an already-paused domain with its pinned inactive definition. Both return structural receipts. A manual host confinement gate qualified the interface probe and the reviewed Blackout smoke fixture on the dedicated VM. The controller backend still needs to bind this host gate to the execution lifecycle. [Ubuntu probe results](experiments/ubuntu-blackout-qualification.md) · [Blackout smoke results](experiments/ubuntu-blackout-smoke.md)
 
+The read-only paused smoke admission check takes the controller's run ID and a prepared enrollment. It brackets QEMU runtime inspection with matching paused libvirt state, the original current snapshot, and both XML definitions. The boot artifacts and virtlogd profile must still match preparation. The console must be the same enrolled private, empty file with no rollover backups. The caller holds the lab lease and owns the transition from these observations to execution.
+
 ## Worlds and fixtures
 
 A versioned schema validates supported keys, types, sizes, timeout ranges, and combinations. Start with strict JSON input and reject duplicate keys. Add YAML after choosing a safe parser that enforces the same duplicate-key and input limits. Hash the canonical resolved document, including defaults and schema version, and preserve the submitted document when supplied. The resolved plan must always prohibit external connectivity and require baseline restoration.
