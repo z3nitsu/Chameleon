@@ -1,0 +1,271 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Read the enrolled Blackout journals at stable qualification barriers.
+
+The caller owns the qualification session and excludes other lab users. These
+observations establish durable intent only. Provider state, process ownership,
+the current host boot, and evidence bytes are checked independently by the caller.
+"""
+
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+from time import monotonic
+
+from chameleon import boot_artifacts
+from chameleon.console_capture import LogIdentity
+from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome, Phase, RecoveryRequired, RunSpec
+from chameleon.smoke_cli import _CONTROLLER_DB, _MUTATION_DB, _domain_registry_name, _entry_if_present, _private_database
+from chameleon.smoke_control import SmokeLab
+from chameleon.smoke_journal import (
+    Mutation, ProcessGeneration, SmokeRunIdentity, _acknowledged_operations, _digest, _host_boot_id, _run,
+)
+
+
+_STARTUP = (Mutation.RESTORE, Mutation.DEFINE_SMOKE, Mutation.START_PAUSED, Mutation.RESUME)
+_RESET = (Mutation.DEFINE_BLANK, Mutation.RESET)
+_EXECUTION_PHASES = (
+    Phase.VALIDATE, Phase.VERIFY_IDLE, Phase.RESTORE, Phase.APPLY_WORLD,
+    Phase.PREPARE_COLLECTION, Phase.VERIFY_LIVE, Phase.EXECUTE,
+)
+_RECOVERY_PHASES = (
+    Phase.RECOVER, Phase.STOP, Phase.FINALIZE, Phase.RESET, Phase.VERIFY_IDLE, Phase.FINISH, Phase.PUBLISH,
+)
+_MAX_DB_BYTES = 32 * 1024 * 1024
+_MAX_PHASES = len(_EXECUTION_PHASES) + len(_RECOVERY_PHASES)
+_UINT = re.compile(r"0|[1-9][0-9]{0,19}")
+
+
+class BlackoutJournalError(ValueError):
+    """The existing journals cannot substantiate the required qualification step."""
+
+
+@dataclass(frozen=True, slots=True)
+class BlackoutResumeFacts:
+    run_id: str
+    state_identity: LogIdentity
+    lab_binding_sha256: str
+    host_boot_id: str
+    started_utc: str
+    identity: SmokeRunIdentity
+
+
+@contextmanager
+def _protected_files(directory: Path, names: tuple[str, ...], *, state_root: bool = False):
+    if not boot_artifacts._canonical_path(str(directory)):
+        raise BlackoutJournalError("Qualification requires canonical private journal paths")
+    directory_flags, file_flags = boot_artifacts._linux_flags()
+    owner = os.geteuid()
+    with ExitStack() as stack:
+        chain = boot_artifacts._directory_chain(str(directory), owner, directory_flags, stack)
+        anchor = chain[-1]
+        if state_root and stat.S_IMODE(anchor.initial.st_mode) != 0o700:
+            raise BlackoutJournalError("Qualification state must be operator-owned mode 0700")
+        identity = LogIdentity(anchor.initial.st_dev, anchor.initial.st_ino)
+        proc_path = Path("/proc/self/fd") / str(anchor.fd)
+        if boot_artifacts._identity(proc_path.stat()) != boot_artifacts._identity(anchor.initial):
+            raise BlackoutJournalError("The anchored journal directory is unavailable")
+
+        def inspect(name):
+            info = _entry_if_present(name, anchor.fd)
+            if info is None or not _private_database(info, identity.device, owner) or not 0 < info.st_size <= _MAX_DB_BYTES:
+                raise BlackoutJournalError("A qualification database is missing or outside its private file bounds")
+            if any(_entry_if_present(name + suffix, anchor.fd) is not None for suffix in ("-journal", "-wal", "-shm")):
+                raise BlackoutJournalError("Qualification requires settled SQLite files without sidecars")
+            return boot_artifacts._state(info, exact=True)
+
+        saved = {name: inspect(name) for name in names}
+        for name in names:
+            descriptor = os.open(name, file_flags, dir_fd=anchor.fd)
+            stack.callback(os.close, descriptor)
+            if boot_artifacts._state(os.fstat(descriptor), exact=True) != saved[name]:
+                raise BlackoutJournalError("A qualification database changed while opening")
+        yield proc_path, identity
+        if any(inspect(name) != saved[name] for name in names):
+            raise BlackoutJournalError("A qualification database changed during the observation")
+        # File attributes are checked above. The state directory may contain other
+        # operator-managed entries, so bracket path and metadata without dir mtime.
+        boot_artifacts._check_chain([*chain[:-1], replace(anchor, private=False)])
+
+
+@contextmanager
+def _read_database(path: Path):
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0.05)) as db:
+        db.row_factory = sqlite3.Row
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 128 * 1024)
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        deadline = monotonic() + 1
+        db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
+        db.execute("BEGIN")
+        if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+            raise BlackoutJournalError("Qualification requires ordinary SQLite rollback journaling")
+        yield db
+
+
+@contextmanager
+def _journals(state: Path, lab: SmokeLab):
+    if type(lab) is not SmokeLab:
+        raise BlackoutJournalError("Qualification requires an enrolled Blackout lab")
+    try:
+        registry_name = _domain_registry_name(lab.binding)
+        with ExitStack() as stack:
+            files, identity = stack.enter_context(_protected_files(state, (_CONTROLLER_DB, _MUTATION_DB), state_root=True))
+            registry_files, _ = stack.enter_context(_protected_files(Path(lab.binding.disk_path).parent, (registry_name,)))
+            registry = stack.enter_context(_read_database(registry_files / registry_name))
+            controller = stack.enter_context(_read_database(files / _CONTROLLER_DB))
+            mutations = stack.enter_context(_read_database(files / _MUTATION_DB))
+            expected = (1, lab.sha256, str(state), str(identity.device), str(identity.inode))
+            registration = _rows(registry, """SELECT singleton,deployment_sha256,state_path,state_device,state_inode
+                                              FROM state_registration LIMIT 2""")
+            if registration != (expected,):
+                raise BlackoutJournalError("Qualification requires the already-registered state root")
+            if (
+                _rows(controller, "SELECT singleton,lab_id,lab_binding_sha256 FROM lab LIMIT 2") != ((1, lab.lab_id, lab.sha256),)
+                or _rows(mutations, "SELECT singleton,sha256 FROM deployment LIMIT 2") != ((1, lab.sha256),)
+            ):
+                raise BlackoutJournalError("The durable journals belong to another Blackout deployment")
+            yield controller, mutations, identity
+    except BlackoutJournalError:
+        raise
+    except (OSError, sqlite3.Error, ValueError, TypeError, RecoveryRequired, boot_artifacts.BootArtifactError) as exc:
+        raise BlackoutJournalError("Could not inspect the existing private Blackout journals") from exc
+
+
+def _rows(db: sqlite3.Connection, query: str, *values) -> tuple[tuple, ...]:
+    return tuple(tuple(row) for row in db.execute(query, values))
+
+
+def _pending_runs(db: sqlite3.Connection) -> tuple[sqlite3.Row, ...]:
+    return tuple(db.execute("SELECT * FROM runs WHERE pending IS NOT 0 OR publication_pending IS NOT 0 LIMIT 2"))
+
+
+def _pending_mutations(db: sqlite3.Connection) -> tuple[tuple, ...]:
+    return _rows(db, "SELECT run_id,operation FROM mutations WHERE acknowledged_utc IS NULL LIMIT 2")
+
+
+def _phases(db: sqlite3.Connection, run_id: str) -> tuple[Phase, ...]:
+    events = _rows(db, "SELECT phase,error FROM events WHERE run_id = ? ORDER BY sequence LIMIT ?", run_id, _MAX_PHASES + 1)
+    if len(events) > _MAX_PHASES or any(error is not None for _, error in events):
+        raise BlackoutJournalError("Qualification requires a bounded lifecycle without failed phases")
+    return tuple(Phase(phase) for phase, _ in events)
+
+
+def _require_spec(row: sqlite3.Row, spec: RunSpec) -> None:
+    if type(spec) is not RunSpec or (
+        row["fixture_id"], row["fixture_sha256"], row["world_sha256"], row["timeout_seconds"],
+    ) != (spec.fixture_id, spec.fixture_sha256, spec.world_sha256, spec.timeout_seconds):
+        raise BlackoutJournalError("Qualification requires the original exact run specification")
+
+
+def _utc(value: str) -> datetime:
+    if type(value) is not str or not 1 <= len(value) <= 40:
+        raise BlackoutJournalError("Qualification requires bounded UTC journal timestamps")
+    parsed = datetime.fromisoformat(value)
+    if parsed.utcoffset() != timedelta(0):
+        raise BlackoutJournalError("Qualification requires UTC journal timestamps")
+    return parsed
+
+
+def _uint(value: str) -> int:
+    if type(value) is not str or _UINT.fullmatch(value) is None or int(value) >= 2**64:
+        raise BlackoutJournalError("Qualification requires bounded journaled file and generation identities")
+    return int(value)
+
+
+def _run_identity(db: sqlite3.Connection, run_id: str, host_boot_id: str) -> SmokeRunIdentity:
+    boot = _rows(db, "SELECT boot_id FROM simulator_host_boots WHERE run_id = ? LIMIT 2", run_id)
+    if boot != ((_host_boot_id(host_boot_id),),):
+        raise BlackoutJournalError("The journal does not bind the run to the observed host boot")
+    rows = _rows(db, """SELECT output_device,output_inode,directory_device,directory_inode,
+                         definition_sha256,active_id,pid,start_ticks FROM enrollments WHERE run_id = ? LIMIT 2""", run_id)
+    if len(rows) != 1:
+        raise BlackoutJournalError("The acknowledged resume has no exact process and console enrollment")
+    output_dev, output_ino, dir_dev, dir_ino, definition, active, pid, ticks = rows[0]
+    output = LogIdentity(_uint(output_dev), _uint(output_ino))
+    directory = LogIdentity(_uint(dir_dev), _uint(dir_ino))
+    if output.device != directory.device or output == directory:
+        raise BlackoutJournalError("The enrolled console and directory identities conflict")
+    return SmokeRunIdentity(output, directory, _digest(definition), ProcessGeneration(active, pid, _uint(ticks)))
+
+
+def verify_idle_journals(state: Path, *, lab: SmokeLab) -> LogIdentity:
+    """Return the registered state root identity with no pending run or RPC."""
+    with _journals(state, lab) as (controller, mutations, identity):
+        if _pending_runs(controller) or _pending_mutations(mutations):
+            raise BlackoutJournalError("Qualification requires a lab with no pending run or provider operation")
+        return identity
+
+
+def observe_acknowledged_resume(
+    state: Path, *, lab: SmokeLab, spec: RunSpec, host_boot_id: str,
+) -> BlackoutResumeFacts | None:
+    """Read the one resumed pending run, with no terminal result or cleanup yet."""
+    with _journals(state, lab) as (controller, mutations, state_identity):
+        pending = _pending_runs(controller)
+        intent = _pending_mutations(mutations)
+        if not pending and not intent:
+            return None
+        if len(pending) != 1:
+            raise BlackoutJournalError("Qualification requires one pending controller allocation")
+        run, = pending
+        run_id = _run(run["run_id"])
+        _require_spec(run, spec)
+        _utc(run["start_utc"])
+        if (
+            (run["end_utc"], run["outcome"], run["exit_code"]) != (None, None, None)
+            or (run["pending"], run["cleanup"], run["evidence"]) != (1, CleanupStatus.NOT_REQUIRED, EvidenceStatus.UNAVAILABLE)
+        ):
+            raise BlackoutJournalError("The pending run no longer has an in-progress allocation")
+        phases = _phases(controller, run_id)
+        operations = _acknowledged_operations(mutations, run_id)
+        if phases != _EXECUTION_PHASES[:len(phases)] or operations != _STARTUP[:len(operations)]:
+            raise BlackoutJournalError("The pending run has an unexpected lifecycle or startup order")
+        if intent and (len(operations) == len(_STARTUP) or intent != ((run_id, _STARTUP[len(operations)]),)):
+            raise BlackoutJournalError("Another or unexpected provider operation remains unacknowledged")
+        if operations != _STARTUP:
+            return None
+        if phases != _EXECUTION_PHASES or (
+            run["reset_required"], run["collection_attempted"], run["publication_pending"],
+        ) != (1, 1, 1):
+            raise BlackoutJournalError("Acknowledged resume is missing its pending execution state")
+        identity = _run_identity(mutations, run_id, host_boot_id)
+        return BlackoutResumeFacts(run_id, state_identity, lab.sha256, host_boot_id, run["start_utc"], identity)
+
+
+def verify_recovered_journals(state: Path, *, lab: SmokeLab, spec: RunSpec, resume: BlackoutResumeFacts) -> bool:
+    """Verify this interruption reached terminal recovery, and return STOP acknowledgement."""
+    if type(resume) is not BlackoutResumeFacts:
+        raise BlackoutJournalError("Recovery qualification requires the original resume receipt")
+    with _journals(state, lab) as (controller, mutations, state_identity):
+        if (state_identity, lab.sha256) != (resume.state_identity, resume.lab_binding_sha256):
+            raise BlackoutJournalError("Recovery differs from the registered resume deployment")
+        if _pending_runs(controller) or _pending_mutations(mutations):
+            raise BlackoutJournalError("Recovery left pending controller or provider operations")
+        run_id = _run(resume.run_id)
+        runs = tuple(controller.execute("SELECT * FROM runs WHERE run_id = ? LIMIT 2", (run_id,)))
+        if len(runs) != 1:
+            raise BlackoutJournalError("Recovery cannot find the original run allocation")
+        run, = runs
+        _require_spec(run, spec)
+        if (
+            run["start_utc"] != resume.started_utc or _utc(run["end_utc"]) < _utc(resume.started_utc)
+            or (run["outcome"], run["cleanup"], run["exit_code"]) != (Outcome.INTERRUPTED, CleanupStatus.VERIFIED, None)
+            or run["evidence"] not in (EvidenceStatus.UNAVAILABLE, EvidenceStatus.PARTIAL)
+            or (run["reset_required"], run["collection_attempted"], run["pending"], run["publication_pending"]) != (1, 1, 0, 0)
+        ):
+            raise BlackoutJournalError("Recovery did not finish the original run as a verified interruption")
+        if _run_identity(mutations, run_id, resume.host_boot_id) != resume.identity:
+            raise BlackoutJournalError("Recovery changed the original process or console enrollment")
+        if _phases(controller, run_id) != _EXECUTION_PHASES + _RECOVERY_PHASES:
+            raise BlackoutJournalError("Recovery did not follow the required lifecycle")
+        operations = _acknowledged_operations(mutations, run_id)
+        if operations == _STARTUP + _RESET:
+            return False
+        if operations == _STARTUP + (Mutation.STOP,) + _RESET:
+            return True
+        raise BlackoutJournalError("Recovery did not acknowledge the expected provider cleanup operations")
