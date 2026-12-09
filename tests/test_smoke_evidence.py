@@ -120,6 +120,16 @@ class SmokeEvidenceTests(unittest.TestCase):
         self.assertEqual((self.root / RUN / "artifact-smoke-trace.raw").read_bytes(), trace())
         self.assertEqual(reopened.publish(self.terminal()).manifest, bundle.manifest)
 
+    def test_failed_staging_verification_leaves_no_published_bundle(self) -> None:
+        self.store.reserve(RUN, **self.args)
+        self.store.stage_capture(RUN, capture(console()))
+        with patch.object(EvidenceBundle, "verify", side_effect=EvidenceError("staged verification failed")):
+            with self.assertRaisesRegex(EvidenceError, "staged verification failed"):
+                self.store.publish(self.terminal())
+        self.assertFalse((self.root / RUN).exists())
+        self.assertTrue(self.store.has_capture(RUN))
+        self.assertEqual(len(self.store.publish(self.terminal()).verify()), 8)
+
     def test_outcome_conflicts_leave_raw_capture_without_a_completed_bundle(self) -> None:
         self.store.reserve(RUN, **self.args)
         raw = console(wrapper_exit=1)

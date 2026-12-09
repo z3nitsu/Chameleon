@@ -456,6 +456,7 @@ class SmokeEvidenceStore:
                 coverage=[scope.to_dict() for scope in assessment.observation.coverage],
                 limitations=list(assessment.observation.limitations),
             )
+            self._verify_existing(EvidenceBundle.open(staging, record.run_id), metadata, assessment, staged, record)
             check()
             if not _present(self._root / record.run_id):
                 os.rename(staging / record.run_id, self._root / record.run_id)
