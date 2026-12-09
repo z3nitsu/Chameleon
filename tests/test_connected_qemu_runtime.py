@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from collections import deque
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from hashlib import sha256
+import os
+import sys
+from threading import get_native_id
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -17,6 +21,17 @@ from test_qemu_runtime import BINDING, DOMAIN, INITRD, KERNEL, LABEL, PID, POLIC
 _PID_DIR = str(PID)
 _PID_ENTRY = f"{DOMAIN}.pid"
 _FD_NAME = str(_TAP_FD)
+_WORKER = 904
+_TASK_NAMES = (_PID_DIR, str(_WORKER))
+
+
+def _task_stat(tid, start):
+    return proc_stat(start).replace(f"{PID} (".encode(), f"{tid} (".encode(), 1)
+
+
+def _task_status(tid):
+    status = proc_status().replace(f"Pid:\t{PID}\n".encode(), f"Pid:\t{tid}\n".encode(), 1)
+    return status + b"CapPrm:\t0000000000000000\nThreads:\t2\n"
 
 
 class ConnectedQemuRuntimeTests(unittest.TestCase):
@@ -27,15 +42,18 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
         self.defaults = {
             (_PID_DIR, "stat"): proc_stat(),
             (_PID_DIR, "cmdline"): self.argv,
-            (_PID_DIR, "status"): proc_status(),
-            ("attr", "current"): LABEL,
             ("fdinfo", _FD_NAME): _FDINFO,
         }
+        for tid, start in ((PID, 8413), (_WORKER, 8418)):
+            self.defaults[(f"task/{tid}", "stat")] = _task_stat(tid, start)
+            self.defaults[(f"task/{tid}", "status")] = _task_status(tid)
+            self.defaults[(f"task/{tid}/attr/apparmor", "current")] = LABEL
 
-    def inspect(self, *, reads=None, pids=None, procfs_error=None, **overrides):
+    def inspect(self, *, reads=None, pids=None, procfs_error=None, task_names=None, **overrides):
         self.calls.clear()
         supplied = {path: deque(values) for path, values in (reads or {}).items()}
         pid_records = deque(pids or ((PID, 100), (PID, 100)))
+        scans = deque((_TASK_NAMES,) * 4 if task_names is None else task_names)
 
         def directory(_stack, name, parent=None, *, trusted_owners=None):
             self.calls.append(("trusted-directory", name, parent, trusted_owners))
@@ -43,7 +61,16 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
 
         def proc_directory(_stack, name, *, parent=None):
             self.calls.append(("proc-directory", name, parent))
+            if parent == "task" or name in {"attr", "apparmor"}:
+                return f"{parent}/{name}"
             return name
+
+        def scandir(directory):
+            self.calls.append(("scandir", directory))
+            names = scans.popleft()
+            if isinstance(names, OSError):
+                raise names
+            return nullcontext(SimpleNamespace(name=name) for name in names)
 
         def require_procfs(proc):
             self.calls.append(("procfs", proc))
@@ -76,13 +103,14 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
             stack.enter_context(patch.object(runtime, "_require_procfs", side_effect=require_procfs))
             stack.enter_context(patch.object(qemu_runtime, "_read_entry", side_effect=read_pid_file))
             stack.enter_context(patch.object(runtime, "_read_proc", side_effect=read_proc))
+            stack.enter_context(patch.object(runtime.os, "scandir", side_effect=scandir))
             return runtime.inspect_connected_qemu_runtime(**inputs)
 
     def fd_reads(self):
         return [call for call in self.calls if call[:2] == ("proc-read", "fdinfo")]
 
     def test_observes_the_same_process_generation_and_only_the_enrolled_argv_descriptor(self):
-        facts = self.inspect()
+        facts = self.inspect(task_names=(_TASK_NAMES[::-1], _TASK_NAMES, _TASK_NAMES[::-1], _TASK_NAMES))
         self.assertEqual((facts.domain_name, facts.pid, facts.start_ticks, facts.leader_uid), (DOMAIN, PID, 8413, UID))
         self.assertEqual(facts.leader_apparmor_label, LABEL.decode())
         self.assertEqual(
@@ -98,7 +126,11 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
         self.assertFalse(facts.executable_identity_verified)
         self.assertFalse(facts.live_containment_verified)
         self.assertFalse(facts.link.live_containment_verified)
-        self.assertEqual(self.calls, [
+        self.assertEqual(facts.threads, (
+            runtime.ConnectedQemuThreadFacts(PID, 8413, UID, LABEL.decode()),
+            runtime.ConnectedQemuThreadFacts(_WORKER, 8418, UID, LABEL.decode()),
+        ))
+        self.assertEqual(self.calls[:10], [
             ("trusted-directory", "/", None, (0,)),
             ("trusted-directory", "run", "/", (0,)),
             ("trusted-directory", "libvirt", "run", (0,)),
@@ -107,20 +139,32 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
             ("procfs", "proc"),
             ("pid-record", "qemu", _PID_ENTRY, 32, True),
             ("proc-directory", _PID_DIR, "proc"),
-            ("proc-directory", "attr", _PID_DIR),
             ("proc-read", _PID_DIR, "stat", 4096),
             ("proc-read", _PID_DIR, "cmdline", 65536),
-            ("proc-read", _PID_DIR, "status", 16384),
-            ("proc-read", "attr", "current", 256),
-            ("proc-directory", "fdinfo", _PID_DIR),
-            ("proc-read", "fdinfo", _FD_NAME, 512),
-            ("proc-read", _PID_DIR, "status", 16384),
-            ("proc-read", "attr", "current", 256),
-            ("proc-read", "fdinfo", _FD_NAME, 512),
-            ("proc-read", _PID_DIR, "cmdline", 65536),
+        ])
+        self.assertEqual(self.calls[-2:], [
             ("pid-record", "qemu", _PID_ENTRY, 32, True),
             ("proc-read", _PID_DIR, "stat", 4096),
         ])
+        self.assertEqual(self.calls.count(("proc-directory", "task", _PID_DIR)), 1)
+        scans = [index for index, call in enumerate(self.calls) if call == ("scandir", "task/.")]
+        descriptors = [index for index, call in enumerate(self.calls) if call[:2] == ("proc-read", "fdinfo")]
+        self.assertEqual(len(scans), 4)
+        self.assertEqual(len(descriptors), 2)
+        self.assertLess(scans[1], descriptors[0])
+        self.assertLess(descriptors[1], scans[2])
+        for tid in (PID, _WORKER):
+            task = f"task/{tid}"
+            self.assertEqual(self.calls.count(("proc-directory", str(tid), "task")), 1)
+            for parent, name, limit in ((task, "status", 16384), (f"{task}/attr/apparmor", "current", 256)):
+                checks = [
+                    index for index, call in enumerate(self.calls) if call == ("proc-read", parent, name, limit)
+                ]
+                self.assertEqual(len(checks), 2)
+                self.assertLess(scans[0], checks[0])
+                self.assertLess(checks[0], scans[1])
+                self.assertLess(scans[2], checks[1])
+                self.assertLess(checks[1], scans[3])
 
     def test_refuses_a_different_domain_without_opening_any_host_paths(self):
         for overrides in (
@@ -181,11 +225,62 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
 
     def test_refuses_confinement_changes_during_observation(self):
         for path, changed, expected in (
-            ((_PID_DIR, "status"), proc_status().replace(b"Seccomp:\t2", b"Seccomp:\t0"), "confinement policy"),
-            (("attr", "current"), LABEL.replace(b"(enforce)", b"(complain)"), "enforcing AppArmor"),
+            ((f"task/{PID}", "status"), _task_status(PID).replace(b"Seccomp:\t2", b"Seccomp:\t0"),
+             "confinement policy"),
+            ((f"task/{_WORKER}/attr/apparmor", "current"), LABEL.replace(b"(enforce)", b"(complain)"),
+             "enforcing AppArmor"),
         ):
             with self.subTest(path=path), self.assertRaisesRegex(runtime.ConnectedQemuRuntimeError, expected):
                 self.inspect(reads={path: [self.defaults[path], changed]})
+
+    def test_refuses_worker_identity_or_policy_mismatch_before_the_fd_lookup(self):
+        status = _task_status(_WORKER)
+        for old, new in (
+            (f"Pid:\t{_WORKER}\n".encode(), b"Pid:\t99\n"), (f"Tgid:\t{PID}\n".encode(), b"Tgid:\t99\n"),
+            (b"Uid:\t107\t107\t107\t107", b"Uid:\t0\t107\t107\t107"), (b"NoNewPrivs:\t1", b"NoNewPrivs:\t0"),
+            (b"CapEff:\t0000000000000000", b"CapEff:\t0000000000000010"), (b"Seccomp:\t2", b"Seccomp:\t0"),
+            (b"CapPrm:\t0000000000000000\n", b"CapPrm:\t0000000000000010\n"),
+            (b"CapPrm:\t0000000000000000\n", b""),
+            (b"Threads:\t2\n", b"Threads:\t3\n"), (b"Threads:\t2\n", b""),
+            (b"Threads:\t2\n", b"Threads:\t2\nThreads:\t2\n"),
+        ):
+            with self.subTest(field=old), self.assertRaises(runtime.ConnectedQemuRuntimeError):
+                self.assertIn(old, status)
+                self.inspect(reads={(f"task/{_WORKER}", "status"): [status.replace(old, new)]})
+            self.assertEqual(self.fd_reads(), [])
+
+    def test_refuses_disappearing_or_replaced_worker_at_the_same_tid(self):
+        stable = _task_stat(_WORKER, 8418)
+        changed = _task_stat(_WORKER, 8421)
+        for sequence in ([stable, stable, changed, changed], [stable, stable, FileNotFoundError()]):
+            with self.subTest(sequence=sequence), self.assertRaises(runtime.ConnectedQemuRuntimeError):
+                self.inspect(reads={(f"task/{_WORKER}", "stat"): sequence})
+            self.assertEqual(len(self.fd_reads()), 2)
+            self.assertEqual(self.calls.count(("proc-directory", str(_WORKER), "task")), 1)
+
+    def test_refuses_unstable_or_unavailable_task_membership(self):
+        for sequence in (
+            (_TASK_NAMES, (_PID_DIR,)), (_TASK_NAMES, _TASK_NAMES, (_PID_DIR,)),
+            (_TASK_NAMES, _TASK_NAMES, _TASK_NAMES, (*_TASK_NAMES, "932")),
+            ((_PID_DIR, _PID_DIR),), ((str(_WORKER),),), ((_PID_DIR, "00904"),),
+            ((_PID_DIR, "2147483648"),), (PermissionError(),),
+        ):
+            with self.subTest(sequence=sequence), self.assertRaises(runtime.ConnectedQemuRuntimeError):
+                self.inspect(task_names=sequence)
+
+    def test_thread_enumeration_refuses_at_the_capacity_without_opening_unbounded_paths(self):
+        consumed = []
+
+        def many_task_names():
+            for tid in range(PID, PID + 100):
+                consumed.append(tid)
+                yield str(tid)
+
+        with self.assertRaisesRegex(runtime.ConnectedQemuRuntimeError, "inspection limit"):
+            self.inspect(task_names=(many_task_names(),))
+        self.assertEqual(len(consumed), 65)
+        self.assertNotIn(("proc-directory", _PID_DIR, "task"), self.calls)
+        self.assertEqual(self.fd_reads(), [])
 
     def test_refuses_non_linux_before_opening_paths(self):
         with patch.object(runtime.sys, "platform", "win32"), patch.object(runtime, "_directory") as directory:
@@ -194,6 +289,26 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
                     self.endpoint, BINDING, domain_name=DOMAIN, kernel_path=KERNEL, initrd_path=INITRD, policy=POLICY,
                 )
         directory.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.getpid() > 1, "requires native Linux procfs and a non-init process")
+class NativeConnectedQemuTaskTests(unittest.TestCase):
+    def test_reads_a_live_worker_generation_from_the_calling_process(self):
+        with ThreadPoolExecutor(max_workers=1) as worker, ExitStack() as stack:
+            tid = worker.submit(get_native_id).result(timeout=2)
+            pid = os.getpid()
+            proc = runtime._proc_directory(stack, "/proc")
+            runtime._require_procfs(proc)
+            process = runtime._proc_directory(stack, str(pid), parent=proc)
+            tasks = runtime._proc_directory(stack, "task", parent=process)
+            members = runtime._thread_ids(tasks, pid)
+            self.assertIn(tid, members)
+            self.assertIn(pid, members)
+            self.assertNotEqual(tid, pid)
+            pinned_worker = runtime._proc_directory(stack, str(tid), parent=tasks)
+            started = runtime._start_ticks(runtime._read_proc(pinned_worker, "stat", runtime._MAX_STAT), tid)
+            self.assertEqual(runtime._thread_ids(tasks, pid), members)
+            self.assertGreater(started, 0)
 
 
 if __name__ == "__main__":

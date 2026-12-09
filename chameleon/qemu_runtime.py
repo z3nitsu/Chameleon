@@ -275,22 +275,31 @@ def _check_argv(
     return serial
 
 
-def _check_status(raw: bytes, pid: int, policy: QemuProcessPolicy) -> None:
+def _check_status(
+    raw: bytes, pid: int, policy: QemuProcessPolicy, *, tgid: int | None = None, thread_count: int | None = None,
+    require_no_permitted_caps: bool = False,
+) -> None:
     _bound_bytes(raw, _MAX_STATUS)
-    wanted = {b"Pid", b"Tgid", b"Uid", b"CapEff", b"NoNewPrivs", b"Seccomp"}
+    pid_bytes = str(pid).encode("ascii")
+    tgid_bytes = str(pid if tgid is None else tgid).encode("ascii")
+    uid_bytes = str(policy.uid).encode("ascii")
+    zero_caps = b"0000000000000000"
+    expected = {
+        b"Pid": [pid_bytes], b"Tgid": [tgid_bytes], b"Uid": [uid_bytes] * 4,
+        b"CapEff": [zero_caps], b"NoNewPrivs": [b"1"], b"Seccomp": [b"2"],
+    }
+    if require_no_permitted_caps:
+        expected[b"CapPrm"] = [zero_caps]
+    if thread_count is not None:
+        expected[b"Threads"] = [str(thread_count).encode("ascii")]
     fields: dict[bytes, list[bytes]] = {}
     for line in raw.split(b"\n"):
         name, delimiter, value = line.partition(b":")
-        if name in wanted:
+        if name in expected:
             if not delimiter or name in fields:
                 raise QemuRuntimeError("QEMU status has ambiguous confinement fields.")
             fields[name] = value.split()
-    pid_bytes = str(pid).encode("ascii")
-    uid_bytes = str(policy.uid).encode("ascii")
-    if fields != {
-        b"Pid": [pid_bytes], b"Tgid": [pid_bytes], b"Uid": [uid_bytes] * 4,
-        b"CapEff": [b"0000000000000000"], b"NoNewPrivs": [b"1"], b"Seccomp": [b"2"],
-    }:
+    if fields != expected:
         raise QemuRuntimeError("QEMU status does not match the approved identity and confinement policy.")
 
 
