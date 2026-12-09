@@ -237,7 +237,10 @@ class SmokeLibvirtControl:
             (*_VIRSH, "resume", self.lab.binding.domain_uuid), _MAX_INFO_BYTES, budget,
         ))
 
-    def wait_for_shutdown(self, budget: Budget) -> bool:
+    def wait_for_shutdown(
+        self, budget: Budget, *, on_running: Callable[[ProcessGeneration], None] | None = None,
+    ) -> bool:
+        """Poll the acknowledged run and optionally observe its confirmed running generation."""
         self._journal.require_settled()
         identity = self._journal.identity(budget.run_id)
         if identity is None or identity.process is None or not self._journal.acknowledged(budget.run_id, Mutation.RESUME):
@@ -255,6 +258,9 @@ class SmokeLibvirtControl:
             ):
                 raise ContainmentRejected("The observed smoke run changed identity or stopped running")
             budget.check()
+            if on_running is not None and reason.startswith(b"running ("):
+                on_running(identity.process)
+                budget.check()
             sleep(min(0.1, max(0, budget.deadline - monotonic())))
 
     def _check_owned_profile(

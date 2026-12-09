@@ -1,13 +1,31 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Controller backend for the fixed, reviewed Blackout smoke experiment."""
 
+from time import monotonic_ns
+
 from .controller import Budget, ContainmentReceipt, ContainmentRejected, EvidenceStatus, RunSpec
 from .fixture_receipts import FixtureId
+from .qemu_resource_capture import (
+    MAX_QEMU_RESOURCE_SAMPLES, QemuResourceCaptureError, encode_qemu_resource_capture,
+)
+from .qemu_resources import QemuResourceError, QemuResourceObservation, inspect_qemu_resources
 from .replay import ReplayError, ReplayLab, ReplayPlan
 from .smoke_admission import PausedSmokeFacts
 from .smoke_control import SmokeLab, SmokeLibvirtControl
-from .smoke_evidence import FIXTURE_SHA256, SMOKE_COLLECTORS, SMOKE_REQUIRED_COVERAGE, SmokeEvidenceStore
+from .smoke_evidence import (
+    FIXTURE_SHA256, SMOKE_COLLECTORS, SMOKE_REQUIRED_COVERAGE, SMOKE_RESOURCE_COLLECTORS,
+    SmokeEvidenceStore, SmokeResourceWriteError,
+)
+from .smoke_journal import ProcessGeneration
 from .worlds import WorldPlan, validate_world
+
+
+_RESOURCE_SAMPLE_INTERVAL_NS = 1_000_000_000
+_REPLAY_COVERAGE = tuple(sorted(SMOKE_REQUIRED_COVERAGE))
+_REPLAY_COLLECTOR_PROFILES = {
+    tuple(sorted((collector.id, collector.version) for collector in collectors)): enabled
+    for collectors, enabled in ((SMOKE_COLLECTORS, False), (SMOKE_RESOURCE_COLLECTORS, True))
+}
 
 
 def smoke_run_spec(world: WorldPlan) -> RunSpec:
@@ -33,10 +51,15 @@ def smoke_replay_spec(plan: ReplayPlan, lab: SmokeLab) -> RunSpec:
         raise ReplayError("The source world is unavailable in the enrolled Blackout backend") from exc
     if plan.run_spec() != approved:
         raise ReplayError("The source fixture differs from the reviewed Blackout smoke fixture")
-    collectors = tuple(sorted((collector.id, collector.version) for collector in SMOKE_COLLECTORS))
-    if plan.collectors != collectors or plan.required_coverage != tuple(sorted(SMOKE_REQUIRED_COVERAGE)):
-        raise ReplayError("The source collector versions or coverage policy differ from the current deployment")
+    smoke_replay_resources(plan)
     return approved
+
+
+def smoke_replay_resources(plan: ReplayPlan) -> bool:
+    """Select the exact collector profile recorded by the source run."""
+    if plan.required_coverage != _REPLAY_COVERAGE or plan.collectors not in _REPLAY_COLLECTOR_PROFILES:
+        raise ReplayError("The source collector versions or coverage policy differ from the current deployment")
+    return _REPLAY_COLLECTOR_PROFILES[plan.collectors]
 
 
 class SmokeBackend:
@@ -44,13 +67,16 @@ class SmokeBackend:
 
     def __init__(
         self, control: SmokeLibvirtControl, evidence: SmokeEvidenceStore, world: WorldPlan, *,
-        replay_of: str | None = None,
+        replay_of: str | None = None, resource_capture: bool = False,
     ) -> None:
+        if type(resource_capture) is not bool:
+            raise ValueError("Managed Blackout requires an explicit resource capture policy")
         self._control = control
         self._evidence = evidence
         self._world = world
         self._spec = smoke_run_spec(world)
         self._replay_of = replay_of
+        self._resource_capture = resource_capture
         self._paused: PausedSmokeFacts | None = None
 
     def validate(self, spec: RunSpec, budget: Budget) -> None:
@@ -77,6 +103,7 @@ class SmokeBackend:
             budget.run_id, spec=spec, world=self._world, lab_binding_sha256=lab.sha256,
             vm_uuid=lab.binding.domain_uuid, snapshot_name=lab.binding.snapshot_name,
             baseline_sha256=lab.binding.snapshot_xml_sha256, replay_of=self._replay_of,
+            resource_capture=self._resource_capture,
         )
 
     def _receipt(self, spec: RunSpec, facts: PausedSmokeFacts) -> ContainmentReceipt:
@@ -91,13 +118,45 @@ class SmokeBackend:
         self._paused = facts
         return self._receipt(spec, facts)
 
+    def _wait_and_sample(self, budget: Budget) -> bool:
+        samples: list[tuple[int, QemuResourceObservation]] = []
+        next_sample_ns: int | None = 0
+
+        def sample(process: ProcessGeneration) -> None:
+            nonlocal next_sample_ns
+            if next_sample_ns is None or len(samples) >= MAX_QEMU_RESOURCE_SAMPLES:
+                return
+            now = monotonic_ns()
+            if now < next_sample_ns:
+                return
+            next_sample_ns = now + _RESOURCE_SAMPLE_INTERVAL_NS
+            try:
+                observation = inspect_qemu_resources(pid=process.pid, start_ticks=process.start_ticks)
+                entry = (monotonic_ns(), observation)
+                if (observation.pid, observation.start_ticks) != (process.pid, process.start_ticks):
+                    raise QemuResourceError("Resource observation differs from the admitted process generation")
+                capture = encode_qemu_resource_capture((*samples, entry), experiment_id=budget.run_id)
+            except (QemuResourceError, QemuResourceCaptureError):
+                # Optional resource coverage describes only successfully retained samples.
+                return
+            budget.check()
+            try:
+                self._evidence.stage_resources(budget.run_id, capture)
+            except SmokeResourceWriteError:
+                # A replace may have committed despite losing its acknowledgement.
+                next_sample_ns = None
+                return
+            samples.append(entry)
+
+        return self._control.wait_for_shutdown(budget, on_running=sample)
+
     def observe(self, spec: RunSpec, receipt: ContainmentReceipt, budget: Budget) -> int:
         self.validate(spec, budget)
         facts, self._paused = self._paused, None
         if facts is None or receipt != self._receipt(spec, facts) or facts.run_id != budget.run_id:
             raise ContainmentRejected("Execution requires the current same-run Blackout receipt")
         self._control.resume(budget, facts)
-        graceful = self._control.wait_for_shutdown(budget)
+        graceful = self._wait_and_sample(budget) if self._resource_capture else self._control.wait_for_shutdown(budget)
         capture = self._control.capture(budget, expected_log=facts.log)
         if capture is None:
             raise RuntimeError("The enrolled Blackout console is unavailable after shutdown")
@@ -117,7 +176,7 @@ class SmokeBackend:
             return self._evidence.observation(budget.run_id, interrupted=interrupted).evidence_status
         capture = self._control.capture(budget)
         if capture is None:
-            return EvidenceStatus.UNAVAILABLE
+            return self._evidence.observation(budget.run_id, interrupted=interrupted).evidence_status
         return self._evidence.stage_capture(budget.run_id, capture, interrupted=True).evidence_status
 
     def reset(self, spec: RunSpec, budget: Budget) -> None:

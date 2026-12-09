@@ -351,15 +351,17 @@ def run_blackout_command(
     try:
         lab = load_smoke_lab(lab_path)
         from .replay import prepare_replay
-        from .smoke_backend import SmokeBackend, smoke_replay_spec, smoke_run_spec
+        from .smoke_backend import SmokeBackend, smoke_replay_resources, smoke_replay_spec, smoke_run_spec
 
         state = _private_path(state_path, "Blackout state")
+        resource_capture = action == "run"
         if replay_source is not None:
             state_identity = _prepare_state(state, recover=True)
             if state_identity is None:
                 raise ConfigurationError("Replay requires an existing state root with the sealed source experiment")
             plan = prepare_replay(state / "evidence", replay_source)
             spec = smoke_replay_spec(plan, lab)
+            resource_capture = smoke_replay_resources(plan)
             world = plan.world
         else:
             assert world_path is not None
@@ -383,7 +385,7 @@ def run_blackout_command(
         journal.require_settled()
         control = SmokeLibvirtControl(lab, journal)
         evidence = SmokeEvidenceStore(state / "evidence")
-        backend = SmokeBackend(control, evidence, world, replay_of=replay_source)
+        backend = SmokeBackend(control, evidence, world, replay_of=replay_source, resource_capture=resource_capture)
         controller = Controller(
             state / _CONTROLLER_DB, lab.lab_id, backend, lab_binding_sha256=lab.sha256, publisher=evidence,
         )

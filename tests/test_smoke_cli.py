@@ -23,6 +23,7 @@ from chameleon.config import ConfigurationError
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome, RecoveryRequired, RunRecord
 from chameleon.smoke_backend import smoke_run_spec
+from chameleon.smoke_evidence import SMOKE_COLLECTORS, SMOKE_REQUIRED_COVERAGE, SMOKE_RESOURCE_COLLECTORS
 from chameleon.virtualization import LabBinding
 from chameleon.worlds import load_world
 
@@ -154,7 +155,9 @@ class SmokeCommandTests(unittest.TestCase):
         self.journal.assert_called_once_with(self.state / "mutations.sqlite3", deployment_sha256=self.record.lab_binding_sha256)
         self.control.assert_called_once_with(self.load_lab.return_value, self.journal.return_value)
         self.evidence.assert_called_once_with(self.state / "evidence")
-        self.backend.assert_called_once_with(self.control.return_value, self.evidence.return_value, WORLD, replay_of=None)
+        self.backend.assert_called_once_with(
+            self.control.return_value, self.evidence.return_value, WORLD, replay_of=None, resource_capture=True,
+        )
         self.controller.assert_called_once_with(
             self.state / "controller.sqlite3",
             self.record.lab_id,
@@ -224,19 +227,28 @@ class SmokeCommandTests(unittest.TestCase):
 
     def test_replay_passes_recorded_world_and_source_link_without_opening_a_world_file(self) -> None:
         source = "e" * 32
-        plan = SimpleNamespace(world=WORLD)
-        with (
-            patch("chameleon.replay.prepare_replay", return_value=plan),
-            patch("chameleon.smoke_backend.smoke_replay_spec", return_value=self.record.spec) as validate,
-        ):
-            code, result = smoke_cli.run_blackout_command(
-                "replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source,
+        for collectors, enabled in ((SMOKE_COLLECTORS, False), (SMOKE_RESOURCE_COLLECTORS, True)):
+            self.backend.reset_mock()
+            plan = SimpleNamespace(
+                world=WORLD, collectors=tuple(sorted((item.id, item.version) for item in collectors)),
+                required_coverage=tuple(sorted(SMOKE_REQUIRED_COVERAGE)),
             )
-        validate.assert_called_once_with(plan, self.load_lab.return_value)
-        self.read.assert_not_called()
-        self.backend.assert_called_once_with(self.control.return_value, self.evidence.return_value, WORLD, replay_of=source)
-        self.assertEqual(self.controller.return_value.run.call_args.args, (self.record.spec,))
-        self.assertEqual((code, result["replay_of"]), (0, source))
+            with (
+                self.subTest(resource_capture=enabled),
+                patch("chameleon.replay.prepare_replay", return_value=plan),
+                patch("chameleon.smoke_backend.smoke_replay_spec", return_value=self.record.spec) as validate,
+            ):
+                code, result = smoke_cli.run_blackout_command(
+                    "replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source,
+                )
+                validate.assert_called_once_with(plan, self.load_lab.return_value)
+                self.read.assert_not_called()
+                self.backend.assert_called_once_with(
+                    self.control.return_value, self.evidence.return_value, WORLD,
+                    replay_of=source, resource_capture=enabled,
+                )
+                self.assertEqual(self.controller.return_value.run.call_args.args, (self.record.spec,))
+                self.assertEqual((code, result["replay_of"]), (0, source))
 
     def test_unacknowledged_provider_call_does_not_enter_controller_recovery(self) -> None:
         self.journal.return_value.require_settled.side_effect = RecoveryRequired("Provider call is unacknowledged")
@@ -271,6 +283,7 @@ class SmokeCommandTests(unittest.TestCase):
         with (
             patch("chameleon.replay.prepare_replay", return_value=SimpleNamespace(world=WORLD)),
             patch("chameleon.smoke_backend.smoke_replay_spec", return_value=self.record.spec),
+            patch("chameleon.smoke_backend.smoke_replay_resources", return_value=False),
         ):
             code, result = smoke_cli.run_blackout_command(
                 "replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source,

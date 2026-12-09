@@ -14,10 +14,15 @@ from unittest.mock import patch
 
 from chameleon.console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
 from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RunCancelled, RunRecord, RunSpec
+from chameleon.events import EventType
 from chameleon.evidence import EvidenceBundle, EvidenceError
-from chameleon.evidence_manifest import CoverageStatus
-from chameleon.smoke_evidence import FIXTURE_SHA256, SmokeEvidenceError, SmokeEvidenceStore
+from chameleon.evidence_manifest import CoverageStatus, canonical_json
+from chameleon.qemu_resource_capture import QEMU_RESOURCE_COLLECTOR, encode_qemu_resource_capture
+from chameleon.smoke_evidence import (
+    FIXTURE_SHA256, SMOKE_RESOURCE_COLLECTORS, SmokeEvidenceError, SmokeEvidenceStore, SmokeResourceWriteError,
+)
 from chameleon.worlds import load_world
+from test_qemu_resource_capture import observation as qemu_sample
 
 
 RUN = "a" * 32
@@ -220,3 +225,137 @@ class SmokeEvidenceTests(unittest.TestCase):
         path.write_bytes(saved[:-1] + b"!")
         with self.assertRaisesRegex(SmokeEvidenceError, "staging header and digest"):
             self.store.has_capture(RUN)
+
+    def test_legacy_reservation_preserves_exact_metadata_and_refuses_host_capture(self) -> None:
+        self.store.reserve(RUN, **self.args)
+        expected = {
+            "schema_version": 1,
+            "experiment_id": RUN,
+            "fixture": {"id": FIXTURE, "sha256": FIXTURE_SHA256},
+            "world": self.world.settings(),
+            "world_sha256": self.world.sha256,
+            "lab": {"binding_sha256": DEPLOYMENT, "vm_uuid": VM, "snapshot_name": "synthetic-baseline",
+                    "baseline_sha256": BASELINE},
+            "collectors": [{"id": identifier, "version": "1"} for identifier in (
+                "blackout-smoke-console", "fixture-stdout", "blackout-smoke-strace", "blackout-smoke-wait",
+            )],
+            "required_coverage": [{"collector_id": "blackout-smoke-strace", "event_type": kind} for kind in (
+                "process-start", "process-exit", "file-create", "file-modify", "file-delete",
+            )],
+            "replay_of": None,
+        }
+        reservation = self.root / ".blackout-smoke" / RUN / "reservation.json"
+        self.assertEqual(reservation.read_bytes(), canonical_json(expected) + b"\n")
+        with self.assertRaises(EvidenceError):
+            self.store.reserve(RUN, **self.args, resource_capture=True)
+        with self.assertRaises(EvidenceError):
+            self.store.stage_resources(RUN, encode_qemu_resource_capture(((25, qemu_sample()),), experiment_id=RUN))
+        self.assertEqual(reservation.read_bytes(), canonical_json(expected) + b"\n")
+        self.store.stage_capture(RUN, capture(console()))
+        bundle = self.store.publish(self.terminal())
+        self.assertEqual(len(bundle.verify()), 8)
+        self.assertNotIn((QEMU_RESOURCE_COLLECTOR.id, QEMU_RESOURCE_COLLECTOR.version), bundle.manifest.run.collectors)
+
+    def test_unavailable_host_samples_preserve_complete_guest_trace(self) -> None:
+        self.store.reserve(RUN, **self.args, resource_capture=True)
+        self.store.stage_capture(RUN, capture(console()))
+        observed = self.store.observation(RUN)
+        self.assertIs(observed.evidence_status, EvidenceStatus.COMPLETE)
+        self.assertEqual(observed.exit_code, 0)
+        record = self.terminal()
+        self.assertIsNone(self.store.publish_terminal(record, Budget(RUN, monotonic() + 5)))
+        bundle = EvidenceBundle.open(self.root, RUN)
+        expected = tuple(sorted((item.id, item.version) for item in SMOKE_RESOURCE_COLLECTORS))
+        self.assertEqual(bundle.manifest.run.collectors, expected)
+        status = {scope.collector_id: scope.status for scope in bundle.manifest.coverage}
+        self.assertIs(status[QEMU_RESOURCE_COLLECTOR.id], CoverageStatus.UNAVAILABLE)
+        self.assertIs(bundle.manifest.evidence_status, EvidenceStatus.COMPLETE)
+        self.assertEqual(len(bundle.verify()), 8)
+
+    def test_resource_only_publish_promotes_durable_terminal_status_and_retries(self) -> None:
+        self.store.reserve(RUN, **self.args, resource_capture=True)
+        first, second = qemu_sample(), qemu_sample(user=32, system=12, rss=450)
+        prefix = encode_qemu_resource_capture(((25, first),), experiment_id=RUN)
+        extended = encode_qemu_resource_capture(((25, first), (41, second)), experiment_id=RUN)
+        self.store.stage_resources(RUN, prefix)
+        self.store.stage_resources(RUN, extended)
+        self.store.stage_resources(RUN, extended)
+        self.assertFalse((self.root / RUN).exists())
+
+        reopened = SmokeEvidenceStore(self.root)
+        observed = reopened.observation(RUN, interrupted=True)
+        self.assertEqual((observed.exit_code, observed.evidence_status), (None, EvidenceStatus.PARTIAL))
+        record = self.terminal(outcome=Outcome.INTERRUPTED, evidence=EvidenceStatus.UNAVAILABLE, exit_code=None)
+        for _ in range(2):
+            result = reopened.publish_terminal(record, Budget(RUN, monotonic() + 5))
+            self.assertIs(result, EvidenceStatus.PARTIAL)
+        bundle = EvidenceBundle.open(self.root, RUN)
+        events = bundle.verify()
+        self.assertEqual(len(events), 2)
+        self.assertEqual([event.event_type for event in events], [EventType.RESOURCE_SAMPLE] * 2)
+        self.assertEqual([event.observed_at.timestamp for event in events], [25, 41])
+        self.assertEqual(bundle.manifest.outcome, Outcome.INTERRUPTED)
+        self.assertEqual(bundle.manifest.evidence_status, EvidenceStatus.PARTIAL)
+        self.assertIsNone(bundle.manifest.exit_code)
+        self.assertEqual(len(bundle.manifest.artifacts), 1)
+        artifact = bundle.manifest.artifacts[0]
+        self.assertEqual((artifact.size_bytes, artifact.sha256), (len(extended), sha256(extended).hexdigest()))
+        host, = [scope for scope in bundle.manifest.coverage if scope.collector_id == QEMU_RESOURCE_COLLECTOR.id]
+        self.assertIs(host.status, CoverageStatus.PARTIAL)
+        self.assertEqual((host.window_start.timestamp, host.window_end.timestamp), (25, 42))
+        self.assertEqual(host.artifact_id, artifact.artifact_id)
+        for event, sample in zip(events, (first, second)):
+            returned = bundle.inspect(event.raw_ref)
+            self.assertEqual(returned, extended[event.raw_ref.offset:event.raw_ref.offset + event.raw_ref.length])
+            self.assertTrue(returned.endswith(sample.raw_stat))
+        advanced = encode_qemu_resource_capture(((25, first), (41, second), (51, second)), experiment_id=RUN)
+        with self.assertRaises(EvidenceError):
+            reopened.stage_resources(RUN, advanced)
+        self.assertIsNone(reopened.publish_terminal(replace(record, evidence=EvidenceStatus.PARTIAL),
+                                                   Budget(RUN, monotonic() + 5)))
+
+    def test_resource_stage_rejects_altered_prefix_and_wrong_capture_identity(self) -> None:
+        self.store.reserve(RUN, **self.args, resource_capture=True)
+        first = qemu_sample()
+        original = encode_qemu_resource_capture(((25, first),), experiment_id=RUN)
+        self.store.stage_resources(RUN, original)
+        altered = encode_qemu_resource_capture(((25, qemu_sample(rss=400)), (41, first)), experiment_id=RUN)
+        misattributed = encode_qemu_resource_capture(((25, first),), experiment_id="b" * 32)
+        for invalid in (altered, misattributed, original[:-1]):
+            with self.subTest(raw_bytes=len(invalid)), self.assertRaises(EvidenceError):
+                self.store.stage_resources(RUN, invalid)
+        bundle = self.store.publish(self.terminal(outcome=Outcome.CANCELLED, evidence=EvidenceStatus.PARTIAL, exit_code=None))
+        event, = bundle.verify()
+        self.assertEqual(event.payload.memory_bytes, first.rss_bytes)
+        self.assertEqual(bundle.manifest.artifacts[0].sha256, sha256(original).hexdigest())
+
+    def test_resource_stage_keeps_previous_capture_when_growth_fails_and_refuses_shrinking(self) -> None:
+        self.store.reserve(RUN, **self.args, resource_capture=True)
+        sample = qemu_sample()
+        original = encode_qemu_resource_capture(((25, sample),), experiment_id=RUN)
+        extended = encode_qemu_resource_capture(((25, sample), (41, sample)), experiment_id=RUN)
+        self.store.stage_resources(RUN, original)
+        path = self.root / ".blackout-smoke" / RUN / "resources.stage"
+        with patch("chameleon.smoke_evidence.os.replace", side_effect=OSError("synthetic resource replacement failure")):
+            with self.assertRaises(SmokeResourceWriteError):
+                self.store.stage_resources(RUN, extended)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(path.parent.glob("*.pending")), [])
+        reopened = SmokeEvidenceStore(self.root)
+        reopened.stage_resources(RUN, extended)
+        with self.assertRaises(EvidenceError):
+            reopened.stage_resources(RUN, original)
+        self.assertEqual(path.read_bytes(), extended)
+
+    def test_corrupt_optional_capture_does_not_prevent_staging_guest_console_bytes(self) -> None:
+        self.store.reserve(RUN, **self.args, resource_capture=True)
+        resources = encode_qemu_resource_capture(((25, qemu_sample()),), experiment_id=RUN)
+        self.store.stage_resources(RUN, resources)
+        directory = self.root / ".blackout-smoke" / RUN
+        (directory / "resources.stage").write_bytes(resources[:-1] + b"!")
+        guest_bytes = console()
+        with self.assertRaises(SmokeEvidenceError):
+            self.store.stage_capture(RUN, capture(guest_bytes))
+        self.assertTrue(SmokeEvidenceStore(self.root).has_capture(RUN))
+        self.assertTrue((directory / "console.stage").read_bytes().endswith(guest_bytes))
+        self.assertFalse((self.root / RUN).exists())

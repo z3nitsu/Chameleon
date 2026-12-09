@@ -7,11 +7,12 @@ import os
 import re
 import stat
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import mkdtemp
+from typing import Literal
 from uuid import UUID, uuid4
 
 from .collection import (
@@ -23,14 +24,19 @@ from .collection import (
     ingest_blackout_smoke_trace,
     ingest_blackout_smoke_wait,
     ingest_fixture_stdout,
+    ingest_qemu_resource_capture,
 )
 from .config import decode_json_object
 from .console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
 from .controller import Budget, EvidenceStatus, RunRecord, RunSpec
-from .events import EventType, ObservationTime
+from .events import Event, EventType, ObservationTime
 from .evidence import EvidenceBundle, EvidenceWriter, _read_regular, _sync_directory, _write_new
 from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceError, RunMetadata, canonical_json, experiment_id
 from .fixture_receipts import FixtureId, ReceiptStatus, decode_fixture_receipts
+from .qemu_resource_capture import (
+    MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR, QemuResourceCaptureError,
+    normalize_qemu_resource_capture,
+)
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, Stream, decode_smoke_capture
 from .smoke_trace import SmokeTraceReport, TraceStatus, normalize_smoke_trace
 from .smoke_wait import SmokeWaitError, WaitOutcome, decode_smoke_wait
@@ -43,8 +49,10 @@ _SNAPSHOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _MAX_RESERVATION_BYTES = 8192
 _MAX_CAPTURE_HEADER = 1024
 _CONSOLE_ID = "smoke-console"
+_RESOURCE_ID = QEMU_RESOURCE_COLLECTOR.id
 _STREAM_IDS = {Stream.STDOUT: "fixture-stdout", Stream.TRACE: "smoke-trace", Stream.WAIT: "smoke-wait"}
 SMOKE_COLLECTORS = (SMOKE_CONSOLE_COLLECTOR, FIXTURE_STDOUT_COLLECTOR, SMOKE_TRACE_COLLECTOR, SMOKE_WAIT_COLLECTOR)
+SMOKE_RESOURCE_COLLECTORS = (*SMOKE_COLLECTORS, QEMU_RESOURCE_COLLECTOR)
 SMOKE_REQUIRED_COVERAGE = tuple((SMOKE_TRACE_COLLECTOR.id, kind) for kind in (
     EventType.PROCESS_START, EventType.PROCESS_EXIT,
     EventType.FILE_CREATE, EventType.FILE_MODIFY, EventType.FILE_DELETE,
@@ -53,6 +61,10 @@ SMOKE_REQUIRED_COVERAGE = tuple((SMOKE_TRACE_COLLECTOR.id, kind) for kind in (
 
 class SmokeEvidenceError(EvidenceError):
     """A reservation, staged capture, or terminal record failed a provenance check."""
+
+
+class SmokeResourceWriteError(SmokeEvidenceError):
+    """An optional resource snapshot could not be written or synced."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,8 +85,10 @@ class _Reservation:
     snapshot_name: str
     baseline_sha256: str
     replay_of: str | None
+    resource_capture: bool
 
     def initial(self) -> dict[str, object]:
+        collectors = SMOKE_RESOURCE_COLLECTORS if self.resource_capture else SMOKE_COLLECTORS
         return {
             "experiment_id": self.run_id,
             "fixture": {"id": self.spec.fixture_id, "sha256": self.spec.fixture_sha256},
@@ -84,7 +98,7 @@ class _Reservation:
                 "binding_sha256": self.lab_binding_sha256, "vm_uuid": self.vm_uuid,
                 "snapshot_name": self.snapshot_name, "baseline_sha256": self.baseline_sha256,
             },
-            "collectors": [collector.to_dict() for collector in SMOKE_COLLECTORS],
+            "collectors": [collector.to_dict() for collector in collectors],
             "required_coverage": [
                 {"collector_id": collector, "event_type": kind.value} for collector, kind in SMOKE_REQUIRED_COVERAGE
             ],
@@ -97,7 +111,7 @@ class _Reservation:
 
 def _make_reservation(
     run_id: str, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str,
-    vm_uuid: str, snapshot_name: str, baseline_sha256: str, replay_of: str | None,
+    vm_uuid: str, snapshot_name: str, baseline_sha256: str, replay_of: str | None, *, resource_capture: bool,
 ) -> _Reservation:
     run_id = experiment_id(run_id)
     if not isinstance(spec, RunSpec) or not isinstance(world, WorldPlan):
@@ -125,7 +139,11 @@ def _make_reservation(
         raise SmokeEvidenceError("Smoke evidence requires a canonical lab VM UUID") from exc
     if replay_of is not None and experiment_id(replay_of) == run_id:
         raise SmokeEvidenceError("A smoke run cannot replay itself")
-    return _Reservation(run_id, spec, resolved, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of)
+    if type(resource_capture) is not bool:
+        raise SmokeEvidenceError("Smoke resource capture enrollment must be an explicit Boolean")
+    return _Reservation(
+        run_id, spec, resolved, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of, resource_capture,
+    )
 
 
 def _decode_reservation(payload: bytes) -> _Reservation:
@@ -134,9 +152,16 @@ def _decode_reservation(payload: bytes) -> _Reservation:
         world = validate_world(saved["world"])
         fixture, lab = saved["fixture"], saved["lab"]
         spec = RunSpec(fixture["id"], fixture["sha256"], saved["world_sha256"], world.timeout_seconds)
+        collectors = saved["collectors"]
+        if collectors == [collector.to_dict() for collector in SMOKE_COLLECTORS]:
+            resource_capture = False
+        elif collectors == [collector.to_dict() for collector in SMOKE_RESOURCE_COLLECTORS]:
+            resource_capture = True
+        else:
+            raise SmokeEvidenceError("Smoke reservation has an unsupported collector list")
         reservation = _make_reservation(
             saved["experiment_id"], spec, world, lab["binding_sha256"], lab["vm_uuid"],
-            lab["snapshot_name"], lab["baseline_sha256"], saved["replay_of"],
+            lab["snapshot_name"], lab["baseline_sha256"], saved["replay_of"], resource_capture=resource_capture,
         )
         if payload != reservation.encoded():
             raise SmokeEvidenceError("Smoke reservation differs from its canonical enrollment")
@@ -198,6 +223,45 @@ def _commit_once(path: Path, payload: bytes, maximum: int) -> None:
         raise SmokeEvidenceError("Could not durably stage smoke evidence") from exc
 
 
+def _discard_resource_pending(path: Path, opened: os.stat_result | None) -> None:
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1 or (
+        opened is not None and (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
+    ):
+        raise SmokeEvidenceError("Pending smoke resource file changed during staging")
+    path.unlink()
+
+
+def _replace_resources(path: Path, payload: bytes) -> None:
+    temporary = path.with_name(f".{path.name}-{uuid4().hex}.pending")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    created = False
+    opened = None
+    try:
+        fd = os.open(temporary, flags, mode=0o600)
+        created = True
+        with os.fdopen(fd, "wb") as stream:
+            opened = os.fstat(stream.fileno())
+            if stream.write(payload) != len(payload):
+                raise OSError("The smoke resource snapshot write was incomplete")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        _sync_directory(path.parent)
+    except OSError as exc:
+        if created:
+            try:
+                _discard_resource_pending(temporary, opened)
+            except OSError as cleanup:
+                raise SmokeEvidenceError("Could not remove the pending smoke resource file") from cleanup
+        elif isinstance(exc, FileExistsError):
+            raise SmokeEvidenceError("Pending smoke resource filename already exists") from exc
+        raise SmokeResourceWriteError("Could not durably stage smoke resource evidence") from exc
+
+
 @dataclass(frozen=True, slots=True)
 class _StagedCapture:
     capture: ConsoleCaptureResult
@@ -244,10 +308,25 @@ class _StagedCapture:
 
 
 @dataclass(frozen=True, slots=True)
+class _StagedResources:
+    capture: bytes = field(repr=False)
+    events: tuple[Event, ...]
+
+    @classmethod
+    def decode(cls, capture: bytes, run_id: str) -> _StagedResources:
+        try:
+            events = normalize_qemu_resource_capture(capture, experiment_id=run_id, artifact_id=_RESOURCE_ID)
+        except QemuResourceCaptureError as exc:
+            raise SmokeEvidenceError("Smoke resource capture failed its run or format checks") from exc
+        return cls(capture, events)
+
+
+@dataclass(frozen=True, slots=True)
 class _Assessment:
     observation: SmokeEvidenceObservation
     trace: SmokeTraceReport | None
     streams: dict[Stream, bytes]
+    resources: _StagedResources | None
 
 
 def _coverage(
@@ -279,7 +358,9 @@ def _coverage(
     ), complete
 
 
-def _assess(run_id: str, staged: _StagedCapture | None, *, interrupted: bool) -> _Assessment:
+def _assess(
+    reservation: _Reservation, staged: _StagedCapture | None, resources: _StagedResources | None, *, interrupted: bool,
+) -> _Assessment:
     limitations = ["Coverage applies to supported strace records from the pinned guest, using the guest clock."]
     streams: dict[Stream, bytes] = {}
     trace, fixture, wait = None, None, None
@@ -296,7 +377,7 @@ def _assess(run_id: str, staged: _StagedCapture | None, *, interrupted: bool) ->
         streams = {frame.stream: frame.data for frame in capture.frames if frame.data is not None}
         if Stream.TRACE in streams:
             trace = normalize_smoke_trace(
-                streams[Stream.TRACE], experiment_id=run_id, artifact_id=_STREAM_IDS[Stream.TRACE]
+                streams[Stream.TRACE], experiment_id=reservation.run_id, artifact_id=_STREAM_IDS[Stream.TRACE]
             )
         if Stream.STDOUT in streams:
             fixture = decode_fixture_receipts(
@@ -323,10 +404,26 @@ def _assess(run_id: str, staged: _StagedCapture | None, *, interrupted: bool) ->
         limitations.append("Collection was interrupted or finalized during recovery.")
     credible = exit_code is not None and trace is not None and trace.status is TraceStatus.OBSERVED and not interrupted
     coverage, complete = _coverage(trace, credible, limitations)
+    if reservation.resource_capture:
+        limitations.append("Host QEMU resource evidence consists of discrete cumulative CPU and approximate RSS samples.")
+        if resources is None:
+            resource_coverage = CoverageRecord(
+                QEMU_RESOURCE_COLLECTOR.id, EventType.RESOURCE_SAMPLE, CoverageStatus.UNAVAILABLE, None, None, None,
+            )
+        else:
+            first_time = resources.events[0].observed_at
+            last_time = resources.events[-1].observed_at
+            resource_coverage = CoverageRecord(
+                QEMU_RESOURCE_COLLECTOR.id, EventType.RESOURCE_SAMPLE, CoverageStatus.PARTIAL,
+                first_time, replace(last_time, timestamp=int(last_time.timestamp) + 1), _RESOURCE_ID,
+            )
+        coverage += (resource_coverage,)
     status = EvidenceStatus.UNAVAILABLE
-    if trace is not None and trace.events:
-        status = EvidenceStatus.COMPLETE if complete else EvidenceStatus.PARTIAL
-    return _Assessment(SmokeEvidenceObservation(exit_code, status, coverage, tuple(limitations)), trace, streams)
+    if complete:
+        status = EvidenceStatus.COMPLETE
+    elif (trace is not None and trace.events) or resources is not None:
+        status = EvidenceStatus.PARTIAL
+    return _Assessment(SmokeEvidenceObservation(exit_code, status, coverage, tuple(limitations)), trace, streams, resources)
 
 
 class SmokeEvidenceStore:
@@ -356,9 +453,11 @@ class SmokeEvidenceStore:
     def reserve(
         self, run_id: str, *, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str,
         vm_uuid: str, snapshot_name: str, baseline_sha256: str, replay_of: str | None = None,
+        resource_capture: bool = False,
     ) -> None:
         reservation = _make_reservation(
-            run_id, spec, world, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of
+            run_id, spec, world, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of,
+            resource_capture=resource_capture,
         )
         directory = self._run_directory(run_id, create=True)
         _commit_once(directory / "reservation.json", reservation.encoded(), _MAX_RESERVATION_BYTES)
@@ -369,33 +468,75 @@ class SmokeEvidenceStore:
             return None
         return _StagedCapture.decode(_bounded_file(path, MAX_SMOKE_CONSOLE_BYTES + _MAX_CAPTURE_HEADER))
 
+    def _resources(self, directory: Path, reservation: _Reservation) -> _StagedResources | None:
+        path = directory / "resources.stage"
+        if not _present(path):
+            return None
+        if not reservation.resource_capture:
+            raise SmokeEvidenceError("Smoke reservation does not enroll resource capture")
+        return _StagedResources.decode(
+            _bounded_file(path, MAX_QEMU_RESOURCE_CAPTURE_BYTES), reservation.run_id,
+        )
+
+    def stage_resources(self, run_id: str, capture: bytes) -> None:
+        """Commit an immutable prefix of the enrolled resource capture under the lab lease."""
+        directory, reservation = self._reservation(run_id)
+        if not reservation.resource_capture:
+            raise SmokeEvidenceError("Smoke reservation does not enroll resource capture")
+        staged = _StagedResources.decode(capture, run_id)
+        previous = self._resources(directory, reservation)
+        path = directory / "resources.stage"
+        if previous is not None:
+            if previous.capture == staged.capture:
+                try:
+                    _sync_directory(directory)
+                except OSError as exc:
+                    raise SmokeResourceWriteError("Could not durably stage smoke resource evidence") from exc
+                return
+            # The snapshot header's count grows. Preserve every byte of each
+            # earlier record, including its timestamp and counter units.
+            start = staged.events[0].raw_ref.offset
+            previous_start = previous.events[0].raw_ref.offset
+            if len(staged.events) <= len(previous.events) or not staged.capture[start:].startswith(
+                previous.capture[previous_start:]
+            ):
+                raise SmokeEvidenceError("Smoke resource capture must preserve all earlier framed samples")
+        if _present(self._root / run_id):
+            raise SmokeEvidenceError("Smoke resource capture cannot change a published experiment")
+        _replace_resources(path, staged.capture)
+
     def stage_capture(
         self, run_id: str, capture: ConsoleCaptureResult, *, interrupted: bool = False
     ) -> SmokeEvidenceObservation:
-        directory, _ = self._reservation(run_id)
+        directory, reservation = self._reservation(run_id)
         staged = _StagedCapture(capture, interrupted)
         _commit_once(directory / "console.stage", staged.encoded(), MAX_SMOKE_CONSOLE_BYTES + _MAX_CAPTURE_HEADER)
-        return _assess(run_id, staged, interrupted=interrupted).observation
+        return _assess(reservation, staged, self._resources(directory, reservation), interrupted=interrupted).observation
 
     def observation(self, run_id: str, *, interrupted: bool = False) -> SmokeEvidenceObservation:
-        directory, _ = self._reservation(run_id)
-        return _assess(run_id, self._capture(directory), interrupted=interrupted).observation
+        directory, reservation = self._reservation(run_id)
+        return _assess(
+            reservation, self._capture(directory), self._resources(directory, reservation), interrupted=interrupted,
+        ).observation
 
     def has_capture(self, run_id: str) -> bool:
         """Confirm that the reservation has a durably staged and validated capture."""
         directory, _ = self._reservation(run_id)
         return self._capture(directory) is not None
 
-    def publish_terminal(self, record: RunRecord, budget: Budget) -> None:
+    def publish_terminal(self, record: RunRecord, budget: Budget) -> Literal[EvidenceStatus.PARTIAL] | None:
         """Publish a reserved run under the controller's terminal publication budget."""
         budget.check()
         if record.run_id != budget.run_id:
             raise SmokeEvidenceError("Smoke terminal budget belongs to a different experiment")
         run_id = experiment_id(record.run_id)
         if not _present(self._spool) or not _present(_directory(self._spool, create=False) / run_id):
-            return
-        self._publish(record, budget.check)
+            return None
+        bundle = self._publish(record, budget.check)
         budget.check()
+        if record.evidence is EvidenceStatus.UNAVAILABLE and bundle.manifest.evidence_status is EvidenceStatus.PARTIAL:
+            return EvidenceStatus.PARTIAL
+        return None
 
     def publish(self, record: RunRecord) -> EvidenceBundle:
         return self._publish(record, lambda: None)
@@ -409,19 +550,39 @@ class SmokeEvidenceStore:
             raise SmokeEvidenceError("Terminal controller record differs from the smoke reservation")
         metadata = RunMetadata.from_mapping({**reservation.initial(), "started_at": record.start_utc})
         staged = self._capture(directory)
-        assessment = _assess(record.run_id, staged, interrupted=record.evidence is not EvidenceStatus.COMPLETE)
+        resources = self._resources(directory, reservation)
+        assessment = _assess(
+            reservation, staged, resources, interrupted=record.evidence is not EvidenceStatus.COMPLETE,
+        )
         observed = assessment.observation
+        if (
+            record.evidence is EvidenceStatus.UNAVAILABLE and observed.evidence_status is EvidenceStatus.PARTIAL
+            and resources is not None
+        ):
+            record = replace(record, evidence=EvidenceStatus.PARTIAL)
         if observed.evidence_status is not record.evidence or (
             record.exit_code is not None and record.exit_code != observed.exit_code
         ):
             raise SmokeEvidenceError("Staged smoke observations and the terminal controller record disagree")
         check()
+        if resources is not None:
+            try:
+                _sync_directory(directory)
+            except OSError as exc:
+                raise SmokeEvidenceError("Could not confirm durable staged smoke resource evidence") from exc
 
         destination = self._root / record.run_id
         if not _present(destination):
             self._publish_new(metadata, assessment, staged, record, check)
         bundle = EvidenceBundle.open(self._root, record.run_id)
         self._verify_existing(bundle, metadata, assessment, staged, record)
+        check()
+        # A prior attempt can leave a visible bundle before acknowledging the
+        # rename's directory sync. Confirm durability on every verified retry.
+        try:
+            _sync_directory(self._root)
+        except OSError as exc:
+            raise SmokeEvidenceError("Could not confirm durable terminal smoke publication") from exc
         check()
         return bundle
 
@@ -448,6 +609,9 @@ class SmokeEvidenceStore:
                     except SmokeWaitError:
                         # The adapter retains the original bytes before validating this receipt.
                         pass
+                check()
+            if assessment.resources is not None:
+                ingest_qemu_resource_capture(writer, assessment.resources.capture, artifact_id=_RESOURCE_ID)
                 check()
             writer.seal(
                 ended_at=record.end_utc,
@@ -479,8 +643,12 @@ class SmokeEvidenceStore:
         artifacts = {
             _STREAM_IDS[stream]: (collectors[stream].id, data) for stream, data in assessment.streams.items()
         }
+        events = assessment.trace.events if assessment.trace is not None else ()
         if staged is not None:
             artifacts[_CONSOLE_ID] = (SMOKE_CONSOLE_COLLECTOR.id, staged.capture.data)
+        if assessment.resources is not None:
+            artifacts[_RESOURCE_ID] = (QEMU_RESOURCE_COLLECTOR.id, assessment.resources.capture)
+            events += assessment.resources.events
         expected_artifacts = {
             name: (owner, len(data), sha256(data).hexdigest()) for name, (owner, data) in artifacts.items()
         }
@@ -494,6 +662,6 @@ class SmokeEvidenceStore:
             or manifest.evidence_status is not record.evidence or published_artifacts != expected_artifacts
             or manifest.coverage != coverage
             or manifest.limitations != assessment.observation.limitations
-            or bundle.verify() != (assessment.trace.events if assessment.trace is not None else ())
+            or bundle.verify() != events
         ):
             raise SmokeEvidenceError("Existing sealed bundle does not match the terminal smoke experiment")

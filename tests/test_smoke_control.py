@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from chameleon import libvirt_control, smoke_admission, smoke_control
 from chameleon.console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
@@ -253,6 +253,27 @@ class SmokeControlTests(unittest.TestCase):
         )])
         self.assertIsNone(self.journal.pending())
         self.assertTrue(all(self.journal.acknowledged(RUN, mutation) for mutation, _ in self.provider.writes))
+
+    def test_runtime_callback_requires_acknowledged_resume_and_enrolled_active_id(self):
+        facts = self.prepare_paused()
+        callback = Mock()
+        with self.assertRaisesRegex(ContainmentRejected, "acknowledged same-run resume"):
+            self.control.wait_for_shutdown(self.budget, on_running=callback)
+        self.control.resume(self.budget, facts)
+        self.provider.qemu = replace(QEMU, active_id=QEMU.active_id + 1)
+        with self.assertRaisesRegex(ContainmentRejected, "changed identity"):
+            self.control.wait_for_shutdown(self.budget, on_running=callback)
+        callback.assert_not_called()
+
+        self.provider.qemu = QEMU
+        states = iter((b"paused (shutting down)", b"shut off (shutdown)"))
+
+        def advance(_):
+            self.provider.reason = next(states)
+
+        with patch.object(smoke_control, "sleep", side_effect=advance):
+            self.assertTrue(self.control.wait_for_shutdown(self.budget, on_running=callback))
+        callback.assert_called_once_with(GENERATION)
 
 
 if __name__ == "__main__":
