@@ -447,9 +447,14 @@ class NativeSmokeCLIPathsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "baseline.xml"
             path.write_bytes(XML)
+            path.chmod(0o600)
             self.assertEqual(smoke_cli._read_operator_file(path, limit=len(XML), label="XML"), XML)
             with self.assertRaisesRegex(ConfigurationError, "bounded"):
                 smoke_cli._read_operator_file(path, limit=len(XML) - 1, label="XML")
+            path.chmod(0o620)
+            with self.assertRaisesRegex(ConfigurationError, "protected regular file"):
+                smoke_cli._read_operator_file(path, limit=len(XML), label="XML")
+            path.chmod(0o600)
             alias = path.with_name("alias.xml")
             alias.symlink_to(path)
             with self.assertRaisesRegex(ConfigurationError, "protected regular file"):
