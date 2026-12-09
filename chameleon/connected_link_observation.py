@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Join the pre-capture host checks for the enrolled connected simulator link."""
+"""Join the host checks for the enrolled connected simulator link."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 
 from .controller import Budget
-from .host_link_identity import pin_network_namespace
+from .host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from .host_link_topology import _snapshot
 from .link_firewall_observation import LinkFirewallObservation, read_link_firewall_observation
 from .link_hook_inventory import LinkHookInventoryFacts, inspect_link_hook_inventory
@@ -19,14 +21,14 @@ from .link_topology import (
 from .link_upper_state import SysfsNetworkView
 from .netfilter_hook_reader import read_link_hook_inventory
 from .nftables_generation import read_nftables_generation
-from .packet_socket_observation import PacketSocketAbsence, inspect_packet_socket_absence
+from .packet_socket_observation import (
+    PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity, inspect_packet_socket_absence, inspect_packet_socket_exclusive,
+)
 from .tcx_observation import TCXObservation, read_tcx_observation
 
 
 @dataclass(frozen=True, slots=True)
-class ConnectedLinkPreCaptureFacts:
-    """Host link observations collected before any packet collector starts."""
-
+class _ConnectedLinkFacts[SocketFacts]:
     run_id: str
     view: SysfsNetworkView
     topology: LinkTopologyProjection
@@ -35,9 +37,19 @@ class ConnectedLinkPreCaptureFacts:
     hooks: LinkHookInventoryFacts
     qdiscs: LinkQdiscInventoryFacts
     tcx: TCXObservation
-    packet_sockets_before: PacketSocketAbsence
-    packet_sockets_after: PacketSocketAbsence
+    packet_sockets_before: SocketFacts
+    packet_sockets_after: SocketFacts
     live_containment_verified: bool = field(default=False, init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectedLinkPreCaptureFacts(_ConnectedLinkFacts[PacketSocketAbsence]):
+    """Host link observations collected with an empty AF_PACKET table."""
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectedLinkDuringCaptureFacts(_ConnectedLinkFacts[PacketSocketExclusivity]):
+    """The same checks with exactly the attributed analysis TAP socket active."""
 
 
 def inspect_connected_link_before_capture(
@@ -54,6 +66,38 @@ def inspect_connected_link_before_capture(
     These checks precede packet collector startup. They supply no provider
     TAP descriptor ownership, collector readiness, or execution authorization.
     """
+    return _inspect_link(
+        policy, view, budget, operator_authorized=operator_authorized,
+        observe_sockets=lambda pin: inspect_packet_socket_absence(pin, expected=policy.namespace),
+        construct=ConnectedLinkPreCaptureFacts,
+    )
+
+
+def inspect_connected_link_during_capture(
+    policy: LinkTopologyPolicy, view: SysfsNetworkView, budget: Budget, *,
+    socket_identity: PacketSocketIdentity, operator_authorized: bool,
+) -> ConnectedLinkDuringCaptureFacts:
+    """Repeat the full link checks with one already attributed collector socket.
+
+    The caller holds the deployment lease and the live, locked collector
+    descriptor. The table observations require its exact inode, interface and
+    UID. This function opens no packet socket and grants no resume authority.
+    """
+    if type(policy) is not LinkTopologyPolicy or (
+        type(socket_identity) is not PacketSocketIdentity or socket_identity.ifindex != policy.analysis_ifindex
+    ):
+        raise LinkTopologyError("Live packet observation requires the attributed analysis TAP socket")
+    return _inspect_link(
+        policy, view, budget, operator_authorized=operator_authorized,
+        observe_sockets=partial(inspect_packet_socket_exclusive, expected=policy.namespace, identity=socket_identity),
+        construct=ConnectedLinkDuringCaptureFacts,
+    )
+
+
+def _inspect_link[SocketFacts, LinkFacts](
+    policy: LinkTopologyPolicy, view: SysfsNetworkView, budget: Budget, *, operator_authorized: bool,
+    observe_sockets: Callable[[PinnedNetworkNamespace], SocketFacts], construct: Callable[..., LinkFacts],
+) -> LinkFacts:
     if operator_authorized is not True:
         raise LinkTopologyError("Explicit operator authorization is required for connected link inspection")
     if type(policy) is not LinkTopologyPolicy or type(view) is not SysfsNetworkView or view.namespace != policy.namespace:
@@ -66,7 +110,7 @@ def inspect_connected_link_before_capture(
         before = _snapshot(namespace, policy, view)
         _validate_observation(policy, before)
         budget.check()
-        sockets_before = inspect_packet_socket_absence(namespace, expected=policy.namespace)
+        sockets_before = observe_sockets(namespace)
         budget.check()
         generation = read_nftables_generation(policy, namespace=namespace, operator_authorized=True)
         budget.check()
@@ -85,7 +129,7 @@ def inspect_connected_link_before_capture(
         budget.check()
         if firewall != last_firewall:
             raise LinkTopologyError("The enrolled firewall changed during connected link inspection")
-        sockets_after = inspect_packet_socket_absence(namespace, expected=policy.namespace)
+        sockets_after = observe_sockets(namespace)
         budget.check()
         after = _snapshot(namespace, policy, view)
         budget.check()
@@ -93,7 +137,7 @@ def inspect_connected_link_before_capture(
             raise LinkTopologyError("The nftables generation changed during connected link inspection")
     budget.check()
     topology = validate_link_topology(policy, before, after)
-    return ConnectedLinkPreCaptureFacts(
+    return construct(
         run_id=budget.run_id, view=view, topology=topology, firewall=firewall, ruleset_generation=generation, hooks=hooks, qdiscs=qdiscs,
         tcx=tcx, packet_sockets_before=sockets_before, packet_sockets_after=sockets_after,
     )

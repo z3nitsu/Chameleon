@@ -16,7 +16,7 @@ from chameleon.link_hook_inventory import LinkHookInventoryError, LinkHookInvent
 from chameleon.link_qdisc_inventory import LinkQdiscInventoryFacts
 from chameleon.link_topology import BridgeObservation, LinkTopologyError, LinkTopologyObservation, TapObservation
 from chameleon.link_upper_state import SysfsNetworkView
-from chameleon.packet_socket_observation import PacketSocketAbsence, PacketSocketObservationError
+from chameleon.packet_socket_observation import PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity, PacketSocketObservationError
 from chameleon.tcx_observation import TCXObservation, TCXSlotObservation
 from test_link_hook_inventory import LINK, NAMESPACE, POLICY
 from test_link_topology import interface
@@ -100,6 +100,30 @@ class ConnectedLinkObservationTests(unittest.TestCase):
             for call in getattr(self.calls, name).call_args_list:
                 self.assertEqual(call.args, (POLICY,))
                 self.assertEqual(call.kwargs, {"namespace": self.namespace, "operator_authorized": True})
+
+    def test_live_capture_brackets_the_same_socket_alongside_all_existing_checks(self):
+        identity = PacketSocketIdentity(POLICY.analysis_ifindex, 574, 1000)
+        before = PacketSocketExclusivity(NAMESPACE, 201, 202, identity)
+        after = PacketSocketExclusivity(NAMESPACE, 218, 219, identity)
+        with patch.object(connected, "inspect_packet_socket_exclusive", side_effect=(before, after)) as sockets:
+            facts = connected.inspect_connected_link_during_capture(
+                POLICY, VIEW, self.budget, socket_identity=identity, operator_authorized=True,
+            )
+        self.assertIs(type(facts), connected.ConnectedLinkDuringCaptureFacts)
+        self.assertEqual((facts.packet_sockets_before, facts.packet_sockets_after), (before, after))
+        self.assertEqual((facts.firewall, facts.hooks, facts.qdiscs, facts.tcx),
+                         (self.firewall, self.hooks, self.qdiscs, self.tcx))
+        self.assertEqual(sockets.call_count, 2)
+        sockets.assert_called_with(self.namespace, expected=NAMESPACE, identity=identity)
+        self.calls.inspect_packet_socket_absence.assert_not_called()
+
+    def test_live_capture_rejects_a_different_interface_before_observation(self):
+        identity = PacketSocketIdentity(POLICY.simulator_ifindex, 574, 1000)
+        with self.assertRaisesRegex(LinkTopologyError, "analysis TAP"):
+            connected.inspect_connected_link_during_capture(
+                POLICY, VIEW, self.budget, socket_identity=identity, operator_authorized=True,
+            )
+        self.calls.pin_network_namespace.assert_not_called()
 
     def test_rejects_an_unenrolled_topology_before_network_wide_queries(self):
         initial = snapshot(200)

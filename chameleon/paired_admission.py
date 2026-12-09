@@ -5,7 +5,9 @@ from dataclasses import dataclass
 from hashlib import sha256
 from math import isfinite
 
-from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
+from .connected_link_observation import (
+    ConnectedLinkDuringCaptureFacts, ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture,
+)
 from .controller import Budget
 from .host_link_identity import pin_network_namespace
 from .libvirt_control import CommandRunner, _READ_VIRSH, _run_virsh
@@ -15,6 +17,7 @@ from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .network_smoke_paired_observation import (
     PairedNetworkSmokeEnrollment, PairedNetworkSmokeObserver, PausedPairedNetworkSmokeFacts,
 )
+from .packet_socket_observation import PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity
 from .paired_direct_logs import PairedDirectLogFacts, PairedDirectLogPolicy, inspect_paired_direct_logs, inspect_paired_direct_provider
 from .simulator_paired_observation import PairedSimulatorEnrollment, PairedSimulatorObserver, PausedPairedSimulatorFacts
 from .virtualization import PreflightError, _MAX_INFO_BYTES, _MAX_XML_BYTES, _check_domain_info
@@ -37,9 +40,11 @@ class PairedPausedObservation:
 
 
 def _require_host_scope(
-    facts: ConnectedLinkPreCaptureFacts, policy: LinkTopologyPolicy, view: SysfsNetworkView, budget: Budget,
+    facts: ConnectedLinkPreCaptureFacts | ConnectedLinkDuringCaptureFacts,
+    policy: LinkTopologyPolicy, view: SysfsNetworkView, budget: Budget, *, socket_identity: PacketSocketIdentity | None = None,
 ) -> None:
-    if type(facts) is not ConnectedLinkPreCaptureFacts or facts.run_id != budget.run_id or facts.view != view or (
+    expected = ConnectedLinkPreCaptureFacts if socket_identity is None else ConnectedLinkDuringCaptureFacts
+    if type(facts) is not expected or facts.run_id != budget.run_id or facts.view != view or (
         facts.topology.namespace, facts.topology.link_policy_sha256, facts.topology.bridge_ifindex,
         facts.topology.analysis_ifindex, facts.topology.simulator_ifindex,
     ) != (policy.namespace, policy.link.sha256, policy.link.bridge.ifindex, policy.analysis_ifindex, policy.simulator_ifindex):
@@ -50,13 +55,21 @@ def _require_host_scope(
     ):
         raise PairedAdmissionError("The host collectors differ from the enrolled network namespace or link")
     first, last = facts.packet_sockets_before, facts.packet_sockets_after
+    socket_type = PacketSocketAbsence if socket_identity is None else PacketSocketExclusivity
+    if type(first) is not socket_type or type(last) is not socket_type or (
+        socket_identity is not None and (first.identity != socket_identity or last.identity != socket_identity)
+    ):
+        raise PairedAdmissionError("The observed packet socket table differs from the required collection state")
     if first.namespace != policy.namespace or last.namespace != policy.namespace or not (
         facts.topology.before_ns <= first.before_ns < first.after_ns <= last.before_ns < last.after_ns <= facts.topology.after_ns
     ):
         raise PairedAdmissionError("The observed packet socket table is outside the host link observation bracket")
 
 
-def _require_host_continuity(before: ConnectedLinkPreCaptureFacts, after: ConnectedLinkPreCaptureFacts) -> None:
+def _require_host_continuity(
+    before: ConnectedLinkPreCaptureFacts | ConnectedLinkDuringCaptureFacts,
+    after: ConnectedLinkPreCaptureFacts | ConnectedLinkDuringCaptureFacts,
+) -> None:
     if before.topology.after_ns >= after.topology.before_ns or (
         before.ruleset_generation, before.firewall, before.hooks, before.qdiscs, before.tcx,
         before.packet_sockets_before.namespace, before.packet_sockets_after.namespace,

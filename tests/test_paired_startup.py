@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import fields, replace
 from threading import Event
 import unittest
 from unittest.mock import Mock, patch
@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from chameleon import paired_startup as startup
 from chameleon.console_capture import ActiveConsolePrefix
 from chameleon.controller import RunCancelled
+from chameleon.packet_socket_observation import PacketSocketExclusivity, PacketSocketIdentity
 from chameleon.simulator_paired_console import find_paired_simulator_readiness
 from chameleon.simulator_paired_observation import PairedSimulatorStartupPoll
 import test_paired_admission as pair_case
@@ -48,11 +49,11 @@ class PairedStartupTests(unittest.TestCase):
             raw, boot=simulator.enrollment.simulator_boot, peer=simulator.enrollment.peer_enrollment,
         ))
 
-    def observe(self, *, first=None, budget=None):
+    def observe(self, *, first=None, budget=None, socket_identity=None):
         self.simulator.poll_startup.return_value = self.poll(self.readiness)
         return startup.observe_paired_startup(
             self.pair.policy, self.paused, pair_case._VIEW, budget or self.pair.budget, operator_authorized=True,
-            runner=self.pair.runner, first=first,
+            runner=self.pair.runner, first=first, socket_identity=socket_identity,
         )
 
     def test_accepts_bounded_real_prefix_and_revalidates_same_records_with_appended_bytes(self):
@@ -90,3 +91,27 @@ class PairedStartupTests(unittest.TestCase):
             with self.assertRaises(RunCancelled):
                 self.observe(budget=replace(self.pair.budget, cancellation=cancellation))
         self.host.assert_not_called()
+
+    def test_rechecks_retained_readiness_with_only_the_attributed_socket(self):
+        policy = self.paused.analysis.enrollment.topology
+        identity = PacketSocketIdentity(policy.analysis_ifindex, 574, 1000)
+        with self.assertRaisesRegex(startup.PairedAdmissionError, "first readiness"):
+            self.observe(socket_identity=identity)
+        self.host.assert_not_called()
+        first = self.observe()
+        original = pair_case.host_facts(210, 230)
+        observed = startup.ConnectedLinkDuringCaptureFacts(**{
+            **{item.name: getattr(original, item.name) for item in fields(original) if item.init},
+            "packet_sockets_before": PacketSocketExclusivity(policy.namespace, 212, 213, identity),
+            "packet_sockets_after": PacketSocketExclusivity(policy.namespace, 226, 227, identity),
+        })
+        with patch.object(startup, "inspect_connected_link_during_capture", return_value=observed) as active:
+            later = self.observe(first=first, socket_identity=identity)
+            self.assertEqual(later.link, observed)
+            active.assert_called_once_with(policy, pair_case._VIEW, self.pair.budget, socket_identity=identity, operator_authorized=True)
+            active.return_value = replace(observed, packet_sockets_after=replace(
+                observed.packet_sockets_after, identity=replace(identity, inode=identity.inode + 1),
+            ))
+            with self.assertRaisesRegex(startup.PairedAdmissionError, "required collection state"):
+                self.observe(first=first, socket_identity=identity)
+        self.host.assert_called_once()

@@ -1,0 +1,309 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise the real filter and PCAP writer through a synthetic Linux socket ABI."""
+
+from collections import deque
+from contextlib import nullcontext
+import ctypes
+from dataclasses import replace
+import stat
+from struct import pack
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+
+from chameleon import paired_dns_capture as capture
+from chameleon.packet_socket_observation import (
+    PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity, PacketSocketObservationError,
+)
+from chameleon.paired_dns_filter import PAIRED_DNS_CAPTURE_BYTES, compile_paired_dns_filter
+from chameleon.pcap import PcapStatus, normalize_pcap
+import test_paired_admission as pair_fixture
+from test_paired_dns_filter import execute
+import test_paired_startup as startup_fixture
+from test_pcap import A_RECORD, dns, frame
+
+
+_AF_PACKET, _SOL_SOCKET, _SOL_PACKET = 17, 1, 263
+_SO_RCVBUF, _SO_ATTACH_FILTER, _SO_LOCK_FILTER, _SO_TIMESTAMPNS_NEW = 8, 26, 44, 64
+_SOCK_RAW, _SOCK_NONBLOCK, _SOCK_CLOEXEC = 3, 0x800, 0x80000
+_PACKET_STATISTICS, _PACKET_AUXDATA = 6, 8
+_ETH_P_ALL, _ETH_P_IP = 0x0003, 0x0800
+_TIMESTAMPS = ((1_780_537_621, 456_123_001), (1_780_537_621, 456_123_007))
+
+
+class _Filter(ctypes.Structure):
+    _fields_ = (("code", ctypes.c_uint16), ("jt", ctypes.c_uint8), ("jf", ctypes.c_uint8), ("k", ctypes.c_uint32))
+
+
+class _FilterProgram(ctypes.Structure):
+    _fields_ = (("length", ctypes.c_ushort), ("instructions", ctypes.POINTER(_Filter)))
+
+
+class _PacketSocket:
+    def __init__(self, case):
+        self.case = case
+        self.calls = []
+        self.frames = deque()
+        self.bound = None
+        self.closed = False
+        self.lock_succeeds = True
+        self.locked = False
+        self.filter_confirmed = False
+        self.instructions = ()
+        self.statistics = pack("=II", 3, 1)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if not self.closed:
+            self.close()
+
+    def setsockopt(self, level, option, value):
+        self.case.assertIsNone(self.bound)
+        self.case.assertFalse(self.closed)
+        if (level, option) == (_SOL_SOCKET, _SO_ATTACH_FILTER):
+            # The pointer is only valid during this syscall. Decode it before
+            # returning, using the Linux UAPI field layout independently.
+            fprog = _FilterProgram.from_buffer_copy(value)
+            self.case.assertEqual(fprog.length, len(compile_paired_dns_filter(self.case.policy)))
+            self.case.assertTrue(fprog.instructions)
+            self.instructions = tuple((i.code, i.jt, i.jf, i.k) for i in fprog.instructions[:fprog.length])
+            self.calls.append("attach")
+        elif (level, option) == (_SOL_SOCKET, _SO_LOCK_FILTER):
+            self.case.assertTrue(self.instructions)
+            self.case.assertEqual(value, 1)
+            self.locked = self.lock_succeeds
+            self.calls.append("lock")
+        else:
+            self.case.assertTrue(self.filter_confirmed)
+            self.calls.append((level, option, value))
+
+    def getsockopt(self, level, option, ext=0):
+        self.case.assertFalse(self.closed)
+        if (level, option) == (_SOL_SOCKET, _SO_LOCK_FILTER):
+            self.filter_confirmed = self.locked
+            self.calls.append("check-lock")
+            return int(self.locked)
+        if (level, option) == (_SOL_SOCKET, _SO_RCVBUF):
+            return 512 * 1024
+        self.case.assertEqual((level, option, ext), (_SOL_PACKET, _PACKET_STATISTICS, 8))
+        self.calls.append("statistics")
+        return self.statistics
+
+    def bind(self, address):
+        self.case.assertTrue(self.filter_confirmed)
+        self.case.assertEqual(address, (self.case.tap, _ETH_P_ALL))
+        self.bound = address
+        self.calls.append(("bind", address))
+
+    def getsockname(self):
+        return (*self.bound, 0, 1, b"\0" * 6)
+
+    def fileno(self):
+        return 81
+
+    def getblocking(self):
+        return False
+
+    def get_inheritable(self):
+        return False
+
+    def recvmsg(self, length, control):
+        self.case.assertFalse(self.closed)
+        self.case.assertEqual(self.bound, (self.case.tap, _ETH_P_ALL))
+        self.case.assertEqual((length, control), (576, 72))
+        if not self.frames:
+            raise BlockingIOError
+        self.calls.append("receive")
+        return self.frames.popleft()
+
+    def close(self):
+        self.case.assertFalse(self.closed)
+        self.closed = True
+        self.calls.append("close")
+
+
+class PairedDnsCaptureTests(unittest.TestCase):
+    def setUp(self):
+        startup_case = startup_fixture.PairedStartupTests()
+        self.addCleanup(startup_case.doCleanups)
+        startup_case.setUp()
+        self.startup = startup_case.observe()
+        self.budget = startup_case.pair.budget
+        self.policy = self.startup.paused.analysis.enrollment.topology
+        self.tap = self.policy.link.analysis.tap_name
+        self.transport = _PacketSocket(self)
+        self.identity = PacketSocketIdentity(self.policy.analysis_ifindex, 12345, 0)
+        self.before = PacketSocketExclusivity(self.policy.namespace, 240, 241, self.identity)
+        self.after = replace(self.before, before_ns=290, after_ns=291)
+        self.closed = PacketSocketAbsence(self.policy.namespace, 300, 301)
+        self.pin = Mock(identity=self.policy.namespace)
+        self.open_socket = Mock(side_effect=self.make_socket)
+        self.lookup = Mock(side_effect=self.lookup_interface)
+        socket_api = SimpleNamespace(
+            socket=self.open_socket, if_nametoindex=self.lookup, AF_PACKET=_AF_PACKET, SOCK_RAW=_SOCK_RAW,
+            SOCK_NONBLOCK=_SOCK_NONBLOCK, SOCK_CLOEXEC=_SOCK_CLOEXEC, SOL_SOCKET=_SOL_SOCKET,
+            SO_RCVBUF=_SO_RCVBUF, CMSG_SPACE=lambda size: 16 + ((size + 7) & ~7),
+        )
+        self.fstat = Mock(return_value=SimpleNamespace(st_ino=self.identity.inode, st_uid=self.identity.uid, st_mode=stat.S_IFSOCK | 0o600))
+        self.watch = Mock(side_effect=self.watch_socket)
+        self.absence = Mock(side_effect=self.verify_closed)
+        self.enterContext(patch("platform.machine", return_value="x86_64"))
+        for name, value in (
+            ("sys", SimpleNamespace(platform="linux")), ("socket", socket_api), ("os", SimpleNamespace(fstat=self.fstat)),
+            ("pin_network_namespace", Mock(return_value=nullcontext(self.pin))), ("inspect_packet_socket_exclusive", self.watch),
+            ("inspect_packet_socket_absence", self.absence),
+            ("inspect_connected_link_before_capture", Mock(return_value=pair_fixture.host_facts(210, 230))),
+        ):
+            self.enterContext(patch.object(capture, name, value))
+
+    def make_socket(self, family, kind, protocol):
+        self.assertEqual((family, kind, protocol), (_AF_PACKET, _SOCK_RAW | _SOCK_NONBLOCK | _SOCK_CLOEXEC, 0))
+        return self.transport
+
+    def lookup_interface(self, name):
+        self.assertEqual(name, self.tap)
+        return self.policy.analysis_ifindex
+
+    def watch_socket(self, pin, *, expected, identity):
+        self.assertEqual((pin, expected, identity), (self.pin, self.policy.namespace, self.identity))
+        self.assertTrue(self.transport.filter_confirmed)
+        self.assertFalse(self.transport.closed)
+        self.assertEqual(self.transport.bound, (self.tap, _ETH_P_ALL))
+        return self.before if self.watch.call_count == 1 else self.after
+
+    def verify_closed(self, pin, *, expected):
+        self.assertEqual((pin, expected), (self.pin, self.policy.namespace))
+        self.assertTrue(self.transport.closed)
+        return self.closed
+
+    def envelope(self, *, reply=False, stamp=None, flags=0, packet_type=None):
+        link = self.policy.link
+        source, destination = (link.simulator, link.analysis) if reply else (link.analysis, link.simulator)
+        source_mac = bytes.fromhex(source.mac_address.replace(":", ""))
+        destination_mac = bytes.fromhex(destination.mac_address.replace(":", ""))
+        message = dns(flags=0x8400, answers=(A_RECORD,)) if reply else dns()
+        ethernet = destination_mac + source_mac + frame(message, response=reply)[12:]
+        ancillary = [(_SOL_SOCKET, _SO_TIMESTAMPNS_NEW, pack("=qq", *(stamp or _TIMESTAMPS[reply]))),
+                     (_SOL_PACKET, _PACKET_AUXDATA, pack("=III4H", 1, len(ethernet), len(ethernet), 0, 14, 0, 0))]
+        if packet_type is None:
+            packet_type = 4 if reply else 3
+        return ethernet, ancillary, flags, (self.tap, _ETH_P_IP, packet_type, 1, source_mac)
+
+    def capture(self):
+        return capture.open_paired_dns_capture(self.startup, self.budget, operator_authorized=True)
+
+    def test_filter_is_locked_before_tap_only_bind_and_pcap_preserves_both_directions(self):
+        query, response = self.envelope(), self.envelope(reply=True)
+        response[1].reverse()
+        self.transport.frames.extend((query, response))
+        with self.capture() as opened:
+            observed = opened.finish(self.budget)
+            self.assertTrue(self.transport.closed)
+        self.open_socket.assert_called_once()
+        self.assertEqual(self.transport.calls[:7], [
+            "attach", "lock", "check-lock", (_SOL_SOCKET, _SO_RCVBUF, 256 * 1024),
+            (_SOL_SOCKET, _SO_TIMESTAMPNS_NEW, 1), (_SOL_PACKET, _PACKET_AUXDATA, 1), ("bind", (self.tap, _ETH_P_ALL)),
+        ])
+        self.assertTrue(self.lookup.call_args_list)
+        self.assertTrue(all(item == call(self.tap) for item in self.lookup.call_args_list))
+        self.assertEqual(self.transport.calls.count("close"), 1)
+        self.assertEqual(self.transport.calls.count("statistics"), 1)
+        self.assertEqual(self.transport.instructions, compile_paired_dns_filter(self.policy))
+        self.assertEqual([execute(self.transport.instructions, item[0]) for item in (query, response)],
+                         [PAIRED_DNS_CAPTURE_BYTES, PAIRED_DNS_CAPTURE_BYTES])
+        self.assertEqual((observed.run_id, observed.packet_records, observed.kernel_packets, observed.kernel_drops, observed.limit),
+                         (self.budget.run_id, 2, 3, 1, None))
+        self.assertEqual((observed.before, observed.after, observed.closed), (self.before, self.after, self.closed))
+        records = tuple(pack("<4I", *stamp, len(item[0]), len(item[0])) + item[0]
+                        for item, stamp in zip((query, response), _TIMESTAMPS, strict=True))
+        self.assertEqual(observed.pcap, pack("<IHH4I", 0xA1B23C4D, 2, 4, 0, 0, 576, 1) + b"".join(records))
+        decoded = normalize_pcap(observed.pcap, experiment_id=self.budget.run_id, artifact_id="analysis-tap-dns")
+        self.assertEqual((decoded.health.status, decoded.health.submicrosecond_timestamps, len(decoded.matches)),
+                         (PcapStatus.PARSED, 2, 1))
+
+    def test_failed_filter_lock_closes_without_binding_or_observing_a_socket(self):
+        self.transport.lock_succeeds = False
+        with self.assertRaises(capture.PairedDnsCaptureError), self.capture():
+            self.fail("a socket with an unlocked filter was yielded")
+        self.assertIsNone(self.transport.bound)
+        self.assertEqual(self.transport.calls, ["attach", "lock", "check-lock", "close"])
+        self.watch.assert_not_called()
+
+    def test_out_of_scope_frame_direction_and_kernel_metadata_close_the_socket(self):
+        ethernet, ancillary, _, address = self.envelope()
+        stamp, aux = ancillary
+        extent = len(ethernet)
+        short_snapshot = (*aux[:2], pack("=III4H", 1, extent + 1, extent, 0, 14, 0, 0))
+        vlan_metadata = (*aux[:2], pack("=III4H", 17, extent, extent, 0, 14, 0, 0))
+        cases = {
+            "foreign frame": (b"\xff" * 6 + ethernet[6:], ancillary, 0, address),
+            "truncation flag": (ethernet, ancillary, 0x20, address),
+            "control truncation flag": (ethernet, ancillary, 0x08, address),
+            "wrong query direction": self.envelope(packet_type=4),
+            "wrong reply direction": self.envelope(reply=True, packet_type=3),
+            "foreign interface": (ethernet, ancillary, 0, (self.policy.link.simulator.tap_name, *address[1:])),
+            "foreign sender metadata": (ethernet, ancillary, 0, (*address[:4], b"\xff" * 6)),
+            "duplicate timestamp": (ethernet, [stamp, stamp], 0, address),
+            "malformed timestamp": (ethernet, [(*stamp[:2], b"short"), aux], 0, address),
+            "unrepresentable nanoseconds": self.envelope(stamp=(1_780_537_621, 1_000_000_000)),
+            "short native snapshot": (ethernet, [stamp, short_snapshot], 0, address),
+            "accelerated VLAN": (ethernet, [stamp, vlan_metadata], 0, address),
+        }
+        for name, supplied in cases.items():
+            with self.subTest(name=name):
+                self.transport = _PacketSocket(self)
+                self.watch.reset_mock()
+                self.transport.frames.append(supplied)
+                with self.capture() as opened:
+                    with self.assertRaises(capture.PairedDnsCaptureError):
+                        opened.drain(self.budget)
+                    self.assertTrue(self.transport.closed)
+                self.assertEqual(self.transport.calls.count("close"), 1)
+                self.assertNotIn("statistics", self.transport.calls)
+
+    def test_exclusivity_drift_after_read_closes_without_publishing_a_capture(self):
+        query = self.envelope()
+        self.transport.frames.append(query)
+        with self.capture() as opened:
+            self.assertFalse(opened.drain(self.budget))
+            checkpoint = opened.checkpoint
+            self.assertEqual((checkpoint.packet_records, checkpoint.before, checkpoint.after), (1, self.before, self.after))
+            self.assertEqual(checkpoint.pcap[40:], query[0])
+            self.watch.side_effect = (self.after, PacketSocketObservationError("another socket appeared"))
+            self.transport.frames.append(self.envelope(reply=True))
+            with self.assertRaises(capture.PairedDnsCaptureError) as caught:
+                opened.finish(self.budget)
+            self.assertIs(opened.checkpoint, checkpoint)
+        self.assertIsInstance(caught.exception.__cause__, PacketSocketObservationError)
+        self.assertEqual(self.transport.calls.count("receive"), 2)
+        self.assertEqual(self.transport.calls.count("close"), 1)
+        self.absence.assert_not_called()
+
+    def test_missing_authorization_and_readiness_refuse_before_socket_creation(self):
+        no_readiness = replace(self.startup, simulator=replace(self.startup.simulator, ready=None))
+        for startup, allowed in ((self.startup, False), (no_readiness, True)):
+            with self.subTest(allowed=allowed), self.assertRaises(capture.PairedDnsCaptureError):
+                with capture.open_paired_dns_capture(startup, self.budget, operator_authorized=allowed):
+                    self.fail("an unauthorized capture was yielded")
+        self.open_socket.assert_not_called()
+
+    def test_descriptor_identity_drift_is_rejected_before_receiving(self):
+        with self.capture() as opened:
+            self.fstat.return_value.st_ino += 1
+            self.transport.frames.append(self.envelope())
+            with self.assertRaises(capture.PairedDnsCaptureError):
+                opened.drain(self.budget)
+            self.assertEqual(len(self.transport.frames), 1)
+            self.assertTrue(self.transport.closed)
+        self.assertEqual(self.transport.calls.count("close"), 1)
+
+    def test_unrepresentable_drop_counters_close_without_reporting_results(self):
+        self.transport.frames.append(self.envelope())
+        self.transport.statistics = pack("=II", 1, 1)
+        with self.capture() as opened:
+            with self.assertRaises(capture.PairedDnsCaptureError):
+                opened.finish(self.budget)
+            self.assertTrue(self.transport.closed)
+        self.absence.assert_not_called()

@@ -5,7 +5,10 @@ from dataclasses import dataclass, replace
 from math import isfinite
 from time import monotonic, sleep
 
-from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
+from .connected_link_observation import (
+    ConnectedLinkDuringCaptureFacts, ConnectedLinkPreCaptureFacts,
+    inspect_connected_link_before_capture, inspect_connected_link_during_capture,
+)
 from .connected_qemu_runtime import ConnectedQemuRuntimeFacts
 from .controller import Budget
 from .host_link_identity import pin_network_namespace
@@ -13,6 +16,7 @@ from .libvirt_control import CommandRunner, _run_virsh
 from .link_upper_state import SysfsNetworkView
 from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .network_smoke_paired_observation import PairedNetworkSmokeObserver
+from .packet_socket_observation import PacketSocketIdentity
 from .paired_admission import (
     PairedAdmissionError, PairedPausedObservation, _read_only_provider, _require_host_continuity, _require_host_scope,
     _require_visible_pair,
@@ -31,7 +35,7 @@ class PairedStartupObservation:
     simulator: PairedSimulatorStartupPoll
     serial: DirectConsoleAttachment
     diagnostics: QemuDiagnosticLog[ConnectedQemuRuntimeFacts]
-    link: ConnectedLinkPreCaptureFacts
+    link: ConnectedLinkPreCaptureFacts | ConnectedLinkDuringCaptureFacts
 
 
 def _stable_runtime(runtime: ConnectedQemuRuntimeFacts) -> tuple[object, ...]:
@@ -49,7 +53,7 @@ def _same_ready_records(previous: PairedSimulatorStartupPoll, current: PairedSim
 
 def _observe_startup(
     policy: PairedDirectLogPolicy, paused: PairedPausedObservation, view: SysfsNetworkView, budget: Budget,
-    *, runner: CommandRunner, previous: PairedSimulatorStartupPoll | None,
+    *, runner: CommandRunner, previous: PairedSimulatorStartupPoll | None, socket_identity: PacketSocketIdentity | None,
 ) -> PairedSimulatorStartupPoll | PairedStartupObservation:
     a, s = paused.analysis.enrollment, paused.simulator.enrollment
     topology, provider = a.topology, paused.logs.provider
@@ -105,8 +109,13 @@ def _observe_startup(
             prior_diag.output, prior_diag.mount_id, prior_diag.run_id, prior_diag.host_boot_id, prior_diag.directory,
         ):
             raise PairedAdmissionError("The running simulator's admitted diagnostic writer changed")
-        link = inspect_connected_link_before_capture(topology, view, budget, operator_authorized=True)
-        _require_host_scope(link, topology, view, budget)
+        if socket_identity is None:
+            link = inspect_connected_link_before_capture(topology, view, budget, operator_authorized=True)
+        else:
+            link = inspect_connected_link_during_capture(
+                topology, view, budget, socket_identity=socket_identity, operator_authorized=True,
+            )
+        _require_host_scope(link, topology, view, budget, socket_identity=socket_identity)
         _require_host_continuity(paused.paused_link, link)
         observe_provider(budget)
         _require_visible_pair(read, topology, budget)
@@ -121,12 +130,15 @@ def _observe_startup(
 def observe_paired_startup(
     policy: PairedDirectLogPolicy, paused: PairedPausedObservation, view: SysfsNetworkView, budget: Budget, *,
     operator_authorized: bool, runner: CommandRunner = _run_virsh, first: PairedStartupObservation | None = None,
+    socket_identity: PacketSocketIdentity | None = None,
 ) -> PairedStartupObservation:
     """Wait for the admitted simulator's readiness or recheck the first retained prefix.
 
     The caller holds the exclusive pair lease and must already have a durable
     acknowledgement of simulator resume. The observations are read-only. The
     caller persists the first accepted prefix before resuming analysis.
+    A recheck of that prefix may require the already attributed analysis TAP
+    packet socket in both host table observations.
     """
     if (
         operator_authorized is not True or type(paused) is not PairedPausedObservation or type(policy) is not PairedDirectLogPolicy
@@ -135,10 +147,15 @@ def observe_paired_startup(
         raise PairedAdmissionError("Paired startup requires its authorized paused pair and a finite budget")
     if first is not None and (type(first) is not PairedStartupObservation or first.paused != paused or first.simulator.ready is None):
         raise PairedAdmissionError("The readiness recheck belongs to another run or has no accepted prefix")
+    if socket_identity is not None and (
+        first is None or type(socket_identity) is not PacketSocketIdentity
+        or socket_identity.ifindex != paused.analysis.enrollment.topology.analysis_ifindex
+    ):
+        raise PairedAdmissionError("Active capture requires the first readiness and attributed analysis TAP socket")
     previous = first.simulator if first is not None else None
     while True:
         budget.check()
-        observation = _observe_startup(policy, paused, view, budget, runner=runner, previous=previous)
+        observation = _observe_startup(policy, paused, view, budget, runner=runner, previous=previous, socket_identity=socket_identity)
         if isinstance(observation, PairedStartupObservation):
             if first is not None:
                 if not _same_ready_records(first.simulator, observation.simulator):
