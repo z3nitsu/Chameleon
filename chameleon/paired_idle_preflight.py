@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Read-only qualification of a dedicated paired deployment before registration."""
+
+from dataclasses import dataclass, replace
+from math import isfinite
+
+from .boot_artifacts import BootArtifactsReceipt, inspect_boot_artifacts
+from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
+from .console_capture import LogIdentity
+from .controller import Budget
+from .libvirt_control import BoundLibvirtControl, CommandRunner, _run_virsh
+from .network_smoke_direct_logs import NetworkSmokeDirectProvider
+from .paired_admission import _read_only_provider, _require_host_scope, _require_visible_pair
+from .paired_direct_logs import inspect_paired_direct_provider
+from .paired_network_smoke_backend import PairedNetworkSmokeLab
+from .storage import StorageReceipt
+from .virtualization import PreflightError
+
+
+@dataclass(frozen=True, slots=True)
+class PairedIdlePreflight:
+    """Sampled provider, link and boot facts while the two domains are off."""
+
+    deployment_sha256: str
+    provider: NetworkSmokeDirectProvider
+    link: ConnectedLinkPreCaptureFacts
+    analysis_storage: StorageReceipt
+    simulator_storage: StorageReceipt
+    analysis_boot: BootArtifactsReceipt
+    simulator_boot: BootArtifactsReceipt
+
+
+def inspect_idle_paired_lab(
+    lab: PairedNetworkSmokeLab, budget: Budget, *, operator_authorized: bool, runner: CommandRunner = _run_virsh,
+) -> PairedIdlePreflight:
+    """Check an owned, idle lab without opening lifecycle state or admitting a run.
+
+    The operator excludes other writers for the duration of the observations.
+    Authorization covers the connected link inspector's kernel queries. The
+    deadline is cooperative. Native qualification still needs separate live
+    checks while the domains are paused under the registered controller lease.
+    """
+    if operator_authorized is not True or type(lab) is not PairedNetworkSmokeLab or not callable(runner):
+        raise PreflightError("Idle paired preflight requires explicit authorization and the enrolled lab")
+    if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not isfinite(budget.deadline):
+        raise PreflightError("Idle paired preflight requires a finite monotonic deadline")
+    budget.check()
+    enrollment = lab.enrollment
+    analysis, simulator = lab.analysis, lab.simulator
+    log = analysis.log
+    uri = log.provider.uri
+    read_provider = _read_only_provider(uri, runner)
+
+    def observe_provider() -> NetworkSmokeDirectProvider:
+        observed = inspect_paired_direct_provider(log, analysis.boot, simulator.boot, budget, operator_authorized=True)
+        if observed.endpoint.uri != uri:
+            raise PreflightError("Idle paired preflight observed a different provider endpoint")
+        _require_visible_pair(read_provider, analysis.topology, budget)
+        return observed
+
+    provider = observe_provider()
+    a_control = BoundLibvirtControl(analysis.binding, analysis.storage, runner=read_provider)
+    s_control = BoundLibvirtControl(simulator.binding, simulator.storage, runner=read_provider)
+    analysis_storage, simulator_storage = a_control.inspect_idle(budget), s_control.inspect_idle(budget)
+
+    boots = []
+    for role, serial in ((analysis, log.provider.logs.serial), (simulator, log.simulator_serial)):
+        budget.check()
+        boot = inspect_boot_artifacts(role.boot)
+        if (
+            LogIdentity(boot.directory_filesystem_device, boot.directory_inode) != serial.directory_identity
+            or (boot.initrd.sha256, boot.initrd.file_bytes) != (role.image.archive_sha256, role.image.archive_bytes)
+        ):
+            raise PreflightError("The paired boot files differ from the enrolled image or serial mount")
+        boots.append(boot)
+
+    link = inspect_connected_link_before_capture(analysis.topology, lab.view, budget, operator_authorized=True)
+    _require_host_scope(link, analysis.topology, lab.view, budget)
+    for control, earlier in ((a_control, analysis_storage), (s_control, simulator_storage)):
+        latest = control.inspect_idle(budget)
+        if replace(latest, checked_at_utc=earlier.checked_at_utc) != earlier:
+            raise PreflightError("A paired disk changed during idle preflight")
+    if observe_provider() != provider:
+        raise PreflightError("The paired provider changed during idle preflight")
+    budget.check()
+    analysis_boot, simulator_boot = boots
+    return PairedIdlePreflight(
+        enrollment.deployment_sha256, provider, link, analysis_storage, simulator_storage, analysis_boot, simulator_boot,
+    )

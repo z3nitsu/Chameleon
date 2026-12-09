@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise the read-only paired preflight with scripted native measurements."""
+
+from dataclasses import replace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from chameleon import libvirt_control, paired_idle_preflight as preflight
+from chameleon.link_topology import LinkTopologyError
+from chameleon.paired_domain_control import PairedAnalysisLab, PairedSimulatorLab
+from chameleon.paired_network_smoke_backend import PairedNetworkSmokeLab
+from chameleon.virtualization import PreflightError
+from test_libvirt_control import POLICY as DISK_POLICY, STORAGE
+import test_paired_admission as fixture
+from test_virtualization import DOMAIN_INFO, DOMAIN_UUID
+
+
+class PairedIdlePreflightTests(TestCase):
+    def setUp(self):
+        pair = self.pair = fixture.PairedAdmissionTests()
+        self.addCleanup(pair.doCleanups)
+        pair.setUp()
+        a, s = pair.analysis, pair.simulator
+        roles = dict(topology=a.topology, log=pair.policy, deployment_sha256="e" * 64)
+        analysis = PairedAnalysisLab(
+            **roles, lab_id="analysis", binding=a.binding, storage=self.disk_policy(a, 41), baseline_xml=a.baseline_xml,
+            boot=a.boot_policy, qemu=a.qemu_policy, peer_boot=s.boot_policy, image=a.image, peer_enrollment=a.peer_enrollment,
+        )
+        simulator = PairedSimulatorLab(
+            **roles, lab_id="simulator", binding=s.binding, storage=self.disk_policy(s, 42), baseline_xml=s.baseline_xml,
+            boot=s.boot_policy, qemu=s.qemu_policy, peer_boot=a.boot_policy, image=s.image, peer_enrollment=s.peer_enrollment,
+            simulator_boot=s.simulator_boot,
+        )
+        self.lab = PairedNetworkSmokeLab(lab_id="paired-idle", analysis=analysis, simulator=simulator, view=fixture._VIEW)
+        self.budget = pair.budget
+        self.responses = {("list", "--all", "--uuid"): pair.inventory}
+        self.storage, self.boot = {}, {}
+        for role, enrolled, snapshot, name, cap in (
+            (analysis, a, fixture.a._ARGUMENTS["snapshot_xml"], b"chameleon-analysis", pair.policy.provider.logs.serial),
+            (simulator, s, fixture.s.SNAPSHOT, b"chameleon-simulator", pair.policy.simulator_serial),
+        ):
+            binding, disk = role.binding, role.storage
+            domain = ("--domain", binding.domain_uuid)
+            self.responses.update({
+                ("dominfo", *domain): DOMAIN_INFO.replace(DOMAIN_UUID.encode(), binding.domain_uuid.encode()).replace(
+                    b"chameleon-analysis", name,
+                ),
+                ("dumpxml", *domain, "--inactive"): role.baseline_xml,
+                ("snapshot-dumpxml", *domain, "--snapshotname", binding.snapshot_name): snapshot,
+                ("snapshot-current", *domain, "--name"): binding.snapshot_name.encode() + b"\n",
+            })
+            self.storage[binding] = replace(
+                STORAGE, lab_binding_sha256=binding.sha256, disk_path=binding.disk_path, filesystem_device=disk.filesystem_device,
+                inode=disk.inode, owner_uid=disk.owner_uid,
+            )
+            device = cap.directory_identity.device
+            self.boot[role.boot] = replace(
+                enrolled.boot, directory_filesystem_device=device, directory_inode=cap.directory_identity.inode,
+                kernel=replace(enrolled.boot.kernel, filesystem_device=device),
+                initrd=replace(enrolled.boot.initrd, filesystem_device=device),
+            )
+        self.effects = Mock()
+        self.runner = Mock(side_effect=self.query)
+        self.provider = self.enterContext(patch.object(preflight, "inspect_paired_direct_provider", return_value=pair.provider))
+        self.link = self.enterContext(patch.object(preflight, "inspect_connected_link_before_capture", return_value=pair.before))
+        self.disks = self.enterContext(patch.object(libvirt_control, "inspect_storage", side_effect=lambda binding, _: self.storage[binding]))
+        self.files = self.enterContext(patch.object(preflight, "inspect_boot_artifacts", side_effect=self.boot.__getitem__))
+        for name in ("runner", "provider", "link", "disks", "files"):
+            self.effects.attach_mock(getattr(self, name), name)
+
+    @staticmethod
+    def disk_policy(enrolled, inode):
+        return replace(DISK_POLICY, lab_binding_sha256=enrolled.binding.sha256, filesystem_device=14, inode=inode)
+
+    def query(self, argv, limit, budget):
+        self.assertIs(budget, self.budget)
+        self.assertEqual(argv[:6], (
+            "/usr/bin/virsh", "--connect", self.lab.analysis.log.provider.uri, "--readonly", "--no-pkttyagent", "--quiet",
+        ))
+        self.assertIn(argv[6:], self.responses)
+        output = self.responses[argv[6:]]
+        self.assertLessEqual(len(output), limit)
+        self.assertLessEqual(limit, 256 * 1024)
+        return output
+
+    def inspect(self, *, authorized=True):
+        return preflight.inspect_idle_paired_lab(self.lab, self.budget, operator_authorized=authorized, runner=self.runner)
+
+    def test_denied_authorization_starts_no_observations(self):
+        for authorization in (False, 1):
+            with self.subTest(authorization=authorization), self.assertRaises(ValueError):
+                self.inspect(authorized=authorization)
+        self.assertEqual(self.effects.mock_calls, [])
+
+    def test_brackets_both_offline_baselines_using_only_the_enrolled_provider(self):
+        lab, pair = self.lab, self.pair
+        checked = self.inspect()
+        self.assertEqual((checked.deployment_sha256, checked.provider, checked.link), (lab.sha256, pair.provider, pair.before))
+        self.assertEqual((checked.analysis_storage, checked.simulator_storage),
+                         (self.storage[lab.analysis.binding], self.storage[lab.simulator.binding]))
+        self.assertEqual((checked.analysis_boot, checked.simulator_boot), (self.boot[lab.analysis.boot], self.boot[lab.simulator.boot]))
+        self.assertEqual(self.provider.call_count, 2)
+        self.link.assert_called_once_with(lab.analysis.topology, lab.view, self.budget, operator_authorized=True)
+        calls = [call.args[0][6:] for call in self.runner.call_args_list]
+        self.assertEqual(set(calls), set(self.responses))
+        self.assertGreaterEqual(calls.count(("list", "--all", "--uuid")), 2)
+        order = [call[0] for call in self.effects.mock_calls]
+        providers = [index for index, operation in enumerate(order) if operation == "provider"]
+        link = order.index("link")
+        self.assertLess(providers[0], link)
+        self.assertGreater(providers[1], link)
+        self.assertEqual(order[:link].count("disks"), 2)
+        self.assertEqual(order[link:].count("disks"), 2)
+
+    def test_wall_clock_of_disk_receipt_can_change_between_samples(self):
+        reads = iter(("2026-12-08T15:00:00+00:00",) * 2 + ("2026-12-08T15:00:01+00:00",) * 2)
+        self.disks.side_effect = lambda binding, _: replace(self.storage[binding], checked_at_utc=next(reads))
+        checked = self.inspect()
+        self.assertEqual((checked.analysis_storage.inode, checked.simulator_storage.inode), (41, 42))
+        self.assertEqual(self.disks.call_count, 4)
+
+    def test_extra_provider_domain_stops_before_role_or_link_inspection(self):
+        self.responses[("list", "--all", "--uuid")] += b"cccccccc-cccc-4ccc-8ccc-cccccccccccc\n"
+        with self.assertRaises(PreflightError):
+            self.inspect()
+        self.runner.assert_called_once()
+        self.disks.assert_not_called()
+        self.files.assert_not_called()
+        self.link.assert_not_called()
+
+    def test_refuses_drift_in_current_snapshot_after_a_complete_initial_bracket(self):
+        self.link.side_effect = self.change_current_snapshot
+        with self.assertRaisesRegex(PreflightError, "snapshot as current"):
+            self.inspect()
+        self.link.assert_called_once()
+
+    def change_current_snapshot(self, *_args, **_kwargs):
+        uuid = self.lab.analysis.binding.domain_uuid
+        self.responses[("snapshot-current", "--domain", uuid, "--name")] = b"unexpected-snapshot\n"
+        return self.pair.before
+
+    def test_refuses_provider_listener_drift_during_idle_bracket(self):
+        first = self.pair.provider
+        later = replace(first, endpoint=replace(first.endpoint, listener_inode=first.endpoint.listener_inode + 1))
+        self.provider.side_effect = (first, later)
+        with self.assertRaises(PreflightError):
+            self.inspect()
+        self.assertEqual(self.provider.call_count, 2)
+
+    def test_refuses_archive_extent_different_from_reviewed_image(self):
+        policy = self.lab.simulator.boot
+        reviewed = self.boot[policy]
+        self.boot[policy] = replace(reviewed, initrd=replace(reviewed.initrd, file_bytes=reviewed.initrd.file_bytes + 1))
+        with self.assertRaises(PreflightError):
+            self.inspect()
+
+    def test_refuses_boot_directory_outside_enrolled_serial_inode(self):
+        policy = self.lab.analysis.boot
+        reviewed = self.boot[policy]
+        self.boot[policy] = replace(reviewed, directory_inode=reviewed.directory_inode + 1)
+        with self.assertRaises(PreflightError):
+            self.inspect()
+
+    def test_refuses_disk_extent_change_after_first_valid_offline_sample(self):
+        target = self.lab.simulator.binding
+        read_once = False
+
+        def read_disk(binding, _policy):
+            nonlocal read_once
+            reviewed = self.storage[binding]
+            if binding == target:
+                if read_once:
+                    return replace(reviewed, file_bytes=reviewed.file_bytes + 4096)
+                read_once = True
+            return reviewed
+
+        self.disks.side_effect = read_disk
+        with self.assertRaises(PreflightError):
+            self.inspect()
+        self.assertEqual(self.disks.call_count, 4)
+
+    def test_link_collector_refusal_leaves_no_successful_receipt(self):
+        self.link.side_effect = LinkTopologyError("scripted classic qdisc observation unavailable")
+        with self.assertRaisesRegex(LinkTopologyError, "qdisc observation unavailable"):
+            self.inspect()
+        self.link.assert_called_once()

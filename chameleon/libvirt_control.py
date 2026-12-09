@@ -71,6 +71,14 @@ class BoundLibvirtControl:
     def requires_reconciliation(self) -> bool:
         return self._unverified_mutation is not None
 
+    def inspect_idle(self, budget: Budget) -> StorageReceipt:
+        """Read the enrolled off-domain definition, current snapshot and disk."""
+        self._begin(budget)
+        self._check_current_snapshot(budget)
+        storage = self._offline_storage(budget)
+        self._check_current_snapshot(budget)
+        return storage
+
     def restore_offline(self, budget: Budget, *, expected_qcow2: Qcow2Metadata | None = None) -> StorageReceipt:
         """Restore only the named internal snapshot of the verified off domain."""
         self._restored = None
