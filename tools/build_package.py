@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build an offline wheel in an isolated staging directory."""
+"""Build an offline wheel in an isolated staging directory.
+
+SOURCE_DATE_EPOCH controls wheel timestamps and defaults to 315532800
+(1980-01-01 UTC).
+"""
 
 from __future__ import annotations
 
@@ -22,6 +26,8 @@ _REQUIRED = {*_METADATA, "chameleon/__init__.py", "chameleon/__main__.py"}
 _MAX_INDEX_BYTES = 1024 * 1024
 _MAX_FILE_BYTES = 4 * 1024 * 1024
 _WHEEL_NAME = re.compile(r"chameleon_research-[a-zA-Z0-9_.+]{1,64}-py3-none-any\.whl")
+_DEFAULT_WHEEL_EPOCH = "315532800"  # 1980-01-01 00:00:00 UTC
+_MAX_WHEEL_EPOCH = 4354819199  # 2107-12-31 23:59:59 UTC, the final ZIP year
 
 
 class PackageBuildError(ValueError):
@@ -84,6 +90,8 @@ def _copy_file(source: Path, destination: Path, *, nonempty: bool = False) -> No
                 raise PackageBuildError("A package input changed while reading")
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
+        if os.name == "posix":
+            destination.chmod(0o644)
     except (OSError, RuntimeError) as exc:
         raise PackageBuildError(f"Could not stage package input {source.name}") from exc
 
@@ -113,9 +121,21 @@ def _output_identity(output: Path) -> tuple[int, int]:
         raise PackageBuildError("Wheel output must be an existing protected directory") from exc
 
 
+def _wheel_epoch() -> str:
+    epoch = os.environ.get("SOURCE_DATE_EPOCH", _DEFAULT_WHEEL_EPOCH)
+    if re.fullmatch(r"[0-9]{1,20}", epoch) is None or int(epoch) > _MAX_WHEEL_EPOCH:
+        raise PackageBuildError("SOURCE_DATE_EPOCH must be decimal UTC seconds from 0 through 4354819199")
+    return epoch
+
+
 def _run_pip(project: Path, artifacts: Path) -> None:
     scratch = str(project.parent)
-    environment = {**os.environ, "PIP_CONFIG_FILE": os.devnull, "TMPDIR": scratch, "TEMP": scratch, "TMP": scratch}
+    environment = {
+        **os.environ, "PIP_CONFIG_FILE": os.devnull, "TMPDIR": scratch, "TEMP": scratch, "TMP": scratch,
+        "SOURCE_DATE_EPOCH": _wheel_epoch(),
+    }
+    # Setuptools adds its own files and stores their modes in the wheel.
+    process_options = {"umask": 0o022} if os.name == "posix" else {}
     try:
         subprocess.run(
             (
@@ -123,7 +143,7 @@ def _run_pip(project: Path, artifacts: Path) -> None:
                 "wheel", "--no-index", "--no-deps", "--no-build-isolation", "--wheel-dir", str(artifacts), ".",
             ),
             cwd=project, env=environment, stdin=subprocess.DEVNULL,
-            timeout=180, check=True,
+            timeout=180, check=True, **process_options,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise PackageBuildError("Offline wheel build failed using the installed build tools") from exc

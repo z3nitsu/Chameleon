@@ -2,6 +2,7 @@
 
 import errno
 import os
+import stat
 import subprocess
 import tempfile
 import tomllib
@@ -52,6 +53,8 @@ class PackageBuildTests(unittest.TestCase):
                     self.assertEqual((stage / "chameleon/_workspace/workspace.js").read_bytes(), b"web/dist/workspace.js")
                 self.assertEqual(found, expected)
                 self.assertEqual((stage / "chameleon/core.py").read_bytes(), b"chameleon/core.py")
+                if os.name == "posix":
+                    self.assertEqual(stat.S_IMODE((stage / "chameleon/core.py").stat().st_mode), 0o644)
 
     def test_rejects_unmerged_linked_and_untracked_required_inputs(self) -> None:
         for row in (_git_rows(("pyproject.toml",), mode="120000"), _git_rows(("pyproject.toml",), stage="2"), b""):
@@ -108,7 +111,9 @@ class PackageBuildTests(unittest.TestCase):
         self.assertEqual(list(self.output.iterdir()), [])
 
     def test_offline_pip_command_does_not_create_an_environment_or_resolve_dependencies(self) -> None:
-        with patch.object(package.subprocess, "run", return_value=subprocess.CompletedProcess((), 0)) as run:
+        inherited = {name: value for name, value in os.environ.items() if name != "SOURCE_DATE_EPOCH"}
+        with (patch.object(package.os, "environ", inherited),
+              patch.object(package.subprocess, "run", return_value=subprocess.CompletedProcess((), 0)) as run):
             package._run_pip(self.source, self.output)
         argv = run.call_args.args[0]
         self.assertEqual(argv[1:5], ("-I", "-B", "-m", "pip"))
@@ -117,6 +122,26 @@ class PackageBuildTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["cwd"], self.source)
         for name in ("TMPDIR", "TEMP", "TMP"):
             self.assertEqual(run.call_args.kwargs["env"][name], str(self.source.parent))
+        self.assertEqual(run.call_args.kwargs["env"]["SOURCE_DATE_EPOCH"], "315532800")
+        self.assertNotIn("SOURCE_DATE_EPOCH", inherited)
+        if os.name == "posix":
+            self.assertEqual(run.call_args.kwargs["umask"], 0o022)
+
+    def test_explicit_wheel_epoch_is_preserved_in_the_child_environment(self) -> None:
+        for epoch in ("0", "1796820000", "4354819199"):
+            with (self.subTest(epoch=epoch), patch.dict(package.os.environ, {"SOURCE_DATE_EPOCH": epoch}),
+                  patch.object(package.subprocess, "run", return_value=subprocess.CompletedProcess((), 0)) as run):
+                package._run_pip(self.source, self.output)
+                self.assertEqual(run.call_args.kwargs["env"]["SOURCE_DATE_EPOCH"], epoch)
+                self.assertEqual(os.environ["SOURCE_DATE_EPOCH"], epoch)
+
+    def test_invalid_wheel_epoch_refuses_before_invoking_pip(self) -> None:
+        for epoch in ("", "-1", "1.5", " 1", "4354819200", "9" * 21, "١"):
+            with (self.subTest(epoch=epoch), patch.dict(package.os.environ, {"SOURCE_DATE_EPOCH": epoch}),
+                  patch.object(package.subprocess, "run") as run):
+                with self.assertRaisesRegex(package.PackageBuildError, "SOURCE_DATE_EPOCH"):
+                    package._run_pip(self.source, self.output)
+                run.assert_not_called()
 
     def test_project_metadata_matches_the_distribution_contract(self) -> None:
         path = Path(__file__).resolve().parents[1] / "pyproject.toml"
