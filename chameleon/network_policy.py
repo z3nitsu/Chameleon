@@ -134,6 +134,18 @@ class NetworkPolicy:
         self._attributor = NetworkAttributor(environments)
         self._instances = {environment.instance_id: _instance(environment) for environment in environments}
 
+    def has_attachment(self, instance_id: str, attachment: NetworkAttachment) -> bool:
+        """Check the logical and observed identity of a port before reading ingress."""
+        if type(attachment) is not NetworkAttachment:
+            return False
+        try:
+            source = self._attributor.attribute(
+                instance_id, attachment.adapter_id, attachment.segment_id, attachment.port_id, attachment.generation,
+            )
+        except NetworkAttributionError:
+            return False
+        return (source.machine_id, source.network_id) == (attachment.machine_id, attachment.network_id)
+
     def decide(self, ingress: NetworkIngress) -> NetworkDecision | None:
         """Decide a local service request or a new directed machine flow within one instance."""
         if (
