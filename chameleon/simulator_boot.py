@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Canonical offline enrollment for the immutable simulator guest boot image."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from hashlib import sha256
+
+from .config import ConfigurationError, decode_json_object
+from .evidence_manifest import canonical_json
+from .simulator_readiness import SimulatorReadinessError, _readiness_profile
+from .simulator_supervisor import SimulatorProviderPins
+from .worlds import WorldPlan, validate_world
+
+
+MAX_SIMULATOR_BOOT_BYTES = 8192
+_VERSION = 1
+_FIELDS = {"version", "world", "configuration_sha256", "providers"}
+_PROVIDERS = {"dns", "http"}
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+class SimulatorBootError(ValueError):
+    """The immutable simulator boot enrollment does not match its closed profile."""
+
+
+def _valid_digest(value: object) -> bool:
+    return type(value) is str and _DIGEST.fullmatch(value) is not None
+
+
+@dataclass(frozen=True, slots=True)
+class SimulatorBootEnrollment:
+    """One effective world, exact enabled provider pins, and config identity."""
+
+    world: WorldPlan
+    pins: SimulatorProviderPins
+    configuration_sha256: str = field(init=False)
+    canonical_json: bytes = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.world) is not WorldPlan or type(self.world.canonical_json) is not bytes
+            or type(self.pins) is not SimulatorProviderPins
+        ):
+            raise SimulatorBootError("Simulator boot enrollment requires a typed world and provider pins")
+        try:
+            export, configuration = _readiness_profile(self.world)
+        except (ConfigurationError, SimulatorReadinessError) as exc:
+            raise SimulatorBootError("Simulator boot enrollment requires a canonical connected world") from exc
+        providers = {}
+        for role, enabled, digest in (
+            ("dns", export.dns_response is not None, self.pins.dns_sha256),
+            ("http", export.http_status_code is not None, self.pins.http_sha256),
+        ):
+            if enabled:
+                if not _valid_digest(digest):
+                    raise SimulatorBootError(f"The enabled simulator {role} role needs a lowercase SHA-256 pin")
+                providers[role] = digest
+            elif digest is not None:
+                raise SimulatorBootError(f"The disabled simulator {role} role cannot carry a provider pin")
+
+        raw = canonical_json({
+            "version": _VERSION,
+            "world": self.world.settings(),
+            "configuration_sha256": configuration,
+            "providers": providers,
+        })
+        if len(raw) > MAX_SIMULATOR_BOOT_BYTES:
+            raise SimulatorBootError("The simulator boot enrollment exceeds its byte limit")
+        object.__setattr__(self, "configuration_sha256", configuration)
+        object.__setattr__(self, "canonical_json", raw)
+
+    @property
+    def sha256(self) -> str:
+        """SHA-256 of the full canonical enrollment record."""
+        return sha256(self.canonical_json).hexdigest()
+
+
+def enroll_simulator_boot(world: WorldPlan, pins: SimulatorProviderPins) -> SimulatorBootEnrollment:
+    """Freeze a canonical record for an admitted simulator image build."""
+    return SimulatorBootEnrollment(world, pins)
+
+
+def decode_simulator_boot(raw: bytes) -> SimulatorBootEnrollment:
+    """Verify the exact immutable record and recompute the service configuration digest."""
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_SIMULATOR_BOOT_BYTES:
+        raise SimulatorBootError("Simulator boot enrollment requires bounded nonempty bytes")
+    try:
+        data = decode_json_object(raw)
+    except ConfigurationError as exc:
+        raise SimulatorBootError("Simulator boot enrollment must be strict JSON") from exc
+    if data.keys() != _FIELDS or type(data["version"]) is not int or data["version"] != _VERSION:
+        raise SimulatorBootError("Unknown simulator boot enrollment version or fields")
+    providers = data["providers"]
+    if type(providers) is not dict or providers.keys() - _PROVIDERS or not all(map(_valid_digest, providers.values())):
+        raise SimulatorBootError("Simulator boot enrollment contains invalid provider roles or SHA-256 pins")
+    if not _valid_digest(data["configuration_sha256"]):
+        raise SimulatorBootError("Simulator boot enrollment requires a lowercase configuration SHA-256 digest")
+    try:
+        world = validate_world(data["world"])
+    except ConfigurationError as exc:
+        raise SimulatorBootError("Simulator boot enrollment contains an invalid world") from exc
+    pins = SimulatorProviderPins(dns_sha256=providers.get("dns"), http_sha256=providers.get("http"))
+    enrollment = enroll_simulator_boot(world, pins)
+    if enrollment.configuration_sha256 != data["configuration_sha256"]:
+        raise SimulatorBootError("Simulator boot configuration digest differs from the compiled world")
+    if enrollment.canonical_json != raw:
+        raise SimulatorBootError("Simulator boot enrollment must match the exact canonical bytes")
+    return enrollment
