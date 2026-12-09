@@ -14,10 +14,9 @@ from .network_policy import NetworkPolicy
 from .qemu_executable import QemuExecutableFacts
 from .qemu_network_scope import QemuNetworkScope, require_qemu_network_scope
 from .qemu_stream_attachment import QemuStreamAttachment, inspect_pinned_qemu_stream
-from .qemu_stream_launch import QemuStreamLaunchProfile
+from .qemu_stream_launch import QemuStreamLaunchProfile, _stream_binding_is_supported
 from .qemu_stream_network import QemuFrameStream, QemuFrameStreamError
 from .unix_stream_peer import _observe_stream
-from .virtualization import LabBinding
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +41,7 @@ def _inspect_enrolled_qemu_dns_port(
 ) -> QemuStreamAttachment:
     if (
         type(policy) is not NetworkPolicy or type(enrollment) is not QemuDnsPortEnrollment
-        or type(profile) is not QemuStreamLaunchProfile or type(profile.binding) is not LabBinding
+        or type(profile) is not QemuStreamLaunchProfile or not _stream_binding_is_supported(profile.binding, profile.active_id)
         or profile.binding.domain_uuid != enrollment.domain_uuid or profile.expected_mac != enrollment.port.guest_mac
         or not policy.has_attachment(enrollment.port.instance_id, enrollment.port.attachment)
     ):

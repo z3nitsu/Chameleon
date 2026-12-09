@@ -8,7 +8,7 @@ import unittest
 from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE
 from chameleon.qemu_batch_journal import BatchMember, BatchOwner
 from chameleon.qemu_direct_launch import build_direct_qemu_argv
-from chameleon.qemu_stream_launch import QemuStreamLaunchError, QemuStreamLaunchProfile
+from chameleon.qemu_stream_launch import NativeQemuBinding, QemuStreamLaunchError, QemuStreamLaunchProfile
 from test_qemu_runtime import BINDING, INITRD, KERNEL, UUID, argv_bytes
 from test_qemu_stream_launch import BACKEND, BACKEND_FD, GUEST_MAC, MONITOR_FD, NIC, PCI_SLOT, replace_value
 
@@ -84,6 +84,27 @@ class DirectQemuLaunchTests(unittest.TestCase):
                 profile.inspect(argv_bytes(wrong))
         with self.assertRaises(QemuStreamLaunchError):
             prior.inspect(argv_bytes(replace_value(prior_argv, "-accel", "tcg")))
+
+    def test_uuid_only_native_binding_compiles_exactly_the_same_diskless_command(self):
+        profile = replace(_PROFILE, binding=NativeQemuBinding(UUID))
+        argv = self._build(profile=profile)
+        self.assertEqual(argv, self._build())
+        self.assertEqual(profile.inspect(argv_bytes(argv)).domain_uuid, UUID)
+        with self.assertRaises(QemuStreamLaunchError):
+            replace(profile, active_id=2).inspect(argv_bytes(argv))
+        other_uuid = "f1134749-1e37-450e-ba51-cf785d8e437f"
+        with self.assertRaises(QemuStreamLaunchError):
+            replace(profile, binding=NativeQemuBinding(other_uuid)).inspect(argv_bytes(argv))
+        cmdline = "console=ttyS0"
+        arbitrary_boot = argv_bytes(replace_value(argv, "-append", cmdline))
+        with self.assertRaisesRegex(QemuStreamLaunchError, "reviewed diskless boot profile"):
+            replace(profile, kernel_cmdline=cmdline).inspect(arbitrary_boot)
+
+    def test_native_binding_rejects_noncanonical_or_nil_domain_uuid(self):
+        identifier = "f1134749-1e37-450e-ba51-cf785d8e437f"
+        for value in (None, b"0" * 36, identifier.upper(), "{" + identifier + "}", "00000000-0000-0000-0000-000000000000"):
+            with self.subTest(value=value), self.assertRaises(QemuStreamLaunchError):
+                NativeQemuBinding(value)
 
     def test_rejects_unreviewed_or_noncanonical_version_inputs(self):
         raw = argv_bytes(self._build())

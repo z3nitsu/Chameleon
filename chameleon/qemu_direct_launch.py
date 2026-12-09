@@ -4,18 +4,16 @@
 import json
 
 from .network_frames import valid_unicast_mac
-from .probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE
 from .qemu_batch_journal import BatchOwner
 from .qemu_runtime import _MAX_NUMBER
 from .qemu_stream_launch import (
     QemuStreamLaunchError, QemuStreamLaunchProfile, _DEFAULT_NATIVE_QEMU_VERSION, _DISABLED_FEATURES,
-    _NETDEV_ID, _NIC_ID, _PCI_BUS, _native_qemu_machine,
+    _NATIVE_BOOT_COMMAND_LINES, _NETDEV_ID, _NIC_ID, _PCI_BUS, _native_qemu_machine, _stream_binding_is_supported,
 )
-from .virtualization import LabBinding, _MAX_MEMORY_KIB, _MAX_VCPUS, _QEMU_EMULATOR
+from .virtualization import _MAX_MEMORY_KIB, _MAX_VCPUS, _QEMU_EMULATOR
 
 
 _SANDBOX = "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
-_BOOT_COMMAND_LINES = (SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE)
 
 
 def build_direct_qemu_argv(
@@ -30,13 +28,13 @@ def build_direct_qemu_argv(
     """
     if (
         type(owner) is not BatchOwner or type(profile) is not QemuStreamLaunchProfile
-        or type(profile.binding) is not LabBinding or profile.active_id is not None
+        or profile.active_id is not None or not _stream_binding_is_supported(profile.binding, None)
     ):
         raise QemuStreamLaunchError("Direct QEMU launch requires a durable owner and reviewed launch profile")
     name = f"chameleon-{owner.launch_id}"
     if profile.domain_name != name or profile.binding.domain_uuid != owner.member.domain_uuid:
         raise QemuStreamLaunchError("Direct QEMU launch profile differs from the durable owner")
-    if type(profile.kernel_cmdline) is not str or profile.kernel_cmdline not in _BOOT_COMMAND_LINES:
+    if type(profile.kernel_cmdline) is not str or profile.kernel_cmdline not in _NATIVE_BOOT_COMMAND_LINES:
         raise QemuStreamLaunchError("Direct QEMU launch requires a reviewed diskless guest boot command line")
     version = _DEFAULT_NATIVE_QEMU_VERSION if profile.native_qemu_version is None else profile.native_qemu_version
     machine = _native_qemu_machine(version)

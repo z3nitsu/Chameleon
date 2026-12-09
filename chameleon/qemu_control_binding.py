@@ -17,9 +17,11 @@ from .qemu_dns_session import QemuDnsPortEnrollment
 from .qemu_monitor import QmpMonitorError, QmpStatus, _QmpMonitor, open_qmp_monitor
 from .qemu_process_pin import QemuProcessPin, open_qemu_process_pin
 from .qemu_stream_attachment import QemuMonitorAttachment, QemuStreamAttachment, inspect_pinned_qemu_monitor
-from .qemu_stream_launch import QemuStreamLaunchProfile
+from .qemu_stream_launch import (
+    NativeQemuBinding, QemuStreamLaunchProfile, _DEFAULT_NATIVE_QEMU_VERSION, _stream_binding_is_supported,
+)
 from .unix_stream_peer import _observe_stream
-from .virtualization import LabBinding, PreflightError
+from .virtualization import PreflightError
 
 
 def _current_member(journal: QemuBatchJournal, owner: BatchOwner, budget: Budget) -> BatchMemberState:
@@ -187,12 +189,16 @@ def open_journaled_qemu_control(
     if (
         owner.boot_id != namespace.identity.boot_id
         or type(enrollment) is not QemuDnsPortEnrollment or type(profile) is not QemuStreamLaunchProfile
-        or type(profile.binding) is not LabBinding or profile.binding.domain_uuid != member.domain_uuid
+        or not _stream_binding_is_supported(profile.binding, profile.active_id) or profile.binding.domain_uuid != member.domain_uuid
         or enrollment.domain_uuid != member.domain_uuid
         or (enrollment.port.instance_id, enrollment.port.attachment.machine_id) != (member.instance_id, member.machine_id)
         or (candidate.pid, candidate.start_ticks) != (generation.pid, generation.start_ticks)
     ):
         raise ContainmentRejected("QEMU control inputs differ from the enrolled host or guest identity")
+    if type(profile.binding) is NativeQemuBinding:
+        native_version = _DEFAULT_NATIVE_QEMU_VERSION if profile.native_qemu_version is None else profile.native_qemu_version
+        if expected_version != native_version:
+            raise ContainmentRejected("QMP version differs from the enrolled native QEMU launch profile")
     _pending_operation(journal, owner, start_intent, BatchOperation.START_PAUSED, budget)
     with open_qemu_process_pin(
         generation=generation, process_dir=candidate.process_dir, executable=candidate.executable,

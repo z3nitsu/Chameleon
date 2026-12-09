@@ -12,10 +12,12 @@ from unittest.mock import Mock, patch
 
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
 from chameleon.host_link_identity import PinnedNetworkNamespace
+from chameleon.probe_profile import UDP_PEER_PROBE_KERNEL_COMMAND_LINE
 from chameleon.qemu_batch_journal import BatchGeneration, BatchIntent, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
 from chameleon.qemu_control_binding import open_journaled_qemu_control
 from chameleon.qemu_monitor import QmpMonitorError
 from chameleon.qemu_stream_attachment import QemuMonitorAttachment
+from chameleon.qemu_stream_launch import NativeQemuBinding
 from chameleon.unix_stream_peer import _ObservedUnixStream
 from test_network_policy import GHOST
 from test_qemu_batch_journal import DEPLOYMENT, NEXT_BOOT, RUN
@@ -170,6 +172,29 @@ class QemuControlBindingTests(unittest.TestCase):
                 self.assertGreaterEqual(channel.fileno(), 0)
         self.assertEqual(self.pin_closed.call_count, 3)
         self.assertEqual(self.state().pending, self.start)
+
+    def test_uuid_only_binding_requires_diskless_monitor_admission_and_matching_version(self):
+        profile = replace(
+            self.candidate.profile, binding=NativeQemuBinding(self.member.domain_uuid), active_id=None,
+            kernel_cmdline=UDP_PEER_PROBE_KERNEL_COMMAND_LINE, native_qemu_version=qmp_fixture.VERSION,
+        )
+        native = replace(self.candidate, profile=profile)
+        for changes in (
+            {"candidate": replace(native, profile=replace(profile, active_id=2))},
+            {"candidate": native, "expected_version": (10, 2, 1)},
+        ):
+            with self.subTest(changes=changes), self.script(self.no_commands) as channel:
+                with self.assertRaises(ContainmentRejected), self.open(channel, **changes):
+                    self.fail("An incompatible native binding reached a monitor session")
+        self.pin_open.assert_not_called()
+        self.inspect_monitor.assert_not_called()
+
+        def scenario(peer):
+            self.startup(peer)
+            peer.expect_closed()
+
+        with self.script(scenario) as channel, self.open(channel, candidate=native):
+            self.assertIs(self.inspect_monitor.call_args.kwargs["profile"], profile)
 
     def test_paused_proof_and_mutations_reject_unbound_receipts_or_stale_intents_without_qmp(self):
         def scenario(peer):

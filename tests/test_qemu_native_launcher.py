@@ -29,7 +29,7 @@ from chameleon.qemu_native_launcher import (
     _open_direct_qemu_guest, open_native_qemu_ethernet_batch,
 )
 from chameleon.qemu_native_state import NativeQemuStateEnrollment
-from chameleon.qemu_stream_launch import QemuStreamLaunchError
+from chameleon.qemu_stream_launch import NativeQemuBinding, QemuStreamLaunchError
 from test_boot_artifacts import UID, policy as boot_policy
 from test_qemu_batch_journal import DEPLOYMENT, RUN
 from test_qemu_dns_environment import EXECUTABLE, NAMESPACE, candidate, environment
@@ -89,6 +89,8 @@ class NativeQemuLauncherTests(unittest.TestCase):
 
     def test_native_enrolled_10_2_1_binds_provider_qmp_profile_and_guard_argv(self):
         self.policy = replace(self.policy, qemu_version=(10, 2, 1))
+        native_binding = NativeQemuBinding(self.guests[0].binding.domain_uuid)
+        self.guests = (replace(self.guests[0], binding=native_binding), *self.guests[1:])
         self.script_native_launch()
         self.open_console.side_effect = None
         self.open_console.return_value = nullcontext(_SERIAL_FD)
@@ -100,6 +102,8 @@ class NativeQemuLauncherTests(unittest.TestCase):
                 intent = self.start_intent()
                 with options["launch"](intent, self.budget) as guest:
                     profile = guest.started.candidate.profile
+                    self.assertEqual(profile.binding, native_binding)
+                    self.assertEqual(guest.started.candidate.enrollment.domain_uuid, native_binding.domain_uuid)
                     self.assertEqual(profile.native_qemu_version, (10, 2, 1))
                     self.assertIn(b"\0pc-q35-10.2,usb=off,vmport=off,dump-guest-core=off,acpi=on\0", self.expected_argv)
                     self.assertEqual(profile.inspect(self.expected_argv).argv_sha256, guest.started.generation.argv_sha256)

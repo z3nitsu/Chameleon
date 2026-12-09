@@ -11,10 +11,11 @@ from unittest.mock import Mock, patch
 from chameleon.controller import Budget
 from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.link_topology import NetworkNamespaceIdentity
+from chameleon.probe_profile import UDP_PEER_PROBE_KERNEL_COMMAND_LINE
 from chameleon.qemu_dns_session import QemuDnsPortEnrollment, open_enrolled_qemu_dns_session
 from chameleon.qemu_executable import QemuExecutableFacts
 from chameleon.qemu_stream_attachment import QemuStreamAttachment, QemuStreamAttachmentError
-from chameleon.qemu_stream_launch import QemuStreamLaunchProfile
+from chameleon.qemu_stream_launch import NativeQemuBinding, QemuStreamLaunchProfile
 from chameleon.qemu_stream_network import QemuFrameStreamError
 from chameleon.unix_stream_diag import UnixSocketIdentity
 from chameleon.unix_stream_peer import UnixStreamPair, _ObservedUnixStream
@@ -123,6 +124,24 @@ class QemuDnsSessionTests(unittest.TestCase):
                     self.fail("Unexpectedly opened a DNS session")
         self.inspect.assert_not_called()
         self.assertEqual(channel.mock_calls, [])
+
+    def test_uuid_only_binding_reaches_dns_inspection_only_in_diskless_mode(self):
+        channel, receipt, observed = self.channel(11)
+        native = replace(
+            self.profile, binding=NativeQemuBinding(UUID), active_id=None, expected_monitor_fd=30,
+            kernel_cmdline=UDP_PEER_PROBE_KERNEL_COMMAND_LINE,
+        )
+        with self.assertRaises(QemuFrameStreamError), self.open_port(channel, profile=replace(native, active_id=2)):
+            self.fail("A UUID-only binding reached admission as a libvirt domain")
+        self.inspect.assert_not_called()
+        with self.assertRaises(QemuFrameStreamError), self.open_port(channel, profile=replace(native, binding=NativeQemuBinding(OTHER_DOMAIN))):
+            self.fail("A foreign UUID-only binding reached admission")
+        self.inspect.assert_not_called()
+        self.inspect.return_value = receipt
+        self.observe.return_value = observed
+        with self.open_port(channel, profile=native) as (_, incoming):
+            self.assertIs(incoming, receipt)
+        self.assertIs(self.inspect.call_args.kwargs["profile"], native)
 
     def changed_attachment(self, **changes):
         port = self.enrollment.port

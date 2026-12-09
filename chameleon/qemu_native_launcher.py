@@ -27,7 +27,7 @@ from .network_ethernet import EthernetPort
 from .qemu_batch_journal import (
     BatchGeneration, BatchIntent, BatchMemberState, BatchOperation, BatchOwner, BatchPhase, NativeGuardDispatch, QemuBatchJournal,
 )
-from .qemu_direct_launch import _BOOT_COMMAND_LINES, build_direct_qemu_argv
+from .qemu_direct_launch import build_direct_qemu_argv
 from .qemu_dns_environment import QemuDnsPortCandidate
 from .qemu_dns_session import QemuDnsPortEnrollment
 from .qemu_exec_guard import spawn_guarded_qemu
@@ -38,7 +38,10 @@ from .qemu_managed_batch import ManagedQemuEthernetBatch, QemuEthernetBatchProvi
 from .qemu_native_state import NativeQemuStateEnrollment, NativeQemuStateLease, open_native_qemu_state
 from .qemu_qmp_provider import QemuLaunchedGuest, open_qmp_ethernet_batch_provider
 from .qemu_runtime import _MAX_ARGV, _MAX_LABEL, _MAX_STAT, _MAX_STATUS, QemuProcessPolicy, QemuRuntimeError, _check_status, _start_ticks
-from .qemu_stream_launch import QemuStreamLaunchError, QemuStreamLaunchProfile, _DEFAULT_NATIVE_QEMU_VERSION, _native_qemu_machine
+from .qemu_stream_launch import (
+    NativeQemuBinding, QemuStreamLaunchError, QemuStreamLaunchProfile, _DEFAULT_NATIVE_QEMU_VERSION,
+    _NATIVE_BOOT_COMMAND_LINES, _native_qemu_machine, _stream_binding_is_supported,
+)
 from .route_netlink import require_loopback_only
 from .tap_descriptor import _native_abi
 from .unix_diag_capability import hold_unix_diag_capability
@@ -60,7 +63,7 @@ def _integer(value: object, minimum: int, maximum: int) -> bool:
 class NativeQemuGuest:
     """Dedicated guest identity, reviewed diskless boot bytes and device settings."""
 
-    binding: LabBinding
+    binding: LabBinding | NativeQemuBinding
     port: EthernetPort
     boot_artifacts: BootArtifactsPolicy
     kernel_cmdline: str
@@ -70,9 +73,9 @@ class NativeQemuGuest:
 
     def __post_init__(self) -> None:
         if (
-            type(self.binding) is not LabBinding or type(self.port) is not EthernetPort
+            not _stream_binding_is_supported(self.binding, None) or type(self.port) is not EthernetPort
             or type(self.boot_artifacts) is not BootArtifactsPolicy
-            or type(self.kernel_cmdline) is not str or self.kernel_cmdline not in _BOOT_COMMAND_LINES
+            or type(self.kernel_cmdline) is not str or self.kernel_cmdline not in _NATIVE_BOOT_COMMAND_LINES
             or not _integer(self.vcpus, 1, _MAX_VCPUS)
             or not _integer(self.memory_mib, 128, _MAX_MEMORY_KIB // 1024)
             or not _integer(self.pci_slot, 1, 30)

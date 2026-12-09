@@ -10,12 +10,16 @@ import sys
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
+from typing import TYPE_CHECKING
 
 from .config import ConfigurationError, decode_json_object
 from .probe_profile import (
     NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE, PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE, _LOCAL_PATH,
 )
 from .virtualization import LabBinding, PreflightError, _IDENTIFIER, _QEMU_EMULATOR
+
+if TYPE_CHECKING:
+    from .qemu_stream_launch import NativeQemuBinding
 
 
 _MAX_ARGV = 64 * 1024
@@ -181,7 +185,9 @@ def _check_serial(options: dict[str, list[str]], *, connected_monitor_fd: int | 
     return fdset, fd
 
 
-def _check_devices(options: dict[str, list[str]], binding: LabBinding, domain_name: str, active_id: int | None) -> None:
+def _check_devices(
+    options: dict[str, list[str]], binding: LabBinding | NativeQemuBinding, domain_name: str, active_id: int | None,
+) -> None:
     serial_seen = False
     for value in options.get("-device", []):
         attrs = _json_option(value)
@@ -215,8 +221,9 @@ def _check_devices(options: dict[str, list[str]], binding: LabBinding, domain_na
         attrs = _json_option(value)
         node = attrs.get("node-name")
         if isinstance(node, str) and re.fullmatch(r"libvirt-[1-9][0-9]{0,9}-(?:storage|format)", node):
-            if attrs.get("driver") == "file" and attrs.get("filename") == binding.disk_path and not (
-                attrs.keys() - {"driver", "filename", "node-name", "auto-read-only", "discard", "cache", "aio"}
+            if (
+                isinstance(binding, LabBinding) and attrs.get("driver") == "file" and attrs.get("filename") == binding.disk_path
+                and not (attrs.keys() - {"driver", "filename", "node-name", "auto-read-only", "discard", "cache", "aio"})
             ):
                 continue
             if attrs.get("driver") == "qcow2" and "backing" in attrs and attrs["backing"] is None and not (
@@ -268,9 +275,11 @@ def _check_launch_options(options: dict[str, list[str]], domain_name: str) -> No
 
 
 def _check_argv(
-    raw: bytes, binding: LabBinding, domain_name: str, active_id: int | None,
+    raw: bytes, binding: LabBinding | NativeQemuBinding, domain_name: str, active_id: int | None,
     kernel_path: str, initrd_path: str, kernel_cmdline: str, *, connected_monitor_fd: int | None = None,
 ) -> tuple[int, int]:
+    if active_id is not None and not isinstance(binding, LabBinding):
+        raise QemuRuntimeError("An active libvirt QEMU process requires its enrolled lab binding.")
     flags, options = _argv_options(raw)
     if (
         {"-nodefaults", "-no-user-config"} - flags

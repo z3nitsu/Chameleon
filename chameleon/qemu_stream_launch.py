@@ -6,12 +6,12 @@ from hashlib import sha256
 import re
 
 from .network_frames import valid_unicast_mac
-from .probe_profile import _LOCAL_PATH
+from .probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE, _LOCAL_PATH
 from .qemu_runtime import (
     QemuRuntimeError, _FLAGS, _MAX_ARGV, _MAX_NUMBER, _VALUE_OPTIONS, _bound_bytes, _check_argv,
     _integer, _json_option, _properties,
 )
-from .virtualization import LabBinding, _IDENTIFIER
+from .virtualization import LabBinding, _IDENTIFIER, _UUID
 
 
 _NETDEV_ID = "hostnet0"
@@ -20,6 +20,7 @@ _PCI_BUS = "pcie.0"
 _ROOT_PCI_ADDRESS = re.compile(r"(?:0x)?([0-9a-fA-F]{1,2})(?:\.(?:0x)?[0-7])?")
 _DEFAULT_NATIVE_QEMU_VERSION = (11, 0, 0)
 _NATIVE_QEMU_MACHINES = {_DEFAULT_NATIVE_QEMU_VERSION: "pc-q35-11.0", (10, 2, 1): "pc-q35-10.2"}
+_NATIVE_BOOT_COMMAND_LINES = (SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE)
 # Both reviewed versions expose these virtio_net_properties in both
 # directions, including segmentation, receive metadata and tunnel GSO.
 _DISABLED_FEATURES = (
@@ -32,6 +33,24 @@ _DISABLED_FEATURES = (
 
 class QemuStreamLaunchError(QemuRuntimeError):
     """QEMU arguments did not match the enrolled stream launch profile."""
+
+
+@dataclass(frozen=True, slots=True)
+class NativeQemuBinding:
+    """The operator-enrolled identity of an owned diskless QEMU domain."""
+
+    domain_uuid: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.domain_uuid) is not str or not _UUID.fullmatch(self.domain_uuid)
+            or self.domain_uuid == "00000000-0000-0000-0000-000000000000"
+        ):
+            raise QemuStreamLaunchError("Native QEMU requires a canonical non-nil domain UUID")
+
+
+def _stream_binding_is_supported(binding: object, active_id: int | None) -> bool:
+    return type(binding) is LabBinding or (active_id is None and type(binding) is NativeQemuBinding)
 
 
 def _native_qemu_machine(version: object) -> str:
@@ -60,7 +79,7 @@ class QemuStreamLaunchFacts:
 class QemuStreamLaunchProfile:
     """Enrolled inputs for checking the live or saved QEMU launch argv."""
 
-    binding: LabBinding
+    binding: LabBinding | NativeQemuBinding
     domain_name: str
     active_id: int | None
     kernel_path: str
@@ -168,7 +187,7 @@ def _project_baseline(
 
 
 def inspect_qemu_stream_launch(
-    *, argv: bytes, binding: LabBinding, domain_name: str, active_id: int | None, kernel_path: str,
+    *, argv: bytes, binding: LabBinding | NativeQemuBinding, domain_name: str, active_id: int | None, kernel_path: str,
     initrd_path: str, kernel_cmdline: str, expected_mac: bytes, expected_backend_fd: int, pci_slot: int,
     expected_monitor_fd: int | None = None, native_qemu_version: tuple[int, int, int] | None = None,
 ) -> QemuStreamLaunchFacts:
@@ -179,9 +198,10 @@ def inspect_qemu_stream_launch(
     An enrolled connected monitor uses its own inherited descriptor in client
     mode. Only that mode produces a monitor slot for reciprocal peer checks.
     An omitted native version selects QEMU 11.0.0 for diskless launches.
+    A UUID-only native binding is scoped to the reviewed diskless images.
     """
     if (
-        type(binding) is not LabBinding or type(domain_name) is not str or not _IDENTIFIER.fullmatch(domain_name)
+        not _stream_binding_is_supported(binding, active_id) or type(domain_name) is not str or not _IDENTIFIER.fullmatch(domain_name)
         or (active_id is None and expected_monitor_fd is None)
         or (active_id is not None and (type(active_id) is not int or not 0 < active_id <= _MAX_NUMBER))
     ):
@@ -196,10 +216,12 @@ def inspect_qemu_stream_launch(
         type(path) is not str or len(path) > 4096 or not _LOCAL_PATH.fullmatch(path)
         or any(part in {".", ".."} for part in path.split("/"))
         for path in (kernel_path, initrd_path)
-    ) or len({kernel_path, initrd_path, binding.disk_path}) != 3:
+    ) or kernel_path == initrd_path or (type(binding) is LabBinding and binding.disk_path in (kernel_path, initrd_path)):
         raise QemuStreamLaunchError("QEMU stream launch requires distinct enrolled direct boot paths.")
     if type(kernel_cmdline) is not str or not 0 < len(kernel_cmdline) <= 4096 or not kernel_cmdline.isprintable():
         raise QemuStreamLaunchError("QEMU stream launch requires the enrolled direct boot command line.")
+    if type(binding) is NativeQemuBinding and kernel_cmdline not in _NATIVE_BOOT_COMMAND_LINES:
+        raise QemuStreamLaunchError("Native QEMU binding requires a reviewed diskless boot profile")
     # Q35 reserves slot zero for the host bridge and slot 31 for the southbridge.
     if (
         not valid_unicast_mac(expected_mac) or type(expected_backend_fd) is not int
