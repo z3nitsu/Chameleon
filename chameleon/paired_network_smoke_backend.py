@@ -4,6 +4,7 @@
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from hashlib import sha256
+from time import monotonic, sleep
 from typing import Literal
 
 from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
@@ -20,15 +21,20 @@ from .paired_admission import PairedPausedObservation, _read_only_provider, _req
 from .paired_direct_logs import inspect_paired_direct_provider
 from .paired_dns_capture import PairedDnsCapture, open_paired_dns_capture
 from .paired_dns_capture_evidence import PairedDnsCaptureEvidence
+from .paired_http_evidence import PairedHttpEvidence, PairedHttpEvidenceError, require_paired_http_startup_source
 from .paired_domain_control import (
     PairedAnalysisLab, PairedDomainControl, PairedResumeAuthorization, PairedResumeRequest, PairedSimulatorLab,
 )
 from .paired_network_smoke_evidence import PairedNetworkSmokeProvenance, PairedNetworkSmokeRole
-from .paired_run_journal import PairedBeforeStart, PairedRunJournal
+from .paired_run_journal import PairedBeforeStart, PairedRunJournal, PairedSimulatorReady
 from .paired_startup import PairedStartupObservation, observe_paired_startup
 from .paired_state import PairedStateEnrollment
 from .simulator_link import LinkRole
+from .simulator_paired_observation import PausedPairedSimulatorFacts
 from .worlds import WorldPlan, validate_world
+
+
+_HTTP_RELAY_GRACE_SECONDS = 0.5
 
 
 def paired_network_smoke_run_spec(world: WorldPlan) -> RunSpec:
@@ -99,6 +105,7 @@ class PairedNetworkSmokeBackend:
         self, lab: PairedNetworkSmokeLab, analysis: PairedDomainControl, simulator: PairedDomainControl,
         journal: PairedRunJournal, evidence: NetworkSmokeEvidenceStore, *, operator_authorized: bool,
         runner: CommandRunner = _run_virsh, replay_of: str | None = None, capture_dns: bool = False, capture_tcp: bool = False,
+        capture_http: bool = False,
     ) -> None:
         if (
             operator_authorized is not True or type(capture_dns) is not bool
@@ -107,6 +114,8 @@ class PairedNetworkSmokeBackend:
             raise ContainmentRejected("Paired execution requires the authorized enrollment and both role adapters")
         if type(capture_tcp) is not bool or (capture_tcp and not capture_dns):
             raise ContainmentRejected("TCP control capture requires the authorized paired packet collector")
+        if type(capture_http) is not bool:
+            raise ContainmentRejected("Paired HTTP access collection requires an explicit selection")
         self.lab = lab
         self._analysis = analysis
         self._simulator = simulator
@@ -123,6 +132,10 @@ class PairedNetworkSmokeBackend:
         self._dns_stack = ExitStack()
         self._dns: PairedDnsCapture | None = None
         self._dns_result: PairedDnsCaptureEvidence | None = None
+        self._capture_http = capture_http
+        self._http_simulator: PausedPairedSimulatorFacts | None = None
+        self._http_result: PairedHttpEvidence | None = None
+        self._http_export_rejected = False
 
     def validate(self, spec: RunSpec, budget: Budget) -> None:
         budget.check()
@@ -155,6 +168,8 @@ class PairedNetworkSmokeBackend:
         self.validate(spec, budget)
         self._startup = self._resumed = None
         self._dns_result = None
+        self._http_simulator = self._http_result = None
+        self._http_export_rejected = False
         self._provider(budget)
         self._analysis.restore(budget)
         self._simulator.restore(budget)
@@ -172,6 +187,7 @@ class PairedNetworkSmokeBackend:
             replay_of=self._replay_of, paired=self.lab.provenance,
             dns_scope=self._dns_scope,
             include_tcp=self._capture_tcp,
+            capture_http=self._capture_http,
         )
 
     def _receipt(self, facts: PairedStartupObservation) -> ContainmentReceipt:
@@ -231,8 +247,17 @@ class PairedNetworkSmokeBackend:
             budget.run_id, analysis_paused=paired.analysis, simulator_startup=started.simulator,
         )
         self._evidence.stage_simulator_readiness(budget.run_id, recorded.prefix)
+        if self._capture_http:
+            self._require_http_source(recorded.prefix)
+            self._http_simulator = started.paused.simulator
         self._startup = started
         return self._receipt(started)
+
+    def _require_http_source(self, prefix: bytes) -> None:
+        try:
+            require_paired_http_startup_source(prefix, provenance=self.lab.provenance)
+        except PairedHttpEvidenceError as exc:
+            raise ContainmentRejected("The simulator HTTP access relay lacks an empty enrolled source") from exc
 
     def observe(self, spec: RunSpec, receipt: ContainmentReceipt, budget: Budget) -> int:
         self.validate(spec, budget)
@@ -254,11 +279,13 @@ class PairedNetworkSmokeBackend:
                     latest, current, operator_authorized=True, include_tcp=self._capture_tcp,
                 ))
                 socket_facts = self._dns.verify_socket(current)
-                observe_paired_startup(
+                latest = observe_paired_startup(
                     a.log, first.paused, self.lab.view, current, operator_authorized=True, runner=self._runner,
                     first=latest, socket_identity=socket_facts.identity,
                 )
                 self._dns.verify_socket(current)
+            if self._capture_http:
+                self._require_http_source(latest.simulator.prefix.data)
             return PairedResumeAuthorization(request)
 
         analysis = first.paused.analysis
@@ -283,6 +310,11 @@ class PairedNetworkSmokeBackend:
             self._journal.require_settled()
             self._provider(budget)
             self._analysis.stop(budget)
+            if self._http_simulator is not None and self._resumed is not None and (
+                self._analysis.has_admitted_resume(budget.run_id, self._resumed)
+            ):
+                remaining = max(0.0, budget.deadline - monotonic())
+                sleep(min(_HTTP_RELAY_GRACE_SECONDS, remaining / 2))
             self._simulator.stop(budget)
         except BaseException:
             self._close_dns()
@@ -307,13 +339,39 @@ class PairedNetworkSmokeBackend:
             self._evidence.stage_dns_capture(budget.run_id, self._dns_result)
             self._dns_result = None
 
-    def _stage_readiness(self, budget: Budget) -> None:
+    def _stage_readiness(self, budget: Budget) -> PairedSimulatorReady | None:
         budget.check()
         simulator = self.lab.simulator
         ready = self._journal.simulator_readiness(budget.run_id, boot=simulator.simulator_boot, peer=simulator.peer_enrollment)
         if ready is not None:
             self._evidence.stage_simulator_readiness(budget.run_id, ready.prefix)
         budget.check()
+        return ready
+
+    def _finish_http(self, budget: Budget, ready: PairedSimulatorReady | None) -> None:
+        if self._http_simulator is None:
+            return
+        if ready is None:
+            raise ContainmentRejected("HTTP access evidence requires the same run's durable simulator readiness")
+        captured = self._simulator.capture_admitted(budget, self._http_simulator)
+        try:
+            self._http_result = PairedHttpEvidence.from_capture(
+                run_id=budget.run_id, provenance=self.lab.provenance, startup_prefix=ready.prefix, capture=captured,
+            )
+        except PairedHttpEvidenceError:
+            self._http_export_rejected = True
+        finally:
+            self._http_simulator = None
+
+    def _stage_http(self, budget: Budget) -> None:
+        if self._http_result is not None:
+            budget.check()
+            self._evidence.stage_http_capture(budget.run_id, self._http_result)
+            self._http_result = None
+        elif self._http_export_rejected:
+            budget.check()
+            self._evidence.stage_http_export_rejection(budget.run_id)
+            self._http_export_rejected = False
 
     def finalize(self, spec: RunSpec, budget: Budget, *, interrupted: bool) -> EvidenceStatus:
         self.validate(spec, budget)
@@ -323,13 +381,20 @@ class PairedNetworkSmokeBackend:
                 self._finish_dns(budget)
         finally:
             self._close_dns()
-            self._stage_readiness(budget)
-            if not self._evidence.has_capture(budget.run_id) and (
-                analysis is not None and self._analysis.has_admitted_resume(budget.run_id, analysis)
-            ):
-                capture = self._analysis.capture_admitted(budget, analysis)
-                self._evidence.stage_capture(budget.run_id, capture, interrupted=True)
-            self._stage_dns(budget)
+            ready = self._stage_readiness(budget)
+            staged = self._evidence.has_capture(budget.run_id)
+            admitted = analysis is not None and (not staged or self._http_simulator is not None) and (
+                self._analysis.has_admitted_resume(budget.run_id, analysis)
+            )
+            try:
+                if admitted:
+                    self._finish_http(budget, ready)
+            finally:
+                if analysis is not None and admitted and not staged:
+                    capture = self._analysis.capture_admitted(budget, analysis)
+                    self._evidence.stage_capture(budget.run_id, capture, interrupted=True)
+                self._stage_dns(budget)
+                self._stage_http(budget)
         return self._evidence.observation(budget.run_id, interrupted=interrupted).evidence_status
 
     def reset(self, spec: RunSpec, budget: Budget) -> None:
@@ -340,6 +405,7 @@ class PairedNetworkSmokeBackend:
         self._analysis.reset(budget)
         self._simulator.reset(budget)
         self._resumed = None
+        self._http_simulator = None
 
     def publish_terminal(self, record: RunRecord, budget: Budget) -> Literal[EvidenceStatus.PARTIAL] | None:
         """Keep publication pending until durable readiness reaches the evidence store."""
@@ -347,4 +413,5 @@ class PairedNetworkSmokeBackend:
             raise ContainmentRejected("Paired publication requires the terminal record's same-run journal")
         self._stage_readiness(budget)
         self._stage_dns(budget)
+        self._stage_http(budget)
         return self._evidence.publish_terminal(record, budget)

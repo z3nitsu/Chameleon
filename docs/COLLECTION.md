@@ -38,7 +38,15 @@ The paired operator session can opt into `capture_dns=True` for the fixed Ghost 
 
 Set `capture_tcp=True` together with `capture_dns=True` to collect TCP setup for the same fixture. The locked filter adds payload-free IPv4 TCP controls between the enrolled analysis peer and the simulator's port 8080. A client SYN provides an attempt locator. A linked outcome requires the matching SYN, SYN/ACK and ACK, or a consistent direct simulator reset. The original PCAP retains the intermediate SYN/ACK. An incomplete or ambiguous sequence leaves the outcome unknown. [TCP control reader](../chameleon/tcp_control_observation.py) · [TCP connection establishment](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.5)
 
-The combined profile records `host-pcap` version 2 and seals its own transport PCAP and capture metadata. Replay requires the original profile and verifies the reconstructed observations from the retained frames. Positive DNS and TCP observations carry partial coverage over their recorded timestamp extent. Guest delivery and server-side HTTP need independent measurements. Native KVM qualification remains pending.
+The combined profile records `host-pcap` version 2 and seals its own transport PCAP and capture metadata. Replay requires the original profile and verifies the reconstructed observations from the retained frames. Positive DNS and TCP observations carry partial coverage over their recorded timestamp extent. Native KVM qualification remains pending.
+
+## Paired simulator HTTP access rows
+
+A relay-capable simulator image exports bounded NGINX access rows over its existing output-only serial console. The supervisor pins the private log inode before launch and verifies an empty source at startup. The configured NGINX access log uses unbuffered writes and includes requests from the enrolled analysis address. [Guest relay](../chameleon/simulator_guest.py) · [NGINX access logging](https://nginx.org/en/docs/http/ngx_http_log_module.html#access_log)
+
+Set `capture_http=True` in the paired operator session to seal the exported rows. Admission requires the boot-bound source marker in the first retained startup prefix before analysis runs. After analysis stops, the controller allows the relay a bounded interval before stopping the simulator. It reads the stopped simulator's enrolled console, retains the original access-log bytes, and records both byte ranges for each row. The host selection controls evidence publication. The relay-capable image emits bounded console markers whenever HTTP is enabled. [Paired host workflow](../chameleon/paired_network_smoke_backend.py) · [HTTP evidence index](../chameleon/paired_http_evidence.py)
+
+Each eligible access row contributes linked server-side request and response observations with partial coverage. An empty or interrupted export leaves unobserved scopes unavailable. A malformed stopped export records an HTTP collection diagnostic and preserves independently established analysis evidence. Replay checks the exact selected collector, console, source marker, original log, and reconstructed events. Guest delivery and capture completeness require separate evidence. Native KVM qualification remains pending.
 
 ## Host QEMU resource observations
 

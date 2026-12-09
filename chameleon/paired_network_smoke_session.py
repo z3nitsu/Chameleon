@@ -11,8 +11,9 @@ from .config import ConfigurationError
 from .console_capture import LogIdentity
 from .controller import Controller, RunRecord
 from .evidence import EvidenceBundle
+from .http_log import HTTP_LOG_COLLECTOR
 from .network_smoke_evidence import NETWORK_SMOKE_COLLECTORS, NETWORK_SMOKE_REQUIRED_COVERAGE
-from .network_smoke_store import NetworkSmokeEvidenceStore, read_paired_dns_capture_evidence
+from .network_smoke_store import NetworkSmokeEvidenceStore, read_paired_dns_capture_evidence, read_paired_http_evidence
 from .paired_domain_control import PairedDomainControl
 from .paired_network_smoke_backend import PairedNetworkSmokeBackend, PairedNetworkSmokeLab, paired_network_smoke_run_spec
 from .paired_network_smoke_evidence import (
@@ -42,16 +43,19 @@ class PairedNetworkSmokeSession:
 
     def __init__(
         self, lab: PairedNetworkSmokeLab, state_root: Path, *, operator_authorized: bool, capture_dns: bool = False,
-        capture_tcp: bool = False,
+        capture_tcp: bool = False, capture_http: bool = False,
     ) -> None:
         if operator_authorized is not True or type(lab) is not PairedNetworkSmokeLab or type(capture_dns) is not bool:
             raise ConfigurationError("Paired network smoke requires an explicitly authorized lab")
         if type(capture_tcp) is not bool or (capture_tcp and not capture_dns):
             raise ConfigurationError("TCP control capture requires explicit paired DNS capture selection")
+        if type(capture_http) is not bool:
+            raise ConfigurationError("Paired HTTP access collection requires an explicit selection")
         _require_linux()
         self._lab = lab
         self._capture_dns = capture_dns
         self._capture_tcp = capture_tcp
+        self._capture_http = capture_http
         self._state = _private_path(state_root, "paired network smoke state")
         policy = lab.analysis.log
         mounts = (policy.provider.logs.serial, policy.simulator_serial, policy.provider.logs.diagnostics)
@@ -99,14 +103,14 @@ class PairedNetworkSmokeSession:
             evidence = NetworkSmokeEvidenceStore(state / "evidence")
             backend = PairedNetworkSmokeBackend(lab, analysis, simulator, journal, evidence,
                                                 operator_authorized=True, replay_of=replay_of, capture_dns=self._capture_dns,
-                                                capture_tcp=self._capture_tcp)
+                                                capture_tcp=self._capture_tcp, capture_http=self._capture_http)
             controller = Controller(state / _CONTROLLER_DB, lab.lab_id, backend,
                                     lab_binding_sha256=lab.sha256, publisher=backend)
             os.fsync(fd)
         return controller
 
     def run(self, *, cancellation: Event | None = None) -> RunRecord:
-        """Start the reviewed fixture, with scoped packet capture by explicit opt-in."""
+        """Start the reviewed fixture with any explicitly selected collectors."""
         spec = paired_network_smoke_run_spec(self._lab.world)
         return self._controller(allow_new=True).run(spec, cancellation=cancellation)
 
@@ -127,6 +131,8 @@ class PairedNetworkSmokeSession:
         if self._capture_dns:
             source = PAIRED_TRANSPORT_PCAP_COLLECTOR if self._capture_tcp else PCAP_COLLECTOR
             collectors = tuple(sorted((*collectors, (source.id, source.version))))
+        if self._capture_http:
+            collectors = tuple(sorted((*collectors, (HTTP_LOG_COLLECTOR.id, HTTP_LOG_COLLECTOR.version))))
         if plan.lab != expected_lab or plan.run_spec() != spec or (
             plan.collectors != collectors or plan.required_coverage != NETWORK_SMOKE_REQUIRED_COVERAGE
         ):
@@ -140,4 +146,6 @@ class PairedNetworkSmokeSession:
             read_paired_dns_capture_evidence(
                 bundle, expected_scope=(topology.namespace, topology.analysis_ifindex), include_tcp=self._capture_tcp,
             )
+        if self._capture_http:
+            read_paired_http_evidence(bundle)
         return controller.run(spec, cancellation=cancellation)

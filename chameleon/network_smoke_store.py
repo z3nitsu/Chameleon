@@ -19,6 +19,7 @@ from .evidence import EvidenceBundle, EvidenceWriter, _sync_directory
 from .evidence_manifest import MAX_EVENT_BYTES, CoverageRecord, CoverageStatus, EvidenceError, RunMetadata, canonical_json, experiment_id
 from .events import Event, EventType, ObservationTime, RawReference
 from .fixture_receipts import FixtureId
+from .http_log import HTTP_LOG_COLLECTOR
 from .link_topology import NetworkNamespaceIdentity
 from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
 from .network_smoke_evidence import (
@@ -32,6 +33,11 @@ from .packet_capture_pcap import MAX_MANAGED_PCAP_BYTES
 from .paired_dns_capture_evidence import (
     MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES, PAIRED_TRANSPORT_PCAP_COLLECTOR, PairedDnsCaptureEvidence, PairedDnsCaptureEvidenceError,
     decode_paired_dns_capture_evidence,
+)
+from .paired_http_console import MAX_PAIRED_HTTP_BYTES
+from .paired_http_evidence import (
+    MAX_PAIRED_HTTP_INDEX_BYTES, PAIRED_HTTP_CONSOLE_ARTIFACT, PAIRED_HTTP_INDEX, PAIRED_HTTP_LOG_ARTIFACT,
+    PairedHttpEvidence, PairedHttpEvidenceError,
 )
 from .paired_network_smoke_evidence import (
     MAX_PAIRED_ENROLLMENT_BYTES,
@@ -48,6 +54,7 @@ from .paired_network_smoke_evidence import (
     verify_paired_network_smoke_readiness,
 )
 from .pcap import PCAP_COLLECTOR
+from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from .simulator_paired_console import PairedSimulatorConsoleReadiness, SimulatorPairedConsoleError
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES
 from .smoke_evidence import (
@@ -72,12 +79,17 @@ _DNS_RESERVATION_BYTES = _PAIRED_RESERVATION_BYTES + 512
 _STARTUP_STAGE = "simulator-startup.stage"
 _DNS_STAGE = "paired-dns.stage"
 _DNS_STAGE_BYTES = MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES + MAX_MANAGED_PCAP_BYTES
+_HTTP_STAGE = "paired-http.stage"
+_HTTP_STAGE_BYTES = MAX_PAIRED_HTTP_INDEX_BYTES + 4 + MAX_SIMULATOR_STARTUP_BYTES + MAX_PAIRED_HTTP_BYTES
+_HTTP_REJECTION = "paired-http.rejected"
+_INVALID_HTTP_EXPORT = b"invalid-http-export\n"
 DNS_PCAP_ARTIFACT = "paired-dns-pcap"
 DNS_METADATA_ARTIFACT = "paired-dns-capture-metadata"
 TRANSPORT_PCAP_ARTIFACT = "paired-transport-pcap"
 TRANSPORT_METADATA_ARTIFACT = "paired-transport-metadata"
 _DNS_TYPES = (EventType.DNS_QUERY, EventType.DNS_RESPONSE)
 _TCP_TYPES = (EventType.CONNECTION_ATTEMPT, EventType.CONNECTION_OUTCOME)
+_HTTP_TYPES = (EventType.HTTP_REQUEST, EventType.HTTP_RESPONSE)
 
 
 class NetworkSmokeStoreError(SmokeEvidenceError):
@@ -106,6 +118,7 @@ class _Reservation:
     paired: PairedNetworkSmokeProvenance | None = None
     dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None
     include_tcp: bool = False
+    capture_http: bool = False
 
     def initial(self) -> dict[str, object]:
         collectors = NETWORK_SMOKE_COLLECTORS
@@ -113,6 +126,8 @@ class _Reservation:
             collectors += (PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR)
         if self.dns_scope is not None:
             collectors += (PAIRED_TRANSPORT_PCAP_COLLECTOR if self.include_tcp else PCAP_COLLECTOR,)
+        if self.capture_http:
+            collectors += (HTTP_LOG_COLLECTOR,)
         return {
             "experiment_id": self.run_id,
             "fixture": {"id": self.spec.fixture_id, "sha256": self.spec.fixture_sha256},
@@ -136,6 +151,10 @@ class _Reservation:
         if self.dns_scope is not None:
             namespace, ifindex = self.dns_scope
             paired.update(schema_version=4 if self.include_tcp else 3, dns_scope={"namespace": asdict(namespace), "ifindex": ifindex})
+        if self.capture_http:
+            paired.update(schema_version=5, http_access=True)
+            if self.include_tcp:
+                paired["include_tcp"] = True
         return canonical_json(paired) + b"\n"
 
 
@@ -143,7 +162,7 @@ def _make_reservation(
     run_id: str, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str,
     vm_uuid: str, snapshot_name: str, baseline_sha256: str, replay_of: str | None,
     paired: PairedNetworkSmokeProvenance | None = None, dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None,
-    include_tcp: bool = False,
+    include_tcp: bool = False, capture_http: bool = False,
 ) -> _Reservation:
     run_id = experiment_id(run_id)
     if (
@@ -185,12 +204,15 @@ def _make_reservation(
         raise NetworkSmokeStoreError("A network smoke run cannot replay itself")
     if type(include_tcp) is not bool or (include_tcp and dns_scope is None):
         raise NetworkSmokeStoreError("TCP control capture requires an explicit paired packet scope")
+    if type(capture_http) is not bool or (capture_http and paired is None):
+        raise NetworkSmokeStoreError("HTTP access capture requires an explicit paired simulator enrollment")
     if dns_scope is not None:
         _checked_dns_scope(dns_scope)
         if paired is None:
             raise NetworkSmokeStoreError("Managed DNS capture evidence requires a paired network smoke reservation")
     return _Reservation(
-        run_id, spec, resolved, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of, paired, dns_scope, include_tcp,
+        run_id, spec, resolved, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of,
+        paired, dns_scope, include_tcp, capture_http,
     )
 
 
@@ -202,9 +224,11 @@ def _decode_reservation(payload: bytes) -> _Reservation:
         spec = RunSpec(fixture["id"], fixture["sha256"], saved["world_sha256"], world.timeout_seconds)
         paired = dns_scope = None
         version = saved["schema_version"]
-        if version in (2, 3, 4):
+        capture_http = version == 5
+        include_tcp = version == 4 or (capture_http and saved.get("include_tcp") is True)
+        if version in (2, 3, 4, 5):
             paired = PairedNetworkSmokeProvenance.decode(canonical_json(saved["paired"]) + b"\n")
-            if version in (3, 4):
+            if version in (3, 4) or (capture_http and "dns_scope" in saved):
                 scope = saved["dns_scope"]
                 dns_scope = (NetworkNamespaceIdentity(**scope["namespace"]), scope["ifindex"])
             elif len(payload) > _PAIRED_RESERVATION_BYTES:
@@ -213,7 +237,7 @@ def _decode_reservation(payload: bytes) -> _Reservation:
             raise NetworkSmokeStoreError("The zero-NIC reservation exceeds its byte limit")
         reservation = _make_reservation(
             saved["experiment_id"], spec, world, lab["binding_sha256"], lab["vm_uuid"],
-            lab["snapshot_name"], lab["baseline_sha256"], saved["replay_of"], paired, dns_scope, version == 4,
+            lab["snapshot_name"], lab["baseline_sha256"], saved["replay_of"], paired, dns_scope, include_tcp, capture_http,
         )
         if reservation.encoded() != payload:
             raise NetworkSmokeStoreError("Network smoke reservation differs from its canonical enrollment")
@@ -280,6 +304,44 @@ def _dns_capture(directory: Path, reservation: _Reservation) -> PairedDnsCapture
     )
 
 
+def _http_capture(
+    directory: Path, reservation: _Reservation, startup: _StagedSimulatorStartup | None,
+) -> PairedHttpEvidence | None:
+    path = directory / _HTTP_STAGE
+    if not _present(path):
+        return None
+    if not reservation.capture_http or reservation.paired is None or startup is None:
+        raise NetworkSmokeStoreError("Staged HTTP access evidence requires its paired reservation and startup prefix")
+    staged = _bounded_file(path, _HTTP_STAGE_BYTES)
+    separator = staged.find(b"\n", 0, MAX_PAIRED_HTTP_INDEX_BYTES)
+    if separator < 0 or len(staged) < separator + 5:
+        raise NetworkSmokeStoreError("The staged HTTP access evidence has incomplete framing")
+    console_start = separator + 5
+    console_bytes = int.from_bytes(staged[separator + 1:console_start], "big")
+    console_end = console_start + console_bytes
+    if not 0 < console_bytes <= MAX_SIMULATOR_STARTUP_BYTES or console_end > len(staged):
+        raise NetworkSmokeStoreError("The staged HTTP console exceeds its bounded extent")
+    try:
+        return PairedHttpEvidence.decode(
+            staged[:separator + 1], run_id=reservation.run_id, provenance=reservation.paired, startup_prefix=startup.prefix,
+            console=staged[console_start:console_end], raw_log=staged[console_end:],
+        )
+    except PairedHttpEvidenceError as exc:
+        raise NetworkSmokeStoreError("The staged HTTP access evidence is invalid") from exc
+
+
+def _http_rejected(directory: Path, reservation: _Reservation, startup: _StagedSimulatorStartup | None) -> bool:
+    marker = directory / _HTTP_REJECTION
+    if not _present(marker):
+        return False
+    if (
+        not reservation.capture_http or startup is None or _present(directory / _HTTP_STAGE)
+        or _bounded_file(marker, len(_INVALID_HTTP_EXPORT)) != _INVALID_HTTP_EXPORT
+    ):
+        raise NetworkSmokeStoreError("The HTTP export rejection disagrees with its reservation or retained state")
+    return True
+
+
 def _pcap_artifacts(include_tcp: bool) -> tuple[str, str]:
     return (TRANSPORT_PCAP_ARTIFACT, TRANSPORT_METADATA_ARTIFACT) if include_tcp else (DNS_PCAP_ARTIFACT, DNS_METADATA_ARTIFACT)
 
@@ -292,27 +354,34 @@ def _packet_events(evidence: PairedDnsCaptureEvidence) -> tuple[Event, ...]:
 
 
 def _packet_coverage(events: tuple[Event, ...], *, include_tcp: bool) -> tuple[CoverageRecord, ...]:
+    kinds = (*_TCP_TYPES, *_DNS_TYPES) if include_tcp else _DNS_TYPES
+    pcap_artifact, _ = _pcap_artifacts(include_tcp)
+    return _positive_coverage(events, kinds, collector_id=PCAP_COLLECTOR.id, artifact_id=pcap_artifact)
+
+
+def _positive_coverage(
+    events: tuple[Event, ...], kinds: tuple[EventType, ...], *, collector_id: str, artifact_id: str,
+) -> tuple[CoverageRecord, ...]:
     def timestamp(event: Event) -> datetime:
         return datetime.fromisoformat(str(event.observed_at.timestamp))
 
     coverage = []
-    kinds = (*_TCP_TYPES, *_DNS_TYPES) if include_tcp else _DNS_TYPES
-    pcap_artifact, _ = _pcap_artifacts(include_tcp)
     for kind in kinds:
         observations = [event for event in events if event.event_type is kind]
         if not observations:
-            coverage.append(CoverageRecord(PCAP_COLLECTOR.id, kind, CoverageStatus.UNAVAILABLE, None, None, None))
+            coverage.append(CoverageRecord(collector_id, kind, CoverageStatus.UNAVAILABLE, None, None, None))
             continue
         first = min(observations, key=timestamp).observed_at
         after = max(map(timestamp, observations)) + timedelta(microseconds=1)
         end = ObservationTime(first.clock_domain, first.basis, after.isoformat())
-        coverage.append(CoverageRecord(PCAP_COLLECTOR.id, kind, CoverageStatus.PARTIAL, first, end, pcap_artifact))
+        coverage.append(CoverageRecord(collector_id, kind, CoverageStatus.PARTIAL, first, end, artifact_id))
     return tuple(coverage)
 
 
 def _assessment(
     reservation: _Reservation, staged: _StagedCapture | None, startup: _StagedSimulatorStartup | None, *,
-    interrupted: bool, dns_capture: PairedDnsCaptureEvidence | None = None,
+    interrupted: bool, dns_capture: PairedDnsCaptureEvidence | None = None, http_capture: PairedHttpEvidence | None = None,
+    http_rejected: bool = False,
 ) -> _NetworkCaptureAssessment:
     if type(interrupted) is not bool:
         raise NetworkSmokeStoreError("Network smoke interruption must be an explicit Boolean")
@@ -329,11 +398,15 @@ def _assessment(
     coverage, evidence = assessment.observation.coverage, assessment.observation.evidence
     packet_events: tuple[Event, ...] = ()
     if reservation.dns_scope is None:
-        limitations += ("Fixture network receipts are self-reports. Independent packet and server-side HTTP coverage are unavailable.",)
+        limitations += (("Fixture network receipts are self-reports. Independent packet coverage is unavailable."
+                         if reservation.capture_http else
+                         "Fixture network receipts are self-reports. Independent packet and server-side HTTP coverage are unavailable."),)
     else:
         limitations += (
             "Fixture network receipts are self-reports. DNS packet coverage is optional and has unknown completeness.",
-            "DNS packets describe observations at the enrolled analysis TAP. Timestamps bound the recorded positives only. Peer delivery and server-side HTTP coverage are unavailable.",
+            ("DNS packets describe observations at the enrolled analysis TAP. Timestamps bound the recorded positives only."
+             if reservation.capture_http else
+             "DNS packets describe observations at the enrolled analysis TAP. Timestamps bound the recorded positives only. Peer delivery and server-side HTTP coverage are unavailable."),
         )
         if reservation.include_tcp:
             limitations += (
@@ -354,6 +427,25 @@ def _assessment(
             if packet_events and evidence is EvidenceStatus.UNAVAILABLE:
                 evidence = EvidenceStatus.PARTIAL
         coverage += _packet_coverage(packet_events, include_tcp=reservation.include_tcp)
+    http_events: tuple[Event, ...] = ()
+    if reservation.capture_http:
+        limitations += ("HTTP access rows describe observations at the simulator. Capture completeness and client delivery remain unknown.",)
+        if http_capture is None:
+            limitations += (("The stopped simulator console contained an invalid HTTP access export."
+                             if http_rejected else "Simulator HTTP access capture was selected and no console export was committed."),)
+        else:
+            http_events = http_capture.normalize().events
+            http_source = HTTP_LOG_COLLECTOR.id
+            artifacts += (
+                (PAIRED_HTTP_CONSOLE_ARTIFACT, http_source, http_capture.console),
+                (PAIRED_HTTP_LOG_ARTIFACT, http_source, http_capture.raw_log),
+                (PAIRED_HTTP_INDEX, http_source, http_capture.index_bytes),
+            )
+            if http_capture.limit_reasons:
+                limitations += ("A relay or console limit left the original HTTP access export incomplete.",)
+            if http_events and evidence is EvidenceStatus.UNAVAILABLE:
+                evidence = EvidenceStatus.PARTIAL
+        coverage += _positive_coverage(http_events, _HTTP_TYPES, collector_id=HTTP_LOG_COLLECTOR.id, artifact_id=PAIRED_HTTP_LOG_ARTIFACT)
     if startup is None:
         limitations += ("No complete paired simulator startup prefix was committed for this experiment.",)
     else:
@@ -363,7 +455,7 @@ def _assessment(
         )
     return replace(
         assessment, observation=replace(assessment.observation, limitations=limitations, coverage=coverage, evidence=evidence),
-        artifacts=artifacts, additional_events=packet_events,
+        artifacts=artifacts, additional_events=packet_events + http_events,
     )
 
 
@@ -408,6 +500,49 @@ def read_paired_dns_capture_evidence(
     return evidence
 
 
+def _retained_bytes(bundle: EvidenceBundle, artifact: str, maximum: int) -> bytes:
+    record = next((item for item in bundle.manifest.artifacts if item.artifact_id == artifact), None)
+    if record is None or not 0 <= record.size_bytes <= maximum:
+        raise NetworkSmokeStoreError("The retained paired HTTP artifact is missing or exceeds its bound")
+    return b"".join(
+        bundle.inspect(RawReference(artifact, offset, min(MAX_EVENT_BYTES, record.size_bytes - offset)))
+        for offset in range(0, record.size_bytes, MAX_EVENT_BYTES)
+    )
+
+
+def read_paired_http_evidence(bundle: EvidenceBundle) -> PairedHttpEvidence:
+    """Verify HTTP rows and the exact console bytes from which they were exported."""
+    provenance = read_paired_network_smoke_provenance(bundle)
+    verify_paired_network_smoke_readiness(bundle, provenance)
+    manifest = bundle.manifest
+    source = HTTP_LOG_COLLECTOR.id
+    if dict(manifest.run.collectors).get(source) != HTTP_LOG_COLLECTOR.version or any(
+        collector == source for collector, _ in manifest.run.required_coverage
+    ):
+        raise NetworkSmokeStoreError("The bundle lacks the reviewed optional simulator HTTP collector")
+    artifacts = {record.artifact_id for record in manifest.artifacts if record.collector_id == source}
+    if artifacts != {PAIRED_HTTP_CONSOLE_ARTIFACT, PAIRED_HTTP_LOG_ARTIFACT, PAIRED_HTTP_INDEX}:
+        raise NetworkSmokeStoreError("The bundle lacks the three reviewed simulator HTTP artifacts")
+    try:
+        evidence = PairedHttpEvidence.decode(
+            _retained_bytes(bundle, PAIRED_HTTP_INDEX, MAX_PAIRED_HTTP_INDEX_BYTES),
+            run_id=manifest.run.experiment_id, provenance=provenance,
+            startup_prefix=_retained_bytes(bundle, PAIRED_STARTUP_ARTIFACT, MAX_SIMULATOR_STARTUP_BYTES),
+            console=_retained_bytes(bundle, PAIRED_HTTP_CONSOLE_ARTIFACT, MAX_SIMULATOR_STARTUP_BYTES),
+            raw_log=_retained_bytes(bundle, PAIRED_HTTP_LOG_ARTIFACT, MAX_PAIRED_HTTP_BYTES),
+        )
+        expected = evidence.normalize().events
+    except PairedHttpEvidenceError as exc:
+        raise NetworkSmokeStoreError("The sealed HTTP access evidence is invalid") from exc
+    if (
+        tuple(event for event in bundle.verify() if event.collector.id == source) != expected
+        or tuple(item for item in manifest.coverage if item.collector_id == source)
+        != _positive_coverage(expected, _HTTP_TYPES, collector_id=source, artifact_id=PAIRED_HTTP_LOG_ARTIFACT)
+    ):
+        raise NetworkSmokeStoreError("The sealed HTTP observations or coverage differ from the original access rows")
+    return evidence
+
+
 class NetworkSmokeEvidenceStore:
     """Keep immutable source bytes under the caller's private root and exclusive lab lease."""
 
@@ -430,10 +565,11 @@ class NetworkSmokeEvidenceStore:
     def reserve(
         self, run_id: str, *, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str, vm_uuid: str,
         snapshot_name: str, baseline_sha256: str, replay_of: str | None = None, paired: PairedNetworkSmokeProvenance | None = None,
-        dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None, include_tcp: bool = False,
+        dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None, include_tcp: bool = False, capture_http: bool = False,
     ) -> None:
         reservation = _make_reservation(
-            run_id, spec, world, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of, paired, dns_scope, include_tcp,
+            run_id, spec, world, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of,
+            paired, dns_scope, include_tcp, capture_http,
         )
         if _present(self._root / reservation.run_id):
             directory, existing = self._reservation(reservation.run_id)
@@ -482,6 +618,44 @@ class NetworkSmokeEvidenceStore:
         _commit_once(path, metadata + pcap, _DNS_STAGE_BYTES)
         _confirm_directory(directory)
 
+    def stage_http_capture(self, run_id: str, evidence: PairedHttpEvidence) -> None:
+        """Commit one original stopped simulator console and its bounded HTTP export."""
+        directory, reservation = self._reservation(run_id)
+        startup = _startup(directory, reservation)
+        if (
+            not reservation.capture_http or reservation.paired is None or startup is None
+            or type(evidence) is not PairedHttpEvidence
+        ):
+            raise NetworkSmokeStoreError("HTTP access capture requires its paired reservation and startup prefix")
+        if _present(directory / _HTTP_REJECTION):
+            raise NetworkSmokeStoreError("A rejected HTTP export cannot be replaced by capture evidence")
+        path = directory / _HTTP_STAGE
+        if not _present(path) and _present(self._root / run_id):
+            raise NetworkSmokeStoreError("HTTP access capture cannot be added after paired evidence publication")
+        index = evidence.index_bytes
+        try:
+            verified = PairedHttpEvidence.decode(
+                index, run_id=run_id, provenance=reservation.paired, startup_prefix=startup.prefix,
+                console=evidence.console, raw_log=evidence.raw_log,
+            )
+            verified.normalize()
+        except PairedHttpEvidenceError as exc:
+            raise NetworkSmokeStoreError("The HTTP access capture differs from its paired reservation") from exc
+        framed = index + len(verified.console).to_bytes(4, "big") + verified.console + verified.raw_log
+        _commit_once(path, framed, _HTTP_STAGE_BYTES)
+        _confirm_directory(directory)
+
+    def stage_http_export_rejection(self, run_id: str) -> None:
+        """Record optional HTTP unavailability after a stopped console failed to decode."""
+        directory, reservation = self._reservation(run_id)
+        if not reservation.capture_http or _startup(directory, reservation) is None or _present(directory / _HTTP_STAGE):
+            raise NetworkSmokeStoreError("HTTP export rejection requires reserved HTTP collection and no retained capture")
+        path = directory / _HTTP_REJECTION
+        if not _present(path) and _present(self._root / run_id):
+            raise NetworkSmokeStoreError("HTTP export rejection cannot be added after paired evidence publication")
+        _commit_once(path, _INVALID_HTTP_EXPORT, len(_INVALID_HTTP_EXPORT))
+        _confirm_directory(directory)
+
     def stage_capture(
         self, run_id: str, capture: ConsoleCaptureResult, *, interrupted: bool = False,
     ) -> SmokeEvidenceObservation:
@@ -496,13 +670,18 @@ class NetworkSmokeEvidenceStore:
         _confirm_directory(directory)
         return _observation(_assessment(
             reservation, staged, startup, interrupted=interrupted, dns_capture=_dns_capture(directory, reservation),
+            http_capture=_http_capture(directory, reservation, startup),
+            http_rejected=_http_rejected(directory, reservation, startup),
         ))
 
     def observation(self, run_id: str, *, interrupted: bool = False) -> SmokeEvidenceObservation:
         directory, reservation = self._reservation(run_id)
+        startup = _startup(directory, reservation)
         return _observation(_assessment(
-            reservation, _capture(directory), _startup(directory, reservation),
+            reservation, _capture(directory), startup,
             interrupted=interrupted, dns_capture=_dns_capture(directory, reservation),
+            http_capture=_http_capture(directory, reservation, startup),
+            http_rejected=_http_rejected(directory, reservation, startup),
         ))
 
     def has_capture(self, run_id: str) -> bool:
@@ -528,7 +707,7 @@ class NetworkSmokeEvidenceStore:
             directory = self._run_directory(run_id)
             if _present(directory / "reservation.json"):
                 return True
-            if any(_present(directory / name) for name in ("console.stage", _STARTUP_STAGE, _DNS_STAGE)):
+            if any(_present(directory / name) for name in ("console.stage", _STARTUP_STAGE, _DNS_STAGE, _HTTP_STAGE, _HTTP_REJECTION)):
                 raise NetworkSmokeStoreError("A staged network smoke capture has no reservation")
         if _present(self._root / run_id):
             raise NetworkSmokeStoreError("A published network smoke bundle has no reservation")
@@ -546,10 +725,13 @@ class NetworkSmokeEvidenceStore:
             raise NetworkSmokeStoreError("Terminal controller record differs from the network smoke reservation")
         metadata = RunMetadata.from_mapping({**reservation.initial(), "started_at": record.start_utc})
         staged = _capture(directory)
+        startup = _startup(directory, reservation)
         assessment = _assessment(
-            reservation, staged, _startup(directory, reservation),
+            reservation, staged, startup,
             interrupted=record.evidence is not EvidenceStatus.COMPLETE or record.outcome not in (Outcome.COMPLETED, Outcome.FAILED),
             dns_capture=_dns_capture(directory, reservation),
+            http_capture=_http_capture(directory, reservation, startup),
+            http_rejected=_http_rejected(directory, reservation, startup),
         )
         observed = assessment.observation
         if record.evidence is EvidenceStatus.UNAVAILABLE and observed.evidence is EvidenceStatus.PARTIAL:
