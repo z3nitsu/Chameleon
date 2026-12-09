@@ -36,6 +36,7 @@ _PYTHON = "usr/bin/python3.14"
 _STRACE = "usr/bin/strace"
 _LOAD_PATH = "lib64/ld-linux-x86-64.so.2"
 _EXECUTABLES = frozenset({_PYTHON, _STRACE, _LOAD_PATH})
+_DYNAMIC_PROGRAMS = frozenset({_PYTHON, _STRACE})
 _STDLIB = ("usr", "lib", "python3.14")
 _REQUIRED = _EXECUTABLES | {"/".join((*_STDLIB, "encodings", "__init__.py"))}
 _COMPONENT = re.compile(r"[A-Za-z0-9_+.-]{1,128}")
@@ -164,10 +165,10 @@ def _directory(path: Path, parent_fd: int | None, initial: os.stat_result) -> It
         os.close(fd)
 
 
-def _read_runtime_file(path: Path, parent_fd: int | None, initial: os.stat_result) -> bytes:
+def _read_runtime_file(path: Path, parent_fd: int | None, initial: os.stat_result, maximum: int) -> bytes:
     if (
         not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1 or _is_reparse(initial)
-        or not 0 <= initial.st_size <= MAX_RUNTIME_FILE_BYTES
+        or not 0 <= initial.st_size <= maximum
     ):
         raise SmokeBuildError("Runtime files must be bounded single-link regular files")
     flags = os.O_RDONLY | _NOFOLLOW | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -183,7 +184,7 @@ def _read_runtime_file(path: Path, parent_fd: int | None, initial: os.stat_resul
         return data
 
 
-def _validate_native(path: str, data: bytes) -> None:
+def _validate_native(path: str, data: bytes, *, executables: frozenset[str], dynamic_programs: frozenset[str]) -> None:
     if len(data) < probe._ELF_HEADER.size:
         raise SmokeBuildError("Native runtime files must be Linux x86-64 ELF")
     ident, file_type, machine, version, entry, ph_offset, _, _, header_size, ph_size, ph_count, _, _, _ = (
@@ -217,17 +218,20 @@ def _validate_native(path: str, data: bytes) -> None:
             if flags & probe._PF_X and address <= entry < address + filesz:
                 executable_entry = True
     approved_interpreter = [b"/" + _LOAD_PATH.encode("ascii") + b"\0"]
-    requires_interpreter = path in (_PYTHON, _STRACE)
+    requires_interpreter = path in dynamic_programs
     if (
         interpreters not in ([], approved_interpreter)
         or (requires_interpreter and not interpreters)
         or (path == _LOAD_PATH and interpreters)
-        or (path in _EXECUTABLES and not executable_entry)
+        or (path in executables and not executable_entry)
     ):
         raise SmokeBuildError("A native runtime file differs from the approved ELF interpreter or entry point")
 
 
-def _collect_runtime(root: Path, expected: dict[str, str]) -> tuple[dict[str, bytes], set[str], int]:
+def _collect_runtime(
+    root: Path, expected: dict[str, str], *, max_bytes: int, max_file_bytes: int,
+    executables: frozenset[str] = _EXECUTABLES, dynamic_programs: frozenset[str] = _DYNAMIC_PROGRAMS,
+) -> tuple[dict[str, bytes], set[str], int]:
     directories = {
         parent.as_posix()
         for item in expected
@@ -254,13 +258,13 @@ def _collect_runtime(root: Path, expected: dict[str, str]) -> tuple[dict[str, by
                         visit(child, name + "/", handle, info)
                         continue
                     total += info.st_size
-                    if total > MAX_RUNTIME_BYTES:
+                    if total > max_bytes:
                         raise SmokeBuildError("The staged runtime exceeds its total byte limit")
-                    data = _read_runtime_file(child, handle, info)
+                    data = _read_runtime_file(child, handle, info, max_file_bytes)
                     if _sha256(data) != expected[name]:
                         raise SmokeBuildError(f"SHA-256 mismatch in staged runtime file {name}")
-                    if name in _EXECUTABLES or not name.endswith(".py"):
-                        _validate_native(name, data)
+                    if name in executables or not name.endswith(".py"):
+                        _validate_native(name, data, executables=executables, dynamic_programs=dynamic_programs)
                     files[name] = data
 
     try:
@@ -272,12 +276,16 @@ def _collect_runtime(root: Path, expected: dict[str, str]) -> tuple[dict[str, by
     return files, directories, total
 
 
-def _archive(files: dict[str, bytes], directories: set[str]) -> bytes:
+def _archive(
+    files: dict[str, bytes], directories: set[str], *, runtime_executables: frozenset[str] = _EXECUTABLES,
+    read_only: frozenset[str] = frozenset(),
+) -> bytes:
     archive = bytearray()
-    executable_modes = {"bin/busybox", "init"} | _EXECUTABLES
+    executable_modes = {"bin/busybox", "init"} | runtime_executables
+    file_modes = dict.fromkeys(read_only, 0o444) | dict.fromkeys(executable_modes, 0o755)
     entries = [(name, stat.S_IFDIR | (0o1777 if name == "tmp" else 0o755), b"") for name in sorted(directories)]
     entries.extend(
-        (name, stat.S_IFREG | (0o755 if name in executable_modes else 0o644), data)
+        (name, stat.S_IFREG | file_modes.get(name, 0o644), data)
         for name, data in sorted(files.items())
     )
     entries.append(("TRAILER!!!", 0, b""))
@@ -311,7 +319,9 @@ def build_blackout_smoke(
     if _sha256(fixture) != FIXTURE_SHA256:
         raise SmokeBuildError("Blackout smoke fixture SHA-256 differs from the reviewed baseline")
     supervisor = probe._read_source(_SUPERVISOR, MAX_SUPERVISOR_BYTES, "Blackout smoke supervisor")
-    files, directories, runtime_bytes = _collect_runtime(runtime_root, expected)
+    files, directories, runtime_bytes = _collect_runtime(
+        runtime_root, expected, max_bytes=MAX_RUNTIME_BYTES, max_file_bytes=MAX_RUNTIME_FILE_BYTES,
+    )
     files.update({
         "bin/busybox": binary,
         "fixture/blackout_smoke.py": fixture,

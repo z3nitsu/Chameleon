@@ -1,0 +1,295 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import stat
+import unittest
+from contextlib import ExitStack
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch, sentinel
+
+from chameleon import simulator_init as init
+
+
+class SimulatorBootGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.open = self.enterContext(patch.object(init, "_open_directory", return_value=61))
+        self.mount = self.enterContext(patch.object(init, "_require_procfs"))
+        self.read = self.enterContext(patch.object(init, "_read_entry"))
+        self.interfaces = self.enterContext(patch.object(init.os, "listdir", return_value=["lo"]))
+
+    def test_accepts_exact_pre_separator_marker_and_only_loopback(self):
+        self.read.return_value = b"quiet chameleon.simulator=probe-v1 -- chameleon.simulator=other\n"
+        init._require_probe_boot()
+        self.assertEqual(self.open.call_args.args[1:], ("/proc",))
+        self.mount.assert_called_once_with(61)
+        self.read.assert_called_once_with(61, "cmdline", 4096)
+        self.interfaces.assert_called_once_with("/sys/class/net")
+
+    def test_refuses_missing_wrong_duplicate_or_post_separator_marker(self):
+        for parameters in (
+            b"quiet\n", b"quiet chameleon.simulator=another\n", b"quiet chameleon.simulator\n",
+            b"quiet untrusted-chameleon.simulator=probe-v1\n",
+            b"chameleon.simulator=probe-v1 chameleon.simulator=probe-v1\n",
+            b"chameleon.simulator=probe-v1 chameleon.simulator=another\n",
+            b"quiet -- chameleon.simulator=probe-v1\n", b"quiet --\tchameleon.simulator=probe-v1\n",
+        ):
+            with self.subTest(parameters=parameters), self.assertRaisesRegex(init.SimulatorInitError, "zero-NIC"):
+                self.read.return_value = parameters
+                init._require_probe_boot()
+        self.interfaces.assert_not_called()
+
+    def test_refuses_missing_or_additional_interfaces(self):
+        self.read.return_value = b"chameleon.simulator=probe-v1\n"
+        for names in ([], ["eth0"], ["eth0", "lo"], ["lo", "lo"]):
+            with self.subTest(names=names), self.assertRaisesRegex(init.SimulatorInitError, "zero-NIC"):
+                self.interfaces.return_value = names
+                init._require_probe_boot()
+
+    def test_proc_failure_never_reaches_interface_check(self):
+        self.mount.side_effect = OSError("unavailable")
+        with self.assertRaises(OSError):
+            init._require_probe_boot()
+        self.read.assert_not_called()
+        self.interfaces.assert_not_called()
+
+
+class SimulatorInitConsoleTests(unittest.TestCase):
+    def setUp(self):
+        self.termios = SimpleNamespace(
+            IXON=0x400, IXOFF=0x1000, IXANY=0x800, OPOST=0x1, CRTSCTS=0x80000000,
+            CSIZE=0x30, PARENB=0x100, CSTOPB=0x40, CLOCAL=0x800, CS8=0x30, B115200=4098,
+            TCSANOW=0, tcgetattr=Mock(), tcsetattr=Mock(),
+        )
+        attrs = [0x8 | 0x1C00, 0x4 | 0x1, 0x80 | 0x80000160, 0x10, 13, 13, [b"\0"]]
+        self.termios.tcgetattr.return_value = attrs
+        self.enterContext(patch.dict(init.sys.modules, {"termios": self.termios}))
+
+        self.flags = {"O_CLOEXEC": 0o2000000, "O_NONBLOCK": 0o4000, "O_NOCTTY": 0o400, "O_NOFOLLOW": 0o400000}
+        for flag, value in self.flags.items():
+            self.enterContext(patch.object(init.os, flag, value, create=True))
+        self.enterContext(patch.object(init.os, "major", lambda number: number >> 8, create=True))
+        self.enterContext(patch.object(init.os, "minor", lambda number: number & 0xFF, create=True))
+        self.open = self.enterContext(patch.object(init.os, "open", return_value=57))
+        self.close = self.enterContext(patch.object(init.os, "close"))
+        self.info = {"st_dev": 7, "st_ino": 17, "st_mode": stat.S_IFCHR | 0o660, "st_uid": 0, "st_gid": 20,
+                     "st_rdev": (4 << 8) | 64}
+        self.fstat = self.enterContext(patch.object(init.os, "fstat", return_value=SimpleNamespace(**self.info)))
+        self.lstat = self.enterContext(patch.object(init.os, "stat", return_value=SimpleNamespace(**self.info)))
+
+    def test_opens_the_enrolled_output_only_uart_and_sets_8n1_without_translation(self):
+        with ExitStack() as owners:
+            self.assertEqual(init._open_console(owners), 57)
+            self.close.assert_not_called()
+        self.open.assert_called_once_with("/dev/ttyS0", init.os.O_WRONLY | sum(self.flags.values()))
+        self.fstat.assert_called_once_with(57)
+        self.lstat.assert_called_once_with("/dev/ttyS0", follow_symlinks=False)
+        self.termios.tcgetattr.assert_called_once_with(57)
+        self.termios.tcsetattr.assert_called_once_with(57, self.termios.TCSANOW, [
+            0x8, 0x4, 0x80 | self.termios.CS8 | self.termios.CLOCAL, 0x10,
+            self.termios.B115200, self.termios.B115200, [b"\0"],
+        ])
+        self.close.assert_called_once_with(57)
+
+    def test_closes_rejected_console_without_touching_terminal_attributes(self):
+        for overrides in (
+            {"st_mode": stat.S_IFREG | 0o600}, {"st_uid": 1000}, {"st_mode": stat.S_IFCHR | 0o666},
+            {"st_mode": stat.S_IFCHR | 0o604}, {"st_mode": stat.S_IFCHR | 0o640, "st_gid": init.SIMULATOR_GID},
+            {"st_rdev": (5 << 8) | 1}, {"st_rdev": (4 << 8) | 65}, {"st_ino": 18},
+        ):
+            self.close.reset_mock()
+            self.fstat.return_value = SimpleNamespace(**(self.info | overrides))
+            with self.subTest(overrides=overrides), ExitStack() as owners:
+                with self.assertRaisesRegex(init.SimulatorInitError, "UART"):
+                    init._open_console(owners)
+            self.close.assert_called_once_with(57)
+        self.termios.tcgetattr.assert_not_called()
+        self.termios.tcsetattr.assert_not_called()
+
+    def test_terminal_setup_failure_closes_the_console(self):
+        self.termios.tcsetattr.side_effect = OSError("unavailable")
+        with self.assertRaises(OSError), ExitStack() as owners:
+            init._open_console(owners)
+        self.close.assert_called_once_with(57)
+
+
+class SimulatorInitWorkerTests(unittest.TestCase):
+    def test_worker_uses_only_the_exact_handoff_fds_and_credentials(self):
+        calls = Mock()
+        calls.launch.return_value = sentinel.worker
+        with (
+            patch.object(init, "_require_no_new_privileges", calls.no_new_privileges),
+            patch.object(init.subprocess, "Popen", calls.launch),
+        ):
+            self.assertIs(init._start_worker(3, 4), sentinel.worker)
+        self.assertEqual([call[0] for call in calls.mock_calls], ["no_new_privileges", "launch"])
+        calls.launch.assert_called_once_with(
+            ("/usr/bin/python3.14", "-I", "-S", "-B", "-m", "chameleon.simulator_entry"),
+            cwd="/", env={}, stdin=init.subprocess.DEVNULL, stdout=init.subprocess.DEVNULL,
+            stderr=init.subprocess.DEVNULL, close_fds=True, pass_fds=(3, 4), user=init.SIMULATOR_UID,
+            group=init.SIMULATOR_GID, extra_groups=(), umask=0o077, start_new_session=True,
+        )
+
+    def test_rejects_wrong_descriptors_before_privilege_or_process_calls(self):
+        with (
+            patch.object(init, "_require_no_new_privileges") as no_new_privileges,
+            patch.object(init.subprocess, "Popen") as launch,
+        ):
+            for descriptors in ((4, 3), (3, 3), (3, 5), (2, 4), (-1, 4)):
+                with self.subTest(descriptors=descriptors), self.assertRaisesRegex(init.SimulatorInitError, "handoff"):
+                    init._start_worker(*descriptors)
+        no_new_privileges.assert_not_called()
+        launch.assert_not_called()
+
+    def test_no_new_privileges_failure_prevents_worker_launch(self):
+        prctl = Mock(return_value=-1)
+        with (
+            patch.object(init.ctypes, "CDLL", return_value=SimpleNamespace(prctl=prctl)) as libc,
+            patch.object(init.subprocess, "Popen") as launch,
+        ):
+            with self.assertRaisesRegex(init.SimulatorInitError, "no new privileges"):
+                init._start_worker(3, 4)
+        libc.assert_called_once_with(None, use_errno=True)
+        prctl.assert_called_once_with(38, 1, 0, 0, 0)
+        launch.assert_not_called()
+
+
+class SimulatorWorkerWaitTests(unittest.TestCase):
+    def _timeout(self):
+        return init.subprocess.TimeoutExpired("simulator worker", 1.0)
+
+    def test_returns_worker_status_within_the_poll_bound(self):
+        worker = Mock()
+        worker.wait.side_effect = [self._timeout(), 7]
+        with patch.object(init, "monotonic", side_effect=[10.0, 10.0, 10.25]):
+            self.assertEqual(init._wait_for_worker(worker, lambda: False), 7)
+        self.assertEqual(worker.mock_calls, [call.wait(timeout=0.25), call.wait(timeout=0.25)])
+
+    def test_requests_termination_on_cancellation_or_deadline(self):
+        for stopped in (False, True):
+            worker = Mock()
+            worker.wait.return_value = -init.signal.SIGTERM
+            with (
+                self.subTest(stopped=stopped),
+                patch.object(init, "_WORKER_SECONDS", 1.0),
+                patch.object(init, "monotonic", side_effect=[10.0, 11.0]),
+            ):
+                self.assertEqual(init._wait_for_worker(worker, lambda: stopped), -init.signal.SIGTERM)
+            self.assertEqual(worker.mock_calls, [call.terminate(), call.wait(timeout=3.0)])
+
+    def test_bounds_forced_stop_and_reports_unreaped_worker(self):
+        for final in (-9, self._timeout()):
+            worker = Mock()
+            worker.wait.side_effect = [self._timeout(), final]
+            with self.subTest(final=final), patch.object(init, "monotonic", return_value=10.0):
+                if isinstance(final, Exception):
+                    with self.assertRaises(init.subprocess.TimeoutExpired):
+                        init._wait_for_worker(worker, lambda: True)
+                else:
+                    self.assertEqual(init._wait_for_worker(worker, lambda: True), final)
+            self.assertEqual(worker.mock_calls, [
+                call.terminate(), call.wait(timeout=3.0), call.kill(), call.wait(timeout=3.0),
+            ])
+
+
+class SimulatorInitMainTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(init.sys, "platform", "linux"))
+        self.enterContext(patch.object(init.sys, "executable", "/usr/bin/python3.14"))
+        self.enterContext(patch.object(init.sys, "argv", ["simulator_init.py"]))
+        self.enterContext(patch.object(init.os, "getpid", return_value=1))
+        self.enterContext(patch.object(init.os, "geteuid", return_value=0, create=True))
+        self.enterContext(patch.object(init.os, "uname", return_value=SimpleNamespace(machine="x86_64"), create=True))
+        self.enterContext(patch.object(init.os, "O_CLOEXEC", 0o2000000, create=True))
+        self.events = Mock()
+        self.worker = Mock()
+        self.worker.poll.return_value = 7
+        self.events.open.return_value = 3
+        self.events.launch.return_value = self.worker
+        self.events.wait.return_value = 7
+        self.enterContext(patch.object(init.os, "open", self.events.open))
+        self.enterContext(patch.object(init.os, "close", self.events.close))
+        self.enterContext(patch.object(init.os, "write", self.events.write))
+        self.enterContext(patch.object(init.signal, "signal", self.events.signal))
+        self.enterContext(patch.object(init, "_require_probe_boot", self.events.guard))
+        self.enterContext(patch.object(init, "_open_console", side_effect=self._console))
+        self.enterContext(patch.object(init, "_start_worker", self.events.launch))
+        self.enterContext(patch.object(init, "_wait_for_worker", self.events.wait))
+        self.enterContext(patch.object(init, "_poweroff", self.events.poweroff))
+
+    def _console(self, owners):
+        owners.callback(self.events.close, 4)
+        return 4
+
+    def test_refuses_unsupported_invocation_before_boot_or_guest_side_effects(self):
+        cases = (
+            (init.sys, "platform", "win32"), (init.sys, "executable", "/usr/local/bin/python3.14"),
+            (init.sys, "argv", ["simulator_init.py", "extra"]), (init.os, "getpid", lambda: 2),
+            (init.os, "geteuid", lambda: 10000), (init.os, "uname", lambda: SimpleNamespace(machine="aarch64")),
+        )
+        for owner, name, value in cases:
+            with self.subTest(name=name), patch.object(owner, name, value):
+                self.assertEqual(init.main(), 2)
+        self.assertEqual(self.events.mock_calls, [])
+
+    def test_binds_stdio_handoff_and_stop_callback_then_powers_off(self):
+        def wait(worker, stop_requested):
+            self.assertIs(worker, self.worker)
+            self.assertFalse(stop_requested())
+            callback = self.events.signal.call_args_list[-1].args[1]
+            callback(init.signal.SIGTERM, None)
+            self.assertTrue(stop_requested())
+            return 7
+
+        self.events.wait.side_effect = wait
+        self.events.poweroff.side_effect = SystemExit("test poweroff")
+        with self.assertRaisesRegex(SystemExit, "test poweroff"):
+            init.main()
+        self.events.guard.assert_called_once_with()
+        self.events.open.assert_called_once_with("/proc/self/ns/net", init.os.O_RDONLY | init.os.O_CLOEXEC)
+        self.events.launch.assert_called_once_with(3, 4)
+        self.assertEqual([item.args[0] for item in self.events.signal.call_args_list], [init.signal.SIGINT, init.signal.SIGTERM])
+        self.assertEqual(self.events.mock_calls[-4:], [
+            call.write(4, b"\nCHAMELEON_SIMULATOR_INIT_V1 WORKER_EXIT 7\n"),
+            call.close(4), call.close(3), call.poweroff(),
+        ])
+
+    def test_launch_failure_still_closes_handoff_and_requests_poweroff(self):
+        self.events.launch.side_effect = OSError("launch failed")
+        with self.assertRaises(OSError):
+            init.main()
+        self.assertEqual(self.events.mock_calls[-3:], [call.close(4), call.close(3), call.poweroff()])
+        self.events.wait.assert_not_called()
+        self.events.write.assert_not_called()
+
+    def test_failed_boot_guard_parks_without_launch_or_poweroff(self):
+        self.events.guard.side_effect = init.SimulatorInitError("probe guard failed")
+        self.events.park.side_effect = SystemExit("test park")
+        with patch.object(init, "_park", self.events.park), self.assertRaisesRegex(SystemExit, "test park"):
+            init.main()
+        self.assertEqual(self.events.mock_calls, [call.guard(), call.park()])
+
+    def test_wait_failure_writes_only_a_verified_exit_status(self):
+        self.events.wait.side_effect = init.subprocess.TimeoutExpired("simulator worker", 3.0)
+        for observed in (None, -9):
+            self.events.write.reset_mock()
+            self.worker.poll.return_value = observed
+            with self.subTest(observed=observed), self.assertRaises(init.subprocess.TimeoutExpired):
+                init.main()
+            if observed is None:
+                self.events.write.assert_not_called()
+            else:
+                self.events.write.assert_called_once_with(4, b"\nCHAMELEON_SIMULATOR_INIT_V1 WORKER_EXIT -9\n")
+
+
+class SimulatorInitPoweroffTests(unittest.TestCase):
+    def test_parks_after_the_bounded_poweroff_attempt(self):
+        with (
+            patch.object(init.subprocess, "run", side_effect=OSError("unavailable")) as command,
+            patch.object(init.signal, "pause", side_effect=InterruptedError("test park"), create=True) as park,
+            self.assertRaisesRegex(InterruptedError, "test park"),
+        ):
+            init._poweroff()
+        command.assert_called_once_with(
+            ("/bin/busybox", "poweroff", "-f"), stdin=init.subprocess.DEVNULL, stdout=init.subprocess.DEVNULL,
+            stderr=init.subprocess.DEVNULL, check=False, timeout=2.0, close_fds=True, env={},
+        )
+        park.assert_called_once_with()
