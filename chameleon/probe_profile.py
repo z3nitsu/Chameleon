@@ -52,9 +52,9 @@ def validate_probe_profile(
 ) -> None:
     """Validate captured XML against the operator-enrolled disposable probe.
 
-    The caller supplies reviewed artifact and FIFO paths and, for a paused
+    The caller supplies reviewed artifacts and serial output paths and, for a paused
     check, a separately observed active domain ID. Verify the actual boot bytes,
-    filesystem identities, output-only FIFO, confinement, and pause state
+    filesystem identities, output-only console, confinement, and pause state
     independently. This function performs no host operations or run admission.
     """
     paths = (kernel_path, initrd_path, output_path)
@@ -63,9 +63,9 @@ def validate_probe_profile(
             not isinstance(path, str) or len(path) > 4096 or not _LOCAL_PATH.fullmatch(path)
             or any(component in {".", ".."} for component in path.split("/"))
         ):
-            raise PreflightError("Probe artifact and FIFO paths must be canonical absolute local paths.")
+            raise PreflightError("Probe artifact and console paths must be canonical absolute local paths.")
     if len({*paths, binding.disk_path}) != 4:
-        raise PreflightError("The probe kernel, initrd, FIFO and bound disk must use distinct paths.")
+        raise PreflightError("The probe kernel, initrd, console and bound disk must use distinct paths.")
     if (active_xml is None) != (active_id is None) or (
         active_id is not None and (type(active_id) is not int or not 0 < active_id <= 2**31 - 1)
     ):

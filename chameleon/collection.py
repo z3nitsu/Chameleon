@@ -9,15 +9,27 @@ from .evidence_manifest import EvidenceError
 from .events import Collector
 from .fixture_receipts import FixtureId, FixtureReceiptReport, decode_fixture_receipts
 from .pcap import PCAP_COLLECTOR, PcapResult, normalize_pcap
-from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, SmokeCapture, SmokeCaptureProblem, decode_smoke_capture
+from .smoke_capture import (
+    MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BYTES, SmokeCapture, SmokeCaptureProblem, decode_smoke_capture,
+)
+from .smoke_trace import COLLECTOR_ID, COLLECTOR_VERSION, SmokeTraceReport, normalize_smoke_trace
+from .smoke_wait import SmokeWait, decode_smoke_wait
 
 FIXTURE_STDOUT_COLLECTOR = Collector("fixture-stdout", "1")
 SMOKE_CONSOLE_COLLECTOR = Collector("blackout-smoke-console", "1")
+SMOKE_TRACE_COLLECTOR = Collector(COLLECTOR_ID, COLLECTOR_VERSION)
+SMOKE_WAIT_COLLECTOR = Collector("blackout-smoke-wait", "1")
 
 
 def _check_collector(writer: EvidenceWriter, collector: Collector) -> None:
     if (collector.id, collector.version) not in writer.run_metadata.collectors:
         raise EvidenceError("Capture collector or version was not declared for the experiment")
+
+
+def _check_blackout_smoke(writer: EvidenceWriter, collector: Collector) -> None:
+    _check_collector(writer, collector)
+    if writer.run_metadata.fixture_id != FixtureId.BLACKOUT:
+        raise EvidenceError("Capture requires the reviewed Blackout smoke fixture")
 
 
 def ingest_fixture_stdout(writer: EvidenceWriter, raw: bytes, *, artifact_id: str) -> FixtureReceiptReport:
@@ -32,9 +44,7 @@ def ingest_blackout_smoke_console(
     writer: EvidenceWriter, capture: ConsoleCaptureResult, *, artifact_id: str
 ) -> SmokeCapture:
     """Retain the raw serial log and decode the guest supervisor's attached streams."""
-    _check_collector(writer, SMOKE_CONSOLE_COLLECTOR)
-    if writer.run_metadata.fixture_id != FixtureId.BLACKOUT:
-        raise EvidenceError("Blackout smoke console requires the reviewed Blackout smoke fixture")
+    _check_blackout_smoke(writer, SMOKE_CONSOLE_COLLECTOR)
     if len(capture.data) > MAX_SMOKE_CONSOLE_BYTES:
         raise EvidenceError("Read the smoke console with its supported byte limit")
     report = decode_smoke_capture(capture.data, artifact_id=artifact_id)
@@ -42,6 +52,32 @@ def ingest_blackout_smoke_console(
     if capture.end == CaptureEnd.OVERFLOW:
         return SmokeCapture(report.frames, SmokeCaptureProblem.SIZE_LIMIT)
     return report
+
+
+def ingest_blackout_smoke_trace(
+    writer: EvidenceWriter, raw: bytes, *, artifact_id: str, source_sequence_start: int = 1
+) -> SmokeTraceReport:
+    """Retain the guest strace stream and append its attributable positive records."""
+    _check_blackout_smoke(writer, SMOKE_TRACE_COLLECTOR)
+    if len(raw) > MAX_TRACE_BYTES:
+        raise EvidenceError("Blackout smoke trace exceeds its supported byte limit")
+    report = normalize_smoke_trace(
+        raw, experiment_id=writer.run_metadata.experiment_id,
+        artifact_id=artifact_id, source_sequence_start=source_sequence_start,
+    )
+    writer.add_artifact(artifact_id, SMOKE_TRACE_COLLECTOR.id, BytesIO(raw))
+    for event in report.events:
+        writer.add_event(event.to_dict())
+    return report
+
+
+def ingest_blackout_smoke_wait(writer: EvidenceWriter, raw: bytes, *, artifact_id: str) -> SmokeWait:
+    """Retain the supervisor wait receipt even when its schema cannot be validated."""
+    _check_blackout_smoke(writer, SMOKE_WAIT_COLLECTOR)
+    if len(raw) > MAX_WAIT_BYTES:
+        raise EvidenceError("Blackout smoke wait receipt exceeds its supported byte limit")
+    writer.add_artifact(artifact_id, SMOKE_WAIT_COLLECTOR.id, BytesIO(raw))
+    return decode_smoke_wait(raw)
 
 
 def ingest_dns_pcap(

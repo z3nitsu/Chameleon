@@ -37,7 +37,7 @@ Run lifecycle, fixture outcome, evidence coverage, and cleanup status are indepe
 
 The concrete libvirt path must verify snapshot identity, full restore metadata, inactive end state, and storage ownership before any restore. Snapshot reversion replaces guest state, so runtime binding and operator authorization are specific to the dedicated disposable domain. [libvirt snapshot commands](https://www.libvirt.org/manpages/virsh.html#snapshot-revert)
 
-The Blackout preflight can inspect an operator-enrolled offline QCOW2 disk and separately compare an already-paused domain with its pinned inactive definition. Both return structural receipts. The tested paused cycle used an approved blank-disk VM. The host confinement gate and runtime backend remain future integration. [Ubuntu probe results](experiments/ubuntu-blackout-qualification.md)
+The Blackout preflight can inspect an operator-enrolled offline QCOW2 disk and separately compare an already-paused domain with its pinned inactive definition. Both return structural receipts. A manual host confinement gate qualified the interface probe and the reviewed Blackout smoke fixture on the dedicated VM. The controller backend still needs to bind this host gate to the execution lifecycle. [Ubuntu probe results](experiments/ubuntu-blackout-qualification.md) · [Blackout smoke results](experiments/ubuntu-blackout-smoke.md)
 
 ## Worlds and fixtures
 
@@ -55,7 +55,7 @@ The simulator is a second, separately owned guest confined to the experiment's p
 
 The current world layer validates all five v1 profiles and compiles fixed CoreDNS and NGINX settings and a structured Linux netem plan. Applying that plan depends on separate provider and containment qualification. [World schema and export](WORLDS.md)
 
-The first guest baseline will contain a reviewed fixture and its local launcher. Its fixture manifest binds the payload SHA-256 to the pinned image provenance. Selecting a fixture is an ID lookup in that reviewed inventory. Fixture installation, image construction, and refresh are separate operator workflows. Evidence export is an output-only, bounded channel. One candidate is a serial file backend with a host-enforced hard quota on dedicated storage. Fixture completion and observer completeness require explicit records. [libvirt character device backends](https://www.libvirt.org/formatdomain.html#host-interface)
+The reviewed Blackout image binds the fixture source digest to the pinned initramfs. A fixed guest supervisor runs strace and the fixture with fixed arguments and unprivileged guest credentials. Fixture installation, image construction, and refresh are separate operator workflows. The qualified serial path exports bounded output with an enrolled log inode and the independently checked host log rotation policy. Fixture completion and observer coverage retain separate provenance. [Blackout smoke results](experiments/ubuntu-blackout-smoke.md) · [libvirt character device backends](https://www.libvirt.org/formatdomain.html#host-interface)
 
 On the stated 16 GB host, start measurement with one guest at 2 vCPUs and 3 GiB RAM, plus a 1 vCPU and 512 MiB simulator when required. Set a wall-clock timeout, host-controlled disk and capture caps, and a concurrency limit of one. Validate those budgets alongside representative host load before setting release defaults.
 
@@ -63,7 +63,7 @@ On the stated 16 GB host, start measurement with one guest at 2 vCPUs and 3 GiB 
 
 The local v1 bundle writer seals a validated manifest and a normalized event log alongside checksummed raw artifacts. The CLI verifies sealed bundles and looks up an event's raw byte range. A deployable collector stack and reconciliation of unsealed bundles remain pending. [Evidence format and limits](EVIDENCE.md)
 
-The ingestion boundary attaches original fixture stdout and eligible DNS events from a supplied PCAP to the declared run. It retains typed decoding issues and leaves coverage and execution outcome to the owning controller and collector. [Capture ingestion](COLLECTION.md)
+The ingestion boundary attaches original fixture stdout, eligible DNS events from a supplied PCAP, and supported Blackout smoke observations from independently attributed console, trace and wait streams. It retains typed decoding issues and leaves coverage and execution outcome to the owning controller and collector. [Capture ingestion](COLLECTION.md)
 
 Use bounded JSON Lines for normalized records and raw streams where appropriate, and preserve original binary captures separately. A manifest indexes artifact IDs, content hashes, and sizes. Metadata can move into SQLite when query requirements justify it. The manifest and artifact checksums remain the portable representation, and an index can be rebuilt from them. Publish finalized metadata atomically and preserve partial, explicitly marked data after interruption.
 
