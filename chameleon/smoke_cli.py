@@ -10,7 +10,8 @@ import signal
 import sqlite3
 import stat
 import sys
-from contextlib import ExitStack, closing
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
 from threading import Event, current_thread, main_thread
@@ -23,7 +24,7 @@ from .controller import LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec
 from .qemu_runtime import QemuProcessPolicy
 from .storage import StoragePolicy
 from .virtlogd import VirtlogdPolicy
-from .virtualization import _MAX_XML_BYTES, LabBinding, PreflightError
+from .virtualization import _DIGEST, _MAX_XML_BYTES, LabBinding, PreflightError
 from .worlds import validate_world
 
 if TYPE_CHECKING:
@@ -38,6 +39,8 @@ _PIN_FIELDS = frozenset({"path", "owner_uid", "sha256"})
 _CONTROLLER_DB = "controller.sqlite3"
 _MUTATION_DB = "mutations.sqlite3"
 _SQLITE_SUFFIXES = ("", "-journal", "-wal", "-shm")
+_PAIR_REGISTRY = ".chameleon-pair.sqlite3"
+_STATE_BOOTSTRAP_LOCK = ".chameleon-registration.lock"
 _STATE_FILES = tuple(
     base + suffix
     for base in (_CONTROLLER_DB, _MUTATION_DB, f"{_CONTROLLER_DB}.lease")
@@ -52,6 +55,7 @@ CREATE TABLE IF NOT EXISTS state_registration (
     state_inode TEXT NOT NULL
 )
 """
+_PAIR_COMPLETE_SCHEMA = "CREATE TABLE IF NOT EXISTS paired_registration_complete (singleton INTEGER PRIMARY KEY)"
 _MAX_ERROR_CHARS = 512
 
 
@@ -180,27 +184,26 @@ def _prepare_state(state: Path, *, recover: bool) -> LogIdentity | None:
     """Validate an existing private state root and identify any known durable state."""
     account_uid = os.geteuid()
     try:
-        directory_flags, _ = boot_artifacts._linux_flags()
-        with ExitStack() as stack:
-            chain = boot_artifacts._directory_chain(str(state), account_uid, directory_flags, stack)
-            root = chain[-1]
-            if stat.S_IMODE(root.initial.st_mode) != 0o700:
-                raise ConfigurationError("The existing state directory must be mode 0700 and owned by the operator")
+        initial = state.lstat()
+        if not stat.S_ISDIR(initial.st_mode) or stat.S_IMODE(initial.st_mode) != 0o700 or initial.st_uid != account_uid:
+            raise ConfigurationError("The existing state directory must be mode 0700 and owned by the operator")
+        identity = LogIdentity(initial.st_dev, initial.st_ino)
+        with _state_bootstrap_lock(state, identity) as root:
+            _require_unpaired_state(root)
             present: set[str] = set()
             for name in _STATE_FILES:
-                info = _entry_if_present(name, root.fd)
+                info = _entry_if_present(name, root)
                 if info is None:
                     continue
-                if not _private_database(info, root.initial.st_dev, account_uid):
+                if not _private_database(info, identity.device, account_uid):
                     raise ConfigurationError("The state contains an unsafe journal or journal sidecar")
                 present.add(name)
-            evidence = _entry_if_present("evidence", root.fd)
+            evidence = _entry_if_present("evidence", root)
             if evidence is not None and (
                 not stat.S_ISDIR(evidence.st_mode) or stat.S_IMODE(evidence.st_mode) != 0o700
-                or evidence.st_uid != account_uid or evidence.st_dev != root.initial.st_dev
+                or evidence.st_uid != account_uid or evidence.st_dev != identity.device
             ):
                 raise ConfigurationError("The evidence directory must be an operator-owned local 0700 directory")
-            boot_artifacts._check_chain(chain)
             if _CONTROLLER_DB not in present:
                 if present:
                     raise ConfigurationError("The controller journal is missing from existing Blackout state")
@@ -209,15 +212,17 @@ def _prepare_state(state: Path, *, recover: bool) -> LogIdentity | None:
             elif _MUTATION_DB not in present or evidence is None:
                 raise ConfigurationError("Existing Blackout state requires its mutations journal and evidence directory")
             if evidence is None:
-                os.mkdir("evidence", mode=0o700, dir_fd=root.fd)
-            return LogIdentity(root.initial.st_dev, root.initial.st_ino)
+                os.mkdir("evidence", mode=0o700, dir_fd=root)
+                os.fsync(root)
+            return identity
     except (OSError, boot_artifacts.BootArtifactError) as exc:
         raise ConfigurationError("The existing private Blackout state could not be safely opened") from exc
 
 
 def _bind_registry(
     registry: Path, deployment: str, state: Path, state_identity: LogIdentity, *, initialize: bool = True,
-) -> None:
+    pair_progress: Literal["read", "complete"] | None = None,
+) -> bool:
     expected = (deployment, str(state), str(state_identity.device), str(state_identity.inode))
     with closing(sqlite3.connect(f"{registry.as_uri()}?mode=rw", uri=True)) as db, db:
         db.execute("PRAGMA synchronous = FULL")
@@ -233,6 +238,13 @@ def _bind_registry(
         ).fetchone()
         if recorded != expected:
             raise ConfigurationError("This VM is registered to a different deployment or private state root")
+        if pair_progress is None:
+            return False
+        if pair_progress == "complete":
+            db.execute(_PAIR_COMPLETE_SCHEMA)
+        return db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'paired_registration_complete'"
+        ).fetchone() == (1,)
 
 
 def _registry_file(
@@ -264,14 +276,58 @@ def _verify_state_root(state: Path, expected: LogIdentity, account_uid: int, dir
         boot_artifacts._check_chain(chain)
 
 
-def _register_domain_state(
-    binding: LabBinding, deployment_sha256: str, state: Path, state_identity: LogIdentity,
-    *, registration: Literal["establish", "new", "existing"],
-) -> None:
-    """Use the same exclusive physical-domain registry across managed profiles."""
-    directory = Path(binding.disk_path).parent
+def _require_unpaired_state(directory_fd: int) -> None:
+    if any(_entry_if_present(_PAIR_REGISTRY + suffix, directory_fd) is not None for suffix in _SQLITE_SUFFIXES):
+        raise ConfigurationError("This private state root is reserved for paired enrollment")
+
+
+@contextmanager
+def _state_bootstrap_lock(state: Path, expected: LogIdentity) -> Iterator[int]:
+    _require_linux()
+    import fcntl
+
+    try:
+        account_uid = os.geteuid()
+        directory_flags, file_flags = boot_artifacts._linux_flags()
+        with ExitStack() as stack:
+            chain = boot_artifacts._directory_chain(str(state), account_uid, directory_flags, stack)
+            anchor = chain[-1]
+            if stat.S_IMODE(anchor.initial.st_mode) != 0o700 or LogIdentity(anchor.initial.st_dev, anchor.initial.st_ino) != expected:
+                raise ConfigurationError("The private state root changed during enrollment")
+            lock = os.open(_STATE_BOOTSTRAP_LOCK, file_flags | os.O_CREAT | os.O_RDWR, mode=0o600, dir_fd=anchor.fd)
+            stack.callback(os.close, lock)
+            opened = os.fstat(lock)
+            if not _private_database(opened, expected.device, account_uid) or stat.S_IMODE(opened.st_mode) != 0o600:
+                raise ConfigurationError("The controller bootstrap lock is not a private local regular file")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise LabBusy("The private state root already has an enrollment in progress") from exc
+            after = os.fstat(anchor.fd)
+            if boot_artifacts._identity(after) != boot_artifacts._identity(anchor.initial):
+                raise ConfigurationError("The private state root changed during enrollment")
+            boot_artifacts._check_chain([*chain[:-1], replace(anchor, initial=after)])
+            if boot_artifacts._identity(boot_artifacts._entry_stat(_STATE_BOOTSTRAP_LOCK, anchor.fd)) != boot_artifacts._identity(opened):
+                raise ConfigurationError("The controller bootstrap lock changed identity")
+            os.fsync(anchor.fd)
+            yield anchor.fd
+            _verify_state_root(state, expected, account_uid, directory_flags)
+            if boot_artifacts._identity(boot_artifacts._entry_stat(_STATE_BOOTSTRAP_LOCK, anchor.fd)) != boot_artifacts._identity(opened):
+                raise ConfigurationError("The controller bootstrap lock changed identity")
+    except (OSError, boot_artifacts.BootArtifactError) as exc:
+        raise ConfigurationError("Could not safely hold the private controller bootstrap lock") from exc
+
+
+def _domain_registry_name(binding: LabBinding) -> str:
     # Keep the historical filename so a VM cannot acquire a second state authority.
-    name = f".chameleon-blackout-{binding.domain_uuid}.sqlite3"
+    return f".chameleon-blackout-{binding.domain_uuid}.sqlite3"
+
+
+def _register_state_registry(
+    directory: Path, name: str, deployment: str, state: Path, state_identity: LogIdentity,
+    *, registration: Literal["establish", "new", "existing"],
+    pair_progress: Literal["read", "complete"] | None = None,
+) -> bool:
     account_uid = os.geteuid()
     try:
         directory_flags, file_flags = boot_artifacts._linux_flags()
@@ -296,7 +352,10 @@ def _register_domain_state(
                 registered = _registry_file(name, anchor, account_uid)
                 if registered is None:
                     raise ConfigurationError("The new VM state registry disappeared before opening")
-            _bind_registry(directory / name, deployment_sha256, state, state_identity, initialize=registration != "existing")
+            complete = _bind_registry(
+                directory / name, deployment, state, state_identity,
+                initialize=registration != "existing", pair_progress=pair_progress,
+            )
             final = _registry_file(name, anchor, account_uid)
             if final is None or boot_artifacts._identity(final) != boot_artifacts._identity(registered):
                 raise ConfigurationError("The VM state registry changed identity during registration")
@@ -306,8 +365,24 @@ def _register_domain_state(
                 raise ConfigurationError("The VM state registry directory changed identity or permissions")
             boot_artifacts._check_chain([*chain[:-1], replace(anchor, initial=after)])
         _verify_state_root(state, state_identity, account_uid, directory_flags)
-    except (OSError, boot_artifacts.BootArtifactError) as exc:
+        return complete
+    except (OSError, sqlite3.DatabaseError, boot_artifacts.BootArtifactError) as exc:
         raise ConfigurationError("Could not safely open the private VM state registry") from exc
+
+
+def _register_domain_state(
+    binding: LabBinding, deployment_sha256: str, state: Path, state_identity: LogIdentity,
+    *, registration: Literal["establish", "new", "existing"],
+) -> None:
+    """Use the same exclusive physical-domain registry across managed profiles."""
+    if type(deployment_sha256) is not str or _DIGEST.fullmatch(deployment_sha256) is None:
+        raise ConfigurationError("Single-domain registration requires a deployment SHA-256")
+    with _state_bootstrap_lock(state, state_identity) as root:
+        _require_unpaired_state(root)
+        _register_state_registry(
+            Path(binding.disk_path).parent, _domain_registry_name(binding), deployment_sha256, state, state_identity,
+            registration=registration,
+        )
 
 
 def _register_state(lab: SmokeLab, state: Path, state_identity: LogIdentity) -> None:
