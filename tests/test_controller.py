@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import errno
 import json
 import multiprocessing
 import os
@@ -248,6 +249,22 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(record.cleanup, CleanupStatus.VERIFIED)
         self.assertEqual(record.evidence, EvidenceStatus.PARTIAL)
         self.assertIsNone(record.exit_code)
+
+    def test_capacity_failure_recording_cancellation_preserves_the_outcome(self) -> None:
+        cancelled = Event()
+        self.backend.hooks["observe"] = lambda _: cancelled.set()
+        record_event = self.controller._record_event
+
+        def fail_cancellation_event(run_id, phase, error=None):
+            if phase is Phase.EXECUTE and error == "RunCancelled":
+                raise OSError(errno.ENOSPC, "journal has no room for the cancellation event")
+            record_event(run_id, phase, error)
+
+        with patch.object(self.controller, "_record_event", side_effect=fail_cancellation_event):
+            record = self.controller.run(SPEC, cancellation=cancelled)
+        self.assertIs(record.outcome, Outcome.CANCELLED)
+        self.assertIs(record.cleanup, CleanupStatus.VERIFIED)
+        self.assertEqual(self.backend.calls[-2:], ["reset", "verify_idle"])
 
     def test_late_observation_times_out_and_still_resets(self) -> None:
         clock = [100.0]

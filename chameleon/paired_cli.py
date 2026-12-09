@@ -2,7 +2,6 @@
 """Local operator commands for an enrolled connected lab."""
 
 import sqlite3
-from dataclasses import asdict
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
@@ -13,7 +12,8 @@ from .evidence_manifest import experiment_id
 from .paired_idle_preflight import inspect_idle_paired_lab
 from .paired_lab_config import load_paired_lab
 from .paired_network_smoke_session import PairedNetworkSmokeSession
-from .smoke_cli import _MAX_ERROR_CHARS, _cancellation_signals
+from .smoke_cli import _MAX_ERROR_CHARS, _cancellation_signals, _managed_record_result, _storage_capacity_result
+from .storage_capacity import is_storage_capacity_error
 from .virtualization import PreflightError
 
 
@@ -76,10 +76,12 @@ def run_paired_command(
     except (LabBusy, RecoveryRequired) as exc:
         status = "busy" if isinstance(exc, LabBusy) else "recovery-required"
         return 1, {"ok": False, "status": status, "error": str(exc)[:_MAX_ERROR_CHARS]}
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        if is_storage_capacity_error(exc):
+            return _storage_capacity_result()
+        if isinstance(exc, ValueError):
+            raise ConfigurationError(str(exc)[:_MAX_ERROR_CHARS]) from exc
         raise ConfigurationError("The enrolled paired state could not be read or updated") from exc
-    except ValueError as exc:
-        raise ConfigurationError(str(exc)[:_MAX_ERROR_CHARS]) from exc
 
     if record.pending:
         ok, status = False, "pending"
@@ -91,7 +93,7 @@ def run_paired_command(
             and record.cleanup is CleanupStatus.VERIFIED
         )
         status = "completed" if ok else "failed"
-    result: dict[str, object] = {"ok": ok, "status": status, "record": asdict(record)}
+    code, result = _managed_record_result(record, ok=ok, status=status)
     if source_experiment_id is not None:
         result["replay_of"] = source_experiment_id
-    return 0 if ok else 1, result
+    return code, result

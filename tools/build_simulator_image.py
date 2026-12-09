@@ -40,7 +40,7 @@ _PROJECT_MODULES = (
     "simulator_guest.py", "simulator_http.py", "simulator_init.py", "simulator_link.py", "simulator_listeners.py",
     "simulator_local_probe.py", "simulator_local_route.py", "simulator_netem.py", "simulator_peer.py",
     "simulator_peer_enrollment.py", "simulator_provider.py", "simulator_readiness.py",
-    "simulator_service_plan.py", "simulator_supervisor.py", "virtlogd.py", "virtualization.py", "worlds.py",
+    "simulator_service_plan.py", "simulator_supervisor.py", "storage_capacity.py", "virtlogd.py", "virtualization.py", "worlds.py",
 )
 
 

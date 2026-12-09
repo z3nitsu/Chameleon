@@ -20,9 +20,10 @@ from typing import TYPE_CHECKING, Literal, cast
 from . import boot_artifacts
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .console_capture import LogIdentity
-from .controller import LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec
+from .controller import STORAGE_CAPACITY_EXHAUSTED, LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec
 from .qemu_runtime import QemuProcessPolicy
 from .storage import StoragePolicy
+from .storage_capacity import is_storage_capacity_error
 from .virtlogd import VirtlogdPolicy
 from .virtualization import _DIGEST, _MAX_XML_BYTES, LabBinding, PreflightError
 from .worlds import validate_world
@@ -389,6 +390,22 @@ def _register_state(lab: SmokeLab, state: Path, state_identity: LogIdentity) -> 
     _register_domain_state(lab.binding, lab.sha256, state, state_identity, registration="establish")
 
 
+def _managed_record_result(record: RunRecord, *, ok: bool, status: str) -> tuple[int, dict[str, object]]:
+    record_fields = asdict(record)
+    phase = record_fields.pop("storage_capacity_failure")
+    result: dict[str, object] = {"ok": ok, "status": status, "record": record_fields}
+    if phase is not None:
+        result["diagnostic"] = {"code": STORAGE_CAPACITY_EXHAUSTED, "phase": phase.value}
+    return (0 if ok else 1), result
+
+
+def _storage_capacity_result() -> tuple[int, dict[str, object]]:
+    return 1, {
+        "ok": False, "status": "failed", "record": None,
+        "diagnostic": {"code": STORAGE_CAPACITY_EXHAUSTED, "phase": None},
+    }
+
+
 def _record_result(record: RunRecord, *, recover: bool) -> tuple[int, dict[str, object]]:
     if record.pending:
         ok, status = False, "pending"
@@ -397,7 +414,7 @@ def _record_result(record: RunRecord, *, recover: bool) -> tuple[int, dict[str, 
     else:
         ok = record.outcome is Outcome.COMPLETED and record.exit_code == 0
         status = "completed" if ok else "failed"
-    return (0 if ok else 1), {"ok": ok, "status": status, "record": asdict(record)}
+    return _managed_record_result(record, ok=ok, status=status)
 
 
 @contextmanager
@@ -502,7 +519,9 @@ def run_blackout_command(
     except (LabBusy, RecoveryRequired) as exc:
         status = "busy" if isinstance(exc, LabBusy) else "recovery-required"
         return 1, {"ok": False, "status": status, "error": str(exc)[:_MAX_ERROR_CHARS]}
-    except (OSError, sqlite3.Error) as exc:
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        if is_storage_capacity_error(exc):
+            return _storage_capacity_result()
+        if isinstance(exc, ValueError):
+            raise ConfigurationError(str(exc)[:_MAX_ERROR_CHARS]) from exc
         raise ConfigurationError("The enrolled Blackout state could not be opened or updated") from exc
-    except ValueError as exc:
-        raise ConfigurationError(str(exc)[:_MAX_ERROR_CHARS]) from exc

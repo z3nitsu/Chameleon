@@ -7,7 +7,7 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -16,6 +16,9 @@ from time import monotonic
 from typing import Literal, Protocol, TypeVar
 from uuid import uuid4
 
+from .storage_capacity import is_storage_capacity_error
+
+STORAGE_CAPACITY_EXHAUSTED = "storage-capacity-exhausted"
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -162,6 +165,7 @@ class RunRecord:
     cleanup: CleanupStatus
     pending: bool
     publication_pending: bool = False
+    storage_capacity_failure: Phase | None = None
 
     @property
     def recovery_required(self) -> bool:
@@ -319,7 +323,13 @@ class Controller:
             budget.check()
             return result
         except Exception as exc:
-            self._record_event(budget.run_id, phase, type(exc).__name__)
+            error = STORAGE_CAPACITY_EXHAUSTED if is_storage_capacity_error(exc) else type(exc).__name__
+            try:
+                self._record_event(budget.run_id, phase, error)
+            except (OSError, sqlite3.Error) as journal_error:
+                if not is_storage_capacity_error(journal_error):
+                    raise
+                exc.add_note("Storage capacity prevented recording the lifecycle failure.")
             raise
 
     def _budget(self, run_id: str, cancellation: Event | None = None) -> Budget:
@@ -332,8 +342,15 @@ class Controller:
     def _spec(row: sqlite3.Row) -> RunSpec:
         return RunSpec(row["fixture_id"], row["fixture_sha256"], row["world_sha256"], row["timeout_seconds"])
 
-    def _record(self, row: sqlite3.Row) -> RunRecord:
+    def _record(self, db: sqlite3.Connection, row: sqlite3.Row) -> RunRecord:
         outcome = row["outcome"]
+        # A recovery marker ends the previous attempt for reporting purposes.
+        latest = db.execute(
+            "SELECT phase, error FROM events WHERE run_id = ? AND (phase = ? OR error IS NOT NULL) "
+            "ORDER BY sequence DESC LIMIT 1",
+            (row["run_id"], Phase.RECOVER),
+        ).fetchone()
+        capacity_failure = Phase(latest["phase"]) if latest is not None and latest["error"] == STORAGE_CAPACITY_EXHAUSTED else None
         return RunRecord(
             row["run_id"],
             self._lab_id,
@@ -347,12 +364,13 @@ class Controller:
             CleanupStatus(row["cleanup"]),
             bool(row["pending"]),
             bool(row["publication_pending"]),
+            capacity_failure,
         )
 
     def get(self, run_id: str) -> RunRecord | None:
         with self._database() as db:
             row = db.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-        return self._record(row) if row is not None else None
+            return self._record(db, row) if row is not None else None
 
     def events(self, run_id: str) -> tuple[LifecycleEvent, ...]:
         with self._database() as db:
@@ -393,7 +411,8 @@ class Controller:
                 (run_id, Phase.FINISH, timestamp),
             )
             row = db.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-        return self._publish(self._record(row))
+            record = self._record(db, row)
+        return self._publish(record)
 
     def _publish(self, record: RunRecord) -> RunRecord:
         if not record.publication_pending or record.cleanup is not CleanupStatus.VERIFIED:
@@ -401,7 +420,7 @@ class Controller:
         publisher = self._publisher
         if publisher is None:
             self._record_event(record.run_id, Phase.PUBLISH, "PublisherUnavailable")
-            return record
+            return replace(record, storage_capacity_failure=None)
 
         def publish(budget: Budget) -> EvidenceStatus:
             reported = publisher.publish_terminal(record, budget)
@@ -413,16 +432,23 @@ class Controller:
 
         try:
             evidence = self._stage(Phase.PUBLISH, self._budget(record.run_id), publish)
-        except Exception:
+        except Exception as exc:
             # The durable run stays reserved for retry, even if the receipt was lost.
-            return record
-        with self._database() as db:
-            db.execute(
-                "UPDATE runs SET evidence = ?, publication_pending = 0, pending = 0 WHERE run_id = ?",
-                (evidence, record.run_id),
-            )
-            row = db.execute("SELECT * FROM runs WHERE run_id = ?", (record.run_id,)).fetchone()
-        return self._record(row)
+            return replace(record, storage_capacity_failure=Phase.PUBLISH if is_storage_capacity_error(exc) else None)
+        try:
+            with self._database() as db:
+                db.execute(
+                    "UPDATE runs SET evidence = ?, publication_pending = 0, pending = 0 WHERE run_id = ?",
+                    (evidence, record.run_id),
+                )
+                row = db.execute("SELECT * FROM runs WHERE run_id = ?", (record.run_id,)).fetchone()
+                published = self._record(db, row)
+        except (OSError, sqlite3.Error) as exc:
+            if not is_storage_capacity_error(exc):
+                raise
+            # The bundle can already be sealed, while the journal still needs acknowledgement.
+            return replace(record, storage_capacity_failure=Phase.PUBLISH)
+        return published
 
     def _cleanup(
         self,
@@ -558,7 +584,9 @@ class Controller:
             run_id = row["run_id"]
             self._record_event(run_id, Phase.RECOVER)
             if row["publication_pending"] and row["cleanup"] == CleanupStatus.VERIFIED:
-                return self._publish(self._record(row))
+                with self._database() as db:
+                    record = self._record(db, row)
+                return self._publish(record)
             if row["reset_required"]:
                 cleanup, _ = self._cleanup(
                     spec,
