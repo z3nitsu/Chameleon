@@ -8,6 +8,8 @@ import socket
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from errno import ECONNREFUSED
+from math import isfinite
 from secrets import randbits
 from struct import Struct
 from time import monotonic
@@ -30,6 +32,10 @@ _LOOPBACK = "lo"
 _ARPHRD_LOOPBACK = 772
 _IFF_LOOPBACK = 0x8
 _TCP_DNS_SIZE = Struct("!H")
+
+
+class SimulatorLocalUnready(SimulatorReadinessError):
+    """An enrolled endpoint refused a probe while its provider was starting."""
 
 
 def _remaining(deadline: float) -> float:
@@ -122,7 +128,7 @@ def _exchange_http(client: socket.socket, deadline: float) -> bytes:
 
 
 def probe_local_simulator(
-    world: WorldPlan, *, pinned: PinnedNetworkNamespace, operator_authorized: bool,
+    world: WorldPlan, *, pinned: PinnedNetworkNamespace, operator_authorized: bool, deadline: float | None = None,
 ) -> bytes:
     """Produce a checked startup record for the enabled local DNS and HTTP services.
 
@@ -139,10 +145,14 @@ def probe_local_simulator(
         raise SimulatorReadinessError("Simulator self-probes require Linux route verification")
     if type(pinned) is not PinnedNetworkNamespace:
         raise SimulatorReadinessError("Simulator self-probes require an open network namespace pin")
+    if deadline is not None and not isfinite(deadline):
+        raise SimulatorReadinessError("Simulator self-probes require a finite deadline")
     export, _ = _readiness_profile(world)
-    deadline = monotonic() + _DEADLINE_SECONDS
+    limit = monotonic() + _DEADLINE_SECONDS
+    deadline = limit if deadline is None else min(limit, deadline)
     udp = tcp = http = None
     try:
+        _remaining(deadline)
         pinned.recheck()
         loopback = _loopback_index()
         if export.dns_response is not None:
@@ -156,6 +166,10 @@ def probe_local_simulator(
                 http = _exchange_http(client, deadline)
         pinned.recheck()
         _remaining(deadline)
-    except (OSError, LinkTopologyError) as exc:
+    except OSError as exc:
+        if exc.errno == ECONNREFUSED:
+            raise SimulatorLocalUnready("An enrolled simulator endpoint has not opened yet") from exc
+        raise SimulatorReadinessError("The enrolled simulator local transport was unavailable") from exc
+    except LinkTopologyError as exc:
         raise SimulatorReadinessError("The enrolled simulator local transport was unavailable") from exc
     return encode_simulator_readiness(world, dns_udp=udp, dns_tcp=tcp, http=http)

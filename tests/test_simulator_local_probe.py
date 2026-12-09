@@ -3,6 +3,7 @@
 import socket
 import sys
 import unittest
+from errno import ECONNREFUSED
 from pathlib import Path
 from struct import pack
 from time import monotonic
@@ -87,6 +88,26 @@ class LocalSimulatorProbeTests(unittest.TestCase):
         client.connect.assert_not_called()
         client.sendall.assert_not_called()
         client.__exit__.assert_called_once()
+
+    def test_only_refusal_is_reported_as_a_retryable_endpoint(self):
+        client = self.client(45001, 53)
+        self.socket_factory.return_value = client
+        client.connect.side_effect = ConnectionRefusedError(ECONNREFUSED, "starting")
+        with self.assertRaisesRegex(probe.SimulatorLocalUnready, "has not opened"):
+            probe.probe_local_simulator(self.world, pinned=self.pinned, operator_authorized=True)
+        client.sendall.assert_not_called()
+        client.connect.side_effect = TimeoutError
+        with self.assertRaises(SimulatorReadinessError) as caught:
+            probe.probe_local_simulator(self.world, pinned=self.pinned, operator_authorized=True)
+        self.assertNotIsInstance(caught.exception, probe.SimulatorLocalUnready)
+
+    def test_expired_caller_deadline_prevents_route_and_socket_access(self):
+        with self.assertRaisesRegex(SimulatorReadinessError, "local transport"):
+            probe.probe_local_simulator(
+                self.world, pinned=self.pinned, operator_authorized=True, deadline=monotonic() - 1,
+            )
+        self.loopback.assert_not_called()
+        self.socket_factory.assert_not_called()
 
     def test_unauthorized_or_wrong_loopback_cannot_open_a_connection(self):
         for authorized in (False, 1):
