@@ -74,7 +74,7 @@ class SimulationTests(unittest.TestCase):
         self.assertIn('server_name "";\n        return 421;', nginx)
         self.assertIn(
             'server_name fixture.test 192.0.2.2;\n'
-            '        access_log /dev/stdout chameleon_http_v1;\n'
+            '        access_log /dev/stdout chameleon_http_v1 if=$chameleon_analysis_peer;\n'
             '        return 200 "Chameleon fixture\\n";',
             nginx,
         )
@@ -87,6 +87,14 @@ class SimulationTests(unittest.TestCase):
             with self.subTest(directive=directive):
                 self.assertNotIn(directive, nginx)
         self.assertIsNone(result["netem"])
+
+    def test_generated_access_log_uses_enrolled_peer_address(self):
+        for name, dns, status in (("ghost-internet", "address", 200), ("broken-internet", "nxdomain", 503)):
+            with self.subTest(world=name):
+                nginx = export(world(name, dns, status))["files"]["nginx.conf"]
+                self.assertIn("    map $remote_addr $chameleon_analysis_peer {\n"
+                              "        default 0;\n        192.0.2.1 1;\n    }", nginx)
+                self.assertIn("access_log /dev/stdout chameleon_http_v1 if=$chameleon_analysis_peer;", nginx)
 
     def test_broken_exports_nxdomain_and_independent_literal_ip_http_503(self):
         result = export(world("broken-internet", "nxdomain", 503))

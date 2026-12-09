@@ -7,6 +7,7 @@ from typing import Literal, cast
 from .config import MAX_CONFIG_BYTES, ConfigurationError
 from .worlds import WorldPlan, validate_world
 
+ANALYSIS_ADDRESS = "192.0.2.1"
 SIMULATOR_ADDRESS = "192.0.2.2"
 FIXTURE_ZONE = "fixture.test"
 DNS_PORT = 53
@@ -165,6 +166,10 @@ events {{
 
 http {{
     access_log off;
+    map $remote_addr $chameleon_analysis_peer {{
+        default 0;
+        {ANALYSIS_ADDRESS} 1;
+    }}
     log_format {HTTP_LOG_FORMAT} escape=json
         '{{"schema_version":{HTTP_LOG_SCHEMA_VERSION},"msec":"$msec","host":"$http_host",'
         '"method":"$request_method","target":"$request_uri","server_addr":"$server_addr",'
@@ -187,7 +192,7 @@ http {{
     server {{
         listen {SIMULATOR_ADDRESS}:{HTTP_PORT};
         server_name {FIXTURE_ZONE} {SIMULATOR_ADDRESS};
-        access_log /dev/stdout {HTTP_LOG_FORMAT};
+        access_log /dev/stdout {HTTP_LOG_FORMAT} if=$chameleon_analysis_peer;
         return {status_code} "{HTTP_BODY.rstrip()}\\n";
     }}
 }}

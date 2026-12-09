@@ -16,6 +16,8 @@ The DNS decoder checks packet and wire-format boundaries and matches responses a
 
 The HTTP adapter checks the observed method, host, target, local simulator address and port, and status against the fixed fixture profile. The NGINX JSON line supplies one server-side timestamp for the response status and the corresponding request. Client delivery and round-trip timing require separate observations. The offline reader bounds the capture to 4 MiB, 4,096 records, and 8,192 bytes per line. Log parse health records omissions and limits, while capture completeness stays unknown. [NGINX log format](https://nginx.org/en/docs/http/ngx_http_log_module.html)
 
+The generated simulator access log records only requests whose TCP peer is the enrolled analysis guest address, `192.0.2.1`. Simulator-local startup checks use the simulator address as their source and retain their wire replies in a separate startup record. A trusted producer must establish that the enrolled NGINX configuration was active and that the host policy bound the analysis address to its own TAP. The version 1 log rows keep their existing schema. [NGINX address matching](https://nginx.org/en/docs/http/ngx_http_map_module.html) · [Conditional access logging](https://nginx.org/en/docs/http/ngx_http_log_module.html#access_log)
+
 The fixture decoder validates ordering, framing, the selected fixture identity, and bounded field values. A complete receipt stream can describe an unavailable probe. The inspection result retains valid earlier receipts when later bytes are invalid. Fixture exit statements remain self-reports. Process, filesystem, network and controller exit observations must come from independently attributable collectors or the launcher.
 
 ## Blackout smoke console

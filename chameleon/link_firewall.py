@@ -17,11 +17,10 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 
 from .config import ConfigurationError, decode_json_object
-from .simulation import SIMULATOR_ADDRESS
+from .simulation import ANALYSIS_ADDRESS, SIMULATOR_ADDRESS
 from .simulator_link import LinkEndpoint, SimulatorLinkPolicy
 
 
-ANALYSIS_ADDRESS = "192.0.2.1"
 MAX_FIREWALL_JSON_BYTES = 256 * 1024
 _MAX_OBJECTS = 2048
 _TABLE_NAME = "chameleon_link"
