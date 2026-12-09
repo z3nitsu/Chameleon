@@ -181,13 +181,15 @@ def _check_serial(options: dict[str, list[str]], *, connected_monitor_fd: int | 
     return fdset, fd
 
 
-def _check_devices(options: dict[str, list[str]], binding: LabBinding, domain_name: str, active_id: int) -> None:
+def _check_devices(options: dict[str, list[str]], binding: LabBinding, domain_name: str, active_id: int | None) -> None:
     serial_seen = False
     for value in options.get("-device", []):
         attrs = _json_option(value)
         driver = attrs.pop("driver", None)
         if not isinstance(driver, str) or driver not in _DEVICE_KEYS or attrs.keys() - _DEVICE_KEYS[driver]:
             raise QemuRuntimeError("QEMU has an unsupported guest device or device property.")
+        if active_id is None and driver != "isa-serial":
+            raise QemuRuntimeError("The diskless direct QEMU profile allows only the enrolled serial device.")
         if driver == "isa-serial":
             if serial_seen or attrs.get("id") != "serial0" or attrs.get("chardev") != "charserial0" or (
                 "index" in attrs and (type(attrs["index"]) is not int or attrs["index"] != 0)
@@ -202,7 +204,7 @@ def _check_devices(options: dict[str, list[str]], binding: LabBinding, domain_na
         if qom_type == "memory-backend-ram" and attrs.keys() <= {"id", "size", "x-use-canonical-path-for-ramblock-id"}:
             if attrs.get("id") == "pc.ram" and type(attrs.get("size")) is int and 0 < attrs["size"] <= 3 * 1024**3:
                 continue
-        if qom_type == "secret" and attrs.keys() == {"id", "format", "file"}:
+        if active_id is not None and qom_type == "secret" and attrs.keys() == {"id", "format", "file"}:
             path = attrs.get("file")
             # Libvirt derives its runtime directory from the first 20 ASCII name characters.
             private_path = f"/var/lib/libvirt/qemu/domain-{active_id}-{domain_name[:20]}/master-key.aes"
@@ -266,7 +268,7 @@ def _check_launch_options(options: dict[str, list[str]], domain_name: str) -> No
 
 
 def _check_argv(
-    raw: bytes, binding: LabBinding, domain_name: str, active_id: int,
+    raw: bytes, binding: LabBinding, domain_name: str, active_id: int | None,
     kernel_path: str, initrd_path: str, kernel_cmdline: str, *, connected_monitor_fd: int | None = None,
 ) -> tuple[int, int]:
     flags, options = _argv_options(raw)
@@ -279,6 +281,10 @@ def _check_argv(
     expected = {"-uuid": binding.domain_uuid, "-kernel": kernel_path, "-initrd": initrd_path, "-append": kernel_cmdline}
     if any(options.get(option) != [value] for option, value in expected.items()):
         raise QemuRuntimeError("QEMU arguments do not match the bound UUID and direct boot artifacts.")
+    if active_id is None and (
+        {"-pidfile", "-blockdev", "-object"} & options.keys() or options.get("-accel") != ["kvm"]
+    ):
+        raise QemuRuntimeError("The diskless direct QEMU profile requires explicit KVM and private boot inputs.")
     serial = _check_serial(options, connected_monitor_fd=connected_monitor_fd)
     _check_devices(options, binding, domain_name, active_id)
     _check_launch_options(options, domain_name)

@@ -37,7 +37,7 @@ class QemuStreamLaunchFacts:
     """Properties of the inspected argv, prior to any live provider checks."""
 
     domain_uuid: str
-    active_id: int
+    active_id: int | None
     argv_sha256: str
     backend_fd: int
     guest_mac: bytes
@@ -51,7 +51,7 @@ class QemuStreamLaunchProfile:
 
     binding: LabBinding
     domain_name: str
-    active_id: int
+    active_id: int | None
     kernel_path: str
     initrd_path: str
     kernel_cmdline: str
@@ -154,7 +154,7 @@ def _project_baseline(
 
 
 def inspect_qemu_stream_launch(
-    *, argv: bytes, binding: LabBinding, domain_name: str, active_id: int, kernel_path: str,
+    *, argv: bytes, binding: LabBinding, domain_name: str, active_id: int | None, kernel_path: str,
     initrd_path: str, kernel_cmdline: str, expected_mac: bytes, expected_backend_fd: int, pci_slot: int,
     expected_monitor_fd: int | None = None,
 ) -> QemuStreamLaunchFacts:
@@ -167,7 +167,8 @@ def inspect_qemu_stream_launch(
     """
     if (
         type(binding) is not LabBinding or type(domain_name) is not str or not _IDENTIFIER.fullmatch(domain_name)
-        or type(active_id) is not int or not 0 < active_id <= _MAX_NUMBER
+        or (active_id is None and expected_monitor_fd is None)
+        or (active_id is not None and (type(active_id) is not int or not 0 < active_id <= _MAX_NUMBER))
     ):
         raise QemuStreamLaunchError("QEMU stream launch requires the enrolled domain identity.")
     if any(

@@ -10,13 +10,13 @@ from chameleon.qemu_batch_journal import BatchMember, BatchOwner
 from chameleon.qemu_direct_launch import build_direct_qemu_argv
 from chameleon.qemu_stream_launch import QemuStreamLaunchError, QemuStreamLaunchProfile
 from test_qemu_runtime import BINDING, INITRD, KERNEL, UUID, argv_bytes
-from test_qemu_stream_launch import ACTIVE_ID, BACKEND, BACKEND_FD, GUEST_MAC, MONITOR_FD, NIC, PCI_SLOT
+from test_qemu_stream_launch import BACKEND, BACKEND_FD, GUEST_MAC, MONITOR_FD, NIC, PCI_SLOT
 
 
 _OWNER = BatchOwner("a" * 32, "b0835684-ecdd-43fc-9ef3-d8a65dca06d7", BatchMember("lab", "guest", UUID), "b" * 32)
 _SERIAL = 33
 _PROFILE = QemuStreamLaunchProfile(
-    BINDING, "chameleon-" + _OWNER.launch_id, ACTIVE_ID, KERNEL, INITRD, UDP_PEER_PROBE_KERNEL_COMMAND_LINE,
+    BINDING, "chameleon-" + _OWNER.launch_id, None, KERNEL, INITRD, UDP_PEER_PROBE_KERNEL_COMMAND_LINE,
     GUEST_MAC, BACKEND_FD, PCI_SLOT, MONITOR_FD,
 )
 
@@ -49,7 +49,20 @@ class DirectQemuLaunchTests(unittest.TestCase):
         launch = _PROFILE.inspect(raw)
         self.assertEqual((launch.domain_uuid, launch.argv_sha256, launch.backend_fd, launch.monitor_fd),
                          (UUID, sha256(raw).hexdigest(), BACKEND_FD, MONITOR_FD))
+        self.assertIsNone(launch.active_id)
         self.assertNotIn(_PROFILE.binding.disk_path, options)
+
+    def test_diskless_direct_profile_rejects_implicit_acceleration_and_extra_devices(self):
+        argv = self._build()
+        acceleration = argv.index("-accel")
+        for changed in (
+            (*argv[:acceleration], *argv[acceleration + 2:]),
+            (*argv, "-pidfile", f"/run/libvirt/qemu/{_PROFILE.domain_name}.pid"),
+            (*argv, "-device", '{"driver":"virtio-blk-pci","id":"extra-device"}'),
+            (*argv, "-blockdev", json.dumps({"driver": "file", "filename": BINDING.disk_path, "node-name": "libvirt-1-storage"})),
+        ):
+            with self.subTest(argv=changed), self.assertRaises(QemuStreamLaunchError):
+                _PROFILE.inspect(argv_bytes(changed))
 
     def test_accepts_both_enrolled_boot_modes_and_resource_boundaries(self):
         for cmdline, memory, cpus in (

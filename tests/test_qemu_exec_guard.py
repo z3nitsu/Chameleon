@@ -1,0 +1,183 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise the private exec guard with fake spawn and Linux calls."""
+
+import sys
+from threading import Event
+from time import monotonic
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+
+from chameleon import qemu_exec_guard as guard
+from chameleon.controller import Budget, RunCancelled
+
+
+_ARGV = ("/usr/bin/qemu-system-x86_64", "-S", "-nodefaults", "-no-user-config", "-display", "none")
+_PARENT = 431
+_UID = 1001
+_GID = 1002
+_EXEC = 12
+_INHERITED = (17, 18, 19, 20, 21)
+_RELEASE = 22
+_LIMIT = 128 * 1024
+
+
+class GuardedQemuSpawnTests(unittest.TestCase):
+    def setUp(self):
+        self.cancel = Event()
+        self.budget = Budget("guard-test", monotonic() + 5, self.cancel)
+        execve = Mock()
+        self.os = SimpleNamespace(
+            execve=execve, supports_fd={execve}, getresuid=Mock(return_value=(_UID,) * 3),
+            getresgid=Mock(return_value=(_GID,) * 3), getpid=Mock(return_value=_PARENT),
+        )
+        self.enterContext(patch.object(guard, "_native_abi", return_value=True))
+        self.enterContext(patch.object(guard, "os", self.os))
+        self.popen = self.enterContext(patch.object(guard.subprocess, "Popen"))
+
+    def _spawn(self, argv=_ARGV, **overrides):
+        params = dict(
+            executable_fd=_EXEC, inherited=_INHERITED, release_fd=_RELEASE,
+            serial_limit_bytes=_LIMIT, source_uid=_UID, budget=self.budget,
+        )
+        return guard.spawn_guarded_qemu(argv, **(params | overrides))
+
+    def test_spawns_fixed_shim_with_exact_descriptors_and_returns_child_after_cancellation(self):
+        child = Mock()
+
+        def dispatch(*_args, **_kwargs):
+            self.cancel.set()
+            return child
+
+        self.popen.side_effect = dispatch
+        self.assertIs(self._spawn(), child)
+        self.popen.assert_called_once_with(
+            ("python3", "-I", "-S", "-B", "-c", guard._EXEC_SHIM,
+             str(_PARENT), str(_UID), str(_GID), str(_EXEC), str(_LIMIT), str(_RELEASE), *_ARGV),
+            executable="/proc/self/exe", cwd="/", env={}, close_fds=True, pass_fds=(_EXEC, *_INHERITED, _RELEASE),
+            stdin=guard.subprocess.DEVNULL, stdout=guard.subprocess.DEVNULL, stderr=guard.subprocess.DEVNULL,
+        )
+
+    def test_refuses_wrong_credentials_argv_descriptor_or_limit_before_popen(self):
+        for edits in (
+            {"source_uid": 0}, {"source_uid": _UID + 1}, {"inherited": (_EXEC, *_INHERITED[1:])},
+            {"inherited": _INHERITED[:-1]}, {"executable_fd": 1}, {"executable_fd": True},
+            {"release_fd": _EXEC}, {"release_fd": _INHERITED[0]}, {"release_fd": True}, {"release_fd": 2},
+            {"serial_limit_bytes": guard.MAX_CONSOLE_BYTES + 1}, {"serial_limit_bytes": True},
+            {"argv": ("/bin/other", *_ARGV[1:])}, {"argv": (_ARGV[0], *_ARGV[2:])},
+            {"argv": (*_ARGV, "option\0value")}, {"argv": (*_ARGV, "x" * guard._MAX_ARGV)},
+        ):
+            with self.subTest(edits=edits), self.assertRaises(guard.QemuExecGuardError):
+                self._spawn(**edits)
+        self.os.getresgid.return_value = (_GID, _GID + 1, _GID)
+        with self.assertRaises(guard.QemuExecGuardError):
+            self._spawn()
+        self.popen.assert_not_called()
+
+    def test_cancellation_and_infinite_deadline_never_spawn(self):
+        with self.assertRaises(guard.QemuExecGuardError):
+            self._spawn(budget=Budget("guard-test", float("inf")))
+        self.cancel.set()
+        with self.assertRaises(RunCancelled):
+            self._spawn()
+        self.popen.assert_not_called()
+
+
+class _ChildExit(BaseException):
+    pass
+
+
+class _ExecReplaced(BaseException):
+    pass
+
+
+class ExecShimTests(unittest.TestCase):
+    def setUp(self):
+        self.os = SimpleNamespace(
+            getresuid=lambda: (_UID,) * 3, getresgid=lambda: (_GID,) * 3, getppid=Mock(return_value=_PARENT),
+            set_inheritable=Mock(), get_inheritable=Mock(return_value=False), execve=Mock(side_effect=_ExecReplaced),
+            read=Mock(return_value=b"\x01"), close=Mock(), _exit=Mock(side_effect=_ChildExit),
+        )
+        self.limits = {0: (-1, -1), 1: (16, -1)}
+        self.resource = SimpleNamespace(
+            RLIMIT_CORE=0, RLIMIT_FSIZE=1, RLIM_INFINITY=-1,
+            setrlimit=Mock(side_effect=self.limits.__setitem__), getrlimit=Mock(side_effect=self.limits.__getitem__),
+        )
+        self.prctl = Mock(side_effect=(0, 0, 1))
+        self.modules = {
+            "os": self.os, "resource": self.resource, "signal": SimpleNamespace(SIGKILL=9),
+            "ctypes": SimpleNamespace(CDLL=Mock(return_value=SimpleNamespace(prctl=self.prctl)), c_int=int, c_ulong=int),
+            "sys": SimpleNamespace(argv=[
+                "-c", str(_PARENT), str(_UID), str(_GID), str(_EXEC), str(_LIMIT), str(_RELEASE), *_ARGV,
+            ]),
+        }
+
+    def _run_shim(self):
+        code = compile(guard._EXEC_SHIM, "<qemu-exec-guard>", "exec")
+        with patch.dict(sys.modules, self.modules):
+            exec(code, {})
+
+    def test_shim_applies_guards_and_closes_the_release_pipe_before_exec(self):
+        ordered = Mock()
+        ordered.attach_mock(self.prctl, "prctl")
+        ordered.attach_mock(self.resource.setrlimit, "setrlimit")
+        for name in ("set_inheritable", "getppid", "read", "close", "execve"):
+            ordered.attach_mock(getattr(self.os, name), name)
+        with self.assertRaises(_ExecReplaced):
+            self._run_shim()
+        self.assertEqual(self.limits, {0: (0, 0), 1: (_LIMIT, _LIMIT)})
+        self.assertEqual(ordered.mock_calls, [
+            call.prctl(1, 9, 0, 0, 0), call.getppid(), call.prctl(38, 1, 0, 0, 0), call.prctl(39, 0, 0, 0, 0),
+            call.setrlimit(0, (0, 0)), call.setrlimit(1, (_LIMIT, _LIMIT)), call.set_inheritable(_EXEC, False),
+            call.read(_RELEASE, 1), call.close(_RELEASE), call.getppid(), call.execve(_EXEC, list(_ARGV), {}),
+        ])
+
+    def test_shim_refuses_closed_pipe_or_incorrect_release_byte(self):
+        for value in (b"", b"\x00"):
+            with self.subTest(value=value), self.assertRaises(_ChildExit):
+                self.prctl.side_effect = (0, 0, 1)
+                self.os.read.return_value = value
+                self._run_shim()
+        self.assertEqual(self.os.read.call_args_list, [call(_RELEASE, 1)] * 2)
+        self.assertEqual(self.os.close.call_args_list, [call(_RELEASE)] * 2)
+        self.assertEqual(self.os._exit.call_args_list, [call(126)] * 2)
+        self.os.execve.assert_not_called()
+
+    def test_shim_refuses_parent_change_while_awaiting_release(self):
+        self.os.getppid.side_effect = (_PARENT, _PARENT + 1)
+        with self.assertRaises(_ChildExit):
+            self._run_shim()
+        self.os.close.assert_called_once_with(_RELEASE)
+        self.os._exit.assert_called_once_with(126)
+        self.os.execve.assert_not_called()
+
+    def test_shim_refuses_parent_change_immediately_after_death_guard(self):
+        self.os.getppid.return_value = _PARENT + 1
+        with self.assertRaises(_ChildExit):
+            self._run_shim()
+        self.prctl.assert_called_once_with(1, 9, 0, 0, 0)
+        self.os.read.assert_not_called()
+        self.os._exit.assert_called_once_with(126)
+        self.os.execve.assert_not_called()
+
+    def test_shim_refuses_inexact_hard_limit_and_never_execs(self):
+        self.limits[1] = (_LIMIT - 1, _LIMIT - 1)
+        with self.assertRaises(_ChildExit):
+            self._run_shim()
+        self.resource.setrlimit.assert_called_once_with(0, (0, 0))
+        self.os.read.assert_not_called()
+        self.os._exit.assert_called_once_with(126)
+        self.os.execve.assert_not_called()
+
+    def test_shim_refuses_missing_new_privilege_guard_observation(self):
+        self.prctl.side_effect = (0, 0, 0)
+        with self.assertRaises(_ChildExit):
+            self._run_shim()
+        self.resource.setrlimit.assert_not_called()
+        self.os.read.assert_not_called()
+        self.os._exit.assert_called_once_with(126)
+        self.os.execve.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
