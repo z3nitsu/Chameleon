@@ -3,14 +3,18 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
+import os
+import signal
 from socket import socket
 from struct import unpack_from
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from chameleon.controller import RecoveryRequired
-from chameleon.qemu_batch_journal import BatchOperation, BatchPhase
+from chameleon.host_link_identity import PinnedNetworkNamespace
+from chameleon.qemu_batch_journal import BatchIntent, BatchOperation, BatchPhase
+from chameleon.qemu_guard_identity import QemuGuardIdentity
 from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
 from chameleon.qemu_qmp_provider import QemuLaunchedGuest, open_qmp_ethernet_batch_provider
 import test_qemu_managed_batch as managed_fixture
@@ -41,10 +45,11 @@ class QmpEthernetProviderTests(unittest.TestCase):
             "chameleon.qemu_qmp_provider.open_journaled_qemu_control", side_effect=self._open_control,
         ))
 
-    def _factory(self, journal=None):
+    def _factory(self, journal=None, *, native_guard_required=False, namespace=None):
         return open_qmp_ethernet_batch_provider(
-            self.journal if journal is None else journal, namespace=self.managed.group.namespace, launch=self._launch,
-            expected_version=_VERSION, operator_authorized=True,
+            self.journal if journal is None else journal,
+            namespace=self.managed.group.namespace if namespace is None else namespace,
+            launch=self._launch, expected_version=_VERSION, operator_authorized=True, native_guard_required=native_guard_required,
         )
 
     @contextmanager
@@ -114,6 +119,154 @@ class QmpEthernetProviderTests(unittest.TestCase):
             self.managed.group.namespace, budget=self.managed._budget() if budget is None else budget,
             max_ports=len(self.managed.members), max_frames_per_port=3, operator_authorized=True,
         )
+
+    def _reserve_recovery(self):
+        budget = self.managed._budget()
+        return budget, self.journal.reserve(budget.run_id, self.managed.boot)
+
+    def _record_start_for_recovery(self, owner, *, native=True, receipt=True, acknowledged=False):
+        start = self.journal.begin(owner, BatchOperation.START_PAUSED)
+        self.journal.claim_start_dispatch(start, native_guard_required=native)
+        generation = self.managed.generations[owner.member]
+        identity = QemuGuardIdentity(
+            pid=generation.pid, boot_id=owner.boot_id, start_ticks=generation.start_ticks,
+            process_device=17, process_inode=generation.pid + 1, pid_namespace_device=4, pid_namespace_inode=23,
+            time_namespace_device=4, time_namespace_inode=24, proc_mount_device=17, proc_mount_inode=1,
+            pidfd_device=27, pidfd_inode=generation.pid + 2,
+        )
+        if native and receipt:
+            self.journal.record_native_guard(start, identity=identity, argv_sha256=generation.argv_sha256)
+        if acknowledged:
+            self.journal.acknowledge(start, generation=generation)
+        return start, identity
+
+    def _mock_guard_absence(self, result=True):
+        self.raw_signal = self.enterContext(patch.object(os, "kill", side_effect=AssertionError("Recovery signaled a raw PID")))
+        self.pidfd_signal = self.enterContext(patch.object(
+            signal, "pidfd_send_signal", side_effect=AssertionError("Absence-only recovery signaled a process"), create=True,
+        ))
+        return self.enterContext(patch("chameleon.qemu_qmp_provider.prove_qemu_guard_absent", return_value=result))
+
+    def _assert_no_recovery_effects(self):
+        self.raw_signal.assert_not_called()
+        self.pidfd_signal.assert_not_called()
+        self.open_control.assert_not_called()
+        self.assertEqual(self.managed.effects, [])
+        self.managed._assert_no_traffic()
+
+    def test_reopened_native_stop_uses_exact_absence_proof_without_issuing_qmp(self):
+        budget, (owner, *_) = self._reserve_recovery()
+        _, identity = self._record_start_for_recovery(owner, acknowledged=True)
+        absence = self._mock_guard_absence()
+        reopened = self.managed._journal(existing_only=True)
+        stop = reopened.begin(owner, BatchOperation.STOP)
+        with self._factory(reopened, native_guard_required=True) as provider:
+            self.assertIs(provider.stop_verified(stop, budget), True)
+            self.assertEqual(self.managed._states(reopened)[owner.member].pending, stop)
+
+        absence.assert_called_once_with(identity, budget)
+        reopened.acknowledge(stop)
+        self.assertIs(self.managed._states(reopened)[owner.member].phase, BatchPhase.RETIRED)
+        self._assert_no_recovery_effects()
+
+    def test_reopened_manager_retires_pending_start_and_stop_after_separate_exact_absence_proofs(self):
+        budget, (known, unknown, *_) = self._reserve_recovery()
+        _, known_identity = self._record_start_for_recovery(known, acknowledged=True)
+        start, unknown_identity = self._record_start_for_recovery(unknown)
+        stop = self.journal.begin(known, BatchOperation.STOP)
+        absence = self._mock_guard_absence()
+        reopened = self.managed._journal(existing_only=True)
+        self.assertEqual(self.managed._states(reopened)[unknown.member].pending, start)
+        self.assertEqual(self.managed._states(reopened)[known.member].pending, stop)
+
+        with self._factory(reopened, native_guard_required=True) as provider:
+            ManagedQemuEthernetBatch(reopened, provider, self.managed.environments).stop(budget=budget)
+
+        self.assertCountEqual(absence.call_args_list, [call(known_identity, budget), call(unknown_identity, budget)])
+        self.assertTrue(all(state.phase is BatchPhase.RETIRED and state.pending is None for state in reopened.states(budget.run_id)))
+        self.assertIsNone(reopened.active_run_id())
+        self._assert_no_recovery_effects()
+
+    def test_unbound_legacy_claim_and_marker_only_start_do_not_call_absence_verifier(self):
+        budget, (legacy, marker, *_) = self._reserve_recovery()
+        self._record_start_for_recovery(legacy, native=False, acknowledged=True)
+        start, _ = self._record_start_for_recovery(marker, receipt=False)
+        stop = self.journal.begin(legacy, BatchOperation.STOP)
+        absence = self._mock_guard_absence()
+        reopened = self.managed._journal(existing_only=True)
+        states = self.managed._states(reopened)
+
+        with self._factory(reopened, native_guard_required=True) as provider:
+            self.assertIs(provider.stop_verified(stop, budget), False)
+            for owner in (legacy, marker):
+                self.assertIs(provider.prove_retired(states[owner.member], budget), False)
+
+        absence.assert_not_called()
+        self.assertEqual(self.managed._states()[legacy.member].pending, stop)
+        self.assertEqual(self.managed._states()[marker.member].pending, start)
+        self.assertEqual(self.journal.active_run_id(), budget.run_id)
+        self._assert_no_recovery_effects()
+
+    def test_absence_verifier_must_return_literal_true_for_exact_current_state_and_boot(self):
+        budget, (owner, *_) = self._reserve_recovery()
+        self._record_start_for_recovery(owner, acknowledged=True)
+        paused = self.managed._states()[owner.member]
+        stop = self.journal.begin(owner, BatchOperation.STOP)
+        pending = self.managed._states()[owner.member]
+        wrong_budget = replace(budget, run_id="d" * 32)
+        absence = self._mock_guard_absence(result=1)
+        reopened = self.managed._journal(existing_only=True)
+
+        with self._factory(reopened) as generic_provider:
+            self.assertIs(generic_provider.prove_retired(pending, budget), False)
+            with self.assertRaises(RecoveryRequired):
+                generic_provider.stop_verified(stop, budget)
+
+        changed_identity = replace(self.managed.group.namespace.identity, boot_id=managed_fixture._OTHER_BOOT)
+        changed_namespace = PinnedNetworkNamespace(41, 42, changed_identity)
+        with patch.object(changed_namespace, "recheck"), self._factory(
+            reopened, native_guard_required=True, namespace=changed_namespace,
+        ) as provider:
+            self.assertIs(provider.prove_retired(pending, budget), False)
+            self.assertIs(provider.stop_verified(stop, budget), False)
+        absence.assert_not_called()
+
+        with self._factory(reopened, native_guard_required=True) as provider:
+            with self.assertRaises(RecoveryRequired):
+                provider.prove_retired(pending, wrong_budget)
+            with self.assertRaises(RecoveryRequired):
+                provider.stop_verified(stop, wrong_budget)
+            with self.assertRaises(RecoveryRequired):
+                provider.stop_verified(BatchIntent(owner, BatchOperation.RESUME, pending.generation), budget)
+            self.assertIs(provider.prove_retired(paused, budget), False)
+            absence.assert_not_called()
+            self.assertIs(provider.stop_verified(stop, budget), False)
+            self.assertIs(provider.prove_retired(pending, budget), False)
+
+        self.assertEqual(absence.call_count, 2)
+        self.assertEqual(self.managed._states()[owner.member], pending)
+        self.assertEqual(self.journal.active_run_id(), budget.run_id)
+        self._assert_no_recovery_effects()
+
+    def test_native_absence_proof_is_refused_if_durable_stop_changes_during_observation(self):
+        budget, (owner, *_) = self._reserve_recovery()
+        _, identity = self._record_start_for_recovery(owner, acknowledged=True)
+        stop = self.journal.begin(owner, BatchOperation.STOP)
+        absence = self._mock_guard_absence()
+        reopened = self.managed._journal(existing_only=True)
+
+        def settle_during_observation(_identity, _budget):
+            self.journal.acknowledge(stop)
+            return True
+
+        absence.side_effect = settle_during_observation
+        with self._factory(reopened, native_guard_required=True) as provider:
+            self.assertIs(provider.stop_verified(stop, budget), False)
+
+        absence.assert_called_once_with(identity, budget)
+        self.assertIs(self.managed._states(reopened)[owner.member].phase, BatchPhase.RETIRED)
+        self.assertEqual(reopened.active_run_id(), budget.run_id)
+        self._assert_no_recovery_effects()
 
     def test_complete_group_lifecycle_keeps_each_launch_and_monitor_context_through_stop(self):
         offered = {}

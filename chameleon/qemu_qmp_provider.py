@@ -12,6 +12,7 @@ from .network_ethernet import EthernetPort
 from .qemu_batch_journal import BatchGeneration, BatchIntent, BatchMemberState, BatchOperation, BatchOwner, BatchPhase, QemuBatchJournal
 from .qemu_control_binding import QemuGuestControl, _current_member, open_journaled_qemu_control
 from .qemu_dns_environment import QemuDnsPortCandidate
+from .qemu_guard_retirement import prove_qemu_guard_absent
 from .qemu_managed_batch import StartedBatchPort, _close_unclaimed_socket
 from .qemu_stream_attachment import QemuStreamAttachment
 
@@ -99,7 +100,27 @@ class _QmpEthernetBatchProvider:
         return self._control(intent.owner).resume(intent, budget)
 
     def stop_verified(self, intent: BatchIntent, budget: Budget) -> bool:
-        return self._control(intent.owner).stop_verified(intent, budget)
+        self._require_open()
+        if type(intent) is not BatchIntent or intent.operation is not BatchOperation.STOP:
+            raise RecoveryRequired("QEMU retirement requires the exact durable stop intent")
+        if not self._native_guard_required or intent.owner in self._guests:
+            return self._control(intent.owner).stop_verified(intent, budget)
+        state = _current_member(self._journal, intent.owner, budget)
+        if state.pending != intent:
+            raise RecoveryRequired("Native QEMU retirement differs from the durable stop intent")
+        return self._prove_native_absence(state, budget)
+
+    def _prove_native_absence(self, state: BatchMemberState, budget: Budget) -> bool:
+        if self.read_boot_id(budget) != state.owner.boot_id:
+            return False
+        guard = self._journal.native_guard_dispatch(state.owner)
+        if guard is None or guard.identity is None or prove_qemu_guard_absent(guard.identity, budget) is not True:
+            return False
+        return (
+            self.read_boot_id(budget) == state.owner.boot_id
+            and _current_member(self._journal, state.owner, budget) == state
+            and self._journal.native_guard_dispatch(state.owner) == guard
+        )
 
     def prove_retired(self, state: BatchMemberState, budget: Budget) -> bool:
         self._require_open()
@@ -107,9 +128,12 @@ class _QmpEthernetBatchProvider:
         if entry is not None:
             return entry[1].prove_retired(state, budget)
         # A reserved member without a start intent had no authorized dispatch.
+        if state.phase is BatchPhase.RESERVED and state.pending is None and state.generation is None:
+            return _current_member(self._journal, state.owner, budget) == state
         return (
-            state.phase is BatchPhase.RESERVED and state.pending is None and state.generation is None
+            self._native_guard_required
             and _current_member(self._journal, state.owner, budget) == state
+            and self._prove_native_absence(state, budget)
         )
 
 
