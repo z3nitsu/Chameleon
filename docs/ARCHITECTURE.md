@@ -67,7 +67,7 @@ On the stated 16 GB host, start measurement with one guest at 2 vCPUs and 3 GiB 
 
 The local v1 bundle writer seals a validated manifest and a normalized event log alongside checksummed raw artifacts. The CLI verifies sealed bundles and looks up an event's raw byte range. A deployable collector stack and reconciliation of unsealed bundles remain pending. [Evidence format and limits](EVIDENCE.md)
 
-The ingestion boundary attaches original fixture stdout, eligible DNS events from a supplied PCAP, and supported Blackout smoke observations from independently attributed console, trace and wait streams. It retains typed decoding issues and leaves coverage and execution outcome to the owning controller and collector. [Capture ingestion](COLLECTION.md)
+The ingestion boundary attaches original fixture stdout, eligible DNS events from a supplied PCAP, server-side HTTP observations from the simulator access log, and supported Blackout smoke observations from independently attributed console, trace and wait streams. It retains typed decoding issues and leaves coverage and execution outcome to the owning controller and collector. [Capture ingestion](COLLECTION.md)
 
 Use bounded JSON Lines for normalized records and raw streams where appropriate, and preserve original binary captures separately. A manifest indexes artifact IDs, content hashes, and sizes. Metadata can move into SQLite when query requirements justify it. The manifest and artifact checksums remain the portable representation, and an index can be rebuilt from them. Publish finalized metadata atomically and preserve partial, explicitly marked data after interruption.
 
@@ -79,7 +79,7 @@ The manifest preserves experiment ID, fixture SHA-256, submitted and resolved wo
 
 ## Comparison and replay
 
-The current CLI compares verified evidence cohorts, and replay preparation exports immutable source inputs for later admission. These paths operate on sealed bundles. The target backend and collectors still have to qualify the observed data and execute the replay. [Comparison and replay contracts](COMPARISON.md)
+The CLI compares verified evidence cohorts, exports immutable replay inputs, and admits eligible Blackout replays through the same enrolled controller. The native Blackout replay retained source evidence and exercised the linked run's verified reset. The connected-world backend and its collector qualification remain pending. [Comparison and replay contracts](COMPARISON.md) · [Native qualification](experiments/blackout-controller.md#blackout-replay-and-repeated-runs)
 
 Compare normalized records only after checking fixture hash, baseline and collector compatibility, schema, and coverage. Record meaningful differences in world configuration while surfacing other configuration drift. Normalize process identity with observed image and parent lineage, retaining ambiguous matches. Normalize temporary names through explicit fixture rules. Retain original values, counts, and raw references. Version the normalization policy and report any ignored fields. Group comparable activity across runs and retain the per-run evidence for shared events, unique observations, process trees, file and network activity, outcomes, timing, and resource usage.
 
@@ -89,4 +89,4 @@ Replay submits a new experiment from the saved resolved configuration, fixture d
 
 ## Interfaces and sequencing
 
-Prioritize a CLI for validate, run, inspect, compare, and replay. Keep privileged VM actions behind the controller and its adapter. The planned API and research workspace read the same lifecycle, comparison, and evidence models. Substantial frontend work depends on validation of the end-to-end core workflow. SQLite, FastAPI, React, and React Flow remain candidates tied to later milestones and measured requirements.
+The CLI owns validation, execution, inspection, comparison, and Blackout replay entry points. Keep privileged VM actions behind the controller and its adapter. The local Python research API reads the same comparison and evidence models, with bounded inventory, event filtering, raw inspection, and replay preparation. Substantial frontend work depends on validation of the end-to-end core workflow. FastAPI, React, and React Flow remain candidates tied to later milestones and measured requirements. [Local research API](RESEARCH.md)

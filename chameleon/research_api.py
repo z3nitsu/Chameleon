@@ -1,0 +1,401 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Read-only analyst operations on an operator-selected, private evidence root."""
+
+from __future__ import annotations
+
+import os
+import stat
+from base64 import b64encode
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import cast
+
+from .comparison import (
+    MAX_RUNS_PER_COHORT,
+    ComparisonError,
+    ComparisonLimitError,
+    ComparisonReport,
+    compare_bundles,
+)
+from .controller import CleanupStatus, EvidenceStatus, Outcome
+from .events import Event, EventType, RawReference
+from .evidence import EvidenceBundle, EvidenceError
+from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, artifact_id, experiment_id
+from .normalization import NormalizationError
+from .replay import ReplayError, ReplayPlan, prepare_replay
+
+MAX_INVENTORY_ENTRIES = 512
+MAX_RUN_PAGE = 20
+MAX_EVENT_PAGE = 64
+
+
+class ResearchProblem(StrEnum):
+    INVALID_REQUEST = "invalid_request"
+    NOT_FOUND = "not_found"
+    UNAVAILABLE = "unavailable"
+    LIMIT_EXCEEDED = "limit_exceeded"
+    INCOMPATIBLE = "incompatible"
+
+
+class ResearchAPIError(ValueError):
+    """A safe client-facing diagnostic without local paths or evidence contents."""
+
+    def __init__(self, problem: ResearchProblem, message: str) -> None:
+        super().__init__(message)
+        self.problem = problem
+
+
+class RunAvailability(StrEnum):
+    SEALED = "sealed"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class RunSummary:
+    experiment_id: str
+    availability: RunAvailability
+    fixture_id: str | None = None
+    world: str | None = None
+    world_sha256: str | None = None
+    started_at: str | None = None
+    ended_at: str | None = None
+    outcome: Outcome | None = None
+    cleanup: CleanupStatus | None = None
+    evidence_status: EvidenceStatus | None = None
+    event_count: int | None = None
+    artifact_count: int | None = None
+    exit_code: int | None = None
+    replay_of: str | None = None
+
+    @classmethod
+    def _sealed(cls, manifest: EvidenceManifest) -> RunSummary:
+        metadata = manifest.run.to_dict()
+        world = cast(dict[str, object], metadata["world"])
+        return cls(
+            experiment_id=manifest.run.experiment_id,
+            availability=RunAvailability.SEALED,
+            fixture_id=manifest.run.fixture_id,
+            world=cast(str, world["name"]),
+            world_sha256=cast(str, metadata["world_sha256"]),
+            started_at=manifest.run.started_at,
+            ended_at=manifest.ended_at,
+            outcome=manifest.outcome,
+            cleanup=manifest.cleanup,
+            evidence_status=manifest.evidence_status,
+            event_count=manifest.event_count,
+            artifact_count=len(manifest.artifacts),
+            exit_code=manifest.exit_code,
+            replay_of=cast(str | None, metadata["replay_of"]),
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "experiment_id": self.experiment_id,
+            "availability": self.availability.value,
+            "fixture_id": self.fixture_id,
+            "world": self.world,
+            "world_sha256": self.world_sha256,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "outcome": None if self.outcome is None else self.outcome.value,
+            "cleanup": None if self.cleanup is None else self.cleanup.value,
+            "evidence_status": None if self.evidence_status is None else self.evidence_status.value,
+            "event_count": self.event_count,
+            "artifact_count": self.artifact_count,
+            "exit_code": self.exit_code,
+            "replay_of": self.replay_of,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RunPage:
+    runs: tuple[RunSummary, ...]
+    next_cursor: str | None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "runs": [run.to_dict() for run in self.runs],
+            "next_cursor": self.next_cursor,
+            "verification": "manifest-only",
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class EventPage:
+    experiment_id: str
+    events: tuple[Event, ...]
+    next_cursor: int | None
+    matching_count: int
+    outcome: Outcome
+    cleanup: CleanupStatus
+    evidence_status: EvidenceStatus
+    coverage: tuple[CoverageRecord, ...]
+    collectors: tuple[tuple[str, str], ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "experiment_id": self.experiment_id,
+            "events": [event.to_dict() for event in self.events],
+            "next_cursor": self.next_cursor,
+            "matching_count": self.matching_count,
+            "outcome": self.outcome.value,
+            "cleanup": self.cleanup.value,
+            "evidence_status": self.evidence_status.value,
+            "coverage": [record.to_dict() for record in self.coverage],
+            "collectors": [{"id": identifier, "version": version} for identifier, version in self.collectors],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RawInspection:
+    experiment_id: str
+    event_id: str
+    raw_ref: RawReference
+    data: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "experiment_id": self.experiment_id,
+            "event_id": self.event_id,
+            "raw_ref": self.raw_ref.to_dict(),
+            "encoding": "base64",
+            "data": self.data,
+        }
+
+
+def _plain_directory(info: os.stat_result) -> bool:
+    reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return stat.S_ISDIR(info.st_mode) and not reparse
+
+
+def _bounded_integer(value: int, minimum: int, maximum: int, label: str) -> None:
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ResearchAPIError(
+            ResearchProblem.INVALID_REQUEST, f"{label} must be an integer from {minimum} to {maximum}."
+        )
+
+
+def _run_id(value: str) -> str:
+    try:
+        return experiment_id(value)
+    except EvidenceError:
+        raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid experiment ID.") from None
+
+
+def _evidence_id(value: str, label: str) -> str:
+    try:
+        # Evidence artifact, event, and collector IDs use the same canonical grammar.
+        return artifact_id(value)
+    except EvidenceError:
+        raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, f"Invalid {label}.") from None
+
+
+def _verified_events(bundle: EvidenceBundle) -> tuple[Event, ...]:
+    try:
+        return bundle.verify()
+    except EvidenceError:
+        raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Experiment evidence failed verification.") from None
+
+
+class ResearchAPI:
+    """Bounded operations on one existing local root chosen by the operator.
+
+    The caller must keep the root, its ancestors, and evidence writers under
+    trusted local control. IDs are the only external lookup keys.
+    """
+
+    def __init__(self, root: Path) -> None:
+        try:
+            supplied = Path(root)
+            declared = supplied.lstat()
+        except (OSError, ValueError):
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.") from None
+        if not _plain_directory(declared):
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.")
+        try:
+            self._root = supplied.resolve(strict=True)
+            resolved = self._root.lstat()
+        except (OSError, RuntimeError):
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.") from None
+        self._identity = (declared.st_dev, declared.st_ino)
+        if not _plain_directory(resolved) or (resolved.st_dev, resolved.st_ino) != self._identity:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.")
+
+    def _check_root(self) -> None:
+        try:
+            info = self._root.lstat()
+            if (
+                _plain_directory(info)
+                and (info.st_dev, info.st_ino) == self._identity
+                and self._root.resolve(strict=True) == self._root
+            ):
+                return
+        except (OSError, RuntimeError):
+            pass
+        raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.")
+
+    def _require_run(self, run_id: str) -> None:
+        self._check_root()
+        path = self._root / run_id
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            raise ResearchAPIError(ResearchProblem.NOT_FOUND, "Experiment was not found.") from None
+        except OSError:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Experiment evidence is unavailable.") from None
+        try:
+            if _plain_directory(info) and path.resolve(strict=True).name == run_id:
+                return
+        except (OSError, RuntimeError):
+            pass
+        raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Experiment evidence is unavailable.")
+
+    def _open(self, run_id: str) -> EvidenceBundle:
+        self._require_run(run_id)
+        try:
+            return EvidenceBundle.open(self._root, run_id)
+        except EvidenceError:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Sealed experiment evidence is unavailable.") from None
+
+    def list_runs(self, *, after_run_id: str | None = None, limit: int = MAX_RUN_PAGE) -> RunPage:
+        """Page direct, canonical run directories by ascending experiment ID.
+
+        Validate sealed manifests and initial metadata. The event log and raw
+        artifacts are verified by the operations that read them. Pagination
+        reflects the current directory contents at each call.
+        """
+        _bounded_integer(limit, 1, MAX_RUN_PAGE, "Run page limit")
+        cursor = "" if after_run_id is None else _run_id(after_run_id)
+        self._check_root()
+        run_ids: list[str] = []
+        try:
+            with os.scandir(self._root) as entries:
+                for count, entry in enumerate(entries, 1):
+                    if count > MAX_INVENTORY_ENTRIES:
+                        raise ResearchAPIError(
+                            ResearchProblem.LIMIT_EXCEEDED, "Evidence inventory exceeds its scan limit."
+                        )
+                    if entry.name <= cursor or len(entry.name) != 32:
+                        continue
+                    try:
+                        run_id = experiment_id(entry.name)
+                    except EvidenceError:
+                        continue
+                    try:
+                        if _plain_directory(entry.stat(follow_symlinks=False)):
+                            run_ids.append(run_id)
+                    except FileNotFoundError:
+                        continue
+        except OSError:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence inventory is unavailable.") from None
+        run_ids.sort()
+        summaries = []
+        for run_id in run_ids[:limit]:
+            try:
+                summary = RunSummary._sealed(self._open(run_id).manifest)
+            except ResearchAPIError:
+                summary = RunSummary(run_id, RunAvailability.UNAVAILABLE)
+            summaries.append(summary)
+        self._check_root()
+        next_cursor = run_ids[limit - 1] if len(run_ids) > limit else None
+        return RunPage(tuple(summaries), next_cursor)
+
+    def events(
+        self,
+        run_id: str,
+        *,
+        event_type: str | EventType | None = None,
+        collector_id: str | None = None,
+        after: int = 0,
+        limit: int = 32,
+    ) -> EventPage:
+        """Page observations in stored order using a count over the filtered stream."""
+        run_id = _run_id(run_id)
+        _bounded_integer(after, 0, MAX_EVENTS, "Event cursor")
+        _bounded_integer(limit, 1, MAX_EVENT_PAGE, "Event page limit")
+        if event_type is not None and (not isinstance(event_type, str) or len(event_type) > 32):
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid event type.")
+        try:
+            kind = None if event_type is None else EventType(event_type)
+        except ValueError:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid event type.") from None
+        if collector_id is not None:
+            collector_id = _evidence_id(collector_id, "collector ID")
+        bundle = self._open(run_id)
+        matched = [
+            event for event in _verified_events(bundle)
+            if (kind is None or kind is event.event_type)
+            and (collector_id is None or collector_id == event.collector.id)
+        ]
+        end = after + limit
+        manifest = bundle.manifest
+        self._check_root()
+        return EventPage(
+            experiment_id=run_id,
+            events=tuple(matched[after:end]),
+            next_cursor=end if end < len(matched) else None,
+            matching_count=len(matched),
+            outcome=manifest.outcome,
+            cleanup=manifest.cleanup,
+            evidence_status=manifest.evidence_status,
+            coverage=tuple(
+                record for record in manifest.coverage
+                if (kind is None or kind is record.event_type)
+                and (collector_id is None or collector_id == record.collector_id)
+            ),
+            collectors=manifest.run.collectors,
+        )
+
+    def inspect(self, run_id: str, event_id: str) -> RawInspection:
+        """Return the original bytes selected by a verified event's recorded span."""
+        run_id = _run_id(run_id)
+        event_id = _evidence_id(event_id, "event ID")
+        bundle = self._open(run_id)
+        event = next((event for event in _verified_events(bundle) if event.event_id == event_id), None)
+        if event is None:
+            raise ResearchAPIError(ResearchProblem.NOT_FOUND, "Event was not found in this experiment.")
+        try:
+            payload = bundle.inspect(event.raw_ref)
+        except EvidenceError:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Raw evidence failed verification.") from None
+        self._check_root()
+        return RawInspection(run_id, event_id, event.raw_ref, b64encode(payload).decode("ascii"))
+
+    def compare(
+        self, baseline: list[str] | tuple[str, ...], candidate: list[str] | tuple[str, ...]
+    ) -> ComparisonReport:
+        """Compare bounded cohorts using the existing verification and normalization rules."""
+        if any(not isinstance(group, (list, tuple)) or not group for group in (baseline, candidate)):
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Two nonempty experiment ID lists are required.")
+        if len(baseline) > MAX_RUNS_PER_COHORT or len(candidate) > MAX_RUNS_PER_COHORT:
+            raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Comparison exceeds the run limit per cohort.")
+        ids = tuple(_run_id(value) for group in (baseline, candidate) for value in group)
+        if len(set(ids)) != len(ids):
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Comparison requires distinct experiment IDs.")
+        bundles = tuple(self._open(run_id) for run_id in ids)
+        try:
+            report = compare_bundles(bundles[:len(baseline)], bundles[len(baseline):])
+        except ComparisonLimitError:
+            raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Comparison exceeds its supported budget.") from None
+        except ComparisonError as exc:
+            if isinstance(exc.__cause__, (EvidenceError, NormalizationError)):
+                raise ResearchAPIError(
+                    ResearchProblem.UNAVAILABLE, "Comparison evidence could not be verified and normalized."
+                ) from None
+            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The experiments could not be compared.") from None
+        self._check_root()
+        return report
+
+    def prepare_replay(self, run_id: str) -> ReplayPlan:
+        """Prepare recorded replay inputs for a later controller admission."""
+        run_id = _run_id(run_id)
+        self._require_run(run_id)
+        try:
+            plan = prepare_replay(self._root, run_id)
+        except ReplayError:
+            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The experiment is ineligible for replay.") from None
+        except EvidenceError:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Replay source evidence is unavailable.") from None
+        self._check_root()
+        return plan

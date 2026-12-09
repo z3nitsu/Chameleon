@@ -57,6 +57,10 @@ class ComparisonError(ValueError):
     """The supplied bundles cannot be compared under the current policy."""
 
 
+class ComparisonLimitError(ComparisonError):
+    """The comparison or its summary exceeds a supported budget."""
+
+
 @dataclass(frozen=True, slots=True)
 class ComparisonReport:
     _canonical: bytes
@@ -223,9 +227,9 @@ def _check_compatibility(
         sum(manifest.event_count for manifest in manifests) > MAX_COMPARISON_EVENTS
         or sum(manifest.events.size_bytes for manifest in manifests) > MAX_COMPARISON_LOG_BYTES
     ):
-        raise ComparisonError("Comparison exceeds the combined event log budget")
+        raise ComparisonLimitError("Comparison exceeds the combined event log budget")
     if sum(artifact.size_bytes for manifest in manifests for artifact in manifest.artifacts) > MAX_COMPARISON_RAW_BYTES:
-        raise ComparisonError("Comparison exceeds the combined raw evidence budget")
+        raise ComparisonLimitError("Comparison exceeds the combined raw evidence budget")
 
     reference = manifests[0].run.to_dict()
     timeout = _timeout(reference)
@@ -520,5 +524,5 @@ def compare_bundles(baseline: Sequence[EvidenceBundle], candidate: Sequence[Evid
     )
     encoded = canonical_json(report)
     if len(encoded) > MAX_REPORT_BYTES:
-        raise ComparisonError("Comparison summary exceeds the report budget")
+        raise ComparisonLimitError("Comparison summary exceeds the report budget")
     return ComparisonReport(encoded)
