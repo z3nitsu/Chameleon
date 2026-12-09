@@ -1,0 +1,433 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Durable launch ownership and provider mutation intents for an enrolled QEMU batch."""
+
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass, replace
+from enum import StrEnum
+import json
+from pathlib import Path
+import re
+import sqlite3
+from uuid import UUID, uuid4
+
+from .controller import RecoveryRequired
+from .network_attribution import _LOGICAL_ID
+from .network_environment import MAX_MACHINES
+
+
+_HEX_ID = re.compile(r"[0-9a-f]{32}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_DECIMAL_TICKS = re.compile(r"[1-9][0-9]{0,19}")
+_MAX_RECORD_BYTES = 64 * 1024
+
+_SCHEMA = (
+    """CREATE TABLE batch_enrollment (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        version INTEGER NOT NULL CHECK (version = 1),
+        deployment_sha256 TEXT NOT NULL,
+        roster BLOB NOT NULL
+    )""",
+    """CREATE TABLE batch_runs (
+        run_id TEXT PRIMARY KEY NOT NULL,
+        boot_id TEXT NOT NULL,
+        finished INTEGER NOT NULL DEFAULT 0 CHECK (finished IN (0, 1))
+    )""",
+    "CREATE UNIQUE INDEX one_active_batch ON batch_runs (finished) WHERE finished = 0",
+    """CREATE TABLE batch_members (
+        run_id TEXT NOT NULL REFERENCES batch_runs(run_id),
+        instance_id TEXT NOT NULL,
+        machine_id TEXT NOT NULL,
+        domain_uuid TEXT NOT NULL,
+        launch_id TEXT NOT NULL UNIQUE,
+        phase TEXT NOT NULL DEFAULT 'reserved' CHECK (phase IN ('reserved', 'paused', 'running', 'retired')),
+        pending TEXT CHECK (
+            pending IS NULL OR (pending = 'start-paused' AND phase = 'reserved')
+            OR (pending = 'resume' AND phase = 'paused') OR (pending = 'stop' AND phase IN ('paused', 'running'))
+        ),
+        pid INTEGER,
+        start_ticks TEXT,
+        argv_sha256 TEXT,
+        PRIMARY KEY (run_id, instance_id, machine_id),
+        CHECK ((pid IS NULL) = (start_ticks IS NULL) AND (pid IS NULL) = (argv_sha256 IS NULL)),
+        CHECK (
+            (phase = 'reserved' AND pid IS NULL) OR (phase IN ('paused', 'running') AND pid IS NOT NULL)
+            OR phase = 'retired'
+        )
+    )""",
+    "CREATE UNIQUE INDEX distinct_live_batch_pid ON batch_members (run_id, pid) WHERE phase IN ('paused', 'running')",
+)
+
+
+def _require_format(value: str, pattern: re.Pattern[str], label: str) -> None:
+    if type(value) is not str or pattern.fullmatch(value) is None:
+        raise ValueError(f"Invalid QEMU batch {label}")
+
+
+def _require_uuid(value: str, label: str) -> None:
+    if type(value) is str and len(value) == 36:
+        try:
+            parsed = UUID(value)
+        except ValueError:
+            pass
+        else:
+            if parsed.int and str(parsed) == value:
+                return
+    raise ValueError(f"Invalid QEMU batch {label}")
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class BatchMember:
+    """Stable enrollment of one logical machine on one owned domain."""
+
+    instance_id: str
+    machine_id: str
+    domain_uuid: str
+
+    def __post_init__(self) -> None:
+        _require_format(self.instance_id, _LOGICAL_ID, "instance ID")
+        _require_format(self.machine_id, _LOGICAL_ID, "machine ID")
+        _require_uuid(self.domain_uuid, "domain UUID")
+
+
+@dataclass(frozen=True, slots=True)
+class BatchGeneration:
+    pid: int
+    start_ticks: int
+    argv_sha256: str
+
+    def __post_init__(self) -> None:
+        if type(self.pid) is not int or not 1 <= self.pid <= 2**31 - 1:
+            raise ValueError("Invalid QEMU batch process PID")
+        if type(self.start_ticks) is not int or not 1 <= self.start_ticks <= 2**64 - 1:
+            raise ValueError("Invalid QEMU batch process start ticks")
+        _require_format(self.argv_sha256, _SHA256, "argv digest")
+
+
+@dataclass(frozen=True, slots=True)
+class BatchOwner:
+    run_id: str
+    boot_id: str
+    member: BatchMember
+    launch_id: str
+
+    def __post_init__(self) -> None:
+        _require_format(self.run_id, _HEX_ID, "run ID")
+        _require_uuid(self.boot_id, "host boot ID")
+        if type(self.member) is not BatchMember:
+            raise ValueError("QEMU batch owner requires an enrolled member")
+        _require_format(self.launch_id, _HEX_ID, "launch ID")
+
+
+class BatchOperation(StrEnum):
+    START_PAUSED = "start-paused"
+    RESUME = "resume"
+    STOP = "stop"
+
+
+class BatchPhase(StrEnum):
+    RESERVED = "reserved"
+    PAUSED = "paused"
+    RUNNING = "running"
+    RETIRED = "retired"
+
+
+_ELIGIBLE = {
+    BatchOperation.START_PAUSED: (BatchPhase.RESERVED,),
+    BatchOperation.RESUME: (BatchPhase.PAUSED,),
+    BatchOperation.STOP: (BatchPhase.PAUSED, BatchPhase.RUNNING),
+}
+_NEXT_PHASE = {
+    BatchOperation.START_PAUSED: BatchPhase.PAUSED,
+    BatchOperation.RESUME: BatchPhase.RUNNING,
+    BatchOperation.STOP: BatchPhase.RETIRED,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class BatchIntent:
+    owner: BatchOwner
+    operation: BatchOperation
+    generation: BatchGeneration | None
+
+    def __post_init__(self) -> None:
+        if type(self.owner) is not BatchOwner or type(self.operation) is not BatchOperation:
+            raise ValueError("QEMU batch intent requires an exact owner and operation")
+        if self.operation is BatchOperation.START_PAUSED:
+            if self.generation is not None:
+                raise ValueError("QEMU batch start intent cannot already have a process generation")
+        elif type(self.generation) is not BatchGeneration:
+            raise ValueError("QEMU batch mutation requires a pinned process generation")
+
+
+@dataclass(frozen=True, slots=True)
+class BatchMemberState:
+    owner: BatchOwner
+    generation: BatchGeneration | None
+    pending: BatchIntent | None
+    phase: BatchPhase
+
+
+def _row_generation(row: sqlite3.Row) -> BatchGeneration | None:
+    pid, ticks, digest = row["pid"], row["start_ticks"], row["argv_sha256"]
+    if (pid, ticks, digest) == (None, None, None):
+        return None
+    _require_format(ticks, _DECIMAL_TICKS, "process start ticks")
+    return BatchGeneration(pid, int(ticks), digest)
+
+
+def _member_state(run_id: str, boot_id: str, row: sqlite3.Row) -> BatchMemberState:
+    member = BatchMember(row["instance_id"], row["machine_id"], row["domain_uuid"])
+    owner = BatchOwner(run_id, boot_id, member, row["launch_id"])
+    phase = BatchPhase(row["phase"])
+    generation = _row_generation(row)
+    operation = BatchOperation(row["pending"]) if row["pending"] is not None else None
+    if (
+        (phase is BatchPhase.RESERVED and generation is not None)
+        or (phase in (BatchPhase.PAUSED, BatchPhase.RUNNING) and generation is None)
+        or (operation is not None and phase not in _ELIGIBLE[operation])
+    ):
+        raise ValueError("QEMU batch member has inconsistent phase or generation")
+    pending = None if operation is None else BatchIntent(owner, operation, generation)
+    return BatchMemberState(owner, generation, pending, phase)
+
+
+class QemuBatchJournal:
+    """Record provider mutation intent before effects and pin their exact acknowledgements.
+
+    The caller holds the deployment lease and supplies a protected local SQLite
+    path. This journal records already checked provider observations. In
+    particular, it cannot infer the outcome of an unacknowledged call. Recovery
+    must open the original enrollment with ``existing_only=True``.
+    """
+
+    def __init__(
+        self, path: Path, *, deployment_sha256: str, members: tuple[BatchMember, ...], existing_only: bool = False,
+    ) -> None:
+        _require_format(deployment_sha256, _SHA256, "deployment digest")
+        if type(existing_only) is not bool:
+            raise ValueError("QEMU batch journal requires an explicit Boolean recovery mode")
+        if (
+            type(members) is not tuple or not 1 <= len(members) <= MAX_MACHINES
+            or any(type(member) is not BatchMember for member in members)
+            or len({(member.instance_id, member.machine_id) for member in members}) != len(members)
+            or len({member.domain_uuid for member in members}) != len(members)
+        ):
+            raise ValueError("QEMU batch requires a bounded roster with distinct member and domain identities")
+        self._members = tuple(sorted(members))
+        self._deployment_sha256 = deployment_sha256
+        self._roster = json.dumps([asdict(member) for member in self._members], sort_keys=True, separators=(",", ":")).encode()
+        self._uri = Path(path).absolute().as_uri()
+        with self._database(write=not existing_only, create=not existing_only) as db:
+            if existing_only:
+                return  # The read-only connection has already checked the enrollment.
+            if db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is None:
+                for statement in _SCHEMA:
+                    db.execute(statement)
+                db.execute("INSERT INTO batch_enrollment VALUES (1, 1, ?, ?)", (self._deployment_sha256, self._roster))
+            self._require_enrollment(db)
+
+    @property
+    def members(self) -> tuple[BatchMember, ...]:
+        return self._members
+
+    @contextmanager
+    def _database(self, *, write: bool = False, create: bool = False) -> Iterator[sqlite3.Connection]:
+        mode = "rwc" if create else "rw" if write else "ro"
+        try:
+            with closing(sqlite3.connect(f"{self._uri}?mode={mode}", uri=True, timeout=1.0)) as db, db:
+                db.row_factory = sqlite3.Row
+                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _MAX_RECORD_BYTES)
+                db.execute("PRAGMA trusted_schema = OFF")
+                db.execute("PRAGMA foreign_keys = ON")
+                db.execute("PRAGMA synchronous = FULL")
+                if not write:
+                    db.execute("PRAGMA query_only = ON")
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                if not create:
+                    self._require_enrollment(db)
+                yield db
+        except sqlite3.Error as exc:
+            raise RecoveryRequired("Could not safely access the QEMU batch journal") from exc
+
+    def _require_enrollment(self, db: sqlite3.Connection) -> None:
+        records = db.execute(
+            "SELECT singleton, version, deployment_sha256, roster FROM batch_enrollment LIMIT 2",
+        ).fetchall()
+        if [tuple(record) for record in records] != [(1, 1, self._deployment_sha256, self._roster)]:
+            raise RecoveryRequired("QEMU batch journal deployment or roster differs from enrollment")
+
+    @staticmethod
+    def _active_run(db: sqlite3.Connection) -> str | None:
+        rows = db.execute("SELECT run_id FROM batch_runs WHERE finished = 0 LIMIT 2").fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise RecoveryRequired("QEMU batch journal has competing active runs")
+        run_id = rows[0]["run_id"]
+        try:
+            _require_format(run_id, _HEX_ID, "run ID")
+        except ValueError as exc:
+            raise RecoveryRequired("QEMU batch journal has an invalid active run") from exc
+        return run_id
+
+    def _states(self, db: sqlite3.Connection, run_id: str) -> tuple[bool, tuple[BatchMemberState, ...]]:
+        runs = db.execute("SELECT boot_id, finished FROM batch_runs WHERE run_id = ? LIMIT 2", (run_id,)).fetchall()
+        if len(runs) != 1 or type(runs[0]["finished"]) is not int or runs[0]["finished"] not in (0, 1):
+            raise RecoveryRequired("QEMU batch journal has no exact enrolled run")
+        boot_id, finished = runs[0]
+        rows = db.execute(
+            "SELECT instance_id, machine_id, domain_uuid, launch_id, phase, pending, pid, start_ticks, argv_sha256 "
+            "FROM batch_members WHERE run_id = ? ORDER BY instance_id, machine_id LIMIT ?",
+            (run_id, len(self._members) + 1),
+        ).fetchall()
+        try:
+            states = tuple(_member_state(run_id, boot_id, row) for row in rows)
+        except ValueError as exc:
+            raise RecoveryRequired("QEMU batch journal has an invalid member record") from exc
+        live_pids = [state.generation.pid for state in states
+                     if state.generation is not None and state.phase is not BatchPhase.RETIRED]
+        if (
+            tuple(state.owner.member for state in states) != self._members
+            or len({state.owner.launch_id for state in states}) != len(states)
+            or len(set(live_pids)) != len(live_pids)
+            or (finished and any(state.phase is not BatchPhase.RETIRED for state in states))
+        ):
+            raise RecoveryRequired("QEMU batch journal roster or generation state is inconsistent")
+        return bool(finished), states
+
+    def active_run_id(self) -> str | None:
+        with self._database() as db:
+            run_id = self._active_run(db)
+            if run_id is not None:
+                self._states(db, run_id)
+            return run_id
+
+    def states(self, run_id: str) -> tuple[BatchMemberState, ...]:
+        _require_format(run_id, _HEX_ID, "run ID")
+        with self._database() as db:
+            _, states = self._states(db, run_id)
+            return states
+
+    def reserve(self, run_id: str, boot_id: str) -> tuple[BatchOwner, ...]:
+        """Atomically assign launch identities to the entire roster before any effect."""
+        _require_format(run_id, _HEX_ID, "run ID")
+        _require_uuid(boot_id, "host boot ID")
+        with self._database(write=True) as db:
+            active = self._active_run(db)
+            if active == run_id:
+                _, states = self._states(db, run_id)
+                if states[0].owner.boot_id != boot_id:
+                    raise RecoveryRequired("QEMU batch is already bound to a different host boot")
+                return tuple(state.owner for state in states)
+            if active is not None:
+                raise RecoveryRequired("Resolve the active QEMU batch before reserving another run")
+            if db.execute("SELECT 1 FROM batch_runs WHERE run_id = ? LIMIT 1", (run_id,)).fetchone() is not None:
+                raise RecoveryRequired("A finished QEMU batch run ID cannot be reused")
+            owners = tuple(BatchOwner(run_id, boot_id, member, uuid4().hex) for member in self._members)
+            db.execute("INSERT INTO batch_runs (run_id, boot_id) VALUES (?, ?)", (run_id, boot_id))
+            db.executemany(
+                "INSERT INTO batch_members (run_id, instance_id, machine_id, domain_uuid, launch_id) VALUES (?, ?, ?, ?, ?)",
+                [(run_id, owner.member.instance_id, owner.member.machine_id, owner.member.domain_uuid, owner.launch_id)
+                 for owner in owners],
+            )
+            return owners
+
+    def _owner_state(
+        self, db: sqlite3.Connection, owner: BatchOwner,
+    ) -> tuple[BatchMemberState, tuple[BatchMemberState, ...]]:
+        finished, states = self._states(db, owner.run_id)
+        if not finished:
+            for state in states:
+                if state.owner == owner:
+                    return state, states
+        raise RecoveryRequired("QEMU batch mutation requires the exact active member owner")
+
+    @staticmethod
+    def _store_state(db: sqlite3.Connection, state: BatchMemberState) -> None:
+        owner, generation, pending = state.owner, state.generation, state.pending
+        process = (None, None, None) if generation is None else (generation.pid, str(generation.start_ticks), generation.argv_sha256)
+        updated = db.execute(
+            "UPDATE batch_members SET phase = ?, pending = ?, pid = ?, start_ticks = ?, argv_sha256 = ? "
+            "WHERE run_id = ? AND instance_id = ? AND machine_id = ? AND domain_uuid = ? AND launch_id = ?",
+            (state.phase.value, None if pending is None else pending.operation.value, *process,
+             owner.run_id, owner.member.instance_id, owner.member.machine_id, owner.member.domain_uuid, owner.launch_id),
+        )
+        if updated.rowcount != 1:
+            raise RecoveryRequired("Could not persist the exact QEMU batch member transition")
+
+    def begin(self, owner: BatchOwner, operation: BatchOperation) -> BatchIntent:
+        """Persist the permitted transition before any call affecting the guest."""
+        if type(owner) is not BatchOwner or type(operation) is not BatchOperation:
+            raise ValueError("QEMU batch mutation requires a typed owner and operation")
+        with self._database(write=True) as db:
+            state, states = self._owner_state(db, owner)
+            if state.pending is not None or state.phase not in _ELIGIBLE[operation]:
+                raise RecoveryRequired("QEMU batch member has an unsettled mutation or ineligible phase")
+            # A known sibling may be stopped even when another operation is uncertain.
+            if operation is not BatchOperation.STOP:
+                phases = (
+                    (BatchPhase.RESERVED, BatchPhase.PAUSED) if operation is BatchOperation.START_PAUSED
+                    else (BatchPhase.PAUSED, BatchPhase.RUNNING)
+                )
+                if any(member.pending is not None or member.phase not in phases for member in states):
+                    raise RecoveryRequired("QEMU batch launch requires every member settled in its eligible phase")
+            intent = BatchIntent(state.owner, operation, state.generation)
+            self._store_state(db, replace(state, pending=intent))
+            return intent
+
+    def acknowledge(self, intent: BatchIntent, *, generation: BatchGeneration | None = None) -> None:
+        """Commit exactly one current provider acknowledgement and any new generation."""
+        if type(intent) is not BatchIntent:
+            raise ValueError("QEMU batch acknowledgement requires a typed intent")
+        if intent.operation is BatchOperation.START_PAUSED:
+            if type(generation) is not BatchGeneration:
+                raise ValueError("QEMU batch start acknowledgement requires a verified process generation")
+        elif generation is not None:
+            raise ValueError("Only a QEMU batch start acknowledgement can pin a new generation")
+        with self._database(write=True) as db:
+            state, states = self._owner_state(db, intent.owner)
+            if state.pending != intent:
+                raise RecoveryRequired("QEMU batch acknowledgement differs from the durable pending intent")
+            if generation is not None and any(
+                member.generation is not None and member.generation.pid == generation.pid
+                and member.phase is not BatchPhase.RETIRED for member in states
+            ):
+                raise RecoveryRequired("QEMU batch member reused another live process PID")
+            self._store_state(db, replace(
+                state, phase=_NEXT_PHASE[intent.operation], pending=None,
+                generation=state.generation if generation is None else generation,
+            ))
+
+    def mark_retired(self, observed: BatchMemberState) -> None:
+        """Settle an exact record after the provider verifies terminal ownership and fencing.
+
+        Simple process absence cannot establish that an in-flight provider
+        effect has ended. The caller must positively establish the original
+        owner's terminal state and exclude a later effect before calling this.
+        """
+        if (
+            type(observed) is not BatchMemberState or type(observed.owner) is not BatchOwner
+            or type(observed.phase) is not BatchPhase
+            or (observed.generation is not None and type(observed.generation) is not BatchGeneration)
+            or (observed.pending is not None and type(observed.pending) is not BatchIntent)
+        ):
+            raise ValueError("QEMU batch settlement requires a typed observed member state")
+        with self._database(write=True) as db:
+            state, _ = self._owner_state(db, observed.owner)
+            if state != observed:
+                raise RecoveryRequired("QEMU batch settlement differs from the durable member state")
+            if state.phase is not BatchPhase.RETIRED:
+                self._store_state(db, replace(state, phase=BatchPhase.RETIRED, pending=None))
+
+    def finish(self, run_id: str) -> None:
+        """Release the journal's active run only when the exact roster is retired."""
+        _require_format(run_id, _HEX_ID, "run ID")
+        with self._database(write=True) as db:
+            finished, states = self._states(db, run_id)
+            if any(state.phase is not BatchPhase.RETIRED or state.pending is not None for state in states):
+                raise RecoveryRequired("QEMU batch cannot finish until every member is retired and settled")
+            if not finished:
+                updated = db.execute("UPDATE batch_runs SET finished = 1 WHERE run_id = ? AND finished = 0", (run_id,))
+                if updated.rowcount != 1:
+                    raise RecoveryRequired("Could not finish the exact QEMU batch run")
