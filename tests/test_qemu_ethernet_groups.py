@@ -1,41 +1,74 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Atomic QEMU Ethernet admission across isolated environments on scripted sockets."""
+"""Atomic Ethernet group admission on scripted and private Unix sockets."""
 
+import select
 import socket
+import sys
 import unittest
+from contextlib import ExitStack
 from dataclasses import replace
 from struct import unpack_from
 from time import monotonic
 from unittest.mock import patch
 
 from chameleon.controller import Budget
-from chameleon.host_link_identity import PinnedNetworkNamespace
+from chameleon.host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from chameleon.network_environment import validate_network_environment
 from chameleon.qemu_dns_session import _open_verified_dns_session
 from chameleon.qemu_ethernet_environment import open_enrolled_qemu_ethernet_environments
 from chameleon.qemu_stream_attachment import QemuStreamAttachmentError
 from chameleon.qemu_stream_network import QemuFrameStream, QemuFrameStreamError
-from chameleon.unix_stream_peer import _ObservedUnixStream
-from test_network_dns_port import QUESTION, frame_with_length, udp_query
+from chameleon.unix_stream_peer import UnixStreamPair, _ObservedUnixStream, _observe_stream
+from test_network_dns_port import QUESTION, frame_with_length, recv_exact, udp_query
 from test_network_environment import grant
 from test_network_peer_port import UDP_PORT
 from test_network_policy import BROKEN, DNS_FRONTEND, GHOST, machine_settings
 from test_qemu_dns_environment import NAMESPACE, candidate, environment, receipt
 
 
+def group_environments():
+    left, right = environment("left"), environment("right")
+    groups = []
+    for binding in (left, right):
+        settings = binding.plan.settings()
+        settings["networks"].append({"id": "finance", "subnet": "10.60.2.0/24"})
+        peer = next(machine for machine in settings["machines"] if machine["id"] == BROKEN)
+        peer.update(network="finance", address="10.60.2.12")
+        finance_frontends = {"dns": "10.60.2.53", "http": "10.60.2.80"}
+        for service in settings["services"]:
+            service["frontends"].append({"network": "finance", "address": finance_frontends[service["kind"]]})
+        if binding is left:
+            settings["allow"].append(grant(GHOST, BROKEN, "udp", UDP_PORT))
+        else:
+            source = next(machine for machine in settings["machines"] if machine["id"] == GHOST)
+            source["world"] = peer["world"]
+        attachments = tuple(
+            replace(port, network_id="finance", segment_id=f"{binding.instance_id}-finance")
+            if port.machine_id == BROKEN else port for port in binding.attachments
+        )
+        groups.append(replace(binding, plan=validate_network_environment(settings), attachments=attachments))
+    return tuple(groups)
+
+
+def group_candidates(binding, first_identity):
+    ports = []
+    for index, machine in enumerate((GHOST, BROKEN), 1):
+        item = candidate(binding, machine, first_identity + index)
+        shared_mac = bytes((2, 0, 0, 0, 0, index))
+        ethernet = replace(item.enrollment.port, guest_mac=shared_mac)
+        item.broker.send.side_effect = len
+        item.broker.recv.side_effect = AssertionError("Received on a broker without a scripted frame")
+        ports.append(replace(item, enrollment=replace(item.enrollment, port=ethernet),
+                             profile=replace(item.profile, expected_mac=shared_mac)))
+    return tuple(ports)
+
+
 class QemuEthernetGroupTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(socket, "AF_UNIX", getattr(socket, "AF_UNIX", 1), create=True))
-        left, right = environment("left"), environment("right")
-        left_settings = left.plan.settings()
-        left_settings["allow"].append(grant(GHOST, BROKEN, "udp", UDP_PORT))
-        right_settings = right.plan.settings()
-        ghost = next(machine for machine in right_settings["machines"] if machine["id"] == GHOST)
-        ghost["world"] = machine_settings(right, BROKEN)["world"]
-        self.left = replace(left, plan=validate_network_environment(left_settings))
-        self.right = replace(right, plan=validate_network_environment(right_settings))
-        self.left_ports = self.candidates(self.left, 32)
-        self.right_ports = self.candidates(self.right, 42)
+        self.left, self.right = group_environments()
+        self.left_ports = group_candidates(self.left, 32)
+        self.right_ports = group_candidates(self.right, 42)
         self.groups = ((self.right, self.right_ports), (self.left, self.left_ports))
         self.receipts = {item.broker: receipt(item, index) for index, item in enumerate(self.all_candidates(), 1)}
         self.namespace = PinnedNetworkNamespace(41, 42, NAMESPACE)
@@ -47,18 +80,6 @@ class QemuEthernetGroupTests(unittest.TestCase):
                                             side_effect=self.prove_broker))
         self.activate = self.enterContext(patch("chameleon.qemu_dns_environment._open_verified_dns_session",
                                                side_effect=self.activate_broker))
-
-    def candidates(self, binding, first_identity):
-        ports = []
-        for index, machine in enumerate((GHOST, BROKEN), 1):
-            item = candidate(binding, machine, first_identity + index)
-            shared_mac = bytes((2, 0, 0, 0, 0, index))
-            ethernet = replace(item.enrollment.port, guest_mac=shared_mac)
-            item.broker.send.side_effect = len
-            item.broker.recv.side_effect = AssertionError("Received on a broker without a scripted frame")
-            ports.append(replace(item, enrollment=replace(item.enrollment, port=ethernet),
-                                 profile=replace(item.profile, expected_mac=shared_mac)))
-        return tuple(ports)
 
     def all_candidates(self):
         return (*self.right_ports, *self.left_ports)
@@ -162,8 +183,11 @@ class QemuEthernetGroupTests(unittest.TestCase):
             item.broker.close.assert_called_once_with()
 
     def test_duplicate_instance_or_physical_segment_in_different_groups_fails_before_proof(self):
-        duplicate_segment = tuple(replace(item, segment_id=self.left.attachments[0].segment_id)
-                                  for item in self.right.attachments)
+        left_attachment = self.left_ports[0].enrollment.port.attachment
+        duplicate_segment = tuple(
+            replace(item, segment_id=left_attachment.segment_id) if item.network_id == left_attachment.network_id else item
+            for item in self.right.attachments
+        )
         for changes in ({"instance_id": self.left.instance_id}, {"attachments": duplicate_segment}):
             with self.subTest(changes=changes), self.assertRaises(QemuFrameStreamError), self.open_groups(self.rebind_right(**changes)):
                 self.fail("Shared environment identity exposed a runtime")
@@ -212,6 +236,86 @@ class QemuEthernetGroupTests(unittest.TestCase):
         self.assertIs(raised.exception, failure)
         self.assertEqual(self.prove.call_count, len(self.all_candidates()))
         self.assert_no_activation_or_owned_brokers()
+
+
+@unittest.skipUnless(sys.platform == "linux" and hasattr(socket, "AF_UNIX"), "Requires Linux private Unix stream sockets")
+class NativeQemuEthernetGroupTests(unittest.TestCase):
+    def test_independent_environments_over_private_socketpairs(self):
+        left, right = group_environments()
+        with ExitStack() as stack:
+            pinned = stack.enter_context(pin_network_namespace())
+            peers = {}
+            fixtures = {}
+
+            def owned_ports(binding, first_identity):
+                ports = []
+                for item in group_candidates(binding, first_identity):
+                    broker, guest = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                    stack.enter_context(broker)
+                    stack.enter_context(guest)
+                    guest.settimeout(2)
+                    current = replace(item, broker=broker)
+                    ports.append(current)
+                    peers[broker] = guest
+                    fixtures[broker] = current
+                return tuple(ports)
+
+            left_ports, right_ports = owned_ports(left, 32), owned_ports(right, 42)
+
+            def prove_owned_fixture(*, broker, namespace, pid, start_ticks, profile, **_kwargs):
+                item = fixtures[broker]
+                self.assertIs(namespace, pinned)
+                self.assertEqual((pid, start_ticks, profile), (item.pid, item.start_ticks, item.profile))
+                # Membership in these pairs comes from socketpair creation. Only QEMU's process and slot are scripted.
+                a, b = _observe_stream(broker), _observe_stream(peers[broker])
+                self.assertEqual(a.namespace_cookie, b.namespace_cookie)
+                self.assertNotEqual(a.identity, b.identity)
+                observed = UnixStreamPair(pinned.identity, a.namespace_cookie, a.identity, b.identity)
+                return replace(receipt(item, item.pid), pair=observed)
+
+            left_source, left_target = left_ports
+            right_source, right_target = right_ports
+            left_port, right_port = left_source.enrollment.port, right_source.enrollment.port
+            left_guest, right_guest = peers[left_source.broker], peers[right_source.broker]
+            left_peer, right_peer = peers[left_target.broker], peers[right_target.broker]
+            address = machine_settings(left, GHOST)["address"]
+            peer_address = machine_settings(left, BROKEN)["address"]
+            self.assertEqual((address, peer_address), tuple(machine_settings(right, name)["address"] for name in (GHOST, BROKEN)))
+            self.assertEqual((left_port.guest_mac, left_port.frontend_mac), (right_port.guest_mac, right_port.frontend_mac))
+            ethernet = {"source": address, "source_mac": left_port.guest_mac, "dest_mac": left_port.frontend_mac}
+            datagram = frame_with_length(udp_query(**ethernet, target=peer_address, port=UDP_PORT, question=b"local fixture"))
+            query = frame_with_length(udp_query(**ethernet, target=DNS_FRONTEND, question=QUESTION))
+            budget = Budget("native-group-fixture", monotonic() + 10)
+            with (
+                patch("chameleon.qemu_dns_session.inspect_pinned_qemu_stream", side_effect=prove_owned_fixture),
+                open_enrolled_qemu_ethernet_environments(((left, left_ports), (right, right_ports)), namespace=pinned,
+                                                        budget=budget, operator_authorized=True) as (a, b),
+            ):
+                left_guest.sendall(datagram + query)
+                right_guest.sendall(datagram + query)
+                with self.assertRaises(QemuFrameStreamError):
+                    b.serve_frame(left_port, deadline=monotonic() + 2)
+                routed = a.serve_frame(left_port, deadline=monotonic() + 2)
+                self.assertIsNotNone(routed)
+                self.assertEqual((routed.kind, routed.egress), ("udp", left_target.enrollment.port))
+                self.assertEqual((routed.decision.source.network_id, routed.egress.attachment.network_id),
+                                 ("engineering", "finance"))
+                self.assertEqual(recv_exact(left_peer, 4 + len(routed.frame)), frame_with_length(routed.frame))
+                self.assertIsNone(b.serve_frame(right_port, deadline=monotonic() + 2))
+                self.assertEqual(select.select([right_guest, right_peer], [], [], 0)[0], [])
+
+                ghost = a.serve_frame(left_port, deadline=monotonic() + 2)
+                self.assertIsNotNone(ghost)
+                self.assertEqual((ghost.kind, unpack_from("!H", ghost.frame, 44)[0]), ("dns", 0x8400))
+                self.assertEqual(recv_exact(left_guest, 4 + len(ghost.frame)), frame_with_length(ghost.frame))
+                a.close()
+                self.assertEqual(left_guest.recv(1), b"")
+                self.assertGreaterEqual(right_source.broker.fileno(), 0)
+                broken = b.serve_frame(right_port, deadline=monotonic() + 2)
+                self.assertIsNotNone(broken)
+                self.assertEqual((broken.kind, unpack_from("!H", broken.frame, 44)[0]), ("dns", 0x8403))
+                self.assertEqual(recv_exact(right_guest, 4 + len(broken.frame)), frame_with_length(broken.frame))
+            self.assertEqual(right_guest.recv(1), b"")
 
 
 if __name__ == "__main__":
