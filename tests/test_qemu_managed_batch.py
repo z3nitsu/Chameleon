@@ -1,0 +1,296 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Managed Ethernet lifecycle with scripted provider effects and real SQLite state."""
+
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic
+import unittest
+from unittest.mock import Mock
+
+from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
+from chameleon.network_environment import validate_network_environment
+from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
+from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
+import test_qemu_ethernet_groups as group_fixture
+from test_network_dns_port import frame_with_length, udp_query
+from test_network_policy import DNS_FRONTEND, GHOST, machine_settings
+
+
+_RUN = "e" * 32
+_DEPLOYMENT = "f" * 64
+_OTHER_BOOT = "9e86359d-0eff-45ce-8b1c-96f73e520bb2"
+
+
+class ManagedQemuBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.group = group_fixture.QemuEthernetGroupTests()
+        self.addCleanup(self.group.doCleanups)
+        self.group.setUp()
+        bindings = []
+        for binding, _ in self.group.groups:
+            plan = binding.plan.settings()
+            plan["machines"] = [machine for machine in plan["machines"] if machine["network"] is not None]
+            bindings.append(replace(binding, plan=validate_network_environment(plan)))
+        self.environments = tuple(bindings)
+        self.candidates = {}
+        self.generations = {}
+        for candidate in self.group.all_candidates():
+            port = candidate.enrollment.port
+            owner = BatchMember(port.instance_id, port.attachment.machine_id, candidate.enrollment.domain_uuid)
+            receipt = self.group.receipts[candidate.broker]
+            self.candidates[owner] = candidate
+            self.generations[owner] = BatchGeneration(receipt.pid, receipt.start_ticks, receipt.argv_sha256)
+            candidate.broker.close.side_effect = lambda broker=candidate.broker: setattr(broker.fileno, "return_value", -1)
+            self.group.incoming(candidate, eof=True)
+
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "batch.sqlite3"
+        self.members = tuple(self.candidates)
+        self.boot = self.group.namespace.identity.boot_id
+        self.provider = Mock(spec=("read_boot_id", "start_paused", "verify_paused", "resume", "stop_verified", "prove_retired"))
+        self.provider.read_boot_id.side_effect = lambda _budget: self.boot
+        self.provider.start_paused.side_effect = self._start_paused
+        self.provider.verify_paused.side_effect = self._verify_paused
+        self.provider.resume.side_effect = self._resume
+        self.provider.stop_verified.side_effect = self._stop_verified
+        self.provider.prove_retired.side_effect = self._prove_retired
+        self.effects = []
+        self.live = {}
+        self.lost_at = None
+        self.uncertain_owner = None
+
+    def _journal(self, *, existing_only=False):
+        return QemuBatchJournal(
+            self.path, deployment_sha256=_DEPLOYMENT, members=self.members, existing_only=existing_only,
+        )
+
+    def _managed(self, *, existing_only=False):
+        return ManagedQemuEthernetBatch(self._journal(existing_only=existing_only), self.provider, self.environments)
+
+    def _budget(self):
+        return Budget(_RUN, monotonic() + 10)
+
+    def _serve(self, *, authorized=True, budget=None):
+        return self._managed().serve(
+            self.group.namespace, budget=self._budget() if budget is None else budget,
+            max_ports=len(self.members), max_frames_per_port=3,
+            operator_authorized=authorized,
+        )
+
+    def _stop(self):
+        return self._managed(existing_only=True).stop(budget=self._budget())
+
+    def _assert_no_traffic(self):
+        for candidate in self.candidates.values():
+            candidate.broker.recv.assert_not_called()
+            candidate.broker.send.assert_not_called()
+
+    def _record_effect(self, intent, operation, budget):
+        owner = intent.owner
+        self.assertEqual((intent.operation, owner.run_id, owner.boot_id, budget.run_id), (operation, _RUN, self.boot, _RUN))
+        # A distinct journal instance must already see committed intent when the provider is invoked.
+        witness = self._journal(existing_only=True)
+        self.assertEqual(witness.active_run_id(), _RUN)
+        current = self._states(witness)[owner.member]
+        self.assertEqual(current.owner, owner)
+        self.assertEqual(current.pending, intent)
+        expected = None if operation is BatchOperation.START_PAUSED else self.generations[owner.member]
+        self.assertEqual((current.generation, intent.generation), (expected, expected))
+        self.effects.append((operation, owner.member))
+        return owner.member
+
+    def _lose_second_effect(self, operation, owner):
+        if self.lost_at is operation and sum(prior is operation for prior, _ in self.effects) == 2:
+            self.uncertain_owner = owner
+            raise TimeoutError("Scripted provider applied the operation and lost its acknowledgement")
+
+    def _start_paused(self, intent, budget):
+        member = self._record_effect(intent, BatchOperation.START_PAUSED, budget)
+        self.assertNotIn(member, self.live)
+        self._assert_no_traffic()
+        self.live[member] = "paused"
+        self._lose_second_effect(BatchOperation.START_PAUSED, member)
+        return StartedBatchPort(self.candidates[member], self.generations[member])
+
+    def _verify_paused(self, owner, generation, port, attachment, budget):
+        candidate = self.candidates[owner.member]
+        self.assertEqual((owner.run_id, generation, port, attachment, budget.run_id), (
+            _RUN, self.generations[owner.member], candidate.enrollment.port, self.group.receipts[candidate.broker], _RUN,
+        ))
+        self._assert_no_traffic()
+        return self.live[owner.member] == "paused"
+
+    def _resume(self, intent, budget):
+        member = self._record_effect(intent, BatchOperation.RESUME, budget)
+        self.assertEqual(self.live[member], "paused")
+        self._assert_no_traffic()
+        self.live[member] = "running"
+        self._lose_second_effect(BatchOperation.RESUME, member)
+        return True
+
+    def _stop_verified(self, intent, budget):
+        member = self._record_effect(intent, BatchOperation.STOP, budget)
+        self.assertIn(self.live[member], {"paused", "running"})
+        self.live[member] = "retired"
+        return True
+
+    def _prove_retired(self, state, budget):
+        self.assertEqual(budget.run_id, _RUN)
+        status = self.live.get(state.owner.member)
+        return status == "retired" or (status is None and state.pending is None)
+
+    def _states(self, journal=None):
+        witness = self._journal(existing_only=True) if journal is None else journal
+        return {state.owner.member: state for state in witness.states(_RUN)}
+
+    def _effects(self, operation):
+        return [member for kind, member in self.effects if kind is operation]
+
+    def test_scripted_start_resume_and_service_then_verified_stop_from_fresh_manager(self):
+        source = self.group.right_ports[0]
+        ingress = source.enrollment.port
+        request = udp_query(source=machine_settings(self.group.right, GHOST)["address"], target=DNS_FRONTEND,
+                            source_mac=ingress.guest_mac, dest_mac=ingress.frontend_mac)
+        chunks = iter((frame_with_length(request)[:4], request, b""))
+
+        def receive(_limit):
+            self.assertTrue(all(state.phase is BatchPhase.RUNNING and state.pending is None
+                                for state in self._states().values()))
+            return next(chunks)
+
+        source.broker.recv.side_effect = receive
+        results = self._serve()
+        self.assertEqual({result.instance_id for result in results}, {binding.instance_id for binding in self.environments})
+        self.assertTrue(all(result.reason == "ports-closed" for result in results))
+        capture, = (capture for result in results for capture in result.captures if capture.port == ingress)
+        exchange, = capture.exchanges
+        self.assertEqual((exchange.ingress_frame, exchange.delivery.kind, exchange.delivery.egress), (request, "dns", ingress))
+        self.assertEqual(set(self._effects(BatchOperation.START_PAUSED)), set(self.members))
+        self.assertEqual(set(self._effects(BatchOperation.RESUME)), set(self.members))
+        self.assertEqual(set(self.live.values()), {"running"})
+        self.assertEqual(self._journal().active_run_id(), _RUN)
+        for candidate in self.candidates.values():
+            candidate.broker.close.assert_called_once_with()
+
+        self._stop()
+        self._stop()
+        self.assertCountEqual(self._effects(BatchOperation.STOP), self.members)
+        self.assertEqual(set(self.live.values()), {"retired"})
+        self.assertIsNone(self._journal().active_run_id())
+        self.assertTrue(all(state.pending is None for state in self._states().values()))
+
+    def test_ambiguous_resume_blocks_later_resumes_and_fresh_stop_cleans_known_siblings(self):
+        self.lost_at = BatchOperation.RESUME
+        with self.assertRaises(RecoveryRequired):
+            self._serve()
+        resumed = self._effects(BatchOperation.RESUME)
+        self.assertEqual(len(resumed), 2)
+        uncertain = self.uncertain_owner
+        self.assertEqual(resumed[-1], uncertain)
+        original = self._states()[uncertain].pending
+        self.assertEqual(original.operation, BatchOperation.RESUME)
+        self._assert_no_traffic()
+        for candidate in self.candidates.values():
+            candidate.broker.close.assert_called_once_with()
+
+        with self.assertRaises(RecoveryRequired):
+            self._stop()
+        siblings = set(self.members) - {uncertain}
+        self.assertCountEqual(self._effects(BatchOperation.STOP), siblings)
+        self.assertEqual(self.live[uncertain], "running")
+        self.assertTrue(all(self.live[sibling] == "retired" for sibling in siblings))
+        self.assertEqual(self._states()[uncertain].pending, original)
+        self.assertEqual(self._journal().active_run_id(), _RUN)
+
+    def test_ambiguous_second_start_prevents_admission_and_known_first_can_stop_after_restart(self):
+        self.lost_at = BatchOperation.START_PAUSED
+        with self.assertRaises(RecoveryRequired):
+            self._serve()
+        first, uncertain = self._effects(BatchOperation.START_PAUSED)
+        self.assertEqual(uncertain, self.uncertain_owner)
+        original = self._states()[uncertain].pending
+        self.assertEqual(original.operation, BatchOperation.START_PAUSED)
+        self.provider.verify_paused.assert_not_called()
+        self.provider.resume.assert_not_called()
+        self.group.prove.assert_not_called()
+        self._assert_no_traffic()
+        self.candidates[first].broker.close.assert_called_once_with()
+        self.candidates[uncertain].broker.close.assert_not_called()
+
+        with self.assertRaises(RecoveryRequired):
+            self._stop()
+        self.assertEqual(self._effects(BatchOperation.STOP), [first])
+        self.assertEqual(self.live, {first: "retired", uncertain: "paused"})
+        self.assertEqual(self._states()[uncertain].pending, original)
+        self.assertEqual(self._journal().active_run_id(), _RUN)
+
+    def test_wrong_boot_refuses_stop_without_changing_original_run(self):
+        self._serve()
+        states = self._states()
+        original_boot, self.boot = self.boot, _OTHER_BOOT
+        with self.assertRaises(RecoveryRequired):
+            self._stop()
+        self.provider.stop_verified.assert_not_called()
+        self.assertEqual(self._states(), states)
+        self.assertEqual(self._journal().active_run_id(), _RUN)
+
+        self.boot = original_boot
+        self._stop()
+        self.assertIsNone(self._journal().active_run_id())
+
+    def test_recovery_requires_existing_journal_and_original_run_history(self):
+        with self.assertRaises(RecoveryRequired):
+            self._stop()
+        self.assertFalse(self.path.exists())
+
+        self._journal()
+        with self.assertRaises(RecoveryRequired):
+            self._stop()
+        self.provider.read_boot_id.assert_not_called()
+        self.provider.stop_verified.assert_not_called()
+        self.provider.prove_retired.assert_not_called()
+        self.assertIsNone(self._journal(existing_only=True).active_run_id())
+
+    def test_provider_boot_must_match_pinned_namespace_before_reserving_run(self):
+        self.boot = _OTHER_BOOT
+        with self.assertRaises(ContainmentRejected):
+            self._serve()
+        self.provider.start_paused.assert_not_called()
+        self.provider.resume.assert_not_called()
+        self.assertIsNone(self._journal().active_run_id())
+
+    def test_cancellation_during_acknowledged_resume_preserves_success_and_never_opens_traffic(self):
+        cancellation = Event()
+
+        def acknowledge_then_cancel(intent, budget):
+            acknowledged = self._resume(intent, budget)
+            cancellation.set()
+            return acknowledged
+
+        self.provider.resume.side_effect = acknowledge_then_cancel
+        with self.assertRaises(RunCancelled):
+            self._serve(budget=replace(self._budget(), cancellation=cancellation))
+        first, = self._effects(BatchOperation.RESUME)
+        states = self._states()
+        self.assertIs(states[first].phase, BatchPhase.RUNNING)
+        self.assertTrue(all(state.pending is None for state in states.values()))
+        self.assertTrue(all(states[member].phase is BatchPhase.PAUSED for member in self.members if member != first))
+        self._assert_no_traffic()
+
+        self._stop()
+        self.assertCountEqual(self._effects(BatchOperation.STOP), self.members)
+        self.assertIsNone(self._journal().active_run_id())
+
+    def test_serve_requires_explicit_authorization_before_mutation(self):
+        with self.assertRaises(ContainmentRejected):
+            self._serve(authorized=False)
+        self.provider.start_paused.assert_not_called()
+        self.provider.resume.assert_not_called()
+        self.assertIsNone(self._journal().active_run_id())
+
+
+if __name__ == "__main__":
+    unittest.main()

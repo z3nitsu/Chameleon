@@ -95,6 +95,18 @@ def _stage_stop(budget: Budget) -> _StageStop | None:
     return None
 
 
+def require_ethernet_service_budget(budget: Budget, *, port_count: int, max_ports: int, max_frames_per_port: int) -> None:
+    """Check limits shared by the managed launch and service stages."""
+    if (
+        type(max_ports) is not int or not 1 <= port_count <= max_ports <= MAX_MACHINES
+        or type(max_frames_per_port) is not int or not 1 <= max_frames_per_port <= MAX_FRAMES_PER_PORT
+        or type(budget) is not Budget or type(budget.deadline) not in (int, float)
+        or not -inf < budget.deadline <= monotonic() + MAX_TIMEOUT_SECONDS
+        or (budget.cancellation is not None and type(budget.cancellation) is not Event)
+    ):
+        raise QemuFrameStreamError("Ethernet service requires bounded worker, capture and stage budgets")
+
+
 def _serve_port(
     environment: _ServiceEnvironment, port: EthernetPort, start: Event, budget: Budget, limit: int,
 ) -> EthernetPortCapture:
@@ -156,14 +168,9 @@ def serve_qemu_ethernet_environments(
     if before_traffic is not None and any(runtime._service_batch_size != len(runtimes) for runtime in runtimes):
         raise QemuFrameStreamError("Ethernet launch requires the complete admitted batch")
     port_count = sum(len(runtime.ports) for runtime in runtimes)
-    if (
-        type(max_ports) is not int or not 1 <= port_count <= max_ports <= MAX_MACHINES
-        or type(max_frames_per_port) is not int or not 1 <= max_frames_per_port <= MAX_FRAMES_PER_PORT
-        or type(budget) is not Budget or type(budget.deadline) not in (int, float)
-        or not -inf < budget.deadline <= monotonic() + MAX_TIMEOUT_SECONDS
-        or (budget.cancellation is not None and type(budget.cancellation) is not Event)
-    ):
-        raise QemuFrameStreamError("Ethernet service requires bounded worker, capture and stage budgets")
+    require_ethernet_service_budget(
+        budget, port_count=port_count, max_ports=max_ports, max_frames_per_port=max_frames_per_port,
+    )
 
     window_start_ns = monotonic_ns()
     environments = tuple(_ServiceEnvironment(runtime) for runtime in runtimes)
