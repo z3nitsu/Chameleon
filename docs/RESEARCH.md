@@ -59,7 +59,7 @@ Comparison timelines initially show relative offsets from the first usable event
 
 An anchored offset uses its own event's recorded timestamp as zero. The shared chart requires compatible collector IDs and versions, compatible clock bases and domains, and ordered usable timestamps. Individual windows remain inspectable when the shared chart is unavailable. Relative offsets describe observed timing within each run.
 
-Use **Export report JSON** on the active comparison or fixture profile result to download the original response bytes. The digest in the filename identifies that exact report. Each cohort entry carries the run's verified manifest SHA-256, and the report retains evidence locators and coverage limits. [Comparison report format](COMPARISON.md)
+Use **Export report JSON** on the active comparison or fixture profile result to download the original response bytes. The digest in the filename identifies that exact report. Each cohort entry carries the run's verified manifest SHA-256, and the report retains evidence locators and coverage limits. Use `chameleon verify-report` with the original evidence roots to reproduce the saved result. [Saved report verification](COMPARISON.md#verifying-a-saved-report)
 
 In Compare, select **Fixture profiles** to see the recorded `network-smoke` receipts across enrolled worlds. Start the workspace with `--candidate-root /path/to/other/private/evidence` to read the candidate cohort directly from another deployment. Open a receipt or trace reference to see its original byte range. The report describes the tested deployments and recorded observations. Network coverage and causal effects require independent evidence. [Fixture profile report](COMPARISON.md#fixture-profile-reports)
 

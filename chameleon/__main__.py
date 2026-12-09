@@ -81,6 +81,11 @@ def main(argv: list[str] | None = None) -> int:
     compare.add_argument("--candidate-root", type=Path, help="Private evidence root for candidate runs")
     compare.add_argument("--fixture-profiles", action="store_true", help="Report reviewed network fixture observations across deployments")
 
+    verify_report = commands.add_parser("verify-report", help="Reproduce a saved comparison against its sealed source bundles")
+    verify_report.add_argument("report", type=Path, help="Comparison JSON from the CLI or workspace")
+    verify_report.add_argument("root", type=Path, help="Private evidence root for baseline runs and, by default, candidate runs")
+    verify_report.add_argument("--candidate-root", type=Path, help="Private evidence root for candidate runs")
+
     research = commands.add_parser("research", help="Serve the private loopback research API")
     research_actions = research.add_subparsers(dest="action", required=True)
     serve = research_actions.add_parser("serve", help="Start the read-only JSON service")
@@ -149,6 +154,14 @@ def main(argv: list[str] | None = None) -> int:
             output = _compare(
                 args.root, args.baseline, args.candidate, candidate_root=args.candidate_root, fixture_profiles=args.fixture_profiles,
             )
+        elif args.command == "verify-report":
+            from .comparison_verification import ReportVerificationError, verify_comparison_report
+
+            try:
+                verified = verify_comparison_report(args.report, args.root, candidate_root=args.candidate_root)
+            except ReportVerificationError as exc:
+                raise ConfigurationError(str(exc)) from exc
+            output = {"ok": True, **verified.to_dict()}
         else:
             from .evidence import EvidenceError
             from .replay import prepare_replay

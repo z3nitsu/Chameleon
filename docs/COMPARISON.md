@@ -36,6 +36,16 @@ Use `chameleon evidence inspect` with a trace event ID to read its original byte
 
 This descriptive report establishes neither protocol coverage nor observed absence, and recorded differences do not establish a causal effect of the world. The strict comparison without `--fixture-profiles` keeps its existing compatibility and coverage rules. Live paired execution and source observations for this cross-profile report remain pending qualification. [Evidence contract](EVIDENCE.md) · [Verification status](STATUS.md)
 
+## Verifying a saved report
+
+Verify a workspace export or a successful CLI comparison with per-run manifest digests. Supply the original baseline evidence directory and the candidate evidence directory if they differ.
+
+```sh
+chameleon verify-report report.json /path/to/baseline/evidence --candidate-root /path/to/candidate/evidence
+```
+
+The command reads the cohort IDs and manifest digests from the saved report, then opens those runs under the supplied local roots. It verifies their manifests and retained evidence, recomputes the selected comparison, and checks every report field against the recomputed result. JSON formatting can vary. The verification output includes the SHA-256 of the actual saved file, the comparison kind, and the verified run identities. A missing, changed, or incompatible report or bundle produces an error and exit status 1.
+
 ## Preparing a replay
 
 ```sh
