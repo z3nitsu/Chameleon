@@ -49,6 +49,12 @@ _IFF_UP = 1
 _IFLA_IFNAME = 3
 _IFLA_MASTER = 10
 _IFLA_LINKINFO = 18
+_IFLA_XDP = 43
+_IFLA_XDP_ATTACHED = 2
+_IFLA_XDP_PROG_ID = 4
+_XDP_MODE_PROGRAM_IDS = (5, 6, 7)  # Driver, software, hardware.
+_XDP_ATTACHED_NONE = 0
+_XDP_ATTACHED_MULTI = 4
 _IFLA_INFO_KIND = 1
 _IFLA_INFO_DATA = 2
 _IFLA_TUN_TYPE = 3
@@ -87,7 +93,7 @@ class RouteNetlinkError(LinkTopologyError):
 
 @dataclass(frozen=True, slots=True)
 class LinkIdentity:
-    """Kernel link fields observed in a single link record."""
+    """Kernel link fields observed in one record, with None for absent XDP state."""
 
     ifindex: int
     name: str
@@ -96,10 +102,11 @@ class LinkIdentity:
     kind: str | None
     tun_mode: Literal["tun", "tap"] | None
     persistent: bool | None
+    xdp_attached: bool | None = None
 
 
 def _attributes(
-    data: memoryview, *, scalars: tuple[int, ...], nests: tuple[int, ...] = (),
+    data: memoryview, *, scalars: tuple[int, ...], nests: tuple[int, ...] = (), reject_unknown: bool = False,
 ) -> dict[int, memoryview]:
     selected: dict[int, memoryview] = {}
     start = 0
@@ -117,6 +124,8 @@ def _attributes(
             if kind in selected or (flags and (kind not in nests or flags != _NLA_F_NESTED)):
                 raise RouteNetlinkError("Duplicate or invalid flags on a selected Linux link attribute.")
             selected[kind] = data[start + _ATTRIBUTE.size:start + length]
+        elif reject_unknown:
+            raise RouteNetlinkError("Unexpected attribute in the Linux link metadata.")
         start = next_start
     return selected
 
@@ -154,6 +163,34 @@ def _kind_and_tun_fields(
     return kind, "tap" if mode[0] == _IFF_TAP else "tun", bool(persistent[0])
 
 
+def _xdp_attachment(data: memoryview | None) -> bool | None:
+    if data is None:
+        return None
+    fields = _attributes(
+        data, scalars=(_IFLA_XDP_ATTACHED, _IFLA_XDP_PROG_ID, *_XDP_MODE_PROGRAM_IDS), reject_unknown=True,
+    )
+    attachment = fields.pop(_IFLA_XDP_ATTACHED, None)
+    if attachment is None or len(attachment) != 1 or attachment[0] > _XDP_ATTACHED_MULTI:
+        raise RouteNetlinkError("Linux did not report a supported XDP attachment mode.")
+    mode = attachment[0]
+    if mode == _XDP_ATTACHED_NONE:
+        if fields:
+            raise RouteNetlinkError("Linux reported XDP program IDs without an attachment.")
+        return False
+    if any(len(raw) != _U32.size or _U32.unpack(raw)[0] == 0 for raw in fields.values()):
+        raise RouteNetlinkError("Linux reported a malformed XDP program ID.")
+
+    # Linux v7 reports the aggregate ID only when exactly one mode is active.
+    aggregate = fields.pop(_IFLA_XDP_PROG_ID, None)
+    if mode == _XDP_ATTACHED_MULTI:
+        consistent = aggregate is None and len(fields) >= 2
+    else:
+        consistent = len(fields) == 1 and aggregate is not None and fields.get(_XDP_MODE_PROGRAM_IDS[mode - 1]) == aggregate
+    if not consistent:
+        raise RouteNetlinkError("Linux reported XDP program IDs inconsistent with the attachment mode.")
+    return True
+
+
 def _link_header(payload: bytes, ifindex: int | None) -> tuple[int, bool]:
     if not _IFINFO.size <= len(payload) <= _MAX_REPLY_BYTES - _NLMSG_HEADER.size:
         raise RouteNetlinkError("Linux link reply has an invalid payload length.")
@@ -168,7 +205,7 @@ def _link_header(payload: bytes, ifindex: int | None) -> tuple[int, bool]:
 def _link_identity(payload: bytes, ifindex: int | None = None, expected_name: str | None = None) -> LinkIdentity:
     observed_index, admin_up = _link_header(payload, ifindex)
     attributes = _attributes(memoryview(payload)[_IFINFO.size:], scalars=(_IFLA_IFNAME, _IFLA_MASTER),
-                             nests=(_IFLA_LINKINFO,))
+                             nests=(_IFLA_LINKINFO, _IFLA_XDP))
     name = _ascii_attribute(attributes.get(_IFLA_IFNAME), _IFNAME, 15)
     if expected_name is not None and name != expected_name:
         raise RouteNetlinkError("Linux link reply has a different name from the enrolled interface.")
@@ -182,7 +219,8 @@ def _link_identity(payload: bytes, ifindex: int | None = None, expected_name: st
             raise RouteNetlinkError("Linux returned an invalid interface master index.")
 
     kind, tun_mode, persistent = _kind_and_tun_fields(attributes.get(_IFLA_LINKINFO))
-    return LinkIdentity(observed_index, name, admin_up, master_index, kind, tun_mode, persistent)
+    xdp = _xdp_attachment(attributes.get(_IFLA_XDP))
+    return LinkIdentity(observed_index, name, admin_up, master_index, kind, tun_mode, persistent, xdp)
 
 
 def _remaining(deadline: float) -> float:

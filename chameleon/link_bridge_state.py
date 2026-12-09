@@ -42,7 +42,7 @@ class BridgePortState:
 
 @dataclass(frozen=True, slots=True)
 class BridgeLinkState:
-    """Bridge link and the two exact members with empty VLAN databases."""
+    """Bridge and exact TAPs with empty VLAN databases and no observed XDP."""
 
     bridge: LinkIdentity
     analysis: BridgePortState
@@ -81,6 +81,8 @@ def _port(link: LinkIdentity, payload: bytes, bridge: int) -> BridgePortState:
     if (link.kind != "tun" or link.tun_mode != "tap" or link.persistent is not True
         or link.master_ifindex != bridge):
         raise RouteNetlinkError("An enrolled bridge member is not the expected persistent TAP")
+    if link.xdp_attached is not False:
+        raise RouteNetlinkError("Linux did not explicitly establish XDP detach on an enrolled TAP")
     info = _linkinfo(payload)
     slave = info.get(_IFLA_INFO_SLAVE_DATA)
     if info.get(_IFLA_INFO_SLAVE_KIND) != b"bridge\x00" or slave is None:
@@ -110,7 +112,7 @@ def _require_empty_vlan_database(ifindex: int) -> None:
 
 
 def read_bridge_link_state(policy: LinkTopologyPolicy) -> BridgeLinkState:
-    """Read exact bridge membership, port settings, and VLAN scope in the current namespace."""
+    """Read bridge membership, port settings, VLAN scope and XDP state in the current namespace."""
     if type(policy) is not LinkTopologyPolicy:
         raise RouteNetlinkError("An enrolled bridge and TAP pair are required")
     enrolled = policy.link.bridge
@@ -118,6 +120,8 @@ def read_bridge_link_state(policy: LinkTopologyPolicy) -> BridgeLinkState:
     bridge = _link_identity(raw_bridge, ifindex=enrolled.ifindex, expected_name=enrolled.name)
     if bridge.kind != "bridge" or bridge.master_ifindex is not None:
         raise RouteNetlinkError("The enrolled Linux bridge is absent or has an upper master")
+    if bridge.xdp_attached is not False:
+        raise RouteNetlinkError("Linux did not explicitly establish XDP detach on the enrolled bridge")
 
     data = _linkinfo(raw_bridge).get(_IFLA_INFO_DATA)
     if data is None:

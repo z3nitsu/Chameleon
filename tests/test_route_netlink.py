@@ -121,6 +121,57 @@ class SyntheticLinkTests(unittest.TestCase):
         self.reply(packet(NAME_ATTRIBUTE + tun_info))
         self.assertEqual(self.inspect(), LinkIdentity(INDEX, NAME, True, None, "tun", "tun", False))
 
+    def test_reads_explicit_xdp_state_and_all_kernel_modes(self) -> None:
+        for flags in (0, 0x8000):
+            self.reply(packet(NAME_ATTRIBUTE + attribute(43 | flags, attribute(2, b"\0"))))
+            self.assertIs(self.inspect().xdp_attached, False)
+        for mode, key in ((1, 5), (2, 6), (3, 7)):
+            programs = attribute(key, pack("=I", 17)) + attribute(4, pack("=I", 17))
+            self.reply(packet(NAME_ATTRIBUTE + attribute(43, programs + attribute(2, bytes([mode])))))
+            with self.subTest(mode=mode):
+                self.assertIs(self.inspect().xdp_attached, True)
+        multiple = attribute(5, pack("=I", 17)) + attribute(6, pack("=I", 18)) + attribute(2, b"\4")
+        self.reply(packet(NAME_ATTRIBUTE + attribute(43, multiple)))
+        self.assertIs(self.inspect().xdp_attached, True)
+
+    def test_rejects_malformed_or_ambiguous_xdp_observations(self) -> None:
+        no_attachment = attribute(2, b"\0")
+        driver = attribute(2, b"\1")
+        multiple = attribute(2, b"\4")
+        driver_id = attribute(5, pack("=I", 13))
+        software_id = attribute(6, pack("=I", 14))
+        aggregate = attribute(4, pack("=I", 13))
+        cases = {
+            "empty nest": b"",
+            "missing mode": driver_id,
+            "invalid mode": attribute(2, b"\5"),
+            "wide mode": attribute(2, b"\0\0"),
+            "mode flags": attribute(2 | 0x8000, b"\0"),
+            "duplicate mode": no_attachment + no_attachment,
+            "zero mode with aggregate": no_attachment + aggregate,
+            "zero mode with per-mode ID": no_attachment + driver_id,
+            "zero ID": driver + attribute(5, pack("=I", 0)) + aggregate,
+            "short ID": driver + attribute(5, b"\1") + aggregate,
+            "ID flags": driver + attribute(5 | 0x4000, pack("=I", 13)) + aggregate,
+            "duplicate ID": driver + driver_id + driver_id + aggregate,
+            "missing program IDs": driver,
+            "wrong mode program": driver + software_id + aggregate,
+            "wrong aggregate": driver + driver_id + attribute(4, pack("=I", 99)),
+            "multiple mode with one ID": multiple + driver_id,
+            "multiple mode with aggregate": multiple + driver_id + software_id + aggregate,
+            "unknown child": no_attachment + attribute(99, b"\0"),
+            "request-only FD": no_attachment + attribute(1, pack("=i", -1)),
+            "truncated child": no_attachment + b"\1",
+        }
+        for case, data in cases.items():
+            self.reply(packet(NAME_ATTRIBUTE + attribute(43, data)))
+            with self.subTest(case=case), self.assertRaises(RouteNetlinkError):
+                self.inspect()
+        for outer in (attribute(43 | 0x4000, no_attachment), attribute(43, no_attachment) * 2):
+            self.reply(packet(NAME_ATTRIBUTE + outer))
+            with self.assertRaises(RouteNetlinkError):
+                self.inspect()
+
     def test_rejects_non_kernel_sender_truncation_or_ancillary_data(self) -> None:
         cases = (
             {"sender": (250, 0)}, {"sender": (0, 1)}, {"flags": MSG_TRUNC},
@@ -355,6 +406,7 @@ class NativeLinuxLinkTests(unittest.TestCase):
         self.assertIsNone(result.master_ifindex)
         self.assertIsNone(result.tun_mode)
         self.assertIsNone(result.persistent)
+        self.assertIs(type(result.xdp_attached), bool)
 
     @unittest.skipUnless(sys.platform == "linux", "requires native Linux NETLINK_ROUTE")
     def test_reads_empty_master_filtered_dump_for_current_namespace_loopback(self) -> None:
