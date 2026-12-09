@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exact native QEMU launch ownership with scripted descriptors and child effects."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import signal
 import socket
 from tempfile import TemporaryDirectory
@@ -24,6 +24,7 @@ from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOper
 from chameleon.qemu_guard_identity import QemuGuardIdentity
 from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch
 from chameleon.qemu_native_launcher import NativeQemuGuest, NativeQemuLaunchPolicy, _open_direct_qemu_guest, open_native_qemu_ethernet_batch
+from chameleon.qemu_native_state import NativeQemuStateEnrollment
 from test_boot_artifacts import UID, policy as boot_policy
 from test_qemu_batch_journal import DEPLOYMENT, RUN
 from test_qemu_dns_environment import EXECUTABLE, NAMESPACE, candidate, environment
@@ -57,6 +58,10 @@ class NativeQemuLauncherTests(unittest.TestCase):
                         for guest in self.guests)
         self.journal_path = Path(self.enterContext(TemporaryDirectory())) / "batch.sqlite3"
         self.journal = QemuBatchJournal(self.journal_path, deployment_sha256=DEPLOYMENT, members=members)
+        self.enrollment = NativeQemuStateEnrollment(PurePosixPath("/var/lib/chameleon/test-state"), UID, 22, 31, 32, DEPLOYMENT, members)
+        self.lease = SimpleNamespace(journal=self.journal, recheck=Mock())
+        self.open_state = self.enterContext(patch("chameleon.qemu_native_launcher.open_native_qemu_state",
+                                                  return_value=nullcontext(self.lease)))
         self.policy = NativeQemuLaunchPolicy(EXECUTABLE.sha256, UID, "chameleon-qemu", 64 * 1024, 2, 1024)
         self.open_console = Mock(side_effect=AssertionError("Factory must not acquire a console before launch"))
         self.budget = Budget(RUN, monotonic() + 10)
@@ -64,7 +69,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
     def open_batch(self, **overrides):
         options = dict(guests=self.guests, policy=self.policy, namespace=self.namespace,
                        open_console=self.open_console, operator_authorized=True)
-        return open_native_qemu_ethernet_batch(self.journal, (self.environment,), **(options | overrides))
+        return open_native_qemu_ethernet_batch(self.enrollment, (self.environment,), **(options | overrides))
 
     def test_factory_admits_exact_aggregate_resources_without_launch_or_console_effects(self):
         with patch("chameleon.qemu_native_launcher._open_direct_qemu_guest") as launch, self.open_batch() as managed:
@@ -72,12 +77,14 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.assertIsNone(self.journal.active_run_id())
             launch.assert_not_called()
             self.open_console.assert_not_called()
+        self.open_state.assert_called_once_with(self.enrollment, recover=False, operator_authorized=True)
 
     def test_factory_rejects_authority_roster_and_aggregate_resources_before_launch(self):
         first = self.guests[0]
         for overrides in (
             dict(operator_authorized=False), dict(guests=(first,)), dict(guests=(first, first)),
             dict(policy=replace(self.policy, max_vcpus=1)), dict(policy=replace(self.policy, max_memory_mib=512)),
+            dict(policy=replace(self.policy, uid=UID + 1)), dict(recover=1),
         ):
             with self.subTest(overrides=overrides), patch("chameleon.qemu_native_launcher._open_direct_qemu_guest") as launch:
                 with self.assertRaises(ContainmentRejected), self.open_batch(**overrides):
@@ -85,6 +92,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
                 launch.assert_not_called()
                 self.assertIsNone(self.journal.active_run_id())
         self.open_console.assert_not_called()
+        self.open_state.assert_not_called()
 
     def test_stale_attachment_is_refused_before_opening_the_provider(self):
         first, second = self.guests
@@ -96,6 +104,45 @@ class NativeQemuLauncherTests(unittest.TestCase):
             provider.assert_not_called()
         self.open_console.assert_not_called()
         self.assertIsNone(self.journal.active_run_id())
+        self.open_state.assert_not_called()
+
+    def test_state_lease_outlives_provider_and_cleanup(self):
+        lifecycle = []
+
+        @contextmanager
+        def state(*_args, **_kwargs):
+            lifecycle.append("lease acquired")
+            try:
+                yield self.lease
+            finally:
+                lifecycle.append("lease released")
+
+        @contextmanager
+        def provider(*_args, **_kwargs):
+            lifecycle.append("provider opened")
+            try:
+                yield Mock()
+            finally:
+                lifecycle.append("provider closed")
+
+        self.open_state.side_effect = state
+        with patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", side_effect=provider):
+            with self.assertRaises(RunCancelled), self.open_batch():
+                lifecycle.append("operation cancelled")
+                raise RunCancelled
+        self.assertEqual(lifecycle, ["lease acquired", "provider opened", "operation cancelled",
+                                     "provider closed", "lease released"])
+
+    def test_recovery_can_settle_existing_run_but_cannot_reserve_a_fresh_one(self):
+        self.journal.reserve(RUN, NAMESPACE.boot_id)
+        with self.open_batch(recover=True) as managed:
+            managed.stop(budget=self.budget)
+            self.assertIsNone(self.journal.active_run_id())
+            with self.assertRaisesRegex(RecoveryRequired, "new run after recovery"):
+                managed.serve(self.namespace, budget=replace(self.budget, run_id="8" * 32), max_ports=2,
+                              max_frames_per_port=1, operator_authorized=True)
+        self.open_state.assert_called_once_with(self.enrollment, recover=True, operator_authorized=True)
+        self.open_console.assert_not_called()
 
     def make_channels(self):
         self.trace = []
@@ -410,6 +457,23 @@ class NativeQemuLauncherTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryRequired, "identity differs"), self.open_guest():
             self.fail("A receipt used a different proc mount than the launcher")
         self.assertIsNone(self.journal.native_guard_dispatch(self.owner).identity)
+        self.assert_unreleased_guard_reaped()
+
+    def test_lost_storage_pin_after_guard_commit_keeps_launch_pipe_closed(self):
+        self.script_native_launch()
+        failure = RecoveryRequired("scripted state directory moved after guard commit")
+        record = self.journal.record_native_guard
+
+        with patch.object(self.journal, "recheck_storage") as recheck:
+            def record_then_invalidate(*args, **kwargs):
+                record(*args, **kwargs)
+                recheck.side_effect = failure
+
+            with patch.object(self.journal, "record_native_guard", side_effect=record_then_invalidate):
+                with self.assertRaises(RecoveryRequired) as caught, self.open_guest():
+                    self.fail("A lost deployment storage pin authorized QEMU execution")
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(self.journal.native_guard_dispatch(self.owner).identity, self.guard)
         self.assert_unreleased_guard_reaped()
 
 

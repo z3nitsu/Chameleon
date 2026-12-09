@@ -4,11 +4,13 @@
 from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 import json
+from multiprocessing import get_context
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from chameleon.controller import RecoveryRequired
 from chameleon.qemu_batch_journal import BatchGeneration, BatchIntent, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
@@ -35,12 +37,27 @@ _GUARD = QemuGuardIdentity(
 _GUARD_ARGV = "3" * 64
 
 
+def _leave_dirty_sqlite_transaction(path, ready):
+    with ready, closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("PRAGMA cache_size=2")
+        db.execute("PRAGMA cache_spill=1")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE batch_enrollment SET deployment_sha256 = ?", ("9" * 64,))
+        db.execute("UPDATE batch_members SET pending = NULL WHERE pending = 'start-paused'")
+        db.execute("CREATE TABLE rollback_probe (block BLOB)")
+        db.executemany("INSERT INTO rollback_probe VALUES (?)", [(bytes(8192),)] * 40)
+        ready.send("dirty")
+        Event().wait(30)
+
+
 class QemuBatchJournalTests(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(TemporaryDirectory())) / "qemu-batch.sqlite3"
 
-    def open(self, *, members=ROSTER, digest=DEPLOYMENT, existing_only=False):
-        return QemuBatchJournal(self.path, deployment_sha256=digest, members=members, existing_only=existing_only)
+    def open(self, *, members=ROSTER, digest=DEPLOYMENT, existing_only=False, **options):
+        return QemuBatchJournal(self.path, deployment_sha256=digest, members=members, existing_only=existing_only, **options)
 
     def reserve(self, *, run_id=RUN, boot=BOOT):
         self.open().reserve(run_id, boot)
@@ -110,6 +127,123 @@ class QemuBatchJournalTests(unittest.TestCase):
         opened = self.open(existing_only=True)
         self.assertEqual(opened.active_run_id(), RUN)
         self.assertEqual(tuple(state.owner for state in opened.states(RUN)), owners)
+
+    def test_write_recovery_requires_exact_opt_in_and_an_existing_storage_verifier(self):
+        verify = Mock(return_value=None)
+        for options in (
+            {"recover_interrupted_write": True, "verify_storage": verify},
+            {"existing_only": True, "recover_interrupted_write": True},
+            {"existing_only": True, "recover_interrupted_write": True, "verify_storage": False},
+            {"existing_only": True, "recover_interrupted_write": 1, "verify_storage": verify},
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.open(**options)
+        verify.assert_not_called()
+        self.assertEqual(list(self.path.parent.iterdir()), [])
+
+        with self.assertRaises(RecoveryRequired):
+            self.open(existing_only=True, recover_interrupted_write=True, verify_storage=verify)
+        verify.assert_called()
+        self.assertEqual(list(self.path.parent.iterdir()), [])
+        self.path.touch(exist_ok=False)
+        with self.assertRaises(RecoveryRequired):
+            self.open(existing_only=True, recover_interrupted_write=True, verify_storage=verify)
+        self.assertEqual(self.path.read_bytes(), b"")
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_recovery_rechecks_storage_before_sqlite_open(self):
+        verify = Mock(side_effect=RecoveryRequired("scripted storage lease is unavailable"))
+        with patch("chameleon.qemu_batch_journal.sqlite3.connect") as connect:
+            with self.assertRaisesRegex(RecoveryRequired, "storage lease is unavailable"):
+                self.open(existing_only=True, recover_interrupted_write=True, verify_storage=verify)
+            connect.assert_not_called()
+        verify.assert_called_once_with()
+
+    def test_verified_existing_recovery_rolls_back_a_dead_childs_hot_delete_journal(self):
+        owner, *_ = self.reserve()
+        start = self.open().begin(owner, START)
+        baseline = self.path.read_bytes()
+        sidecar = self.path.with_name(self.path.name + "-journal")
+        spawn = get_context("spawn")
+        receiver, sender = spawn.Pipe(duplex=False)
+        with receiver, sender:
+            child = spawn.Process(target=_leave_dirty_sqlite_transaction, args=(self.path, sender))
+            child.start()
+            sender.close()
+            try:
+                self.assertTrue(receiver.poll(10), "The test writer did not reach its dirty transaction")
+                self.assertEqual(receiver.recv(), "dirty")
+                child.kill()
+                child.join(10)
+                self.assertFalse(child.is_alive())
+                self.assertNotIn(child.exitcode, (None, 0))
+            finally:
+                if child.is_alive():
+                    child.kill()
+                    child.join(10)
+                child.close()
+
+        dirty_main, dirty_sidecar = self.path.read_bytes(), sidecar.read_bytes()
+        self.assertNotEqual(dirty_main, baseline)
+        self.assertGreater(len(dirty_sidecar), 512)
+        with self.assertRaises(RecoveryRequired):
+            self.open(existing_only=True)
+        self.assertEqual((self.path.read_bytes(), sidecar.read_bytes()), (dirty_main, dirty_sidecar))
+
+        directory = self.path.parent.stat()
+        database = self.path.stat()
+        observations = []
+
+        def verify():
+            current_directory, current_database = self.path.parent.stat(), self.path.stat()
+            self.assertEqual((current_directory.st_dev, current_directory.st_ino), (directory.st_dev, directory.st_ino))
+            self.assertEqual((current_database.st_dev, current_database.st_ino), (database.st_dev, database.st_ino))
+            observations.append(sidecar.exists())
+
+        recovered = self.open(existing_only=True, recover_interrupted_write=True, verify_storage=verify)
+        self.assertEqual((observations[0], observations[-1]), (True, False))
+        self.assertFalse(sidecar.exists())
+        self.assertEqual(self.path.read_bytes(), baseline)
+        self.assertEqual(recovered.states(RUN)[0].pending, start)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_schema WHERE name = 'rollback_probe'").fetchone())
+
+        before_write_checks = len(observations)
+        generation = self.generation(owner, 401)
+        recovered.acknowledge(start, generation=generation)
+        self.assertGreater(len(observations), before_write_checks)
+        self.assertEqual(self.read(owner).generation, generation)
+
+    def test_lease_recheck_before_commit_rolls_back_but_postcommit_refusal_preserves_intent(self):
+        owner, *_ = self.reserve()
+        after_write = False
+        checks = 0
+        refuse_on_check = 1
+
+        def verify():
+            nonlocal checks
+            if after_write:
+                checks += 1
+                if checks == refuse_on_check:
+                    raise RecoveryRequired("scripted storage lease was revoked")
+
+        journal = self.open(existing_only=True, recover_interrupted_write=True, verify_storage=verify)
+        store = journal._store_state
+
+        def store_then_invalidate(db, state):
+            nonlocal after_write
+            store(db, state)
+            after_write = True
+
+        with patch.object(journal, "_store_state", side_effect=store_then_invalidate):
+            with self.assertRaisesRegex(RecoveryRequired, "storage lease was revoked"):
+                journal.begin(owner, START)
+            self.assertIsNone(self.read(owner).pending)
+
+            after_write, checks, refuse_on_check = False, 0, 2
+            with self.assertRaisesRegex(RecoveryRequired, "storage lease was revoked"):
+                journal.begin(owner, START)
+        self.assertEqual(self.read(owner).pending, BatchIntent(owner, START, None))
 
     def test_start_dispatch_is_one_shot_across_reopen_and_distinct_launches(self):
         first, second, _ = self.reserve()

@@ -112,8 +112,10 @@ class ManagedQemuEthernetBatch:
 
     def __init__(
         self, journal: QemuBatchJournal, provider: QemuEthernetBatchProvider,
-        environments: tuple[NetworkEnvironmentBindings, ...],
+        environments: tuple[NetworkEnvironmentBindings, ...], *, recovery_only: bool = False,
     ) -> None:
+        if type(recovery_only) is not bool:
+            raise ValueError("Managed Ethernet requires an explicit recovery mode")
         NetworkAttributor(environments)
         attachments = {}
         for environment in environments:
@@ -129,6 +131,7 @@ class ManagedQemuEthernetBatch:
             raise ContainmentRejected("Managed Ethernet environments do not match the durable guest roster")
         self._journal, self._provider = journal, provider
         self._environments, self._attachments = environments, attachments
+        self._recovery_only = recovery_only
 
     def serve(
         self, namespace: PinnedNetworkNamespace, *, budget: Budget, max_ports: int, max_frames_per_port: int,
@@ -137,6 +140,8 @@ class ManagedQemuEthernetBatch:
         """Start a fresh batch paused, admit its entire roster, then run the broker."""
         if operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace:
             raise ContainmentRejected("Managed Ethernet launch requires an authorized pinned network namespace")
+        if self._recovery_only:
+            raise RecoveryRequired("Open the enrolled native state for a new run after recovery")
         require_ethernet_service_budget(
             budget, port_count=len(self._attachments), max_ports=max_ports, max_frames_per_port=max_frames_per_port,
         )

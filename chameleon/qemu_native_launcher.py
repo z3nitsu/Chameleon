@@ -33,6 +33,7 @@ from .qemu_guard_identity import read_qemu_guard_identity
 from .qemu_executable import QemuExecutableFacts, _recheck_qemu_executable, open_qemu_launch_executable
 from .qemu_launch_inputs import open_qemu_boot_inputs
 from .qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
+from .qemu_native_state import NativeQemuStateEnrollment, open_native_qemu_state
 from .qemu_qmp_provider import QemuLaunchedGuest, open_qmp_ethernet_batch_provider
 from .qemu_runtime import _MAX_ARGV, _MAX_LABEL, _MAX_STAT, _MAX_STATUS, QemuProcessPolicy, QemuRuntimeError, _check_status, _start_ticks
 from .qemu_stream_launch import QemuStreamLaunchProfile
@@ -303,6 +304,7 @@ def _open_direct_qemu_guest(
             release_fd, authorize_fd = os.pipe2(os.O_CLOEXEC)
             reader.callback(os.close, release_fd)
             writer.callback(os.close, authorize_fd)
+            journal.recheck_storage()
             child = spawn_guarded_qemu(
                 argv, executable_fd=executable_fd, inherited=inherited, serial_limit_bytes=policy.serial_limit_bytes,
                 source_uid=policy.uid, budget=budget, release_fd=release_fd,
@@ -342,6 +344,7 @@ def _open_direct_qemu_guest(
             namespace.recheck()
             journal.record_native_guard(intent, identity=guard, argv_sha256=expected_digest)
             budget.check()
+            journal.recheck_storage()
             if os.write(authorize_fd, b"\x01") != 1:
                 raise RecoveryRequired("The owned QEMU guard did not accept its launch authorization")
         generation = _await_confined_qemu(child, pidfd, process, expected, executable, policy, namespace, budget)
@@ -357,26 +360,28 @@ def _open_direct_qemu_guest(
 
 @contextmanager
 def open_native_qemu_ethernet_batch(
-    journal: QemuBatchJournal, environments: tuple[NetworkEnvironmentBindings, ...], *,
+    enrollment: NativeQemuStateEnrollment, environments: tuple[NetworkEnvironmentBindings, ...], *,
     guests: tuple[NativeQemuGuest, ...], policy: NativeQemuLaunchPolicy, namespace: PinnedNetworkNamespace,
     open_console: Callable[[BatchOwner, Budget], AbstractContextManager[int]], operator_authorized: bool,
+    recover: bool = False,
 ) -> Iterator[ManagedQemuEthernetBatch]:
-    """Prepare the native batch provider under the caller's exclusive physical lease.
+    """Hold the enrolled native state lease through provider startup and cleanup.
 
     Console contexts supply fresh, owned serial descriptors in protected storage.
-    Opening the provider is inert. The managed service consumes each dispatch
-    claim before the provider starts that guest, and cleanup runs in this scope.
+    The managed service consumes each dispatch claim before the provider
+    starts that guest. A recovery scope opens the existing state for retirement.
     The controller process exclusively reaps its children and has no tracer.
     """
     if (
-        operator_authorized is not True or type(policy) is not NativeQemuLaunchPolicy
+        operator_authorized is not True or type(policy) is not NativeQemuLaunchPolicy or type(recover) is not bool
+        or type(enrollment) is not NativeQemuStateEnrollment or enrollment.uid != policy.uid
         or type(namespace) is not PinnedNetworkNamespace or not callable(open_console)
         or type(guests) is not tuple or not 1 <= len(guests) <= MAX_MACHINES
         or any(type(guest) is not NativeQemuGuest for guest in guests)
     ):
         raise ContainmentRejected("Native QEMU requires authorized, bounded operator enrollment")
     roster = {(guest.port.instance_id, guest.port.attachment.machine_id, guest.binding.domain_uuid): guest for guest in guests}
-    expected = {(member.instance_id, member.machine_id, member.domain_uuid) for member in journal.members}
+    expected = {(member.instance_id, member.machine_id, member.domain_uuid) for member in enrollment.members}
     if len(roster) != len(guests) or roster.keys() != expected:
         raise ContainmentRejected("Native QEMU guest enrollment does not match the durable roster")
     NetworkAttributor(environments)
@@ -390,17 +395,23 @@ def open_native_qemu_ethernet_batch(
     if sum(guest.vcpus for guest in guests) > policy.max_vcpus or sum(guest.memory_mib for guest in guests) > policy.max_memory_mib:
         raise ContainmentRejected("The native QEMU batch exceeds its enrolled aggregate CPU or memory limit")
 
-    @contextmanager
-    def launch(intent: BatchIntent, budget: Budget) -> Iterator[QemuLaunchedGuest]:
-        member = intent.owner.member
-        guest = roster[member.instance_id, member.machine_id, member.domain_uuid]
-        with open_console(intent.owner, budget) as serial_fd, _open_direct_qemu_guest(
-            intent, journal=journal, guest=guest, policy=policy, namespace=namespace, serial_fd=serial_fd, budget=budget,
-        ) as child:
-            yield child
+    with open_native_qemu_state(enrollment, recover=recover, operator_authorized=True) as lease:
+        journal = lease.journal
 
-    with open_qmp_ethernet_batch_provider(
-        journal, namespace=namespace, launch=launch, expected_version=_QEMU_VERSION, operator_authorized=True,
-        native_guard_required=True,
-    ) as provider:
-        yield ManagedQemuEthernetBatch(journal, provider, environments)
+        @contextmanager
+        def launch(intent: BatchIntent, budget: Budget) -> Iterator[QemuLaunchedGuest]:
+            if recover:
+                raise RecoveryRequired("The native recovery lease permits retirement only")
+            lease.recheck()
+            member = intent.owner.member
+            guest = roster[member.instance_id, member.machine_id, member.domain_uuid]
+            with open_console(intent.owner, budget) as serial_fd, _open_direct_qemu_guest(
+                intent, journal=journal, guest=guest, policy=policy, namespace=namespace, serial_fd=serial_fd, budget=budget,
+            ) as child:
+                yield child
+
+        with open_qmp_ethernet_batch_provider(
+            journal, namespace=namespace, launch=launch, expected_version=_QEMU_VERSION, operator_authorized=True,
+            native_guard_required=True,
+        ) as provider:
+            yield ManagedQemuEthernetBatch(journal, provider, environments, recovery_only=recover)

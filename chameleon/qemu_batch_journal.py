@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Durable launch ownership and provider mutation intents for an enrolled QEMU batch."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
@@ -224,15 +224,25 @@ class QemuBatchJournal:
     The caller holds the deployment lease and supplies a protected local SQLite
     path. This journal records already checked provider observations. In
     particular, it cannot infer the outcome of an unacknowledged call. Recovery
-    must open the original enrollment with ``existing_only=True``.
+    must open the original enrollment with ``existing_only=True``. To permit
+    SQLite to roll back an interrupted write, also opt in explicitly and supply
+    a storage verifier that checks the held exclusive lease, journal identity,
+    and supported rollback storage and sidecars. It must keep any descriptors
+    for the database open throughout operations so it cannot release SQLite's
+    process-level locks by closing another descriptor for the same file.
     """
 
     def __init__(
         self, path: Path, *, deployment_sha256: str, members: tuple[BatchMember, ...], existing_only: bool = False,
+        recover_interrupted_write: bool = False, verify_storage: Callable[[], None] | None = None,
     ) -> None:
         _require_format(deployment_sha256, _SHA256, "deployment digest")
-        if type(existing_only) is not bool:
-            raise ValueError("QEMU batch journal requires an explicit Boolean recovery mode")
+        if type(existing_only) is not bool or type(recover_interrupted_write) is not bool:
+            raise ValueError("QEMU batch journal requires explicit Boolean recovery modes")
+        if verify_storage is not None and not callable(verify_storage):
+            raise ValueError("QEMU batch journal storage verifier must be callable")
+        if recover_interrupted_write and (not existing_only or verify_storage is None):
+            raise ValueError("Interrupted SQLite write recovery requires existing enrollment and a verified storage lease")
         if (
             type(members) is not tuple or not 1 <= len(members) <= MAX_MACHINES
             or any(type(member) is not BatchMember for member in members)
@@ -244,9 +254,10 @@ class QemuBatchJournal:
         self._deployment_sha256 = deployment_sha256
         self._roster = json.dumps([asdict(member) for member in self._members], sort_keys=True, separators=(",", ":")).encode()
         self._uri = Path(path).absolute().as_uri()
-        with self._database(write=not existing_only, create=not existing_only) as db:
+        self._verify_storage = verify_storage
+        with self._database(write=not existing_only, create=not existing_only, recover=recover_interrupted_write) as db:
             if existing_only:
-                return  # The read-only connection has already checked the enrollment.
+                return  # The enrollment has already been checked without application writes.
             if db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is None:
                 for statement in _SCHEMA:
                     db.execute(statement)
@@ -257,9 +268,15 @@ class QemuBatchJournal:
     def members(self) -> tuple[BatchMember, ...]:
         return self._members
 
+    def recheck_storage(self) -> None:
+        """Require the caller's storage and lease pins to remain valid."""
+        if self._verify_storage is not None and self._verify_storage() is not None:
+            raise RecoveryRequired("QEMU batch storage verifier did not complete its check")
+
     @contextmanager
-    def _database(self, *, write: bool = False, create: bool = False) -> Iterator[sqlite3.Connection]:
-        mode = "rwc" if create else "rw" if write else "ro"
+    def _database(self, *, write: bool = False, create: bool = False, recover: bool = False) -> Iterator[sqlite3.Connection]:
+        mode = "rwc" if create else "rw" if write or recover else "ro"
+        self.recheck_storage()
         try:
             with closing(sqlite3.connect(f"{self._uri}?mode={mode}", uri=True, timeout=1.0)) as db, db:
                 db.row_factory = sqlite3.Row
@@ -272,9 +289,15 @@ class QemuBatchJournal:
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 if not create:
                     self._require_enrollment(db)
+                self.recheck_storage()
                 yield db
+                if write:
+                    self.recheck_storage()
         except sqlite3.Error as exc:
             raise RecoveryRequired("Could not safely access the QEMU batch journal") from exc
+        finally:
+            # This is outside SQLite's commit/rollback and closes before returning to the caller.
+            self.recheck_storage()
 
     def _require_enrollment(self, db: sqlite3.Connection) -> None:
         records = db.execute(
