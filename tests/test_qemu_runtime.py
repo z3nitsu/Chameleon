@@ -246,6 +246,18 @@ class QemuRuntimeTests(unittest.TestCase):
             with self.subTest(line=line), self.assertRaisesRegex(runtime.QemuRuntimeError, "direct boot artifacts"):
                 self.inspect(inspector=runtime.inspect_network_smoke_zero_nic_runtime, argv=argv)
 
+    def test_network_smoke_retains_the_labelled_fdset_and_output_only_serial_profile(self):
+        argv = tuple(NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE if part == PROBE_KERNEL_COMMAND_LINE else part for part in CMDLINE)
+        add_fd = argv.index("-add-fd")
+        unchanged_fdset = tuple(arg.replace("/dev/fdset/0", "/var/lib/chameleon/network-attempt.log") for arg in argv)
+        for candidate in (
+            unchanged_fdset, unchanged_fdset[:add_fd] + unchanged_fdset[add_fd + 2:],
+            tuple(arg.replace("opaque=serial0-source", "opaque=foreign-source") for arg in argv),
+            tuple(arg.replace("append=on", "append=on,input-path=/dev/null") for arg in argv),
+        ):
+            with self.subTest(serial=candidate[add_fd:add_fd + 4]), self.assertRaises(runtime.QemuRuntimeError):
+                self.inspect(inspector=runtime.inspect_network_smoke_zero_nic_runtime, argv=candidate)
+
     def test_simulator_probe_rejects_network_devices_and_serial_input(self):
         cases = (
             (*SIMULATOR_CMDLINE, "-nic", "user"),

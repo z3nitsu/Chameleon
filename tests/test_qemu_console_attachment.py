@@ -19,8 +19,10 @@ from chameleon.qemu_executable import QemuExecutableError, QemuExecutableFacts
 from chameleon.qemu_runtime import QemuProcessPolicy
 from chameleon.simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from chameleon.simulator_paired_definition import validate_paired_simulator_definition
+from test_network_smoke_definition import BOOT as ANALYSIS_BOOT
 from test_simulator_paired_definition import BOOT_POLICY, CONSOLE, POLICY, RUN_ID, enrollment
 from test_simulator_paired_observation import ACTIVE, BINDING, INACTIVE, NAME, PAUSED_QEMU, QEMU_UID
+from test_smoke_admission import BINDING as ANALYSIS_BINDING, QEMU as ANALYSIS_QEMU
 
 
 HOST_BOOT = "11111111-1111-4111-8111-111111111111"
@@ -41,6 +43,8 @@ EXECUTABLE = QemuExecutableFacts("/usr/bin/qemu-system-x86_64", "b" * 64, 31, 21
 RUNTIME = replace(PAUSED_QEMU, link=replace(PAUSED_QEMU.link, arguments=replace(
     PAUSED_QEMU.link.arguments, argv_sha256=sha256(ARGV).hexdigest(),
 )))
+NETWORK_RUNTIME = replace(ANALYSIS_QEMU, pid=RUNTIME.pid, start_ticks=RUNTIME.start_ticks,
+                          argv_sha256=sha256(ARGV).hexdigest())
 ENDPOINT = validate_paired_simulator_definition(
     BINDING, **enrollment(), inactive_xml=INACTIVE, inactive_sha256=sha256(INACTIVE).hexdigest(),
     active_xml=ACTIVE, active_id=8,
@@ -80,6 +84,7 @@ class QemuConsoleAttachmentTests(unittest.TestCase):
         self.read = Mock(side_effect=self._read)
         self.directory = Mock(side_effect=self._open_directory)
         self.runtime = Mock(return_value=RUNTIME)
+        self.network_runtime = Mock(return_value=NETWORK_RUNTIME)
         self.executable = Mock(return_value=EXECUTABLE)
         self.recheck_executable = Mock()
         self.boot = Mock(return_value=HOST_BOOT)
@@ -96,6 +101,7 @@ class QemuConsoleAttachmentTests(unittest.TestCase):
             patch.object(attachment, "_require_caller_pid_namespace", self.namespace),
             patch.object(attachment, "read_host_boot_id", self.boot),
             patch.object(attachment, "inspect_paired_simulator_qemu_runtime", self.runtime),
+            patch.object(attachment, "inspect_network_smoke_zero_nic_runtime", self.network_runtime),
             patch.object(attachment, "inspect_qemu_executable", self.executable),
             patch.object(attachment, "_recheck_qemu_executable", self.recheck_executable),
             patch.object(attachment, "_linux_flags", return_value=(0x10000, 0)),
@@ -142,6 +148,49 @@ class QemuConsoleAttachmentTests(unittest.TestCase):
             "topology": self.topology, "qemu_sha256": EXECUTABLE.sha256, "output": OUTPUT,
             "directory": DIRECTORY, "budget": self.budget, "operator_authorized": True,
         } | overrides))
+
+    def observe_network(self, **overrides):
+        return attachment.inspect_network_smoke_zero_nic_direct_console(ANALYSIS_BINDING, **({
+            "domain_name": NETWORK_RUNTIME.domain_name, "active_id": NETWORK_RUNTIME.active_id,
+            "boot_policy": ANALYSIS_BOOT, "qemu_policy": QemuProcessPolicy(NETWORK_RUNTIME.uid),
+            "host_boot_id": HOST_BOOT, "qemu_sha256": EXECUTABLE.sha256, "output": OUTPUT,
+            "directory": DIRECTORY, "budget": self.budget, "operator_authorized": True,
+        } | overrides))
+
+    def test_network_smoke_uses_the_zero_nic_runtime_and_run_console_only(self):
+        result = self.observe_network()
+        self.assertEqual(result, attachment.NetworkSmokeDirectConsoleAttachment(
+            RUN_ID, HOST_BOOT, ANALYSIS_BINDING.sha256, NETWORK_RUNTIME, EXECUTABLE, DIRECTORY, OUTPUT,
+            (40, 41), WRITER_MOUNT,
+        ))
+        self.assertEqual(self.network_runtime.call_args_list, [call(
+            ANALYSIS_BINDING, domain_name=NETWORK_RUNTIME.domain_name, active_id=NETWORK_RUNTIME.active_id,
+            kernel_path=ANALYSIS_BOOT.kernel.path, initrd_path=ANALYSIS_BOOT.initrd.path,
+            policy=QemuProcessPolicy(NETWORK_RUNTIME.uid),
+        )] * 2)
+        self.assertEqual(self.path_stat.call_args_list, [call(f"network-{RUN_ID}.log", CONSOLE_PARENT)] * 2)
+        self.runtime.assert_not_called()
+        self.syscall.assert_called_once()
+
+    def test_network_smoke_refuses_unknown_scope_or_host_boot_before_inspecting_qemu(self):
+        for overrides in (
+            {"operator_authorized": False}, {"host_boot_id": "unbound"}, {"host_boot_id": OTHER_BOOT},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(attachment.DirectConsoleAttachmentError):
+                self.observe_network(**overrides)
+        self.network_runtime.assert_not_called()
+        self.directory.assert_not_called()
+
+    def test_network_smoke_rechecks_invocation_and_second_runtime_sample(self):
+        self.argv = ARGV + b"foreign\0"
+        with self.assertRaisesRegex(attachment.DirectConsoleAttachmentError, "generation changed"):
+            self.observe_network()
+        self.syscall.assert_not_called()
+        self.argv = ARGV
+        self.network_runtime.side_effect = (NETWORK_RUNTIME, replace(NETWORK_RUNTIME, start_ticks=NETWORK_RUNTIME.start_ticks + 1))
+        with self.assertRaisesRegex(attachment.DirectConsoleAttachmentError, "runtime changed"):
+            self.observe_network()
+        self.runtime.assert_not_called()
 
     def test_attributes_exactly_two_same_inode_append_aliases_and_brackets_the_provider(self):
         result = self.observe()

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read the direct-file serial attachment of one enrolled paired simulator."""
+"""Read direct-file serial attachments for enrolled QEMU profiles."""
 
 from __future__ import annotations
 
 import ctypes
 import os
 import re
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
@@ -23,13 +24,18 @@ from .console_capture import (
 from .controller import Budget
 from .host_link_identity import _open_directory, _read_entry, _require_procfs, read_host_boot_id
 from .link_topology import LinkTopologyPolicy
+from .network_smoke_definition import network_smoke_console_path
 from .qemu_executable import QemuExecutableFacts, _recheck_qemu_executable, inspect_qemu_executable
-from .qemu_runtime import QemuProcessPolicy, _MAX_ARGV, _MAX_NUMBER, _MAX_STAT, _start_ticks
+from .qemu_runtime import (
+    QemuProcessPolicy, QemuRuntimeFacts, _MAX_ARGV, _MAX_NUMBER, _MAX_STAT, _start_ticks,
+    inspect_network_smoke_zero_nic_runtime,
+)
 from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from .simulator_link import LinkEndpointProjection
 from .simulator_probe_definition import simulator_probe_console_path
+from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES
 from .tap_descriptor import _KCMP_FILE, _SYS_KCMP, _native_abi
-from .virtualization import LabBinding, PreflightError
+from .virtualization import LabBinding, PreflightError, _UUID
 
 
 _MAX_FDS = 128
@@ -44,17 +50,17 @@ _WRITER_FLAGS = 0o2106001
 
 
 class DirectConsoleAttachmentError(PreflightError):
-    """The paired QEMU process cannot be associated with the enrolled direct console."""
+    """The QEMU process cannot be associated with its enrolled direct console."""
 
 
 @dataclass(frozen=True, slots=True)
-class DirectConsoleAttachment:
+class _DirectConsoleAttachment[RuntimeT]:
     """Two observed append slots sharing the enrolled file's open description."""
 
     run_id: str
     host_boot_id: str
     binding_sha256: str
-    runtime: ConnectedQemuRuntimeFacts
+    runtime: RuntimeT
     executable: QemuExecutableFacts
     directory: LogIdentity
     output: LogIdentity
@@ -62,8 +68,18 @@ class DirectConsoleAttachment:
     mount_id: int
 
 
+@dataclass(frozen=True, slots=True)
+class DirectConsoleAttachment(_DirectConsoleAttachment[ConnectedQemuRuntimeFacts]):
+    """Direct serial attachment for the enrolled paired simulator."""
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkSmokeDirectConsoleAttachment(_DirectConsoleAttachment[QemuRuntimeFacts]):
+    """Direct serial attachment for the enrolled zero-NIC network fixture."""
+
+
 def _writer_slots(
-    proc_fd: int, proc_fdinfo: int, console_identity: LogIdentity, owner_uid: int, budget: Budget,
+    proc_fd: int, proc_fdinfo: int, console_identity: LogIdentity, owner_uid: int, budget: Budget, *, max_bytes: int,
 ) -> tuple[tuple[int, int], int]:
     writers = {}
     seen = set()
@@ -84,13 +100,13 @@ def _writer_slots(
                 if slot < 3:
                     raise DirectConsoleAttachmentError("QEMU standard I/O aliases the enrolled serial sink")
                 _enrolled_console_state(metadata, console_identity, owner_uid)
-                if metadata.st_size > MAX_SIMULATOR_STARTUP_BYTES:
-                    raise DirectConsoleAttachmentError("The direct simulator console exceeds its startup byte limit")
+                if metadata.st_size > max_bytes:
+                    raise DirectConsoleAttachmentError("The direct console exceeds its startup byte limit")
                 raw = _read_entry(proc_fdinfo, entry.name, _MAX_FDINFO)
                 record = _FDINFO.fullmatch(raw)
                 if (
                     record is None or int(record[2], 8) != _WRITER_FLAGS or int(record[4]) != console_identity.inode
-                    or int(record[1]) > MAX_SIMULATOR_STARTUP_BYTES
+                    or int(record[1]) > max_bytes
                 ):
                     raise DirectConsoleAttachmentError("A direct console descriptor is outside the write-only append profile")
                 _enrolled_console_state(os.stat(entry.name, dir_fd=proc_fd), console_identity, owner_uid)
@@ -113,12 +129,20 @@ def _check_same_writer(pid: int, slots: tuple[int, int]) -> None:
         raise DirectConsoleAttachmentError("Linux did not establish a shared QEMU console open file description")
 
 
-def _require_generation(process: int, observed: ConnectedQemuRuntimeFacts) -> None:
+def _require_generation(process: int, *, pid: int, start_ticks: int, argv_sha256: str) -> None:
     if (
-        _start_ticks(_read_entry(process, "stat", _MAX_STAT), observed.pid) != observed.start_ticks
-        or sha256(_read_entry(process, "cmdline", _MAX_ARGV)).hexdigest() != observed.link.arguments.argv_sha256
+        _start_ticks(_read_entry(process, "stat", _MAX_STAT), pid) != start_ticks
+        or sha256(_read_entry(process, "cmdline", _MAX_ARGV)).hexdigest() != argv_sha256
     ):
         raise DirectConsoleAttachmentError("The enrolled QEMU generation changed during console observation")
+
+
+def _require_scope(budget: Budget, operator_authorized: bool) -> None:
+    if operator_authorized is not True or not _native_abi():
+        raise DirectConsoleAttachmentError("Direct console attribution requires authorized native x86-64 Linux")
+    if type(budget) is not Budget or not isfinite(budget.deadline):
+        raise DirectConsoleAttachmentError("Direct console attribution requires a finite stage deadline")
+    budget.check()
 
 
 def inspect_paired_direct_console(
@@ -135,11 +159,7 @@ def inspect_paired_direct_console(
     rebinding throughout the sample. This read-only check supplies no
     execution authority.
     """
-    if operator_authorized is not True or not _native_abi():
-        raise DirectConsoleAttachmentError("Direct console attribution requires authorized native x86-64 Linux")
-    if type(budget) is not Budget or not isfinite(budget.deadline):
-        raise DirectConsoleAttachmentError("Direct console attribution requires a finite stage deadline")
-    budget.check()
+    _require_scope(budget, operator_authorized)
     if type(topology) is not LinkTopologyPolicy or type(binding) is not LabBinding or type(endpoint) is not LinkEndpointProjection:
         raise DirectConsoleAttachmentError("Direct console attribution requires an enrolled simulator")
     simulator = topology.link.simulator
@@ -149,22 +169,66 @@ def inspect_paired_direct_console(
         or endpoint.pci_address != (0, simulator.pci_bus, 0, 0)
     ):
         raise DirectConsoleAttachmentError("The direct console endpoint differs from the enrolled simulator role")
-    path = Path(simulator_probe_console_path(boot_policy, budget.run_id))
-    owner = boot_policy.directory_owner_uid
+
+    def observe_runtime() -> ConnectedQemuRuntimeFacts:
+        return inspect_paired_simulator_qemu_runtime(
+            endpoint, binding, domain_name=domain_name, kernel_path=boot_policy.kernel.path,
+            initrd_path=boot_policy.initrd.path, policy=qemu_policy,
+        )
+
     host_boot = topology.namespace.boot_id
+    runtime, executable, slots, mount = _inspect_direct_console(
+        Path(simulator_probe_console_path(boot_policy, budget.run_id)), host_boot, boot_policy.directory_owner_uid,
+        qemu_sha256, output, directory, budget, observe_runtime, max_bytes=MAX_SIMULATOR_STARTUP_BYTES,
+    )
+    return DirectConsoleAttachment(budget.run_id, host_boot, binding.sha256, runtime, executable, directory, output, slots, mount)
+
+
+def inspect_network_smoke_zero_nic_direct_console(
+    binding: LabBinding, *, domain_name: str, active_id: int, boot_policy: BootArtifactsPolicy,
+    qemu_policy: QemuProcessPolicy, host_boot_id: str, qemu_sha256: str, output: LogIdentity, directory: LogIdentity,
+    budget: Budget, operator_authorized: bool,
+) -> NetworkSmokeDirectConsoleAttachment:
+    """Observe the fixed analysis fixture's direct append file under the lab lease.
+
+    The caller brackets the observed domain and its XML, verifies the dedicated
+    direct-file provider and loaded code, enforces independent writer limits,
+    and excludes concurrent file writers, monitor changes and QEMU re-exec.
+    Libvirt 12 passes the serial file through a labelled fdset. This observer
+    compares the live append slots for the enrolled inode.
+    """
+    _require_scope(budget, operator_authorized)
+    if type(binding) is not LabBinding or type(boot_policy) is not BootArtifactsPolicy:
+        raise DirectConsoleAttachmentError("Network smoke direct console attribution requires the enrolled zero-NIC lab")
+    if type(host_boot_id) is not str or not _UUID.fullmatch(host_boot_id) or not int(host_boot_id.replace("-", ""), 16):
+        raise DirectConsoleAttachmentError("Network smoke direct console attribution requires an enrolled host boot UUID")
+
+    def observe_runtime() -> QemuRuntimeFacts:
+        return inspect_network_smoke_zero_nic_runtime(
+            binding, domain_name=domain_name, active_id=active_id, kernel_path=boot_policy.kernel.path,
+            initrd_path=boot_policy.initrd.path, policy=qemu_policy,
+        )
+
+    runtime, executable, slots, mount = _inspect_direct_console(
+        Path(network_smoke_console_path(boot_policy, budget.run_id)), host_boot_id, boot_policy.directory_owner_uid,
+        qemu_sha256, output, directory, budget, observe_runtime, max_bytes=MAX_SMOKE_CONSOLE_BYTES,
+    )
+    return NetworkSmokeDirectConsoleAttachment(
+        budget.run_id, host_boot_id, binding.sha256, runtime, executable, directory, output, slots, mount,
+    )
+
+
+def _inspect_direct_console[RuntimeT: (ConnectedQemuRuntimeFacts, QemuRuntimeFacts)](
+    path: Path, host_boot: str, owner: int, qemu_sha256: str, output: LogIdentity, directory: LogIdentity,
+    budget: Budget, observe_runtime: Callable[[], RuntimeT], *, max_bytes: int,
+) -> tuple[RuntimeT, QemuExecutableFacts, tuple[int, int], int]:
     try:
         if read_host_boot_id() != host_boot:
             raise DirectConsoleAttachmentError("The current host boot differs from direct console enrollment")
         canonical_path = _enrolled_console_path(path, expected_identity=output, directory_identity=directory, owner_uid=owner)
-
-        def observe_runtime() -> ConnectedQemuRuntimeFacts:
-            budget.check()
-            return inspect_paired_simulator_qemu_runtime(
-                endpoint, binding, domain_name=domain_name, kernel_path=boot_policy.kernel.path,
-                initrd_path=boot_policy.initrd.path, policy=qemu_policy,
-            )
-
+        budget.check()
         first = observe_runtime()
+        argv_sha256 = first.argv_sha256 if isinstance(first, QemuRuntimeFacts) else first.link.arguments.argv_sha256
         with ExitStack() as stack:
             flags, _ = _linux_flags()
             chain = _console_directory(canonical_path, directory, owner, flags, stack)
@@ -175,28 +239,29 @@ def inspect_paired_direct_console(
             process = _open_directory(stack, str(first.pid), parent=proc)
             proc_fd = _open_directory(stack, "fd", parent=process)
             proc_fdinfo = _open_directory(stack, "fdinfo", parent=process)
-            _require_generation(process, first)
+            _require_generation(process, pid=first.pid, start_ticks=first.start_ticks, argv_sha256=argv_sha256)
             executable = inspect_qemu_executable(process, qemu_sha256, budget)
             _enrolled_console_state(_entry_stat(path.name, console_parent), output, owner)
             _check_rollovers(path.name, console_parent)
-            slots, mount = _writer_slots(proc_fd, proc_fdinfo, output, owner, budget)
-            _require_generation(process, first)
+            slots, mount = _writer_slots(proc_fd, proc_fdinfo, output, owner, budget, max_bytes=max_bytes)
+            _require_generation(process, pid=first.pid, start_ticks=first.start_ticks, argv_sha256=argv_sha256)
             budget.check()
             _check_same_writer(first.pid, slots)
-            if _writer_slots(proc_fd, proc_fdinfo, output, owner, budget) != (slots, mount):
+            if _writer_slots(proc_fd, proc_fdinfo, output, owner, budget, max_bytes=max_bytes) != (slots, mount):
                 raise DirectConsoleAttachmentError("QEMU direct console descriptors changed during inspection")
             _enrolled_console_state(_entry_stat(path.name, console_parent), output, owner)
             _check_rollovers(path.name, console_parent)
             _check_chain(chain)
+            budget.check()
             if observe_runtime() != first:
                 raise DirectConsoleAttachmentError("The enrolled QEMU runtime changed across direct console observations")
-            _require_generation(process, first)
+            _require_generation(process, pid=first.pid, start_ticks=first.start_ticks, argv_sha256=argv_sha256)
             _recheck_qemu_executable(process, executable, budget)
             if read_host_boot_id() != host_boot:
                 raise DirectConsoleAttachmentError("The host boot changed across direct console observations")
             budget.check()
-        return DirectConsoleAttachment(budget.run_id, host_boot, binding.sha256, first, executable, directory, output, slots, mount)
+        return first, executable, slots, mount
     except TimeoutError:
         raise
     except (OSError, AttributeError, ConsoleCaptureError) as exc:
-        raise DirectConsoleAttachmentError("The paired QEMU direct console could not be safely verified") from exc
+        raise DirectConsoleAttachmentError("The QEMU direct console could not be safely verified") from exc
