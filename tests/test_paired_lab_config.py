@@ -48,7 +48,7 @@ class PairedLabConfigTests(unittest.TestCase):
         roles = {}
         for name, role in (("analysis", a), ("simulator", s)):
             self._write(f"{name}.xml", role.baseline_xml)
-            self._json(f"{name}-image.json", asdict(role.image))
+            self._json(f"{name}-image.json", asdict(role.image) if name == "analysis" else role.image.to_dict())
             roles[name] = {
                 "lab_id": role.lab_id, "binding": asdict(role.binding), "storage": asdict(role.storage),
                 "baseline_xml": f"{self.prefix}/{name}.xml", "boot": asdict(role.boot), "qemu_uid": role.qemu.uid,
@@ -92,6 +92,9 @@ class PairedLabConfigTests(unittest.TestCase):
         self.assertEqual(loaded.sha256, self.lab.sha256)
         self.assertEqual(loaded.provenance, self.lab.provenance)
         self.assertEqual(loaded.enrollment, self.lab.enrollment)
+        self.assertEqual(loaded.simulator.sha256, "c7b4e660e8a3938c2aa8dfe0a8722907a08c48ebf6f7f6cb1a2f9741cf4939c9")
+        self.assertEqual(loaded.sha256, "0d5482903d9375f9772a9ef6bc318a6b781130b9ed737c0795ea0e406639c306")
+        self.assertEqual(loaded.enrollment.sha256, "2c7698ae05f248f0f66d2c5ec3bb034530b36efcd0de7578cf092ba082b64ee5")
         self.assertCountEqual([Path(location).name for location, _, _ in self.reads], [
             "pair.json", "analysis.xml", "simulator.xml", "analysis-image.json", "simulator-image.json", "simulator-boot.json",
         ])
@@ -99,6 +102,25 @@ class PairedLabConfigTests(unittest.TestCase):
         self.assertEqual({item.name for item in self.root.iterdir()}, {
             "pair.json", "analysis.xml", "simulator.xml", "analysis-image.json", "simulator-image.json", "simulator-boot.json",
         })
+
+    def test_simulator_archive_member_digest_binds_only_the_simulator_role_and_pair(self):
+        receipt = self.lab.simulator.image.to_dict()
+        del receipt["netem_module_sha256"]
+        digest = "6" * 64
+        key = "common_archive_members_v1_sha256"
+        self._json("simulator-image.json", receipt | {key: digest})
+        loaded = self._load()
+        self.assertEqual(loaded.simulator.image, replace(self.lab.simulator.image, common_archive_members_v1_sha256=digest))
+        self.assertEqual(loaded.analysis.sha256, self.lab.analysis.sha256)
+        self.assertNotEqual(loaded.simulator.sha256, self.lab.simulator.sha256)
+        self.assertNotEqual(loaded.sha256, self.lab.sha256)
+        self.assertNotEqual(loaded.enrollment.sha256, self.lab.enrollment.sha256)
+        self.assertEqual(loaded.provenance.to_dict()["simulator_image"][key], digest)
+
+        for invalid in (None, True, "f" * 63, "F" * 64):
+            with self.subTest(invalid=invalid), self.assertRaises(ConfigurationError):
+                self._json("simulator-image.json", receipt | {key: invalid})
+                self._load()
 
     def test_version_two_binds_independent_evidence_storage_without_opening_it(self):
         volume = {

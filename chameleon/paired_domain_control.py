@@ -89,10 +89,11 @@ class _PairedDomainLab(_DirectBootLab[PairedDirectLogPolicy]):
     @property
     def sha256(self) -> str:
         """Identity for the distinct durable mutation journal of this role."""
+        image = self.image.to_dict() if isinstance(self.image, SimulatorImageReceipt) else asdict(self.image)
         return sha256(canonical_json({
             "profile": "paired-domain-control-v1", "role": self.role.value, **self._policy_document(),
             "deployment_sha256": self.deployment_sha256, "topology": asdict(self.topology),
-            "peer_boot": asdict(self.peer_boot), "image": asdict(self.image), "peer_enrollment_sha256": self.peer_enrollment.sha256,
+            "peer_boot": asdict(self.peer_boot), "image": image, "peer_enrollment_sha256": self.peer_enrollment.sha256,
         })).hexdigest()
 
 

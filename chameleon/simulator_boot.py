@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 
 from .boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
@@ -44,6 +44,7 @@ class SimulatorImageReceipt:
     archive_bytes: int
     peer_enrollment_sha256: str | None = None
     netem_module_sha256: str | None = None
+    common_archive_members_v1_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not all(map(_valid_digest, (
@@ -57,12 +58,21 @@ class SimulatorImageReceipt:
             self.peer_enrollment_sha256 is None or not _valid_digest(self.netem_module_sha256)
         ):
             raise SimulatorBootError("Simulator image receipt requires paired enrollment for its netem module digest")
+        if self.common_archive_members_v1_sha256 is not None and not _valid_digest(self.common_archive_members_v1_sha256):
+            raise SimulatorBootError("Simulator image receipt has an invalid common archive member digest")
         if (
             type(self.runtime_files) is not int or self.runtime_files < 1
             or type(self.runtime_bytes) is not int or self.runtime_bytes < 1
             or type(self.archive_bytes) is not int or not 0 < self.archive_bytes < MAX_BOOT_ARTIFACT_BYTES
         ):
             raise SimulatorBootError("Simulator image receipt has invalid file counts or byte extents")
+
+    def to_dict(self) -> dict[str, object]:
+        """Preserve legacy receipt bytes when the builder commitment is absent."""
+        data = asdict(self)
+        if self.common_archive_members_v1_sha256 is None:
+            del data["common_archive_members_v1_sha256"]
+        return data
 
 
 @dataclass(frozen=True, slots=True)

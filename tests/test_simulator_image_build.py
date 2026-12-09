@@ -11,10 +11,13 @@ from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 from chameleon.simulator_boot import enroll_simulator_boot
+from chameleon.simulator_peer_enrollment import enroll_simulator_peer
 from chameleon.simulator_supervisor import SimulatorProviderPins
 from chameleon.worlds import load_world
 from test_blackout_probe_build import archive_entries, synthetic_elf
 from test_blackout_smoke_build import CTYPES, ENCODINGS, LIBC, LOADER, PYTHON, runtime_elf, sha256
+from test_netem_module import module, signed
+from test_simulator_link import POLICY
 from tools import build_simulator_image as image
 
 
@@ -22,10 +25,22 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 EXAMPLES = REPOSITORY / "examples"
 INIT = REPOSITORY / "fixtures" / "simulator_guest_init.sh"
 ENROLLMENT = "etc/chameleon/simulator-boot.v1.json"
+PEER = "etc/chameleon/simulator-peer.v1.json"
+NETEM = "etc/chameleon/sch_netem.ko"
 PROJECT = "usr/lib/python3.14/chameleon/"
 COREDNS = "usr/bin/coredns"
 NGINX = "usr/sbin/nginx"
 INTERPRETER = b"/" + LOADER.encode("ascii") + b"\0"
+
+
+def common_archive_digest(entries: dict[str, tuple[tuple[int, ...], bytes]]) -> str:
+    """Derive the canonical inventory from the independently decoded archive."""
+    members = [
+        {"name": name, "mode": fields[1], "size_bytes": len(data), "sha256": sha256(data)}
+        for name, (fields, data) in entries.items()
+        if name != "TRAILER!!!" and not (stat.S_ISREG(fields[1]) and name in (ENROLLMENT, PEER, NETEM))
+    ]
+    return sha256(json.dumps({"version": 1, "members": members}, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
 
 def guest_modules() -> set[str]:
@@ -90,11 +105,13 @@ class SimulatorImageBuildTests(unittest.TestCase):
         self.manifest_path.write_bytes(raw)
         return sha256(raw)
 
-    def build(self, *, busybox_digest=None, manifest_digest=None, output=None):
+    def build(self, *, busybox_digest=None, manifest_digest=None, output=None, peer_enrollment=None,
+              netem_module=None, netem_module_sha256=None):
         return image.build_simulator_image(
             self.busybox, sha256(self.busybox_bytes) if busybox_digest is None else busybox_digest,
             self.runtime, self.manifest_path, self.write_manifest() if manifest_digest is None else manifest_digest,
             self.enrollment_path, self.output if output is None else output,
+            peer_enrollment=peer_enrollment, netem_module=netem_module, netem_module_sha256=netem_module_sha256,
         )
 
     def test_exact_sorted_archive_members_root_ownership_and_receipt(self):
@@ -134,6 +151,69 @@ class SimulatorImageBuildTests(unittest.TestCase):
         self.assertEqual(receipt.archive_bytes, len(archive))
         self.assertEqual(receipt.enrollment_sha256, self.enrollment.sha256)
         self.assertEqual(receipt.runtime_manifest_sha256, sha256(self.manifest_path.read_bytes()))
+        self.assertEqual(receipt.common_archive_members_v1_sha256, common_archive_digest(entries))
+
+    def test_paired_world_changes_preserve_the_common_members_including_with_optional_netem(self):
+        for name in ("usr/sbin/ip", "usr/sbin/tc"):
+            self.runtime_files[name] = runtime_elf(INTERPRETER) + name.encode("ascii")
+            self.stage(name, self.runtime_files[name])
+
+        peer_path = self.root / "peer.json"
+        module_path = self.root / "reviewed-netem.ko"
+        module_bytes = signed(module())
+        module_path.write_bytes(module_bytes)
+        receipts = {}
+        for world in ("ghost-internet", "broken-internet", "slow-internet"):
+            with self.subTest(world=world):
+                boot = self.write_enrollment(world)
+                peer = enroll_simulator_peer(boot, POLICY)
+                peer_path.write_bytes(peer.canonical_json)
+                output = self.root / f"{world}.cpio.gz"
+                shaped = world == "slow-internet"
+                receipt = receipts[world] = self.build(
+                    output=output, peer_enrollment=peer_path,
+                    netem_module=module_path if shaped else None,
+                    netem_module_sha256=sha256(module_bytes) if shaped else None,
+                )
+                entries = archive_entries(gzip.decompress(output.read_bytes()))
+                self.assertEqual(entries[ENROLLMENT][1], boot.canonical_json)
+                self.assertEqual(entries[PEER][1], peer.canonical_json)
+                self.assertEqual(NETEM in entries, shaped)
+                if shaped:
+                    fields, data = entries[NETEM]
+                    self.assertEqual((fields[1], data), (stat.S_IFREG | 0o444, module_bytes))
+                self.assertEqual(receipt.common_archive_members_v1_sha256, common_archive_digest(entries))
+
+        self.assertEqual(len({receipt.common_archive_members_v1_sha256 for receipt in receipts.values()}), 1)
+        self.assertEqual(len({receipt.archive_sha256 for receipt in receipts.values()}), 3)
+        self.assertEqual(len({receipt.enrollment_sha256 for receipt in receipts.values()}), 3)
+        self.assertEqual(len({receipt.peer_enrollment_sha256 for receipt in receipts.values()}), 3)
+
+        # The final enrollment is Slow. Its compressed image still identifies the optional module.
+        no_module = self.build(peer_enrollment=peer_path)
+        with_module = receipts["slow-internet"]
+        self.assertIsNone(no_module.netem_module_sha256)
+        self.assertEqual(with_module.netem_module_sha256, sha256(module_bytes))
+        self.assertEqual(no_module.enrollment_sha256, with_module.enrollment_sha256)
+        self.assertEqual(no_module.peer_enrollment_sha256, with_module.peer_enrollment_sha256)
+        self.assertNotEqual(no_module.archive_sha256, with_module.archive_sha256)
+        self.assertEqual(no_module.common_archive_members_v1_sha256, with_module.common_archive_members_v1_sha256)
+
+    def test_reenrolled_provider_with_same_length_changes_common_member_digest(self):
+        receipts = []
+        for revision in ("provider A", "provider B"):
+            self.runtime_files[NGINX] = runtime_elf(INTERPRETER) + revision.encode("ascii")
+            self.stage(NGINX, self.runtime_files[NGINX])
+            self.write_enrollment()
+            output = self.root / f"provider-{revision[-1]}.cpio.gz"
+            receipt = self.build(output=output)
+            entries = archive_entries(gzip.decompress(output.read_bytes()))
+            self.assertEqual(entries[NGINX][1], self.runtime_files[NGINX])
+            self.assertEqual(receipt.common_archive_members_v1_sha256, common_archive_digest(entries))
+            receipts.append(receipt)
+        first, second = receipts
+        self.assertEqual(first.runtime_bytes, second.runtime_bytes)
+        self.assertNotEqual(first.common_archive_members_v1_sha256, second.common_archive_members_v1_sha256)
 
     def test_archive_bytes_ignore_file_mtimes_manifest_order_and_output_name(self):
         first = self.build()

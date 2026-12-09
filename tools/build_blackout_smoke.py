@@ -11,7 +11,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
@@ -276,25 +276,38 @@ def _collect_runtime(
     return files, directories, total
 
 
-def _archive(
+type _ArchiveEntry = tuple[str, int, bytes]
+
+
+def _archive_entries(
     files: dict[str, bytes], directories: set[str], *, runtime_executables: frozenset[str] = _EXECUTABLES,
     read_only: frozenset[str] = frozenset(),
-) -> bytes:
-    archive = bytearray()
+) -> Iterator[_ArchiveEntry]:
     executable_modes = {"bin/busybox", "init"} | runtime_executables
     file_modes = dict.fromkeys(read_only, 0o444) | dict.fromkeys(executable_modes, 0o755)
-    entries = [(name, stat.S_IFDIR | (0o1777 if name == "tmp" else 0o755), b"") for name in sorted(directories)]
-    entries.extend(
-        (name, stat.S_IFREG | file_modes.get(name, 0o644), data)
-        for name, data in sorted(files.items())
-    )
-    entries.append(("TRAILER!!!", 0, b""))
+    for name in sorted(directories):
+        yield name, stat.S_IFDIR | (0o1777 if name == "tmp" else 0o755), b""
+    for name, data in sorted(files.items()):
+        yield name, stat.S_IFREG | file_modes.get(name, 0o644), data
+    yield "TRAILER!!!", 0, b""
+
+
+def _encode_archive(entries: Iterable[_ArchiveEntry]) -> bytes:
+    archive = bytearray()
     for inode, (name, mode, data) in enumerate(entries, start=1):
         probe._append_entry(archive, inode, name, mode, data)
     output = io.BytesIO()
     with gzip.GzipFile(fileobj=output, filename="", mode="wb", mtime=0, compresslevel=9) as compressed:
         compressed.write(archive)
     return output.getvalue()
+
+
+def _archive(
+    files: dict[str, bytes], directories: set[str], *, runtime_executables: frozenset[str] = _EXECUTABLES,
+    read_only: frozenset[str] = frozenset(),
+) -> bytes:
+    entries = _archive_entries(files, directories, runtime_executables=runtime_executables, read_only=read_only)
+    return _encode_archive(entries)
 
 
 def build_blackout_smoke(

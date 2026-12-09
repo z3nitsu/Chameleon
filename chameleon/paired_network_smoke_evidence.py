@@ -126,7 +126,7 @@ class PairedNetworkSmokeProvenance:
             "simulator": asdict(self.simulator),
             "analysis_image": asdict(self.analysis_image),
             "analysis_peer": decode_json_object(self.analysis_peer.canonical_json),
-            "simulator_image": asdict(self.simulator_image),
+            "simulator_image": self.simulator_image.to_dict(),
             "simulator_boot": decode_json_object(self.simulator_boot.canonical_json),
             "simulator_peer": decode_json_object(self.simulator_peer.canonical_json),
         }

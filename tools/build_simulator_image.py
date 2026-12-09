@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import asdict
+import stat
 from pathlib import Path, PurePosixPath
 
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from chameleon.config import decode_json_object
+from chameleon.evidence_manifest import canonical_json
 from chameleon.netem_module import MAX_NETEM_MODULE_BYTES, validate_netem_module
 from chameleon.simulation import compile_simulation
 from chameleon.simulator_boot import MAX_SIMULATOR_BOOT_BYTES, SimulatorImageReceipt, decode_simulator_boot
@@ -28,6 +29,7 @@ _PACKAGE = _STDLIB / "chameleon"
 _BOOT_FILE = "etc/chameleon/simulator-boot.v1.json"
 _PEER_FILE = "etc/chameleon/simulator-peer.v1.json"
 _NETEM_FILE = "etc/chameleon/sch_netem.ko"
+_WORLD_MEMBERS = frozenset({_BOOT_FILE, _PEER_FILE, _NETEM_FILE})
 _PROGRAMS = frozenset({"usr/bin/python3.14", "lib64/ld-linux-x86-64.so.2"})
 _NETWORK_PROGRAMS = frozenset({"usr/sbin/ip", "usr/sbin/tc"})
 _REQUIRED = _PROGRAMS | {"usr/lib/python3.14/encodings/__init__.py"}
@@ -72,6 +74,16 @@ def _runtime_files(data: bytes, provider_pins: dict[str, str], network_programs:
     if len({path.casefold() for path in files}) != len(files):
         raise SimulatorImageBuildError("The simulator runtime manifest contains a case-folding path collision")
     return files
+
+
+def _common_archive_members_digest(entries: tuple[runtime._ArchiveEntry, ...]) -> str:
+    """Commit to the emitted archive members outside the three world-specific file slots."""
+    members = [
+        {"name": name, "mode": mode, "size_bytes": len(data), "sha256": runtime._sha256(data)}
+        for name, mode, data in entries
+        if name != "TRAILER!!!" and not (stat.S_ISREG(mode) and name in _WORLD_MEMBERS)
+    ]
+    return runtime._sha256(canonical_json({"version": 1, "members": members}))
 
 
 def build_simulator_image(
@@ -139,17 +151,20 @@ def build_simulator_image(
             files[_NETEM_FILE] = module_raw
         directories.update({"dev", "proc", "sys", "run", "run/chameleon"})
         directories.update(str(parent) for file in files for parent in PurePosixPath(file).parents if parent.parts)
-        image = runtime._archive(
+        entries = tuple(runtime._archive_entries(
             files, directories, runtime_executables=frozenset(executables),
-            read_only=frozenset({_BOOT_FILE, _PEER_FILE, _NETEM_FILE}),
-        )
+            read_only=_WORLD_MEMBERS,
+        ))
+        image = runtime._encode_archive(entries)
         if len(image) >= MAX_BOOT_ARTIFACT_BYTES:
             raise SimulatorImageBuildError("The compressed simulator image exceeds the boot artifact byte limit")
-        probe._write_new(output, image)
-        return SimulatorImageReceipt(
+        receipt = SimulatorImageReceipt(
             busybox_sha256, runtime_manifest_sha256, enrollment.sha256, runtime._sha256(init),
             len(expected), total, runtime._sha256(image), len(image), peer_sha256, netem_module_sha256,
+            common_archive_members_v1_sha256=_common_archive_members_digest(entries),
         )
+        probe._write_new(output, image)
+        return receipt
     except SimulatorImageBuildError:
         raise
     except (ValueError, OSError) as exc:
@@ -173,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
         receipt = build_simulator_image(**vars(args))
     except SimulatorImageBuildError as exc:
         parser.exit(1, f"{exc}\n")
-    print(json.dumps({key: value for key, value in asdict(receipt).items() if value is not None}, sort_keys=True))
+    print(json.dumps({key: value for key, value in receipt.to_dict().items() if value is not None}, sort_keys=True))
     return 0
 
 

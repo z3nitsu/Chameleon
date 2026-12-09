@@ -111,9 +111,14 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         record = self.terminal()
         self.assertIsNone(reopened.publish_terminal(record, Budget(RUN, monotonic() + 5)))
         bundle = EvidenceBundle.open(self.root, RUN)
+        provenance_bytes = _read_artifact(bundle, PAIRED_ENROLLMENT_ARTIFACT)
+        self.assertEqual(sha256(provenance_bytes).hexdigest(), "b168e3e232217a1ecd195fa20157c9c3fb2a0b3eecf1eaa75ebcb85f2717e2fb")
+        self.assertEqual(sha256((self.stage / "reservation.json").read_bytes()).hexdigest(),
+                         "513748d24511ef1870a12a355f0ccbb158c2fe21ea22ca343492e6c8bf4e52e3")
+        self.assertEqual(bundle.manifest.sha256, "e12030bfdb218976ebe555f708f3b39b29ee208903768adb4aca30500dc41b82")
         self.assertEqual(storage.read_paired_network_smoke_provenance(bundle), self.provenance)
         self.assertEqual(verify_paired_network_smoke_readiness(bundle, self.provenance), ready)
-        self.assertEqual(_read_artifact(bundle, PAIRED_ENROLLMENT_ARTIFACT), self.provenance.encoded())
+        self.assertEqual(provenance_bytes, self.provenance.encoded())
         self.assertEqual(_read_artifact(bundle, PAIRED_STARTUP_ARTIFACT), self.prefix)
         self.assertEqual(_read_artifact(bundle, "fixture-stdout"), stdout)
         dns, http, _ = map(decode_json_object, stdout.splitlines())
@@ -128,6 +133,26 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         self.assertEqual(set(item.event_type for item in bundle.manifest.coverage), {EventType.PROCESS_START, EventType.PROCESS_EXIT})
         self.assertTrue(any("Independent packet" in item for item in bundle.manifest.limitations))
         self.assertEqual(reopened.publish(record).manifest, bundle.manifest)
+
+    def test_seals_and_reopens_optional_simulator_archive_member_digest(self):
+        digest = "6" * 64
+        key = "common_archive_members_v1_sha256"
+        legacy = self.provenance.to_dict()
+        image = replace(IMAGE, common_archive_members_v1_sha256=digest)
+        updated = replace(self.provenance, simulator_image=image)
+        self.reservation["paired"] = updated
+        bundle, ready = self._seal_startup_only(self.prefix)
+        reopened = EvidenceBundle.open(self.root, RUN)
+        reopened.verify()
+        original = _read_artifact(reopened, PAIRED_ENROLLMENT_ARTIFACT)
+        self.assertEqual(original, canonical_json(legacy | {"simulator_image": legacy["simulator_image"] | {key: digest}}) + b"\n")
+        self.assertEqual(storage.read_paired_network_smoke_provenance(reopened), updated)
+        self.assertEqual(verify_paired_network_smoke_readiness(reopened, updated), ready)
+        self.assertEqual(bundle.manifest, reopened.manifest)
+        for invalid in (None, True, "F" * 64):
+            with self.subTest(invalid=invalid), self.assertRaises(EvidenceError):
+                data = legacy | {"simulator_image": legacy["simulator_image"] | {key: invalid}}
+                storage.PairedNetworkSmokeProvenance.decode(canonical_json(data) + b"\n")
 
     def test_enrollment_rejects_crossed_profile_identity_and_world(self):
         for change in ({"analysis_image": ZERO_NIC_IMAGE}, {"simulator": self.provenance.analysis},

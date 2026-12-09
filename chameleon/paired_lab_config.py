@@ -135,7 +135,10 @@ def _role_inputs(data: dict[str, object], role: str) -> _RoleInputs:
 def _simulator_image(value: object) -> SimulatorImageReceipt:
     raw = _read_reference(value, limit=_MAX_IMAGE_RECEIPT_BYTES, label="simulator image receipt")
     data = decode_json_object(raw)
-    fields = _SIMULATOR_IMAGE_FIELDS | {"netem_module_sha256"} if "netem_module_sha256" in data else _SIMULATOR_IMAGE_FIELDS
+    optional = {"netem_module_sha256", "common_archive_members_v1_sha256"}
+    fields = _SIMULATOR_IMAGE_FIELDS | (data.keys() & optional)
+    if "common_archive_members_v1_sha256" in data and data["common_archive_members_v1_sha256"] is None:
+        raise ConfigurationError("The simulator common archive member digest must be omitted when unavailable")
     return SimulatorImageReceipt(**_fields(data, fields, "simulator image receipt"))
 
 
