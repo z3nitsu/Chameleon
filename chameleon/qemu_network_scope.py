@@ -18,7 +18,8 @@ def unsupported_qemu_network_requirements(
     """List declared operations the selected private QEMU data path cannot perform."""
     supported = {NetworkCapability.DNS_UDP}
     if peer_routing:
-        supported.update((NetworkCapability.PEER_UDP, NetworkCapability.PEER_TCP))
+        supported.update((NetworkCapability.PEER_UDP, NetworkCapability.PEER_TCP, NetworkCapability.DNS_TCP,
+                          NetworkCapability.HTTP_TCP))
     return tuple(requirement for requirement in network_requirements(plan) if requirement.capability not in supported)
 
 

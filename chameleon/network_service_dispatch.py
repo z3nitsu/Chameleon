@@ -7,6 +7,7 @@ import errno
 import socket
 from dataclasses import dataclass
 from time import monotonic
+from typing import Literal
 
 from .network_policy import DnsService, HttpService, NetworkDecision, NetworkIngress, NetworkPolicy
 from .network_service_wire import MAX_DNS_REQUEST_BYTES, MAX_HTTP_REQUEST_BYTES, dns_reply, http_reply
@@ -40,6 +41,41 @@ def respond_to_network_service(
     """Resolve a complete application message using its enrolled source port."""
     decision = policy.decide(ingress)
     return None if decision is None else _respond(decision, payload)
+
+
+_TcpRequestStatus = Literal["more", "complete", "invalid"]
+
+
+def tcp_service_request_limit(decision: NetworkDecision) -> int:
+    """Return the receive bound for one already selected TCP fixture request."""
+    return 2 + MAX_DNS_REQUEST_BYTES if isinstance(decision.service, DnsService) else MAX_HTTP_REQUEST_BYTES
+
+
+def classify_tcp_service_request(decision: NetworkDecision, wire: bytes) -> tuple[_TcpRequestStatus, bytes | None]:
+    """Classify accumulated TCP bytes and render one complete local request."""
+    service = decision.service
+    if type(wire) is not bytes or len(wire) > tcp_service_request_limit(decision):
+        return "invalid", None
+    if isinstance(service, DnsService):
+        if len(wire) < 2:
+            return "more", None
+        if int.from_bytes(wire[:2], "big") != MAX_DNS_REQUEST_BYTES:
+            return "invalid", None
+        if len(wire) < 2 + MAX_DNS_REQUEST_BYTES:
+            return "more", None
+        request = wire[2:]
+    elif isinstance(service, HttpService):
+        if b"\r\n\r\n" not in wire:
+            return ("more", None) if len(wire) < MAX_HTTP_REQUEST_BYTES else ("invalid", None)
+        request = wire
+    else:
+        return "invalid", None
+    exchange = _respond(decision, request)
+    if exchange is None:
+        return "invalid", None
+    if isinstance(service, DnsService):
+        return "complete", len(exchange.reply).to_bytes(2, "big") + exchange.reply
+    return "complete", exchange.reply
 
 
 def _prepare_channel(channel: socket.socket, kind: socket.SocketKind) -> None:

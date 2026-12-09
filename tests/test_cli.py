@@ -69,18 +69,16 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(report["adapter"], "qemu-ethernet")
         self.assertRegex(report["environment_sha256"], r"^[0-9a-f]{64}$")
         scopes = {(item["machine_id"], item["capability"]) for item in report["missing"]}
-        self.assertIn(("application-server", "latency"), scopes)
-        self.assertIn(("application-server", "seeded-loss"), scopes)
-        self.assertIn(("workstation-b", "dns-tcp"), scopes)
-        self.assertIn(("workstation-b", "http-tcp"), scopes)
-        self.assertNotIn(("workstation-a", "peer-tcp"), scopes)
-        self.assertFalse(any(machine == "offline-control" or capability == "dns-udp" for machine, capability in scopes))
+        self.assertEqual(scopes, {("application-server", "latency"), ("application-server", "seeded-loss")})
         dns_only = io.StringIO()
         with contextlib.redirect_stdout(dns_only):
             self.assertEqual(main(["network", "check-adapter", str(EXAMPLES / "enterprise-network.v1.json"),
                                    "--adapter", "qemu-dns"]), 1)
-        self.assertEqual([(item["peer_id"], item["destination_port"]) for item in json.loads(dns_only.getvalue())["missing"]
-                          if item["capability"] == "peer-tcp"], [("application-server", 8443)])
+        dns_missing = json.loads(dns_only.getvalue())["missing"]
+        self.assertIn("dns-tcp", {item["capability"] for item in dns_missing})
+        self.assertIn("http-tcp", {item["capability"] for item in dns_missing})
+        self.assertEqual([(item["peer_id"], item["destination_port"]) for item in dns_missing if item["capability"] == "peer-tcp"],
+                         [("application-server", 8443)])
 
     def test_socket_diagnostic_readiness_checks_the_pinned_namespace(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()

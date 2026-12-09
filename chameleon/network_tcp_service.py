@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Bind a fixed TCP fixture service to one enrolled Ethernet ingress."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from math import inf
+from secrets import randbits
+from threading import Lock
+from time import monotonic
+from typing import Literal
+
+from .network_ethernet import EthernetPort
+from .network_frames import (
+    ArpRequest, TCP_ACK, TCP_SYN, TcpFrame, decode_network_frame, decode_tcp_frame, encode_arp_reply, encode_tcp_reply,
+)
+from .network_policy import DnsService, HttpService, NetworkDecision, NetworkPolicy
+from .network_service_dispatch import classify_tcp_service_request, tcp_service_request_limit
+from .network_tcp_service_state import TcpServiceSession, advance_service_tcp, start_service_tcp
+from .simulation import DNS_PORT, HTTP_PORT
+from .worlds import MAX_TIMEOUT_SECONDS
+
+
+_MAX_CONNECTIONS = 32
+_CONNECTION_SECONDS = 15
+_FINAL_ACK_GRACE_SECONDS = 2
+_FlowKey = tuple[str, int, str, int]
+_Writer = Callable[[EthernetPort, bytes, float], None]
+
+
+@dataclass(frozen=True, slots=True)
+class TcpServiceEthernetReply:
+    """A completed same-port broker write with the selected source policy."""
+
+    decision: NetworkDecision
+    kind: Literal["arp", "tcp-service"]
+    frame: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _Connection:
+    session: TcpServiceSession
+    expires: float
+
+
+class TcpServicePort:
+    """Serve DNS and HTTP on this enrolled link, with no listening host socket."""
+
+    def __init__(self, policy: NetworkPolicy, port: EthernetPort, *, max_connections: int = _MAX_CONNECTIONS) -> None:
+        if (
+            type(policy) is not NetworkPolicy or type(port) is not EthernetPort
+            or not policy.has_attachment(port.instance_id, port.attachment)
+            or type(max_connections) is not int or not 1 <= max_connections <= _MAX_CONNECTIONS
+        ):
+            raise ValueError("TCP service requires an enrolled port and bounded connection capacity")
+        self._policy = policy
+        self._port = port
+        self._max_connections = max_connections
+        self._connections: dict[_FlowKey, _Connection] = {}
+        self._active = Lock()
+
+    def _decision(self, source: str, destination: str, port: int) -> NetworkDecision | None:
+        decision = self._policy.decide(self._port.ingress(source, destination, protocol="tcp", destination_port=port))
+        if (
+            decision is None or not isinstance(decision.service, (DnsService, HttpService))
+            or decision.shaping.delay_ms or decision.shaping.packet_loss_percent
+        ):
+            return None
+        return decision
+
+    def _arp(self, request: ArpRequest, deadline: float, write: _Writer) -> TcpServiceEthernetReply | None:
+        if request.source_mac != self._port.guest_mac or not self._port.accepts_arp_target(request):
+            return None
+        for number in (DNS_PORT, HTTP_PORT):
+            decision = self._decision(request.source_address, request.target_address, number)
+            if decision is not None:
+                reply = encode_arp_reply(request, frontend_mac=self._port.frontend_mac)
+                write(self._port, reply, deadline)
+                return TcpServiceEthernetReply(decision, "arp", reply)
+        return None
+
+    def forward(self, frame: bytes, *, deadline: float, write: _Writer) -> TcpServiceEthernetReply | None:
+        """Process one frame and keep state only after any selected reply is written."""
+        now = monotonic()
+        if type(deadline) not in (int, float) or not -inf < deadline <= now + MAX_TIMEOUT_SECONDS:
+            raise ValueError("TCP service forwarding requires a bounded monotonic deadline")
+        if deadline <= now:
+            raise TimeoutError("TCP service frame deadline elapsed")
+        observed = decode_network_frame(frame)
+        if isinstance(observed, ArpRequest):
+            return self._arp(observed, deadline, write)
+        segment = decode_tcp_frame(frame)
+        if segment is None or (segment.source_mac, segment.destination_mac) != (self._port.guest_mac, self._port.frontend_mac):
+            return None
+        decision = self._decision(segment.source_address, segment.destination_address, segment.destination_port)
+        if decision is None:
+            return None
+        now = monotonic()
+        if deadline <= now or not self._active.acquire(timeout=deadline - now):
+            raise TimeoutError("TCP service frame deadline expired waiting for its data path")
+        try:
+            return self._serve(segment, decision, deadline, write)
+        finally:
+            self._active.release()
+
+    def _serve(
+        self, segment: TcpFrame, decision: NetworkDecision, deadline: float, write: _Writer,
+    ) -> TcpServiceEthernetReply | None:
+        key = (segment.source_address, segment.source_port, segment.destination_address, segment.destination_port)
+        now = monotonic()
+        for expired in tuple(item for item, current in self._connections.items() if current.expires <= now):
+            del self._connections[expired]
+        active = self._connections.get(key)
+        if active is None:
+            if (segment.flags & (TCP_ACK | TCP_SYN)) != TCP_SYN or len(self._connections) >= self._max_connections:
+                return None
+            transition = start_service_tcp(segment, server_isn=randbits(32))
+            expires = now + _CONNECTION_SECONDS
+        else:
+            transition = advance_service_tcp(
+                active.session, segment,
+                classify_request=lambda request: classify_tcp_service_request(decision, request),
+                request_limit=tcp_service_request_limit(decision),
+            )
+            expires = active.expires
+        if transition is None:
+            return None
+        reply = None
+        effect_deadline = min(deadline, expires)
+        if monotonic() >= effect_deadline:
+            self._connections.pop(key, None)
+            return None
+        if transition.reply is not None:
+            outgoing = transition.reply
+            try:
+                reply = encode_tcp_reply(
+                    segment, frontend_mac=self._port.frontend_mac, sequence=outgoing.sequence,
+                    acknowledgment=outgoing.acknowledgment, flags=outgoing.flags, payload=outgoing.payload,
+                )
+                write(self._port, reply, effect_deadline)
+            except BaseException:
+                self._connections.pop(key, None)
+                raise
+        if transition.session is None:
+            self._connections.pop(key, None)
+        else:
+            if transition.session.closed and (active is None or not active.session.closed):
+                expires = min(expires, monotonic() + _FINAL_ACK_GRACE_SECONDS)
+            self._connections[key] = _Connection(transition.session, expires)
+        return None if reply is None else TcpServiceEthernetReply(decision, "tcp-service", reply)

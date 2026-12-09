@@ -16,6 +16,7 @@ from .network_ethernet import EthernetPort
 from .network_peer_port import EthernetPeerRouter, PeerEthernetDelivery
 from .network_policy import NetworkDecision, NetworkPolicy
 from .network_tcp_peer import TcpPeerRouter
+from .network_tcp_service import TcpServicePort
 from .qemu_dns_environment import (
     QemuDnsPortCandidate, _FrameGroup, _open_enrolled_qemu_frame_groups, _open_enrolled_qemu_frame_ports,
 )
@@ -31,7 +32,7 @@ class EthernetDelivery:
     ingress: EthernetPort
     egress: EthernetPort
     decision: NetworkDecision
-    kind: Literal["arp", "dns", "udp", "tcp"]
+    kind: Literal["arp", "dns", "udp", "tcp", "tcp-service"]
     frame: bytes
 
 
@@ -47,6 +48,7 @@ class EthernetExchange:
 @dataclass(frozen=True, slots=True)
 class _PortWorker:
     session: DnsEthernetSession
+    tcp_service: TcpServicePort | None = None
     active: LockType = field(default_factory=Lock)
 
 
@@ -55,14 +57,17 @@ class _QemuEthernetEnvironment:
 
     def __init__(
         self, environment: NetworkEnvironmentBindings, admitted: tuple[tuple[DnsEthernetSession, QemuStreamAttachment], ...],
-        *, service_batch: object | None = None, tcp_peers: bool = False,
+        *, service_batch: object | None = None, tcp_peers: bool = False, tcp_services: bool = False,
     ) -> None:
         self._instance_id = environment.instance_id
         self._ports = tuple(session.port for session, _ in admitted)
         self._attachments = tuple(attachment for _, attachment in admitted)
-        self._workers = {session.port: _PortWorker(session) for session, _ in admitted}
         self._router = EthernetPeerRouter(environment, self._ports, tcp_peers=tcp_peers)
         self._policy = NetworkPolicy((environment,))
+        self._workers = {
+            session.port: _PortWorker(session, TcpServicePort(self._policy, session.port) if tcp_services else None)
+            for session, _ in admitted
+        }
         self._tcp = TcpPeerRouter(self._policy, self._ports) if tcp_peers else None
         self._revoked = Event()
         self._lifecycle = Lock()
@@ -157,6 +162,13 @@ class _QemuEthernetEnvironment:
                 egress, reply = peer.egress, peer
             else:
                 egress, reply = ingress, respond_to_dns_frame(self._policy, ingress, frame)
+                if reply is None and worker.tcp_service is not None:
+                    service_reply = worker.tcp_service.forward(frame, deadline=deadline, write=self._write_frame)
+                    if service_reply is not None:
+                        delivery = EthernetDelivery(
+                            ingress, ingress, service_reply.decision, service_reply.kind, service_reply.frame,
+                        )
+                        return EthernetExchange(ingress, frame, delivery)
             if self._revoked.is_set():
                 raise QemuFrameStreamError("The Ethernet environment is closed")
             if reply is None:
@@ -183,7 +195,9 @@ def open_enrolled_qemu_ethernet_environment(
         environment, ports, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
         duplex=True, scope=scope,
     ) as admitted:
-        runtime = _QemuEthernetEnvironment(environment, admitted, tcp_peers=scope != "udp-qualification-v1")
+        runtime = _QemuEthernetEnvironment(
+            environment, admitted, tcp_peers=scope != "udp-qualification-v1", tcp_services=scope == "complete",
+        )
         try:
             yield runtime
         finally:
@@ -207,7 +221,10 @@ def open_enrolled_qemu_ethernet_environments(
     ) as admitted:
         batch = object()
         runtimes = tuple(
-            _QemuEthernetEnvironment(environment, sessions, service_batch=batch, tcp_peers=scope != "udp-qualification-v1")
+            _QemuEthernetEnvironment(
+                environment, sessions, service_batch=batch, tcp_peers=scope != "udp-qualification-v1",
+                tcp_services=scope == "complete",
+            )
             for (environment, _), sessions in zip(groups, admitted, strict=True)
         )
         try:

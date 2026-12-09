@@ -35,6 +35,7 @@ _TCP_FIXED_OPTION_LENGTHS = {2: 4, 3: 3, 4: 2, 8: 10}  # MSS, Window Scale, SACK
 _ZERO_MAC = b"\0" * 6
 _BROADCAST_MAC = b"\xff" * 6
 _MAX_UDP_BODY_BYTES = MAX_ETHERNET_FRAME_BYTES - _ETHERNET.size - _IPV4.size - _UDP.size
+_MAX_TCP_BODY_BYTES = MAX_ETHERNET_FRAME_BYTES - _IPV4_PAYLOAD_OFFSET - _TCP.size
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +70,8 @@ class TcpFrame:
     acknowledgment: int
     flags: int
     payload: bytes
+    window: int = 65535
+    maximum_segment_size: int | None = None
 
 
 def valid_unicast_mac(value: object) -> bool:
@@ -152,25 +155,33 @@ def decode_network_frame(frame: bytes) -> ArpRequest | UdpFrame | None:
     return None
 
 
-def _valid_tcp_options(options: bytes) -> bool:
+def _tcp_mss(options: bytes) -> int | None:
+    """Return the advertised MSS, zero for no MSS, or None for invalid options."""
     offset = 0
+    mss = 0
     while offset < len(options):
         kind = options[offset]
         if kind == 0:
-            return not any(options[offset + 1:])
+            return None if any(options[offset + 1:]) else mss
         if kind == 1:
             offset += 1
             continue
         if offset + 1 >= len(options):
-            return False
+            return None
         length = options[offset + 1]
         fixed = _TCP_FIXED_OPTION_LENGTHS.get(kind)
         if length < 2 or offset + length > len(options) or (fixed is not None and length != fixed):
-            return False
+            return None
+        if kind == 2:
+            if mss:
+                return None
+            mss = int.from_bytes(options[offset + 2:offset + length], "big")
+            if mss == 0:
+                return None
         if kind == 5 and (length < 10 or (length - 2) % 8):  # SACK carries one or more sequence ranges.
-            return False
+            return None
         offset += length
-    return True
+    return mss
 
 
 def decode_tcp_frame(frame: bytes) -> TcpFrame | None:
@@ -185,7 +196,7 @@ def decode_tcp_frame(frame: bytes) -> TcpFrame | None:
         return None
     source, target, end = transport
     start = _IPV4_PAYLOAD_OFFSET
-    source_port, destination_port, sequence, acknowledgment, offset_and_reserved, flags, _, _, _ = _TCP.unpack_from(
+    source_port, destination_port, sequence, acknowledgment, offset_and_reserved, flags, window, _, _ = _TCP.unpack_from(
         frame, start,
     )
     header_bytes = (offset_and_reserved >> 4) * 4
@@ -193,15 +204,16 @@ def decode_tcp_frame(frame: bytes) -> TcpFrame | None:
     if (
         source_port == 0 or destination_port == 0 or offset_and_reserved & 0x0F
         or header_bytes < _TCP.size or payload_start > end
-        or not _valid_tcp_options(frame[start + _TCP.size:payload_start])
     ):
         return None
+    mss = _tcp_mss(frame[start + _TCP.size:payload_start])
     pseudo = _IPV4_PSEUDO.pack(source, target, 0, _TCP_PROTOCOL, end - start)
-    if _checksum(pseudo + frame[start:end]) != 0:
+    if mss is None or _checksum(pseudo + frame[start:end]) != 0:
         return None
     return TcpFrame(
         source_mac, destination_mac, str(IPv4Address(source)), str(IPv4Address(target)),
         source_port, destination_port, sequence, acknowledgment, flags, frame[payload_start:end],
+        window=window, maximum_segment_size=mss or None,
     )
 
 
@@ -246,6 +258,11 @@ def _packed_ipv4(address: str) -> bytes:
     return parsed.packed
 
 
+def _ipv4_reply_header(source: bytes, destination: bytes, protocol: int, transport_bytes: int) -> bytes:
+    header = _IPV4.pack(0x45, 0, _IPV4.size + transport_bytes, 0, _IPV4_DONT_FRAGMENT, 64, protocol, 0, source, destination)
+    return header[:10] + _checksum(header).to_bytes(2, "big") + header[12:]
+
+
 def encode_arp_reply(request: ArpRequest, *, frontend_mac: bytes) -> bytes:
     """Construct the ARP reply for the selected frontend's admitted request."""
     if (
@@ -280,7 +297,36 @@ def encode_udp_reply(request: UdpFrame, payload: bytes, *, frontend_mac: bytes) 
     pseudo = _IPV4_PSEUDO.pack(frontend, peer, 0, _UDP_PROTOCOL, udp_bytes)
     udp_checksum = _checksum(pseudo + udp) or 0xFFFF
     udp = udp[:6] + udp_checksum.to_bytes(2, "big") + udp[_UDP.size:]
-    ip = _IPV4.pack(0x45, 0, _IPV4.size + udp_bytes, 0, _IPV4_DONT_FRAGMENT, 64, _UDP_PROTOCOL, 0, frontend, peer)
-    ip = ip[:10] + _checksum(ip).to_bytes(2, "big") + ip[12:]
+    ip = _ipv4_reply_header(frontend, peer, _UDP_PROTOCOL, udp_bytes)
     ethernet = _ETHERNET.pack(request.source_mac, frontend_mac, _IPV4_TYPE)
     return (ethernet + ip + udp).ljust(_MIN_ETHERNET_FRAME_BYTES, b"\0")
+
+
+def encode_tcp_reply(
+    request: TcpFrame, *, frontend_mac: bytes, sequence: int, acknowledgment: int, flags: int,
+    payload: bytes = b"", window: int = 1024,
+) -> bytes:
+    """Construct an option-free segment on an admitted fixture TCP tuple."""
+    if (
+        type(request) is not TcpFrame or not valid_unicast_mac(frontend_mac)
+        or not valid_unicast_mac(request.source_mac) or request.source_mac == frontend_mac
+        or type(request.destination_mac) is not bytes or request.destination_mac != frontend_mac
+        or any(type(port) is not int or not 1 <= port <= 65535 for port in (request.source_port, request.destination_port))
+    ):
+        raise ValueError("TCP reply requires the original request and matching frontend")
+    if any(type(value) is not int or not 0 <= value <= maximum for value, maximum in (
+        (sequence, 0xFFFFFFFF), (acknowledgment, 0xFFFFFFFF), (flags, 0xFF), (window, 0xFFFF),
+    )):
+        raise ValueError("TCP reply header fields exceed their unsigned wire ranges")
+    if type(payload) is not bytes or len(payload) > _MAX_TCP_BODY_BYTES:
+        raise ValueError("TCP reply payload exceeds the Ethernet frame bound")
+
+    frontend = _packed_ipv4(request.destination_address)
+    peer = _packed_ipv4(request.source_address)
+    tcp = _TCP.pack(request.destination_port, request.source_port, sequence, acknowledgment, 0x50, flags, window, 0, 0)
+    tcp += payload
+    pseudo = _IPV4_PSEUDO.pack(frontend, peer, 0, _TCP_PROTOCOL, len(tcp))
+    tcp = tcp[:16] + _checksum(pseudo + tcp).to_bytes(2, "big") + tcp[18:]
+    ip = _ipv4_reply_header(frontend, peer, _TCP_PROTOCOL, len(tcp))
+    ethernet = _ETHERNET.pack(request.source_mac, frontend_mac, _IPV4_TYPE)
+    return (ethernet + ip + tcp).ljust(_MIN_ETHERNET_FRAME_BYTES, b"\0")

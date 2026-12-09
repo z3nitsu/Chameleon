@@ -2,12 +2,13 @@
 """Verify TCP Ethernet bytes independently of the production frame codec."""
 
 import unittest
+from dataclasses import replace
 from ipaddress import IPv4Address
 from struct import pack
 
 from chameleon.network_frames import (
     MAX_ETHERNET_FRAME_BYTES, TCP_ACK, TCP_CWR, TCP_ECE, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TCP_URG,
-    TcpFrame, UdpFrame, decode_network_frame, decode_tcp_frame, route_tcp_frame, route_udp_frame,
+    TcpFrame, UdpFrame, decode_network_frame, decode_tcp_frame, encode_tcp_reply, route_tcp_frame, route_udp_frame,
 )
 from test_network_dns_port import udp_query
 
@@ -43,11 +44,11 @@ def pseudo_header(length: int) -> bytes:
 def tcp_frame(
     *, options: bytes = b"", payload: bytes = b"", flags: int = TCP_ACK, reserved: int = 0, offset: int | None = None,
     source_port: int = _SOURCE_PORT, destination_port: int = _DESTINATION_PORT, tcp_checksum: int | None = None,
-    fragment: int = 0x4000, ttl: int = 64, version: int = 0x45,
+    fragment: int = 0x4000, ttl: int = 64, version: int = 0x45, window: int = 4096,
     source_mac: bytes = _SOURCE_MAC, destination_mac: bytes = _DESTINATION_MAC,
 ) -> bytes:
     words = 5 + len(options) // 4 if offset is None else offset
-    tcp = pack("!HHIIBBHHH", source_port, destination_port, _SEQ, _ACK, (words << 4) | reserved, flags, 4096, 0, 0)
+    tcp = pack("!HHIIBBHHH", source_port, destination_port, _SEQ, _ACK, (words << 4) | reserved, flags, window, 0, 0)
     tcp += options + payload
     tcp_check = checksum(pseudo_header(len(tcp)) + tcp) if tcp_checksum is None else tcp_checksum
     tcp = tcp[:16] + tcp_check.to_bytes(2, "big") + tcp[18:]
@@ -64,10 +65,21 @@ class TcpEthernetFrameTests(unittest.TestCase):
         result = decode_tcp_frame(frame)
         self.assertEqual(result, TcpFrame(
             _SOURCE_MAC, _DESTINATION_MAC, str(_SOURCE_IP), str(_DESTINATION_IP),
-            _SOURCE_PORT, _DESTINATION_PORT, _SEQ, _ACK, flags, b"",
+            _SOURCE_PORT, _DESTINATION_PORT, _SEQ, _ACK, flags, b"", window=4096, maximum_segment_size=1460,
         ))
         self.assertEqual((TCP_FIN, TCP_SYN, TCP_RST, TCP_PSH, TCP_ACK, TCP_URG, TCP_ECE, TCP_CWR),
                          (1, 2, 4, 8, 16, 32, 64, 128))
+
+    def test_reads_wire_window_and_rejects_ambiguous_mss(self):
+        no_mss = decode_tcp_frame(tcp_frame(window=0))
+        self.assertEqual((no_mss.window, no_mss.maximum_segment_size), (0, None))
+        maximum = decode_tcp_frame(tcp_frame(window=65535, flags=TCP_SYN, options=bytes.fromhex("0204ffff")))
+        self.assertEqual((maximum.window, maximum.maximum_segment_size), (65535, 65535))
+        for options in ("020405b4020405b4", "020405b402040218", "02040000"):
+            with self.subTest(options=options):
+                frame = tcp_frame(flags=TCP_SYN, options=bytes.fromhex(options))
+                self.assertIsNone(decode_tcp_frame(frame))
+                self.assertIsNone(route_tcp_frame(frame, router_mac=_ROUTER_MAC, guest_mac=_GUEST_MAC))
 
     def test_accepts_bounded_sack_unknown_options_and_exact_ethernet_padding(self):
         for options in (bytes.fromhex("050a00000001000000020000"), bytes.fromhex("fd03a000"), b"\x01" * 40):
@@ -132,6 +144,54 @@ class TcpEthernetFrameTests(unittest.TestCase):
         self.assertEqual(after[len(before):], b"\0" * (60 - len(before)))
         self.assertIsNone(route_tcp_frame(before, router_mac=_GUEST_MAC, guest_mac=_GUEST_MAC))
         self.assertIsNone(route_tcp_frame(before, router_mac=_ROUTER_MAC, guest_mac=b"\0" * 6))
+
+    def test_reply_inverts_tuple_and_writes_checked_option_free_fields(self):
+        request = decode_tcp_frame(tcp_frame(options=_LINUX_SYN_OPTIONS, flags=TCP_SYN))
+        flags = TCP_PSH | TCP_ACK
+        raw = encode_tcp_reply(request, frontend_mac=_DESTINATION_MAC, sequence=0xFFFFFFFF, acknowledgment=_SEQ,
+                               flags=flags, payload=b"hello", window=0)
+        self.assertEqual(raw[:_IP_START], _SOURCE_MAC + _DESTINATION_MAC + b"\x08\x00")
+        self.assertEqual(raw[_TCP_START + 12], 0x50)
+        self.assertEqual(len(raw), 60)
+        ip_end = _IP_START + int.from_bytes(raw[_IP_START + 2:_IP_START + 4], "big")
+        self.assertEqual(raw[ip_end:], b"\0")
+        self.assertEqual(checksum(raw[_IP_START:_TCP_START]), 0)
+        pseudo = _DESTINATION_IP.packed + _SOURCE_IP.packed + pack("!BBH", 0, 6, ip_end - _TCP_START)
+        self.assertEqual(checksum(pseudo + raw[_TCP_START:ip_end]), 0)
+        self.assertEqual(decode_tcp_frame(raw), TcpFrame(
+            _DESTINATION_MAC, _SOURCE_MAC, str(_DESTINATION_IP), str(_SOURCE_IP),
+            _DESTINATION_PORT, _SOURCE_PORT, 0xFFFFFFFF, _SEQ, flags, b"hello", window=0,
+        ))
+
+    def test_reply_accepts_exact_maximum_payload_and_default_window(self):
+        request = decode_tcp_frame(tcp_frame())
+        payload = b"x" * 1460
+        raw = encode_tcp_reply(request, frontend_mac=_DESTINATION_MAC, sequence=0, acknowledgment=0xFFFFFFFF,
+                               flags=TCP_ACK, payload=payload)
+        self.assertEqual(len(raw), MAX_ETHERNET_FRAME_BYTES)
+        reply = decode_tcp_frame(raw)
+        self.assertEqual((reply.payload, reply.window), (payload, 1024))
+
+    def test_reply_refuses_invalid_wire_values_and_unmatched_frontend(self):
+        request = decode_tcp_frame(tcp_frame())
+        arguments = {"frontend_mac": _DESTINATION_MAC, "sequence": 0, "acknowledgment": 0, "flags": TCP_ACK}
+        for field, bad_values in (
+            ("frontend_mac", (_ROUTER_MAC, _SOURCE_MAC, b"\xff" * 6)),
+            ("sequence", (-1, 0x100000000, True)),
+            ("acknowledgment", (-1, 0x100000000, False)),
+            ("flags", (-1, 256, True)),
+            ("window", (-1, 65536, True)),
+            ("payload", (bytes(1461), bytearray())),
+        ):
+            for bad_value in bad_values:
+                with self.subTest(field=field, value=bad_value), self.assertRaises(ValueError):
+                    encode_tcp_reply(request, **(arguments | {field: bad_value}))
+        for bad_request in (
+            replace(request, source_port=0), replace(request, destination_port=True),
+            replace(request, source_address="192.0.002.10"), replace(request, destination_address=5),
+        ):
+            with self.subTest(request=bad_request), self.assertRaises(ValueError):
+                encode_tcp_reply(bad_request, **arguments)
 
     def test_tcp_does_not_enter_the_existing_udp_decoder_or_rewriter(self):
         tcp = tcp_frame()

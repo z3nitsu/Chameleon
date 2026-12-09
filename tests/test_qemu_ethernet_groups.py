@@ -14,16 +14,20 @@ from unittest.mock import patch
 from chameleon.controller import Budget
 from chameleon.host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from chameleon.network_environment import validate_network_environment
+from chameleon.network_frames import TCP_ACK, TCP_FIN, TCP_PSH, TCP_SYN, decode_tcp_frame
 from chameleon.qemu_dns_session import _open_verified_dns_session
 from chameleon.qemu_ethernet_environment import open_enrolled_qemu_ethernet_environments
 from chameleon.qemu_ethernet_service import serve_qemu_ethernet_environments
 from chameleon.qemu_stream_attachment import QemuStreamAttachmentError
 from chameleon.qemu_stream_network import QemuFrameStream, QemuFrameStreamError
+from chameleon.simulation import HTTP_PORT
+from chameleon.simulator_http import build_http_readiness_request, verify_http_readiness_reply
 from chameleon.unix_stream_peer import UnixStreamPair, _ObservedUnixStream, _observe_stream
 from test_network_dns_port import QUESTION, frame_with_length, recv_exact, udp_query
 from test_network_environment import grant
 from test_network_peer_port import UDP_PORT
-from test_network_policy import BROKEN, DNS_FRONTEND, GHOST, machine_settings
+from test_network_policy import BROKEN, DNS_FRONTEND, GHOST, HTTP_FRONTEND, machine_settings
+from test_network_tcp_peer import tcp_peer_frame
 from test_qemu_dns_environment import NAMESPACE, UDP_SCOPE, candidate, environment, receipt, with_machine_world
 
 
@@ -197,6 +201,34 @@ class QemuEthernetGroupTests(unittest.TestCase):
             for item in self.all_candidates():
                 item.broker.close.assert_called_once_with()
 
+    def test_complete_scope_serves_the_same_http_frontend_by_each_enrolled_profile(self):
+        request = build_http_readiness_request()
+        with self.open_groups(scope=None) as (broken, ghost):
+            for runtime, binding, source, status in (
+                (broken, self.right, self.right_ports[0], 503), (ghost, self.left, self.left_ports[0], 200),
+            ):
+                port = source.enrollment.port
+                fields = {
+                    "source": machine_settings(binding, GHOST)["address"], "target": HTTP_FRONTEND,
+                    "source_mac": port.guest_mac, "destination_mac": port.frontend_mac,
+                    "source_port": 40210, "destination_port": HTTP_PORT,
+                }
+                self.incoming(source, tcp_peer_frame(**fields, sequence=100, acknowledgment=0, flags=TCP_SYN))
+                syn_ack = runtime.serve_frame(port, deadline=self.budget.deadline)
+                self.assertEqual((syn_ack.kind, syn_ack.egress), ("tcp-service", port))
+                handshake = decode_tcp_frame(syn_ack.frame)
+                self.assertEqual((handshake.flags, handshake.acknowledgment), (TCP_SYN | TCP_ACK, 101))
+                query = tcp_peer_frame(**fields, sequence=101, acknowledgment=(handshake.sequence + 1) % 2**32,
+                                       flags=TCP_ACK | TCP_PSH, payload=request)
+                self.incoming(source, query)
+                reply = runtime.serve_frame(port, deadline=self.budget.deadline)
+                self.assertEqual((reply.decision.source.instance_id, reply.egress), (runtime.instance_id, port))
+                response = decode_tcp_frame(reply.frame)
+                self.assertEqual((response.flags, response.acknowledgment), (TCP_ACK | TCP_PSH | TCP_FIN, 101 + len(request)))
+                verify_http_readiness_reply(response.payload, expected_status=status)
+                self.assertEqual([bytes(call.args[0]) for call in source.broker.send.call_args_list],
+                                 [frame_with_length(item.frame) for item in (syn_ack, reply)])
+
     def test_duplicate_instance_or_physical_segment_in_different_groups_fails_before_proof(self):
         left_attachment = self.left_ports[0].enrollment.port.attachment
         duplicate_segment = tuple(
@@ -243,7 +275,7 @@ class QemuEthernetGroupTests(unittest.TestCase):
         source["world"]["network"]["latency_ms"] = 0
         shaped_left = replace(shaped_left, plan=validate_network_environment(settings))
         groups = ((self.right, self.right_ports), (shaped_left, self.left_ports))
-        for options in ({"groups": groups}, {"scope": None}, {"scope": "udp"}):
+        for options in ({"groups": groups}, {"groups": groups, "scope": None}, {"scope": "udp"}):
             with self.subTest(options=options), self.assertRaises(QemuFrameStreamError), self.open_groups(**options):
                 self.fail("Unsupported group exposed a runtime")
         self.prove.assert_not_called()

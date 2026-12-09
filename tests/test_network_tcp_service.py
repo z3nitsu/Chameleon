@@ -1,0 +1,261 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Private TCP service integration using synthetic Ethernet traffic only."""
+
+from dataclasses import dataclass
+from struct import pack, unpack_from
+from time import monotonic
+import unittest
+from unittest.mock import Mock, patch
+
+from chameleon.network_tcp_service import TcpServicePort
+from chameleon.qemu_network_scope import require_qemu_network_scope
+from chameleon.qemu_stream_network import QemuFrameStreamError
+from chameleon.simulation import DNS_PORT, HTTP_PORT
+from chameleon.simulator_http import build_http_readiness_request, verify_http_readiness_reply
+from test_network_dns_port import OTHER_MAC, QUESTION, arp_request, checksum, packed
+from test_network_peer_port import ports_for
+from test_network_policy import BROKEN, DNS_FRONTEND, DNS_ONLY, GHOST, HTTP_FRONTEND, SLOW, machine_settings, policy_fixture
+from test_network_tcp_peer import ACK, CLIENT_ISN, CLIENT_PORT, PSH, RST, SYN, _pseudo_header, tcp_peer_frame
+from test_qemu_dns_environment import without_shaping
+
+
+DNS_REQUEST = pack("!H", len(QUESTION)) + QUESTION
+HTTP_REQUEST = build_http_readiness_request()
+FIN = 0x01
+
+
+@dataclass(frozen=True)
+class SentSegment:
+    sequence: int
+    acknowledgment: int
+    flags: int
+    payload: bytes
+
+
+class NetworkTcpServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.policy, self.environment, self.independent = policy_fixture()
+        self.ports = ports_for(self.environment)
+        self.write = Mock()
+        self.deadline = monotonic() + 8
+
+    def address(self, machine):
+        return machine_settings(self.environment, machine)["address"]
+
+    def frame(self, machine, *, http=False, **overrides):
+        port = self.ports[machine]
+        options = dict(source=self.address(machine), target=HTTP_FRONTEND if http else DNS_FRONTEND,
+                       source_mac=port.guest_mac, destination_mac=port.frontend_mac, source_port=CLIENT_PORT,
+                       destination_port=HTTP_PORT if http else DNS_PORT, sequence=CLIENT_ISN,
+                       acknowledgment=0, flags=SYN)
+        return tcp_peer_frame(**(options | overrides))
+
+    def forward(self, endpoint, machine, *, http=False, **overrides):
+        return endpoint.forward(self.frame(machine, http=http, **overrides), deadline=self.deadline, write=self.write)
+
+    def inspect(self, reply, machine, *, http=False, client_port=CLIENT_PORT):
+        self.assertIsNotNone(reply)
+        self.assertEqual(reply.kind, "tcp-service")
+        self.assertEqual(reply.decision.source.machine_id, machine)
+        self.assertEqual(reply.decision.environment_sha256, self.environment.plan.sha256)
+        self.assertIsNone(reply.decision.destination)
+        self.assertEqual(reply.decision.service.service_id, "shared-web" if http else "shared-dns")
+        self.assertEqual(self.write.call_args.args[:2], (self.ports[machine], reply.frame))
+        self.assertLessEqual(self.write.call_args.args[2], self.deadline)
+
+        wire, port = reply.frame, self.ports[machine]
+        self.assertEqual(wire[:14], port.guest_mac + port.frontend_mac + b"\x08\x00")
+        ip = wire[14:34]
+        source, target = ip[12:16], ip[16:20]
+        self.assertEqual((source, target), (packed(HTTP_FRONTEND if http else DNS_FRONTEND), packed(self.address(machine))))
+        self.assertEqual(checksum(ip), 0)
+        self.assertEqual(ip[9], 6)
+        tcp_length = unpack_from("!H", ip, 2)[0] - 20
+        tcp = wire[34:34 + tcp_length]
+        self.assertEqual(checksum(_pseudo_header(source, target, tcp_length) + tcp), 0)
+        source_port, destination_port, sequence, acknowledgment, offset, flags = unpack_from("!HHIIBB", tcp)
+        self.assertEqual((source_port, destination_port), (HTTP_PORT if http else DNS_PORT, client_port))
+        return SentSegment(sequence, acknowledgment, flags, tcp[(offset >> 4) * 4:])
+
+    def handshake(self, endpoint, machine, *, http=False, client_port=CLIENT_PORT):
+        syn = self.forward(endpoint, machine, http=http, source_port=client_port)
+        observed = self.inspect(syn, machine, http=http, client_port=client_port)
+        self.assertEqual((observed.flags, observed.acknowledgment, observed.payload), (SYN | ACK, CLIENT_ISN + 1, b""))
+        next_sequence = (observed.sequence + 1) % 2**32
+        self.assertIsNone(self.forward(endpoint, machine, http=http, source_port=client_port,
+                                       sequence=CLIENT_ISN + 1, acknowledgment=next_sequence, flags=ACK))
+        return next_sequence
+
+    def request(self, endpoint, machine, data, *, acknowledgment, http=False, position=0, **overrides):
+        options = dict(flags=PSH | ACK, sequence=CLIENT_ISN + 1 + position, acknowledgment=acknowledgment, payload=data)
+        return self.forward(endpoint, machine, http=http, **(options | overrides))
+
+    def test_same_dns_frontend_returns_each_statically_selected_world_over_tcp(self):
+        configurations = set()
+        for machine, rcode in ((GHOST, 0), (BROKEN, 3)):
+            with self.subTest(machine=machine):
+                endpoint = TcpServicePort(self.policy, self.ports[machine])
+                acknowledgment = self.handshake(endpoint, machine)
+                first = self.inspect(self.request(endpoint, machine, DNS_REQUEST[:1], acknowledgment=acknowledgment), machine)
+                self.assertEqual((first.flags, first.acknowledgment, first.payload), (ACK, CLIENT_ISN + 2, b""))
+                reply = self.request(endpoint, machine, DNS_REQUEST[1:], acknowledgment=acknowledgment, position=1)
+                observed = self.inspect(reply, machine)
+                self.assertEqual(observed.sequence, acknowledgment)
+                self.assertEqual(observed.acknowledgment, CLIENT_ISN + 1 + len(DNS_REQUEST))
+                self.assertEqual(observed.flags & (ACK | FIN), ACK | FIN)
+                self.assertEqual(unpack_from("!H", observed.payload)[0], len(observed.payload) - 2)
+                identifier, flags, questions, answers, authority, additional = unpack_from("!6H", observed.payload, 2)
+                self.assertEqual(identifier, unpack_from("!H", QUESTION)[0])
+                self.assertEqual((flags, questions, answers, authority, additional), (0x8400 | rcode, 1, int(rcode == 0), 0, 0))
+                self.assertEqual(observed.payload[14:2 + len(QUESTION)], QUESTION[12:])
+                self.assertEqual(observed.payload[2 + len(QUESTION):],
+                                 b"\xc0\x0c" + pack("!HHIH", 1, 1, 30, 4) + packed(HTTP_FRONTEND) if rcode == 0 else b"")
+                configurations.add(reply.decision.world_sha256)
+        self.assertEqual(len(configurations), 2)
+
+    def test_same_http_frontend_reads_split_headers_and_returns_each_fixed_body(self):
+        split = len(HTTP_REQUEST) - 1
+        for machine, status in ((GHOST, 200), (BROKEN, 503)):
+            with self.subTest(machine=machine):
+                endpoint = TcpServicePort(self.policy, self.ports[machine])
+                acknowledgment = self.handshake(endpoint, machine, http=True)
+                first = self.inspect(self.request(endpoint, machine, HTTP_REQUEST[:split], http=True,
+                                                  acknowledgment=acknowledgment), machine, http=True)
+                self.assertEqual((first.flags, first.acknowledgment, first.payload), (ACK, CLIENT_ISN + 1 + split, b""))
+                reply = self.request(endpoint, machine, HTTP_REQUEST[split:], http=True, acknowledgment=acknowledgment,
+                                     position=split)
+                complete = self.inspect(reply, machine, http=True)
+                self.assertEqual(complete.flags & (ACK | FIN), ACK | FIN)
+                self.assertEqual(complete.acknowledgment, CLIENT_ISN + 1 + len(HTTP_REQUEST))
+                verify_http_readiness_reply(complete.payload, expected_status=status)
+
+    def test_does_not_answer_disabled_foreign_spoofed_peer_or_unauthorized_destinations(self):
+        endpoint = TcpServicePort(self.policy, self.ports[GHOST])
+        for overrides in (
+            dict(target="198.51.100.4"), dict(target="10.60.2.53"), dict(target=self.address(BROKEN)),
+            dict(source=self.address(BROKEN)), dict(source_mac=OTHER_MAC), dict(destination_mac=OTHER_MAC),
+            dict(destination_port=HTTP_PORT), dict(destination_port=DNS_PORT + 1),
+            dict(flags=PSH | ACK, payload=DNS_REQUEST), dict(ttl=0),
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertIsNone(self.forward(endpoint, GHOST, **overrides))
+        self.assertIsNone(self.forward(TcpServicePort(self.policy, self.ports[DNS_ONLY]), DNS_ONLY, http=True))
+        self.assertIsNone(self.forward(TcpServicePort(self.policy, self.ports[SLOW]), SLOW))
+        self.write.assert_not_called()
+
+    def test_invalid_application_bytes_reset_only_the_bound_connection(self):
+        for http, invalid in (
+            (False, DNS_REQUEST.replace(b"fixture", b"outside")), (False, DNS_REQUEST + b"x"),
+            (True, HTTP_REQUEST.replace(b"fixture.test", b"external.invalid")), (True, b"X" * 1025),
+        ):
+            with self.subTest(http=http, length=len(invalid)):
+                endpoint = TcpServicePort(self.policy, self.ports[GHOST], max_connections=1)
+                acknowledgment = self.handshake(endpoint, GHOST, http=http)
+                self.write.reset_mock()
+                rejected = self.request(endpoint, GHOST, invalid, acknowledgment=acknowledgment, http=http)
+                reset = self.inspect(rejected, GHOST, http=http)
+                self.assertEqual((reset.flags, reset.payload), (RST | ACK, b""))
+                self.write.assert_called_once()
+                self.write.reset_mock()
+                self.assertIsNone(self.request(endpoint, GHOST, HTTP_REQUEST if http else DNS_REQUEST,
+                                               acknowledgment=acknowledgment, http=http))
+                self.write.assert_not_called()
+
+    def test_http_frontend_arp_returns_only_to_the_original_port(self):
+        machine = GHOST
+        port = self.ports[machine]
+        endpoint = TcpServicePort(self.policy, port)
+        source = self.address(machine)
+        request = arp_request(source=source, target=HTTP_FRONTEND, source_mac=port.guest_mac, sender_mac=port.guest_mac)
+        result = endpoint.forward(request, deadline=self.deadline, write=self.write)
+        expected = (port.guest_mac + port.frontend_mac + b"\x08\x06" + pack(
+            "!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, 2, port.frontend_mac, packed(HTTP_FRONTEND), port.guest_mac, packed(source),
+        )).ljust(60, b"\0")
+        self.assertEqual((result.kind, result.frame, result.decision.service.service_id), ("arp", expected, "shared-web"))
+        self.write.assert_called_once_with(port, expected, self.deadline)
+        self.write.reset_mock()
+        for target, address in (("198.51.100.4", source), (HTTP_FRONTEND, self.address(BROKEN)), ("10.60.2.80", source)):
+            with self.subTest(target=target, address=address):
+                spoof = arp_request(source=address, target=target, source_mac=port.guest_mac, sender_mac=port.guest_mac)
+                self.assertIsNone(endpoint.forward(spoof, deadline=self.deadline, write=self.write))
+        self.write.assert_not_called()
+
+    def test_http_arp_rejects_invalid_or_elapsed_deadlines_before_any_write(self):
+        port = self.ports[GHOST]
+        endpoint = TcpServicePort(self.policy, port)
+        request = arp_request(source=self.address(GHOST), target=HTTP_FRONTEND,
+                              source_mac=port.guest_mac, sender_mac=port.guest_mac)
+        with patch("chameleon.network_tcp_service.monotonic", return_value=100.0):
+            with self.assertRaises(ValueError):
+                endpoint.forward(request, deadline=float("nan"), write=self.write)
+            with self.assertRaises(TimeoutError):
+                endpoint.forward(request, deadline=100.0, write=self.write)
+        self.write.assert_not_called()
+
+    def test_duplicate_syn_and_last_request_replay_the_original_bytes(self):
+        endpoint = TcpServicePort(self.policy, self.ports[GHOST], max_connections=1)
+        syn = self.forward(endpoint, GHOST)
+        duplicate = self.forward(endpoint, GHOST)
+        self.assertEqual(duplicate.frame, syn.frame)
+        first = self.inspect(duplicate, GHOST)
+        self.write.reset_mock()
+        self.assertIsNone(self.forward(endpoint, GHOST, source_port=CLIENT_PORT + 1))
+        self.write.assert_not_called()
+
+        acknowledgment = (first.sequence + 1) % 2**32
+        for overrides in (dict(source_port=CLIENT_PORT + 1), dict(destination_port=HTTP_PORT),
+                          dict(source=self.address(BROKEN)), dict(acknowledgment=first.sequence)):
+            with self.subTest(overrides=overrides):
+                self.assertIsNone(self.request(endpoint, GHOST, DNS_REQUEST,
+                                               **(dict(acknowledgment=acknowledgment) | overrides)))
+        self.write.assert_not_called()
+        response = self.request(endpoint, GHOST, DNS_REQUEST, acknowledgment=acknowledgment)
+        replay = self.request(endpoint, GHOST, DNS_REQUEST, acknowledgment=acknowledgment)
+        self.assertEqual(replay.frame, response.frame)
+        self.assertEqual(self.write.call_count, 2)
+
+    def test_duplicate_client_fin_keeps_the_final_ack_only_during_close_grace(self):
+        self.deadline = 130.0
+        endpoint = TcpServicePort(self.policy, self.ports[GHOST])
+        with patch("chameleon.network_tcp_service.monotonic", return_value=100.0) as clock:
+            acknowledgment = self.handshake(endpoint, GHOST)
+            response = self.inspect(self.request(endpoint, GHOST, DNS_REQUEST, acknowledgment=acknowledgment), GHOST)
+            client_fin = {
+                "flags": FIN | ACK, "sequence": CLIENT_ISN + 1 + len(DNS_REQUEST),
+                "acknowledgment": (response.sequence + len(response.payload) + 1) % 2**32,
+            }
+            first = self.forward(endpoint, GHOST, **client_fin)
+            self.assertEqual(self.inspect(first, GHOST).flags, ACK)
+            clock.return_value = 101.0
+            retried = self.forward(endpoint, GHOST, **client_fin)
+            self.assertEqual(retried.frame, first.frame)
+            clock.return_value = 102.0
+            self.write.reset_mock()
+            self.assertIsNone(self.forward(endpoint, GHOST, **client_fin))
+            self.write.assert_not_called()
+
+    def test_failed_egress_discards_the_connection_and_allows_same_tuple_retry(self):
+        endpoint = TcpServicePort(self.policy, self.ports[GHOST], max_connections=1)
+        failure = TimeoutError("the scripted service reply did not reach egress")
+        acknowledgment = self.handshake(endpoint, GHOST)
+        self.write.reset_mock()
+        self.write.side_effect = failure
+        with self.assertRaises(TimeoutError) as caught:
+            self.request(endpoint, GHOST, DNS_REQUEST, acknowledgment=acknowledgment)
+        self.assertIs(caught.exception, failure)
+        self.write.assert_called_once()
+
+        self.write.reset_mock(side_effect=True)
+        self.assertIsNone(self.request(endpoint, GHOST, DNS_REQUEST, acknowledgment=acknowledgment))
+        self.write.assert_not_called()
+        acknowledgment = self.handshake(endpoint, GHOST)
+        self.assertIsNotNone(self.request(endpoint, GHOST, DNS_REQUEST, acknowledgment=acknowledgment))
+
+    def test_full_adapter_supports_unshaped_tcp_services_but_refuses_impairment(self):
+        require_qemu_network_scope(without_shaping(self.environment).plan, scope="complete", peer_routing=True)
+        with self.assertRaisesRegex(QemuFrameStreamError, "latency"):
+            require_qemu_network_scope(self.environment.plan, scope="complete", peer_routing=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
