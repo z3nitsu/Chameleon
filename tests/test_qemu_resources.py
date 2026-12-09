@@ -2,14 +2,22 @@
 
 import os
 import sys
+import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from chameleon import qemu_resources as resources
+from chameleon.collection import ingest_qemu_resource_capture
+from chameleon.comparison import compare_bundles
+from chameleon.evidence import EvidenceBundle, EvidenceWriter
+from chameleon.evidence_manifest import EvidenceError
+from chameleon.events import Collector, RawReference
 from chameleon.host_link_identity import HostLinkIdentityError
+from chameleon.qemu_resource_capture import QEMU_RESOURCE_COLLECTOR, encode_qemu_resource_capture
 from chameleon.qemu_runtime import _start_ticks
+from chameleon.worlds import load_world
 
 
 PID = 872
@@ -159,6 +167,72 @@ class NativeQemuResourceTests(unittest.TestCase):
         self.assertGreater(facts.rss_bytes, 0)
         self.assertEqual(facts.clock_ticks_per_second, os.sysconf("SC_CLK_TCK"))
         self.assertEqual(facts.page_size_bytes, os.sysconf("SC_PAGE_SIZE"))
+
+
+class QemuResourceEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.world = load_world(Path(__file__).resolve().parents[1] / "examples" / "blackout.v1.json")
+
+    def capture(self, run_id, *, user, rss):
+        raw = stat_record(user=user, rss=rss)
+        observation = resources._parse_stat(
+            raw, pid=PID, start_ticks=START, clock_ticks_per_second=HZ, page_size_bytes=PAGE,
+        )
+        return raw, encode_qemu_resource_capture(((100_000_000, observation),), experiment_id=run_id)
+
+    def writer(self, run_id, collector=QEMU_RESOURCE_COLLECTOR):
+        return EvidenceWriter(self.root, {
+            "experiment_id": run_id,
+            "fixture": {"id": "blackout-smoke", "sha256": "1" * 64},
+            "world": self.world.settings(), "world_sha256": self.world.sha256,
+            "lab": {
+                "binding_sha256": "2" * 64, "baseline_sha256": "3" * 64,
+                "vm_uuid": "12345678-1234-4234-8234-123456789abc", "snapshot_name": "reviewed-snapshot",
+            },
+            "collectors": [collector.to_dict()], "required_coverage": [], "replay_of": None,
+            "started_at": "2026-12-08T00:00:00Z",
+        })
+
+    def test_sealed_resource_measurements_reference_original_stat_bytes(self):
+        samples = (("a" * 32, 31, 287), ("b" * 32, 39, 264))
+        bundles = {}
+        originals = {}
+        for run_id, user, rss in samples:
+            raw_stat, capture = self.capture(run_id, user=user, rss=rss)
+            writer = self.writer(run_id)
+            events = ingest_qemu_resource_capture(writer, capture, artifact_id="qemu-stat")
+            writer.seal(
+                ended_at="2026-12-08T00:00:01Z", outcome="failed", exit_code=None, cleanup="verified",
+                coverage=[], limitations=["Synthetic resources from one sample."],
+            )
+            bundle = EvidenceBundle.open(self.root, run_id)
+            bundles[run_id], originals[run_id] = bundle, raw_stat
+            self.assertEqual(bundle.verify(), events)
+            self.assertEqual(bundle.manifest.evidence_status.value, "partial")
+            self.assertTrue(bundle.inspect(events[0].raw_ref).endswith(raw_stat))
+
+        report = compare_bundles([bundles[samples[0][0]]], [bundles[samples[1][0]]]).to_dict()
+        self.assertEqual(report["findings"], [])
+        metrics = {
+            (item["experiment_id"], item["metric"]): item for item in report["resource_measurements"]
+        }
+        self.assertEqual(len(metrics), 4)
+        for run_id, user, rss in samples:
+            for name, expected in (("cpu_time_ns", (user + 6) * 10_000_000), ("memory_bytes", rss * PAGE)):
+                item = metrics[run_id, name]
+                self.assertEqual((item["minimum_observed"], item["maximum_observed"]), (expected, expected))
+                locator = RawReference.from_mapping(item["maximum_reference"]["raw_ref"])
+                self.assertTrue(bundles[run_id].inspect(locator).endswith(originals[run_id]))
+
+    def test_requires_exact_resource_collector_before_attaching_data(self):
+        run_id = "c" * 32
+        _, capture = self.capture(run_id, user=1, rss=1)
+        writer = self.writer(run_id, Collector(QEMU_RESOURCE_COLLECTOR.id, "2"))
+        with self.assertRaisesRegex(EvidenceError, "was not declared"):
+            ingest_qemu_resource_capture(writer, capture, artifact_id="qemu-stat")
 
 
 if __name__ == "__main__":

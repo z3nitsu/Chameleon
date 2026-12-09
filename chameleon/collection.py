@@ -6,10 +6,11 @@ from io import BytesIO
 from .console_capture import CaptureEnd, ConsoleCaptureResult
 from .evidence import EvidenceWriter
 from .evidence_manifest import EvidenceError
-from .events import Collector
+from .events import Collector, Event
 from .fixture_receipts import FixtureId, FixtureReceiptReport, decode_fixture_receipts
 from .http_log import HTTP_LOG_COLLECTOR, MAX_HTTP_LOG_BYTES, HttpLogResult, normalize_http_log
 from .pcap import PCAP_COLLECTOR, PcapResult, normalize_pcap
+from .qemu_resource_capture import QEMU_RESOURCE_COLLECTOR, normalize_qemu_resource_capture
 from .smoke_capture import (
     MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BYTES, SmokeCapture, SmokeCaptureProblem, decode_smoke_capture,
 )
@@ -79,6 +80,18 @@ def ingest_blackout_smoke_wait(writer: EvidenceWriter, raw: bytes, *, artifact_i
         raise EvidenceError("Blackout smoke wait receipt exceeds its supported byte limit")
     writer.add_artifact(artifact_id, SMOKE_WAIT_COLLECTOR.id, BytesIO(raw))
     return decode_smoke_wait(raw)
+
+
+def ingest_qemu_resource_capture(writer: EvidenceWriter, raw: bytes, *, artifact_id: str) -> tuple[Event, ...]:
+    """Retain one enrolled host QEMU capture and its attributable resource samples."""
+    _check_collector(writer, QEMU_RESOURCE_COLLECTOR)
+    events = normalize_qemu_resource_capture(
+        raw, experiment_id=writer.run_metadata.experiment_id, artifact_id=artifact_id,
+    )
+    writer.add_artifact(artifact_id, QEMU_RESOURCE_COLLECTOR.id, BytesIO(raw))
+    for event in events:
+        writer.add_event(event.to_dict())
+    return events
 
 
 def ingest_dns_pcap(

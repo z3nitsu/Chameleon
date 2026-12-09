@@ -100,13 +100,17 @@ def _parse_stat(
     )
 
 
+def _valid_host_units(ticks: int, page: int) -> bool:
+    return (
+        type(ticks) is int and 0 < ticks <= 1_000_000_000
+        and type(page) is int and 4096 <= page <= 65536 and page & (page - 1) == 0
+    )
+
+
 def _host_units() -> tuple[int, int]:
     ticks = os.sysconf("SC_CLK_TCK")
     page = os.sysconf("SC_PAGE_SIZE")
-    if (
-        type(ticks) is not int or not 0 < ticks <= 1_000_000_000
-        or type(page) is not int or not 4096 <= page <= 65536 or page & (page - 1)
-    ):
+    if not _valid_host_units(ticks, page):
         raise QemuResourceError("Linux did not report supported clock ticks or base page size.")
     return ticks, page
 
