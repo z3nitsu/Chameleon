@@ -63,6 +63,8 @@ On the stated 16 GB host, start measurement with one guest at 2 vCPUs and 3 GiB 
 
 The local v1 bundle writer seals a validated manifest and a normalized event log alongside checksummed raw artifacts. The CLI verifies sealed bundles and looks up an event's raw byte range. A deployable collector stack and reconciliation of unsealed bundles remain pending. [Evidence format and limits](EVIDENCE.md)
 
+The ingestion boundary attaches original fixture stdout and eligible DNS events from a supplied PCAP to the declared run. It retains typed decoding issues and leaves coverage and execution outcome to the owning controller and collector. [Capture ingestion](COLLECTION.md)
+
 Use bounded JSON Lines for normalized records and raw streams where appropriate, and preserve original binary captures separately. A manifest indexes artifact IDs, content hashes, and sizes. Metadata can move into SQLite when query requirements justify it. The manifest and artifact checksums remain the portable representation, and an index can be rebuilt from them. Publish finalized metadata atomically and preserve partial, explicitly marked data after interruption.
 
 Each record includes schema version, experiment ID, event ID, event type, source and collector version, source sequence, observation timestamp and clock basis, and a raw artifact reference with a byte range or record locator where possible. The event payload is specific to the observation type. Guest-provided timestamps, identity, and measured values retain their attributed source and confidence limits. UTC supports alignment across providers. Monotonic elapsed time within the same clock domain supports duration calculations.

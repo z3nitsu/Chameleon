@@ -191,6 +191,11 @@ class EvidenceWriter:
         if self._sealed or self._write_failed:
             raise EvidenceError("Evidence bundle is sealed or requires recovery after a write failure")
 
+    @property
+    def run_metadata(self) -> RunMetadata:
+        """The immutable identity and declared collector versions for this writer."""
+        return self._run
+
     def add_artifact(self, name: str, collector_id: str, source: BinaryIO) -> ArtifactRecord:
         """Persist bounded raw bytes before recording events that reference them."""
         self._require_pending()
