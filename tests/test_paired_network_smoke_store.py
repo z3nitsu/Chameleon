@@ -12,21 +12,27 @@ from unittest.mock import patch
 
 from chameleon import network_smoke_store as storage
 from chameleon.config import decode_json_object
+from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RunRecord, RunSpec
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import MAX_EVENT_BYTES, EvidenceError, canonical_json
 from chameleon.events import EventType, RawReference
 from chameleon.fixture_receipts import FixtureId
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
+from chameleon.paired_host_admission import PairedHostAdmission
 from chameleon.paired_network_smoke_evidence import (
     PAIRED_ENROLLMENT_ARTIFACT,
     PAIRED_ENROLLMENT_COLLECTOR,
     PAIRED_STARTUP_ARTIFACT,
     PAIRED_STARTUP_COLLECTOR,
     PAIRED_STARTUP_INDEX,
+    read_paired_host_admission,
     verify_paired_network_smoke_readiness,
 )
+from chameleon.paired_run_journal import PairedBeforeStart, PairedSimulatorReady
 from chameleon.simulator_console import MAX_SIMULATOR_STARTUP_BYTES
+from chameleon.simulator_paired_console import find_paired_simulator_readiness
+from chameleon.smoke_journal import ProcessGeneration, SmokeRunIdentity
 from chameleon.worlds import load_world
 from test_network_smoke_definition import BOOT as ANALYSIS_BOOT, PAIRED_IMAGE, PEER as ANALYSIS_PEER, ZERO_NIC_IMAGE, inputs
 from test_network_smoke_evidence import result, transcript
@@ -70,11 +76,30 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         )
         return replace(item, **changes)
 
-    def _seal_startup_only(self, prefix):
+    def _seal_startup_only(self, prefix, *, host_admission=None):
         self.store.reserve(RUN, **self.reservation)
-        ready = self.store.stage_simulator_readiness(RUN, prefix)
+        ready = self.store.stage_simulator_readiness(RUN, prefix, host_admission=host_admission)
         record = self.terminal(outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE)
         return self.store.publish(record), ready
+
+    def _host_admission(self, **changes):
+        before = PairedBeforeStart(**({
+            "run_id": RUN, "deployment_sha256": DEPLOYMENT,
+            "host_boot_id": "11111111-2222-4333-8444-555555555555", "world_sha256": self.world.sha256,
+            "provider_sha256": "a" * 64, "link_sha256": "b" * 64, "host_policy_sha256": "c" * 64,
+            "link_policy_sha256": PEER.link_policy_sha256, "simulator_boot_sha256": BOOT.sha256,
+            "simulator_peer_sha256": PEER.sha256,
+        } | changes))
+        parsed = find_paired_simulator_readiness(self.prefix, boot=BOOT, peer=PEER)
+        analysis = SmokeRunIdentity(LogIdentity(8, 1), LogIdentity(8, 2), "a" * 64, ProcessGeneration(7, 100, 200))
+        simulator = SmokeRunIdentity(LogIdentity(9, 1), LogIdentity(9, 2), "b" * 64, ProcessGeneration(8, 101, 201))
+        ready = PairedSimulatorReady(
+            run_id=before.run_id, before_start_sha256=before.sha256, analysis=analysis, simulator=simulator,
+            prefix=self.prefix, observed_size_bytes=len(self.prefix),
+            link_offset=parsed.link.offset, link_length=parsed.link.length,
+            service_offset=parsed.service.offset, service_length=parsed.service.length,
+        )
+        return PairedHostAdmission.from_journal(before, ready)
 
     def _reseal_startup(
         self, original, *, prefix, index, prefix_source=PAIRED_STARTUP_COLLECTOR.id, source_version="1", coverage=(),
@@ -118,6 +143,7 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         self.assertEqual(bundle.manifest.sha256, "e12030bfdb218976ebe555f708f3b39b29ee208903768adb4aca30500dc41b82")
         self.assertEqual(storage.read_paired_network_smoke_provenance(bundle), self.provenance)
         self.assertEqual(verify_paired_network_smoke_readiness(bundle, self.provenance), ready)
+        self.assertIsNone(read_paired_host_admission(bundle, self.provenance))
         self.assertEqual(provenance_bytes, self.provenance.encoded())
         self.assertEqual(_read_artifact(bundle, PAIRED_STARTUP_ARTIFACT), self.prefix)
         self.assertEqual(_read_artifact(bundle, "fixture-stdout"), stdout)
@@ -133,6 +159,72 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         self.assertEqual(set(item.event_type for item in bundle.manifest.coverage), {EventType.PROCESS_START, EventType.PROCESS_EXIT})
         self.assertTrue(any("Independent packet" in item for item in bundle.manifest.limitations))
         self.assertEqual(reopened.publish(record).manifest, bundle.manifest)
+
+    def test_v2_stages_exact_receipt_and_rejects_a_different_receipt_on_retry(self):
+        admission = self._host_admission()
+        bundle, ready = self._seal_startup_only(self.prefix, host_admission=admission)
+        path = self.stage / "simulator-startup.stage"
+        staged = path.read_bytes()
+        index = _read_artifact(bundle, PAIRED_STARTUP_INDEX)
+        wire = decode_json_object(index)
+        self.assertEqual((wire["schema_version"], wire["host_admission"]), (2, admission.to_dict()))
+        self.assertEqual(staged, index + self.prefix)
+        self.assertEqual(read_paired_host_admission(bundle, self.provenance), admission)
+        self.assertEqual(verify_paired_network_smoke_readiness(bundle, self.provenance), ready)
+
+        reopened = storage.NetworkSmokeEvidenceStore(self.root)
+        self.assertEqual(reopened.stage_simulator_readiness(RUN, self.prefix, host_admission=admission), ready)
+        changed = self._host_admission(provider_sha256="9" * 64)
+        with self.assertRaises(EvidenceError):
+            reopened.stage_simulator_readiness(RUN, self.prefix, host_admission=changed)
+        self.assertEqual(path.read_bytes(), staged)
+
+    def test_upgraded_retry_does_not_rewrite_a_committed_v1_index(self):
+        self.store.reserve(RUN, **self.reservation)
+        ready = self.store.stage_simulator_readiness(RUN, self.prefix)
+        path = self.stage / "simulator-startup.stage"
+        original = path.read_bytes()
+        index, remainder = original.split(b"\n", 1)
+        self.assertEqual(remainder, self.prefix)
+        self.assertEqual(decode_json_object(index)["schema_version"], 1)
+
+        reopened = storage.NetworkSmokeEvidenceStore(self.root)
+        with self.assertRaises(EvidenceError):
+            reopened.stage_simulator_readiness(RUN, self.prefix, host_admission=self._host_admission(world_sha256="f" * 64))
+        self.assertEqual(reopened.stage_simulator_readiness(RUN, self.prefix, host_admission=self._host_admission()), ready)
+        self.assertEqual(path.read_bytes(), original)
+        bundle = reopened.publish(self.terminal(outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE))
+        self.assertEqual(_read_artifact(bundle, PAIRED_STARTUP_INDEX), index + b"\n")
+        self.assertIsNone(read_paired_host_admission(bundle, self.provenance))
+        self.assertEqual(verify_paired_network_smoke_readiness(bundle, self.provenance), ready)
+
+    def test_resealed_v2_rejects_internally_committed_foreign_provenance_pins(self):
+        original, _ = self._seal_startup_only(self.prefix, host_admission=self._host_admission())
+        index = decode_json_object(_read_artifact(original, PAIRED_STARTUP_INDEX))
+        for field in ("run_id", "deployment_sha256", "world_sha256", "link_policy_sha256",
+                      "simulator_boot_sha256", "simulator_peer_sha256"):
+            with self.subTest(field=field):
+                foreign = self._host_admission(**{field: "f" * (32 if field == "run_id" else 64)})
+                wire = canonical_json(index | {"host_admission": foreign.to_dict()}) + b"\n"
+                bundle = self._reseal_startup(original, prefix=self.prefix, index=wire)
+                with self.assertRaises(EvidenceError):
+                    read_paired_host_admission(bundle, self.provenance)
+
+    def test_resealed_v2_rejects_changed_host_commitment_or_rebound_prefix(self):
+        original, _ = self._seal_startup_only(self.prefix, host_admission=self._host_admission())
+        index = decode_json_object(_read_artifact(original, PAIRED_STARTUP_INDEX))
+        host = index["host_admission"]
+        changed_prefix = b"!" + self.prefix[1:]
+        changed_before = host["before_start"] | {"provider_sha256": "9" * 64}
+        for label, prefix, wire in (
+            ("provider", self.prefix, index | {"host_admission": host | {"before_start": changed_before}}),
+            ("identity", self.prefix, index | {"host_admission": host | {"analysis_identity_sha256": "9" * 64}}),
+            ("prefix", changed_prefix, index | {"prefix_bytes": len(changed_prefix), "prefix_sha256": sha256(changed_prefix).hexdigest()}),
+        ):
+            with self.subTest(label=label):
+                bundle = self._reseal_startup(original, prefix=prefix, index=canonical_json(wire) + b"\n")
+                with self.assertRaises(EvidenceError):
+                    read_paired_host_admission(bundle, self.provenance)
 
     def test_seals_and_reopens_optional_simulator_archive_member_digest(self):
         digest = "6" * 64

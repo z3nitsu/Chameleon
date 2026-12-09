@@ -15,6 +15,7 @@ from .events import Collector, RawReference
 from .network_smoke_enrollment import (
     AnalysisPeerEnrollment, NetworkSmokeBuildReceipt, decode_analysis_peer, decode_network_smoke_image_receipt,
 )
+from .paired_host_admission import PairedHostAdmission
 from .probe_profile import NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE
 from .simulator_boot import SimulatorBootEnrollment, SimulatorBootError, SimulatorImageReceipt, decode_simulator_boot
 from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
@@ -31,7 +32,7 @@ PAIRED_ENROLLMENT_ARTIFACT = "paired-enrollment"
 PAIRED_STARTUP_ARTIFACT = "paired-simulator-console"
 PAIRED_STARTUP_INDEX = "paired-simulator-startup-index"
 MAX_PAIRED_ENROLLMENT_BYTES = 16 * 1024
-_MAX_INDEX_BYTES = 2048
+_MAX_INDEX_BYTES = 4096
 MAX_STAGED_STARTUP_BYTES = MAX_SIMULATOR_STARTUP_BYTES + _MAX_INDEX_BYTES
 
 
@@ -187,6 +188,19 @@ def verify_paired_network_smoke_readiness(
     new execution. This checks startup bytes bound to the specified paired
     enrollment and experiment. It grants no network coverage.
     """
+    return _read_paired_simulator_startup(bundle, provenance).readiness
+
+
+def read_paired_host_admission(
+    bundle: EvidenceBundle, provenance: PairedNetworkSmokeProvenance,
+) -> PairedHostAdmission | None:
+    """Read the recorded host receipt bound to sealed startup, if present."""
+    return _read_paired_simulator_startup(bundle, provenance).host_admission
+
+
+def _read_paired_simulator_startup(
+    bundle: EvidenceBundle, provenance: PairedNetworkSmokeProvenance,
+) -> _StagedSimulatorStartup:
     if type(provenance) is not PairedNetworkSmokeProvenance or read_paired_network_smoke_provenance(bundle) != provenance:
         raise EvidenceError("The sealed simulator startup differs from the expected paired provenance")
     manifest = bundle.manifest
@@ -207,31 +221,52 @@ def verify_paired_network_smoke_readiness(
         bundle.inspect(RawReference(prefix.artifact_id, offset, min(MAX_EVENT_BYTES, prefix.size_bytes - offset)))
         for offset in range(0, prefix.size_bytes, MAX_EVENT_BYTES)
     )
-    try:
-        startup = _StagedSimulatorStartup.from_prefix(provenance, original)
-    except (EvidenceError, SimulatorPairedConsoleError) as exc:
-        raise EvidenceError("The sealed simulator prefix does not establish paired guest-local readiness") from exc
     recorded = bundle.inspect(RawReference(index.artifact_id, 0, index.size_bytes))
-    if startup.readiness.prefix_sha256 != prefix.sha256 or startup.index(manifest.run.experiment_id) != recorded:
+    try:
+        startup = _StagedSimulatorStartup.from_index(manifest.run.experiment_id, provenance, original, recorded)
+    except SimulatorPairedConsoleError as exc:
+        raise EvidenceError("The sealed simulator prefix does not establish paired guest-local readiness") from exc
+    if startup.readiness.prefix_sha256 != prefix.sha256:
         raise EvidenceError("The sealed simulator startup index differs from the original prefix digest or locators")
-    return startup.readiness
+    return startup
 
 
 @dataclass(frozen=True, slots=True)
 class _StagedSimulatorStartup:
     prefix: bytes
     readiness: PairedSimulatorConsoleReadiness
+    host_admission: PairedHostAdmission | None = None
 
     @classmethod
-    def from_prefix(cls, paired: PairedNetworkSmokeProvenance, prefix: bytes) -> _StagedSimulatorStartup:
+    def from_prefix(
+        cls, run_id: str, paired: PairedNetworkSmokeProvenance, prefix: bytes, *,
+        host_admission: PairedHostAdmission | None = None,
+    ) -> _StagedSimulatorStartup:
         readiness = find_paired_simulator_readiness(prefix, boot=paired.simulator_boot, peer=paired.simulator_peer)
         if readiness is None:
-            raise EvidenceError("The paired simulator startup prefix lacks complete readiness records")
-        return cls(prefix, readiness)
+            raise EvidenceError("The simulator prefix does not establish paired guest-local readiness")
+        if host_admission is not None:
+            if type(host_admission) is not PairedHostAdmission:
+                raise EvidenceError("The paired simulator startup requires a typed host admission receipt")
+            before = host_admission.before_start
+            if (
+                before.run_id != run_id or before.deployment_sha256 != paired.deployment_sha256
+                or before.world_sha256 != paired.simulator_boot.world.sha256
+                or before.simulator_boot_sha256 != paired.simulator_boot.sha256
+                or before.simulator_peer_sha256 != paired.simulator_peer.sha256
+                or before.link_policy_sha256 != paired.simulator_peer.link_policy_sha256
+            ):
+                raise EvidenceError("Paired host admission differs from the run or enrolled deployment, world, boot, peer or link")
+            link, service = readiness.link, readiness.service
+            host_admission.verify_readiness(
+                prefix_sha256=readiness.prefix_sha256, prefix_bytes=len(prefix),
+                frame_ranges=(link.offset, link.length, service.offset, service.length),
+            )
+        return cls(prefix, readiness, host_admission)
 
     def index(self, run_id: str) -> bytes:
         link, service = self.readiness.link, self.readiness.service
-        return canonical_json({
+        fields = {
             "schema_version": 1,
             "experiment_id": run_id,
             "scope": "simulator-guest-local-startup",
@@ -239,17 +274,40 @@ class _StagedSimulatorStartup:
             "prefix_bytes": len(self.prefix),
             "link": RawReference(PAIRED_STARTUP_ARTIFACT, link.offset, link.length).to_dict(),
             "service": RawReference(PAIRED_STARTUP_ARTIFACT, service.offset, service.length).to_dict(),
-        }) + b"\n"
+        }
+        if self.host_admission is not None:
+            fields["schema_version"] = 2
+            fields["host_admission"] = self.host_admission.to_dict()
+        index = canonical_json(fields) + b"\n"
+        if len(index) > _MAX_INDEX_BYTES:
+            raise EvidenceError("The paired simulator startup index exceeds its bound")
+        return index
 
     def encoded(self, run_id: str) -> bytes:
         return self.index(run_id) + self.prefix
+
+    @classmethod
+    def from_index(
+        cls, run_id: str, paired: PairedNetworkSmokeProvenance, prefix: bytes, index: bytes,
+    ) -> _StagedSimulatorStartup:
+        if not 0 < len(index) <= _MAX_INDEX_BYTES:
+            raise EvidenceError("The paired simulator startup index exceeds its bound")
+        try:
+            saved = decode_json_object(index)
+        except ConfigurationError as exc:
+            raise EvidenceError("The paired simulator startup index is invalid") from exc
+        version = saved.get("schema_version")
+        if type(version) is not int or version not in (1, 2):
+            raise EvidenceError("The paired simulator startup index has an unsupported version")
+        admission = PairedHostAdmission.from_mapping(saved.get("host_admission")) if version == 2 else None
+        item = cls.from_prefix(run_id, paired, prefix, host_admission=admission)
+        if index != item.index(run_id):
+            raise EvidenceError("The paired simulator startup index differs from the original prefix digest or locators")
+        return item
 
     @classmethod
     def decode(cls, run_id: str, paired: PairedNetworkSmokeProvenance, data: bytes) -> _StagedSimulatorStartup:
         separator = data.find(b"\n", 0, _MAX_INDEX_BYTES)
         if separator < 0:
             raise EvidenceError("The staged simulator startup index is invalid")
-        item = cls.from_prefix(paired, data[separator + 1:])
-        if data[:separator + 1] != item.index(run_id):
-            raise EvidenceError("The staged simulator startup bytes differ from their committed locators and digest")
-        return item
+        return cls.from_index(run_id, paired, data[separator + 1:], data[:separator + 1])

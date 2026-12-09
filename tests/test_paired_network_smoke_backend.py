@@ -2,8 +2,9 @@
 """Paired session with scripted provider effects and durable local state."""
 
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 import stat
 import sys
@@ -18,13 +19,17 @@ from chameleon import controller, paired_network_smoke_backend as backend, paire
 from chameleon.console_capture import ActiveConsolePrefix, CaptureEnd, ConsoleCaptureResult
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome
 from chameleon.evidence import EvidenceBundle
-from chameleon.evidence_manifest import CoverageStatus
+from chameleon.evidence_manifest import CoverageStatus, canonical_json
 from chameleon.events import EventType, RawReference
 from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
 from chameleon.paired_admission import PairedPausedObservation
 from chameleon.paired_direct_logs import PairedDirectLogFacts
 from chameleon.paired_domain_control import PairedAnalysisLab, PairedResumeAuthorization, PairedResumeRequest, PairedSimulatorLab
-from chameleon.paired_network_smoke_evidence import PAIRED_STARTUP_ARTIFACT, read_paired_network_smoke_provenance
+from chameleon.paired_host_admission import PairedHostAdmission
+from chameleon.paired_network_smoke_evidence import (
+    PAIRED_STARTUP_ARTIFACT, read_paired_host_admission, read_paired_network_smoke_provenance,
+)
+from chameleon.paired_run_journal import PairedRunJournal
 from chameleon.paired_startup import PairedStartupObservation
 from chameleon.simulator_link import LinkRole
 from chameleon.simulator_paired_console import find_paired_simulator_readiness
@@ -267,6 +272,27 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual(bundle.inspect(RawReference(artifact.artifact_id, 0, artifact.size_bytes)), self.prefix)
         return bundle
 
+    def assert_retained_host_admission(self, bundle):
+        journal = PairedRunJournal(
+            self.root / session._PAIRED_RUN_DB, deployment_sha256=self.lab.sha256,
+            analysis=self.roles[ANALYSIS].journal, simulator=self.roles[SIMULATOR].journal,
+        )
+        before = journal.before_start(self.run_id)
+        ready = journal.simulator_readiness(self.run_id, boot=self.lab.simulator.simulator_boot,
+                                           peer=self.lab.simulator.peer_enrollment)
+        self.assertIsNotNone(before)
+        self.assertIsNotNone(ready)
+        observed = read_paired_host_admission(bundle, self.lab.provenance)
+        self.assertEqual(observed, PairedHostAdmission.from_journal(before, ready))
+        self.assertEqual(observed.before_start, before)
+        self.assertEqual(before.provider_sha256, sha256(canonical_json(asdict(self.fixture.provider))).hexdigest())
+        self.assertEqual(before.link_sha256, sha256(canonical_json(asdict(self.fixture.before))).hexdigest())
+        wire = observed.to_dict()
+        self.assertEqual(wire["readiness_sha256"], ready.sha256)
+        for name, role in (("analysis", ANALYSIS), ("simulator", SIMULATOR)):
+            identity = self.roles[role].journal.identity(self.run_id)
+            self.assertEqual(wire[name + "_identity_sha256"], sha256(canonical_json(asdict(identity))).hexdigest())
+
     def test_success_resumes_simulator_then_analysis_and_resets_both_roles(self):
         result = self.session().run()
         self.assertEqual((result.outcome, result.cleanup, result.evidence, result.exit_code, result.pending),
@@ -281,7 +307,9 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         ])
         self.assertEqual(self.startup_checks, [False, True])
         self.assertEqual(self.captures, [self.run_id])
-        self.assertEqual([event.event_type for event in self.bundle().verify()],
+        bundle = self.bundle()
+        self.assert_retained_host_admission(bundle)
+        self.assertEqual([event.event_type for event in bundle.verify()],
                          [EventType.PROCESS_START, EventType.PROCESS_EXIT, EventType.FIXTURE_EXIT])
 
     def test_replay_checks_the_same_sealed_bundle_before_dispatch(self):
@@ -302,6 +330,25 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual(dispatch.call_args.args[1:], (original.spec,))
         self.assertEqual(dispatch.call_args.kwargs, {"cancellation": cancel})
         self.assertTrue(self.registration.call_args.kwargs["existing_only"])
+
+    def test_replays_legacy_v1_startup_without_fabricating_host_admission(self):
+        stage = NetworkSmokeEvidenceStore.stage_simulator_readiness
+
+        def stage_legacy(store, run_id, prefix, *, host_admission=None):
+            self.assertIsInstance(host_admission, PairedHostAdmission)
+            return stage(store, run_id, prefix)
+
+        with patch.object(NetworkSmokeEvidenceStore, "stage_simulator_readiness", new=stage_legacy):
+            original = self.session().run()
+        self.assertIs(original.outcome, Outcome.COMPLETED)
+        legacy = self.bundle()
+        self.assertIsNone(read_paired_host_admission(legacy, self.lab.provenance))
+        with patch.object(controller.Controller, "run", autospec=True, return_value=original) as dispatch:
+            self.assertIs(self.session().replay(self.run_id), original)
+        self.assertEqual(dispatch.call_args.args[1:], (original.spec,))
+        unchanged = self.bundle()
+        self.assertEqual(unchanged.manifest, legacy.manifest)
+        self.assertIsNone(read_paired_host_admission(unchanged, self.lab.provenance))
 
     def test_lost_simulator_start_acknowledgement_quarantines_both_before_resume(self):
         self.lost = (SIMULATOR, Mutation.START_PAUSED)
@@ -354,4 +401,6 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual((recovered.run_id, recovered.cleanup, recovered.evidence, recovered.pending, recovered.publication_pending),
                          (self.run_id, CleanupStatus.VERIFIED, EvidenceStatus.UNAVAILABLE, False, False))
         self.assertEqual(self.mutations, prior)
-        self.assertEqual(self.bundle().verify(), ())
+        bundle = self.bundle()
+        self.assert_retained_host_admission(bundle)
+        self.assertEqual(bundle.verify(), ())

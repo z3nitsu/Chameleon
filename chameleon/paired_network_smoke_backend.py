@@ -23,6 +23,7 @@ from .paired_admission import PairedPausedObservation, _read_only_provider, _req
 from .paired_direct_logs import inspect_paired_direct_provider
 from .paired_dns_capture import PairedDnsCapture, open_paired_dns_capture
 from .paired_dns_capture_evidence import PairedDnsCaptureEvidence
+from .paired_host_admission import PairedHostAdmission
 from .paired_http_evidence import PairedHttpEvidence, PairedHttpEvidenceError, require_paired_http_startup_source
 from .paired_domain_control import (
     PairedAnalysisLab, PairedDomainControl, PairedResumeAuthorization, PairedResumeRequest, PairedSimulatorLab,
@@ -242,10 +243,11 @@ class PairedNetworkSmokeBackend:
         if self._provider(budget) != provider:
             raise ContainmentRejected("The provider changed during paired pre-start observation")
         a, s = self.lab.analysis, self.lab.simulator
-        self._journal.record_before_start(PairedBeforeStart.from_observations(
+        before_start = PairedBeforeStart.from_observations(
             budget.run_id, deployment_sha256=self.lab.sha256, provider=provider, link=before,
             boot=s.simulator_boot, peer=s.peer_enrollment,
-        ))
+        )
+        self._journal.record_before_start(before_start)
         analysis = self._analysis.prepare_start(budget, provider=provider)
         simulator = self._simulator.prepare_start(budget, provider=provider)
         paired: PairedPausedObservation | None = None
@@ -269,7 +271,9 @@ class PairedNetworkSmokeBackend:
         recorded = self._journal.record_simulator_readiness(
             budget.run_id, analysis_paused=paired.analysis, simulator_startup=started.simulator,
         )
-        self._evidence.stage_simulator_readiness(budget.run_id, recorded.prefix)
+        self._evidence.stage_simulator_readiness(
+            budget.run_id, recorded.prefix, host_admission=PairedHostAdmission.from_journal(before_start, recorded),
+        )
         if self._capture_http:
             self._require_http_source(recorded.prefix)
             self._http_simulator = started.paused.simulator
@@ -427,7 +431,12 @@ class PairedNetworkSmokeBackend:
         simulator = self.lab.simulator
         ready = self._journal.simulator_readiness(budget.run_id, boot=simulator.simulator_boot, peer=simulator.peer_enrollment)
         if ready is not None:
-            self._evidence.stage_simulator_readiness(budget.run_id, ready.prefix)
+            before_start = self._journal.before_start(budget.run_id)
+            if before_start is None:
+                raise ContainmentRejected("Paired readiness lacks a durable before-start observation")
+            self._evidence.stage_simulator_readiness(
+                budget.run_id, ready.prefix, host_admission=PairedHostAdmission.from_journal(before_start, ready),
+            )
         budget.check()
         return ready
 

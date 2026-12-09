@@ -75,6 +75,35 @@ def _facts_sha256(facts: PairedBeforeStart | NetworkSmokeDirectProvider | Connec
     return sha256(canonical_json(asdict(facts))).hexdigest()
 
 
+def _check_readiness_ranges(
+    prefix_bytes: int, observed_size_bytes: int, frame_ranges: tuple[int, int, int, int],
+) -> None:
+    if (
+        type(prefix_bytes) is not int or type(observed_size_bytes) is not int
+        or type(frame_ranges) is not tuple or len(frame_ranges) != 4
+        or any(type(value) is not int for value in frame_ranges)
+        or not 0 < prefix_bytes <= observed_size_bytes <= MAX_SIMULATOR_STARTUP_BYTES
+    ):
+        raise ValueError("Paired readiness has an invalid bounded prefix or frame ranges")
+    link_offset, link_length, service_offset, service_length = frame_ranges
+    if (
+        link_length <= 0 or service_length <= 0
+        or not 0 <= link_offset < link_offset + link_length <= service_offset
+        or service_offset + service_length > prefix_bytes
+    ):
+        raise ValueError("Paired readiness has an invalid bounded prefix or frame ranges")
+
+
+def _readiness_sha256(
+    *, run_id: str, before_start_sha256: str, analysis_identity_sha256: str, simulator_identity_sha256: str,
+    prefix_sha256: str, observed_size_bytes: int, frame_ranges: tuple[int, int, int, int],
+) -> str:
+    return sha256(canonical_json([
+        run_id, before_start_sha256, analysis_identity_sha256, simulator_identity_sha256,
+        prefix_sha256, observed_size_bytes, *frame_ranges,
+    ])).hexdigest()
+
+
 def _host_policy_sha256(link: ConnectedLinkPreCaptureFacts) -> str:
     topology = asdict(link.topology)
     del topology["before_ns"], topology["after_ns"]
@@ -166,24 +195,22 @@ class PairedSimulatorReady:
             or self.analysis.process.active_id == self.simulator.process.active_id or self.analysis.output == self.simulator.output
         ):
             raise ValueError("Paired readiness requires two distinct role processes and consoles")
-        numbers = (self.observed_size_bytes, self.link_offset, self.link_length, self.service_offset, self.service_length)
-        if (
-            type(self.prefix) is not bytes or any(type(value) is not int for value in numbers)
-            or not 0 < len(self.prefix) <= self.observed_size_bytes <= MAX_SIMULATOR_STARTUP_BYTES
-            or self.link_length <= 0 or self.service_length <= 0
-            or not 0 <= self.link_offset < self.link_offset + self.link_length <= self.service_offset
-            or self.service_offset + self.service_length > len(self.prefix)
-        ):
+        if type(self.prefix) is not bytes:
             raise ValueError("Paired readiness has an invalid bounded prefix or frame ranges")
+        _check_readiness_ranges(len(self.prefix), self.observed_size_bytes, self.frame_ranges)
         object.__setattr__(self, "prefix_sha256", sha256(self.prefix).hexdigest())
 
     @property
+    def frame_ranges(self) -> tuple[int, int, int, int]:
+        return self.link_offset, self.link_length, self.service_offset, self.service_length
+
+    @property
     def sha256(self) -> str:
-        return sha256(canonical_json([
-            self.run_id, self.before_start_sha256, _facts_sha256(self.analysis), _facts_sha256(self.simulator),
-            self.prefix_sha256, self.observed_size_bytes, self.link_offset, self.link_length,
-            self.service_offset, self.service_length,
-        ])).hexdigest()
+        return _readiness_sha256(
+            run_id=self.run_id, before_start_sha256=self.before_start_sha256,
+            analysis_identity_sha256=_facts_sha256(self.analysis), simulator_identity_sha256=_facts_sha256(self.simulator),
+            prefix_sha256=self.prefix_sha256, observed_size_bytes=self.observed_size_bytes, frame_ranges=self.frame_ranges,
+        )
 
 
 def _reviewed_readiness(

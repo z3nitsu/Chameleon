@@ -32,6 +32,7 @@ from .paired_dns_capture_evidence import (
     MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES, PAIRED_TRANSPORT_PCAP_COLLECTOR, PairedDnsCaptureEvidence, PairedDnsCaptureEvidenceError,
     decode_paired_dns_capture_evidence,
 )
+from .paired_host_admission import PairedHostAdmission
 from .paired_http_console import MAX_PAIRED_HTTP_BYTES
 from .paired_http_evidence import (
     MAX_PAIRED_HTTP_INDEX_BYTES, PAIRED_HTTP_CONSOLE_ARTIFACT, PAIRED_HTTP_INDEX, PAIRED_HTTP_LOG_ARTIFACT,
@@ -743,18 +744,24 @@ class NetworkSmokeEvidenceStore:
         for ancestor in (directory, self._spool, self._root):
             _confirm_directory(ancestor)
 
-    def stage_simulator_readiness(self, run_id: str, prefix: bytes) -> PairedSimulatorConsoleReadiness:
+    def stage_simulator_readiness(
+        self, run_id: str, prefix: bytes, *, host_admission: PairedHostAdmission | None = None,
+    ) -> PairedSimulatorConsoleReadiness:
         """Durably retain the first verified startup prefix before analysis capture."""
         directory, reservation = self._reservation(run_id)
         if reservation.paired is None:
             raise NetworkSmokeStoreError("Simulator readiness requires a paired network smoke reservation")
         try:
-            startup = _StagedSimulatorStartup.from_prefix(reservation.paired, prefix)
+            startup = _StagedSimulatorStartup.from_prefix(run_id, reservation.paired, prefix, host_admission=host_admission)
         except (EvidenceError, SimulatorPairedConsoleError) as exc:
             raise NetworkSmokeStoreError("The paired simulator console does not establish local readiness") from exc
         path = directory / _STARTUP_STAGE
-        if not _present(path) and (_present(directory / "console.stage") or _present(self._root / run_id)):
+        existing = _startup(directory, reservation)
+        if existing is None and (_present(directory / "console.stage") or _present(self._root / run_id)):
             raise NetworkSmokeStoreError("Simulator readiness must be staged before paired analysis capture or publication")
+        if existing is not None and existing.host_admission is None and existing.prefix == startup.prefix:
+            # Keep committed legacy bytes on retry, after validating any supplied receipt.
+            startup = existing
         _commit_once(path, startup.encoded(run_id), MAX_STAGED_STARTUP_BYTES)
         _confirm_directory(directory)
         return startup.readiness
