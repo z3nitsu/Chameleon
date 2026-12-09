@@ -11,6 +11,7 @@ from .controller import Budget
 from .host_link_identity import PinnedNetworkNamespace
 from .network_attribution import NetworkAttributionError, NetworkEnvironmentBindings, _MAX_ENVIRONMENTS
 from .network_dns_port import DnsEthernetSession
+from .network_environment import MAX_MACHINES
 from .network_policy import NetworkPolicy
 from .qemu_dns_session import QemuDnsPortEnrollment, _inspect_enrolled_qemu_dns_port, _open_verified_dns_session
 from .qemu_executable import QemuExecutableFacts
@@ -116,6 +117,11 @@ def _open_enrolled_qemu_frame_groups(
     for environment, ports in groups:
         budget.check()
         _check_inventory(environment, ports)
+    active_ports = sum(len(ports) for _, ports in groups)
+    if active_ports > MAX_MACHINES:
+        raise QemuFrameStreamError("QEMU admission exceeds the combined private port limit")
+    for environment, _ in groups:
+        budget.check()
         require_qemu_network_scope(environment.plan, scope=scope, peer_routing=duplex)
     _check_runtime_claims(tuple(candidate for _, ports in groups for candidate in ports))
     try:

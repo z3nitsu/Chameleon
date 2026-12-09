@@ -313,6 +313,30 @@ class QemuEthernetGroupTests(unittest.TestCase):
         self.prove.assert_not_called()
         self.assert_no_activation_or_owned_brokers()
 
+    def test_aggregate_port_limit_rejects_individually_bounded_groups_before_touching_brokers(self):
+        limit = 3
+        self.assertTrue(all(len(ports) <= limit for _, ports in self.groups))
+        self.assertEqual(sum(len(ports) for _, ports in self.groups), limit + 1)
+
+        with patch("chameleon.qemu_dns_environment.MAX_MACHINES", limit):
+            with self.assertRaises(QemuFrameStreamError), self.open_groups(scope=None):
+                self.fail("Oversized aggregate admission exposed an Ethernet runtime")
+
+        self.prove.assert_not_called()
+        self.activate.assert_not_called()
+        self.namespace.recheck.assert_not_called()
+        for item in self.all_candidates():
+            self.assertEqual(item.broker.mock_calls, [])
+
+    def test_exact_aggregate_port_limit_admits_and_retires_the_original_groups(self):
+        limit = len(self.all_candidates())
+        with patch("chameleon.qemu_dns_environment.MAX_MACHINES", limit), self.open_groups(scope=None) as runtimes:
+            self.assertEqual(sum(len(runtime.ports) for runtime in runtimes), limit)
+            self.assertEqual(self.prove.call_count, limit)
+            self.assertEqual(self.activate.call_count, limit)
+        for item in self.all_candidates():
+            item.broker.close.assert_called_once_with()
+
     def test_duplicate_domain_pid_or_descriptor_in_different_groups_fails_before_proof(self):
         left, _ = self.left_ports
         right, right_peer = self.right_ports
