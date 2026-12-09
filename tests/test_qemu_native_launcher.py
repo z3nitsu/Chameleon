@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exact native QEMU launch ownership with scripted descriptors and child effects."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 import os
 from pathlib import Path, PurePosixPath
+import select
 import signal
 import socket
 from tempfile import TemporaryDirectory
@@ -20,10 +21,13 @@ from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, 
 from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.network_environment import validate_network_environment
 from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE
-from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, QemuBatchJournal
+from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
 from chameleon.qemu_guard_identity import QemuGuardIdentity
 from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch
-from chameleon.qemu_native_launcher import NativeQemuGuest, NativeQemuLaunchPolicy, _open_direct_qemu_guest, open_native_qemu_ethernet_batch
+from chameleon.qemu_native_launcher import (
+    NativeQemuEthernetBatch, NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy, _OwnedNativeQemuChild,
+    _open_direct_qemu_guest, open_native_qemu_ethernet_batch,
+)
 from chameleon.qemu_native_state import NativeQemuStateEnrollment
 from chameleon.qemu_stream_launch import QemuStreamLaunchError
 from test_boot_artifacts import UID, policy as boot_policy
@@ -74,11 +78,14 @@ class NativeQemuLauncherTests(unittest.TestCase):
 
     def test_factory_admits_exact_aggregate_resources_without_launch_or_console_effects(self):
         with patch("chameleon.qemu_native_launcher._open_direct_qemu_guest") as launch, self.open_batch() as managed:
+            self.assertIsInstance(managed, NativeQemuEthernetBatch)
             self.assertIsInstance(managed, ManagedQemuEthernetBatch)
-            self.assertIsNone(self.journal.active_run_id())
+            self.assertIsNone(managed.active_run_id())
             launch.assert_not_called()
             self.open_console.assert_not_called()
         self.open_state.assert_called_once_with(self.enrollment, recover=False, operator_authorized=True)
+        with self.assertRaisesRegex(RecoveryRequired, "scope has closed"):
+            managed.active_run_id()
 
     def test_native_enrolled_10_2_1_binds_provider_qmp_profile_and_guard_argv(self):
         self.policy = replace(self.policy, qemu_version=(10, 2, 1))
@@ -165,13 +172,124 @@ class NativeQemuLauncherTests(unittest.TestCase):
     def test_recovery_can_settle_existing_run_but_cannot_reserve_a_fresh_one(self):
         self.journal.reserve(RUN, NAMESPACE.boot_id)
         with self.open_batch(recover=True) as managed:
+            self.assertEqual(managed.active_run_id(), RUN)
+            with self.assertRaisesRegex(RecoveryRequired, "recovery scope"):
+                managed.require_clean_exits(budget=self.budget)
             managed.stop(budget=self.budget)
-            self.assertIsNone(self.journal.active_run_id())
+            self.assertIsNone(managed.active_run_id())
             with self.assertRaisesRegex(RecoveryRequired, "new run after recovery"):
                 managed.serve(self.namespace, budget=replace(self.budget, run_id="8" * 32), max_ports=2,
                               max_frames_per_port=1, operator_authorized=True)
         self.open_state.assert_called_once_with(self.enrollment, recover=True, operator_authorized=True)
         self.open_console.assert_not_called()
+
+    @contextmanager
+    def running_children(self):
+        """Drive durable starts and resumes with private child methods scripted."""
+        children = {}
+        watchers = {}
+        events = {}
+        self.open_console.side_effect = None
+        self.open_console.return_value = nullcontext(_SERIAL_FD)
+
+        @contextmanager
+        def direct_guest(intent, *, retain_child, **_kwargs):
+            retain_child(children[intent.owner])
+            yield object()
+
+        with ExitStack() as contexts:
+            provider = contexts.enter_context(patch(
+                "chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(Mock()),
+            ))
+            contexts.enter_context(patch("chameleon.qemu_native_launcher._open_direct_qemu_guest", side_effect=direct_guest))
+            contexts.enter_context(patch.object(select, "POLLIN", 1, create=True))
+            self.exit_poll = contexts.enter_context(patch.object(select, "poll", create=True))
+            self.exit_waitid = contexts.enter_context(patch.object(os, "waitid", create=True))
+            for name, value in (("P_PIDFD", 3), ("WEXITED", 4), ("WNOHANG", 1), ("WNOWAIT", 0x01000000), ("CLD_EXITED", 1)):
+                contexts.enter_context(patch.object(os, name, value, create=True))
+            contexts.enter_context(patch.object(signal, "SIGCHLD", 17, create=True))
+            self.exit_signal = contexts.enter_context(patch.object(signal, "pidfd_send_signal", create=True))
+            managed = contexts.enter_context(self.open_batch())
+            owners = self.journal.reserve(RUN, NAMESPACE.boot_id)
+            for index, owner in enumerate(owners):
+                generation = BatchGeneration(_PID + index, _START_TICKS + index, EXECUTABLE.sha256)
+                child = _OwnedNativeQemuChild(NativeQemuExit(owner, generation), Mock(pid=generation.pid), _PIDFD + index)
+                child.child.wait.return_value = 0
+                children[owner] = child
+                watcher = Mock()
+                watcher.poll.return_value = [(child.pidfd, select.POLLIN)]
+                watchers[child.pidfd] = watcher
+                events[child.pidfd] = SimpleNamespace(
+                    si_pid=generation.pid, si_signo=signal.SIGCHLD, si_code=os.CLD_EXITED, si_status=0,
+                )
+                intent = self.journal.begin(owner, BatchOperation.START_PAUSED)
+                contexts.enter_context(provider.call_args.kwargs["launch"](intent, self.budget))
+                self.journal.acknowledge(intent, generation=generation)
+            for owner in owners:
+                self.journal.acknowledge(self.journal.begin(owner, BatchOperation.RESUME))
+            self.exit_poll.side_effect = tuple(watchers.values())
+            self.exit_waitid.side_effect = lambda _which, fd, _options: events[fd]
+            yield managed, tuple(children.values()), watchers, events
+
+    def test_all_running_children_exit_cleanly_through_retained_pidfds(self):
+        with self.running_children() as (managed, children, watchers, _):
+            self.assertEqual(managed.active_run_id(), RUN)
+            expected = tuple(child.identity for child in children)
+            self.assertEqual(managed.require_clean_exits(budget=self.budget), expected)
+            self.assertEqual(managed.require_clean_exits(budget=self.budget), expected)
+            self.assertEqual(self.exit_waitid.call_args_list, [call(os.P_PIDFD, child.pidfd, 0x21000005) for child in children])
+            for child in children:
+                watchers[child.pidfd].register.assert_called_once_with(child.pidfd, select.POLLIN)
+                child.child.wait.assert_called_once()
+            self.exit_signal.assert_not_called()
+            self.assertTrue(all(state.phase is BatchPhase.RUNNING for state in self.journal.states(RUN)))
+
+    def test_pending_stop_refuses_before_polling_any_pidfd(self):
+        with self.running_children() as (managed, children, _, _):
+            self.journal.begin(children[0].identity.owner, BatchOperation.STOP)
+            with self.assertRaisesRegex(RecoveryRequired, "no pending mutation"):
+                managed.require_clean_exits(budget=self.budget)
+            self.exit_poll.assert_not_called()
+            self.exit_waitid.assert_not_called()
+            self.exit_signal.assert_not_called()
+
+    def test_nonzero_kernel_status_refuses_even_if_popen_would_report_zero(self):
+        with self.running_children() as (managed, children, _, events):
+            first = children[0]
+            events[first.pidfd].si_status = 1
+            with self.assertRaisesRegex(RecoveryRequired, "status zero"):
+                managed.require_clean_exits(budget=self.budget)
+            first.child.wait.assert_not_called()
+            self.exit_signal.assert_not_called()
+
+    def test_cancellation_while_waiting_releases_no_proof_or_signal(self):
+        with self.running_children() as (managed, children, watchers, _):
+            cancelled = Event()
+
+            def poll(milliseconds):
+                self.assertLessEqual(milliseconds, 25)
+                cancelled.set()
+                return []
+
+            watchers[children[0].pidfd].poll.side_effect = poll
+            with self.assertRaises(RunCancelled):
+                managed.require_clean_exits(budget=replace(self.budget, cancellation=cancelled))
+            self.exit_waitid.assert_not_called()
+            self.exit_signal.assert_not_called()
+
+    def test_journal_change_during_exit_observation_invalidates_the_proof(self):
+        with self.running_children() as (managed, children, _, _):
+            first = children[0]
+
+            def wait(*, timeout):
+                self.assertGreater(timeout, 0)
+                self.journal.begin(first.identity.owner, BatchOperation.STOP)
+                return 0
+
+            first.child.wait.side_effect = wait
+            with self.assertRaisesRegex(RecoveryRequired, "no pending mutation"):
+                managed.require_clean_exits(budget=self.budget)
+            self.exit_signal.assert_not_called()
 
     def make_channels(self):
         self.trace = []

@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
-from math import ceil
+from math import ceil, inf
 from threading import get_native_id
 from time import monotonic
 
@@ -24,7 +24,9 @@ from .host_link_identity import PinnedNetworkNamespace, _open_directory, _read_e
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings
 from .network_environment import MAX_MACHINES
 from .network_ethernet import EthernetPort
-from .qemu_batch_journal import BatchGeneration, BatchIntent, BatchOperation, BatchOwner, NativeGuardDispatch, QemuBatchJournal
+from .qemu_batch_journal import (
+    BatchGeneration, BatchIntent, BatchMemberState, BatchOperation, BatchOwner, BatchPhase, NativeGuardDispatch, QemuBatchJournal,
+)
 from .qemu_direct_launch import _BOOT_COMMAND_LINES, build_direct_qemu_argv
 from .qemu_dns_environment import QemuDnsPortCandidate
 from .qemu_dns_session import QemuDnsPortEnrollment
@@ -32,8 +34,8 @@ from .qemu_exec_guard import spawn_guarded_qemu
 from .qemu_guard_identity import read_qemu_guard_identity
 from .qemu_executable import QemuExecutableFacts, _recheck_qemu_executable, open_qemu_launch_executable
 from .qemu_launch_inputs import open_qemu_boot_inputs
-from .qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
-from .qemu_native_state import NativeQemuStateEnrollment, open_native_qemu_state
+from .qemu_managed_batch import ManagedQemuEthernetBatch, QemuEthernetBatchProvider, StartedBatchPort
+from .qemu_native_state import NativeQemuStateEnrollment, NativeQemuStateLease, open_native_qemu_state
 from .qemu_qmp_provider import QemuLaunchedGuest, open_qmp_ethernet_batch_provider
 from .qemu_runtime import _MAX_ARGV, _MAX_LABEL, _MAX_STAT, _MAX_STATUS, QemuProcessPolicy, QemuRuntimeError, _check_status, _start_ticks
 from .qemu_stream_launch import QemuStreamLaunchError, QemuStreamLaunchProfile, _DEFAULT_NATIVE_QEMU_VERSION, _native_qemu_machine
@@ -104,6 +106,87 @@ class NativeQemuLaunchPolicy:
             _native_qemu_machine(self.qemu_version)
         except QemuStreamLaunchError as exc:
             raise ContainmentRejected("Native QEMU launch policy requires a reviewed exact emulator version") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class NativeQemuExit:
+    """A clean, naturally exited direct QEMU child under its original lease."""
+
+    owner: BatchOwner
+    generation: BatchGeneration
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnedNativeQemuChild:
+    identity: NativeQemuExit
+    child: subprocess.Popen[bytes]
+    pidfd: int
+
+
+class NativeQemuEthernetBatch(ManagedQemuEthernetBatch):
+    """Managed batch with natural exit observations for its retained children."""
+
+    def __init__(
+        self, lease: NativeQemuStateLease, provider: QemuEthernetBatchProvider,
+        environments: tuple[NetworkEnvironmentBindings, ...], namespace: PinnedNetworkNamespace,
+        children: dict[str, dict[BatchOwner, _OwnedNativeQemuChild]], *, recovery_only: bool,
+    ) -> None:
+        super().__init__(lease.journal, provider, environments, recovery_only=recovery_only)
+        self._lease = lease
+        self._namespace = namespace
+        self._children = children
+        self._clean_exits: set[NativeQemuExit] = set()
+        self._active = True
+
+    def active_run_id(self) -> str | None:
+        """Read the current run under its original state lease."""
+        if not self._active:
+            raise RecoveryRequired("The native QEMU batch scope has closed")
+        self._lease.recheck()
+        return self._journal.active_run_id()
+
+    def _running_roster(self, budget: Budget) -> tuple[BatchMemberState, ...]:
+        budget.check()
+        if self.active_run_id() != budget.run_id:
+            raise RecoveryRequired("Native QEMU exit proof requires the exact active run")
+        self._namespace.recheck()
+        states = self._journal.states(budget.run_id)
+        children = self._children.get(budget.run_id, {})
+        if (
+            {state.owner for state in states} != children.keys()
+            or any(
+                state.phase is not BatchPhase.RUNNING or state.pending is not None or state.generation is None
+                or state.owner.boot_id != self._namespace.identity.boot_id
+                or children[state.owner].identity != NativeQemuExit(state.owner, state.generation)
+                for state in states
+            )
+        ):
+            raise RecoveryRequired("Native QEMU exit proof requires all original guests acknowledged running with no pending mutation")
+        return states
+
+    def require_clean_exits(self, *, budget: Budget) -> tuple[NativeQemuExit, ...]:
+        """Wait for all acknowledged children to exit zero before a managed stop.
+
+        The original child descriptors remain owned in this scope. This check
+        only observes and reaps those children. Guest outcomes and collection
+        integrity still require their own evidence.
+        """
+        if self._recovery_only:
+            raise RecoveryRequired("A native recovery scope cannot prove natural guest exits")
+        if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf:
+            raise ValueError("Native QEMU exit proof requires a finite stage budget")
+        before = self._running_roster(budget)
+        receipts = []
+        for state in before:
+            owned = self._children[budget.run_id][state.owner]
+            if owned.identity not in self._clean_exits:
+                _wait_owned_clean_exit(owned, budget)
+                self._clean_exits.add(owned.identity)
+            receipts.append(owned.identity)
+        if self._running_roster(budget) != before:
+            raise RecoveryRequired("The native QEMU run changed during exit observation")
+        budget.check()
+        return tuple(receipts)
 
 
 def _require_apparmor(
@@ -251,6 +334,50 @@ def _reap_owned_child(child: subprocess.Popen[bytes]) -> None:
         raise RecoveryRequired("The owned direct QEMU child could not be reaped within its cleanup budget") from exc
 
 
+def _wait_owned_clean_exit(owned: _OwnedNativeQemuChild, budget: Budget) -> None:
+    pidfd = owned.pidfd
+    if owned.child.pid != owned.identity.generation.pid:
+        raise RecoveryRequired("The retained native QEMU child differs from its process generation")
+    try:
+        watcher = select.poll()
+        watcher.register(pidfd, select.POLLIN)
+        while True:
+            budget.check()
+            remaining = budget.deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError("The native QEMU exit deadline elapsed")
+            events = watcher.poll(ceil(min(remaining, _CHECK_INTERVAL_SECONDS) * 1000))
+            budget.check()
+            if events:
+                break
+        if len(events) != 1 or events[0][0] != pidfd or events[0][1] != select.POLLIN:
+            raise RecoveryRequired("The retained native QEMU pidfd returned an unexpected exit event")
+        # Popen.wait() can report a synthetic zero after an ECHILD. Positively
+        # observe the still-waitable child's kernel status before reaping it.
+        event = os.waitid(os.P_PIDFD, pidfd, os.WEXITED | os.WNOHANG | os.WNOWAIT | _WAIT_SAME_THREAD)
+    except TimeoutError:
+        raise
+    except OSError as exc:
+        raise RecoveryRequired("The retained native QEMU child could not confirm its exit") from exc
+    if (
+        event is None or event.si_pid != owned.identity.generation.pid or event.si_signo != signal.SIGCHLD
+        or event.si_code != os.CLD_EXITED or event.si_status != 0
+    ):
+        raise RecoveryRequired("The retained native QEMU child did not exit normally with status zero")
+    budget.check()
+    remaining = budget.deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("The native QEMU exit deadline elapsed")
+    try:
+        code = owned.child.wait(timeout=min(remaining, _CLEANUP_SECONDS))
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError("The native QEMU child could not be reaped within the exit deadline") from exc
+    except OSError as exc:
+        raise RecoveryRequired("The retained native QEMU child could not be reaped") from exc
+    if type(code) is not int or code != 0:
+        raise RecoveryRequired("The native QEMU child reap differs from the observed clean exit")
+
+
 def _retire_owned_child(child: subprocess.Popen[bytes], pidfd: int) -> None:
     """Release only the direct child created by this launcher."""
     if child.poll() is None:
@@ -265,6 +392,7 @@ def _retire_owned_child(child: subprocess.Popen[bytes], pidfd: int) -> None:
 def _open_direct_qemu_guest(
     intent: BatchIntent, *, journal: QemuBatchJournal, guest: NativeQemuGuest, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, serial_fd: int, budget: Budget,
+    retain_child: Callable[[_OwnedNativeQemuChild], None] | None = None,
 ) -> Iterator[QemuLaunchedGuest]:
     """Start one guest after the managed provider consumes the durable launch claim."""
     owner = intent.owner
@@ -359,6 +487,8 @@ def _open_direct_qemu_guest(
             enrollment=QemuDnsPortEnrollment(guest.binding.domain_uuid, guest.port), broker=broker,
             process_dir=process, profile=profile, pid=child.pid, start_ticks=generation.start_ticks, executable=executable,
         )
+        if retain_child is not None:
+            retain_child(_OwnedNativeQemuChild(NativeQemuExit(owner, generation), child, pidfd))
         yield QemuLaunchedGuest(StartedBatchPort(candidate, generation), monitor)
 
 
@@ -368,7 +498,7 @@ def open_native_qemu_ethernet_batch(
     guests: tuple[NativeQemuGuest, ...], policy: NativeQemuLaunchPolicy, namespace: PinnedNetworkNamespace,
     open_console: Callable[[BatchOwner, Budget], AbstractContextManager[int]], operator_authorized: bool,
     recover: bool = False,
-) -> Iterator[ManagedQemuEthernetBatch]:
+) -> Iterator[NativeQemuEthernetBatch]:
     """Hold the enrolled native state lease through provider startup and cleanup.
 
     Console contexts supply fresh, owned serial descriptors in protected storage.
@@ -401,6 +531,14 @@ def open_native_qemu_ethernet_batch(
 
     with open_native_qemu_state(enrollment, recover=recover, operator_authorized=True) as lease:
         journal = lease.journal
+        children: dict[str, dict[BatchOwner, _OwnedNativeQemuChild]] = {}
+
+        def retain_child(owned: _OwnedNativeQemuChild) -> None:
+            owner = owned.identity.owner
+            members = children.setdefault(owner.run_id, {})
+            if owner in members:
+                raise RecoveryRequired("The native QEMU batch already holds this launch owner")
+            members[owner] = owned
 
         @contextmanager
         def launch(intent: BatchIntent, budget: Budget) -> Iterator[QemuLaunchedGuest]:
@@ -411,6 +549,7 @@ def open_native_qemu_ethernet_batch(
             guest = roster[member.instance_id, member.machine_id, member.domain_uuid]
             with open_console(intent.owner, budget) as serial_fd, _open_direct_qemu_guest(
                 intent, journal=journal, guest=guest, policy=policy, namespace=namespace, serial_fd=serial_fd, budget=budget,
+                retain_child=retain_child,
             ) as child:
                 yield child
 
@@ -418,4 +557,8 @@ def open_native_qemu_ethernet_batch(
             journal, namespace=namespace, launch=launch, expected_version=policy.qemu_version, operator_authorized=True,
             native_guard_required=True,
         ) as provider:
-            yield ManagedQemuEthernetBatch(journal, provider, environments, recovery_only=recover)
+            managed = NativeQemuEthernetBatch(lease, provider, environments, namespace, children, recovery_only=recover)
+            try:
+                yield managed
+            finally:
+                managed._active = False
