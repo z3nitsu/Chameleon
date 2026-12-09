@@ -8,17 +8,12 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
-from math import inf
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING
 
 from .virtualization import PreflightError
-
-if TYPE_CHECKING:
-    from .controller import Budget
 
 MAX_BOOT_ARTIFACT_BYTES = 64 * 1024 * 1024
 _CHUNK_BYTES = 64 * 1024
@@ -200,19 +195,19 @@ def _check_file(info: os.stat_result, pin: BootArtifactPin, directory: _Director
         raise BootArtifactError("Boot artifact size is outside the supported bounds")
 
 
-def _hash_file(fd: int, size: int, *, budget: Budget | None = None) -> str:
+def _hash_file(fd: int, size: int, *, check_budget: Callable[[], None] | None = None) -> str:
     digest = hashlib.sha256()
     remaining = size
     while remaining:
-        if budget is not None:
-            budget.check()
+        if check_budget is not None:
+            check_budget()
         data = os.read(fd, min(remaining, _CHUNK_BYTES))
         if not data:
             raise BootArtifactError("Boot artifact shortened during inspection")
         digest.update(data)
         remaining -= len(data)
-    if budget is not None:
-        budget.check()
+    if check_budget is not None:
+        check_budget()
     if os.read(fd, 1):
         raise BootArtifactError("Boot artifact grew during inspection")
     return digest.hexdigest()
@@ -260,26 +255,8 @@ def _inspect_boot_artifacts(policy: BootArtifactsPolicy, qemu_uid: int | None) -
 
 
 @contextmanager
-def open_qemu_boot_inputs(policy: BootArtifactsPolicy, budget: Budget) -> Iterator[tuple[int, int, BootArtifactsReceipt]]:
-    """Hold the pinned kernel and initrd FDs through an enrolled QEMU launch.
-
-    The launch caller excludes concurrent writers with authority over these
-    inodes. Only the held descriptors should be used to consume the files.
-    """
-    from .controller import Budget
-
-    if type(policy) is not BootArtifactsPolicy:
-        raise BootArtifactError("QEMU boot input pinning requires an exact enrolled policy")
-    if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf:
-        raise BootArtifactError("QEMU boot input pinning requires a finite deadline")
-    budget.check()
-    with _open_boot_artifacts(policy, None, budget=budget) as pinned:
-        yield pinned
-
-
-@contextmanager
 def _open_boot_artifacts(
-    policy: BootArtifactsPolicy, qemu_uid: int | None, *, budget: Budget | None = None,
+    policy: BootArtifactsPolicy, qemu_uid: int | None, *, check_budget: Callable[[], None] | None = None,
 ) -> Iterator[tuple[int, int, BootArtifactsReceipt]]:
     if not isinstance(policy, BootArtifactsPolicy):
         raise BootArtifactError("Boot artifact inspection requires an enrolled policy")
@@ -301,13 +278,13 @@ def _open_boot_artifacts(
                 stack.callback(os.close, fd)
                 if _state(os.fstat(fd), exact=True) != _state(info, exact=True):
                     raise BootArtifactError("A boot artifact changed while opening")
-                if budget is not None and os.get_inheritable(fd):
+                if check_budget is not None and os.get_inheritable(fd):
                     raise BootArtifactError("An enrolled boot input was not opened close-on-exec")
                 descriptors.append(fd)
             _check_chain(chain)
             receipts = []
             for fd, info, pin in zip(descriptors, identities, pins, strict=True):
-                digest = _hash_file(fd, info.st_size, budget=budget)
+                digest = _hash_file(fd, info.st_size, check_budget=check_budget)
                 if digest != pin.sha256:
                     raise BootArtifactError("Boot artifact SHA-256 differs from its enrolled digest")
                 receipts.append(BootArtifactReceipt(
@@ -319,16 +296,16 @@ def _open_boot_artifacts(
                 if _state(os.fstat(fd), exact=True) != state or _state(_entry_stat(name, parent.fd), exact=True) != state:
                     raise BootArtifactError("A boot artifact path or file changed during inspection")
             _check_chain(chain)
-            if budget is not None:
+            if check_budget is not None:
                 for descriptor in descriptors:
                     if os.lseek(descriptor, 0, os.SEEK_SET) != 0:
                         raise BootArtifactError("Could not rewind an enrolled boot input")
         except OSError as exc:
-            if budget is not None and isinstance(exc, TimeoutError):
+            if check_budget is not None and isinstance(exc, TimeoutError):
                 raise
             raise BootArtifactError("An enrolled boot artifact or directory could not be safely opened or read") from exc
-        if budget is not None:
-            budget.check()
+        if check_budget is not None:
+            check_budget()
         directory = parent.initial
         receipt = BootArtifactsReceipt(
             policy.directory, directory.st_dev, directory.st_ino, directory.st_uid, directory.st_gid,

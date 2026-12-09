@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from chameleon import boot_artifacts as boot, qemu_executable as executable
 from chameleon.controller import Budget, RunCancelled
+from chameleon.qemu_launch_inputs import open_qemu_boot_inputs
 from test_boot_artifacts import INITRD, KERNEL, _Filesystem, policy, state
 
 
@@ -130,7 +131,7 @@ class LaunchInputsTests(unittest.TestCase):
         with self._files(_LaunchFilesystem()):
             expected = boot.inspect_boot_artifacts(policy())
         fs = _LaunchFilesystem()
-        with self._files(fs), boot.open_qemu_boot_inputs(policy(), self.budget) as (kernel, initrd, receipt):
+        with self._files(fs), open_qemu_boot_inputs(policy(), self.budget) as (kernel, initrd, receipt):
             self.assertEqual(receipt, expected)
             self.assertEqual((kernel, initrd), (20, 21))
             self.assertEqual((fs.read(kernel, len(KERNEL)), fs.read(initrd, len(INITRD))), (KERNEL, INITRD))
@@ -145,7 +146,7 @@ class LaunchInputsTests(unittest.TestCase):
         boot_fs.inheritable.add(21)
         with self._files(exe_fs), self.assertRaises(executable.QemuExecutableError), self._open_executable(exe_fs):
             self.fail("Inheritable executable descriptor was exposed")
-        with self._files(boot_fs), self.assertRaises(boot.BootArtifactError), boot.open_qemu_boot_inputs(policy(), self.budget):
+        with self._files(boot_fs), self.assertRaises(boot.BootArtifactError), open_qemu_boot_inputs(policy(), self.budget):
             self.fail("Inheritable boot descriptor was exposed")
         self.assertEqual(exe_fs.reads, [])
         self.assertEqual(boot_fs.reads, [])
@@ -153,7 +154,7 @@ class LaunchInputsTests(unittest.TestCase):
     def test_cooperative_boot_cancel_releases_inputs_and_preserves_exception(self):
         fs = _LaunchFilesystem()
         fs.after_read = self.cancellation.set
-        with self._files(fs), self.assertRaises(RunCancelled), boot.open_qemu_boot_inputs(policy(), self.budget):
+        with self._files(fs), self.assertRaises(RunCancelled), open_qemu_boot_inputs(policy(), self.budget):
             self.fail("Cancelled boot verification exposed a launch descriptor")
         self.assertEqual(fs.reads, [(20, len(KERNEL))])
         self.assertEqual(fs.closed, [21, 20, 13, 12, 11, 10])
