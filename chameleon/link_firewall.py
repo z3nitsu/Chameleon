@@ -255,9 +255,9 @@ def _normalize_rule(properties: _Object) -> _Object:
     expressions = properties.get("expr")
     if not isinstance(expressions, list) or len(expressions) < 5 or expressions[-1] != {"accept": None}:
         return properties
-    # The native symbolic printer may omit the two protocol dependencies used
-    # to decode typed payload. Keep every substantive match, including the last
-    # outer EtherType. This accommodates only the exact generated dependencies.
+    # nftables can omit generated decode dependencies and reorder adjacent
+    # payload comparisons when reconstructing an expression from kernel data.
+    # Normalize equality conjunctions while retaining the final outer EtherType.
     predicates = expressions[:-1]
     if properties.get("family") == "netdev" and predicates[0] == _meta("iiftype", "ether"):
         predicates = predicates[1:]
@@ -266,6 +266,13 @@ def _normalize_rule(properties: _Object) -> _Object:
             dependency_index = 6 if properties.get("family") == "bridge" else 2
             if predicates[dependency_index:dependency_index + 1] == [_meta("protocol", protocol)]:
                 del predicates[dependency_index]
+            matches = predicates[:-1]
+            if all(
+                isinstance(term, dict) and set(term) == {"match"}
+                and isinstance(term["match"], dict) and term["match"].get("op") == "=="
+                for term in matches
+            ):
+                predicates = [*sorted(matches, key=_json), predicates[-1]]
     return {**properties, "expr": [*predicates, expressions[-1]]}
 
 

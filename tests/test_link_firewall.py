@@ -179,6 +179,33 @@ class LinkFirewallTests(unittest.TestCase):
             with self.subTest(family=family), self.assertRaises(LinkFirewallError):
                 inspect_link_firewall(POLICY, ruleset_json=_encode(modified))
 
+    def test_native_payload_order_preserves_the_conjunction_and_final_ethertype(self):
+        entries = _saved_fixture()
+        field_order = {
+            "ip": ("version", "saddr", "daddr"),
+            "arp": ("htype", "ptype", "hlen", "plen", "operation", "saddr ether", "saddr ip", "daddr ether", "daddr ip"),
+            "ether": ("daddr", "saddr"),
+        }
+        for rule in _entries(entries, "rule", "bridge", "forward")[:8] + _entries(entries, "rule", "netdev"):
+            predicates = rule["expr"][:-2]
+            prefix = predicates[:4] if rule["family"] == "bridge" else []
+            payload = {}
+            for term in predicates:
+                field = term["match"]["left"].get("payload")
+                if field is not None:
+                    payload[field["protocol"], field["field"]] = term
+            printed = [
+                payload[protocol, name] for protocol, names in field_order.items() for name in names
+                if (protocol, name) in payload
+            ]
+            rule["expr"] = [*prefix, *printed, *rule["expr"][-2:]]
+        inspect_link_firewall(POLICY, ruleset_json=_encode(entries))
+
+        rule = _entries(entries, "rule", "bridge", "forward")[0]
+        rule["expr"].insert(0, rule["expr"].pop(-2))
+        with self.assertRaises(LinkFirewallError):
+            inspect_link_firewall(POLICY, ruleset_json=_encode(entries))
+
     def test_missing_extra_and_reordered_rules_are_rejected(self):
         entries = _saved_fixture()
         first = next(index for index, entry in enumerate(entries) if "rule" in entry)
