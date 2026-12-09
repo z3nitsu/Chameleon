@@ -69,6 +69,7 @@ class Phase(StrEnum):
     RESET = "reset"
     RECOVER = "recover"
     FINISH = "finish"
+    PUBLISH = "publish"
 
 
 @dataclass(frozen=True)
@@ -155,10 +156,22 @@ class RunRecord:
     evidence: EvidenceStatus
     cleanup: CleanupStatus
     pending: bool
+    publication_pending: bool = False
 
     @property
     def recovery_required(self) -> bool:
         return self.pending and self.end_utc is not None
+
+
+class TerminalEvidencePublisher(Protocol):
+    """Publish the durable post-cleanup record without mutating the lab.
+
+    The same pending record can be supplied again after an exception, a timeout,
+    or controller death. Use the run ID and persisted facts for idempotency.
+    A run can reach this operation with an incomplete evidence reservation.
+    """
+
+    def publish_terminal(self, record: RunRecord, budget: Budget) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -192,7 +205,8 @@ CREATE TABLE IF NOT EXISTS runs (
     cleanup TEXT NOT NULL DEFAULT 'not-required',
     pending INTEGER NOT NULL DEFAULT 1 CHECK (pending IN (0, 1)),
     reset_required INTEGER NOT NULL DEFAULT 0 CHECK (reset_required IN (0, 1)),
-    collection_attempted INTEGER NOT NULL DEFAULT 0 CHECK (collection_attempted IN (0, 1))
+    collection_attempted INTEGER NOT NULL DEFAULT 0 CHECK (collection_attempted IN (0, 1)),
+    publication_pending INTEGER NOT NULL DEFAULT 0 CHECK (publication_pending IN (0, 1))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_pending_run ON runs (pending) WHERE pending = 1;
 CREATE TABLE IF NOT EXISTS events (
@@ -226,6 +240,7 @@ class Controller:
         lab_binding_sha256: str,
         operation_timeout_seconds: float = 30,
         cleanup_timeout_seconds: float = 30,
+        publisher: TerminalEvidencePublisher | None = None,
     ) -> None:
         if not isinstance(lab_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", lab_id):
             raise ValueError("lab ID must be a bounded provisioned identifier")
@@ -241,8 +256,10 @@ class Controller:
         self._backend = backend
         self._operation_timeout = operation_timeout_seconds
         self._cleanup_timeout = cleanup_timeout_seconds
+        self._publisher = publisher
         with self._database() as db:
             db.executescript(_SCHEMA)
+            db.execute("BEGIN IMMEDIATE")
             db.execute(
                 "INSERT OR IGNORE INTO lab (singleton, lab_id, lab_binding_sha256) VALUES (1, ?, ?)",
                 (lab_id, lab_binding_sha256),
@@ -252,6 +269,11 @@ class Controller:
                 raise ValueError("journal is bound to a different lab")
             if identity["lab_binding_sha256"] != lab_binding_sha256:
                 raise ValueError("journal is bound to a different deployment identity")
+            if "publication_pending" not in {row["name"] for row in db.execute("PRAGMA table_info(runs)")}:
+                db.execute(
+                    "ALTER TABLE runs ADD COLUMN publication_pending INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK (publication_pending IN (0, 1))"
+                )
 
     @contextmanager
     def _database(self) -> Iterator[sqlite3.Connection]:
@@ -317,6 +339,7 @@ class Controller:
             EvidenceStatus(row["evidence"]),
             CleanupStatus(row["cleanup"]),
             bool(row["pending"]),
+            bool(row["publication_pending"]),
         )
 
     def get(self, run_id: str) -> RunRecord | None:
@@ -354,7 +377,8 @@ class Controller:
         with self._database() as db:
             timestamp = _now()
             db.execute(
-                "UPDATE runs SET outcome = ?, cleanup = ?, pending = ?, end_utc = COALESCE(end_utc, ?) WHERE run_id = ?",
+                "UPDATE runs SET outcome = ?, cleanup = ?, pending = (? OR publication_pending), "
+                "end_utc = COALESCE(end_utc, ?) WHERE run_id = ?",
                 (outcome, cleanup, cleanup is CleanupStatus.FAILED, timestamp, run_id),
             )
             db.execute(
@@ -362,6 +386,25 @@ class Controller:
                 (run_id, Phase.FINISH, timestamp),
             )
             row = db.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        return self._publish(self._record(row))
+
+    def _publish(self, record: RunRecord) -> RunRecord:
+        if not record.publication_pending or record.cleanup is not CleanupStatus.VERIFIED:
+            return record
+        publisher = self._publisher
+        if publisher is None:
+            self._record_event(record.run_id, Phase.PUBLISH, "PublisherUnavailable")
+            return record
+        try:
+            self._stage(
+                Phase.PUBLISH, self._budget(record.run_id), lambda budget: publisher.publish_terminal(record, budget)
+            )
+        except Exception:
+            # The durable run stays reserved for retry, even if the receipt was lost.
+            return record
+        with self._database() as db:
+            db.execute("UPDATE runs SET publication_pending = 0, pending = 0 WHERE run_id = ?", (record.run_id,))
+            row = db.execute("SELECT * FROM runs WHERE run_id = ?", (record.run_id,)).fetchone()
         return self._record(row)
 
     def _cleanup(
@@ -444,7 +487,10 @@ class Controller:
             self._stage(phase, self._budget(run_id, cancellation), lambda budget: self._backend.apply_world(spec, budget))
             phase = Phase.PREPARE_COLLECTION
             with self._database() as db:
-                db.execute("UPDATE runs SET collection_attempted = 1 WHERE run_id = ?", (run_id,))
+                db.execute(
+                    "UPDATE runs SET collection_attempted = 1, publication_pending = ? WHERE run_id = ?",
+                    (self._publisher is not None, run_id),
+                )
             collecting = True
             self._stage(
                 phase, self._budget(run_id, cancellation), lambda budget: self._backend.prepare_collection(spec, budget)
@@ -490,6 +536,8 @@ class Controller:
                 return None
             run_id = row["run_id"]
             self._record_event(run_id, Phase.RECOVER)
+            if row["publication_pending"] and row["cleanup"] == CleanupStatus.VERIFIED:
+                return self._publish(self._record(row))
             if row["reset_required"]:
                 cleanup, _ = self._cleanup(
                     self._spec(row),

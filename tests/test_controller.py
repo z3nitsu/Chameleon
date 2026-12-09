@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import json
 import multiprocessing
 import os
+import sqlite3
 import tempfile
 import unittest
-from dataclasses import replace
+from contextlib import closing
+from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Event, Thread
 from unittest.mock import patch
@@ -19,6 +22,7 @@ from chameleon.controller import (
     Outcome,
     Phase,
     RecoveryRequired,
+    RunRecord,
     RunSpec,
 )
 
@@ -89,10 +93,53 @@ def _fail(_: Budget) -> None:
     raise RuntimeError("test backend failure")
 
 
-def _crash_in_collection(journal_path: Path) -> None:
+class RecordingPublisher:
+    def __init__(self) -> None:
+        self.records: list[RunRecord] = []
+        self.hook = None
+
+    def publish_terminal(self, record: RunRecord, budget: Budget) -> None:
+        self.records.append(record)
+        budget.check()
+        if self.hook is not None:
+            self.hook(record, budget)
+
+
+class MarkerPublisher:
+    """Persist one synthetic publication independently of the controller journal."""
+
+    def __init__(self, path: Path, *, exit_after_write: bool = False) -> None:
+        self.path = path
+        self.exit_after_write = exit_after_write
+        self.calls: list[RunRecord] = []
+
+    def publish_terminal(self, record: RunRecord, budget: Budget) -> None:
+        self.calls.append(record)
+        payload = json.dumps(asdict(record), sort_keys=True).encode("utf-8")
+        try:
+            with self.path.open("xb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except FileExistsError:
+            if self.path.read_bytes() != payload:
+                raise ValueError("retried record differs from the durable marker")
+        if self.exit_after_write:
+            os._exit(29)
+
+
+def _crash_in_collection(journal_path: Path, publication_enabled: bool = False) -> None:
     backend = RecordingBackend()
     backend.hooks["prepare_collection"] = lambda _: os._exit(23)
-    Controller(journal_path, LAB_ID, backend, lab_binding_sha256=LAB_BINDING_SHA256).run(SPEC)
+    publisher = RecordingPublisher() if publication_enabled else None
+    Controller(journal_path, LAB_ID, backend, lab_binding_sha256=LAB_BINDING_SHA256, publisher=publisher).run(SPEC)
+
+
+def _crash_after_publication(journal_path: Path, marker_path: Path) -> None:
+    publisher = MarkerPublisher(marker_path, exit_after_write=True)
+    Controller(
+        journal_path, LAB_ID, RecordingBackend(), lab_binding_sha256=LAB_BINDING_SHA256, publisher=publisher
+    ).run(SPEC)
 
 
 class ControllerTests(unittest.TestCase):
@@ -342,3 +389,152 @@ class ControllerTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "SHA-256 digest"):
                     Controller(path, LAB_ID, self.backend, lab_binding_sha256=digest)
         self.assertFalse(path.exists())
+
+
+class PublicationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.journal = Path(temp.name, "publication.sqlite3")
+        self.backend = RecordingBackend()
+        self.publisher = RecordingPublisher()
+        self.controller = self.make_controller(self.backend, self.publisher)
+
+    def make_controller(self, backend: RecordingBackend, publisher=None) -> Controller:
+        return Controller(self.journal, LAB_ID, backend, lab_binding_sha256=LAB_BINDING_SHA256, publisher=publisher)
+
+    def run_crashing_child(self, target, args, status) -> None:
+        process = multiprocessing.get_context("spawn").Process(target=target, args=args)
+        process.start()
+        self.addCleanup(process.close)
+        process.join(15)
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+            self.fail("test subprocess did not exit")
+        self.assertEqual(process.exitcode, status)
+
+    def test_publication_observes_the_persisted_terminal_record_and_verified_cleanup(self) -> None:
+        def inspect(record: RunRecord, budget: Budget) -> None:
+            self.assertEqual(self.controller.get(record.run_id), record)
+            self.assertEqual(record.cleanup, CleanupStatus.VERIFIED)
+            self.assertEqual(record.evidence, EvidenceStatus.COMPLETE)
+            self.assertEqual(record.outcome, Outcome.COMPLETED)
+            self.assertEqual(record.exit_code, 7)
+            self.assertIsNotNone(record.end_utc)
+            self.assertTrue(record.publication_pending and record.pending)
+            self.assertEqual(self.backend.calls[-2:], ["reset", "verify_idle"])
+            self.assertEqual(budget.run_id, record.run_id)
+            self.assertIsNone(budget.cancellation)
+
+        self.publisher.hook = inspect
+        finished = self.controller.run(SPEC)
+        self.assertEqual(finished, replace(self.publisher.records[0], publication_pending=False, pending=False))
+        self.assertEqual(finished, self.controller.get(finished.run_id))
+        self.assertEqual([event.phase for event in self.controller.events(finished.run_id)][-2:], [
+            Phase.FINISH, Phase.PUBLISH,
+        ])
+
+    def test_publication_error_retains_outcome_and_recovery_does_not_repeat_cleanup(self) -> None:
+        self.publisher.hook = lambda record, budget: _fail(budget)
+        blocked = self.controller.run(SPEC)
+        self.assertEqual(blocked.outcome, Outcome.COMPLETED)
+        self.assertEqual(blocked.cleanup, CleanupStatus.VERIFIED)
+        self.assertTrue(blocked.publication_pending and blocked.recovery_required)
+        with self.assertRaises(RecoveryRequired):
+            self.controller.run(SPEC)
+        events = self.controller.events(blocked.run_id)
+        self.assertEqual((events[-1].phase, events[-1].error), (Phase.PUBLISH, "RuntimeError"))
+
+        unrelated_backend = RecordingBackend()
+        without_publisher = self.make_controller(unrelated_backend)
+        self.assertEqual(without_publisher.recover(), blocked)
+        self.assertEqual(unrelated_backend.calls, [])
+        self.assertEqual(without_publisher.events(blocked.run_id)[-1].error, "PublisherUnavailable")
+
+        publisher = RecordingPublisher()
+        retried = self.make_controller(unrelated_backend, publisher).recover()
+        self.assertEqual(publisher.records, [blocked])
+        self.assertEqual(unrelated_backend.calls, [])
+        self.assertEqual(retried, replace(blocked, publication_pending=False, pending=False))
+        self.assertIsNone(self.controller.recover())
+
+    def test_cleanup_failure_defers_publication_and_preserves_unsuccessful_outcome(self) -> None:
+        self.backend.hooks["stop"] = _fail
+        blocked = self.controller.run(SPEC)
+        self.assertEqual(blocked.outcome, Outcome.FAILED)
+        self.assertEqual(blocked.cleanup, CleanupStatus.FAILED)
+        self.assertTrue(blocked.publication_pending)
+        self.assertEqual(self.publisher.records, [])
+        self.backend.hooks.clear()
+        self.backend.calls.clear()
+        finished = self.controller.recover()
+        self.assertEqual(finished.outcome, Outcome.FAILED)
+        self.assertEqual(finished.evidence, EvidenceStatus.PARTIAL)
+        self.assertEqual(finished.cleanup, CleanupStatus.VERIFIED)
+        self.assertEqual(self.publisher.records, [replace(finished, publication_pending=True, pending=True)])
+        self.assertEqual(self.backend.calls, ["stop", "finalize_interrupted", "reset", "verify_idle"])
+
+    def test_cancelled_collection_attempt_with_no_data_can_be_published(self) -> None:
+        cancelled = Event()
+        self.backend.hooks["prepare_collection"] = lambda _: cancelled.set()
+        self.backend.recovery_evidence = EvidenceStatus.UNAVAILABLE
+        finished = self.controller.run(SPEC, cancellation=cancelled)
+        self.assertEqual(finished.outcome, Outcome.CANCELLED)
+        self.assertEqual(finished.evidence, EvidenceStatus.UNAVAILABLE)
+        self.assertIsNone(finished.exit_code)
+        self.assertFalse(finished.publication_pending)
+        self.assertEqual(self.publisher.records, [replace(finished, publication_pending=True, pending=True)])
+        self.assertNotIn("observe", self.backend.calls)
+
+    def test_pre_collection_failure_requires_no_publication(self) -> None:
+        self.backend.hooks["restore"] = _fail
+        finished = self.controller.run(SPEC)
+        self.assertEqual(finished.outcome, Outcome.FAILED)
+        self.assertFalse(finished.publication_pending)
+        self.assertEqual(self.publisher.records, [])
+
+    def test_restart_without_publisher_preserves_collection_intent_after_process_death(self) -> None:
+        self.run_crashing_child(_crash_in_collection, (self.journal, True), 23)
+        without_publisher = self.make_controller(self.backend)
+        interrupted = without_publisher.recover()
+        self.assertEqual(interrupted.outcome, Outcome.INTERRUPTED)
+        self.assertEqual(interrupted.evidence, EvidenceStatus.PARTIAL)
+        self.assertEqual(interrupted.cleanup, CleanupStatus.VERIFIED)
+        self.assertTrue(interrupted.publication_pending)
+        self.assertEqual(self.backend.calls, ["stop", "finalize_interrupted", "reset", "verify_idle"])
+        self.backend.calls.clear()
+        finished = self.controller.recover()
+        self.assertEqual(self.publisher.records, [interrupted])
+        self.assertFalse(finished.publication_pending)
+        self.assertEqual(self.backend.calls, [])
+
+    def test_crash_after_external_publication_retries_the_same_persisted_record(self) -> None:
+        marker = self.journal.with_suffix(".published")
+        self.run_crashing_child(_crash_after_publication, (self.journal, marker), 29)
+        committed = marker.read_bytes()
+        run_id = json.loads(committed)["run_id"]
+        blocked = self.controller.get(run_id)
+        self.assertEqual(blocked.outcome, Outcome.COMPLETED)
+        self.assertTrue(blocked.publication_pending and blocked.pending)
+        publisher = MarkerPublisher(marker)
+        finished = self.make_controller(self.backend, publisher).recover()
+        self.assertEqual(publisher.calls, [blocked])
+        self.assertEqual(finished, replace(blocked, publication_pending=False, pending=False))
+        self.assertEqual(marker.read_bytes(), committed)
+        self.assertEqual(self.backend.calls, [])
+        self.assertFalse(self.controller.run(SPEC).pending)
+        self.assertEqual(self.controller.get(run_id), finished)
+
+    def test_existing_journal_migration_preserves_prior_run_and_does_not_publish_it(self) -> None:
+        previous = self.make_controller(self.backend).run(SPEC)
+        with closing(sqlite3.connect(self.journal)) as database, database:
+            database.execute("ALTER TABLE runs DROP COLUMN publication_pending")
+        next_controller = self.make_controller(self.backend, self.publisher)
+        self.assertEqual(next_controller.get(previous.run_id), previous)
+        self.assertIsNone(next_controller.recover())
+        self.assertEqual(self.publisher.records, [])
+        after = next_controller.run(SPEC)
+        self.assertEqual(len(self.publisher.records), 1)
+        self.assertEqual(self.publisher.records[0].run_id, after.run_id)
+        self.assertEqual(next_controller.get(previous.run_id), previous)
