@@ -10,7 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from chameleon import console_capture
-from chameleon.console_capture import CaptureEnd, ConsoleCaptureError, LogIdentity, read_console_log, verify_empty_console
+from chameleon.console_capture import (
+    ActiveConsolePrefix, CaptureEnd, ConsoleCaptureError, LogIdentity, read_active_console_prefix, read_console_log,
+    verify_empty_console,
+)
 
 
 class ConsoleLogTests(unittest.TestCase):
@@ -148,7 +151,7 @@ class EmptyConsoleAdmissionTests(unittest.TestCase):
         self.fake_os = SimpleNamespace(
             open=Mock(side_effect=lambda name, flags, *, dir_fd: self.by_name[dir_fd, name]),
             close=Mock(), fstat=Mock(side_effect=self.by_fd.__getitem__),
-            stat=Mock(side_effect=self.lookup), read=Mock(return_value=b""),
+            stat=Mock(side_effect=self.lookup), read=Mock(return_value=b""), lseek=Mock(), SEEK_SET=os.SEEK_SET,
         )
         self.enterContext(patch.object(console_capture, "os", self.fake_os))
         self.enterContext(patch.object(console_capture.boot_artifacts, "os", self.fake_os))
@@ -246,6 +249,52 @@ class EmptyConsoleAdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(ConsoleCaptureError, "safely inspected"):
             self.verify()
 
+    def active(self, **overrides) -> ActiveConsolePrefix:
+        return read_active_console_prefix(self.path, **({
+            "expected_identity": LogIdentity(7, 12), "directory_identity": LogIdentity(7, 11), "owner_uid": 1000,
+        } | overrides))
+
+    def test_active_prefix_tolerates_growth_and_checks_previous_observed_extent(self) -> None:
+        info = self.by_fd[12]
+        info.st_size = 3
+
+        def append_after_read(fd, size):
+            if self.fake_os.read.call_count == 1:
+                info.st_size = 6
+                info.st_mtime_ns += 1
+            return b"abc"
+
+        self.fake_os.read.side_effect = append_after_read
+        first = self.active()
+        self.assertEqual(first, ActiveConsolePrefix(LogIdentity(7, 12), 6, b"abc"))
+        self.assertEqual([entry.args for entry in self.fake_os.read.call_args_list], [(12, 3), (12, 3)])
+        self.fake_os.lseek.assert_called_once_with(12, 0, os.SEEK_SET)
+
+        info.st_size = 5
+        with self.assertRaisesRegex(ConsoleCaptureError, "shortened"):
+            self.active(previous=first)
+        self.assertEqual(self.fake_os.read.call_count, 2)
+
+    def test_active_prefix_refuses_same_length_rewrites_and_changes_between_polls(self) -> None:
+        self.by_fd[12].st_size = 3
+        self.fake_os.read.side_effect = [b"abc", b"xyz"]
+        with self.assertRaisesRegex(ConsoleCaptureError, "no longer preserves"):
+            self.active()
+        previous = ActiveConsolePrefix(LogIdentity(7, 12), 2, b"ab")
+        self.fake_os.read.side_effect = [b"xyz", b"xyz"]
+        with self.assertRaisesRegex(ConsoleCaptureError, "no longer preserves"):
+            self.active(previous=previous)
+
+    def test_active_prefix_refuses_rollover_or_oversize_before_reading(self) -> None:
+        self.by_fd[12].st_size = 5
+        with self.assertRaisesRegex(ConsoleCaptureError, "startup limit"):
+            self.active(max_bytes=4)
+        self.by_fd[13] = self.info(13, mode=stat.S_IFREG | 0o600)
+        self.by_name[(11, "console.log.1")] = 13
+        with self.assertRaisesRegex(ConsoleCaptureError, "prior console rollover"):
+            self.active()
+        self.fake_os.read.assert_not_called()
+
 
 @unittest.skipUnless(sys.platform == "linux", "Native empty-console admission requires Linux")
 class NativeEmptyConsoleAdmissionTests(unittest.TestCase):
@@ -267,3 +316,22 @@ class NativeEmptyConsoleAdmissionTests(unittest.TestCase):
             path.with_name("console.log.0").symlink_to("missing")
             with self.assertRaisesRegex(ConsoleCaptureError, "prior console rollover"):
                 verify_empty_console(path, **arguments)
+
+    def test_native_active_prefix_is_stable_across_an_owned_file_append(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            path = directory / "startup.log"
+            path.touch(mode=0o600)
+            parent, log = directory.lstat(), path.lstat()
+            identity = LogIdentity(log.st_dev, log.st_ino)
+            arguments = {
+                "expected_identity": identity, "directory_identity": LogIdentity(parent.st_dev, parent.st_ino),
+                "owner_uid": log.st_uid,
+            }
+            verify_empty_console(path, **arguments)
+            first = read_active_console_prefix(path, **arguments)
+            self.assertEqual(first, ActiveConsolePrefix(identity, 0, b""))
+            with path.open("ab") as stream:
+                stream.write(b"startup\r\n")
+            second = read_active_console_prefix(path, **arguments, previous=first)
+            self.assertEqual(second, ActiveConsolePrefix(identity, 9, b"startup\r\n"))

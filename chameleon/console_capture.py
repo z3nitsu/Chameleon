@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Check an enrolled output-only console log and retain bounded bytes after shutdown."""
+"""Observe bounded bytes from enrolled output-only console logs."""
 
 import os
 import stat
 import sys
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 
@@ -44,6 +44,15 @@ class ConsoleCaptureResult:
     end: CaptureEnd
     size_bytes: int
     identity: LogIdentity
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveConsolePrefix:
+    """One verified prefix of an enrolled, still-active console log."""
+
+    identity: LogIdentity
+    observed_size_bytes: int
+    data: bytes = field(repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,12 +133,17 @@ def _console_directory(
     return chain
 
 
-def _empty_console_state(info: os.stat_result, expected_identity: LogIdentity, owner_uid: int) -> _FileState:
+def _enrolled_console_state(info: os.stat_result, expected_identity: LogIdentity, owner_uid: int) -> _FileState:
     state = _FileState.from_stat(info)
     if state.identity != expected_identity:
         raise ConsoleCaptureError("The console log differs from its enrolled identity")
     if info.st_uid != owner_uid or stat.S_IMODE(info.st_mode) != 0o600:
         raise ConsoleCaptureError("The console log must have its enrolled owner and mode 0600")
+    return state
+
+
+def _empty_console_state(info: os.stat_result, expected_identity: LogIdentity, owner_uid: int) -> _FileState:
+    state = _enrolled_console_state(info, expected_identity, owner_uid)
     if state.size != 0:
         raise ConsoleCaptureError("The enrolled console log must be empty")
     return state
@@ -145,10 +159,9 @@ def _check_rollovers(name: str, parent_fd: int) -> None:
         raise ConsoleCaptureError("A prior console rollover exists for the reviewed virtlogd profile")
 
 
-def verify_empty_console(
+def _enrolled_console_path(
     path: Path, *, expected_identity: LogIdentity, directory_identity: LogIdentity, owner_uid: int
-) -> None:
-    """Check an existing paused-admission sink in the verified boot directory."""
+) -> PurePosixPath:
     if not isinstance(path, Path) or not boot_artifacts._canonical_path(path.as_posix()):
         raise ConsoleCaptureError("The enrolled console requires a canonical absolute Linux path")
     canonical_path = PurePosixPath(path.as_posix())
@@ -161,6 +174,16 @@ def verify_empty_console(
         raise ConsoleCaptureError(
             "The console requires enrolled identities on the boot directory filesystem and a numeric owner"
         )
+    return canonical_path
+
+
+def verify_empty_console(
+    path: Path, *, expected_identity: LogIdentity, directory_identity: LogIdentity, owner_uid: int
+) -> None:
+    """Check an existing paused-admission sink in the verified boot directory."""
+    canonical_path = _enrolled_console_path(
+        path, expected_identity=expected_identity, directory_identity=directory_identity, owner_uid=owner_uid,
+    )
     try:
         directory_flags, file_flags = boot_artifacts._linux_flags()
         with ExitStack() as stack:
@@ -190,3 +213,65 @@ def verify_empty_console(
         raise ConsoleCaptureError(str(exc)) from exc
     except OSError as exc:
         raise ConsoleCaptureError("The enrolled empty console could not be safely inspected") from exc
+
+
+def _check_append_progress(before: _FileState, after: _FileState, limit: int) -> None:
+    if not before.size <= after.size <= limit or (before.size == after.size and before != after):
+        raise ConsoleCaptureError("The active console shortened, rewrote bytes, or exceeded the startup limit")
+
+
+def read_active_console_prefix(
+    path: Path, *, expected_identity: LogIdentity, directory_identity: LogIdentity, owner_uid: int,
+    max_bytes: int = DEFAULT_CONSOLE_BYTES, previous: ActiveConsolePrefix | None = None,
+) -> ActiveConsolePrefix:
+    """Read the same anchored prefix twice, tolerating growth by the enrolled writer.
+
+    The caller verifies the initially empty console and exclusive append writer
+    before starting the provider, then carries the prior prefix across samples.
+    This operation observes startup bytes. Terminal extent and runtime identity
+    are separate facts that the caller verifies with its provider.
+    """
+    if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_CONSOLE_BYTES:
+        raise ValueError(f"Console byte limit must be between 1 and {MAX_CONSOLE_BYTES}")
+    canonical_path = _enrolled_console_path(
+        path, expected_identity=expected_identity, directory_identity=directory_identity, owner_uid=owner_uid,
+    )
+    if previous is not None and (
+        type(previous) is not ActiveConsolePrefix or previous.identity != expected_identity
+        or type(previous.data) is not bytes or type(previous.observed_size_bytes) is not int
+        or not len(previous.data) <= previous.observed_size_bytes <= max_bytes
+    ):
+        raise ConsoleCaptureError("The previous startup prefix differs from the current console enrollment")
+
+    try:
+        directory_flags, file_flags = boot_artifacts._linux_flags()
+        with ExitStack() as stack:
+            chain = _console_directory(canonical_path, directory_identity, owner_uid, directory_flags, stack)
+            parent_fd = chain[-1].fd
+            name = canonical_path.name
+            initial = _enrolled_console_state(boot_artifacts._entry_stat(name, parent_fd), expected_identity, owner_uid)
+            minimum = 0 if previous is None else previous.observed_size_bytes
+            if not minimum <= initial.size <= max_bytes:
+                raise ConsoleCaptureError("The active console shortened or exceeded the startup limit")
+            _check_rollovers(name, parent_fd)
+            descriptor = os.open(name, file_flags, dir_fd=parent_fd)
+            stack.callback(os.close, descriptor)
+            opened = _enrolled_console_state(os.fstat(descriptor), expected_identity, owner_uid)
+            _check_append_progress(initial, opened, max_bytes)
+            first = _read_prefix(descriptor, initial.size)
+            middle = _enrolled_console_state(os.fstat(descriptor), expected_identity, owner_uid)
+            _check_append_progress(opened, middle, max_bytes)
+
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            second = _read_prefix(descriptor, initial.size)
+            final = _enrolled_console_state(os.fstat(descriptor), expected_identity, owner_uid)
+            _check_append_progress(middle, final, max_bytes)
+            if first != second or (previous is not None and not second.startswith(previous.data)):
+                raise ConsoleCaptureError("The active console no longer preserves its observed prefix")
+            _check_rollovers(name, parent_fd)
+            current = _enrolled_console_state(boot_artifacts._entry_stat(name, parent_fd), expected_identity, owner_uid)
+            _check_append_progress(final, current, max_bytes)
+            boot_artifacts._check_chain(chain)
+    except (OSError, boot_artifacts.BootArtifactError) as exc:
+        raise ConsoleCaptureError("The enrolled active console could not be safely inspected") from exc
+    return ActiveConsolePrefix(expected_identity, current.size, second)
