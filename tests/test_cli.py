@@ -100,3 +100,32 @@ class CommandLineTests(unittest.TestCase):
         preflight.assert_not_called()
         self.assertEqual(stdout.getvalue(), "")
         self.assertFalse(json.loads(stderr.getvalue())["ok"])
+
+    def test_research_service_publishes_endpoint_and_closes_on_interrupt(self) -> None:
+        output = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as root,
+            contextlib.redirect_stdout(output),
+            patch("chameleon.research_http.create_research_server") as factory,
+        ):
+            server = factory.return_value
+            server.origin = "http://127.0.0.1:43210"
+            server.bearer_token = "test-capability"
+            server.serve_forever.side_effect = KeyboardInterrupt()
+            self.assertEqual(main(["research", "serve", root]), 0)
+        self.assertEqual(factory.call_args.kwargs["port"], 0)
+        server.serve_forever.assert_called_once_with()
+        server.__exit__.assert_called_once()
+        self.assertEqual(json.loads(output.getvalue()), {"origin": server.origin, "bearer_token": server.bearer_token})
+
+    def test_research_service_reports_bind_failure_without_printing_credentials(self) -> None:
+        output, errors = io.StringIO(), io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as root,
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(errors),
+            patch("chameleon.research_http.create_research_server", side_effect=OSError("internal detail")),
+        ):
+            self.assertEqual(main(["research", "serve", root, "--port", "8090"]), 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(json.loads(errors.getvalue()), {"ok": False, "error": "Could not bind the research API to IPv4 loopback"})

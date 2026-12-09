@@ -1,0 +1,328 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Private evidence over a bounded, authenticated IPv4-loopback HTTP connection.
+
+The bearer credential and evidence travel over local plaintext HTTP. An exact
+127.0.0.1 bind plus Host and Origin checks are part of this transport's trust
+boundary. Serve only in the operator's trusted local environment.
+"""
+
+from __future__ import annotations
+
+import hmac
+import logging
+import re
+import secrets
+import socket
+from http import HTTPStatus
+from socketserver import BaseRequestHandler, TCPServer
+from time import monotonic
+
+from .config import ConfigurationError, decode_json_object
+from .evidence_manifest import canonical_json
+from .research_api import MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
+
+
+MAX_HEADER_BYTES = 8 * 1024
+MAX_BODY_BYTES = 4 * 1024
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_HEADERS = 48
+_MAX_TARGET_BYTES = 1024
+_READ_SECONDS = 2.0
+_WRITE_SECONDS = 2.0
+_BIND_ADDRESS = "127.0.0.1"
+_TOKEN = re.compile(rb"[-A-Za-z0-9!#$%&'*+.^_`|~]{1,64}")
+_TARGET = re.compile(rb"/[a-z0-9/_-]*(?:\?[a-z0-9_=&-]+)?")
+_FIELD_VALUE = re.compile(rb"[\x09\x20-\x7e]*")
+_LENGTH = re.compile(rb"(?:0|[1-9][0-9]{0,8})")
+_CURSOR = re.compile(r"(?:0|[1-9][0-9]{0,4})")
+_EVENTS = re.compile(rb"/api/v1/runs/([^/]+)/events")
+_RAW = re.compile(rb"/api/v1/runs/([^/]+)/events/([^/]+)/raw")
+_API_STATUS = {
+    ResearchProblem.INVALID_REQUEST: HTTPStatus.BAD_REQUEST,
+    ResearchProblem.NOT_FOUND: HTTPStatus.NOT_FOUND,
+    ResearchProblem.UNAVAILABLE: HTTPStatus.SERVICE_UNAVAILABLE,
+    ResearchProblem.LIMIT_EXCEEDED: HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+    ResearchProblem.INCOMPATIBLE: HTTPStatus.CONFLICT,
+}
+_LOGGER = logging.getLogger(__name__)
+
+
+class _HTTPProblem(Exception):
+    def __init__(self, status: HTTPStatus, code: str, message: str, *, allow: bytes | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.allow = allow
+
+
+def _invalid(message: str) -> _HTTPProblem:
+    return _HTTPProblem(HTTPStatus.BAD_REQUEST, "invalid_request", message)
+
+
+def _method(actual: bytes, expected: bytes) -> None:
+    if actual != expected:
+        raise _HTTPProblem(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "HTTP method is not allowed.",
+                           allow=expected)
+
+
+def _query(raw: bytes, allowed: tuple[str, ...] = ()) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if raw:
+        for field in raw.decode("ascii").split("&"):
+            name, delimiter, value = field.partition("=")
+            if not delimiter or not value or "=" in value or name not in allowed or name in values:
+                raise _invalid("Unexpected, repeated, or malformed query field.")
+            values[name] = value
+    return values
+
+
+def _integer(values: dict[str, str], field: str, default: int) -> int:
+    value = values.get(field)
+    if value is None:
+        return default
+    if _CURSOR.fullmatch(value) is None:
+        raise _invalid("Page limits and offsets must be canonical decimal integers.")
+    return int(value)
+
+
+class ResearchHTTPServer(TCPServer):
+    """One synchronous request with bounded socket I/O and a small listen backlog.
+
+    Socket deadlines govern header and body reads and response writes. The
+    evidence root must be on trusted local storage for serialized backend reads.
+    """
+
+    address_family = socket.AF_INET
+    request_queue_size = 4
+
+    def __init__(self, api: ResearchAPI, *, port: int = 0) -> None:
+        if not isinstance(api, ResearchAPI):
+            raise TypeError("A bound ResearchAPI is required.")
+        if type(port) is not int or not 0 <= port <= 65535:
+            raise ValueError("The loopback port must be an integer from 0 through 65535.")
+        self._api = api
+        self._bearer_token = secrets.token_urlsafe(32)
+        self._authorization = f"Bearer {self._bearer_token}".encode("ascii")
+        super().__init__((_BIND_ADDRESS, port), _ResearchHandler)
+        self._host = f"{_BIND_ADDRESS}:{self.server_address[1]}".encode("ascii")
+        self._origin = b"http://" + self._host
+
+    def server_bind(self) -> None:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
+
+    def verify_request(self, request: socket.socket, client_address: tuple[str, int]) -> bool:
+        return client_address[0] == _BIND_ADDRESS
+
+    @property
+    def origin(self) -> str:
+        return self._origin.decode("ascii")
+
+    @property
+    def port(self) -> int:
+        return self.server_address[1]
+
+    @property
+    def bearer_token(self) -> str:
+        return self._bearer_token
+
+
+def create_research_server(api: ResearchAPI, *, port: int = 0) -> ResearchHTTPServer:
+    """Bind the private service and issue its per-instance bearer credential.
+
+    Port zero asks the OS for an ephemeral port. Use ``serve_forever`` to
+    start handling requests and ``server_close`` or a context manager to
+    close the listener. ``shutdown`` stops a loop running on another thread.
+    """
+    return ResearchHTTPServer(api, port=port)
+
+
+class _ResearchHandler(BaseRequestHandler):
+    request: socket.socket
+    server: ResearchHTTPServer
+
+    def _receive(self, amount: int, deadline: float) -> bytes:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        self.request.settimeout(remaining)
+        chunk = self.request.recv(amount)
+        if monotonic() >= deadline:
+            raise TimeoutError
+        return chunk
+
+    def _read_headers(self, deadline: float) -> tuple[bytes, bytes, dict[bytes, bytes], bytes]:
+        buffer = bytearray()
+        boundary = -1
+        while boundary < 0:
+            if len(buffer) >= MAX_HEADER_BYTES:
+                raise _HTTPProblem(HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE, "limit_exceeded",
+                                   "Request headers exceed the size limit.")
+            previous_length = len(buffer)
+            chunk = self._receive(min(4096, MAX_HEADER_BYTES - previous_length), deadline)
+            if not chunk:
+                raise _invalid("Incomplete HTTP request headers.")
+            buffer.extend(chunk)
+            boundary = buffer.find(b"\r\n\r\n", max(0, previous_length - 3))
+
+        request_line, *lines = bytes(buffer[:boundary]).split(b"\r\n")
+        if len(lines) > _MAX_HEADERS:
+            raise _HTTPProblem(HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE, "limit_exceeded",
+                               "Request has too many headers.")
+        parts = request_line.split(b" ")
+        if len(parts) != 3 or parts[2] != b"HTTP/1.1" or not _TOKEN.fullmatch(parts[0]):
+            raise _invalid("Expected a single HTTP/1.1 request line.")
+        method, target, _ = parts
+        if len(target) > _MAX_TARGET_BYTES:
+            raise _HTTPProblem(HTTPStatus.REQUEST_URI_TOO_LONG, "limit_exceeded", "Request target is too long.")
+        if not _TARGET.fullmatch(target):
+            raise _invalid("Expected a canonical origin-form request target.")
+
+        headers: dict[bytes, bytes] = {}
+        for line in lines:
+            name, delimiter, value = line.partition(b":")
+            name = name.lower()
+            if not delimiter or not _TOKEN.fullmatch(name) or not _FIELD_VALUE.fullmatch(value) or name in headers:
+                raise _invalid("Malformed or duplicate HTTP header.")
+            headers[name] = value.strip(b" \t")
+        return method, target, headers, bytes(buffer[boundary + 4:])
+
+    def _authorize(self, headers: dict[bytes, bytes]) -> None:
+        if b"host" not in headers:
+            raise _invalid("The exact local Host header is required.")
+        if headers[b"host"] != self.server._host or headers.get(b"origin", self.server._origin) != self.server._origin:
+            raise _HTTPProblem(HTTPStatus.FORBIDDEN, "forbidden", "Host or Origin does not match this local service.")
+        if not hmac.compare_digest(headers.get(b"authorization", b""), self.server._authorization):
+            raise _HTTPProblem(HTTPStatus.UNAUTHORIZED, "unauthorized", "A valid bearer credential is required.")
+
+    def _body_length(self, headers: dict[bytes, bytes]) -> int:
+        if b"transfer-encoding" in headers or b"expect" in headers:
+            raise _invalid("Unsupported HTTP request framing.")
+        if b"content-encoding" in headers:
+            raise _HTTPProblem(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type",
+                               "Encoded request bodies are unavailable.")
+        declared = headers.get(b"content-length", b"0")
+        if not _LENGTH.fullmatch(declared):
+            raise _invalid("Invalid Content-Length header.")
+        length = int(declared)
+        if length > MAX_BODY_BYTES:
+            raise _HTTPProblem(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "limit_exceeded", "Request body is too large.")
+        return length
+
+    def _json_body(
+        self, headers: dict[bytes, bytes], prefix: bytes, length: int, deadline: float,
+    ) -> dict[str, object]:
+        media_type = headers.get(b"content-type", b"").lower()
+        if media_type not in (b"application/json", b"application/json; charset=utf-8"):
+            raise _HTTPProblem(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type",
+                               "Expected an application/json request body.")
+        if length == 0 or len(prefix) > length:
+            raise _invalid("Expected one complete JSON request body.")
+        body = bytearray(prefix)
+        while len(body) < length:
+            chunk = self._receive(length - len(body), deadline)
+            if not chunk:
+                raise _invalid("Incomplete JSON request body.")
+            body.extend(chunk)
+        try:
+            return decode_json_object(bytes(body))
+        except ConfigurationError:
+            raise _invalid("Request body must be one strict UTF-8 JSON object.") from None
+
+    def _dispatch(
+        self, method: bytes, target: bytes, headers: dict[bytes, bytes], prefix: bytes, deadline: float,
+    ) -> dict[str, object]:
+        path, _, query = target.partition(b"?")
+        length = self._body_length(headers)
+        api = self.server._api
+
+        if path in (b"/api/v1/compare", b"/api/v1/replay/prepare"):
+            _method(method, b"POST")
+            _query(query)
+            body = self._json_body(headers, prefix, length, deadline)
+            if path == b"/api/v1/compare":
+                baseline, candidate = body.get("baseline"), body.get("candidate")
+                if (
+                    body.keys() != {"baseline", "candidate"}
+                    or type(baseline) is not list or type(candidate) is not list
+                ):
+                    raise _invalid("Comparison requires baseline and candidate experiment ID lists.")
+                return api.compare(baseline, candidate).to_dict()
+            if body.keys() != {"run_id"} or type(body["run_id"]) is not str:
+                raise _invalid("Replay preparation requires one experiment ID.")
+            return api.prepare_replay(body["run_id"]).to_dict()
+
+        if path == b"/api/v1/runs":
+            _method(method, b"GET")
+            if length or prefix:
+                raise _invalid("GET requests do not carry a body.")
+            values = _query(query, ("after_run_id", "limit"))
+            return api.list_runs(after_run_id=values.get("after_run_id"),
+                                 limit=_integer(values, "limit", MAX_RUN_PAGE)).to_dict()
+
+        events = _EVENTS.fullmatch(path)
+        raw = _RAW.fullmatch(path)
+        if events is None and raw is None:
+            raise _HTTPProblem(HTTPStatus.NOT_FOUND, "not_found", "Research resource was not found.")
+        _method(method, b"GET")
+        if length or prefix:
+            raise _invalid("GET requests do not carry a body.")
+        if raw is not None:
+            _query(query)
+            run_id, event_id = (part.decode("ascii") for part in raw.groups())
+            return api.inspect(run_id, event_id).to_dict()
+        values = _query(query, ("event_type", "collector_id", "after", "limit"))
+        return api.events(events[1].decode("ascii"), event_type=values.get("event_type"),
+                          collector_id=values.get("collector_id"), after=_integer(values, "after", 0),
+                          limit=_integer(values, "limit", 32)).to_dict()
+
+    def _reply(self, status: HTTPStatus, body: bytes, *, head: bool, allow: bytes | None = None) -> None:
+        headers = (
+            f"HTTP/1.1 {status.value} {status.phrase}\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Cache-Control: no-store\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Connection: close\r\n"
+        ).encode("ascii")
+        if status is HTTPStatus.UNAUTHORIZED:
+            headers += b"WWW-Authenticate: Bearer\r\n"
+        if allow is not None:
+            headers += b"Allow: " + allow + b"\r\n"
+        try:
+            self.request.settimeout(_WRITE_SECONDS)
+            self.request.sendall(headers + b"\r\n" + (b"" if head else body))
+        except OSError:
+            pass  # The client disconnected or stopped reading.
+
+    def handle(self) -> None:
+        head = False
+        problem = None
+        deadline = monotonic() + _READ_SECONDS
+        try:
+            method, target, headers, prefix = self._read_headers(deadline)
+            head = method == b"HEAD"
+            self._authorize(headers)
+            result = self._dispatch(method, target, headers, prefix, deadline)
+            response = canonical_json(result)
+            if len(response) > MAX_RESPONSE_BYTES:
+                raise _HTTPProblem(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "limit_exceeded",
+                                   "Research response exceeds the size limit.")
+        except TimeoutError:
+            problem = _HTTPProblem(HTTPStatus.REQUEST_TIMEOUT, "request_timeout", "HTTP request timed out.")
+        except _HTTPProblem as exc:
+            problem = exc
+        except ResearchAPIError as exc:
+            problem = _HTTPProblem(_API_STATUS[exc.problem], exc.problem.value, str(exc))
+        except OSError:
+            return  # Socket closed before there was a response to send.
+        except Exception:
+            _LOGGER.error("A local research request failed unexpectedly.")
+            problem = _HTTPProblem(HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "Research request failed.")
+        if problem is not None:
+            body = canonical_json({"error": {"code": problem.code, "message": str(problem)}})
+            self._reply(problem.status, body, head=head, allow=problem.allow)
+        else:
+            self._reply(HTTPStatus.OK, response, head=head)

@@ -12,4 +12,22 @@
 
 Each result exposes `to_dict()` for JSON serialization. `ResearchAPIError.problem` carries a stable error code for invalid requests, unknown run or event IDs, unavailable evidence, budget limits, and incompatible operations. Inventory labels its verification scope as `manifest-only`. Event pages and inspection verify the event log and raw artifacts, so their I/O cost depends on the full run even for a small page.
 
-Keep the root, its ancestors, and evidence writers under trusted operator control. Bundle hashes verify integrity against stored metadata. Evidence and replay provenance can contain private data. Display observed payloads and inspected bytes as data in any client. An eventual local service must authorize clients and bound concurrent work before exposing this interface to them.
+Keep the root, its ancestors, and evidence writers under trusted operator control. Bundle hashes verify integrity against stored metadata. Evidence and replay provenance can contain private data. Display observed payloads and inspected bytes as data in any client.
+
+## Loopback HTTP service
+
+```sh
+python -m chameleon research serve /path/to/private/evidence
+```
+
+The first line on standard output is a JSON object with `origin` and `bearer_token`. Keep the token private and send it in the `Authorization: Bearer <token>` header. Use the exact IPv4 loopback origin and Host returned by the command. The listener chooses an available port by default and accepts `--port` for an explicit port. Press Ctrl-C to close the service.
+
+| Request | Parameters |
+| --- | --- |
+| `GET /api/v1/runs` | Optional `after_run_id` and `limit` query values |
+| `GET /api/v1/runs/{run_id}/events` | Optional `event_type`, `collector_id`, `after`, and `limit` query values |
+| `GET /api/v1/runs/{run_id}/events/{event_id}/raw` | IDs from a verified event response |
+| `POST /api/v1/compare` | JSON object with `baseline` and `candidate` ID arrays |
+| `POST /api/v1/replay/prepare` | JSON object with one `run_id` |
+
+The service handles one connection at a time with bounded HTTP headers, body, response, and socket time. Evidence verification follows the existing bundle and comparison budgets. Keep verified artifacts on trusted local storage because a filesystem read can outlast the socket deadline. Responses carry no-store and nosniff headers. Execute eligible Blackout replays through the [controller CLI](COMPARISON.md).

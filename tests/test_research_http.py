@@ -1,0 +1,304 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import io
+import json
+import socket
+import tempfile
+import unittest
+from base64 import b64decode
+from errno import EACCES, EADDRNOTAVAIL, EAFNOSUPPORT, EPERM
+from http.client import HTTPConnection, HTTPResponse
+from pathlib import Path
+from socketserver import TCPServer
+from threading import Thread
+from unittest.mock import Mock, patch
+
+import test_evidence as evidence_fixture
+from chameleon.evidence import EvidenceWriter
+from chameleon.research_api import ResearchAPI
+from chameleon.research_http import MAX_BODY_BYTES, MAX_HEADER_BYTES, create_research_server
+from chameleon.worlds import load_world
+
+FIRST = evidence_fixture.RUN_ID
+SECOND = "b" * 32
+MISSING = "c" * 32
+RAW = b"<>\xff\x00xx\r\n"
+RUNS = "/api/v1/runs"
+EVENTS = f"{RUNS}/{FIRST}/events"
+COMPARE = "/api/v1/compare"
+REPLAY = "/api/v1/replay/prepare"
+
+
+def seal(root: Path, run_id: str, world_name: str = "blackout") -> None:
+    metadata = evidence_fixture.metadata()
+    world = load_world(evidence_fixture.REPOSITORY / "examples" / f"{world_name}.v1.json")
+    metadata.update(experiment_id=run_id, world=world.settings(), world_sha256=world.sha256)
+    writer = EvidenceWriter(root, metadata)
+    writer.add_artifact("source-log", "test-source", io.BytesIO(b"start\n" + RAW + b"finish\n"))
+    event = evidence_fixture.observed()
+    event["experiment_id"] = run_id
+    writer.add_event(event)
+    evidence_fixture.seal(writer, [evidence_fixture.coverage()])
+
+
+class _RequestStream:
+    """Accepted connection for testing HTTP bytes without network permission."""
+
+    def __init__(self, payload: bytes, *, close_input: bool, chunk_size: int) -> None:
+        self.input = io.BytesIO(payload)
+        self.output = b""
+        self.close_input = close_input
+        self.chunk_size = chunk_size
+
+    def recv(self, amount: int) -> bytes:
+        received = self.input.read(min(amount, self.chunk_size))
+        if not received and not self.close_input:
+            raise TimeoutError
+        return received
+
+    def settimeout(self, seconds: float) -> None:
+        pass
+
+    def sendall(self, payload: bytes) -> None:
+        self.output += payload
+
+    def makefile(self, mode: str) -> io.BytesIO:
+        return io.BytesIO(self.output)
+
+
+class ResearchHTTPTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.api = ResearchAPI(self.root)
+        self.server = self._server_without_socket()
+        self.authorization = f"Bearer {self.server.bearer_token}"
+        self.host = f"127.0.0.1:{self.server.port}"
+
+    def _server_without_socket(self):
+        def bind(server, address, handler):
+            self.assertEqual(address, ("127.0.0.1", 0))
+            server.server_address = (address[0], 41170)
+            server.RequestHandlerClass = handler
+
+        with patch.object(TCPServer, "__init__", bind):
+            return create_research_server(self.api)
+
+    def _response(self, response: HTTPResponse):
+        headers = {name.lower(): value for name, value in response.getheaders()}
+        body = response.read()
+        self.assertEqual(headers["content-type"], "application/json; charset=utf-8")
+        self.assertEqual(headers["connection"], "close")
+        self.assertEqual(headers["cache-control"], "no-store")
+        self.assertEqual(headers["x-content-type-options"], "nosniff")
+        self.assertFalse(any(name.startswith("access-control-") for name in headers))
+        if body:
+            self.assertEqual(int(headers["content-length"]), len(body))
+        return response.status, headers, json.loads(body) if body else None
+
+    def exchange(self, method: str, path: str, *, body: object = None, extra: dict[str, str] | None = None,
+                 authorize: bool = True):
+        headers = {"Host": self.host}
+        if authorize:
+            headers["Authorization"] = self.authorization
+        payload = b""
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            payload = json.dumps(body).encode("utf-8")
+        if method == "POST" or payload:
+            headers["Content-Length"] = str(len(payload))
+        headers.update(extra or {})
+        request = f"{method} {path} HTTP/1.1\r\n"
+        request += "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+        return self.raw(request.encode("ascii") + b"\r\n" + payload)
+
+    def raw(self, payload: bytes, *, close_input: bool = False, chunk_size: int = 4096):
+        stream = _RequestStream(payload, close_input=close_input, chunk_size=chunk_size)
+        self.server.RequestHandlerClass(stream, ("127.0.0.1", 2), self.server)
+        response = HTTPResponse(stream, method="HEAD" if payload.startswith(b"HEAD ") else None)
+        response.begin()
+        return self._response(response)
+
+    def headers(self, method: str, target: str) -> bytes:
+        return (f"{method} {target} HTTP/1.1\r\nHost: {self.host}\r\n"
+                f"Authorization: {self.authorization}\r\n").encode("ascii")
+
+    def assert_error(self, result, status: int, code: str) -> None:
+        actual, _, body = result
+        self.assertEqual(actual, status)
+        self.assertEqual(set(body), {"error"})
+        self.assertEqual(set(body["error"]), {"code", "message"})
+        self.assertEqual(body["error"]["code"], code)
+        self.assertNotIn(str(self.root), body["error"]["message"])
+        self.assertNotIn(self.server.bearer_token, body["error"]["message"])
+
+    def test_real_evidence_routes_preserve_provenance_and_do_not_create_runs(self) -> None:
+        seal(self.root, FIRST)
+        seal(self.root, SECOND, "slow-internet")
+        before = {path.relative_to(self.root): path.read_bytes() for path in self.root.glob("*/*") if path.is_file()}
+        status, _, inventory = self.exchange("GET", f"{RUNS}?limit=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(inventory["verification"], "manifest-only")
+        self.assertEqual(inventory["runs"][0]["experiment_id"], FIRST)
+        self.assertEqual(inventory["next_cursor"], FIRST)
+        filters = "event_type=lifecycle&collector_id=test-source&after=0&limit=1"
+        status, _, page = self.exchange("GET", f"{EVENTS}?{filters}")
+        self.assertEqual(status, 200)
+        self.assertEqual(page["events"][0]["event_id"], "first-event")
+        self.assertEqual(page["matching_count"], 1)
+        status, _, raw = self.exchange("GET", f"{EVENTS}/first-event/raw")
+        self.assertEqual(status, 200)
+        self.assertEqual(b64decode(raw["data"], validate=True), RAW)
+        self.assertEqual(raw["raw_ref"], {"artifact_id": "source-log", "offset": 6, "length": 8})
+        status, _, comparison = self.exchange("POST", COMPARE, body={"baseline": [FIRST], "candidate": [SECOND]})
+        self.assertEqual(status, 200)
+        self.assertEqual(comparison["candidate"]["world"]["name"], "slow-internet")
+        status, _, replay = self.exchange("POST", REPLAY, body={"run_id": FIRST})
+        self.assertEqual(status, 200)
+        self.assertEqual(replay["scope"], "preparation-only")
+        self.assertEqual(replay["source_experiment_id"], FIRST)
+        self.assertNotIn("experiment_id", replay)
+        self.assertEqual({path.name for path in self.root.iterdir()}, {FIRST, SECOND})
+        self.assertEqual(before, {path.relative_to(self.root): path.read_bytes()
+                                  for path in self.root.glob("*/*") if path.is_file()})
+
+    def test_requires_per_instance_credential_exact_host_and_matching_optional_origin(self) -> None:
+        self.assertEqual(self.server.server_address, ("127.0.0.1", self.server.port))
+        self.assertEqual(self.server.origin, f"http://{self.host}")
+        with patch.object(self.api, "list_runs", wraps=self.api.list_runs) as list_runs:
+            missing = self.exchange("GET", RUNS, authorize=False)
+            self.assert_error(missing, 401, "unauthorized")
+            self.assertEqual(missing[1]["www-authenticate"], "Bearer")
+            second = self._server_without_socket()
+            self.assertNotEqual(second.bearer_token, self.server.bearer_token)
+            self.assert_error(self.exchange("GET", RUNS, extra={"Authorization": f"Bearer {second.bearer_token}"}),
+                              401, "unauthorized")
+            for extra in ({"Host": f"localhost:{self.server.port}"}, {"Origin": "http://example.invalid"},
+                          {"Origin": "null"}, {"Origin": self.server.origin + "/"}):
+                with self.subTest(extra=extra):
+                    self.assert_error(self.exchange("GET", RUNS, extra=extra), 403, "forbidden")
+            list_runs.assert_not_called()
+            self.assertEqual(self.exchange("GET", RUNS, extra={"Origin": self.server.origin})[0], 200)
+            list_runs.assert_called_once()
+
+    def test_listener_restricts_peer_and_requests_exclusive_bind_when_available(self) -> None:
+        self.server.socket = Mock(spec=socket.socket)
+        self.assertTrue(self.server.verify_request(self.server.socket, ("127.0.0.1", 40512)))
+        self.assertFalse(self.server.verify_request(self.server.socket, ("127.0.0.2", 40512)))
+        self.assertFalse(self.server.verify_request(self.server.socket, ("192.0.2.1", 40512)))
+
+        def assert_exclusive_before_bind(server):
+            server.socket.setsockopt.assert_called_once_with(socket.SOL_SOCKET, 0x1234, 1)
+
+        with patch.object(socket, "SO_EXCLUSIVEADDRUSE", 0x1234, create=True):
+            with patch.object(TCPServer, "server_bind", autospec=True, side_effect=assert_exclusive_before_bind):
+                self.server.server_bind()
+
+    def test_rejects_malformed_headers_and_framing_before_dispatch(self) -> None:
+        prefix = self.headers("GET", RUNS)
+        cases = (
+            prefix + b"host: duplicate\r\n\r\n",
+            prefix + b"authorization: duplicate\r\n\r\n",
+            prefix + b"Origin: http://example.invalid\r\norigin: null\r\n\r\n",
+            prefix + b"Content-Length: 0\r\ncontent-length: 0\r\n\r\n",
+            prefix + b"Content-Length : 0\r\n\r\n",
+            prefix + b"X-Test: one\r\n continued\r\n\r\n",
+            prefix + b"X-Test: one\x00two\r\n\r\n",
+            prefix + b"Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            prefix + b"Expect: 100-continue\r\n\r\n",
+            prefix + b"Content-Length: 01\r\n\r\n",
+            prefix + b"Content-Length: 1\r\n\r\nx",
+            b"GET /api/v1/runs HTTP/1.1\r\n\r\n",
+        )
+        with patch.object(self.api, "list_runs") as list_runs:
+            for case in cases:
+                self.assert_error(self.raw(case, close_input=True), 400, "invalid_request")
+            list_runs.assert_not_called()
+
+    def test_route_and_json_fields_do_not_accept_paths_or_unknown_fields(self) -> None:
+        wrong_method = self.exchange("GET", COMPARE)
+        self.assert_error(wrong_method, 405, "method_not_allowed")
+        self.assertEqual(wrong_method[1]["allow"], "POST")
+        self.assertEqual(self.exchange("HEAD", RUNS)[0::2], (405, None))
+        self.assert_error(self.exchange("OPTIONS", RUNS, extra={"Origin": "http://example.invalid"}), 403, "forbidden")
+        for path in (f"{RUNS}?limit=01", f"{RUNS}?limit=1&limit=2", f"{RUNS}?root=anything",
+                     f"{RUNS}/%2e%2e/events", f"{EVENTS}/first-event/raw?offset=0", self.server.origin + RUNS):
+            with self.subTest(path=path):
+                self.assert_error(self.exchange("GET", path), 400, "invalid_request")
+        self.assert_error(self.exchange("GET", "/api/v1/execute"), 404, "not_found")
+        unknown_field = self.exchange("POST", REPLAY, body={"run_id": FIRST, "path": "other"})
+        self.assert_error(unknown_field, 400, "invalid_request")
+        self.assert_error(self.exchange("POST", REPLAY, body=[FIRST]), 400, "invalid_request")
+        self.assert_error(self.exchange("POST", COMPARE, body={"baseline": FIRST, "candidate": [SECOND]}),
+                          400, "invalid_request")
+        duplicate = b'{"run_id":"first","run_id":"second"}'
+        headers = self.headers("POST", REPLAY) + f"Content-Length: {len(duplicate)}\r\n".encode("ascii")
+        self.assert_error(self.raw(headers + b"Content-Type: application/json\r\n\r\n" + duplicate),
+                          400, "invalid_request")
+        self.assert_error(self.exchange("POST", REPLAY, body={"run_id": FIRST}, extra={"Content-Type": "text/plain"}),
+                          415, "unsupported_media_type")
+
+    def test_maps_research_errors_and_rejects_unverified_evidence(self) -> None:
+        self.assert_error(self.exchange("GET", f"{RUNS}/{MISSING}/events"), 404, "not_found")
+        self.assert_error(self.exchange("GET", f"{RUNS}/bad/events"), 400, "invalid_request")
+        seal(self.root, FIRST)
+        (self.root / FIRST / "artifact-source-log.raw").write_bytes(b"corrupt")
+        self.assert_error(self.exchange("GET", EVENTS), 503, "unavailable")
+
+    def test_bounds_header_input_body_input_and_serialized_output(self) -> None:
+        prefix = self.headers("GET", RUNS)
+        self.assert_error(self.raw(prefix + b"X-Large: " + b"x" * MAX_HEADER_BYTES + b"\r\n\r\n"),
+                          431, "limit_exceeded")
+        prefix = self.headers("POST", REPLAY)
+        length = f"Content-Length: {MAX_BODY_BYTES + 1}\r\n".encode("ascii")
+        self.assert_error(self.raw(prefix + length + b"Content-Type: application/json\r\n\r\n"), 413, "limit_exceeded")
+        seal(self.root, FIRST)
+        with patch("chameleon.research_http.MAX_RESPONSE_BYTES", 128):
+            self.assert_error(self.exchange("GET", EVENTS), 413, "limit_exceeded")
+
+    def test_stalled_or_trickling_request_exceeds_the_shared_read_deadline(self) -> None:
+        incomplete_header = b"GET /api/v1/runs HTTP/1.1\r\nHost: "
+        incomplete_body = (self.headers("POST", REPLAY)
+                           + b"Content-Type: application/json\r\nContent-Length: 12\r\n\r\n{")
+        self.assert_error(self.raw(incomplete_header), 408, "request_timeout")
+        self.assert_error(self.raw(incomplete_body), 408, "request_timeout")
+        with patch("chameleon.research_http.monotonic", side_effect=[0.0, 0.1, 0.2, 1.7, 2.1]):
+            self.assert_error(self.raw(incomplete_header, chunk_size=1), 408, "request_timeout")
+        self.assertEqual(self.exchange("GET", RUNS)[0], 200)
+
+
+class NativeResearchHTTPTests(unittest.TestCase):
+    def test_local_socket_serves_authenticated_real_evidence(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        seal(root, FIRST)
+        try:
+            server = create_research_server(ResearchAPI(root))
+            self.addCleanup(server.server_close)
+            client = HTTPConnection("127.0.0.1", server.port, timeout=3)
+            self.addCleanup(client.close)
+            client.connect()
+        except OSError as exc:
+            if exc.errno in (EACCES, EADDRNOTAVAIL, EAFNOSUPPORT, EPERM) or getattr(exc, "winerror", None) in (
+                10013, 10047, 10049,
+            ):
+                self.skipTest("IPv4 loopback socket access is unavailable.")
+            raise
+
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        try:
+            client.request("GET", EVENTS)
+            response = client.getresponse()
+            self.assertEqual(response.status, 401)
+            self.assertEqual(json.loads(response.read())["error"]["code"], "unauthorized")
+            client.request("GET", EVENTS, headers={"Authorization": f"Bearer {server.bearer_token}"})
+            response = client.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(response.read())["events"][0]["event_id"], "first-event")
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())

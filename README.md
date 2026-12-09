@@ -20,7 +20,7 @@ For a sealed local evidence bundle, `python -m chameleon evidence verify <root> 
 
 Use `python -m chameleon compare <root> --baseline <id> ... --candidate <id> ...` to compare verified evidence cohorts. The same CLI can export a shareable world document and verify source inputs for replay. See the [comparison and replay commands](docs/COMPARISON.md).
 
-Local Python clients can list runs, filter verified events, inspect exact evidence bytes, compare cohorts, and prepare replay inputs through the [research API](docs/RESEARCH.md).
+Local clients can list runs, filter verified events, inspect exact evidence bytes, compare cohorts, and prepare replay inputs through the Python research API or the authenticated IPv4-loopback service started with `python -m chameleon research serve <root>`. [Research API](docs/RESEARCH.md)
 
 On an authorized Linux host with a dedicated lab binding, `python -m chameleon preflight <binding.json>` checks the inactive VM and snapshot with read-only libvirt access. Configure it using the [binding template](examples/lab-binding.example.json) and the [preflight contract](docs/experiments/blackout-preflight.md). A passing result covers static inspection only. Fixture execution requires live qualification.
 

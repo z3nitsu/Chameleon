@@ -59,6 +59,12 @@ def main(argv: list[str] | None = None) -> int:
     compare.add_argument("--baseline", required=True, nargs="+", metavar="EXPERIMENT_ID", help="Baseline runs")
     compare.add_argument("--candidate", required=True, nargs="+", metavar="EXPERIMENT_ID", help="Candidate runs")
 
+    research = commands.add_parser("research", help="Serve the private loopback research API")
+    research_actions = research.add_subparsers(dest="action", required=True)
+    serve = research_actions.add_parser("serve", help="Start the read-only JSON service")
+    serve.add_argument("root", type=Path, help="Private evidence root directory")
+    serve.add_argument("--port", type=int, default=0, help="IPv4 loopback port, or 0 for an available port")
+
     replay = commands.add_parser("replay", help="Check inputs for replay from a sealed experiment")
     replay_actions = replay.add_subparsers(dest="action", required=True)
     prepare = replay_actions.add_parser("prepare", help="Verify and export a replay plan without starting a run")
@@ -71,6 +77,8 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
+        if args.command == "research":
+            return _serve_research(args.root, args.port)
         if args.command == "blackout" or (args.command == "replay" and args.action == "execute"):
             from .smoke_cli import run_blackout_command
 
@@ -115,6 +123,28 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(output, separators=(",", ":"), sort_keys=True))
     else:
         print(json.dumps(output, indent=2, sort_keys=True))
+    return 0
+
+
+def _serve_research(root: Path, port: int) -> int:
+    from .research_api import ResearchAPI, ResearchAPIError
+    from .research_http import create_research_server
+
+    if not 0 <= port <= 65535:
+        raise ConfigurationError("Research port must be between 0 and 65535")
+    try:
+        server = create_research_server(ResearchAPI(root), port=port)
+    except ResearchAPIError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    except OSError as exc:
+        raise ConfigurationError("Could not bind the research API to IPv4 loopback") from exc
+
+    try:
+        with server:
+            print(json.dumps({"origin": server.origin, "bearer_token": server.bearer_token}), flush=True)
+            server.serve_forever()
+    except KeyboardInterrupt:
+        pass
     return 0
 
 
