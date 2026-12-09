@@ -47,4 +47,6 @@ Open the `workspace` URL printed by the service and enter its `bearer_token`. Th
 
 Comparison timelines align relative offsets from the first usable event in each selected run's first page of up to 64 stored events. The selected source must match collector ID, version, clock basis, and clock domain on both sides. Relative offsets describe observed timing within each run. Configuration exports are validated plans for sharing and admission review.
 
+The process view links observed starts and exits within the loaded page and one collector. A source sequence gap clears the tracked process lifetimes. A reported parent PID can remain visible when the page cannot establish the corresponding parent observation.
+
 To exercise the browser workflow after building, run `npm --prefix web run test:browser` with Chrome installed. Set `CHAMELEON_CHROMIUM` to an alternative installed Chromium executable and `CHAMELEON_PYTHON` to the controller's Python executable if needed. The test seals synthetic evidence and launches a temporary loopback service.

@@ -104,15 +104,18 @@ function describe(event: Observation): string {
 type ProcessRelation = { depth: number; detail: string };
 
 function observedProcesses(events: readonly Observation[], includesBothKinds: boolean): Map<string, ProcessRelation> {
-  const active = new Map<string, Map<number, ProcessRelation | null>>();
+  const active = new Map<string, { sequence: bigint; processes: Map<number, ProcessRelation | null> }>();
   const result = new Map<string, ProcessRelation>();
   for (const event of events) {
+    const collector = `${event.collector.id}@${event.collector.version}`;
+    const sequence = BigInt(event.source_sequence);
+    const previous = active.get(collector);
+    const processes = previous && sequence === previous.sequence + 1n
+      ? previous.processes : new Map<number, ProcessRelation | null>();
+    active.set(collector, { sequence, processes });
     if (event.event_type !== 'process-start' && event.event_type !== 'process-exit') continue;
     const { pid, parent_pid: parentPid } = payload(event);
     if (typeof pid !== 'number') continue;
-    const collector = `${event.collector.id}@${event.collector.version}`;
-    const processes = active.get(collector) ?? new Map<number, ProcessRelation | null>();
-    active.set(collector, processes);
     if (event.event_type === 'process-exit') {
       const start = processes.get(pid);
       processes.delete(pid);

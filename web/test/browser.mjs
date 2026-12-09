@@ -18,6 +18,7 @@ const temporary = await mkdtemp(join(tempRoot, 'chameleon-browser-'));
 const evidenceSeed = `
 from pathlib import Path
 import io
+import json
 import sys
 sys.path.insert(0, 'tests')
 from chameleon.evidence import EvidenceWriter
@@ -41,7 +42,27 @@ for identifier, world_name, phase in (('a' * 32, 'blackout', 'execute'), ('b' * 
                  payload={'scope': 'guest', 'memory_bytes': 9223372036854775807},
                  observed_at={'basis': 'monotonic', 'clock_domain': 'test-resource', 'timestamp': 9007199254740993})
     writer.add_event(event)
-    seal(writer, [coverage()])
+    scopes = [coverage()]
+    if world_name == 'ghost-internet':
+        observations = [
+            (4, 'parent-process', 'process-start', {'pid': 20, 'executable': '/fixture/parent'}),
+            (5, 'child-process', 'process-start', {'pid': 21, 'executable': '/fixture/child', 'parent_pid': 20}),
+            (6, 'created-file', 'file-create', {'path': '/fixture/result.txt', 'pid': 21}),
+            (8, 'later-process', 'process-start', {'pid': 22, 'executable': '/fixture/later', 'parent_pid': 20}),
+            (9, 'simulator-request', 'http-request', {'method': 'GET', 'target': '/health', 'host': 'fixture.test'}),
+            (10, 'simulator-response', 'http-response', {'status_code': 200, 'request_event_id': 'simulator-request'}),
+        ]
+        lines = [json.dumps(payload, sort_keys=True).encode('utf-8') + b'\\n' for _, _, _, payload in observations]
+        writer.add_artifact('scoped-log', 'test-source', io.BytesIO(b''.join(lines)))
+        offset = 0
+        for (sequence, name, event_type, payload), line in zip(observations, lines, strict=True):
+            writer.add_event({**observed(), 'experiment_id': identifier, 'source_sequence': sequence,
+                              'event_id': name, 'event_type': event_type, 'payload': payload,
+                              'raw_ref': {'artifact_id': 'scoped-log', 'offset': offset, 'length': len(line)}})
+            offset += len(line)
+        scopes.extend({**coverage('partial', kind), 'artifact_id': 'scoped-log'}
+                      for kind in ('process-start', 'file-create', 'http-request', 'http-response'))
+    seal(writer, scopes)
 `;
 
 let server;
@@ -108,6 +129,23 @@ try {
   await page.getByRole('button', { name: 'Prepare replay', exact: true }).click();
   await page.getByRole('heading', { name: 'Replay plan prepared' }).waitFor();
 
+  await page.getByRole('button', { name: /^Ghost Internet run / }).click();
+  const views = page.getByRole('navigation', { name: 'Evidence views' });
+  await views.getByRole('button', { name: 'Processes' }).click();
+  const processes = page.getByRole('table', { name: 'Processes observations' });
+  await processes.getByRole('row').filter({ hasText: '/fixture/child · PID 21' })
+    .getByText('Parent PID 20 · Matching start on this page', { exact: true }).waitFor();
+  await processes.getByRole('row').filter({ hasText: '/fixture/later · PID 22' })
+    .getByText('Reported parent PID 20 · Link unobserved on this page', { exact: true }).waitFor();
+  await views.getByRole('button', { name: 'Filesystem' }).click();
+  await page.getByRole('button', { name: '/fixture/result.txt', exact: true }).click();
+  await inspector.locator('pre.run-preview').filter({ hasText: '{"path": "/fixture/result.txt", "pid": 21}' }).waitFor();
+  await views.getByRole('button', { name: 'Network' }).click();
+  await page.getByRole('button', { name: 'HTTP 200', exact: true }).click();
+  await inspector.locator('pre.run-preview').filter({ hasText: '{"request_event_id": "simulator-request", "status_code": 200}' }).waitFor();
+  await inspector.getByRole('button', { name: 'Inspect related event' }).click();
+  await inspector.locator('pre.run-preview').filter({ hasText: '{"host": "fixture.test", "method": "GET", "target": "/health"}' }).waitFor();
+
   const nav = page.getByRole('navigation', { name: 'Workspace views' });
   await nav.getByRole('button', { name: 'Compare', exact: true }).click();
   const comparison = page.locator('.compare-workspace');
@@ -122,12 +160,13 @@ try {
   await comparison.getByRole('table', { name: 'Exact timeline observations' }).waitFor();
   await comparison.getByRole('heading', { name: 'Resource measurements' }).waitFor();
   await comparison.getByRole('button', { name: '9223372036854775807', exact: true }).first().waitFor();
-  await comparison.locator('.compare-evidence-link').first().click();
+  const firstEventReference = comparison.getByRole('button', { name: 'first-event', exact: true }).first();
+  await firstEventReference.click();
   await inspector.getByText('source-log', { exact: true }).waitFor();
   await inspector.getByRole('button', { name: 'Close', exact: true }).click();
   await nav.getByRole('button', { name: 'Compare', exact: true }).click();
   await comparison.getByRole('heading', { name: 'Findings' }).waitFor();
-  await comparison.locator('.compare-evidence-link').first().click();
+  await firstEventReference.click();
   await inspector.getByText('source-log', { exact: true }).waitFor();
 
   await nav.getByRole('button', { name: 'World editor' }).click();
@@ -156,7 +195,7 @@ try {
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
   assert.deepEqual(errors, []);
-  console.log('Browser checks passed for authentication, verified evidence, cohort comparison, replay preparation, and world export.');
+  console.log('Browser checks passed for authentication, scoped evidence and process lineage, cohort comparison, replay preparation, and world export.');
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {
