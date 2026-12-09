@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Verify the reviewed direct-boot and output-only serial additions for one Blackout probe."""
+
+from __future__ import annotations
+
+import re
+from xml.etree import ElementTree as ET
+
+from .virtualization import (
+    _IDENTIFIER,
+    _MAX_XML_BYTES,
+    LabBinding,
+    PreflightError,
+    _check_active_domain,
+    _check_domain,
+    _check_elements,
+    _check_snapshot,
+    _element,
+    _parse_pinned_xml,
+    _parse_xml,
+    _text,
+)
+
+PROBE_KERNEL_COMMAND_LINE = "console=ttyS0,115200 quiet loglevel=3 panic=0 rdinit=/init"
+_LOCAL_PATH = re.compile(r"(?:/[A-Za-z0-9._-]+)+")
+_PROBE_TEXT = {"": ("", True)}
+_SERIAL_RULES = {
+    "": ("type", False),
+    "source": ("path append", False),
+    "target": ("type port", False),
+    "target/model": ("name", False),
+    "alias": ("name", False),
+}
+_CONSOLE_RULES = {
+    "": ("type", False),
+    "source": ("path append", False),
+    "target": ("type port", False),
+    "alias": ("name", False),
+}
+
+
+def validate_probe_profile(
+    binding: LabBinding,
+    *,
+    inactive_xml: bytes,
+    snapshot_xml: bytes,
+    kernel_path: str,
+    initrd_path: str,
+    output_path: str,
+    active_xml: bytes | None = None,
+    active_id: int | None = None,
+) -> None:
+    """Validate captured XML against the operator-enrolled disposable probe.
+
+    The caller supplies reviewed artifact and FIFO paths and, for a paused
+    check, a separately observed active domain ID. Verify the actual boot bytes,
+    filesystem identities, output-only FIFO, confinement, and pause state
+    independently. This function performs no host operations or run admission.
+    """
+    paths = (kernel_path, initrd_path, output_path)
+    for path in paths:
+        if (
+            not isinstance(path, str) or len(path) > 4096 or not _LOCAL_PATH.fullmatch(path)
+            or any(component in {".", ".."} for component in path.split("/"))
+        ):
+            raise PreflightError("Probe artifact and FIFO paths must be canonical absolute local paths.")
+    if len({*paths, binding.disk_path}) != 4:
+        raise PreflightError("The probe kernel, initrd, FIFO and bound disk must use distinct paths.")
+    if (active_xml is None) != (active_id is None) or (
+        active_id is not None and (type(active_id) is not int or not 0 < active_id <= 2**31 - 1)
+    ):
+        raise PreflightError("Probe active XML requires a separately observed positive active domain ID.")
+
+    _check_xml_size(inactive_xml)
+    _check_xml_size(snapshot_xml)
+    inactive = _parse_pinned_xml(inactive_xml, binding.domain_xml_sha256, "inactive probe domain")
+    snapshot = _parse_pinned_xml(snapshot_xml, binding.snapshot_xml_sha256, "probe snapshot")
+    name = _text(_element(inactive, "name"))
+    if not _IDENTIFIER.fullmatch(name):
+        raise PreflightError("The inactive probe domain has an unsupported name.")
+
+    _strip_probe_extensions(inactive, kernel_path, initrd_path, output_path, active=False)
+    _check_domain(inactive, binding, name)
+    _strip_probe_extensions(_element(snapshot, "domain"), kernel_path, initrd_path, output_path, active=False)
+    _check_snapshot(snapshot, binding, name)
+
+    if active_xml is not None:
+        _check_xml_size(active_xml)
+        active = _parse_xml(active_xml, "active probe domain")
+        _strip_probe_extensions(active, kernel_path, initrd_path, output_path, active=True)
+        _check_active_domain(active, inactive, binding.domain_uuid, str(active_id))
+
+
+def _check_xml_size(payload: bytes) -> None:
+    if not isinstance(payload, bytes) or not 0 < len(payload) <= _MAX_XML_BYTES:
+        raise PreflightError("Probe XML must be a bounded, nonempty byte document.")
+
+
+def _one(parent: ET.Element, tag: str) -> ET.Element:
+    members = parent.findall(tag)
+    if len(members) != 1:
+        raise PreflightError(f"The probe profile requires exactly one {tag} element.")
+    return members[0]
+
+
+def _strip_probe_extensions(
+    domain: ET.Element, kernel: str, initrd: str, output: str, *, active: bool,
+) -> None:
+    boot = _element(domain, "os")
+    for tag, exact in (("kernel", kernel), ("initrd", initrd), ("cmdline", PROBE_KERNEL_COMMAND_LINE)):
+        item = _one(boot, tag)
+        _check_elements(item, _PROBE_TEXT)
+        if item.text != exact:
+            raise PreflightError(f"Probe {tag} differs from the reviewed direct-boot settings.")
+        boot.remove(item)
+
+    devices = _element(domain, "devices")
+    serial = _one(devices, "serial")
+    _check_elements(serial, _SERIAL_RULES)
+    target = _output_target(serial, output, "isa-serial")
+    model = target.find("model")
+    if model is not None and model.attrib != {"name": "isa-serial"}:
+        raise PreflightError("The probe serial model is outside the reviewed ISA profile.")
+    _check_alias(serial, active=active, required=active)
+    devices.remove(serial)
+
+    consoles = devices.findall("console")
+    if len(consoles) > 1:
+        raise PreflightError("The probe profile allows at most one serial console alias.")
+    if consoles:
+        console = consoles[0]
+        _check_elements(console, _CONSOLE_RULES)
+        # An HVM console targeting serial port zero aliases the first serial
+        # device. Accept it only with the same file sink and output settings.
+        _output_target(console, output, "serial")
+        _check_alias(console, active=active, required=False)
+        devices.remove(console)
+
+
+def _output_target(device: ET.Element, output: str, target_type: str) -> ET.Element:
+    source = _element(device, "source")
+    target = _element(device, "target")
+    if (
+        device.attrib != {"type": "file"}
+        or source.attrib != {"path": output, "append": "on"}
+        or target.attrib != {"type": target_type, "port": "0"}
+    ):
+        raise PreflightError("Probe serial and console must use only the reviewed output file and port zero.")
+    return target
+
+
+def _check_alias(device: ET.Element, *, active: bool, required: bool) -> None:
+    alias = device.find("alias")
+    if alias is None:
+        if required:
+            raise PreflightError("The active probe serial device lacks the expected serial0 alias.")
+        return
+    if not active or alias.attrib != {"name": "serial0"}:
+        raise PreflightError("Probe serial or console alias differs from the reviewed active alias.")
