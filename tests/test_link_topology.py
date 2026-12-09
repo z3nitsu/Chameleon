@@ -26,6 +26,9 @@ def interface(name: str, kind: str, ifindex: int, master: int | None = None) -> 
         upper_ifindices=() if master is None else (master,),
         admin_up=True,
         ipv6_disabled=True,
+        proxy_arp=False,
+        proxy_arp_pvlan=False,
+        proxy_ndp=False,
         ipv4_address_count=0,
         ipv6_address_count=0,
         route_count=0,
@@ -142,7 +145,8 @@ class LinkTopologyTests(unittest.TestCase):
             for changes in (
                 {"ipv4_address_count": 1}, {"ipv6_address_count": 1}, {"route_count": 1}, {"proxy_neighbor_count": 1},
                 {"route_count": False}, {"route_count": None}, {"proxy_neighbor_count": -1}, {"vlan_count": 1},
-                {"ipv6_disabled": False}, {"admin_up": False},
+                {"ipv6_disabled": False}, {"admin_up": False}, {"proxy_arp": True},
+                {"proxy_arp_pvlan": True}, {"proxy_ndp": True}, {"proxy_ndp": 0},
             ):
                 original = getattr(self.before, role)
                 changed = replace(original, interface=replace(original.interface, **changes))

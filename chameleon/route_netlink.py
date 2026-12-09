@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read one enrolled interface identity from the current Linux net namespace."""
+"""Read bounded link facts from the current Linux network namespace."""
 
 from __future__ import annotations
 
 import re
 import socket
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from struct import Struct
 from time import monotonic
@@ -17,12 +19,32 @@ from .link_topology import LinkTopologyError
 # Linux UAPI in netlink.h, rtnetlink.h, if.h, if_link.h and if_tun.h.
 _NLMSG_HEADER = Struct("=IHHII")
 _IFINFO = Struct("=BBHiII")
+_BR_VLAN_INFO = Struct("=BBHI")
 _ATTRIBUTE = Struct("=HH")
+_I32 = Struct("=i")
 _U32 = Struct("=I")
 _NLM_F_REQUEST = 1
+_NLM_F_MULTI = 2
+_NLM_F_DUMP_INTR = 0x10
+_NLM_F_DUMP_FILTERED = 0x20
+_NLM_F_DUMP = 0x300
 _NLMSG_ERROR = 2
+_NLMSG_DONE = 3
 _RTM_NEWLINK = 16
 _RTM_GETLINK = 18
+_RTM_NEWADDR = 20
+_RTM_GETADDR = 22
+_RTM_NEWROUTE = 24
+_RTM_GETROUTE = 26
+_RTM_NEWNEIGH = 28
+_RTM_GETNEIGH = 30
+_RTM_NEWNEXTHOP = 104
+_RTM_GETNEXTHOP = 106
+_RTM_NEWVLAN = 112
+_RTM_GETVLAN = 114
+_AF_BRIDGE = 7
+_SOL_NETLINK = 270
+_NETLINK_GET_STRICT_CHK = 12
 _IFF_UP = 1
 _IFLA_IFNAME = 3
 _IFLA_MASTER = 10
@@ -41,17 +63,31 @@ _KIND = re.compile(rb"[a-z0-9][a-z0-9_-]{0,31}")
 _MAX_IFINDEX = 2**31 - 1
 _MAX_PORT_ID = 2**32 - 1
 _MAX_REPLY_BYTES = 64 * 1024
+_MAX_DUMP_REQUEST_BYTES = 256
+_MAX_DUMP_BYTES = 2 * 1024 * 1024
+_MAX_DUMP_RECORDS = 4096
+_MAX_DUMP_DATAGRAMS = 256
 _TIMEOUT_SECONDS = 1.0
 _SEQUENCE = 1  # Each socket carries exactly one request and no subscriptions.
 
+# Expected response type and fixed header size for each admitted dump request.
+_DUMP_QUERIES = {
+    _RTM_GETLINK: (_RTM_NEWLINK, _IFINFO.size),
+    _RTM_GETADDR: (_RTM_NEWADDR, 8),  # ifaddrmsg
+    _RTM_GETROUTE: (_RTM_NEWROUTE, 12),  # rtmsg
+    _RTM_GETNEIGH: (_RTM_NEWNEIGH, 12),  # ndmsg
+    _RTM_GETNEXTHOP: (_RTM_NEWNEXTHOP, 8),  # nhmsg
+    _RTM_GETVLAN: (_RTM_NEWVLAN, _BR_VLAN_INFO.size),
+}
+
 
 class RouteNetlinkError(LinkTopologyError):
-    """The scoped Linux link identity could not be read or validated."""
+    """A bounded Linux route netlink query could not complete or validate."""
 
 
 @dataclass(frozen=True, slots=True)
 class LinkIdentity:
-    """Kernel link fields observed by one direct interface query."""
+    """Kernel link fields observed in a single link record."""
 
     ifindex: int
     name: str
@@ -118,26 +154,23 @@ def _kind_and_tun_fields(
     return kind, "tap" if mode[0] == _IFF_TAP else "tun", bool(persistent[0])
 
 
-def _identity(data: bytes, *, port_id: int, ifindex: int, expected_name: str) -> LinkIdentity:
-    if not _NLMSG_HEADER.size <= len(data) <= _MAX_REPLY_BYTES:
-        raise RouteNetlinkError("Linux link reply has an invalid length.")
-    length, message_type, flags, sequence, destination = _NLMSG_HEADER.unpack_from(data)
-    if length != len(data) or sequence != _SEQUENCE or destination != port_id:
-        raise RouteNetlinkError("Linux link reply does not match the request framing or identity.")
-    if message_type == _NLMSG_ERROR:
-        raise RouteNetlinkError("The kernel did not provide the requested link identity.")
-
-    attributes_start = _NLMSG_HEADER.size + _IFINFO.size
-    if message_type != _RTM_NEWLINK or flags or length < attributes_start:
-        raise RouteNetlinkError("Linux did not return one complete direct link reply.")
-    family, padding, _, observed_index, observed_flags, change = _IFINFO.unpack_from(data, _NLMSG_HEADER.size)
-    if family or padding or observed_index != ifindex or change:
+def _link_header(payload: bytes, ifindex: int | None) -> tuple[int, bool]:
+    if not _IFINFO.size <= len(payload) <= _MAX_REPLY_BYTES - _NLMSG_HEADER.size:
+        raise RouteNetlinkError("Linux link reply has an invalid payload length.")
+    family, padding, _, observed_index, observed_flags, change = _IFINFO.unpack_from(payload)
+    if family or padding or not 0 < observed_index <= _MAX_IFINDEX or change:
         raise RouteNetlinkError("Linux link reply has an unexpected interface header.")
+    if ifindex is not None and observed_index != ifindex:
+        raise RouteNetlinkError("Linux link reply has a different index from the requested interface.")
+    return observed_index, bool(observed_flags & _IFF_UP)
 
-    attributes = _attributes(memoryview(data)[attributes_start:], scalars=(_IFLA_IFNAME, _IFLA_MASTER),
+
+def _link_identity(payload: bytes, ifindex: int | None = None, expected_name: str | None = None) -> LinkIdentity:
+    observed_index, admin_up = _link_header(payload, ifindex)
+    attributes = _attributes(memoryview(payload)[_IFINFO.size:], scalars=(_IFLA_IFNAME, _IFLA_MASTER),
                              nests=(_IFLA_LINKINFO,))
     name = _ascii_attribute(attributes.get(_IFLA_IFNAME), _IFNAME, 15)
-    if name != expected_name:
+    if expected_name is not None and name != expected_name:
         raise RouteNetlinkError("Linux link reply has a different name from the enrolled interface.")
     master_index = None
     master = attributes.get(_IFLA_MASTER)
@@ -145,11 +178,11 @@ def _identity(data: bytes, *, port_id: int, ifindex: int, expected_name: str) ->
         if len(master) != _U32.size:
             raise RouteNetlinkError("Linux returned a malformed interface master.")
         master_index = _U32.unpack(master)[0]
-        if not 0 < master_index <= _MAX_IFINDEX or master_index == ifindex:
+        if not 0 < master_index <= _MAX_IFINDEX or master_index == observed_index:
             raise RouteNetlinkError("Linux returned an invalid interface master index.")
 
     kind, tun_mode, persistent = _kind_and_tun_fields(attributes.get(_IFLA_LINKINFO))
-    return LinkIdentity(ifindex, name, bool(observed_flags & _IFF_UP), master_index, kind, tun_mode, persistent)
+    return LinkIdentity(observed_index, name, admin_up, master_index, kind, tun_mode, persistent)
 
 
 def _remaining(deadline: float) -> float:
@@ -159,21 +192,15 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-def inspect_link(ifindex: int, *, expected_name: str) -> LinkIdentity:
-    """Query an enrolled ifindex and confirm its exact name using the local kernel.
-
-    This is a single observation. Namespace enrollment, link generation, bridge
-    policy, and TAP ownership require independent checks.
-    """
+def _require_ifindex(ifindex: int) -> None:
     if type(ifindex) is not int or not 0 < ifindex <= _MAX_IFINDEX:
         raise RouteNetlinkError("An enrolled positive Linux ifindex is required.")
-    if (
-        type(expected_name) is not str or not 1 <= len(expected_name) <= 15
-        or not expected_name.isascii() or _IFNAME.fullmatch(expected_name.encode("ascii")) is None
-    ):
-        raise RouteNetlinkError("An enrolled canonical Linux interface name is required.")
+
+
+@contextmanager
+def _request(message_type: int, payload: bytes, *, dump: bool = False) -> Iterator[tuple[socket.socket, int, float]]:
     if sys.platform != "linux" or not hasattr(socket, "AF_NETLINK") or not hasattr(socket, "NETLINK_ROUTE"):
-        raise RouteNetlinkError("A Linux NETLINK_ROUTE socket is required to read link identity.")
+        raise RouteNetlinkError("A Linux NETLINK_ROUTE socket is required to read link facts.")
 
     deadline = monotonic() + _TIMEOUT_SECONDS
     try:
@@ -182,20 +209,152 @@ def inspect_link(ifindex: int, *, expected_name: str) -> LinkIdentity:
             port_id, groups = client.getsockname()
             if not 0 < port_id <= _MAX_PORT_ID or groups != 0:
                 raise RouteNetlinkError("Linux did not assign a private unicast netlink port.")
+            flags = _NLM_F_REQUEST
+            if dump:
+                client.setsockopt(_SOL_NETLINK, _NETLINK_GET_STRICT_CHK, 1)
+                flags |= _NLM_F_DUMP
             request = _NLMSG_HEADER.pack(
-                _NLMSG_HEADER.size + _IFINFO.size, _RTM_GETLINK, _NLM_F_REQUEST, _SEQUENCE, port_id,
-            ) + _IFINFO.pack(0, 0, 0, ifindex, 0, 0)
+                _NLMSG_HEADER.size + len(payload), message_type, flags, _SEQUENCE, port_id,
+            ) + payload
             client.settimeout(_remaining(deadline))
             if client.sendto(request, (0, 0)) != len(request):
                 raise RouteNetlinkError("The complete Linux link query could not be sent.")
-            client.settimeout(_remaining(deadline))
-            reply, ancillary, message_flags, sender = client.recvmsg(_MAX_REPLY_BYTES)
-            _remaining(deadline)
+            yield client, port_id, deadline
     except TimeoutError:
         raise RouteNetlinkError("The Linux link query timed out.") from None
     except OSError:
         raise RouteNetlinkError("The Linux link query was unavailable.") from None
 
-    if sender != (0, 0) or ancillary or message_flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+
+def _receive(client: socket.socket, deadline: float) -> bytes:
+    client.settimeout(_remaining(deadline))
+    reply, ancillary, flags, sender = client.recvmsg(_MAX_REPLY_BYTES)
+    _remaining(deadline)
+    if sender != (0, 0) or ancillary or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
         raise RouteNetlinkError("Linux link reply has an unexpected sender or was truncated.")
-    return _identity(reply, port_id=port_id, ifindex=ifindex, expected_name=expected_name)
+    if not _NLMSG_HEADER.size <= len(reply) <= _MAX_REPLY_BYTES:
+        raise RouteNetlinkError("Linux netlink datagram has an invalid length.")
+    return reply
+
+
+def _message_header(datagram: bytes, offset: int, port_id: int) -> tuple[int, int, int]:
+    remaining = len(datagram) - offset
+    if remaining < _NLMSG_HEADER.size:
+        raise RouteNetlinkError("Linux netlink message header is truncated.")
+    length, message_type, flags, sequence, destination = _NLMSG_HEADER.unpack_from(datagram, offset)
+    if not _NLMSG_HEADER.size <= length <= remaining or sequence != _SEQUENCE or destination != port_id:
+        raise RouteNetlinkError("Linux netlink reply does not match the request framing or identity.")
+    return length, message_type, flags
+
+
+def _read_link(ifindex: int) -> bytes:
+    """Return a matching direct RTM_NEWLINK payload for a trusted collector."""
+    _require_ifindex(ifindex)
+    with _request(_RTM_GETLINK, _IFINFO.pack(0, 0, 0, ifindex, 0, 0)) as (client, port_id, deadline):
+        reply = _receive(client, deadline)
+    length, message_type, flags = _message_header(reply, 0, port_id)
+    if message_type == _NLMSG_ERROR:
+        raise RouteNetlinkError("The kernel did not provide the requested link identity.")
+    if message_type != _RTM_NEWLINK or flags or length != len(reply):
+        raise RouteNetlinkError("Linux did not return one complete direct link reply.")
+    payload = reply[_NLMSG_HEADER.size:]
+    _link_header(payload, ifindex)
+    return payload
+
+
+def _dump(request_type: int, payload: bytes, reply_type: int, *, require_filtered: bool = False) -> tuple[bytes, ...]:
+    """Read one supported GET dump to completion for a trusted internal collector."""
+    query = _DUMP_QUERIES.get(request_type) if type(request_type) is int else None
+    if query is None or type(reply_type) is not int or reply_type != query[0]:
+        raise RouteNetlinkError("Unsupported Linux netlink dump request or reply type.")
+    _, minimum_size = query
+    if type(payload) is not bytes or not minimum_size <= len(payload) <= _MAX_DUMP_REQUEST_BYTES or len(payload) % 4:
+        raise RouteNetlinkError("Linux netlink dump request has an invalid payload length.")
+    if request_type == _RTM_GETVLAN:
+        family, reserved_byte, reserved_short, ifindex = _BR_VLAN_INFO.unpack_from(payload)
+        if len(payload) != _BR_VLAN_INFO.size or family != _AF_BRIDGE or reserved_byte or reserved_short:
+            raise RouteNetlinkError("Linux VLAN dumps require an exact AF_BRIDGE header.")
+        _require_ifindex(ifindex)
+
+    records: list[bytes] = []
+    wire_bytes = 0
+    with _request(request_type, payload, dump=True) as (client, port_id, deadline):
+        for _ in range(_MAX_DUMP_DATAGRAMS):
+            datagram = _receive(client, deadline)
+            wire_bytes += len(datagram)
+            if wire_bytes > _MAX_DUMP_BYTES:
+                raise RouteNetlinkError("Linux netlink dump exceeds its byte limit.")
+            offset = 0
+            while offset < len(datagram):
+                length, message_type, flags = _message_header(datagram, offset, port_id)
+                start = offset + _NLMSG_HEADER.size
+                end = offset + length
+                offset += (length + 3) & ~3
+                if offset > len(datagram):
+                    raise RouteNetlinkError("Linux netlink message padding is truncated.")
+                if flags & _NLM_F_DUMP_INTR:
+                    raise RouteNetlinkError("The kernel interrupted the Linux netlink dump.")
+                if message_type == _NLMSG_ERROR:
+                    raise RouteNetlinkError("The kernel reported an error during the Linux netlink dump.")
+                if flags not in (_NLM_F_MULTI, _NLM_F_MULTI | _NLM_F_DUMP_FILTERED):
+                    raise RouteNetlinkError("Linux netlink dump has unexpected message flags.")
+                if message_type == _NLMSG_DONE:
+                    if offset != len(datagram) or end - start != _I32.size or _I32.unpack_from(datagram, start)[0]:
+                        raise RouteNetlinkError("Linux netlink dump did not complete successfully.")
+                    _remaining(deadline)
+                    return tuple(records)
+                if message_type != reply_type or end - start < minimum_size:
+                    raise RouteNetlinkError("Linux netlink dump returned an invalid data message.")
+                if require_filtered and not flags & _NLM_F_DUMP_FILTERED:
+                    raise RouteNetlinkError("Linux netlink dump returned a row without the required filter.")
+                if len(records) >= _MAX_DUMP_RECORDS:
+                    raise RouteNetlinkError("Linux netlink dump exceeds its record limit.")
+                records.append(datagram[start:end])
+    raise RouteNetlinkError("Linux netlink dump exceeded its datagram limit before completion.")
+
+
+def _bridge_members(bridge_ifindex: int) -> list[tuple[LinkIdentity, bytes]]:
+    _require_ifindex(bridge_ifindex)
+    request = _IFINFO.pack(0, 0, 0, 0, 0, 0)
+    request += _ATTRIBUTE.pack(_ATTRIBUTE.size + _U32.size, _IFLA_MASTER) + _U32.pack(bridge_ifindex)
+    members: list[tuple[LinkIdentity, bytes]] = []
+    indices: set[int] = set()
+    names: set[str] = set()
+    for payload in _dump(_RTM_GETLINK, request, _RTM_NEWLINK, require_filtered=True):
+        identity = _link_identity(payload)
+        if identity.master_ifindex != bridge_ifindex or identity.ifindex in indices or identity.name in names:
+            raise RouteNetlinkError("Linux netlink dump returned a duplicate or unrelated bridge member.")
+        indices.add(identity.ifindex)
+        names.add(identity.name)
+        members.append((identity, payload))
+    members.sort(key=lambda member: member[0].ifindex)
+    return members
+
+
+def _bridge_member_payloads(bridge_ifindex: int) -> tuple[bytes, ...]:
+    """Return validated filtered member payloads for a trusted collector."""
+    return tuple(payload for _, payload in _bridge_members(bridge_ifindex))
+
+
+def dump_bridge_members(bridge_ifindex: int) -> tuple[LinkIdentity, ...]:
+    """List observed members of one enrolled bridge index in index order.
+
+    The caller verifies the bridge identity independently. An empty result
+    records a complete empty filtered dump in the current namespace.
+    """
+    return tuple(identity for identity, _ in _bridge_members(bridge_ifindex))
+
+
+def inspect_link(ifindex: int, *, expected_name: str) -> LinkIdentity:
+    """Query an enrolled ifindex and confirm its exact name using the local kernel.
+
+    This is a single observation. Namespace enrollment, link generation, bridge
+    policy, and TAP ownership require independent checks.
+    """
+    _require_ifindex(ifindex)
+    if (
+        type(expected_name) is not str or not 1 <= len(expected_name) <= 15
+        or not expected_name.isascii() or _IFNAME.fullmatch(expected_name.encode("ascii")) is None
+    ):
+        raise RouteNetlinkError("An enrolled canonical Linux interface name is required.")
+    return _link_identity(_read_link(ifindex), ifindex, expected_name)

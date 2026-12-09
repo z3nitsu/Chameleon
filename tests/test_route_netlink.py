@@ -3,11 +3,21 @@
 import socket
 import sys
 import unittest
+from errno import ENOBUFS
 from struct import Struct, pack
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
-from chameleon.route_netlink import LinkIdentity, RouteNetlinkError, inspect_link
+from chameleon.route_netlink import (
+    LinkIdentity,
+    RouteNetlinkError,
+    _bridge_member_payloads,
+    _dump,
+    _link_identity,
+    _read_link,
+    dump_bridge_members,
+    inspect_link,
+)
 
 
 # These synthetic datagrams use the Linux UAPI layout independently of the parser.
@@ -19,6 +29,9 @@ NAME = "chana0"
 MAX_REPLY = 64 * 1024
 MSG_TRUNC = 32
 MSG_CTRUNC = 8
+MULTI = 2
+FILTERED = 0x20
+BRIDGE_INDEX = 41
 
 
 def attribute(kind: int, data: bytes) -> bytes:
@@ -26,12 +39,31 @@ def attribute(kind: int, data: bytes) -> bytes:
     return pack("=HH", length, kind) + data + b"\0" * (-length % 4)
 
 
+def message(payload: bytes, *, message_type: int, flags: int = 0, sequence: int = 1, port: int = PORT) -> bytes:
+    length = HEADER.size + len(payload)
+    return HEADER.pack(length, message_type, flags, sequence, port) + payload + b"\0" * (-length % 4)
+
+
 def packet(
     attrs: bytes, *, message_type: int = 16, flags: int = 0, sequence: int = 1, port: int = PORT,
     index: int = INDEX, family: int = 0, link_flags: int = 1, change: int = 0,
 ) -> bytes:
     body = IFINFO.pack(family, 0, 1, index, link_flags, change) + attrs
+    # Keep the existing direct-query framing tests able to omit final padding.
     return HEADER.pack(HEADER.size + len(body), message_type, flags, sequence, port) + body
+
+
+def done(*, status: int = 0, flags: int = MULTI, sequence: int = 1, port: int = PORT) -> bytes:
+    return message(pack("=i", status), message_type=3, flags=flags, sequence=sequence, port=port)
+
+
+def member(
+    index: int = INDEX, name: str = NAME, *, master: int = BRIDGE_INDEX, flags: int = MULTI | FILTERED,
+) -> bytes:
+    slave = attribute(4, b"bridge\0") + attribute(5, attribute(27, b"\0"))
+    info = attribute(18, TUN_KIND + attribute(2, TAP_MODE + PERSISTENT) + slave)
+    attrs = attribute(3, name.encode("ascii") + b"\0") + attribute(10, pack("=I", master)) + info
+    return packet(attrs, index=index, flags=flags)
 
 
 NAME_ATTRIBUTE = attribute(3, NAME.encode("ascii") + b"\0")
@@ -60,6 +92,9 @@ class SyntheticLinkTests(unittest.TestCase):
 
     def reply(self, data: bytes, *, flags: int = 0, sender=(0, 0), ancillary=()) -> None:
         self.client.recvmsg.return_value = (data, ancillary, flags, sender)
+
+    def replies(self, *datagrams: bytes) -> None:
+        self.client.recvmsg.side_effect = [(data, (), 0, (0, 0)) for data in datagrams]
 
     def inspect(self) -> LinkIdentity:
         return inspect_link(INDEX, expected_name=NAME)
@@ -186,6 +221,129 @@ class SyntheticLinkTests(unittest.TestCase):
             self.inspect()
         self.client.recvmsg.assert_not_called()
 
+    def test_raw_direct_link_query_returns_only_the_matching_payload(self) -> None:
+        datagram = packet(NAME_ATTRIBUTE + attribute(10, pack("=I", BRIDGE_INDEX)))
+        self.reply(datagram)
+        payload = _read_link(INDEX)
+        self.assertEqual(payload, datagram[HEADER.size:])
+        self.assertEqual(_link_identity(payload, INDEX, NAME).master_ifindex, BRIDGE_INDEX)
+        with self.assertRaises(RouteNetlinkError):
+            _link_identity(payload, INDEX, "another")
+
+    def test_bridge_dump_keeps_only_complete_strict_filtered_members(self) -> None:
+        first = member()
+        second = member(6, "chans0")
+        self.replies(second, first + done())
+        self.assertEqual(
+            dump_bridge_members(BRIDGE_INDEX),
+            (LinkIdentity(INDEX, NAME, True, BRIDGE_INDEX, "tun", "tap", True),
+             LinkIdentity(6, "chans0", True, BRIDGE_INDEX, "tun", "tap", True)),
+        )
+        expected = HEADER.pack(40, 18, 0x301, 1, PORT) + IFINFO.pack(0, 0, 0, 0, 0, 0)
+        expected += attribute(10, pack("=I", BRIDGE_INDEX))
+        self.client.sendto.assert_called_once_with(expected, (0, 0))
+        self.client.setsockopt.assert_called_once_with(270, 12, 1)
+        self.assertEqual(self.client.recvmsg.call_count, 2)
+        self.replies(first, second, done())
+        self.assertEqual(_bridge_member_payloads(BRIDGE_INDEX), (first[HEADER.size:], second[HEADER.size:]))
+
+    def test_filtered_empty_dump_requires_successful_done_but_no_filter_flag_on_done(self) -> None:
+        self.reply(done())
+        self.assertEqual(dump_bridge_members(BRIDGE_INDEX), ())
+        self.client.recvmsg.assert_called_once_with(MAX_REPLY)
+
+    def test_bridge_dump_refuses_wrong_master_missing_filter_and_duplicate_identities(self) -> None:
+        cases = {
+            "unfiltered": member(flags=MULTI),
+            "wrong master": member(master=BRIDGE_INDEX + 1),
+            "missing master": packet(NAME_ATTRIBUTE, flags=MULTI | FILTERED),
+            "repeated index": member() + member(INDEX, "different"),
+            "repeated name": member() + member(INDEX + 1, NAME),
+        }
+        for label, rows in cases.items():
+            with self.subTest(label=label), self.assertRaises(RouteNetlinkError):
+                self.reply(rows + done())
+                dump_bridge_members(BRIDGE_INDEX)
+
+    def test_shared_dump_uses_supported_read_types_and_returns_payload_without_padding(self) -> None:
+        for request_type, reply_type, minimum_size in ((22, 20, 8), (26, 24, 12), (30, 28, 12), (106, 104, 8)):
+            with self.subTest(request_type=request_type):
+                payload = bytes(minimum_size) + b"data1"
+                self.reply(message(payload, message_type=reply_type, flags=MULTI) + done())
+                self.assertEqual(_dump(request_type, bytes(minimum_size), reply_type), (payload,))
+                self.client.sendto.assert_called_with(
+                    HEADER.pack(HEADER.size + minimum_size, request_type, 0x301, 1, PORT) + bytes(minimum_size),
+                    (0, 0),
+                )
+
+    def test_dump_rejects_unrecognized_operations_and_incomplete_request_headers(self) -> None:
+        for request, payload, reply in ((16, bytes(16), 16), (18, bytes(16), 18), (22, bytes(4), 20),
+                                        (26, bytes(13), 24), (30, bytes(260), 28), (106, bytearray(8), 104)):
+            with self.subTest(request=request, reply=reply), self.assertRaises(RouteNetlinkError):
+                _dump(request, payload, reply)
+        with self.assertRaises(RouteNetlinkError):
+            dump_bridge_members(-1)
+        self.socket_factory.assert_not_called()
+
+    def test_vlan_dump_requires_one_positive_ifindex_in_the_request(self) -> None:
+        vlan_header = Struct("=BBHI")
+        payload = vlan_header.pack(7, 0, 0, BRIDGE_INDEX)
+        self.reply(message(payload, message_type=112, flags=MULTI) + done())
+        self.assertEqual(_dump(114, payload, 112), (payload,))
+        self.client.sendto.assert_called_once_with(HEADER.pack(24, 114, 0x301, 1, PORT) + payload, (0, 0))
+        self.client.sendto.reset_mock()
+        for rejected in (vlan_header.pack(0, 0, 0, BRIDGE_INDEX), vlan_header.pack(7, 0, 0, 0),
+                         vlan_header.pack(7, 1, 0, BRIDGE_INDEX), payload + attribute(1, bytes(4))):
+            with self.subTest(rejected=rejected), self.assertRaises(RouteNetlinkError):
+                _dump(114, rejected, 112)
+        self.client.sendto.assert_not_called()
+
+    def test_dump_refuses_interruption_error_spoofed_headers_or_malformed_completion(self) -> None:
+        good = member()
+        cases = {
+            "interrupt row": member(flags=MULTI | FILTERED | 0x10) + done(),
+            "interrupt done": good + done(flags=MULTI | 0x10),
+            "unavailable status": good + done(status=-ENOBUFS),
+            "unexpected status shape": good + message(b"", message_type=3, flags=MULTI),
+            "missing multi on done": good + done(flags=0),
+            "mismatched port": good + done(port=PORT + 1),
+            "mismatched sequence": good + done(sequence=9),
+            "second done": good + done() + done(),
+            "row after done": done() + good,
+            "trailing bytes": good + done() + b"\0\0",
+            "missing message padding": message(b"x", message_type=16, flags=MULTI)[:-1],
+            "kernel overrun": good + message(b"", message_type=4, flags=MULTI),
+            "kernel error": good + message(pack("=i", -ENOBUFS) + bytes(16), message_type=2),
+        }
+        for label, response in cases.items():
+            with self.subTest(label=label), self.assertRaises(RouteNetlinkError):
+                self.reply(response)
+                dump_bridge_members(BRIDGE_INDEX)
+
+    def test_dump_rejects_untrusted_sender_and_receive_failures_after_partial_data(self) -> None:
+        for ending in ((done(), (), 0, (501, 0)), (done(), (), MSG_TRUNC, (0, 0)),
+                       OSError(ENOBUFS, "kernel receive overrun"), TimeoutError()):
+            with self.subTest(ending=ending), self.assertRaises(RouteNetlinkError):
+                self.client.recvmsg.side_effect = [(member(), (), 0, (0, 0)), ending]
+                dump_bridge_members(BRIDGE_INDEX)
+        self.client.sendto.reset_mock()
+        self.client.setsockopt.side_effect = OSError("strict mode unavailable")
+        with self.assertRaises(RouteNetlinkError):
+            dump_bridge_members(BRIDGE_INDEX)
+        self.client.sendto.assert_not_called()
+
+    def test_dump_bounds_wire_bytes_records_and_datagrams(self) -> None:
+        cases = {
+            "_MAX_DUMP_BYTES": member() + done(),
+            "_MAX_DUMP_RECORDS": member() + member(6, "chans0") + done(),
+            "_MAX_DUMP_DATAGRAMS": member(),
+        }
+        for bound, response in cases.items():
+            with self.subTest(bound=bound), patch(f"chameleon.route_netlink.{bound}", 1):
+                self.reply(response)
+                with self.assertRaisesRegex(RouteNetlinkError, "limit"):
+                    dump_bridge_members(BRIDGE_INDEX)
+
 
 class NativeLinuxLinkTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "requires native Linux NETLINK_ROUTE")
@@ -197,3 +355,8 @@ class NativeLinuxLinkTests(unittest.TestCase):
         self.assertIsNone(result.master_ifindex)
         self.assertIsNone(result.tun_mode)
         self.assertIsNone(result.persistent)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux NETLINK_ROUTE")
+    def test_reads_empty_master_filtered_dump_for_current_namespace_loopback(self) -> None:
+        index = socket.if_nametoindex("lo")
+        self.assertEqual(dump_bridge_members(index), ())

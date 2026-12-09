@@ -87,6 +87,9 @@ class InterfaceObservation:
     upper_ifindices: tuple[int, ...]
     admin_up: bool
     ipv6_disabled: bool
+    proxy_arp: bool
+    proxy_arp_pvlan: bool
+    proxy_ndp: bool
     ipv4_address_count: int
     ipv6_address_count: int
     route_count: int
@@ -174,6 +177,8 @@ def _validate_interface(
         raise LinkTopologyError("Unexpected interface master or upper interface")
     if observed.admin_up is not True or observed.ipv6_disabled is not True:
         raise LinkTopologyError("The dedicated link must be administratively up with IPv6 disabled")
+    if observed.proxy_arp is not False or observed.proxy_arp_pvlan is not False or observed.proxy_ndp is not False:
+        raise LinkTopologyError("The dedicated link must have automatic proxying disabled")
     if not all(_zero(count) for count in (
         observed.ipv4_address_count, observed.ipv6_address_count, observed.route_count, observed.proxy_neighbor_count,
     )):
