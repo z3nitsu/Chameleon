@@ -9,7 +9,9 @@ from .comparison import MAX_REPORT_BYTES, ComparisonError, ComparisonLimitError,
 from .evidence import EvidenceBundle
 from .evidence_manifest import MAX_EVENT_BYTES, EvidenceError, canonical_json
 from .events import Event, EventType, FixtureExit, RawReference
-from .fixture_receipts import MAX_FIXTURE_STDOUT_BYTES, FixtureId, ReceiptEvent, decode_fixture_receipts
+from .fixture_receipts import (
+    MAX_FIXTURE_STDOUT_BYTES, FixtureId, FixtureReceipt, FixtureReceiptReport, ReceiptEvent, decode_fixture_receipts,
+)
 from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
 from .network_smoke_evidence import NETWORK_SMOKE_TRACE_COLLECTOR
 from .network_smoke_trace import normalize_network_smoke_trace
@@ -20,8 +22,13 @@ _FIXTURE = {"id": FixtureId.NETWORK.value, "sha256": NETWORK_SMOKE_FIXTURE_SHA25
 _STDOUT_ARTIFACT = "fixture-stdout"
 _TRACE_ARTIFACT = "network-smoke-trace"
 _PROCESS_TYPES = (EventType.PROCESS_START, EventType.PROCESS_EXIT)
-_PROBES = {"dns": ReceiptEvent.DNS_REPLY, "http": ReceiptEvent.HTTP_REPLY}
-_TERMINAL = (ReceiptEvent.FIXTURE_COMPLETED, ReceiptEvent.INVALID_ARGUMENTS)
+_PROBES = ("dns", "http")
+_RECEIPT_EVENTS = {
+    "dns": (ReceiptEvent.DNS_REPLY,),
+    "http": (ReceiptEvent.HTTP_REPLY,),
+    "terminal": (ReceiptEvent.FIXTURE_COMPLETED, ReceiptEvent.INVALID_ARGUMENTS),
+}
+FIXTURE_RECEIPT_KINDS = tuple(_RECEIPT_EVENTS)
 _LIMITATIONS = (
     "Differences describe the supplied profiles. Changes in world, deployment, or collection can have joint effects.",
     "DNS and HTTP values are statements in retained fixture stdout. Missing receipts leave the probe result unknown.",
@@ -60,23 +67,39 @@ def _differences(baseline: dict[str, object], candidate: dict[str, object]) -> l
     return [{"field": field, "baseline": before, "candidate": after} for field, before, after in fields if before != after]
 
 
-def _fixture_receipts(bundle: EvidenceBundle) -> dict[str, object]:
+def _read_fixture_receipts(bundle: EvidenceBundle) -> FixtureReceiptReport | None:
     source = FIXTURE_STDOUT_COLLECTOR
     artifact = next((item for item in bundle.manifest.artifacts if item.artifact_id == _STDOUT_ARTIFACT), None)
     if artifact is None:
-        return {"artifact_id": None, "status": "missing-artifact", "dns": None, "http": None, "terminal": None, "issues": []}
+        return None
     if artifact.collector_id != source.id or dict(bundle.manifest.run.collectors).get(source.id) != source.version:
         raise EvidenceError("The retained fixture stdout has an unrecognized collector identity")
     if artifact.size_bytes > MAX_FIXTURE_STDOUT_BYTES:
         raise ComparisonLimitError("Retained fixture stdout exceeds the reviewed receipt bound")
     raw = bundle.inspect(RawReference(artifact.artifact_id, 0, artifact.size_bytes)) if artifact.size_bytes else b""
-    report = decode_fixture_receipts(raw, fixture_id=FixtureId.NETWORK, artifact_id=artifact.artifact_id)
-    by_event = {item.event: item.to_dict() for item in report.receipts}
+    return decode_fixture_receipts(raw, fixture_id=FixtureId.NETWORK, artifact_id=artifact.artifact_id)
+
+
+def _select_receipt(report: FixtureReceiptReport, kind: str) -> FixtureReceipt | None:
+    return next((item for item in report.receipts if item.event in _RECEIPT_EVENTS[kind]), None)
+
+
+def _fixture_profile_receipt(bundle: EvidenceBundle, kind: str) -> FixtureReceipt | None:
+    """Find a receipt in the reviewed fixture stdout of a verified bundle."""
+    _identity(bundle)
+    report = _read_fixture_receipts(bundle)
+    return None if report is None else _select_receipt(report, kind)
+
+
+def _fixture_receipts(bundle: EvidenceBundle) -> dict[str, object]:
+    report = _read_fixture_receipts(bundle)
+    if report is None:
+        return {"artifact_id": None, "status": "missing-artifact", "dns": None, "http": None, "terminal": None, "issues": []}
+    receipts = {kind: _select_receipt(report, kind) for kind in FIXTURE_RECEIPT_KINDS}
     return {
         "artifact_id": report.artifact_id,
         "status": report.status.value,
-        **{probe: by_event.get(event) for probe, event in _PROBES.items()},
-        "terminal": next((by_event[event] for event in _TERMINAL if event in by_event), None),
+        **{kind: None if receipt is None else receipt.to_dict() for kind, receipt in receipts.items()},
         "issues": [issue.to_dict() for issue in report.issues],
     }
 

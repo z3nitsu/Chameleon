@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read-only analyst operations on an operator-selected, private evidence root."""
+"""Read-only analyst operations over operator-enrolled private evidence roots."""
 
 from __future__ import annotations
 
@@ -19,9 +19,10 @@ from .comparison import (
     compare_bundles,
 )
 from .controller import CleanupStatus, EvidenceStatus, Outcome
-from .events import Event, EventType, RawReference
+from .events import Event, EventType, EventValidationError, RawReference
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, artifact_id, experiment_id
+from .fixture_profile_report import FIXTURE_RECEIPT_KINDS, _fixture_profile_receipt, report_fixture_profiles
 from .normalization import NormalizationError
 from .replay import ReplayError, ReplayPlan, prepare_replay
 
@@ -198,13 +199,7 @@ def _verified_events(bundle: EvidenceBundle) -> tuple[Event, ...]:
         raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Experiment evidence failed verification.") from None
 
 
-class ResearchAPI:
-    """Bounded operations on one existing local root chosen by the operator.
-
-    The caller must keep the root, its ancestors, and evidence writers under
-    trusted local control. IDs are the only external lookup keys.
-    """
-
+class _EvidenceRoot:
     def __init__(self, root: Path) -> None:
         try:
             supplied = Path(root)
@@ -214,30 +209,30 @@ class ResearchAPI:
         if not _plain_directory(declared):
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.")
         try:
-            self._root = supplied.resolve(strict=True)
-            resolved = self._root.lstat()
+            self.path = supplied.resolve(strict=True)
+            resolved = self.path.lstat()
         except (OSError, RuntimeError):
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.") from None
         self._identity = (declared.st_dev, declared.st_ino)
         if not _plain_directory(resolved) or (resolved.st_dev, resolved.st_ino) != self._identity:
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.")
 
-    def _check_root(self) -> None:
+    def check(self) -> None:
         try:
-            info = self._root.lstat()
+            info = self.path.lstat()
             if (
                 _plain_directory(info)
                 and (info.st_dev, info.st_ino) == self._identity
-                and self._root.resolve(strict=True) == self._root
+                and self.path.resolve(strict=True) == self.path
             ):
                 return
         except (OSError, RuntimeError):
             pass
         raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence root is unavailable.")
 
-    def _require_run(self, run_id: str) -> None:
-        self._check_root()
-        path = self._root / run_id
+    def require_run(self, run_id: str) -> None:
+        self.check()
+        path = self.path / run_id
         try:
             info = path.lstat()
         except FileNotFoundError:
@@ -251,14 +246,56 @@ class ResearchAPI:
             pass
         raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Experiment evidence is unavailable.")
 
-    def _open(self, run_id: str) -> EvidenceBundle:
-        self._require_run(run_id)
+    def open(self, run_id: str) -> EvidenceBundle:
+        self.require_run(run_id)
         try:
-            return EvidenceBundle.open(self._root, run_id)
+            return EvidenceBundle.open(self.path, run_id)
         except EvidenceError:
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Sealed experiment evidence is unavailable.") from None
 
-    def list_runs(self, *, after_run_id: str | None = None, limit: int = MAX_RUN_PAGE) -> RunPage:
+
+def _cohort_ids(
+    baseline: list[str] | tuple[str, ...], candidate: list[str] | tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if any(not isinstance(group, (list, tuple)) or not group for group in (baseline, candidate)):
+        raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Two nonempty experiment ID lists are required.")
+    if len(baseline) > MAX_RUNS_PER_COHORT or len(candidate) > MAX_RUNS_PER_COHORT:
+        raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Comparison exceeds the run limit per cohort.")
+    ids = tuple(_run_id(value) for group in (baseline, candidate) for value in group)
+    if len(set(ids)) != len(ids):
+        raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Comparison requires distinct experiment IDs.")
+    return ids[:len(baseline)], ids[len(baseline):]
+
+
+def _inspect_reference(root: _EvidenceRoot, bundle: EvidenceBundle, event_id: str, reference: RawReference) -> RawInspection:
+    try:
+        payload = bundle.inspect(reference)
+    except EvidenceError:
+        raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Raw evidence failed verification.") from None
+    root.check()
+    return RawInspection(bundle.manifest.run.experiment_id, event_id, reference, b64encode(payload).decode("ascii"))
+
+
+class ResearchAPI:
+    """Bounded operations on existing local roots chosen by the operator.
+
+    The caller keeps the roots, their ancestors and writers under trusted
+    local control. Clients select enrolled sources by name.
+    """
+
+    def __init__(self, root: Path, *, candidate_root: Path | None = None) -> None:
+        self._primary = _EvidenceRoot(root)
+        self._candidate = self._primary if candidate_root is None else _EvidenceRoot(candidate_root)
+
+    def _source(self, source: str) -> _EvidenceRoot:
+        if type(source) is str:
+            if source == "primary":
+                return self._primary
+            if source == "candidate":
+                return self._candidate
+        raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid evidence source.")
+
+    def list_runs(self, *, after_run_id: str | None = None, limit: int = MAX_RUN_PAGE, source: str = "primary") -> RunPage:
         """Page direct, canonical run directories by ascending experiment ID.
 
         Validate sealed manifests and initial metadata. The event log and raw
@@ -267,10 +304,11 @@ class ResearchAPI:
         """
         _bounded_integer(limit, 1, MAX_RUN_PAGE, "Run page limit")
         cursor = "" if after_run_id is None else _run_id(after_run_id)
-        self._check_root()
+        root = self._source(source)
+        root.check()
         run_ids: list[str] = []
         try:
-            with os.scandir(self._root) as entries:
+            with os.scandir(root.path) as entries:
                 for count, entry in enumerate(entries, 1):
                     if count > MAX_INVENTORY_ENTRIES:
                         raise ResearchAPIError(
@@ -293,11 +331,11 @@ class ResearchAPI:
         summaries = []
         for run_id in run_ids[:limit]:
             try:
-                summary = RunSummary._sealed(self._open(run_id).manifest)
+                summary = RunSummary._sealed(root.open(run_id).manifest)
             except ResearchAPIError:
                 summary = RunSummary(run_id, RunAvailability.UNAVAILABLE)
             summaries.append(summary)
-        self._check_root()
+        root.check()
         next_cursor = run_ids[limit - 1] if len(run_ids) > limit else None
         return RunPage(tuple(summaries), next_cursor)
 
@@ -309,6 +347,7 @@ class ResearchAPI:
         collector_id: str | None = None,
         after: int = 0,
         limit: int = 32,
+        source: str = "primary",
     ) -> EventPage:
         """Page observations in stored order using a count over the filtered stream."""
         run_id = _run_id(run_id)
@@ -322,7 +361,8 @@ class ResearchAPI:
             raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid event type.") from None
         if collector_id is not None:
             collector_id = _evidence_id(collector_id, "collector ID")
-        bundle = self._open(run_id)
+        root = self._source(source)
+        bundle = root.open(run_id)
         matched = [
             event for event in _verified_events(bundle)
             if (kind is None or kind is event.event_type)
@@ -330,7 +370,7 @@ class ResearchAPI:
         ]
         end = after + limit
         manifest = bundle.manifest
-        self._check_root()
+        root.check()
         return EventPage(
             experiment_id=run_id,
             events=tuple(matched[after:end]),
@@ -347,35 +387,48 @@ class ResearchAPI:
             collectors=manifest.run.collectors,
         )
 
-    def inspect(self, run_id: str, event_id: str) -> RawInspection:
+    def inspect(self, run_id: str, event_id: str, *, source: str = "primary") -> RawInspection:
         """Return the original bytes selected by a verified event's recorded span."""
         run_id = _run_id(run_id)
         event_id = _evidence_id(event_id, "event ID")
-        bundle = self._open(run_id)
+        root = self._source(source)
+        bundle = root.open(run_id)
         event = next((event for event in _verified_events(bundle) if event.event_id == event_id), None)
         if event is None:
             raise ResearchAPIError(ResearchProblem.NOT_FOUND, "Event was not found in this experiment.")
+        return _inspect_reference(root, bundle, event_id, event.raw_ref)
+
+    def inspect_fixture_receipt(self, run_id: str, kind: str, *, source: str = "primary") -> RawInspection:
+        """Return the exact verified stdout span selected by a fixture receipt kind."""
+        run_id = _run_id(run_id)
+        if type(kind) is not str or kind not in FIXTURE_RECEIPT_KINDS:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid fixture receipt kind.")
+        root = self._source(source)
+        bundle = root.open(run_id)
+        _verified_events(bundle)
         try:
-            payload = bundle.inspect(event.raw_ref)
+            receipt = _fixture_profile_receipt(bundle, kind)
+        except ComparisonLimitError:
+            raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Fixture receipt evidence exceeds its supported budget.") from None
+        except ComparisonError:
+            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The experiment does not use the reviewed network fixture.") from None
         except EvidenceError:
-            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Raw evidence failed verification.") from None
-        self._check_root()
-        return RawInspection(run_id, event_id, event.raw_ref, b64encode(payload).decode("ascii"))
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Fixture receipt evidence could not be verified.") from None
+        if receipt is None:
+            root.check()
+            raise ResearchAPIError(ResearchProblem.NOT_FOUND, "Fixture receipt was not found in this experiment.")
+        return _inspect_reference(root, bundle, kind, receipt.raw_ref)
 
     def compare(
         self, baseline: list[str] | tuple[str, ...], candidate: list[str] | tuple[str, ...]
     ) -> ComparisonReport:
         """Compare bounded cohorts using the existing verification and normalization rules."""
-        if any(not isinstance(group, (list, tuple)) or not group for group in (baseline, candidate)):
-            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Two nonempty experiment ID lists are required.")
-        if len(baseline) > MAX_RUNS_PER_COHORT or len(candidate) > MAX_RUNS_PER_COHORT:
-            raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Comparison exceeds the run limit per cohort.")
-        ids = tuple(_run_id(value) for group in (baseline, candidate) for value in group)
-        if len(set(ids)) != len(ids):
-            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Comparison requires distinct experiment IDs.")
-        bundles = tuple(self._open(run_id) for run_id in ids)
+        before, after = _cohort_ids(baseline, candidate)
+        root = self._primary
+        before_bundles = tuple(root.open(run_id) for run_id in before)
+        after_bundles = tuple(root.open(run_id) for run_id in after)
         try:
-            report = compare_bundles(bundles[:len(baseline)], bundles[len(baseline):])
+            report = compare_bundles(before_bundles, after_bundles)
         except ComparisonLimitError:
             raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Comparison exceeds its supported budget.") from None
         except ComparisonError as exc:
@@ -384,18 +437,38 @@ class ResearchAPI:
                     ResearchProblem.UNAVAILABLE, "Comparison evidence could not be verified and normalized."
                 ) from None
             raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The experiments could not be compared.") from None
-        self._check_root()
+        root.check()
+        return report
+
+    def fixture_profiles(
+        self, baseline: list[str] | tuple[str, ...], candidate: list[str] | tuple[str, ...],
+    ) -> dict[str, object]:
+        """Describe recorded observations in the enrolled baseline and candidate sources."""
+        before, after = _cohort_ids(baseline, candidate)
+        before_bundles = tuple(self._primary.open(run_id) for run_id in before)
+        after_bundles = tuple(self._candidate.open(run_id) for run_id in after)
+        try:
+            report = report_fixture_profiles(before_bundles, after_bundles)
+        except ComparisonLimitError:
+            raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Fixture profile report exceeds its supported budget.") from None
+        except ComparisonError:
+            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The experiments are incompatible with fixture profile reporting.") from None
+        except (EvidenceError, EventValidationError):
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Fixture profile evidence could not be verified.") from None
+        self._primary.check()
+        self._candidate.check()
         return report
 
     def prepare_replay(self, run_id: str) -> ReplayPlan:
         """Prepare recorded replay inputs for a later controller admission."""
         run_id = _run_id(run_id)
-        self._require_run(run_id)
+        root = self._primary
+        root.require_run(run_id)
         try:
-            plan = prepare_replay(self._root, run_id)
+            plan = prepare_replay(root.path, run_id)
         except ReplayError:
             raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The experiment is ineligible for replay.") from None
         except EvidenceError:
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Replay source evidence is unavailable.") from None
-        self._check_root()
+        root.check()
         return plan

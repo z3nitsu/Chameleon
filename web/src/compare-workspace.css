@@ -350,6 +350,89 @@
   white-space: nowrap;
 }
 
+.compare-mode {
+  max-width: 240px;
+  margin-block-end: 12px;
+}
+
+.compare-profile-page {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-block-start: 8px;
+}
+
+.compare-profile-page p,
+.compare-profile-worlds p {
+  margin: 4px 0;
+}
+
+.compare-profile-results {
+  display: grid;
+  gap: 12px;
+}
+
+.compare-workspace .compare-profile-results .section-head {
+  margin-block-end: 0;
+}
+
+.compare-profile-worlds code {
+  overflow-wrap: anywhere;
+}
+
+.compare-profile-table th,
+.compare-profile-table td {
+  white-space: normal;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.compare-profile-receipts td:first-child {
+  white-space: nowrap;
+}
+
+.compare-profile-run {
+  min-width: 160px;
+  font-weight: 400;
+}
+
+.compare-profile-observation {
+  min-width: 100px;
+}
+
+.compare-profile-run span,
+.compare-profile-observation span {
+  display: block;
+  margin-block-start: 4px;
+}
+
+.compare-profile-values {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.compare-profile-values li + li,
+.compare-profile-limitations li + li {
+  margin-block-start: 4px;
+}
+
+.compare-profile-limitations ul {
+  margin: 8px 0 0;
+  padding-inline-start: 20px;
+}
+
+.compare-profile-inspector {
+  min-width: 0;
+  padding: 12px;
+}
+
+.compare-profile-inspector p {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 1050px) {
   .compare-findings {
     grid-template-columns: minmax(0, 1fr);

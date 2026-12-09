@@ -39,6 +39,7 @@ _LENGTH = re.compile(rb"(?:0|[1-9][0-9]{0,8})")
 _CURSOR = re.compile(r"(?:0|[1-9][0-9]{0,4})")
 _EVENTS = re.compile(rb"/api/v1/runs/([^/]+)/events")
 _RAW = re.compile(rb"/api/v1/runs/([^/]+)/events/([^/]+)/raw")
+_RECEIPT_RAW = re.compile(rb"/api/v1/runs/([^/]+)/fixture-receipts/([^/]+)/raw")
 _WORKSPACE_FILES = {
     b"/workspace": ("workspace.html", b"text/html; charset=utf-8"),
     b"/workspace/app": ("workspace.js", b"text/javascript; charset=utf-8"),
@@ -272,7 +273,7 @@ class _ResearchHandler(BaseRequestHandler):
         length = self._body_length(headers)
         api = self.server._api
 
-        if path in (b"/api/v1/compare", b"/api/v1/replay/prepare", b"/api/v1/world/validate"):
+        if path in (b"/api/v1/compare", b"/api/v1/fixture-profiles", b"/api/v1/replay/prepare", b"/api/v1/world/validate"):
             _method(method, b"POST")
             _query(query)
             body = self._json_body(headers, prefix, length, deadline)
@@ -282,13 +283,15 @@ class _ResearchHandler(BaseRequestHandler):
                 except ConfigurationError as exc:
                     raise _invalid(str(exc)) from None
                 return {"world": plan.settings(), "world_sha256": plan.sha256}
-            if path == b"/api/v1/compare":
+            if path in (b"/api/v1/compare", b"/api/v1/fixture-profiles"):
                 baseline, candidate = body.get("baseline"), body.get("candidate")
                 if (
                     body.keys() != {"baseline", "candidate"}
                     or type(baseline) is not list or type(candidate) is not list
                 ):
                     raise _invalid("Comparison requires baseline and candidate experiment ID lists.")
+                if path == b"/api/v1/fixture-profiles":
+                    return api.fixture_profiles(baseline, candidate)
                 return api.compare(baseline, candidate).to_dict()
             if body.keys() != {"run_id"} or type(body["run_id"]) is not str:
                 raise _invalid("Replay preparation requires one experiment ID.")
@@ -298,25 +301,31 @@ class _ResearchHandler(BaseRequestHandler):
             _method(method, b"GET")
             if length or prefix:
                 raise _invalid("GET requests do not carry a body.")
-            values = _query(query, ("after_run_id", "limit"))
+            values = _query(query, ("after_run_id", "limit", "source"))
             return api.list_runs(after_run_id=values.get("after_run_id"),
-                                 limit=_integer(values, "limit", MAX_RUN_PAGE)).to_dict()
+                                 limit=_integer(values, "limit", MAX_RUN_PAGE), source=values.get("source", "primary")).to_dict()
 
         events = _EVENTS.fullmatch(path)
         raw = _RAW.fullmatch(path)
-        if events is None and raw is None:
+        receipt = _RECEIPT_RAW.fullmatch(path)
+        if events is None and raw is None and receipt is None:
             raise _HTTPProblem(HTTPStatus.NOT_FOUND, "not_found", "Research resource was not found.")
         _method(method, b"GET")
         if length or prefix:
             raise _invalid("GET requests do not carry a body.")
         if raw is not None:
-            _query(query)
+            values = _query(query, ("source",))
             run_id, event_id = (part.decode("ascii") for part in raw.groups())
-            return api.inspect(run_id, event_id).to_dict()
-        values = _query(query, ("event_type", "collector_id", "after", "limit"))
+            return api.inspect(run_id, event_id, source=values.get("source", "primary")).to_dict()
+        if receipt is not None:
+            values = _query(query, ("source",))
+            run_id, kind = (part.decode("ascii") for part in receipt.groups())
+            return api.inspect_fixture_receipt(run_id, kind, source=values.get("source", "primary")).to_dict()
+        values = _query(query, ("event_type", "collector_id", "after", "limit", "source"))
+        assert events is not None  # Other recognized run resources returned above.
         return api.events(events[1].decode("ascii"), event_type=values.get("event_type"),
                           collector_id=values.get("collector_id"), after=_integer(values, "after", 0),
-                          limit=_integer(values, "limit", 32)).to_dict()
+                          limit=_integer(values, "limit", 32), source=values.get("source", "primary")).to_dict()
 
     def _reply(
         self, status: HTTPStatus, body: bytes, *, head: bool, allow: bytes | None = None,

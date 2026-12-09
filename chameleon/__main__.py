@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     research_actions = research.add_subparsers(dest="action", required=True)
     serve = research_actions.add_parser("serve", help="Start the read-only JSON service")
     serve.add_argument("root", type=Path, help="Private evidence root directory")
+    serve.add_argument("--candidate-root", type=Path, help="Optional second private evidence root for fixture profiles")
     serve.add_argument("--port", type=int, default=0, help="IPv4 loopback port, or 0 for an available port")
     serve.add_argument("--workspace", action="store_true", help="Serve the built graphical workspace")
 
@@ -100,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "research":
-            return _serve_research(args.root, args.port, workspace=args.workspace)
+            return _serve_research(args.root, args.port, workspace=args.workspace, candidate_root=args.candidate_root)
         if args.command == "blackout" or (args.command == "replay" and args.action == "execute"):
             from .smoke_cli import run_blackout_command
 
@@ -164,14 +165,14 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _serve_research(root: Path, port: int, *, workspace: bool) -> int:
+def _serve_research(root: Path, port: int, *, workspace: bool, candidate_root: Path | None = None) -> int:
     from .research_api import ResearchAPI, ResearchAPIError
     from .research_http import create_research_server
 
     if not 0 <= port <= 65535:
         raise ConfigurationError("Research port must be between 0 and 65535")
     try:
-        server = create_research_server(ResearchAPI(root), port=port, workspace=workspace)
+        server = create_research_server(ResearchAPI(root, candidate_root=candidate_root), port=port, workspace=workspace)
     except ResearchAPIError as exc:
         raise ConfigurationError(str(exc)) from exc
     except OSError as exc:

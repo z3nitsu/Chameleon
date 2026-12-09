@@ -22,6 +22,8 @@ python -m chameleon compare BLACKOUT_EVIDENCE --fixture-profiles --baseline ID1 
 
 The positional path is the baseline evidence root. With `--candidate-root` omitted, both cohorts use that root. The command reads and verifies the sealed bundles. It can inspect the two sessions' evidence directories in place.
 
+In the browser workspace, choose **Fixture profiles** on the Compare screen. Start the research service with `--candidate-root` to compare directly against a second deployment's evidence directory. The workspace shows the configuration differences and opens the original fixture receipts and trace spans. [Workspace and service](RESEARCH.md#browser-workspace)
+
 The report shows fixture-origin DNS, HTTP and terminal receipts, positive process observations re-decoded from the retained trace, and any exit status recorded by the controller. Each receipt and process observation links to the run, raw artifact, byte offset and length. Counts distinguish a missing stdout artifact, a missing receipt in retained stdout, and an explicit `unavailable` outcome with the fixture's reported error. The report also shows stream decoding issues that can prevent later receipts from being read.
 
 Use `chameleon evidence inspect` with a trace event ID to read its original bytes. For a fixture receipt, pass its `raw_ref` through `RawReference.from_mapping` and read it with `EvidenceBundle.inspect`.

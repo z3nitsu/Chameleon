@@ -15,6 +15,7 @@ const python = process.env.CHAMELEON_PYTHON ?? (process.platform === 'win32' ? '
 const pythonOptions = { cwd: repository, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }, windowsHide: true };
 const tempRoot = await realpath(tmpdir());
 const temporary = await mkdtemp(join(tempRoot, 'chameleon-browser-'));
+const candidateRoot = join(temporary, 'candidate');
 const evidenceSeed = `
 from pathlib import Path
 import io
@@ -24,6 +25,7 @@ sys.path.insert(0, 'tests')
 from chameleon.evidence import EvidenceWriter
 from chameleon.worlds import load_world
 from test_evidence import coverage, metadata, observed, seal
+from test_fixture_profile_report import FixtureProfileReportTests
 
 root = Path(sys.argv[1])
 for identifier, world_name, phase in (('a' * 32, 'blackout', 'execute'), ('b' * 32, 'ghost-internet', 'collect')):
@@ -63,14 +65,23 @@ for identifier, world_name, phase in (('a' * 32, 'blackout', 'execute'), ('b' * 
         scopes.extend({**coverage('partial', kind), 'artifact_id': 'scoped-log'}
                       for kind in ('process-start', 'file-create', 'http-request', 'http-response'))
     seal(writer, scopes)
+
+builder = FixtureProfileReportTests()
+builder.root = root
+builder.next_run = int('c' * 32, 16)
+builder.bundle(fixture_exit=1)
+builder.root = Path(sys.argv[2])
+builder.root.mkdir(mode=0o700)
+builder.next_run = int('d' * 32, 16)
+builder.bundle(world='broken-internet', fixture_exit=0, paired=True)
 `;
 
 let server;
 let browser;
 try {
-  const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, temporary], { ...pythonOptions, encoding: 'utf8', timeout: 10000 });
+  const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, temporary, candidateRoot], { ...pythonOptions, encoding: 'utf8', timeout: 10000 });
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
-  server = spawn(python, ['-B', '-m', 'chameleon', 'research', 'serve', temporary, '--workspace'], {
+  server = spawn(python, ['-B', '-m', 'chameleon', 'research', 'serve', temporary, '--candidate-root', candidateRoot, '--workspace'], {
     ...pythonOptions, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';
@@ -114,7 +125,7 @@ try {
   await page.getByLabel('Bearer token', { exact: true }).fill(session.bearer_token);
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
 
-  await page.getByRole('button', { name: /^Blackout run / }).click();
+  await page.getByRole('button', { name: `Blackout run ${'a'.repeat(32)}`, exact: true }).click();
   await page.getByRole('heading', { name: 'Run evidence' }).waitFor();
   await page.locator('.run-event-link').first().click();
   const inspector = page.getByRole('region', { name: 'Selected evidence' });
@@ -169,6 +180,27 @@ try {
   await firstEventReference.click();
   await inspector.getByText('source-log', { exact: true }).waitFor();
 
+  await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+  await comparison.getByLabel('Comparison mode', { exact: true }).selectOption('fixture-profiles');
+  await baseline.getByRole('checkbox', { name: /cccccccc/ }).check();
+  await candidate.getByRole('checkbox', { name: /dddddddd/ }).check();
+  await comparison.getByRole('button', { name: 'Compare', exact: true }).click();
+  await comparison.getByRole('heading', { name: 'Fixture profile results' }).waitFor();
+  assert.match(await comparison.getByRole('row').filter({ hasText: /cccccccc/ }).innerText(), /unavailable/i);
+  const candidateReceipt = comparison.getByRole('row').filter({ hasText: /dddddddd/ });
+  await candidateReceipt.getByText(/HTTP 503/).waitFor();
+  const profileRaw = page.waitForResponse(response => (
+    new URL(response.url()).pathname.endsWith(`/runs/${'d'.repeat(32)}/fixture-receipts/http/raw`) &&
+    new URL(response.url()).searchParams.get('source') === 'candidate'
+  ));
+  await candidateReceipt.getByRole('button', { name: 'Inspect HTTP receipt', exact: true }).click();
+  assert.equal((await profileRaw).status(), 200);
+  await comparison.locator('pre').filter({ hasText: /"status_code"\s*:\s*503/ }).waitFor();
+
+  await page.setViewportSize({ width: 390, height: 850 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  await page.setViewportSize({ width: 1400, height: 950 });
+
   await nav.getByRole('button', { name: 'World editor' }).click();
   await page.getByRole('heading', { name: 'World configuration' }).waitFor();
   await page.getByLabel('Preset', { exact: true }).selectOption('slow-internet');
@@ -195,7 +227,7 @@ try {
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
   assert.deepEqual(errors, []);
-  console.log('Browser checks passed for authentication, scoped evidence and process lineage, cohort comparison, replay preparation, and world export.');
+  console.log('Browser checks passed for authentication, scoped evidence and process lineage, comparison across evidence roots, replay preparation, and world export.');
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { FormEvent } from "react";
-import type { ComparisonReport, ResearchClient, RunSummary } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent, ReactNode } from "react";
+import type { ComparisonReport, EvidenceSource, FixtureProfileReport, ResearchClient, RunSummary } from "./api";
 import "./compare-workspace.css";
+import { FixtureProfileResults } from "./FixtureProfileResults";
 import { RunTimelines } from "./RunTimelines";
 
 interface CompareWorkspaceProps {
@@ -17,6 +18,7 @@ type ResultRun = ComparisonReport["baseline"]["runs"][number];
 type EventReference = Finding["baseline"]["runs"][number]["references"][number];
 type EvidenceHandler = CompareWorkspaceProps["onEvidence"];
 type Role = "baseline" | "candidate";
+type ComparisonMode = "strict" | "fixture-profiles";
 
 interface WorldGroup {
   hash: string;
@@ -29,15 +31,29 @@ interface Draft {
   ids: string[];
 }
 
-type RequestState =
+type RequestState = { mode: ComparisonMode } & (
   | { client: ResearchClient; status: "loading" }
   | { client: ResearchClient; status: "error"; message: string }
-  | { client: ResearchClient; status: "ready"; report: ComparisonReport };
+  | { client: ResearchClient; status: "strict-ready"; report: ComparisonReport }
+  | { client: ResearchClient; status: "profiles-ready"; report: FixtureProfileReport }
+);
+
+interface ProfileInventory {
+  client: ResearchClient;
+  runs: RunSummary[];
+  cursor: string | null;
+  pages: number;
+  loading: boolean;
+  error: string;
+}
 
 const MAX_RUNS = 8;
+const INVENTORY_PAGE_SIZE = 20;
+const MAX_INVENTORY_PAGES = Math.ceil(512 / INVENTORY_PAGE_SIZE);
 const ROLES = ["baseline", "candidate"] as const;
 const ROLE_NAMES = { baseline: "Baseline", candidate: "Candidate" };
 const EMPTY_DRAFT: Draft = { world: "", ids: [] };
+const EMPTY_COHORTS = { baseline: EMPTY_DRAFT, candidate: EMPTY_DRAFT };
 const FINDING_LABELS: Record<Finding["classification"], string> = {
   "baseline-only": "Baseline only",
   "candidate-only": "Candidate only",
@@ -93,7 +109,68 @@ function worldGroups(runs: RunSummary[]): WorldGroup[] {
   );
 }
 
-function CohortSelector({ role, groups, group, draft, other, disabled, onChange }: {
+function useProfileInventory(client: ResearchClient, source: EvidenceSource, enabled: boolean) {
+  const [inventory, setInventory] = useState<ProfileInventory | null>(null);
+  const pending = useRef<AbortController | null>(null);
+
+  const requestPage = useCallback(async (previous: ProfileInventory | null) => {
+    if (pending.current || (previous && previous.pages >= MAX_INVENTORY_PAGES)) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    const current = previous ?? { client, runs: [], cursor: null, pages: 0, loading: false, error: "" };
+    setInventory({ ...current, loading: true, error: "" });
+    try {
+      const page = await client.listRuns(current.cursor ?? undefined, controller.signal, source);
+      if (page.runs.length > INVENTORY_PAGE_SIZE || (page.next_cursor !== null && page.next_cursor === current.cursor)) {
+        throw new Error("The run inventory page exceeds its limit or did not advance.");
+      }
+      const runs = new Map(current.runs.map((run) => [run.experiment_id, run]));
+      for (const run of page.runs) {
+        if (run.fixture_id === "network-smoke" && run.availability === "sealed") runs.set(run.experiment_id, run);
+      }
+      if (!controller.signal.aborted) setInventory({
+        client, runs: [...runs.values()], cursor: page.next_cursor, pages: current.pages + 1, loading: false, error: "",
+      });
+    } catch (error) {
+      if (!controller.signal.aborted) setInventory({
+        ...current, loading: false, error: error instanceof Error ? error.message : "Run inventory is unavailable.",
+      });
+    } finally {
+      if (pending.current === controller) pending.current = null;
+    }
+  }, [client, source]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    void requestPage(null);
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [enabled, requestPage]);
+
+  const current = inventory?.client === client ? inventory : null;
+  return { inventory: current, loadMore: () => void requestPage(current) };
+}
+
+function ProfileInventoryControls({ role, inventory, loadMore }: {
+  role: Role;
+  inventory: ProfileInventory | null;
+  loadMore: () => void;
+}) {
+  if (!inventory || inventory.loading) return <p className="subtle" role="status">Loading {role} runs…</p>;
+  if (inventory.error) return <div className="compare-profile-page">
+    <p className="error" role="alert">{inventory.error}</p>
+    <button className="button" type="button" onClick={loadMore}>Retry {role} inventory</button>
+  </div>;
+  if (inventory.cursor === null) return null;
+  if (inventory.pages >= MAX_INVENTORY_PAGES) return <p className="subtle">The {role} inventory reached its scan limit.</p>;
+  return <div className="compare-profile-page">
+    <button className="button" type="button" onClick={loadMore}>Load more {role} runs</button>
+  </div>;
+}
+
+function CohortSelector({ role, groups, group, draft, other, disabled, onChange, pagination }: {
   role: Role;
   groups: WorldGroup[];
   group: WorldGroup | undefined;
@@ -101,6 +178,7 @@ function CohortSelector({ role, groups, group, draft, other, disabled, onChange 
   other: string[];
   disabled: boolean;
   onChange: (draft: Draft) => void;
+  pagination?: ReactNode;
 }) {
   const selected = new Set(draft.ids);
   const reserved = new Set(other);
@@ -147,7 +225,8 @@ function CohortSelector({ role, groups, group, draft, other, disabled, onChange 
             );
           })}
         </ul>
-      ) : <p className="empty">Choose a world to see its sealed runs.</p>}
+      ) : <p className="empty">{pagination ? "No selectable world in the loaded pages." : "Choose a world to see its sealed runs."}</p>}
+      {pagination}
     </fieldset>
   );
 }
@@ -451,13 +530,23 @@ function ComparisonResults({ client, report, onEvidence }: {
 }
 
 export function CompareWorkspace({ client, runs, onEvidence }: CompareWorkspaceProps) {
-  const [drafts, setDrafts] = useState<Record<Role, Draft>>({ baseline: EMPTY_DRAFT, candidate: EMPTY_DRAFT });
+  const [mode, setMode] = useState<ComparisonMode>("strict");
+  const [allDrafts, setAllDrafts] = useState<Record<ComparisonMode, Record<Role, Draft>>>(
+    { strict: EMPTY_COHORTS, "fixture-profiles": EMPTY_COHORTS },
+  );
   const [requestState, setRequestState] = useState<RequestState | null>(null);
   const pending = useRef<AbortController | null>(null);
-  const groups = useMemo(() => worldGroups(runs), [runs]);
+  const profiles = mode === "fixture-profiles";
+  const baselineInventory = useProfileInventory(client, "primary", profiles);
+  const candidateInventory = useProfileInventory(client, "candidate", profiles);
+  const strictGroups = useMemo(() => worldGroups(runs), [runs]);
+  const baselineGroups = profiles ? worldGroups(baselineInventory.inventory?.runs ?? []) : strictGroups;
+  const candidateGroups = profiles ? worldGroups(candidateInventory.inventory?.runs ?? []) : strictGroups;
+  const drafts = allDrafts[mode];
   const chosenGroups = {
-    baseline: groups.find((group) => group.hash === drafts.baseline.world) ?? groups[0],
-    candidate: groups.find((group) => group.hash === drafts.candidate.world) ?? groups[1] ?? groups[0],
+    baseline: baselineGroups.find((group) => group.hash === drafts.baseline.world) ?? baselineGroups[0],
+    candidate: candidateGroups.find((group) => group.hash === drafts.candidate.world)
+      ?? (profiles ? candidateGroups[0] : candidateGroups[1] ?? candidateGroups[0]),
   };
   const selections = {
     baseline: chosenGroups.baseline?.runs.filter((run) => drafts.baseline.ids.includes(run.experiment_id)) ?? [],
@@ -467,15 +556,21 @@ export function CompareWorkspace({ client, runs, onEvidence }: CompareWorkspaceP
     (run) => run.fixture_id ? [run.fixture_id] : []
   ));
   const fixtureConflict = fixtures.size > 1;
-  const current = requestState?.client === client ? requestState : null;
+  const current = requestState?.client === client && requestState.mode === mode ? requestState : null;
   const loading = current?.status === "loading";
   const canCompare = Boolean(selections.baseline.length && selections.candidate.length && !fixtureConflict);
 
   useEffect(() => () => { pending.current?.abort(); }, [client]);
 
-  function update(role: Role, draft: Draft) {
-    setDrafts((previous) => ({ ...previous, [role]: draft }));
+  function clearRequest() {
+    pending.current?.abort();
+    pending.current = null;
     setRequestState(null);
+  }
+
+  function update(role: Role, draft: Draft) {
+    setAllDrafts((previous) => ({ ...previous, [mode]: { ...previous[mode], [role]: draft } }));
+    clearRequest();
   }
 
   async function compare(event: FormEvent<HTMLFormElement>) {
@@ -487,13 +582,15 @@ export function CompareWorkspace({ client, runs, onEvidence }: CompareWorkspaceP
     pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
-    setRequestState({ client, status: "loading" });
+    setRequestState({ client, mode, status: "loading" });
     try {
-      const report = await client.compare(baseline, candidate, controller.signal);
-      if (!controller.signal.aborted) setRequestState({ client, status: "ready", report });
+      const settled: RequestState = profiles
+        ? { client, mode, status: "profiles-ready", report: await client.fixtureProfiles(baseline, candidate, controller.signal) }
+        : { client, mode, status: "strict-ready", report: await client.compare(baseline, candidate, controller.signal) };
+      if (!controller.signal.aborted) setRequestState(settled);
     } catch (error) {
       if (!controller.signal.aborted) setRequestState({
-        client, status: "error", message: error instanceof Error ? error.message : "Comparison is unavailable.",
+        client, mode, status: "error", message: error instanceof Error ? error.message : "Comparison is unavailable.",
       });
     } finally {
       if (pending.current === controller) pending.current = null;
@@ -504,13 +601,26 @@ export function CompareWorkspace({ client, runs, onEvidence }: CompareWorkspaceP
     <div className="compare-workspace">
       <section className="panel">
         <div className="section-head"><h2>Compare runs</h2></div>
-        {groups.length > 0 ? (
+        <label className="field compare-mode">
+          Comparison mode
+          <select aria-label="Comparison mode" value={mode} onChange={(event) => {
+            clearRequest();
+            setMode(event.target.value === "fixture-profiles" ? "fixture-profiles" : "strict");
+          }}>
+            <option value="strict">Strict comparison</option>
+            <option value="fixture-profiles">Fixture profiles</option>
+          </select>
+        </label>
+        {profiles || strictGroups.length > 0 ? (
           <form onSubmit={compare} aria-busy={loading}>
             <div className="compare-two-columns">
-              {ROLES.map((role) => <CohortSelector key={role} role={role} groups={groups} group={chosenGroups[role]}
+              {ROLES.map((role) => <CohortSelector key={role} role={role}
+                groups={role === "baseline" ? baselineGroups : candidateGroups} group={chosenGroups[role]}
                 draft={{ ...drafts[role], ids: selections[role].map((run) => run.experiment_id) }}
                 other={selections[role === "baseline" ? "candidate" : "baseline"].map((run) => run.experiment_id)}
-                disabled={loading} onChange={(draft) => update(role, draft)} />)}
+                disabled={loading} onChange={(draft) => update(role, draft)}
+                pagination={profiles && <ProfileInventoryControls role={role}
+                  {...(role === "baseline" ? baselineInventory : candidateInventory)} />} />)}
             </div>
             <div className="toolbar compare-submit">
               <button className="button primary" type="submit" disabled={!canCompare || loading}>
@@ -518,13 +628,16 @@ export function CompareWorkspace({ client, runs, onEvidence }: CompareWorkspaceP
               </button>
               {fixtureConflict
                 ? <p className="error" role="status">Choose runs from the same fixture.</p>
-                : <p className="subtle">Use distinct runs and one effective world per cohort.</p>}
+                : <p className="subtle">{profiles
+                  ? "Choose distinct network-smoke runs with one world, deployment, and collector policy per cohort."
+                  : "Use distinct runs and one effective world per cohort."}</p>}
             </div>
             {current?.status === "error" && <p className="error" role="alert">{current.message}</p>}
           </form>
         ) : <p className="empty">No sealed runs are available for comparison.</p>}
       </section>
-      {current?.status === "ready" && <ComparisonResults client={client} report={current.report} onEvidence={onEvidence} />}
+      {current?.status === "strict-ready" && <ComparisonResults client={client} report={current.report} onEvidence={onEvidence} />}
+      {current?.status === "profiles-ready" && <FixtureProfileResults client={client} report={current.report} />}
     </div>
   );
 }

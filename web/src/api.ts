@@ -82,6 +82,9 @@ export interface RawInspection {
   data: string;
 }
 
+export type EvidenceSource = 'primary' | 'candidate';
+export type FixtureReceiptKind = 'dns' | 'http' | 'terminal';
+
 export interface WorldConfig {
   name: 'blackout' | 'ghost-internet' | 'broken-internet' | 'slow-internet' | 'custom';
   version: 1;
@@ -109,6 +112,50 @@ export interface ReplayPlan extends WorldValidation {
   lab: { binding_sha256: string; vm_uuid: string; snapshot_name: string; baseline_sha256: string };
   collectors: { id: string; version: string }[];
   required_coverage: { collector_id: string; event_type: string }[];
+}
+
+export interface FixtureReceipt {
+  source: 'fixture';
+  event: string;
+  raw_ref: RawReference;
+  outcome?: 'observed' | 'unavailable';
+  rcode?: number;
+  status_code?: number;
+  error?: string;
+  exit_code?: number;
+  error_type?: string;
+}
+
+export interface FixtureProfileRun {
+  experiment_id: string;
+  outcome: string;
+  cleanup: string;
+  evidence_status: string;
+  recorded_exit_code: number | null;
+  fixture_receipts: Record<FixtureReceiptKind, FixtureReceipt | null> & {
+    artifact_id: string | null;
+    status: string;
+    issues: { code: string; raw_ref: RawReference | null }[];
+  };
+  trace: { references: ResearchEvent[]; recorded_exit_reference: ResearchEvent | null };
+}
+
+export interface FixtureProfileIdentity extends WorldValidation {
+  fixture: ReplayPlan['fixture'];
+  lab: ReplayPlan['lab'];
+  collectors: ReplayPlan['collectors'];
+  required_coverage: ReplayPlan['required_coverage'];
+  timeout_seconds: number;
+}
+
+export interface FixtureProfileReport {
+  schema_version: 1;
+  scope: 'descriptive-fixture-profiles';
+  fixture: ReplayPlan['fixture'];
+  baseline: { identity: FixtureProfileIdentity; runs: FixtureProfileRun[] };
+  candidate: { identity: FixtureProfileIdentity; runs: FixtureProfileRun[] };
+  differences: { field: string; baseline: unknown; candidate: unknown }[];
+  limitations: string[];
 }
 
 interface MatchedWindow {
@@ -256,20 +303,28 @@ export class ResearchClient {
     return data as T;
   }
 
-  listRuns(afterRunId?: string, signal?: AbortSignal): Promise<RunPage> {
-    return this.request(`/runs${query({ after_run_id: afterRunId, limit: 20 })}`, signal);
+  listRuns(afterRunId?: string, signal?: AbortSignal, source?: EvidenceSource): Promise<RunPage> {
+    return this.request(`/runs${query({ after_run_id: afterRunId, limit: 20, source })}`, signal);
   }
 
   events(runId: string, filters: EventFilters = {}, signal?: AbortSignal): Promise<EventPage> {
     return this.request(`/runs/${encodeURIComponent(runId)}/events${query({ ...filters })}`, signal);
   }
 
-  inspect(runId: string, eventId: string, signal?: AbortSignal): Promise<RawInspection> {
-    return this.request(`/runs/${encodeURIComponent(runId)}/events/${encodeURIComponent(eventId)}/raw`, signal);
+  inspect(runId: string, eventId: string, signal?: AbortSignal, source?: EvidenceSource): Promise<RawInspection> {
+    return this.request(`/runs/${encodeURIComponent(runId)}/events/${encodeURIComponent(eventId)}/raw${query({ source })}`, signal);
+  }
+
+  inspectFixtureReceipt(runId: string, kind: FixtureReceiptKind, source: EvidenceSource, signal?: AbortSignal): Promise<RawInspection> {
+    return this.request(`/runs/${encodeURIComponent(runId)}/fixture-receipts/${kind}/raw${query({ source })}`, signal);
   }
 
   compare(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ComparisonReport> {
     return this.request('/compare', signal, { baseline, candidate });
+  }
+
+  fixtureProfiles(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<FixtureProfileReport> {
+    return this.request('/fixture-profiles', signal, { baseline, candidate });
   }
 
   prepareReplay(runId: string, signal?: AbortSignal): Promise<ReplayPlan> {
