@@ -7,7 +7,7 @@ import ctypes
 import platform
 import sys
 from dataclasses import dataclass
-from errno import EACCES, EPERM, errorcode
+from errno import EACCES, EOPNOTSUPP, EPERM, errorcode
 from typing import Literal
 
 from .host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace
@@ -93,7 +93,9 @@ def _query_slot(syscall, ifindex: int, attach_type: int) -> tuple[int, int]:
             raise TCXObservationError(
                 "TCX query denied. Linux requires CAP_NET_ADMIN or CAP_SYS_ADMIN in the initial user namespace"
             )
-        raise TCXObservationError(f"TCX query unavailable ({errorcode.get(code, code)})")
+        # ENOTSUP can share this value on Linux. Use the BPF API's name.
+        name = "EOPNOTSUPP" if code == EOPNOTSUPP else errorcode.get(code, code)
+        raise TCXObservationError(f"TCX query unavailable ({name})")
     if result != 0:
         raise TCXObservationError("TCX query returned an unexpected status")
 
