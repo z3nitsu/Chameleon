@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from chameleon.controller import RecoveryRequired
-from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
+from chameleon.qemu_batch_journal import BatchGeneration, BatchIntent, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
 
 
 RUN = "a" * 32
@@ -101,6 +101,63 @@ class QemuBatchJournalTests(unittest.TestCase):
         opened = self.open(existing_only=True)
         self.assertEqual(opened.active_run_id(), RUN)
         self.assertEqual(tuple(state.owner for state in opened.states(RUN)), owners)
+
+    def test_start_dispatch_is_one_shot_across_reopen_and_distinct_launches(self):
+        first, second, _ = self.reserve()
+        start = self.open().begin(first, START)
+        self.assertIsNone(self.open().claim_start_dispatch(start))
+
+        reopened = self.open(existing_only=True)
+        self.assertEqual(self.read(first).pending, start)
+        with self.assertRaisesRegex(RecoveryRequired, "already consumed"):
+            reopened.claim_start_dispatch(start)
+        reopened.acknowledge(start, generation=self.generation(first, 401))
+
+        sibling_start = reopened.begin(second, START)
+        self.assertIsNone(self.open(existing_only=True).claim_start_dispatch(sibling_start))
+        with self.assertRaisesRegex(RecoveryRequired, "already consumed"):
+            self.open(existing_only=True).claim_start_dispatch(sibling_start)
+        self.assertEqual(self.read(second).pending, sibling_start)
+
+    def test_start_dispatch_refuses_forged_intent_and_missing_member_seed(self):
+        first, second, _ = self.reserve()
+        journal = self.open()
+        with self.assertRaises(RecoveryRequired):
+            journal.claim_start_dispatch(BatchIntent(first, START, None))
+
+        start = journal.begin(first, START)
+        for forged in (replace(first, launch_id=second.launch_id), replace(first, run_id=NEXT_RUN)):
+            with self.subTest(owner=forged), self.assertRaises(RecoveryRequired):
+                journal.claim_start_dispatch(replace(start, owner=forged))
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM batch_start_dispatch WHERE launch_id = ?", (first.launch_id,))
+        journal.reserve(RUN, BOOT)
+        with self.assertRaisesRegex(RecoveryRequired, "absent or already consumed"):
+            journal.claim_start_dispatch(start)
+        self.assertEqual(self.read(first).pending, start)
+
+    def test_legacy_active_run_stays_readable_without_seed_and_next_run_can_claim(self):
+        owners = self.reserve()
+        # The original schema had no dispatch table. The base journal rows are identical.
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP TABLE batch_start_dispatch")
+        journal = self.open(existing_only=True)
+        self.assertEqual(journal.reserve(RUN, BOOT), owners)
+        start = journal.begin(owners[0], START)
+        with self.assertRaisesRegex(RecoveryRequired, "no durable START dispatch claim"):
+            journal.claim_start_dispatch(start)
+
+        states = journal.states(RUN)
+        self.assertEqual(states[0].pending, start)
+        for state in states:
+            journal.mark_retired(state)
+        journal.finish(RUN)
+
+        first, *_ = journal.reserve(NEXT_RUN, BOOT)
+        journal.claim_start_dispatch(journal.begin(first, START))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM batch_start_dispatch WHERE run_id = ?", (RUN,)).fetchone())
 
     def test_each_exact_intent_and_generation_survives_independent_reopen(self):
         first, second, third = self.reserve()

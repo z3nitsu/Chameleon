@@ -57,6 +57,11 @@ _SCHEMA = (
     )""",
     "CREATE UNIQUE INDEX distinct_live_batch_pid ON batch_members (run_id, pid) WHERE phase IN ('paused', 'running')",
 )
+_START_DISPATCH_SCHEMA = """CREATE TABLE IF NOT EXISTS batch_start_dispatch (
+    launch_id TEXT PRIMARY KEY NOT NULL REFERENCES batch_members(launch_id),
+    run_id TEXT NOT NULL REFERENCES batch_runs(run_id),
+    claimed INTEGER NOT NULL DEFAULT 0 CHECK (claimed IN (0, 1))
+)"""
 
 
 def _require_format(value: str, pattern: re.Pattern[str], label: str) -> None:
@@ -331,6 +336,11 @@ class QemuBatchJournal:
                 [(run_id, owner.member.instance_id, owner.member.machine_id, owner.member.domain_uuid, owner.launch_id)
                  for owner in owners],
             )
+            db.execute(_START_DISPATCH_SCHEMA)
+            db.executemany(
+                "INSERT INTO batch_start_dispatch (launch_id, run_id) VALUES (?, ?)",
+                [(owner.launch_id, run_id) for owner in owners],
+            )
             return owners
 
     def _owner_state(
@@ -375,6 +385,31 @@ class QemuBatchJournal:
             intent = BatchIntent(state.owner, operation, state.generation)
             self._store_state(db, replace(state, pending=intent))
             return intent
+
+    def claim_start_dispatch(self, intent: BatchIntent) -> None:
+        """Consume the launch's durable dispatch claim before a provider effect.
+
+        Only fresh reservations receive claims. An unused or missing claim
+        provides no evidence about past provider calls or process absence.
+        """
+        if type(intent) is not BatchIntent:
+            raise ValueError("QEMU batch START dispatch requires a typed intent")
+        if intent.operation is not BatchOperation.START_PAUSED:
+            raise RecoveryRequired("QEMU batch START dispatch requires an exact pending start")
+        with self._database(write=True) as db:
+            state, _ = self._owner_state(db, intent.owner)
+            if state.pending != intent:
+                raise RecoveryRequired("QEMU batch START dispatch differs from the durable pending intent")
+            if db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name = 'batch_start_dispatch' AND type = 'table' LIMIT 1",
+            ).fetchone() is None:
+                raise RecoveryRequired("QEMU batch launch has no durable START dispatch claim")
+            updated = db.execute(
+                "UPDATE batch_start_dispatch SET claimed = 1 WHERE run_id = ? AND launch_id = ? AND claimed = 0",
+                (state.owner.run_id, state.owner.launch_id),
+            )
+            if updated.rowcount != 1:
+                raise RecoveryRequired("QEMU batch launch START dispatch claim is absent or already consumed")
 
     def acknowledge(self, intent: BatchIntent, *, generation: BatchGeneration | None = None) -> None:
         """Commit exactly one current provider acknowledgement and any new generation."""
