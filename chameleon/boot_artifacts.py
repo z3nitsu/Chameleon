@@ -9,7 +9,7 @@ import re
 import stat
 import sys
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import PurePosixPath
 
 from .virtualization import PreflightError
@@ -183,10 +183,10 @@ def _check_chain(chain: list[_Directory]) -> None:
             raise BootArtifactError("The boot artifact directory path changed during inspection")
 
 
-def _check_file(info: os.stat_result, pin: BootArtifactPin, directory: _Directory) -> None:
+def _check_file(info: os.stat_result, pin: BootArtifactPin, directory: _Directory, qemu_uid: int | None) -> None:
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise BootArtifactError("Boot artifacts must be single-link regular files")
-    if info.st_uid != pin.owner_uid or stat.S_IMODE(info.st_mode) != 0o444:
+    if info.st_uid not in (pin.owner_uid, qemu_uid) or stat.S_IMODE(info.st_mode) != 0o444:
         raise BootArtifactError("Boot artifact differs from its enrolled owner or reviewed 0444 mode")
     if info.st_dev != directory.initial.st_dev:
         raise BootArtifactError("Boot artifact must be on the enrolled directory filesystem")
@@ -214,6 +214,37 @@ def inspect_boot_artifacts(policy: BootArtifactsPolicy) -> BootArtifactsReceipt:
     Receipts compare stable facts across inspections. The operator must protect
     paths between inspection and consumption by the hypervisor.
     """
+    return _inspect_boot_artifacts(policy, None)
+
+
+def inspect_paused_boot_artifacts(
+    policy: BootArtifactsPolicy, prepared: BootArtifactsReceipt, *, qemu_uid: int,
+) -> BootArtifactsReceipt:
+    """Verify the same inputs after libvirt has applied DAC ownership.
+
+    Call only after verifying the bound QEMU process is paused, confined, and
+    running as the enrolled UID. Libvirt may give that process DAC ownership
+    and update ctime. The protected directory, mode, inode, size, mtime, and
+    content digest still match preparation.
+    """
+    if not _valid_uid(qemu_uid) or qemu_uid == 0 or not isinstance(prepared, BootArtifactsReceipt):
+        raise BootArtifactError("Paused boot inspection requires prepared receipts and a verified non-root QEMU owner")
+    current = _inspect_boot_artifacts(policy, qemu_uid)
+    normalized = []
+    for before, after in ((prepared.kernel, current.kernel), (prepared.initrd, current.initrd)):
+        if after.changed_ns < before.changed_ns or (
+            after.owner_uid != qemu_uid and after.group_gid != before.group_gid
+        ):
+            raise BootArtifactError("Unexpected metadata change in paused boot artifact")
+        normalized.append(replace(
+            after, owner_uid=before.owner_uid, group_gid=before.group_gid, changed_ns=before.changed_ns,
+        ))
+    if replace(current, kernel=normalized[0], initrd=normalized[1]) != prepared:
+        raise BootArtifactError("Boot file identities or content changed after run preparation")
+    return current
+
+
+def _inspect_boot_artifacts(policy: BootArtifactsPolicy, qemu_uid: int | None) -> BootArtifactsReceipt:
     if not isinstance(policy, BootArtifactsPolicy):
         raise BootArtifactError("Boot artifact inspection requires an enrolled policy")
     directory_flags, file_flags = _linux_flags()
@@ -225,7 +256,7 @@ def inspect_boot_artifacts(policy: BootArtifactsPolicy) -> BootArtifactsReceipt:
             names = tuple(PurePosixPath(pin.path).name for pin in pins)
             identities = tuple(_entry_stat(name, parent.fd) for name in names)
             for info, pin in zip(identities, pins, strict=True):
-                _check_file(info, pin, parent)
+                _check_file(info, pin, parent, qemu_uid)
             if os.path.samestat(*identities):
                 raise BootArtifactError("Kernel and initrd must have distinct file identities")
             descriptors = []

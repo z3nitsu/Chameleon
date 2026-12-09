@@ -7,7 +7,7 @@ from math import isfinite
 from pathlib import Path, PurePosixPath
 import re
 
-from .boot_artifacts import BootArtifactsPolicy, BootArtifactsReceipt, inspect_boot_artifacts
+from .boot_artifacts import BootArtifactsPolicy, BootArtifactsReceipt, inspect_paused_boot_artifacts
 from .console_capture import ConsoleCaptureError, LogIdentity, verify_empty_console
 from .controller import Budget
 from .probe_profile import validate_probe_from_baseline
@@ -83,9 +83,7 @@ class PausedSmokeAdmission(_ReadOnlyPreflight):
         )
         runtime = self._qemu(enrolled, first, budget)
         budget.check()
-        boot = inspect_boot_artifacts(enrolled.boot_policy)
-        if boot != enrolled.boot:
-            raise PreflightError("Boot file identities changed after run preparation")
+        boot = inspect_paused_boot_artifacts(enrolled.boot_policy, enrolled.boot, qemu_uid=runtime.uid)
         budget.check()
         log = inspect_virtlogd(enrolled.log_policy)
         if log != enrolled.log:

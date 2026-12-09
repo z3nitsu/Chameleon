@@ -61,7 +61,7 @@ class PausedSmokeAdmissionTests(unittest.TestCase):
 
         with (
             patch.object(admission, "inspect_qemu_runtime", side_effect=(QEMU, last_qemu)) as runtime,
-            patch.object(admission, "inspect_boot_artifacts", return_value=boot),
+            patch("chameleon.boot_artifacts._inspect_boot_artifacts", return_value=boot),
             patch.object(admission, "inspect_virtlogd", return_value=log),
             patch.object(admission, "verify_empty_console", side_effect=console_error) as console,
         ):

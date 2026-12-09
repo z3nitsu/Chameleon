@@ -142,6 +142,36 @@ class BootInspectionTests(unittest.TestCase):
         self.assertEqual(fs.reads, [(20, len(KERNEL)), (20, 1), (21, len(INITRD)), (21, 1)])
         self.assertEqual(self.inspect(_Filesystem()), result)
 
+    def test_paused_inspection_accepts_only_enrolled_qemu_ownership_and_preserves_boot_identity(self) -> None:
+        prepared = self.inspect(_Filesystem())
+        qemu_uid = UID + 1
+        fs = _Filesystem()
+        for descriptor in (20, 21):
+            fs.states[descriptor].st_uid = qemu_uid
+            fs.states[descriptor].st_gid = qemu_uid
+            fs.states[descriptor].st_ctime_ns += 1
+        with patch.object(boot, "os", fs), patch.object(boot, "_linux_flags", return_value=(1, 2)):
+            with self.assertRaisesRegex(boot.BootArtifactError, "enrolled owner"):
+                boot.inspect_boot_artifacts(policy())
+            active = boot.inspect_paused_boot_artifacts(policy(), prepared, qemu_uid=qemu_uid)
+        self.assertEqual(active.kernel.owner_uid, qemu_uid)
+        self.assertEqual(active.kernel.inode, prepared.kernel.inode)
+        self.assertEqual(active.initrd.sha256, prepared.initrd.sha256)
+
+        changes = (("st_uid", qemu_uid + 1, "enrolled owner"), ("st_ino", 37, "identities"),
+                   ("st_mtime_ns", 101, "identities"), ("st_mode", stat.S_IFREG | 0o644, "0444 mode"))
+        for attribute, value, reason in changes:
+            with self.subTest(attribute=attribute):
+                fs = _Filesystem()
+                fs.states[20].st_uid = qemu_uid
+                setattr(fs.states[20], attribute, value)
+                with (
+                    patch.object(boot, "os", fs),
+                    patch.object(boot, "_linux_flags", return_value=(1, 2)),
+                    self.assertRaisesRegex(boot.BootArtifactError, reason),
+                ):
+                    boot.inspect_paused_boot_artifacts(policy(), prepared, qemu_uid=qemu_uid)
+
     def test_untrusted_parents_and_special_files_are_refused_before_reading(self) -> None:
         cases = (
             (11, "st_uid", 999, "untrusted ancestor"),
