@@ -132,14 +132,24 @@ class NativeQemuEthernetBatch(ManagedQemuEthernetBatch):
     def __init__(
         self, lease: NativeQemuStateLease, provider: QemuEthernetBatchProvider,
         environments: tuple[NetworkEnvironmentBindings, ...], namespace: PinnedNetworkNamespace,
-        children: dict[str, dict[BatchOwner, _OwnedNativeQemuChild]], *, recovery_only: bool,
+        children: dict[str, dict[BatchOwner, _OwnedNativeQemuChild]], *, policy: NativeQemuLaunchPolicy, recovery_only: bool,
     ) -> None:
         super().__init__(lease.journal, provider, environments, recovery_only=recovery_only)
         self._lease = lease
         self._namespace = namespace
+        self._launch_policy = policy
         self._children = children
         self._clean_exits: set[NativeQemuExit] = set()
         self._active = True
+
+    def _require_launch_ready(self, namespace: PinnedNetworkNamespace, budget: Budget) -> None:
+        budget.check()
+        if not self._active:
+            raise RecoveryRequired("The native QEMU batch scope has closed")
+        if namespace is not self._namespace:
+            raise ContainmentRejected("Native QEMU launch requires the original enrolled network namespace pin")
+        self._lease.recheck()
+        _require_native_launch(self._namespace, self._launch_policy, budget)
 
     def active_run_id(self) -> str | None:
         """Read the current run under its original state lease."""
@@ -560,7 +570,9 @@ def open_native_qemu_ethernet_batch(
             journal, namespace=namespace, launch=launch, expected_version=policy.qemu_version, operator_authorized=True,
             native_guard_required=True,
         ) as provider:
-            managed = NativeQemuEthernetBatch(lease, provider, environments, namespace, children, recovery_only=recover)
+            managed = NativeQemuEthernetBatch(
+                lease, provider, environments, namespace, children, policy=policy, recovery_only=recover,
+            )
             try:
                 yield managed
             finally:

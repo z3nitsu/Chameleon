@@ -22,14 +22,17 @@ from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.network_environment import validate_network_environment
 from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE
 from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
+from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.qemu_guard_identity import QemuGuardIdentity
-from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch
+from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
 from chameleon.qemu_native_launcher import (
     NativeQemuEthernetBatch, NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy, _OwnedNativeQemuChild,
     _open_direct_qemu_guest, open_native_qemu_ethernet_batch,
 )
 from chameleon.qemu_native_state import NativeQemuStateEnrollment
 from chameleon.qemu_stream_launch import NativeQemuBinding, QemuStreamLaunchError
+from chameleon.qemu_stream_network import QemuFrameStreamError
+from chameleon.unix_diag_capability import UnixDiagCapabilityError
 from test_boot_artifacts import UID, policy as boot_policy
 from test_qemu_batch_journal import DEPLOYMENT, RUN
 from test_qemu_dns_environment import EXECUTABLE, NAMESPACE, candidate, environment
@@ -53,12 +56,12 @@ class NativeQemuLauncherTests(unittest.TestCase):
         plan = original.plan.settings()
         plan["machines"] = [entry for entry in plan["machines"] if entry["network"] is not None]
         self.environment = replace(original, plan=validate_network_environment(plan))
-        candidates = tuple(candidate(self.environment, item.machine_id, index)
-                           for index, item in enumerate(self.environment.attachments, 20))
+        self.candidates = tuple(candidate(self.environment, item.machine_id, index)
+                                for index, item in enumerate(self.environment.attachments, 20))
         self.guests = tuple(NativeQemuGuest(
             item.profile.binding, item.enrollment.port, boot_policy(f"/var/lib/chameleon/{item.profile.domain_name}"),
             SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, 1, 512, 5,
-        ) for item in candidates)
+        ) for item in self.candidates)
         members = tuple(BatchMember(guest.port.instance_id, guest.port.attachment.machine_id, guest.binding.domain_uuid)
                         for guest in self.guests)
         self.journal_path = Path(self.enterContext(TemporaryDirectory())) / "batch.sqlite3"
@@ -86,6 +89,82 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.open_state.assert_called_once_with(self.enrollment, recover=False, operator_authorized=True)
         with self.assertRaisesRegex(RecoveryRequired, "scope has closed"):
             managed.active_run_id()
+
+    def test_failed_native_prerequisites_leave_no_reservation_or_dispatch(self):
+        for fault in (UnixDiagCapabilityError("scripted missing UNIX_DIAG"), ContainmentRejected("scripted AppArmor mismatch")):
+            with self.subTest(fault=fault), self.open_batch() as managed:
+                self.native_guard.side_effect = fault
+                with self.assertRaises(type(fault)) as raised:
+                    managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+                self.assertIs(raised.exception, fault)
+                self.assertIsNone(managed.active_run_id())
+                with self.assertRaises(RecoveryRequired):
+                    self.journal.states(RUN)
+        self.assertEqual(self.native_guard.call_args_list, [call(self.namespace, self.policy, self.budget)] * 2)
+        self.open_console.assert_not_called()
+
+    def test_distinct_namespace_pin_is_refused_even_with_same_identity(self):
+        duplicate = PinnedNetworkNamespace(_PROC_ROOT, 41, NAMESPACE)
+        with patch.object(duplicate, "recheck"), self.open_batch() as managed:
+            with self.assertRaisesRegex(ContainmentRejected, "original enrolled network namespace pin"):
+                managed.serve(duplicate, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+            self.assertIsNone(managed.active_run_id())
+        self.native_guard.assert_not_called()
+        self.open_console.assert_not_called()
+
+    def test_host_preflight_follows_service_limits_and_active_run_checks(self):
+        with self.open_batch() as managed:
+            with self.assertRaises(QemuFrameStreamError):
+                managed.serve(self.namespace, budget=self.budget, max_ports=1, max_frames_per_port=1, operator_authorized=True)
+            self.journal.reserve(RUN, NAMESPACE.boot_id)
+            with self.assertRaisesRegex(RecoveryRequired, "Retire the existing"):
+                managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+            managed.stop(budget=self.budget)
+        self.native_guard.assert_not_called()
+        self.open_console.assert_not_called()
+
+    def test_native_preflight_precedes_reservation_and_normal_start_dispatch(self):
+        candidates = {item.enrollment.domain_uuid: item for item in self.candidates}
+        provider = Mock()
+        provider.read_boot_id.return_value = NAMESPACE.boot_id
+        provider.stop_verified.return_value = True
+        order = []
+
+        def verify_prerequisites(namespace, policy, budget):
+            self.assertEqual((namespace, policy, budget), (self.namespace, self.policy, self.budget))
+            self.lease.recheck.assert_called()
+            self.assertIsNone(self.journal.active_run_id())
+            order.append("preflight")
+
+        def start(intent, _budget):
+            self.assertEqual(self.journal.active_run_id(), RUN)
+            state = next(state for state in self.journal.states(RUN) if state.owner == intent.owner)
+            self.assertEqual(state.pending, intent)
+            order.append("start")
+            item = candidates[intent.owner.member.domain_uuid]
+            return StartedBatchPort(item, BatchGeneration(item.pid, item.start_ticks, EXECUTABLE.sha256))
+
+        self.native_guard.side_effect = verify_prerequisites
+        provider.start_paused.side_effect = start
+        result = (EthernetServiceResult(
+            instance_id=self.environment.instance_id, reason="ports-closed", trigger_port=None,
+            captures=tuple(EthernetPortCapture(item.enrollment.port, (), True) for item in self.candidates),
+            cleanup_failed=False, window_start_ns=1, window_end_ns=2, environment_sha256=self.environment.plan.sha256,
+        ),)
+        with (
+            patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(provider)),
+            patch("chameleon.qemu_managed_batch.open_enrolled_qemu_ethernet_environments", return_value=nullcontext(())),
+            patch("chameleon.qemu_managed_batch.serve_paused_qemu_ethernet_batch", return_value=result) as serve,
+            self.open_batch() as managed,
+        ):
+            self.assertIs(managed.serve(
+                self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True,
+            ), result)
+            self.assertEqual(order, ["preflight", "start", "start"])
+            self.assertTrue(all(state.phase is BatchPhase.PAUSED for state in self.journal.states(RUN)))
+            serve.assert_called_once()
+            managed.stop(budget=self.budget)
+            self.assertIsNone(managed.active_run_id())
 
     def test_native_enrolled_10_2_1_binds_provider_qmp_profile_and_guard_argv(self):
         self.policy = replace(self.policy, qemu_version=(10, 2, 1))
@@ -185,6 +264,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
                 managed.serve(self.namespace, budget=replace(self.budget, run_id="8" * 32), max_ports=2,
                               max_frames_per_port=1, operator_authorized=True)
         self.open_state.assert_called_once_with(self.enrollment, recover=True, operator_authorized=True)
+        self.native_guard.assert_not_called()
         self.open_console.assert_not_called()
 
     @contextmanager

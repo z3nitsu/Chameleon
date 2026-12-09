@@ -34,7 +34,7 @@ For a workspace wheel, launch the authenticated loopback server with `chameleon 
 
 ## Live Linux operations
 
-Live operations require a separately configured Linux KVM/QEMU and libvirt lab, exact VM and storage enrollments, and reviewed guest boot artifacts. The source checkout contains the fixture and guest image builders. Use only a deployment authorized and qualified for the requested operation. [Host requirements](ENVIRONMENT.md) · [Release gates](ROADMAP.md#release-gates)
+Live operations require a separately configured Linux KVM/QEMU lab, exact deployment enrollments, and reviewed guest boot artifacts. Blackout and paired connected worlds use libvirt. The diskless UDP peer probe uses the native provider. The source checkout contains the fixture and guest image builders. Use only a deployment authorized and qualified for the requested operation. [Host requirements](ENVIRONMENT.md) · [Release gates](ROADMAP.md#release-gates)
 
 ### Blackout
 
@@ -57,3 +57,7 @@ chameleon paired run --lab LAB.json --state STATE_DIRECTORY
 chameleon paired recover --lab LAB.json --state STATE_DIRECTORY
 chameleon paired replay EXPERIMENT_ID --lab LAB.json --state STATE_DIRECTORY
 ```
+
+### Native UDP peer probe
+
+Use one dedicated unprivileged controller account with KVM access in the enrolled loopback-only Linux network namespace. The deployment needs the exact QEMU executable digest and version, the enforcing AppArmor profile, and live Unix socket diagnostics. The native provider checks these runtime prerequisites before reserving a batch and rechecks confinement before launch. [Managed probe procedure](WORLDS.md#run-and-retain-a-managed-udp-probe) · [Native containment](THREAT_MODEL.md#admission-and-negative-controls)

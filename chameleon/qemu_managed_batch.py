@@ -133,6 +133,9 @@ class ManagedQemuEthernetBatch:
         self._environments, self._attachments = environments, attachments
         self._recovery_only = recovery_only
 
+    def _require_launch_ready(self, namespace: PinnedNetworkNamespace, budget: Budget) -> None:
+        """Check provider-specific launch prerequisites before reserving a run."""
+
     def serve(
         self, namespace: PinnedNetworkNamespace, *, budget: Budget, max_ports: int, max_frames_per_port: int,
         operator_authorized: bool, startup: QemuBatchStartup | None = None,
@@ -162,6 +165,7 @@ class ManagedQemuEthernetBatch:
         boot_id = self._provider.read_boot_id(budget)
         if boot_id != namespace.identity.boot_id:
             raise ContainmentRejected("QEMU provider and private network namespace have different host boots")
+        self._require_launch_ready(namespace, budget)
         budget.check()
         owners = self._journal.reserve(budget.run_id, boot_id)
         candidates = {}

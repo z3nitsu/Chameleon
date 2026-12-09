@@ -62,7 +62,7 @@ Each projected record has the original ingress bytes and any completed write. Th
 
 ### Run and retain a managed UDP probe
 
-Run these commands from the operator-enrolled namespace using the enrolled unprivileged account. `LAB_CONFIG` is the protected operator file. `EVIDENCE_ROOT` is an existing private 0700 directory owned by that account. The command prints the new run ID and stores its evidence under that ID. The existing configuration and readback paths remain usable across experiments. Supply fresh console files for each new run.
+Run these commands from the operator-enrolled namespace using the enrolled unprivileged account. `LAB_CONFIG` is the protected operator file. `EVIDENCE_ROOT` is an existing private 0700 directory owned by that account. The command prints the new run ID and stores its evidence under that ID. Reuse the topology and deployment pins for repeated probes, and enroll two fresh console files for each new run.
 
 ```sh
 chameleon network qualify-udp-probe examples/networks/udp-peer.json \
