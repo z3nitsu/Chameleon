@@ -18,6 +18,7 @@ from .connected_qemu_runtime import ConnectedQemuRuntimeFacts
 from .console_capture import ConsoleCaptureResult, LogIdentity
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .evidence_storage import EvidenceStoragePolicy
+from .host_link_identity import HostLinkIdentityError, read_host_boot_id
 from .libvirt_control import BoundLibvirtControl, CommandRunner, _READ_VIRSH, _VIRSH, _run_virsh
 from .probe_profile import validate_probe_from_baseline
 from .qemu_runtime import QemuProcessPolicy, QemuRuntimeFacts, inspect_qemu_runtime
@@ -471,15 +472,58 @@ class SmokeLibvirtControl(_DirectBootLibvirtControl[SmokeLab, SmokeEnrollment, P
         super().__init__(lab, journal, deployment_sha256=lab.sha256, runner=runner, define=define)
         self._console_admission: PausedSmokeFacts | None = None
 
+    @staticmethod
+    def _read_host_boot(budget: Budget) -> str:
+        budget.check()
+        try:
+            return read_host_boot_id()
+        except (OSError, HostLinkIdentityError) as exc:
+            raise RecoveryRequired("The Blackout host boot identity is unavailable") from exc
+
+    def _require_current_boot(self, budget: Budget) -> None:
+        self._journal.require_settled()
+        self._journal.require_host_boot(budget.run_id, self._read_host_boot(budget))
+        budget.check()
+
+    def _before_mutation(self, budget: Budget) -> None:
+        self._require_current_boot(budget)
+
     def restore(self, budget: Budget) -> None:
-        self._console_admission = None
+        self._prepared = self._console_admission = None
+        self._journal.require_settled()
+        if self._journal.acknowledged_operations(budget.run_id) or self._journal.identity(budget.run_id) is not None:
+            raise RecoveryRequired("Blackout baseline restore requires a fresh run")
+        self._journal.bind_host_boot(budget.run_id, self._read_host_boot(budget))
         super().restore(budget)
+
+    def prepare_start(self, budget: Budget) -> PausedSmokeFacts:
+        self._prepared = None
+        self._require_current_boot(budget)
+        return super().prepare_start(budget)
 
     def resume(self, budget: Budget, facts: PausedSmokeFacts) -> None:
         def retain_admission(current: PausedSmokeFacts, _budget: Budget) -> None:
             self._console_admission = current
 
-        self._resume(budget, facts, authorize=retain_admission)
+        try:
+            self._require_current_boot(budget)
+            self._resume(budget, facts, authorize=retain_admission)
+        finally:
+            self._prepared = None
+
+    def wait_for_shutdown(
+        self, budget: Budget, *, on_running: Callable[[ProcessGeneration], None] | None = None,
+    ) -> bool:
+        self._require_current_boot(budget)
+        graceful = super().wait_for_shutdown(budget, on_running=on_running)
+        self._require_current_boot(budget)
+        return graceful
+
+    def stop(self, budget: Budget) -> None:
+        self._prepared = None
+        if not self._cleanup_untouched_run(budget):
+            self._require_current_boot(budget)
+            super().stop(budget)
 
     def capture(self, budget: Budget, *, expected_log: object | None = None) -> ConsoleCaptureResult | None:
         """Read guest output while the same controller still holds its admission facts."""
@@ -487,6 +531,7 @@ class SmokeLibvirtControl(_DirectBootLibvirtControl[SmokeLab, SmokeEnrollment, P
         facts = self._console_admission
         if facts is None or facts.run_id != budget.run_id or not self._journal.acknowledged(budget.run_id, Mutation.RESUME):
             return None
+        self._require_current_boot(budget)
         identity = self._journal.identity(budget.run_id)
         directory = LogIdentity(facts.boot.directory_filesystem_device, facts.boot.directory_inode)
         if (
@@ -498,13 +543,28 @@ class SmokeLibvirtControl(_DirectBootLibvirtControl[SmokeLab, SmokeEnrollment, P
         self._verify_stopped_probe(budget, identity)
         captured = super().capture(budget, expected_log=facts.log)
         self._verify_stopped_probe(budget, identity)
+        self._require_current_boot(budget)
         if captured is None or captured.identity != identity.output:
             raise ContainmentRejected("Blackout console capture differs from its enrolled inode")
         return captured
 
     def reset(self, budget: Budget) -> None:
-        self._console_admission = None
-        super().reset(budget)
+        self._prepared = self._console_admission = None
+        if not self._cleanup_untouched_run(budget):
+            self._require_current_boot(budget)
+            super().reset(budget)
+
+    def _cleanup_untouched_run(self, budget: Budget) -> bool:
+        budget.check()
+        self._journal.require_settled()
+        if self._journal.acknowledged_operations(budget.run_id) or self._journal.identity(budget.run_id) is not None:
+            return False
+        # A controller can record a cleanup obligation before the first provider call.
+        try:
+            self._baseline().inspect_idle(budget)
+        except PreflightError as exc:
+            raise RecoveryRequired("An untouched Blackout run requires the verified idle baseline") from exc
+        return True
 
     def _digest_definition(self, budget: Budget, inactive: bytes, snapshot: bytes) -> str:
         return verify_defined_smoke_xml(

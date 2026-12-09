@@ -35,6 +35,8 @@ from test_smoke_evidence import WORLD, capture, console
 STARTUP = (Mutation.RESTORE, Mutation.DEFINE_SMOKE, Mutation.START_PAUSED, Mutation.RESUME)
 RECOVERY = (Mutation.STOP, Mutation.DEFINE_BLANK, Mutation.RESET)
 RUNNING = b"running (unpaused)"
+HOST_BOOT = "11111111-2222-4333-8444-555555555555"
+CHANGED_BOOT = "66666666-7777-4888-8999-aaaaaaaaaaaa"
 
 
 def _prepare_definition(binding, **fields):
@@ -50,7 +52,9 @@ def _sample():
 
 
 @contextmanager
-def _scripted_controller(root: Path, *, barrier: Connection | None = None, resource_available: bool = False):
+def _scripted_controller(
+    root: Path, *, barrier: Connection | None = None, resource_available: bool = False, host_boot: str = HOST_BOOT,
+):
     lab = smoke_control.SmokeLab(
         "blackout-lab", BINDING, POLICY, DOMAIN_XML, BOOT_POLICY, ENROLLED.qemu_policy, ENROLLED.log_policy,
     )
@@ -82,6 +86,7 @@ def _scripted_controller(root: Path, *, barrier: Connection | None = None, resou
     with ExitStack() as stack:
         stack.enter_context(patch.object(libvirt_control, "inspect_storage", return_value=STORAGE))
         stack.enter_context(patch.object(smoke_control, "prepare_smoke_definition", side_effect=_prepare_definition))
+        stack.enter_context(patch.object(smoke_control, "read_host_boot_id", return_value=host_boot))
         for module in (smoke_control, smoke_admission):
             stack.enter_context(patch.object(module, "inspect_virtlogd", return_value=LOGGER))
             stack.enter_context(patch.object(module, "inspect_qemu_runtime", side_effect=provider.runtime))
@@ -110,7 +115,13 @@ class SmokeProcessRecoveryTests(unittest.TestCase):
             with self.subTest(resource_available=resource_available), TemporaryDirectory() as directory:
                 self._recover_interrupted_run(Path(directory), resource_available)
 
-    def _recover_interrupted_run(self, root: Path, resource_available: bool) -> None:
+    def test_changed_host_boot_keeps_interrupted_run_quarantined_until_original_boot_is_observed(self):
+        with TemporaryDirectory() as directory:
+            self._recover_interrupted_run(Path(directory), resource_available=False, check_changed_boot=True)
+
+    def _recover_interrupted_run(
+        self, root: Path, resource_available: bool, *, check_changed_boot: bool = False,
+    ) -> None:
         evidence_root = root / "evidence"
         evidence_root.mkdir()
         context = multiprocessing.get_context("spawn")
@@ -131,10 +142,11 @@ class SmokeProcessRecoveryTests(unittest.TestCase):
                 if before_death is None:
                     self.assertFalse(sampled.exists())
 
-                with _scripted_controller(root) as (controller, provider, spec, console_read):
+                with _scripted_controller(root) as (controller, provider, spec, _):
                     self.assertEqual(provider.journal.acknowledged_operations(run_id), STARTUP)
                     self.assertEqual(provider.journal.identity(run_id).process, GENERATION)
                     self.assertIsNone(provider.journal.pending())
+                    provider.journal.require_host_boot(run_id, HOST_BOOT)
                     self.assertEqual(controller.events(run_id)[-1].phase, Phase.EXECUTE)
                     active = controller.get(run_id)
                     self.assertIsNotNone(active)
@@ -148,6 +160,10 @@ class SmokeProcessRecoveryTests(unittest.TestCase):
                     self.assertFalse(child.is_alive())
                     self.assertNotIn(child.exitcode, (None, 0))
 
+                if check_changed_boot:
+                    self._assert_recovery_fenced(root, run_id, inactive_xml, reason)
+
+                with _scripted_controller(root) as (controller, provider, spec, console_read):
                     # Resume the independent provider's view at the last observed effect.
                     provider.inactive, provider.reason = inactive_xml, reason
                     with self.assertRaises(RecoveryRequired):
@@ -173,6 +189,24 @@ class SmokeProcessRecoveryTests(unittest.TestCase):
                     child.kill()
                     child.join(10)
                 child.close()
+
+    def _assert_recovery_fenced(self, root: Path, run_id: str, inactive_xml: bytes, reason: bytes) -> None:
+        with _scripted_controller(root, host_boot=CHANGED_BOOT) as (controller, provider, spec, console_read):
+            provider.inactive, provider.reason = inactive_xml, reason
+            record = controller.recover(expected_spec=spec)
+            self.assertIsNotNone(record)
+            self.assertEqual((record.run_id, record.outcome, record.cleanup),
+                             (run_id, Outcome.INTERRUPTED, CleanupStatus.FAILED))
+            self.assertTrue(record.recovery_required)
+            self.assertEqual(provider.writes, [])
+            self.assertEqual(provider.journal.acknowledged_operations(run_id), STARTUP)
+            self.assertIsNone(provider.journal.pending())
+            provider.journal.require_host_boot(run_id, HOST_BOOT)
+            self.assertEqual((provider.inactive, provider.reason), (inactive_xml, reason))
+            self.assertFalse((root / "evidence" / run_id).exists())
+            console_read.assert_not_called()
+            with self.assertRaises(RecoveryRequired):
+                controller.run(spec)
 
     def _verify_evidence(self, root: Path, run_id: str, resource_capture: bytes | None) -> None:
         bundle = EvidenceBundle.open(root, run_id)

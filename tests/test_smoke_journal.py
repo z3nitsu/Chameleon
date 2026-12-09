@@ -33,6 +33,19 @@ class _JournalCase(unittest.TestCase):
 
 
 class SmokeJournalTests(_JournalCase):
+    def test_reopening_an_unbound_legacy_run_does_not_create_a_host_boot_binding(self):
+        original = self.open().begin(RUN, Mutation.START_PAUSED)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP TABLE simulator_host_boots")
+
+        restarted = self.open()
+        self.assertEqual(restarted.pending(), original)
+        with self.assertRaisesRegex(RecoveryRequired, "run lacks a binding to this host boot"):
+            restarted.require_host_boot(RUN, HOST_BOOT)
+        self.assertEqual(self.open().pending(), original)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT run_id, boot_id FROM simulator_host_boots").fetchall(), [])
+
     def test_unacknowledged_call_quarantines_the_lab_across_restarts(self):
         first = self.open().begin(RUN, Mutation.RESUME)
         restarted = self.open()

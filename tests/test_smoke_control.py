@@ -12,19 +12,26 @@ from unittest.mock import Mock, patch
 
 from chameleon import libvirt_control, smoke_admission, smoke_control
 from chameleon.console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
-from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
+from chameleon.controller import Budget, CleanupStatus, ContainmentRejected, Controller, Outcome, RecoveryRequired, RunCancelled
+from chameleon.evidence import EvidenceBundle
+from chameleon.smoke_backend import SmokeBackend, smoke_run_spec
 from chameleon.smoke_definition import PreparedSmokeDefinition, build_smoke_definition, smoke_console_path
+from chameleon.smoke_evidence import SmokeEvidenceStore
 from chameleon.smoke_journal import Mutation, ProcessGeneration, SmokeJournal
 from chameleon.virtualization import PreflightError
+from chameleon.worlds import load_world
 from test_libvirt_control import (
     ACTIVE, CURRENT, INACTIVE, INFO, POLICY, REASON, REVERT, SNAPSHOT, START, STOP, STORAGE, _VIRSH,
 )
 from test_probe_profile import OUTPUT, PAUSED
 from test_smoke_admission import BINDING, BOOT, BOOT_POLICY, ENROLLED, LOGGER, QEMU, RUN
+from test_smoke_evidence import WORLD
 from test_virtualization import DOMAIN_INFO, DOMAIN_XML, PAUSED_INFO, SNAPSHOT_XML
 
 
 OTHER_RUN = "b" * 32
+HOST_BOOT = "abcde123-1234-4abc-8123-123456789abc"
+OTHER_BOOT = "abcde123-1234-4abc-8123-123456789abd"
 OUTPUT_ID = LogIdentity(1, 5)
 DIRECTORY_ID = LogIdentity(1, 2)
 GENERATION = ProcessGeneration(QEMU.active_id, QEMU.pid, QEMU.start_ticks)
@@ -128,6 +135,7 @@ class SmokeControlTests(unittest.TestCase):
         self.other = Budget(OTHER_RUN, self.budget.deadline)
         stack = ExitStack()
         self.addCleanup(stack.close)
+        self.host_boot = stack.enter_context(patch.object(smoke_control, "read_host_boot_id", return_value=HOST_BOOT))
         stack.enter_context(patch.object(libvirt_control, "inspect_storage", return_value=STORAGE))
         stack.enter_context(patch.object(smoke_control, "prepare_smoke_definition", side_effect=self.prepare_definition))
         stack.enter_context(patch.object(smoke_control, "inspect_virtlogd", return_value=LOGGER))
@@ -161,11 +169,97 @@ class SmokeControlTests(unittest.TestCase):
         self.control.restore(self.other)
         self.assertTrue(self.journal.acknowledged(OTHER_RUN, Mutation.RESTORE))
         old_reads = list(self.provider.read_calls)
-        with self.assertRaisesRegex(ContainmentRejected, "same run|same-run"):
+        with self.assertRaisesRegex(RecoveryRequired, "host boot"):
             self.reopen().prepare_start(self.budget)
         self.assertEqual(self.provider.read_calls, old_reads)
         self.assertEqual(self.provider.writes, [(Mutation.RESTORE, OTHER_RUN)])
         self.assertIsNone(self.journal.identity(RUN))
+
+    def test_restore_rechecks_boot_before_recording_its_first_mutation(self):
+        self.host_boot.side_effect = (HOST_BOOT, OTHER_BOOT)
+        with self.assertRaisesRegex(RecoveryRequired, "host boot"):
+            self.control.restore(self.budget)
+        self.journal.require_host_boot(RUN, HOST_BOOT)
+        self.assertIsNone(self.journal.pending())
+        self.assertEqual(self.journal.acknowledged_operations(RUN), ())
+        self.assertEqual(self.provider.writes, [])
+
+    def test_restore_refuses_when_the_host_boot_cannot_be_observed(self):
+        self.host_boot.side_effect = OSError("proc mount unavailable")
+        with self.assertRaisesRegex(RecoveryRequired, "host boot identity is unavailable"):
+            self.control.restore(self.budget)
+        with self.assertRaisesRegex(RecoveryRequired, "host boot"):
+            self.journal.require_host_boot(RUN, HOST_BOOT)
+        self.assertEqual(self.provider.read_calls, [])
+        self.assertEqual(self.provider.writes, [])
+
+    def test_cleanup_of_untouched_run_checks_idle_and_current_snapshot_without_mutating(self):
+        self.journal.bind_host_boot(OTHER_RUN, OTHER_BOOT)
+        self.host_boot.side_effect = AssertionError("untouched recovery should not read a boot identity")
+        for budget in (self.budget, self.other):
+            with self.subTest(run_id=budget.run_id):
+                self.reopen().stop(budget)
+                self.reopen().reset(budget)
+                self.assertEqual(self.journal.acknowledged_operations(budget.run_id), ())
+        self.assertEqual(self.provider.writes, [])
+        self.journal.require_host_boot(OTHER_RUN, OTHER_BOOT)
+        with self.assertRaisesRegex(RecoveryRequired, "host boot"):
+            self.journal.require_host_boot(RUN, HOST_BOOT)
+
+        run = self.provider.run
+
+        def noncurrent_snapshot(argv, limit, budget):
+            return b"other-snapshot" if argv == CURRENT else run(argv, limit, budget)
+
+        with patch.object(self.provider, "run", side_effect=noncurrent_snapshot):
+            with self.assertRaisesRegex(RecoveryRequired, "verified idle baseline"):
+                self.reopen().reset(self.budget)
+        self.assertEqual(self.provider.writes, [])
+
+    def test_legacy_provider_activity_cannot_acquire_the_current_boot_on_recovery(self):
+        self.journal.acknowledge(self.journal.begin(RUN, Mutation.RESTORE))
+        reopened = self.reopen()
+        for cleanup in (reopened.stop, reopened.reset):
+            with self.assertRaisesRegex(RecoveryRequired, "host boot"):
+                cleanup(self.budget)
+        with self.assertRaisesRegex(RecoveryRequired, "fresh run"):
+            reopened.restore(self.budget)
+        with self.assertRaisesRegex(RecoveryRequired, "host boot"):
+            self.journal.require_host_boot(RUN, HOST_BOOT)
+        self.assertEqual(self.journal.acknowledged_operations(RUN), (Mutation.RESTORE,))
+        self.assertEqual(self.provider.read_calls, [])
+        self.assertEqual(self.provider.writes, [])
+
+    def test_publication_retry_after_verified_cleanup_does_not_require_original_host_boot(self):
+        world = load_world(WORLD)
+        spec = smoke_run_spec(world)
+        root = self.path.parent / "evidence"
+        root.mkdir()
+        evidence = SmokeEvidenceStore(root)
+        journal = self.path.parent / "controller.sqlite3"
+        active = Controller(journal, self.lab.lab_id, SmokeBackend(self.control, evidence, world),
+                            lab_binding_sha256=self.lab.sha256, publisher=evidence)
+        with (patch.object(self.control, "wait_for_shutdown", side_effect=RunCancelled("test cancellation")),
+              patch.object(evidence, "publish_terminal", side_effect=OSError("test publication failure"))):
+            pending = active.run(spec)
+        self.assertEqual((pending.outcome, pending.cleanup), (Outcome.CANCELLED, CleanupStatus.VERIFIED))
+        self.assertTrue(pending.publication_pending)
+        self.journal.require_host_boot(pending.run_id, HOST_BOOT)
+        old_reads, old_writes = self.provider.read_calls.copy(), self.provider.writes.copy()
+
+        self.host_boot.reset_mock()
+        self.host_boot.return_value = OTHER_BOOT
+        restarted = Controller(journal, self.lab.lab_id, SmokeBackend(self.reopen(), evidence, world),
+                               lab_binding_sha256=self.lab.sha256, publisher=evidence)
+        record = restarted.recover(expected_spec=spec)
+        self.assertIsNotNone(record)
+        self.assertEqual((record.run_id, record.outcome, record.cleanup), (pending.run_id, Outcome.CANCELLED, CleanupStatus.VERIFIED))
+        self.assertFalse(record.recovery_required)
+        bundle = EvidenceBundle.open(root, pending.run_id)
+        bundle.verify()
+        self.host_boot.assert_not_called()
+        self.assertEqual(self.provider.read_calls, old_reads)
+        self.assertEqual(self.provider.writes, old_writes)
 
     def test_lost_start_reply_leaves_effect_and_blocks_stop_and_reset_after_reopen(self):
         self.control.restore(self.budget)
@@ -197,7 +291,7 @@ class SmokeControlTests(unittest.TestCase):
     def test_resume_refuses_a_different_run_even_with_a_positive_paused_receipt(self):
         facts = self.prepare_paused()
         old_reads = list(self.provider.read_calls)
-        with self.assertRaisesRegex(ContainmentRejected, "fresh same-run"):
+        with self.assertRaisesRegex(RecoveryRequired, "host boot"):
             self.control.resume(self.other, facts)
         self.assertEqual(self.provider.read_calls, old_reads)
         self.assertFalse(self.journal.acknowledged(OTHER_RUN, Mutation.RESUME))
@@ -205,7 +299,7 @@ class SmokeControlTests(unittest.TestCase):
     def test_stop_refuses_unowned_run_and_changed_pinned_qemu_generation(self):
         self.prepare_paused()
         old_writes = list(self.provider.writes)
-        with self.assertRaisesRegex(RecoveryRequired, "same-run|acknowledged"):
+        with self.assertRaisesRegex(RecoveryRequired, "verified idle baseline"):
             self.reopen().stop(self.other)
         self.provider.qemu = replace(QEMU, start_ticks=QEMU.start_ticks + 1)
         with self.assertRaisesRegex(RecoveryRequired, "generation"):

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Durable ownership and mutation records for one dedicated Blackout lab."""
+"""Durable ownership and mutation records for one dedicated direct-boot lab."""
 
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS enrollments (
         (definition_sha256 IS NOT NULL AND active_id IS NOT NULL AND pid IS NOT NULL AND start_ticks IS NOT NULL)
     )
 );
+-- Keep the original table name for host boot bindings shared by direct-boot roles.
 CREATE TABLE IF NOT EXISTS simulator_host_boots (
     run_id TEXT PRIMARY KEY,
     boot_id TEXT NOT NULL
@@ -155,7 +156,7 @@ def _host_boot_id(boot_id: str) -> str:
         else:
             if parsed.int and str(parsed) == boot_id:
                 return boot_id
-    raise ValueError("Simulator host boot ID must be a canonical nonzero UUID")
+    raise ValueError("Host boot ID must be a canonical nonzero UUID")
 
 
 def _acknowledged_operations(db: sqlite3.Connection, run_id: str) -> tuple[Mutation, ...]:
@@ -301,21 +302,21 @@ class SmokeJournal:
             return _acknowledged_operations(db, _run(run_id))
 
     def bind_host_boot(self, run_id: str, boot_id: str) -> None:
-        """Bind one simulator run to its original host boot."""
+        """Persist the observed original host boot for an enrolled run."""
         run, boot = _run(run_id), _host_boot_id(boot_id)
         with self._database() as db:
             db.execute("INSERT OR IGNORE INTO simulator_host_boots VALUES (?, ?)", (run, boot))
             row = db.execute("SELECT boot_id FROM simulator_host_boots WHERE run_id = ?", (run,)).fetchone()
             if row is None or row["boot_id"] != boot:
-                raise RecoveryRequired("The simulator run is bound to a different host boot")
+                raise RecoveryRequired("The run is already bound to a different host boot")
 
     def require_host_boot(self, run_id: str, boot_id: str) -> None:
-        """Require the current host boot to match the durable simulator run."""
+        """Require an existing run binding to the observed current host boot."""
         run, boot = _run(run_id), _host_boot_id(boot_id)
         with self._database() as db:
             row = db.execute("SELECT boot_id FROM simulator_host_boots WHERE run_id = ?", (run,)).fetchone()
             if row is None or row["boot_id"] != boot:
-                raise RecoveryRequired("The simulator run lacks a binding to this host boot")
+                raise RecoveryRequired("The run lacks a binding to this host boot")
 
     def record_simulator_ready(
         self, run_id: str, *, boot_enrollment_sha256: str, world_sha256: str, prefix: bytes, offset: int, length: int,
