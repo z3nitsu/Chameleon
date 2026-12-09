@@ -139,7 +139,7 @@ def _json_option(value: str) -> dict[str, object]:
     return document
 
 
-def _check_serial(options: dict[str, list[str]]) -> tuple[int, int]:
+def _check_serial(options: dict[str, list[str]], *, connected_monitor_fd: int | None = None) -> tuple[int, int]:
     sources = options.get("-add-fd", [])
     if len(sources) != 1:
         raise QemuRuntimeError("QEMU requires a single labelled serial descriptor set.")
@@ -159,13 +159,21 @@ def _check_serial(options: dict[str, list[str]]) -> tuple[int, int]:
             serial_seen = True
         elif backend == "socket" and not monitor_seen:
             monitor_fd = _integer(props.pop("fd", ""), minimum=3)
-            if monitor_fd == fd or props != {"id": "charmonitor", "server": "on", "wait": "off"}:
-                raise QemuRuntimeError("QEMU has an unsupported libvirt monitor descriptor.")
+            if connected_monitor_fd is None:
+                expected = {"id": "charmonitor", "server": "on", "wait": "off"}
+            else:
+                expected = {"id": "charmonitor", "server": "off"}
+                if monitor_fd != connected_monitor_fd:
+                    raise QemuRuntimeError("QEMU monitor differs from the enrolled connected descriptor.")
+            if monitor_fd == fd or props != expected:
+                raise QemuRuntimeError("QEMU has an unsupported monitor descriptor.")
             monitor_seen = True
         else:
             raise QemuRuntimeError("QEMU has a duplicate or unsupported character backend.")
     if not serial_seen:
         raise QemuRuntimeError("QEMU is missing the bound output-only serial backend.")
+    if connected_monitor_fd is not None and not monitor_seen:
+        raise QemuRuntimeError("QEMU is missing the enrolled connected monitor descriptor.")
     monitor = options.get("-mon", [])
     monitor_props = _properties(monitor[0].split(",")) if monitor else {}
     if monitor_props != ({"chardev": "charmonitor", "id": "monitor", "mode": "control"} if monitor_seen else {}):
@@ -259,7 +267,7 @@ def _check_launch_options(options: dict[str, list[str]], domain_name: str) -> No
 
 def _check_argv(
     raw: bytes, binding: LabBinding, domain_name: str, active_id: int,
-    kernel_path: str, initrd_path: str, kernel_cmdline: str,
+    kernel_path: str, initrd_path: str, kernel_cmdline: str, *, connected_monitor_fd: int | None = None,
 ) -> tuple[int, int]:
     flags, options = _argv_options(raw)
     if (
@@ -271,7 +279,7 @@ def _check_argv(
     expected = {"-uuid": binding.domain_uuid, "-kernel": kernel_path, "-initrd": initrd_path, "-append": kernel_cmdline}
     if any(options.get(option) != [value] for option, value in expected.items()):
         raise QemuRuntimeError("QEMU arguments do not match the bound UUID and direct boot artifacts.")
-    serial = _check_serial(options)
+    serial = _check_serial(options, connected_monitor_fd=connected_monitor_fd)
     _check_devices(options, binding, domain_name, active_id)
     _check_launch_options(options, domain_name)
     return serial

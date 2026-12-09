@@ -42,6 +42,7 @@ class QemuStreamLaunchFacts:
     backend_fd: int
     guest_mac: bytes
     pci_slot: int
+    monitor_fd: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,12 +58,14 @@ class QemuStreamLaunchProfile:
     expected_mac: bytes
     expected_backend_fd: int
     pci_slot: int
+    expected_monitor_fd: int | None = None
 
     def inspect(self, argv: bytes) -> QemuStreamLaunchFacts:
         return inspect_qemu_stream_launch(
             argv=argv, binding=self.binding, domain_name=self.domain_name, active_id=self.active_id,
             kernel_path=self.kernel_path, initrd_path=self.initrd_path, kernel_cmdline=self.kernel_cmdline,
             expected_mac=self.expected_mac, expected_backend_fd=self.expected_backend_fd, pci_slot=self.pci_slot,
+            expected_monitor_fd=self.expected_monitor_fd,
         )
 
 
@@ -153,11 +156,14 @@ def _project_baseline(
 def inspect_qemu_stream_launch(
     *, argv: bytes, binding: LabBinding, domain_name: str, active_id: int, kernel_path: str,
     initrd_path: str, kernel_cmdline: str, expected_mac: bytes, expected_backend_fd: int, pci_slot: int,
+    expected_monitor_fd: int | None = None,
 ) -> QemuStreamLaunchFacts:
     """Inspect bounded saved argv against one enrolled Q35 stream launch.
 
     The caller must independently establish the exact live process generation,
     paused state, device graph, descriptor ownership, and private Unix peer.
+    An enrolled connected monitor uses its own inherited descriptor in client
+    mode. Only that mode produces a monitor slot for reciprocal peer checks.
     """
     if (
         type(binding) is not LabBinding or type(domain_name) is not str or not _IDENTIFIER.fullmatch(domain_name)
@@ -176,12 +182,17 @@ def inspect_qemu_stream_launch(
     if (
         not valid_unicast_mac(expected_mac) or type(expected_backend_fd) is not int
         or not 3 <= expected_backend_fd <= _MAX_NUMBER or type(pci_slot) is not int or not 1 <= pci_slot <= 30
+        or (expected_monitor_fd is not None and
+            (type(expected_monitor_fd) is not int or not 3 <= expected_monitor_fd <= _MAX_NUMBER))
     ):
         raise QemuStreamLaunchError("QEMU stream launch requires the enrolled MAC, descriptor and root PCI slot.")
 
     try:
         projected, monitor_fd = _project_baseline(argv, expected_mac, expected_backend_fd, pci_slot)
-        _, serial_fd = _check_argv(projected, binding, domain_name, active_id, kernel_path, initrd_path, kernel_cmdline)
+        _, serial_fd = _check_argv(
+            projected, binding, domain_name, active_id, kernel_path, initrd_path, kernel_cmdline,
+            connected_monitor_fd=expected_monitor_fd,
+        )
     except QemuStreamLaunchError:
         raise
     except QemuRuntimeError as exc:
@@ -190,4 +201,5 @@ def inspect_qemu_stream_launch(
         raise QemuStreamLaunchError("QEMU stream backend shares the serial or provider monitor descriptor.")
     return QemuStreamLaunchFacts(
         binding.domain_uuid, active_id, sha256(argv).hexdigest(), expected_backend_fd, expected_mac, pci_slot,
+        expected_monitor_fd,
     )

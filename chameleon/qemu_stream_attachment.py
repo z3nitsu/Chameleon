@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Bind a held broker stream to one reviewed live QEMU backend slot."""
+"""Bind held Unix streams to reviewed live QEMU socket slots."""
 
 from __future__ import annotations
 
@@ -41,6 +41,15 @@ class QemuStreamAttachment:
     start_ticks: int
     argv_sha256: str
     backend_fd: int
+    pair: UnixStreamPair
+
+
+@dataclass(frozen=True, slots=True)
+class QemuMonitorAttachment:
+    pid: int
+    start_ticks: int
+    argv_sha256: str
+    monitor_fd: int
     pair: UnixStreamPair
 
 
@@ -102,11 +111,43 @@ def inspect_pinned_qemu_stream(
     state. The operator lease excludes competing mount, process, module and
     endpoint changes. Existing pidfd/KCMP permission must suffice.
     """
+    digest, slot, pair = _inspect_pinned_qemu_socket(
+        broker=broker, process_dir=process_dir, profile=profile, pid=pid, start_ticks=start_ticks,
+        executable=executable, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
+        expected_monitor_fd=None,
+    )
+    return QemuStreamAttachment(pid, start_ticks, digest, slot, pair)
+
+
+def inspect_pinned_qemu_monitor(
+    *, monitor: socket.socket, process_dir: int, profile: QemuStreamLaunchProfile, pid: int, start_ticks: int,
+    executable: QemuExecutableFacts, namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool,
+) -> QemuMonitorAttachment:
+    """Observe the enrolled monitor's private peer under the provider lease."""
+    if type(profile) is not QemuStreamLaunchProfile:
+        raise QemuStreamAttachmentError("QEMU monitor attribution requires an explicitly enrolled monitor slot")
+    expected_slot = profile.expected_monitor_fd
+    if type(expected_slot) is not int or not 3 <= expected_slot <= _MAX_NUMBER or expected_slot == profile.expected_backend_fd:
+        raise QemuStreamAttachmentError("QEMU monitor attribution requires an explicitly enrolled monitor slot")
+    digest, slot, pair = _inspect_pinned_qemu_socket(
+        broker=monitor, process_dir=process_dir, profile=profile, pid=pid, start_ticks=start_ticks,
+        executable=executable, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
+        expected_monitor_fd=expected_slot,
+    )
+    return QemuMonitorAttachment(pid, start_ticks, digest, slot, pair)
+
+
+def _inspect_pinned_qemu_socket(
+    *, broker: socket.socket, process_dir: int, profile: QemuStreamLaunchProfile, pid: int, start_ticks: int,
+    executable: QemuExecutableFacts, namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool,
+    expected_monitor_fd: int | None,
+) -> tuple[str, int, UnixStreamPair]:
+    purpose = "stream" if expected_monitor_fd is None else "monitor"
     if (
         operator_authorized is not True or not _native_abi() or not hasattr(os, "pidfd_open")
         or sys.implementation.name != "cpython" or not hasattr(socket, "SOCK_NONBLOCK")
     ):
-        raise QemuStreamAttachmentError("QEMU stream attribution requires authorized native Linux x86-64 CPython")
+        raise QemuStreamAttachmentError(f"QEMU {purpose} attribution requires authorized native Linux x86-64 CPython")
     if (
         not isinstance(broker, _Socket) or broker.family != socket.AF_UNIX or broker.fileno() < 0
         or type(namespace) is not PinnedNetworkNamespace
@@ -116,9 +157,10 @@ def inspect_pinned_qemu_stream(
         or type(profile) is not QemuStreamLaunchProfile
         or type(executable) is not QemuExecutableFacts
     ):
-        raise QemuStreamAttachmentError("QEMU stream attribution requires a bound launch, process, namespace and broker")
+        endpoint = "broker" if expected_monitor_fd is None else "monitor socket"
+        raise QemuStreamAttachmentError(f"QEMU {purpose} attribution requires a bound launch, process, namespace and {endpoint}")
     if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf:
-        raise QemuStreamAttachmentError("QEMU stream attribution requires a finite stage deadline")
+        raise QemuStreamAttachmentError(f"QEMU {purpose} attribution requires a finite stage deadline")
 
     budget.check()
     try:
@@ -131,6 +173,10 @@ def inspect_pinned_qemu_stream(
             _require_process_anchor(proc, pid, process, process_dir)
             launch = profile.inspect(_read_generation_argv(process, pid, start_ticks))
             slot = launch.backend_fd
+            if expected_monitor_fd is not None:
+                if launch.monitor_fd != expected_monitor_fd or launch.backend_fd == expected_monitor_fd:
+                    raise QemuStreamAttachmentError("The live QEMU argv differs from the enrolled monitor slot")
+                slot = expected_monitor_fd
             _recheck_qemu_executable(process, executable, budget)
             descriptors = _open_directory(stack, "fd", parent=process)
 
@@ -145,6 +191,11 @@ def inspect_pinned_qemu_stream(
                 raise QemuStreamAttachmentError("The enrolled QEMU process could not be held live by pidfd")
             _require_process_anchor(proc, pid, process, process_dir)
             inode = _socket_inode(descriptors, slot)
+            backend_inode = None
+            if expected_monitor_fd is not None:
+                backend_inode = _socket_inode(descriptors, launch.backend_fd)
+                if backend_inode == inode:
+                    raise QemuStreamAttachmentError("The QEMU monitor shares the enrolled Ethernet backend socket")
             budget.check()
             duplicate = syscall(_SYS_PIDFD_GETFD, ctypes.c_int(pidfd), ctypes.c_int(slot), ctypes.c_uint(0))
             if duplicate < 0:
@@ -156,19 +207,20 @@ def inspect_pinned_qemu_stream(
                 raise QemuStreamAttachmentError("The verified Unix pair differs from the enrolled QEMU socket")
 
             if sha256(_read_generation_argv(process, pid, start_ticks)).hexdigest() != launch.argv_sha256:
-                raise QemuStreamAttachmentError("The live QEMU argv changed during stream observation")
+                raise QemuStreamAttachmentError(f"The live QEMU argv changed during {purpose} observation")
             _recheck_qemu_executable(process, executable, budget)
             _require_process_anchor(proc, pid, process, process_dir)
             if (
                 _identity(os.stat("fd", dir_fd=process, follow_symlinks=False)) != _identity(os.fstat(descriptors))
                 or _socket_inode(descriptors, slot) != inode
+                or (backend_inode is not None and _socket_inode(descriptors, launch.backend_fd) != backend_inode)
             ):
                 raise QemuStreamAttachmentError("The enrolled QEMU socket slot changed during observation")
             _require_same_file(syscall, watcher, pid=pid, slot=slot, duplicate=duplicate)
             namespace.recheck()
             budget.check()
-            return QemuStreamAttachment(pid, start_ticks, launch.argv_sha256, slot, pair)
+            return launch.argv_sha256, slot, pair
     except (QemuStreamAttachmentError, TimeoutError):
         raise
     except (AttributeError, OSError, LinkTopologyError, PreflightError) as exc:
-        raise QemuStreamAttachmentError("The pinned QEMU stream attachment could not be verified") from exc
+        raise QemuStreamAttachmentError(f"The pinned QEMU {purpose} attachment could not be verified") from exc

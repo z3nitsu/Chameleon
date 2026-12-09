@@ -1,0 +1,301 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Bounded QMP on one already verified and exclusively held connected stream."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from enum import StrEnum
+import json
+from math import ceil, inf
+import select
+import socket
+from threading import Event, Lock
+from time import monotonic
+
+from .config import ConfigurationError, decode_json_object
+from .controller import Budget, RunCancelled
+
+
+_MAX_RECORD_BYTES = 16 * 1024
+_MAX_EVENTS_PER_COMMAND = 64
+_MAX_INTEGER = 2**63 - 1
+_MAX_BUDGET_SECONDS = 3600
+_POLL = getattr(select, "poll", None)
+_CANCELLATION_INTERVAL = 0.05
+_RUN_STATES = frozenset((
+    "debug", "inmigrate", "internal-error", "io-error", "paused", "postmigrate", "prelaunch", "finish-migrate",
+    "restore-vm", "running", "save-vm", "shutdown", "suspended", "watchdog", "guest-panicked", "colo",
+))
+
+
+class QmpMonitorError(OSError):
+    """The enrolled QMP stream could not verify a protocol operation."""
+
+
+@dataclass(frozen=True, slots=True)
+class QmpStatus:
+    running: bool
+    status: str
+
+
+class _Command(StrEnum):
+    CAPABILITIES = "qmp_capabilities"
+    QUERY_STATUS = "query-status"
+    CONTINUE = "cont"
+    QUIT = "quit"
+
+
+def _check_budget(budget: Budget) -> None:
+    if (
+        type(budget) is not Budget or type(budget.deadline) not in (int, float)
+        or not -inf < budget.deadline <= monotonic() + _MAX_BUDGET_SECONDS
+        or (budget.cancellation is not None and type(budget.cancellation) is not Event)
+    ):
+        raise QmpMonitorError("QMP requires a bounded monotonic budget")
+
+
+def _wait_ready(channel: socket.socket, budget: Budget, *, writing: bool) -> None:
+    poll = None if _POLL is None else _POLL()
+    if poll is not None:
+        poll.register(channel, select.POLLOUT if writing else select.POLLIN)
+    while True:
+        budget.check()
+        remaining = budget.deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("QMP stage deadline elapsed")
+        interval = min(remaining, _CANCELLATION_INTERVAL)
+        if poll is None:
+            readers, writers = ((), (channel,)) if writing else ((channel,), ())
+            readable, writable, _ = select.select(readers, writers, (), interval)
+            ready = bool(readable or writable)
+        else:
+            ready_events = poll.poll(ceil(interval * 1000))
+            if any(flags & select.POLLNVAL for _, flags in ready_events):
+                raise QmpMonitorError("QMP socket readiness could not be verified")
+            ready = bool(ready_events)
+        if ready:
+            budget.check()
+            return
+
+
+def _check_greeting(message: dict[str, object], expected_version: tuple[int, int, int]) -> None:
+    qmp = message.get("QMP")
+    if message.keys() != {"QMP"} or type(qmp) is not dict or qmp.keys() != {"version", "capabilities"}:
+        raise QmpMonitorError("QMP greeting does not match the reviewed envelope")
+    if qmp["capabilities"] not in ([], ["oob"]):
+        raise QmpMonitorError("QMP greeting advertises an unsupported capability")
+    version = qmp["version"]
+    if type(version) is not dict or version.keys() != {"qemu", "package"} or type(version["package"]) is not str:
+        raise QmpMonitorError("QMP greeting contains invalid version metadata")
+    qemu = version["qemu"]
+    fields = ("major", "minor", "micro")
+    if (
+        type(qemu) is not dict or qemu.keys() != set(fields)
+        or any(type(qemu[field]) is not int for field in fields)
+        or tuple(qemu[field] for field in fields) != expected_version
+    ):
+        raise QmpMonitorError("QMP greeting version differs from the enrolled version")
+
+
+def _check_event(message: dict[str, object]) -> None:
+    name, timestamp = message["event"], message.get("timestamp")
+    if (
+        message.keys() - {"event", "timestamp", "data"}
+        or type(name) is not str or not 1 <= len(name) <= 128 or not name.isascii() or not name.isprintable()
+        or ("data" in message and type(message["data"]) is not dict)
+        or type(timestamp) is not dict or timestamp.keys() != {"seconds", "microseconds"}
+    ):
+        raise QmpMonitorError("QMP asynchronous event has an invalid envelope")
+    seconds, microseconds = timestamp["seconds"], timestamp["microseconds"]
+    if type(seconds) is not int or type(microseconds) is not int or not (
+        (seconds, microseconds) == (-1, -1) or (0 <= seconds <= _MAX_INTEGER and 0 <= microseconds <= 999_999)
+    ):
+        raise QmpMonitorError("QMP asynchronous event has an invalid timestamp")
+
+
+class _QmpMonitor:
+    def __init__(self, channel: socket.socket) -> None:
+        self._channel = channel
+        self._open = True
+        self._lock = Lock()
+        self._received = bytearray()
+        self._request_id = 0
+
+    def _close(self) -> None:
+        if self._open:
+            self._open = False
+            self._received.clear()
+            try:
+                self._channel.close()
+            except OSError:
+                pass  # Do not replace a verified reply or the original stream failure.
+
+    @contextmanager
+    def _operation(self, budget: Budget) -> Iterator[None]:
+        if not self._lock.acquire(blocking=False):
+            raise QmpMonitorError("A QMP operation is already active on the owned stream")
+        try:
+            if not self._open:
+                raise QmpMonitorError("The QMP monitor stream is closed")
+            _check_budget(budget)
+            budget.check()
+            yield
+        except (QmpMonitorError, TimeoutError, RunCancelled):
+            self._close()
+            raise
+        except (OSError, OverflowError, ValueError) as exc:
+            self._close()
+            raise QmpMonitorError("QMP stream operation failed") from exc
+        except BaseException:
+            self._close()
+            raise
+        finally:
+            self._lock.release()
+
+    def _buffered_record(self) -> dict[str, object] | None:
+        newline = self._received.find(b"\n")
+        if newline < 0:
+            if len(self._received) == _MAX_RECORD_BYTES:
+                raise QmpMonitorError("QMP record exceeds its byte limit")
+            return None
+        if newline == 0 or self._received[newline - 1] != 13:
+            raise QmpMonitorError("QMP record is missing its CRLF delimiter")
+        body = bytes(self._received[:newline - 1])
+        del self._received[:newline + 1]
+        if not body.isascii() or b"\r" in body:
+            raise QmpMonitorError("QMP record is outside the reviewed ASCII framing")
+        try:
+            return decode_json_object(body)
+        except ConfigurationError:
+            raise QmpMonitorError("QMP record is not a strict JSON object") from None
+
+    def _read(self, budget: Budget) -> dict[str, object]:
+        while (record := self._buffered_record()) is None:
+            _wait_ready(self._channel, budget, writing=False)
+            try:
+                chunk = self._channel.recv(min(4096, _MAX_RECORD_BYTES - len(self._received)))
+            except BlockingIOError:
+                continue
+            if not chunk:
+                raise QmpMonitorError("QMP stream ended before a complete reply")
+            self._received.extend(chunk)
+        return record
+
+    def _write(self, data: bytes, budget: Budget) -> None:
+        remaining = memoryview(data)
+        while remaining:
+            _wait_ready(self._channel, budget, writing=True)
+            try:
+                sent = self._channel.send(remaining)
+            except BlockingIOError:
+                continue
+            if sent == 0:
+                raise QmpMonitorError("QMP stream ended during a command write")
+            remaining = remaining[sent:]
+
+    def _command(self, command: _Command, budget: Budget) -> dict[str, object]:
+        if type(command) is not _Command or self._request_id == _MAX_INTEGER:
+            raise QmpMonitorError("QMP command or request sequence is outside the reviewed profile")
+        events = 0
+        # Only events may be buffered before the next request is sent.
+        while (buffered := self._buffered_record()) is not None:
+            if "event" not in buffered:
+                raise QmpMonitorError("QMP sent a response without an outstanding request")
+            events = self._count_event(buffered, events)
+
+        self._request_id += 1
+        request = {"execute": command.value, "id": self._request_id}
+        self._write(json.dumps(request, separators=(",", ":")).encode("ascii") + b"\r\n", budget)
+        while True:
+            reply = self._read(budget)
+            if "event" in reply:
+                events = self._count_event(reply, events)
+                continue
+            if type(reply.get("id")) is not int or reply["id"] != self._request_id:
+                raise QmpMonitorError("QMP reply does not match the outstanding request")
+            if reply.keys() == {"error", "id"}:
+                raise QmpMonitorError("QMP rejected the requested operation")
+            if reply.keys() != {"return", "id"} or type(reply["return"]) is not dict:
+                raise QmpMonitorError("QMP reply does not contain a valid success object")
+            # Keep a fully parsed matching ACK even if cancellation arrives now.
+            return reply["return"]
+
+    @staticmethod
+    def _count_event(message: dict[str, object], events: int) -> int:
+        if events == _MAX_EVENTS_PER_COMMAND:
+            raise QmpMonitorError("QMP command exceeds its asynchronous event limit")
+        _check_event(message)
+        return events + 1
+
+    def _expect_empty_ack(self, command: _Command, budget: Budget) -> None:
+        if self._command(command, budget):
+            raise QmpMonitorError("QMP command did not return its empty acknowledgement")
+
+    def _handshake(self, expected_version: tuple[int, int, int], budget: Budget) -> None:
+        with self._operation(budget):
+            self._channel.setblocking(False)
+            _check_greeting(self._read(budget), expected_version)
+            self._expect_empty_ack(_Command.CAPABILITIES, budget)
+
+    def _status(self, budget: Budget) -> QmpStatus:
+        status = self._command(_Command.QUERY_STATUS, budget)
+        if status.keys() != {"running", "status"}:
+            raise QmpMonitorError("QMP query-status does not match the reviewed schema")
+        running, name = status["running"], status["status"]
+        if type(running) is not bool or type(name) is not str or name not in _RUN_STATES or running != (name == "running"):
+            raise QmpMonitorError("QMP query-status contains an invalid run state")
+        return QmpStatus(running, name)
+
+    def query_status(self, budget: Budget) -> QmpStatus:
+        """Return the monitor's reported run state."""
+        with self._operation(budget):
+            return self._status(budget)
+
+    def resume_paused(self, budget: Budget) -> None:
+        """Require a fresh paused observation before sending one continue request."""
+        with self._operation(budget):
+            status = self._status(budget)
+            if status.running or status.status not in ("paused", "prelaunch"):
+                raise QmpMonitorError("QMP did not report a resumable paused state")
+            self._expect_empty_ack(_Command.CONTINUE, budget)
+
+    def request_quit(self, budget: Budget) -> None:
+        """Request process termination and require an ACK separate from exit proof."""
+        with self._operation(budget):
+            self._expect_empty_ack(_Command.QUIT, budget)
+            self._close()
+
+
+@contextmanager
+def open_qmp_monitor(
+    channel: socket.socket, *, expected_version: tuple[int, int, int], budget: Budget, operator_authorized: bool,
+) -> Iterator[_QmpMonitor]:
+    """Own and close a connected stream after independent provider verification.
+
+    The caller verifies peer identity, containment, and exclusive control before
+    adoption. QMP version and run state describe protocol observations only.
+    """
+    if operator_authorized is not True:
+        raise QmpMonitorError("QMP monitor access requires operator authorization")
+    _check_budget(budget)
+    if (
+        type(expected_version) is not tuple or len(expected_version) != 3
+        or any(type(field) is not int or not 0 <= field <= _MAX_INTEGER for field in expected_version)
+    ):
+        raise QmpMonitorError("QMP requires an exact three-part enrolled version")
+    if not isinstance(channel, socket.socket):
+        raise QmpMonitorError("QMP requires an already connected stream socket")
+    try:
+        stream = channel.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) == socket.SOCK_STREAM
+        channel.getpeername()
+    except OSError as exc:
+        raise QmpMonitorError("QMP requires an already connected stream socket") from exc
+    if not stream:
+        raise QmpMonitorError("QMP requires an already connected stream socket")
+
+    monitor = _QmpMonitor(channel)
+    try:
+        monitor._handshake(expected_version, budget)
+        yield monitor
+    finally:
+        monitor._close()

@@ -12,6 +12,7 @@ from test_qemu_runtime import BINDING, CMDLINE, DOMAIN, INITRD, KERNEL, UUID, ar
 
 
 BACKEND_FD = 34
+MONITOR_FD = 30
 PCI_SLOT = 5
 GUEST_MAC = bytes.fromhex("525400123456")
 ACTIVE_ID = 2
@@ -64,6 +65,40 @@ class QemuStreamLaunchTests(unittest.TestCase):
         self.assertEqual((result.domain_uuid, result.active_id, result.argv_sha256),
                          (UUID, ACTIVE_ID, sha256(raw).hexdigest()))
         self.assertEqual((result.backend_fd, result.guest_mac, result.pci_slot), (BACKEND_FD, GUEST_MAC, PCI_SLOT))
+        self.assertIsNone(result.monitor_fd)
+
+    def test_requires_explicit_enrolled_connected_monitor_and_preserves_distinct_slots(self):
+        server = "socket,id=charmonitor,fd=30,server=on,wait=off"
+        index = CMDLINE.index(server)
+        raw = stream_argv(baseline=(*CMDLINE[:index], "socket,id=charmonitor,fd=30,server=off", *CMDLINE[index + 1:]))
+        observed = self.inspect(raw, expected_monitor_fd=MONITOR_FD)
+        self.assertEqual((observed.monitor_fd, observed.backend_fd), (MONITOR_FD, BACKEND_FD))
+        self.assertEqual(observed.argv_sha256, sha256(raw).hexdigest())
+        for command, descriptor in ((raw, None), (stream_argv(), MONITOR_FD), (raw, 31), (raw, True)):
+            with self.subTest(descriptor=descriptor), self.assertRaises(QemuStreamLaunchError):
+                self.inspect(command, expected_monitor_fd=descriptor)
+
+    def test_refuses_connected_monitor_over_other_backends_or_fd_aliases(self):
+        server = "socket,id=charmonitor,fd=30,server=on,wait=off"
+        index = CMDLINE.index(server)
+        cases = (
+            ("socket,id=charmonitor,path=/private/monitor.sock,server=off", MONITOR_FD),
+            ("socket,id=charmonitor,host=127.0.0.1,port=4001,server=off", MONITOR_FD),
+            ("socket,id=charmonitor,fd=30,server=off,wait=off", MONITOR_FD),
+            ("socket,id=charmonitor,fd=30,server=off,reconnect-ms=1", MONITOR_FD),
+            ("socket,id=charmonitor,fd=33,server=off", 33),
+            ("socket,id=charmonitor,fd=34,server=off", BACKEND_FD),
+        )
+        for option, descriptor in cases:
+            raw = stream_argv(baseline=(*CMDLINE[:index], option, *CMDLINE[index + 1:]))
+            with self.subTest(option=option), self.assertRaises(QemuStreamLaunchError):
+                self.inspect(raw, expected_monitor_fd=descriptor)
+        mon_index = CMDLINE.index("-mon")
+        without_monitor = tuple(value for position, value in enumerate(CMDLINE)
+                                if position not in (index - 1, index, mon_index, mon_index + 1))
+        self.assertIsNone(self.inspect(stream_argv(baseline=without_monitor)).monitor_fd)
+        with self.assertRaises(QemuStreamLaunchError):
+            self.inspect(stream_argv(baseline=without_monitor), expected_monitor_fd=MONITOR_FD)
 
     def test_refuses_address_backend_alias_reconnect_and_noncanonical_descriptor(self):
         cases = (
