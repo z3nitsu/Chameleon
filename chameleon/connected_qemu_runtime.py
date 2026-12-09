@@ -331,7 +331,7 @@ def _inspect_connected_qemu_runtime(
             if tap_scope is not None:
                 tap_scope.pinned.recheck()
                 tap_scope.budget.check()
-    except ConnectedQemuRuntimeError:
+    except (ConnectedQemuRuntimeError, TimeoutError):
         raise
     except PreflightError as exc:
         raise ConnectedQemuRuntimeError(str(exc)) from exc

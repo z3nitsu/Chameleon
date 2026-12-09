@@ -232,6 +232,19 @@ class QemuTapDescriptorTests(unittest.TestCase):
         self.assertEqual(self.syscall_arguments(), [(438, PIDFD, TARGET_FD, 0)])
         self.assertEqual(self.close.call_args_list, [call(LOCAL_TAP_FD), call(PIDFD)])
 
+    def test_deadline_after_tap_inspection_closes_both_references(self):
+        now = Mock(return_value=10.0)
+
+        def expire(_pinned, _fd, _index, **_options):
+            now.return_value = 12.0
+            return FACTS
+
+        self.inspect_tap.side_effect = expire
+        with patch("chameleon.controller.monotonic", now), self.assertRaises(TimeoutError):
+            self.observe(Budget(RUN_ID, 11.0))
+        self.assertEqual(self.syscall_arguments(), [(438, PIDFD, TARGET_FD, 0)])
+        self.assertEqual(self.close.call_args_list, [call(LOCAL_TAP_FD), call(PIDFD)])
+
     def test_cancellation_during_file_description_comparison_prevents_return(self):
         cancellation = Event()
 

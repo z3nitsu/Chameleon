@@ -102,6 +102,8 @@ def _inspect_qemu_tap_descriptor(
             pinned.recheck()
             budget.check()
             return observed
+    except TimeoutError:
+        raise
     except (AttributeError, OSError) as exc:
         raise TapDescriptorError("The enrolled QEMU TAP reference could not be inspected safely") from exc
 

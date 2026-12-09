@@ -125,7 +125,7 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
     def fd_reads(self):
         return [call for call in self.calls if call[:2] == ("proc-read", "fdinfo")]
 
-    def inspect_enrolled_tap(self, *, role=LinkRole.ANALYSIS, reads=None, master=None,
+    def inspect_enrolled_tap(self, *, role=LinkRole.ANALYSIS, reads=None, master=None, native_error=None,
                              thread_self=_OBSERVER_THREAD, **overrides):
         self.pinned = PinnedNetworkNamespace(1, 2, _TAP_NAMESPACE)
         self.budget = Budget("a" * 32, monotonic() + 60)
@@ -148,6 +148,8 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
 
         def observe_tap(*_args, **_kwargs):
             self.calls.append(("native-tap",))
+            if native_error is not None:
+                raise native_error
             return self.descriptor
 
         with (
@@ -191,6 +193,13 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
         self.native_tap.assert_called_once()
         with self.assertRaises(runtime.ConnectedQemuRuntimeError):
             self.inspect_enrolled_tap(master=31)
+        self.native_tap.assert_called_once()
+
+    def test_enrolled_tap_preserves_a_timeout_inside_the_native_observation(self):
+        expired = TimeoutError("the TAP observation deadline elapsed")
+        with self.assertRaises(TimeoutError) as caught:
+            self.inspect_enrolled_tap(native_error=expired)
+        self.assertIs(caught.exception, expired)
         self.native_tap.assert_called_once()
 
     def test_enrolled_tap_refuses_unauthorized_or_wrong_scope_before_host_reads(self):
