@@ -20,6 +20,7 @@ from .link_topology import LinkTopologyError
 _NLMSG_HEADER = Struct("=IHHII")
 _IFINFO = Struct("=BBHiII")
 _BR_VLAN_INFO = Struct("=BBHI")
+_TCMSG = Struct("=BBHiIII")
 _ATTRIBUTE = Struct("=HH")
 _I32 = Struct("=i")
 _U32 = Struct("=I")
@@ -38,6 +39,8 @@ _RTM_NEWROUTE = 24
 _RTM_GETROUTE = 26
 _RTM_NEWNEIGH = 28
 _RTM_GETNEIGH = 30
+_RTM_NEWQDISC = 36
+_RTM_GETQDISC = 38
 _RTM_NEWNEXTHOP = 104
 _RTM_GETNEXTHOP = 106
 _RTM_NEWVLAN = 112
@@ -49,6 +52,7 @@ _IFF_UP = 1
 _IFLA_IFNAME = 3
 _IFLA_MASTER = 10
 _IFLA_LINKINFO = 18
+_IFLA_NUM_TX_QUEUES = 31
 _IFLA_XDP = 43
 _IFLA_XDP_ATTACHED = 2
 _IFLA_XDP_PROG_ID = 4
@@ -61,6 +65,7 @@ _IFLA_TUN_TYPE = 3
 _IFLA_TUN_PERSIST = 6
 _IFF_TUN = 1
 _IFF_TAP = 2
+_TCA_DUMP_INVISIBLE = 10
 _NLA_F_NESTED = 1 << 15
 _NLA_TYPE_MASK = (1 << 14) - 1
 
@@ -75,6 +80,7 @@ _MAX_DUMP_RECORDS = 4096
 _MAX_DUMP_DATAGRAMS = 256
 _TIMEOUT_SECONDS = 1.0
 _SEQUENCE = 1  # Each socket carries exactly one request and no subscriptions.
+_QDISC_DUMP_REQUEST = bytes(_TCMSG.size) + _ATTRIBUTE.pack(_ATTRIBUTE.size, _TCA_DUMP_INVISIBLE)
 
 # Expected response type and fixed header size for each admitted dump request.
 _DUMP_QUERIES = {
@@ -82,6 +88,7 @@ _DUMP_QUERIES = {
     _RTM_GETADDR: (_RTM_NEWADDR, 8),  # ifaddrmsg
     _RTM_GETROUTE: (_RTM_NEWROUTE, 12),  # rtmsg
     _RTM_GETNEIGH: (_RTM_NEWNEIGH, 12),  # ndmsg
+    _RTM_GETQDISC: (_RTM_NEWQDISC, _TCMSG.size),
     _RTM_GETNEXTHOP: (_RTM_NEWNEXTHOP, 8),  # nhmsg
     _RTM_GETVLAN: (_RTM_NEWVLAN, _BR_VLAN_INFO.size),
 }
@@ -93,7 +100,7 @@ class RouteNetlinkError(LinkTopologyError):
 
 @dataclass(frozen=True, slots=True)
 class LinkIdentity:
-    """Kernel link fields observed in one record, with None for absent XDP state."""
+    """Kernel link fields, with None for unavailable XDP and TX queue data."""
 
     ifindex: int
     name: str
@@ -103,12 +110,10 @@ class LinkIdentity:
     tun_mode: Literal["tun", "tap"] | None
     persistent: bool | None
     xdp_attached: bool | None = None
+    num_tx_queues: int | None = None
 
 
-def _attributes(
-    data: memoryview, *, scalars: tuple[int, ...], nests: tuple[int, ...] = (), reject_unknown: bool = False,
-) -> dict[int, memoryview]:
-    selected: dict[int, memoryview] = {}
+def _attribute_entries(data: memoryview) -> Iterator[tuple[int, int, memoryview]]:
     start = 0
     while start < len(data):
         if len(data) - start < _ATTRIBUTE.size:
@@ -120,13 +125,21 @@ def _attributes(
 
         kind = encoded_type & _NLA_TYPE_MASK
         flags = encoded_type & ~_NLA_TYPE_MASK
+        yield kind, flags, data[start + _ATTRIBUTE.size:start + length]
+        start = next_start
+
+
+def _attributes(
+    data: memoryview, *, scalars: tuple[int, ...], nests: tuple[int, ...] = (), reject_unknown: bool = False,
+) -> dict[int, memoryview]:
+    selected: dict[int, memoryview] = {}
+    for kind, flags, value in _attribute_entries(data):
         if kind in scalars or kind in nests:
             if kind in selected or (flags and (kind not in nests or flags != _NLA_F_NESTED)):
                 raise RouteNetlinkError("Duplicate or invalid flags on a selected Linux link attribute.")
-            selected[kind] = data[start + _ATTRIBUTE.size:start + length]
+            selected[kind] = value
         elif reject_unknown:
             raise RouteNetlinkError("Unexpected attribute in the Linux link metadata.")
-        start = next_start
     return selected
 
 
@@ -204,8 +217,10 @@ def _link_header(payload: bytes, ifindex: int | None) -> tuple[int, bool]:
 
 def _link_identity(payload: bytes, ifindex: int | None = None, expected_name: str | None = None) -> LinkIdentity:
     observed_index, admin_up = _link_header(payload, ifindex)
-    attributes = _attributes(memoryview(payload)[_IFINFO.size:], scalars=(_IFLA_IFNAME, _IFLA_MASTER),
-                             nests=(_IFLA_LINKINFO, _IFLA_XDP))
+    attributes = _attributes(
+        memoryview(payload)[_IFINFO.size:], scalars=(_IFLA_IFNAME, _IFLA_MASTER, _IFLA_NUM_TX_QUEUES),
+        nests=(_IFLA_LINKINFO, _IFLA_XDP),
+    )
     name = _ascii_attribute(attributes.get(_IFLA_IFNAME), _IFNAME, 15)
     if expected_name is not None and name != expected_name:
         raise RouteNetlinkError("Linux link reply has a different name from the enrolled interface.")
@@ -220,7 +235,15 @@ def _link_identity(payload: bytes, ifindex: int | None = None, expected_name: st
 
     kind, tun_mode, persistent = _kind_and_tun_fields(attributes.get(_IFLA_LINKINFO))
     xdp = _xdp_attachment(attributes.get(_IFLA_XDP))
-    return LinkIdentity(observed_index, name, admin_up, master_index, kind, tun_mode, persistent, xdp)
+    queues = attributes.get(_IFLA_NUM_TX_QUEUES)
+    num_tx_queues = None
+    if queues is not None:
+        if len(queues) != _U32.size:
+            raise RouteNetlinkError("Linux returned a malformed TX queue count.")
+        num_tx_queues = _U32.unpack(queues)[0]
+        if num_tx_queues == 0:
+            raise RouteNetlinkError("Linux returned an invalid TX queue count.")
+    return LinkIdentity(observed_index, name, admin_up, master_index, kind, tun_mode, persistent, xdp, num_tx_queues)
 
 
 def _remaining(deadline: float) -> float:
@@ -313,6 +336,10 @@ def _dump(request_type: int, payload: bytes, reply_type: int, *, require_filtere
         if len(payload) != _BR_VLAN_INFO.size or family != _AF_BRIDGE or reserved_byte or reserved_short:
             raise RouteNetlinkError("Linux VLAN dumps require an exact AF_BRIDGE header.")
         _require_ifindex(ifindex)
+    qdisc_dump = request_type == _RTM_GETQDISC
+    if qdisc_dump and (payload != _QDISC_DUMP_REQUEST or require_filtered):
+        raise RouteNetlinkError("Linux qdisc dumps require the exact namespace-wide include-invisible request.")
+    allowed_flags = (_NLM_F_MULTI,) if qdisc_dump else (_NLM_F_MULTI, _NLM_F_MULTI | _NLM_F_DUMP_FILTERED)
 
     records: list[bytes] = []
     wire_bytes = 0
@@ -334,7 +361,7 @@ def _dump(request_type: int, payload: bytes, reply_type: int, *, require_filtere
                     raise RouteNetlinkError("The kernel interrupted the Linux netlink dump.")
                 if message_type == _NLMSG_ERROR:
                     raise RouteNetlinkError("The kernel reported an error during the Linux netlink dump.")
-                if flags not in (_NLM_F_MULTI, _NLM_F_MULTI | _NLM_F_DUMP_FILTERED):
+                if flags not in allowed_flags:
                     raise RouteNetlinkError("Linux netlink dump has unexpected message flags.")
                 if message_type == _NLMSG_DONE:
                     if offset != len(datagram) or end - start != _I32.size or _I32.unpack_from(datagram, start)[0]:

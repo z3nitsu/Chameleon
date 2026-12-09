@@ -111,6 +111,20 @@ class SyntheticLinkTests(unittest.TestCase):
         self.client.recvmsg.assert_called_once_with(MAX_REPLY)
         self.client.__exit__.assert_called_once()
 
+    def test_reads_explicit_tx_queue_count_without_inferring_a_missing_value(self) -> None:
+        self.reply(packet(NAME_ATTRIBUTE))
+        self.assertIsNone(self.inspect().num_tx_queues)
+        for count in (1, 128):
+            self.reply(packet(NAME_ATTRIBUTE + attribute(31, pack("=I", count))))
+            self.assertEqual(self.inspect().num_tx_queues, count)
+        for attrs in (
+            attribute(31, pack("=I", 0)), attribute(31, b"\x01"), attribute(31, pack("=Q", 1)),
+            attribute(31 | 0x8000, pack("=I", 1)), attribute(31, pack("=I", 1)) * 2,
+        ):
+            with self.subTest(attrs=attrs), self.assertRaises(RouteNetlinkError):
+                self.reply(packet(NAME_ATTRIBUTE + attrs))
+                self.inspect()
+
     def test_absent_values_and_explicit_nonpersistent_tun_are_distinct(self) -> None:
         self.reply(packet(NAME_ATTRIBUTE, link_flags=0x40))  # IFF_RUNNING without IFF_UP
         self.assertEqual(self.inspect(), LinkIdentity(INDEX, NAME, False, None, None, None, None))
@@ -348,6 +362,30 @@ class SyntheticLinkTests(unittest.TestCase):
             with self.subTest(rejected=rejected), self.assertRaises(RouteNetlinkError):
                 _dump(114, rejected, 112)
         self.client.sendto.assert_not_called()
+
+    def test_qdisc_dump_requires_the_exact_unfiltered_include_invisible_request(self) -> None:
+        header = Struct("=BBHiIII")
+        payload = header.pack(0, 0, 0, 0, 0, 0, 0) + attribute(10, b"")
+        row = header.pack(0, 0, 0, INDEX, 0, 0xFFFFFFFF, 2)
+        for rejected in (
+            bytes(header.size), header.pack(0, 0, 0, INDEX, 0, 0, 0) + attribute(10, b""),
+            bytes(header.size) + attribute(10, b"\0"), payload + attribute(10, b""),
+        ):
+            with self.subTest(rejected=rejected), self.assertRaises(RouteNetlinkError):
+                _dump(38, rejected, 36)
+        with self.assertRaises(RouteNetlinkError):
+            _dump(38, payload, 36, require_filtered=True)
+        self.socket_factory.assert_not_called()
+        self.reply(message(row, message_type=36, flags=MULTI) + done())
+        self.assertEqual(_dump(38, payload, 36), (row,))
+        self.client.sendto.assert_called_once_with(HEADER.pack(40, 38, 0x301, 1, PORT) + payload, (0, 0))
+        for response in (
+            message(row, message_type=36, flags=MULTI | FILTERED) + done(),
+            message(row, message_type=36, flags=MULTI) + done(flags=MULTI | FILTERED),
+        ):
+            with self.subTest(response=response), self.assertRaises(RouteNetlinkError):
+                self.reply(response)
+                _dump(38, payload, 36)
 
     def test_dump_refuses_interruption_error_spoofed_headers_or_malformed_completion(self) -> None:
         good = member()
