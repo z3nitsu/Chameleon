@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from chameleon import qemu_runtime as runtime
-from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE
+from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE
 from chameleon.virtualization import LabBinding
 
 
@@ -43,6 +43,9 @@ CMDLINE = (
     "-device", '{"driver":"isa-serial","chardev":"charserial0","id":"serial0","index":0}',
     "-audiodev", '{"id":"audio1","driver":"none"}', "-global", "ICH9-LPC.noreboot=off", "-watchdog-action", "poweroff",
     "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny", "-msg", "timestamp=on",
+)
+SIMULATOR_CMDLINE = tuple(
+    SIMULATOR_PROBE_KERNEL_COMMAND_LINE if part == PROBE_KERNEL_COMMAND_LINE else part for part in CMDLINE
 )
 
 
@@ -136,7 +139,10 @@ class QemuRuntimeTests(unittest.TestCase):
             with self.assertRaises(runtime.QemuRuntimeError):
                 runtime._start_ticks(data, pid)
 
-    def inspect(self, *, end_pid=PID, end_start=8413, end_metadata=(1,), **overrides):
+    def inspect(
+        self, *, inspector=runtime.inspect_qemu_runtime, argv=CMDLINE,
+        end_pid=PID, end_start=8413, end_metadata=(1,), **overrides,
+    ):
         paths = []
         stats = Counter()
 
@@ -148,7 +154,7 @@ class QemuRuntimeTests(unittest.TestCase):
             paths.append((parent, name))
             stats[name] += 1
             data = {
-                "stat": proc_stat(8413 if stats[name] == 1 else end_start), "cmdline": argv_bytes(CMDLINE),
+                "stat": proc_stat(8413 if stats[name] == 1 else end_start), "cmdline": argv_bytes(argv),
                 "status": proc_status(), "current": LABEL,
             }
             return data[name], None
@@ -160,7 +166,7 @@ class QemuRuntimeTests(unittest.TestCase):
             pid_files = [(PID, (1,)), (end_pid, end_metadata)]
             pid_reader = stack.enter_context(patch.object(runtime, "_read_pid", side_effect=pid_files))
             kwargs = dict(domain_name=DOMAIN, active_id=2, kernel_path=KERNEL, initrd_path=INITRD, policy=POLICY) | overrides
-            facts = runtime.inspect_qemu_runtime(BINDING, **kwargs)
+            facts = inspector(BINDING, **kwargs)
             self.assertEqual([call.args for call in pid_reader.call_args_list], [("qemu", DOMAIN), ("qemu", DOMAIN)])
             return facts, paths
 
@@ -185,6 +191,45 @@ class QemuRuntimeTests(unittest.TestCase):
                           {"kernel_cmdline": "quiet"}, {"active_id": True}):
             with self.subTest(overrides=overrides), self.assertRaises(runtime.QemuRuntimeError):
                 self.inspect(**overrides)
+
+    def test_fixed_simulator_probe_reuses_the_pinned_process_observation(self):
+        args = (*SIMULATOR_CMDLINE, "-nic", "none")
+        facts, paths = self.inspect(inspector=runtime.inspect_simulator_probe_runtime, argv=args)
+        self.assertEqual((facts.active_id, facts.pid, facts.start_ticks, facts.uid), (2, PID, 8413, UID))
+        self.assertEqual(facts.argv_sha256, sha256(argv_bytes(args)).hexdigest())
+        self.assertEqual((facts.serial_fdset, facts.serial_fd), (0, 33))
+        self.assertFalse(facts.executable_identity_verified)
+        self.assertFalse(facts.live_containment_verified)
+        self.assertEqual(paths, self.inspect()[1])
+        with self.assertRaisesRegex(runtime.QemuRuntimeError, "changed"):
+            self.inspect(inspector=runtime.inspect_simulator_probe_runtime, argv=args, end_start=1)
+
+    def test_simulator_probe_rejects_blackout_or_changed_command_line(self):
+        for line in (PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE + " quiet",
+                     SIMULATOR_PROBE_KERNEL_COMMAND_LINE + " "):
+            args = tuple(line if part == PROBE_KERNEL_COMMAND_LINE else part for part in CMDLINE)
+            with self.subTest(line=line), self.assertRaisesRegex(runtime.QemuRuntimeError, "direct boot artifacts"):
+                self.inspect(inspector=runtime.inspect_simulator_probe_runtime, argv=args)
+        with self.assertRaises(TypeError):
+            self.inspect(inspector=runtime.inspect_simulator_probe_runtime, argv=SIMULATOR_CMDLINE,
+                         kernel_cmdline=SIMULATOR_PROBE_KERNEL_COMMAND_LINE)
+
+    def test_blackout_inspector_does_not_accept_the_simulator_profile(self):
+        with self.assertRaisesRegex(runtime.QemuRuntimeError, "direct boot artifacts"):
+            self.inspect(argv=SIMULATOR_CMDLINE)
+        with self.assertRaisesRegex(runtime.QemuRuntimeError, "direct boot paths and command line"):
+            self.inspect(argv=SIMULATOR_CMDLINE, kernel_cmdline=SIMULATOR_PROBE_KERNEL_COMMAND_LINE)
+
+    def test_simulator_probe_rejects_network_devices_and_serial_input(self):
+        cases = (
+            (*SIMULATOR_CMDLINE, "-nic", "user"),
+            (*SIMULATOR_CMDLINE, "-netdev", "tap,id=extra"),
+            (*SIMULATOR_CMDLINE, "-device", '{"driver":"virtio-net-pci"}'),
+            tuple(part.replace("append=on", "append=on,input=/dev/null") for part in SIMULATOR_CMDLINE),
+        )
+        for args in cases:
+            with self.subTest(args=args[-2:]), self.assertRaises(runtime.QemuRuntimeError):
+                self.inspect(inspector=runtime.inspect_simulator_probe_runtime, argv=args)
 
     @unittest.skipUnless(sys.platform == "linux", "native no-follow and openat checks require Linux")
     def test_native_entry_opens_refuse_links_nonregular_files_and_oversized_data(self):

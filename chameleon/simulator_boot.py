@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, field
 from hashlib import sha256
 
+from .boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import canonical_json
 from .simulator_readiness import SimulatorReadinessError, _readiness_profile
@@ -27,6 +28,33 @@ class SimulatorBootError(ValueError):
 
 def _valid_digest(value: object) -> bool:
     return type(value) is str and _DIGEST.fullmatch(value) is not None
+
+
+@dataclass(frozen=True, slots=True)
+class SimulatorImageReceipt:
+    """Bind the reviewed build's compressed bytes to its boot enrollment."""
+
+    busybox_sha256: str
+    runtime_manifest_sha256: str
+    enrollment_sha256: str
+    init_sha256: str
+    runtime_files: int
+    runtime_bytes: int
+    archive_sha256: str
+    archive_bytes: int
+
+    def __post_init__(self) -> None:
+        if not all(map(_valid_digest, (
+            self.busybox_sha256, self.runtime_manifest_sha256, self.enrollment_sha256,
+            self.init_sha256, self.archive_sha256,
+        ))):
+            raise SimulatorBootError("Simulator image receipt requires canonical digests")
+        if (
+            type(self.runtime_files) is not int or self.runtime_files < 1
+            or type(self.runtime_bytes) is not int or self.runtime_bytes < 1
+            or type(self.archive_bytes) is not int or not 0 < self.archive_bytes < MAX_BOOT_ARTIFACT_BYTES
+        ):
+            raise SimulatorBootError("Simulator image receipt has invalid file counts or byte extents")
 
 
 @dataclass(frozen=True, slots=True)

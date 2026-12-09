@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Verify the reviewed direct-boot and output-only serial additions for one Blackout probe."""
+"""Verify direct boot and output-only serial additions for reviewed zero-NIC probes."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from .virtualization import (
 )
 
 PROBE_KERNEL_COMMAND_LINE = "console=ttyS0,115200 quiet loglevel=3 panic=0 rdinit=/init"
+SIMULATOR_PROBE_KERNEL_COMMAND_LINE = PROBE_KERNEL_COMMAND_LINE + " chameleon.simulator=probe-v1"
 _LOCAL_PATH = re.compile(r"(?:/[A-Za-z0-9._-]+)+")
 _PROBE_TEXT = {"": ("", True)}
 _SERIAL_RULES = {
@@ -92,7 +93,42 @@ def validate_probe_from_baseline(
     The caller separately persists the reviewed run definition digest and
     verifies the boot bytes, pause state, process and console before execution.
     """
-    paths = (kernel_path, initrd_path, output_path)
+    _validate_from_baseline(
+        binding, baseline_xml, snapshot_xml, inactive_xml, inactive_sha256,
+        (kernel_path, initrd_path, output_path), active_xml, active_id, command_line=PROBE_KERNEL_COMMAND_LINE,
+    )
+
+
+def validate_simulator_probe_from_baseline(
+    binding: LabBinding,
+    *,
+    baseline_xml: bytes,
+    snapshot_xml: bytes,
+    inactive_xml: bytes,
+    inactive_sha256: str,
+    kernel_path: str,
+    initrd_path: str,
+    output_path: str,
+    active_xml: bytes | None = None,
+    active_id: int | None = None,
+) -> None:
+    """Validate only the zero-NIC simulator probe against its pinned blank baseline.
+
+    Use the exact simulator boot marker with the same narrow direct-boot and
+    serial projection. The caller verifies execution state and admission.
+    """
+    _validate_from_baseline(
+        binding, baseline_xml, snapshot_xml, inactive_xml, inactive_sha256,
+        (kernel_path, initrd_path, output_path), active_xml, active_id,
+        command_line=SIMULATOR_PROBE_KERNEL_COMMAND_LINE,
+    )
+
+
+def _validate_from_baseline(
+    binding: LabBinding, baseline_xml: bytes, snapshot_xml: bytes, inactive_xml: bytes,
+    inactive_sha256: str, paths: tuple[str, str, str], active_xml: bytes | None, active_id: int | None,
+    *, command_line: str,
+) -> None:
     _check_paths_and_active_id(binding, paths, active_xml, active_id)
     baseline = _pinned(baseline_xml, binding.domain_xml_sha256, "blank baseline domain")
     snapshot = _pinned(snapshot_xml, binding.snapshot_xml_sha256, "blank baseline snapshot")
@@ -102,11 +138,11 @@ def validate_probe_from_baseline(
         raise PreflightError("The blank baseline domain has an unsupported name.")
     _check_domain(baseline, binding, name)
     _check_snapshot(snapshot, binding, name)
-    _strip_probe_extensions(inactive, *paths, active=False)
+    _strip_probe_extensions(inactive, *paths, active=False, command_line=command_line)
     _check_domain(inactive, binding, name)
     if _xml_shape(inactive) != _xml_shape(baseline):
         raise PreflightError("The direct-boot domain differs from the blank baseline outside its boot settings.")
-    _check_probe_active(binding, inactive, paths, active_xml, active_id)
+    _check_probe_active(binding, inactive, paths, active_xml, active_id, command_line=command_line)
 
 
 def _check_paths_and_active_id(
@@ -129,12 +165,13 @@ def _check_paths_and_active_id(
 def _check_probe_active(
     binding: LabBinding, inactive: ET.Element, paths: tuple[str, str, str],
     active_xml: bytes | None, active_id: int | None,
+    *, command_line: str = PROBE_KERNEL_COMMAND_LINE,
 ) -> None:
     if active_xml is None:
         return
     _check_xml_size(active_xml)
     active = _parse_xml(active_xml, "active probe domain")
-    _strip_probe_extensions(active, *paths, active=True)
+    _strip_probe_extensions(active, *paths, active=True, command_line=command_line)
     _check_active_domain(active, inactive, binding.domain_uuid, str(active_id))
 
 
@@ -157,9 +194,10 @@ def _one(parent: ET.Element, tag: str) -> ET.Element:
 
 def _strip_probe_extensions(
     domain: ET.Element, kernel: str, initrd: str, output: str, *, active: bool,
+    command_line: str = PROBE_KERNEL_COMMAND_LINE,
 ) -> None:
     boot = _element(domain, "os")
-    for tag, exact in (("kernel", kernel), ("initrd", initrd), ("cmdline", PROBE_KERNEL_COMMAND_LINE)):
+    for tag, exact in (("kernel", kernel), ("initrd", initrd), ("cmdline", command_line)):
         item = _one(boot, tag)
         _check_elements(item, _PROBE_TEXT)
         if item.text != exact:

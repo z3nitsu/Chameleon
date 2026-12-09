@@ -5,12 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from chameleon.config import decode_json_object
-from chameleon.simulator_boot import MAX_SIMULATOR_BOOT_BYTES, decode_simulator_boot
+from chameleon.simulator_boot import MAX_SIMULATOR_BOOT_BYTES, SimulatorImageReceipt, decode_simulator_boot
 
 from . import build_blackout_probe as probe
 from . import build_blackout_smoke as runtime
@@ -38,18 +38,6 @@ _PROJECT_MODULES = (
 
 class SimulatorImageBuildError(probe.ProbeBuildError):
     """The reviewed simulator files cannot be assembled into an image."""
-
-
-@dataclass(frozen=True, slots=True)
-class SimulatorImageReceipt:
-    busybox_sha256: str
-    runtime_manifest_sha256: str
-    enrollment_sha256: str
-    init_sha256: str
-    runtime_files: int
-    runtime_bytes: int
-    archive_sha256: str
-    archive_bytes: int
 
 
 def _runtime_files(data: bytes, provider_pins: dict[str, str]) -> dict[str, str]:

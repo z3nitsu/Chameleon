@@ -82,6 +82,17 @@ def build_smoke_definition(
     if not isinstance(binding, LabBinding):
         raise SmokeDefinitionError("Smoke definition preparation requires a reviewed lab binding")
     output = smoke_console_path(boot_policy, run_id)
+    submitted = _direct_boot_xml(binding, baseline_xml, boot_policy, output, PROBE_KERNEL_COMMAND_LINE)
+    verify_defined_smoke_xml(
+        binding, baseline_xml=baseline_xml, snapshot_xml=snapshot_xml,
+        boot_policy=boot_policy, run_id=run_id, observed_xml=submitted,
+    )
+    return submitted
+
+
+def _direct_boot_xml(
+    binding: LabBinding, baseline_xml: bytes, boot_policy: BootArtifactsPolicy, output: str, command_line: str,
+) -> bytes:
     if not isinstance(baseline_xml, bytes) or not 0 < len(baseline_xml) <= _MAX_XML_BYTES:
         raise SmokeDefinitionError("The blank baseline XML must be bounded nonempty bytes")
     try:
@@ -91,18 +102,13 @@ def build_smoke_definition(
     except PreflightError as exc:
         raise SmokeDefinitionError(str(exc)) from exc
     for tag, value in (
-        ("kernel", boot_policy.kernel.path), ("initrd", boot_policy.initrd.path), ("cmdline", PROBE_KERNEL_COMMAND_LINE),
+        ("kernel", boot_policy.kernel.path), ("initrd", boot_policy.initrd.path), ("cmdline", command_line),
     ):
         ET.SubElement(operating_system, tag).text = value
     serial = ET.SubElement(devices, "serial", type="file")
     ET.SubElement(serial, "source", path=output, append="on")
     ET.SubElement(serial, "target", type="isa-serial", port="0")
-    submitted = ET.tostring(definition, encoding="utf-8")
-    verify_defined_smoke_xml(
-        binding, baseline_xml=baseline_xml, snapshot_xml=snapshot_xml,
-        boot_policy=boot_policy, run_id=run_id, observed_xml=submitted,
-    )
-    return submitted
+    return ET.tostring(definition, encoding="utf-8")
 
 
 def _private_console_directory(

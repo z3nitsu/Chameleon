@@ -5,7 +5,13 @@ from hashlib import sha256
 from unittest.mock import Mock
 from xml.etree import ElementTree as ET
 
-from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE, validate_probe_from_baseline, validate_probe_profile
+from chameleon.probe_profile import (
+    PROBE_KERNEL_COMMAND_LINE,
+    SIMULATOR_PROBE_KERNEL_COMMAND_LINE,
+    validate_probe_from_baseline,
+    validate_probe_profile,
+    validate_simulator_probe_from_baseline,
+)
 from chameleon.virtualization import LabBinding, PreflightError, StaticPreflight
 from test_virtualization import ACTIVE_XML, DOMAIN_INFO, DOMAIN_XML, SNAPSHOT_XML, binding_data
 
@@ -15,10 +21,10 @@ INITRD = "/var/lib/chameleon/probe/initrd"
 OUTPUT = "/var/lib/chameleon/probe/output.log"
 
 
-def add_extensions(raw, *, console=True, aliases=False, model=True):
+def add_extensions(raw, *, console=True, aliases=False, model=True, command_line=PROBE_KERNEL_COMMAND_LINE):
     domain = ET.fromstring(raw)
     boot = domain.find("os")
-    for tag, text in (("kernel", KERNEL), ("initrd", INITRD), ("cmdline", PROBE_KERNEL_COMMAND_LINE)):
+    for tag, text in (("kernel", KERNEL), ("initrd", INITRD), ("cmdline", command_line)):
         ET.SubElement(boot, tag).text = text
     devices = domain.find("devices")
     serial = ET.SubElement(devices, "serial", type="file")
@@ -40,6 +46,8 @@ def add_extensions(raw, *, console=True, aliases=False, model=True):
 INACTIVE = add_extensions(DOMAIN_XML)
 SNAPSHOT = SNAPSHOT_XML.replace(DOMAIN_XML, INACTIVE)
 PAUSED = add_extensions(ACTIVE_XML, aliases=True)
+SIMULATOR_INACTIVE = add_extensions(DOMAIN_XML, command_line=SIMULATOR_PROBE_KERNEL_COMMAND_LINE)
+SIMULATOR_PAUSED = add_extensions(ACTIVE_XML, aliases=True, command_line=SIMULATOR_PROBE_KERNEL_COMMAND_LINE)
 
 
 def change(raw, path, edit):
@@ -196,3 +204,84 @@ class ProbeProfileTests(unittest.TestCase):
         ):
             with self.subTest(args=tuple(args)), self.assertRaises(PreflightError):
                 verify(**args)
+
+
+class SimulatorProbeProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.binding = LabBinding.from_mapping(binding_data(DOMAIN_XML, SNAPSHOT_XML))
+
+    def fields(self, inactive=SIMULATOR_INACTIVE, **overrides):
+        return {
+            "baseline_xml": DOMAIN_XML,
+            "snapshot_xml": SNAPSHOT_XML,
+            "inactive_xml": inactive,
+            "inactive_sha256": sha256(inactive).hexdigest(),
+            "kernel_path": KERNEL,
+            "initrd_path": INITRD,
+            "output_path": OUTPUT,
+        } | overrides
+
+    def test_zero_nic_simulator_probe_preserves_the_original_blank_snapshot(self):
+        self.assertEqual(
+            SIMULATOR_PROBE_KERNEL_COMMAND_LINE, PROBE_KERNEL_COMMAND_LINE + " chameleon.simulator=probe-v1",
+        )
+        self.assertIsNone(validate_simulator_probe_from_baseline(self.binding, **self.fields()))
+        self.assertIsNone(validate_simulator_probe_from_baseline(
+            self.binding, **self.fields(active_xml=SIMULATOR_PAUSED, active_id=7),
+        ))
+
+    def test_simulator_rejects_wrong_missing_or_repeated_marker_in_both_views(self):
+        for command_line in (
+            PROBE_KERNEL_COMMAND_LINE,
+            SIMULATOR_PROBE_KERNEL_COMMAND_LINE.replace("probe-v1", "probe-v2"),
+            SIMULATOR_PROBE_KERNEL_COMMAND_LINE + " chameleon.simulator=probe-v1",
+            SIMULATOR_PROBE_KERNEL_COMMAND_LINE + " extra=1",
+        ):
+            with self.subTest(command_line=command_line):
+                inactive = add_extensions(DOMAIN_XML, command_line=command_line)
+                active = add_extensions(ACTIVE_XML, aliases=True, command_line=command_line)
+                for fields in (self.fields(inactive), self.fields(active_xml=active, active_id=7)):
+                    with self.assertRaisesRegex(PreflightError, "cmdline differs"):
+                        validate_simulator_probe_from_baseline(self.binding, **fields)
+
+    def test_existing_blackout_paths_reject_the_simulator_marker(self):
+        with self.assertRaisesRegex(PreflightError, "cmdline differs"):
+            validate_probe_from_baseline(self.binding, **self.fields())
+        extended_snapshot = SNAPSHOT_XML.replace(DOMAIN_XML, SIMULATOR_INACTIVE)
+        with self.assertRaisesRegex(PreflightError, "cmdline differs"):
+            verify(inactive=SIMULATOR_INACTIVE, snapshot=extended_snapshot)
+
+    def test_simulator_cannot_project_out_nic_alternate_channels_or_core_drift(self):
+        for device in ("interface", "channel", "vsock", "filesystem"):
+            def add_device(node):
+                ET.SubElement(node, device)
+
+            inactive = change(SIMULATOR_INACTIVE, "devices", add_device)
+            active = change(SIMULATOR_PAUSED, "devices", add_device)
+            with self.subTest(device=device):
+                for fields in (self.fields(inactive), self.fields(active_xml=active, active_id=7)):
+                    with self.assertRaisesRegex(PreflightError, "outside the Blackout profile"):
+                        validate_simulator_probe_from_baseline(self.binding, **fields)
+        with self.assertRaisesRegex(PreflightError, "outside its boot settings"):
+            altered = SIMULATOR_INACTIVE.replace(b"3145728", b"3130000")
+            validate_simulator_probe_from_baseline(self.binding, **self.fields(altered))
+
+    def test_simulator_keeps_raw_pins_and_original_blank_snapshot(self):
+        for key in ("baseline_xml", "snapshot_xml", "inactive_xml"):
+            fields = self.fields()
+            fields[key] += b"\n"
+            with self.subTest(key=key), self.assertRaisesRegex(PreflightError, "differs from the reviewed digest"):
+                validate_simulator_probe_from_baseline(self.binding, **fields)
+        extended_snapshot = SNAPSHOT_XML.replace(DOMAIN_XML, SIMULATOR_INACTIVE)
+        binding = LabBinding.from_mapping(binding_data(DOMAIN_XML, extended_snapshot))
+        with self.assertRaisesRegex(PreflightError, "outside the Blackout profile"):
+            validate_simulator_probe_from_baseline(binding, **self.fields(snapshot_xml=extended_snapshot))
+
+    def test_simulator_requires_the_same_output_sink_and_observed_active_id(self):
+        wrong_console = change(SIMULATOR_PAUSED, "devices/console/source", lambda node: node.set("path", "/other/log"))
+        with self.assertRaisesRegex(PreflightError, "reviewed output file"):
+            validate_simulator_probe_from_baseline(self.binding, **self.fields(active_xml=wrong_console, active_id=7))
+        with self.assertRaises(PreflightError):
+            validate_simulator_probe_from_baseline(
+                self.binding, **self.fields(active_xml=SIMULATOR_PAUSED, active_id=8),
+            )

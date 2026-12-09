@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read-only process observations for the reviewed native Blackout probe."""
+"""Read-only process observations for the reviewed zero-NIC probes."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 
 from .config import ConfigurationError, decode_json_object
-from .probe_profile import PROBE_KERNEL_COMMAND_LINE, _LOCAL_PATH
+from .probe_profile import PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE, _LOCAL_PATH
 from .virtualization import LabBinding, PreflightError, _IDENTIFIER, _QEMU_EMULATOR
 
 
@@ -59,7 +59,7 @@ class QemuProcessPolicy:
 
 @dataclass(frozen=True, slots=True)
 class QemuRuntimeFacts:
-    """Facts from one process observation under the caller's exclusive lab lease."""
+    """Process observations under the lab lease, with serial numbers from argv."""
 
     domain_uuid: str
     domain_name: str
@@ -379,6 +379,31 @@ def inspect_qemu_runtime(
     observing host sockets. Process argv is launch metadata, and this snapshot
     cannot authorize execution.
     """
+    return _inspect_qemu_runtime(
+        binding, domain_name=domain_name, active_id=active_id, kernel_path=kernel_path, initrd_path=initrd_path,
+        policy=policy, kernel_cmdline=kernel_cmdline, simulator=False,
+    )
+
+
+def inspect_simulator_probe_runtime(
+    binding: LabBinding, *, domain_name: str, active_id: int,
+    kernel_path: str, initrd_path: str, policy: QemuProcessPolicy,
+) -> QemuRuntimeFacts:
+    """Observe the paused zero-NIC simulator probe with its fixed command line.
+
+    The caller holds the exclusive lab lease and independently checks the
+    paused domain, boot bytes, and actual console descriptor identity and access.
+    """
+    return _inspect_qemu_runtime(
+        binding, domain_name=domain_name, active_id=active_id, kernel_path=kernel_path, initrd_path=initrd_path,
+        policy=policy, kernel_cmdline=SIMULATOR_PROBE_KERNEL_COMMAND_LINE, simulator=True,
+    )
+
+
+def _inspect_qemu_runtime(
+    binding: LabBinding, *, domain_name: str, active_id: int, kernel_path: str, initrd_path: str,
+    policy: QemuProcessPolicy, kernel_cmdline: str, simulator: bool,
+) -> QemuRuntimeFacts:
     if sys.platform != "linux":
         raise QemuRuntimeError("QEMU runtime inspection requires the supported Linux host.")
     if not isinstance(binding, LabBinding) or not isinstance(policy, QemuProcessPolicy):
@@ -386,11 +411,12 @@ def inspect_qemu_runtime(
     if (not isinstance(domain_name, str) or not _IDENTIFIER.fullmatch(domain_name)
             or type(active_id) is not int or not 0 < active_id <= _MAX_NUMBER):
         raise QemuRuntimeError("QEMU runtime inspection requires the exact domain name and active ID.")
+    expected_cmdline = SIMULATOR_PROBE_KERNEL_COMMAND_LINE if simulator else PROBE_KERNEL_COMMAND_LINE
     if any(
         not isinstance(path, str) or len(path) > 4096 or not _LOCAL_PATH.fullmatch(path)
         or any(part in {".", ".."} for part in path.split("/"))
         for path in (kernel_path, initrd_path)
-    ) or len({kernel_path, initrd_path, binding.disk_path}) != 3 or kernel_cmdline != PROBE_KERNEL_COMMAND_LINE:
+    ) or len({kernel_path, initrd_path, binding.disk_path}) != 3 or kernel_cmdline != expected_cmdline:
         raise QemuRuntimeError("QEMU runtime inspection requires the reviewed direct boot paths and command line.")
     try:
         with ExitStack() as stack:
@@ -408,7 +434,7 @@ def inspect_qemu_runtime(
             attributes = _directory(stack, "attr", process)
             start = _start_ticks(_read_entry(process, "stat", _MAX_STAT)[0], pid)
             argv = _read_entry(process, "cmdline", _MAX_ARGV)[0]
-            fdset, fd = _check_argv(argv, binding, domain_name, active_id, kernel_path, initrd_path, kernel_cmdline)
+            fdset, fd = _check_argv(argv, binding, domain_name, active_id, kernel_path, initrd_path, expected_cmdline)
             _check_status(_read_entry(process, "status", _MAX_STATUS)[0], pid, policy)
             label = _check_apparmor(_read_entry(attributes, "current", _MAX_LABEL)[0], binding)
             end_pid, end_file = _read_pid(qemu, domain_name)
