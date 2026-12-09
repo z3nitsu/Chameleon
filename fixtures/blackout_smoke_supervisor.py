@@ -1,0 +1,277 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Supervise the reviewed Blackout smoke inside its dedicated Linux guest."""
+
+from base64 import b64encode
+from contextlib import ExitStack
+from dataclasses import dataclass, field
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import selectors
+import signal
+import stat
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import monotonic
+from typing import BinaryIO
+
+
+PYTHON = "/usr/bin/python3.14"
+STRACE = "/usr/bin/strace"
+FIXTURE = "/fixture/blackout_smoke.py"
+FIXTURE_SHA256 = "cad5434f660e6a19f28fe762d29e24f6139c1ce52266b45499e9fda2811bd11d"
+SCRATCH = Path("/tmp")
+GUEST_UID = 65534
+GUEST_GID = 65534
+TIMEOUT_SECONDS = 12
+STOP_TIMEOUT_SECONDS = 1
+STDOUT_LIMIT = 3584
+TRACE_LIMIT = 131072
+WAIT_LIMIT = 4096
+STDERR_LIMIT = 2048
+_FIXTURE_SOURCE_LIMIT = 16384
+_PREFIX = b"CHAMELEON_BLACKOUT_SMOKE_V1 "
+_SYSCALLS = "execve,clone,clone3,fork,vfork,openat,write,unlink,unlinkat,exit,exit_group"
+
+
+class SupervisionError(ValueError):
+    """Required guest preparation or evidence collection failed."""
+
+
+@dataclass
+class _Stream:
+    limit: int
+    buffer: bytearray = field(default_factory=bytearray)
+    omission: str | None = None
+
+    def append(self, data: bytes) -> None:
+        if len(self.buffer) + len(data) > self.limit:
+            self.buffer.clear()
+            self.omission = "limit"
+        else:
+            self.buffer.extend(data)
+
+
+@dataclass
+class _Capture:
+    stdout: _Stream = field(default_factory=lambda: _Stream(STDOUT_LIMIT))
+    trace: _Stream = field(default_factory=lambda: _Stream(TRACE_LIMIT))
+    stderr: _Stream = field(default_factory=lambda: _Stream(STDERR_LIMIT))
+    outcome: str = "unavailable"
+    returncode: int | None = None
+
+    @classmethod
+    def unavailable(cls) -> "_Capture":
+        capture = cls()
+        for stream in (capture.stdout, capture.trace, capture.stderr):
+            stream.omission = "unavailable"
+        return capture
+
+
+def _check_program(path: Path, *, required_mode: int) -> None:
+    for directory in reversed(path.parents):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise SupervisionError("Program directory is outside the reviewed root-owned layout")
+    info = path.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != 0
+        or info.st_mode & 0o6022
+        or not info.st_mode & required_mode
+    ):
+        raise SupervisionError("Program file is outside the reviewed root-owned layout")
+
+
+def _check_guest_layout() -> None:
+    fixture = Path(FIXTURE)
+    _check_program(Path(PYTHON), required_mode=stat.S_IXOTH)
+    _check_program(Path(STRACE), required_mode=stat.S_IXOTH)
+    _check_program(fixture, required_mode=stat.S_IROTH)
+    with fixture.open("rb") as source:
+        data = source.read(_FIXTURE_SOURCE_LIMIT + 1)
+    if len(data) > _FIXTURE_SOURCE_LIMIT or sha256(data).hexdigest() != FIXTURE_SHA256:
+        raise SupervisionError("Fixture bytes do not match the reviewed digest")
+    info = SCRATCH.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o1777:
+        raise SupervisionError("Guest scratch directory is outside the reviewed layout")
+
+
+def _apply_guest_limits() -> None:
+    # This is a dedicated guest process. Apply inherited bounds before spawning
+    # any child. PID 1 independently sets the tmpfs-wide quota and powers off.
+    import ctypes
+    import resource
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    libc.prctl.restype = ctypes.c_int
+    pr_set_no_new_privs = 38
+    if libc.prctl(pr_set_no_new_privs, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "Cannot enable no_new_privs")
+    for limit, value in (
+        (resource.RLIMIT_CORE, 0),
+        (resource.RLIMIT_FSIZE, 16384),
+        (resource.RLIMIT_NOFILE, 64),
+        (resource.RLIMIT_NPROC, 16),
+        (resource.RLIMIT_CPU, 8),
+    ):
+        soft, hard = resource.getrlimit(limit)
+        cap = min(bound for bound in (value, soft, hard) if bound != resource.RLIM_INFINITY)
+        resource.setrlimit(limit, (cap, cap))
+
+
+def _launch(trace_path: Path) -> subprocess.Popen:
+    return subprocess.Popen(
+        [
+            STRACE, "-f", "-ttt", "-y", "-s", "128", "-q", "--kill-on-exit",
+            "-e", f"trace={_SYSCALLS}", "-o", str(trace_path), "--",
+            PYTHON, "-I", "-S", "-B", FIXTURE,
+        ],
+        cwd="/",
+        env={"LC_ALL": "C"},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=False,
+        close_fds=True,
+        user=GUEST_UID,
+        group=GUEST_GID,
+        extra_groups=(),
+        umask=0o077,
+        start_new_session=True,
+    )
+
+
+def _open_trace_pipe(directory: Path, stack: ExitStack) -> tuple[Path, BinaryIO, BinaryIO]:
+    # Root owns the directory and FIFO inode. The tracer can open the FIFO for
+    # writing. The fixed unprivileged credentials cannot change the pathname.
+    os.chown(directory, 0, GUEST_GID)
+    directory.chmod(0o710)
+    path = directory / "trace"
+    os.mkfifo(path, 0o600)
+    os.chown(path, 0, GUEST_GID)
+    path.chmod(0o620)
+    flags = os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    reader = stack.enter_context(os.fdopen(os.open(path, os.O_RDONLY | flags), "rb", buffering=0))
+    # Keep the pipe readable across the interval before strace opens its end.
+    hold = stack.enter_context(os.fdopen(os.open(path, os.O_WRONLY | flags), "wb", buffering=0))
+    return path, reader, hold
+
+
+def _wrapper_exited(process: subprocess.Popen) -> bool:
+    # Observe without reaping. The PID remains reserved if cleanup still needs
+    # to signal the process group led by this child.
+    return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
+def _stop_wrapper(process: subprocess.Popen) -> int | None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        return process.wait(timeout=STOP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _drain(
+    process: subprocess.Popen, trace: BinaryIO, hold: BinaryIO, deadline: float,
+) -> _Capture:
+    capture = _Capture()
+    try:
+        with selectors.DefaultSelector() as selected:
+            selected.register(process.stdout, selectors.EVENT_READ, capture.stdout)
+            selected.register(process.stderr, selectors.EVENT_READ, capture.stderr)
+            selected.register(trace, selectors.EVENT_READ, capture.trace)
+            while (remaining := deadline - monotonic()) > 0:
+                if _wrapper_exited(process):
+                    hold.close()
+                    if not selected.get_map():
+                        capture.returncode = process.wait(timeout=0)
+                        capture.outcome = "exited" if capture.returncode >= 0 else "signaled"
+                        return capture
+                for key, _ in selected.select(min(remaining, 0.05)):
+                    stream = key.data
+                    data = os.read(key.fd, min(8192, stream.limit - len(stream.buffer) + 1))
+                    if not data:
+                        selected.unregister(key.fileobj)
+                        continue
+                    if stream is capture.trace and not hold.closed:
+                        # Preserve the existing writer and prevent subsequent opens.
+                        os.fchmod(key.fd, 0o600)
+                        hold.close()
+                    stream.append(data)
+                    if stream.omission:
+                        capture.outcome = "capture-limit"
+                        return capture
+        capture.outcome = "timed-out"
+        return capture
+    finally:
+        if process.returncode is None:
+            capture.returncode = _stop_wrapper(process)
+
+
+def _capture() -> _Capture:
+    _check_guest_layout()
+    _apply_guest_limits()
+    # Retain the direct child's wait status until the capture or cleanup reaps it.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    deadline = monotonic() + TIMEOUT_SECONDS
+    with TemporaryDirectory(dir=SCRATCH, prefix=".chameleon-smoke-") as scratch, ExitStack() as stack:
+        path, trace, hold = _open_trace_pipe(Path(scratch), stack)
+        process = _launch(path)
+        stack.enter_context(process.stdout)
+        stack.enter_context(process.stderr)
+        return _drain(process, trace, hold, deadline)
+
+
+def _frame(console: BinaryIO, tag: bytes, data: bytes, omission: str | None = None) -> None:
+    if omission:
+        body = b"OMITTED " + omission.encode("ascii")
+    else:
+        body = sha256(data).hexdigest().encode("ascii") + b" " + b64encode(data)
+    console.write(_PREFIX + tag + b" " + body + b"\n")
+
+
+def _emit(console: BinaryIO, capture: _Capture) -> None:
+    # The trace itself and the captured stderr keep their original byte values.
+    # A nonempty or omitted stderr can qualify how the trace may be interpreted.
+    wait = {
+        "schema_version": 1,
+        "wrapper": "strace",
+        "outcome": capture.outcome,
+        "returncode": capture.returncode,
+        "stderr_base64": b64encode(capture.stderr.buffer).decode("ascii") if not capture.stderr.omission else None,
+        "stderr_omission": capture.stderr.omission,
+    }
+    response = json.dumps(wait, separators=(",", ":"), sort_keys=True).encode("ascii")
+    console.write(_PREFIX + b"BEGIN\n")
+    _frame(console, b"STDOUT", bytes(capture.stdout.buffer), capture.stdout.omission)
+    _frame(console, b"TRACE", bytes(capture.trace.buffer), capture.trace.omission)
+    _frame(console, b"WAIT", response, "limit" if len(response) > WAIT_LIMIT else None)
+    console.write(_PREFIX + b"END\n")
+    console.flush()
+
+
+def main() -> int:
+    try:
+        if (
+            sys.platform != "linux"
+            or os.geteuid() != 0
+            or len(sys.argv) != 1
+            or not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
+        ):
+            raise SupervisionError("Supervisor requires its fixed guest init invocation")
+        capture = _capture()
+    except (SupervisionError, ImportError, OSError, subprocess.SubprocessError):
+        capture = _Capture.unavailable()
+    _emit(sys.stdout.buffer, capture)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

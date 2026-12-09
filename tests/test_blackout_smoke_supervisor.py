@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+from collections import deque
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+import signal
+import subprocess
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock, Mock, patch
+
+from chameleon.smoke_capture import decode_smoke_capture
+from chameleon.smoke_wait import WaitOutcome, decode_smoke_wait
+from fixtures import blackout_smoke_supervisor as supervisor
+
+
+class _SelectedReads:
+    def __init__(self, batches: list[list[int]]) -> None:
+        self.batches = deque(batches)
+        self.keys = {}
+
+    def register(self, descriptor, events, stream) -> None:
+        self.keys[descriptor] = SimpleNamespace(fd=descriptor, fileobj=descriptor, data=stream)
+
+    def unregister(self, descriptor) -> None:
+        del self.keys[descriptor]
+
+    def get_map(self):
+        return self.keys
+
+    def select(self, _delay):
+        return [(self.keys[descriptor], 1) for descriptor in self.batches.popleft()]
+
+
+class TestBlackoutSmokeSupervisor(unittest.TestCase):
+    def test_fixture_pin_and_absolute_unprivileged_launch(self):
+        fixture = Path(supervisor.__file__).with_name("blackout_smoke.py")
+        self.assertEqual(sha256(fixture.read_bytes()).hexdigest(), supervisor.FIXTURE_SHA256)
+        sink = Path("/tmp/.chameleon-smoke-test/trace")
+        with patch.object(supervisor.subprocess, "Popen") as create:
+            supervisor._launch(sink)
+        create.assert_called_once_with(
+            [
+                "/usr/bin/strace", "-f", "-ttt", "-y", "-s", "128", "-q", "--kill-on-exit", "-e",
+                "trace=execve,clone,clone3,fork,vfork,openat,write,unlink,unlinkat,exit,exit_group",
+                "-o", str(sink), "--", "/usr/bin/python3.14", "-I", "-S", "-B", "/fixture/blackout_smoke.py",
+            ],
+            cwd="/",
+            env={"LC_ALL": "C"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            close_fds=True,
+            user=65534,
+            group=65534,
+            extra_groups=(),
+            umask=0o077,
+            start_new_session=True,
+        )
+
+    def test_drain_separates_bytes_and_observes_wrapper_signal(self):
+        selected = MagicMock()
+        selected.__enter__.return_value = _SelectedReads([[12, 10, 11], [10, 11, 12]])
+        process = SimpleNamespace(stdout=10, stderr=11, returncode=None)
+
+        def finish(*, timeout):
+            self.assertEqual(timeout, 0)
+            process.returncode = -signal.SIGTERM
+            return process.returncode
+
+        process.wait = Mock(side_effect=finish)
+        hold = BytesIO()
+        with (
+            patch.object(supervisor.selectors, "DefaultSelector", return_value=selected),
+            patch.object(supervisor, "monotonic", return_value=0),
+            patch.object(supervisor, "_wrapper_exited", side_effect=[False, True, True]),
+            patch.object(supervisor.os, "read", side_effect=[b"trace", b"stdout", b"stderr", b"", b"", b""]),
+            patch.object(supervisor.os, "fchmod", create=True) as restrict,
+            patch.object(supervisor, "_stop_wrapper") as stop,
+        ):
+            result = supervisor._drain(process, 12, hold, 1)
+        self.assertEqual(result.outcome, "signaled")
+        self.assertEqual(result.returncode, -signal.SIGTERM)
+        self.assertEqual(result.trace.buffer, b"trace")
+        self.assertEqual(result.stdout.buffer, b"stdout")
+        self.assertEqual(result.stderr.buffer, b"stderr")
+        self.assertTrue(hold.closed)
+        restrict.assert_called_once_with(12, 0o600)
+        stop.assert_not_called()
+
+    def test_timeout_and_overflow_preserve_distinct_wait_outcomes(self):
+        for overflowing in (False, True):
+            with self.subTest(overflowing=overflowing):
+                selected = MagicMock()
+                selected.__enter__.return_value = _SelectedReads([[10]])
+                process = SimpleNamespace(stdout=10, stderr=11, returncode=None)
+                with (
+                    patch.object(supervisor.selectors, "DefaultSelector", return_value=selected),
+                    patch.object(supervisor, "monotonic", side_effect=[0, 2]),
+                    patch.object(supervisor, "_wrapper_exited", return_value=False),
+                    patch.object(supervisor.os, "read", return_value=b"x" * (supervisor.STDOUT_LIMIT + 1)) as read,
+                    patch.object(supervisor, "_stop_wrapper", return_value=-9) as stop,
+                ):
+                    result = supervisor._drain(process, 12, BytesIO(), 1 if overflowing else 0)
+                self.assertEqual(result.outcome, "capture-limit" if overflowing else "timed-out")
+                self.assertEqual(result.returncode, -9)
+                self.assertEqual(result.stdout.omission, "limit" if overflowing else None)
+                self.assertEqual(result.stdout.buffer, b"")
+                if overflowing:
+                    read.assert_called_once_with(10, supervisor.STDOUT_LIMIT + 1)
+                else:
+                    read.assert_not_called()
+                stop.assert_called_once_with(process)
+
+    def test_cleanup_wait_is_bounded_even_when_wrapper_does_not_reap(self):
+        process = SimpleNamespace(pid=2468, wait=Mock(side_effect=subprocess.TimeoutExpired("strace", 1)))
+        with (
+            patch.object(supervisor.os, "killpg", create=True) as kill,
+            patch.object(supervisor.signal, "SIGKILL", 9, create=True),
+        ):
+            self.assertIsNone(supervisor._stop_wrapper(process))
+        kill.assert_called_once_with(2468, 9)
+        process.wait.assert_called_once_with(timeout=supervisor.STOP_TIMEOUT_SECONDS)
+
+    def test_emission_round_trips_through_host_decoder_at_limits(self):
+        capture = supervisor._Capture(outcome="exited", returncode=0)
+        prefix = b"CHAMELEON_BLACKOUT_SMOKE_V1 END\n"
+        payload = prefix + b"x" * (supervisor.STDOUT_LIMIT - len(prefix))
+        capture.stdout.append(payload)
+        capture.trace.append(b"t" * supervisor.TRACE_LIMIT)
+        capture.stderr.append(b"\x00" * supervisor.STDERR_LIMIT)
+        console = BytesIO()
+        supervisor._emit(console, capture)
+        decoded = decode_smoke_capture(console.getvalue(), artifact_id="console")
+        self.assertIsNone(decoded.problem)
+        stdout, trace, wait = decoded.frames
+        self.assertEqual(stdout.data, payload)
+        self.assertEqual(trace.data, b"t" * supervisor.TRACE_LIMIT)
+        self.assertLessEqual(len(wait.data), supervisor.WAIT_LIMIT)
+        record = decode_smoke_wait(wait.data)
+        self.assertEqual(record.outcome, WaitOutcome.EXITED)
+        self.assertEqual(record.returncode, 0)
+        self.assertEqual(record.stderr, b"\x00" * supervisor.STDERR_LIMIT)
+        self.assertIsNone(record.stderr_omission)
+
+    def test_unavailable_run_keeps_explicit_omissions(self):
+        console = BytesIO()
+        supervisor._emit(console, supervisor._Capture.unavailable())
+        decoded = decode_smoke_capture(console.getvalue(), artifact_id="console")
+        self.assertIsNone(decoded.problem)
+        stdout, trace, wait = decoded.frames
+        self.assertEqual((stdout.omission, trace.omission), ("unavailable", "unavailable"))
+        record = decode_smoke_wait(wait.data)
+        self.assertEqual(record.outcome, WaitOutcome.UNAVAILABLE)
+        self.assertEqual(record.stderr_omission, "unavailable")
+        self.assertIsNone(record.returncode)
+        self.assertIsNone(record.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
