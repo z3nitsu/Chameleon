@@ -35,6 +35,18 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(report["services"]["http"]["status_code"], 503)
         self.assertIn("return 503", report["files"]["nginx.conf"])
 
+    def test_export_can_be_validated_as_a_standalone_world(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(main(["world", "export", str(EXAMPLES / "slow-internet.v1.json")]), 0)
+            path = Path(root) / "shared.json"
+            path.write_text(output.getvalue(), encoding="utf-8")
+            report = io.StringIO()
+            with contextlib.redirect_stdout(report):
+                self.assertEqual(main(["world", "validate", str(path)]), 0)
+            self.assertEqual(json.loads(report.getvalue())["world"], json.loads(output.getvalue()))
+
     def test_static_preflight_output_never_implies_live_containment(self) -> None:
         stdout = io.StringIO()
         with (

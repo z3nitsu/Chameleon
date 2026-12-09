@@ -19,6 +19,8 @@ def main(argv: list[str] | None = None) -> int:
     actions = world.add_subparsers(dest="action", required=True)
     validate = actions.add_parser("validate", help="Print the effective settings and SHA-256")
     validate.add_argument("config", type=Path, help="Path to a versioned JSON world")
+    export = actions.add_parser("export", help="Print a standalone effective world document for sharing")
+    export.add_argument("config", type=Path, help="Path to a versioned JSON world")
     compile_world = actions.add_parser("compile", help="Print a deterministic simulator configuration export")
     compile_world.add_argument("config", type=Path, help="Path to a versioned JSON world")
 
@@ -52,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
                 from .simulation import compile_simulation
 
                 output = {"ok": True, **compile_simulation(plan).to_dict()}
+            elif args.action == "export":
+                output = plan.settings()
             else:
                 output = {"ok": True, "world_sha256": plan.sha256, "world": plan.settings()}
         elif args.command == "preflight":

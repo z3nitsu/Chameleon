@@ -2,6 +2,8 @@
 
 A world is a versioned JSON object. Chameleon validates input, resolves defaults, serializes the result with sorted keys and compact UTF-8 JSON, and hashes those exact bytes with SHA-256. Record the resolved object and digest with each experiment. Input key order and insignificant whitespace do not affect its digest.
 
+`python -m chameleon world export examples/ghost-internet.v1.json` prints the effective world as a standalone JSON document ready to share and pass back to `world validate` or `world compile`.
+
 ## Schema version 1
 
 | Preset | DNS | HTTP | Impairment |
