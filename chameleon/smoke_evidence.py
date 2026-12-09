@@ -218,24 +218,32 @@ def _pending_stage_info(path: Path, maximum: int) -> os.stat_result:
     return info
 
 
-def _pending_stage_snapshot(info: os.stat_result) -> tuple[int, ...]:
-    return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+def _pending_stage_snapshot(info: os.stat_result, *, path_check: bool = False) -> tuple[int, ...]:
+    identity = (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink, info.st_size)
+    # Windows path and handle timestamps can differ for the same inode, and
+    # closing a writing handle can publish new timestamps. Compare those times
+    # only within one open descriptor, and verify bytes again before rename.
+    if path_check and os.name == "nt":
+        return identity
+    return (*identity, info.st_mtime_ns, info.st_ctime_ns)
 
 
 def _recover_pending_stage(path: Path, payload: bytes, maximum: int) -> os.stat_result | None:
     """Reopen the fixed derivative left by a previous process before commit."""
     original = _pending_stage_info(path, maximum)
-    before = _pending_stage_snapshot(original)
+    path_snapshot = _pending_stage_snapshot(original, path_check=True)
     flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb+") as stream:
-        if _pending_stage_snapshot(os.fstat(stream.fileno())) != before:
+        opened = os.fstat(stream.fileno())
+        if _pending_stage_snapshot(opened, path_check=True) != path_snapshot:
             raise SmokeEvidenceError("The pending smoke staging file changed while opening")
+        before = _pending_stage_snapshot(opened)
         matches = stream.read(maximum + 1) == payload
         if matches:
             os.fsync(stream.fileno())
         if (
             _pending_stage_snapshot(os.fstat(stream.fileno())) != before
-            or _pending_stage_snapshot(_pending_stage_info(path, maximum)) != before
+            or _pending_stage_snapshot(_pending_stage_info(path, maximum), path_check=True) != path_snapshot
         ):
             raise SmokeEvidenceError("The pending smoke staging file changed during verification")
     if matches:
@@ -280,12 +288,13 @@ def _commit_once(path: Path, payload: bytes, maximum: int) -> None:
                 os.fsync(stream.fileno())
             # Windows may only publish the updated write time when the handle closes.
             ready = _pending_stage_info(temporary, maximum)
-            if (
-                (ready.st_dev, ready.st_ino) != (created.st_dev, created.st_ino)
-                or ready.st_size != len(payload) or _bounded_file(temporary, maximum) != payload
-            ):
-                raise SmokeEvidenceError("The pending smoke staging bytes differ from the supplied data")
-        if _pending_stage_snapshot(_pending_stage_info(temporary, maximum)) != _pending_stage_snapshot(ready):
+            if (ready.st_dev, ready.st_ino) != (created.st_dev, created.st_ino):
+                raise SmokeEvidenceError("The pending smoke staging file changed while writing")
+        if ready.st_size != len(payload) or _bounded_file(temporary, maximum) != payload:
+            raise SmokeEvidenceError("The pending smoke staging bytes differ from the supplied data")
+        if _pending_stage_snapshot(_pending_stage_info(temporary, maximum), path_check=True) != _pending_stage_snapshot(
+            ready, path_check=True,
+        ):
             raise SmokeEvidenceError("The pending smoke staging file changed before commit")
         if _present(path):
             raise SmokeEvidenceError("Smoke staging destination appeared before commit")

@@ -24,6 +24,11 @@ LIMIT = 64
 CAPACITY_ERRORS = (errno.ENOSPC, getattr(errno, "EDQUOT", 122))
 
 
+def _with_changed_timestamp(info, field):
+    fields, extra = info.__reduce__()[1]
+    return os.stat_result(fields, {**extra, field: getattr(info, field) + 1_000_000})
+
+
 class ManagedSpoolCapacityTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -102,6 +107,59 @@ class ManagedSpoolCapacityTests(unittest.TestCase):
                 self.assertFalse(pending.exists())
                 if data == PAYLOAD:
                     self.assertEqual(stage.stat().st_ino, old_inode)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows path and handle timestamp handling")
+    def test_pending_recovery_accepts_cached_path_times_with_same_bytes_and_inode(self):
+        inspect_pending = spool._pending_stage_info
+        for field in ("st_mtime_ns", "st_ctime_ns"):
+            with self.subTest(field=field):
+                self.pending.write_bytes(PAYLOAD)
+                inode = self.pending.stat().st_ino
+
+                def stale_path_time(path, maximum):
+                    return _with_changed_timestamp(inspect_pending(path, maximum), field)
+
+                with patch.object(spool, "_pending_stage_info", side_effect=stale_path_time):
+                    spool._commit_once(self.stage, PAYLOAD, LIMIT)
+                self.assertEqual(self.stage.read_bytes(), PAYLOAD)
+                self.assertEqual(self.stage.stat().st_ino, inode)
+                self.assertFalse(self.pending.exists())
+                self.stage.unlink()
+
+    def test_pending_recovery_rejects_timestamp_changes_on_the_same_handle(self):
+        self.pending.write_bytes(PAYLOAD)
+        self.pending.chmod(0o600)
+        fstat = os.fstat
+        reads = 0
+
+        def change_second_read(fd):
+            nonlocal reads
+            info = fstat(fd)
+            reads += 1
+            return _with_changed_timestamp(info, "st_mtime_ns") if reads == 2 else info
+
+        with patch.object(spool.os, "fstat", side_effect=change_second_read):
+            with self.assertRaisesRegex(EvidenceError, "changed during verification"):
+                spool._commit_once(self.stage, PAYLOAD, LIMIT)
+        self.assertEqual(self.pending.read_bytes(), PAYLOAD)
+        self.assertFalse(self.stage.exists())
+
+    def test_pending_recovery_rechecks_bytes_after_closing_the_handle(self):
+        self.pending.write_bytes(PAYLOAD)
+        self.pending.chmod(0o600)
+        recover_pending = spool._recover_pending_stage
+        different = b"X" * len(PAYLOAD)
+
+        def recover_then_change(path, payload, maximum):
+            original = recover_pending(path, payload, maximum)
+            path.write_bytes(different)
+            return original
+
+        with patch.object(spool, "_recover_pending_stage", side_effect=recover_then_change):
+            with self.assertRaisesRegex(EvidenceError, "bytes differ"):
+                spool._commit_once(self.stage, PAYLOAD, LIMIT)
+        self.assertEqual(self.pending.read_bytes(), different)
+        self.assertFalse(self.stage.exists())
 
     def test_refuses_unexpected_pending_entry_without_erasing_it(self):
         self.pending.mkdir()
