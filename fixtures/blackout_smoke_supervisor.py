@@ -3,7 +3,7 @@
 
 from base64 import b64encode
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 import json
 import os
@@ -55,16 +55,35 @@ class _Stream:
 
 
 @dataclass
+class _Failure:
+    stage: str
+    kind: str
+    errno: int | None = None
+
+    @classmethod
+    def from_error(cls, stage: str, error: Exception) -> "_Failure":
+        if isinstance(error, OSError):
+            errno = error.errno
+            return cls(stage, "os-error", errno if type(errno) is int and 0 < errno <= 4095 else None)
+        if isinstance(error, ImportError):
+            return cls(stage, "missing-import")
+        if isinstance(error, subprocess.SubprocessError):
+            return cls(stage, "subprocess-error")
+        return cls(stage, "layout")
+
+
+@dataclass
 class _Capture:
     stdout: _Stream = field(default_factory=lambda: _Stream(STDOUT_LIMIT))
     trace: _Stream = field(default_factory=lambda: _Stream(TRACE_LIMIT))
     stderr: _Stream = field(default_factory=lambda: _Stream(STDERR_LIMIT))
     outcome: str = "unavailable"
     returncode: int | None = None
+    failure: _Failure | None = None
 
     @classmethod
-    def unavailable(cls) -> "_Capture":
-        capture = cls()
+    def unavailable(cls, failure: _Failure) -> "_Capture":
+        capture = cls(failure=failure)
         for stream in (capture.stdout, capture.trace, capture.stderr):
             stream.omission = "unavailable"
         return capture
@@ -216,17 +235,33 @@ def _drain(
 
 
 def _capture() -> _Capture:
-    _check_guest_layout()
-    _apply_guest_limits()
-    # Retain the direct child's wait status until the capture or cleanup reaps it.
-    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-    deadline = monotonic() + TIMEOUT_SECONDS
-    with TemporaryDirectory(dir=SCRATCH, prefix=".chameleon-smoke-") as scratch, ExitStack() as stack:
-        path, trace, hold = _open_trace_pipe(Path(scratch), stack)
-        process = _launch(path)
-        stack.enter_context(process.stdout)
-        stack.enter_context(process.stderr)
-        return _drain(process, trace, hold, deadline)
+    stage = "invocation"
+    try:
+        if (
+            sys.platform != "linux"
+            or os.geteuid() != 0
+            or len(sys.argv) != 1
+            or not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
+        ):
+            raise SupervisionError("Supervisor requires its fixed guest init invocation")
+        stage = "guest-layout"
+        _check_guest_layout()
+        stage = "guest-limits"
+        _apply_guest_limits()
+        # Retain the direct child's wait status until the capture or cleanup reaps it.
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        deadline = monotonic() + TIMEOUT_SECONDS
+        stage = "trace-pipe"
+        with TemporaryDirectory(dir=SCRATCH, prefix=".chameleon-smoke-") as scratch, ExitStack() as stack:
+            path, trace, hold = _open_trace_pipe(Path(scratch), stack)
+            stage = "launch"
+            process = _launch(path)
+            stack.enter_context(process.stdout)
+            stack.enter_context(process.stderr)
+            stage = "trace-read"
+            return _drain(process, trace, hold, deadline)
+    except (SupervisionError, ImportError, OSError, subprocess.SubprocessError) as error:
+        return _Capture.unavailable(_Failure.from_error(stage, error))
 
 
 def _frame(console: BinaryIO, tag: bytes, data: bytes, omission: str | None = None) -> None:
@@ -248,6 +283,8 @@ def _emit(console: BinaryIO, capture: _Capture) -> None:
         "stderr_base64": b64encode(capture.stderr.buffer).decode("ascii") if not capture.stderr.omission else None,
         "stderr_omission": capture.stderr.omission,
     }
+    if capture.failure is not None:
+        wait["failure"] = asdict(capture.failure)
     response = json.dumps(wait, separators=(",", ":"), sort_keys=True).encode("ascii")
     console.write(_PREFIX + b"BEGIN\n")
     _frame(console, b"STDOUT", bytes(capture.stdout.buffer), capture.stdout.omission)
@@ -258,18 +295,7 @@ def _emit(console: BinaryIO, capture: _Capture) -> None:
 
 
 def main() -> int:
-    try:
-        if (
-            sys.platform != "linux"
-            or os.geteuid() != 0
-            or len(sys.argv) != 1
-            or not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
-        ):
-            raise SupervisionError("Supervisor requires its fixed guest init invocation")
-        capture = _capture()
-    except (SupervisionError, ImportError, OSError, subprocess.SubprocessError):
-        capture = _Capture.unavailable()
-    _emit(sys.stdout.buffer, capture)
+    _emit(sys.stdout.buffer, _capture())
     return 0
 
 

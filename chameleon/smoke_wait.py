@@ -11,6 +11,8 @@ from .smoke_capture import MAX_WAIT_BYTES
 
 _STDERR_BYTES = 2048
 _FIELDS = {"schema_version", "wrapper", "outcome", "returncode", "stderr_base64", "stderr_omission"}
+_FAILURE_STAGES = ("invocation", "guest-layout", "guest-limits", "trace-pipe", "launch", "trace-read")
+_FAILURE_KINDS = ("layout", "missing-import", "os-error", "subprocess-error")
 
 
 class WaitOutcome(StrEnum):
@@ -26,6 +28,13 @@ class SmokeWaitError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class SupervisorFailure:
+    stage: str
+    kind: str
+    errno: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class SmokeWait:
     """The guest supervisor's observation of its direct child, strace."""
 
@@ -33,6 +42,7 @@ class SmokeWait:
     returncode: int | None
     stderr: bytes | None
     stderr_omission: str | None
+    failure: SupervisorFailure | None
 
 
 def _decode_stderr(encoded: object, omission: object) -> tuple[bytes | None, str | None]:
@@ -49,6 +59,17 @@ def _decode_stderr(encoded: object, omission: object) -> tuple[bytes | None, str
     return decoded, None
 
 
+def _decode_failure(value: object) -> SupervisorFailure:
+    if not isinstance(value, dict) or set(value) != {"stage", "kind", "errno"}:
+        raise SmokeWaitError("Supervisor failure must have a stage, kind and errno")
+    stage, kind, errno = value["stage"], value["kind"], value["errno"]
+    if stage not in _FAILURE_STAGES or kind not in _FAILURE_KINDS:
+        raise SmokeWaitError("Supervisor failure has an unsupported stage or kind")
+    if errno is not None and (kind != "os-error" or type(errno) is not int or not 1 <= errno <= 4095):
+        raise SmokeWaitError("Supervisor failure has an invalid Linux errno")
+    return SupervisorFailure(stage, kind, errno)
+
+
 def decode_smoke_wait(data: bytes) -> SmokeWait:
     """Decode a wait receipt without promoting a wrapper status to fixture exit."""
     if not isinstance(data, bytes) or len(data) > MAX_WAIT_BYTES:
@@ -58,7 +79,7 @@ def decode_smoke_wait(data: bytes) -> SmokeWait:
     except ConfigurationError as exc:
         raise SmokeWaitError("Supervisor wait receipt must be strict UTF-8 JSON") from exc
     if (
-        set(value) != _FIELDS or type(value["schema_version"]) is not int
+        set(value) - {"failure"} != _FIELDS or type(value["schema_version"]) is not int
         or value["schema_version"] != 1 or value["wrapper"] != "strace"
     ):
         raise SmokeWaitError("Supervisor wait receipt has an unsupported identity or schema")
@@ -80,4 +101,9 @@ def decode_smoke_wait(data: bytes) -> SmokeWait:
         raise SmokeWaitError("Supervisor wait outcome and stderr availability disagree")
     if omission == "limit" and outcome is not WaitOutcome.CAPTURE_LIMIT:
         raise SmokeWaitError("Supervisor stderr limit requires a capture-limit outcome")
-    return SmokeWait(outcome, returncode, stderr, omission)
+    failure: SupervisorFailure | None = None
+    if "failure" in value:
+        if outcome is not WaitOutcome.UNAVAILABLE:
+            raise SmokeWaitError("Supervisor failure requires an unavailable outcome")
+        failure = _decode_failure(value["failure"])
+    return SmokeWait(outcome, returncode, stderr, omission, failure)

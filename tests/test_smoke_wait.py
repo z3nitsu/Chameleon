@@ -56,3 +56,19 @@ class SmokeWaitTests(unittest.TestCase):
         for raw in (duplicate, b" " * (MAX_WAIT_BYTES + 1), receipt(stderr_base64="YQ==" * 684)):
             with self.subTest(size=len(raw)), self.assertRaises(SmokeWaitError):
                 decode_smoke_wait(raw)
+
+    def test_unavailable_receipt_may_name_a_known_failure_stage(self) -> None:
+        fields = dict(outcome="unavailable", returncode=None, stderr_base64=None, stderr_omission="unavailable")
+        failure = dict(stage="launch", kind="os-error", errno=2)
+        self.assertIsNone(decode_smoke_wait(receipt(**fields)).failure)
+        result = decode_smoke_wait(receipt(**fields, failure=failure))
+        self.assertEqual((result.failure.stage, result.failure.kind, result.failure.errno), ("launch", "os-error", 2))
+        for raw in (
+            receipt(failure=failure),
+            receipt(**fields, failure=dict(failure, stage="unreviewed")),
+            receipt(**fields, failure=dict(failure, errno=True)),
+            receipt(**fields, failure=dict(failure, kind="layout")),
+            receipt(**fields, failure=None),
+        ):
+            with self.subTest(raw=raw), self.assertRaises(SmokeWaitError):
+                decode_smoke_wait(raw)

@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from collections import deque
+from contextlib import ExitStack, nullcontext
+import errno
 from hashlib import sha256
 from io import BytesIO
+import json
 from pathlib import Path
 import signal
 import subprocess
@@ -140,23 +143,61 @@ class TestBlackoutSmokeSupervisor(unittest.TestCase):
         self.assertEqual(trace.data, b"t" * supervisor.TRACE_LIMIT)
         self.assertLessEqual(len(wait.data), supervisor.WAIT_LIMIT)
         record = decode_smoke_wait(wait.data)
+        self.assertNotIn("failure", json.loads(wait.data))
         self.assertEqual(record.outcome, WaitOutcome.EXITED)
         self.assertEqual(record.returncode, 0)
         self.assertEqual(record.stderr, b"\x00" * supervisor.STDERR_LIMIT)
         self.assertIsNone(record.stderr_omission)
 
-    def test_unavailable_run_keeps_explicit_omissions(self):
+    def test_unavailable_run_keeps_omissions_and_sanitized_diagnostic(self):
         console = BytesIO()
-        supervisor._emit(console, supervisor._Capture.unavailable())
+        failure = supervisor._Failure.from_error("launch", OSError(errno.EACCES, "/private/not-for-transport"))
+        supervisor._emit(console, supervisor._Capture.unavailable(failure))
         decoded = decode_smoke_capture(console.getvalue(), artifact_id="console")
         self.assertIsNone(decoded.problem)
         stdout, trace, wait = decoded.frames
         self.assertEqual((stdout.omission, trace.omission), ("unavailable", "unavailable"))
-        record = decode_smoke_wait(wait.data)
-        self.assertEqual(record.outcome, WaitOutcome.UNAVAILABLE)
-        self.assertEqual(record.stderr_omission, "unavailable")
-        self.assertIsNone(record.returncode)
-        self.assertIsNone(record.stderr)
+        record = json.loads(wait.data)
+        self.assertEqual(record["outcome"], "unavailable")
+        self.assertEqual(record["stderr_omission"], "unavailable")
+        self.assertIsNone(record["returncode"])
+        self.assertIsNone(record["stderr_base64"])
+        self.assertEqual(record["failure"], {"stage": "launch", "kind": "os-error", "errno": errno.EACCES})
+        self.assertNotIn(b"/private", wait.data)
+
+    def test_failures_report_the_selected_stage_and_bounded_kind(self):
+        stages = (
+            (None, None, "invocation", "layout", None),
+            ("_check_guest_layout", supervisor.SupervisionError("private"), "guest-layout", "layout", None),
+            ("_apply_guest_limits", ImportError("private"), "guest-limits", "missing-import", None),
+            ("_open_trace_pipe", OSError(errno.ENOSPC, "private"), "trace-pipe", "os-error", errno.ENOSPC),
+            ("_launch", subprocess.SubprocessError("private"), "launch", "subprocess-error", None),
+            ("_drain", OSError(-1, "private"), "trace-read", "os-error", None),
+        )
+        for step, error, stage, kind, code in stages:
+            with self.subTest(stage=stage), ExitStack() as stack:
+                invocation = SimpleNamespace(
+                    platform="linux" if step else "unsupported",
+                    argv=["supervisor"],
+                    flags=SimpleNamespace(isolated=1, no_site=1, dont_write_bytecode=1),
+                )
+                stack.enter_context(patch.object(supervisor, "sys", invocation))
+                stack.enter_context(patch.object(supervisor.os, "geteuid", return_value=0, create=True))
+                stack.enter_context(patch.object(supervisor.signal, "SIGCHLD", 17, create=True))
+                stack.enter_context(patch.object(supervisor.signal, "signal"))
+                stack.enter_context(patch.object(supervisor, "TemporaryDirectory", return_value=nullcontext("/tmp/fixed")))
+                results = {
+                    "_check_guest_layout": None,
+                    "_apply_guest_limits": None,
+                    "_open_trace_pipe": (Path("trace"), BytesIO(), BytesIO()),
+                    "_launch": SimpleNamespace(stdout=BytesIO(), stderr=BytesIO()),
+                    "_drain": None,
+                }
+                for name, value in results.items():
+                    stack.enter_context(patch.object(supervisor, name, return_value=value, side_effect=error if name == step else None))
+                capture = supervisor._capture()
+                self.assertEqual(capture.outcome, "unavailable")
+                self.assertEqual(capture.failure, supervisor._Failure(stage, kind, code))
 
 
 if __name__ == "__main__":

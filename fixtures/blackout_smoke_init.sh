@@ -39,7 +39,9 @@ fi
 printf 'CHAMELEON_BLACKOUT_SMOKE_INIT_V1 RESULT %s\n' "$result" >&3
 [ "$result" = LOOPBACK_ONLY ] || poweroff
 
-if ! /bin/busybox mount -t proc -o ro,nosuid,nodev,noexec proc /proc ||
+# Linux can mount its temporary root with the tmpfs default sticky permissions.
+if ! /bin/busybox chmod 0755 / ||
+    ! /bin/busybox mount -t proc -o ro,nosuid,nodev,noexec proc /proc ||
     ! /bin/busybox mount -t tmpfs -o size=4m,nr_inodes=1024,mode=1777,nosuid,nodev,noexec tmpfs /tmp; then
     printf '%s\n' 'CHAMELEON_BLACKOUT_SMOKE_INIT_V1 SETUP_FAILED' >&3
     poweroff
