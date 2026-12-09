@@ -182,7 +182,8 @@ def normalize_events(events: tuple[Event, ...], fixture_id: str) -> tuple[Normal
     Compare keys only within one event kind and compatible collector scope. Process
     signatures group equivalent observed lineages and do not identify distinct
     instances across runs. Process relationships use one PID namespace per source.
-    Observation times and raw locators stay on the original event.
+    A sequence gap invalidates active PID lifetimes because a start or exit may
+    be missing. Observation times and raw locators stay on the original event.
     """
     sources: dict[tuple[str, str, str], _Source] = {}
     identities: set[tuple[str, str]] = set()
@@ -199,6 +200,8 @@ def normalize_events(events: tuple[Event, ...], fixture_id: str) -> tuple[Normal
             source = sources[source_key] = _Source()
         if event.source_sequence <= source.sequence:
             raise NormalizationError("Normalization requires increasing event sequences per source")
+        if source.sequence and event.source_sequence > source.sequence + 1:
+            source.active.clear()
         source.sequence = event.source_sequence
         normalized.append(_normalize_event(event, fixture_id, source))
     return tuple(normalized)

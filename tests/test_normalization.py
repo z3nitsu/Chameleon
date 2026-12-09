@@ -110,6 +110,16 @@ class ProcessNormalizationTests(unittest.TestCase):
         self.assertEqual(first.key, second.key)
         self.assertNotEqual(first.event.event_id, second.event.event_id)
 
+    def test_sequence_gap_stops_using_prior_pid_lifetimes(self):
+        result = normalize(
+            event("process-start", "before-gap", 1, {"pid": 5, "parent_pid": 0, "executable": "/bin/task"}),
+            event("file-create", "after-gap", 3, {"pid": 5, "path": "/data"}),
+            event("process-start", "new-start", 4, {"pid": 5, "parent_pid": 0, "executable": "/bin/other"}),
+            event("file-create", "new-file", 5, {"pid": 5, "path": "/data"}),
+        )
+        self.assertEqual([item.comparable for item in result], [True, False, True, True])
+        self.assertEqual(json.loads(result[3].key)["process"]["lineage"], ["/bin/other"])
+
     def test_lineage_depth_and_byte_limits_abstain_and_keep_original(self):
         events = tuple(
             event("process-start", f"start-{pid}", pid, {"pid": pid, "parent_pid": pid - 1, "executable": "/bin/task"})
