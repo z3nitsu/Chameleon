@@ -29,5 +29,22 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `GET /api/v1/runs/{run_id}/events/{event_id}/raw` | IDs from a verified event response |
 | `POST /api/v1/compare` | JSON object with `baseline` and `candidate` ID arrays |
 | `POST /api/v1/replay/prepare` | JSON object with one `run_id` |
+| `POST /api/v1/world/validate` | A v1 world object. Returns canonical settings and their SHA-256. |
 
 The service handles one connection at a time with bounded HTTP headers, body, response, and socket time. Evidence verification follows the existing bundle and comparison budgets. Keep verified artifacts on trusted local storage because a filesystem read can outlast the socket deadline. Responses carry no-store and nosniff headers. Execute eligible Blackout replays through the [controller CLI](COMPARISON.md).
+
+## Browser workspace
+
+Build the workspace from the repository using Node.js 22 or later. The lockfile pins React and its build dependencies. The built pages use local assets and the same loopback API as programmatic clients.
+
+```sh
+npm --prefix web ci --ignore-scripts
+npm --prefix web run build
+python -m chameleon research serve /path/to/private/evidence --workspace
+```
+
+Open the `workspace` URL printed by the service and enter its `bearer_token`. The browser holds the credential in the current page session. The inventory reads sealed manifests. Event views, byte inspection, comparison, and replay preparation use verified bundles. The comparison can open an exact raw reference in the original run. The editor accepts versioned world JSON and exports the validated canonical bytes with the SHA-256 in the filename. The operator launches experiments and eligible replay plans through the controller CLI.
+
+Comparison timelines align relative offsets from the first usable event in each selected run's first page of up to 64 stored events. The selected source must match collector ID, version, clock basis, and clock domain on both sides. Relative offsets describe observed timing within each run. Configuration exports are validated plans for sharing and admission review.
+
+To exercise the browser workflow after building, run `npm --prefix web run test:browser` with Chrome installed. Set `CHAMELEON_CHROMIUM` to an alternative installed Chromium executable and `CHAMELEON_PYTHON` to the controller's Python executable if needed. The test seals synthetic evidence and launches a temporary loopback service.

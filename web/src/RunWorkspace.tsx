@@ -1,0 +1,413 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ResearchClient, RunSummary } from './api';
+import './run-workspace.css';
+
+type Page = Awaited<ReturnType<ResearchClient['events']>>;
+type Observation = Page['events'][number];
+type Raw = Awaited<ReturnType<ResearchClient['inspect']>>;
+type Replay = Awaited<ReturnType<ResearchClient['prepareReplay']>>;
+type Filter = NonNullable<Parameters<ResearchClient['events']>[1]>;
+type EventKind = NonNullable<Filter['event_type']>;
+type Clock = Observation['observed_at'];
+
+const processKinds = ['process-start', 'process-exit'] as const;
+const fileKinds = ['file-create', 'file-modify', 'file-delete'] as const;
+const networkKinds = ['dns-query', 'dns-response', 'http-request', 'http-response', 'connection-attempt', 'connection-outcome'] as const;
+const views = {
+  Timeline: [...processKinds, ...fileKinds, ...networkKinds, 'fixture-exit', 'resource-sample', 'lifecycle'],
+  Processes: processKinds,
+  Filesystem: fileKinds,
+  Network: networkKinds,
+} satisfies Record<string, readonly EventKind[]>;
+type View = keyof typeof views;
+
+export interface RunWorkspaceProps {
+  client: ResearchClient;
+  run: RunSummary | undefined;
+  focusEventId: string | undefined;
+}
+
+type Request<T> = (signal: AbortSignal) => Promise<T>;
+type Loaded<T> = { phase: 'ready'; value: T } | { phase: 'error'; message: string };
+
+function useLoad<T>(request: Request<T> | null): Loaded<T> | { phase: 'idle' | 'loading' } {
+  const [result, setResult] = useState<{ request: Request<T>; value: Loaded<T> }>();
+  useEffect(() => {
+    if (!request) return;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const value = await request(controller.signal);
+        if (!controller.signal.aborted) setResult({ request, value: { phase: 'ready', value } });
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          const message = error instanceof Error ? error.message : 'The research service could not complete the request.';
+          setResult({ request, value: { phase: 'error', message } });
+        }
+      }
+    })();
+    return () => controller.abort();
+  }, [request]);
+  if (!request) return { phase: 'idle' };
+  return result?.request === request ? result.value : { phase: 'loading' };
+}
+
+function visibleText(value: string): string {
+  return value.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu,
+    character => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
+function safeInteger(value: number | string): string {
+  return typeof value === 'string' || Number.isSafeInteger(value) ? String(value) : 'Beyond browser integer precision';
+}
+
+function clockValue(clock: Clock): string {
+  if (clock.basis === 'utc') return String(clock.timestamp);
+  if (typeof clock.timestamp === 'number' && !Number.isSafeInteger(clock.timestamp)) return safeInteger(clock.timestamp);
+  return `${clock.timestamp} ns`;
+}
+
+function clockLabel(clock: Clock): string {
+  return `${clockValue(clock)} · ${clock.basis} · ${clock.clock_domain}`;
+}
+
+function kindLabel(kind: string): string {
+  return kind.replaceAll('-', ' ');
+}
+
+function payload(event: Observation): Record<string, unknown> {
+  return event.payload;
+}
+
+function describe(event: Observation): string {
+  const data = payload(event);
+  const string = (key: string) => typeof data[key] === 'string' ? visibleText(data[key]) : '';
+  const number = (key: string) => typeof data[key] === 'number' ? safeInteger(data[key]) : '';
+  switch (event.event_type) {
+    case 'process-start': return `${string('executable') || 'Executable unobserved'} · PID ${number('pid')}`;
+    case 'process-exit': return `PID ${number('pid')}${number('exit_code') ? ` · Exit ${number('exit_code')}` : ''}${number('signal') ? ` · Signal ${number('signal')}` : ''}`;
+    case 'file-create': case 'file-modify': case 'file-delete': return string('path');
+    case 'dns-query': return `${string('name')} · Type ${number('query_type')}`;
+    case 'dns-response': return `${string('name')} · RCODE ${number('response_code')}`;
+    case 'http-request': return `${string('method')} ${string('target')}`;
+    case 'http-response': return `HTTP ${number('status_code')}`;
+    case 'connection-attempt': return `${string('protocol')} · ${string('destination_ip')} · Port ${number('destination_port')}`;
+    case 'connection-outcome': return string('outcome');
+    case 'fixture-exit': return `${string('fixture_id')} · Exit ${number('exit_code')}`;
+    case 'resource-sample': return string('scope');
+    case 'lifecycle': return string('phase');
+    default: return event.event_id;
+  }
+}
+
+type ProcessRelation = { depth: number; detail: string };
+
+function observedProcesses(events: readonly Observation[], includesBothKinds: boolean): Map<string, ProcessRelation> {
+  const active = new Map<string, Map<number, ProcessRelation | null>>();
+  const result = new Map<string, ProcessRelation>();
+  for (const event of events) {
+    if (event.event_type !== 'process-start' && event.event_type !== 'process-exit') continue;
+    const { pid, parent_pid: parentPid } = payload(event);
+    if (typeof pid !== 'number') continue;
+    const collector = `${event.collector.id}@${event.collector.version}`;
+    const processes = active.get(collector) ?? new Map<number, ProcessRelation | null>();
+    active.set(collector, processes);
+    if (event.event_type === 'process-exit') {
+      const start = processes.get(pid);
+      processes.delete(pid);
+      result.set(event.event_id, { depth: start?.depth ?? 0, detail: start ? 'Start observed on this page' : 'Start unavailable on this page' });
+      continue;
+    }
+    const parent = includesBothKinds && typeof parentPid === 'number' && parentPid > 0 && parentPid !== pid
+      ? processes.get(parentPid) : undefined;
+    const relation = {
+      depth: parent ? parent.depth + 1 : 0,
+      detail: parent ? `Parent PID ${parentPid} · Matching start on this page`
+        : typeof parentPid === 'number' && parentPid > 0 ? `Reported parent PID ${parentPid} · Link unobserved on this page`
+          : parentPid === 0 ? 'Reported parent PID 0' : 'Parent unavailable',
+    };
+    result.set(event.event_id, relation);
+    // An overlapping PID generation cannot establish parentage for later observations.
+    processes.set(pid, processes.has(pid) ? null : relation);
+  }
+  return result;
+}
+
+function Coverage({ page, view }: { page: Page; view: View }) {
+  const kinds: readonly string[] = views[view];
+  const records = view === 'Timeline' ? page.coverage : page.coverage.filter(record => kinds.includes(record.event_type));
+  return <details className="run-coverage">
+    <summary>Collection coverage <span className="subtle">{records.length} scopes</span></summary>
+    {records.length === 0 ? <p className="empty">Coverage is unavailable for the selected view and filters.</p> :
+      <div className="run-table-scroll">
+        <table className="data-table" aria-label="Collection coverage">
+          <thead><tr><th>Collector</th><th>Kind</th><th>Status</th><th>Observation window</th><th>Artifact</th></tr></thead>
+          <tbody>{records.map(record => <tr key={`${record.collector_id}/${record.event_type}`}>
+            <td className="mono">{record.collector_id}</td><td>{kindLabel(record.event_type)}</td><td>{record.status}</td>
+            <td>{record.window_start && record.window_end ? <>{clockLabel(record.window_start)}<br />{clockLabel(record.window_end)}</> : 'Unavailable'}</td>
+            <td className="mono">{record.artifact_id ?? 'Unavailable'}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>}
+  </details>;
+}
+
+function Timeline({ rows, selectedId, relations, view, onSelect }: {
+  rows: Observation[];
+  selectedId: string | undefined;
+  relations: Map<string, ProcessRelation> | undefined;
+  view: View;
+  onSelect: (event: Observation, opener: HTMLButtonElement) => void;
+}) {
+  if (rows.length === 0) return <p className="empty">No matching observations on this page. Check collection coverage for the selected scope.</p>;
+  return <div className="run-table-scroll">
+    <table className="data-table run-timeline" aria-label={`${view} observations`}>
+      <thead><tr><th>Observation</th><th>Kind</th><th>Collector</th><th>Source time</th></tr></thead>
+      <tbody>{rows.map(event => {
+        const relation = relations?.get(event.event_id);
+        const selected = event.event_id === selectedId;
+        return <tr key={event.event_id} data-selected={selected}>
+          <td className={relation ? `run-process-depth-${Math.min(relation.depth, 4)}` : undefined}>
+            <button className="run-event-link" type="button" aria-expanded={selected}
+              aria-controls={selected ? 'run-selected-evidence' : undefined}
+              onClick={action => onSelect(event, action.currentTarget)}>
+              {describe(event)}
+            </button>
+            {relation && <span className="run-row-note subtle">{relation.detail}</span>}
+          </td>
+          <td>{kindLabel(event.event_type)}</td>
+          <td className="mono">{event.collector.id}</td>
+          <td className="mono run-clock-value">{clockValue(event.observed_at)}
+            <span className="run-row-note subtle">{event.observed_at.basis} · {event.observed_at.clock_domain}</span>
+          </td>
+        </tr>;
+      })}</tbody>
+    </table>
+  </div>;
+}
+
+function rawBytes(raw: Raw): Uint8Array {
+  if (raw.encoding !== 'base64' || raw.data.length > 43_692) throw new Error('The raw byte span is invalid.');
+  const binary = atob(raw.data);
+  if (binary.length !== raw.raw_ref.length || binary.length > 32_768) throw new Error('The raw byte span has an unexpected length.');
+  return Uint8Array.from(binary, char => char.charCodeAt(0));
+}
+
+function hexDump(bytes: Uint8Array, offset: number): string {
+  const lines: string[] = [];
+  for (let index = 0; index < bytes.length; index += 16) {
+    const hex = Array.from(bytes.subarray(index, index + 16), byte => byte.toString(16).padStart(2, '0')).join(' ');
+    lines.push(`${(offset + index).toString(16).padStart(8, '0')}  ${hex}`);
+  }
+  return lines.join('\n');
+}
+
+function RawPreview({ raw }: { raw: Raw }) {
+  const [mode, setMode] = useState<'text' | 'hex'>('text');
+  const preview = useMemo(() => {
+    try {
+      const bytes = rawBytes(raw);
+      let text: string | null = null;
+      try {
+        text = visibleText(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+      } catch {
+        // Binary spans remain viewable in hex.
+      }
+      return { text, hex: hexDump(bytes, raw.raw_ref.offset) };
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : 'The raw byte span is invalid.' };
+    }
+  }, [raw]);
+  if ('error' in preview) return <p className="error" role="alert">{preview.error}</p>;
+  const showText = mode === 'text' && preview.text !== null;
+  return <>
+    <dl className="run-facts run-raw-facts">
+      <div><dt>Artifact</dt><dd className="mono">{raw.raw_ref.artifact_id}</dd></div>
+      <div><dt>Byte offset</dt><dd className="mono">{raw.raw_ref.offset}</dd></div>
+      <div><dt>Length</dt><dd className="mono">{raw.raw_ref.length} bytes</dd></div>
+    </dl>
+    <div className="run-tab-list" aria-label="Raw byte display">
+      <button type="button" aria-pressed={showText} disabled={preview.text === null} onClick={() => setMode('text')}>UTF-8</button>
+      <button type="button" aria-pressed={!showText} onClick={() => setMode('hex')}>Hex</button>
+    </div>
+    <pre className={showText ? 'run-preview run-preview-text' : 'run-preview'} tabIndex={0}>{showText ? preview.text : preview.hex}</pre>
+  </>;
+}
+
+function downloadPlan(plan: Replay, runId: string) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(plan, null, 2), '\n'], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `chameleon-${runId.replace(/[^a-z0-9-]/gi, '')}-replay-plan.json`;
+  document.body.append(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+}
+
+function RunSession({ client, run, focusEventId }: RunWorkspaceProps & { run: RunSummary }) {
+  const [view, setView] = useState<View>('Timeline');
+  const [eventType, setEventType] = useState<EventKind | ''>('');
+  const [collector, setCollector] = useState('');
+  const [search, setSearch] = useState('');
+  const [history, setHistory] = useState([0]);
+  const [retry, setRetry] = useState(0);
+  const [rawRetry, setRawRetry] = useState(0);
+  const [replayRequest, setReplayRequest] = useState<{ client: ResearchClient }>();
+  const [selection, setSelection] = useState<{ client: ResearchClient; id: string | undefined; event?: Observation }>({ client, id: focusEventId });
+  const opener = useRef<HTMLButtonElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const inspector = useRef<HTMLElement>(null);
+  const runId = run.experiment_id;
+  const sealed = run.availability === 'sealed';
+  const after = history.at(-1) ?? 0;
+  const selectedId = selection.client === client ? selection.id : focusEventId;
+
+  useEffect(() => {
+    if (!selectedId) return;
+    inspector.current?.focus({ preventScroll: true });
+    inspector.current?.scrollIntoView({ block: 'nearest' });
+  }, [selectedId]);
+
+  const fetchPage = useMemo<Request<Page> | null>(() => sealed ? async signal => {
+    const page = await client.events(runId, { event_type: eventType || undefined, collector_id: collector || undefined, after, limit: 32 }, signal);
+    if (page.experiment_id !== runId) throw new Error('The service returned observations for a different run.');
+    return page;
+  } : null, [client, runId, sealed, eventType, collector, after, retry]);
+  const fetchRaw = useMemo<Request<Raw> | null>(() => sealed && selectedId ? async signal => {
+    const data = await client.inspect(runId, selectedId, signal);
+    if (data.experiment_id !== runId || data.event_id !== selectedId) throw new Error('The service returned a different raw evidence reference.');
+    return data;
+  } : null, [client, runId, sealed, selectedId, rawRetry]);
+  const fetchReplay = useMemo<Request<Replay> | null>(() => sealed && replayRequest?.client === client ? async signal => {
+    const plan = await client.prepareReplay(runId, signal);
+    if (plan.source_experiment_id !== runId) throw new Error('The service returned a replay plan for a different run.');
+    return plan;
+  } : null, [client, runId, sealed, replayRequest]);
+
+  const rawResult = useLoad(fetchRaw);
+  const pageResult = useLoad(fetchPage);
+  const replayResult = useLoad(fetchReplay);
+  const page = pageResult.phase === 'ready' ? pageResult.value : undefined;
+  const outcome = page?.outcome ?? run.outcome;
+  const cleanup = page?.cleanup ?? run.cleanup;
+  const evidence = page?.evidence_status ?? run.evidence_status;
+  const canReplay = outcome === 'completed' && cleanup === 'verified' && evidence === 'complete' && run.exit_code != null;
+  const kinds: readonly EventKind[] = views[view];
+  const processRelations = view === 'Processes' && page ? observedProcesses(page.events, !eventType) : undefined;
+  const term = search.trim().toLowerCase();
+  const rows = page?.events.filter(event => (view === 'Timeline' || kinds.includes(event.event_type as EventKind)) && (!term ||
+    `${event.event_id} ${event.event_type} ${event.collector.id} ${JSON.stringify(event.payload)}`.toLowerCase().includes(term))) ?? [];
+  const next = page?.next_cursor;
+  const selectedEvent = page?.events.find(event => event.event_id === selectedId) ?? (selection.client === client ? selection.event : undefined);
+  const relatedEvent = selectedEvent ? payload(selectedEvent).request_event_id ?? payload(selectedEvent).attempt_event_id : undefined;
+  const rawRef = rawResult.phase === 'ready' ? rawResult.value.raw_ref : undefined;
+  const eventRef = selectedEvent?.raw_ref;
+  const conflictingLocator = rawRef && eventRef && (rawRef.artifact_id !== eventRef.artifact_id ||
+    rawRef.offset !== eventRef.offset || rawRef.length !== eventRef.length);
+
+  return <section className="panel run-workspace" aria-label="Run evidence">
+    <header className="section-head run-heading">
+      <div><h2 ref={heading} tabIndex={-1}>Run evidence</h2><p className="mono subtle">{runId}</p></div>
+      {canReplay && <button className="button" type="button" disabled={replayResult.phase === 'loading'} onClick={() => setReplayRequest({ client })}>
+        {replayResult.phase === 'loading' ? 'Preparing replay…' : 'Prepare replay'}
+      </button>}
+    </header>
+    {!sealed ? <p className="empty">The sealed manifest for this run is unavailable.</p> : <>
+      <dl className="run-facts">
+        <div><dt>World</dt><dd>{run.world ?? 'Unavailable'}</dd></div>
+        <div><dt>Fixture</dt><dd>{run.fixture_id ?? 'Unavailable'}</dd></div>
+        <div><dt>Outcome</dt><dd>{outcome ?? 'Unavailable'}</dd></div>
+        <div><dt>{page ? 'Evidence coverage' : 'Declared evidence coverage'}</dt><dd>{evidence ?? 'Unavailable'}</dd></div>
+        <div><dt>Cleanup</dt><dd>{cleanup ?? 'Unavailable'}</dd></div>
+        {run.exit_code != null && <div><dt>Exit code</dt><dd className="mono">{run.exit_code}</dd></div>}
+        {run.started_at && <div><dt>Started UTC</dt><dd className="mono">{run.started_at}</dd></div>}
+        {run.ended_at && <div><dt>Ended UTC</dt><dd className="mono">{run.ended_at}</dd></div>}
+        {run.replay_of && <div><dt>Replay source</dt><dd className="mono">{run.replay_of}</dd></div>}
+      </dl>
+      {replayResult.phase === 'error' && <p className="error" role="alert">{replayResult.message}</p>}
+      {replayResult.phase === 'ready' && <div className="run-replay">
+        <div><h3>Replay plan prepared</h3><p className="subtle">Review or export the recorded inputs. The Blackout controller CLI handles execution and admission.</p></div>
+        <button className="button" type="button" onClick={() => downloadPlan(replayResult.value, runId)}>Export plan</button>
+        <details><summary>View plan JSON</summary><pre className="run-preview run-preview-text" tabIndex={0}>{JSON.stringify(replayResult.value, null, 2)}</pre></details>
+      </div>}
+      <nav className="run-tab-list" aria-label="Evidence views">
+        {(Object.keys(views) as View[]).map(label => <button key={label} type="button" aria-pressed={view === label} onClick={() => {
+          setView(label);
+          if (eventType && !(views[label] as readonly string[]).includes(eventType)) { setEventType(''); setHistory([0]); }
+        }}>{label}</button>)}
+      </nav>
+      <div className="toolbar run-toolbar">
+        <label className="field">Kind<select value={eventType} onChange={event => { setEventType(event.target.value as EventKind | ''); setHistory([0]); }}>
+          <option value="">All kinds</option>{kinds.map(kind => <option key={kind} value={kind}>{kindLabel(kind)}</option>)}
+        </select></label>
+        <label className="field">Collector<select value={collector} onChange={event => { setCollector(event.target.value); setHistory([0]); }}>
+          <option value="">All collectors</option>
+          {collector && !page && <option value={collector}>{collector}</option>}
+          {page?.collectors.map(source => <option key={source.id} value={source.id}>{source.id} · {source.version}</option>)}
+        </select></label>
+        <label className="field run-search">Search this page<input type="search" value={search} maxLength={256} onChange={event => setSearch(event.target.value)} /></label>
+      </div>
+      <div className="run-body" data-inspecting={Boolean(selectedId)}>
+        <div className="run-events">
+          {pageResult.phase === 'loading' && <p className="empty" role="status">Verifying event evidence…</p>}
+          {pageResult.phase === 'error' && <div className="run-request-error"><p className="error" role="alert">{pageResult.message}</p>
+            <button className="button" type="button" onClick={() => setRetry(count => count + 1)}>Retry</button>
+          </div>}
+          {page && <>
+            <Timeline rows={rows} selectedId={selectedId} relations={processRelations} view={view} onSelect={(event, button) => {
+              opener.current = button;
+              setSelection({ client, id: event.event_id, event });
+            }} />
+            <div className="run-pagination">
+              <p className="subtle">{page.events.length > 0 ? `${after + 1}–${after + page.events.length} of ${page.matching_count} verified events` : '0 events on this page'}
+                {rows.length !== page.events.length && ` · ${rows.length} shown`}</p>
+              <button className="button" type="button" disabled={history.length < 2} onClick={() => setHistory(previous => previous.slice(0, -1))}>Previous</button>
+              <button className="button" type="button" disabled={next == null} onClick={() => { if (next != null) setHistory(previous => [...previous, next]); }}>Next</button>
+            </div>
+            <Coverage page={page} view={view} />
+          </>}
+        </div>
+        {selectedId && <section id="run-selected-evidence" ref={inspector} tabIndex={-1} className="inspector run-inspector" aria-label="Selected evidence">
+          <header className="section-head"><div><h3>Selected evidence</h3><p className="mono subtle">{selectedId}</p></div>
+            <button className="button" type="button" onClick={() => {
+              setSelection({ client, id: undefined });
+              (opener.current?.isConnected ? opener.current : heading.current)?.focus();
+            }}>Close</button>
+          </header>
+          {selectedEvent ? <>
+            <dl className="run-facts run-event-facts">
+              <div><dt>Kind</dt><dd>{kindLabel(selectedEvent.event_type)}</dd></div>
+              <div><dt>Collector</dt><dd className="mono">{selectedEvent.collector.id} · {selectedEvent.collector.version}</dd></div>
+              <div><dt>Source sequence</dt><dd className="mono">{safeInteger(selectedEvent.source_sequence)}</dd></div>
+              <div><dt>Source clock</dt><dd className="mono">{clockLabel(selectedEvent.observed_at)}</dd></div>
+            </dl>
+            <details><summary>Normalized payload</summary><pre className="run-preview run-preview-text" tabIndex={0}>{visibleText(JSON.stringify(selectedEvent.payload, null, 2))}</pre></details>
+            {typeof relatedEvent === 'string' && <button className="button" type="button" onClick={() => setSelection({ client, id: relatedEvent })}>Inspect related event</button>}
+          </> : <p className="subtle">Normalized fields are available when this event is on the loaded page.</p>}
+          {rawResult.phase === 'loading' && <p className="empty" role="status">Verifying raw bytes…</p>}
+          {rawResult.phase === 'error' && <div className="run-request-error"><p className="error" role="alert">{rawResult.message}</p>
+            <button className="button" type="button" onClick={() => setRawRetry(count => count + 1)}>Retry raw bytes</button>
+          </div>}
+          {conflictingLocator && <div className="run-request-error"><p className="error" role="alert">The verified raw locator differs from the loaded event.</p>
+            <button className="button" type="button" onClick={() => {
+              setSelection({ client, id: selectedId });
+              setRetry(count => count + 1);
+              setRawRetry(count => count + 1);
+            }}>Recheck evidence</button>
+          </div>}
+          {rawResult.phase === 'ready' && !conflictingLocator && <RawPreview key={selectedId} raw={rawResult.value} />}
+        </section>}
+      </div>
+    </>}
+  </section>;
+}
+
+export function RunWorkspace({ client, run, focusEventId }: RunWorkspaceProps) {
+  if (!run) return <section className="panel run-workspace" aria-label="Run evidence"><p className="empty">Select a run to inspect its evidence.</p></section>;
+  return <RunSession key={`${run.experiment_id}/${focusEventId ?? ''}`} client={client} run={run} focusEventId={focusEventId} />;
+}

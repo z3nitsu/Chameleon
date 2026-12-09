@@ -163,6 +163,51 @@ class ResearchHTTPTests(unittest.TestCase):
         self.assertEqual(before, {path.relative_to(self.root): path.read_bytes()
                                   for path in self.root.glob("*/*") if path.is_file()})
 
+    def test_workspace_serves_only_fixed_assets_under_the_evidence_boundary(self) -> None:
+        assets = {b"/workspace": (b"<!doctype html><title>Chameleon</title>", b"text/html; charset=utf-8")}
+        self.server._workspace = assets
+        stream = _RequestStream(f"GET /workspace HTTP/1.1\r\nHost: {self.host}\r\n\r\n".encode("ascii"),
+                                close_input=False, chunk_size=4096)
+        self.server.RequestHandlerClass(stream, ("127.0.0.1", 2), self.server)
+        response = HTTPResponse(stream)
+        response.begin()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader("Content-Type"), "text/html; charset=utf-8")
+        self.assertIn("default-src 'none'", response.getheader("Content-Security-Policy"))
+        self.assertIn("connect-src 'self'", response.getheader("Content-Security-Policy"))
+        self.assertEqual(response.getheader("X-Frame-Options"), "DENY")
+        self.assertEqual(response.getheader("Cross-Origin-Resource-Policy"), "same-origin")
+        self.assertEqual(response.read(), assets[b"/workspace"][0])
+        foreign = self.exchange("GET", "/workspace", authorize=False, extra={"Origin": "http://foreign.invalid"})
+        self.assert_error(foreign, 403, "forbidden")
+        self.assert_error(self.exchange("GET", "/workspace/secret"), 404, "not_found")
+        self.assert_error(self.exchange("GET", RUNS, authorize=False), 401, "unauthorized")
+
+    def test_world_validation_uses_the_canonical_schema_and_requires_authentication(self) -> None:
+        path = "/api/v1/world/validate"
+        example = evidence_fixture.REPOSITORY / "examples" / "slow-internet.v1.json"
+        plan = load_world(example)
+        self.assert_error(self.exchange("POST", path, body=plan.settings(), authorize=False), 401, "unauthorized")
+        status, _, validated = self.exchange("POST", path, body=json.loads(example.read_text(encoding="utf-8")))
+        self.assertEqual(status, 200)
+        self.assertEqual(validated, {"world": plan.settings(), "world_sha256": plan.sha256})
+        unsafe = plan.settings()
+        unsafe["network"]["external_access"] = True
+        self.assert_error(self.exchange("POST", path, body=unsafe), 400, "invalid_request")
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_default_http_port_uses_the_browser_canonical_authority(self) -> None:
+        def bind(server, address, handler):
+            self.assertEqual(address, ("127.0.0.1", 80))
+            server.server_address, server.RequestHandlerClass = address, handler
+
+        with patch.object(TCPServer, "__init__", bind):
+            self.server = create_research_server(self.api, port=80)
+        self.assertEqual(self.server.origin, "http://127.0.0.1")
+        self.host = "127.0.0.1"
+        self.authorization = f"Bearer {self.server.bearer_token}"
+        self.assertEqual(self.exchange("GET", RUNS, extra={"Origin": self.server.origin})[0], 200)
+
     def test_requires_per_instance_credential_exact_host_and_matching_optional_origin(self) -> None:
         self.assertEqual(self.server.server_address, ("127.0.0.1", self.server.port))
         self.assertEqual(self.server.origin, f"http://{self.host}")

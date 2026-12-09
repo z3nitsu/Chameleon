@@ -64,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
     serve = research_actions.add_parser("serve", help="Start the read-only JSON service")
     serve.add_argument("root", type=Path, help="Private evidence root directory")
     serve.add_argument("--port", type=int, default=0, help="IPv4 loopback port, or 0 for an available port")
+    serve.add_argument("--workspace", action="store_true", help="Serve the built graphical workspace")
 
     replay = commands.add_parser("replay", help="Check inputs for replay from a sealed experiment")
     replay_actions = replay.add_subparsers(dest="action", required=True)
@@ -78,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "research":
-            return _serve_research(args.root, args.port)
+            return _serve_research(args.root, args.port, workspace=args.workspace)
         if args.command == "blackout" or (args.command == "replay" and args.action == "execute"):
             from .smoke_cli import run_blackout_command
 
@@ -126,14 +127,14 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _serve_research(root: Path, port: int) -> int:
+def _serve_research(root: Path, port: int, *, workspace: bool) -> int:
     from .research_api import ResearchAPI, ResearchAPIError
     from .research_http import create_research_server
 
     if not 0 <= port <= 65535:
         raise ConfigurationError("Research port must be between 0 and 65535")
     try:
-        server = create_research_server(ResearchAPI(root), port=port)
+        server = create_research_server(ResearchAPI(root), port=port, workspace=workspace)
     except ResearchAPIError as exc:
         raise ConfigurationError(str(exc)) from exc
     except OSError as exc:
@@ -141,7 +142,10 @@ def _serve_research(root: Path, port: int) -> int:
 
     try:
         with server:
-            print(json.dumps({"origin": server.origin, "bearer_token": server.bearer_token}), flush=True)
+            session = {"origin": server.origin, "bearer_token": server.bearer_token}
+            if workspace:
+                session["workspace"] = f"{server.origin}/workspace"
+            print(json.dumps(session), flush=True)
             server.serve_forever()
     except KeyboardInterrupt:
         pass

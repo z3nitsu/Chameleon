@@ -7,3 +7,4 @@ dist/
 *.egg-info/
 /runs/
 /lab/
+/web/node_modules/

@@ -11,5 +11,8 @@
 | CoreDNS | Target of offline DNS configuration export | Apache-2.0. External simulator dependency, with the deployed build and version pending qualification. [CoreDNS license](https://github.com/coredns/coredns/blob/master/LICENSE) |
 | NGINX | Target of fixed HTTP response export | BSD-2-Clause. External simulator dependency, with the deployed build and version pending qualification. [NGINX license](https://nginx.org/LICENSE) |
 | Linux netem and iproute2 | Target of offline link shaping plan | Kernel and external user-space components use GPL terms with source-level notices. Record the installed kernel and `tc` versions during qualification. [iproute2 license](https://github.com/iproute2/iproute2/blob/main/COPYING) |
+| React and React DOM 19.3.1 | Local browser workspace | MIT. Bundled locally with applicable notices retained. [React license](https://github.com/facebook/react/blob/v19.3.1/LICENSE) |
+| Node.js 22+, TypeScript 7.0.2, and esbuild 0.28.2 | Browser workspace build tooling | Toolchain and transitive dependency versions are recorded in `web/package-lock.json`. TypeScript is Apache-2.0. esbuild and the React type definitions are MIT. [TypeScript license](https://github.com/microsoft/TypeScript/blob/main/LICENSE.txt) · [esbuild license](https://github.com/evanw/esbuild/blob/master/LICENSE.md) |
+| Playwright Core 1.65.2 | Browser integration tests against an installed Chromium executable | Apache-2.0. Test dependency only. [Playwright license](https://github.com/microsoft/playwright/blob/main/LICENSE) |
 
 Capture, API, and UI dependencies remain candidates. Record adopted versions, source, license, and distribution obligations before shipping a dependency or VM image.

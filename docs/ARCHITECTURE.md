@@ -89,4 +89,4 @@ Replay submits a new experiment from the saved resolved configuration, fixture d
 
 ## Interfaces and sequencing
 
-The CLI owns validation, execution, inspection, comparison, and Blackout replay entry points. Keep privileged VM actions behind the controller and its adapter. The local Python research API reads the same comparison and evidence models, with bounded inventory, event filtering, raw inspection, and replay preparation. Substantial frontend work depends on validation of the end-to-end core workflow. FastAPI, React, and React Flow remain candidates tied to later milestones and measured requirements. [Local research API](RESEARCH.md)
+The CLI owns execution, recovery, and Blackout replay entry points. The React and TypeScript workspace uses the local Python research API for bounded inventory, event filtering, raw inspection, comparison, replay preparation, and world validation. The loopback service serves three fixed built assets on the same origin as the API. Both interfaces use the same evidence and comparison models. Browser credentials stay in memory and controller authority stays in the CLI. [Local research API and workspace](RESEARCH.md)

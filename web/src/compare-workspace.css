@@ -1,0 +1,374 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.compare-workspace {
+  --compare-line: var(--line, #ddd5c9);
+  --compare-selected: #f6ebd9;
+  --compare-muted-surface: #f8f4ed;
+  --compare-observed: #6c754a;
+  --compare-absent: #b2824b;
+  --compare-unknown: #bdb3a6;
+  --compare-baseline: #6c754a;
+  --compare-candidate: #a36e43;
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+.compare-workspace > .panel {
+  min-width: 0;
+  padding: 16px;
+}
+
+.compare-workspace .section-head {
+  margin-block-end: 12px;
+}
+
+.compare-workspace h3,
+.compare-workspace h4 {
+  margin: 0;
+}
+
+.compare-workspace h4 {
+  font-size: 0.95rem;
+}
+
+.compare-two-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.compare-cohort {
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--compare-line);
+  border-radius: 6px;
+}
+
+.compare-cohort legend {
+  padding: 0 6px;
+  font-weight: 650;
+}
+
+.compare-cohort legend .subtle {
+  margin-inline-start: 6px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.compare-cohort .field {
+  display: grid;
+  gap: 4px;
+}
+
+.compare-cohort select,
+.compare-filter select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.compare-run-picker,
+.compare-finding-list,
+.compare-observations,
+.compare-references {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.compare-run-picker {
+  margin-top: 8px;
+  max-height: 220px;
+  overflow: auto;
+  border-block-start: 1px solid var(--compare-line);
+}
+
+.compare-run-option {
+  display: flex;
+  align-items: start;
+  gap: 8px;
+  padding: 8px 4px;
+  cursor: pointer;
+}
+
+.compare-run-option:has(input:checked) {
+  background: var(--compare-selected);
+}
+
+.compare-run-option:has(input:disabled) {
+  cursor: default;
+}
+
+.compare-run-option input {
+  flex: none;
+  margin: 3px 0 0;
+}
+
+.compare-run-option-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.compare-run-picker li + li,
+.compare-observations > li + li {
+  border-block-start: 1px solid var(--compare-line);
+}
+
+.compare-workspace .compare-submit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-block-start: 12px;
+}
+
+.compare-submit p,
+.compare-observations p,
+.compare-section-note {
+  margin: 0;
+}
+
+.compare-section-note {
+  margin-block: 6px 12px;
+}
+
+.compare-workspace .compare-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.compare-findings {
+  display: grid;
+  grid-template-columns: minmax(180px, 0.34fr) minmax(0, 1fr);
+  border: 1px solid var(--compare-line);
+  border-radius: 6px;
+}
+
+.compare-finding-list {
+  min-width: 0;
+  max-height: 420px;
+  overflow: auto;
+  border-inline-end: 1px solid var(--compare-line);
+}
+
+.compare-finding-list li + li {
+  border-block-start: 1px solid var(--compare-line);
+}
+
+.compare-finding-list button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 0;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.compare-finding-list button:hover,
+.compare-finding-list button[aria-pressed="true"] {
+  background: var(--compare-selected);
+}
+
+.compare-finding-list button:focus-visible {
+  outline: 2px solid var(--compare-candidate);
+  outline-offset: -2px;
+}
+
+.compare-key {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.compare-workspace .compare-finding-detail {
+  min-width: 0;
+  padding: 12px;
+}
+
+.compare-normalized {
+  max-height: 160px;
+  margin: 8px 0 12px;
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--compare-line);
+  background: var(--compare-muted-surface);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.compare-count-graph {
+  display: flex;
+  height: 9px;
+  margin: 8px 0 6px;
+  overflow: hidden;
+  background: var(--compare-muted-surface);
+}
+
+.compare-count-graph > span {
+  flex: 1;
+}
+
+.compare-count-observed { background: var(--compare-observed); }
+.compare-count-absent { background: var(--compare-absent); }
+.compare-count-unknown { background: var(--compare-unknown); }
+
+.compare-count-labels {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+
+.compare-count-labels div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.compare-count-key {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-inline-end: 6px;
+}
+
+.compare-count-labels dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.compare-completeness {
+  margin: 8px 0;
+}
+
+.compare-observations > li {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding-block: 8px;
+  overflow-wrap: anywhere;
+}
+
+.compare-references {
+  display: grid;
+  gap: 6px;
+  margin-block-start: 4px;
+}
+
+.compare-references li > span {
+  display: block;
+}
+
+.compare-references li + li {
+  padding-block-start: 4px;
+}
+
+.compare-evidence-link {
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.compare-evidence-link:hover {
+  color: #864923;
+}
+
+.compare-evidence-link:focus-visible,
+.compare-limitations summary:focus-visible {
+  outline: 2px solid var(--compare-candidate);
+  outline-offset: 2px;
+}
+
+.compare-limitations {
+  margin-top: 12px;
+}
+
+.compare-limitations summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.compare-limitations ul {
+  margin-block: 8px 0;
+  padding-inline-start: 20px;
+}
+
+.compare-time-axis,
+.compare-duration-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.compare-time-axis {
+  margin-top: 6px;
+  padding-bottom: 4px;
+  border-block-end: 1px solid var(--compare-line);
+}
+
+.compare-duration-label span {
+  flex-shrink: 0;
+}
+
+.compare-duration-bar {
+  display: block;
+  width: 100%;
+  height: 7px;
+  accent-color: var(--compare-baseline);
+}
+
+.compare-duration-bar.compare-candidate {
+  accent-color: var(--compare-candidate);
+}
+
+.compare-table-scroll {
+  overflow-x: auto;
+}
+
+.compare-table-scroll th,
+.compare-table-scroll td {
+  white-space: nowrap;
+}
+
+@media (max-width: 1050px) {
+  .compare-findings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .compare-finding-list {
+    max-height: 240px;
+    border-inline-end: 0;
+    border-block-end: 1px solid var(--compare-line);
+  }
+}
+
+@media (max-width: 630px) {
+  .compare-two-columns {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .compare-run-picker {
+    max-height: 168px;
+  }
+}

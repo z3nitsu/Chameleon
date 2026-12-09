@@ -14,12 +14,14 @@ import re
 import secrets
 import socket
 from http import HTTPStatus
+from pathlib import Path
 from socketserver import BaseRequestHandler, TCPServer
 from time import monotonic
 
 from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import canonical_json
 from .research_api import MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
+from .worlds import validate_world
 
 
 MAX_HEADER_BYTES = 8 * 1024
@@ -37,6 +39,15 @@ _LENGTH = re.compile(rb"(?:0|[1-9][0-9]{0,8})")
 _CURSOR = re.compile(r"(?:0|[1-9][0-9]{0,4})")
 _EVENTS = re.compile(rb"/api/v1/runs/([^/]+)/events")
 _RAW = re.compile(rb"/api/v1/runs/([^/]+)/events/([^/]+)/raw")
+_WORKSPACE_FILES = {
+    b"/workspace": ("workspace.html", b"text/html; charset=utf-8"),
+    b"/workspace/app": ("workspace.js", b"text/javascript; charset=utf-8"),
+    b"/workspace/style": ("workspace.css", b"text/css; charset=utf-8"),
+}
+_WORKSPACE_CSP = (
+    b"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+    b"base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'"
+)
 _API_STATUS = {
     ResearchProblem.INVALID_REQUEST: HTTPStatus.BAD_REQUEST,
     ResearchProblem.NOT_FOUND: HTTPStatus.NOT_FOUND,
@@ -85,6 +96,24 @@ def _integer(values: dict[str, str], field: str, default: int) -> int:
     return int(value)
 
 
+def _workspace_assets() -> dict[bytes, tuple[bytes, bytes]]:
+    directory = Path(__file__).resolve().parents[1] / "web" / "dist"
+    assets = {}
+    try:
+        for route, (filename, media_type) in _WORKSPACE_FILES.items():
+            path = directory / filename
+            if path.resolve(strict=True) != path or not path.is_file():
+                raise OSError("Workspace asset is not a regular checkout file")
+            with path.open("rb") as asset:
+                data = asset.read(MAX_RESPONSE_BYTES + 1)
+            if not 0 < len(data) <= MAX_RESPONSE_BYTES:
+                raise OSError("Workspace asset violates the response limits")
+            assets[route] = data, media_type
+    except OSError as exc:
+        raise ConfigurationError("Build the research workspace in web/dist before enabling it") from exc
+    return assets
+
+
 class ResearchHTTPServer(TCPServer):
     """One synchronous request with bounded socket I/O and a small listen backlog.
 
@@ -95,16 +124,19 @@ class ResearchHTTPServer(TCPServer):
     address_family = socket.AF_INET
     request_queue_size = 4
 
-    def __init__(self, api: ResearchAPI, *, port: int = 0) -> None:
+    def __init__(self, api: ResearchAPI, *, port: int = 0, workspace: bool = False) -> None:
         if not isinstance(api, ResearchAPI):
             raise TypeError("A bound ResearchAPI is required.")
         if type(port) is not int or not 0 <= port <= 65535:
             raise ValueError("The loopback port must be an integer from 0 through 65535.")
         self._api = api
+        self._workspace = _workspace_assets() if workspace else {}
         self._bearer_token = secrets.token_urlsafe(32)
         self._authorization = f"Bearer {self._bearer_token}".encode("ascii")
         super().__init__((_BIND_ADDRESS, port), _ResearchHandler)
-        self._host = f"{_BIND_ADDRESS}:{self.server_address[1]}".encode("ascii")
+        bound_port = self.server_address[1]
+        authority = _BIND_ADDRESS if bound_port == 80 else f"{_BIND_ADDRESS}:{bound_port}"
+        self._host = authority.encode("ascii")
         self._origin = b"http://" + self._host
 
     def server_bind(self) -> None:
@@ -129,14 +161,14 @@ class ResearchHTTPServer(TCPServer):
         return self._bearer_token
 
 
-def create_research_server(api: ResearchAPI, *, port: int = 0) -> ResearchHTTPServer:
+def create_research_server(api: ResearchAPI, *, port: int = 0, workspace: bool = False) -> ResearchHTTPServer:
     """Bind the private service and issue its per-instance bearer credential.
 
     Port zero asks the OS for an ephemeral port. Use ``serve_forever`` to
     start handling requests and ``server_close`` or a context manager to
     close the listener. ``shutdown`` stops a loop running on another thread.
     """
-    return ResearchHTTPServer(api, port=port)
+    return ResearchHTTPServer(api, port=port, workspace=workspace)
 
 
 class _ResearchHandler(BaseRequestHandler):
@@ -189,11 +221,13 @@ class _ResearchHandler(BaseRequestHandler):
             headers[name] = value.strip(b" \t")
         return method, target, headers, bytes(buffer[boundary + 4:])
 
-    def _authorize(self, headers: dict[bytes, bytes]) -> None:
+    def _require_local(self, headers: dict[bytes, bytes]) -> None:
         if b"host" not in headers:
             raise _invalid("The exact local Host header is required.")
         if headers[b"host"] != self.server._host or headers.get(b"origin", self.server._origin) != self.server._origin:
             raise _HTTPProblem(HTTPStatus.FORBIDDEN, "forbidden", "Host or Origin does not match this local service.")
+
+    def _authorize(self, headers: dict[bytes, bytes]) -> None:
         if not hmac.compare_digest(headers.get(b"authorization", b""), self.server._authorization):
             raise _HTTPProblem(HTTPStatus.UNAUTHORIZED, "unauthorized", "A valid bearer credential is required.")
 
@@ -238,10 +272,16 @@ class _ResearchHandler(BaseRequestHandler):
         length = self._body_length(headers)
         api = self.server._api
 
-        if path in (b"/api/v1/compare", b"/api/v1/replay/prepare"):
+        if path in (b"/api/v1/compare", b"/api/v1/replay/prepare", b"/api/v1/world/validate"):
             _method(method, b"POST")
             _query(query)
             body = self._json_body(headers, prefix, length, deadline)
+            if path == b"/api/v1/world/validate":
+                try:
+                    plan = validate_world(body)
+                except ConfigurationError as exc:
+                    raise _invalid(str(exc)) from None
+                return {"world": plan.settings(), "world_sha256": plan.sha256}
             if path == b"/api/v1/compare":
                 baseline, candidate = body.get("baseline"), body.get("candidate")
                 if (
@@ -278,15 +318,20 @@ class _ResearchHandler(BaseRequestHandler):
                           collector_id=values.get("collector_id"), after=_integer(values, "after", 0),
                           limit=_integer(values, "limit", 32)).to_dict()
 
-    def _reply(self, status: HTTPStatus, body: bytes, *, head: bool, allow: bytes | None = None) -> None:
+    def _reply(
+        self, status: HTTPStatus, body: bytes, *, head: bool, allow: bytes | None = None,
+        media_type: bytes = b"application/json; charset=utf-8",
+    ) -> None:
         headers = (
             f"HTTP/1.1 {status.value} {status.phrase}\r\n"
-            "Content-Type: application/json; charset=utf-8\r\n"
             f"Content-Length: {len(body)}\r\n"
             "Cache-Control: no-store\r\n"
             "X-Content-Type-Options: nosniff\r\n"
             "Connection: close\r\n"
-        ).encode("ascii")
+            "Referrer-Policy: no-referrer\r\n"
+            "X-Frame-Options: DENY\r\n"
+            "Cross-Origin-Resource-Policy: same-origin\r\n"
+        ).encode("ascii") + b"Content-Type: " + media_type + b"\r\nContent-Security-Policy: " + _WORKSPACE_CSP + b"\r\n"
         if status is HTTPStatus.UNAUTHORIZED:
             headers += b"WWW-Authenticate: Bearer\r\n"
         if allow is not None:
@@ -304,6 +349,15 @@ class _ResearchHandler(BaseRequestHandler):
         try:
             method, target, headers, prefix = self._read_headers(deadline)
             head = method == b"HEAD"
+            self._require_local(headers)
+            asset = self.server._workspace.get(target)
+            if asset is not None:
+                _method(method, b"GET")
+                if self._body_length(headers) or prefix:
+                    raise _invalid("GET requests do not carry a body.")
+                body, media_type = asset
+                self._reply(HTTPStatus.OK, body, head=False, media_type=media_type)
+                return
             self._authorize(headers)
             result = self._dispatch(method, target, headers, prefix, deadline)
             response = canonical_json(result)
