@@ -327,7 +327,7 @@ class SmokeCommandTests(unittest.TestCase):
         self.assertEqual((code, result["ok"], result["status"]), (0, True, "recovered"))
         self.assertEqual(result["record"]["outcome"], Outcome.FAILED)
         self.prepare.assert_called_once_with(self.state, recover=True)
-        self.controller.return_value.recover.assert_called_once_with()
+        self.controller.return_value.recover.assert_called_once_with(expected_spec=self.record.spec)
         self.controller.return_value.run.assert_not_called()
 
     def test_recovery_without_journal_and_world_mismatch_have_no_side_effects(self) -> None:
@@ -481,6 +481,51 @@ class SmokeCommandTests(unittest.TestCase):
             code, result = pool.submit(self.command, "run").result(timeout=5)
         self.assertEqual((code, result["status"]), (0, "completed"))
         self.assertFalse(self.controller.return_value.run.call_args.kwargs["cancellation"].is_set())
+
+
+class SmokeRecoverySpecTests(unittest.TestCase):
+    def test_valid_blackout_timeout_mismatch_leaves_the_original_pending_run_untouched(self) -> None:
+        from test_smoke_backend import SmokeBackendTests
+
+        fixture = SmokeBackendTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        state = fixture.journal.parent
+        fixture.control.stop.side_effect = RuntimeError("scripted stop failure")
+        pending = fixture.controller.run(smoke_run_spec(WORLD))
+        self.assertTrue(pending.pending)
+        self.assertIs(pending.cleanup, CleanupStatus.FAILED)
+        self.assertIs(pending.outcome, Outcome.FAILED)
+        fixture.control.stop.side_effect = None
+        before = fixture.controller.events(pending.run_id)
+        provider_calls = tuple(fixture.control.mock_calls)
+        different = WORLD.settings()
+        different["experiment"]["timeout_seconds"] = WORLD.timeout_seconds + 1
+
+        with (
+            patch.object(smoke_cli, "_require_linux"),
+            patch.object(smoke_cli, "load_smoke_lab", return_value=fixture.control.lab),
+            patch.object(smoke_cli, "_private_path", return_value=state),
+            patch.object(smoke_cli, "_prepare_state", return_value=LogIdentity(1, 2)),
+            patch.object(smoke_cli, "_register_state"),
+            patch.object(smoke_cli, "_read_operator_file", return_value=json.dumps(different).encode()) as read,
+            patch("chameleon.smoke_control.SmokeLibvirtControl", return_value=fixture.control),
+        ):
+            self.assertEqual(
+                smoke_cli.run_blackout_command("recover", lab_path=LAB_PATH, state_path=state, world_path=WORLD_PATH),
+                (1, {"ok": False, "status": "recovery-required", "error": "Recovery requires the original run specification"}),
+            )
+            self.assertEqual(fixture.controller.events(pending.run_id), before)
+            self.assertEqual(fixture.controller.get(pending.run_id), pending)
+            self.assertEqual(tuple(fixture.control.mock_calls), provider_calls)
+
+            read.return_value = WORLD_BYTES
+            code, result = smoke_cli.run_blackout_command("recover", lab_path=LAB_PATH, state_path=state, world_path=WORLD_PATH)
+        self.assertEqual((code, result["status"], result["record"]["run_id"]), (0, "recovered", pending.run_id))
+        self.assertEqual(result["record"]["outcome"], Outcome.FAILED)
+        self.assertFalse(result["record"]["pending"])
+        fixture.control.reset.assert_called_once()
+        fixture.control.resume.assert_called_once()
 
 
 class NativeSignalTests(unittest.TestCase):

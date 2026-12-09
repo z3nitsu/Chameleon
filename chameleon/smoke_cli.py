@@ -634,7 +634,7 @@ def run_blackout_command(
             )
         if recover:
             # Reconciliation uses the controller's independent recovery budgets.
-            result = controller.recover()
+            result = controller.recover(expected_spec=spec)
             if result is None:
                 return 0, {"ok": True, "status": "no-pending-run", "record": None}
         else:
