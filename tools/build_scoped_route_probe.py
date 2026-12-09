@@ -23,7 +23,8 @@ _BASE_PROGRAMS = frozenset({"usr/bin/python3.14", "lib64/ld-linux-x86-64.so.2"})
 _DYNAMIC_PROGRAMS = frozenset({"usr/bin/python3.14", "usr/sbin/ip"})
 _REQUIRED = _BASE_PROGRAMS | {"usr/lib/python3.14/encodings/__init__.py"}
 _PROJECT_MODULES = network._PROJECT_MODULES + (
-    "guest_route_enrollment.py", "guest_scoped_network.py", "network_ipv4.py", "scoped_route_probe_init.py",
+    "guest_route_enrollment.py", "guest_scoped_network.py", "network_ipv4.py", "scoped_route_probe_console.py",
+    "scoped_route_probe_init.py",
 )
 
 
