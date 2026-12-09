@@ -13,7 +13,7 @@ type Clock = Observation['observed_at'];
 
 const processKinds = ['process-start', 'process-exit'] as const;
 const fileKinds = ['file-create', 'file-modify', 'file-delete'] as const;
-const networkKinds = ['dns-query', 'dns-response', 'http-request', 'http-response', 'connection-attempt', 'connection-outcome'] as const;
+const networkKinds = ['dns-query', 'dns-response', 'http-request', 'http-response', 'connection-attempt', 'connection-outcome', 'ethernet-exchange'] as const;
 const views = {
   Timeline: [...processKinds, ...fileKinds, ...networkKinds, 'fixture-exit', 'resource-sample', 'lifecycle'],
   Processes: processKinds,
@@ -95,6 +95,18 @@ function describe(event: Observation): string {
     case 'http-response': return `HTTP ${number('status_code')}`;
     case 'connection-attempt': return `${string('protocol')} · ${string('destination_ip')} · Port ${number('destination_port')}`;
     case 'connection-outcome': return string('outcome');
+    case 'ethernet-exchange': {
+      const disposition = data.disposition;
+      const outcome = disposition === 'written' ? 'Broker write' : disposition === 'simulated-loss' ? 'Simulated loss'
+        : disposition === 'no-output' ? 'No output' : 'Broker disposition unavailable';
+      const fields = [outcome, `Environment ${string('environment_id')}`, `Ingress ${string('ingress_network')} / ${string('ingress_machine')}`];
+      const outputNetwork = string('egress_network');
+      const outputMachine = string('egress_machine');
+      if (outputNetwork && outputMachine) {
+        fields.push(`${disposition === 'simulated-loss' ? 'Intended output' : 'Output'} ${outputNetwork} / ${outputMachine}`);
+      }
+      return fields.join(' · ');
+    }
     case 'fixture-exit': return `${string('fixture_id')} · Exit ${number('exit_code')}`;
     case 'resource-sample': return string('scope');
     case 'lifecycle': return string('phase');

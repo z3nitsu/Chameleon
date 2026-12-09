@@ -26,16 +26,29 @@ const candidateRoot = join(temporary, 'candidate');
 const controllerState = join(temporary, 'controller');
 const evidenceSeed = `
 from pathlib import Path
+from dataclasses import replace
 import io
 import json
 import sys
 sys.path.insert(0, 'tests')
 from chameleon.controller import CleanupStatus, Controller
-from chameleon.evidence import EvidenceWriter
+from chameleon.evidence import EvidenceBundle, EvidenceWriter
+from chameleon.ethernet_broker_evidence import ETHERNET_BROKER_COLLECTOR, ingest_ethernet_broker_capture
+from chameleon.network_environment import validate_network_environment
+from chameleon.network_ethernet_shaping import ImpairmentObservation
+from chameleon.network_peer_port import EthernetPeerRouter
+from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange
+from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.worlds import load_world, validate_world
 from test_controller import LAB_ID, LAB_BINDING_SHA256, SPEC, RecordingBackend, _fail
 from test_evidence import coverage, metadata, observed, seal
 from test_fixture_profile_report import FixtureProfileReportTests
+from test_network_dns_port import udp_query
+from test_network_environment import grant
+from test_network_peer_port import UDP_PORT, ports_for
+from test_network_policy import BROKEN, GHOST, machine_settings
+from test_qemu_dns_environment import with_machine_world
+from test_qemu_ethernet_groups import group_environments
 
 root = Path(sys.argv[1])
 for identifier, world_name, phase in (('a' * 32, 'blackout', 'execute'), ('b' * 32, 'ghost-internet', 'collect')):
@@ -106,6 +119,40 @@ recorded['network'].update(latency_ms=237, packet_loss_percent=17, loss_seed=258
 recorded = validate_world(recorded)
 fields = {**metadata(), 'experiment_id': 'e' * 32, 'world': recorded.settings(), 'world_sha256': recorded.sha256}
 seal(EvidenceWriter(root, fields), [coverage('unavailable')], outcome='failed', exit_code=None)
+
+# A separate synthetic sealed run uses the actual broker writer and raw row codec.
+environment = with_machine_world(group_environments()[0], GHOST, 'slow-internet')
+settings = environment.plan.settings()
+next(machine for machine in settings['machines'] if machine['id'] == GHOST)['world']['network']['packet_loss_percent'] = 100
+settings['allow'].append(grant(BROKEN, GHOST, 'udp', UDP_PORT))
+environment = replace(environment, plan=validate_network_environment(settings))
+ports = ports_for(environment)
+router = EthernetPeerRouter(environment, tuple(ports.values()), apply_shaping=True)
+def broker_packet(origin, target, port=UDP_PORT):
+    return udp_query(source=machine_settings(environment, origin)['address'],
+                     target=machine_settings(environment, target)['address'], source_mac=ports[origin].guest_mac,
+                     dest_mac=ports[origin].frontend_mac, port=port, question=b'browser fixture')
+sent, received = ports[GHOST], ports[BROKEN]
+denied = EthernetExchange(sent, broker_packet(GHOST, BROKEN, UDP_PORT + 1), None)
+affected = broker_packet(GHOST, BROKEN)
+intended = router.route(sent, affected)
+loss = EthernetExchange(sent, affected, None, ImpairmentObservation(
+    intended.decision.shaping, 1, received, intended.frame, 'loss', 0,
+))
+return_packet = broker_packet(BROKEN, GHOST)
+route = router.route(received, return_packet)
+written = EthernetExchange(received, return_packet, EthernetDelivery(received, sent, route.decision, 'udp', route.frame))
+captures = (EthernetPortCapture(sent, (denied, loss), True, (101, 102)), EthernetPortCapture(received, (written,), True, (103,)))
+broker_result = EthernetServiceResult(environment.instance_id, 'ports-closed', None, captures, False,
+                                      100, 104, environment.plan.sha256)
+broker_world = validate_world(machine_settings(environment, GHOST)['world'])
+broker_meta = {**metadata(), 'experiment_id': 'f' * 32, 'world': broker_world.settings(), 'world_sha256': broker_world.sha256,
+               'collectors': [ETHERNET_BROKER_COLLECTOR.to_dict()],
+               'required_coverage': [{'collector_id': ETHERNET_BROKER_COLLECTOR.id, 'event_type': 'ethernet-exchange'}]}
+broker_writer = EvidenceWriter(root, broker_meta)
+broker_coverage = ingest_ethernet_broker_capture(broker_writer, (environment,), (broker_result,))
+seal(broker_writer, [broker_coverage.to_dict()], outcome='failed', exit_code=None)
+EvidenceBundle.open(root, broker_meta['experiment_id']).verify()
 
 builder = FixtureProfileReportTests()
 builder.root = root
@@ -249,6 +296,35 @@ try {
   await inspector.locator('pre.run-preview').filter({ hasText: '{"request_event_id": "simulator-request", "status_code": 200}' }).waitFor();
   await inspector.getByRole('button', { name: 'Inspect related event' }).click();
   await inspector.locator('pre.run-preview').filter({ hasText: '{"host": "fixture.test", "method": "GET", "target": "/health"}' }).waitFor();
+
+  const brokerRun = 'f'.repeat(32);
+  await page.getByRole('button', { name: `Slow Internet run ${brokerRun}`, exact: true }).click();
+  const kind = page.getByRole('region', { name: 'Run evidence' }).getByRole('combobox', { name: /^Kind/ });
+  const brokerLabels = [
+    'No output · Environment left · Ingress engineering / dev-client',
+    'Simulated loss · Environment left · Ingress engineering / dev-client · Intended output finance / dev-broken',
+    'Broker write · Environment left · Ingress finance / dev-broken · Output engineering / dev-client',
+  ];
+  await kind.selectOption('ethernet-exchange');
+  const brokerTimeline = page.getByRole('table', { name: 'Timeline observations' });
+  for (const label of brokerLabels) await brokerTimeline.getByRole('button', { name: label, exact: true }).waitFor();
+  await views.getByRole('button', { name: 'Network', exact: true }).click();
+  assert.equal(await kind.inputValue(), 'ethernet-exchange');
+  const brokerNetwork = page.getByRole('table', { name: 'Network observations' });
+  for (const label of brokerLabels) await brokerNetwork.getByRole('button', { name: label, exact: true }).waitFor();
+  const lossBytes = page.waitForResponse(response => (
+    new URL(response.url()).pathname.endsWith(`/runs/${brokerRun}/events/ethernet-exchange-2/raw`)
+  ));
+  await brokerNetwork.getByRole('button', { name: brokerLabels[1], exact: true }).click();
+  const lossResponse = await lossBytes;
+  assert.equal(lossResponse.status(), 200);
+  const brokerRaw = await lossResponse.json();
+  assert.equal(brokerRaw.raw_ref.artifact_id, 'ethernet-frames-1');
+  assert.equal(Buffer.from(brokerRaw.data, 'base64').subarray(0, 4).toString('ascii'), 'CHE1');
+  await inspector.getByText('Normalized payload', { exact: true }).click();
+  await inspector.locator('pre').filter({ hasText: /"disposition": "simulated-loss"/ }).waitFor();
+  await inspector.getByRole('button', { name: 'Hex', exact: true }).click();
+  await inspector.locator('pre.run-preview').filter({ hasText: /43 48 45 31/ }).waitFor();
 
   const nav = page.getByRole('navigation', { name: 'Workspace views' });
   await nav.getByRole('button', { name: 'Compare', exact: true }).click();
@@ -625,7 +701,7 @@ try {
   assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/fixture-profiles']);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, finding timelines, comparison reports and exports, replay preparation, recorded world export, and read-only controller status.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker evidence, finding timelines, comparison reports and exports, replay preparation, recorded world export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {
