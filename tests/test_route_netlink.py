@@ -17,6 +17,7 @@ from chameleon.route_netlink import (
     _read_link,
     dump_bridge_members,
     inspect_link,
+    require_loopback_only,
 )
 
 
@@ -46,15 +47,20 @@ def message(payload: bytes, *, message_type: int, flags: int = 0, sequence: int 
 
 def packet(
     attrs: bytes, *, message_type: int = 16, flags: int = 0, sequence: int = 1, port: int = PORT,
-    index: int = INDEX, family: int = 0, link_flags: int = 1, change: int = 0,
+    index: int = INDEX, family: int = 0, link_flags: int = 1, change: int = 0, hardware_type: int = 1,
 ) -> bytes:
-    body = IFINFO.pack(family, 0, 1, index, link_flags, change) + attrs
+    body = IFINFO.pack(family, 0, hardware_type, index, link_flags, change) + attrs
     # Keep the existing direct-query framing tests able to omit final padding.
     return HEADER.pack(HEADER.size + len(body), message_type, flags, sequence, port) + body
 
 
 def done(*, status: int = 0, flags: int = MULTI, sequence: int = 1, port: int = PORT) -> bytes:
     return message(pack("=i", status), message_type=3, flags=flags, sequence=sequence, port=port)
+
+
+def loopback(attrs: bytes = b"", **overrides) -> bytes:
+    fields = {"flags": MULTI, "index": 1, "link_flags": 8, "hardware_type": 772} | overrides
+    return packet(attribute(3, b"lo\0") + attrs, **fields)
 
 
 def member(
@@ -339,6 +345,48 @@ class SyntheticLinkTests(unittest.TestCase):
             with self.subTest(label=label), self.assertRaises(RouteNetlinkError):
                 self.reply(rows + done())
                 dump_bridge_members(BRIDGE_INDEX)
+
+    def test_loopback_only_requires_complete_namespace_dump_even_when_link_admin_down(self) -> None:
+        zeros = attribute(43, attribute(2, b"\0"))
+        for flags in (8, 9):
+            with self.subTest(link_flags=flags):
+                self.replies(loopback(zeros, link_flags=flags), done())
+                self.assertIsNone(require_loopback_only())
+        expected = HEADER.pack(32, 18, 0x301, 1, PORT) + bytes(IFINFO.size)
+        self.assertEqual(self.client.sendto.call_count, 2)
+        self.client.sendto.assert_called_with(expected, (0, 0))
+        self.client.setsockopt.assert_called_with(270, 12, 1)
+
+    def test_loopback_only_rejects_extra_links_or_untrusted_identity(self) -> None:
+        zeros = attribute(43, attribute(2, b"\0"))
+        attached = attribute(43, attribute(2, b"\1") + attribute(5, pack("=I", 13)) + attribute(4, pack("=I", 13)))
+        correct = loopback(zeros)
+        cases = {
+            "empty inventory": b"",
+            "extra physical link": correct + packet(attribute(3, b"eth0\0"), flags=MULTI),
+            "extra TAP": correct + member(flags=MULTI),
+            "duplicate loopback": correct + correct,
+            "wrong hardware type": loopback(zeros, hardware_type=1),
+            "missing kernel loopback flag": loopback(zeros, link_flags=1),
+            "renamed loopback": packet(attribute(3, b"loop0\0") + zeros, hardware_type=772, link_flags=8, flags=MULTI),
+            "unexpected master": loopback(zeros + attribute(10, pack("=I", BRIDGE_INDEX))),
+            "synthetic loopback": loopback(zeros + attribute(18, attribute(1, b"dummy\0"))),
+            "unknown XDP state": loopback(),
+            "attached XDP": loopback(attached),
+        }
+        for label, raw in cases.items():
+            with self.subTest(label=label), self.assertRaises(RouteNetlinkError):
+                self.reply(raw + done())
+                require_loopback_only()
+
+    def test_loopback_only_rejects_filtered_rows_and_incomplete_dump(self) -> None:
+        zeros = attribute(43, attribute(2, b"\0"))
+        correct = loopback(zeros)
+        for reply in (loopback(zeros, flags=MULTI | FILTERED) + done(), correct + done(flags=MULTI | FILTERED),
+                      correct + done(flags=MULTI | 0x10), correct + done(status=-ENOBUFS)):
+            with self.subTest(reply=reply), self.assertRaises(RouteNetlinkError):
+                self.reply(reply)
+                require_loopback_only()
 
     def test_shared_dump_uses_supported_read_types_and_returns_payload_without_padding(self) -> None:
         for request_type, reply_type, minimum_size in ((22, 20, 8), (26, 24, 12), (30, 28, 12), (106, 104, 8)):

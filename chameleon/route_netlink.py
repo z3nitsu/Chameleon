@@ -49,6 +49,8 @@ _AF_BRIDGE = 7
 _SOL_NETLINK = 270
 _NETLINK_GET_STRICT_CHK = 12
 _IFF_UP = 1
+_IFF_LOOPBACK = 0x8
+_ARPHRD_LOOPBACK = 772
 _IFLA_IFNAME = 3
 _IFLA_MASTER = 10
 _IFLA_LINKINFO = 18
@@ -81,6 +83,7 @@ _MAX_DUMP_RECORDS = 4096
 _MAX_DUMP_DATAGRAMS = 256
 _TIMEOUT_SECONDS = 1.0
 _SEQUENCE = 1  # Each socket carries exactly one request and no subscriptions.
+_LINK_DUMP_REQUEST = bytes(_IFINFO.size)
 _QDISC_DUMP_REQUEST = bytes(_TCMSG.size) + _ATTRIBUTE.pack(_ATTRIBUTE.size, _TCA_DUMP_INVISIBLE)
 
 # Expected response type and fixed header size for each admitted dump request.
@@ -348,7 +351,10 @@ def _dump(request_type: int, payload: bytes, reply_type: int, *, require_filtere
     qdisc_dump = request_type == _RTM_GETQDISC
     if qdisc_dump and (payload != _QDISC_DUMP_REQUEST or require_filtered):
         raise RouteNetlinkError("Linux qdisc dumps require the exact namespace-wide include-invisible request.")
-    allowed_flags = (_NLM_F_MULTI,) if qdisc_dump else (_NLM_F_MULTI, _NLM_F_MULTI | _NLM_F_DUMP_FILTERED)
+    full_link_dump = request_type == _RTM_GETLINK and payload == _LINK_DUMP_REQUEST
+    if full_link_dump and require_filtered:
+        raise RouteNetlinkError("The namespace-wide link request cannot request a filtered dump.")
+    allowed_flags = (_NLM_F_MULTI,) if qdisc_dump or full_link_dump else (_NLM_F_MULTI, _NLM_F_MULTI | _NLM_F_DUMP_FILTERED)
 
     records: list[bytes] = []
     wire_bytes = 0
@@ -417,6 +423,25 @@ def dump_bridge_members(bridge_ifindex: int) -> tuple[LinkIdentity, ...]:
     records a complete empty filtered dump in the current namespace.
     """
     return tuple(identity for identity, _ in _bridge_members(bridge_ifindex))
+
+
+def require_loopback_only() -> None:
+    """Require a complete loopback-only inventory in the calling thread's network namespace.
+
+    The caller brackets the namespace identity and excludes concurrent network
+    changes. This samples the link inventory independently of link admin state.
+    """
+    records = _dump(_RTM_GETLINK, _LINK_DUMP_REQUEST, _RTM_NEWLINK)
+    if len(records) != 1:
+        raise RouteNetlinkError("The Linux network namespace must contain exactly one loopback link.")
+    payload, = records
+    link = _link_identity(payload, expected_name="lo")
+    _, _, hardware_type, _, flags, _ = _IFINFO.unpack_from(payload)
+    if (
+        hardware_type != _ARPHRD_LOOPBACK or not flags & _IFF_LOOPBACK
+        or link.master_ifindex is not None or link.kind is not None or link.xdp_attached is not False
+    ):
+        raise RouteNetlinkError("The sole Linux link does not match the expected loopback identity and XDP state.")
 
 
 def inspect_link(ifindex: int, *, expected_name: str) -> LinkIdentity:
