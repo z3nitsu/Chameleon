@@ -3,13 +3,16 @@
 
 from io import BytesIO
 
+from .console_capture import CaptureEnd, ConsoleCaptureResult
 from .evidence import EvidenceWriter
 from .evidence_manifest import EvidenceError
 from .events import Collector
-from .fixture_receipts import FixtureReceiptReport, decode_fixture_receipts
+from .fixture_receipts import FixtureId, FixtureReceiptReport, decode_fixture_receipts
 from .pcap import PCAP_COLLECTOR, PcapResult, normalize_pcap
+from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, SmokeCapture, SmokeCaptureProblem, decode_smoke_capture
 
 FIXTURE_STDOUT_COLLECTOR = Collector("fixture-stdout", "1")
+SMOKE_CONSOLE_COLLECTOR = Collector("blackout-smoke-console", "1")
 
 
 def _check_collector(writer: EvidenceWriter, collector: Collector) -> None:
@@ -22,6 +25,22 @@ def ingest_fixture_stdout(writer: EvidenceWriter, raw: bytes, *, artifact_id: st
     _check_collector(writer, FIXTURE_STDOUT_COLLECTOR)
     report = decode_fixture_receipts(raw, fixture_id=writer.run_metadata.fixture_id, artifact_id=artifact_id)
     writer.add_artifact(artifact_id, FIXTURE_STDOUT_COLLECTOR.id, BytesIO(raw))
+    return report
+
+
+def ingest_blackout_smoke_console(
+    writer: EvidenceWriter, capture: ConsoleCaptureResult, *, artifact_id: str
+) -> SmokeCapture:
+    """Retain the raw serial log and decode the guest supervisor's attached streams."""
+    _check_collector(writer, SMOKE_CONSOLE_COLLECTOR)
+    if writer.run_metadata.fixture_id != FixtureId.BLACKOUT:
+        raise EvidenceError("Blackout smoke console requires the reviewed Blackout smoke fixture")
+    if len(capture.data) > MAX_SMOKE_CONSOLE_BYTES:
+        raise EvidenceError("Read the smoke console with its supported byte limit")
+    report = decode_smoke_capture(capture.data, artifact_id=artifact_id)
+    writer.add_artifact(artifact_id, SMOKE_CONSOLE_COLLECTOR.id, BytesIO(capture.data))
+    if capture.end == CaptureEnd.OVERFLOW:
+        return SmokeCapture(report.frames, SmokeCaptureProblem.SIZE_LIMIT)
     return report
 
 
