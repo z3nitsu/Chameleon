@@ -183,7 +183,11 @@ class NetworkSmokeStoreTests(unittest.TestCase):
         cancelled = self.terminal(outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE)
         self.assertIsNone(self.store.publish_terminal(cancelled, Budget(RUN, monotonic() + 5)))
         self.stage.mkdir(parents=True)
+        pending = self.stage / ".reservation.json.pending"
+        pending.write_bytes(b"interrupted reservation")
+        pending.chmod(0o600)
         self.assertIsNone(self.store.publish_terminal(cancelled, Budget(RUN, monotonic() + 5)))
+        self.assertFalse(pending.exists())
         self.assertFalse((self.root / RUN).exists())
         for changes in ({"exit_code": 1}, {"evidence": EvidenceStatus.PARTIAL}, {"evidence": EvidenceStatus.COMPLETE}):
             with self.subTest(changes=changes), self.assertRaisesRegex(EvidenceError, "no durable reservation"):

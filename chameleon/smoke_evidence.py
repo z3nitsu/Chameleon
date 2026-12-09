@@ -11,7 +11,6 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from tempfile import mkdtemp
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -28,11 +27,12 @@ from .collection import (
 )
 from .config import decode_json_object
 from .console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
-from .controller import Budget, EvidenceStatus, RunRecord, RunSpec
+from .controller import Budget, CleanupStatus, EvidenceStatus, RunRecord, RunSpec
 from .events import Event, EventType, ObservationTime
-from .evidence import EvidenceBundle, EvidenceWriter, _read_regular, _sync_directory, _write_new
+from .evidence import EvidenceBundle, EvidenceWriter, _read_regular, _sync_directory
 from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceError, RunMetadata, canonical_json, experiment_id
 from .fixture_receipts import FixtureId, ReceiptStatus, decode_fixture_receipts
+from .managed_evidence import PUBLICATION_DIRECTORY, publish_managed_bundle
 from .qemu_resource_capture import (
     MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR, QemuResourceCaptureError,
     normalize_qemu_resource_capture,
@@ -206,20 +206,101 @@ def _bounded_file(path: Path, limit: int) -> bytes:
     return payload
 
 
+def _pending_stage_info(path: Path, maximum: int) -> os.stat_result:
+    parent = path.parent.lstat()
+    info = path.lstat()
+    if (
+        not stat.S_ISDIR(parent.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        or (info.st_dev, info.st_uid) != (parent.st_dev, parent.st_uid) or not 0 <= info.st_size <= maximum
+        or (os.name == "posix" and stat.S_IMODE(info.st_mode) != 0o600)
+    ):
+        raise SmokeEvidenceError("The pending smoke staging file is outside its protected derivative slot")
+    return info
+
+
+def _pending_stage_snapshot(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _recover_pending_stage(path: Path, payload: bytes, maximum: int) -> os.stat_result | None:
+    """Reopen the fixed derivative left by a previous process before commit."""
+    original = _pending_stage_info(path, maximum)
+    before = _pending_stage_snapshot(original)
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb+") as stream:
+        if _pending_stage_snapshot(os.fstat(stream.fileno())) != before:
+            raise SmokeEvidenceError("The pending smoke staging file changed while opening")
+        matches = stream.read(maximum + 1) == payload
+        if matches:
+            os.fsync(stream.fileno())
+        if (
+            _pending_stage_snapshot(os.fstat(stream.fileno())) != before
+            or _pending_stage_snapshot(_pending_stage_info(path, maximum)) != before
+        ):
+            raise SmokeEvidenceError("The pending smoke staging file changed during verification")
+    if matches:
+        return original
+    _discard_resource_pending(path, original)
+    return None
+
+
+def _clear_uncommitted_reservation(directory: Path, maximum: int) -> None:
+    """Retire an uncommitted reservation derivative from a verified empty run."""
+    pending = directory / ".reservation.json.pending"
+    try:
+        if _present(pending):
+            _discard_resource_pending(pending, _pending_stage_info(pending, maximum))
+        _sync_directory(directory)
+    except OSError as exc:
+        raise SmokeEvidenceError("Could not safely clear the uncommitted smoke reservation") from exc
+
+
 def _commit_once(path: Path, payload: bytes, maximum: int) -> None:
     if len(payload) > maximum:
         raise SmokeEvidenceError("Smoke staging payload exceeds its bound")
-    if _present(path):
-        if _bounded_file(path, maximum) != payload:
-            raise SmokeEvidenceError("Existing smoke staging data differs from the supplied data")
-        return
+    temporary = path.with_name(f".{path.name}.pending")
+    created = None
     try:
-        temporary = path.with_name(f".{path.name}-{uuid4().hex}.pending")
-        _write_new(temporary, payload)
+        if _present(path):
+            if _bounded_file(path, maximum) != payload:
+                raise SmokeEvidenceError("Existing smoke staging data differs from the supplied data")
+            _sync_directory(path.parent)
+            return
+
+        ready = _recover_pending_stage(temporary, payload, maximum) if _present(temporary) else None
+        if ready is None:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(temporary, flags, mode=0o600), "wb") as stream:
+                created = os.fstat(stream.fileno())
+                if os.name == "posix":
+                    os.fchmod(stream.fileno(), 0o600)
+                if stream.write(payload) != len(payload):
+                    raise OSError("The smoke staging write was incomplete")
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Windows may only publish the updated write time when the handle closes.
+            ready = _pending_stage_info(temporary, maximum)
+            if (
+                (ready.st_dev, ready.st_ino) != (created.st_dev, created.st_ino)
+                or ready.st_size != len(payload) or _bounded_file(temporary, maximum) != payload
+            ):
+                raise SmokeEvidenceError("The pending smoke staging bytes differ from the supplied data")
+        if _pending_stage_snapshot(_pending_stage_info(temporary, maximum)) != _pending_stage_snapshot(ready):
+            raise SmokeEvidenceError("The pending smoke staging file changed before commit")
+        if _present(path):
+            raise SmokeEvidenceError("Smoke staging destination appeared before commit")
         # The controller holds the exclusive lab lease on this private spool.
         os.rename(temporary, path)
+        created = None
         _sync_directory(path.parent)
-    except OSError as exc:
+    except (OSError, EvidenceError) as exc:
+        if created is not None:
+            try:
+                _discard_resource_pending(temporary, created)
+            except (OSError, SmokeEvidenceError) as cleanup:
+                raise SmokeEvidenceError("Could not safely remove the failed smoke staging file") from cleanup
+        if isinstance(exc, EvidenceError):
+            raise
         raise SmokeEvidenceError("Could not durably stage smoke evidence") from exc
 
 
@@ -530,13 +611,34 @@ class SmokeEvidenceStore:
         if record.run_id != budget.run_id:
             raise SmokeEvidenceError("Smoke terminal budget belongs to a different experiment")
         run_id = experiment_id(record.run_id)
-        if not _present(self._spool) or not _present(_directory(self._spool, create=False) / run_id):
+        if not self._reserved(run_id):
+            if (
+                record.outcome is None or record.end_utc is None or record.cleanup is not CleanupStatus.VERIFIED
+                or record.exit_code is not None or record.evidence is not EvidenceStatus.UNAVAILABLE
+            ):
+                raise SmokeEvidenceError("The terminal smoke observation has no durable reservation")
+            if _present(self._spool) and _present(_directory(self._spool, create=False) / run_id):
+                _clear_uncommitted_reservation(self._run_directory(run_id), _MAX_RESERVATION_BYTES)
             return None
         bundle = self._publish(record, budget.check)
         budget.check()
         if record.evidence is EvidenceStatus.UNAVAILABLE and bundle.manifest.evidence_status is EvidenceStatus.PARTIAL:
             return EvidenceStatus.PARTIAL
         return None
+
+    def _reserved(self, run_id: str) -> bool:
+        if _present(self._spool) and _present(_directory(self._spool, create=False) / run_id):
+            directory = self._run_directory(run_id)
+            if _present(directory / "reservation.json"):
+                return True
+            if any(_present(directory / name) for name in ("console.stage", "resources.stage")):
+                raise SmokeEvidenceError("A staged smoke capture has no reservation")
+        staging = self._spool / PUBLICATION_DIRECTORY
+        if _present(staging) and _present(_directory(staging, create=False) / run_id):
+            raise SmokeEvidenceError("A smoke publication candidate has no reservation")
+        if _present(self._root / run_id):
+            raise SmokeEvidenceError("A published smoke bundle has no reservation")
+        return False
 
     def publish(self, record: RunRecord) -> EvidenceBundle:
         return self._publish(record, lambda: None)
@@ -571,11 +673,7 @@ class SmokeEvidenceStore:
             except OSError as exc:
                 raise SmokeEvidenceError("Could not confirm durable staged smoke resource evidence") from exc
 
-        destination = self._root / record.run_id
-        if not _present(destination):
-            self._publish_new(metadata, assessment, staged, record, check)
-        bundle = EvidenceBundle.open(self._root, record.run_id)
-        self._verify_existing(bundle, metadata, assessment, staged, record)
+        bundle = self._publish_bundle(directory, metadata, assessment, staged, record, check)
         check()
         # A prior attempt can leave a visible bundle before acknowledging the
         # rename's directory sync. Confirm durability on every verified retry.
@@ -586,13 +684,11 @@ class SmokeEvidenceStore:
         check()
         return bundle
 
-    def _publish_new(
-        self, metadata: RunMetadata, assessment: _Assessment,
+    def _publish_bundle(
+        self, directory: Path, metadata: RunMetadata, assessment: _Assessment,
         staged: _StagedCapture | None, record: RunRecord, check: Callable[[], None],
-    ) -> None:
-        # A failed attempt leaves its work below the private spool for inspection or retry.
-        try:
-            staging = Path(mkdtemp(prefix="publication-", dir=self._spool))
+    ) -> EvidenceBundle:
+        def build(staging: Path) -> None:
             writer = EvidenceWriter(staging, metadata.to_dict())
             if staged is not None:
                 ingest_blackout_smoke_console(writer, staged.capture, artifact_id=_CONSOLE_ID)
@@ -621,14 +717,14 @@ class SmokeEvidenceStore:
                 coverage=[scope.to_dict() for scope in assessment.observation.coverage],
                 limitations=list(assessment.observation.limitations),
             )
-            self._verify_existing(EvidenceBundle.open(staging, record.run_id), metadata, assessment, staged, record)
-            check()
-            if not _present(self._root / record.run_id):
-                os.rename(staging / record.run_id, self._root / record.run_id)
-                _sync_directory(self._root)
-                _sync_directory(staging)
-                staging.rmdir()
-                _sync_directory(self._spool)
+
+        try:
+            return publish_managed_bundle(
+                root=self._root, run_directory=directory, run_id=record.run_id, check=check, build=build,
+                verify=lambda bundle: self._verify_existing(bundle, metadata, assessment, staged, record),
+            )
+        except TimeoutError:
+            raise
         except OSError as exc:
             raise SmokeEvidenceError("Could not publish the sealed smoke evidence bundle") from exc
 

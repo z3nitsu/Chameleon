@@ -209,8 +209,11 @@ class SmokeEvidenceTests(unittest.TestCase):
 
     def test_missing_terminal_reservation_is_a_noop_but_corrupt_reservation_is_an_error(self) -> None:
         terminal_budget = Budget(RUN, monotonic() + 5)
-        self.store.publish_terminal(self.terminal(), terminal_budget)
+        unavailable = self.terminal(outcome=Outcome.FAILED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE)
+        self.assertIsNone(self.store.publish_terminal(unavailable, terminal_budget))
         self.assertEqual(list(self.root.iterdir()), [])
+        with self.assertRaisesRegex(EvidenceError, "no durable reservation"):
+            self.store.publish_terminal(self.terminal(), terminal_budget)
         self.store.reserve(RUN, **self.args)
         (self.root / ".blackout-smoke" / RUN / "reservation.json").write_bytes(b"corrupt")
         with self.assertRaises(EvidenceError):

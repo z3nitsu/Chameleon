@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Durably stage and publish evidence for the enrolled network smoke profiles."""
 
-import os
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
-from tempfile import mkdtemp
 from typing import Literal
 from uuid import UUID
 
@@ -21,6 +19,7 @@ from .events import Event, EventType, ObservationTime, RawReference
 from .fixture_receipts import FixtureId
 from .http_log import HTTP_LOG_COLLECTOR
 from .link_topology import NetworkNamespaceIdentity
+from .managed_evidence import PUBLICATION_DIRECTORY, publish_managed_bundle
 from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS
 from .network_smoke_evidence import (
     _NetworkCaptureAssessment,
@@ -76,6 +75,7 @@ from .smoke_evidence import (
     _SNAPSHOT,
     _StagedCapture,
     _bounded_file,
+    _clear_uncommitted_reservation,
     _commit_once,
     _directory,
     _present,
@@ -892,8 +892,13 @@ class NetworkSmokeEvidenceStore:
         budget.check()
         run_id = experiment_id(record.run_id)
         if not self._reserved(run_id):
-            if record.exit_code is not None or record.evidence is not EvidenceStatus.UNAVAILABLE:
+            if (
+                record.outcome is None or record.end_utc is None or record.cleanup is not CleanupStatus.VERIFIED
+                or record.exit_code is not None or record.evidence is not EvidenceStatus.UNAVAILABLE
+            ):
                 raise NetworkSmokeStoreError("The terminal network smoke observation has no durable reservation")
+            if _present(self._spool) and _present(_directory(self._spool, create=False) / run_id):
+                _clear_uncommitted_reservation(self._run_directory(run_id), _RESOURCE_RESERVATION_BYTES)
             return None
         bundle = self._publish(record, budget.check)
         if record.evidence is EvidenceStatus.UNAVAILABLE and bundle.manifest.evidence_status is EvidenceStatus.PARTIAL:
@@ -909,6 +914,9 @@ class NetworkSmokeEvidenceStore:
                 "console.stage", _STARTUP_STAGE, _DNS_STAGE, _HTTP_STAGE, _HTTP_REJECTION, _RESOURCE_STAGE,
             )):
                 raise NetworkSmokeStoreError("A staged network smoke capture has no reservation")
+        publication = self._spool / PUBLICATION_DIRECTORY
+        if _present(publication) and _present(_directory(publication, create=False) / run_id):
+            raise NetworkSmokeStoreError("A staged network smoke publication has no reservation")
         if _present(self._root / run_id):
             raise NetworkSmokeStoreError("A published network smoke bundle has no reservation")
         return False
@@ -945,20 +953,17 @@ class NetworkSmokeEvidenceStore:
         # Confirm a durable claim and any capture left before collection was interrupted.
         _confirm_directory(directory)
         _confirm_directory(self._spool)
-        if not _present(self._root / record.run_id):
-            self._publish_new(metadata, assessment, record, check)
-        bundle = EvidenceBundle.open(self._root, record.run_id)
-        self._verify(bundle, metadata, assessment, record)
+        bundle = self._publish_bundle(directory, metadata, assessment, record, check)
         check()
         _confirm_directory(self._root)
         check()
         return bundle
 
-    def _publish_new(
-        self, metadata: RunMetadata, assessment: _NetworkCaptureAssessment, record: RunRecord, check: Callable[[], None],
-    ) -> None:
-        try:
-            staging = Path(mkdtemp(prefix="publication-", dir=self._spool))
+    def _publish_bundle(
+        self, directory: Path, metadata: RunMetadata, assessment: _NetworkCaptureAssessment,
+        record: RunRecord, check: Callable[[], None],
+    ) -> EvidenceBundle:
+        def build(staging: Path) -> None:
             writer = EvidenceWriter(staging, metadata.to_dict())
             assessment.retain(writer, check)
             writer.seal(
@@ -966,15 +971,14 @@ class NetworkSmokeEvidenceStore:
                 cleanup=record.cleanup.value, coverage=[scope.to_dict() for scope in assessment.observation.coverage],
                 limitations=list(assessment.observation.limitations),
             )
-            self._verify(EvidenceBundle.open(staging, record.run_id), metadata, assessment, record)
-            check()
-            destination = self._root / record.run_id
-            if not _present(destination):
-                os.rename(staging / record.run_id, destination)
-                _confirm_directory(self._root)
-                _confirm_directory(staging)
-                staging.rmdir()
-                _confirm_directory(self._spool)
+
+        try:
+            return publish_managed_bundle(
+                root=self._root, run_directory=directory, run_id=record.run_id, check=check, build=build,
+                verify=lambda bundle: self._verify(bundle, metadata, assessment, record),
+            )
+        except TimeoutError:
+            raise
         except OSError as exc:
             raise NetworkSmokeStoreError("Could not publish the sealed network smoke bundle") from exc
 

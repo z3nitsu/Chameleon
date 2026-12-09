@@ -109,7 +109,7 @@ class PairedRecoveryCollectorsTests(unittest.TestCase):
         return record
 
     def test_default_session_recovers_staged_collectors_after_publication_failure(self):
-        with patch.object(storage.NetworkSmokeEvidenceStore, "_publish_new", side_effect=OSError("publication interrupted")):
+        with patch.object(storage.NetworkSmokeEvidenceStore, "_publish_bundle", side_effect=OSError("publication interrupted")):
             original = self._start()
         self.assertEqual((original.outcome, original.cleanup, original.evidence),
                          (Outcome.COMPLETED, CleanupStatus.VERIFIED, EvidenceStatus.COMPLETE))
