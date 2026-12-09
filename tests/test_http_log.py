@@ -7,8 +7,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from chameleon.collection import ingest_http_log
+from chameleon.comparison import compare_bundles
 from chameleon.evidence import EvidenceBundle, EvidenceError, EvidenceWriter
-from chameleon.events import MAX_COUNTER, EventType
+from chameleon.events import MAX_COUNTER, EventType, RawReference
 from chameleon.http_log import (
     HTTP_LOG_CLOCK_DOMAIN,
     HTTP_LOG_COLLECTOR,
@@ -216,8 +217,34 @@ class HttpLogTests(unittest.TestCase):
             self.assertEqual(bundle.inspect(result.events[0].raw_ref), LINE)
             self.assertEqual(bundle.inspect(result.events[1].raw_ref), LINE)
             self.assertEqual(bundle.manifest.evidence_status.value, "partial")
+
+            broken = load_world(EXAMPLE.with_name("broken-internet.v1.json"))
+            broken_writer = EvidenceWriter(root, metadata | {
+                "experiment_id": "b" * 32, "world": broken.settings(), "world_sha256": broken.sha256,
+            })
+            server_error = line(status="503")
+            ingest_http_log(broken_writer, server_error, artifact_id=ARTIFACT_ID)
+            broken_writer.seal(
+                ended_at="2025-01-01T00:00:01Z", outcome="failed", exit_code=None, cleanup="verified",
+                coverage=[], limitations=["Synthetic server-side log with unknown capture coverage."],
+            )
+            candidate = EvidenceBundle.open(root, "b" * 32)
+            report = compare_bundles([bundle], [candidate]).to_dict()
+            findings = {finding["normalized"].get("status_code"): finding for finding in report["findings"]}
+            self.assertEqual(set(findings), {None, 200, 503})
+            self.assertEqual(findings[None]["classification"], "observed-in-both")
+            for status, side, evidence, original in (
+                (200, "baseline", bundle, LINE), (503, "candidate", candidate, server_error),
+            ):
+                finding = findings[status]
+                self.assertEqual(finding["classification"], "indeterminate")
+                observed = finding[side]["runs"][0]
+                self.assertEqual(observed["status"], "observed")
+                ref = RawReference.from_mapping(observed["references"][0]["raw_ref"])
+                self.assertEqual(evidence.inspect(ref), original)
+
             wrong = EvidenceWriter(root, metadata | {
-                "experiment_id": "b" * 32, "fixture": {"id": "blackout-smoke", "sha256": "1" * 64},
+                "experiment_id": "c" * 32, "fixture": {"id": "blackout-smoke", "sha256": "1" * 64},
             })
             with self.assertRaisesRegex(EvidenceError, "requires the reviewed network fixture"):
                 ingest_http_log(wrong, LINE, artifact_id=ARTIFACT_ID)
