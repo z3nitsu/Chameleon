@@ -685,14 +685,28 @@ def read_paired_resource_evidence(bundle: EvidenceBundle) -> PairedResourceCaptu
 class NetworkSmokeEvidenceStore:
     """Keep immutable source bytes under the caller's private root and exclusive lab lease."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, verify_root: Callable[[], None] | None = None) -> None:
+        self._verify_root = verify_root
+        self._require_root()
         self._root = _directory(Path(root).absolute(), create=False)
+        self._root_device = self._root.lstat().st_dev if verify_root is not None else None
         self._spool = self._root / ".network-smoke"
 
+    def _require_root(self) -> None:
+        if self._verify_root is not None:
+            self._verify_root()
+
+    def _storage_directory(self, path: Path, *, create: bool) -> Path:
+        directory = _directory(path, create=create)
+        if self._root_device is not None and directory.lstat().st_dev != self._root_device:
+            raise NetworkSmokeStoreError("The network smoke spool must stay on the enrolled evidence filesystem")
+        return directory
+
     def _run_directory(self, run_id: str, *, create: bool = False) -> Path:
+        self._require_root()
         run_id = experiment_id(run_id)
-        _directory(self._spool, create=create)
-        return _directory(self._spool / run_id, create=create)
+        self._storage_directory(self._spool, create=create)
+        return self._storage_directory(self._spool / run_id, create=create)
 
     def _reservation(self, run_id: str) -> tuple[Path, _Reservation]:
         directory = self._run_directory(run_id)
@@ -707,6 +721,7 @@ class NetworkSmokeEvidenceStore:
         dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None, include_tcp: bool = False, capture_http: bool = False,
         capture_resources: bool = False,
     ) -> None:
+        self._require_root()
         reservation = _make_reservation(
             run_id, spec, world, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of,
             paired, dns_scope, include_tcp, capture_http, capture_resources,
@@ -897,7 +912,7 @@ class NetworkSmokeEvidenceStore:
                 or record.exit_code is not None or record.evidence is not EvidenceStatus.UNAVAILABLE
             ):
                 raise NetworkSmokeStoreError("The terminal network smoke observation has no durable reservation")
-            if _present(self._spool) and _present(_directory(self._spool, create=False) / run_id):
+            if _present(self._spool) and _present(self._storage_directory(self._spool, create=False) / run_id):
                 _clear_uncommitted_reservation(self._run_directory(run_id), _RESOURCE_RESERVATION_BYTES)
             return None
         bundle = self._publish(record, budget.check)
@@ -906,7 +921,8 @@ class NetworkSmokeEvidenceStore:
         return None
 
     def _reserved(self, run_id: str) -> bool:
-        if _present(self._spool) and _present(_directory(self._spool, create=False) / run_id):
+        self._require_root()
+        if _present(self._spool) and _present(self._storage_directory(self._spool, create=False) / run_id):
             directory = self._run_directory(run_id)
             if _present(directory / "reservation.json"):
                 return True
@@ -915,7 +931,7 @@ class NetworkSmokeEvidenceStore:
             )):
                 raise NetworkSmokeStoreError("A staged network smoke capture has no reservation")
         publication = self._spool / PUBLICATION_DIRECTORY
-        if _present(publication) and _present(_directory(publication, create=False) / run_id):
+        if _present(publication) and _present(self._storage_directory(publication, create=False) / run_id):
             raise NetworkSmokeStoreError("A staged network smoke publication has no reservation")
         if _present(self._root / run_id):
             raise NetworkSmokeStoreError("A published network smoke bundle has no reservation")
@@ -925,7 +941,11 @@ class NetworkSmokeEvidenceStore:
         return self._publish(record, lambda: None)
 
     def _publish(self, record: RunRecord, check: Callable[[], None]) -> EvidenceBundle:
-        check()
+        def guard() -> None:
+            check()
+            self._require_root()
+
+        guard()
         directory, reservation = self._reservation(record.run_id)
         if record.outcome is None or record.end_utc is None or record.cleanup is not CleanupStatus.VERIFIED:
             raise NetworkSmokeStoreError("Network smoke publication requires a terminal record with verified cleanup")
@@ -949,14 +969,14 @@ class NetworkSmokeEvidenceStore:
             record.exit_code is not None and record.exit_code != observed.exit_code
         ):
             raise NetworkSmokeStoreError("Staged network smoke observations and terminal controller record disagree")
-        check()
+        guard()
         # Confirm a durable claim and any capture left before collection was interrupted.
         _confirm_directory(directory)
         _confirm_directory(self._spool)
-        bundle = self._publish_bundle(directory, metadata, assessment, record, check)
-        check()
+        bundle = self._publish_bundle(directory, metadata, assessment, record, guard)
+        guard()
         _confirm_directory(self._root)
-        check()
+        guard()
         return bundle
 
     def _publish_bundle(

@@ -100,6 +100,19 @@ class PairedLabConfigTests(unittest.TestCase):
             "pair.json", "analysis.xml", "simulator.xml", "analysis-image.json", "simulator-image.json", "simulator-boot.json",
         })
 
+    def test_version_two_binds_independent_evidence_storage_without_opening_it(self):
+        volume = {
+            "directory": "/private/paired-evidence", "directory_identity": {"device": 1234, "inode": 56},
+            "capacity_bytes": 2**30, "inode_capacity": 1000,
+        }
+        self._json("pair.json", self.document | {"schema_version": 2, "evidence_storage": volume})
+        loaded = self._load()
+        self.assertEqual(loaded.evidence_storage, config.EvidenceStoragePolicy.from_mapping(volume))
+        self.assertEqual((loaded.analysis, loaded.simulator), (self.lab.analysis, self.lab.simulator))
+        self.assertNotEqual(loaded.sha256, self.lab.sha256)
+        self.assertNotEqual(loaded.enrollment.sha256, self.lab.enrollment.sha256)
+        self.assertNotIn(volume["directory"].encode(), loaded.provenance.encoded())
+
     def test_loads_a_differently_enrolled_connected_world_with_its_own_receipt(self):
         world = load_world(EXAMPLES / "broken-internet.v1.json")
         old = self.lab.simulator

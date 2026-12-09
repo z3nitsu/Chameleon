@@ -10,6 +10,7 @@ from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .console_capture import LogIdentity
 from .direct_log_provider import DirectLogProviderPolicy
 from .direct_log_storage import DirectLogStoragePolicy
+from .evidence_storage import EvidenceStoragePolicy
 from .link_topology import LinkTopologyPolicy, NetworkNamespaceIdentity
 from .link_upper_state import SysfsNetworkView
 from .network_smoke_direct_logs import NetworkSmokeDirectLogPolicy, NetworkSmokeDirectProviderPolicy
@@ -139,16 +140,19 @@ def _simulator_image(value: object) -> SimulatorImageReceipt:
 
 
 def load_paired_lab(path: Path) -> PairedNetworkSmokeLab:
-    """Load a v1 lab and its reviewed sidecars without observing or changing the deployment."""
+    """Load lab enrollment and its reviewed sidecars without changing the deployment."""
     _require_linux()
     if not isinstance(path, Path):
         raise ConfigurationError("Paired lab enrollment requires a configuration file path")
     raw = _read_operator_file(path, limit=MAX_CONFIG_BYTES, label="paired operator configuration")
     stage = "operator configuration"
     try:
-        data = _fields(decode_json_object(raw), _LAB_FIELDS, "paired operator configuration")
-        if type(data["schema_version"]) is not int or data["schema_version"] != 1:
-            raise ConfigurationError("Only paired operator configuration schema version 1 is supported")
+        decoded = decode_json_object(raw)
+        version = decoded.get("schema_version")
+        if type(version) is not int or version not in (1, 2):
+            raise ConfigurationError("Only paired operator configuration schema versions 1 and 2 are supported")
+        data = _fields(decoded, _LAB_FIELDS | {"evidence_storage"} if version == 2 else _LAB_FIELDS, "paired operator configuration")
+        evidence_storage = EvidenceStoragePolicy.from_mapping(data["evidence_storage"]) if version == 2 else None
         stage = "topology and sysfs view"
         topology = _topology(data["topology"])
         view = SysfsNetworkView(topology.namespace, **_fields(
@@ -181,7 +185,10 @@ def load_paired_lab(path: Path) -> PairedNetworkSmokeLab:
             peer_enrollment=enroll_simulator_peer(simulator_boot, topology.link),
         )
         stage = "deployment enrollment"
-        lab = PairedNetworkSmokeLab(lab_id=cast(str, data["lab_id"]), analysis=analysis_lab, simulator=simulator_lab, view=view)
+        lab = PairedNetworkSmokeLab(
+            lab_id=cast(str, data["lab_id"]), analysis=analysis_lab, simulator=simulator_lab, view=view,
+            evidence_storage=evidence_storage,
+        )
         # Provenance also checks that both roles enroll distinct physical resources.
         _ = lab.provenance
         return lab

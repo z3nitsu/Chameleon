@@ -17,6 +17,7 @@ from .boot_artifacts import BootArtifactsPolicy
 from .connected_qemu_runtime import ConnectedQemuRuntimeFacts
 from .console_capture import ConsoleCaptureResult, LogIdentity
 from .controller import Budget, ContainmentRejected, RecoveryRequired
+from .evidence_storage import EvidenceStoragePolicy
 from .libvirt_control import BoundLibvirtControl, CommandRunner, _READ_VIRSH, _VIRSH, _run_virsh
 from .probe_profile import validate_probe_from_baseline
 from .qemu_runtime import QemuProcessPolicy, QemuRuntimeFacts, inspect_qemu_runtime
@@ -68,9 +69,18 @@ class _DirectBootLab[LogPolicyT]:
 class SmokeLab(_DirectBootLab[VirtlogdPolicy]):
     """Operator-pinned deployment used for the fixed Blackout smoke profile."""
 
+    evidence_storage: EvidenceStoragePolicy | None = None
+
+    def __post_init__(self) -> None:
+        _DirectBootLab.__post_init__(self)
+        if self.evidence_storage is not None and type(self.evidence_storage) is not EvidenceStoragePolicy:
+            raise PreflightError("Blackout evidence storage requires the exact enrolled policy")
+
     @property
     def sha256(self) -> str:
         payload = {"profile": "blackout-smoke-v1", **self._policy_document()}
+        if self.evidence_storage is not None:
+            payload["evidence_storage"] = asdict(self.evidence_storage)
         return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 

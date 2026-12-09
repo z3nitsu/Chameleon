@@ -11,6 +11,7 @@ from .config import ConfigurationError
 from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
 from .controller import Budget, ContainmentReceipt, ContainmentRejected, EvidenceStatus, RunRecord, RunSpec, _require_lab_id
 from .evidence_manifest import canonical_json
+from .evidence_storage import EvidenceStoragePolicy
 from .fixture_receipts import FixtureId
 from .libvirt_control import CommandRunner, _run_virsh
 from .link_upper_state import SysfsNetworkView
@@ -61,11 +62,14 @@ class PairedNetworkSmokeLab:
     analysis: PairedAnalysisLab
     simulator: PairedSimulatorLab
     view: SysfsNetworkView
+    evidence_storage: EvidenceStoragePolicy | None = None
 
     def __post_init__(self) -> None:
         _require_lab_id(self.lab_id)
         if type(self.analysis) is not PairedAnalysisLab or type(self.simulator) is not PairedSimulatorLab:
             raise ContainmentRejected("Pair enrollment requires the two reviewed domain roles")
+        if self.evidence_storage is not None and type(self.evidence_storage) is not EvidenceStoragePolicy:
+            raise ContainmentRejected("Paired evidence storage requires an exact enrollment policy")
         a, s = self.analysis, self.simulator
         if (
             a.topology != s.topology or type(self.view) is not SysfsNetworkView or self.view.namespace != a.topology.namespace
@@ -84,10 +88,13 @@ class PairedNetworkSmokeLab:
 
     @property
     def sha256(self) -> str:
-        return sha256(canonical_json({
+        payload = {
             "profile": "paired-network-smoke-v1", "lab_id": self.lab_id, "analysis": self.analysis.sha256,
             "simulator": self.simulator.sha256, "view": asdict(self.view),
-        })).hexdigest()
+        }
+        if self.evidence_storage is not None:
+            payload["evidence_storage"] = asdict(self.evidence_storage)
+        return sha256(canonical_json(payload)).hexdigest()
 
     @property
     def enrollment(self) -> PairedStateEnrollment:

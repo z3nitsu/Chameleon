@@ -12,11 +12,11 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from chameleon import smoke_cli
 from chameleon.__main__ import main
@@ -72,6 +72,15 @@ def lab_data() -> dict:
     }
 
 
+def evidence_storage_data() -> dict:
+    return {
+        "directory": "/lab-evidence/run-data",
+        "directory_identity": {"device": 9, "inode": 10},
+        "capacity_bytes": 16 * 1024 * 1024,
+        "inode_capacity": 1024,
+    }
+
+
 class SmokeLabLoadingTests(unittest.TestCase):
     def load(self, data: dict | bytes, xml: bytes = XML):
         if isinstance(data, dict):
@@ -92,6 +101,26 @@ class SmokeLabLoadingTests(unittest.TestCase):
         self.assertEqual(enrolled.boot.kernel.path, "/lab/boot/kernel")
         self.assertEqual(enrolled.qemu.uid, 107)
         self.assertEqual(enrolled.log.binary_sha256, "5" * 64)
+        self.assertIsNone(enrolled.evidence_storage)
+        self.assertEqual(enrolled.sha256, "cb8e2ce3dc0c25db2397d550d7c53d7440dcc7fed6fda0ad28a2b3e7a07a321f")
+
+    def test_schema_two_pins_separate_evidence_in_the_deployment_digest(self) -> None:
+        directory = evidence_storage_data()
+        v2 = lab_data() | {"schema_version": 2, "evidence_storage": directory}
+        enrolled = self.load(v2)
+        self.assertEqual(enrolled.evidence_storage.directory_identity, LogIdentity(9, 10))
+        self.assertEqual(enrolled.evidence_storage.directory, directory["directory"])
+        self.assertNotEqual(enrolled.sha256, self.load(lab_data()).sha256)
+        self.assertNotEqual(enrolled.sha256, replace(
+            enrolled, evidence_storage=replace(enrolled.evidence_storage, inode_capacity=1025),
+        ).sha256)
+
+        for invalid in (
+            lab_data() | {"evidence_storage": directory}, lab_data() | {"schema_version": 2},
+            v2 | {"evidence_storage": None}, v2 | {"evidence_storage": directory | {"capacity_bytes": True}},
+        ):
+            with self.subTest(data=invalid), self.assertRaises(ConfigurationError):
+                self.load(invalid)
 
     def test_rejects_wrong_layout_version_and_input_types(self) -> None:
         original = lab_data()
@@ -121,9 +150,85 @@ class SmokeLabLoadingTests(unittest.TestCase):
             self.load(lab_data(), XML + b"\n")
 
 
+class SmokeExternalEvidenceBindingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.lab = SmokeLabLoadingTests().load(lab_data() | {
+            "schema_version": 2, "evidence_storage": evidence_storage_data(),
+        })
+        self.state = Path("/journal/state")
+        self.identity = LogIdentity(8, 7)
+        self.enterContext(patch.object(smoke_cli.os, "geteuid", return_value=1000, create=True))
+        self.enterContext(patch.object(smoke_cli, "_blackout_state_identity", return_value=self.identity))
+        self.enterContext(patch.object(smoke_cli, "_state_bootstrap_lock", return_value=nullcontext(31)))
+        self.enterContext(patch.object(smoke_cli, "_require_unpaired_state"))
+        self.internal = self.enterContext(patch.object(smoke_cli, "_entry_if_present", return_value=None))
+        self.journals = self.enterContext(patch.object(smoke_cli, "_blackout_journal_entries", return_value=set()))
+        self.mode = self.enterContext(patch.object(smoke_cli, "_blackout_evidence_mode", return_value=None))
+        self.check_journals = self.enterContext(patch.object(smoke_cli, "_check_external_journals"))
+        self.registry = self.enterContext(patch.object(smoke_cli, "_register_state_registry"))
+        self.binding = self.enterContext(patch.object(smoke_cli, "EvidenceStorageBinding"))
+        self.commit = self.enterContext(patch("chameleon.smoke_evidence._commit_once"))
+        self.enterContext(patch.object(smoke_cli.os, "fsync"))
+        self.mark_ready = self.enterContext(patch.object(smoke_cli.os, "rename"))
+
+    def test_fresh_state_claims_the_preflighted_root_and_excludes_the_vm_disk(self) -> None:
+        with smoke_cli._bind_blackout_evidence(self.lab, self.state, allow_new=True) as result:
+            self.mark_ready.assert_not_called()
+            self.commit.assert_called_once_with(
+                self.state / smoke_cli._EVIDENCE_INITIALIZING, self.lab.sha256.encode("ascii") + b"\n", 65,
+            )
+        self.binding.assert_called_once_with(
+            self.lab.evidence_storage, self.state, self.identity, self.lab.sha256,
+            excluded_devices=frozenset({self.lab.storage.filesystem_device}),
+        )
+        result.observe.assert_called_once_with()
+        self.assertEqual(self.registry.call_args.kwargs, {"registration": "establish"})
+        result.bind.assert_called_once_with(allow_new=True)
+        self.mark_ready.assert_called_once_with(
+            smoke_cli._EVIDENCE_INITIALIZING, smoke_cli._EVIDENCE_READY, src_dir_fd=31, dst_dir_fd=31,
+        )
+
+    def test_initialized_state_only_verifies_the_existing_claim(self) -> None:
+        self.journals.return_value = {"controller.sqlite3", "mutations.sqlite3"}
+        self.mode.return_value = smoke_cli._EVIDENCE_READY
+        with smoke_cli._bind_blackout_evidence(self.lab, self.state, allow_new=False) as result:
+            pass
+        self.assertEqual(self.registry.call_args.kwargs, {"registration": "existing"})
+        result.verify.assert_called_once_with(require_empty=False)
+        result.bind.assert_not_called()
+        self.mark_ready.assert_not_called()
+        self.commit.assert_not_called()
+
+    def test_retry_with_only_one_initialized_journal_requires_the_existing_empty_claim(self) -> None:
+        self.journals.return_value = {"mutations.sqlite3"}
+        self.mode.return_value = smoke_cli._EVIDENCE_INITIALIZING
+        with smoke_cli._bind_blackout_evidence(self.lab, self.state, allow_new=True) as result:
+            result.verify.assert_called_once_with(require_empty=True)
+            self.mark_ready.assert_not_called()
+        result.bind.assert_not_called()
+        self.assertEqual(self.registry.call_args.kwargs, {"registration": "existing"})
+
+    def test_mixed_roots_missing_journals_and_orphaned_sidecars_refuse_claim(self) -> None:
+        self.internal.return_value = object()
+        with (self.assertRaisesRegex(ConfigurationError, "combined with internal"),
+              smoke_cli._bind_blackout_evidence(self.lab, self.state, allow_new=True)):
+            pass
+        self.internal.return_value = None
+        with (self.assertRaisesRegex(ConfigurationError, "complete original lifecycle journals"),
+              smoke_cli._bind_blackout_evidence(self.lab, self.state, allow_new=False)):
+            pass
+        for entries in ({"mutations.sqlite3"}, {"controller.sqlite3-wal"}):
+            self.journals.return_value = entries
+            with (self.assertRaisesRegex(ConfigurationError, "complete original lifecycle journals"),
+                  smoke_cli._bind_blackout_evidence(self.lab, self.state, allow_new=True)):
+                pass
+        self.binding.assert_not_called()
+        self.registry.assert_not_called()
+
+
 class SmokeCommandTests(unittest.TestCase):
     def setUp(self) -> None:
-        deployment = SimpleNamespace(lab_id="reviewed-smoke", sha256="d" * 64)
+        deployment = SimpleNamespace(lab_id="reviewed-smoke", sha256="d" * 64, evidence_storage=None)
         self.state = Path("/private/state")
         self.enterContext(patch.object(smoke_cli.sys, "platform", "linux"))
         self.load_lab = self.enterContext(patch.object(smoke_cli, "load_smoke_lab", return_value=deployment))
@@ -146,6 +251,40 @@ class SmokeCommandTests(unittest.TestCase):
 
     def command(self, action: str):
         return smoke_cli.run_blackout_command(action, lab_path=LAB_PATH, state_path=STATE_PATH, world_path=WORLD_PATH)
+
+    def test_external_evidence_command_uses_guard_and_original_state_journals(self) -> None:
+        deployment = self.load_lab.return_value
+        deployment.evidence_storage = smoke_cli.EvidenceStoragePolicy.from_mapping(evidence_storage_data())
+        binding = Mock(root=Path(deployment.evidence_storage.directory))
+        with patch.object(smoke_cli, "_bind_blackout_evidence", return_value=nullcontext(binding)) as bound:
+            self.assertEqual(self.command("run")[0], 0)
+        bound.assert_called_once_with(deployment, self.state, allow_new=True)
+        self.prepare.assert_not_called()
+        self.register.assert_not_called()
+        self.evidence.assert_called_once_with(binding.root, verify_root=binding.verify)
+        self.journal.assert_called_once_with(self.state / "mutations.sqlite3", deployment_sha256=deployment.sha256)
+
+    def test_external_evidence_replay_reads_only_from_the_verified_original_root(self) -> None:
+        deployment = self.load_lab.return_value
+        deployment.evidence_storage = smoke_cli.EvidenceStoragePolicy.from_mapping(evidence_storage_data())
+        binding = Mock(root=Path(deployment.evidence_storage.directory))
+        source = "e" * 32
+        with (
+            patch.object(smoke_cli, "_bind_blackout_evidence", return_value=nullcontext(binding)) as bound,
+            patch("chameleon.replay.prepare_replay", return_value=SimpleNamespace(world=WORLD)) as prepare,
+            patch("chameleon.smoke_backend.smoke_replay_spec", return_value=self.record.spec),
+            patch("chameleon.smoke_backend.smoke_replay_resources", return_value=True),
+        ):
+            code, result = smoke_cli.run_blackout_command(
+                "replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source,
+            )
+        self.assertEqual((code, result["replay_of"]), (0, source))
+        bound.assert_called_once_with(deployment, self.state, allow_new=False)
+        prepare.assert_called_once_with(binding.root, source)
+        binding.verify.assert_called_once_with()
+        self.evidence.assert_called_once_with(binding.root, verify_root=binding.verify)
+        self.prepare.assert_not_called()
+        self.register.assert_not_called()
 
     def test_run_wires_the_publisher_and_pins_controller_to_full_deployment_digest(self) -> None:
         code, result = self.command("run")
@@ -465,6 +604,56 @@ class StateRegistryTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "Native private directory inspection requires Linux")
 class NativeSmokeCLIPathsTests(unittest.TestCase):
+    def test_external_state_resumes_initialized_journal_and_refuses_missing_ready_journal(self) -> None:
+        from chameleon.controller import Controller
+        from chameleon.smoke_journal import SmokeJournal
+
+        lab = SmokeLabLoadingTests().load(lab_data() | {
+            "schema_version": 2, "evidence_storage": evidence_storage_data(),
+        })
+        backend = Mock()
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(smoke_cli, "EvidenceStorageBinding") as binding,
+            patch.object(smoke_cli, "_register_state_registry"),
+        ):
+            state = Path(folder).resolve()
+            mutations = state / "mutations.sqlite3"
+            controller = state / "controller.sqlite3"
+            with self.assertRaisesRegex(RuntimeError, "scripted interruption"):
+                with smoke_cli._bind_blackout_evidence(lab, state, allow_new=True):
+                    SmokeJournal(mutations, deployment_sha256=lab.sha256)
+                    raise RuntimeError("scripted interruption")
+            self.assertTrue((state / smoke_cli._EVIDENCE_INITIALIZING).is_file())
+            self.assertFalse((state / smoke_cli._EVIDENCE_READY).exists())
+            with (self.assertRaisesRegex(ConfigurationError, "complete original lifecycle journals"),
+                  smoke_cli._bind_blackout_evidence(lab, state, allow_new=False)):
+                pass
+
+            with smoke_cli._bind_blackout_evidence(lab, state, allow_new=True):
+                binding.return_value.verify.assert_called_once_with(require_empty=True)
+                Controller(controller, lab.lab_id, backend, lab_binding_sha256=lab.sha256)
+            self.assertFalse((state / smoke_cli._EVIDENCE_INITIALIZING).exists())
+            self.assertEqual((state / smoke_cli._EVIDENCE_READY).read_bytes(), lab.sha256.encode("ascii") + b"\n")
+            self.assertFalse((state / "evidence").exists())
+
+            with smoke_cli._bind_blackout_evidence(lab, state, allow_new=False):
+                pass
+            controller.unlink()
+            with (self.assertRaisesRegex(ConfigurationError, "complete original lifecycle journals"),
+                  smoke_cli._bind_blackout_evidence(lab, state, allow_new=True)):
+                pass
+            backend.assert_not_called()
+
+    def test_legacy_state_refuses_all_external_markers_before_creating_internal_evidence(self) -> None:
+        for marker in smoke_cli._EVIDENCE_MODES:
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as folder:
+                state = Path(folder)
+                (state / marker).write_bytes(b"partial initialization or claimed evidence\n")
+                with self.assertRaisesRegex(ConfigurationError, "reserved for dedicated Blackout evidence"):
+                    smoke_cli._prepare_state(state, recover=False)
+                self.assertFalse((state / "evidence").exists())
+
     def test_state_before_creation_requires_private_owned_directory_and_refuses_sidecar_links(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             state = Path(folder)

@@ -83,6 +83,7 @@ class RegistryTests(unittest.TestCase):
         self.enterContext(patch.object(paired_state, "_register_state_registry", side_effect=self.register))
         self.disk = self.enterContext(patch.object(paired_state, "_require_disk_pin", side_effect=self.check_pin))
         self.enterContext(patch.object(paired_state, "_entry_if_present", side_effect=self.entry))
+        self.enterContext(patch.object(smoke_cli, "_entry_if_present", side_effect=self.entry))
 
     @contextmanager
     def bootstrap(self, path, identity):
@@ -216,6 +217,15 @@ class RegistryTests(unittest.TestCase):
         self.assertFalse(self.registry_path(self.state, smoke_cli._PAIR_REGISTRY).exists())
         self.assertFalse(self.physical_registry(ANALYSIS).exists())
         self.assertFalse(self.physical_registry(SIMULATOR).exists())
+
+    def test_refuses_state_reserved_for_dedicated_blackout_before_pair_registration(self):
+        for marker in smoke_cli._EVIDENCE_MODES:
+            with self.subTest(marker=marker):
+                self.present = {marker}
+                with self.assertRaisesRegex(ConfigurationError, "reserved for dedicated Blackout evidence"):
+                    register_paired_state(PAIR, self.state, IDENTITY)
+        self.assertEqual(self.calls, [])
+        self.disk.assert_not_called()
 
     def test_existing_only_refuses_interrupted_enrollment_without_finishing_it(self):
         self.fail_registry = smoke_cli._domain_registry_name(SIMULATOR)

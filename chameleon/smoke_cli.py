@@ -11,7 +11,7 @@ import sqlite3
 import stat
 import sys
 from collections.abc import Iterator
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
 from threading import Event, current_thread, main_thread
@@ -21,6 +21,7 @@ from . import boot_artifacts
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .console_capture import LogIdentity
 from .controller import STORAGE_CAPACITY_EXHAUSTED, LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec
+from .evidence_storage import EvidenceStorageBinding, EvidenceStoragePolicy
 from .qemu_runtime import QemuProcessPolicy
 from .storage import StoragePolicy
 from .storage_capacity import is_storage_capacity_error
@@ -42,6 +43,11 @@ _MUTATION_DB = "mutations.sqlite3"
 _SQLITE_SUFFIXES = ("", "-journal", "-wal", "-shm")
 _PAIR_REGISTRY = ".chameleon-pair.sqlite3"
 _STATE_BOOTSTRAP_LOCK = ".chameleon-registration.lock"
+_EVIDENCE_INITIALIZING = ".chameleon-blackout-external.initializing"
+_EVIDENCE_READY = ".chameleon-blackout-external.ready"
+_EVIDENCE_PENDING = f".{_EVIDENCE_INITIALIZING}.pending"
+_EVIDENCE_MODES = (_EVIDENCE_INITIALIZING, _EVIDENCE_READY, _EVIDENCE_PENDING)
+_EVIDENCE_MODE_BYTES = 65
 _STATE_FILES = tuple(
     base + suffix
     for base in (_CONTROLLER_DB, _MUTATION_DB, f"{_CONTROLLER_DB}.lease")
@@ -129,13 +135,15 @@ def _boot_pin(value: object) -> boot_artifacts.BootArtifactPin:
 def load_smoke_lab(path: Path) -> SmokeLab:
     """Load a complete operator enrollment without probing or altering the lab."""
     _require_linux()
+    raw = decode_json_object(_read_operator_file(path, limit=MAX_CONFIG_BYTES, label="Blackout operator configuration"))
+    version = raw.get("schema_version")
+    if type(version) is not int or version not in (1, 2):
+        raise ConfigurationError("Only Blackout operator configuration schema versions 1 and 2 are supported")
     data = _fields(
-        decode_json_object(_read_operator_file(path, limit=MAX_CONFIG_BYTES, label="Blackout operator configuration")),
-        _LAB_FIELDS,
+        raw, _LAB_FIELDS if version == 1 else _LAB_FIELDS | {"evidence_storage"},
         "Blackout operator configuration",
     )
-    if type(data["schema_version"]) is not int or data["schema_version"] != 1:
-        raise ConfigurationError("Only Blackout operator configuration schema version 1 is supported")
+    evidence_storage = EvidenceStoragePolicy.from_mapping(data["evidence_storage"]) if version == 2 else None
     lab_id = data["lab_id"]
     if not isinstance(lab_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", lab_id):
         raise ConfigurationError("The lab ID must be a bounded provisioned identifier")
@@ -162,7 +170,7 @@ def load_smoke_lab(path: Path) -> SmokeLab:
             raise ConfigurationError("The baseline XML differs from the binding's enrolled digest")
         from .smoke_control import SmokeLab
 
-        return SmokeLab(lab_id, binding, storage, baseline, boot, qemu, log)
+        return SmokeLab(lab_id, binding, storage, baseline, boot, qemu, log, evidence_storage=evidence_storage)
     except PreflightError as exc:
         raise ConfigurationError(str(exc)) from exc
 
@@ -181,24 +189,38 @@ def _private_database(info: os.stat_result, directory_device: int, account_uid: 
     )
 
 
+def _blackout_state_identity(state: Path, account_uid: int) -> LogIdentity:
+    initial = state.lstat()
+    if not stat.S_ISDIR(initial.st_mode) or stat.S_IMODE(initial.st_mode) != 0o700 or initial.st_uid != account_uid:
+        raise ConfigurationError("The existing state directory must be mode 0700 and owned by the operator")
+    return LogIdentity(initial.st_dev, initial.st_ino)
+
+
+def _blackout_journal_entries(root: int, device: int, account_uid: int) -> set[str]:
+    present: set[str] = set()
+    for name in _STATE_FILES:
+        info = _entry_if_present(name, root)
+        if info is not None:
+            if not _private_database(info, device, account_uid):
+                raise ConfigurationError("The state contains an unsafe journal or journal sidecar")
+            present.add(name)
+    return present
+
+
+def _require_no_blackout_evidence_mode(root: int) -> None:
+    if any(_entry_if_present(name, root) is not None for name in _EVIDENCE_MODES):
+        raise ConfigurationError("This state root is reserved for dedicated Blackout evidence")
+
+
 def _prepare_state(state: Path, *, recover: bool) -> LogIdentity | None:
     """Validate an existing private state root and identify any known durable state."""
     account_uid = os.geteuid()
     try:
-        initial = state.lstat()
-        if not stat.S_ISDIR(initial.st_mode) or stat.S_IMODE(initial.st_mode) != 0o700 or initial.st_uid != account_uid:
-            raise ConfigurationError("The existing state directory must be mode 0700 and owned by the operator")
-        identity = LogIdentity(initial.st_dev, initial.st_ino)
+        identity = _blackout_state_identity(state, account_uid)
         with _state_bootstrap_lock(state, identity) as root:
             _require_unpaired_state(root)
-            present: set[str] = set()
-            for name in _STATE_FILES:
-                info = _entry_if_present(name, root)
-                if info is None:
-                    continue
-                if not _private_database(info, identity.device, account_uid):
-                    raise ConfigurationError("The state contains an unsafe journal or journal sidecar")
-                present.add(name)
+            _require_no_blackout_evidence_mode(root)
+            present = _blackout_journal_entries(root, identity.device, account_uid)
             evidence = _entry_if_present("evidence", root)
             if evidence is not None and (
                 not stat.S_ISDIR(evidence.st_mode) or stat.S_IMODE(evidence.st_mode) != 0o700
@@ -390,6 +412,97 @@ def _register_state(lab: SmokeLab, state: Path, state_identity: LogIdentity) -> 
     _register_domain_state(lab.binding, lab.sha256, state, state_identity, registration="establish")
 
 
+def _blackout_evidence_mode(state: Path, root: int, identity: LogIdentity, deployment: str, owner: int) -> str | None:
+    markers = [(name, info) for name in _EVIDENCE_MODES if (info := _entry_if_present(name, root)) is not None]
+    if len(markers) > 1:
+        raise ConfigurationError("Dedicated Blackout evidence has conflicting initialization markers")
+    if not markers:
+        return None
+    name, info = markers[0]
+    if not _private_database(info, identity.device, owner) or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ConfigurationError("The dedicated Blackout evidence marker is unsafe")
+    if name != _EVIDENCE_PENDING and (
+        _read_operator_file(state / name, limit=_EVIDENCE_MODE_BYTES, label="dedicated Blackout evidence marker")
+        != deployment.encode("ascii") + b"\n"
+    ):
+        raise ConfigurationError("The dedicated Blackout state belongs to another evidence enrollment")
+    return name
+
+
+def _check_external_journals(state: Path, lab: SmokeLab, present: set[str], *, initializing: bool) -> None:
+    checks = (
+        (_CONTROLLER_DB, "lab", "singleton, lab_id, lab_binding_sha256", (1, lab.lab_id, lab.sha256), ("runs", "events")),
+        (_MUTATION_DB, "deployment", "singleton, sha256", (1, lab.sha256),
+         ("mutations", "enrollments", "simulator_host_boots", "simulator_ready_records")),
+    )
+    for name, table, columns, expected, activity in checks:
+        if name not in present:
+            if not initializing or any(name + suffix in present for suffix in _SQLITE_SUFFIXES[1:]):
+                raise ConfigurationError("Dedicated Blackout evidence requires the complete original lifecycle journals")
+            continue
+        with closing(sqlite3.connect(f"{(state / name).as_uri()}?mode=rw", uri=True)) as db:
+            required = (table, *activity)
+            placeholders = ",".join("?" for _ in required)
+            tables = {row[0] for row in db.execute(
+                f"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ({placeholders})", required,
+            )}
+            registered = db.execute(f"SELECT {columns} FROM {table} LIMIT 2").fetchall() if table in tables else []
+            if registered != [expected] and (registered or not initializing):
+                raise ConfigurationError("An existing Blackout journal belongs to another enrollment")
+            if not initializing and tables != set(required):
+                raise ConfigurationError("Dedicated Blackout evidence requires the complete original lifecycle journals")
+            if initializing and any(db.execute(f"SELECT 1 FROM {entry} LIMIT 1").fetchone()
+                                    for entry in activity if entry in tables):
+                raise ConfigurationError("Initializing dedicated Blackout state already contains lifecycle activity")
+
+
+@contextmanager
+def _bind_blackout_evidence(lab: SmokeLab, state: Path, *, allow_new: bool) -> Iterator[EvidenceStorageBinding]:
+    """Initialize or reopen dedicated storage under the state bootstrap lock."""
+    from .smoke_evidence import _commit_once
+
+    assert lab.evidence_storage is not None
+    account_uid = os.geteuid()
+    identity = _blackout_state_identity(state, account_uid)
+    with _state_bootstrap_lock(state, identity) as root:
+        _require_unpaired_state(root)
+        if _entry_if_present("evidence", root) is not None:
+            raise ConfigurationError("Dedicated Blackout evidence cannot be combined with internal state evidence")
+        present = _blackout_journal_entries(root, identity.device, account_uid)
+        deployment = lab.sha256
+        mode = _blackout_evidence_mode(state, root, identity, deployment, account_uid)
+        initializing = mode != _EVIDENCE_READY
+        if initializing and (not allow_new or (
+            present and (mode != _EVIDENCE_INITIALIZING or any(
+                name.startswith(f"{_CONTROLLER_DB}.lease") for name in present
+            ))
+        )):
+            raise ConfigurationError("Dedicated Blackout evidence requires the complete original lifecycle journals")
+        _check_external_journals(state, lab, present, initializing=initializing)
+        storage = EvidenceStorageBinding(
+            lab.evidence_storage, state, identity, deployment,
+            excluded_devices=frozenset({lab.storage.filesystem_device}),
+        )
+        storage.observe()
+        if initializing:
+            _commit_once(state / _EVIDENCE_INITIALIZING, deployment.encode("ascii") + b"\n", _EVIDENCE_MODE_BYTES)
+        _register_state_registry(
+            Path(lab.binding.disk_path).parent, _domain_registry_name(lab.binding), deployment, state, identity,
+            registration="establish" if initializing and not present else "existing",
+        )
+        if initializing and not present:
+            storage.bind(allow_new=True)
+        else:
+            storage.verify(require_empty=initializing)
+        yield storage
+        if initializing:
+            _check_external_journals(state, lab, _blackout_journal_entries(root, identity.device, account_uid), initializing=False)
+            storage.verify(require_empty=True)
+            os.fsync(root)
+            os.rename(_EVIDENCE_INITIALIZING, _EVIDENCE_READY, src_dir_fd=root, dst_dir_fd=root)
+            os.fsync(root)
+
+
 def _managed_record_result(record: RunRecord, *, ok: bool, status: str) -> tuple[int, dict[str, object]]:
     record_fields = asdict(record)
     phase = record_fields.pop("storage_capacity_failure")
@@ -471,15 +584,7 @@ def run_blackout_command(
 
         state = _private_path(state_path, "Blackout state")
         resource_capture = action == "run"
-        if replay_source is not None:
-            state_identity = _prepare_state(state, recover=True)
-            if state_identity is None:
-                raise ConfigurationError("Replay requires an existing state root with the sealed source experiment")
-            plan = prepare_replay(state / "evidence", replay_source)
-            spec = smoke_replay_spec(plan, lab)
-            resource_capture = smoke_replay_resources(plan)
-            world = plan.world
-        else:
+        if replay_source is None:
             assert world_path is not None
             world = validate_world(decode_json_object(
                 _read_operator_file(world_path, limit=MAX_CONFIG_BYTES, label="Blackout world configuration")
@@ -487,24 +592,46 @@ def run_blackout_command(
             if world.settings()["name"] != "blackout":
                 raise ConfigurationError("The fixed Blackout smoke requires a Blackout v1 world")
             spec = smoke_run_spec(world)
-            state_identity = _prepare_state(state, recover=recover)
-        if state_identity is None:
-            return 0, {"ok": True, "status": "no-pending-run", "record": None}
-        _register_state(lab, state, state_identity)
 
-        from .controller import Controller
-        from .smoke_control import SmokeLibvirtControl
-        from .smoke_evidence import SmokeEvidenceStore
-        from .smoke_journal import SmokeJournal
+        state_identity = None
+        storage_binding = nullcontext()
+        if lab.evidence_storage is None:
+            state_identity = _prepare_state(state, recover=recover or replaying)
+            if state_identity is None:
+                if replaying:
+                    raise ConfigurationError("Replay requires an existing state root with the sealed source experiment")
+                return 0, {"ok": True, "status": "no-pending-run", "record": None}
+        else:
+            storage_binding = _bind_blackout_evidence(lab, state, allow_new=action == "run")
 
-        journal = SmokeJournal(state / _MUTATION_DB, deployment_sha256=lab.sha256)
-        journal.require_settled()
-        control = SmokeLibvirtControl(lab, journal)
-        evidence = SmokeEvidenceStore(state / "evidence")
-        backend = SmokeBackend(control, evidence, world, replay_of=replay_source, resource_capture=resource_capture)
-        controller = Controller(
-            state / _CONTROLLER_DB, lab.lab_id, backend, lab_binding_sha256=lab.sha256, publisher=evidence,
-        )
+        with storage_binding as storage:
+            evidence_root = state / "evidence" if storage is None else storage.root
+            if replay_source is not None:
+                plan = prepare_replay(evidence_root, replay_source)
+                if storage is not None:
+                    storage.verify()
+                spec = smoke_replay_spec(plan, lab)
+                resource_capture = smoke_replay_resources(plan)
+                world = plan.world
+            if state_identity is not None:
+                _register_state(lab, state, state_identity)
+
+            from .controller import Controller
+            from .smoke_control import SmokeLibvirtControl
+            from .smoke_evidence import SmokeEvidenceStore
+            from .smoke_journal import SmokeJournal
+
+            journal = SmokeJournal(state / _MUTATION_DB, deployment_sha256=lab.sha256)
+            journal.require_settled()
+            control = SmokeLibvirtControl(lab, journal)
+            if storage is None:
+                evidence = SmokeEvidenceStore(evidence_root)
+            else:
+                evidence = SmokeEvidenceStore(evidence_root, verify_root=storage.verify)
+            backend = SmokeBackend(control, evidence, world, replay_of=replay_source, resource_capture=resource_capture)
+            controller = Controller(
+                state / _CONTROLLER_DB, lab.lab_id, backend, lab_binding_sha256=lab.sha256, publisher=evidence,
+            )
         if recover:
             # Reconciliation uses the controller's independent recovery budgets.
             result = controller.recover()

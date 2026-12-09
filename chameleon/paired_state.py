@@ -26,7 +26,7 @@ from .config import ConfigurationError
 from .console_capture import LogIdentity
 from .smoke_cli import (
     _PAIR_REGISTRY, _SQLITE_SUFFIXES, _STATE_FILES, _domain_registry_name, _entry_if_present, _private_path,
-    _register_state_registry, _registry_file, _state_bootstrap_lock, _verify_state_root,
+    _register_state_registry, _registry_file, _require_no_blackout_evidence_mode, _state_bootstrap_lock, _verify_state_root,
 )
 from .storage import StoragePolicy
 from .virtualization import LabBinding, _DIGEST
@@ -129,6 +129,7 @@ def register_paired_state(
     roles = ((enrollment.analysis_binding, enrollment.analysis_storage), (enrollment.simulator_binding, enrollment.simulator_storage))
     claim_order = sorted(roles, key=lambda role: role[0].domain_uuid)
     with _state_bootstrap_lock(state, state_identity) as root:
+        _require_no_blackout_evidence_mode(root)
         marker_present = _entry_if_present(_PAIR_REGISTRY, root) is not None
         state_started = any(_entry_if_present(name, root) is not None for name in (*_STATE_FILES, *_ROLE_FILES, "evidence"))
         if existing_only and not marker_present:

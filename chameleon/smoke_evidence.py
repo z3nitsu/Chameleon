@@ -519,19 +519,33 @@ def _assess(
 class SmokeEvidenceStore:
     """Keep durable source bytes under the caller's exclusive controller lease."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, verify_root: Callable[[], None] | None = None) -> None:
+        self._verify_root = verify_root
+        self._check_root()
         try:
             self._root = Path(root).resolve(strict=True)
+            self._device = None if verify_root is None else self._root.lstat().st_dev
         except (OSError, RuntimeError) as exc:
             raise SmokeEvidenceError("A private evidence root directory is required") from exc
         if not self._root.is_dir():
             raise SmokeEvidenceError("A private evidence root directory is required")
         self._spool = self._root / ".blackout-smoke"
 
+    def _check_root(self) -> None:
+        if self._verify_root is not None:
+            self._verify_root()
+
+    def _stage_directory(self, path: Path, *, create: bool = False) -> Path:
+        directory = _directory(path, create=create)
+        if self._device is not None and directory.lstat().st_dev != self._device:
+            raise SmokeEvidenceError("Smoke spool directories must be on the enrolled evidence filesystem")
+        return directory
+
     def _run_directory(self, run_id: str, *, create: bool = False) -> Path:
+        self._check_root()
         run_id = experiment_id(run_id)
-        _directory(self._spool, create=create)
-        return _directory(self._spool / run_id, create=create)
+        self._stage_directory(self._spool, create=create)
+        return self._stage_directory(self._spool / run_id, create=create)
 
     def _reservation(self, run_id: str) -> tuple[Path, _Reservation]:
         directory = self._run_directory(run_id)
@@ -626,8 +640,11 @@ class SmokeEvidenceStore:
                 or record.exit_code is not None or record.evidence is not EvidenceStatus.UNAVAILABLE
             ):
                 raise SmokeEvidenceError("The terminal smoke observation has no durable reservation")
-            if _present(self._spool) and _present(_directory(self._spool, create=False) / run_id):
+            if _present(self._spool) and _present(self._stage_directory(self._spool) / run_id):
                 _clear_uncommitted_reservation(self._run_directory(run_id), _MAX_RESERVATION_BYTES)
+            if self._verify_root is not None:
+                self._check_root()
+                budget.check()
             return None
         bundle = self._publish(record, budget.check)
         budget.check()
@@ -636,14 +653,15 @@ class SmokeEvidenceStore:
         return None
 
     def _reserved(self, run_id: str) -> bool:
-        if _present(self._spool) and _present(_directory(self._spool, create=False) / run_id):
+        self._check_root()
+        if _present(self._spool) and _present(self._stage_directory(self._spool) / run_id):
             directory = self._run_directory(run_id)
             if _present(directory / "reservation.json"):
                 return True
             if any(_present(directory / name) for name in ("console.stage", "resources.stage")):
                 raise SmokeEvidenceError("A staged smoke capture has no reservation")
         staging = self._spool / PUBLICATION_DIRECTORY
-        if _present(staging) and _present(_directory(staging, create=False) / run_id):
+        if _present(staging) and _present(self._stage_directory(staging) / run_id):
             raise SmokeEvidenceError("A smoke publication candidate has no reservation")
         if _present(self._root / run_id):
             raise SmokeEvidenceError("A published smoke bundle has no reservation")
@@ -652,7 +670,13 @@ class SmokeEvidenceStore:
     def publish(self, record: RunRecord) -> EvidenceBundle:
         return self._publish(record, lambda: None)
 
-    def _publish(self, record: RunRecord, check: Callable[[], None]) -> EvidenceBundle:
+    def _publish(self, record: RunRecord, check_budget: Callable[[], None]) -> EvidenceBundle:
+        def check() -> None:
+            check_budget()
+            self._check_root()
+            if self._verify_root is not None:
+                check_budget()
+
         check()
         directory, reservation = self._reservation(record.run_id)
         if record.outcome is None or record.end_utc is None:

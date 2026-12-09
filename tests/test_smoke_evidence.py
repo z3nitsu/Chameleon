@@ -12,8 +12,9 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Event
 from time import monotonic
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from chameleon.config import ConfigurationError
 from chameleon.console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
 from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RunCancelled, RunRecord, RunSpec
 from chameleon.events import EventType
@@ -106,6 +107,63 @@ class SmokeEvidenceTests(unittest.TestCase):
             "spec": self.spec, "world": self.world, "lab_binding_sha256": DEPLOYMENT,
             "vm_uuid": VM, "snapshot_name": "synthetic-baseline", "baseline_sha256": BASELINE,
         }
+
+    def test_dedicated_evidence_guard_blocks_new_or_existing_spool_access(self) -> None:
+        verify = Mock(side_effect=ConfigurationError("evidence root changed"))
+        with self.assertRaisesRegex(ConfigurationError, "root changed"):
+            SmokeEvidenceStore(self.root, verify_root=verify)
+        verify.side_effect = None
+        store = SmokeEvidenceStore(self.root, verify_root=verify)
+        verify.side_effect = ConfigurationError("evidence root changed")
+        with self.assertRaisesRegex(ConfigurationError, "root changed"):
+            store.reserve(RUN, **self.args)
+        self.assertFalse((self.root / ".blackout-smoke").exists())
+
+        verify.side_effect = None
+        store.reserve(RUN, **self.args)
+        verify.side_effect = ConfigurationError("evidence root changed")
+        for operation in (lambda: store.stage_capture(RUN, capture(console())), lambda: store.has_capture(RUN)):
+            with self.assertRaisesRegex(ConfigurationError, "root changed"):
+                operation()
+        self.assertFalse((self.root / ".blackout-smoke" / RUN / "console.stage").exists())
+
+    def test_dedicated_evidence_refuses_spool_or_run_directories_on_other_devices(self) -> None:
+        store = SmokeEvidenceStore(self.root, verify_root=lambda: None)
+        spool = self.root.resolve() / ".blackout-smoke"
+        run = spool / RUN
+        run.mkdir(parents=True)
+        real_lstat = Path.lstat
+        for foreign in (spool, run):
+            def foreign_device(path):
+                info = real_lstat(path)
+                if path != foreign:
+                    return info
+                fields, extra = info.__reduce__()[1]
+                return os.stat_result((*fields[:2], fields[2] + 1, *fields[3:]), extra)
+
+            with self.subTest(foreign=foreign.name), patch.object(Path, "lstat", foreign_device):
+                with self.assertRaisesRegex(SmokeEvidenceError, "enrolled evidence filesystem"):
+                    store.reserve(RUN, **self.args)
+                self.assertFalse((run / "reservation.json").exists())
+
+    def test_dedicated_evidence_rechecks_root_before_acknowledging_publication(self) -> None:
+        verify = Mock()
+        store = SmokeEvidenceStore(self.root, verify_root=verify)
+        store.reserve(RUN, **self.args)
+        store.stage_capture(RUN, capture(console()))
+        publish = store._publish_bundle
+
+        def publish_before_recheck(*args):
+            bundle = publish(*args)
+            verify.side_effect = ConfigurationError("evidence root changed")
+            return bundle
+
+        with patch.object(store, "_publish_bundle", side_effect=publish_before_recheck):
+            with self.assertRaisesRegex(ConfigurationError, "root changed"):
+                store.publish_terminal(self.terminal(), Budget(RUN, monotonic() + 10))
+        verify.side_effect = None
+        self.assertIsNone(store.publish_terminal(self.terminal(), Budget(RUN, monotonic() + 10)))
+        self.assertIsNotNone(EvidenceBundle.open(self.root, RUN).verify())
 
     def terminal(self, **changes: object) -> RunRecord:
         record = RunRecord(

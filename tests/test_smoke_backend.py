@@ -36,7 +36,7 @@ class SmokeBackendTests(unittest.TestCase):
         self.evidence = SmokeEvidenceStore(evidence_root)
         self.world = load_world(WORLD)
         self.control = Mock()
-        self.control.lab = SimpleNamespace(lab_id="test-lab", sha256="7" * 64, binding=BINDING)
+        self.control.lab = SimpleNamespace(lab_id="test-lab", sha256="7" * 64, binding=BINDING, evidence_storage=None)
         self.control.verify_idle.return_value = True
         self.control.prepare_start.side_effect = lambda budget: PausedSmokeFacts(
             budget.run_id, BINDING.sha256, "9" * 64, QEMU, BOOT, LOGGER, ENROLLED.output_identity,
