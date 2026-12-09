@@ -66,6 +66,23 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(str(binding.domain_uuid), "12345678-1234-4234-8234-123456789abc")
         self.assertEqual(report["lab_binding_sha256"], binding.sha256)
 
+    def test_paused_preflight_is_read_only_and_separate_from_offline_preflight(self) -> None:
+        stdout = io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            patch("chameleon.virtualization.PausedPreflight") as paused,
+            patch("chameleon.virtualization.StaticPreflight") as offline,
+        ):
+            paused.return_value.check.return_value.to_dict.return_value = {
+                "scope": "paused-blackout-domain", "live_containment_verified": False
+            }
+            result = main(["preflight", str(EXAMPLES / "lab-binding.example.json"), "--paused"])
+        self.assertEqual(result, 0)
+        offline.assert_not_called()
+        paused.return_value.check.assert_called_once()
+        self.assertEqual(json.loads(stdout.getvalue())["scope"], "paused-blackout-domain")
+        self.assertFalse(json.loads(stdout.getvalue())["live_containment_verified"])
+
     def test_unsafe_input_exits_nonzero_and_does_not_call_hypervisor(self) -> None:
         stderr = io.StringIO()
         stdout = io.StringIO()

@@ -1,0 +1,233 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Read the bound offline QCOW2 file without opening guest data or backing paths."""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+import struct
+import sys
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import PurePosixPath
+from typing import BinaryIO, cast
+
+from .virtualization import LabBinding, PreflightError
+
+_HEADER = struct.Struct(">4sIQIIQIIQQIIQQQQII")
+_EXTENSION = struct.Struct(">II")
+_SNAPSHOT = struct.Struct(">QIHHIIQII")
+_FEATURE_NAMES = 0x6803F857
+_MAX_SNAPSHOTS = 128
+_MAX_INTEGER = (1 << 63) - 1
+_WRITABLE_BY_OTHER = stat.S_IWGRP | stat.S_IWOTH
+
+
+class StorageError(PreflightError):
+    """The inspected file does not establish the required offline storage facts."""
+
+
+@dataclass(frozen=True, slots=True)
+class StoragePolicy:
+    """Identity and size limits enrolled separately by the lab operator."""
+
+    lab_binding_sha256: str
+    filesystem_device: int
+    inode: int
+    owner_uid: int
+    max_file_bytes: int
+    max_virtual_bytes: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.lab_binding_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", self.lab_binding_sha256):
+            raise StorageError("Storage policy needs the exact lab binding digest")
+        ranges = (
+            (self.filesystem_device, 0, (1 << 64) - 1),
+            (self.inode, 1, (1 << 64) - 1),
+            (self.owner_uid, 0, (1 << 32) - 2),
+            (self.max_file_bytes, _HEADER.size, _MAX_INTEGER),
+            (self.max_virtual_bytes, 512, _MAX_INTEGER),
+        )
+        if any(type(value) is not int or not low <= value <= high for value, low, high in ranges):
+            raise StorageError("Invalid storage identity or size limit")
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, object]) -> StoragePolicy:
+        fields = ("filesystem_device", "inode", "owner_uid", "max_file_bytes", "max_virtual_bytes")
+        if value.keys() != {*fields, "lab_binding_sha256"}:
+            raise StorageError("Storage policy must contain exactly the enrolled identity and size fields")
+        values = tuple(value[field] for field in fields)
+        digest = value["lab_binding_sha256"]
+        if not isinstance(digest, str) or not all(type(item) is int for item in values):
+            raise StorageError("Storage policy needs a binding digest and integer identity and size fields")
+        return cls(digest, *cast(tuple[int, int, int, int, int], values))
+
+
+@dataclass(frozen=True, slots=True)
+class Qcow2Metadata:
+    virtual_bytes: int
+    cluster_bytes: int
+    snapshot_count: int
+    snapshot_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class StorageReceipt:
+    lab_binding_sha256: str
+    disk_path: str
+    filesystem_device: int
+    inode: int
+    owner_uid: int
+    file_bytes: int
+    allocated_bytes: int
+    qcow2: Qcow2Metadata
+    checked_at_utc: str
+    scope: str = field(default="offline-qcow2-metadata", init=False)
+    live_containment_verified: bool = field(default=False, init=False)
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+def _read_at(stream: BinaryIO, offset: int, count: int, file_size: int) -> bytes:
+    if offset < 0 or count < 0 or offset + count > file_size:
+        raise StorageError("QCOW2 metadata extends outside the bound image")
+    stream.seek(offset)
+    data = stream.read(count)
+    if len(data) != count:
+        raise StorageError("QCOW2 metadata is truncated")
+    return data
+
+
+def _table_range(offset: int, count: int, file_size: int, cluster: int) -> None:
+    if offset < cluster or offset % cluster or count < 1 or offset + count > file_size:
+        raise StorageError("QCOW2 metadata table has an invalid range")
+
+
+def _extensions(stream: BinaryIO, header_size: int, cluster: int, file_size: int) -> None:
+    data = _read_at(stream, _HEADER.size, cluster - _HEADER.size, file_size)
+    optional_size = header_size - _HEADER.size
+    if any(data[:optional_size]):
+        raise StorageError("QCOW2 uses unsupported optional header fields")
+    cursor = optional_size
+    saw_feature_names = False
+    while cursor + _EXTENSION.size <= len(data):
+        kind, size = _EXTENSION.unpack_from(data, cursor)
+        cursor += _EXTENSION.size
+        if kind == 0 and size == 0:
+            return
+        if kind != _FEATURE_NAMES or saw_feature_names or not size or size % 48:
+            raise StorageError("QCOW2 contains an unsupported header extension")
+        saw_feature_names = True
+        cursor += (size + 7) & ~7
+    raise StorageError("QCOW2 header extensions lack a bounded terminator")
+
+
+def _snapshot_metadata(
+    stream: BinaryIO, file_size: int, cluster: int, table: int, count: int, name: str, virtual_size: int
+) -> str:
+    _table_range(table, _SNAPSHOT.size, file_size, cluster)
+    cursor = table
+    matches = []
+    for _ in range(count):
+        l1, l1_size, id_size, name_size, _, _, _, legacy_vm_state, extra_size = _SNAPSHOT.unpack(
+            _read_at(stream, cursor, _SNAPSHOT.size, file_size)
+        )
+        if not 16 <= extra_size <= 1024 or not 1 <= id_size <= 256 or not 1 <= name_size <= 256:
+            raise StorageError("QCOW2 snapshot metadata exceeds the supported bounds")
+        body = _read_at(stream, cursor + _SNAPSHOT.size, extra_size + id_size + name_size, file_size)
+        vm_state, snapshot_virtual_size = struct.unpack_from(">QQ", body)
+        try:
+            snapshot_id = body[extra_size:extra_size + id_size].decode("utf-8")
+            snapshot_name = body[extra_size + id_size:].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise StorageError("QCOW2 snapshot identifiers must be valid UTF-8") from exc
+        if name in (snapshot_name, snapshot_id):
+            if (
+                snapshot_name != name or vm_state or legacy_vm_state or snapshot_virtual_size != virtual_size
+                or not snapshot_id.isascii() or not snapshot_id.isprintable()
+            ):
+                raise StorageError("QCOW2 baseline must identify an unambiguous, offline snapshot of the bound size")
+            _table_range(l1, l1_size * 8, file_size, cluster)
+            matches.append(snapshot_id)
+        cursor += (_SNAPSHOT.size + len(body) + 7) & ~7
+    if len(matches) != 1:
+        raise StorageError("QCOW2 does not contain exactly one matching offline snapshot")
+    return matches[0]
+
+
+def inspect_qcow2(stream: BinaryIO, *, file_size: int, snapshot_name: str, max_virtual_bytes: int) -> Qcow2Metadata:
+    """Inspect the bounded metadata of the supported QCOW2 v3 profile."""
+    (
+        magic, version, backing_offset, backing_size, cluster_bits, virtual_size, encryption,
+        l1_size, l1_offset, refcount_offset, refcount_clusters, snapshots, snapshot_offset,
+        incompatible, compatible, autoclear, refcount_order, header_size,
+    ) = _HEADER.unpack(_read_at(stream, 0, _HEADER.size, file_size))
+    if magic != b"QFI\xfb" or version != 3 or not 9 <= cluster_bits <= 21:
+        raise StorageError("Storage must be a supported QCOW2 version 3 image")
+    if backing_offset or backing_size or encryption or incompatible or compatible or autoclear:
+        raise StorageError("QCOW2 has backing storage, encryption, or unsupported feature bits")
+    cluster = 1 << cluster_bits
+    if not _HEADER.size <= header_size <= cluster - _EXTENSION.size or header_size % 8 or refcount_order > 6:
+        raise StorageError("QCOW2 header geometry is invalid")
+    if not 0 < virtual_size <= max_virtual_bytes or virtual_size % 512 or not 1 <= snapshots <= _MAX_SNAPSHOTS:
+        raise StorageError("QCOW2 virtual size or number of snapshots is outside policy")
+    _table_range(l1_offset, l1_size * 8, file_size, cluster)
+    _table_range(refcount_offset, refcount_clusters * cluster, file_size, cluster)
+    _extensions(stream, header_size, cluster, file_size)
+    snapshot_id = _snapshot_metadata(stream, file_size, cluster, snapshot_offset, snapshots, snapshot_name, virtual_size)
+    return Qcow2Metadata(virtual_size, cluster, snapshots, snapshot_id)
+
+
+def _open_disk(path: PurePosixPath, owner: int) -> int:
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    descriptor = os.open("/", directory_flags)
+    try:
+        for index, component in enumerate(path.parts[1:-1], start=1):
+            child = os.open(component, directory_flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+            info = os.fstat(descriptor)
+            sticky_ancestor = info.st_uid == 0 and info.st_mode & stat.S_ISVTX and index < len(path.parts) - 2
+            if info.st_uid not in {0, owner, os.geteuid()} or (info.st_mode & _WRITABLE_BY_OTHER and not sticky_ancestor):
+                raise StorageError("The bound disk has a writable or untrusted ancestor directory")
+        return os.open(
+            path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=descriptor
+        )
+    finally:
+        os.close(descriptor)
+
+
+def _disk_facts(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+
+
+def inspect_storage(binding: LabBinding, policy: StoragePolicy) -> StorageReceipt:
+    """Inspect the exact enrolled file through a read-only Linux descriptor."""
+    if binding.sha256 != policy.lab_binding_sha256:
+        raise StorageError("Storage policy belongs to a different lab binding")
+    if sys.platform != "linux":
+        raise StorageError("Storage preflight requires the Linux lab host")
+    try:
+        with os.fdopen(_open_disk(PurePosixPath(binding.disk_path), policy.owner_uid), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (info.st_dev, info.st_ino, info.st_uid) != (policy.filesystem_device, policy.inode, policy.owner_uid):
+                raise StorageError("Disk identity differs from the enrolled filesystem device, inode, or owner")
+            if (
+                not stat.S_ISREG(info.st_mode) or info.st_mode & _WRITABLE_BY_OTHER or info.st_nlink != 1
+                or info.st_size > policy.max_file_bytes
+            ):
+                raise StorageError("Bound disk is linked, writable by other accounts, irregular, or oversized")
+            image = inspect_qcow2(
+                stream, file_size=info.st_size, snapshot_name=binding.snapshot_name, max_virtual_bytes=policy.max_virtual_bytes
+            )
+            if _disk_facts(os.fstat(stream.fileno())) != _disk_facts(info):
+                raise StorageError("The bound disk changed during storage inspection")
+    except OSError as exc:
+        raise StorageError("The enrolled disk could not be safely opened or read") from exc
+    return StorageReceipt(
+        binding.sha256, binding.disk_path, info.st_dev, info.st_ino, info.st_uid, info.st_size,
+        info.st_blocks * 512, image, datetime.now(UTC).isoformat(),
+    )

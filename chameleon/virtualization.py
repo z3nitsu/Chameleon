@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Read-only inspection of the dedicated libvirt Blackout baseline."""
+"""Read-only inspection of the dedicated libvirt Blackout domain and baseline."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from xml.etree import ElementTree as ET
 
 
 class PreflightError(ValueError):
-    """The read-only preflight could not establish the required static facts."""
+    """The read-only preflight could not establish the required domain facts."""
 
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -104,20 +104,36 @@ class PreflightReceipt:
         return asdict(self)
 
 
+@dataclass(frozen=True, slots=True)
+class PausedPreflightReceipt:
+    """A bracketed libvirt observation. Runtime containment needs separate proof."""
+
+    domain_uuid: str
+    snapshot_name: str
+    disk_path: str
+    domain_xml_sha256: str
+    snapshot_xml_sha256: str
+    active_domain_id: int
+    active_xml_sha256: str
+    lab_binding_sha256: str
+    checked_at_utc: str
+    scope: str = field(default="paused-blackout-domain", init=False)
+    pause_reason: str = field(default="user", init=False)
+    live_containment_verified: bool = field(default=False, init=False)
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
 CommandRunner = Callable[[tuple[str, ...], int], bytes]
 
 
-class StaticPreflight:
-    """Check pinned configuration and reported idle state without admitting any run."""
-
+class _ReadOnlyPreflight:
     def __init__(self, runner: CommandRunner | None = None) -> None:
         self._runner = _run_virsh if runner is None else runner
 
-    def check(self, binding: LabBinding) -> PreflightReceipt:
+    def _reviewed_definition(self, binding: LabBinding, domain_name: str) -> ET.Element:
         domain_args = ("--domain", binding.domain_uuid)
-        info = self._query(("dominfo", *domain_args), _MAX_INFO_BYTES)
-        domain_name = _check_idle(info, binding.domain_uuid)
-
         domain_xml = self._query(("dumpxml", *domain_args, "--inactive"), _MAX_XML_BYTES)
         domain = _parse_pinned_xml(domain_xml, binding.domain_xml_sha256, "domain")
         _check_domain(domain, binding, domain_name)
@@ -128,9 +144,30 @@ class StaticPreflight:
         )
         snapshot = _parse_pinned_xml(snapshot_xml, binding.snapshot_xml_sha256, "snapshot")
         _check_snapshot(snapshot, binding, domain_name)
+        return domain
+
+    def _query(self, args: tuple[str, ...], limit: int) -> bytes:
+        try:
+            result = self._runner((*_VIRSH, *args), limit)
+        except (OSError, subprocess.SubprocessError):
+            raise PreflightError(f"Could not complete the read-only virsh {args[0]} query.") from None
+        if not isinstance(result, bytes) or not 0 < len(result) <= limit:
+            raise PreflightError(f"virsh {args[0]} returned empty or oversized output.")
+        return result
+
+
+class StaticPreflight(_ReadOnlyPreflight):
+    """Check pinned configuration and reported idle state without admitting any run."""
+
+    def check(self, binding: LabBinding) -> PreflightReceipt:
+        domain_args = ("--domain", binding.domain_uuid)
+        info = self._query(("dominfo", *domain_args), _MAX_INFO_BYTES)
+        domain_name, _ = _check_domain_info(info, binding.domain_uuid, state="shut off")
+        self._reviewed_definition(binding, domain_name)
 
         info = self._query(("dominfo", *domain_args), _MAX_INFO_BYTES)
-        if _check_idle(info, binding.domain_uuid) != domain_name:
+        final_name, _ = _check_domain_info(info, binding.domain_uuid, state="shut off")
+        if final_name != domain_name:
             raise PreflightError("The lab domain name changed during preflight.")
 
         return PreflightReceipt(
@@ -142,14 +179,48 @@ class StaticPreflight:
             datetime.now(timezone.utc).isoformat(),
         )
 
-    def _query(self, args: tuple[str, ...], limit: int) -> bytes:
-        try:
-            result = self._runner((*_VIRSH, *args), limit)
-        except (OSError, subprocess.SubprocessError):
-            raise PreflightError(f"Could not complete the read-only virsh {args[0]} query.") from None
-        if not isinstance(result, bytes) or not 0 < len(result) <= limit:
-            raise PreflightError(f"virsh {args[0]} returned empty or oversized output.")
-        return result
+
+class PausedPreflight(_ReadOnlyPreflight):
+    """Inspect the active Blackout definition without authorizing execution.
+
+    The positive check is limited to libvirt's reported state and device XML.
+    It cannot bind the observation to a particular cold startup, exclude a
+    concurrent change, or establish actual host, storage, or network isolation.
+    """
+
+    def check(self, binding: LabBinding) -> PausedPreflightReceipt:
+        domain_args = ("--domain", binding.domain_uuid)
+        info = self._query(("dominfo", *domain_args), _MAX_INFO_BYTES)
+        name, active_id = _check_domain_info(info, binding.domain_uuid, state="paused")
+        self._check_pause_reason(domain_args)
+
+        inactive = self._reviewed_definition(binding, name)
+        raw_active = self._query(("dumpxml", *domain_args), _MAX_XML_BYTES)
+        active = _parse_xml(raw_active, "active domain")
+        _check_active_domain(active, inactive, binding.domain_uuid, active_id)
+
+        self._check_pause_reason(domain_args)
+        info = self._query(("dominfo", *domain_args), _MAX_INFO_BYTES)
+        if _check_domain_info(info, binding.domain_uuid, state="paused") != (name, active_id):
+            raise PreflightError("The lab domain name or active ID changed during paused preflight.")
+        return PausedPreflightReceipt(
+            domain_uuid=binding.domain_uuid,
+            snapshot_name=binding.snapshot_name,
+            disk_path=binding.disk_path,
+            domain_xml_sha256=binding.domain_xml_sha256,
+            snapshot_xml_sha256=binding.snapshot_xml_sha256,
+            active_domain_id=int(active_id),
+            active_xml_sha256=sha256(raw_active).hexdigest(),
+            lab_binding_sha256=binding.sha256,
+            checked_at_utc=datetime.now(timezone.utc).isoformat(),
+        )
+
+    def _check_pause_reason(self, domain_args: tuple[str, ...]) -> None:
+        # QEMU libvirt reports USER after a requested paused start. A later
+        # operator suspension can have the same reason, so this is no launch proof.
+        reason = self._query(("domstate", *domain_args, "--reason"), _MAX_INFO_BYTES)
+        if reason.strip() != b"paused (user)":
+            raise PreflightError("virsh domstate did not confirm the supported user-paused state.")
 
 
 def _run_virsh(argv: tuple[str, ...], limit: int) -> bytes:
@@ -184,9 +255,9 @@ def _run_virsh(argv: tuple[str, ...], limit: int) -> bytes:
         return bytes(output)
 
 
-def _check_idle(output: bytes, uuid: str) -> str:
+def _check_domain_info(output: bytes, uuid: str, *, state: str) -> tuple[str, str]:
     expected = {
-        "Id": "-", "UUID": uuid, "State": "shut off", "Persistent": "yes",
+        "UUID": uuid, "State": state, "Persistent": "yes",
         "Autostart": "disable", "Managed save": "no",
     }
     fields: dict[str, str] = {}
@@ -196,7 +267,9 @@ def _check_idle(output: bytes, uuid: str) -> str:
         raise PreflightError("virsh dominfo returned invalid text.") from None
     for line in lines:
         label, _, value = line.partition(":")
-        if label not in expected and label not in {"Name", "Autostart Once"}:
+        if state == "paused" and label == "Messages":
+            raise PreflightError("virsh dominfo reported domain warnings during paused preflight.")
+        if label not in expected and label not in {"Id", "Name", "Autostart Once"}:
             continue
         if label in fields:
             raise PreflightError("virsh dominfo returned duplicate state fields.")
@@ -206,15 +279,25 @@ def _check_idle(output: bytes, uuid: str) -> str:
             raise PreflightError(f"virsh dominfo did not confirm the required {label} value.")
     if fields.get("Autostart Once", "disable") != "disable":
         raise PreflightError("virsh dominfo reported unsafe one-time autostart state.")
+    domain_id = fields.get("Id", "")
+    if state == "paused":
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", domain_id) or int(domain_id) > 2**31 - 1:
+            raise PreflightError("virsh dominfo did not confirm a valid active domain ID.")
+    elif domain_id != "-":
+        raise PreflightError("virsh dominfo did not confirm an inactive domain ID.")
     name = fields.get("Name", "")
     if not _IDENTIFIER.fullmatch(name):
         raise PreflightError("virsh dominfo did not confirm a supported lab domain name.")
-    return name
+    return name, domain_id
 
 
 def _parse_pinned_xml(raw: bytes, expected: str, source: str) -> ET.Element:
     if sha256(raw).hexdigest() != expected:
         raise PreflightError(f"The {source} XML differs from the reviewed digest.")
+    return _parse_xml(raw, source)
+
+
+def _parse_xml(raw: bytes, source: str) -> ET.Element:
     try:
         xml = raw.decode("utf-8")
         if "<!" in xml or "\x00" in xml or "<?" in xml:
@@ -268,6 +351,7 @@ _DOMAIN_XML_RULES = {
     "devices/audio": ("id type", False),
     "devices/video": ("", False),
     "devices/video/model": ("type", False),
+    "devices/watchdog": ("model action", False),
     "seclabel": ("type model relabel", False),
 }
 for _address_parent in ("disk", "controller", "memballoon"):
@@ -277,6 +361,17 @@ for _address_parent in ("disk", "controller", "memballoon"):
 _REPEATABLE_DOMAIN_PATHS = frozenset({
     "clock/timer", "cpu/feature", "devices/controller", "devices/input", "seclabel",
 })
+_ACTIVE_ALIAS_DEVICES = ("disk", "controller", "input", "memballoon", "video", "watchdog")
+_ACTIVE_DOMAIN_XML_RULES = {
+    **_DOMAIN_XML_RULES,
+    "": ("type id", False),
+    "devices/disk/source": ("file index", False),
+    "resource": ("", False),
+    "resource/partition": ("", True),
+    "seclabel/label": ("", True),
+    "seclabel/imagelabel": ("", True),
+    **{f"devices/{device}/alias": ("name", False) for device in _ACTIVE_ALIAS_DEVICES},
+}
 
 
 def _check_elements(
@@ -379,6 +474,10 @@ def _check_domain(domain: ET.Element, binding: LabBinding, name: str) -> None:
             raise PreflightError("The reviewed domain declares an unsupported peripheral.")
     if domain.find("devices/video") is not None:
         _element(domain, "devices/video/model")
+    # Q35 includes iTCO even on providers that omit the default device from
+    # their dump. Require the explicit poweroff action to exclude a reset.
+    if _element(domain, "devices/watchdog").attrib != {"model": "itco", "action": "poweroff"}:
+        raise PreflightError("The Blackout profile requires a single Q35 iTCO watchdog with action poweroff.")
     for security_label in domain.findall("seclabel"):
         if (
             security_label.get("type") != "dynamic"
@@ -395,12 +494,115 @@ def _check_domain(domain: ET.Element, binding: LabBinding, name: str) -> None:
             raise PreflightError("The Blackout profile rejects explicit guest suspend support.")
 
 
+def _check_active_domain(active: ET.Element, inactive: ET.Element, domain_uuid: str, active_id: str) -> None:
+    if active.tag != "domain" or active.attrib != {"type": "kvm", "id": active_id}:
+        raise PreflightError("Active domain XML does not match the observed KVM domain ID.")
+    _check_elements(active, _ACTIVE_DOMAIN_XML_RULES, _REPEATABLE_DOMAIN_PATHS)
+
+    # Libvirt emits the live ID, a storage-node index and a detected end-of-chain
+    # marker in active XML. Validate these before comparing all declared settings.
+    del active.attrib["id"]
+    disk = _element(active, "devices/disk")
+    source_index = _element(disk, "source").attrib.pop("index", None)
+    if source_index is not None and (
+        not re.fullmatch(r"[1-9][0-9]{0,9}", source_index) or int(source_index) > 2**32 - 1
+    ):
+        raise PreflightError("Active domain XML has an invalid storage-node index.")
+    backing = _element(disk, "backingStore")
+    if inactive.find("devices/disk/backingStore") is None:
+        disk.remove(backing)
+
+    resource = active.find("resource")
+    if resource is not None:
+        if _element(resource, "partition").text != "/machine":
+            raise PreflightError("The active domain declares an unsupported resource partition.")
+        active.remove(resource)
+
+    _remove_generated_aliases(_element(active, "devices"))
+    _remove_generated_labels(active, inactive, domain_uuid)
+    if _xml_shape(active) != _xml_shape(inactive):
+        raise PreflightError("Active domain settings differ from the reviewed inactive definition.")
+
+
+def _xml_shape(element: ET.Element) -> tuple[object, ...]:
+    # Attribute order and indentation do not change the XML fields.
+    text = element.text if _text(element) else ""
+    return element.tag, sorted(element.attrib.items()), text, tuple(_xml_shape(child) for child in element)
+
+
+def _remove_generated_aliases(devices: ET.Element) -> None:
+    fixed = {"disk": "virtio-disk0", "memballoon": "balloon0", "video": "video0", "watchdog": "watchdog0"}
+    seen = set()
+    for kind in _ACTIVE_ALIAS_DEVICES:
+        for position, device in enumerate(devices.findall(kind)):
+            alias = device.find("alias")
+            if alias is None:
+                continue
+            if kind == "input":
+                expected = f"input{position}"
+            elif kind == "controller":
+                expected = _controller_alias(device)
+            else:
+                expected = fixed[kind]
+            if expected is None or expected in seen or alias.attrib != {"name": expected}:
+                raise PreflightError("Active domain XML has an unsupported device alias.")
+            seen.add(expected)
+            device.remove(alias)
+
+
+def _controller_alias(controller: ET.Element) -> str | None:
+    index = controller.get("index", "")
+    kind = controller.get("type")
+    if not re.fullmatch(r"0|[1-9][0-9]{0,9}", index):
+        return None
+    if kind == "pci":
+        if controller.get("model") == "pcie-root" and index == "0":
+            return "pcie.0"
+        if controller.get("model") == "pcie-root-port" and index != "0":
+            return f"pci.{index}"
+    if kind == "sata" and index == "0" and controller.get("model") is None:
+        return "ide"
+    return None
+
+
+def _remove_generated_labels(active: ET.Element, inactive: ET.Element, domain_uuid: str) -> None:
+    declared_models = {entry.get("model") for entry in inactive.findall("seclabel")}
+    seen = set()
+    for entry in active.findall("seclabel"):
+        model = entry.get("model", "")
+        if (
+            model in seen or model not in {"apparmor", "dac"}
+            or entry.attrib != {"type": "dynamic", "model": model, "relabel": "yes"}
+        ):
+            raise PreflightError("Active domain XML declares unsupported security labeling.")
+        seen.add(model)
+        label, imagelabel = entry.find("label"), entry.find("imagelabel")
+        if label is None and imagelabel is None and model in declared_models:
+            continue
+        if label is None or imagelabel is None or label.text != imagelabel.text:
+            raise PreflightError("Active domain XML has incomplete or mismatched generated security labels.")
+        value = label.text or ""
+        if model == "apparmor" and value != f"libvirt-{domain_uuid}":
+            raise PreflightError("Active AppArmor label does not match the bound domain UUID.")
+        if model == "dac":
+            identity = re.fullmatch(r"\+([1-9][0-9]{0,9}):\+([1-9][0-9]{0,9})", value)
+            if identity is None or any(int(part) >= 2**32 - 1 for part in identity.groups()):
+                raise PreflightError("Active DAC label does not describe a supported non-root identity.")
+        if model not in declared_models:
+            active.remove(entry)
+        else:
+            entry.remove(label)
+            entry.remove(imagelabel)
+
+
 _SNAPSHOT_XML_RULES = {
     "": ("", False),
     "name": ("", True),
     "description": ("", True),
     "state": ("", True),
     "creationTime": ("", True),
+    "parent": ("", False),
+    "parent/name": ("", True),
     "memory": ("snapshot", False),
     "disks": ("", False),
     "disks/disk": ("name snapshot", False),
@@ -420,4 +622,11 @@ def _check_snapshot(snapshot: ET.Element, binding: LabBinding, name: str) -> Non
         or _element(snapshot, "disks/disk").attrib != {"name": "vda", "snapshot": "internal"}
     ):
         raise PreflightError("The baseline must be the bound powered-off internal disk snapshot.")
+    parent = snapshot.find("parent")
+    if parent is not None:
+        # Libvirt's snapshot tree name is lineage metadata. The adapter only
+        # looks up the digest-pinned snapshot from the operator's binding.
+        parent_name = _element(parent, "name").text or ""
+        if not _IDENTIFIER.fullmatch(parent_name) or parent_name == binding.snapshot_name:
+            raise PreflightError("The baseline snapshot has an invalid lineage parent name.")
     _check_domain(domain, binding, name)

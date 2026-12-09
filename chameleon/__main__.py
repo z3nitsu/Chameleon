@@ -26,6 +26,9 @@ def main(argv: list[str] | None = None) -> int:
 
     preflight = commands.add_parser("preflight", help="Inspect one dedicated Blackout VM without changing it")
     preflight.add_argument("binding", type=Path, help="Path to the operator's JSON lab binding")
+    preflight_mode = preflight.add_mutually_exclusive_group()
+    preflight_mode.add_argument("--paused", action="store_true", help="Inspect an already-paused Blackout domain")
+    preflight_mode.add_argument("--storage-policy", type=Path, help="Also verify the enrolled offline QCOW2 file")
 
     evidence = commands.add_parser("evidence", help="Verify and inspect local evidence bundles")
     operations = evidence.add_subparsers(dest="action", required=True)
@@ -64,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 output = {"ok": True, "world_sha256": plan.sha256, "world": plan.settings()}
         elif args.command == "preflight":
-            output = _check_lab(args.binding)
+            output = _check_lab(args.binding, paused=args.paused, storage_policy=args.storage_policy)
         elif args.command == "evidence":
             output = _check_evidence(args.root, args.experiment_id, args.action, getattr(args, "event_id", None))
         elif args.command == "compare":
@@ -87,15 +90,26 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _check_lab(path: Path) -> dict[str, object]:
-    from .virtualization import LabBinding, PreflightError, StaticPreflight
+def _check_lab(path: Path, *, paused: bool, storage_policy: Path | None) -> dict[str, object]:
+    from .virtualization import LabBinding, PausedPreflight, PreflightError, StaticPreflight
 
     try:
         binding = LabBinding.from_mapping(read_json_object(path))
-        receipt = StaticPreflight().check(binding)
+        if paused:
+            return {"ok": True, **PausedPreflight().check(binding).to_dict()}
+        preflight = StaticPreflight()
+        receipt = preflight.check(binding)
+        output = {"ok": True, "lab_binding_sha256": binding.sha256, **receipt.to_dict()}
+        if storage_policy is not None:
+            from .storage import StoragePolicy, inspect_storage
+
+            policy = StoragePolicy.from_mapping(read_json_object(storage_policy))
+            disk = inspect_storage(binding, policy)
+            preflight.check(binding)
+            output["storage"] = disk.to_dict()
     except PreflightError as exc:
         raise ConfigurationError(str(exc)) from exc
-    return {"ok": True, "lab_binding_sha256": binding.sha256, **receipt.to_dict()}
+    return output
 
 
 def _check_evidence(root: Path, experiment_id: str, action: str, event_id: str | None) -> dict[str, object]:

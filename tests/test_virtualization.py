@@ -6,8 +6,9 @@ import unittest
 from datetime import datetime
 from hashlib import sha256
 from unittest.mock import Mock
+from xml.etree import ElementTree as ET
 
-from chameleon.virtualization import LabBinding, PreflightError, StaticPreflight
+from chameleon.virtualization import LabBinding, PausedPreflight, PreflightError, StaticPreflight
 
 
 DOMAIN_UUID = "12345678-1234-4234-8234-123456789abc"
@@ -49,6 +50,7 @@ DOMAIN_XML = f"""<domain type='kvm'>
     <input type='mouse' bus='ps2'/>
     <input type='keyboard' bus='ps2'/>
     <audio id='1' type='none'/>
+    <watchdog model='itco' action='poweroff'/>
     <memballoon model='none'/>
   </devices>
 </domain>
@@ -87,6 +89,51 @@ def binding_data(domain=DOMAIN_XML, snapshot=SNAPSHOT_XML):
 def check(domain=DOMAIN_XML, snapshot=SNAPSHOT_XML, first=DOMAIN_INFO, last=DOMAIN_INFO):
     runner = Mock(side_effect=[first, domain, snapshot, last])
     return StaticPreflight(runner).check(LabBinding.from_mapping(binding_data(domain, snapshot)))
+
+
+PAUSED_INFO = DOMAIN_INFO.replace(b"Id:             -", b"Id:             7").replace(b"shut off", b"paused")
+PAUSED_REASON = b"paused (user)\n"
+
+
+def active_domain(inactive=DOMAIN_XML, *, domain_id="7"):
+    # Synthetic QEMU libvirt active dump with generated-only fields observed
+    # in upstream formatters and aliases. This is not a live lab capture.
+    domain = ET.fromstring(inactive)
+    domain.set("id", domain_id)
+    resource = ET.SubElement(domain, "resource")
+    ET.SubElement(resource, "partition").text = "/machine"
+    disk = domain.find("devices/disk")
+    disk.find("source").set("index", "1")
+    backing = disk.find("backingStore")
+    if backing is None:
+        ET.SubElement(disk, "backingStore")
+    ET.SubElement(disk, "alias", name="virtio-disk0")
+    for model, index, name in (("pci", "0", "pcie.0"), ("pci", "1", "pci.1"), ("sata", "0", "ide")):
+        controller = domain.find(f"devices/controller[@type='{model}'][@index='{index}']")
+        ET.SubElement(controller, "alias", name=name)
+    for index, device in enumerate(domain.findall("devices/input")):
+        ET.SubElement(device, "alias", name=f"input{index}")
+    ET.SubElement(domain.find("devices/watchdog"), "alias", name="watchdog0")
+    for model, value in (("apparmor", f"libvirt-{DOMAIN_UUID}"), ("dac", "+107:+107")):
+        entry = domain.find(f"seclabel[@model='{model}']")
+        if entry is None:
+            entry = ET.SubElement(domain, "seclabel", type="dynamic", model=model, relabel="yes")
+        ET.SubElement(entry, "label").text = value
+        ET.SubElement(entry, "imagelabel").text = value
+    return ET.tostring(domain, encoding="utf-8")
+
+
+ACTIVE_XML = active_domain()
+
+
+def paused_check(
+    *, active=ACTIVE_XML, inactive=DOMAIN_XML, snapshot=SNAPSHOT_XML, first=PAUSED_INFO,
+    first_reason=PAUSED_REASON, last_reason=PAUSED_REASON, last=PAUSED_INFO,
+    binding=None,
+):
+    binding = binding or LabBinding.from_mapping(binding_data())
+    runner = Mock(side_effect=[first, first_reason, inactive, snapshot, active, last_reason, last])
+    return PausedPreflight(runner).check(binding), runner
 
 
 class PreflightTests(unittest.TestCase):
@@ -218,6 +265,10 @@ class PreflightTests(unittest.TestCase):
             (b"<boot dev='hd'/>", b"<boot dev='hd'/><loader>/tmp/loader</loader>"),
             (b"<boot dev='hd'/>", b"<boot dev='hd'/><kernel>/tmp/kernel</kernel>"),
             (b"<on_reboot>destroy", b"<on_reboot>restart"),
+            (b"<watchdog model='itco' action='poweroff'/>", b""),
+            (b"<watchdog model='itco' action='poweroff'/>", b"<watchdog model='itco'/>"),
+            (b"<watchdog model='itco' action='poweroff'/>", b"<watchdog model='itco' action='reset'/>"),
+            (b"<watchdog model='itco' action='poweroff'/>", b"<watchdog model='i6300esb' action='poweroff'/>"),
             (b"suspend-to-mem enabled='no'", b"suspend-to-mem enabled='yes'"),
             (b"3145728", b"4194304"),
             (b"placement='static'>2", b"placement='static'>4"),
@@ -233,7 +284,6 @@ class PreflightTests(unittest.TestCase):
             (b"<memory snapshot='no'/>", b"<memory snapshot='internal'/>"),
             (b"<disk name='vda' snapshot='internal'/>", b"<disk name='vda' snapshot='external'/>"),
             (b"<disk name='vda' snapshot='internal'/>", b"<disk name='vdb' snapshot='internal'/>"),
-            (b"<disks>", b"<parent><name>other</name></parent><disks>"),
             (b"<creationTime>", b"<revertDisks/><creationTime>"),
             (SNAPSHOT_NAME.encode(), b"other-snapshot"),
             (DOMAIN_XML, f"<domain><uuid>{DOMAIN_UUID}</uuid></domain>".encode()),
@@ -241,6 +291,26 @@ class PreflightTests(unittest.TestCase):
         ):
             with self.subTest(new=new), self.assertRaises(PreflightError):
                 check(snapshot=SNAPSHOT_XML.replace(old, new))
+
+    def test_snapshot_parent_is_pinned_lineage_metadata_only(self):
+        snapshot = SNAPSHOT_XML.replace(b"<disks>", b"<parent><name>prior-baseline</name></parent><disks>")
+        self.assertEqual(check(snapshot=snapshot).snapshot_xml_sha256, sha256(snapshot).hexdigest())
+        binding = LabBinding.from_mapping(binding_data(snapshot=snapshot))
+        receipt, runner = paused_check(snapshot=snapshot, binding=binding)
+        self.assertEqual(receipt.snapshot_name, SNAPSHOT_NAME)
+        self.assertEqual(runner.call_args_list[3].args[0][-2:], ("--snapshotname", SNAPSHOT_NAME))
+
+        for parent in (
+            b"<parent/>",
+            b"<parent><name>../other</name></parent>",
+            b"<parent><name> prior </name></parent>",
+            b"<parent><name>--current</name></parent>",
+            f"<parent><name>{SNAPSHOT_NAME}</name></parent>".encode(),
+            b"<parent><name>prior</name><path>/other.qcow2</path></parent>",
+            b"<parent><name>prior</name><name>second</name></parent>",
+        ):
+            with self.subTest(parent=parent), self.assertRaises(PreflightError):
+                check(snapshot=SNAPSHOT_XML.replace(b"<disks>", parent + b"<disks>"))
 
     def test_rejects_malformed_or_declaration_xml_and_output_over_limit(self):
         for domain in (
@@ -264,3 +334,144 @@ class PreflightTests(unittest.TestCase):
                 with self.assertRaises(PreflightError) as raised:
                     StaticPreflight(Mock(side_effect=error)).check(binding)
                 self.assertEqual(str(raised.exception), "Could not complete the read-only virsh dominfo query.")
+
+
+class PausedPreflightTests(unittest.TestCase):
+    def test_reads_matching_paused_domain_and_returns_only_a_limited_receipt(self):
+        receipt, runner = paused_check()
+        result = receipt.to_dict()
+        self.assertEqual(result["domain_uuid"], DOMAIN_UUID)
+        self.assertEqual(result["snapshot_name"], SNAPSHOT_NAME)
+        self.assertEqual(result["disk_path"], DISK_PATH)
+        self.assertEqual(result["active_domain_id"], 7)
+        self.assertEqual(result["active_xml_sha256"], sha256(ACTIVE_XML).hexdigest())
+        self.assertEqual(result["domain_xml_sha256"], sha256(DOMAIN_XML).hexdigest())
+        self.assertEqual(result["snapshot_xml_sha256"], sha256(SNAPSHOT_XML).hexdigest())
+        self.assertEqual(result["lab_binding_sha256"], LabBinding.from_mapping(binding_data()).sha256)
+        self.assertEqual(result["scope"], "paused-blackout-domain")
+        self.assertEqual(result["pause_reason"], "user")
+        self.assertIs(result["live_containment_verified"], False)
+        self.assertEqual(datetime.fromisoformat(result["checked_at_utc"]).utcoffset().total_seconds(), 0)
+
+        prefix = (
+            "/usr/bin/virsh", "--connect", "qemu:///system", "--readonly",
+            "--no-pkttyagent", "--quiet",
+        )
+        dom = ("--domain", DOMAIN_UUID)
+        info = (*prefix, "dominfo", *dom)
+        reason = (*prefix, "domstate", *dom, "--reason")
+        self.assertEqual(
+            [call.args[0] for call in runner.call_args_list],
+            [
+                info, reason,
+                (*prefix, "dumpxml", *dom, "--inactive"),
+                (*prefix, "snapshot-dumpxml", *dom, "--snapshotname", SNAPSHOT_NAME),
+                (*prefix, "dumpxml", *dom),
+                reason, info,
+            ],
+        )
+
+    def test_accepts_valid_generated_labels_for_pinned_explicit_dynamic_label_policy(self):
+        declaration = b"<seclabel type='dynamic' model='apparmor' relabel='yes'/>"
+        inactive = DOMAIN_XML.replace(b"</domain>", declaration + b"</domain>")
+        active = active_domain(inactive)
+        snapshot = SNAPSHOT_XML.replace(DOMAIN_XML, inactive)
+        binding = LabBinding.from_mapping(binding_data(inactive, snapshot))
+        result, _ = paused_check(active=active, inactive=inactive, snapshot=snapshot, binding=binding)
+        self.assertFalse(result.live_containment_verified)
+
+    def test_rejects_absent_changed_or_unsafe_pause_state(self):
+        for fields in (
+            {"first": DOMAIN_INFO},
+            {"first": PAUSED_INFO.replace(b"paused", b"running")},
+            {"first": PAUSED_INFO.replace(b"Id:             7", b"Id:             0")},
+            {"first": PAUSED_INFO.replace(b"Id:             7", b"Id:             07")},
+            {"first": PAUSED_INFO.replace(b"Id:             7", b"Id:             2147483648")},
+            {"first": PAUSED_INFO.replace(DOMAIN_UUID.encode(), b"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")},
+            {"first": PAUSED_INFO + b"Messages: tainted: running with root privileges\n"},
+            {"first_reason": b"paused (starting up)\n"},
+            {"first_reason": b"paused (from snapshot)\n"},
+            {"last_reason": b"paused (I/O error)\n"},
+            {"last_reason": b"running (booted)\n"},
+            {"last": PAUSED_INFO.replace(b"Id:             7", b"Id:             8")},
+            {"last": PAUSED_INFO.replace(b"chameleon-analysis", b"other-name")},
+            {"last": PAUSED_INFO.replace(b"Autostart:      disable", b"Autostart:      enable")},
+            {"last": PAUSED_INFO.replace(b"Managed save:   no", b"Managed save:   yes")},
+            {"last": PAUSED_INFO.replace(b"Persistent:     yes", b"Persistent:     no")},
+        ):
+            with self.subTest(fields=fields), self.assertRaises(PreflightError):
+                paused_check(**fields)
+
+    def test_rejects_pinned_inactive_or_snapshot_drift(self):
+        with self.assertRaisesRegex(PreflightError, "domain XML differs"):
+            paused_check(inactive=DOMAIN_XML + b"\n")
+        with self.assertRaisesRegex(PreflightError, "snapshot XML differs"):
+            paused_check(snapshot=SNAPSHOT_XML + b"\n")
+
+        unsafe = SNAPSHOT_XML.replace(b"<state>shutoff", b"<state>running")
+        with self.assertRaisesRegex(PreflightError, "powered-off internal"):
+            paused_check(snapshot=unsafe, binding=LabBinding.from_mapping(binding_data(snapshot=unsafe)))
+
+    def test_rejects_active_xml_cross_boundary_devices_and_unknown_attributes(self):
+        for element in (
+            b"<interface type='network'><source network='default'/></interface>",
+            b"<channel type='unix'/>",
+            b"<serial type='file'><source path='/tmp/serial.log'/></serial>",
+            b"<filesystem type='mount'/>",
+            b"<vsock model='virtio'/>",
+            b"<hostdev mode='subsystem' type='pci'/>",
+            b"<graphics type='vnc'/>",
+        ):
+            with self.subTest(element=element), self.assertRaises(PreflightError):
+                paused_check(active=ACTIVE_XML.replace(b"<devices>", b"<devices>" + element))
+        for before, after in (
+            (b'<domain type="kvm" id="7">', b'<domain type="kvm" id="7" unknown="yes">'),
+            (b'</domain>', b'<qemu:commandline xmlns:qemu="urn:qemu"/></domain>'),
+            (b'<backingStore />', b'<backingStore type="file"><source file="/other.qcow2"/></backingStore>'),
+            (b'<backingStore />', b'<backingStore><source protocol="rbd"/></backingStore>'),
+            (b'<backingStore />', b''),
+            (b'<backingStore />', b'<backingStore /><backingStore />'),
+        ):
+            with self.subTest(after=after), self.assertRaises(PreflightError):
+                paused_check(active=ACTIVE_XML.replace(before, after))
+
+    def test_rejects_active_identity_settings_and_metadata_drift(self):
+        for before, after in (
+            (b'id="7"', b'id="8"'),
+            (b' id="7"', b''),
+            (b'type="kvm"', b'type="qemu"'),
+            (f"<uuid>{DOMAIN_UUID}".encode(), b"<uuid>aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+            (b"<name>chameleon-analysis", b"<name>unreviewed"),
+            (DISK_PATH.encode(), b"/different.qcow2"),
+            (b"3145728", b"3096576"),
+            (b"<on_crash>destroy", b"<on_crash>restart"),
+            (b'index="1"', b'index="-1"'),
+            (b"/machine", b"/machine/unrelated"),
+            (b"virtio-disk0", b"user-custom-alias"),
+            (b"watchdog0", b"watchdog1"),
+            (b'<watchdog model="itco" action="poweroff">', b'<watchdog model="itco" action="reset">'),
+            (b"pcie.0", b"pci.0"),
+            (f"libvirt-{DOMAIN_UUID}".encode(), b"unconfined"),
+            (b"+107:+107", b"+0:+0"),
+            (b"<imagelabel>+107:+107</imagelabel>", b""),
+            (b'<seclabel type="dynamic" model="dac" relabel="yes">',
+             b'<seclabel type="dynamic" model="dac" relabel="no">'),
+        ):
+            with self.subTest(after=after), self.assertRaises(PreflightError):
+                paused_check(active=ACTIVE_XML.replace(before, after, 1))
+
+    def test_rejects_malformed_and_oversized_unpinned_active_xml(self):
+        for data in (
+            b"<domain invalid>",
+            b"<!DOCTYPE domain [<!ENTITY injected SYSTEM 'file:///private'>]>" + ACTIVE_XML,
+            ACTIVE_XML + b" " * (256 * 1024),
+        ):
+            with self.subTest(data=data[:50]), self.assertRaises(PreflightError):
+                paused_check(active=data)
+
+    def test_rejects_consistent_but_unsafe_generated_security_labels(self):
+        with self.assertRaisesRegex(PreflightError, "non-root identity"):
+            paused_check(active=ACTIVE_XML.replace(b"+107:+107", b"+0:+0"))
+        profile = f"libvirt-{DOMAIN_UUID}".encode()
+        with self.assertRaisesRegex(PreflightError, "AppArmor label"):
+            paused_check(active=ACTIVE_XML.replace(profile, b" " + profile + b" "))
