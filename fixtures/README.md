@@ -17,3 +17,28 @@ The fixture emits UTF-8 JSON Lines to stdout. Every line carries `schema_version
 For a positive control after containment qualification, independently observe the parent and child start and exit, their process relationship, and creation, modification, and deletion of `activity.txt` in the experiment window. Compare that telemetry with the fixture's stdout and the launcher's exit status. Keep stdout as a fixture-origin artifact and record the scope and completeness of each independent collector. Use the separate containment probes for network coverage. [Threat model](../docs/THREAT_MODEL.md) · [Experiment qualification](../docs/experiments/)
 
 The digest above describes the current source bytes. During image construction, bind that digest to the reviewed fixture and baseline image provenance in the fixture inventory. Verify the installed bytes with SHA-256, and recalculate and review the digest for every source change. Guest launcher, image installation, live fixture execution, and collector validation remain pending. [Architecture](../docs/ARCHITECTURE.md)
+
+## Network smoke
+
+| Field | Value |
+| --- | --- |
+| Fixture ID | `network-smoke` |
+| Source | [`network_smoke.py`](network_smoke.py) |
+| Source format | UTF-8 with LF line endings |
+| Candidate SHA-256 | `123c5139036b523dd4801eebf775ccafd42703a6519178bae40b5a9f4283091c` |
+| Guest integration | Pending |
+
+Launch the candidate through the reviewed guest inventory after the dedicated simulator topology passes containment qualification. The fixture accepts zero command-line arguments. It sends one direct IPv4 UDP query for the `fixture.test.` A record to `192.0.2.2:53`. It then opens a separate IPv4 TCP connection to `192.0.2.2:8080` and requests `GET /fixture` with `Host: fixture.test`, regardless of the DNS outcome. Each probe has its own two-second monotonic deadline. The request uses the connected literal-address socket and closes after inspecting the first HTTP status line.
+
+| World | Expected DNS header RCODE | Expected HTTP status |
+| --- | --- | --- |
+| Ghost Internet | `0` (NOERROR) | `200` |
+| Broken Internet | `3` (NXDOMAIN) | `503` |
+| Slow Internet | `0` (NOERROR), when a reply arrives within the deadline | `200`, when a status line arrives within the deadline |
+| Custom World | Follows the configured DNS response when the DNS service is enabled | Follows the configured HTTP status when the HTTP service is enabled |
+
+The DNS receipt reports the header RCODE from a response of up to 512 bytes whose transaction ID, opcode and question match the request. Answer records and extended DNS response codes remain outside its observation scope. The HTTP receipt covers the first recognizable HTTP/1.0 or HTTP/1.1 status line in the first 256 bytes. The live qualification should compare the receipts against independent DNS and HTTP evidence and use the separate containment controls to establish network isolation.
+
+Normal invocation emits three bounded JSON Lines with `schema_version: 1`, `source: "fixture"` and `fixture_id: "network-smoke"`. A `dns_reply` or `http_reply` with `outcome: "observed"` includes `rcode` or `status_code` respectively. `outcome: "unavailable"` carries a bounded error category such as `timeout`, `socket-error` or `invalid-reply` and omits the unobserved value. `fixture_completed` carries exit status `0` if both probes produced observations, including NXDOMAIN and 503, and `1` if either result was unavailable. An argument rejection emits `invalid_arguments` and exits with status `2`. Packet loss, disabled services, and unavailable responses are evaluated separately from the fixture exit status and collector coverage.
+
+Bind the reviewed source hash to the installed guest image and inventory before qualification. Syntax and the source digest were checked locally. Guest execution and wire-level validation remain pending. [Threat model](../docs/THREAT_MODEL.md) · [Architecture](../docs/ARCHITECTURE.md)
