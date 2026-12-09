@@ -67,6 +67,11 @@ class QemuStreamLaunchTests(unittest.TestCase):
         self.assertEqual((result.backend_fd, result.guest_mac, result.pci_slot), (BACKEND_FD, GUEST_MAC, PCI_SLOT))
         self.assertIsNone(result.monitor_fd)
 
+    def test_explicit_native_version_is_only_for_diskless_provider_mode(self):
+        self.assertEqual(self.inspect().active_id, ACTIVE_ID)
+        with self.assertRaisesRegex(QemuStreamLaunchError, "requires a diskless launch"):
+            self.inspect(native_qemu_version=(10, 2, 1))
+
     def test_requires_explicit_enrolled_connected_monitor_and_preserves_distinct_slots(self):
         server = "socket,id=charmonitor,fd=30,server=on,wait=off"
         index = CMDLINE.index(server)

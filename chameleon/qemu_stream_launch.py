@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Static launch metadata for the reviewed QEMU 11 inherited Unix stream NIC."""
+"""Static launch metadata for the reviewed QEMU inherited Unix stream NIC."""
 
 from dataclasses import dataclass
 from hashlib import sha256
@@ -18,8 +18,10 @@ _NETDEV_ID = "hostnet0"
 _NIC_ID = "net0"
 _PCI_BUS = "pcie.0"
 _ROOT_PCI_ADDRESS = re.compile(r"(?:0x)?([0-9a-fA-F]{1,2})(?:\.(?:0x)?[0-7])?")
-# QEMU v11.0.0, hw/net/virtio-net.c:virtio_net_properties. Pin these in
-# both directions, including segmentation, receive metadata and tunnel GSO.
+_DEFAULT_NATIVE_QEMU_VERSION = (11, 0, 0)
+_NATIVE_QEMU_MACHINES = {_DEFAULT_NATIVE_QEMU_VERSION: "pc-q35-11.0", (10, 2, 1): "pc-q35-10.2"}
+# Both reviewed versions expose these virtio_net_properties in both
+# directions, including segmentation, receive metadata and tunnel GSO.
 _DISABLED_FEATURES = (
     "csum", "guest_csum", "gso", "guest_tso4", "guest_tso6", "guest_ecn", "guest_ufo",
     "host_tso4", "host_tso6", "host_ecn", "host_ufo", "mrg_rxbuf", "ctrl_guest_offloads",
@@ -30,6 +32,15 @@ _DISABLED_FEATURES = (
 
 class QemuStreamLaunchError(QemuRuntimeError):
     """QEMU arguments did not match the enrolled stream launch profile."""
+
+
+def _native_qemu_machine(version: object) -> str:
+    if (
+        type(version) is not tuple or len(version) != 3 or any(type(part) is not int for part in version)
+        or version not in _NATIVE_QEMU_MACHINES
+    ):
+        raise QemuStreamLaunchError("QEMU requires a reviewed exact native emulator version")
+    return _NATIVE_QEMU_MACHINES[version]
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,13 +70,14 @@ class QemuStreamLaunchProfile:
     expected_backend_fd: int
     pci_slot: int
     expected_monitor_fd: int | None = None
+    native_qemu_version: tuple[int, int, int] | None = None
 
     def inspect(self, argv: bytes) -> QemuStreamLaunchFacts:
         return inspect_qemu_stream_launch(
             argv=argv, binding=self.binding, domain_name=self.domain_name, active_id=self.active_id,
             kernel_path=self.kernel_path, initrd_path=self.initrd_path, kernel_cmdline=self.kernel_cmdline,
             expected_mac=self.expected_mac, expected_backend_fd=self.expected_backend_fd, pci_slot=self.pci_slot,
-            expected_monitor_fd=self.expected_monitor_fd,
+            expected_monitor_fd=self.expected_monitor_fd, native_qemu_version=self.native_qemu_version,
         )
 
 
@@ -85,7 +97,7 @@ def _check_other_device(props: dict[str, object], pci_slot: int) -> None:
 
 
 def _project_baseline(
-    argv: bytes, guest_mac: bytes, backend_fd: int, pci_slot: int,
+    argv: bytes, guest_mac: bytes, backend_fd: int, pci_slot: int, *, native_machine: str | None,
 ) -> tuple[bytes, int | None]:
     if type(argv) is not bytes:
         raise QemuStreamLaunchError("QEMU launch arguments must be saved bytes.")
@@ -124,6 +136,8 @@ def _project_baseline(
         value = next(remaining, "")
         if not value or value.startswith("-"):
             raise QemuStreamLaunchError("QEMU launch option is missing an unambiguous value.")
+        if option == "-machine" and native_machine is not None and value.partition(",")[0].removeprefix("type=") != native_machine:
+            raise QemuStreamLaunchError("QEMU machine differs from the enrolled native emulator version")
         if option == "-netdev":
             props = _json_option(value)
             if (
@@ -156,7 +170,7 @@ def _project_baseline(
 def inspect_qemu_stream_launch(
     *, argv: bytes, binding: LabBinding, domain_name: str, active_id: int | None, kernel_path: str,
     initrd_path: str, kernel_cmdline: str, expected_mac: bytes, expected_backend_fd: int, pci_slot: int,
-    expected_monitor_fd: int | None = None,
+    expected_monitor_fd: int | None = None, native_qemu_version: tuple[int, int, int] | None = None,
 ) -> QemuStreamLaunchFacts:
     """Inspect bounded saved argv against one enrolled Q35 stream launch.
 
@@ -164,6 +178,7 @@ def inspect_qemu_stream_launch(
     paused state, device graph, descriptor ownership, and private Unix peer.
     An enrolled connected monitor uses its own inherited descriptor in client
     mode. Only that mode produces a monitor slot for reciprocal peer checks.
+    An omitted native version selects QEMU 11.0.0 for diskless launches.
     """
     if (
         type(binding) is not LabBinding or type(domain_name) is not str or not _IDENTIFIER.fullmatch(domain_name)
@@ -171,6 +186,12 @@ def inspect_qemu_stream_launch(
         or (active_id is not None and (type(active_id) is not int or not 0 < active_id <= _MAX_NUMBER))
     ):
         raise QemuStreamLaunchError("QEMU stream launch requires the enrolled domain identity.")
+    if active_id is None:
+        native_machine = _native_qemu_machine(_DEFAULT_NATIVE_QEMU_VERSION if native_qemu_version is None else native_qemu_version)
+    elif native_qemu_version is not None:
+        raise QemuStreamLaunchError("Native QEMU version enrollment requires a diskless launch")
+    else:
+        native_machine = None
     if any(
         type(path) is not str or len(path) > 4096 or not _LOCAL_PATH.fullmatch(path)
         or any(part in {".", ".."} for part in path.split("/"))
@@ -189,7 +210,7 @@ def inspect_qemu_stream_launch(
         raise QemuStreamLaunchError("QEMU stream launch requires the enrolled MAC, descriptor and root PCI slot.")
 
     try:
-        projected, monitor_fd = _project_baseline(argv, expected_mac, expected_backend_fd, pci_slot)
+        projected, monitor_fd = _project_baseline(argv, expected_mac, expected_backend_fd, pci_slot, native_machine=native_machine)
         _, serial_fd = _check_argv(
             projected, binding, domain_name, active_id, kernel_path, initrd_path, kernel_cmdline,
             connected_monitor_fd=expected_monitor_fd,

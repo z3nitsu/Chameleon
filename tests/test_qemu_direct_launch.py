@@ -10,7 +10,7 @@ from chameleon.qemu_batch_journal import BatchMember, BatchOwner
 from chameleon.qemu_direct_launch import build_direct_qemu_argv
 from chameleon.qemu_stream_launch import QemuStreamLaunchError, QemuStreamLaunchProfile
 from test_qemu_runtime import BINDING, INITRD, KERNEL, UUID, argv_bytes
-from test_qemu_stream_launch import BACKEND, BACKEND_FD, GUEST_MAC, MONITOR_FD, NIC, PCI_SLOT
+from test_qemu_stream_launch import BACKEND, BACKEND_FD, GUEST_MAC, MONITOR_FD, NIC, PCI_SLOT, replace_value
 
 
 _OWNER = BatchOwner("a" * 32, "b0835684-ecdd-43fc-9ef3-d8a65dca06d7", BatchMember("lab", "guest", UUID), "b" * 32)
@@ -64,6 +64,37 @@ class DirectQemuLaunchTests(unittest.TestCase):
             with self.subTest(argv=changed), self.assertRaises(QemuStreamLaunchError):
                 _PROFILE.inspect(argv_bytes(changed))
 
+    def test_exact_10_2_1_profile_changes_only_machine_and_checks_both_machine_pairs(self):
+        prior = replace(_PROFILE, native_qemu_version=(10, 2, 1))
+        default_argv = self._build()
+        prior_argv = self._build(profile=prior)
+        self.assertEqual(prior_argv, replace_value(
+            default_argv, "-machine", "pc-q35-10.2,usb=off,vmport=off,dump-guest-core=off,acpi=on",
+        ))
+        raw = argv_bytes(prior_argv)
+        self.assertEqual(prior.inspect(raw).argv_sha256, sha256(raw).hexdigest())
+        for profile, wrong in (
+            (prior, default_argv), (_PROFILE, prior_argv),
+            (prior, replace_value(prior_argv, "-machine", "pc-q35-10.2.1")),
+            (prior, replace_value(prior_argv, "-machine", "pc-q35-10.1")),
+        ):
+            with self.subTest(profile=profile, machine=wrong[wrong.index("-machine") + 1]), self.assertRaisesRegex(
+                QemuStreamLaunchError, "differs from the enrolled native emulator version",
+            ):
+                profile.inspect(argv_bytes(wrong))
+        with self.assertRaises(QemuStreamLaunchError):
+            prior.inspect(argv_bytes(replace_value(prior_argv, "-accel", "tcg")))
+
+    def test_rejects_unreviewed_or_noncanonical_version_inputs(self):
+        raw = argv_bytes(self._build())
+        for version in ((10, 2, 0), (11, 0, 3), (11, 0, False), (11.0, 0, 0), [11, 0, 0], (11, 0)):
+            profile = replace(_PROFILE, native_qemu_version=version)
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(QemuStreamLaunchError, "reviewed exact native emulator version"):
+                    self._build(profile=profile)
+                with self.assertRaisesRegex(QemuStreamLaunchError, "reviewed exact native emulator version"):
+                    profile.inspect(raw)
+
     def test_accepts_both_enrolled_boot_modes_and_resource_boundaries(self):
         for cmdline, memory, cpus in (
             (SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, 128, 1), (UDP_PEER_PROBE_KERNEL_COMMAND_LINE, 3072, 2),
@@ -105,7 +136,7 @@ class DirectQemuLaunchTests(unittest.TestCase):
             {"kernel_path": _PROFILE.binding.disk_path}, {"kernel_path": None},
             {"kernel_cmdline": "console=ttyS0 rdinit=/bin/sh"},
             {"kernel_cmdline": UDP_PEER_PROBE_KERNEL_COMMAND_LINE + " init=/bin/sh"},
-            {"expected_mac": b"\xff" * 6}, {"pci_slot": 0}, {"pci_slot": 31}, {"active_id": 0},
+            {"expected_mac": b"\xff" * 6}, {"pci_slot": 0}, {"pci_slot": 31}, {"active_id": 0}, {"active_id": 2},
         ):
             with self.subTest(changes=changes), self.assertRaises(QemuStreamLaunchError):
                 self._build(profile=replace(_PROFILE, **changes))

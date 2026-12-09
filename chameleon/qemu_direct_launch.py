@@ -8,12 +8,12 @@ from .probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROB
 from .qemu_batch_journal import BatchOwner
 from .qemu_runtime import _MAX_NUMBER
 from .qemu_stream_launch import (
-    QemuStreamLaunchError, QemuStreamLaunchProfile, _DISABLED_FEATURES, _NETDEV_ID, _NIC_ID, _PCI_BUS,
+    QemuStreamLaunchError, QemuStreamLaunchProfile, _DEFAULT_NATIVE_QEMU_VERSION, _DISABLED_FEATURES,
+    _NETDEV_ID, _NIC_ID, _PCI_BUS, _native_qemu_machine,
 )
 from .virtualization import LabBinding, _MAX_MEMORY_KIB, _MAX_VCPUS, _QEMU_EMULATOR
 
 
-_MACHINE = "pc-q35-11.0,usb=off,vmport=off,dump-guest-core=off,acpi=on"
 _SANDBOX = "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
 _BOOT_COMMAND_LINES = (SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE)
 
@@ -30,7 +30,7 @@ def build_direct_qemu_argv(
     """
     if (
         type(owner) is not BatchOwner or type(profile) is not QemuStreamLaunchProfile
-        or type(profile.binding) is not LabBinding
+        or type(profile.binding) is not LabBinding or profile.active_id is not None
     ):
         raise QemuStreamLaunchError("Direct QEMU launch requires a durable owner and reviewed launch profile")
     name = f"chameleon-{owner.launch_id}"
@@ -38,6 +38,8 @@ def build_direct_qemu_argv(
         raise QemuStreamLaunchError("Direct QEMU launch profile differs from the durable owner")
     if type(profile.kernel_cmdline) is not str or profile.kernel_cmdline not in _BOOT_COMMAND_LINES:
         raise QemuStreamLaunchError("Direct QEMU launch requires a reviewed diskless guest boot command line")
+    version = _DEFAULT_NATIVE_QEMU_VERSION if profile.native_qemu_version is None else profile.native_qemu_version
+    machine = _native_qemu_machine(version)
     if type(vcpus) is not int or not 1 <= vcpus <= _MAX_VCPUS:
         raise QemuStreamLaunchError("Direct QEMU launch requires one or two vCPUs")
     if type(memory_mib) is not int or not 128 <= memory_mib <= _MAX_MEMORY_KIB // 1024:
@@ -65,7 +67,7 @@ def build_direct_qemu_argv(
         "-display", "none",
         "-name", f"guest={name}",
         "-uuid", owner.member.domain_uuid,
-        "-machine", _MACHINE,
+        "-machine", f"{machine},usb=off,vmport=off,dump-guest-core=off,acpi=on",
         "-accel", "kvm",
         "-cpu", "host",
         "-m", f"size={memory_mib}M",

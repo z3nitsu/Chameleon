@@ -36,14 +36,13 @@ from .qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
 from .qemu_native_state import NativeQemuStateEnrollment, open_native_qemu_state
 from .qemu_qmp_provider import QemuLaunchedGuest, open_qmp_ethernet_batch_provider
 from .qemu_runtime import _MAX_ARGV, _MAX_LABEL, _MAX_STAT, _MAX_STATUS, QemuProcessPolicy, QemuRuntimeError, _check_status, _start_ticks
-from .qemu_stream_launch import QemuStreamLaunchProfile
+from .qemu_stream_launch import QemuStreamLaunchError, QemuStreamLaunchProfile, _DEFAULT_NATIVE_QEMU_VERSION, _native_qemu_machine
 from .route_netlink import require_loopback_only
 from .tap_descriptor import _native_abi
 from .unix_diag_capability import hold_unix_diag_capability
 from .virtualization import LabBinding, _MAX_MEMORY_KIB, _MAX_VCPUS
 
 
-_QEMU_VERSION = (11, 0, 0)
 _APPARMOR_NAME = re.compile(r"chameleon-[A-Za-z0-9._-]{1,83}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _CLEANUP_SECONDS = 5
@@ -89,6 +88,7 @@ class NativeQemuLaunchPolicy:
     serial_limit_bytes: int
     max_vcpus: int
     max_memory_mib: int
+    qemu_version: tuple[int, int, int] = _DEFAULT_NATIVE_QEMU_VERSION
 
     def __post_init__(self) -> None:
         if (
@@ -100,6 +100,10 @@ class NativeQemuLaunchPolicy:
             or not _integer(self.max_memory_mib, 128, MAX_MACHINES * (_MAX_MEMORY_KIB // 1024))
         ):
             raise ContainmentRejected("Native QEMU launch policy requires an enrolled identity and bounded resources")
+        try:
+            _native_qemu_machine(self.qemu_version)
+        except QemuStreamLaunchError as exc:
+            raise ContainmentRejected("Native QEMU launch policy requires a reviewed exact emulator version") from exc
 
 
 def _require_apparmor(
@@ -289,7 +293,7 @@ def _open_direct_qemu_guest(
             kernel_path=f"/proc/self/fd/{kernel_fd}", initrd_path=f"/proc/self/fd/{initrd_fd}",
             kernel_cmdline=guest.kernel_cmdline, expected_mac=guest.port.guest_mac,
             expected_backend_fd=ethernet_child.fileno(), pci_slot=guest.pci_slot,
-            expected_monitor_fd=monitor_child.fileno(),
+            expected_monitor_fd=monitor_child.fileno(), native_qemu_version=policy.qemu_version,
         )
         argv = build_direct_qemu_argv(
             owner, profile, serial_fd=serial_fd, vcpus=guest.vcpus, memory_mib=guest.memory_mib,
@@ -411,7 +415,7 @@ def open_native_qemu_ethernet_batch(
                 yield child
 
         with open_qmp_ethernet_batch_provider(
-            journal, namespace=namespace, launch=launch, expected_version=_QEMU_VERSION, operator_authorized=True,
+            journal, namespace=namespace, launch=launch, expected_version=policy.qemu_version, operator_authorized=True,
             native_guard_required=True,
         ) as provider:
             yield ManagedQemuEthernetBatch(journal, provider, environments, recovery_only=recover)

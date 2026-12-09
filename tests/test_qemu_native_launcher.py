@@ -25,6 +25,7 @@ from chameleon.qemu_guard_identity import QemuGuardIdentity
 from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch
 from chameleon.qemu_native_launcher import NativeQemuGuest, NativeQemuLaunchPolicy, _open_direct_qemu_guest, open_native_qemu_ethernet_batch
 from chameleon.qemu_native_state import NativeQemuStateEnrollment
+from chameleon.qemu_stream_launch import QemuStreamLaunchError
 from test_boot_artifacts import UID, policy as boot_policy
 from test_qemu_batch_journal import DEPLOYMENT, RUN
 from test_qemu_dns_environment import EXECUTABLE, NAMESPACE, candidate, environment
@@ -78,6 +79,34 @@ class NativeQemuLauncherTests(unittest.TestCase):
             launch.assert_not_called()
             self.open_console.assert_not_called()
         self.open_state.assert_called_once_with(self.enrollment, recover=False, operator_authorized=True)
+
+    def test_native_enrolled_10_2_1_binds_provider_qmp_profile_and_guard_argv(self):
+        self.policy = replace(self.policy, qemu_version=(10, 2, 1))
+        self.script_native_launch()
+        self.open_console.side_effect = None
+        self.open_console.return_value = nullcontext(_SERIAL_FD)
+        with patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(Mock())) as provider:
+            with self.open_batch():
+                options = provider.call_args.kwargs
+                self.assertEqual(options["expected_version"], (10, 2, 1))
+                self.assertTrue(options["native_guard_required"])
+                intent = self.start_intent()
+                with options["launch"](intent, self.budget) as guest:
+                    profile = guest.started.candidate.profile
+                    self.assertEqual(profile.native_qemu_version, (10, 2, 1))
+                    self.assertIn(b"\0pc-q35-10.2,usb=off,vmport=off,dump-guest-core=off,acpi=on\0", self.expected_argv)
+                    self.assertEqual(profile.inspect(self.expected_argv).argv_sha256, guest.started.generation.argv_sha256)
+                    with self.assertRaises(QemuStreamLaunchError):
+                        replace(profile, native_qemu_version=(11, 0, 0)).inspect(self.expected_argv)
+        self.assert_child_reaped_through_owned_pidfd()
+
+    def test_native_policy_rejects_unenrolled_versions_without_opening_state(self):
+        self.assertEqual(self.policy.qemu_version, (11, 0, 0))
+        for version in (None, (10, 2, 0), (11, 0, 3), (11, False, 0), [10, 2, 1]):
+            with self.subTest(version=version), self.assertRaisesRegex(ContainmentRejected, "reviewed exact emulator version"):
+                replace(self.policy, qemu_version=version)
+        self.open_state.assert_not_called()
+        self.open_console.assert_not_called()
 
     def test_factory_rejects_authority_roster_and_aggregate_resources_before_launch(self):
         first = self.guests[0]
@@ -274,12 +303,16 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.assertEqual(expected_argv, self.expected_argv)
         return BatchGeneration(_PID, _START_TICKS, sha256(expected_argv).hexdigest())
 
-    def open_guest(self, *, native_guard_required=True):
+    def start_intent(self, *, native_guard_required=True):
         owners = self.journal.reserve(RUN, NAMESPACE.boot_id)
         role = self.guests[0].port.attachment.machine_id
         self.owner = next(item for item in owners if item.member.machine_id == role)
         intent = self.journal.begin(self.owner, BatchOperation.START_PAUSED)
         self.journal.claim_start_dispatch(intent, native_guard_required=native_guard_required)
+        return intent
+
+    def open_guest(self, *, native_guard_required=True):
+        intent = self.start_intent(native_guard_required=native_guard_required)
         return _open_direct_qemu_guest(intent, journal=self.journal, guest=self.guests[0], policy=self.policy, namespace=self.namespace,
                                        serial_fd=_SERIAL_FD, budget=self.budget)
 
