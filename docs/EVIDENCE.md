@@ -23,11 +23,11 @@ Managed Blackout and paired command results add `diagnostic.code` with value `st
 
 Per-bundle limits bound an individual attempt. Native storage qualification must also measure aggregate retained evidence and guest disk usage and verify that an enforced evidence quota preserves journal capacity for stop, reset, and recovery. Host-wide quotas and retention policy remain pending. [Release resource budget](ROADMAP.md#resource-budgets)
 
-The Linux quota qualification tool exercises kernel ENOSPC during managed publication on an enrolled, disposable tmpfs. It uses real evidence storage and a scripted VM lifecycle, then verifies recovery in another process. [Evidence quota qualification](experiments/evidence-quota-qualification.md)
+The Linux quota qualification tool exercises kernel ENOSPC during managed publication on an enrolled, disposable tmpfs. It uses real evidence storage and a scripted VM lifecycle, then verifies recovery in another process. [Quota qualification tool](../tools/qualify_evidence_quota.py)
 
 ## Independent evidence storage
 
-Blackout and paired operator enrollment schema version 2 adds one `evidence_storage` object to the version 1 fields. The `directory` is a canonical absolute Linux path to an existing, empty, operator-owned `0700` directory. Enroll its filesystem device and inode under `directory_identity`, and set positive `capacity_bytes` and `inode_capacity` ceilings for the filesystem's reported total allocation. The evidence filesystem must be separate from the journal and VM disk filesystems. Paired enrollment also excludes the direct-log filesystems. [Blackout enrollment](experiments/blackout-controller.md#operator-enrollment) · [Paired enrollment](experiments/paired-preflight.md#protected-enrollment-file)
+Blackout and paired operator enrollment schema version 2 adds one `evidence_storage` object to the version 1 fields. The `directory` is a canonical absolute Linux path to an existing, empty, operator-owned `0700` directory. Enroll its filesystem device and inode under `directory_identity`, and set positive `capacity_bytes` and `inode_capacity` ceilings for the filesystem's reported total allocation. The evidence filesystem must be separate from the journal and VM disk filesystems. Paired enrollment also excludes the direct-log filesystems. [Evidence storage enrollment](../chameleon/evidence_storage.py)
 
 On the prepared Linux lab, `stat -c '%d %i' "$evidence_dir"` prints the decimal device and inode. `stat -f -c '%S %b %c' "$evidence_dir"` prints the fundamental block size, total blocks, and total inodes. Multiply the first two filesystem values to obtain the reported byte total.
 

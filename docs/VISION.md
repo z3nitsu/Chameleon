@@ -19,7 +19,7 @@ The release covers Blackout, Ghost Internet, Broken Internet, and Slow Internet,
 
 The local research workspace is built after the headless workflow passes its core tests. Its release scope is experiment status, side-by-side comparisons, source evidence inspection, and replay through the controller. The CLI provides the same experiment, comparison, and replay records.
 
-The release criteria and hardware budgets are defined in the [roadmap](ROADMAP.md). Planned evidence and expected observations are recorded in the [experiment catalog](experiments/README.md).
+The roadmap defines the release criteria, hardware budgets, and required observations for qualification. [Roadmap](ROADMAP.md)
 
 ## Later work
 

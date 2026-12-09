@@ -6,4 +6,4 @@ Treat guest output, capture files, and experiment inputs as untrusted. Keep them
 
 If containment cannot be established or cleanup fails, stop scheduling experiments for the affected guest. Preserve the journal and investigation evidence. An authorized operator should inspect the dedicated resources before resuming use.
 
-Report suspected vulnerabilities privately to the repository maintainers through the project's private vulnerability reporting channel when one is available. Include the affected revision, expected and observed behaviour, and minimal non-sensitive evidence. A public reporting address and supported release versions will be established before publication.
+Report suspected vulnerabilities through a private channel provided by the maintainers. If a channel is unavailable, ask the maintainers for one and keep the details private. Include the affected revision, expected and observed behaviour, and minimal non-sensitive evidence. This development version has no supported stable release.

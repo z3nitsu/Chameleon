@@ -1,6 +1,6 @@
 # Architecture
 
-This specification describes the planned v0.1 architecture. Deployment and verification results belong in [STATUS.md](STATUS.md) and [experiments/](experiments/).
+This specification describes the v0.1 architecture. Automated coverage and remaining release gates are tracked in the project status. [Project status](STATUS.md)
 
 Chameleon runs reviewed, deterministic Linux fixtures under controlled network conditions and records the evidence needed to compare executions. A dedicated KVM/libvirt guest serves as the first execution backend. Milestone 1 starts with one fixture and the Blackout world. Networked worlds require a separately qualified simulator topology.
 
@@ -39,7 +39,7 @@ If capacity prevents the controller from recording intermediate evidence status 
 
 The concrete libvirt path must verify snapshot identity, full restore metadata, inactive end state, and storage ownership before any restore. Snapshot reversion replaces guest state, so runtime binding and operator authorization are specific to the dedicated disposable domain. [libvirt snapshot commands](https://www.libvirt.org/manpages/virsh.html#snapshot-revert)
 
-The Blackout preflight can inspect an operator-enrolled offline QCOW2 disk and separately compare an already-paused domain with its pinned inactive definition. Both return structural receipts. The Blackout controller binds live paused admission, a same-run resume receipt, and verified reset to one durable deployment. [Ubuntu probe results](experiments/ubuntu-blackout-qualification.md) · [Controller qualification](experiments/blackout-controller.md)
+The Blackout preflight can inspect an operator-enrolled offline QCOW2 disk and separately compare an already-paused domain with its pinned inactive definition. Both return structural receipts. The Blackout controller binds live paused admission, a same-run resume receipt, and verified reset to one durable deployment. [Blackout preflight and operation](INSTALL.md#blackout)
 
 The read-only paused smoke admission check takes the controller's run ID and a prepared enrollment. It brackets QEMU runtime inspection with matching paused libvirt state, the original current snapshot, and both XML definitions. The boot artifacts and virtlogd profile must still match preparation. The console must be the same enrolled private, empty file with no rollover backups. The caller holds the lab lease and owns the transition from these observations to execution.
 
@@ -51,7 +51,7 @@ The zero-NIC direct-file profile enrolls one dedicated root `virtqemud` generati
 
 ### Managed paired connected worlds
 
-The Python `PairedNetworkSmokeSession` takes an explicitly authorized, typed `PairedNetworkSmokeLab` and a private state root. It binds the fixed network fixture and one enrolled Ghost Internet, Broken Internet, Slow Internet, or Custom world to the two domains, their disks and snapshots, and both guest images. Both physical-domain registry entries must identify the same deployment and state root. One controller lease covers the pair. Separate role journals record provider intents and acknowledgements, and a paired journal binds startup observations to the same run. [Operator session](../chameleon/paired_network_smoke_session.py) · [Durable state](adr/0003-durable-controller-state.md)
+The Python `PairedNetworkSmokeSession` takes an explicitly authorized, typed `PairedNetworkSmokeLab` and a private state root. It binds the fixed network fixture and one enrolled Ghost Internet, Broken Internet, Slow Internet, or Custom world to the two domains, their disks and snapshots, and both guest images. Both physical-domain registry entries must identify the same deployment and state root. One controller lease covers the pair. Separate role journals record provider intents and acknowledgements, and a paired journal binds startup observations to the same run. [Operator session](../chameleon/paired_network_smoke_session.py) · [Paired enrollment](../chameleon/paired_state.py)
 
 After both restores are acknowledged, the controller records the host boot, provider and link observations before either VM starts paused. Admission checks the paused QEMU generations, live TAP attachments, serial and diagnostics writers, and host link continuity. The simulator resumes first. The paired journal retains the first verified simulator startup prefix and its link and service record offsets while analysis remains paused. Analysis resumes only after the controller revalidates that durable record and repeats the live checks. [Paired backend](../chameleon/paired_network_smoke_backend.py) · [Startup observations](../chameleon/paired_startup.py)
 
@@ -59,7 +59,7 @@ Cleanup stops and resets both owned domains and verifies their idle baselines an
 
 ## Worlds and fixtures
 
-Network environments compose world profiles with independent segments, shared offline service frontends and directed machine-to-machine policy. The topology validator and attachment attribution use logical IDs and adapter-provided identities. The Linux paired runner is the existing deployment specialization. Multi-network admission and cleanup are specified by the network adapter boundary. [Multi-network simulation](adr/0006-multi-network-simulation.md)
+Network environments compose world profiles with independent segments, shared offline service frontends and directed machine-to-machine policy. The topology validator and attachment attribution use logical IDs and adapter-provided identities. The Linux paired runner is the existing deployment specialization. The managed QEMU batch checks the full adapter scope before launch and records a separate ownership and retirement state for each guest. [Network environment schema](WORLDS.md#network-environments) · [Managed QEMU batch](../chameleon/qemu_managed_batch.py)
 
 A versioned schema validates supported keys, types, sizes, timeout ranges, and combinations. Start with strict JSON input and reject duplicate keys. Add YAML after choosing a safe parser that enforces the same duplicate-key and input limits. Hash the canonical resolved document, including defaults and schema version, and preserve the submitted document when supplied. The resolved plan must always prohibit external connectivity and require baseline restoration.
 
@@ -75,7 +75,7 @@ The simulator is a second, separately owned guest confined to the experiment's p
 
 The current world layer validates all five v1 profiles and compiles fixed CoreDNS and NGINX settings and a structured Linux netem plan. Applying that plan depends on separate provider and containment qualification. [World schema and export](WORLDS.md)
 
-The reviewed Blackout image binds the fixture source digest to the pinned initramfs. A fixed guest supervisor runs strace and the fixture with fixed arguments and unprivileged guest credentials. Fixture installation, image construction, and refresh are separate operator workflows. The qualified serial path exports bounded output with an enrolled log inode and the independently checked host log rotation policy. Fixture completion and observer coverage retain separate provenance. [Blackout smoke results](experiments/ubuntu-blackout-smoke.md) · [libvirt character device backends](https://www.libvirt.org/formatdomain.html#host-interface)
+The reviewed Blackout image binds the fixture source digest to the pinned initramfs. A fixed guest supervisor runs strace and the fixture with fixed arguments and unprivileged guest credentials. Fixture installation, image construction, and refresh are separate operator workflows. The serial path exports bounded output with an enrolled log inode and the independently checked host log rotation policy. Fixture completion and observer coverage retain separate provenance. [Collection](COLLECTION.md) · [libvirt character device backends](https://www.libvirt.org/formatdomain.html#host-interface)
 
 On the stated 16 GB host, start measurement with one guest at 2 vCPUs and 3 GiB RAM, plus a 1 vCPU and 512 MiB simulator when required. Set a wall-clock timeout, host-controlled disk and capture caps, and a concurrency limit of one. Validate those budgets alongside representative host load before setting release defaults.
 
@@ -101,7 +101,7 @@ The manifest preserves experiment ID, fixture SHA-256, submitted and resolved wo
 
 ## Comparison and replay
 
-The CLI compares verified evidence cohorts, exports immutable replay inputs, and admits eligible Blackout replays through the same enrolled controller. The native Blackout replay retained source evidence and exercised the linked run's verified reset. The paired operator session checks the sealed source's pair enrollment, world, collector policy and simulator startup bytes before scheduling a Ghost replay. Native paired replay and network collector qualification remain pending. [Comparison and replay contracts](COMPARISON.md) · [Native Blackout qualification](experiments/blackout-controller.md#blackout-replay-and-repeated-runs)
+The CLI compares verified evidence cohorts, exports immutable replay inputs, and admits eligible Blackout replays through the same enrolled controller. A replay uses a fresh run ID, preserves the source evidence, and records its own cleanup outcome. The paired operator session checks the sealed source's pair enrollment, world, collector policy and simulator startup bytes before scheduling replay. Native paired replay and network collector qualification remain pending. [Comparison and replay contracts](COMPARISON.md)
 
 Compare normalized records only after checking fixture hash, baseline and collector compatibility, schema, and coverage. Record meaningful differences in world configuration while surfacing other configuration drift. Normalize process identity with observed image and parent lineage, retaining ambiguous matches. Normalize temporary names through explicit fixture rules. Retain original values, counts, and raw references. Version the normalization policy and report any ignored fields. Group comparable activity across runs and retain the per-run evidence for shared events, unique observations, process trees, file and network activity, outcomes, timing, and resource usage.
 

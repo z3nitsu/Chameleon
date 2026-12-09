@@ -34,4 +34,26 @@ For a workspace wheel, launch the authenticated loopback server with `chameleon 
 
 ## Live Linux operations
 
-Live operations require the separately configured Linux KVM/QEMU and libvirt lab, its exact VM and storage enrollments, and the reviewed guest boot artifacts. Use the operator procedures for the [Blackout lab](experiments/blackout-controller.md) or the [paired lab](experiments/paired-preflight.md). The source checkout contains the fixture and guest image builders. The release gates require native qualification of the intended deployment. [Release gates](ROADMAP.md#release-gates)
+Live operations require a separately configured Linux KVM/QEMU and libvirt lab, exact VM and storage enrollments, and reviewed guest boot artifacts. The source checkout contains the fixture and guest image builders. Use only a deployment authorized and qualified for the requested operation. [Host requirements](ENVIRONMENT.md) · [Release gates](ROADMAP.md#release-gates)
+
+### Blackout
+
+Use `chameleon preflight BINDING.json` for a read-only inspection of the enrolled inactive VM and snapshot. `--storage-policy STORAGE.json` adds the offline disk check. `--paused` inspects an already-paused VM. The preflight uses a dedicated binding. The managed commands use a protected operator enrollment and an existing 0700 state directory. [Binding template](../examples/lab-binding.example.json) · [Blackout enrollment loader](../chameleon/smoke_cli.py)
+
+```sh
+chameleon blackout run --lab LAB.json --state STATE_DIRECTORY --world BLACKOUT.json
+chameleon status STATE_DIRECTORY
+chameleon blackout recover --lab LAB.json --state STATE_DIRECTORY --world BLACKOUT.json
+```
+
+Use the same enrollment, state directory, and Blackout world for recovery. It reconciles pending work and can retry publication after verified cleanup. [Controller lifecycle](ARCHITECTURE.md#lifecycle-and-recovery)
+
+### Paired connected worlds
+
+`chameleon paired preflight --lab LAB.json` inspects the provider, host link, boot files, and idle domains from the protected connected enrollment. The managed commands use the same enrollment and an existing private paired state directory. Collector flags are optional and replay must match the source collection policy. [Paired architecture](ARCHITECTURE.md#managed-paired-connected-worlds) · [Paired enrollment loader](../chameleon/paired_lab_config.py)
+
+```sh
+chameleon paired run --lab LAB.json --state STATE_DIRECTORY
+chameleon paired recover --lab LAB.json --state STATE_DIRECTORY
+chameleon paired replay EXPERIMENT_ID --lab LAB.json --state STATE_DIRECTORY
+```

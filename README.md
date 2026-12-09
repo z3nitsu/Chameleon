@@ -24,18 +24,18 @@ Local clients can list runs, filter verified events, inspect exact evidence byte
 
 The browser workspace adds an experiment inventory, evidence timelines, side-by-side comparison, and a visual world editor. Build it from `web/`, then start the same service with `--workspace` and open the local workspace URL it reports. [Build and launch the workspace](docs/RESEARCH.md#browser-workspace)
 
-On an authorized Linux host with a dedicated lab binding, `python -m chameleon preflight <binding.json>` checks the inactive VM and snapshot with read-only libvirt access. Configure it using the [binding template](examples/lab-binding.example.json) and the [preflight contract](docs/experiments/blackout-preflight.md). A passing result covers static inspection only. Fixture execution requires live qualification.
+On an authorized Linux host with a dedicated lab binding, `python -m chameleon preflight <binding.json>` checks the inactive VM and snapshot with read-only libvirt access. A passing result covers static inspection only. Fixture execution requires live qualification. [Binding template](examples/lab-binding.example.json) · [Linux operations](docs/INSTALL.md#live-linux-operations)
 
-On the qualified Linux lab, `python -m chameleon blackout run` runs the fixed Blackout smoke fixture after paused host admission, restores the blank snapshot, and publishes a verified evidence bundle. `blackout recover` reconciles pending controller state. Follow the [operator enrollment and recovery procedure](docs/experiments/blackout-controller.md).
+On a separately qualified Linux lab, `python -m chameleon blackout run` runs the fixed Blackout smoke fixture after paused host admission, restores the blank snapshot, and publishes a verified evidence bundle. `blackout recover` reconciles pending controller state. [Blackout operation and recovery](docs/INSTALL.md#blackout)
 
-For a dedicated connected lab, `python -m chameleon paired preflight --lab /path/to/private-paired-lab.json` checks the provider, both idle VM baselines, the boot files, and the host link. Once the lab is qualified, use `paired run`, `paired recover`, and `paired replay` for the reviewed network fixture. [Paired operator procedure](docs/experiments/paired-preflight.md)
+For a dedicated connected lab, `python -m chameleon paired preflight --lab /path/to/private-paired-lab.json` checks the provider, both idle VM baselines, the boot files, and the host link. Once the deployment is qualified, use `paired run`, `paired recover`, and `paired replay` for the reviewed network fixture. [Paired operations](docs/INSTALL.md#paired-connected-worlds)
 
 ## Project status
 
-This repository is in development. See [status and verification](docs/STATUS.md) for the checks performed in this workspace and the work still required on the Ubuntu host.
+This repository is in development. See [project status](docs/STATUS.md) for automated coverage and the remaining release qualification.
 
 - [Vision](docs/VISION.md), [prior art](docs/PRIOR_ART.md), and [architecture](docs/ARCHITECTURE.md)
-- [Threat model](docs/THREAT_MODEL.md), [security policy](SECURITY.md), and [engineering decisions](docs/adr/)
-- [Experiment qualification](docs/experiments/) and [contributing](CONTRIBUTING.md)
+- [Threat model](docs/THREAT_MODEL.md), [security policy](SECURITY.md), and [release gates](docs/ROADMAP.md#release-gates)
+- [Contributing](CONTRIBUTING.md)
 
 First-party code is licensed under GPL-3.0-or-later. See the [license](LICENSE) and [dependency inventory](docs/DEPENDENCIES.md).

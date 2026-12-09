@@ -9,4 +9,4 @@ python -m unittest discover -s tests -v
 git diff --check
 ```
 
-Use the [experiment qualification plan](docs/experiments/) for live-host checks. Record the command, revision, host versions, and outcome of each check. Keep lab identities, local configuration, and raw work products outside Git. Prefer one meaningful commit per coherent change and record design changes under `docs/adr/`.
+Use the release gates to plan checks on authorized, dedicated hosts. Record the command, revision, dependency versions, and outcome in the private test record. Keep lab identities, local configuration, and raw captures outside the published repository. Keep changes coherent and describe design changes in the relevant public specification. [Release gates](docs/ROADMAP.md#release-gates)

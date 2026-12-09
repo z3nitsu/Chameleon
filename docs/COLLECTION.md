@@ -26,7 +26,7 @@ Read the enrolled console after independently confirming guest shutdown. Set the
 
 The decoder retains earlier validated frames when later framing fails and reports an incomplete or overflowing console explicitly. The digest checks transport consistency. The console report records framing and stream presence independently of coverage, containment, or experiment outcome. Interpret stdout, trace observations and launcher status under their respective source and clock limitations.
 
-The trace parser supports the fixed launch paths and arguments and the reviewed `activity.txt` scratch path. It requires successful calls for file effects, terminal wait markers for process exits, and matching fork and exec records for parent links. It leaves unsupported and ambiguous observations explicit. Event locators refer to the retained strace bytes, including the original fork and exec span for an attributed child. Wait receipts describe the supervisor's direct child, strace. Observed tracee exit and fixture self-report are recorded separately. [Ubuntu Blackout smoke results](experiments/ubuntu-blackout-smoke.md)
+The trace parser supports the fixed launch paths and arguments and the reviewed `activity.txt` scratch path. It requires successful calls for file effects, terminal wait markers for process exits, and matching fork and exec records for parent links. It leaves unsupported and ambiguous observations explicit. Event locators refer to the retained strace bytes, including the original fork and exec span for an attributed child. Wait receipts describe the supervisor's direct child, strace. Observed tracee exit and fixture self-report are recorded separately. [Fixture contract](../fixtures/README.md)
 
 ## Private Ethernet broker
 
