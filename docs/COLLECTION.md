@@ -32,7 +32,11 @@ The trace parser supports the fixed launch paths and arguments and the reviewed 
 
 Paired evidence records the two domain and disk enrollments, image digests, simulator boot enrollment, and enrolled peers. The simulator readiness collector retains the first accepted console prefix and an index of the exact link and service records. Reopening startup evidence checks the collector and both artifacts, decodes the prefix against the sealed boot and peer enrollment, and recomputes the digest and byte ranges. [Paired evidence verifier](../chameleon/paired_network_smoke_evidence.py)
 
-These startup records describe simulator-local checks. Guest packet delivery, analysis-side TCP, and server-side HTTP require separate observations. The analysis console uses the network smoke trace and wait receipts to establish process coverage and the observed fixture exit.
+These startup records describe simulator-local checks. The analysis console uses the network smoke trace and wait receipts to establish process coverage and the observed fixture exit.
+
+The paired operator session can opt into `capture_dns=True` for the fixed Ghost Internet fixture. It reserves the analysis TAP scope, verifies the locked socket before analysis resumes, and seals the original IPv4 UDP DNS PCAP and the socket receipt after closing the collector. The receipt records the namespace, interface and inode, monotonic observation brackets, kernel drop counters, and any capacity limit. Replay verifies both artifacts, the exact enrolled peer frames, and the DNS records and scopes derived from them. [Paired DNS capture](../chameleon/paired_dns_capture.py) · [Evidence store](../chameleon/network_smoke_store.py)
+
+Positive DNS observations carry partial coverage over their recorded timestamp extent. A silent capture, zero socket drops, or an empty collection supports no absence claim. Analysis-side TCP, guest delivery, and server-side HTTP need independent measurements. Native KVM qualification remains pending.
 
 ## Host QEMU resource observations
 

@@ -54,12 +54,13 @@ class NetworkSmokeEvidenceObservation:
 class _NetworkCaptureAssessment:
     observation: NetworkSmokeEvidenceObservation
     artifacts: tuple[tuple[str, str, bytes], ...]
+    additional_events: tuple[Event, ...] = ()
 
     @property
     def events(self) -> tuple[Event, ...]:
         trace = self.observation.trace
         events = trace.events if trace is not None else ()
-        return events + ((self.observation.exit_event,) if self.observation.exit_event is not None else ())
+        return events + ((self.observation.exit_event,) if self.observation.exit_event is not None else ()) + self.additional_events
 
     def retain(self, writer: EvidenceWriter, check: Callable[[], None]) -> None:
         for artifact, collector, raw in self.artifacts:

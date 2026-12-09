@@ -3,7 +3,8 @@
 
 import os
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
@@ -15,8 +16,10 @@ from .config import decode_json_object
 from .console_capture import ConsoleCaptureResult
 from .controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RunRecord, RunSpec
 from .evidence import EvidenceBundle, EvidenceWriter, _sync_directory
-from .evidence_manifest import EvidenceError, RunMetadata, canonical_json, experiment_id
+from .evidence_manifest import MAX_EVENT_BYTES, CoverageRecord, CoverageStatus, EvidenceError, RunMetadata, canonical_json, experiment_id
+from .events import Event, EventType, ObservationTime, RawReference
 from .fixture_receipts import FixtureId
+from .link_topology import NetworkNamespaceIdentity
 from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
 from .network_smoke_evidence import (
     NETWORK_SMOKE_COLLECTORS,
@@ -24,6 +27,11 @@ from .network_smoke_evidence import (
     _NetworkCaptureAssessment,
     _assess_network_smoke_capture,
     _require_capture,
+)
+from .packet_capture_pcap import MAX_MANAGED_PCAP_BYTES
+from .paired_dns_capture_evidence import (
+    MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES, PairedDnsCaptureEvidence, PairedDnsCaptureEvidenceError,
+    decode_paired_dns_capture_evidence,
 )
 from .paired_network_smoke_evidence import (
     MAX_PAIRED_ENROLLMENT_BYTES,
@@ -37,7 +45,9 @@ from .paired_network_smoke_evidence import (
     PairedNetworkSmokeRole as PairedNetworkSmokeRole,
     _StagedSimulatorStartup,
     read_paired_network_smoke_provenance as read_paired_network_smoke_provenance,
+    verify_paired_network_smoke_readiness,
 )
+from .pcap import PCAP_COLLECTOR
 from .simulator_paired_console import PairedSimulatorConsoleReadiness, SimulatorPairedConsoleError
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES
 from .smoke_evidence import (
@@ -58,11 +68,26 @@ from .worlds import WorldPlan, validate_world
 
 _CAPTURE_BYTES = MAX_SMOKE_CONSOLE_BYTES + _MAX_CAPTURE_HEADER
 _PAIRED_RESERVATION_BYTES = _MAX_RESERVATION_BYTES + MAX_PAIRED_ENROLLMENT_BYTES
+_DNS_RESERVATION_BYTES = _PAIRED_RESERVATION_BYTES + 512
 _STARTUP_STAGE = "simulator-startup.stage"
+_DNS_STAGE = "paired-dns.stage"
+_DNS_STAGE_BYTES = MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES + MAX_MANAGED_PCAP_BYTES
+DNS_PCAP_ARTIFACT = "paired-dns-pcap"
+DNS_METADATA_ARTIFACT = "paired-dns-capture-metadata"
+_DNS_TYPES = (EventType.DNS_QUERY, EventType.DNS_RESPONSE)
 
 
 class NetworkSmokeStoreError(SmokeEvidenceError):
     """Network smoke evidence disagrees with its enrollment or terminal record."""
+
+
+def _checked_dns_scope(scope: tuple[NetworkNamespaceIdentity, int]) -> tuple[NetworkNamespaceIdentity, int]:
+    if (
+        type(scope) is not tuple or len(scope) != 2 or type(scope[0]) is not NetworkNamespaceIdentity
+        or type(scope[1]) is not int or not 0 < scope[1] < 2**31
+    ):
+        raise NetworkSmokeStoreError("DNS capture requires the enrolled network namespace and analysis interface index")
+    return scope
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,11 +101,14 @@ class _Reservation:
     baseline_sha256: str
     replay_of: str | None
     paired: PairedNetworkSmokeProvenance | None = None
+    dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None
 
     def initial(self) -> dict[str, object]:
         collectors = NETWORK_SMOKE_COLLECTORS
         if self.paired is not None:
             collectors += (PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR)
+        if self.dns_scope is not None:
+            collectors += (PCAP_COLLECTOR,)
         return {
             "experiment_id": self.run_id,
             "fixture": {"id": self.spec.fixture_id, "sha256": self.spec.fixture_sha256},
@@ -100,13 +128,17 @@ class _Reservation:
     def encoded(self) -> bytes:
         if self.paired is None:
             return canonical_json({"schema_version": 1, **self.initial()}) + b"\n"
-        return canonical_json({"schema_version": 2, **self.initial(), "paired": self.paired.to_dict()}) + b"\n"
+        paired = {"schema_version": 2, **self.initial(), "paired": self.paired.to_dict()}
+        if self.dns_scope is not None:
+            namespace, ifindex = self.dns_scope
+            paired.update(schema_version=3, dns_scope={"namespace": asdict(namespace), "ifindex": ifindex})
+        return canonical_json(paired) + b"\n"
 
 
 def _make_reservation(
     run_id: str, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str,
     vm_uuid: str, snapshot_name: str, baseline_sha256: str, replay_of: str | None,
-    paired: PairedNetworkSmokeProvenance | None = None,
+    paired: PairedNetworkSmokeProvenance | None = None, dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None,
 ) -> _Reservation:
     run_id = experiment_id(run_id)
     if (
@@ -146,7 +178,11 @@ def _make_reservation(
         raise NetworkSmokeStoreError("Network smoke evidence requires a canonical lab VM UUID") from exc
     if replay_of is not None and experiment_id(replay_of) == run_id:
         raise NetworkSmokeStoreError("A network smoke run cannot replay itself")
-    return _Reservation(run_id, spec, resolved, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of, paired)
+    if dns_scope is not None:
+        _checked_dns_scope(dns_scope)
+        if paired is None:
+            raise NetworkSmokeStoreError("Managed DNS capture evidence requires a paired network smoke reservation")
+    return _Reservation(run_id, spec, resolved, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of, paired, dns_scope)
 
 
 def _decode_reservation(payload: bytes) -> _Reservation:
@@ -155,14 +191,20 @@ def _decode_reservation(payload: bytes) -> _Reservation:
         world = validate_world(saved["world"])
         fixture, lab = saved["fixture"], saved["lab"]
         spec = RunSpec(fixture["id"], fixture["sha256"], saved["world_sha256"], world.timeout_seconds)
-        paired = None
-        if saved["schema_version"] == 2:
+        paired = dns_scope = None
+        version = saved["schema_version"]
+        if version in (2, 3):
             paired = PairedNetworkSmokeProvenance.decode(canonical_json(saved["paired"]) + b"\n")
+            if version == 3:
+                scope = saved["dns_scope"]
+                dns_scope = (NetworkNamespaceIdentity(**scope["namespace"]), scope["ifindex"])
+            elif len(payload) > _PAIRED_RESERVATION_BYTES:
+                raise NetworkSmokeStoreError("The paired reservation exceeds its byte limit")
         elif len(payload) > _MAX_RESERVATION_BYTES:
             raise NetworkSmokeStoreError("The zero-NIC reservation exceeds its byte limit")
         reservation = _make_reservation(
             saved["experiment_id"], spec, world, lab["binding_sha256"], lab["vm_uuid"],
-            lab["snapshot_name"], lab["baseline_sha256"], saved["replay_of"], paired,
+            lab["snapshot_name"], lab["baseline_sha256"], saved["replay_of"], paired, dns_scope,
         )
         if reservation.encoded() != payload:
             raise NetworkSmokeStoreError("Network smoke reservation differs from its canonical enrollment")
@@ -197,8 +239,60 @@ def _startup(directory: Path, reservation: _Reservation) -> _StagedSimulatorStar
         raise NetworkSmokeStoreError("The staged paired simulator startup is invalid") from exc
 
 
+def _decode_dns(
+    metadata: bytes, raw: bytes, run_id: str, scope: tuple[NetworkNamespaceIdentity, int],
+    provenance: PairedNetworkSmokeProvenance,
+) -> PairedDnsCaptureEvidence:
+    try:
+        evidence = decode_paired_dns_capture_evidence(metadata, raw, expected_run_id=run_id)
+        evidence.require_peer_frames(provenance.analysis_peer, provenance.simulator_peer)
+    except PairedDnsCaptureEvidenceError as exc:
+        raise NetworkSmokeStoreError("The paired DNS capture evidence is invalid") from exc
+    if (evidence.before.namespace, evidence.before.identity.ifindex) != scope:
+        raise NetworkSmokeStoreError("The paired DNS capture differs from its reserved namespace and interface scope")
+    return evidence
+
+
+def _dns_capture(directory: Path, reservation: _Reservation) -> PairedDnsCaptureEvidence | None:
+    path = directory / _DNS_STAGE
+    if not _present(path):
+        return None
+    if reservation.dns_scope is None or reservation.paired is None:
+        raise NetworkSmokeStoreError("Unexpected DNS capture evidence for a reservation without DNS selection")
+    staged = _bounded_file(path, _DNS_STAGE_BYTES)
+    separator = staged.find(b"\n", 0, MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES)
+    if separator < 0:
+        raise NetworkSmokeStoreError("The staged paired DNS capture metadata is incomplete")
+    return _decode_dns(staged[:separator + 1], staged[separator + 1:], reservation.run_id, reservation.dns_scope, reservation.paired)
+
+
+def _dns_events(evidence: PairedDnsCaptureEvidence) -> tuple[Event, ...]:
+    try:
+        return evidence.normalize(artifact_id=DNS_PCAP_ARTIFACT).events
+    except PairedDnsCaptureEvidenceError as exc:
+        raise NetworkSmokeStoreError("The paired DNS capture could not be normalized") from exc
+
+
+def _dns_coverage(events: tuple[Event, ...]) -> tuple[CoverageRecord, ...]:
+    def timestamp(event: Event) -> datetime:
+        return datetime.fromisoformat(str(event.observed_at.timestamp))
+
+    coverage = []
+    for kind in _DNS_TYPES:
+        observations = [event for event in events if event.event_type is kind]
+        if not observations:
+            coverage.append(CoverageRecord(PCAP_COLLECTOR.id, kind, CoverageStatus.UNAVAILABLE, None, None, None))
+            continue
+        first = min(observations, key=timestamp).observed_at
+        after = max(map(timestamp, observations)) + timedelta(microseconds=1)
+        end = ObservationTime(first.clock_domain, first.basis, after.isoformat())
+        coverage.append(CoverageRecord(PCAP_COLLECTOR.id, kind, CoverageStatus.PARTIAL, first, end, DNS_PCAP_ARTIFACT))
+    return tuple(coverage)
+
+
 def _assessment(
-    reservation: _Reservation, staged: _StagedCapture | None, startup: _StagedSimulatorStartup | None, *, interrupted: bool,
+    reservation: _Reservation, staged: _StagedCapture | None, startup: _StagedSimulatorStartup | None, *,
+    interrupted: bool, dns_capture: PairedDnsCaptureEvidence | None = None,
 ) -> _NetworkCaptureAssessment:
     if type(interrupted) is not bool:
         raise NetworkSmokeStoreError("Network smoke interruption must be an explicit Boolean")
@@ -211,10 +305,29 @@ def _assessment(
     if paired is None:
         return assessment
     artifacts = assessment.artifacts + ((PAIRED_ENROLLMENT_ARTIFACT, PAIRED_ENROLLMENT_COLLECTOR.id, paired.encoded()),)
-    limitations = assessment.observation.limitations + (
-        "Simulator startup bytes describe guest-local configuration and readiness.",
-        "Fixture network receipts are self-reports. Independent packet and server-side HTTP coverage are unavailable.",
-    )
+    limitations = assessment.observation.limitations + ("Simulator startup bytes describe guest-local configuration and readiness.",)
+    coverage, evidence = assessment.observation.coverage, assessment.observation.evidence
+    dns_events: tuple[Event, ...] = ()
+    if reservation.dns_scope is None:
+        limitations += ("Fixture network receipts are self-reports. Independent packet and server-side HTTP coverage are unavailable.",)
+    else:
+        limitations += (
+            "Fixture network receipts are self-reports. DNS packet coverage is optional and has unknown completeness.",
+            "DNS packets describe observations at the enrolled analysis TAP. Timestamps bound the recorded positives only. Peer delivery and server-side HTTP coverage are unavailable.",
+        )
+        if dns_capture is None:
+            limitations += ("Managed DNS capture was selected and no capture was committed.",)
+        else:
+            if startup is None:
+                raise NetworkSmokeStoreError("Paired DNS capture lacks its earlier simulator startup evidence")
+            dns_events = _dns_events(dns_capture)
+            artifacts += (
+                (DNS_PCAP_ARTIFACT, PCAP_COLLECTOR.id, dns_capture.pcap),
+                (DNS_METADATA_ARTIFACT, PCAP_COLLECTOR.id, dns_capture.metadata_bytes),
+            )
+            if dns_events and evidence is EvidenceStatus.UNAVAILABLE:
+                evidence = EvidenceStatus.PARTIAL
+        coverage += _dns_coverage(dns_events)
     if startup is None:
         limitations += ("No complete paired simulator startup prefix was committed for this experiment.",)
     else:
@@ -222,12 +335,49 @@ def _assessment(
             (PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_COLLECTOR.id, startup.prefix),
             (PAIRED_STARTUP_INDEX, PAIRED_STARTUP_COLLECTOR.id, startup.index(reservation.run_id)),
         )
-    return replace(assessment, observation=replace(assessment.observation, limitations=limitations), artifacts=artifacts)
+    return replace(
+        assessment, observation=replace(assessment.observation, limitations=limitations, coverage=coverage, evidence=evidence),
+        artifacts=artifacts, additional_events=dns_events,
+    )
 
 
 def _observation(assessment: _NetworkCaptureAssessment) -> SmokeEvidenceObservation:
     item = assessment.observation
     return SmokeEvidenceObservation(item.exit_code, item.evidence, item.coverage, item.limitations)
+
+
+def read_paired_dns_capture_evidence(
+    bundle: EvidenceBundle, *, expected_scope: tuple[NetworkNamespaceIdentity, int],
+) -> PairedDnsCaptureEvidence:
+    """Verify the sealed paired DNS envelope, normalized records and observation extents."""
+    scope = _checked_dns_scope(expected_scope)
+    provenance = read_paired_network_smoke_provenance(bundle)
+    verify_paired_network_smoke_readiness(bundle, provenance)
+    manifest = bundle.manifest
+    if (
+        dict(manifest.run.collectors).get(PCAP_COLLECTOR.id) != PCAP_COLLECTOR.version
+        or any(source == PCAP_COLLECTOR.id for source, _ in manifest.run.required_coverage)
+    ):
+        raise NetworkSmokeStoreError("The bundle does not enroll the reviewed optional DNS capture collector")
+    artifacts = {item.artifact_id: item for item in manifest.artifacts if item.collector_id == PCAP_COLLECTOR.id}
+    if artifacts.keys() != {DNS_PCAP_ARTIFACT, DNS_METADATA_ARTIFACT}:
+        raise NetworkSmokeStoreError("The bundle lacks the two reviewed paired DNS capture artifacts")
+    pcap, index = artifacts[DNS_PCAP_ARTIFACT], artifacts[DNS_METADATA_ARTIFACT]
+    if not 0 < pcap.size_bytes <= MAX_MANAGED_PCAP_BYTES or not 0 < index.size_bytes <= MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES:
+        raise NetworkSmokeStoreError("The retained paired DNS capture artifacts exceed their bounds")
+    metadata = bundle.inspect(RawReference(index.artifact_id, 0, index.size_bytes))
+    raw = b"".join(
+        bundle.inspect(RawReference(pcap.artifact_id, offset, min(MAX_EVENT_BYTES, pcap.size_bytes - offset)))
+        for offset in range(0, pcap.size_bytes, MAX_EVENT_BYTES)
+    )
+    evidence = _decode_dns(metadata, raw, manifest.run.experiment_id, scope, provenance)
+    events = _dns_events(evidence)
+    if (
+        tuple(event for event in bundle.verify() if event.collector.id == PCAP_COLLECTOR.id) != events
+        or tuple(item for item in manifest.coverage if item.collector_id == PCAP_COLLECTOR.id) != _dns_coverage(events)
+    ):
+        raise NetworkSmokeStoreError("The sealed DNS records or coverage differ from the original paired capture")
+    return evidence
 
 
 class NetworkSmokeEvidenceStore:
@@ -244,7 +394,7 @@ class NetworkSmokeEvidenceStore:
 
     def _reservation(self, run_id: str) -> tuple[Path, _Reservation]:
         directory = self._run_directory(run_id)
-        reservation = _decode_reservation(_bounded_file(directory / "reservation.json", _PAIRED_RESERVATION_BYTES))
+        reservation = _decode_reservation(_bounded_file(directory / "reservation.json", _DNS_RESERVATION_BYTES))
         if reservation.run_id != run_id:
             raise NetworkSmokeStoreError("Network smoke reservation belongs to a different experiment")
         return directory, reservation
@@ -252,9 +402,10 @@ class NetworkSmokeEvidenceStore:
     def reserve(
         self, run_id: str, *, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str, vm_uuid: str,
         snapshot_name: str, baseline_sha256: str, replay_of: str | None = None, paired: PairedNetworkSmokeProvenance | None = None,
+        dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None,
     ) -> None:
         reservation = _make_reservation(
-            run_id, spec, world, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of, paired,
+            run_id, spec, world, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of, paired, dns_scope,
         )
         if _present(self._root / reservation.run_id):
             directory, existing = self._reservation(reservation.run_id)
@@ -263,6 +414,8 @@ class NetworkSmokeEvidenceStore:
         else:
             directory = self._run_directory(reservation.run_id, create=True)
             limit = _PAIRED_RESERVATION_BYTES if paired is not None else _MAX_RESERVATION_BYTES
+            if dns_scope is not None:
+                limit = _DNS_RESERVATION_BYTES
             _commit_once(directory / "reservation.json", reservation.encoded(), limit)
         # An earlier attempt may have created the directories or file before
         # its directory sync was acknowledged. Confirm their bindings on retry.
@@ -285,6 +438,22 @@ class NetworkSmokeEvidenceStore:
         _confirm_directory(directory)
         return startup.readiness
 
+    def stage_dns_capture(self, run_id: str, evidence: PairedDnsCaptureEvidence) -> None:
+        """Durably retain one completed capture after the pair's startup evidence."""
+        directory, reservation = self._reservation(run_id)
+        if reservation.dns_scope is None or reservation.paired is None or type(evidence) is not PairedDnsCaptureEvidence:
+            raise NetworkSmokeStoreError("Managed DNS staging requires its enrolled paired capture selection")
+        if _startup(directory, reservation) is None:
+            raise NetworkSmokeStoreError("Managed DNS staging requires the earlier simulator startup evidence")
+        path = directory / _DNS_STAGE
+        if not _present(path) and _present(self._root / run_id):
+            raise NetworkSmokeStoreError("A DNS capture cannot be added after paired evidence publication")
+        metadata, pcap = evidence.metadata_bytes, evidence.pcap
+        verified = _decode_dns(metadata, pcap, run_id, reservation.dns_scope, reservation.paired)
+        _dns_events(verified)
+        _commit_once(path, metadata + pcap, _DNS_STAGE_BYTES)
+        _confirm_directory(directory)
+
     def stage_capture(
         self, run_id: str, capture: ConsoleCaptureResult, *, interrupted: bool = False,
     ) -> SmokeEvidenceObservation:
@@ -297,11 +466,16 @@ class NetworkSmokeEvidenceStore:
         staged = _StagedCapture(capture, interrupted or (reservation.paired is not None and startup is None))
         _commit_once(path, staged.encoded(), _CAPTURE_BYTES)
         _confirm_directory(directory)
-        return _observation(_assessment(reservation, staged, startup, interrupted=interrupted))
+        return _observation(_assessment(
+            reservation, staged, startup, interrupted=interrupted, dns_capture=_dns_capture(directory, reservation),
+        ))
 
     def observation(self, run_id: str, *, interrupted: bool = False) -> SmokeEvidenceObservation:
         directory, reservation = self._reservation(run_id)
-        return _observation(_assessment(reservation, _capture(directory), _startup(directory, reservation), interrupted=interrupted))
+        return _observation(_assessment(
+            reservation, _capture(directory), _startup(directory, reservation),
+            interrupted=interrupted, dns_capture=_dns_capture(directory, reservation),
+        ))
 
     def has_capture(self, run_id: str) -> bool:
         directory, _ = self._reservation(run_id)
@@ -326,7 +500,7 @@ class NetworkSmokeEvidenceStore:
             directory = self._run_directory(run_id)
             if _present(directory / "reservation.json"):
                 return True
-            if _present(directory / "console.stage") or _present(directory / _STARTUP_STAGE):
+            if any(_present(directory / name) for name in ("console.stage", _STARTUP_STAGE, _DNS_STAGE)):
                 raise NetworkSmokeStoreError("A staged network smoke capture has no reservation")
         if _present(self._root / run_id):
             raise NetworkSmokeStoreError("A published network smoke bundle has no reservation")
@@ -347,6 +521,7 @@ class NetworkSmokeEvidenceStore:
         assessment = _assessment(
             reservation, staged, _startup(directory, reservation),
             interrupted=record.evidence is not EvidenceStatus.COMPLETE or record.outcome not in (Outcome.COMPLETED, Outcome.FAILED),
+            dns_capture=_dns_capture(directory, reservation),
         )
         observed = assessment.observation
         if record.evidence is EvidenceStatus.UNAVAILABLE and observed.evidence is EvidenceStatus.PARTIAL:

@@ -12,7 +12,7 @@ from .console_capture import LogIdentity
 from .controller import Controller, RunRecord
 from .evidence import EvidenceBundle
 from .network_smoke_evidence import NETWORK_SMOKE_COLLECTORS, NETWORK_SMOKE_REQUIRED_COVERAGE
-from .network_smoke_store import NetworkSmokeEvidenceStore
+from .network_smoke_store import NetworkSmokeEvidenceStore, read_paired_dns_capture_evidence
 from .paired_domain_control import PairedDomainControl
 from .paired_network_smoke_backend import PairedNetworkSmokeBackend, PairedNetworkSmokeLab, paired_network_smoke_run_spec
 from .paired_network_smoke_evidence import (
@@ -21,6 +21,7 @@ from .paired_network_smoke_evidence import (
 )
 from .paired_run_journal import PairedRunJournal
 from .paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _ROLE_FILES, _SIMULATOR_DB, register_paired_state
+from .pcap import PCAP_COLLECTOR
 from .replay import ReplayError, ReplayLab, prepare_bundle_replay
 from .smoke_cli import (
     _CONTROLLER_DB, _MUTATION_DB, _STATE_FILES, _entry_if_present, _private_database, _private_path, _require_linux,
@@ -38,11 +39,14 @@ _PAIR_COLLECTORS = tuple(sorted((source.id, source.version) for source in (
 class PairedNetworkSmokeSession:
     """Bind an operator-authorized pair to one private lifecycle journal and lease."""
 
-    def __init__(self, lab: PairedNetworkSmokeLab, state_root: Path, *, operator_authorized: bool) -> None:
-        if operator_authorized is not True or type(lab) is not PairedNetworkSmokeLab:
+    def __init__(
+        self, lab: PairedNetworkSmokeLab, state_root: Path, *, operator_authorized: bool, capture_dns: bool = False,
+    ) -> None:
+        if operator_authorized is not True or type(lab) is not PairedNetworkSmokeLab or type(capture_dns) is not bool:
             raise ConfigurationError("Paired network smoke requires an explicitly authorized lab")
         _require_linux()
         self._lab = lab
+        self._capture_dns = capture_dns
         self._state = _private_path(state_root, "paired network smoke state")
         policy = lab.analysis.log
         mounts = (policy.provider.logs.serial, policy.simulator_serial, policy.provider.logs.diagnostics)
@@ -89,14 +93,14 @@ class PairedNetworkSmokeSession:
             simulator = PairedDomainControl(lab.simulator, simulator_journal, operator_authorized=True, require_mutation=guard)
             evidence = NetworkSmokeEvidenceStore(state / "evidence")
             backend = PairedNetworkSmokeBackend(lab, analysis, simulator, journal, evidence,
-                                                operator_authorized=True, replay_of=replay_of)
+                                                operator_authorized=True, replay_of=replay_of, capture_dns=self._capture_dns)
             controller = Controller(state / _CONTROLLER_DB, lab.lab_id, backend,
                                     lab_binding_sha256=lab.sha256, publisher=backend)
             os.fsync(fd)
         return controller
 
     def run(self, *, cancellation: Event | None = None) -> RunRecord:
-        """Start the reviewed paired fixture under the controller lease."""
+        """Start the reviewed fixture, with passive DNS capture by explicit opt-in."""
         spec = paired_network_smoke_run_spec(self._lab.world)
         return self._controller(allow_new=True).run(spec, cancellation=cancellation)
 
@@ -113,12 +117,18 @@ class PairedNetworkSmokeSession:
         binding = self._lab.analysis.binding
         expected_lab = ReplayLab(self._lab.sha256, binding.domain_uuid, binding.snapshot_name, binding.snapshot_xml_sha256)
         spec = paired_network_smoke_run_spec(self._lab.world)
+        collectors = _PAIR_COLLECTORS
+        if self._capture_dns:
+            collectors = tuple(sorted((*collectors, (PCAP_COLLECTOR.id, PCAP_COLLECTOR.version))))
         if plan.lab != expected_lab or plan.run_spec() != spec or (
-            plan.collectors != _PAIR_COLLECTORS or plan.required_coverage != NETWORK_SMOKE_REQUIRED_COVERAGE
+            plan.collectors != collectors or plan.required_coverage != NETWORK_SMOKE_REQUIRED_COVERAGE
         ):
             raise ReplayError("The source differs from the enrolled paired deployment, world or collector policy")
         provenance = read_paired_network_smoke_provenance(bundle)
         if provenance != self._lab.provenance:
             raise ReplayError("The source paired provenance differs from the reviewed deployment")
         verify_paired_network_smoke_readiness(bundle, provenance)
+        if self._capture_dns:
+            topology = self._lab.analysis.topology
+            read_paired_dns_capture_evidence(bundle, expected_scope=(topology.namespace, topology.analysis_ifindex))
         return controller.run(spec, cancellation=cancellation)

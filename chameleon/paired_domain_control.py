@@ -393,7 +393,9 @@ class PairedDomainControl(_DirectBootLibvirtControl[PairedAnalysisLab | PairedSi
             raise ContainmentRejected("Paired observation requires the same-run acknowledged attributed resume")
         return identity
 
-    def wait_for_shutdown(self, budget: Budget, paused: PairedDomainPause) -> bool:
+    def wait_for_shutdown(
+        self, budget: Budget, paused: PairedDomainPause, *, poll: Callable[[Budget], object] | None = None,
+    ) -> bool:
         """Check the admitted generation until the enrolled domain is verified off."""
         identity = self._require_admitted(budget, paused)
         self._verify_provider(budget)
@@ -422,6 +424,8 @@ class PairedDomainControl(_DirectBootLibvirtControl[PairedAnalysisLab | PairedSi
                     continue
                 raise
             self._require_running_runtime(last, paused, identity)
+            if poll is not None:
+                poll(budget)
             budget.check()
             sleep(min(0.1, max(0, budget.deadline - monotonic())))
 

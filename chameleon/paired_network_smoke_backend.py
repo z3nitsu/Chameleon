@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run the reviewed connected network fixture under one controller lease."""
 
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from typing import Literal
@@ -17,6 +18,8 @@ from .network_smoke_paired_observation import PausedPairedNetworkSmokeFacts
 from .network_smoke_store import NetworkSmokeEvidenceStore
 from .paired_admission import PairedPausedObservation, _read_only_provider, _require_visible_pair, observe_paused_pair
 from .paired_direct_logs import inspect_paired_direct_provider
+from .paired_dns_capture import PairedDnsCapture, open_paired_dns_capture
+from .paired_dns_capture_evidence import PairedDnsCaptureEvidence
 from .paired_domain_control import (
     PairedAnalysisLab, PairedDomainControl, PairedResumeAuthorization, PairedResumeRequest, PairedSimulatorLab,
 )
@@ -95,9 +98,12 @@ class PairedNetworkSmokeBackend:
     def __init__(
         self, lab: PairedNetworkSmokeLab, analysis: PairedDomainControl, simulator: PairedDomainControl,
         journal: PairedRunJournal, evidence: NetworkSmokeEvidenceStore, *, operator_authorized: bool,
-        runner: CommandRunner = _run_virsh, replay_of: str | None = None,
+        runner: CommandRunner = _run_virsh, replay_of: str | None = None, capture_dns: bool = False,
     ) -> None:
-        if operator_authorized is not True or analysis.lab != lab.analysis or simulator.lab != lab.simulator:
+        if (
+            operator_authorized is not True or type(capture_dns) is not bool
+            or analysis.lab != lab.analysis or simulator.lab != lab.simulator
+        ):
             raise ContainmentRejected("Paired execution requires the authorized enrollment and both role adapters")
         self.lab = lab
         self._analysis = analysis
@@ -109,6 +115,11 @@ class PairedNetworkSmokeBackend:
         self._spec = paired_network_smoke_run_spec(lab.world)
         self._startup: PairedStartupObservation | None = None
         self._resumed: PausedPairedNetworkSmokeFacts | None = None
+        topology = lab.analysis.topology
+        self._dns_scope = (topology.namespace, topology.analysis_ifindex) if capture_dns else None
+        self._dns_stack = ExitStack()
+        self._dns: PairedDnsCapture | None = None
+        self._dns_result: PairedDnsCaptureEvidence | None = None
 
     def validate(self, spec: RunSpec, budget: Budget) -> None:
         budget.check()
@@ -140,6 +151,7 @@ class PairedNetworkSmokeBackend:
     def restore(self, spec: RunSpec, budget: Budget) -> None:
         self.validate(spec, budget)
         self._startup = self._resumed = None
+        self._dns_result = None
         self._provider(budget)
         self._analysis.restore(budget)
         self._simulator.restore(budget)
@@ -155,6 +167,7 @@ class PairedNetworkSmokeBackend:
             budget.run_id, spec=spec, world=self.lab.world, lab_binding_sha256=self.lab.sha256,
             vm_uuid=binding.domain_uuid, snapshot_name=binding.snapshot_name, baseline_sha256=binding.snapshot_xml_sha256,
             replay_of=self._replay_of, paired=self.lab.provenance,
+            dns_scope=self._dns_scope,
         )
 
     def _receipt(self, facts: PairedStartupObservation) -> ContainmentReceipt:
@@ -229,15 +242,28 @@ class PairedNetworkSmokeBackend:
             if recorded is None or recorded.prefix != first.simulator.prefix.data:
                 raise ContainmentRejected("The first retained simulator readiness does not match the admitted pair")
             self._require_local_resume(request, first.paused, LinkRole.ANALYSIS, current)
-            observe_paired_startup(
+            latest = observe_paired_startup(
                 a.log, first.paused, self.lab.view, current, operator_authorized=True, runner=self._runner, first=first,
             )
+            if self._dns_scope is not None:
+                self._dns = self._dns_stack.enter_context(open_paired_dns_capture(latest, current, operator_authorized=True))
+                socket_facts = self._dns.verify_socket(current)
+                observe_paired_startup(
+                    a.log, first.paused, self.lab.view, current, operator_authorized=True, runner=self._runner,
+                    first=latest, socket_identity=socket_facts.identity,
+                )
+                self._dns.verify_socket(current)
             return PairedResumeAuthorization(request)
 
         analysis = first.paused.analysis
         self._resumed = analysis
         self._analysis.resume(budget, analysis, authorize=authorize_analysis)
-        graceful = self._analysis.wait_for_shutdown(budget, analysis)
+        if self._dns is None:
+            graceful = self._analysis.wait_for_shutdown(budget, analysis)
+        else:
+            graceful = self._analysis.wait_for_shutdown(budget, analysis, poll=self._dns.drain)
+            self._finish_dns(budget)
+            self._stage_dns(budget)
         capture = self._analysis.capture_admitted(budget, analysis)
         observed = self._evidence.stage_capture(budget.run_id, capture, interrupted=not graceful)
         if not graceful or observed.exit_code is None:
@@ -245,12 +271,35 @@ class PairedNetworkSmokeBackend:
         return observed.exit_code
 
     def stop(self, spec: RunSpec, budget: Budget) -> None:
-        self.validate(spec, budget)
-        self._startup = None
-        self._journal.require_settled()
-        self._provider(budget)
-        self._analysis.stop(budget)
-        self._simulator.stop(budget)
+        try:
+            self.validate(spec, budget)
+            self._startup = None
+            self._journal.require_settled()
+            self._provider(budget)
+            self._analysis.stop(budget)
+            self._simulator.stop(budget)
+        except BaseException:
+            self._close_dns()
+            raise
+
+    def _close_dns(self) -> None:
+        self._dns = None
+        self._dns_stack.close()
+
+    def _finish_dns(self, budget: Budget) -> None:
+        if self._dns is None:
+            return
+        try:
+            result = self._dns.finish(budget)
+        finally:
+            self._close_dns()
+        self._dns_result = PairedDnsCaptureEvidence.from_capture(result)
+
+    def _stage_dns(self, budget: Budget) -> None:
+        if self._dns_result is not None:
+            budget.check()
+            self._evidence.stage_dns_capture(budget.run_id, self._dns_result)
+            self._dns_result = None
 
     def _stage_readiness(self, budget: Budget) -> None:
         budget.check()
@@ -262,17 +311,24 @@ class PairedNetworkSmokeBackend:
 
     def finalize(self, spec: RunSpec, budget: Budget, *, interrupted: bool) -> EvidenceStatus:
         self.validate(spec, budget)
-        self._stage_readiness(budget)
-        if self._evidence.has_capture(budget.run_id):
-            return self._evidence.observation(budget.run_id, interrupted=interrupted).evidence_status
         analysis = self._resumed
-        if analysis is None or not self._analysis.has_admitted_resume(budget.run_id, analysis):
-            return EvidenceStatus.UNAVAILABLE
-        capture = self._analysis.capture_admitted(budget, analysis)
-        return self._evidence.stage_capture(budget.run_id, capture, interrupted=True).evidence_status
+        try:
+            if self._dns is not None and analysis is not None and self._analysis.has_admitted_resume(budget.run_id, analysis):
+                self._finish_dns(budget)
+        finally:
+            self._close_dns()
+            self._stage_readiness(budget)
+            if not self._evidence.has_capture(budget.run_id) and (
+                analysis is not None and self._analysis.has_admitted_resume(budget.run_id, analysis)
+            ):
+                capture = self._analysis.capture_admitted(budget, analysis)
+                self._evidence.stage_capture(budget.run_id, capture, interrupted=True)
+            self._stage_dns(budget)
+        return self._evidence.observation(budget.run_id, interrupted=interrupted).evidence_status
 
     def reset(self, spec: RunSpec, budget: Budget) -> None:
         self.validate(spec, budget)
+        self._close_dns()
         self._journal.require_settled()
         self._provider(budget)
         self._analysis.reset(budget)
@@ -284,4 +340,5 @@ class PairedNetworkSmokeBackend:
         if record.run_id != budget.run_id:
             raise ContainmentRejected("Paired publication requires the terminal record's same-run journal")
         self._stage_readiness(budget)
+        self._stage_dns(budget)
         return self._evidence.publish_terminal(record, budget)
