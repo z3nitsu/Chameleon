@@ -148,6 +148,7 @@ def _cohort_report(bundles: Sequence[EvidenceBundle], identity: dict[str, object
             categories[category] += 1
         runs.append({
             "experiment_id": manifest.run.experiment_id,
+            "manifest_sha256": manifest.sha256,
             "outcome": manifest.outcome.value,
             "cleanup": manifest.cleanup.value,
             "evidence_status": manifest.evidence_status.value,

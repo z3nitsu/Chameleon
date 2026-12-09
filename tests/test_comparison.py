@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
@@ -130,6 +131,14 @@ class ComparisonTests(unittest.TestCase):
         b2 = self.bundle("ghost-internet", (self.file("/shared"),))
         c1 = self.bundle("broken-internet", (self.file("/shared"), self.file("/candidate-observation")))
         report = compare_bundles([b2, b1], [c1]).to_dict()
+        for side, bundles in (("baseline", (b1, b2)), ("candidate", (c1,))):
+            expected = []
+            for bundle in bundles:
+                identifier = bundle.manifest.run.experiment_id
+                sealed_bytes = (self.root / identifier / "manifest.json").read_bytes()
+                self.assertTrue(sealed_bytes.endswith(b"\n"))
+                expected.append((identifier, sha256(sealed_bytes).hexdigest()))
+            self.assertEqual([(run["experiment_id"], run["manifest_sha256"]) for run in report[side]["runs"]], expected)
         self.assertEqual(report["baseline"]["world"]["name"], "ghost-internet")
         self.assertEqual(report["candidate"]["world"]["name"], "broken-internet")
         by_class = {finding["classification"]: finding for finding in report["findings"]}

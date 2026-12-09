@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the descriptive report against sealed synthetic fixture bundles."""
 
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -99,6 +100,10 @@ class FixtureProfileReportTests(unittest.TestCase):
         self.assertEqual(report["candidate"]["identity"]["world"], after.manifest.run.to_dict()["world"])
         for side, bundle, code in (("baseline", before, 1), ("candidate", after, 0)):
             run = report[side]["runs"][0]
+            sealed_bytes = (self.root / run["experiment_id"] / "manifest.json").read_bytes()
+            self.assertEqual(run["experiment_id"], bundle.manifest.run.experiment_id)
+            self.assertTrue(sealed_bytes.endswith(b"\n"))
+            self.assertEqual(run["manifest_sha256"], sha256(sealed_bytes).hexdigest())
             self.assertEqual((run["outcome"], run["cleanup"], run["evidence_status"], run["recorded_exit_code"]),
                              ("completed", "verified", "complete", code))
             receipts = run["fixture_receipts"]

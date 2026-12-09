@@ -229,18 +229,71 @@ try {
   const comparison = page.locator('.compare-workspace');
   const baseline = comparison.getByRole('group', { name: /^Baseline/ });
   const candidate = comparison.getByRole('group', { name: /^Candidate/ });
+  const compareMode = comparison.getByLabel('Comparison mode', { exact: true });
+  const exportReport = comparison.getByRole('button', { name: 'Export report JSON', exact: true });
+  const reportPosts = [];
+  function reportRoute(request) {
+    const url = new URL(request.url());
+    if (request.method() === 'POST' && url.origin === session.origin &&
+        ['/api/v1/compare', '/api/v1/fixture-profiles'].includes(url.pathname)) return url.pathname;
+  }
+  page.on('request', request => {
+    const path = reportRoute(request);
+    if (path) reportPosts.push(path);
+  });
+  async function compareReport(path) {
+    const pending = page.waitForResponse(response => reportRoute(response.request()) === path);
+    await comparison.getByRole('button', { name: 'Compare', exact: true }).click();
+    const response = await pending;
+    assert.equal(response.status(), 200);
+    return response.body();
+  }
+  async function assertReportExport(bytes, stem) {
+    const count = reportPosts.length;
+    const pending = page.waitForEvent('download');
+    await exportReport.click();
+    const download = await pending;
+    const actual = await readFile(await download.path());
+    assert.ok(actual.equals(bytes), 'Downloaded report bytes differ from the verified POST response.');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    assert.equal(download.suggestedFilename(), `${stem}.${sha256}.json`);
+    assert.equal(reportPosts.length, count);
+  }
+  async function assertManifestFingerprint(run, id, root) {
+    assert.equal(run.experiment_id, id);
+    const sealed = await readFile(join(root, id, 'manifest.json'));
+    assert.equal(sealed.at(-1), 0x0a);
+    assert.equal(run.manifest_sha256, createHash('sha256').update(sealed).digest('hex'));
+  }
+
+  await exportReport.waitFor({ state: 'hidden' });
   await baseline.getByRole('checkbox', { name: /aaaaaaaa/ }).check();
   const ghostWorld = await candidate.getByRole('option', { name: /^Ghost Internet/i }).getAttribute('value');
   assert.ok(ghostWorld);
   await candidate.getByRole('combobox').selectOption(ghostWorld);
   await candidate.getByRole('checkbox', { name: /bbbbbbbb/ }).check();
-  await comparison.getByRole('button', { name: 'Compare', exact: true }).click();
+  const strictBytes = await compareReport('/api/v1/compare');
   await comparison.getByRole('heading', { name: 'Findings' }).waitFor();
   await comparison.getByRole('heading', { name: 'Recorded wall duration' }).waitFor();
   await comparison.getByRole('heading', { name: 'Run timelines' }).waitFor();
   await comparison.getByRole('table', { name: 'Exact timeline observations' }).waitFor();
   await comparison.getByRole('heading', { name: 'Resource measurements' }).waitFor();
   await comparison.getByRole('button', { name: '9223372036854775807', exact: true }).first().waitFor();
+  const strictWire = strictBytes.toString('utf8');
+  assert.match(strictWire, /"maximum_observed"\s*:\s*9223372036854775807(?=\s*[,}])/);
+  const strictReport = JSON.parse(strictWire);
+  await assertManifestFingerprint(strictReport.baseline.runs[0], 'a'.repeat(32), primaryRoot);
+  await assertManifestFingerprint(strictReport.candidate.runs[0], 'b'.repeat(32), primaryRoot);
+  assert.ok(strictReport.scopes.some(scope => scope.runs.some(run => run.coverage?.status === 'partial')));
+  assert.ok(strictReport.limitations.length > 0);
+  const findings = comparison.getByRole('list', { name: 'Reported findings' });
+  const classification = comparison.getByLabel(/^Classification/);
+  const shownInBoth = strictReport.findings.filter(finding => finding.classification === 'observed-in-both').length;
+  assert.ok(shownInBoth > 0 && shownInBoth < strictReport.findings.length);
+  await classification.selectOption('observed-in-both');
+  assert.equal(await findings.getByRole('button').count(), shownInBoth);
+  await assertReportExport(strictBytes, 'chameleon-comparison');
+  await classification.selectOption('all');
   const firstEventReference = comparison.getByRole('button', { name: 'first-event', exact: true }).first();
   await firstEventReference.click();
   await inspector.getByText('source-log', { exact: true }).waitFor();
@@ -253,7 +306,6 @@ try {
   await nav.getByRole('button', { name: 'Compare', exact: true }).click();
   const timeline = comparison.getByRole('region', { name: 'Run timelines' });
   const exactTimeline = timeline.getByRole('table', { name: 'Exact timeline observations' });
-  const findings = comparison.getByRole('list', { name: 'Reported findings' });
   const focusTimeline = comparison.getByRole('button', { name: 'View finding timeline', exact: true });
   const runStart = timeline.getByRole('button', { name: 'Show run start', exact: true });
   const lateAnchors = [
@@ -348,10 +400,13 @@ try {
   await runStart.click();
   await exactTimeline.getByRole('button', { name: 'first-event', exact: true }).first().waitFor();
 
-  await comparison.getByLabel('Comparison mode', { exact: true }).selectOption('fixture-profiles');
+  await compareMode.selectOption('fixture-profiles');
+  await exportReport.waitFor({ state: 'hidden' });
   await baseline.getByRole('checkbox', { name: /cccccccc/ }).check();
-  await candidate.getByRole('checkbox', { name: /dddddddd/ }).check();
-  await comparison.getByRole('button', { name: 'Compare', exact: true }).click();
+  const candidateProfile = candidate.getByRole('checkbox', { name: /dddddddd/ });
+  await candidateProfile.check();
+  await exportReport.waitFor({ state: 'hidden' });
+  const profileBytes = await compareReport('/api/v1/fixture-profiles');
   await comparison.getByRole('heading', { name: 'Fixture profile results' }).waitFor();
   assert.match(await comparison.getByRole('row').filter({ hasText: /cccccccc/ }).innerText(), /unavailable/i);
   const candidateReceipt = comparison.getByRole('row').filter({ hasText: /dddddddd/ });
@@ -363,6 +418,14 @@ try {
   await candidateReceipt.getByRole('button', { name: 'Inspect HTTP receipt', exact: true }).click();
   assert.equal((await profileRaw).status(), 200);
   await comparison.locator('pre').filter({ hasText: /"status_code"\s*:\s*503/ }).waitFor();
+  await comparison.getByLabel(/^Raw byte display/).selectOption('hex');
+  const profileReport = JSON.parse(profileBytes.toString('utf8'));
+  assert.equal(profileReport.scope, 'descriptive-fixture-profiles');
+  await assertManifestFingerprint(profileReport.baseline.runs[0], 'c'.repeat(32), primaryRoot);
+  await assertManifestFingerprint(profileReport.candidate.runs[0], 'd'.repeat(32), candidateRoot);
+  assert.ok(profileReport.differences.some(difference => difference.field === 'timeout_seconds'));
+  assert.ok(profileReport.limitations.length > 0);
+  await assertReportExport(profileBytes, 'chameleon-fixture-profiles');
 
   await page.setViewportSize({ width: 390, height: 850 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
@@ -389,6 +452,13 @@ try {
   await worldEditor.getByText(expectedCandidate.sha256, { exact: true }).waitFor();
   assert.equal(await timeout.inputValue(), '73');
   assert.equal(await exportWorld.isEnabled(), true);
+
+  await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+  await exportReport.waitFor();
+  await candidateProfile.uncheck();
+  await exportReport.waitFor({ state: 'hidden' });
+  await candidateProfile.check();
+  await exportReport.waitFor({ state: 'hidden' });
 
   const recordedRunId = 'e'.repeat(32);
   const recordedRun = page.getByRole('button', { name: `Custom run ${recordedRunId}`, exact: true });
@@ -471,9 +541,10 @@ try {
   assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
+  assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/fixture-profiles']);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, finding timelines, comparison across evidence roots, replay preparation, and recorded world export.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, finding timelines, comparison reports and exports, replay preparation, and recorded world export.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

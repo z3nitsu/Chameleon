@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from hashlib import sha256
 from uuid import UUID
 
 from .config import ConfigurationError
@@ -247,6 +248,11 @@ class EvidenceManifest:
     coverage: tuple[CoverageRecord, ...]
     events: ArtifactRecord
     event_count: int
+
+    @property
+    def sha256(self) -> str:
+        """Hash the canonical sealed manifest JSON and its final LF."""
+        return sha256(canonical_json(self.to_dict()) + b"\n").hexdigest()
 
     @property
     def evidence_status(self) -> EvidenceStatus:

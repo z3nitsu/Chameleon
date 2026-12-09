@@ -144,10 +144,11 @@ function hexDump(bytes: Uint8Array, offset: number) {
   return rows.join("\n");
 }
 
-export function FixtureProfileResults({ client, report, onOpenWorld }: {
+export function FixtureProfileResults({ client, report, onOpenWorld, onExport }: {
   client: ResearchClient;
   report: FixtureProfileReport;
   onOpenWorld: (selection: RecordedWorldSelection) => void;
+  onExport: () => void;
 }) {
   const [raw, setRaw] = useState<PreviewState | null>(null);
   const [format, setFormat] = useState<"text" | "hex">("text");
@@ -184,7 +185,10 @@ export function FixtureProfileResults({ client, report, onOpenWorld }: {
 
   const showingText = raw?.status === "ready" && raw.text !== null && format === "text";
   return <section className="panel compare-profile-results">
-    <div className="section-head"><h3>Fixture profile results</h3></div>
+    <div className="section-head">
+      <h3>Fixture profile results</h3>
+      <button className="button" type="button" onClick={onExport}>Export report JSON</button>
+    </div>
     <div className="compare-two-columns compare-profile-worlds">
       {COHORTS.map((cohort) => <div key={cohort}>
         <h4>{COHORT_LABEL[cohort]} world</h4>

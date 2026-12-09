@@ -7,7 +7,6 @@ import argparse
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from hashlib import sha256
 import json
 import multiprocessing
 from multiprocessing.connection import Connection
@@ -25,7 +24,7 @@ from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RecoveryRequired, RunCancelled, RunSpec
 from chameleon.events import Event
 from chameleon.evidence import EvidenceBundle, EvidenceError, _checked_file, _raw_path
-from chameleon.evidence_manifest import canonical_json, experiment_id
+from chameleon.evidence_manifest import experiment_id
 from chameleon.host_link_identity import HostLinkIdentityError, read_host_boot_id
 from chameleon.libvirt_control import BoundLibvirtControl
 from chameleon.qemu_resource_capture import (
@@ -246,7 +245,7 @@ def _verify_bundle(
     _verify_resources(root, bundle, events, resume)
     return {
         "status": manifest.evidence_status.value, "event_count": len(events),
-        "canonical_manifest_sha256": sha256(canonical_json(manifest.to_dict()) + b"\n").hexdigest(),
+        "canonical_manifest_sha256": manifest.sha256,
         "retained_artifacts": [{"id": item.artifact_id, "bytes": item.size_bytes, "sha256": item.sha256}
                                for item in manifest.artifacts],
     }

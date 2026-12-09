@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import type { ComparisonReport, EvidenceSource, FixtureProfileReport, RecordedWorldSelection, ResearchClient, RunSummary } from "./api";
+import type {
+  ComparisonReport, EvidenceSource, FixtureProfileReport, RecordedWorldSelection, ReportDocument, ResearchClient, RunSummary,
+} from "./api";
 import "./compare-workspace.css";
 import { FixtureProfileResults } from "./FixtureProfileResults";
 import { RunTimelines, type TimelineFocus } from "./RunTimelines";
@@ -35,8 +37,8 @@ interface Draft {
 type RequestState = { mode: ComparisonMode } & (
   | { client: ResearchClient; status: "loading" }
   | { client: ResearchClient; status: "error"; message: string }
-  | { client: ResearchClient; status: "strict-ready"; report: ComparisonReport }
-  | { client: ResearchClient; status: "profiles-ready"; report: FixtureProfileReport }
+  | { client: ResearchClient; status: "strict-ready"; document: ReportDocument<ComparisonReport> }
+  | { client: ResearchClient; status: "profiles-ready"; document: ReportDocument<FixtureProfileReport> }
 );
 
 interface ProfileInventory {
@@ -404,10 +406,29 @@ function findingTimeline(finding: Finding): TimelineFocus | null {
   } : null;
 }
 
-function ComparisonResults({ client, report, onEvidence }: {
+function downloadReport(result: ReportDocument<unknown>, kind: "comparison" | "fixture-profiles") {
+  const url = URL.createObjectURL(result.file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `chameleon-${kind}.${result.sha256}.json`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function matchesCohort(runs: readonly Pick<ResultRun, "experiment_id" | "manifest_sha256">[], selected: readonly string[]) {
+  const expected = [...selected].sort();
+  return runs.length === expected.length && runs.every((run, index) => (
+    run.experiment_id === expected[index] && typeof run.manifest_sha256 === "string" && /^[0-9a-f]{64}$/.test(run.manifest_sha256)
+  ));
+}
+
+function ComparisonResults({ client, report, onEvidence, onExport }: {
   client: ResearchClient;
   report: ComparisonReport;
   onEvidence: EvidenceHandler;
+  onExport: () => void;
 }) {
   const [classification, setClassification] = useState("all");
   const [findingIndex, setFindingIndex] = useState<number | null>(null);
@@ -443,13 +464,16 @@ function ComparisonResults({ client, report, onEvidence }: {
       <section className="panel">
         <div className="section-head">
           <h3>Findings</h3>
-          <label className="field compare-filter">
-            <span>Classification</span>
-            <select value={classification} onChange={(event) => setClassification(event.target.value)}>
-              <option value="all">All findings</option>
-              {Object.entries(FINDING_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select>
-          </label>
+          <div className="toolbar">
+            <label className="field compare-filter">
+              <span>Classification</span>
+              <select value={classification} onChange={(event) => setClassification(event.target.value)}>
+                <option value="all">All findings</option>
+                {Object.entries(FINDING_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </label>
+            <button className="button" type="button" onClick={onExport}>Export report JSON</button>
+          </div>
         </div>
         <p className="subtle compare-section-note">
           {ROLES.map((role) => (
@@ -612,8 +636,12 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
     setRequestState({ client, mode, status: "loading" });
     try {
       const settled: RequestState = profiles
-        ? { client, mode, status: "profiles-ready", report: await client.fixtureProfiles(baseline, candidate, controller.signal) }
-        : { client, mode, status: "strict-ready", report: await client.compare(baseline, candidate, controller.signal) };
+        ? { client, mode, status: "profiles-ready", document: await client.fixtureProfiles(baseline, candidate, controller.signal) }
+        : { client, mode, status: "strict-ready", document: await client.compare(baseline, candidate, controller.signal) };
+      const report = settled.document.report;
+      if (!matchesCohort(report.baseline.runs, baseline) || !matchesCohort(report.candidate.runs, candidate)) {
+        throw new Error("The comparison report does not match the selected cohorts.");
+      }
       if (!controller.signal.aborted) setRequestState(settled);
     } catch (error) {
       if (!controller.signal.aborted) setRequestState({
@@ -663,8 +691,10 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
           </form>
         ) : <p className="empty">No sealed runs are available for comparison.</p>}
       </section>
-      {current?.status === "strict-ready" && <ComparisonResults client={client} report={current.report} onEvidence={onEvidence} />}
-      {current?.status === "profiles-ready" && <FixtureProfileResults client={client} report={current.report} onOpenWorld={onOpenWorld} />}
+      {current?.status === "strict-ready" && <ComparisonResults client={client} report={current.document.report}
+        onEvidence={onEvidence} onExport={() => downloadReport(current.document, "comparison")} />}
+      {current?.status === "profiles-ready" && <FixtureProfileResults client={client} report={current.document.report}
+        onOpenWorld={onOpenWorld} onExport={() => downloadReport(current.document, "fixture-profiles")} />}
     </div>
   );
 }

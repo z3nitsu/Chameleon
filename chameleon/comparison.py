@@ -347,6 +347,7 @@ def _run_summary(run: _Run) -> dict[str, object]:
     limitations = manifest.limitations[:MAX_RUN_LIMITATIONS]
     return {
         "experiment_id": run.experiment_id,
+        "manifest_sha256": manifest.sha256,
         "outcome": manifest.outcome.value,
         "exit_code": manifest.exit_code,
         "evidence_status": manifest.evidence_status.value,

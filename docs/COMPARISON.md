@@ -14,6 +14,10 @@ For network smoke v2, strict comparison reparses the retained trace before ident
 
 The comparison includes observed exit status, recorded experiment wall duration, and available resource extrema with raw references. The wall duration includes orchestration. Resource extrema describe available non-process samples. Each finding has bounded reference examples and omitted-reference counts. Each cohort may contain up to eight runs. The combined comparison budget is 20,000 events, 32 MiB of event logs, and 512 MiB of raw artifacts. The canonical report has a 2 MiB limit and reports truncation of its bounded sections. The CLI adds a small JSON success envelope. See the [evidence contract](EVIDENCE.md) for coverage and integrity semantics.
 
+Both report types include `manifest_sha256` for each run. The digest covers the compact, sorted UTF-8 serialization of its verified sealed manifest with the terminal line feed used by the evidence writer. The manifest records the hashes and sizes of the original event log and raw artifacts. Keep the verified source bundles to resolve report locators and reproduce the comparison.
+
+In the workspace, **Export report JSON** saves the exact successful response. The filename contains the SHA-256 of those bytes. The file preserves full integer precision, cohort provenance, and the report's recorded limits regardless of the displayed filter. Treat reports as private research data because they contain run metadata and observations. [Workspace and service](RESEARCH.md#browser-workspace)
+
 ## Fixture profile reports
 
 Use a fixture profile report to inspect what the same pinned `network-smoke` fixture reported across enrolled profiles, such as zero-NIC Blackout and paired Ghost. Supply sealed evidence bundles from the exact same fixture identity and source hash. Within each cohort, the runs must share one effective world, lab deployment and collector policy. The report surfaces differences in the recorded world, deployment and collection metadata between cohorts.

@@ -146,6 +146,7 @@ export interface FixtureReceipt {
 
 export interface FixtureProfileRun {
   experiment_id: string;
+  manifest_sha256: string;
   outcome: string;
   cleanup: string;
   evidence_status: string;
@@ -183,6 +184,7 @@ interface MatchedWindow {
 
 interface ComparisonRun {
   experiment_id: string;
+  manifest_sha256: string;
   outcome: string;
   exit_code: number | null;
   evidence_status: string;
@@ -270,6 +272,14 @@ export interface EventFilters {
   limit?: number;
 }
 
+export interface ReportDocument<T> {
+  readonly report: T;
+  readonly file: Blob;
+  readonly sha256: string;
+}
+
+const MAX_REPORT_BYTES = 2 * 1024 * 1024;
+
 export class ResearchError extends Error {
   constructor(readonly code: string, message: string) {
     super(message);
@@ -289,6 +299,35 @@ function decode(text: string): unknown {
   });
 }
 
+function responseError(response: Response, data: unknown): ResearchError {
+  const detail = (data as { error?: { code?: string; message?: string } } | null)?.error;
+  return new ResearchError(detail?.code ?? 'response', detail?.message ?? `Request failed (${response.status}).`);
+}
+
+async function readReportBytes(response: Response, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+  if (response.body === null) throw new ResearchError('response', 'The comparison report response was empty.');
+  const reader = response.body.getReader();
+  const bytes = new Uint8Array(MAX_REPORT_BYTES);
+  let length = 0;
+  try {
+    for (;;) {
+      signal?.throwIfAborted();
+      const chunk = await reader.read();
+      if (chunk.done) return bytes.subarray(0, length);
+      if (chunk.value.byteLength > bytes.byteLength - length) {
+        throw new ResearchError('limit_exceeded', 'The comparison report exceeds the response size limit.');
+      }
+      bytes.set(chunk.value, length);
+      length += chunk.value.byteLength;
+    }
+  } catch (error) {
+    void reader.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 function query(values: Record<string, string | number | undefined>): string {
   const result = new URLSearchParams();
   for (const [key, value] of Object.entries(values)) {
@@ -300,8 +339,8 @@ function query(values: Record<string, string | number | undefined>): string {
 export class ResearchClient {
   constructor(private readonly token: string) {}
 
-  private async request<T>(path: string, signal?: AbortSignal, body?: unknown): Promise<T> {
-    const response = await fetch(`/api/v1${path}`, {
+  private send(path: string, signal?: AbortSignal, body?: unknown): Promise<Response> {
+    return fetch(`/api/v1${path}`, {
       method: body === undefined ? 'GET' : 'POST',
       headers: body === undefined
         ? { Authorization: `Bearer ${this.token}` }
@@ -313,12 +352,31 @@ export class ResearchClient {
       referrerPolicy: 'no-referrer',
       signal,
     });
+  }
+
+  private async request<T>(path: string, signal?: AbortSignal, body?: unknown): Promise<T> {
+    const response = await this.send(path, signal, body);
     const data = decode(await response.text());
-    if (!response.ok) {
-      const detail = (data as { error?: { code?: string; message?: string } } | null)?.error;
-      throw new ResearchError(detail?.code ?? 'response', detail?.message ?? `Request failed (${response.status}).`);
-    }
+    if (!response.ok) throw responseError(response, data);
     return data as T;
+  }
+
+  private async requestReport<T>(path: string, signal: AbortSignal | undefined, body: unknown): Promise<ReportDocument<T>> {
+    const response = await this.send(path, signal, body);
+    if (!response.ok) throw responseError(response, decode(await response.text()));
+    const bytes = await readReportBytes(response, signal);
+    signal?.throwIfAborted();
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    const report = decode(text) as T;
+    const subtle = globalThis.crypto?.subtle;
+    if (subtle === undefined) throw new ResearchError('response', 'This browser cannot hash the comparison report bytes.');
+    const digest = new Uint8Array(await subtle.digest('SHA-256', bytes));
+    signal?.throwIfAborted();
+    return {
+      report,
+      file: new Blob([bytes], { type: 'application/json' }),
+      sha256: Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join(''),
+    };
   }
 
   listRuns(afterRunId?: string, signal?: AbortSignal, source?: EvidenceSource): Promise<RunPage> {
@@ -345,12 +403,12 @@ export class ResearchClient {
     return this.request(`/runs/${encodeURIComponent(runId)}/fixture-receipts/${kind}/raw${query({ source })}`, signal);
   }
 
-  compare(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ComparisonReport> {
-    return this.request('/compare', signal, { baseline, candidate });
+  compare(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ReportDocument<ComparisonReport>> {
+    return this.requestReport('/compare', signal, { baseline, candidate });
   }
 
-  fixtureProfiles(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<FixtureProfileReport> {
-    return this.request('/fixture-profiles', signal, { baseline, candidate });
+  fixtureProfiles(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ReportDocument<FixtureProfileReport>> {
+    return this.requestReport('/fixture-profiles', signal, { baseline, candidate });
   }
 
   prepareReplay(runId: string, signal?: AbortSignal): Promise<ReplayPlan> {
