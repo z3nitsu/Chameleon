@@ -366,7 +366,13 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
     def stop(self, budget: Budget) -> None:
         self._prepared = None
         self._journal.require_settled()
-        reason, name, active = self._status(budget)
+        try:
+            reason, name, active = self._status(budget)
+        except PreflightError:
+            # The state and domain-info calls can straddle a natural shutdown.
+            reason, name, active = self._status(budget)
+            if active is not None:
+                raise
         inactive = self._inactive(budget)
         if active is None and sha256(inactive).hexdigest() == self.lab.binding.domain_xml_sha256:
             self.verify_idle(budget)
@@ -377,23 +383,32 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
         if active is None:
             self._verify_stopped_probe(budget, identity)
             return
-        self._check_owned_profile(budget, identity, inactive, active=active)
         if not self._journal.acknowledged(budget.run_id, Mutation.START_PAUSED):
             raise RecoveryRequired("The active domain has no acknowledged same-run startup")
         if identity.process is None and (
             reason != b"paused (user)" or self._journal.acknowledged(budget.run_id, Mutation.RESUME)
         ):
             raise RecoveryRequired("An unpinned probe process may be stopped only while initially paused")
-        runtime = self._active_runtime(name, active, budget)
-        process = _generation(runtime)
-        if identity.process is not None and process != identity.process:
-            raise RecoveryRequired("The active QEMU generation differs from the enrolled run")
-        final, last_name, last_active = self._status(budget)
+        try:
+            self._check_owned_profile(budget, identity, inactive, active=active)
+            runtime = self._active_runtime(name, active, budget)
+            process = _generation(runtime)
+            if identity.process is not None and process != identity.process:
+                raise RecoveryRequired("The active QEMU generation differs from the enrolled run")
+            final, last_name, last_active = self._status(budget)
+            if last_active is not None and (
+                (final, last_name, last_active) != (reason, name, active)
+                or self._active_runtime(name, active, budget) != runtime
+            ):
+                raise RecoveryRequired("The probe domain changed during stop verification")
+        except PreflightError:
+            # Natural shutdown can remove the active XML or QEMU during a read.
+            _, _, last_active = self._status(budget)
+            if last_active is not None:
+                raise
         if last_active is None:
             self._verify_stopped_probe(budget, identity)
             return
-        if (final, last_name, last_active) != (reason, name, active) or self._active_runtime(name, active, budget) != runtime:
-            raise RecoveryRequired("The probe domain changed during stop verification")
         if identity.process is None:
             self._journal.pin_process(budget.run_id, process)
         self._change(Mutation.STOP, budget, lambda: self._runner(
@@ -454,6 +469,42 @@ class SmokeLibvirtControl(_DirectBootLibvirtControl[SmokeLab, SmokeEnrollment, P
         define: Callable[[bytes, Budget], bytes] = _define_xml,
     ) -> None:
         super().__init__(lab, journal, deployment_sha256=lab.sha256, runner=runner, define=define)
+        self._console_admission: PausedSmokeFacts | None = None
+
+    def restore(self, budget: Budget) -> None:
+        self._console_admission = None
+        super().restore(budget)
+
+    def resume(self, budget: Budget, facts: PausedSmokeFacts) -> None:
+        def retain_admission(current: PausedSmokeFacts, _budget: Budget) -> None:
+            self._console_admission = current
+
+        self._resume(budget, facts, authorize=retain_admission)
+
+    def capture(self, budget: Budget, *, expected_log: object | None = None) -> ConsoleCaptureResult | None:
+        """Read guest output while the same controller still holds its admission facts."""
+        self._journal.require_settled()
+        facts = self._console_admission
+        if facts is None or facts.run_id != budget.run_id or not self._journal.acknowledged(budget.run_id, Mutation.RESUME):
+            return None
+        identity = self._journal.identity(budget.run_id)
+        directory = LogIdentity(facts.boot.directory_filesystem_device, facts.boot.directory_inode)
+        if (
+            identity is None or (identity.output, identity.directory, identity.process) != (
+                facts.output_identity, directory, _generation(facts.qemu),
+            ) or (expected_log is not None and expected_log != facts.log)
+        ):
+            raise ContainmentRejected("Blackout console facts differ from the admitted run")
+        self._verify_stopped_probe(budget, identity)
+        captured = super().capture(budget, expected_log=facts.log)
+        self._verify_stopped_probe(budget, identity)
+        if captured is None or captured.identity != identity.output:
+            raise ContainmentRejected("Blackout console capture differs from its enrolled inode")
+        return captured
+
+    def reset(self, budget: Budget) -> None:
+        self._console_admission = None
+        super().reset(budget)
 
     def _digest_definition(self, budget: Budget, inactive: bytes, snapshot: bytes) -> str:
         return verify_defined_smoke_xml(
