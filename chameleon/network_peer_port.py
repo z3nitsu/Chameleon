@@ -16,14 +16,14 @@ class PeerEthernetDelivery:
 
     decision: NetworkDecision
     egress: EthernetPort
-    kind: Literal["arp", "udp"]
+    kind: Literal["arp", "udp", "tcp"]
     frame: bytes
 
 
 class EthernetPeerRouter:
     """A default-deny UDP router over the immutable port inventory of one environment."""
 
-    def __init__(self, environment: NetworkEnvironmentBindings, ports: tuple[EthernetPort, ...]) -> None:
+    def __init__(self, environment: NetworkEnvironmentBindings, ports: tuple[EthernetPort, ...], *, tcp_peers: bool = False) -> None:
         if (
             type(environment) is not NetworkEnvironmentBindings or type(ports) is not tuple
             or not ports or len(ports) != len(environment.attachments)
@@ -33,6 +33,7 @@ class EthernetPeerRouter:
             raise ValueError("Peer routing requires the full Ethernet inventory of one environment")
         self._policy = NetworkPolicy((environment,))
         self._ports = {port.attachment: port for port in ports}
+        self._tcp_peers = tcp_peers
 
     def route(self, ingress: EthernetPort, frame: bytes) -> PeerEthernetDelivery | None:
         """Observe one frame on its trusted port and select at most one egress."""
@@ -46,6 +47,9 @@ class EthernetPeerRouter:
                 return None
             packet = ingress.ingress(observed.source_address, observed.target_address, protocol="udp", destination_port=0)
             decision = self._policy.decide_udp_peer_neighbor(packet)
+            if decision is None and self._tcp_peers:
+                tcp = ingress.ingress(observed.source_address, observed.target_address, protocol="tcp", destination_port=0)
+                decision = self._policy.decide_tcp_peer_neighbor(tcp)
         else:
             if observed.destination_mac != ingress.frontend_mac:
                 return None

@@ -44,6 +44,8 @@ The Ethernet qualification worker answers ARP and unshaped UDP DNS for the enrol
 
 The manifest uses `schema_version` and `files`, with each file pinned by SHA-256. Include the reviewed Python 3.14 interpreter and runtime, loader, and `usr/sbin/ip` with their shared libraries. The image embeds the canonical route sidecar and prints a receipt with the expected kernel command line and image and enrollment digests. [Route enrollment](../chameleon/guest_route_enrollment.py)
 
+Use `--tcp-peer-returns` for TCP peer route qualification. It adds on-link host routes to machines that can initiate TCP to this guest. Admission still checks the exact directed grant before forwarding a SYN, and return traffic needs matching flow state. The UDP peer workload uses its existing route scope. [TCP peer routing](adr/0006-multi-network-simulation.md#directed-tcp-peer-routing)
+
 In a separately confined guest with its approved virtio NIC, the probe checks and applies the enrolled IPv4 address and routes, emits one `CHAMELEON_SCOPED_ROUTES READY` record on its output-only serial console, and powers off. The record contains the environment digest, machine ID, route enrollment digest and destination count. Verify the stopped console with `verify_scoped_route_probe_console`. The verifier records the original byte range and the capture digest, and requires one complete readiness line matching the enrollment. A controlled connected run is required to verify packet delivery and host isolation. [Console verification](../chameleon/scoped_route_probe_console.py)
 
 ### UDP peer qualification fixture

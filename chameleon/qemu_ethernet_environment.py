@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Serve local DNS and directed peer datagrams over verified private QEMU ports."""
+"""Serve local DNS and peer traffic over verified private QEMU ports."""
 
 from _thread import LockType
 from collections.abc import Iterator
@@ -15,6 +15,7 @@ from .network_dns_port import DnsEthernetReply, DnsEthernetSession, respond_to_d
 from .network_ethernet import EthernetPort
 from .network_peer_port import EthernetPeerRouter, PeerEthernetDelivery
 from .network_policy import NetworkDecision, NetworkPolicy
+from .network_tcp_peer import TcpPeerRouter
 from .qemu_dns_environment import (
     QemuDnsPortCandidate, _FrameGroup, _open_enrolled_qemu_frame_groups, _open_enrolled_qemu_frame_ports,
 )
@@ -30,7 +31,7 @@ class EthernetDelivery:
     ingress: EthernetPort
     egress: EthernetPort
     decision: NetworkDecision
-    kind: Literal["arp", "dns", "udp"]
+    kind: Literal["arp", "dns", "udp", "tcp"]
     frame: bytes
 
 
@@ -54,14 +55,15 @@ class _QemuEthernetEnvironment:
 
     def __init__(
         self, environment: NetworkEnvironmentBindings, admitted: tuple[tuple[DnsEthernetSession, QemuStreamAttachment], ...],
-        *, service_batch: object | None = None,
+        *, service_batch: object | None = None, tcp_peers: bool = False,
     ) -> None:
         self._instance_id = environment.instance_id
         self._ports = tuple(session.port for session, _ in admitted)
         self._attachments = tuple(attachment for _, attachment in admitted)
         self._workers = {session.port: _PortWorker(session) for session, _ in admitted}
-        self._router = EthernetPeerRouter(environment, self._ports)
+        self._router = EthernetPeerRouter(environment, self._ports, tcp_peers=tcp_peers)
         self._policy = NetworkPolicy((environment,))
+        self._tcp = TcpPeerRouter(self._policy, self._ports) if tcp_peers else None
         self._revoked = Event()
         self._lifecycle = Lock()
         self._service_reserved = False
@@ -120,6 +122,11 @@ class _QemuEthernetEnvironment:
     def _observe_service_frame(self, ingress: EthernetPort, *, deadline: float) -> EthernetExchange | None:
         return self._observe_frame(ingress, deadline=deadline, service=True)
 
+    def _write_frame(self, egress: EthernetPort, frame: bytes, deadline: float) -> None:
+        if self._revoked.is_set():
+            raise QemuFrameStreamError("The Ethernet environment is closed")
+        self._workers[egress].session.stream.write_frame(frame, deadline=deadline)
+
     def _observe_frame(self, ingress: EthernetPort, *, deadline: float, service: bool) -> EthernetExchange | None:
         with self._lifecycle:
             if self._revoked.is_set():
@@ -138,6 +145,13 @@ class _QemuEthernetEnvironment:
             if frame is None:
                 return None
             peer = self._router.route(ingress, frame)
+            if peer is None and self._tcp is not None:
+                forwarded = self._tcp.forward(
+                    ingress, frame, deadline=deadline, write=self._write_frame,
+                )
+                if forwarded is not None:
+                    delivery = EthernetDelivery(ingress, forwarded.egress, forwarded.decision, "tcp", forwarded.frame)
+                    return EthernetExchange(ingress, frame, delivery)
             reply: PeerEthernetDelivery | DnsEthernetReply | None
             if peer is not None:
                 egress, reply = peer.egress, peer
@@ -147,7 +161,7 @@ class _QemuEthernetEnvironment:
                 raise QemuFrameStreamError("The Ethernet environment is closed")
             if reply is None:
                 return EthernetExchange(ingress, frame, None)
-            self._workers[egress].session.stream.write_frame(reply.frame, deadline=deadline)
+            self._write_frame(egress, reply.frame, deadline)
             delivery = EthernetDelivery(ingress, egress, reply.decision, reply.kind, reply.frame)
             return EthernetExchange(ingress, frame, delivery)
         finally:
@@ -169,7 +183,7 @@ def open_enrolled_qemu_ethernet_environment(
         environment, ports, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
         duplex=True, scope=scope,
     ) as admitted:
-        runtime = _QemuEthernetEnvironment(environment, admitted)
+        runtime = _QemuEthernetEnvironment(environment, admitted, tcp_peers=scope != "udp-qualification-v1")
         try:
             yield runtime
         finally:
@@ -193,7 +207,7 @@ def open_enrolled_qemu_ethernet_environments(
     ) as admitted:
         batch = object()
         runtimes = tuple(
-            _QemuEthernetEnvironment(environment, sessions, service_batch=batch)
+            _QemuEthernetEnvironment(environment, sessions, service_batch=batch, tcp_peers=scope != "udp-qualification-v1")
             for (environment, _), sessions in zip(groups, admitted, strict=True)
         )
         try:

@@ -105,7 +105,9 @@ def decode_scoped_guest_routes(raw: bytes) -> ScopedGuestRoutes:
     return routes
 
 
-def compile_scoped_guest_routes(plan: NetworkEnvironmentPlan, machine_id: str, guest_mac: str) -> ScopedGuestRoutes:
+def compile_scoped_guest_routes(
+    plan: NetworkEnvironmentPlan, machine_id: str, guest_mac: str, *, tcp_peer_returns: bool = False,
+) -> ScopedGuestRoutes:
     """Bind approved directed peers and service frontends to one machine's routes."""
     from .network_environment import NetworkEnvironmentPlan, validate_network_environment
 
@@ -123,6 +125,8 @@ def compile_scoped_guest_routes(plan: NetworkEnvironmentPlan, machine_id: str, g
         raise GuestRouteEnrollmentError("Guest route compilation requires the canonical environment plan")
     if type(machine_id) is not str or _MACHINE_ID.fullmatch(machine_id) is None:
         raise GuestRouteEnrollmentError("Guest route compilation requires a bounded machine ID")
+    if type(tcp_peer_returns) is not bool:
+        raise GuestRouteEnrollmentError("TCP peer return routing requires a boolean selection")
 
     machines = {machine["id"]: machine for machine in cast(list[dict[str, object]], settings["machines"])}
     machine = machines.get(machine_id)
@@ -131,6 +135,11 @@ def compile_scoped_guest_routes(plan: NetworkEnvironmentPlan, machine_id: str, g
     destinations = {
         cast(str, machines[rule.destination]["address"]) for rule in canonical.rules if rule.source == machine_id
     }
+    if tcp_peer_returns:
+        destinations.update(
+            cast(str, machines[rule.source]["address"])
+            for rule in canonical.rules if rule.protocol == "tcp" and rule.destination == machine_id
+        )
     services = cast(list[dict[str, object]], settings["services"])
     selected = machine["dns"], machine["http"]
     destinations.update(

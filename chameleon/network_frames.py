@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Bounded untagged Ethernet framing for an isolated ARP and IPv4 UDP adapter."""
+"""Bounded untagged Ethernet framing for isolated ARP and IPv4 transport."""
 
 from __future__ import annotations
 
@@ -8,6 +8,14 @@ from ipaddress import IPv4Address
 from struct import Struct, iter_unpack
 
 MAX_ETHERNET_FRAME_BYTES = 1514
+TCP_FIN = 0x01
+TCP_SYN = 0x02
+TCP_RST = 0x04
+TCP_PSH = 0x08
+TCP_ACK = 0x10
+TCP_URG = 0x20
+TCP_ECE = 0x40
+TCP_CWR = 0x80
 
 _MIN_ETHERNET_FRAME_BYTES = 60  # Excludes the FCS.
 _ETHERNET = Struct("!6s6sH")
@@ -15,11 +23,15 @@ ETHERNET_HEADER_BYTES = _ETHERNET.size
 _ARP = Struct("!HHBBH6s4s6s4s")
 _IPV4 = Struct("!BBHHHBBH4s4s")
 _UDP = Struct("!HHHH")
-_UDP_PSEUDO = Struct("!4s4sBBH")
+_TCP = Struct("!HHIIBBHHH")
+_IPV4_PSEUDO = Struct("!4s4sBBH")
+_IPV4_PAYLOAD_OFFSET = _ETHERNET.size + _IPV4.size
 _IPV4_TYPE = 0x0800
 _IPV4_DONT_FRAGMENT = 0x4000
 _ARP_TYPE = 0x0806
 _UDP_PROTOCOL = 17
+_TCP_PROTOCOL = 6
+_TCP_FIXED_OPTION_LENGTHS = {2: 4, 3: 3, 4: 2, 8: 10}  # MSS, Window Scale, SACK Permitted, Timestamps.
 _ZERO_MAC = b"\0" * 6
 _BROADCAST_MAC = b"\xff" * 6
 _MAX_UDP_BODY_BYTES = MAX_ETHERNET_FRAME_BYTES - _ETHERNET.size - _IPV4.size - _UDP.size
@@ -42,6 +54,20 @@ class UdpFrame:
     destination_address: str
     source_port: int
     destination_port: int
+    payload: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class TcpFrame:
+    source_mac: bytes
+    destination_mac: bytes
+    source_address: str
+    destination_address: str
+    source_port: int
+    destination_port: int
+    sequence: int
+    acknowledgment: int
+    flags: int
     payload: bytes
 
 
@@ -78,33 +104,42 @@ def _decode_arp(frame: bytes, source_mac: bytes, destination_mac: bytes) -> ArpR
     return ArpRequest(source_mac, destination_mac, str(IPv4Address(source)), str(IPv4Address(target)), target_mac)
 
 
-def _decode_udp(frame: bytes, source_mac: bytes, destination_mac: bytes) -> UdpFrame | None:
+def _ipv4_transport(frame: bytes, protocol: int, header_bytes: int) -> tuple[bytes, bytes, int] | None:
     start = _ETHERNET.size
-    udp_start = start + _IPV4.size
-    if len(frame) < udp_start + _UDP.size or not valid_unicast_mac(destination_mac):
+    if len(frame) < _IPV4_PAYLOAD_OFFSET + header_bytes:
         return None
-    version, _, total, _, fragment, ttl, protocol, _, source, target = _IPV4.unpack_from(frame, start)
+    version, _, total, _, fragment, ttl, observed_protocol, _, source, target = _IPV4.unpack_from(frame, start)
     end = start + total
     if (
-        version != 0x45 or fragment & ~_IPV4_DONT_FRAGMENT or ttl == 0 or protocol != _UDP_PROTOCOL
-        or total < _IPV4.size + _UDP.size or not _zero_padding(frame, end)
-        or _checksum(frame[start:udp_start]) != 0
+        version != 0x45 or fragment & ~_IPV4_DONT_FRAGMENT or ttl == 0 or observed_protocol != protocol
+        or total < _IPV4.size + header_bytes or not _zero_padding(frame, end)
+        or _checksum(frame[start:_IPV4_PAYLOAD_OFFSET]) != 0
     ):
         return None
-    source_port, destination_port, length, check = _UDP.unpack_from(frame, udp_start)
-    if source_port == 0 or destination_port == 0 or length != total - _IPV4.size or check == 0:
+    return source, target, end
+
+
+def _decode_udp(frame: bytes, source_mac: bytes, destination_mac: bytes) -> UdpFrame | None:
+    if not valid_unicast_mac(destination_mac):
         return None
-    pseudo = _UDP_PSEUDO.pack(source, target, 0, _UDP_PROTOCOL, length)
-    if _checksum(pseudo + frame[udp_start:end]) != 0:
+    transport = _ipv4_transport(frame, _UDP_PROTOCOL, _UDP.size)
+    if transport is None:
+        return None
+    source, target, end = transport
+    source_port, destination_port, length, check = _UDP.unpack_from(frame, _IPV4_PAYLOAD_OFFSET)
+    if source_port == 0 or destination_port == 0 or length != end - _IPV4_PAYLOAD_OFFSET or check == 0:
+        return None
+    pseudo = _IPV4_PSEUDO.pack(source, target, 0, _UDP_PROTOCOL, length)
+    if _checksum(pseudo + frame[_IPV4_PAYLOAD_OFFSET:end]) != 0:
         return None
     return UdpFrame(
         source_mac, destination_mac, str(IPv4Address(source)), str(IPv4Address(target)),
-        source_port, destination_port, frame[udp_start + _UDP.size:end],
+        source_port, destination_port, frame[_IPV4_PAYLOAD_OFFSET + _UDP.size:end],
     )
 
 
 def decode_network_frame(frame: bytes) -> ArpRequest | UdpFrame | None:
-    """Parse only the reviewed Ethernet frame shapes, without inferring attachment identity."""
+    """Parse the reviewed ARP and UDP frames without inferring attachment identity."""
     if type(frame) is not bytes or not _ETHERNET.size <= len(frame) <= MAX_ETHERNET_FRAME_BYTES:
         return None
     destination, source, protocol = _ETHERNET.unpack_from(frame)
@@ -117,16 +152,64 @@ def decode_network_frame(frame: bytes) -> ArpRequest | UdpFrame | None:
     return None
 
 
-def route_udp_frame(frame: bytes, *, router_mac: bytes, guest_mac: bytes) -> bytes | None:
-    """Rewrite one reviewed UDP frame for a caller-authorized IPv4 next hop."""
+def _valid_tcp_options(options: bytes) -> bool:
+    offset = 0
+    while offset < len(options):
+        kind = options[offset]
+        if kind == 0:
+            return not any(options[offset + 1:])
+        if kind == 1:
+            offset += 1
+            continue
+        if offset + 1 >= len(options):
+            return False
+        length = options[offset + 1]
+        fixed = _TCP_FIXED_OPTION_LENGTHS.get(kind)
+        if length < 2 or offset + length > len(options) or (fixed is not None and length != fixed):
+            return False
+        if kind == 5 and (length < 10 or (length - 2) % 8):  # SACK carries one or more sequence ranges.
+            return False
+        offset += length
+    return True
+
+
+def decode_tcp_frame(frame: bytes) -> TcpFrame | None:
+    """Parse one bounded TCP segment with an exact IPv4 checksum context."""
+    if type(frame) is not bytes or not _IPV4_PAYLOAD_OFFSET + _TCP.size <= len(frame) <= MAX_ETHERNET_FRAME_BYTES:
+        return None
+    destination_mac, source_mac, ethertype = _ETHERNET.unpack_from(frame)
+    if ethertype != _IPV4_TYPE or not valid_unicast_mac(source_mac) or not valid_unicast_mac(destination_mac):
+        return None
+    transport = _ipv4_transport(frame, _TCP_PROTOCOL, _TCP.size)
+    if transport is None:
+        return None
+    source, target, end = transport
+    start = _IPV4_PAYLOAD_OFFSET
+    source_port, destination_port, sequence, acknowledgment, offset_and_reserved, flags, _, _, _ = _TCP.unpack_from(
+        frame, start,
+    )
+    header_bytes = (offset_and_reserved >> 4) * 4
+    payload_start = start + header_bytes
+    if (
+        source_port == 0 or destination_port == 0 or offset_and_reserved & 0x0F
+        or header_bytes < _TCP.size or payload_start > end
+        or not _valid_tcp_options(frame[start + _TCP.size:payload_start])
+    ):
+        return None
+    pseudo = _IPV4_PSEUDO.pack(source, target, 0, _TCP_PROTOCOL, end - start)
+    if _checksum(pseudo + frame[start:end]) != 0:
+        return None
+    return TcpFrame(
+        source_mac, destination_mac, str(IPv4Address(source)), str(IPv4Address(target)),
+        source_port, destination_port, sequence, acknowledgment, flags, frame[payload_start:end],
+    )
+
+
+def _route_ipv4_frame(frame: bytes, router_mac: bytes, guest_mac: bytes) -> bytes | None:
     if not valid_unicast_mac(router_mac) or not valid_unicast_mac(guest_mac) or router_mac == guest_mac:
         return None
-    if not isinstance(decode_network_frame(frame), UdpFrame):
-        return None
-
     ip_start = _ETHERNET.size
-    udp_start = ip_start + _IPV4.size
-    ip = bytearray(frame[ip_start:udp_start])
+    ip = bytearray(frame[ip_start:_IPV4_PAYLOAD_OFFSET])
     if ip[8] <= 1:
         return None
     ip_end = ip_start + int.from_bytes(ip[2:4], "big")
@@ -134,7 +217,21 @@ def route_udp_frame(frame: bytes, *, router_mac: bytes, guest_mac: bytes) -> byt
     ip[10:12] = b"\0\0"
     ip[10:12] = _checksum(bytes(ip)).to_bytes(2, "big")
     ethernet = _ETHERNET.pack(guest_mac, router_mac, _IPV4_TYPE)
-    return (ethernet + bytes(ip) + frame[udp_start:ip_end]).ljust(_MIN_ETHERNET_FRAME_BYTES, b"\0")
+    return (ethernet + bytes(ip) + frame[_IPV4_PAYLOAD_OFFSET:ip_end]).ljust(_MIN_ETHERNET_FRAME_BYTES, b"\0")
+
+
+def route_udp_frame(frame: bytes, *, router_mac: bytes, guest_mac: bytes) -> bytes | None:
+    """Rewrite one reviewed UDP frame for a caller-authorized IPv4 next hop."""
+    if not isinstance(decode_network_frame(frame), UdpFrame):
+        return None
+    return _route_ipv4_frame(frame, router_mac, guest_mac)
+
+
+def route_tcp_frame(frame: bytes, *, router_mac: bytes, guest_mac: bytes) -> bytes | None:
+    """Rewrite IPv4 and Ethernet next-hop fields while preserving the TCP segment."""
+    if decode_tcp_frame(frame) is None:
+        return None
+    return _route_ipv4_frame(frame, router_mac, guest_mac)
 
 
 def _packed_ipv4(address: str) -> bytes:
@@ -180,7 +277,7 @@ def encode_udp_reply(request: UdpFrame, payload: bytes, *, frontend_mac: bytes) 
     peer = _packed_ipv4(request.source_address)
     udp_bytes = _UDP.size + len(payload)
     udp = _UDP.pack(request.destination_port, request.source_port, udp_bytes, 0) + payload
-    pseudo = _UDP_PSEUDO.pack(frontend, peer, 0, _UDP_PROTOCOL, udp_bytes)
+    pseudo = _IPV4_PSEUDO.pack(frontend, peer, 0, _UDP_PROTOCOL, udp_bytes)
     udp_checksum = _checksum(pseudo + udp) or 0xFFFF
     udp = udp[:6] + udp_checksum.to_bytes(2, "big") + udp[_UDP.size:]
     ip = _IPV4.pack(0x45, 0, _IPV4.size + udp_bytes, 0, _IPV4_DONT_FRAGMENT, 64, _UDP_PROTOCOL, 0, frontend, peer)

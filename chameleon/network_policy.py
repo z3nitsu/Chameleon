@@ -84,6 +84,7 @@ class _InstancePolicy:
     machines: dict[str, _MachinePolicy]
     destinations: dict[str, NetworkAttachment]
     udp_neighbors: frozenset[tuple[str, str]]
+    tcp_neighbors: frozenset[tuple[str, str]]
 
 
 def _instance(environment: NetworkEnvironmentBindings) -> _InstancePolicy:
@@ -126,7 +127,11 @@ def _instance(environment: NetworkEnvironmentBindings) -> _InstancePolicy:
             dns = DnsService(dns_id, frontend, response, address if response == "address" else None)
         policies[machine_id] = _MachinePolicy(world.sha256, shaping, dns, http)
     udp_neighbors = frozenset((rule.source, rule.destination) for rule in environment.plan.rules if rule.protocol == "udp")
-    return _InstancePolicy(environment.plan, environment.plan.sha256, policies, destinations, udp_neighbors)
+    tcp_neighbors = frozenset(
+        pair for rule in environment.plan.rules if rule.protocol == "tcp"
+        for pair in ((rule.source, rule.destination), (rule.destination, rule.source))
+    )
+    return _InstancePolicy(environment.plan, environment.plan.sha256, policies, destinations, udp_neighbors, tcp_neighbors)
 
 
 class NetworkPolicy:
@@ -165,6 +170,10 @@ class NetworkPolicy:
         except NetworkAttributionError:
             return None
         return source if source.address == ingress.source_address else None
+
+    def has_ingress_source(self, ingress: NetworkIngress) -> bool:
+        """Check source attribution before holding a stateful data-path resource."""
+        return type(ingress) is NetworkIngress and self._verified_source(ingress) is not None
 
     def decide(self, ingress: NetworkIngress) -> NetworkDecision | None:
         """Decide a local service request or a new directed machine flow within one instance."""
@@ -207,8 +216,15 @@ class NetworkPolicy:
         Port zero identifies a lookup before the UDP port is known. A later
         datagram still needs an exact port decision and adapter route checks.
         """
+        return self._peer_neighbor(ingress, "udp")
+
+    def decide_tcp_peer_neighbor(self, ingress: NetworkIngress) -> NetworkDecision | None:
+        """Resolve a TCP peer's next hop for setup or an authorized flow's return path."""
+        return self._peer_neighbor(ingress, "tcp")
+
+    def _peer_neighbor(self, ingress: NetworkIngress, protocol: str) -> NetworkDecision | None:
         if (
-            type(ingress) is not NetworkIngress or type(ingress.protocol) is not str or ingress.protocol != "udp"
+            type(ingress) is not NetworkIngress or type(ingress.protocol) is not str or ingress.protocol != protocol
             or type(ingress.destination_port) is not int or ingress.destination_port != 0
         ):
             return None
@@ -217,10 +233,36 @@ class NetworkPolicy:
             return None
         instance = self._instances[source.instance_id]
         destination = instance.destinations.get(ingress.destination_address)
-        if destination is None or (source.machine_id, destination.machine_id) not in instance.udp_neighbors:
+        neighbors = instance.udp_neighbors if protocol == "udp" else instance.tcp_neighbors
+        if destination is None or (source.machine_id, destination.machine_id) not in neighbors:
             return None
         policy = instance.machines[source.machine_id]
         return NetworkDecision(
             source=source, destination=destination, service=None, environment_sha256=instance.environment_sha256,
             world_sha256=policy.world_sha256, shaping=policy.shaping,
+        )
+
+    def decide_tcp_peer_reply(self, ingress: NetworkIngress, initiated: NetworkIngress) -> NetworkDecision | None:
+        """Recheck the reverse attachments for a flow proved by the TCP adapter."""
+        if (
+            type(initiated) is not NetworkIngress or initiated.protocol != "tcp"
+            or type(ingress) is not NetworkIngress or ingress.protocol != "tcp"
+            or type(ingress.destination_port) is not int or not 1 <= ingress.destination_port <= 65535
+            or (ingress.instance_id, ingress.source_address, ingress.destination_address) != (
+                initiated.instance_id, initiated.destination_address, initiated.source_address,
+            )
+        ):
+            return None
+        grant = self.decide(initiated)
+        source = self._verified_source(ingress)
+        if (
+            grant is None or grant.destination is None or source is None
+            or (source.machine_id, source.network_id) != (grant.destination.machine_id, grant.destination.network_id)
+        ):
+            return None
+        instance = self._instances[source.instance_id]
+        policy = instance.machines[source.machine_id]
+        return NetworkDecision(
+            source=source, destination=instance.destinations[initiated.source_address], service=None,
+            environment_sha256=instance.environment_sha256, world_sha256=policy.world_sha256, shaping=policy.shaping,
         )

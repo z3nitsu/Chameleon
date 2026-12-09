@@ -71,6 +71,19 @@ class GuestRouteEnrollmentTests(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(GuestRouteEnrollmentError):
                 decode_scoped_guest_routes(payload)
 
+    def test_incoming_tcp_grants_add_only_the_selected_peer_return_routes(self):
+        settings = scoped_environment().settings()
+        settings["allow"].append(grant(MACHINE, PEER, "tcp", 8443))
+        settings["allow"].append(grant("inspector", PEER, "udp", 8443))
+        plan = validate_network_environment(settings)
+        original = compile_scoped_guest_routes(plan, PEER, PEER_MAC)
+        selected = compile_scoped_guest_routes(plan, PEER, PEER_MAC, tcp_peer_returns=True)
+        self.assertEqual(set(selected.destinations) - set(original.destinations), {"10.60.1.10"})
+        self.assertEqual(set(original.destinations) - set(selected.destinations), set())
+        self.assertNotEqual(selected.sha256, original.sha256)
+        self.assertEqual(selected.environment_sha256, original.environment_sha256)
+        self.assertEqual(decode_scoped_guest_routes(selected.canonical_json), selected)
+
 
 class ScopedRouteProbeBuildTests(unittest.TestCase):
     def setUp(self):
@@ -143,6 +156,19 @@ class ScopedRouteProbeBuildTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(builder.ScopedRouteProbeBuildError):
                 self.build(**options)
         self.assertFalse(self.output.exists())
+
+    def test_image_pins_tcp_return_routes_and_rejects_the_udp_probe_combination(self):
+        settings = udp_environment().settings()
+        settings["allow"].append(grant("inspector", MACHINE, "tcp", 8443))
+        plan = validate_network_environment(settings)
+        with self.assertRaisesRegex(builder.ScopedRouteProbeBuildError, "original route scope"):
+            self.build(environment=plan, tcp_peer_returns=True, udp_role="sender", peer_machine_id=PEER, peer_mac=PEER_MAC)
+        self.assertFalse(self.output.exists())
+        receipt = self.build(environment=plan, tcp_peer_returns=True)
+        raw = archive_entries(gzip.decompress(self.output.read_bytes()))[SIDECAR][1]
+        routes = decode_scoped_guest_routes(raw)
+        self.assertIn("192.0.2.10", routes.destinations)
+        self.assertEqual(receipt.routes_sha256, routes.sha256)
 
     def test_probe_refuses_a_missing_ip_program_without_writing_an_image(self):
         self.files.pop(IP)

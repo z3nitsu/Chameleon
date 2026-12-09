@@ -73,12 +73,15 @@ def build_scoped_route_probe(
     busybox: Path, busybox_sha256: str, runtime_root: Path, runtime_manifest: Path, runtime_manifest_sha256: str,
     output: Path, *, environment: NetworkEnvironmentPlan, machine_id: str, guest_mac: str,
     udp_role: str | None = None, peer_machine_id: str | None = None, peer_mac: str | None = None,
+    tcp_peer_returns: bool = False,
 ) -> ScopedRouteProbeReceipt:
     """Compile one machine's route enrollment and write a new initramfs."""
     try:
-        routes = compile_scoped_guest_routes(environment, machine_id, guest_mac)
+        routes = compile_scoped_guest_routes(environment, machine_id, guest_mac, tcp_peer_returns=tcp_peer_returns)
         udp_probe = _udp_enrollment(environment, machine_id, guest_mac, udp_role, peer_machine_id, peer_mac)
         if udp_probe is not None:
+            if tcp_peer_returns:
+                raise ScopedRouteProbeBuildError("The UDP peer probe requires its original route scope")
             require_probe_routes(udp_probe, routes)
         runtime._check_digest(busybox_sha256, "BusyBox")
         runtime._check_digest(runtime_manifest_sha256, "Scoped route runtime manifest")
@@ -142,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--environment", required=True, type=Path)
     parser.add_argument("--machine-id", required=True)
     parser.add_argument("--guest-mac", required=True)
+    parser.add_argument("--tcp-peer-returns", action="store_true", help="Include host routes to authorized TCP initiators")
     parser.add_argument("--udp-role", choices=("sender", "receiver"))
     parser.add_argument("--peer-machine-id")
     parser.add_argument("--peer-mac")

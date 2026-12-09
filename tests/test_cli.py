@@ -73,9 +73,14 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn(("application-server", "seeded-loss"), scopes)
         self.assertIn(("workstation-b", "dns-tcp"), scopes)
         self.assertIn(("workstation-b", "http-tcp"), scopes)
-        self.assertEqual([(item["peer_id"], item["destination_port"]) for item in report["missing"]
-                          if item["capability"] == "peer-tcp"], [("application-server", 8443)])
+        self.assertNotIn(("workstation-a", "peer-tcp"), scopes)
         self.assertFalse(any(machine == "offline-control" or capability == "dns-udp" for machine, capability in scopes))
+        dns_only = io.StringIO()
+        with contextlib.redirect_stdout(dns_only):
+            self.assertEqual(main(["network", "check-adapter", str(EXAMPLES / "enterprise-network.v1.json"),
+                                   "--adapter", "qemu-dns"]), 1)
+        self.assertEqual([(item["peer_id"], item["destination_port"]) for item in json.loads(dns_only.getvalue())["missing"]
+                          if item["capability"] == "peer-tcp"], [("application-server", 8443)])
 
     def test_socket_diagnostic_readiness_checks_the_pinned_namespace(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
