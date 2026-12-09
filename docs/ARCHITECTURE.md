@@ -59,6 +59,8 @@ Cleanup stops and resets both owned domains and verifies their idle baselines an
 
 ## Worlds and fixtures
 
+Network environments compose world profiles with independent segments, shared offline service frontends and directed machine-to-machine policy. The topology validator and attachment attribution use logical IDs and adapter-provided identities. The Linux paired runner is the existing deployment specialization. Multi-network admission and cleanup are specified by the network adapter boundary. [Multi-network simulation](adr/0006-multi-network-simulation.md)
+
 A versioned schema validates supported keys, types, sizes, timeout ranges, and combinations. Start with strict JSON input and reject duplicate keys. Add YAML after choosing a safe parser that enforces the same duplicate-key and input limits. Hash the canonical resolved document, including defaults and schema version, and preserve the submitted document when supplied. The resolved plan must always prohibit external connectivity and require baseline restoration.
 
 | World | Planned behavior |

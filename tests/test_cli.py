@@ -39,6 +39,24 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(report["world"]["name"], "blackout")
         self.assertRegex(report["world_sha256"], r"^[0-9a-f]{64}$")
 
+    def test_network_command_revalidates_the_shareable_enterprise_plan(self) -> None:
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            result = main(["network", "validate", str(EXAMPLES / "enterprise-network.v1.json")])
+        self.assertEqual(result, 0)
+        report = json.loads(stdout.getvalue())
+        self.assertTrue(report["ok"])
+        self.assertEqual(len(report["environment"]["machines"]), 4)
+        self.assertEqual(len(report["environment"]["networks"]), 2)
+        self.assertRegex(report["environment_sha256"], r"^[0-9a-f]{64}$")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "environment.json"
+            path.write_text(json.dumps(report["environment"], indent=2), encoding="utf-8")
+            rerun = io.StringIO()
+            with contextlib.redirect_stdout(rerun):
+                self.assertEqual(main(["network", "validate", str(path)]), 0)
+            self.assertEqual(json.loads(rerun.getvalue()), report)
+
     def test_world_compile_reports_broken_profile_without_deployment(self) -> None:
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):

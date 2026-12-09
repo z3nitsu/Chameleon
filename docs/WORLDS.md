@@ -18,6 +18,18 @@ A world is a versioned JSON object. Chameleon validates input, resolves defaults
 - Connected worlds accept integer `latency_ms` from 0 to 2000 and integer `packet_loss_percent` from 0 to 100. Both default to zero. `loss_seed` is an integer from 1 to 4294967295, applies only with nonzero loss, and defaults to 1 in that case. The seed describes a request for a specific netem implementation. Wire timings and packet delivery still require measurement.
 - `experiment.restore_snapshot` must be `true`. Execution `timeout_seconds` defaults to 60 and supports integers from 1 to 300. DNS and HTTP call deadlines belong to the reviewed fixture and form part of that fixture's reproducibility contract.
 
+## Network environments
+
+An environment combines per-machine world profiles with named segments, shared simulated services, and explicit inter-machine permissions. Validate and share the example plan using the output's `environment` object and `environment_sha256`.
+
+```sh
+chameleon network validate examples/enterprise-network.v1.json
+```
+
+The [enterprise example](../examples/enterprise-network.v1.json) models staff and application segments with four machines. Two workstations share DNS and HTTP frontends while requesting different responses. One directional rule permits a workstation to reach the application server on TCP port 8443. The server has a Slow Internet profile, and the Blackout control has no network attachment.
+
+The validator checks a closed topology document with up to 32 segments, 128 machines, 64 services, and 512 directed permissions within its 64 KiB configuration limit. The declared services have one address per selected segment. The effective world for each machine keeps its own timeout, simulated replies, and shaping. Live execution of these plans requires a separately qualified network adapter. [Network adapter and isolation design](adr/0006-multi-network-simulation.md)
+
 ## Simulator export
 
 The compiler produces a JSON-ready export containing the expected services, deterministic provider files, and a structured simulator-egress netem plan when shaping is configured. The fixed address is `192.0.2.2` on the dedicated link. CoreDNS handles `fixture.test` on TCP and UDP port 53. NGINX serves the fixed response on TCP port 8080. The Broken Internet fixture can send HTTP to the simulator address directly after observing NXDOMAIN.

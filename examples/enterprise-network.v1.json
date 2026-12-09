@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "name": "enterprise-example",
+  "networks": [
+    {"id": "staff", "subnet": "10.40.10.0/24"},
+    {"id": "applications", "subnet": "10.40.20.0/24"}
+  ],
+  "machines": [
+    {
+      "id": "workstation-a",
+      "network": "staff",
+      "address": "10.40.10.10",
+      "dns": "offline-dns",
+      "http": "offline-http",
+      "world": {
+        "name": "ghost-internet",
+        "version": 1,
+        "network": {
+          "external_access": false,
+          "dns": {"mode": "simulated", "response": "address"},
+          "http": {"enabled": true, "status_code": 200}
+        },
+        "experiment": {"restore_snapshot": true}
+      }
+    },
+    {
+      "id": "workstation-b",
+      "network": "staff",
+      "address": "10.40.10.11",
+      "dns": "offline-dns",
+      "http": "offline-http",
+      "world": {
+        "name": "broken-internet",
+        "version": 1,
+        "network": {
+          "external_access": false,
+          "dns": {"mode": "simulated", "response": "nxdomain"},
+          "http": {"enabled": true, "status_code": 503}
+        },
+        "experiment": {"restore_snapshot": true}
+      }
+    },
+    {
+      "id": "application-server",
+      "network": "applications",
+      "address": "10.40.20.10",
+      "dns": "offline-dns",
+      "http": "offline-http",
+      "world": {
+        "name": "slow-internet",
+        "version": 1,
+        "network": {
+          "external_access": false,
+          "dns": {"mode": "simulated", "response": "address"},
+          "http": {"enabled": true, "status_code": 200},
+          "latency_ms": 250,
+          "packet_loss_percent": 5,
+          "loss_seed": 17
+        },
+        "experiment": {"restore_snapshot": true}
+      }
+    },
+    {
+      "id": "offline-control",
+      "network": null,
+      "address": null,
+      "dns": null,
+      "http": null,
+      "world": {
+        "name": "blackout",
+        "version": 1,
+        "network": {
+          "external_access": false,
+          "dns": {"mode": "disabled"},
+          "http": {"enabled": false}
+        },
+        "experiment": {"restore_snapshot": true}
+      }
+    }
+  ],
+  "services": [
+    {
+      "id": "offline-dns",
+      "kind": "dns",
+      "frontends": [
+        {"network": "staff", "address": "10.40.10.2"},
+        {"network": "applications", "address": "10.40.20.2"}
+      ]
+    },
+    {
+      "id": "offline-http",
+      "kind": "http",
+      "frontends": [
+        {"network": "staff", "address": "10.40.10.3"},
+        {"network": "applications", "address": "10.40.20.3"}
+      ]
+    }
+  ],
+  "allow": [
+    {"source": "workstation-a", "destination": "application-server", "protocol": "tcp", "port": 8443}
+  ]
+}

@@ -24,6 +24,11 @@ def main(argv: list[str] | None = None) -> int:
     compile_world = actions.add_parser("compile", help="Print a deterministic simulator configuration export")
     compile_world.add_argument("config", type=Path, help="Path to a versioned JSON world")
 
+    network = commands.add_parser("network", help="Validate a multi-VM simulation environment")
+    network_actions = network.add_subparsers(dest="action", required=True)
+    validate_network = network_actions.add_parser("validate", help="Print the effective topology and SHA-256")
+    validate_network.add_argument("config", type=Path, help="Path to a versioned JSON network environment")
+
     preflight = commands.add_parser("preflight", help="Inspect one dedicated Blackout VM without changing it")
     preflight.add_argument("binding", type=Path, help="Path to the operator's JSON lab binding")
     preflight_mode = preflight.add_mutually_exclusive_group()
@@ -139,6 +144,11 @@ def main(argv: list[str] | None = None) -> int:
                 output = plan.settings()
             else:
                 output = {"ok": True, "world_sha256": plan.sha256, "world": plan.settings()}
+        elif args.command == "network":
+            from .network_environment import validate_network_environment
+
+            environment = validate_network_environment(read_json_object(args.config))
+            output = {"ok": True, "environment_sha256": environment.sha256, "environment": environment.settings()}
         elif args.command == "preflight":
             output = _check_lab(args.binding, paused=args.paused, storage_policy=args.storage_policy)
         elif args.command == "paired":
