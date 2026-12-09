@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Verify the mapped main executable of the enrolled Linux QEMU process."""
+
+import os
+import platform
+import re
+import stat
+import sys
+from contextlib import ExitStack
+from dataclasses import dataclass
+from hashlib import sha256
+from math import inf
+from struct import calcsize
+
+from .boot_artifacts import _state
+from .controller import Budget
+from .host_link_identity import HostLinkIdentityError, _require_procfs
+from .virtualization import PreflightError, _QEMU_EMULATOR
+
+
+_MAX_BYTES = 128 * 1024 * 1024
+_CHUNK_BYTES = 1024 * 1024
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+class QemuExecutableError(PreflightError):
+    """The enrolled QEMU main executable could not be verified."""
+
+
+@dataclass(frozen=True, slots=True)
+class QemuExecutableFacts:
+    """Stable metadata and a digest of the sampled main executable file."""
+
+    path: str
+    sha256: str
+    device: int
+    inode: int
+    size_bytes: int
+    uid: int
+    gid: int
+    mode: int
+    modified_ns: int
+    changed_ns: int
+
+
+def _native_abi() -> bool:
+    return sys.platform == "linux" and platform.machine() == "x86_64" and calcsize("@P") == 8
+
+
+def _check_file(info: os.stat_result) -> None:
+    mode = info.st_mode
+    if (
+        not stat.S_ISREG(mode) or info.st_uid != 0 or info.st_nlink < 1
+        or not mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        or mode & (stat.S_IWGRP | stat.S_IWOTH | stat.S_ISUID | stat.S_ISGID)
+        or not 0 < info.st_size <= _MAX_BYTES
+    ):
+        raise QemuExecutableError("QEMU executable type, ownership, mode or extent differs from the reviewed profile.")
+
+
+def _hash_executable(descriptor: int, size: int, budget: Budget) -> str:
+    digest = sha256()
+    remaining = size
+    while remaining:
+        budget.check()
+        chunk = os.read(descriptor, min(remaining, _CHUNK_BYTES))
+        if not chunk:
+            raise QemuExecutableError("The mapped QEMU executable shortened during inspection.")
+        digest.update(chunk)
+        remaining -= len(chunk)
+    budget.check()
+    if os.read(descriptor, 1):
+        raise QemuExecutableError("The mapped QEMU executable grew during inspection.")
+    return digest.hexdigest()
+
+
+def _executable_facts(info: os.stat_result, digest: str) -> QemuExecutableFacts:
+    return QemuExecutableFacts(
+        path=_QEMU_EMULATOR, sha256=digest, device=info.st_dev, inode=info.st_ino,
+        size_bytes=info.st_size, uid=info.st_uid, gid=info.st_gid, mode=stat.S_IMODE(info.st_mode),
+        modified_ns=info.st_mtime_ns, changed_ns=info.st_ctime_ns,
+    )
+
+
+def _recheck_qemu_executable(process_dir: int, expected: QemuExecutableFacts, budget: Budget) -> None:
+    """Match the hashed file's identity and metadata at the end of a larger observation."""
+    budget.check()
+    try:
+        path = os.readlink("exe", dir_fd=process_dir)
+        current = os.stat("exe", dir_fd=process_dir)
+    except OSError as exc:
+        raise QemuExecutableError("The mapped QEMU executable is no longer available.") from exc
+    _check_file(current)
+    if path != expected.path or _executable_facts(current, expected.sha256) != expected:
+        raise QemuExecutableError("The mapped QEMU executable changed across the observation.")
+    budget.check()
+
+
+def inspect_qemu_executable(process_dir: int, expected_sha256: str, budget: Budget) -> QemuExecutableFacts:
+    """Hash the fixed procfs exe target under the caller's generation checks.
+
+    The caller holds the pinned process directory for the enrolled QEMU task
+    and brackets this sample with provider state and process generation checks.
+    Existing procfs and executable read permissions must suffice. The result
+    covers the main executable file at the sample and excludes loaded libraries,
+    the rest of process memory, and authorization to run the guest.
+    """
+    if not _native_abi():
+        raise QemuExecutableError("QEMU executable inspection requires native x86-64 Linux.")
+    if type(process_dir) is not int or not 0 <= process_dir < 2**31:
+        raise QemuExecutableError("QEMU executable inspection requires an anchored process directory.")
+    if type(expected_sha256) is not str or _SHA256.fullmatch(expected_sha256) is None:
+        raise QemuExecutableError("QEMU executable inspection requires a canonical SHA-256 pin.")
+    if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf:
+        raise QemuExecutableError("QEMU executable inspection requires a finite deadline.")
+    budget.check()
+
+    try:
+        _require_procfs(process_dir)
+        if not stat.S_ISDIR(os.fstat(process_dir).st_mode):
+            raise QemuExecutableError("QEMU executable inspection requires an anchored process directory.")
+        if os.readlink("exe", dir_fd=process_dir) != _QEMU_EMULATOR:
+            raise QemuExecutableError("The mapped executable does not have the enrolled QEMU path.")
+        # The final procfs magic link identifies the mapped file itself. The
+        # printed path is checked above and is never reopened as a pathname.
+        initial = os.stat("exe", dir_fd=process_dir, follow_symlinks=True)
+        _check_file(initial)
+        expected_metadata = _state(initial, exact=True)
+        budget.check()
+        with ExitStack() as stack:
+            flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY
+            descriptor = os.open("exe", flags, dir_fd=process_dir)
+            stack.callback(os.close, descriptor)
+            if os.get_inheritable(descriptor) or _state(os.fstat(descriptor), exact=True) != expected_metadata:
+                raise QemuExecutableError("The mapped QEMU executable could not be pinned when opened.")
+            digest = _hash_executable(descriptor, initial.st_size, budget)
+            if (
+                _state(os.fstat(descriptor), exact=True) != expected_metadata
+                or _state(os.stat("exe", dir_fd=process_dir, follow_symlinks=True), exact=True) != expected_metadata
+                or os.readlink("exe", dir_fd=process_dir) != _QEMU_EMULATOR
+            ):
+                raise QemuExecutableError("The mapped QEMU executable changed during inspection.")
+            if digest != expected_sha256:
+                raise QemuExecutableError("The mapped QEMU executable digest differs from its enrollment.")
+    except TimeoutError:
+        raise
+    except (OSError, HostLinkIdentityError):
+        raise QemuExecutableError("The enrolled QEMU main executable could not be read safely.") from None
+
+    budget.check()
+    return _executable_facts(initial, digest)
