@@ -8,6 +8,7 @@ from .evidence import EvidenceWriter
 from .evidence_manifest import EvidenceError
 from .events import Collector
 from .fixture_receipts import FixtureId, FixtureReceiptReport, decode_fixture_receipts
+from .http_log import HTTP_LOG_COLLECTOR, MAX_HTTP_LOG_BYTES, HttpLogResult, normalize_http_log
 from .pcap import PCAP_COLLECTOR, PcapResult, normalize_pcap
 from .smoke_capture import (
     MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BYTES, SmokeCapture, SmokeCaptureProblem, decode_smoke_capture,
@@ -90,6 +91,25 @@ def ingest_dns_pcap(
         artifact_id=artifact_id, source_sequence_start=source_sequence_start,
     )
     writer.add_artifact(artifact_id, PCAP_COLLECTOR.id, BytesIO(raw))
+    for event in report.events:
+        writer.add_event(event.to_dict())
+    return report
+
+
+def ingest_http_log(
+    writer: EvidenceWriter, raw: bytes, *, artifact_id: str, source_sequence_start: int = 1,
+) -> HttpLogResult:
+    """Retain the simulator log and append supported server-side HTTP observations."""
+    _check_collector(writer, HTTP_LOG_COLLECTOR)
+    run = writer.run_metadata
+    if run.fixture_id != FixtureId.NETWORK or run.to_dict()["world"]["network"]["http"]["enabled"] is not True:
+        raise EvidenceError("HTTP log capture requires the reviewed network fixture with simulated HTTP enabled")
+    if len(raw) > MAX_HTTP_LOG_BYTES:
+        raise EvidenceError("The simulator HTTP log exceeds its supported byte limit")
+    report = normalize_http_log(
+        raw, experiment_id=run.experiment_id, artifact_id=artifact_id, source_sequence_start=source_sequence_start,
+    )
+    writer.add_artifact(artifact_id, HTTP_LOG_COLLECTOR.id, BytesIO(raw))
     for event in report.events:
         writer.add_event(event.to_dict())
     return report

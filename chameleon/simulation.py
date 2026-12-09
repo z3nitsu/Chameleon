@@ -12,6 +12,9 @@ FIXTURE_ZONE = "fixture.test"
 DNS_PORT = 53
 HTTP_PORT = 8080
 HTTP_BODY = "Chameleon fixture\n"
+HTTP_TARGET = "/fixture"
+HTTP_LOG_FORMAT = "chameleon_http_v1"
+HTTP_LOG_SCHEMA_VERSION = 1
 
 _DNS_CONFIG_NAME = "Corefile"
 _DNS_ZONE_NAME = "fixture.test.zone"
@@ -70,6 +73,12 @@ class SimulationExport:
                 "hosts": [FIXTURE_ZONE, SIMULATOR_ADDRESS],
                 "status_code": self.http_status_code,
                 "body": HTTP_BODY,
+                "capture": {
+                    "format": HTTP_LOG_FORMAT,
+                    "schema_version": HTTP_LOG_SCHEMA_VERSION,
+                    "transport": "private-supervised-stdout",
+                    "path": "/dev/stdout",
+                },
             }
         return {
             "format_version": 1,
@@ -156,6 +165,10 @@ events {{
 
 http {{
     access_log off;
+    log_format {HTTP_LOG_FORMAT} escape=json
+        '{{"schema_version":{HTTP_LOG_SCHEMA_VERSION},"msec":"$msec","host":"$http_host",'
+        '"method":"$request_method","target":"$request_uri","server_addr":"$server_addr",'
+        '"server_port":"$server_port","status":"$status"}}';
     server_tokens off;
     default_type text/plain;
     client_max_body_size 1k;
@@ -174,6 +187,7 @@ http {{
     server {{
         listen {SIMULATOR_ADDRESS}:{HTTP_PORT};
         server_name {FIXTURE_ZONE} {SIMULATOR_ADDRESS};
+        access_log /dev/stdout {HTTP_LOG_FORMAT};
         return {status_code} "{HTTP_BODY.rstrip()}\\n";
     }}
 }}

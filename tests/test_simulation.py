@@ -59,6 +59,10 @@ class SimulationTests(unittest.TestCase):
                     "tool": "nginx", "config": "nginx.conf", "bind_address": "192.0.2.2",
                     "port": 8080, "protocols": ["tcp"], "hosts": ["fixture.test", "192.0.2.2"],
                     "status_code": 200, "body": "Chameleon fixture\n",
+                    "capture": {
+                        "format": "chameleon_http_v1", "schema_version": 1,
+                        "transport": "private-supervised-stdout", "path": "/dev/stdout",
+                    },
                 },
             },
         )
@@ -68,7 +72,17 @@ class SimulationTests(unittest.TestCase):
             ["listen 192.0.2.2:8080 default_server;", "listen 192.0.2.2:8080;"],
         )
         self.assertIn('server_name "";\n        return 421;', nginx)
-        self.assertIn('server_name fixture.test 192.0.2.2;\n        return 200 "Chameleon fixture\\n";', nginx)
+        self.assertIn(
+            'server_name fixture.test 192.0.2.2;\n'
+            '        access_log /dev/stdout chameleon_http_v1;\n'
+            '        return 200 "Chameleon fixture\\n";',
+            nginx,
+        )
+        self.assertIn("log_format chameleon_http_v1 escape=json", nginx)
+        self.assertIn('{"schema_version":1,"msec":"$msec","host":"$http_host",', nginx)
+        self.assertIn('"method":"$request_method","target":"$request_uri","server_addr":"$server_addr",', nginx)
+        self.assertIn('"server_port":"$server_port","status":"$status"}', nginx)
+        self.assertEqual(nginx.count("access_log /dev/stdout"), 1)
         for directive in ("include ", "proxy_pass ", "resolver ", "root ", "alias "):
             with self.subTest(directive=directive):
                 self.assertNotIn(directive, nginx)
