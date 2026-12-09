@@ -57,7 +57,8 @@ class UdpProbeTraceRecord:
         _require_frame(self.egress_frame)
 
 
-def _port_data(port: EthernetPort) -> dict[str, object]:
+def udp_probe_port_document(port: EthernetPort) -> dict[str, object]:
+    """Serialize one enrolled Ethernet port in the probe's wire format."""
     return {
         "instance_id": port.instance_id,
         "attachment": {key: getattr(port.attachment, key) for key in _ATTACHMENT_FIELDS},
@@ -67,8 +68,8 @@ def _port_data(port: EthernetPort) -> dict[str, object]:
 
 def _encode_line(record: UdpProbeTraceRecord) -> bytes:
     return canonical_json({
-        "version": _VERSION, "ingress": _port_data(record.ingress), "ingress_frame": record.ingress_frame.hex(),
-        "egress": _port_data(record.egress) if record.egress is not None else None,
+        "version": _VERSION, "ingress": udp_probe_port_document(record.ingress), "ingress_frame": record.ingress_frame.hex(),
+        "egress": udp_probe_port_document(record.egress) if record.egress is not None else None,
         "egress_frame": record.egress_frame.hex() if record.egress_frame is not None else None,
     })
 
@@ -91,7 +92,8 @@ def _decode_hex(value: object, minimum: int, maximum: int) -> bytes:
     return bytes.fromhex(value)
 
 
-def _decode_port(value: object) -> EthernetPort:
+def decode_udp_probe_port(value: object) -> EthernetPort:
+    """Decode one exact Ethernet port document without trusting frame fields."""
     if type(value) is not dict or value.keys() != _PORT_FIELDS:
         raise UdpPeerProbeTraceError("Unknown UDP probe trace port fields")
     attachment = value["attachment"]
@@ -114,8 +116,8 @@ def _decode_line(line: bytes) -> UdpProbeTraceRecord:
         raise UdpPeerProbeTraceError("Unknown UDP probe trace record version or fields")
     egress, egress_frame = data["egress"], data["egress_frame"]
     record = UdpProbeTraceRecord(
-        _decode_port(data["ingress"]), _decode_hex(data["ingress_frame"], ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES),
-        _decode_port(egress) if egress is not None else None,
+        decode_udp_probe_port(data["ingress"]), _decode_hex(data["ingress_frame"], ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES),
+        decode_udp_probe_port(egress) if egress is not None else None,
         _decode_hex(egress_frame, ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES) if egress_frame is not None else None,
     )
     if line != _encode_line(record):

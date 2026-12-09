@@ -50,6 +50,17 @@ After verifying the private channels and route setup, start the receiver before 
 
 The QEMU environment's `observe_frame` method returns the original ingress bytes and the completed delivery, if any. Capture the three fixture datagrams in order with `encode_udp_peer_probe_trace`. Each record retains the enrolled ingress identity and original Ethernet frame, plus the exact egress identity and frame for a successful write. A dropped frame retains its ingress observation. The `verify_udp_peer_probe_evidence` check matches both stopped consoles and the trace against the enrolled ports and plan, replays policy and frame rewriting, and returns the byte location of each record. The caller supplies verified capture origins and guest shutdown observations. [Broker trace format](../chameleon/udp_peer_probe_trace.py) · [Evidence verification](../chameleon/udp_peer_probe_evidence.py)
 
+### Verify retained UDP probe captures
+
+Save the original topology and the adapter's exact sender and receiver port enrollment independently of the captures. The `udp_peer_probe_capture_enrollment` helper exports the version 1 JSON object from verified adapter bindings. Keep it with the lifecycle record and retain both stopped consoles and the canonical broker trace as separate files. Use private local files that will remain stable during verification. [Enrollment export](../chameleon/udp_peer_probe_files.py)
+
+```sh
+chameleon network verify-udp-probe topology.json --enrollment ports.json \
+  --sender-console sender.raw --receiver-console receiver.raw --broker-trace broker.jsonl
+```
+
+The report includes the topology digest, environment instance, capture digests, and exact byte ranges for the three UDP dispositions and both consoles' route and probe records. The `retained-udp-peer-probe` scope verifies that the files agree with the independently supplied enrollment and replayed policy. Establish the capture writers, common run, guest shutdown, and host containment from the separate lifecycle evidence.
+
 ## Simulator export
 
 The compiler produces a JSON-ready export containing the expected services, deterministic provider files, and a structured simulator-egress netem plan when shaping is configured. The fixed address is `192.0.2.2` on the dedicated link. CoreDNS handles `fixture.test` on TCP and UDP port 53. NGINX serves the fixed response on TCP port 8080. The Broken Internet fixture can send HTTP to the simulator address directly after observing NXDOMAIN.

@@ -28,6 +28,12 @@ def main(argv: list[str] | None = None) -> int:
     network_actions = network.add_subparsers(dest="action", required=True)
     validate_network = network_actions.add_parser("validate", help="Print the effective topology and SHA-256")
     validate_network.add_argument("config", type=Path, help="Path to a versioned JSON network environment")
+    verify_udp_probe = network_actions.add_parser("verify-udp-probe", help="Verify retained UDP probe captures offline")
+    verify_udp_probe.add_argument("config", type=Path, help="Path to the probe's network environment JSON")
+    verify_udp_probe.add_argument("--enrollment", required=True, type=Path, help="Independent adapter enrollment JSON")
+    verify_udp_probe.add_argument("--sender-console", required=True, type=Path, help="Stopped sender console bytes")
+    verify_udp_probe.add_argument("--receiver-console", required=True, type=Path, help="Stopped receiver console bytes")
+    verify_udp_probe.add_argument("--broker-trace", required=True, type=Path, help="Canonical broker trace JSONL")
 
     preflight = commands.add_parser("preflight", help="Inspect one dedicated Blackout VM without changing it")
     preflight.add_argument("binding", type=Path, help="Path to the operator's JSON lab binding")
@@ -145,10 +151,18 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 output = {"ok": True, "world_sha256": plan.sha256, "world": plan.settings()}
         elif args.command == "network":
-            from .network_environment import validate_network_environment
+            if args.action == "verify-udp-probe":
+                from .udp_peer_probe_files import verify_udp_peer_probe_files
 
-            environment = validate_network_environment(read_json_object(args.config))
-            output = {"ok": True, "environment_sha256": environment.sha256, "environment": environment.settings()}
+                output = {"ok": True, **verify_udp_peer_probe_files(
+                    args.config, enrollment_path=args.enrollment, sender_path=args.sender_console,
+                    receiver_path=args.receiver_console, broker_path=args.broker_trace,
+                )}
+            else:
+                from .network_environment import validate_network_environment
+
+                environment = validate_network_environment(read_json_object(args.config))
+                output = {"ok": True, "environment_sha256": environment.sha256, "environment": environment.settings()}
         elif args.command == "preflight":
             output = _check_lab(args.binding, paused=args.paused, storage_policy=args.storage_policy)
         elif args.command == "paired":
