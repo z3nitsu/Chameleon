@@ -12,7 +12,10 @@ from dataclasses import dataclass, field
 from .host_link_identity import _open_directory as _proc_directory
 from .host_link_identity import _read_entry as _read_proc
 from .host_link_identity import _require_procfs
-from .link_runtime import LinkRuntimeFacts, _MAX_FDINFO, inspect_link_argv, inspect_link_runtime
+from .link_runtime import (
+    LinkRuntimeFacts, _MAX_FDINFO, inspect_link_argv, inspect_link_runtime, inspect_paired_simulator_link_argv,
+    inspect_paired_simulator_link_runtime,
+)
 from .qemu_runtime import (
     QemuProcessPolicy, _MAX_ARGV, _MAX_LABEL, _MAX_NUMBER, _MAX_STAT, _MAX_STATUS, _bound_bytes,
     _check_apparmor, _check_status, _directory, _read_pid, _start_ticks,
@@ -135,10 +138,38 @@ def inspect_connected_qemu_runtime(
     establishes descriptor-bound TAP kind and namespace, topology, boot
     and console identities, and firewall and host policy.
     """
+    return _inspect_connected_qemu_runtime(
+        endpoint, binding, domain_name=domain_name, kernel_path=kernel_path, initrd_path=initrd_path,
+        policy=policy, paired_simulator=False,
+    )
+
+
+def inspect_paired_simulator_qemu_runtime(
+    endpoint: LinkEndpointProjection, binding: LabBinding, *, domain_name: str,
+    kernel_path: str, initrd_path: str, policy: QemuProcessPolicy,
+) -> ConnectedQemuRuntimeFacts:
+    """Observe the paired simulator's fixed invocation and thread generations.
+
+    The caller verifies the simulator's active projection and pause state
+    around this observation under its lab lease. Descriptor attachment and
+    containment remain independent checks.
+    """
+    return _inspect_connected_qemu_runtime(
+        endpoint, binding, domain_name=domain_name, kernel_path=kernel_path, initrd_path=initrd_path,
+        policy=policy, paired_simulator=True,
+    )
+
+
+def _inspect_connected_qemu_runtime(
+    endpoint: LinkEndpointProjection, binding: LabBinding, *, domain_name: str,
+    kernel_path: str, initrd_path: str, policy: QemuProcessPolicy, paired_simulator: bool,
+) -> ConnectedQemuRuntimeFacts:
     if sys.platform != "linux":
         raise ConnectedQemuRuntimeError("Connected QEMU inspection requires the supported Linux host.")
     if not isinstance(policy, QemuProcessPolicy):
         raise ConnectedQemuRuntimeError("Connected QEMU inspection requires an enrolled non-root UID.")
+    inspect_argv = inspect_paired_simulator_link_argv if paired_simulator else inspect_link_argv
+    inspect_runtime = inspect_paired_simulator_link_runtime if paired_simulator else inspect_link_runtime
     try:
         _check_lookup_identity(endpoint, binding, domain_name)
         with ExitStack() as stack:
@@ -154,7 +185,7 @@ def inspect_connected_qemu_runtime(
             process = _proc_directory(stack, str(pid), parent=proc)
             start = _start_ticks(_read_proc(process, "stat", _MAX_STAT), pid)
             argv = _read_proc(process, "cmdline", _MAX_ARGV)
-            arguments = inspect_link_argv(
+            arguments = inspect_argv(
                 endpoint, binding, argv=argv, domain_name=domain_name, kernel_path=kernel_path, initrd_path=initrd_path,
             )
             tasks = _proc_directory(stack, "task", parent=process)
@@ -169,7 +200,7 @@ def inspect_connected_qemu_runtime(
             descriptors = _proc_directory(stack, "fdinfo", parent=process)
             fd_name = str(arguments.tap_fd)
             fdinfo = _read_proc(descriptors, fd_name, _MAX_FDINFO)
-            link = inspect_link_runtime(
+            link = inspect_runtime(
                 endpoint, binding, argv=argv, domain_name=domain_name, kernel_path=kernel_path, initrd_path=initrd_path,
                 fdinfo_fd=arguments.tap_fd, fdinfo=fdinfo,
             )

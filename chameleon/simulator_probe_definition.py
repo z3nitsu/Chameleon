@@ -45,6 +45,8 @@ def _require_image_enrollment(
         or type(image) is not SimulatorImageReceipt
     ):
         raise SimulatorProbeDefinitionError("Simulator probe requires its reviewed image and boot enrollment")
+    if image.peer_enrollment_sha256 is not None:
+        raise SimulatorProbeDefinitionError("The zero-NIC simulator probe requires its loopback-only image receipt")
     if image.enrollment_sha256 != simulator_boot.sha256 or image.archive_sha256 != boot_policy.initrd.sha256:
         raise SimulatorProbeDefinitionError("The simulator image receipt differs from the boot enrollment or initrd pin")
     if observed_boot is not None and (

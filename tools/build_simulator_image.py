@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build the simulator's offline zero-NIC qualification initramfs."""
+"""Build an offline qualification or paired simulator initramfs."""
 
 from __future__ import annotations
 
@@ -10,7 +10,10 @@ from pathlib import Path, PurePosixPath
 
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from chameleon.config import decode_json_object
+from chameleon.netem_module import MAX_NETEM_MODULE_BYTES, validate_netem_module
+from chameleon.simulation import compile_simulation
 from chameleon.simulator_boot import MAX_SIMULATOR_BOOT_BYTES, SimulatorImageReceipt, decode_simulator_boot
+from chameleon.simulator_peer_enrollment import MAX_SIMULATOR_PEER_BYTES, decode_simulator_peer
 
 from . import build_blackout_probe as probe
 from . import build_blackout_smoke as runtime
@@ -23,15 +26,19 @@ _ROOT = Path(__file__).resolve().parents[1]
 _STDLIB = PurePosixPath("usr/lib/python3.14")
 _PACKAGE = _STDLIB / "chameleon"
 _BOOT_FILE = "etc/chameleon/simulator-boot.v1.json"
+_PEER_FILE = "etc/chameleon/simulator-peer.v1.json"
+_NETEM_FILE = "etc/chameleon/sch_netem.ko"
 _PROGRAMS = frozenset({"usr/bin/python3.14", "lib64/ld-linux-x86-64.so.2"})
+_NETWORK_PROGRAMS = frozenset({"usr/sbin/ip", "usr/sbin/tc"})
 _REQUIRED = _PROGRAMS | {"usr/lib/python3.14/encodings/__init__.py"}
 _PROVIDER_FILES = ("usr/bin/coredns", "usr/sbin/nginx")
 _PROJECT_MODULES = (
     "__init__.py", "boot_artifacts.py", "config.py", "console_capture.py", "controller.py", "events.py",
-    "evidence_manifest.py", "host_link_identity.py", "link_topology.py", "link_upper_state.py", "pcap.py",
+    "evidence_manifest.py", "host_link_identity.py", "link_topology.py", "link_upper_state.py", "netem_module.py", "pcap.py",
     "route_netlink.py", "simulation.py", "simulator_boot.py", "simulator_dns.py", "simulator_entry.py",
     "simulator_guest.py", "simulator_http.py", "simulator_init.py", "simulator_link.py", "simulator_listeners.py",
-    "simulator_local_probe.py", "simulator_local_route.py", "simulator_provider.py", "simulator_readiness.py",
+    "simulator_local_probe.py", "simulator_local_route.py", "simulator_netem.py", "simulator_peer.py",
+    "simulator_peer_enrollment.py", "simulator_provider.py", "simulator_readiness.py",
     "simulator_service_plan.py", "simulator_supervisor.py", "virtlogd.py", "virtualization.py", "worlds.py",
 )
 
@@ -40,7 +47,7 @@ class SimulatorImageBuildError(probe.ProbeBuildError):
     """The reviewed simulator files cannot be assembled into an image."""
 
 
-def _runtime_files(data: bytes, provider_pins: dict[str, str]) -> dict[str, str]:
+def _runtime_files(data: bytes, provider_pins: dict[str, str], network_programs: frozenset[str]) -> dict[str, str]:
     manifest = decode_json_object(data)
     files = manifest.get("files")
     if (
@@ -48,12 +55,12 @@ def _runtime_files(data: bytes, provider_pins: dict[str, str]) -> dict[str, str]
         or type(files) is not dict or not 1 <= len(files) <= runtime.MAX_RUNTIME_FILES
     ):
         raise SimulatorImageBuildError("Unsupported simulator runtime manifest")
-    required = _REQUIRED | provider_pins.keys()
+    required = _REQUIRED | provider_pins.keys() | network_programs
     for path, digest in files.items():
         if path in provider_pins:
             if digest != provider_pins[path]:
                 raise SimulatorImageBuildError("Simulator provider digest differs from the boot enrollment")
-        elif (
+        elif path not in network_programs and (
             path in _PROVIDER_FILES or path == "usr/bin/strace"
             or PurePosixPath(path).is_relative_to(_PACKAGE) or not runtime._is_runtime_path(path)
         ):
@@ -68,7 +75,8 @@ def _runtime_files(data: bytes, provider_pins: dict[str, str]) -> dict[str, str]
 
 def build_simulator_image(
     busybox: Path, busybox_sha256: str, runtime_root: Path, runtime_manifest: Path, runtime_manifest_sha256: str,
-    boot_enrollment: Path, output: Path,
+    boot_enrollment: Path, output: Path, *, peer_enrollment: Path | None = None,
+    netem_module: Path | None = None, netem_module_sha256: str | None = None,
 ) -> SimulatorImageReceipt:
     """Write one new deterministic image from reviewed local files and enrolled digests."""
     try:
@@ -81,6 +89,26 @@ def build_simulator_image(
 
         raw = probe._read_source(boot_enrollment, MAX_SIMULATOR_BOOT_BYTES, "Simulator boot enrollment")
         enrollment = decode_simulator_boot(raw)
+        peer_raw = None
+        peer_sha256 = None
+        if peer_enrollment is not None:
+            peer_raw = probe._read_source(peer_enrollment, MAX_SIMULATOR_PEER_BYTES, "Simulator peer enrollment")
+            peer = decode_simulator_peer(peer_raw)
+            if peer.boot_enrollment_sha256 != enrollment.sha256:
+                raise SimulatorImageBuildError("Simulator peer enrollment differs from the main boot record")
+            peer_sha256 = peer.sha256
+        module_raw = None
+        if (netem_module is None) != (netem_module_sha256 is None):
+            raise SimulatorImageBuildError("The staged netem module requires its exact SHA-256 pin")
+        if netem_module is not None:
+            if peer_raw is None or compile_simulation(enrollment.world).netem is None:
+                raise SimulatorImageBuildError("A staged netem module requires a shaped paired simulator world")
+            runtime._check_digest(netem_module_sha256, "Netem module")
+            module_raw = probe._read_source(netem_module, MAX_NETEM_MODULE_BYTES, "Netem module")
+            if runtime._sha256(module_raw) != netem_module_sha256:
+                raise SimulatorImageBuildError("Netem module SHA-256 does not match")
+            validate_netem_module(module_raw)
+        network_programs = _NETWORK_PROGRAMS if peer_raw is not None else frozenset()
         provider_pins = {
             path: digest
             for path, digest in zip(_PROVIDER_FILES, (enrollment.pins.dns_sha256, enrollment.pins.http_sha256), strict=True)
@@ -89,9 +117,9 @@ def build_simulator_image(
         manifest = probe._read_source(runtime_manifest, runtime.MAX_MANIFEST_BYTES, "Simulator runtime manifest")
         if runtime._sha256(manifest) != runtime_manifest_sha256:
             raise SimulatorImageBuildError("Simulator runtime manifest SHA-256 does not match")
-        expected = _runtime_files(manifest, provider_pins)
-        executables = _PROGRAMS | provider_pins.keys()
-        dynamic_programs = frozenset({"usr/bin/python3.14", "usr/sbin/nginx"})
+        expected = _runtime_files(manifest, provider_pins, network_programs)
+        executables = _PROGRAMS | provider_pins.keys() | network_programs
+        dynamic_programs = frozenset({"usr/bin/python3.14", "usr/sbin/nginx"}) | network_programs
         files, directories, total = runtime._collect_runtime(
             runtime_root, expected, max_bytes=MAX_RUNTIME_BYTES, max_file_bytes=MAX_RUNTIME_FILE_BYTES,
             executables=frozenset(executables), dynamic_programs=dynamic_programs,
@@ -104,17 +132,22 @@ def build_simulator_image(
             _ROOT / "chameleon" / module, _MAX_MODULE_BYTES, "Reviewed simulator source",
         ) for module in _PROJECT_MODULES})
         files.update({"bin/busybox": binary, "init": init, _BOOT_FILE: raw})
+        if peer_raw is not None:
+            files[_PEER_FILE] = peer_raw
+        if module_raw is not None:
+            files[_NETEM_FILE] = module_raw
         directories.update({"dev", "proc", "sys", "run", "run/chameleon"})
         directories.update(str(parent) for file in files for parent in PurePosixPath(file).parents if parent.parts)
         image = runtime._archive(
-            files, directories, runtime_executables=frozenset(executables), read_only=frozenset({_BOOT_FILE}),
+            files, directories, runtime_executables=frozenset(executables),
+            read_only=frozenset({_BOOT_FILE, _PEER_FILE, _NETEM_FILE}),
         )
         if len(image) >= MAX_BOOT_ARTIFACT_BYTES:
             raise SimulatorImageBuildError("The compressed simulator image exceeds the boot artifact byte limit")
         probe._write_new(output, image)
         return SimulatorImageReceipt(
             busybox_sha256, runtime_manifest_sha256, enrollment.sha256, runtime._sha256(init),
-            len(expected), total, runtime._sha256(image), len(image),
+            len(expected), total, runtime._sha256(image), len(image), peer_sha256, netem_module_sha256,
         )
     except SimulatorImageBuildError:
         raise
@@ -130,13 +163,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runtime-manifest", required=True, type=Path)
     parser.add_argument("--runtime-manifest-sha256", required=True)
     parser.add_argument("--boot-enrollment", required=True, type=Path)
+    parser.add_argument("--peer-enrollment", type=Path)
+    parser.add_argument("--netem-module", type=Path)
+    parser.add_argument("--netem-module-sha256")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
         receipt = build_simulator_image(**vars(args))
     except SimulatorImageBuildError as exc:
         parser.exit(1, f"{exc}\n")
-    print(json.dumps(asdict(receipt), sort_keys=True))
+    print(json.dumps({key: value for key, value in asdict(receipt).items() if value is not None}, sort_keys=True))
     return 0
 
 

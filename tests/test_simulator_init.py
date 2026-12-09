@@ -1,12 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import json
 import stat
 import unittest
-from contextlib import ExitStack
+from base64 import b64decode
+from contextlib import ExitStack, nullcontext
+from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch, sentinel
 
 from chameleon import simulator_init as init
+from chameleon.simulation import compile_simulation
+from chameleon.simulator_boot import enroll_simulator_boot
+from chameleon.simulator_peer_enrollment import SimulatorPeerEnrollment
+from chameleon.simulator_supervisor import SimulatorProviderPins
+from chameleon.worlds import load_world
 
 
 class SimulatorBootGuardTests(unittest.TestCase):
@@ -18,7 +27,7 @@ class SimulatorBootGuardTests(unittest.TestCase):
 
     def test_accepts_exact_pre_separator_marker_and_only_loopback(self):
         self.read.return_value = b"quiet chameleon.simulator=probe-v1 -- chameleon.simulator=other\n"
-        init._require_probe_boot()
+        self.assertEqual(init._boot_profile(), init._BOOT_MARKER)
         self.assertEqual(self.open.call_args.args[1:], ("/proc",))
         self.mount.assert_called_once_with(61)
         self.read.assert_called_once_with(61, "cmdline", 4096)
@@ -32,24 +41,126 @@ class SimulatorBootGuardTests(unittest.TestCase):
             b"chameleon.simulator=probe-v1 chameleon.simulator=another\n",
             b"quiet -- chameleon.simulator=probe-v1\n", b"quiet --\tchameleon.simulator=probe-v1\n",
         ):
-            with self.subTest(parameters=parameters), self.assertRaisesRegex(init.SimulatorInitError, "zero-NIC"):
+            with self.subTest(parameters=parameters), self.assertRaisesRegex(init.SimulatorInitError, "boot marker"):
                 self.read.return_value = parameters
-                init._require_probe_boot()
+                init._boot_profile()
         self.interfaces.assert_not_called()
 
     def test_refuses_missing_or_additional_interfaces(self):
         self.read.return_value = b"chameleon.simulator=probe-v1\n"
         for names in ([], ["eth0"], ["eth0", "lo"], ["lo", "lo"]):
-            with self.subTest(names=names), self.assertRaisesRegex(init.SimulatorInitError, "zero-NIC"):
+            with self.subTest(names=names), self.assertRaisesRegex(init.SimulatorInitError, "interface inventory"):
                 self.interfaces.return_value = names
-                init._require_probe_boot()
+                init._boot_profile()
+
+    def test_paired_marker_requires_only_the_two_enrolled_interface_names(self):
+        self.read.return_value = b"quiet chameleon.simulator=paired-v1\n"
+        self.interfaces.return_value = ["lo", "eth0"]
+        self.assertEqual(init._boot_profile(), init._PAIRED_BOOT_MARKER)
+        for interfaces in (["lo"], ["lo", "eth0", "eth1"], ["lo", "ens3"]):
+            with self.subTest(interfaces=interfaces), self.assertRaises(init.SimulatorInitError):
+                self.interfaces.return_value = interfaces
+                init._boot_profile()
 
     def test_proc_failure_never_reaches_interface_check(self):
         self.mount.side_effect = OSError("unavailable")
         with self.assertRaises(OSError):
-            init._require_probe_boot()
+            init._boot_profile()
         self.read.assert_not_called()
         self.interfaces.assert_not_called()
+
+
+class SimulatorPairedSetupTests(unittest.TestCase):
+    def setUp(self):
+        world = load_world(Path(__file__).resolve().parents[1] / "examples" / "slow-internet.v1.json")
+        self.boot = enroll_simulator_boot(world, SimulatorProviderPins("a" * 64, "b" * 64))
+        self.peer = SimulatorPeerEnrollment("02:00:00:00:00:02", "c" * 64, self.boot.sha256)
+        self.enterContext(patch.object(init, "_read_enrollment", return_value=self.boot.canonical_json))
+        self.read_peer = self.enterContext(patch.object(init, "_read_boot_record", return_value=self.peer.canonical_json))
+        self.configure = self.enterContext(patch.object(init, "configure_simulator_peer"))
+        self.load_module = self.enterContext(patch.object(init, "_load_netem_module"))
+        self.qdisc = b'[{"kind":"netem","handle":"1:","root":true}]\n'
+        self.netem = self.enterContext(patch.object(
+            init, "configure_simulator_netem", return_value=SimpleNamespace(
+                ifindex=2, kernel_release="7.0.0", tc_version="7.0.0", raw_qdisc=self.qdisc,
+            ),
+        ))
+
+    def test_links_the_verified_qdisc_readback_to_both_enrollments(self):
+        frame = init._configure_paired_boot(12.5)
+        marker, payload = frame.split(b" ", 1)
+        self.assertEqual(marker, b"CHAMELEON_SIMULATOR_LINK_V1")
+        record = json.loads(payload)
+        self.assertEqual(record["peer_enrollment_sha256"], self.peer.sha256)
+        self.assertEqual(record["world_sha256"], self.boot.world.sha256)
+        self.assertEqual(record["link_policy_sha256"], self.peer.link_policy_sha256)
+        self.assertEqual(record["qdisc_sha256"], sha256(self.qdisc).hexdigest())
+        self.assertEqual(b64decode(record["qdisc_base64"]), self.qdisc)
+        self.configure.assert_called_once_with(self.peer.simulator_mac, deadline=12.5)
+        self.load_module.assert_called_once_with(12.5)
+        self.netem.assert_called_once_with(compile_simulation(self.boot.world).netem, deadline=12.5)
+
+    def test_refuses_a_mismatched_peer_before_configuring_the_link(self):
+        self.read_peer.return_value = SimulatorPeerEnrollment(self.peer.simulator_mac, "c" * 64, "d" * 64).canonical_json
+        with self.assertRaisesRegex(init.SimulatorInitError, "differs from the main boot"):
+            init._configure_paired_boot(12.5)
+        self.configure.assert_not_called()
+        self.load_module.assert_not_called()
+        self.netem.assert_not_called()
+
+
+class SimulatorModuleHandoffTests(unittest.TestCase):
+    def test_inserts_only_the_sealed_module_descriptor(self):
+        raw = b"reviewed module fixture"
+        stream = Mock()
+        stream.write.return_value = len(raw)
+        fake = SimpleNamespace(
+            uname=lambda: SimpleNamespace(release="7.0.0-lab"), MFD_CLOEXEC=1, MFD_ALLOW_SEALING=2,
+            SEEK_SET=0, memfd_create=Mock(return_value=7), fdopen=Mock(return_value=nullcontext(stream)),
+            close=Mock(), lseek=Mock(), path=SimpleNamespace(isdir=Mock(return_value=True)),
+        )
+        fcntl = SimpleNamespace(
+            fcntl=Mock(), F_ADD_SEALS=100, F_SEAL_WRITE=1, F_SEAL_SHRINK=2, F_SEAL_GROW=4, F_SEAL_SEAL=8,
+        )
+        with (
+            patch.object(init, "os", fake), patch.dict(init.sys.modules, {"fcntl": fcntl}),
+            patch.object(init, "_read_boot_record", return_value=raw),
+            patch.object(init, "validate_netem_module", return_value="7.0.0-lab"),
+            patch.object(init, "monotonic", return_value=5),
+            patch.object(init.subprocess, "run") as run,
+        ):
+            stream.write.return_value -= 1
+            with self.assertRaisesRegex(init.SimulatorInitError, "complete netem module"):
+                init._load_netem_module(10)
+            run.assert_not_called()
+            fake.close.assert_called_once_with(7)
+            fake.close.reset_mock()
+            stream.write.reset_mock()
+            stream.write.return_value = len(raw)
+            init._load_netem_module(10)
+        stream.write.assert_called_once_with(raw)
+        fcntl.fcntl.assert_called_once_with(7, 100, 15)
+        self.assertEqual(run.call_args.args[0], ("/bin/busybox", "insmod", "/proc/self/fd/7"))
+        self.assertEqual(run.call_args.kwargs["pass_fds"], (7,))
+        self.assertTrue(run.call_args.kwargs["check"])
+        fake.close.assert_called_once_with(7)
+
+    def test_absent_or_incompatible_module_never_calls_insmod(self):
+        fake = SimpleNamespace(uname=lambda: SimpleNamespace(release="7.0.0-lab"), memfd_create=Mock())
+        with (
+            patch.object(init, "os", fake), patch.dict(init.sys.modules, {"fcntl": SimpleNamespace()}),
+            patch.object(init, "_read_boot_record", side_effect=FileNotFoundError) as read,
+            patch.object(init, "validate_netem_module", return_value="7.0.0-other") as verify,
+            patch.object(init.subprocess, "run") as run,
+        ):
+            init._load_netem_module(10)
+            verify.assert_not_called()
+            read.side_effect = None
+            read.return_value = b"reviewed module fixture"
+            with self.assertRaisesRegex(init.SimulatorInitError, "different guest kernel"):
+                init._load_netem_module(10)
+            fake.memfd_create.assert_not_called()
+            run.assert_not_called()
 
 
 class SimulatorInitConsoleTests(unittest.TestCase):
@@ -209,7 +320,7 @@ class SimulatorInitMainTests(unittest.TestCase):
         self.enterContext(patch.object(init.os, "close", self.events.close))
         self.enterContext(patch.object(init.os, "write", self.events.write))
         self.enterContext(patch.object(init.signal, "signal", self.events.signal))
-        self.enterContext(patch.object(init, "_require_probe_boot", self.events.guard))
+        self.enterContext(patch.object(init, "_boot_profile", self.events.guard))
         self.enterContext(patch.object(init, "_open_console", side_effect=self._console))
         self.enterContext(patch.object(init, "_start_worker", self.events.launch))
         self.enterContext(patch.object(init, "_wait_for_worker", self.events.wait))

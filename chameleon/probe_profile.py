@@ -24,6 +24,7 @@ from .virtualization import (
 
 PROBE_KERNEL_COMMAND_LINE = "console=ttyS0,115200 quiet loglevel=3 panic=0 rdinit=/init"
 SIMULATOR_PROBE_KERNEL_COMMAND_LINE = PROBE_KERNEL_COMMAND_LINE + " chameleon.simulator=probe-v1"
+SIMULATOR_PAIRED_KERNEL_COMMAND_LINE = PROBE_KERNEL_COMMAND_LINE + " net.ifnames=0 chameleon.simulator=paired-v1"
 _LOCAL_PATH = re.compile(r"(?:/[A-Za-z0-9._-]+)+")
 _PROBE_TEXT = {"": ("", True)}
 _SERIAL_RULES = {

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run the zero-NIC simulator qualification worker from the reviewed guest init."""
+"""Run the reviewed simulator worker from a probe or paired guest init."""
 
 from __future__ import annotations
 
@@ -9,19 +9,38 @@ import signal
 import stat
 import subprocess
 import sys
+from base64 import b64encode
 from collections.abc import Callable
 from contextlib import ExitStack
+from hashlib import sha256
 from time import monotonic
 from typing import NoReturn
 
+from .controller import Budget
+from .evidence_manifest import canonical_json
 from .host_link_identity import _open_directory, _read_entry, _require_procfs
-from .simulator_guest import SIMULATOR_GID, SIMULATOR_UID, _STARTUP_ALLOWANCE_SECONDS
+from .netem_module import MAX_NETEM_MODULE_BYTES, validate_netem_module
+from .simulation import compile_simulation
+from .simulator_boot import decode_simulator_boot
+from .simulator_entry import _read_boot_record, _read_enrollment
+from .simulator_guest import (
+    SIMULATOR_GID, SIMULATOR_UID, _console_writer, _STARTUP_ALLOWANCE_SECONDS, _write_console_frame,
+)
+from .simulator_netem import configure_simulator_netem
+from .simulator_peer import configure_simulator_peer
+from .simulator_peer_enrollment import (
+    MAX_SIMULATOR_LINK_RECORD_BYTES, MAX_SIMULATOR_PEER_BYTES, SIMULATOR_LINK_RECORD_PREFIX, decode_simulator_peer,
+)
 from .worlds import MAX_TIMEOUT_SECONDS
 
 
 _PYTHON = "/usr/bin/python3.14"
 _TTY = "/dev/ttyS0"
 _BOOT_MARKER = b"chameleon.simulator=probe-v1"
+_PAIRED_BOOT_MARKER = b"chameleon.simulator=paired-v1"
+_PEER_ENROLLMENT = "simulator-peer.v1.json"
+_NETEM_MODULE = "sch_netem.ko"
+_PAIRED_SETUP_SECONDS = 20.0
 _WORKER_SECONDS = MAX_TIMEOUT_SECONDS + _STARTUP_ALLOWANCE_SECONDS + 5
 _STOP_SECONDS = 3.0
 _PR_SET_NO_NEW_PRIVS = 38
@@ -31,17 +50,79 @@ class SimulatorInitError(RuntimeError):
     """The guest init could not establish the reviewed worker handoff."""
 
 
-def _require_probe_boot() -> None:
+def _boot_profile() -> bytes:
     with ExitStack() as anchors:
         proc = _open_directory(anchors, "/proc")
         _require_procfs(proc)
         cmdline = _read_entry(proc, "cmdline", 4096)
+    if any(delimiter in cmdline for delimiter in (b'"', b"'", b"\\")):
+        raise SimulatorInitError("Simulator kernel command line requires the reviewed unquoted profile")
     parameters = cmdline.split()
     if b"--" in parameters:
         parameters = parameters[:parameters.index(b"--")]
     markers = [value for value in parameters if value.split(b"=", 1)[0] == b"chameleon.simulator"]
-    if markers != [_BOOT_MARKER] or sorted(os.listdir("/sys/class/net")) != ["lo"]:
-        raise SimulatorInitError("Simulator init requires the reviewed zero-NIC probe boot")
+    if markers == [_BOOT_MARKER] and sorted(os.listdir("/sys/class/net")) == ["lo"]:
+        return _BOOT_MARKER
+    if markers == [_PAIRED_BOOT_MARKER] and sorted(os.listdir("/sys/class/net")) == ["eth0", "lo"]:
+        return _PAIRED_BOOT_MARKER
+    raise SimulatorInitError("Simulator init requires the reviewed boot marker and interface inventory")
+
+
+def _configure_paired_boot(deadline: float) -> bytes:
+    boot = decode_simulator_boot(_read_enrollment())
+    peer = decode_simulator_peer(_read_boot_record(_PEER_ENROLLMENT, MAX_SIMULATOR_PEER_BYTES))
+    if peer.boot_enrollment_sha256 != boot.sha256:
+        raise SimulatorInitError("Simulator peer enrollment differs from the main boot record")
+    configure_simulator_peer(peer.simulator_mac, deadline=deadline)
+    plan = compile_simulation(boot.world).netem
+    if plan is not None:
+        _load_netem_module(deadline)
+    netem = configure_simulator_netem(plan, deadline=deadline)
+    raw = netem.raw_qdisc
+    record = {
+        "version": 1,
+        "world_sha256": boot.world.sha256,
+        "peer_enrollment_sha256": peer.sha256,
+        "link_policy_sha256": peer.link_policy_sha256,
+        "ifindex": netem.ifindex,
+        "kernel_release": netem.kernel_release,
+        "tc_version": netem.tc_version,
+        "qdisc_sha256": sha256(raw).hexdigest(),
+        "qdisc_base64": b64encode(raw).decode("ascii"),
+    }
+    frame = SIMULATOR_LINK_RECORD_PREFIX + canonical_json(record) + b"\n"
+    if len(frame) > MAX_SIMULATOR_LINK_RECORD_BYTES:
+        raise SimulatorInitError("The paired simulator link record exceeds its byte limit")
+    return frame
+
+
+def _load_netem_module(deadline: float) -> None:
+    import fcntl
+
+    try:
+        raw = _read_boot_record(_NETEM_MODULE, MAX_NETEM_MODULE_BYTES)
+    except FileNotFoundError:
+        # A reviewed guest kernel can supply netem directly.
+        return
+    if validate_netem_module(raw) != os.uname().release:
+        raise SimulatorInitError("The netem module targets a different guest kernel release")
+    with ExitStack() as owners:
+        fd = os.memfd_create("sch_netem", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        owners.callback(os.close, fd)
+        with os.fdopen(fd, "wb", closefd=False) as staged:
+            if staged.write(raw) != len(raw):
+                raise SimulatorInitError("Could not stage the complete netem module")
+        os.lseek(fd, 0, os.SEEK_SET)
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("The paired simulator exhausted its module setup deadline")
+        subprocess.run(
+            ("/bin/busybox", "insmod", f"/proc/self/fd/{fd}"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True, pass_fds=(fd,), env={}, check=True, timeout=min(3.0, remaining),
+        )
+    if not os.path.isdir("/sys/module/sch_netem"):
+        raise SimulatorInitError("The enrolled netem module is unavailable following insertion")
 
 
 def _open_console(owners: ExitStack) -> int:
@@ -128,7 +209,7 @@ def main() -> int:
     ):
         return 2
     try:
-        _require_probe_boot()
+        profile = _boot_profile()
     except (OSError, ValueError, RuntimeError):
         _park()
 
@@ -145,6 +226,14 @@ def main() -> int:
             namespace = os.open("/proc/self/ns/net", os.O_RDONLY | os.O_CLOEXEC)
             owners.callback(os.close, namespace)
             console = _open_console(owners)
+            if profile == _PAIRED_BOOT_MARKER:
+                deadline = monotonic() + _PAIRED_SETUP_SECONDS
+                frame = _configure_paired_boot(deadline)
+                if stopped:
+                    return 1
+                _write_console_frame(
+                    console, _console_writer(console), frame, Budget(sha256(frame).hexdigest()[:32], deadline),
+                )
             worker = _start_worker(namespace, console)
             try:
                 _wait_for_worker(worker, lambda: stopped)

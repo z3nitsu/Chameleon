@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 INIT = Path(__file__).resolve().parents[1] / "fixtures" / "simulator_guest_init.sh"
 SHELL = shutil.which("sh")
 MARKER = "chameleon.simulator=probe-v1"
+PAIRED_MARKER = "chameleon.simulator=paired-v1"
 GUEST_PATHS = {
     "proc": "/proc",
     "sys": "/sys",
@@ -20,6 +21,7 @@ GUEST_PATHS = {
     "state": "/run/chameleon",
     "workspace": "/run/chameleon/simulator",
     "python": "/usr/bin/python3.14",
+    "peer": "/etc/chameleon/simulator-peer.v1.json",
 }
 
 
@@ -82,7 +84,7 @@ class SimulatorGuestInitOfflineTests(unittest.TestCase):
         source = INIT.read_text(encoding="ascii")
         required = (
             '[ "$$" -eq 1 ] && [ "$#" -eq 0 ] || exit 1', '[ "$seen" -eq 1 ] || exit 1',
-            '\nonly_loopback || fail', 'ip link set dev lo up || fail', 'ip -4 addr add 192.0.2.2/32 dev lo || fail',
+            '\ncheck_guest_interfaces || fail', 'ip link set dev lo up || fail', 'ip -4 addr add 192.0.2.2/32 dev lo || fail',
             'exec /bin/busybox env -i ',
         )
         offsets = [source.index(fragment) for fragment in required]
@@ -193,3 +195,33 @@ class SimulatorGuestInitTests(unittest.TestCase):
         result, trace = self.run_mock(MARKER, fail_ip=True)
         self.assertEqual(result.returncode, 44, result.stderr)
         self.assertEqual(trace[-3:], ["ip link set dev lo up", "poweroff -f", "sleep 2147483647"])
+
+    def test_shell_requires_the_sidecar_only_for_the_paired_profile(self) -> None:
+        result, trace = self.run_mock(PAIRED_MARKER)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(trace, [])
+        path = self.root / "etc/chameleon/simulator-peer.v1.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"mock peer record")
+        result, trace = self.run_mock(MARKER)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(trace, [])
+
+    def test_paired_shell_checks_both_links_and_leaves_address_setup_to_python(self) -> None:
+        path = self.root / "etc/chameleon/simulator-peer.v1.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"mock peer record")
+        device = self.root / "sys/class/net/eth0"
+        device.mkdir()
+        (device / "type").write_bytes(b"1\n")
+        settings = self.root / "proc/sys/net"
+        directories = ("core", "ipv6/conf/eth0", *(f"ipv4/conf/{scope}" for scope in ("all", "default", "lo", "eth0")))
+        for directory in directories:
+            (settings / directory).mkdir(parents=True, exist_ok=True)
+        result, trace = self.run_mock(PAIRED_MARKER)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((settings / "core/default_qdisc").read_bytes(), b"pfifo_fast\n")
+        self.assertEqual((settings / "ipv4/ip_forward").read_bytes(), b"0\n")
+        self.assertEqual((settings / "ipv6/conf/eth0/disable_ipv6").read_bytes(), b"1\n")
+        self.assertFalse(any(line.startswith("ip ") for line in trace))
+        self.assertTrue(trace[-1].endswith("-m chameleon.simulator_init"))

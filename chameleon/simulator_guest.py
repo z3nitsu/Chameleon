@@ -54,13 +54,20 @@ def _console_writer(descriptor: int):
 
 
 def _publish_readiness(descriptor: int, writer, frame: bytes, budget: Budget, check_running: Callable[[], None]) -> None:
+    _write_console_frame(descriptor, writer, frame, budget, check_running=check_running)
+
+
+def _write_console_frame(
+    descriptor: int, writer, frame: bytes, budget: Budget, *, check_running: Callable[[], None] | None = None,
+) -> None:
     output = Budget(budget.run_id, min(budget.deadline, monotonic() + _CONSOLE_WRITE_SECONDS), budget.cancellation)
     remaining = memoryview(frame)
     try:
         while remaining:
             output.check()
-            check_running()
-            output.check()
+            if check_running is not None:
+                check_running()
+                output.check()
             try:
                 written = os.write(descriptor, remaining)
             except BlockingIOError:

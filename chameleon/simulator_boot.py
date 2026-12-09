@@ -42,6 +42,8 @@ class SimulatorImageReceipt:
     runtime_bytes: int
     archive_sha256: str
     archive_bytes: int
+    peer_enrollment_sha256: str | None = None
+    netem_module_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not all(map(_valid_digest, (
@@ -49,6 +51,12 @@ class SimulatorImageReceipt:
             self.init_sha256, self.archive_sha256,
         ))):
             raise SimulatorBootError("Simulator image receipt requires canonical digests")
+        if self.peer_enrollment_sha256 is not None and not _valid_digest(self.peer_enrollment_sha256):
+            raise SimulatorBootError("Simulator image receipt has an invalid peer enrollment digest")
+        if self.netem_module_sha256 is not None and (
+            self.peer_enrollment_sha256 is None or not _valid_digest(self.netem_module_sha256)
+        ):
+            raise SimulatorBootError("Simulator image receipt requires paired enrollment for its netem module digest")
         if (
             type(self.runtime_files) is not int or self.runtime_files < 1
             or type(self.runtime_bytes) is not int or self.runtime_bytes < 1

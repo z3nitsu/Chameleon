@@ -5,7 +5,11 @@ import unittest
 from dataclasses import replace
 from hashlib import sha256
 
-from chameleon.link_runtime import LinkRuntimeError, inspect_link_argv, inspect_link_runtime
+from chameleon.link_runtime import (
+    LinkRuntimeError, inspect_link_argv, inspect_link_runtime, inspect_paired_simulator_link_argv,
+    inspect_paired_simulator_link_runtime,
+)
+from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PAIRED_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE
 from chameleon.simulator_link import LinkRole, LinkView, inspect_simulator_link
 from test_qemu_runtime import BINDING, CMDLINE, DISK, DOMAIN, INITRD, KERNEL, UUID, argv_bytes
 from test_simulator_link import ANALYSIS, POLICY, SIMULATOR, domain_xml, edit
@@ -51,6 +55,12 @@ def _argv(*, netdev=_TAP, device=_NIC, port=_PORT, role=LinkRole.ANALYSIS, extra
     return argv_bytes((*command, *extra))
 
 
+def _simulator_argv(command_line=SIMULATOR_PAIRED_KERNEL_COMMAND_LINE):
+    return _argv(role=LinkRole.SIMULATOR, device=_NIC | {"mac": SIMULATOR.mac_address}).replace(
+        PROBE_KERNEL_COMMAND_LINE.encode("ascii") + b"\0", command_line.encode("ascii") + b"\0", 1,
+    )
+
+
 class LinkRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.pair = _endpoint_pair()
@@ -82,6 +92,42 @@ class LinkRuntimeTests(unittest.TestCase):
                          (SIMULATOR.domain_uuid, 8, SIMULATOR.tap_name))
         with self.assertRaises(LinkRuntimeError):
             self.inspect(raw)
+
+    def test_paired_simulator_argv_and_fdinfo_require_the_enrolled_role_and_descriptor(self):
+        argv = _simulator_argv()
+        fdinfo = _FDINFO.replace(ANALYSIS.tap_name.encode(), SIMULATOR.tap_name.encode())
+        inputs = self.inputs | {"domain_name": _SIMULATOR_NAME}
+        arguments = inspect_paired_simulator_link_argv(self.pair.simulator, _SIMULATOR_BINDING, argv=argv, **inputs)
+        facts = inspect_paired_simulator_link_runtime(
+            self.pair.simulator, _SIMULATOR_BINDING, argv=argv, fdinfo_fd=_TAP_FD, fdinfo=fdinfo, **inputs,
+        )
+        self.assertEqual((arguments.domain_uuid, arguments.tap_name, arguments.tap_fd),
+                         (SIMULATOR.domain_uuid, SIMULATOR.tap_name, _TAP_FD))
+        self.assertEqual(arguments.argv_sha256, sha256(argv).hexdigest())
+        self.assertEqual(facts.arguments, arguments)
+        self.assertEqual(facts.fdinfo_sha256, sha256(fdinfo).hexdigest())
+        for fd, saved in ((_TAP_FD + 1, fdinfo), (_TAP_FD, _FDINFO), (_TAP_FD, fdinfo.replace(b"02104002", b"02104000"))):
+            with self.subTest(fd=fd, saved=saved), self.assertRaises(LinkRuntimeError):
+                inspect_paired_simulator_link_runtime(
+                    self.pair.simulator, _SIMULATOR_BINDING, argv=argv, fdinfo_fd=fd, fdinfo=saved, **inputs,
+                )
+
+    def test_saved_argv_and_fdinfo_inspectors_refuse_opposite_or_altered_boot_lines(self):
+        inputs = self.inputs | {"domain_name": _SIMULATOR_NAME}
+        fdinfo = _FDINFO.replace(ANALYSIS.tap_name.encode(), SIMULATOR.tap_name.encode())
+        cases = (
+            (inspect_paired_simulator_link_argv, inspect_paired_simulator_link_runtime, PROBE_KERNEL_COMMAND_LINE),
+            (inspect_paired_simulator_link_argv, inspect_paired_simulator_link_runtime, SIMULATOR_PROBE_KERNEL_COMMAND_LINE),
+            (inspect_paired_simulator_link_argv, inspect_paired_simulator_link_runtime, SIMULATOR_PAIRED_KERNEL_COMMAND_LINE + " "),
+            (inspect_link_argv, inspect_link_runtime, SIMULATOR_PAIRED_KERNEL_COMMAND_LINE),
+        )
+        for inspect_argv, inspect_fdinfo, line in cases:
+            argv = _simulator_argv(line)
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(LinkRuntimeError, "direct boot artifacts"):
+                    inspect_argv(self.pair.simulator, _SIMULATOR_BINDING, argv=argv, **inputs)
+                with self.assertRaisesRegex(LinkRuntimeError, "direct boot artifacts"):
+                    inspect_fdinfo(self.pair.simulator, _SIMULATOR_BINDING, argv=argv, fdinfo_fd=_TAP_FD, fdinfo=fdinfo, **inputs)
 
     def test_requires_one_json_tap_with_only_an_inherited_decimal_fd(self):
         native = _TAP.copy()

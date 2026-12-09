@@ -29,29 +29,33 @@ _CONSOLE_FD = 4
 
 
 def _read_enrollment() -> bytes:
+    return _read_boot_record(_ENROLLMENT_NAME, MAX_SIMULATOR_BOOT_BYTES)
+
+
+def _read_boot_record(name: str, max_bytes: int) -> bytes:
     with ExitStack() as owners:
         directory_flags, file_flags = _linux_flags()
         chain = _directory_chain(_ENROLLMENT_DIRECTORY, 0, directory_flags, owners)
         if any(directory.initial.st_mode & 0o022 for directory in chain):
             raise SimulatorGuestError("Simulator boot enrollment has a writable ancestor")
         directory = chain[-1]
-        initial = _entry_stat(_ENROLLMENT_NAME, directory.fd)
+        initial = _entry_stat(name, directory.fd)
         if (
             not stat.S_ISREG(initial.st_mode) or stat.S_IMODE(initial.st_mode) != 0o444
             or initial.st_uid != 0 or initial.st_nlink != 1 or initial.st_dev != directory.initial.st_dev
-            or not 0 < initial.st_size <= MAX_SIMULATOR_BOOT_BYTES
+            or not 0 < initial.st_size <= max_bytes
         ):
             raise SimulatorGuestError("Simulator boot enrollment does not match the immutable file profile")
-        fd = os.open(_ENROLLMENT_NAME, file_flags, dir_fd=directory.fd)
+        fd = os.open(name, file_flags, dir_fd=directory.fd)
         owners.callback(os.close, fd)
         stream = owners.enter_context(os.fdopen(fd, "rb", closefd=False))
         expected = _state(initial, exact=True)
         if _state(os.fstat(fd), exact=True) != expected:
             raise SimulatorGuestError("Simulator boot enrollment changed while opening")
-        raw = stream.read(MAX_SIMULATOR_BOOT_BYTES + 1)
+        raw = stream.read(max_bytes + 1)
         if (
             len(raw) != initial.st_size or _state(os.fstat(fd), exact=True) != expected
-            or _state(_entry_stat(_ENROLLMENT_NAME, directory.fd), exact=True) != expected
+            or _state(_entry_stat(name, directory.fd), exact=True) != expected
         ):
             raise SimulatorGuestError("Simulator boot enrollment changed during the read")
         _check_chain(chain)

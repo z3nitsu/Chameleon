@@ -61,11 +61,13 @@ class SimulatorProbeLab(_DirectBootLab):
 
     @property
     def sha256(self) -> str:
+        # Preserve the digest of existing zero-NIC enrollments.
+        image = {key: value for key, value in asdict(self.image).items() if value is not None}
         return sha256(canonical_json({
             "profile": "zero-nic-simulator-probe-v1",
             **self._policy_document(),
             "boot_enrollment_sha256": self.simulator_boot.sha256,
-            "image": asdict(self.image),
+            "image": image,
         })).hexdigest()
 
 

@@ -14,8 +14,10 @@ from unittest.mock import patch
 
 from chameleon import connected_qemu_runtime as runtime, qemu_runtime
 from chameleon.host_link_identity import HostLinkIdentityError
-from test_link_runtime import _FDINFO, _TAP, _TAP_FD, _argv, _endpoint_pair
-from test_qemu_runtime import BINDING, DOMAIN, INITRD, KERNEL, LABEL, PID, POLICY, UID, proc_stat, proc_status
+from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PAIRED_KERNEL_COMMAND_LINE
+from test_link_runtime import _FDINFO, _SIMULATOR_BINDING, _SIMULATOR_NAME, _TAP, _TAP_FD, _argv, _endpoint_pair, _simulator_argv
+from test_qemu_runtime import BINDING, DOMAIN, INITRD, KERNEL, LABEL, PID, POLICY, UID, UUID, proc_stat, proc_status
+from test_simulator_link import ANALYSIS, SIMULATOR
 
 
 _PID_DIR = str(PID)
@@ -49,7 +51,8 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
             self.defaults[(f"task/{tid}", "status")] = _task_status(tid)
             self.defaults[(f"task/{tid}/attr/apparmor", "current")] = LABEL
 
-    def inspect(self, *, reads=None, pids=None, procfs_error=None, task_names=None, **overrides):
+    def inspect(self, *, reads=None, pids=None, procfs_error=None, task_names=None,
+                inspector=runtime.inspect_connected_qemu_runtime, **overrides):
         self.calls.clear()
         supplied = {path: deque(values) for path, values in (reads or {}).items()}
         pid_records = deque(pids or ((PID, 100), (PID, 100)))
@@ -104,10 +107,47 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
             stack.enter_context(patch.object(qemu_runtime, "_read_entry", side_effect=read_pid_file))
             stack.enter_context(patch.object(runtime, "_read_proc", side_effect=read_proc))
             stack.enter_context(patch.object(runtime.os, "scandir", side_effect=scandir))
-            return runtime.inspect_connected_qemu_runtime(**inputs)
+            return inspector(**inputs)
 
     def fd_reads(self):
         return [call for call in self.calls if call[:2] == ("proc-read", "fdinfo")]
+
+    def test_paired_simulator_observes_its_generations_and_tap_fd(self):
+        endpoint = _endpoint_pair().simulator
+        argv = _simulator_argv()
+        fdinfo = _FDINFO.replace(ANALYSIS.tap_name.encode(), SIMULATOR.tap_name.encode())
+        label = LABEL.replace(UUID.encode(), SIMULATOR.domain_uuid.encode())
+        reads = {(_PID_DIR, "cmdline"): (argv, argv), ("fdinfo", _FD_NAME): (fdinfo, fdinfo)} | {
+            (f"task/{tid}/attr/apparmor", "current"): (label, label) for tid in (PID, _WORKER)
+        }
+        inputs = dict(inspector=runtime.inspect_paired_simulator_qemu_runtime, endpoint=endpoint,
+                      binding=_SIMULATOR_BINDING, domain_name=_SIMULATOR_NAME)
+        facts = self.inspect(reads=reads, **inputs)
+        self.assertEqual((facts.domain_name, facts.pid, facts.start_ticks), (_SIMULATOR_NAME, PID, 8413))
+        self.assertEqual((facts.link.arguments.tap_name, facts.link.arguments.tap_fd), (SIMULATOR.tap_name, _TAP_FD))
+        self.assertEqual(facts.link.arguments.argv_sha256, sha256(argv).hexdigest())
+        self.assertEqual(facts.link.arguments.domain_xml_sha256, endpoint.domain_xml_sha256)
+        self.assertEqual(facts.link.fdinfo_sha256, sha256(fdinfo).hexdigest())
+        self.assertEqual(facts.threads, (
+            runtime.ConnectedQemuThreadFacts(PID, 8413, UID, label.decode()),
+            runtime.ConnectedQemuThreadFacts(_WORKER, 8418, UID, label.decode()),
+        ))
+        self.assertEqual(self.fd_reads(), [("proc-read", "fdinfo", _FD_NAME, 512)] * 2)
+        self.assertFalse(facts.live_containment_verified)
+        changed = reads | {("fdinfo", _FD_NAME): (fdinfo, fdinfo.replace(b"281", b"282"))}
+        with self.assertRaisesRegex(runtime.ConnectedQemuRuntimeError, "fdinfo changed"):
+            self.inspect(reads=changed, **inputs)
+
+    def test_connected_observers_reject_opposite_boot_lines_before_reading_fdinfo(self):
+        endpoint = _endpoint_pair().simulator
+        for inspector, line in (
+            (runtime.inspect_paired_simulator_qemu_runtime, PROBE_KERNEL_COMMAND_LINE),
+            (runtime.inspect_connected_qemu_runtime, SIMULATOR_PAIRED_KERNEL_COMMAND_LINE),
+        ):
+            with self.subTest(inspector=inspector.__name__), self.assertRaisesRegex(runtime.ConnectedQemuRuntimeError, "direct boot artifacts"):
+                self.inspect(inspector=inspector, endpoint=endpoint, binding=_SIMULATOR_BINDING, domain_name=_SIMULATOR_NAME,
+                             reads={(_PID_DIR, "cmdline"): (_simulator_argv(line),)})
+            self.assertEqual(self.fd_reads(), [])
 
     def test_observes_the_same_process_generation_and_only_the_enrolled_argv_descriptor(self):
         facts = self.inspect(task_names=(_TASK_NAMES[::-1], _TASK_NAMES, _TASK_NAMES[::-1], _TASK_NAMES))

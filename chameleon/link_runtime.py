@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass, field
 from hashlib import sha256
 
-from .probe_profile import PROBE_KERNEL_COMMAND_LINE, _LOCAL_PATH
+from .probe_profile import PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PAIRED_KERNEL_COMMAND_LINE, _LOCAL_PATH
 from .qemu_runtime import (
     QemuRuntimeError, _FLAGS, _MAX_ARGV, _MAX_NUMBER, _VALUE_OPTIONS, _bound_bytes, _check_argv,
     _integer, _json_option, _properties,
@@ -192,6 +192,27 @@ def inspect_link_argv(
     Legacy syntax, additional TAP queues, vhost, host paths and scripts are
     outside this profile.
     """
+    return _inspect_link_argv(
+        endpoint, binding, argv=argv, domain_name=domain_name, kernel_path=kernel_path, initrd_path=initrd_path,
+        paired_simulator=False,
+    )
+
+
+def inspect_paired_simulator_link_argv(
+    endpoint: LinkEndpointProjection, binding: LabBinding, *, argv: bytes, domain_name: str,
+    kernel_path: str, initrd_path: str,
+) -> LinkRuntimeArguments:
+    """Check saved argv for the enrolled simulator and its exact paired boot line."""
+    return _inspect_link_argv(
+        endpoint, binding, argv=argv, domain_name=domain_name, kernel_path=kernel_path, initrd_path=initrd_path,
+        paired_simulator=True,
+    )
+
+
+def _inspect_link_argv(
+    endpoint: LinkEndpointProjection, binding: LabBinding, *, argv: bytes, domain_name: str,
+    kernel_path: str, initrd_path: str, paired_simulator: bool,
+) -> LinkRuntimeArguments:
     if (
         not isinstance(endpoint, LinkEndpointProjection) or not isinstance(binding, LabBinding)
         or endpoint.domain_uuid != binding.domain_uuid or endpoint.alias != _NIC_ALIAS
@@ -216,8 +237,9 @@ def inspect_link_argv(
         LinkEndpoint(endpoint.domain_uuid, endpoint.tap_name, endpoint.mac_address, pci_bus=pci[1])
         root_port = _expected_port(endpoint, domain_name, pci[1])
         projected, tap_fd, monitor_fds = _project_argv(argv, endpoint, root_port)
+        command_line = SIMULATOR_PAIRED_KERNEL_COMMAND_LINE if paired_simulator else PROBE_KERNEL_COMMAND_LINE
         _, serial_fd = _check_argv(
-            projected, binding, domain_name, endpoint.active_id, kernel_path, initrd_path, PROBE_KERNEL_COMMAND_LINE,
+            projected, binding, domain_name, endpoint.active_id, kernel_path, initrd_path, command_line,
         )
     except (QemuRuntimeError, SimulatorLinkError) as exc:
         raise LinkRuntimeError(str(exc)) from exc
@@ -254,6 +276,21 @@ def inspect_link_runtime(
     arguments = inspect_link_argv(
         endpoint, binding, argv=argv, domain_name=domain_name, kernel_path=kernel_path, initrd_path=initrd_path,
     )
+    return _match_link_fdinfo(arguments, fdinfo_fd=fdinfo_fd, fdinfo=fdinfo)
+
+
+def inspect_paired_simulator_link_runtime(
+    endpoint: LinkEndpointProjection, binding: LabBinding, *, argv: bytes, fdinfo_fd: int, fdinfo: bytes,
+    domain_name: str, kernel_path: str, initrd_path: str,
+) -> LinkRuntimeFacts:
+    """Match saved TAP fdinfo to the fixed paired simulator invocation."""
+    arguments = inspect_paired_simulator_link_argv(
+        endpoint, binding, argv=argv, domain_name=domain_name, kernel_path=kernel_path, initrd_path=initrd_path,
+    )
+    return _match_link_fdinfo(arguments, fdinfo_fd=fdinfo_fd, fdinfo=fdinfo)
+
+
+def _match_link_fdinfo(arguments: LinkRuntimeArguments, *, fdinfo_fd: int, fdinfo: bytes) -> LinkRuntimeFacts:
     if type(fdinfo_fd) is not int or fdinfo_fd != arguments.tap_fd:
         raise LinkRuntimeError("The labelled fdinfo descriptor differs from the QEMU TAP argument")
     _check_fdinfo(fdinfo, arguments.tap_name)

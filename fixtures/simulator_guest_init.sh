@@ -1,8 +1,8 @@
 #!/bin/busybox sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# This init is for the zero-NIC simulator provider probe image only. The
-# host independently admits the reviewed VM and owns its shutdown deadline.
+# The host independently admits the reviewed probe or paired simulator VM
+# and owns its shutdown deadline.
 [ "$$" -eq 1 ] && [ "$#" -eq 0 ] || exit 1
 PATH=/bin
 LC_ALL=C
@@ -17,6 +17,7 @@ run=/run
 state=/run/chameleon
 workspace=/run/chameleon/simulator
 python=/usr/bin/python3.14
+peer=/etc/chameleon/simulator-peer.v1.json
 
 # A freshly booted initramfs needs a read-only proc mount to read the marker.
 # Leave an unrecognized boot alone and never request poweroff on that path.
@@ -35,30 +36,49 @@ set -f
 for token in $command_line; do
     case "$token" in
         --) break ;;
-        chameleon.simulator=probe-v1)
+        chameleon.simulator=probe-v1|chameleon.simulator=paired-v1)
             [ "$seen" -eq 0 ] || exit 1
             seen=1
+            profile=${token#chameleon.simulator=}
             ;;
         chameleon.simulator|chameleon.simulator=*) exit 1 ;;
     esac
 done
 set +f
 [ "$seen" -eq 1 ] || exit 1
+case "$profile" in
+    probe-v1)
+        [ ! -e "$peer" ] && [ ! -L "$peer" ] || exit 1
+        interfaces=lo
+        ;;
+    paired-v1)
+        [ -f "$peer" ] && [ ! -L "$peer" ] || exit 1
+        interfaces='lo eth0'
+        ;;
+esac
 
 fail() {
     /bin/busybox poweroff -f 0<&- 1>&- 2>&-
     exec /bin/busybox sleep 2147483647 0<&- 1>&- 2>&-
 }
 
-only_loopback() {
+check_guest_interfaces() {
     [ -r "$sys/class/net" ] && [ -x "$sys/class/net" ] || return 1
-    found=0
     for entry in "$sys"/class/net/* "$sys"/class/net/.[!.]* "$sys"/class/net/..?*; do
         [ -e "$entry" ] || [ -L "$entry" ] || continue
-        [ "$entry" = "$sys/class/net/lo" ] && [ -d "$entry" ] || return 1
-        found=1
+        case "$entry" in
+            "$sys/class/net/lo") ;;
+            "$sys/class/net/eth0") [ "$profile" = paired-v1 ] || return 1 ;;
+            *) return 1 ;;
+        esac
     done
-    [ "$found" -eq 1 ] && IFS= read -r kind <"$sys/class/net/lo/type" && [ "$kind" = 772 ]
+    for interface in $interfaces; do
+        IFS= read -r kind <"$sys/class/net/$interface/type" || return 1
+        case "$interface:$kind" in
+            lo:772|eth0:1) ;;
+            *) return 1 ;;
+        esac
+    done
 }
 
 # The immutable image stages these root-owned directories. Mount runtime
@@ -73,24 +93,39 @@ done
 exec <"$dev/null" >"$dev/null" 2>&1
 
 /bin/busybox mount -t sysfs -o ro,nosuid,nodev,noexec sysfs "$sys" || fail
-only_loopback || fail
+check_guest_interfaces || fail
 
-# Keep IPv6 proc observation available. Disable IPv6 on the sole interface
-# instead of disabling the protocol module at boot.
+# Retain native IPv6 socket tables while disabling IPv6 on the enrolled links.
 /bin/busybox mount -t proc -o remount,rw,nosuid,nodev,noexec proc "$proc" || fail
-printf '%s\n' 1 >"$proc/sys/net/ipv6/conf/lo/disable_ipv6" || fail
+if [ "$profile" = paired-v1 ]; then
+    printf '%s\n' 0 >"$proc/sys/net/ipv4/ip_forward" || fail
+    printf '%s\n' pfifo_fast >"$proc/sys/net/core/default_qdisc" || fail
+    for scope in all default $interfaces; do
+        for control in forwarding proxy_arp proxy_arp_pvlan; do
+            printf '%s\n' 0 >"$proc/sys/net/ipv4/conf/$scope/$control" || fail
+        done
+    done
+fi
+for interface in $interfaces; do
+    printf '%s\n' 1 >"$proc/sys/net/ipv6/conf/$interface/disable_ipv6" || fail
+done
 printf '%s\n' 53 >"$proc/sys/net/ipv4/ip_unprivileged_port_start" || fail
 /bin/busybox mount -t proc -o remount,ro,nosuid,nodev,noexec proc "$proc" || fail
 for table in tcp tcp6 udp udp6; do
     [ -r "$proc/net/$table" ] || fail
 done
-IFS= read -r ipv6_disabled <"$proc/sys/net/ipv6/conf/lo/disable_ipv6" && [ "$ipv6_disabled" = 1 ] || fail
+for interface in $interfaces; do
+    IFS= read -r ipv6_disabled <"$proc/sys/net/ipv6/conf/$interface/disable_ipv6" &&
+        [ "$ipv6_disabled" = 1 ] || fail
+done
 IFS= read -r port_floor <"$proc/sys/net/ipv4/ip_unprivileged_port_start" && [ "$port_floor" = 53 ] || fail
 
-only_loopback || fail
-/bin/busybox ip link set dev lo up || fail
-/bin/busybox ip -4 addr add 192.0.2.2/32 dev lo || fail
-only_loopback || fail
+check_guest_interfaces || fail
+if [ "$profile" = probe-v1 ]; then
+    /bin/busybox ip link set dev lo up || fail
+    /bin/busybox ip -4 addr add 192.0.2.2/32 dev lo || fail
+    check_guest_interfaces || fail
+fi
 
 /bin/busybox chmod 0755 / "$run" || fail
 /bin/busybox mount -t tmpfs -o size=20m,nr_inodes=256,mode=0755,nosuid,nodev,noexec tmpfs "$state" || fail
