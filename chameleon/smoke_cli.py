@@ -310,14 +310,30 @@ def _record_result(record: RunRecord, *, recover: bool) -> tuple[int, dict[str, 
 
 
 def _run_cancellable(controller: Controller, spec: RunSpec) -> RunRecord:
+    """Request cooperative cancellation during a managed run or replay."""
     cancellation = Event()
     if current_thread() is not main_thread():
+        # Process signal handlers can only be installed from the main thread.
         return controller.run(spec, cancellation=cancellation)
-    old_handler = signal.signal(signal.SIGINT, lambda *_: cancellation.set())
-    try:
+
+    requested = False
+
+    def request_cancellation(*_args: object) -> None:
+        nonlocal requested
+        # Only this handler writes the private event; the controller polls is_set().
+        # Mark the request before set() takes its lock to avoid reentrant writes.
+        if not requested:
+            requested = True
+            cancellation.set()
+
+    with ExitStack() as handlers:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.getsignal(signum)
+            if previous is None:
+                raise ConfigurationError("Cannot preserve a native Blackout cancellation signal handler")
+            signal.signal(signum, request_cancellation)
+            handlers.callback(signal.signal, signum, previous)
         return controller.run(spec, cancellation=cancellation)
-    finally:
-        signal.signal(signal.SIGINT, old_handler)
 
 
 def run_blackout_command(
@@ -372,6 +388,7 @@ def run_blackout_command(
             state / _CONTROLLER_DB, lab.lab_id, backend, lab_binding_sha256=lab.sha256, publisher=evidence,
         )
         if recover:
+            # Reconciliation uses the controller's independent recovery budgets.
             result = controller.recover()
             if result is None:
                 return 0, {"ok": True, "status": "no-pending-run", "record": None}

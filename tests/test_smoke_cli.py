@@ -3,11 +3,14 @@
 import hashlib
 import io
 import json
+import selectors
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
@@ -176,7 +179,8 @@ class SmokeCommandTests(unittest.TestCase):
 
     def test_recovery_preserves_original_failure_and_never_calls_run(self) -> None:
         self.controller.return_value.recover.return_value = replace(self.record, outcome=Outcome.FAILED, exit_code=None)
-        code, result = self.command("recover")
+        with patch.object(signal, "signal", side_effect=AssertionError("recovery installed a run handler")):
+            code, result = self.command("recover")
         self.assertEqual((code, result["ok"], result["status"]), (0, True, "recovered"))
         self.assertEqual(result["record"]["outcome"], Outcome.FAILED)
         self.prepare.assert_called_once_with(self.state, recover=True)
@@ -241,18 +245,127 @@ class SmokeCommandTests(unittest.TestCase):
         self.controller.assert_not_called()
         self.control.assert_not_called()
 
-    def test_sigint_requests_cooperative_cancellation_and_restores_handler(self) -> None:
-        previous = signal.getsignal(signal.SIGINT)
+    def test_sigint_and_sigterm_request_cooperative_cancellation_and_restore_handlers(self) -> None:
+        previous = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
+        for signum in previous:
+            def run(spec, *, cancellation):
+                signal.getsignal(signum)(signum, None)
+                self.assertTrue(cancellation.is_set())
+                return replace(self.record, outcome=Outcome.CANCELLED, exit_code=None)
+
+            with self.subTest(signum=signum):
+                self.controller.return_value.run.side_effect = run
+                code, result = self.command("run")
+                self.assertEqual((code, result["record"]["outcome"]), (1, Outcome.CANCELLED))
+                self.assertEqual({number: signal.getsignal(number) for number in previous}, previous)
+
+    def test_sigterm_cancels_replay_without_losing_its_source_link(self) -> None:
+        source = "e" * 32
 
         def run(spec, *, cancellation):
-            handler = signal.getsignal(signal.SIGINT)
-            handler(signal.SIGINT, None)
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
             self.assertTrue(cancellation.is_set())
-            return replace(self.record, outcome=Outcome.CANCELLED)
+            return replace(self.record, outcome=Outcome.CANCELLED, exit_code=None)
 
         self.controller.return_value.run.side_effect = run
-        self.assertEqual(self.command("run")[0], 1)
+        with (
+            patch("chameleon.replay.prepare_replay", return_value=SimpleNamespace(world=WORLD)),
+            patch("chameleon.smoke_backend.smoke_replay_spec", return_value=self.record.spec),
+        ):
+            code, result = smoke_cli.run_blackout_command(
+                "replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source,
+            )
+        self.assertEqual((code, result["record"]["outcome"], result["replay_of"]), (1, Outcome.CANCELLED, source))
+
+    def test_nested_signal_does_not_reenter_the_event_write(self) -> None:
+        class EventOnce:
+            requested = False
+
+            def set(self):
+                if self.requested:
+                    raise AssertionError("reentrant cancellation event write")
+                self.requested = True
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+            def is_set(self):
+                return self.requested
+
+        def run(spec, *, cancellation):
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+            self.assertTrue(cancellation.is_set())
+            return replace(self.record, outcome=Outcome.CANCELLED, exit_code=None)
+
+        self.controller.return_value.run.side_effect = run
+        with patch.object(smoke_cli, "Event", EventOnce):
+            self.assertEqual(self.command("run")[0], 1)
+
+    def test_restores_handlers_when_run_raises(self) -> None:
+        previous = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
+        self.controller.return_value.run.side_effect = RuntimeError("test failure")
+        with self.assertRaisesRegex(RuntimeError, "test failure"):
+            self.command("run")
+        self.assertEqual({signum: signal.getsignal(signum) for signum in previous}, previous)
+
+    def test_restores_sigint_if_sigterm_handler_installation_fails(self) -> None:
+        install = signal.signal
+        previous = signal.getsignal(signal.SIGINT)
+
+        def install_or_fail(signum, handler):
+            if signum == signal.SIGTERM:
+                raise OSError("test installation failure")
+            return install(signum, handler)
+
+        with patch.object(signal, "signal", install_or_fail), self.assertRaises(ConfigurationError):
+            self.command("run")
         self.assertIs(signal.getsignal(signal.SIGINT), previous)
+        self.controller.return_value.run.assert_not_called()
+
+    def test_non_main_thread_runs_without_installing_process_handlers(self) -> None:
+        with (
+            patch.object(signal, "signal", side_effect=AssertionError("worker installed a process signal handler")),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            code, result = pool.submit(self.command, "run").result(timeout=5)
+        self.assertEqual((code, result["status"]), (0, "completed"))
+        self.assertFalse(self.controller.return_value.run.call_args.kwargs["cancellation"].is_set())
+
+
+class NativeSignalTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux process signals")
+    def test_sigterm_delivered_to_a_subprocess_with_a_stub_controller(self) -> None:
+        child_code = """
+import signal
+from time import sleep
+from chameleon.smoke_cli import _run_cancellable
+
+previous = signal.getsignal(signal.SIGTERM)
+
+class StubController:
+    def run(self, spec, *, cancellation):
+        print('ready', flush=True)
+        while not cancellation.is_set():
+            sleep(0.01)
+        return 'cancelled'
+
+assert _run_cancellable(StubController(), None) == 'cancelled'
+assert signal.getsignal(signal.SIGTERM) is previous
+print('cancelled', flush=True)
+"""
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", child_code], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as child:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(child.stdout, selectors.EVENT_READ)
+                    self.assertTrue(selector.select(timeout=10), "child did not install its handlers")
+                self.assertEqual(child.stdout.readline(), b"ready\n")
+                child.send_signal(signal.SIGTERM)
+                output, errors = child.communicate(timeout=10)
+                self.assertEqual(child.returncode, 0, errors.decode(errors="replace"))
+                self.assertEqual(output, b"cancelled\n")
+            finally:
+                if child.poll() is None:
+                    child.kill()
 
 
 class SmokeCLIEntryTests(unittest.TestCase):
