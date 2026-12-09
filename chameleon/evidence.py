@@ -362,11 +362,12 @@ class EvidenceBundle:
             raise EvidenceError("Normalized event count does not match the manifest")
         return tuple(events)
 
-    def verify(self) -> None:
-        self.events()
+    def verify(self) -> tuple[Event, ...]:
+        events = self.events()
         for name, record in self._artifacts.items():
             with _checked_file(_raw_path(self._path, name), record):
                 pass
+        return events
 
     def inspect(self, reference: RawReference) -> bytes:
         """Read the original bytes at a bounded, verified event locator."""

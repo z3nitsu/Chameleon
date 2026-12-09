@@ -40,6 +40,11 @@ def main(argv: list[str] | None = None) -> int:
     pending.add_argument("root", type=Path, help="Private evidence root directory")
     pending.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
 
+    compare = commands.add_parser("compare", help="Compare compatible cohorts of sealed evidence bundles")
+    compare.add_argument("root", type=Path, help="Private evidence root directory")
+    compare.add_argument("--baseline", required=True, nargs="+", metavar="EXPERIMENT_ID", help="Baseline runs")
+    compare.add_argument("--candidate", required=True, nargs="+", metavar="EXPERIMENT_ID", help="Candidate runs")
+
     replay = commands.add_parser("replay", help="Check inputs for replay from a sealed experiment")
     replay_actions = replay.add_subparsers(dest="action", required=True)
     prepare = replay_actions.add_parser("prepare", help="Verify and export a replay plan without starting a run")
@@ -62,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
             output = _check_lab(args.binding)
         elif args.command == "evidence":
             output = _check_evidence(args.root, args.experiment_id, args.action, getattr(args, "event_id", None))
+        elif args.command == "compare":
+            output = _compare(args.root, args.baseline, args.candidate)
         else:
             from .evidence import EvidenceError
             from .replay import prepare_replay
@@ -73,7 +80,10 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigurationError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
-    print(json.dumps(output, indent=2, sort_keys=True))
+    if args.command == "compare":
+        print(json.dumps(output, separators=(",", ":"), sort_keys=True))
+    else:
+        print(json.dumps(output, indent=2, sort_keys=True))
     return 0
 
 
@@ -108,6 +118,20 @@ def _check_evidence(root: Path, experiment_id: str, action: str, event_id: str |
                 return {"ok": True, "event": event.to_dict(), "raw_base64": original}
         raise EvidenceError("Event was not found in the evidence bundle")
     except EvidenceError as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _compare(root: Path, baseline: list[str], candidate: list[str]) -> dict[str, object]:
+    from .comparison import MAX_RUNS_PER_COHORT, ComparisonError, compare_bundles
+    from .evidence import EvidenceBundle, EvidenceError
+
+    if len(baseline) > MAX_RUNS_PER_COHORT or len(candidate) > MAX_RUNS_PER_COHORT:
+        raise ConfigurationError(f"Each cohort supports up to {MAX_RUNS_PER_COHORT} runs")
+    try:
+        baseline_bundles = [EvidenceBundle.open(root, run_id) for run_id in baseline]
+        candidate_bundles = [EvidenceBundle.open(root, run_id) for run_id in candidate]
+        return {"ok": True, **compare_bundles(baseline_bundles, candidate_bundles).to_dict()}
+    except (ComparisonError, EvidenceError) as exc:
         raise ConfigurationError(str(exc)) from exc
 
 

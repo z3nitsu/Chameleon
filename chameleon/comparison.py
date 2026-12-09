@@ -1,0 +1,524 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Compare verified evidence from repeated, compatible experiments."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import cast
+
+from .controller import Outcome
+from .evidence import EvidenceBundle, EvidenceError
+from .evidence_manifest import CoverageRecord, CoverageStatus, canonical_json
+from .events import ClockBasis, Event, EventType, ResourceSample
+from .normalization import NORMALIZATION_VERSION, NormalizationError, normalize_events
+
+MAX_RUNS_PER_COHORT = 8
+MAX_COMPARISON_EVENTS = 20_000
+MAX_COMPARISON_LOG_BYTES = 32 * 1024 * 1024
+MAX_COMPARISON_RAW_BYTES = 512 * 1024 * 1024
+MAX_REPORT_BYTES = 2 * 1024 * 1024
+MAX_FINDINGS = 256
+MAX_SCOPE_REPORTS = 128
+MAX_RESOURCE_REPORTS = 128
+MAX_EVENT_REFERENCES = 2
+MAX_RUN_LIMITATIONS = 4
+MAX_LIMITATION_CHARS = 256
+
+_RESOURCE_METRICS = ("cpu_time_ns", "memory_bytes", "read_bytes", "written_bytes")
+_REPORT_LIMITATIONS = (
+    "Results describe observations and baseline variability for the supplied runs.",
+    "Absence requires completed runs, matching complete controller UTC windows, and matchable observations.",
+    "Collection scope and clock labels are recorded declarations. Integrity checks cover the stored bytes.",
+    "Recorded wall durations include the experiment lifecycle and can be affected by host clock changes.",
+    "Resource summaries contain measured sample extrema for guest and host scopes.",
+)
+
+Scope = tuple[str, EventType]
+Group = tuple[Scope, str]
+Window = tuple[int, int]
+_PROCESS_FIELD = ((None, "process"),)
+_OPTIONAL_FIELDS = {
+    EventType.FILE_CREATE: _PROCESS_FIELD,
+    EventType.FILE_MODIFY: _PROCESS_FIELD,
+    EventType.FILE_DELETE: _PROCESS_FIELD,
+    EventType.DNS_RESPONSE: ((None, "answers"),),
+    EventType.HTTP_REQUEST: ((None, "host"),),
+    EventType.HTTP_RESPONSE: (("request", "host"),),
+    EventType.CONNECTION_ATTEMPT: _PROCESS_FIELD,
+    EventType.CONNECTION_OUTCOME: ((None, "process"), (None, "error"), ("attempt", "process")),
+    EventType.LIFECYCLE: ((None, "error"),),
+}
+
+
+class ComparisonError(ValueError):
+    """The supplied bundles cannot be compared under the current policy."""
+
+
+@dataclass(frozen=True, slots=True)
+class ComparisonReport:
+    _canonical: bytes
+
+    def to_dict(self) -> dict[str, object]:
+        return json.loads(self._canonical)
+
+
+def _event_ref(event: Event) -> dict[str, object]:
+    return {
+        "experiment_id": event.experiment_id,
+        "event_id": event.event_id,
+        "observed_at": event.observed_at.to_dict(),
+        "raw_ref": event.raw_ref.to_dict(),
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _KeyPattern:
+    shape: bytes
+    optional: tuple[bytes | None, ...]
+
+    @property
+    def known(self) -> int:
+        return sum(1 << position for position, value in enumerate(self.optional) if value is not None)
+
+    def project(self, mask: int) -> tuple[bytes | None, ...]:
+        return tuple(value for position, value in enumerate(self.optional) if mask & (1 << position))
+
+
+def _key_pattern(event_type: EventType, key: str) -> _KeyPattern | None:
+    if event_type is EventType.PROCESS_EXIT:
+        # A signal and exit code are conflicting measurements of the same outcome.
+        payload = json.loads(key)
+        result = {field: payload.pop(field) for field in ("exit_code", "signal") if field in payload}
+        return _KeyPattern(canonical_json(payload), (canonical_json(result) if result else None,))
+    fields = _OPTIONAL_FIELDS.get(event_type)
+    if fields is None:
+        return None
+    payload = json.loads(key)
+    values = []
+    for parent, name in fields:
+        container = payload if parent is None else payload[parent]
+        value = container.pop(name, None)
+        values.append(canonical_json(value) if value is not None else None)
+    return _KeyPattern(canonical_json(payload), tuple(values))
+
+
+@dataclass
+class _PatternIndex:
+    masks: set[int] = field(default_factory=set)
+    projections: set[tuple[int, int, tuple[bytes | None, ...]]] = field(default_factory=set)
+
+    def add(self, pattern: _KeyPattern) -> None:
+        known = pattern.known
+        self.masks.add(known)
+        for mask in range(1 << len(pattern.optional)):
+            if mask & known == mask:
+                self.projections.add((known, mask, pattern.project(mask)))
+
+    def overlaps_incomplete_key(self, pattern: _KeyPattern) -> bool:
+        # Each schema has at most three optional slots. Compare only shared facts.
+        known = pattern.known
+        return any(
+            other != known and (other, other & known, pattern.project(other & known)) in self.projections
+            for other in self.masks
+        )
+
+
+@dataclass
+class _Occurrences:
+    count: int = 0
+    references: list[dict[str, object]] = field(default_factory=list)
+
+    def add(self, event: Event) -> None:
+        self.count += 1
+        if len(self.references) < MAX_EVENT_REFERENCES:
+            self.references.append(_event_ref(event))
+
+
+@dataclass
+class _ObservedMetric:
+    count: int
+    minimum: int
+    maximum: int
+    min_event: Event
+    max_event: Event
+
+    def add(self, value: int, event: Event) -> None:
+        self.count += 1
+        if value < self.minimum:
+            self.minimum = value
+            self.min_event = event
+        if value > self.maximum:
+            self.maximum = value
+            self.max_event = event
+
+
+@dataclass
+class _Run:
+    bundle: EvidenceBundle
+    coverage: dict[Scope, CoverageRecord]
+    groups: dict[Group, _Occurrences] = field(default_factory=dict)
+    unmatchable: dict[Scope, _Occurrences] = field(default_factory=dict)
+    limitations: dict[Scope, set[str]] = field(default_factory=dict)
+    key_patterns: dict[tuple[Scope, bytes], _PatternIndex] = field(default_factory=dict)
+    missing_optional: dict[Scope, int] = field(default_factory=dict)
+    resources: dict[tuple[str, str, str], _ObservedMetric] = field(default_factory=dict)
+    process_resource_samples: int = 0
+
+    @property
+    def experiment_id(self) -> str:
+        return self.bundle.manifest.run.experiment_id
+
+    def observe_key(self, scope: Scope, key: str, event: Event) -> None:
+        group = (scope, key)
+        occurrences = self.groups.get(group)
+        if occurrences is None:
+            pattern = _key_pattern(scope[1], key)
+            if pattern is not None:
+                self.key_patterns.setdefault((scope, pattern.shape), _PatternIndex()).add(pattern)
+                if None in pattern.optional:
+                    self.missing_optional[scope] = self.missing_optional.get(scope, 0) + 1
+            occurrences = self.groups[group] = _Occurrences()
+        occurrences.add(event)
+
+    def has_incomplete_match(self, scope: Scope, pattern: _KeyPattern | None) -> bool:
+        if pattern is None:
+            return False
+        index = self.key_patterns.get((scope, pattern.shape))
+        return index is not None and index.overlaps_incomplete_key(pattern)
+
+    def observe_resource(self, payload: ResourceSample, event: Event) -> None:
+        if payload.scope == "process":
+            self.process_resource_samples += 1
+            return
+        for name in _RESOURCE_METRICS:
+            value = getattr(payload, name)
+            if value is None:
+                continue
+            key = (event.collector.id, payload.scope, name)
+            metric = self.resources.get(key)
+            if metric is None:
+                self.resources[key] = _ObservedMetric(1, value, value, event, event)
+            else:
+                metric.add(value, event)
+
+
+def _timeout(metadata: dict[str, object]) -> int:
+    world = cast(dict[str, object], metadata["world"])
+    experiment = cast(dict[str, int], world["experiment"])
+    return experiment["timeout_seconds"]
+
+
+def _check_compatibility(
+    baseline: Sequence[EvidenceBundle], candidate: Sequence[EvidenceBundle]
+) -> tuple[dict[str, object], str, str]:
+    if not 1 <= len(baseline) <= MAX_RUNS_PER_COHORT or not 1 <= len(candidate) <= MAX_RUNS_PER_COHORT:
+        raise ComparisonError(f"Each cohort requires between one and {MAX_RUNS_PER_COHORT} evidence bundles")
+    manifests = [bundle.manifest for group in (baseline, candidate) for bundle in group]
+    if len({manifest.run.experiment_id for manifest in manifests}) != len(manifests):
+        raise ComparisonError("Cohorts contain a duplicate experiment ID")
+    if (
+        sum(manifest.event_count for manifest in manifests) > MAX_COMPARISON_EVENTS
+        or sum(manifest.events.size_bytes for manifest in manifests) > MAX_COMPARISON_LOG_BYTES
+    ):
+        raise ComparisonError("Comparison exceeds the combined event log budget")
+    if sum(artifact.size_bytes for manifest in manifests for artifact in manifest.artifacts) > MAX_COMPARISON_RAW_BYTES:
+        raise ComparisonError("Comparison exceeds the combined raw evidence budget")
+
+    reference = manifests[0].run.to_dict()
+    timeout = _timeout(reference)
+    world_hashes = []
+    for group in (baseline, candidate):
+        hashes = set()
+        for bundle in group:
+            metadata = bundle.manifest.run.to_dict()
+            for key in ("fixture", "lab", "collectors", "required_coverage"):
+                if metadata[key] != reference[key]:
+                    raise ComparisonError(f"Experiments have incompatible {key.replace('_', ' ')}")
+            if _timeout(metadata) != timeout:
+                raise ComparisonError("Experiments have incompatible configured timeouts")
+            hashes.add(cast(str, metadata["world_sha256"]))
+        if len(hashes) != 1:
+            raise ComparisonError("Each cohort must use one effective world configuration")
+        world_hashes.append(hashes.pop())
+    identity = {key: reference[key] for key in ("fixture", "lab", "collectors", "required_coverage")}
+    identity["timeout_seconds"] = timeout
+    return identity, world_hashes[0], world_hashes[1]
+
+
+def _read_run(bundle: EvidenceBundle) -> _Run:
+    manifest = bundle.manifest
+    try:
+        events = bundle.verify()
+    except EvidenceError as exc:
+        raise ComparisonError(f"Evidence verification failed for experiment {manifest.run.experiment_id}") from exc
+    try:
+        observations = normalize_events(events, manifest.run.fixture_id)
+    except NormalizationError as exc:
+        raise ComparisonError(f"Evidence normalization failed for experiment {manifest.run.experiment_id}") from exc
+    run = _Run(bundle, {(record.collector_id, record.event_type): record for record in manifest.coverage})
+    for observation in observations:
+        event = observation.event
+        scope = (event.collector.id, event.event_type)
+        if isinstance(event.payload, ResourceSample):
+            run.observe_resource(event.payload, event)
+        elif observation.comparable:
+            run.observe_key(scope, observation.key, event)
+        else:
+            run.unmatchable.setdefault(scope, _Occurrences()).add(event)
+            run.limitations.setdefault(scope, set()).update(observation.limitations)
+    return run
+
+
+def _microseconds(duration: timedelta) -> int:
+    return duration // timedelta(microseconds=1)
+
+
+def _fixture_completed(run: _Run) -> bool:
+    return run.bundle.manifest.outcome is Outcome.COMPLETED
+
+
+def _controller_window(run: _Run, scope: Scope) -> Window | None:
+    coverage = run.coverage.get(scope)
+    if coverage is None or coverage.status is not CoverageStatus.COMPLETE or not _fixture_completed(run):
+        return None
+    start, end = coverage.window_start, coverage.window_end
+    if start is None or end is None or start.clock_domain != "controller" or start.basis is not ClockBasis.UTC:
+        return None
+    origin = datetime.fromisoformat(run.bundle.manifest.run.started_at)
+    start_utc = datetime.fromisoformat(cast(str, start.timestamp))
+    end_utc = datetime.fromisoformat(cast(str, end.timestamp))
+    return _microseconds(start_utc - origin), _microseconds(end_utc - start_utc)
+
+
+def _matched_window(baseline: Sequence[_Run], candidate: Sequence[_Run], scope: Scope) -> Window | None:
+    baseline_windows = {window for run in baseline if (window := _controller_window(run, scope)) is not None}
+    candidate_windows = {window for run in candidate if (window := _controller_window(run, scope)) is not None}
+    if baseline_windows == candidate_windows and len(baseline_windows) == 1:
+        return baseline_windows.pop()
+    return None
+
+
+def _coverage_reason(run: _Run, scope: Scope, matched_window: Window | None) -> str | None:
+    record = run.coverage.get(scope)
+    if record is None:
+        return "coverage-missing"
+    if record.status is not CoverageStatus.COMPLETE:
+        return f"coverage-{record.status.value}"
+    if not _fixture_completed(run):
+        return "fixture-completion-unconfirmed"
+    if _controller_window(run, scope) is None:
+        return "clock-domain-unqualified"
+    if matched_window is None:
+        return "observation-window-mismatch"
+    if scope in run.unmatchable:
+        return "unmatchable-observations"
+    return None
+
+
+def _run_summary(run: _Run) -> dict[str, object]:
+    manifest = run.bundle.manifest
+    elapsed = datetime.fromisoformat(manifest.ended_at) - datetime.fromisoformat(manifest.run.started_at)
+    limitations = manifest.limitations[:MAX_RUN_LIMITATIONS]
+    return {
+        "experiment_id": run.experiment_id,
+        "outcome": manifest.outcome.value,
+        "exit_code": manifest.exit_code,
+        "evidence_status": manifest.evidence_status.value,
+        "cleanup": manifest.cleanup.value,
+        "started_at": manifest.run.started_at,
+        "ended_at": manifest.ended_at,
+        "recorded_wall_duration_us": _microseconds(elapsed),
+        "limitations": [text[:MAX_LIMITATION_CHARS] for text in limitations],
+        "omitted_limitations": len(manifest.limitations) - len(limitations),
+        "shortened_limitations": sum(len(text) > MAX_LIMITATION_CHARS for text in limitations),
+        "process_resource_samples_not_aggregated": run.process_resource_samples,
+    }
+
+
+def _scope_report(runs: Sequence[_Run], scope: Scope, matched_window: Window | None) -> dict[str, object]:
+    entries = []
+    for run in runs:
+        unmatched = run.unmatchable.get(scope)
+        coverage = run.coverage.get(scope)
+        entries.append({
+            "experiment_id": run.experiment_id,
+            "coverage": coverage.to_dict() if coverage is not None else None,
+            "absence_blocked_by": _coverage_reason(run, scope, matched_window),
+            "unmatchable_event_count": unmatched.count if unmatched is not None else 0,
+            "unmatchable_examples": unmatched.references if unmatched is not None else [],
+            "omitted_unmatchable_references": unmatched.count - len(unmatched.references) if unmatched else 0,
+            "normalization_limitations": sorted(run.limitations.get(scope, ())),
+            "distinct_keys_with_unknown_optional_fields": run.missing_optional.get(scope, 0),
+        })
+    return {
+        "collector_id": scope[0],
+        "event_type": scope[1].value,
+        "matched_controller_window_us": (
+            {"start_offset": matched_window[0], "duration": matched_window[1]} if matched_window is not None else None
+        ),
+        "runs": entries,
+    }
+
+
+def _cohort_finding(
+    runs: Sequence[_Run], group: Group, pattern: _KeyPattern | None, matched_window: Window | None
+) -> dict[str, object]:
+    observed = absent = indeterminate = 0
+    complete_observed = 0
+    complete_counts = []
+    observations = []
+    for run in runs:
+        occurrence = run.groups.get(group)
+        reason = _coverage_reason(run, group[0], matched_window)
+        if reason is None and run.has_incomplete_match(group[0], pattern):
+            reason = "possible-match-with-unknown-fields"
+        count = occurrence.count if occurrence is not None else 0
+        if count:
+            observed += 1
+            status = "observed"
+        elif reason is None:
+            absent += 1
+            status = "observed-absence"
+        else:
+            indeterminate += 1
+            status = "indeterminate"
+        if reason is None:
+            complete_counts.append(count)
+            complete_observed += bool(count)
+        references = occurrence.references if occurrence is not None else []
+        observations.append({
+            "experiment_id": run.experiment_id,
+            "status": status,
+            "observed_count": count if occurrence is not None or reason is None else None,
+            "count_complete": reason is None,
+            "comparison_limited_by": reason,
+            "coverage_artifact_id": run.coverage[group[0]].artifact_id if reason is None else None,
+            "references": references,
+            "omitted_references": count - len(references),
+        })
+    return {
+        "total_runs": len(runs),
+        "observed_runs": observed,
+        "observed_absence_runs": absent,
+        "indeterminate_runs": indeterminate,
+        "complete_count_runs": len(complete_counts),
+        "complete_observed_runs": complete_observed,
+        "observed_count_variability": len(set(complete_counts)) > 1 if len(complete_counts) > 1 else None,
+        "runs": observations,
+    }
+
+
+def _finding(
+    baseline: Sequence[_Run], candidate: Sequence[_Run], group: Group, matched_window: Window | None
+) -> dict[str, object]:
+    scope, key = group
+    pattern = _key_pattern(scope[1], key)
+    baseline_match = _cohort_finding(baseline, group, pattern, matched_window)
+    candidate_match = _cohort_finding(candidate, group, pattern, matched_window)
+    if baseline_match["observed_runs"] and candidate_match["observed_runs"]:
+        classification = "observed-in-both"
+    elif baseline_match["observed_absence_runs"] == len(baseline) and candidate_match["complete_observed_runs"]:
+        classification = "candidate-only"
+    elif candidate_match["observed_absence_runs"] == len(candidate) and baseline_match["complete_observed_runs"]:
+        classification = "baseline-only"
+    else:
+        classification = "indeterminate"
+    return {
+        "collector_id": scope[0],
+        "event_type": scope[1].value,
+        "normalized": json.loads(key),
+        "classification": classification,
+        "matched_controller_window_us": (
+            {"start_offset": matched_window[0], "duration": matched_window[1]} if matched_window is not None else None
+        ),
+        "baseline": baseline_match,
+        "candidate": candidate_match,
+    }
+
+
+def _resource_reports(runs: Sequence[_Run]) -> Iterable[dict[str, object]]:
+    for run in runs:
+        for (collector, scope, name), summary in sorted(run.resources.items()):
+            yield {
+                "experiment_id": run.experiment_id,
+                "collector_id": collector,
+                "scope": scope,
+                "metric": name,
+                "observed_samples": summary.count,
+                "minimum_observed": summary.minimum,
+                "minimum_reference": _event_ref(summary.min_event),
+                "maximum_observed": summary.maximum,
+                "maximum_reference": _event_ref(summary.max_event),
+            }
+
+
+def _retain(
+    entries: Iterable[dict[str, object]], limit: int, budget: int
+) -> tuple[list[dict[str, object]], int]:
+    visible = []
+    for entry in entries:
+        if len(visible) >= limit:
+            break
+        size = len(canonical_json(entry)) + 1
+        if size > budget:
+            break
+        visible.append(entry)
+        budget -= size
+    return visible, budget
+
+
+def compare_bundles(baseline: Sequence[EvidenceBundle], candidate: Sequence[EvidenceBundle]) -> ComparisonReport:
+    """Produce a reproducible description from sealed local evidence."""
+    identity, baseline_world, candidate_world = _check_compatibility(baseline, candidate)
+    before = sorted((_read_run(bundle) for bundle in baseline), key=lambda run: run.experiment_id)
+    after = sorted((_read_run(bundle) for bundle in candidate), key=lambda run: run.experiment_id)
+    runs = before + after
+    groups = {group for run in runs for group in run.groups}
+    scopes = {scope for run in runs for scope in run.coverage.keys() | run.unmatchable.keys()}
+    scopes.update(scope for scope, _ in groups)
+    scopes.update(runs[0].bundle.manifest.run.required_coverage)
+    scopes.update((collector, EventType.RESOURCE_SAMPLE) for run in runs for collector, _, _ in run.resources)
+    matched = {scope: _matched_window(before, after, scope) for scope in scopes}
+    report = {
+        "schema_version": 1,
+        "normalization_version": NORMALIZATION_VERSION,
+        "comparison_identity": identity,
+        "baseline": {
+            "world_sha256": baseline_world,
+            "world": before[0].bundle.manifest.run.to_dict()["world"],
+            "runs": [_run_summary(run) for run in before],
+        },
+        "candidate": {
+            "world_sha256": candidate_world,
+            "world": after[0].bundle.manifest.run.to_dict()["world"],
+            "runs": [_run_summary(run) for run in after],
+        },
+        "limitations": list(_REPORT_LIMITATIONS),
+        "findings": [],
+        "scopes": [],
+        "resource_measurements": [],
+    }
+    # Retain bounded deterministic prefixes. Reserve space for truncation counts.
+    budget = MAX_REPORT_BYTES - len(canonical_json(report)) - 1024
+    findings, budget = _retain(
+        (_finding(before, after, group, matched[group[0]]) for group in sorted(groups)), MAX_FINDINGS, budget
+    )
+    coverage, budget = _retain(
+        (_scope_report(runs, scope, matched[scope]) for scope in sorted(scopes)), MAX_SCOPE_REPORTS, budget
+    )
+    resources, _ = _retain(_resource_reports(runs), MAX_RESOURCE_REPORTS, budget)
+    report.update(
+        findings=findings,
+        scopes=coverage,
+        resource_measurements=resources,
+        omitted_findings=len(groups) - len(findings),
+        omitted_scopes=len(scopes) - len(coverage),
+        omitted_resource_measurements=sum(len(run.resources) for run in runs) - len(resources),
+    )
+    encoded = canonical_json(report)
+    if len(encoded) > MAX_REPORT_BYTES:
+        raise ComparisonError("Comparison summary exceeds the report budget")
+    return ComparisonReport(encoded)

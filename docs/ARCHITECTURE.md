@@ -71,6 +71,8 @@ The manifest preserves experiment ID, fixture SHA-256, submitted and resolved wo
 
 ## Comparison and replay
 
+The current CLI compares verified evidence cohorts, and replay preparation exports immutable source inputs for later admission. These paths operate on sealed bundles. The target backend and collectors still have to qualify the observed data and execute the replay. [Comparison and replay contracts](COMPARISON.md)
+
 Compare normalized records only after checking fixture hash, baseline and collector compatibility, schema, and coverage. Record meaningful differences in world configuration while surfacing other configuration drift. Normalize process identity with observed image and parent lineage, retaining ambiguous matches. Normalize temporary names through explicit fixture rules. Retain original values, counts, and raw references. Version the normalization policy and report any ignored fields. Group comparable activity across runs and retain the per-run evidence for shared events, unique observations, process trees, file and network activity, outcomes, timing, and resource usage.
 
 Repeated baseline runs establish observed variability. Show baseline denominators, use comparable collection windows, and report sample size. A single contrast supports a descriptive observation. The report separates what was observed, where it was observed, and the strength of the comparison. Timing summaries describe measured distributions and clock limitations.

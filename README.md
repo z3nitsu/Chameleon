@@ -18,6 +18,8 @@ World validation prints the effective configuration and its SHA-256. Compilation
 
 For a sealed local evidence bundle, `python -m chameleon evidence verify <root> <experiment_id>` verifies integrity and prints the manifest. Use `python -m chameleon evidence inspect <root> <experiment_id> <event_id>` to inspect an event and read its original bytes in base64. See the [bundle and coverage format](docs/EVIDENCE.md).
 
+Use `python -m chameleon compare <root> --baseline <id> ... --candidate <id> ...` to compare verified evidence cohorts. The same CLI can export a shareable world document and verify source inputs for replay. See the [comparison and replay commands](docs/COMPARISON.md).
+
 On an authorized Linux host with a dedicated lab binding, `python -m chameleon preflight <binding.json>` checks the inactive VM and snapshot with read-only libvirt access. Configure it using the [binding template](examples/lab-binding.example.json) and the [preflight contract](docs/experiments/blackout-preflight.md). A passing result covers static inspection only. Fixture execution requires live qualification.
 
 ## Project status
