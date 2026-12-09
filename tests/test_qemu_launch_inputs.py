@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Direct-launch input pinning through scripted Linux filesystem operations."""
+
+from contextlib import contextmanager
+from errno import EACCES, ENODATA
+from hashlib import sha256
+import stat
+from struct import pack_into
+from threading import Event
+from time import monotonic
+import unittest
+from unittest.mock import patch
+
+from chameleon import boot_artifacts as boot, qemu_executable as executable
+from chameleon.controller import Budget, RunCancelled
+from test_boot_artifacts import INITRD, KERNEL, _Filesystem, policy, state
+
+
+_EXE = 32
+_PARENT = 31
+_EXE_NAME = "qemu-system-x86_64"
+
+
+def _elf(machine: int = 62) -> bytes:
+    header = bytearray(64)
+    header[:7] = b"\x7fELF\x02\x01\x01"
+    pack_into("<HHI", header, 16, 3, machine, 1)
+    pack_into("<H", header, 52, 64)
+    return bytes(header) + b"synthetic launch bytes"
+
+
+class _LaunchFilesystem(_Filesystem):
+    SEEK_SET = 0
+
+    def __init__(self, raw: bytes | None = None):
+        super().__init__()
+        if raw is None:
+            raw = _elf()
+        directory = stat.S_IFDIR | 0o755
+        self.paths.update({(10, "usr"): 30, (30, "bin"): _PARENT, (_PARENT, _EXE_NAME): _EXE})
+        self.states.update({
+            30: state(30, uid=0, mode=directory), _PARENT: state(_PARENT, uid=0, mode=directory),
+            _EXE: state(_EXE, uid=0, mode=stat.S_IFREG | 0o755, size=len(raw)),
+        })
+        self.contents[_EXE] = raw
+        self.original = self.contents.copy()
+        self.rewinds = []
+        self.capability_states = []
+        self.capability_reads = []
+        self.inheritable = set()
+
+    def get_inheritable(self, descriptor):
+        return descriptor in self.inheritable
+
+    def pread(self, descriptor, size, offset):
+        return self.original[descriptor][offset:offset + size]
+
+    def lseek(self, descriptor, offset, mode):
+        if (offset, mode) != (0, self.SEEK_SET):
+            raise AssertionError("Launch inputs may only be rewound")
+        self.rewinds.append(descriptor)
+        self.contents[descriptor] = self.original[descriptor]
+        return 0
+
+    def getxattr(self, descriptor, key):
+        self.capability_reads.append((descriptor, key))
+        if self.capability_states:
+            value = self.capability_states.pop(0)
+            if isinstance(value, BaseException):
+                raise value
+            return value
+        raise OSError(ENODATA, "Scripted absence")
+
+
+class LaunchInputsTests(unittest.TestCase):
+    def setUp(self):
+        self.cancellation = Event()
+        self.budget = Budget("launch-tests", monotonic() + 5, self.cancellation)
+
+    @contextmanager
+    def _files(self, fs):
+        with (
+            patch.object(boot, "os", fs), patch.object(executable, "os", fs),
+            patch.object(boot, "_linux_flags", return_value=(1, 2)),
+            patch.object(executable, "_linux_flags", return_value=(1, 2)),
+            patch.object(executable, "_native_abi", return_value=True),
+        ):
+            yield
+
+    def _open_executable(self, fs):
+        return executable.open_qemu_launch_executable(sha256(fs.original[_EXE]).hexdigest(), self.budget)
+
+    def test_executable_is_the_held_anchored_file_checked_before_and_after_hash(self):
+        fs = _LaunchFilesystem()
+        with self._files(fs), self._open_executable(fs) as (descriptor, facts):
+            self.assertEqual(descriptor, _EXE)
+            self.assertEqual(facts.path, "/usr/bin/qemu-system-x86_64")
+            self.assertEqual((facts.inode, facts.sha256), (_EXE, sha256(fs.original[_EXE]).hexdigest()))
+            self.assertEqual(fs.opens, [(None, "/", 1), (10, "usr", 1), (30, "bin", 1), (_PARENT, _EXE_NAME, 2)])
+            self.assertEqual(fs.capability_reads, [(_EXE, "security.capability")] * 2)
+            self.assertEqual(fs.rewinds, [_EXE])
+            self.assertEqual(fs.read(descriptor, facts.size_bytes), fs.original[_EXE])
+            self.assertEqual(fs.closed, [])
+        self.assertEqual(fs.closed, [_EXE, _PARENT, 30, 10])
+
+    def test_capability_presence_even_after_hash_and_denied_observation_refuse_launch(self):
+        for sequence in ([b""], [OSError(ENODATA, "initial absence"), b"attr"], [PermissionError(EACCES, "denied")]):
+            fs = _LaunchFilesystem()
+            fs.capability_states = sequence.copy()
+            with self.subTest(sequence=sequence), self._files(fs), self.assertRaises(executable.QemuExecutableError):
+                with self._open_executable(fs):
+                    self.fail("Unverified capability state exposed a launch descriptor")
+            self.assertEqual(fs.closed[0], _EXE)
+
+    def test_executable_refuses_unsafe_elf_ancestry_and_path_changes(self):
+        wrong_elf = _LaunchFilesystem(_elf(machine=183))
+        writable = _LaunchFilesystem()
+        writable.states[30].st_mode |= stat.S_ISVTX | stat.S_IWOTH
+        moved = _LaunchFilesystem()
+        moved.states[33] = state(33, uid=0, mode=stat.S_IFREG | 0o755, size=len(_elf()))
+        moved.after_read = lambda: moved.paths.__setitem__((_PARENT, _EXE_NAME), 33)
+        for filesystem, reason in ((wrong_elf, "ELF header"), (writable, "ancestors"), (moved, "changed during")):
+            with self.subTest(reason=reason), self._files(filesystem), self.assertRaisesRegex(executable.QemuExecutableError, reason):
+                with self._open_executable(filesystem):
+                    self.fail("Unverified executable exposed a launch descriptor")
+        self.assertEqual(wrong_elf.reads, [])
+        self.assertNotIn((_PARENT, _EXE_NAME, 2), writable.opens)
+
+    def test_kernel_and_initrd_are_held_rewound_and_match_original_receipts(self):
+        with self._files(_LaunchFilesystem()):
+            expected = boot.inspect_boot_artifacts(policy())
+        fs = _LaunchFilesystem()
+        with self._files(fs), boot.open_qemu_boot_inputs(policy(), self.budget) as (kernel, initrd, receipt):
+            self.assertEqual(receipt, expected)
+            self.assertEqual((kernel, initrd), (20, 21))
+            self.assertEqual((fs.read(kernel, len(KERNEL)), fs.read(initrd, len(INITRD))), (KERNEL, INITRD))
+            self.assertEqual(fs.closed, [])
+        self.assertEqual(fs.rewinds, [20, 21])
+        self.assertEqual(fs.closed, [21, 20, 13, 12, 11, 10])
+
+    def test_inheritable_launch_input_is_rejected_before_hashing(self):
+        exe_fs = _LaunchFilesystem()
+        boot_fs = _LaunchFilesystem()
+        exe_fs.inheritable.add(_EXE)
+        boot_fs.inheritable.add(21)
+        with self._files(exe_fs), self.assertRaises(executable.QemuExecutableError), self._open_executable(exe_fs):
+            self.fail("Inheritable executable descriptor was exposed")
+        with self._files(boot_fs), self.assertRaises(boot.BootArtifactError), boot.open_qemu_boot_inputs(policy(), self.budget):
+            self.fail("Inheritable boot descriptor was exposed")
+        self.assertEqual(exe_fs.reads, [])
+        self.assertEqual(boot_fs.reads, [])
+
+    def test_cooperative_boot_cancel_releases_inputs_and_preserves_exception(self):
+        fs = _LaunchFilesystem()
+        fs.after_read = self.cancellation.set
+        with self._files(fs), self.assertRaises(RunCancelled), boot.open_qemu_boot_inputs(policy(), self.budget):
+            self.fail("Cancelled boot verification exposed a launch descriptor")
+        self.assertEqual(fs.reads, [(20, len(KERNEL))])
+        self.assertEqual(fs.closed, [21, 20, 13, 12, 11, 10])
+
+
+if __name__ == "__main__":
+    unittest.main()

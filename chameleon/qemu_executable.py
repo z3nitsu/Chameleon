@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Verify the mapped main executable of the enrolled Linux QEMU process."""
+"""Pin or verify the main executable of the enrolled Linux QEMU provider."""
 
+import errno
 import os
 import platform
 import re
 import stat
 import sys
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from math import inf
+from pathlib import PurePosixPath
 from struct import calcsize
 
-from .boot_artifacts import _state
+from .boot_artifacts import BootArtifactError, _check_chain, _directory_chain, _entry_stat, _linux_flags, _state
 from .controller import Budget
 from .host_link_identity import HostLinkIdentityError, _require_procfs
 from .virtualization import PreflightError, _QEMU_EMULATOR
@@ -21,6 +24,7 @@ from .virtualization import PreflightError, _QEMU_EMULATOR
 _MAX_BYTES = 128 * 1024 * 1024
 _CHUNK_BYTES = 1024 * 1024
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_ELF_HEADER_BYTES = 64
 
 
 class QemuExecutableError(PreflightError):
@@ -80,6 +84,82 @@ def _executable_facts(info: os.stat_result, digest: str) -> QemuExecutableFacts:
         size_bytes=info.st_size, uid=info.st_uid, gid=info.st_gid, mode=stat.S_IMODE(info.st_mode),
         modified_ns=info.st_mtime_ns, changed_ns=info.st_ctime_ns,
     )
+
+
+def _require_native_elf(descriptor: int) -> None:
+    header = os.pread(descriptor, _ELF_HEADER_BYTES, 0)
+    if (
+        len(header) != _ELF_HEADER_BYTES or header[:7] != b"\x7fELF\x02\x01\x01"
+        or int.from_bytes(header[16:18], "little") not in (2, 3)  # ET_EXEC or ET_DYN (PIE).
+        or int.from_bytes(header[18:20], "little") != 62  # EM_X86_64.
+        or int.from_bytes(header[20:24], "little") != 1
+        or int.from_bytes(header[52:54], "little") != _ELF_HEADER_BYTES
+    ):
+        raise QemuExecutableError("The enrolled QEMU executable lacks a native x86-64 ELF header.")
+
+
+def _require_no_file_capabilities(descriptor: int) -> None:
+    try:
+        os.getxattr(descriptor, "security.capability")
+    except OSError as exc:
+        if exc.errno == errno.ENODATA:
+            return
+        raise QemuExecutableError("Could not verify the enrolled QEMU executable's file capabilities.") from exc
+    raise QemuExecutableError("The enrolled QEMU executable has a file capability attribute.")
+
+
+@contextmanager
+def open_qemu_launch_executable(expected_sha256: str, budget: Budget) -> Iterator[tuple[int, QemuExecutableFacts]]:
+    """Hold the exact native executable FD for an enrolled descriptor-based launch.
+
+    The caller protects the host's privileged writers, loader, and libraries
+    throughout launch. This verifies only the opened main executable.
+    """
+    if not _native_abi() or not hasattr(os, "getxattr") or not hasattr(os, "pread"):
+        raise QemuExecutableError("QEMU launch pinning requires native x86-64 Linux with descriptor inspection.")
+    if type(expected_sha256) is not str or _SHA256.fullmatch(expected_sha256) is None:
+        raise QemuExecutableError("QEMU launch pinning requires an enrolled lowercase SHA-256 digest.")
+    if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf:
+        raise QemuExecutableError("QEMU launch pinning requires a finite deadline.")
+    budget.check()
+
+    path = PurePosixPath(_QEMU_EMULATOR)
+    with ExitStack() as owner:
+        try:
+            directory_flags, file_flags = _linux_flags()
+            chain = _directory_chain(str(path.parent), 0, directory_flags, owner)
+            if any(directory.initial.st_mode & (stat.S_IWGRP | stat.S_IWOTH) for directory in chain):
+                raise QemuExecutableError("QEMU executable ancestors must deny group and other write access.")
+            directory = chain[-1]
+            initial = _entry_stat(path.name, directory.fd)
+            _check_file(initial)
+            if initial.st_dev != directory.initial.st_dev:
+                raise QemuExecutableError("QEMU executable differs from the protected directory filesystem.")
+            descriptor = os.open(path.name, file_flags, dir_fd=directory.fd)
+            owner.callback(os.close, descriptor)
+            expected = _state(initial, exact=True)
+            if os.get_inheritable(descriptor) or _state(os.fstat(descriptor), exact=True) != expected:
+                raise QemuExecutableError("The enrolled QEMU executable could not be pinned when opened.")
+            _require_no_file_capabilities(descriptor)
+            _require_native_elf(descriptor)
+            digest = _hash_executable(descriptor, initial.st_size, budget)
+            _require_no_file_capabilities(descriptor)
+            if (
+                _state(os.fstat(descriptor), exact=True) != expected
+                or _state(_entry_stat(path.name, directory.fd), exact=True) != expected
+            ):
+                raise QemuExecutableError("The enrolled QEMU executable changed during inspection.")
+            if digest != expected_sha256:
+                raise QemuExecutableError("The enrolled QEMU executable digest differs from its enrollment.")
+            _check_chain(chain)
+            if os.lseek(descriptor, 0, os.SEEK_SET) != 0:
+                raise QemuExecutableError("Could not rewind the enrolled QEMU executable.")
+        except TimeoutError:
+            raise
+        except (OSError, BootArtifactError) as exc:
+            raise QemuExecutableError("Could not safely pin the enrolled QEMU executable.") from exc
+        budget.check()
+        yield descriptor, _executable_facts(initial, digest)
 
 
 def _recheck_qemu_executable(process_dir: int, expected: QemuExecutableFacts, budget: Budget) -> None:
