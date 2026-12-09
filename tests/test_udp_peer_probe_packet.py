@@ -1,0 +1,179 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Verify UDP packet bytes and publication on disposable owned storage."""
+
+from dataclasses import replace
+import errno
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from chameleon import udp_peer_probe_packet as packets
+from chameleon.config import decode_json_object
+from chameleon.evidence_manifest import EvidenceError, canonical_json
+from chameleon.guest_route_enrollment import compile_scoped_guest_routes
+from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
+from chameleon.qemu_native_launcher import NativeQemuExit
+from chameleon.qemu_udp_peer_qualification import NativeUdpProbeResult
+from chameleon.udp_peer_probe_console import find_udp_peer_receiver_started
+import test_udp_peer_probe_evidence as fixture
+
+
+_RUN = "7" * 32
+_BOOT = "00000000-0000-0000-0000-000000000100"
+
+
+class UdpPeerProbePacketTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = fixture.UdpPeerProbeEvidenceTests()
+        self.fixture.setUp()
+        self.environment, self.sender, self.receiver = self.fixture.environment, self.fixture.sender, self.fixture.receiver
+        route = compile_scoped_guest_routes(self.environment.plan, self.receiver.attachment.machine_id, self.receiver.guest_mac.hex(":"))
+        prefix = self.fixture.receiver_console.partition(b"guest status\n")[0]
+        started = find_udp_peer_receiver_started(prefix, routes=route, probe=self.fixture.receiver_probe)
+        self.assertIsNotNone(started)
+        exits = tuple(
+            NativeQemuExit(BatchOwner(_RUN, _BOOT, BatchMember(port.instance_id, port.attachment.machine_id,
+                                                             f"00000000-0000-0000-0000-{index:012x}"), f"{index:032x}"),
+                           BatchGeneration(3500 + index, 2**54 + index, str(index) * 64))
+            for index, port in enumerate((self.receiver, self.sender), 1)
+        )
+        self.result = NativeUdpProbeResult(
+            _RUN, exits, started, prefix, self.fixture.receiver_console, self.fixture.sender_console,
+            self.fixture.completed_capture(), self.fixture.trace, self.fixture.verify(),
+        )
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+
+    def prepare(self, result=None):
+        return packets._prepare_packet(_RUN, self.environment, self.sender, self.receiver,
+                                       self.result if result is None else result)
+
+    def make_packet(self):
+        raw, manifest, report = self.prepare()
+        directory = self.root / _RUN
+        directory.mkdir()
+        for name, payload in raw.items():
+            (directory / name).write_bytes(payload)
+        (directory / "complete.json").write_bytes(manifest)
+        return directory, report
+
+    def rewrite_artifact_with_new_manifest(self, directory, name, document):
+        raw = canonical_json(document) + b"\n"
+        (directory / name).write_bytes(raw)
+        marker = directory / "complete.json"
+        manifest = decode_json_object(marker.read_bytes())
+        manifest["artifacts"][name] = {"size_bytes": len(raw), "sha256": sha256(raw).hexdigest()}
+        marker.write_bytes(canonical_json(manifest) + b"\n")
+
+    def test_packet_retains_all_original_console_and_capture_bytes_and_roles(self):
+        directory, report = self.make_packet()
+        self.assertEqual(packets.verify_udp_probe_packet(directory), report)
+        self.assertEqual((directory / "sender.raw").read_bytes(), self.result.sender_console)
+        self.assertEqual((directory / "receiver.raw").read_bytes(), self.result.receiver_console)
+        self.assertEqual((directory / "receiver-startup.raw").read_bytes(), self.result.receiver_startup_prefix)
+        self.assertEqual((directory / "broker.jsonl").read_bytes(), self.result.broker_trace)
+        self.assertEqual((directory / "topology.json").read_bytes(), self.environment.plan.canonical_json)
+        document = decode_json_object((directory / "broker-observations.json").read_bytes())
+        receiver, sender = document["captures"]
+        self.assertEqual((receiver["role"], sender["role"]), ("receiver", "sender"))
+        self.assertEqual([row["completed_ns"] for row in receiver["exchanges"]], [30, 40])
+        arp, datagram = sender["exchanges"]
+        self.assertEqual(arp["ingress_frame"], self.result.broker_capture.captures[1].exchanges[0].ingress_frame.hex())
+        self.assertIsNone(arp["write"])
+        self.assertEqual(datagram["write"]["frame"], self.fixture.records[0].egress_frame.hex())
+        self.assertEqual([entry["role"] for entry in report["recorded_clean_exits"]], ["sender", "receiver"])
+        self.assertEqual(report["recorded_clean_exits"][0]["generation"]["start_ticks"], 2**54 + 2)
+
+    def test_cli_reopens_the_completed_packet_without_writing_it(self):
+        directory, report = self.make_packet()
+        before = {item.name: (item.stat().st_mtime_ns, item.read_bytes()) for item in directory.iterdir()}
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "chameleon", "network", "verify-udp-probe-packet", str(directory)],
+            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(json.loads(result.stdout), json.loads(json.dumps({"ok": True, **report})))
+        after = {item.name: (item.stat().st_mtime_ns, item.read_bytes()) for item in directory.iterdir()}
+        self.assertEqual(after, before)
+
+    def test_prepare_refuses_foreign_run_stale_receipt_or_changed_startup_prefix(self):
+        original = self.result
+        for result in (
+            replace(original, run_id="8" * 32),
+            replace(original, evidence=replace(original.evidence, broker_sha256="0" * 64)),
+            replace(original, receiver_startup_prefix=b"unexpected\n" + original.receiver_startup_prefix),
+            replace(original, exits=(original.exits[0], replace(original.exits[1], generation=original.exits[0].generation))),
+        ):
+            with self.subTest(result=result), self.assertRaises(EvidenceError):
+                self.prepare(result)
+
+    def test_tampered_bytes_and_partial_markers_fail_verification(self):
+        directory, _ = self.make_packet()
+        original = (directory / "sender.raw").read_bytes()
+        (directory / "sender.raw").write_bytes(b"x" + original[1:])
+        with self.assertRaisesRegex(EvidenceError, "integrity"):
+            packets.verify_udp_probe_packet(directory)
+        (directory / "sender.raw").write_bytes(original)
+        marker = directory / "complete.json"
+        marker.rename(directory / "complete.pending")
+        with self.assertRaises(EvidenceError):
+            packets.verify_udp_probe_packet(directory)
+
+    def test_resealed_bad_broker_time_and_wrong_exit_role_are_rejected(self):
+        directory, _ = self.make_packet()
+        broker = "broker-observations.json"
+        original = decode_json_object((directory / broker).read_bytes())
+        changed = decode_json_object((directory / broker).read_bytes())
+        changed["captures"][0]["exchanges"][1]["completed_ns"] = 29
+        self.rewrite_artifact_with_new_manifest(directory, broker, changed)
+        with self.assertRaisesRegex(EvidenceError, "completion time"):
+            packets.verify_udp_probe_packet(directory)
+        self.rewrite_artifact_with_new_manifest(directory, broker, original)
+        exits = decode_json_object((directory / "exits.json").read_bytes())
+        exits["exits"][0]["role"] = "receiver"
+        self.rewrite_artifact_with_new_manifest(directory, "exits.json", exits)
+        with self.assertRaisesRegex(EvidenceError, "exit assignments"):
+            packets.verify_udp_probe_packet(directory)
+
+    def publish(self, output):
+        return output.publish(self.environment, sender=self.sender, receiver=self.receiver, result=self.result)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux anchored directory operations")
+    def test_native_publication_round_trips_and_refuses_overwrite(self):
+        with packets.open_udp_probe_packet_output(self.root, owner_uid=os.geteuid(), run_id=_RUN) as output:
+            report = self.publish(output)
+            with self.assertRaisesRegex(EvidenceError, "already attempted"):
+                self.publish(output)
+        self.assertEqual(packets.verify_udp_probe_packet(self.root / _RUN), report)
+        with self.assertRaises(FileExistsError), packets.open_udp_probe_packet_output(
+            self.root, owner_uid=os.geteuid(), run_id=_RUN,
+        ):
+            self.fail("The prior packet must remain immutable")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux anchored directory operations")
+    def test_disk_failure_leaves_visible_partial_packet_without_reuse(self):
+        write = packets._write_new
+
+        def fail_marker(directory_fd, file_flags, name, raw, uid):
+            if name == "complete.pending":
+                raise OSError(errno.ENOSPC, "scripted capacity exhaustion")
+            return write(directory_fd, file_flags, name, raw, uid)
+
+        with packets.open_udp_probe_packet_output(self.root, owner_uid=os.geteuid(), run_id=_RUN) as output:
+            with patch.object(packets, "_write_new", side_effect=fail_marker), self.assertRaises(OSError) as error:
+                self.publish(output)
+            self.assertEqual(error.exception.errno, errno.ENOSPC)
+        directory = self.root / _RUN
+        self.assertEqual((directory / "sender.raw").read_bytes(), self.result.sender_console)
+        self.assertFalse((directory / "complete.json").exists())
+        with self.assertRaisesRegex(EvidenceError, "incomplete"):
+            packets.verify_udp_probe_packet(directory)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -60,6 +60,34 @@ The native Python entry point `run_native_udp_peer_probe` accepts the original d
 
 Each projected record has the original ingress bytes and any completed write. The projection follows the probe's protocol order and preserves the receiver's reply order within its port. Cross-port worker completion times remain in the complete broker capture. The verifier replays policy and frame rewriting and returns the raw locators for both forwarded packets and the denied ingress. [Broker trace format](../chameleon/udp_peer_probe_trace.py) · [Evidence verification](../chameleon/udp_peer_probe_evidence.py)
 
+### Run and retain a managed UDP probe
+
+Run these commands from the operator-enrolled namespace using the enrolled unprivileged account. `LAB_CONFIG` is the protected operator file. `EVIDENCE_ROOT` is an existing private 0700 directory owned by that account. The command prints the new run ID and stores its evidence under that ID. The existing configuration and readback paths remain usable across experiments. Supply fresh console files for each new run.
+
+```sh
+chameleon network qualify-udp-probe examples/networks/udp-peer.json \
+  --lab "$LAB_CONFIG" --output "$EVIDENCE_ROOT" --operator-authorized
+chameleon network verify-udp-probe-packet "$EVIDENCE_ROOT/$RUN_ID"
+```
+
+The version 1 operator file has exactly `version`, `topology_sha256`, `state`, `policy`, `namespace`, `sender`, and `receiver`. The reader checks the topology digest before opening the deployment. Keep this file private and outside the tracked example data. [Enrollment fields](../chameleon/qemu_udp_probe_config.py)
+
+| Field | Contents |
+| --- | --- |
+| `state` | The existing state root, owner UID, device, directory and journal inodes, and stable physical deployment digest. Initialize the existing `batch.sqlite3` using `QemuBatchJournal` with the same digest and two enrolled domain identities. |
+| `policy` | The exact emulator hash, approved QEMU version array, enforcing AppArmor profile, owner UID, serial limit, and aggregate CPU and memory bounds. |
+| `namespace` | The enrolled Linux boot ID, device, and network namespace inode. |
+| `sender` and `receiver` | Each row supplies the complete enrolled `port`, the dedicated `domain_uuid`, `boot_artifacts`, the builder's `image` receipt, the anchored `console`, and `vcpus`, `memory_mib`, and `pci_slot`. |
+
+The evidence directory contains the topology, port enrollment, stopped consoles, exact receiver startup prefix, projected trace, complete broker observations, and exit receipts. `complete.json` records their sizes and digests and is published last. The offline packet verifier rechecks the stored observations and reports their locators. A packet without the completion record represents an interrupted attempt. [Packet format](../chameleon/udp_peer_probe_packet.py)
+
+If execution stops with a pending run, use the same topology and deployment file with its original run ID. Recovery holds the existing deployment lease and verifies retirement.
+
+```sh
+chameleon network recover-udp-probe examples/networks/udp-peer.json "$RUN_ID" \
+  --lab "$LAB_CONFIG" --operator-authorized
+```
+
 ### Verify retained UDP probe captures
 
 Save the original topology and the adapter's exact sender and receiver port enrollment independently of the captures. The `udp_peer_probe_capture_enrollment` helper exports the version 1 JSON object from verified adapter bindings. Keep it with the lifecycle record and retain both stopped consoles and the canonical broker trace as separate files. Use private local files that will remain stable during verification. [Enrollment export](../chameleon/udp_peer_probe_files.py)

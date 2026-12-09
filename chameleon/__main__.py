@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from .config import ConfigurationError, read_json_object
-from .worlds import load_world
+from .worlds import DEFAULT_TIMEOUT_SECONDS, load_world
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,6 +38,18 @@ def main(argv: list[str] | None = None) -> int:
     verify_udp_probe.add_argument("--sender-console", required=True, type=Path, help="Stopped sender console bytes")
     verify_udp_probe.add_argument("--receiver-console", required=True, type=Path, help="Stopped receiver console bytes")
     verify_udp_probe.add_argument("--broker-trace", required=True, type=Path, help="Canonical broker trace JSONL")
+    qualify_udp_probe = network_actions.add_parser("qualify-udp-probe", help="Run the enrolled native UDP peer fixture")
+    recover_udp_probe = network_actions.add_parser("recover-udp-probe", help="Retire an enrolled native UDP probe run")
+    for operation in (qualify_udp_probe, recover_udp_probe):
+        operation.add_argument("config", type=Path, help="Path to the probe's network environment JSON")
+        operation.add_argument("--lab", required=True, type=Path, help="Private native UDP deployment enrollment JSON")
+        operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the enrolled deployment")
+        operation.add_argument("--cleanup-timeout", type=int, default=30, help="Independent cleanup budget in seconds")
+    qualify_udp_probe.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
+    qualify_udp_probe.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Probe deadline in seconds")
+    recover_udp_probe.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    verify_udp_packet = network_actions.add_parser("verify-udp-probe-packet", help="Verify a completed managed UDP probe packet")
+    verify_udp_packet.add_argument("packet", type=Path, help="Completed probe packet directory")
 
     preflight = commands.add_parser("preflight", help="Inspect one dedicated Blackout VM without changing it")
     preflight.add_argument("binding", type=Path, help="Path to the operator's JSON lab binding")
@@ -172,6 +184,23 @@ def main(argv: list[str] | None = None) -> int:
                     args.config, enrollment_path=args.enrollment, sender_path=args.sender_console,
                     receiver_path=args.receiver_console, broker_path=args.broker_trace,
                 )}
+            elif args.action in ("qualify-udp-probe", "recover-udp-probe"):
+                from .qemu_udp_probe_cli import qualify_udp_probe_command, recover_udp_probe_command
+
+                options = {"lab": args.lab, "operator_authorized": args.operator_authorized, "cleanup_timeout": args.cleanup_timeout}
+                if args.action == "qualify-udp-probe":
+                    code, output = qualify_udp_probe_command(args.config, output=args.output, timeout=args.timeout, **options)
+                else:
+                    code, output = recover_udp_probe_command(args.config, run_id=args.run_id, **options)
+                print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)
+                return code
+            elif args.action == "verify-udp-probe-packet":
+                from .udp_peer_probe_packet import verify_udp_probe_packet
+
+                try:
+                    output = {"ok": True, **verify_udp_probe_packet(args.packet)}
+                except (OSError, ValueError) as exc:
+                    raise ConfigurationError(str(exc)) from exc
             else:
                 from .network_environment import validate_network_environment
 
