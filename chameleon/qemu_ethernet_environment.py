@@ -54,6 +54,7 @@ class _QemuEthernetEnvironment:
 
     def __init__(
         self, environment: NetworkEnvironmentBindings, admitted: tuple[tuple[DnsEthernetSession, QemuStreamAttachment], ...],
+        *, service_batch: object | None = None,
     ) -> None:
         self._instance_id = environment.instance_id
         self._ports = tuple(session.port for session, _ in admitted)
@@ -62,6 +63,9 @@ class _QemuEthernetEnvironment:
         self._router = EthernetPeerRouter(environment, self._ports)
         self._policy = NetworkPolicy((environment,))
         self._revoked = Event()
+        self._lifecycle = Lock()
+        self._service_reserved = False
+        self._service_batch = object() if service_batch is None else service_batch
 
     @property
     def instance_id(self) -> str:
@@ -77,10 +81,32 @@ class _QemuEthernetEnvironment:
 
     def close(self) -> None:
         """Retire this environment's frame channels."""
-        self._revoked.set()
+        self._revoke()
         with ExitStack() as stack:
             for worker in self._workers.values():
                 stack.callback(worker.session.stream.close)
+
+    def _revoke(self) -> None:
+        with self._lifecycle:
+            self._revoked.set()
+
+    def _claim_service(self) -> None:
+        with self._lifecycle:
+            if self._revoked.is_set():
+                raise QemuFrameStreamError("The Ethernet environment is closed")
+            if self._service_reserved:
+                raise QemuFrameStreamError("The Ethernet environment already has a service reservation")
+            if any(worker.active.locked() for worker in self._workers.values()):
+                raise QemuFrameStreamError("The Ethernet environment has an active direct exchange")
+            self._service_reserved = True
+
+    def _release_service(self) -> None:
+        with self._lifecycle:
+            if not self._service_reserved:
+                raise QemuFrameStreamError("The Ethernet environment has no service reservation to release")
+            if any(worker.active.locked() for worker in self._workers.values()):
+                raise QemuFrameStreamError("The Ethernet service still has an active exchange")
+            self._service_reserved = False
 
     def serve_frame(self, ingress: EthernetPort, *, deadline: float) -> EthernetDelivery | None:
         """Read one selected ingress and write any eligible egress within one deadline."""
@@ -89,13 +115,24 @@ class _QemuEthernetEnvironment:
 
     def observe_frame(self, ingress: EthernetPort, *, deadline: float) -> EthernetExchange | None:
         """Return the consumed frame and outcome, or None at clean ingress EOF."""
-        if self._revoked.is_set():
-            raise QemuFrameStreamError("The Ethernet environment is closed")
-        worker = self._workers.get(ingress) if type(ingress) is EthernetPort else None
-        if worker is None:
-            raise QemuFrameStreamError("The Ethernet ingress is outside the admitted environment")
-        if not worker.active.acquire(blocking=False):
-            raise QemuFrameStreamError("The Ethernet ingress already has an active exchange")
+        return self._observe_frame(ingress, deadline=deadline, service=False)
+
+    def _observe_service_frame(self, ingress: EthernetPort, *, deadline: float) -> EthernetExchange | None:
+        return self._observe_frame(ingress, deadline=deadline, service=True)
+
+    def _observe_frame(self, ingress: EthernetPort, *, deadline: float, service: bool) -> EthernetExchange | None:
+        with self._lifecycle:
+            if self._revoked.is_set():
+                raise QemuFrameStreamError("The Ethernet environment is closed")
+            if service and not self._service_reserved:
+                raise QemuFrameStreamError("The Ethernet environment requires a service reservation")
+            if not service and self._service_reserved:
+                raise QemuFrameStreamError("The Ethernet environment is reserved for service")
+            worker = self._workers.get(ingress) if type(ingress) is EthernetPort else None
+            if worker is None:
+                raise QemuFrameStreamError("The Ethernet ingress is outside the admitted environment")
+            if not worker.active.acquire(blocking=False):
+                raise QemuFrameStreamError("The Ethernet ingress already has an active exchange")
         try:
             frame = worker.session.stream.read_frame(deadline=deadline)
             if frame is None:
@@ -136,7 +173,7 @@ def open_enrolled_qemu_ethernet_environment(
         try:
             yield runtime
         finally:
-            runtime._revoked.set()
+            runtime._revoke()
 
 
 @contextmanager
@@ -154,12 +191,13 @@ def open_enrolled_qemu_ethernet_environments(
     with _open_enrolled_qemu_frame_groups(
         groups, namespace=namespace, budget=budget, operator_authorized=operator_authorized, duplex=True, scope=scope,
     ) as admitted:
+        batch = object()
         runtimes = tuple(
-            _QemuEthernetEnvironment(environment, sessions)
+            _QemuEthernetEnvironment(environment, sessions, service_batch=batch)
             for (environment, _), sessions in zip(groups, admitted, strict=True)
         )
         try:
             yield runtimes
         finally:
             for runtime in runtimes:
-                runtime._revoked.set()
+                runtime._revoke()

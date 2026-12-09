@@ -222,6 +222,57 @@ class QemuEthernetEnvironmentTests(unittest.TestCase):
             self.assertEqual(destination.send.call_count, 2)
         destination.close.assert_called_once_with()
 
+    def test_service_reservation_blocks_direct_reads_and_restores_them_on_release(self):
+        self.incoming(GHOST, self.dns_packet(GHOST), self.dns_packet(GHOST))
+        ingress = self.port(GHOST)
+        deadline = monotonic() + 4
+        with self.open_environment() as runtime:
+            with self.assertRaisesRegex(QemuFrameStreamError, "requires a service reservation"):
+                runtime._observe_service_frame(ingress, deadline=deadline)
+            runtime._claim_service()
+            with self.assertRaisesRegex(QemuFrameStreamError, "already has a service reservation"):
+                runtime._claim_service()
+            with self.assertRaisesRegex(QemuFrameStreamError, "reserved for service"):
+                runtime.observe_frame(ingress, deadline=deadline)
+            with self.assertRaisesRegex(QemuFrameStreamError, "reserved for service"):
+                runtime.serve_frame(self.port(FINANCE), deadline=deadline)
+            for candidate_port in self.candidates:
+                candidate_port.broker.recv.assert_not_called()
+                candidate_port.broker.send.assert_not_called()
+            self.assertEqual(runtime._observe_service_frame(ingress, deadline=deadline).delivery.kind, "dns")
+            runtime._release_service()
+            self.assertEqual(runtime.serve_frame(ingress, deadline=deadline).kind, "dns")
+
+    def test_supervisor_can_close_with_active_service_before_release(self):
+        ingress = self.port(GHOST)
+        waiting, release = Event(), Event()
+
+        def readiness(_stream, _channel, _deadline, *, writing=False):
+            waiting.set()
+            if not release.wait(4):
+                raise AssertionError("Test never released the scripted blocked read")
+
+        self.on_ready.side_effect = readiness
+        with self.open_environment() as runtime, ThreadPoolExecutor(max_workers=1) as worker:
+            runtime._claim_service()
+            pending = worker.submit(runtime._observe_service_frame, ingress, deadline=monotonic() + 6)
+            try:
+                self.assertTrue(waiting.wait(2))
+                with self.assertRaisesRegex(QemuFrameStreamError, "active exchange"):
+                    runtime._release_service()
+                runtime.close()
+            finally:
+                release.set()
+            with self.assertRaisesRegex(QemuFrameStreamError, "closed"):
+                pending.result(timeout=2)
+            runtime._release_service()
+            with self.assertRaisesRegex(QemuFrameStreamError, "closed"):
+                runtime._claim_service()
+        for candidate_port in self.candidates:
+            candidate_port.broker.recv.assert_not_called()
+            candidate_port.broker.send.assert_not_called()
+            candidate_port.broker.close.assert_called_once_with()
+
     def test_egress_can_send_while_its_own_read_waits_and_second_read_is_refused(self):
         self.incoming(FINANCE, self.dns_packet(FINANCE))
         self.incoming(GHOST, self.peer_packet())
@@ -240,6 +291,8 @@ class QemuEthernetEnvironmentTests(unittest.TestCase):
             pending = workers.submit(runtime.serve_frame, self.port(FINANCE), deadline=monotonic() + 8)
             try:
                 self.assertTrue(waiting.wait(2))
+                with self.assertRaisesRegex(QemuFrameStreamError, "active direct exchange"):
+                    runtime._claim_service()
                 with self.assertRaises(QemuFrameStreamError):
                     runtime.serve_frame(self.port(FINANCE), deadline=monotonic() + 2)
                 other = workers.submit(runtime.serve_frame, self.port(GHOST), deadline=monotonic() + 3)
@@ -254,6 +307,8 @@ class QemuEthernetEnvironmentTests(unittest.TestCase):
             self.assertEqual((response.kind, response.egress), ("dns", self.port(FINANCE)))
             self.assertEqual(unpack_from("!H", response.frame, 44)[0], 0x8403)
             self.assertEqual(finance.send.call_count, 2)
+            runtime._claim_service()
+            runtime._release_service()
 
 
 if __name__ == "__main__":

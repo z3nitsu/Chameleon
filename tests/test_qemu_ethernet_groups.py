@@ -16,6 +16,7 @@ from chameleon.host_link_identity import PinnedNetworkNamespace, pin_network_nam
 from chameleon.network_environment import validate_network_environment
 from chameleon.qemu_dns_session import _open_verified_dns_session
 from chameleon.qemu_ethernet_environment import open_enrolled_qemu_ethernet_environments
+from chameleon.qemu_ethernet_service import serve_qemu_ethernet_environments
 from chameleon.qemu_stream_attachment import QemuStreamAttachmentError
 from chameleon.qemu_stream_network import QemuFrameStream, QemuFrameStreamError
 from chameleon.unix_stream_peer import UnixStreamPair, _ObservedUnixStream, _observe_stream
@@ -182,6 +183,19 @@ class QemuEthernetGroupTests(unittest.TestCase):
             self.assert_dns_reply(right, right_source, 0x8403)
         for item in self.all_candidates():
             item.broker.close.assert_called_once_with()
+
+    def test_joint_admission_supplies_one_service_batch(self):
+        for candidate_port in self.all_candidates():
+            candidate_port.broker.recv.side_effect = [b""]
+        with self.open_groups() as runtimes:
+            results = serve_qemu_ethernet_environments(runtimes, budget=self.budget, max_ports=4, max_frames_per_port=2)
+            self.assertEqual([(item.instance_id, item.reason) for item in results],
+                             [("right", "ports-closed"), ("left", "ports-closed")])
+            for runtime, result in zip(runtimes, results, strict=True):
+                self.assertEqual([capture.port for capture in result.captures], list(runtime.ports))
+                self.assertTrue(all(capture.eof for capture in result.captures))
+            for item in self.all_candidates():
+                item.broker.close.assert_called_once_with()
 
     def test_duplicate_instance_or_physical_segment_in_different_groups_fails_before_proof(self):
         left_attachment = self.left_ports[0].enrollment.port.attachment
