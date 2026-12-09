@@ -9,15 +9,19 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from chameleon import simulator_paired_observation as observation
-from chameleon.connected_qemu_runtime import ConnectedQemuRuntimeFacts, ConnectedQemuThreadFacts
+from chameleon.connected_qemu_runtime import ConnectedQemuRuntimeFacts, ConnectedQemuTapFacts, ConnectedQemuThreadFacts
 from chameleon.console_capture import ActiveConsolePrefix, ConsoleCaptureError, LogIdentity
 from chameleon.controller import Budget, RunCancelled
+from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.link_runtime import LinkRuntimeArguments, LinkRuntimeFacts
 from chameleon.link_topology import LinkTopologyPolicy, NetworkNamespaceIdentity
 from chameleon.qemu_runtime import QemuProcessPolicy
+from chameleon.route_netlink import LinkIdentity
 from chameleon.simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from chameleon.simulator_paired_console import SimulatorPairedConsoleError
 from chameleon.simulator_paired_definition import build_paired_simulator_definition
+from chameleon.simulator_link import LinkRole
+from chameleon.tap_descriptor import TapDescriptorFacts
 from chameleon.virtlogd import VirtlogdPolicy
 from chameleon.virtualization import PreflightError
 from test_simulator_paired_console import BASELINE as BASELINE_QDISC, link_frame, ready_frame
@@ -311,3 +315,47 @@ class PairedSimulatorObservationTests(unittest.TestCase):
         self.assertEqual(self.runner.call_args_list, read_only_queries(budget)[:1])
         self.runtime.assert_not_called()
         self.empty.assert_not_called()
+
+    def test_authorized_tap_scope_stays_bound_around_the_startup_console(self):
+        topology = self.enrolled.topology
+        pinned = PinnedNetworkNamespace(-1, -1, topology.namespace)
+        link = LinkIdentity(
+            topology.simulator_ifindex, topology.link.simulator.tap_name, True, topology.link.bridge.ifindex,
+            "tun", "tap", True,
+        )
+        descriptor = TapDescriptorFacts(topology.namespace, link, 0x5802)
+        attached = ConnectedQemuTapFacts(RUN_ID, LinkRole.SIMULATOR, BINDING.sha256, POLICY.sha256, PAUSED_QEMU, descriptor)
+        with patch.object(observation, "inspect_enrolled_qemu_tap", return_value=attached) as tap_check:
+            unscoped = self.observer
+            self.observer = observation.PairedSimulatorObserver(self.runner, pinned=pinned, operator_authorized=True)
+            paused = self.admitted()
+            self.assertEqual(paused.tap, descriptor)
+            self.runtime.assert_not_called()
+            expected = call(
+                paused.active, BINDING, domain_name=NAME, kernel_path=BOOT_POLICY.kernel.path,
+                initrd_path=BOOT_POLICY.initrd.path, policy=self.enrolled.qemu_policy,
+                topology=topology, pinned=pinned, budget=self.budget, operator_authorized=True,
+            )
+            self.assertEqual(tap_check.call_args_list, [expected] * 2)
+
+            self.arrange(running=True)
+            with self.assertRaisesRegex(PreflightError, "same TAP attribution scope"):
+                unscoped.poll_startup(self.enrolled, paused, self.budget)
+            self.assertEqual(self.effects.mock_calls, [])
+
+            tap_check.reset_mock()
+            tap_check.side_effect = (replace(attached, runtime=RUNNING_QEMU), replace(attached, runtime=LATER_QEMU))
+            self.stage_prefix(link_frame() + ready_frame())
+            ready = self.read_startup(paused)
+            self.assertIsNotNone(ready.ready)
+            self.assertEqual(tap_check.call_args_list, [expected] * 2)
+            self.runtime.assert_not_called()
+
+            self.arrange(running=True)
+            changed = replace(descriptor, link=replace(link, admin_up=False))
+            tap_check.side_effect = (
+                replace(attached, runtime=RUNNING_QEMU), replace(attached, runtime=LATER_QEMU, descriptor=changed),
+            )
+            with self.assertRaisesRegex(PreflightError, "differs from its paused attachment"):
+                self.read_startup(paused)
+            self.console.assert_called_once()

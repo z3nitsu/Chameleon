@@ -8,12 +8,14 @@ from pathlib import Path
 from typing import Literal
 
 from .boot_artifacts import BootArtifactsReceipt, inspect_paused_boot_artifacts
-from .connected_qemu_runtime import ConnectedQemuRuntimeFacts, inspect_paired_simulator_qemu_runtime
+from .connected_qemu_runtime import (
+    ConnectedQemuRuntimeFacts, inspect_enrolled_qemu_tap, inspect_paired_simulator_qemu_runtime,
+)
 from .console_capture import (
     ActiveConsolePrefix, ConsoleCaptureError, LogIdentity, read_active_console_prefix, verify_empty_console,
 )
 from .controller import Budget
-from .host_link_identity import HostLinkIdentityError, read_host_boot_id
+from .host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace, read_host_boot_id
 from .libvirt_control import CommandRunner, _run_virsh
 from .link_topology import LinkTopologyPolicy
 from .simulator_boot import SimulatorBootEnrollment, SimulatorImageReceipt
@@ -25,6 +27,7 @@ from .simulator_paired_console import (
 from .simulator_paired_definition import _enrolled_output, _require_paired_archive, validate_paired_simulator_definition
 from .simulator_peer_enrollment import SimulatorPeerEnrollment
 from .smoke_admission import _ProbeEnrollment, _ProbeObserver
+from .tap_descriptor import TapDescriptorFacts
 from .virtlogd import inspect_virtlogd
 from .virtualization import PreflightError
 
@@ -47,6 +50,7 @@ class PausedPairedSimulatorFacts:
     active: LinkEndpointProjection
     qemu: ConnectedQemuRuntimeFacts
     boot: BootArtifactsReceipt
+    tap: TapDescriptorFacts | None = None
 
     @property
     def directory_identity(self) -> LogIdentity:
@@ -91,21 +95,31 @@ def _require_host_boot(enrolled: PairedSimulatorEnrollment, budget: Budget) -> N
 class PairedSimulatorObserver:
     """Read paired simulator facts under the caller's exclusive deployment lease.
 
-    The caller establishes durable restore/start/resume acknowledgements, TAP
-    descriptor attribution, host containment, and the provider's exclusive
-    serial-to-log association. These observations grant no resume authority.
+    An explicitly authorized pin adds TAP attribution to both stages. Keep
+    the pin on its original thread. The caller establishes durable lifecycle
+    acknowledgements, host containment and the provider's exclusive serial
+    association. These observations grant no resume authority.
     """
 
-    def __init__(self, runner: CommandRunner = _run_virsh) -> None:
+    def __init__(
+        self, runner: CommandRunner = _run_virsh, *, pinned: PinnedNetworkNamespace | None = None,
+        operator_authorized: bool = False,
+    ) -> None:
+        if not (
+            (pinned is None and operator_authorized is False)
+            or (type(pinned) is PinnedNetworkNamespace and operator_authorized is True)
+        ):
+            raise PreflightError("Paired TAP attribution requires an explicitly authorized namespace pin")
         self._runner = runner
+        self._pinned = pinned
 
     def check_paused(self, enrolled: PairedSimulatorEnrollment, budget: Budget) -> PausedPairedSimulatorFacts:
         """Observe the selected simulator and empty console before a separately authorized resume."""
         _require_enrollment(enrolled, budget)
-        active, qemu = self._sample(enrolled, budget, state="paused")
+        active, qemu, tap = self._sample(enrolled, budget, state="paused")
         boot = inspect_paused_boot_artifacts(enrolled.boot_policy, enrolled.boot, qemu_uid=qemu.leader_uid)
         _require_paired_archive(enrolled.image, boot)
-        paused = PausedPairedSimulatorFacts(enrolled, active, qemu, boot)
+        paused = PausedPairedSimulatorFacts(enrolled, active, qemu, boot, tap)
         budget.check()
         try:
             verify_empty_console(
@@ -114,7 +128,7 @@ class PairedSimulatorObserver:
             )
         except ConsoleCaptureError as exc:
             raise PreflightError("The reserved paired simulator console could not be verified empty") from exc
-        if self._sample(enrolled, budget, state="paused") != (active, qemu):
+        if self._sample(enrolled, budget, state="paused") != (active, qemu, tap):
             raise PreflightError("The paired simulator changed during the paused observation")
         return paused
 
@@ -126,6 +140,8 @@ class PairedSimulatorObserver:
         _require_enrollment(enrolled, budget)
         if type(paused) is not PausedPairedSimulatorFacts or paused.enrollment != enrolled:
             raise PreflightError("Paired startup requires the same run's paused simulator observation")
+        if (paused.tap is None) != (self._pinned is None):
+            raise PreflightError("Paired startup requires the same TAP attribution scope as the paused observation")
         _require_paired_archive(enrolled.image, paused.boot)
         if previous is not None and (type(previous) is not PairedSimulatorStartupPoll or previous.paused != paused):
             raise PreflightError("The prior paired startup poll belongs to another paused generation")
@@ -148,7 +164,7 @@ class PairedSimulatorObserver:
 
     def _sample(
         self, enrolled: PairedSimulatorEnrollment, budget: Budget, *, state: Literal["paused", "running"],
-    ) -> tuple[LinkEndpointProjection, ConnectedQemuRuntimeFacts]:
+    ) -> tuple[LinkEndpointProjection, ConnectedQemuRuntimeFacts, TapDescriptorFacts | None]:
         _require_host_boot(enrolled, budget)
         reason = b"paused (user)" if state == "paused" else b"running (unpaused)"
         provider = _ProbeObserver(partial(self._runner, budget=budget))
@@ -164,19 +180,32 @@ class PairedSimulatorObserver:
         if active is None:
             raise PreflightError("The paired simulator requires an active endpoint projection")
         budget.check()
-        qemu = inspect_paired_simulator_qemu_runtime(
-            active, enrolled.binding, domain_name=domain.name, kernel_path=enrolled.boot_policy.kernel.path,
-            initrd_path=enrolled.boot_policy.initrd.path, policy=enrolled.qemu_policy,
-        )
+        kernel = enrolled.boot_policy.kernel.path
+        initrd = enrolled.boot_policy.initrd.path
+        tap = None
+        if self._pinned is None:
+            qemu = inspect_paired_simulator_qemu_runtime(
+                active, enrolled.binding, domain_name=domain.name, kernel_path=kernel, initrd_path=initrd,
+                policy=enrolled.qemu_policy,
+            )
+        else:
+            attached = inspect_enrolled_qemu_tap(
+                active, enrolled.binding, domain_name=domain.name, kernel_path=kernel, initrd_path=initrd,
+                policy=enrolled.qemu_policy, topology=enrolled.topology, pinned=self._pinned, budget=budget,
+                operator_authorized=True,
+            )
+            qemu, tap = attached.runtime, attached.descriptor
         budget.check()
         if inspect_virtlogd(enrolled.log_policy) != enrolled.log:
             raise PreflightError("Virtlogd identity or bounds changed during paired simulator observation")
         _require_host_boot(enrolled, budget)
         budget.check()
-        return active, qemu
+        return active, qemu, tap
 
     def _require_running(self, paused: PausedPairedSimulatorFacts, budget: Budget) -> None:
-        active, qemu = self._sample(paused.enrollment, budget, state="running")
+        active, qemu, tap = self._sample(paused.enrollment, budget, state="running")
+        if tap != paused.tap:
+            raise PreflightError("The running simulator's TAP differs from its paused attachment observation")
         previous = paused.qemu
         # Scheduling can create or retire workers after resume. Every sample
         # independently verifies the complete observed group and its leader.

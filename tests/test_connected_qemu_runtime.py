@@ -8,16 +8,22 @@ from hashlib import sha256
 import os
 import sys
 from threading import get_native_id
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from chameleon import connected_qemu_runtime as runtime, qemu_runtime
-from chameleon.host_link_identity import HostLinkIdentityError
+from chameleon.controller import Budget
+from chameleon.host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace
+from chameleon.link_topology import LinkTopologyPolicy, NetworkNamespaceIdentity
 from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PAIRED_KERNEL_COMMAND_LINE
+from chameleon.route_netlink import LinkIdentity
+from chameleon.simulator_link import LinkRole
+from chameleon.tap_descriptor import TapDescriptorFacts
 from test_link_runtime import _FDINFO, _SIMULATOR_BINDING, _SIMULATOR_NAME, _TAP, _TAP_FD, _argv, _endpoint_pair, _simulator_argv
 from test_qemu_runtime import BINDING, DOMAIN, INITRD, KERNEL, LABEL, PID, POLICY, UID, UUID, proc_stat, proc_status
-from test_simulator_link import ANALYSIS, SIMULATOR
+from test_simulator_link import ANALYSIS, POLICY as LINK_POLICY, SIMULATOR
 
 
 _PID_DIR = str(PID)
@@ -25,6 +31,13 @@ _PID_ENTRY = f"{DOMAIN}.pid"
 _FD_NAME = str(_TAP_FD)
 _WORKER = 904
 _TASK_NAMES = (_PID_DIR, str(_WORKER))
+_OBSERVER_PID = 9801
+_OBSERVER_TID = 9802
+_OBSERVER_THREAD = f"{_OBSERVER_PID}/task/{_OBSERVER_TID}"
+_OBSERVER_STATUS = f"NStgid:\t{_OBSERVER_PID}\nNSpid:\t{_OBSERVER_TID}\n".encode("ascii")
+_OBSERVER_STATUS_PATH = f"task/{_OBSERVER_TID}", "status"
+_TAP_NAMESPACE = NetworkNamespaceIdentity(boot_id="01234567-89ab-4cde-8f01-23456789abcd", device=3, inode=42)
+_TOPOLOGY = LinkTopologyPolicy(link=LINK_POLICY, namespace=_TAP_NAMESPACE, analysis_ifindex=21, simulator_ifindex=22)
 
 
 def _task_stat(tid, start):
@@ -111,6 +124,96 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
 
     def fd_reads(self):
         return [call for call in self.calls if call[:2] == ("proc-read", "fdinfo")]
+
+    def inspect_enrolled_tap(self, *, role=LinkRole.ANALYSIS, reads=None, master=None,
+                             thread_self=_OBSERVER_THREAD, **overrides):
+        self.pinned = PinnedNetworkNamespace(1, 2, _TAP_NAMESPACE)
+        self.budget = Budget("a" * 32, monotonic() + 60)
+        inputs = {"topology": _TOPOLOGY, "pinned": self.pinned, "budget": self.budget, "operator_authorized": True}
+        profile_reads = {_OBSERVER_STATUS_PATH: (_OBSERVER_STATUS,) * 2}
+        if role is LinkRole.SIMULATOR:
+            inputs.update(endpoint=_endpoint_pair().simulator, binding=_SIMULATOR_BINDING, domain_name=_SIMULATOR_NAME)
+            argv = _simulator_argv()
+            fdinfo = _FDINFO.replace(ANALYSIS.tap_name.encode(), SIMULATOR.tap_name.encode())
+            label = LABEL.replace(UUID.encode(), SIMULATOR.domain_uuid.encode())
+            profile_reads |= {(_PID_DIR, "cmdline"): (argv, argv), ("fdinfo", _FD_NAME): (fdinfo, fdinfo)} | {
+                (f"task/{tid}/attr/apparmor", "current"): (label, label) for tid in (PID, _WORKER)
+            }
+        selected = LINK_POLICY.simulator if role is LinkRole.SIMULATOR else LINK_POLICY.analysis
+        ifindex = _TOPOLOGY.simulator_ifindex if role is LinkRole.SIMULATOR else _TOPOLOGY.analysis_ifindex
+        self.descriptor = TapDescriptorFacts(_TAP_NAMESPACE, LinkIdentity(
+            ifindex, selected.tap_name, True, LINK_POLICY.bridge.ifindex if master is None else master,
+            "tun", "tap", True, False, 1, False,
+        ), 0x5802)
+
+        def observe_tap(*_args, **_kwargs):
+            self.calls.append(("native-tap",))
+            return self.descriptor
+
+        with (
+            patch.object(self.pinned, "recheck"),
+            patch.object(runtime.os, "getpid", return_value=_OBSERVER_PID),
+            patch.object(runtime, "get_native_id", return_value=_OBSERVER_TID),
+            patch.object(runtime.os, "readlink", return_value=thread_self) as self.proc_thread,
+            patch.object(runtime, "_inspect_qemu_tap_descriptor", side_effect=observe_tap) as self.native_tap,
+        ):
+            return self.inspect(inspector=runtime.inspect_enrolled_qemu_tap, reads=profile_reads | (reads or {}),
+                                **(inputs | overrides))
+
+    def test_enrolled_tap_observes_each_role_between_proc_samples(self):
+        for role, binding, selected, ifindex in (
+            (LinkRole.ANALYSIS, BINDING, ANALYSIS, _TOPOLOGY.analysis_ifindex),
+            (LinkRole.SIMULATOR, _SIMULATOR_BINDING, SIMULATOR, _TOPOLOGY.simulator_ifindex),
+        ):
+            with self.subTest(role=role):
+                facts = self.inspect_enrolled_tap(role=role)
+                self.proc_thread.assert_any_call("thread-self", dir_fd="proc")
+                self.assertIn(("proc-directory", str(_OBSERVER_PID), "proc"), self.calls)
+                self.assertIn(("proc-directory", "task", str(_OBSERVER_PID)), self.calls)
+                self.assertIn(("proc-directory", str(_OBSERVER_TID), "task"), self.calls)
+                self.native_tap.assert_called_once_with(
+                    self.pinned, PID, _TAP_FD, ifindex, expected_name=selected.tap_name, budget=self.budget,
+                    process_dir=_PID_DIR, start_ticks=8413,
+                )
+                self.assertEqual((facts.run_id, facts.role, facts.binding_sha256, facts.link_policy_sha256),
+                                 (self.budget.run_id, role, binding.sha256, LINK_POLICY.sha256))
+                self.assertEqual(facts.descriptor, self.descriptor)
+                self.assertEqual((facts.runtime.pid, facts.runtime.start_ticks), (PID, 8413))
+                self.assertFalse(facts.runtime.live_containment_verified)
+                fd_samples = [i for i, call in enumerate(self.calls) if call[:2] == ("proc-read", "fdinfo")]
+                self.assertEqual(len(fd_samples), 2)
+                self.assertLess(fd_samples[0], self.calls.index(("native-tap",)))
+                self.assertLess(self.calls.index(("native-tap",)), fd_samples[1])
+
+    def test_enrolled_tap_refuses_changes_after_native_observation(self):
+        with self.assertRaises(runtime.ConnectedQemuRuntimeError):
+            self.inspect_enrolled_tap(reads={(_PID_DIR, "stat"): (proc_stat(), proc_stat(8488))})
+        self.native_tap.assert_called_once()
+        with self.assertRaises(runtime.ConnectedQemuRuntimeError):
+            self.inspect_enrolled_tap(master=31)
+        self.native_tap.assert_called_once()
+
+    def test_enrolled_tap_refuses_unauthorized_or_wrong_scope_before_host_reads(self):
+        for overrides in ({"operator_authorized": False}, {"endpoint": _endpoint_pair().simulator}):
+            with self.subTest(overrides=tuple(overrides)), self.assertRaises(runtime.ConnectedQemuRuntimeError):
+                self.inspect_enrolled_tap(**overrides)
+            self.assertEqual(self.calls, [])
+            self.proc_thread.assert_not_called()
+            self.native_tap.assert_not_called()
+
+    def test_enrolled_tap_refuses_a_mismatched_proc_thread_reference(self):
+        with self.assertRaises(runtime.ConnectedQemuRuntimeError):
+            self.inspect_enrolled_tap(thread_self="1/task/1")
+        self.proc_thread.assert_called()
+        self.native_tap.assert_not_called()
+
+    def test_enrolled_tap_refuses_nested_proc_ids_even_with_matching_thread_reference(self):
+        for field in (b"NStgid", b"NSpid"):
+            nested = _OBSERVER_STATUS.replace(field + b":\t", field + b":\t23001\t")
+            with self.subTest(field=field), self.assertRaises(runtime.ConnectedQemuRuntimeError):
+                self.inspect_enrolled_tap(reads={_OBSERVER_STATUS_PATH: (nested,)})
+            self.proc_thread.assert_any_call("thread-self", dir_fd="proc")
+            self.native_tap.assert_not_called()
 
     def test_paired_simulator_observes_its_generations_and_tap_fd(self):
         endpoint = _endpoint_pair().simulator
