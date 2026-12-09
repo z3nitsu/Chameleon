@@ -200,7 +200,7 @@ class ScopedRouteProbeEntryTests(unittest.TestCase):
     def test_readiness_follows_verified_setup_and_the_guest_powers_off(self):
         self.assertEqual(entry.main(), 0)
         self.assertEqual(self.effects.mock_calls, [
-            call.reviewed(), call.profile(allowed=frozenset({entry._ROUTE_MARKER, entry._UDP_MARKER})), call.console(),
+            call.reviewed(), call.console(), call.profile(allowed=frozenset({entry._ROUTE_MARKER, entry._UDP_MARKER})),
             call.read(entry.SCOPED_ROUTE_FILE, entry.MAX_GUEST_ROUTE_BYTES, "The guest route record"),
             call.configure(self.routes, deadline=110.0, udp_probe=False), call.poweroff(),
         ])
@@ -209,11 +209,16 @@ class ScopedRouteProbeEntryTests(unittest.TestCase):
         payload = json.loads(expected.removeprefix(b"CHAMELEON_SCOPED_ROUTES READY "))
         self.assertEqual((payload["routes_sha256"], payload["destination_count"]), (self.routes.sha256, 4))
 
-    def test_setup_failure_powers_off_without_a_readiness_record(self):
+    def test_setup_failure_records_the_stage_and_powers_off_without_readiness(self):
         self.effects.configure.side_effect = ValueError("guest routing drift")
         with self.assertRaisesRegex(ValueError, "routing drift"):
             entry.main()
-        self.assertEqual(self.console.getvalue(), b"")
+        raw = self.console.getvalue()
+        prefix = b"CHAMELEON_SCOPED_PROBE FAILURE "
+        self.assertTrue(raw.startswith(prefix))
+        self.assertEqual(json.loads(raw.removeprefix(prefix)), {
+            "version": 1, "stage": "route-setup", "error": "ValueError", "detail": "guest routing drift",
+        })
         self.effects.poweroff.assert_called_once_with()
 
     def test_udp_profile_hands_only_the_checked_sidecar_to_an_unprivileged_worker(self):

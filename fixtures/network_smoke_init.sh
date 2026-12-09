@@ -32,8 +32,15 @@ for token in $command_line; do
 done
 set +f
 [ -n "$profile" ] && [ "$(/bin/busybox id -u 2>&-)" = 0 ] || exit 1
+console_open=no
+stage=layout
 
 fail() {
+    if [ "$console_open" = yes ]; then
+        case "$profile" in
+            scoped-routes-v1|scoped-udp-v1) printf 'CHAMELEON_SCOPED_PROBE BOOT_FAILURE %s\n' "$stage" >&3 ;;
+        esac
+    fi
     /bin/busybox poweroff -f 0<&- 1>&- 2>&-
     exec /bin/busybox sleep 2147483647 0<&- 1>&- 2>&-
 }
@@ -46,11 +53,13 @@ done
 /bin/busybox mount -t devtmpfs -o nosuid,noexec devtmpfs /dev 0<&- 1>&- 2>&- || fail
 [ -c /dev/ttyS0 ] && [ -c /dev/null ] || fail
 exec 3>/dev/ttyS0
+console_open=yes
 exec </dev/null >/dev/null 2>&1
+stage=interface-inventory
 /bin/busybox mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys || fail
 [ -d /sys/class/net/lo ] || fail
 interfaces=lo
-if [ "$profile" = paired-v1 ] || [ "$profile" = scoped-routes-v1 ]; then
+if [ "$profile" != zero-nic-v1 ]; then
     [ -d /sys/class/net/eth0 ] || fail
     interfaces='lo eth0'
 fi
@@ -63,6 +72,7 @@ for entry in /sys/class/net/* /sys/class/net/.[!.]* /sys/class/net/..?*; do
     esac
 done
 
+stage=network-controls
 /bin/busybox mount -t proc -o remount,rw,nosuid,nodev,noexec proc /proc || fail
 printf '%s\n' 0 >/proc/sys/net/ipv4/ip_forward || fail
 printf '%s\n' 1024 >/proc/sys/net/ipv4/ip_unprivileged_port_start || fail
@@ -76,6 +86,7 @@ for interface in $interfaces; do
 done
 /bin/busybox mount -t proc -o remount,ro,nosuid,nodev,noexec proc /proc || fail
 
+stage=runtime
 /bin/busybox chmod 0755 / || fail
 /bin/busybox mount -t tmpfs -o size=4m,nr_inodes=1024,mode=1777,nosuid,nodev,noexec tmpfs /tmp || fail
 cd / || fail
