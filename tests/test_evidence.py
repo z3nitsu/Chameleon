@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from chameleon.evidence import EvidenceBundle, EvidenceError, EvidenceWriter
+from chameleon.evidence import EvidenceBundle, EvidenceError, EvidenceWriter, inspect_pending
 from chameleon.worlds import load_world
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -116,6 +116,50 @@ class BundleTests(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "already exists"):
             EvidenceWriter(self.root, metadata())
         self.assertEqual((self.run_path / "artifact-source-log.raw").read_bytes(), ARTIFACT)
+
+    def test_process_death_retains_only_indexed_artifacts_as_verified(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            script = """
+import io, json, os, sys
+from pathlib import Path
+from chameleon.evidence import EvidenceWriter
+root = Path(sys.argv[1])
+data = json.loads(sys.stdin.read())
+writer = EvidenceWriter(root, data)
+writer.add_artifact('first', 'test-source', io.BytesIO(b'known artifact'))
+(root / data['experiment_id'] / 'artifact-unresolved.raw').write_bytes(b'retained bytes')
+os._exit(23)
+"""
+            process = subprocess.run(
+                [sys.executable, "-B", "-c", script, str(root)], input=json.dumps(metadata()),
+                cwd=REPOSITORY, capture_output=True, timeout=10, text=True,
+            )
+            self.assertEqual(process.returncode, 23, process.stderr)
+            with self.assertRaisesRegex(EvidenceError, "no sealed manifest"):
+                EvidenceBundle.open(root, RUN_ID)
+            response = subprocess.run(
+                [sys.executable, "-B", "-m", "chameleon", "evidence", "pending", str(root), RUN_ID],
+                cwd=REPOSITORY, capture_output=True, timeout=10, check=True,
+            )
+            result = json.loads(response.stdout)["pending"]
+            self.assertFalse(result["sealed"])
+            self.assertEqual([record["artifact_id"] for record in result["artifacts"]], ["first"])
+            self.assertEqual(result["unindexed_raw_ids"], ["unresolved"])
+            self.assertEqual((root / RUN_ID / "artifact-unresolved.raw").read_bytes(), b"retained bytes")
+
+    def test_pending_index_is_checked_and_sealed_bundle_uses_terminal_inspection(self) -> None:
+        self._write_event()
+        self.assertEqual(inspect_pending(self.root, RUN_ID).artifacts[0].size_bytes, len(ARTIFACT))
+        ledger = self.run_path / "artifact-source-log.json"
+        saved = ledger.read_bytes()
+        ledger.write_bytes(saved.replace(b"test-source", b"unkn-source"))
+        with self.assertRaisesRegex(EvidenceError, "file or collector"):
+            inspect_pending(self.root, RUN_ID)
+        ledger.write_bytes(saved)
+        seal(self.writer, [coverage()])
+        with self.assertRaisesRegex(EvidenceError, "already has a sealed manifest"):
+            inspect_pending(self.root, RUN_ID)
 
     def test_invalid_locator_provenance_and_sequence_are_rejected_before_append(self) -> None:
         self.writer.add_artifact("source-log", "test-source", io.BytesIO(ARTIFACT))

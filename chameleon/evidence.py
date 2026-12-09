@@ -7,6 +7,7 @@ import os
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import BinaryIO
@@ -36,6 +37,8 @@ from .evidence_manifest import (
 _CHUNK_BYTES = 64 * 1024
 _EVENT_FILE = "events.jsonl"
 _MANIFEST_FILE = "manifest.json"
+_MAX_PENDING_FILES = MAX_ARTIFACTS * 3 + 8
+_MAX_ARTIFACT_INDEX_BYTES = 1024
 
 
 def _sync_directory(path: Path) -> None:
@@ -226,6 +229,15 @@ class EvidenceWriter:
                 raise EvidenceError("Raw artifact could not be written") from exc
             raise
         record = ArtifactRecord(name, collector_id, size, checksum.hexdigest())
+        try:
+            ledger = self._path / f"artifact-{name}.json"
+            staged = ledger.with_suffix(".pending")
+            _write_new(staged, canonical_json(record.to_dict()) + b"\n")
+            os.replace(staged, ledger)
+            _sync_directory(self._path)
+        except OSError as exc:
+            self._write_failed = True
+            raise EvidenceError("Raw artifact was retained but its index could not be durably published") from exc
         self._artifacts[name] = record
         self._raw_size += size
         return record
@@ -373,10 +385,75 @@ class EvidenceBundle:
         return payload
 
 
-def _read_metadata(path: Path) -> dict[str, object]:
-    with _read_regular(path, MAX_MANIFEST_BYTES) as stream:
-        payload = stream.read(MAX_MANIFEST_BYTES + 1)
-    if len(payload) > MAX_MANIFEST_BYTES:
+@dataclass(frozen=True, slots=True)
+class PendingEvidence:
+    """Verified staged raw artifacts, before any terminal evidence decision."""
+
+    run: RunMetadata
+    artifacts: tuple[ArtifactRecord, ...]
+    unindexed_raw_ids: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "sealed": False,
+            "run": self.run.to_dict(),
+            "artifacts": [artifact.to_dict() for artifact in self.artifacts],
+            "unindexed_raw_ids": list(self.unindexed_raw_ids),
+        }
+
+
+def inspect_pending(root: Path, run_id: str) -> PendingEvidence:
+    """Verify committed raw sidecars while leaving any unresolved files untouched."""
+    path = _directory(root, run_id, create=False)
+    _require_unsealed(path)
+    run = RunMetadata.from_mapping(_read_metadata(path / "run.json"))
+    if run.experiment_id != run_id:
+        raise EvidenceError("Initial metadata belongs to a different experiment")
+    sources = dict(run.collectors)
+    artifacts: dict[str, ArtifactRecord] = {}
+    raw_ids: set[str] = set()
+    try:
+        with os.scandir(path) as entries:
+            for index, entry in enumerate(entries):
+                if index >= _MAX_PENDING_FILES:
+                    raise EvidenceError("Pending evidence directory has too many entries")
+                if not entry.name.startswith("artifact-"):
+                    continue
+                if entry.name.endswith(".raw"):
+                    raw_ids.add(artifact_id(entry.name.removeprefix("artifact-").removesuffix(".raw")))
+                if entry.name.endswith(".json"):
+                    name = artifact_id(entry.name.removeprefix("artifact-").removesuffix(".json"))
+                    record = ArtifactRecord.from_mapping(_read_metadata(Path(entry.path), _MAX_ARTIFACT_INDEX_BYTES))
+                    if record.artifact_id != name or record.collector_id not in sources:
+                        raise EvidenceError("Pending artifact index does not match its file or collector")
+                    artifacts[name] = record
+    except OSError as exc:
+        raise EvidenceError("Could not inspect the pending evidence directory") from exc
+    if len(artifacts) > MAX_ARTIFACTS or sum(record.size_bytes for record in artifacts.values()) > MAX_RAW_BYTES:
+        raise EvidenceError("Pending raw evidence exceeds the bundle limit")
+    for name, record in artifacts.items():
+        with _checked_file(_raw_path(path, name), record):
+            pass
+    _require_unsealed(path)
+    return PendingEvidence(
+        run, tuple(artifacts[name] for name in sorted(artifacts)), tuple(sorted(raw_ids - artifacts.keys()))
+    )
+
+
+def _require_unsealed(path: Path) -> None:
+    try:
+        (path / _MANIFEST_FILE).lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise EvidenceError("Could not determine whether evidence is sealed") from exc
+    raise EvidenceError("Experiment already has a sealed manifest")
+
+
+def _read_metadata(path: Path, maximum: int = MAX_MANIFEST_BYTES) -> dict[str, object]:
+    with _read_regular(path, maximum) as stream:
+        payload = stream.read(maximum + 1)
+    if len(payload) > maximum:
         raise EvidenceError("Evidence metadata exceeds its size limit")
     try:
         return decode_json_object(payload)

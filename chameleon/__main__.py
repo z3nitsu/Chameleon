@@ -25,7 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     preflight = commands.add_parser("preflight", help="Inspect one dedicated Blackout VM without changing it")
     preflight.add_argument("binding", type=Path, help="Path to the operator's JSON lab binding")
 
-    evidence = commands.add_parser("evidence", help="Verify and inspect sealed evidence bundles")
+    evidence = commands.add_parser("evidence", help="Verify and inspect local evidence bundles")
     operations = evidence.add_subparsers(dest="action", required=True)
     verify = operations.add_parser("verify", help="Verify integrity and print the experiment manifest")
     verify.add_argument("root", type=Path, help="Private evidence root directory")
@@ -34,6 +34,9 @@ def main(argv: list[str] | None = None) -> int:
     inspect.add_argument("root", type=Path, help="Private evidence root directory")
     inspect.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
     inspect.add_argument("event_id", help="Normalized event identifier")
+    pending = operations.add_parser("pending", help="Verify raw files indexed before a bundle was sealed")
+    pending.add_argument("root", type=Path, help="Private evidence root directory")
+    pending.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
 
     args = parser.parse_args(argv)
     try:
@@ -48,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "preflight":
             output = _check_lab(args.binding)
         else:
-            output = _check_evidence(args.root, args.experiment_id, getattr(args, "event_id", None))
+            output = _check_evidence(args.root, args.experiment_id, args.action, getattr(args, "event_id", None))
     except ConfigurationError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
@@ -67,12 +70,14 @@ def _check_lab(path: Path) -> dict[str, object]:
     return {"ok": True, "lab_binding_sha256": binding.sha256, **receipt.to_dict()}
 
 
-def _check_evidence(root: Path, experiment_id: str, event_id: str | None) -> dict[str, object]:
-    from .evidence import EvidenceBundle, EvidenceError
+def _check_evidence(root: Path, experiment_id: str, action: str, event_id: str | None) -> dict[str, object]:
+    from .evidence import EvidenceBundle, EvidenceError, inspect_pending
 
     try:
+        if action == "pending":
+            return {"ok": True, "pending": inspect_pending(root, experiment_id).to_dict()}
         bundle = EvidenceBundle.open(root, experiment_id)
-        if event_id is None:
+        if action == "verify":
             bundle.verify()
             return {
                 "ok": True,
