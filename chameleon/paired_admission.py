@@ -67,6 +67,27 @@ def _require_host_continuity(before: ConnectedLinkPreCaptureFacts, after: Connec
         raise PairedAdmissionError("The host link policy or observation order changed across paused startup")
 
 
+def _read_only_provider(uri: str, runner: CommandRunner) -> CommandRunner:
+    def read_provider(argv: tuple[str, ...], limit: int, budget: Budget) -> bytes:
+        if argv[:len(_READ_VIRSH)] != _READ_VIRSH:
+            raise PairedAdmissionError("Paired admission permits only read-only libvirt queries")
+        budget.check()
+        raw = runner((*argv[:2], uri, *argv[3:]), limit, budget)
+        budget.check()
+        if type(raw) is not bytes or not 0 < len(raw) <= limit:
+            raise PairedAdmissionError("The enrolled provider response was empty or exceeded its bound")
+        return raw
+
+    return read_provider
+
+
+def _require_visible_pair(read_provider: CommandRunner, topology: LinkTopologyPolicy, budget: Budget) -> None:
+    raw = read_provider((*_READ_VIRSH, "list", "--all", "--uuid"), _MAX_INFO_BYTES, budget)
+    expected = sorted(role.domain_uuid.encode("ascii") for role in (topology.link.analysis, topology.link.simulator))
+    if sorted(raw.split()) != expected:
+        raise PairedAdmissionError("The visible libvirt inventory differs from the two enrolled domains")
+
+
 def observe_paused_pair(
     policy: PairedDirectLogPolicy, provider: NetworkSmokeDirectProvider, view: SysfsNetworkView,
     analysis: PairedNetworkSmokeEnrollment[PairedDirectLogPolicy, NetworkSmokeDirectProvider],
@@ -108,23 +129,7 @@ def observe_paused_pair(
             raise PairedAdmissionError("The paired direct provider differs from the enrolled pre-start observation")
         return observed
 
-    def read_provider(argv: tuple[str, ...], limit: int, budget: Budget) -> bytes:
-        if argv[:len(_READ_VIRSH)] != _READ_VIRSH:
-            raise PairedAdmissionError("Paired admission permits only read-only libvirt queries")
-        budget.check()
-        raw = runner((*argv[:2], provider.endpoint.uri, *argv[3:]), limit, budget)
-        budget.check()
-        if type(raw) is not bytes or not 0 < len(raw) <= limit:
-            raise PairedAdmissionError("The enrolled provider response was empty or exceeded its bound")
-        return raw
-
-    def require_inventory() -> None:
-        budget.check()
-        raw = read_provider((*_READ_VIRSH, "list", "--all", "--uuid"), _MAX_INFO_BYTES, budget)
-        expected = sorted(binding.domain_uuid.encode("ascii") for binding in (analysis.binding, simulator.binding))
-        if sorted(raw.split()) != expected:
-            raise PairedAdmissionError("The visible libvirt inventory differs from the two enrolled domains")
-        budget.check()
+    read_provider = _read_only_provider(provider.endpoint.uri, runner)
 
     def require_paused(paused: PausedPairedNetworkSmokeFacts | PausedPairedSimulatorFacts) -> None:
         uuid = paused.enrollment.binding.domain_uuid
@@ -140,7 +145,7 @@ def observe_paused_pair(
 
     with pin_network_namespace(expected=topology.namespace) as pinned:
         observe_provider(budget)
-        require_inventory()
+        _require_visible_pair(read_provider, topology, budget)
         a = PairedNetworkSmokeObserver(read_provider, pinned=pinned, inspect_log=observe_provider, operator_authorized=True)
         s = PairedSimulatorObserver(read_provider, pinned=pinned, inspect_log=observe_provider, operator_authorized=True)
         first_analysis = a.check_paused(analysis, budget)
@@ -148,7 +153,7 @@ def observe_paused_pair(
         logs = inspect_paired_direct_logs(policy, provider, first_analysis, first_simulator, budget, operator_authorized=True)
         if s.check_paused(simulator, budget) != first_simulator or a.check_paused(analysis, budget) != first_analysis:
             raise PairedAdmissionError("One of the paused domains changed during paired writer observation")
-        require_inventory()
+        _require_visible_pair(read_provider, topology, budget)
         after = inspect_connected_link_before_capture(topology, view, budget, operator_authorized=True)
         _require_host_scope(after, topology, view, budget)
         _require_host_continuity(before, after)

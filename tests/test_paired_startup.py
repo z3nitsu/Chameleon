@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+from contextlib import nullcontext
+from dataclasses import replace
+from threading import Event
+import unittest
+from unittest.mock import Mock, patch
+
+from chameleon import paired_startup as startup
+from chameleon.console_capture import ActiveConsolePrefix
+from chameleon.controller import RunCancelled
+from chameleon.simulator_paired_console import find_paired_simulator_readiness
+from chameleon.simulator_paired_observation import PairedSimulatorStartupPoll
+import test_paired_admission as pair_case
+from test_simulator_paired_console import link_frame, ready_frame
+from test_simulator_paired_observation import WORKER
+
+
+class PairedStartupTests(unittest.TestCase):
+    def setUp(self):
+        self.pair = pair_case.PairedAdmissionTests()
+        self.addCleanup(self.pair.doCleanups)
+        self.pair.setUp()
+        self.paused = self.pair.observe()
+        self.readiness = link_frame() + ready_frame()
+        self.simulator = Mock()
+        self.analysis = Mock(check_paused=Mock(return_value=self.paused.analysis))
+        runtime = self.paused.simulator.qemu
+        running = replace(runtime, threads=(*runtime.threads, replace(WORKER, tid=602)))
+        self.running_serial = replace(self.paused.logs.simulator_serial, runtime=running)
+        self.running_diag = replace(self.paused.logs.simulator_diagnostics, runtime=running)
+        self.host = Mock(return_value=pair_case.host_facts(180, 200))
+        for name, helper in (
+            ("inspect_paired_direct_provider", self.pair.observe_provider),
+            ("pin_network_namespace", Mock(return_value=nullcontext(Mock()))),
+            ("PairedNetworkSmokeObserver", Mock(return_value=self.analysis)),
+            ("PairedSimulatorObserver", Mock(return_value=self.simulator)),
+            ("inspect_paired_direct_console", Mock(return_value=self.running_serial)),
+            ("inspect_qemu_diagnostic_log", Mock(return_value=self.running_diag)),
+            ("inspect_connected_link_before_capture", self.host),
+        ):
+            self.enterContext(patch.object(startup, name, helper))
+
+    def poll(self, raw):
+        simulator = self.paused.simulator
+        prefix = ActiveConsolePrefix(simulator.enrollment.output_identity, len(raw), raw)
+        return PairedSimulatorStartupPoll(simulator, prefix, find_paired_simulator_readiness(
+            raw, boot=simulator.enrollment.simulator_boot, peer=simulator.enrollment.peer_enrollment,
+        ))
+
+    def observe(self, *, first=None, budget=None):
+        self.simulator.poll_startup.return_value = self.poll(self.readiness)
+        return startup.observe_paired_startup(
+            self.pair.policy, self.paused, pair_case._VIEW, budget or self.pair.budget, operator_authorized=True,
+            runner=self.pair.runner, first=first,
+        )
+
+    def test_accepts_bounded_real_prefix_and_revalidates_same_records_with_appended_bytes(self):
+        first = self.observe()
+        self.assertEqual(first.simulator.prefix.data, self.readiness)
+        self.assertEqual(first.serial, self.running_serial)
+        self.simulator._require_running.assert_called_once_with(self.paused.simulator, self.pair.budget)
+        self.assertEqual(self.analysis.check_paused.call_count, 2)
+        self.readiness += b"A later diagnostic line\n"
+        self.host.return_value = pair_case.host_facts(210, 230)
+        later = self.observe(first=first)
+        self.assertNotEqual(first.simulator.ready.prefix_sha256, later.simulator.ready.prefix_sha256)
+        self.assertEqual(first.simulator.ready.service.readiness, later.simulator.ready.service.readiness)
+        self.assertIs(self.simulator.poll_startup.call_args.kwargs["previous"], first.simulator)
+
+    def test_rejects_analysis_leaving_its_admitted_state_during_readiness(self):
+        self.analysis.check_paused.side_effect = (self.paused.analysis, replace(self.paused.analysis, log=None))
+        with self.assertRaisesRegex(startup.PairedAdmissionError, "changed after simulator readiness"):
+            self.observe()
+
+    def test_refuses_rewritten_prefix_and_drifted_host(self):
+        first = self.observe()
+        self.readiness = b"Early bytes changed\n" + self.readiness
+        self.host.return_value = pair_case.host_facts(210, 230)
+        with self.assertRaisesRegex(startup.PairedAdmissionError, "readiness records changed"):
+            self.observe(first=first)
+        self.host.return_value = replace(self.host.return_value, ruleset_generation=22)
+        with self.assertRaisesRegex(startup.PairedAdmissionError, "host link policy"):
+            self.observe(first=first)
+
+    def test_pending_readiness_uses_original_cancellation_budget(self):
+        cancellation = Event()
+        self.simulator.poll_startup.side_effect = (self.poll(b""),)
+        with patch.object(startup, "sleep", side_effect=lambda _delay: cancellation.set()):
+            with self.assertRaises(RunCancelled):
+                self.observe(budget=replace(self.pair.budget, cancellation=cancellation))
+        self.host.assert_not_called()
