@@ -96,9 +96,9 @@ class _ManagedPausedControl:
         return True
 
 
-def _close_unclaimed_broker(broker: socket) -> None:
-    if broker.fileno() != -1:
-        broker.close()
+def _close_unclaimed_socket(channel: socket) -> None:
+    if channel.fileno() != -1:
+        channel.close()
 
 
 class ManagedQemuEthernetBatch:
@@ -163,7 +163,7 @@ class ManagedQemuEthernetBatch:
                     candidate = started.candidate
                     if not isinstance(candidate.broker, socket):
                         raise ContainmentRejected("QEMU start did not return an owned broker socket")
-                    brokers.callback(_close_unclaimed_broker, candidate.broker)
+                    brokers.callback(_close_unclaimed_socket, candidate.broker)
                     self._record_start(intent, started, candidates, ports)
                 except RecoveryRequired:
                     raise
