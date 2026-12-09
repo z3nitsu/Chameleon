@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise managed UDP startup, retirement and capture through the entry point."""
+
+from contextlib import contextmanager
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path, PurePosixPath
+from threading import Event
+from time import monotonic
+import unittest
+from unittest.mock import Mock, patch
+
+from chameleon.config import read_json_object
+from chameleon.console_capture import ActiveConsolePrefix, LogIdentity
+from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
+from chameleon.guest_route_enrollment import compile_scoped_guest_routes
+from chameleon.host_link_identity import PinnedNetworkNamespace
+from chameleon.network_attribution import NetworkAttachment, NetworkEnvironmentBindings
+from chameleon.network_environment import validate_network_environment
+from chameleon.network_ethernet import EthernetPort
+from chameleon.network_peer_port import EthernetPeerRouter
+from chameleon.probe_profile import UDP_PEER_PROBE_KERNEL_COMMAND_LINE
+from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
+from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange
+from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from chameleon.qemu_native_launcher import NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy
+from chameleon.qemu_native_state import NativeQemuStateEnrollment
+from chameleon.qemu_udp_peer_qualification import NativeUdpProbeGuest, run_native_udp_peer_probe
+from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
+from chameleon.scoped_route_probe_receipt import ScopedRouteProbeReceipt
+from chameleon.udp_peer_probe_enrollment import (
+    CONTROL_PAYLOAD, CONTROL_PORT, DENIED_PAYLOAD, PROBE_PAYLOAD, RECEIVER_PORT, SENDER_PORT, compile_udp_peer_probe,
+)
+from chameleon.virtualization import LabBinding
+from test_boot_artifacts import UID, policy as boot_policy
+from test_qemu_batch_journal import DEPLOYMENT, RUN
+from test_qemu_dns_environment import EXECUTABLE, NAMESPACE
+from test_udp_peer_probe_evidence import packet, transcript
+
+
+class NativeUdpPeerQualificationTests(unittest.TestCase):
+    def setUp(self):
+        example = Path(__file__).resolve().parents[1] / "examples/networks/udp-peer.json"
+        plan = validate_network_environment(read_json_object(example))
+        names, macs = ("sender", "receiver"), ("02:00:00:00:00:01", "02:00:00:00:00:02")
+        attachments = tuple(NetworkAttachment(role, f"{role}-segment", "eth", role, "port", "generation")
+                            for role in names)
+        self.environment = NetworkEnvironmentBindings("udp-world", plan, attachments)
+        self.namespace = PinnedNetworkNamespace(24, 25, NAMESPACE)
+        self.cancel = Event()
+        self.budget = Budget(RUN, monotonic() + 8, self.cancel)
+        self.policy = NativeQemuLaunchPolicy(EXECUTABLE.sha256, UID, "chameleon-qemu", 128 * 1024, 2, 1024)
+        self.probes = compile_udp_peer_probe(plan, sender="sender", receiver="receiver", sender_mac=macs[0], receiver_mac=macs[1])
+        ((self.sender, self.sender_bytes), (self.receiver, self.receiver_bytes)) = (
+            self.guest(index, attachment, mac, probe)
+            for index, (attachment, mac, probe) in enumerate(zip(attachments, macs, self.probes, strict=True), 1)
+        )
+        self.receiver_ready = self.receiver_bytes[:self.receiver_bytes.index(b"guest status")]
+        self.sender_handle, self.receiver_handle = Mock(writer_fd=31), Mock(writer_fd=32)
+        self.sender_handle.read_stopped.side_effect = lambda: self.stopped("sender", self.sender_bytes)
+        self.receiver_handle.read_stopped.side_effect = lambda: self.stopped("receiver", self.receiver_bytes)
+        self.receiver_handle.read_prefix.side_effect = self.read_receiver
+        self.sender_port, self.receiver_port = self.sender.guest.port, self.receiver.guest.port
+        roster = tuple(BatchMember(self.environment.instance_id, item.guest.port.attachment.machine_id,
+                                   item.guest.binding.domain_uuid) for item in (self.sender, self.receiver))
+        self.state = NativeQemuStateEnrollment(PurePosixPath("/var/lib/chameleon/state"), UID, 7, 20, 21, DEPLOYMENT, roster)
+        self.owners = tuple(BatchOwner(RUN, NAMESPACE.boot_id, member, f"{number:032x}")
+                            for number, member in enumerate(roster, 1))
+        self.exits = tuple(NativeQemuExit(owner, BatchGeneration(300 + number, 44, f"{number:064x}"))
+                           for number, owner in enumerate(self.owners, 1))
+        self.active = None
+        self.events = []
+        self.batch = Mock()
+        self.batch.active_run_id.side_effect = lambda: self.active
+        self.batch.serve.side_effect = self.serve
+        self.batch.require_clean_exits.side_effect = self.observe_exit
+        self.batch.stop.side_effect = self.stop
+        module = "chameleon.qemu_udp_peer_qualification"
+        self.open_batch = self.enterContext(patch(f"{module}.open_native_qemu_ethernet_batch", side_effect=self.native_batch))
+        self.open_console = self.enterContext(patch(f"{module}.open_native_udp_probe_console", side_effect=self.console))
+        self.enterContext(patch(f"{module}.sleep"))
+
+    def guest(self, index, attachment, mac, probe):
+        port = EthernetPort(self.environment.instance_id, attachment, bytes.fromhex(mac.replace(":", "")),
+                            bytes((2, 250, 0, 0, 0, index)))
+        directory = f"/var/lib/chameleon/udp-{index}"
+        base = boot_policy(directory)
+        digest = f"{index:064x}"
+        boot = replace(base, initrd=replace(base.initrd, sha256=digest))
+        domain = LabBinding(f"b13f0a5e-7e21-4a3e-9655-{index:012x}", "blank", f"{directory}/base.qcow2", "c" * 64, "d" * 64)
+        native = NativeQemuGuest(domain, port, boot, UDP_PEER_PROBE_KERNEL_COMMAND_LINE, 1, 512, 5)
+        routes = compile_scoped_guest_routes(self.environment.plan, attachment.machine_id, mac)
+        image = ScopedRouteProbeReceipt(
+            native.kernel_cmdline, routes.machine_id, routes.environment_sha256, routes.sha256,
+            "4" * 64, "5" * 64, "6" * 64, digest, 4096, probe.sha256,
+        )
+        console = NativeUdpProbeConsole(PurePosixPath(f"{directory}/serial"), LogIdentity(7, 40 + index), LogIdentity(7, 50 + index))
+        return NativeUdpProbeGuest(native, image, console), transcript(routes, probe)
+
+    @contextmanager
+    def native_batch(self, *_args, open_console, **_kwargs):
+        self.launch_console = open_console
+        self.events.append("lease acquired")
+        try:
+            yield self.batch
+        finally:
+            self.events.append("lease released")
+
+    @contextmanager
+    def console(self, enrollment, *, owner_uid, max_bytes):
+        self.assertEqual((owner_uid, max_bytes), (UID, 128 * 1024))
+        yield self.sender_handle if enrollment == self.sender.console else self.receiver_handle
+
+    def serve(self, namespace, *, budget, max_ports, max_frames_per_port, operator_authorized, startup):
+        self.assertEqual((namespace, budget, max_ports, max_frames_per_port, operator_authorized),
+                         (self.namespace, self.budget, 2, 128, True))
+        self.active = RUN
+        self.assertEqual(startup.order, (self.receiver_port, self.sender_port))
+        for owner, expected in zip(self.owners, (31, 32), strict=True):
+            with self.launch_console(owner, budget) as fd:
+                self.assertEqual(fd, expected)
+        for port in startup.order:
+            self.events.append("resume " + port.attachment.machine_id)
+            startup.after_resume(port, budget)
+        return (self.broker_result(),)
+
+    def broker_result(self):
+        router = EthernetPeerRouter(self.environment, (self.sender_port, self.receiver_port))
+        flows = (
+            (self.sender_port, self.probes[0], SENDER_PORT, RECEIVER_PORT, PROBE_PAYLOAD),
+            (self.receiver_port, self.probes[1], RECEIVER_PORT, SENDER_PORT, DENIED_PAYLOAD),
+            (self.receiver_port, self.probes[1], RECEIVER_PORT, CONTROL_PORT, CONTROL_PAYLOAD),
+        )
+        exchanges = []
+        for port, probe, source, destination, payload in flows:
+            raw = packet(port, probe.local_address, probe.peer_address, source, destination, payload)
+            routed = router.route(port, raw)
+            delivery = None if routed is None else EthernetDelivery(port, routed.egress, routed.decision, routed.kind, routed.frame)
+            exchanges.append(EthernetExchange(port, raw, delivery))
+        captures = (EthernetPortCapture(self.sender_port, (exchanges[0],), True, (4,)),
+                    EthernetPortCapture(self.receiver_port, tuple(exchanges[1:]), True, (5, 6)))
+        return EthernetServiceResult(self.environment.instance_id, "ports-closed", None, captures,
+                                     False, 2, 7, self.environment.plan.sha256)
+
+    def read_receiver(self, previous):
+        self.events.append("read receiver readiness")
+        if previous is None:
+            data = self.receiver_ready[:self.receiver_ready.index(b"CHAMELEON_")]
+        else:
+            self.assertTrue(self.receiver_ready.startswith(previous.data))
+            data = self.receiver_ready
+        return ActiveConsolePrefix(self.receiver.console.identity, len(data), data)
+
+    def observe_exit(self, *, budget):
+        self.assertIs(budget, self.budget)
+        self.events.append("exits proved")
+        return self.exits
+
+    def stopped(self, role, raw):
+        self.assertIn("exits proved", self.events)
+        self.events.append("capture " + role)
+        return raw
+
+    def stop(self, *, budget):
+        self.assertEqual(budget.run_id, RUN)
+        self.assertIsNone(budget.cancellation)
+        self.assertGreater(budget.deadline, monotonic())
+        self.events.append("retired")
+        self.active = None
+
+    def run_probe(self, **changes):
+        values = dict(sender=self.sender, receiver=self.receiver, policy=self.policy, namespace=self.namespace,
+                      budget=self.budget, cleanup_seconds=5, operator_authorized=True)
+        return run_native_udp_peer_probe(self.state, self.environment, **(values | changes))
+
+    def test_verified_captures_return_after_receiver_first_startup_clean_exits_and_retirement(self):
+        result = self.run_probe()
+        self.assertEqual(self.events, [
+            "lease acquired", "resume receiver", "read receiver readiness", "read receiver readiness",
+            "resume sender", "exits proved", "capture sender", "capture receiver", "retired", "lease released",
+        ])
+        self.assertEqual(result.receiver_startup_prefix, self.receiver_ready)
+        self.assertEqual(result.receiver_started.route.console_sha256, sha256(self.receiver_ready).hexdigest())
+        self.assertEqual((result.exits, result.broker_capture), (self.exits, self.broker_result()))
+        self.assertEqual(tuple(exchange.outcome for exchange in result.evidence.exchanges),
+                         ("probe-forwarded", "reply-denied", "control-forwarded"))
+        self.assertIsNone(self.active)
+
+    def test_cancellation_during_receiver_readiness_prevents_sender_and_retires_with_fresh_budget(self):
+        def cancel(previous):
+            self.cancel.set()
+            return self.read_receiver(previous)
+
+        self.receiver_handle.read_prefix.side_effect = cancel
+        with self.assertRaises(RunCancelled):
+            self.run_probe()
+        self.assertNotIn("resume sender", self.events)
+        self.sender_handle.read_stopped.assert_not_called()
+        self.batch.require_clean_exits.assert_not_called()
+        self.assertEqual(self.events[-2:], ["retired", "lease released"])
+
+    def test_nonclean_exit_and_changed_retained_readiness_each_refuse_result(self):
+        self.batch.require_clean_exits.side_effect = RecoveryRequired("unforced exit unavailable")
+        with self.assertRaisesRegex(RecoveryRequired, "unforced exit unavailable"):
+            self.run_probe()
+        self.sender_handle.read_stopped.assert_not_called()
+        self.assertEqual(self.events[-2:], ["retired", "lease released"])
+
+        self.events.clear()
+        self.batch.require_clean_exits.side_effect = self.observe_exit
+        self.receiver_bytes = b"different header\n" + self.receiver_bytes
+        with self.assertRaisesRegex(ContainmentRejected, "lost its admitted readiness prefix"):
+            self.run_probe()
+        self.assertEqual(self.events[-2:], ["retired", "lease released"])
+
+    def test_declines_wrong_image_and_console_alias_and_preserves_an_existing_pending_run(self):
+        for changes in (
+            dict(sender=replace(self.sender, image=replace(self.sender.image, routes_sha256="8" * 64))),
+            dict(receiver=replace(self.receiver, console=self.sender.console)),
+        ):
+            with self.subTest(changes=tuple(changes)), self.assertRaises(ContainmentRejected):
+                self.run_probe(**changes)
+        self.open_batch.assert_not_called()
+        self.active = "8" * 32
+        with self.assertRaisesRegex(RecoveryRequired, "Retire the existing"):
+            self.run_probe()
+        self.open_console.assert_not_called()
+        self.batch.stop.assert_not_called()
+        self.assertEqual(self.active, "8" * 32)
+
+    def test_cleanup_failure_does_not_return_a_qualification(self):
+        self.batch.stop.side_effect = RecoveryRequired("retirement unresolved")
+        with self.assertRaisesRegex(RecoveryRequired, "retirement unresolved"):
+            self.run_probe()
+        self.assertEqual(self.active, RUN)
+        self.assertEqual(self.events[-1], "lease released")

@@ -3,7 +3,7 @@
 
 import argparse
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
@@ -12,6 +12,7 @@ from chameleon.guest_route_enrollment import compile_scoped_guest_routes
 from chameleon.network_environment import NetworkEnvironmentPlan, validate_network_environment
 from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE
 from chameleon.scoped_route_probe_init import SCOPED_ROUTE_FILE, UDP_PEER_PROBE_FILE
+from chameleon.scoped_route_probe_receipt import ScopedRouteProbeReceipt
 from chameleon.udp_peer_probe_enrollment import UdpPeerProbeEnrollment, compile_udp_peer_probe, require_probe_routes
 
 from . import build_blackout_probe as probe
@@ -32,22 +33,6 @@ _PROJECT_MODULES = network._PROJECT_MODULES + (
 
 class ScopedRouteProbeBuildError(probe.ProbeBuildError):
     """The scoped route probe inputs could not be assembled."""
-
-
-@dataclass(frozen=True, slots=True)
-class ScopedRouteProbeReceipt:
-    """Expected boot inputs and hashes for a new route probe image."""
-
-    kernel_command_line: str
-    machine_id: str
-    environment_sha256: str
-    routes_sha256: str
-    busybox_sha256: str
-    runtime_manifest_sha256: str
-    init_sha256: str
-    archive_sha256: str
-    archive_bytes: int
-    udp_probe_sha256: str | None = None
 
 
 def _udp_enrollment(

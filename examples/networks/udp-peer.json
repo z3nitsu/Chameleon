@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "name": "udp-peer-qualification",
+  "networks": [
+    {"id": "sender-segment", "subnet": "192.0.2.0/24"},
+    {"id": "receiver-segment", "subnet": "198.51.100.0/24"}
+  ],
+  "machines": [
+    {
+      "id": "sender",
+      "network": "sender-segment",
+      "address": "192.0.2.10",
+      "dns": "fixture-dns",
+      "http": null,
+      "world": {
+        "version": 1,
+        "name": "custom",
+        "network": {
+          "external_access": false,
+          "dns": {"mode": "simulated", "response": "address"},
+          "http": {"enabled": false},
+          "latency_ms": 0,
+          "packet_loss_percent": 0
+        },
+        "experiment": {"restore_snapshot": true}
+      }
+    },
+    {
+      "id": "receiver",
+      "network": "receiver-segment",
+      "address": "198.51.100.10",
+      "dns": "fixture-dns",
+      "http": null,
+      "world": {
+        "version": 1,
+        "name": "custom",
+        "network": {
+          "external_access": false,
+          "dns": {"mode": "simulated", "response": "address"},
+          "http": {"enabled": false},
+          "latency_ms": 0,
+          "packet_loss_percent": 0
+        },
+        "experiment": {"restore_snapshot": true}
+      }
+    }
+  ],
+  "services": [
+    {
+      "id": "fixture-dns",
+      "kind": "dns",
+      "frontends": [
+        {"network": "sender-segment", "address": "192.0.2.53"},
+        {"network": "receiver-segment", "address": "198.51.100.53"}
+      ]
+    }
+  ],
+  "allow": [
+    {"source": "sender", "destination": "receiver", "protocol": "udp", "port": 40532},
+    {"source": "receiver", "destination": "sender", "protocol": "udp", "port": 40533}
+  ]
+}

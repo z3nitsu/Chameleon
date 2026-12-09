@@ -10,13 +10,15 @@ from io import BytesIO
 from unittest.mock import MagicMock, Mock, call, patch
 
 from chameleon import udp_peer_probe as transport
+from chameleon.config import read_json_object
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
 from chameleon.network_environment import validate_network_environment
+from chameleon.qemu_network_scope import require_qemu_network_scope
 from chameleon.udp_peer_probe_enrollment import (
     CONTROL_PAYLOAD, CONTROL_PORT, DENIED_PAYLOAD, MAX_UDP_PEER_PROBE_BYTES, PROBE_PAYLOAD, RECEIVER_PORT, SENDER_PORT,
     UdpPeerProbeEnrollmentError, compile_udp_peer_probe, decode_udp_peer_probe, require_probe_routes,
 )
-from test_network_environment import enterprise, grant
+from test_network_environment import EXAMPLES, enterprise, grant
 from test_network_policy import FINANCE, GHOST, SLOW
 
 
@@ -44,6 +46,30 @@ class UdpPeerProbeEnrollmentTests(unittest.TestCase):
     def setUp(self):
         self.plan = validate_network_environment(document(FORWARD, REVERSE_CONTROL))
         self.sender, self.receiver = compile_probes(self.plan)
+
+    def test_two_role_udp_example_compiles_with_complete_managed_peer_scope(self):
+        plan = validate_network_environment(read_json_object(EXAMPLES / "networks" / "udp-peer.json"))
+        require_qemu_network_scope(plan, scope="complete", peer_routing=True)
+        self.assertEqual({machine["id"]: machine["network"] for machine in plan.settings()["machines"]}, {
+            "sender": "sender-segment", "receiver": "receiver-segment",
+        })
+        self.assertEqual(len(plan.rules), 2)
+        self.assertTrue(plan.allows_machine_flow("sender", "receiver", "udp", RECEIVER_PORT))
+        self.assertTrue(plan.allows_machine_flow("receiver", "sender", "udp", CONTROL_PORT))
+        self.assertFalse(plan.allows_machine_flow("receiver", "sender", "udp", SENDER_PORT))
+
+        sender, receiver = compile_udp_peer_probe(
+            plan, sender="sender", receiver="receiver", sender_mac=SENDER_MAC, receiver_mac=RECEIVER_MAC,
+        )
+        for probe, role, mac, local, peer, destinations in (
+            (sender, "sender", SENDER_MAC, "192.0.2.10", "198.51.100.10", ("192.0.2.53", "198.51.100.10")),
+            (receiver, "receiver", RECEIVER_MAC, "198.51.100.10", "192.0.2.10", ("192.0.2.10", "198.51.100.53")),
+        ):
+            with self.subTest(role=role):
+                routes = compile_scoped_guest_routes(plan, role, mac)
+                self.assertEqual((probe.role, probe.local_address, probe.peer_address), (role, local, peer))
+                self.assertEqual((routes.environment_sha256, routes.destinations), (plan.sha256, destinations))
+                require_probe_routes(probe, routes)
 
     def test_compiled_roles_bind_both_directions_to_exact_route_sidecars(self):
         self.assertEqual((SENDER_PORT, RECEIVER_PORT, CONTROL_PORT), (40531, 40532, 40533))
