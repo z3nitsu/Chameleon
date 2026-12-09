@@ -3,7 +3,7 @@
 
 from _thread import LockType
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from threading import Event, Lock
 from typing import Literal
@@ -15,7 +15,9 @@ from .network_dns_port import DnsEthernetReply, DnsEthernetSession, respond_to_d
 from .network_ethernet import EthernetPort
 from .network_peer_port import EthernetPeerRouter, PeerEthernetDelivery
 from .network_policy import NetworkDecision, NetworkPolicy
-from .qemu_dns_environment import QemuDnsPortCandidate, _open_enrolled_qemu_frame_ports
+from .qemu_dns_environment import (
+    QemuDnsPortCandidate, _FrameGroup, _open_enrolled_qemu_frame_groups, _open_enrolled_qemu_frame_ports,
+)
 from .qemu_stream_attachment import QemuStreamAttachment
 from .qemu_stream_network import QemuFrameStreamError
 
@@ -43,6 +45,7 @@ class _QemuEthernetEnvironment:
     def __init__(
         self, environment: NetworkEnvironmentBindings, admitted: tuple[tuple[DnsEthernetSession, QemuStreamAttachment], ...],
     ) -> None:
+        self._instance_id = environment.instance_id
         self._ports = tuple(session.port for session, _ in admitted)
         self._attachments = tuple(attachment for _, attachment in admitted)
         self._workers = {session.port: _PortWorker(session) for session, _ in admitted}
@@ -51,12 +54,23 @@ class _QemuEthernetEnvironment:
         self._revoked = Event()
 
     @property
+    def instance_id(self) -> str:
+        return self._instance_id
+
+    @property
     def ports(self) -> tuple[EthernetPort, ...]:
         return self._ports
 
     @property
     def attachments(self) -> tuple[QemuStreamAttachment, ...]:
         return self._attachments
+
+    def close(self) -> None:
+        """Retire this environment's frame channels."""
+        self._revoked.set()
+        with ExitStack() as stack:
+            for worker in self._workers.values():
+                stack.callback(worker.session.stream.close)
 
     def serve_frame(self, ingress: EthernetPort, *, deadline: float) -> EthernetDelivery | None:
         """Read one selected ingress and write any eligible egress within one deadline."""
@@ -106,3 +120,29 @@ def open_enrolled_qemu_ethernet_environment(
             yield runtime
         finally:
             runtime._revoked.set()
+
+
+@contextmanager
+def open_enrolled_qemu_ethernet_environments(
+    groups: tuple[_FrameGroup, ...], *,
+    namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool,
+) -> Iterator[tuple[_QemuEthernetEnvironment, ...]]:
+    """Admit a supervisor's full concurrent inventory under its held leases.
+
+    The provider supplies disjoint resources and holds the enrolled guests
+    paused during admission. All claimed domains, processes, adapter segments,
+    and private stream endpoints are checked before activating any environment.
+    Each runtime handles frames within its own environment.
+    """
+    with _open_enrolled_qemu_frame_groups(
+        groups, namespace=namespace, budget=budget, operator_authorized=operator_authorized, duplex=True,
+    ) as admitted:
+        runtimes = tuple(
+            _QemuEthernetEnvironment(environment, sessions)
+            for (environment, _), sessions in zip(groups, admitted, strict=True)
+        )
+        try:
+            yield runtimes
+        finally:
+            for runtime in runtimes:
+                runtime._revoked.set()

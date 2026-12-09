@@ -9,7 +9,7 @@ from math import inf
 
 from .controller import Budget
 from .host_link_identity import PinnedNetworkNamespace
-from .network_attribution import NetworkAttributionError, NetworkEnvironmentBindings
+from .network_attribution import NetworkAttributionError, NetworkEnvironmentBindings, _MAX_ENVIRONMENTS
 from .network_dns_port import DnsEthernetSession
 from .network_policy import NetworkPolicy
 from .qemu_dns_session import QemuDnsPortEnrollment, _inspect_enrolled_qemu_dns_port, _open_verified_dns_session
@@ -32,6 +32,10 @@ class QemuDnsPortCandidate:
     executable: QemuExecutableFacts
 
 
+_FrameGroup = tuple[NetworkEnvironmentBindings, tuple[QemuDnsPortCandidate, ...]]
+_AdmittedPorts = tuple[tuple[DnsEthernetSession, QemuStreamAttachment], ...]
+
+
 def _check_inventory(environment: NetworkEnvironmentBindings, ports: tuple[QemuDnsPortCandidate, ...]) -> None:
     if (
         type(environment) is not NetworkEnvironmentBindings or type(ports) is not tuple
@@ -46,6 +50,9 @@ def _check_inventory(environment: NetworkEnvironmentBindings, ports: tuple[QemuD
         raise QemuFrameStreamError("DNS environment admission requires the complete enrolled port inventory")
     if {candidate.enrollment.port.attachment for candidate in ports} != set(environment.attachments):
         raise QemuFrameStreamError("DNS environment candidates do not match the enrolled attachments")
+
+
+def _check_runtime_claims(ports: tuple[QemuDnsPortCandidate, ...]) -> None:
     if (
         len({candidate.enrollment.domain_uuid for candidate in ports}) != len(ports)
         or len({candidate.pid for candidate in ports}) != len(ports)
@@ -80,41 +87,63 @@ def open_enrolled_qemu_dns_environment(
 def _open_enrolled_qemu_frame_ports(
     environment: NetworkEnvironmentBindings, ports: tuple[QemuDnsPortCandidate, ...], *,
     namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, duplex: bool,
-) -> Iterator[tuple[tuple[DnsEthernetSession, QemuStreamAttachment], ...]]:
+) -> Iterator[_AdmittedPorts]:
+    with _open_enrolled_qemu_frame_groups(
+        ((environment, ports),), namespace=namespace, budget=budget,
+        operator_authorized=operator_authorized, duplex=duplex,
+    ) as groups:
+        yield groups[0]
+
+
+@contextmanager
+def _open_enrolled_qemu_frame_groups(
+    groups: tuple[_FrameGroup, ...], *, namespace: PinnedNetworkNamespace,
+    budget: Budget, operator_authorized: bool, duplex: bool,
+) -> Iterator[tuple[_AdmittedPorts, ...]]:
     if (
         operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace or type(budget) is not Budget
         or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf
     ):
         raise QemuFrameStreamError("DNS environment admission requires authorization, a pinned namespace and a budget")
     budget.check()
-    _check_inventory(environment, ports)
+    if (
+        type(groups) is not tuple or not 1 <= len(groups) <= _MAX_ENVIRONMENTS
+        or any(type(group) is not tuple or len(group) != 2 for group in groups)
+    ):
+        raise QemuFrameStreamError("QEMU admission requires a bounded tuple of complete environments")
+    for environment, ports in groups:
+        _check_inventory(environment, ports)
+    _check_runtime_claims(tuple(candidate for _, ports in groups for candidate in ports))
     try:
-        policy = NetworkPolicy((environment,))
+        policy = NetworkPolicy(tuple(environment for environment, _ in groups))
     except NetworkAttributionError as exc:
         raise QemuFrameStreamError("DNS environment admission requires a valid attachment inventory") from exc
 
-    receipts = []
+    verified_groups = []
     endpoint_cookies: set[int] = set()
-    for candidate in ports:
-        budget.check()
-        receipt = _inspect_enrolled_qemu_dns_port(
-            candidate.broker, policy=policy, enrollment=candidate.enrollment, process_dir=candidate.process_dir,
-            profile=candidate.profile, pid=candidate.pid, start_ticks=candidate.start_ticks,
-            executable=candidate.executable, namespace=namespace, budget=budget, operator_authorized=True,
-        )
-        cookies = {receipt.pair.broker.cookie, receipt.pair.peer.cookie}
-        if len(cookies) != 2 or not endpoint_cookies.isdisjoint(cookies):
-            raise QemuFrameStreamError("DNS environment candidates reuse a private Unix endpoint")
-        endpoint_cookies.update(cookies)
-        receipts.append(receipt)
+    for _, ports in groups:
+        verified = []
+        for candidate in ports:
+            budget.check()
+            receipt = _inspect_enrolled_qemu_dns_port(
+                candidate.broker, policy=policy, enrollment=candidate.enrollment, process_dir=candidate.process_dir,
+                profile=candidate.profile, pid=candidate.pid, start_ticks=candidate.start_ticks,
+                executable=candidate.executable, namespace=namespace, budget=budget, operator_authorized=True,
+            )
+            cookies = {receipt.pair.broker.cookie, receipt.pair.peer.cookie}
+            if len(cookies) != 2 or not endpoint_cookies.isdisjoint(cookies):
+                raise QemuFrameStreamError("DNS environment candidates reuse a private Unix endpoint")
+            endpoint_cookies.update(cookies)
+            verified.append((candidate, receipt))
+        verified_groups.append(verified)
 
     with ExitStack() as stack:
         admitted = tuple(
-            stack.enter_context(_open_verified_dns_session(
+            tuple(stack.enter_context(_open_verified_dns_session(
                 candidate.broker, policy=policy, enrollment=candidate.enrollment, attachment=receipt,
                 namespace=namespace, budget=budget, duplex=duplex,
-            ))
-            for candidate, receipt in zip(ports, receipts, strict=True)
+            )) for candidate, receipt in verified)
+            for verified in verified_groups
         )
         namespace.recheck()
         budget.check()

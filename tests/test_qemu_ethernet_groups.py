@@ -1,0 +1,218 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Atomic QEMU Ethernet admission across isolated environments on scripted sockets."""
+
+import socket
+import unittest
+from dataclasses import replace
+from struct import unpack_from
+from time import monotonic
+from unittest.mock import patch
+
+from chameleon.controller import Budget
+from chameleon.host_link_identity import PinnedNetworkNamespace
+from chameleon.network_environment import validate_network_environment
+from chameleon.qemu_dns_session import _open_verified_dns_session
+from chameleon.qemu_ethernet_environment import open_enrolled_qemu_ethernet_environments
+from chameleon.qemu_stream_attachment import QemuStreamAttachmentError
+from chameleon.qemu_stream_network import QemuFrameStream, QemuFrameStreamError
+from chameleon.unix_stream_peer import _ObservedUnixStream
+from test_network_dns_port import QUESTION, frame_with_length, udp_query
+from test_network_environment import grant
+from test_network_peer_port import UDP_PORT
+from test_network_policy import BROKEN, DNS_FRONTEND, GHOST, machine_settings
+from test_qemu_dns_environment import NAMESPACE, candidate, environment, receipt
+
+
+class QemuEthernetGroupTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(socket, "AF_UNIX", getattr(socket, "AF_UNIX", 1), create=True))
+        left, right = environment("left"), environment("right")
+        left_settings = left.plan.settings()
+        left_settings["allow"].append(grant(GHOST, BROKEN, "udp", UDP_PORT))
+        right_settings = right.plan.settings()
+        ghost = next(machine for machine in right_settings["machines"] if machine["id"] == GHOST)
+        ghost["world"] = machine_settings(right, BROKEN)["world"]
+        self.left = replace(left, plan=validate_network_environment(left_settings))
+        self.right = replace(right, plan=validate_network_environment(right_settings))
+        self.left_ports = self.candidates(self.left, 32)
+        self.right_ports = self.candidates(self.right, 42)
+        self.groups = ((self.right, self.right_ports), (self.left, self.left_ports))
+        self.receipts = {item.broker: receipt(item, index) for index, item in enumerate(self.all_candidates(), 1)}
+        self.namespace = PinnedNetworkNamespace(41, 42, NAMESPACE)
+        self.budget = Budget("group-fixture", monotonic() + 10)
+        self.enterContext(patch.object(self.namespace, "recheck"))
+        self.enterContext(patch.object(QemuFrameStream, "_wait_ready", autospec=True))
+        self.enterContext(patch("chameleon.qemu_dns_session._observe_stream", side_effect=self.observe_broker))
+        self.prove = self.enterContext(patch("chameleon.qemu_dns_environment._inspect_enrolled_qemu_dns_port",
+                                            side_effect=self.prove_broker))
+        self.activate = self.enterContext(patch("chameleon.qemu_dns_environment._open_verified_dns_session",
+                                               side_effect=self.activate_broker))
+
+    def candidates(self, binding, first_identity):
+        ports = []
+        for index, machine in enumerate((GHOST, BROKEN), 1):
+            item = candidate(binding, machine, first_identity + index)
+            shared_mac = bytes((2, 0, 0, 0, 0, index))
+            ethernet = replace(item.enrollment.port, guest_mac=shared_mac)
+            item.broker.send.side_effect = len
+            item.broker.recv.side_effect = AssertionError("Received on a broker without a scripted frame")
+            ports.append(replace(item, enrollment=replace(item.enrollment, port=ethernet),
+                                 profile=replace(item.profile, expected_mac=shared_mac)))
+        return tuple(ports)
+
+    def all_candidates(self):
+        return (*self.right_ports, *self.left_ports)
+
+    def open_groups(self, groups=None):
+        return open_enrolled_qemu_ethernet_environments(
+            self.groups if groups is None else groups, namespace=self.namespace, budget=self.budget,
+            operator_authorized=True,
+        )
+
+    def prove_broker(self, broker, **_kwargs):
+        return self.receipts[broker]
+
+    def observe_broker(self, broker):
+        pair = self.receipts[broker].pair
+        return _ObservedUnixStream(pair.broker, 9, pair.namespace_cookie)
+
+    def activate_broker(self, broker, **kwargs):
+        self.assertEqual(self.prove.call_count, len(self.all_candidates()))
+        self.assertIs(kwargs["duplex"], True)
+        return _open_verified_dns_session(broker, **kwargs)
+
+    def with_right(self, binding, ports):
+        return ((binding, ports), (self.left, self.left_ports))
+
+    def rebind_right(self, **changes):
+        binding = replace(self.right, **changes)
+        by_machine = {item.machine_id: item for item in binding.attachments}
+        ports = []
+        for item in self.right_ports:
+            original = item.enrollment.port
+            ethernet = replace(original, instance_id=binding.instance_id, attachment=by_machine[original.attachment.machine_id])
+            ports.append(replace(item, enrollment=replace(item.enrollment, port=ethernet)))
+        return self.with_right(binding, tuple(ports))
+
+    def assert_no_activation_or_owned_brokers(self):
+        self.activate.assert_not_called()
+        for item in self.all_candidates():
+            item.broker.setblocking.assert_not_called()
+            item.broker.recv.assert_not_called()
+            item.broker.send.assert_not_called()
+            item.broker.shutdown.assert_not_called()
+            item.broker.close.assert_not_called()
+
+    def incoming(self, item, *frames):
+        item.broker.recv.side_effect = [part for frame in frames for part in (frame_with_length(frame)[:4], frame)]
+
+    def assert_dns_reply(self, runtime, source, flags):
+        port = source.enrollment.port
+        response = runtime.serve_frame(port, deadline=monotonic() + 3)
+        self.assertIsNotNone(response)
+        self.assertEqual((response.kind, response.ingress, response.egress), ("dns", port, port))
+        self.assertEqual(unpack_from("!H", response.frame, 44)[0], flags)
+        source.broker.send.assert_called_once()
+        self.assertEqual(bytes(source.broker.send.call_args.args[0]), frame_with_length(response.frame))
+
+    def test_overlapping_addresses_and_macs_stay_in_their_own_environment(self):
+        left_source, left_peer = self.left_ports
+        right_source, right_peer = self.right_ports
+        left_port, right_port = left_source.enrollment.port, right_source.enrollment.port
+        self.assertEqual(left_port.guest_mac, right_port.guest_mac)
+        left_address = machine_settings(self.left, GHOST)["address"]
+        peer_address = machine_settings(self.left, BROKEN)["address"]
+        self.assertEqual(left_address, machine_settings(self.right, GHOST)["address"])
+        self.assertEqual(peer_address, machine_settings(self.right, BROKEN)["address"])
+        ethernet = {"source": left_address, "source_mac": left_port.guest_mac, "dest_mac": left_port.frontend_mac}
+        data = udp_query(**ethernet, target=peer_address, port=UDP_PORT, question=b"fixture peer data")
+        dns = udp_query(**ethernet, target=DNS_FRONTEND, question=QUESTION)
+        for source in (left_source, right_source):
+            self.incoming(source, data, dns)
+
+        with self.open_groups() as (right, left):
+            self.assertEqual((right.instance_id, left.instance_id), ("right", "left"))
+            for runtime, ports in ((right, self.right_ports), (left, self.left_ports)):
+                self.assertEqual(runtime.ports, tuple(item.enrollment.port for item in ports))
+                self.assertEqual(runtime.attachments, tuple(self.receipts[item.broker] for item in ports))
+            with self.assertRaises(QemuFrameStreamError):
+                right.serve_frame(left_port, deadline=monotonic() + 3)
+            right_source.broker.recv.assert_not_called()
+
+            delivery = left.serve_frame(left_port, deadline=monotonic() + 3)
+            self.assertEqual((delivery.kind, delivery.egress), ("udp", left_peer.enrollment.port))
+            self.assertEqual(delivery.decision.source.instance_id, "left")
+            self.assertEqual(bytes(left_peer.broker.send.call_args.args[0]), frame_with_length(delivery.frame))
+            right_source.broker.recv.assert_not_called()
+            right_peer.broker.send.assert_not_called()
+            self.assertIsNone(right.serve_frame(right_port, deadline=monotonic() + 3))
+            right_peer.broker.send.assert_not_called()
+            left_peer.broker.send.assert_called_once()
+
+            self.assert_dns_reply(left, left_source, 0x8400)
+            left.close()
+            for item in self.left_ports:
+                item.broker.close.assert_called_once_with()
+            for item in self.right_ports:
+                item.broker.close.assert_not_called()
+            with self.assertRaisesRegex(QemuFrameStreamError, "closed"):
+                left.serve_frame(left_port, deadline=monotonic() + 3)
+            self.assert_dns_reply(right, right_source, 0x8403)
+        for item in self.all_candidates():
+            item.broker.close.assert_called_once_with()
+
+    def test_duplicate_instance_or_physical_segment_in_different_groups_fails_before_proof(self):
+        duplicate_segment = tuple(replace(item, segment_id=self.left.attachments[0].segment_id)
+                                  for item in self.right.attachments)
+        for changes in ({"instance_id": self.left.instance_id}, {"attachments": duplicate_segment}):
+            with self.subTest(changes=changes), self.assertRaises(QemuFrameStreamError), self.open_groups(self.rebind_right(**changes)):
+                self.fail("Shared environment identity exposed a runtime")
+        self.prove.assert_not_called()
+        self.assert_no_activation_or_owned_brokers()
+
+    def test_duplicate_domain_pid_or_descriptor_in_different_groups_fails_before_proof(self):
+        left, _ = self.left_ports
+        right, right_peer = self.right_ports
+        duplicate_domain = replace(
+            right, enrollment=replace(right.enrollment, domain_uuid=left.enrollment.domain_uuid),
+            profile=replace(right.profile, binding=replace(right.profile.binding, domain_uuid=left.enrollment.domain_uuid)),
+        )
+        for candidate_port in (duplicate_domain, replace(right, pid=left.pid)):
+            with self.assertRaises(QemuFrameStreamError), self.open_groups(self.with_right(self.right, (candidate_port, right_peer))):
+                self.fail("Shared domain or process exposed a runtime")
+        right.broker.fileno.return_value = left.broker.fileno.return_value
+        with self.assertRaises(QemuFrameStreamError), self.open_groups():
+            self.fail("Shared file descriptor exposed a runtime")
+        self.prove.assert_not_called()
+        self.assert_no_activation_or_owned_brokers()
+
+    def test_cross_group_cookie_reuse_keeps_all_brokers_caller_owned(self):
+        earlier = self.receipts[self.right_ports[0].broker].pair
+        broker = self.left_ports[-1].broker
+        record = self.receipts[broker]
+        reused = replace(record.pair.broker, cookie=earlier.peer.cookie)
+        self.receipts[broker] = replace(record, pair=replace(record.pair, broker=reused))
+        with self.assertRaises(QemuFrameStreamError), self.open_groups():
+            self.fail("Cross-group endpoint reuse exposed a runtime")
+        self.assertEqual(self.prove.call_count, len(self.all_candidates()))
+        self.assert_no_activation_or_owned_brokers()
+
+    def test_later_group_proof_failure_leaves_earlier_group_brokers_caller_owned(self):
+        last = self.left_ports[-1].broker
+        failure = QemuStreamAttachmentError("scripted final peer refused")
+
+        def fail_last(broker, **kwargs):
+            if broker is last:
+                raise failure
+            return self.prove_broker(broker, **kwargs)
+
+        self.prove.side_effect = fail_last
+        with self.assertRaises(QemuStreamAttachmentError) as raised, self.open_groups():
+            self.fail("A partial proof exposed a runtime")
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(self.prove.call_count, len(self.all_candidates()))
+        self.assert_no_activation_or_owned_brokers()
+
+
+if __name__ == "__main__":
+    unittest.main()
