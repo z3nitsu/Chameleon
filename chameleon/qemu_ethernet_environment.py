@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Serve local DNS and directed peer datagrams over verified private QEMU ports."""
+
+from _thread import LockType
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from threading import Event, Lock
+from typing import Literal
+
+from .controller import Budget
+from .host_link_identity import PinnedNetworkNamespace
+from .network_attribution import NetworkEnvironmentBindings
+from .network_dns_port import DnsEthernetReply, DnsEthernetSession, respond_to_dns_frame
+from .network_ethernet import EthernetPort
+from .network_peer_port import EthernetPeerRouter, PeerEthernetDelivery
+from .network_policy import NetworkDecision, NetworkPolicy
+from .qemu_dns_environment import QemuDnsPortCandidate, _open_enrolled_qemu_frame_ports
+from .qemu_stream_attachment import QemuStreamAttachment
+from .qemu_stream_network import QemuFrameStreamError
+
+
+@dataclass(frozen=True, slots=True)
+class EthernetDelivery:
+    """An attributed frame written to one private broker channel."""
+
+    ingress: EthernetPort
+    egress: EthernetPort
+    decision: NetworkDecision
+    kind: Literal["arp", "dns", "udp"]
+    frame: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class _PortWorker:
+    session: DnsEthernetSession
+    active: LockType = field(default_factory=Lock)
+
+
+class _QemuEthernetEnvironment:
+    """Frame exchanges on the private ports of an admitted environment."""
+
+    def __init__(
+        self, environment: NetworkEnvironmentBindings, admitted: tuple[tuple[DnsEthernetSession, QemuStreamAttachment], ...],
+    ) -> None:
+        self._ports = tuple(session.port for session, _ in admitted)
+        self._attachments = tuple(attachment for _, attachment in admitted)
+        self._workers = {session.port: _PortWorker(session) for session, _ in admitted}
+        self._router = EthernetPeerRouter(environment, self._ports)
+        self._policy = NetworkPolicy((environment,))
+        self._revoked = Event()
+
+    @property
+    def ports(self) -> tuple[EthernetPort, ...]:
+        return self._ports
+
+    @property
+    def attachments(self) -> tuple[QemuStreamAttachment, ...]:
+        return self._attachments
+
+    def serve_frame(self, ingress: EthernetPort, *, deadline: float) -> EthernetDelivery | None:
+        """Read one selected ingress and write any eligible egress within one deadline."""
+        if self._revoked.is_set():
+            raise QemuFrameStreamError("The Ethernet environment is closed")
+        worker = self._workers.get(ingress) if type(ingress) is EthernetPort else None
+        if worker is None:
+            raise QemuFrameStreamError("The Ethernet ingress is outside the admitted environment")
+        if not worker.active.acquire(blocking=False):
+            raise QemuFrameStreamError("The Ethernet ingress already has an active exchange")
+        try:
+            frame = worker.session.stream.read_frame(deadline=deadline)
+            if frame is None:
+                return None
+            peer = self._router.route(ingress, frame)
+            reply: PeerEthernetDelivery | DnsEthernetReply | None
+            if peer is not None:
+                egress, reply = peer.egress, peer
+            else:
+                egress, reply = ingress, respond_to_dns_frame(self._policy, ingress, frame)
+            if reply is None:
+                return None
+            if self._revoked.is_set():
+                raise QemuFrameStreamError("The Ethernet environment is closed")
+            self._workers[egress].session.stream.write_frame(reply.frame, deadline=deadline)
+            return EthernetDelivery(ingress, egress, reply.decision, reply.kind, reply.frame)
+        finally:
+            worker.active.release()
+
+
+@contextmanager
+def open_enrolled_qemu_ethernet_environment(
+    environment: NetworkEnvironmentBindings, ports: tuple[QemuDnsPortCandidate, ...], *,
+    namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool,
+) -> Iterator[_QemuEthernetEnvironment]:
+    """Open the verified private ports under the caller's environment lease.
+
+    The provider holds each VM paused through verification and supplies its
+    reviewed guest routes. The admitted frame streams support independent read
+    and write deadlines, with verification and revocation under the lease.
+    """
+    with _open_enrolled_qemu_frame_ports(
+        environment, ports, namespace=namespace, budget=budget, operator_authorized=operator_authorized, duplex=True,
+    ) as admitted:
+        runtime = _QemuEthernetEnvironment(environment, admitted)
+        try:
+            yield runtime
+        finally:
+            runtime._revoked.set()

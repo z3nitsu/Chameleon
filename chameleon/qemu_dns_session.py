@@ -55,7 +55,7 @@ def _inspect_enrolled_qemu_dns_port(
 @contextmanager
 def _open_verified_dns_session(
     broker: socket.socket, *, policy: NetworkPolicy, enrollment: QemuDnsPortEnrollment,
-    attachment: QemuStreamAttachment, namespace: PinnedNetworkNamespace, budget: Budget,
+    attachment: QemuStreamAttachment, namespace: PinnedNetworkNamespace, budget: Budget, duplex: bool = False,
 ) -> Iterator[tuple[DnsEthernetSession, QemuStreamAttachment]]:
     budget.check()
     namespace.recheck()
@@ -67,7 +67,7 @@ def _open_verified_dns_session(
     ):
         raise QemuFrameStreamError("The enrolled broker socket changed during DNS admission")
     budget.check()
-    with QemuFrameStream(broker) as stream:
+    with QemuFrameStream(broker, duplex=duplex) as stream:
         yield DnsEthernetSession(policy, enrollment.port, stream), attachment
 
 

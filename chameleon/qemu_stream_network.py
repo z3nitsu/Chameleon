@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Bounded Ethernet message framing over an enrolled QEMU stream socket."""
 
+import select
 import socket
 from collections.abc import Iterator
 from contextlib import contextmanager
-from math import isfinite
+from math import ceil, isfinite
 from struct import Struct
 from threading import Lock
-from time import monotonic
+from time import monotonic, sleep
 from typing import Self
 
 from .network_frames import ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES
 
 _LENGTH = Struct("!I")
+_POLL = getattr(select, "poll", None)
+_MAX_POLL_MS = (1 << 31) - 1
+_RETRY_SECONDS = 0.001
 
 
 class QemuFrameStreamError(OSError):
@@ -28,27 +32,32 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-def _read_exact(channel: socket.socket, size: int, deadline: float) -> bytes:
-    data = bytearray()
-    while len(data) < size:
-        channel.settimeout(_remaining(deadline))
-        chunk = channel.recv(size - len(data))
-        if not chunk:
-            break
-        data.extend(chunk)
-    _remaining(deadline)
-    return bytes(data)
+def _poll_ready(poll, channel: socket.socket, deadline: float, *, writing: bool) -> bool:
+    poll.register(channel, select.POLLOUT if writing else select.POLLIN)
+    while True:
+        remaining = _remaining(deadline)
+        bounded = min(remaining, _MAX_POLL_MS / 1000)
+        events = poll.poll(min(ceil(bounded * 1000), _MAX_POLL_MS))
+        if events:
+            if any(flags & select.POLLNVAL for _, flags in events):
+                raise QemuFrameStreamError("QEMU socket readiness could not be checked")
+            return True
+        if bounded == remaining:
+            return False
 
 
 class QemuFrameStream:
-    """Take ownership of a connected Unix stream for one serialized consumer.
+    """Take ownership of a connected Unix stream carrying bounded Ethernet frames.
 
     The caller must establish which QEMU attachment owns the peer separately.
     On validation failure, construction leaves ownership with the caller.
-    A successful stream consumes a network-order length followed by one frame.
+    Duplex mode allows one reader and serializes writers independently. It
+    requires exclusive ownership and sets the socket nonblocking at entry.
     """
 
-    def __init__(self, channel: socket.socket) -> None:
+    def __init__(self, channel: socket.socket, *, duplex: bool = False) -> None:
+        if type(duplex) is not bool:
+            raise QemuFrameStreamError("QEMU frame stream requires an explicit boolean duplex setting")
         if not isinstance(channel, socket.socket) or channel.family != getattr(socket, "AF_UNIX", None):
             raise QemuFrameStreamError("QEMU framing requires a connected AF_UNIX stream")
         try:
@@ -58,8 +67,22 @@ class QemuFrameStream:
             raise QemuFrameStreamError("QEMU framing requires a connected AF_UNIX stream") from exc
         if not stream or not unix_names:
             raise QemuFrameStreamError("QEMU framing requires a connected AF_UNIX stream")
+        self._duplex = duplex
+        self._state = Lock()
+        self._reader = Lock()
+        self._writer = Lock() if duplex else self._reader
+        if duplex:
+            previous_timeout = channel.gettimeout()
+            try:
+                channel.setblocking(False)
+            except OSError as exc:
+                try:
+                    if channel.gettimeout() != previous_timeout:
+                        channel.settimeout(previous_timeout)
+                except OSError:
+                    pass
+                raise QemuFrameStreamError("QEMU frame stream could not configure its private socket") from exc
         self._channel: socket.socket | None = channel
-        self._active = Lock()
 
     def __enter__(self) -> Self:
         self._require_channel()
@@ -69,7 +92,8 @@ class QemuFrameStream:
         self.close()
 
     def close(self) -> None:
-        channel, self._channel = self._channel, None
+        with self._state:
+            channel, self._channel = self._channel, None
         if channel is not None:
             try:
                 # Wake an operation already waiting for I/O when the owner revokes the channel.
@@ -86,8 +110,16 @@ class QemuFrameStream:
         return channel
 
     @contextmanager
-    def _operation(self) -> Iterator[socket.socket]:
-        if not self._active.acquire(blocking=False):
+    def _operation(self, deadline: float, *, writing: bool = False) -> Iterator[socket.socket]:
+        lock = self._writer if writing else self._reader
+        if self._duplex and writing:
+            try:
+                acquired = lock.acquire(timeout=_remaining(deadline))
+            except OverflowError as exc:
+                raise QemuFrameStreamError("QEMU stream deadline exceeds the supported wait") from exc
+            if not acquired:
+                raise TimeoutError("QEMU stream deadline expired waiting for the writer")
+        elif not lock.acquire(blocking=False):
             raise QemuFrameStreamError("QEMU frame stream already has an active operation")
         try:
             yield self._require_channel()
@@ -101,12 +133,64 @@ class QemuFrameStream:
                 raise
             raise QemuFrameStreamError("QEMU frame stream I/O failed") from exc
         finally:
-            self._active.release()
+            lock.release()
+
+    def _wait_ready(self, channel: socket.socket, deadline: float, *, writing: bool = False) -> None:
+        try:
+            if _POLL is None:
+                readers, writers = ((), (channel,)) if writing else ((channel,), ())
+                readable, writable, _ = select.select(readers, writers, (), _remaining(deadline))
+                ready = bool(readable or writable)
+            else:
+                ready = _poll_ready(_POLL(), channel, deadline, writing=writing)
+        except ValueError as exc:
+            # Revocation can close the socket before select extracts its fd.
+            self._require_channel()
+            raise QemuFrameStreamError("QEMU socket readiness could not be checked") from exc
+        self._require_channel()
+        if not ready:
+            raise TimeoutError("QEMU stream deadline expired")
+
+    def _read_exact(self, channel: socket.socket, size: int, deadline: float) -> bytes:
+        data = bytearray()
+        while len(data) < size:
+            if self._duplex:
+                self._wait_ready(channel, deadline)
+                try:
+                    with self._state:
+                        _remaining(deadline)
+                        chunk = self._require_channel().recv(size - len(data))
+                except BlockingIOError:
+                    sleep(min(_remaining(deadline), _RETRY_SECONDS))
+                    continue
+            else:
+                channel.settimeout(_remaining(deadline))
+                chunk = channel.recv(size - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
+        _remaining(deadline)
+        return bytes(data)
+
+    def _write_duplex(self, channel: socket.socket, record: bytes, deadline: float) -> None:
+        remaining = memoryview(record)
+        while remaining:
+            self._wait_ready(channel, deadline, writing=True)
+            try:
+                with self._state:
+                    _remaining(deadline)
+                    sent = self._require_channel().send(remaining)
+            except BlockingIOError:
+                sleep(min(_remaining(deadline), _RETRY_SECONDS))
+                continue
+            if sent <= 0:
+                raise QemuFrameStreamError("QEMU socket stopped accepting the Ethernet frame")
+            remaining = remaining[sent:]
 
     def read_frame(self, *, deadline: float) -> bytes | None:
         """Read one frame or close and return None on EOF between frames."""
-        with self._operation() as channel:
-            prefix = _read_exact(channel, _LENGTH.size, deadline)
+        with self._operation(deadline) as channel:
+            prefix = self._read_exact(channel, _LENGTH.size, deadline)
             self._require_channel()
             if not prefix:
                 self.close()
@@ -116,7 +200,7 @@ class QemuFrameStream:
             size, = _LENGTH.unpack(prefix)
             if not ETHERNET_HEADER_BYTES <= size <= MAX_ETHERNET_FRAME_BYTES:
                 raise QemuFrameStreamError("QEMU Ethernet frame length is outside the reviewed bounds")
-            frame = _read_exact(channel, size, deadline)
+            frame = self._read_exact(channel, size, deadline)
             self._require_channel()
             if len(frame) != size:
                 raise QemuFrameStreamError("QEMU frame stream ended within an Ethernet frame")
@@ -124,11 +208,15 @@ class QemuFrameStream:
 
     def write_frame(self, frame: bytes, *, deadline: float) -> None:
         """Write one complete frame within the supplied monotonic deadline."""
-        with self._operation() as channel:
+        with self._operation(deadline, writing=True) as channel:
             if type(frame) is not bytes or not ETHERNET_HEADER_BYTES <= len(frame) <= MAX_ETHERNET_FRAME_BYTES:
                 raise QemuFrameStreamError("QEMU Ethernet frame length or type is outside the reviewed bounds")
-            channel.settimeout(_remaining(deadline))
-            # socket.sendall applies this timeout to all writes, including partial sends.
-            channel.sendall(_LENGTH.pack(len(frame)) + frame)
+            record = _LENGTH.pack(len(frame)) + frame
+            if self._duplex:
+                self._write_duplex(channel, record, deadline)
+            else:
+                channel.settimeout(_remaining(deadline))
+                # sendall applies the timeout to the complete record.
+                channel.sendall(record)
             _remaining(deadline)
             self._require_channel()

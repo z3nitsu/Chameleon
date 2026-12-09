@@ -70,6 +70,17 @@ def open_enrolled_qemu_dns_environment(
     partial activation failure, those contexts retire their brokers. The
     controller coordinates enrollment across environments.
     """
+    with _open_enrolled_qemu_frame_ports(
+        environment, ports, namespace=namespace, budget=budget, operator_authorized=operator_authorized, duplex=False,
+    ) as admitted:
+        yield admitted
+
+
+@contextmanager
+def _open_enrolled_qemu_frame_ports(
+    environment: NetworkEnvironmentBindings, ports: tuple[QemuDnsPortCandidate, ...], *,
+    namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, duplex: bool,
+) -> Iterator[tuple[tuple[DnsEthernetSession, QemuStreamAttachment], ...]]:
     if (
         operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace or type(budget) is not Budget
         or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf
@@ -101,7 +112,7 @@ def open_enrolled_qemu_dns_environment(
         admitted = tuple(
             stack.enter_context(_open_verified_dns_session(
                 candidate.broker, policy=policy, enrollment=candidate.enrollment, attachment=receipt,
-                namespace=namespace, budget=budget,
+                namespace=namespace, budget=budget, duplex=duplex,
             ))
             for candidate, receipt in zip(ports, receipts, strict=True)
         )
