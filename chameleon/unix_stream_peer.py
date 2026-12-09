@@ -92,8 +92,8 @@ def inspect_unix_stream_pair(
     """Read only socket metadata for an explicitly enrolled pair.
 
     The operator holds the deployment lease, keeps the two descriptors stable,
-    and excludes competing module and namespace changes. The caller separately
-    verifies which QEMU process and backend slot own the peer descriptor.
+    and excludes competing mount, namespace, module and module-helper changes.
+    The caller separately verifies which QEMU process and slot own the peer.
     """
     if operator_authorized is not True or not _native_abi():
         raise UnixStreamPeerError("Unix stream peer inspection requires explicit authorization on Linux x86-64")

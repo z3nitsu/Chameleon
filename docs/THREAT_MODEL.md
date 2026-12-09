@@ -99,6 +99,8 @@ The QEMU stream admission check rejects unsupported full topologies before obser
 
 The Ethernet supervisor claims one jointly admitted batch before starting frame I/O. Per-port capture limits and a shared stage deadline bound processing and retained bytes. On a stream fault or exhausted capture limit the supervisor revokes the affected environment without retrying a write. A batch cancellation revokes the remaining environments. A partial capture retains completed exchanges in per-port order and records the retirement reason separately from stream cleanup errors. [Ethernet service supervisor](../chameleon/qemu_ethernet_service.py)
 
+Socket diagnostics require evidence that the kernel already exposes the transport in the pinned namespace. The handler check uses either the already-live module or a built-in configuration with autoload already unavailable. The bracket rechecks the same evidence under an operator lease that excludes competing module, mount, and helper changes. This avoids a probe causing host-side module activation. [Linux socket evidence](adr/0006-multi-network-simulation.md#dns-over-private-ethernet-streams)
+
 The HTTP relay uses the existing output-only console. The host pins the simulator writer at admission and requires the same run's stopped console before reading the export. Guest log and serial bounds limit retained bytes and work. The verifier checks row framing, digest and order against the exact prior startup prefix. The simulator supplies these server-side records. Their source and exact bytes support attribution within the enrolled deployment, while coverage remains partial. [HTTP collection](COLLECTION.md#paired-simulator-http-access-rows)
 
 ## Residual risks and release gates

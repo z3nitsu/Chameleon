@@ -77,6 +77,21 @@ class CommandLineTests(unittest.TestCase):
                           if item["capability"] == "peer-tcp"], [("application-server", 8443)])
         self.assertFalse(any(machine == "offline-control" or capability == "dns-udp" for machine, capability in scopes))
 
+    def test_socket_diagnostic_readiness_checks_the_pinned_namespace(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch("chameleon.host_link_identity.pin_network_namespace", return_value=contextlib.nullcontext(sentinel.pin)),
+            patch("chameleon.unix_diag_capability.hold_unix_diag_capability",
+                  return_value=contextlib.nullcontext(SimpleNamespace(source="built-in"))) as hold,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = main(["network", "check-unix-diag"])
+        self.assertEqual((code, stderr.getvalue()), (0, ""))
+        hold.assert_called_once_with(sentinel.pin)
+        self.assertEqual(json.loads(stdout.getvalue()),
+                         {"ok": True, "scope": "read-only-linux-prerequisites", "handler": "built-in"})
+
     def test_world_compile_reports_broken_profile_without_deployment(self) -> None:
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):

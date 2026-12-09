@@ -32,6 +32,8 @@ The validator checks a closed topology document with up to 32 segments, 128 mach
 
 Use `chameleon network check-adapter examples/enterprise-network.v1.json --adapter qemu-ethernet` to compare the declared topology with the selected data path. The command reports missing capabilities per machine and exits with status 1 when the adapter cannot implement the full plan. Simulated DNS requires UDP and TCP. The report is a configuration check. Host admission and containment are verified separately.
 
+Use `chameleon network check-unix-diag` on the Linux operator host to check the current namespace's socket diagnostic prerequisites. The command reads pinned kernel metadata and reports the available handler source. Exact reciprocal peer observation and the QEMU attachment checks run during admission. [Linux socket diagnostic checks](adr/0006-multi-network-simulation.md#dns-over-private-ethernet-streams)
+
 The simulator's ingress policy resolves a shared service using the enrolled source attachment and verifies its claimed IPv4 address. A DNS address reply selects the machine's local HTTP frontend when enrolled, or its DNS frontend when HTTP is disabled. The bounded worker sends only the reviewed DNS or HTTP fixture response on a supplied private channel. [Ingress and service dispatch](adr/0006-multi-network-simulation.md#ingress-and-service-dispatch)
 
 The Ethernet qualification worker answers ARP and unshaped UDP DNS for the enrolled frontend on a private QEMU-format stream. Native guest attachment and provider verification are a separate qualification step. [DNS over private Ethernet streams](adr/0006-multi-network-simulation.md#dns-over-private-ethernet-streams)

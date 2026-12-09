@@ -10,6 +10,7 @@ from chameleon.host_link_identity import HostLinkIdentityError, PinnedNetworkNam
 from chameleon.link_topology import NetworkNamespaceIdentity
 from chameleon.link_upper_state import LinkUpperStateError
 from chameleon.unix_diag_capability import UnixDiagCapabilityError, hold_unix_diag_capability
+from chameleon.unix_diag_proc import BuiltinSnapshot, TransportSnapshot, UnixDiagProcError, _FileSnapshot
 
 _MODULE = "/sys/module/unix_diag"
 _STATE = f"{_MODULE}/initstate"
@@ -100,9 +101,18 @@ class UnixDiagCapabilityTests(unittest.TestCase):
             _require_sysfs=self.fs.require_sysfs, _open_directory=self.fs._open_directory,
             _mount_id=self.fs._mount_id, _descend=self.fs._descend, get_native_id=lambda: 33,
         ))
+        self.transport = TransportSnapshot(2, (33, 406), 801)
+        self.observe_transport = self.enterContext(patch(
+            "chameleon.unix_diag_capability.observe_sock_diag_transport", return_value=self.transport,
+        ))
+        self.observe_builtin = self.enterContext(patch(
+            "chameleon.unix_diag_capability.observe_builtin_unix_diag",
+            side_effect=UnixDiagProcError("Built-in configuration unavailable"),
+        ))
 
     def test_bracket_retains_original_descriptors_and_checks_current_state(self):
         with hold_unix_diag_capability(self.namespace) as capability:
+            self.assertEqual(capability.source, "live-module")
             self.assertEqual({fd.name for fd in self.fs.handles.values()}, set(self.fs.nodes))
             original = set(self.fs.handles)
             capability.recheck()
@@ -110,6 +120,8 @@ class UnixDiagCapabilityTests(unittest.TestCase):
         self.assertEqual(self.fs.handles, {})
         self.assertEqual(self.namespace.recheck.call_count, 6)
         self.assertEqual(self.fs.require_sysfs.call_count, 3)
+        self.assertEqual(self.observe_transport.call_count, 3)
+        self.observe_builtin.assert_not_called()
         self.assertEqual([call.args[1] for call in self.fs.read.call_args_list], [6, 1] * 3)
         with self.assertRaisesRegex(UnixDiagCapabilityError, "closed"):
             capability.recheck()
@@ -184,4 +196,30 @@ class UnixDiagCapabilityTests(unittest.TestCase):
         with self.assertRaisesRegex(UnixDiagCapabilityError, "already loaded"):
             with hold_unix_diag_capability(self.namespace):
                 del self.fs.nodes[_MODULE]
+        self.assertEqual(self.fs.handles, {})
+        self.observe_builtin.assert_not_called()
+
+    def test_missing_module_can_use_separate_built_in_and_transport_evidence(self):
+        del self.fs.nodes[_MODULE]
+        self.observe_builtin.side_effect = None
+        self.observe_builtin.return_value = BuiltinSnapshot(
+            2, _FileSnapshot((33, 40), b"config"), _FileSnapshot((33, 41), b"cmdline"), None,
+        )
+        with hold_unix_diag_capability(self.namespace) as capability:
+            self.assertEqual(capability.source, "built-in")
+            capability.recheck()
+        self.assertEqual(self.observe_builtin.call_count, 3)
+        self.assertEqual(self.observe_transport.call_count, 3)
+        self.assertEqual(self.fs.handles, {})
+
+    def test_requires_transport_before_yield_and_detects_replacement(self):
+        self.observe_transport.side_effect = UnixDiagProcError("No SOCK_DIAG kernel socket")
+        with self.assertRaisesRegex(UnixDiagCapabilityError, "No SOCK_DIAG"):
+            with hold_unix_diag_capability(self.namespace):
+                self.fail("A module-only proof permitted observation")
+        self.observe_transport.side_effect = None
+        with self.assertRaisesRegex(UnixDiagCapabilityError, "transport changed"):
+            with hold_unix_diag_capability(self.namespace):
+                self.observe_transport.return_value = TransportSnapshot(2, (33, 406), 802)
+        self.observe_builtin.assert_not_called()
         self.assertEqual(self.fs.handles, {})

@@ -31,6 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     check_adapter = network_actions.add_parser("check-adapter", help="Check whether an adapter implements the topology")
     check_adapter.add_argument("config", type=Path, help="Path to a versioned JSON network environment")
     check_adapter.add_argument("--adapter", required=True, choices=("qemu-ethernet", "qemu-dns"))
+    network_actions.add_parser("check-unix-diag", help="Check Linux socket diagnostic prerequisites without opening a socket")
     verify_udp_probe = network_actions.add_parser("verify-udp-probe", help="Verify retained UDP probe captures offline")
     verify_udp_probe.add_argument("config", type=Path, help="Path to the probe's network environment JSON")
     verify_udp_probe.add_argument("--enrollment", required=True, type=Path, help="Independent adapter enrollment JSON")
@@ -154,7 +155,17 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 output = {"ok": True, "world_sha256": plan.sha256, "world": plan.settings()}
         elif args.command == "network":
-            if args.action == "verify-udp-probe":
+            if args.action == "check-unix-diag":
+                from .host_link_identity import pin_network_namespace
+                from .link_topology import LinkTopologyError
+                from .unix_diag_capability import hold_unix_diag_capability
+
+                try:
+                    with pin_network_namespace() as namespace, hold_unix_diag_capability(namespace) as capability:
+                        output = {"ok": True, "scope": "read-only-linux-prerequisites", "handler": capability.source}
+                except LinkTopologyError as exc:
+                    raise ConfigurationError(str(exc)) from exc
+            elif args.action == "verify-udp-probe":
                 from .udp_peer_probe_files import verify_udp_peer_probe_files
 
                 output = {"ok": True, **verify_udp_peer_probe_files(

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read-only availability check for the loaded Linux UNIX socket diagnostic module."""
+"""Read-only Linux socket diagnostic availability before any diagnostic request."""
 
 from __future__ import annotations
 
@@ -10,16 +10,24 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from threading import get_native_id
+from typing import Literal
 
 from .host_link_identity import PinnedNetworkNamespace, _descend, _identity, _open_directory
 from .link_topology import LinkTopologyError
 from .link_upper_state import _mount_id, _require_sysfs
+from .unix_diag_proc import (
+    BuiltinSnapshot, TransportSnapshot, UnixDiagProcError, observe_builtin_unix_diag, observe_sock_diag_transport,
+)
 
 _LIVE = b"live\n"
 
 
 class UnixDiagCapabilityError(LinkTopologyError):
-    """The loaded UNIX_DIAG handler could not be established and rechecked."""
+    """The diagnostic transport or permissible handler could not be established."""
+
+
+class _NoLoadedModule(UnixDiagCapabilityError):
+    """The module directory is absent from the verified sysfs mount."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,8 +56,16 @@ def _snapshot(stack: ExitStack, namespace: PinnedNetworkNamespace) -> _ModuleSna
         mount_id = _mount_id(fdinfo, root, root_identity[1])
         mount = root_identity[0], mount_id
 
+        try:
+            os.stat("module", dir_fd=root, follow_symlinks=False)
+        except FileNotFoundError as exc:
+            raise _NoLoadedModule("Could not verify the already loaded unix_diag module in sysfs") from exc
         modules = _open_directory(stack, "module", parent=root)
         modules_identity = _sysfs_entry_identity(fdinfo, modules, mount)
+        try:
+            os.stat("unix_diag", dir_fd=modules, follow_symlinks=False)
+        except FileNotFoundError as exc:
+            raise _NoLoadedModule("Could not verify the already loaded unix_diag module in sysfs") from exc
         module = _open_directory(stack, "unix_diag", parent=modules)
         module_identity = _sysfs_entry_identity(fdinfo, module, mount)
         state_info = os.stat("initstate", dir_fd=module, follow_symlinks=False)
@@ -79,34 +95,61 @@ def _snapshot(stack: ExitStack, namespace: PinnedNetworkNamespace) -> _ModuleSna
 
 
 class UnixDiagCapability:
-    """An active bracket retaining the original sysfs identities for rechecks."""
+    """An active bracket retaining the original transport and handler evidence."""
 
-    def __init__(self, namespace: PinnedNetworkNamespace, expected: _ModuleSnapshot) -> None:
+    def __init__(
+        self, namespace: PinnedNetworkNamespace, expected: _ModuleSnapshot | BuiltinSnapshot, transport: TransportSnapshot,
+    ) -> None:
         self._namespace = namespace
         self._expected = expected
+        self._transport = transport
         self._closed = False
 
+    @property
+    def source(self) -> Literal["live-module", "built-in"]:
+        return "live-module" if isinstance(self._expected, _ModuleSnapshot) else "built-in"
+
     def recheck(self) -> None:
-        """Require the pinned namespace and the same live module observation."""
+        """Repeat the same evidence checks without changing availability mode."""
         if self._closed:
             raise UnixDiagCapabilityError("The UNIX_DIAG availability bracket is closed")
-        with ExitStack() as stack:
-            if _snapshot(stack, self._namespace) != self._expected:
-                raise UnixDiagCapabilityError("The UNIX_DIAG module or its sysfs mount changed")
+        try:
+            if isinstance(self._expected, _ModuleSnapshot):
+                with ExitStack() as stack:
+                    if _snapshot(stack, self._namespace) != self._expected:
+                        raise UnixDiagCapabilityError("The UNIX_DIAG module or its sysfs mount changed")
+            elif observe_builtin_unix_diag(self._namespace) != self._expected:
+                raise UnixDiagCapabilityError("The built-in UNIX_DIAG or autoload evidence changed")
+            if observe_sock_diag_transport(self._namespace) != self._transport:
+                raise UnixDiagCapabilityError("The pinned SOCK_DIAG transport changed")
+        except UnixDiagProcError as exc:
+            raise UnixDiagCapabilityError(str(exc)) from exc
 
 
 @contextmanager
 def hold_unix_diag_capability(namespace: PinnedNetworkNamespace) -> Iterator[UnixDiagCapability]:
-    """Check the exact loaded module under the caller's out-of-band lease.
+    """Check existing socket diagnostics under the caller's out-of-band lease.
 
-    The trusted operator must exclude competing module and mount changes for
-    the entire bracket. Holding sysfs entries does not acquire a module
-    reference. This path only supports the sysfs live-module indication.
+    The trusted operator excludes competing module, mount and kernel helper
+    changes throughout the bracket. Holding sysfs entries does not acquire a
+    module reference. This bracket opens no diagnostic sockets.
     """
     if sys.platform != "linux" or type(namespace) is not PinnedNetworkNamespace:
         raise UnixDiagCapabilityError("UNIX_DIAG availability requires a pinned Linux network namespace")
     with ExitStack() as stack:
-        capability = UnixDiagCapability(namespace, _snapshot(stack, namespace))
+        expected: _ModuleSnapshot | BuiltinSnapshot
+        try:
+            expected = _snapshot(stack, namespace)
+        except _NoLoadedModule:
+            try:
+                expected = observe_builtin_unix_diag(namespace)
+            except UnixDiagProcError as exc:
+                raise UnixDiagCapabilityError(f"No already loaded unix_diag module. {exc}") from exc
+        try:
+            transport = observe_sock_diag_transport(namespace)
+        except UnixDiagProcError as exc:
+            raise UnixDiagCapabilityError(str(exc)) from exc
+        capability = UnixDiagCapability(namespace, expected, transport)
         try:
             yield capability
             capability.recheck()
