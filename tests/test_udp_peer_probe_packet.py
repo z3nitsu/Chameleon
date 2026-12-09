@@ -2,6 +2,7 @@
 """Verify UDP packet bytes and publication on disposable owned storage."""
 
 from dataclasses import replace
+import ctypes
 import errno
 from hashlib import sha256
 import json
@@ -11,7 +12,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from chameleon import udp_peer_probe_packet as packets
 from chameleon.config import decode_json_object
@@ -143,17 +144,59 @@ class UdpPeerProbePacketTests(unittest.TestCase):
     def publish(self, output):
         return output.publish(self.environment, sender=self.sender, receiver=self.receiver, result=self.result)
 
+    def test_completion_uses_fixed_no_replace_rename_and_preserves_errno(self):
+        def fail_rename(*_arguments):
+            ctypes.set_errno(errno.ENOSPC)
+            return -1
+
+        libc = Mock()
+        libc.renameat2.side_effect = fail_rename
+        with patch.object(packets.ctypes, "CDLL", return_value=libc) as load, self.assertRaises(OSError) as error:
+            packets._install_completion_marker(42)
+        load.assert_called_once_with(None, use_errno=True)
+        libc.renameat2.assert_called_once_with(42, b"complete.pending", 42, b"complete.json", 1)
+        self.assertEqual(error.exception.errno, errno.ENOSPC)
+
+    def test_completion_refuses_libc_without_atomic_rename(self):
+        with patch.object(packets.ctypes, "CDLL", return_value=object()), self.assertRaises(OSError) as error:
+            packets._install_completion_marker(42)
+        self.assertEqual(error.exception.errno, errno.ENOSYS)
+
     @unittest.skipUnless(sys.platform == "linux", "requires Linux anchored directory operations")
     def test_native_publication_round_trips_and_refuses_overwrite(self):
         with packets.open_udp_probe_packet_output(self.root, owner_uid=os.geteuid(), run_id=_RUN) as output:
             report = self.publish(output)
             with self.assertRaisesRegex(EvidenceError, "already attempted"):
                 self.publish(output)
-        self.assertEqual(packets.verify_udp_probe_packet(self.root / _RUN), report)
+        directory = self.root / _RUN
+        self.assertFalse((directory / "complete.pending").exists())
+        self.assertEqual((directory / "complete.json").stat().st_nlink, 1)
+        self.assertEqual(packets.verify_udp_probe_packet(directory), report)
         with self.assertRaises(FileExistsError), packets.open_udp_probe_packet_output(
             self.root, owner_uid=os.geteuid(), run_id=_RUN,
         ):
             self.fail("The prior packet must remain immutable")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux atomic no-replace rename")
+    def test_marker_collision_preserves_earlier_bytes_and_leaves_pending_packet(self):
+        install = packets._install_completion_marker
+        directory = self.root / _RUN
+        earlier_marker = directory / "complete.json"
+        earlier_bytes = b"earlier completion marker\n"
+
+        def collide(directory_fd):
+            with earlier_marker.open("xb") as stream:
+                stream.write(earlier_bytes)
+            install(directory_fd)
+
+        with packets.open_udp_probe_packet_output(self.root, owner_uid=os.geteuid(), run_id=_RUN) as output:
+            with patch.object(packets, "_install_completion_marker", side_effect=collide), self.assertRaises(FileExistsError):
+                self.publish(output)
+        self.assertEqual(earlier_marker.read_bytes(), earlier_bytes)
+        self.assertEqual((directory / "complete.pending").stat().st_nlink, 1)
+        self.assertEqual((directory / "sender.raw").read_bytes(), self.result.sender_console)
+        with self.assertRaisesRegex(EvidenceError, "unexpected entries"):
+            packets.verify_udp_probe_packet(directory)
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux anchored directory operations")
     def test_disk_failure_leaves_visible_partial_packet_without_reuse(self):

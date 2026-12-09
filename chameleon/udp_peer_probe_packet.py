@@ -5,7 +5,9 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+import ctypes
 from dataclasses import asdict, replace
+import errno
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
 _SCOPE = "retained-native-udp-peer-probe"
 _COMPLETE = "complete.json"
 _PENDING = "complete.pending"
+_RENAME_NOREPLACE = 1  # Linux UAPI, include/uapi/linux/fs.h
 _MAX_COMPLETE_BYTES = 4096
 _ROLES = ("sender", "receiver")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -299,6 +302,18 @@ def _write_new(directory_fd: int, file_flags: int, name: str, raw: bytes, uid: i
         os.close(descriptor)
 
 
+def _install_completion_marker(directory_fd: int) -> None:
+    try:
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+    except (AttributeError, OSError) as exc:
+        raise OSError(errno.ENOSYS, "Atomic no-replace UDP packet completion is unavailable") from exc
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    if rename(directory_fd, _PENDING.encode("ascii"), directory_fd, _COMPLETE.encode("ascii"), _RENAME_NOREPLACE):
+        raise OSError(ctypes.get_errno() or errno.EIO, "Could not atomically install the UDP packet completion marker")
+
+
 class _UdpProbePacketOutput:
     def __init__(self, chain: list[boot._Directory], uid: int, run_id: str, flags: tuple[int, int]) -> None:
         self._chain, self._uid, self._run_id, self._flags = chain, uid, run_id, flags
@@ -342,13 +357,7 @@ class _UdpProbePacketOutput:
         for name, expected in {**written, _PENDING: marker}.items():
             if boot._state(boot._entry_stat(name, directory), exact=True) != boot._state(expected, exact=True):
                 raise EvidenceError("The UDP packet changed before installing its completion marker")
-        os.link(_PENDING, _COMPLETE, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
-        for name in (_PENDING, _COMPLETE):
-            linked = boot._entry_stat(name, directory)
-            if (boot._identity(linked) != boot._identity(marker) or linked.st_nlink != 2
-                    or linked.st_mtime_ns != marker.st_mtime_ns or linked.st_size != len(manifest)):
-                raise EvidenceError("The linked UDP completion marker differs from the fsynced file")
-        os.unlink(_PENDING, dir_fd=directory)
+        _install_completion_marker(directory)
         os.fsync(directory)
         self._recheck()
         final = boot._entry_stat(_COMPLETE, directory)
@@ -365,8 +374,8 @@ class _UdpProbePacketOutput:
 def open_udp_probe_packet_output(root: Path, *, owner_uid: int, run_id: str) -> Iterator[_UdpProbePacketOutput]:
     """Reserve a fresh Linux output directory without overwriting prior packets.
 
-    Use private operator-owned local storage with directory fsync and hard
-    links. The operator excludes other writers to the reserved directory.
+    Use private operator-owned local storage with directory fsync and atomic
+    no-replace rename. The operator excludes other writers to the reserved directory.
     """
     experiment_id(run_id)
     if not isinstance(root, Path) or not boot._canonical_path(root.as_posix()) or not boot._valid_uid(owner_uid):
