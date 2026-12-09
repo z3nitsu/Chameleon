@@ -149,6 +149,24 @@ class EventPage:
 
 
 @dataclass(frozen=True, slots=True)
+class EventWindow:
+    experiment_id: str
+    anchor_event_id: str
+    events: tuple[Event, ...]
+    start_index: int
+    matching_count: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "experiment_id": self.experiment_id,
+            "anchor_event_id": self.anchor_event_id,
+            "events": [event.to_dict() for event in self.events],
+            "start_index": self.start_index,
+            "matching_count": self.matching_count,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class RawInspection:
     experiment_id: str
     event_id: str
@@ -386,6 +404,28 @@ class ResearchAPI:
             ),
             collectors=manifest.run.collectors,
         )
+
+    def event_window(
+        self, run_id: str, anchor_event_id: str, *, limit: int = MAX_EVENT_PAGE, source: str = "primary",
+    ) -> EventWindow:
+        """Return stored context for the anchor's exact collector and clock."""
+        run_id = _run_id(run_id)
+        anchor_event_id = _evidence_id(anchor_event_id, "anchor event ID")
+        _bounded_integer(limit, 1, MAX_EVENT_PAGE, "Event window limit")
+        root = self._source(source)
+        events = _verified_events(root.open(run_id))
+        root.check()
+        anchor = next((event for event in events if event.event_id == anchor_event_id), None)
+        if anchor is None:
+            raise ResearchAPIError(ResearchProblem.NOT_FOUND, "Anchor event was not found in this experiment.")
+        matched = [event for event in events if (
+            event.collector == anchor.collector
+            and event.observed_at.basis is anchor.observed_at.basis
+            and event.observed_at.clock_domain == anchor.observed_at.clock_domain
+        )]
+        index = next(index for index, event in enumerate(matched) if event.event_id == anchor_event_id)
+        start = min(max(0, index - limit // 2), max(0, len(matched) - limit))
+        return EventWindow(run_id, anchor_event_id, tuple(matched[start:start + limit]), start, len(matched))
 
     def inspect(self, run_id: str, event_id: str, *, source: str = "primary") -> RawInspection:
         """Return the original bytes selected by a verified event's recorded span."""

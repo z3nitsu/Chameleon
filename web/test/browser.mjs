@@ -32,6 +32,8 @@ for identifier, world_name, phase in (('a' * 32, 'blackout', 'execute'), ('b' * 
     world = load_world(Path('examples') / (world_name + '.v1.json'))
     fields = metadata()
     fields.update(experiment_id=identifier, world=world.settings(), world_sha256=world.sha256)
+    timeline_collector = {'id': 'timeline-source', 'version': '1'}
+    fields['collectors'].append(timeline_collector)
     writer = EvidenceWriter(root, fields)
     writer.add_artifact('source-log', 'test-source', io.BytesIO(b'start\\n<>\\xff\\x00xx\\r\\nfinish\\n'))
     event = observed()
@@ -64,6 +66,28 @@ for identifier, world_name, phase in (('a' * 32, 'blackout', 'execute'), ('b' * 
             offset += len(line)
         scopes.extend({**coverage('partial', kind), 'artifact_id': 'scoped-log'}
                       for kind in ('process-start', 'file-create', 'http-request', 'http-response'))
+    role = 'baseline' if world_name == 'blackout' else 'candidate'
+    first_tick = 9007199254740994 if role == 'baseline' else 9007199254741994
+    timeline = []
+    for index in range(110):
+        name, kind, payload = f'timeline-padding-{index:03}', 'lifecycle', {'phase': 'timeline-padding'}
+        clock = {'basis': 'monotonic', 'clock_domain': 'late-test-clock', 'timestamp': first_tick + index}
+        if index == 67:
+            name, kind = 'timeline-unrelated-resource', 'resource-sample'
+            payload = {'scope': 'guest', 'memory_bytes': 9223372036854775807}
+            clock = {'basis': 'monotonic', 'clock_domain': 'test-resource', 'timestamp': 9007199254741000}
+        elif index == 75:
+            name, payload = f'late-{role}-anchor', {'phase': 'finding-focus'}
+        elif index == 85 and role == 'baseline':
+            name, payload = 'late-baseline-only-anchor', {'phase': 'single-finding-focus'}
+        line = f'{name} original timeline bytes\\n'.encode('ascii')
+        timeline.append(({**observed(), 'experiment_id': identifier, 'collector': timeline_collector, 'source_sequence': 1 + index,
+                          'event_id': name, 'event_type': kind, 'payload': payload, 'observed_at': clock}, line))
+    writer.add_artifact('timeline-anchor-log', timeline_collector['id'], io.BytesIO(b''.join(line for _, line in timeline)))
+    offset = 0
+    for stored, line in timeline:
+        writer.add_event({**stored, 'raw_ref': {'artifact_id': 'timeline-anchor-log', 'offset': offset, 'length': len(line)}})
+        offset += len(line)
     seal(writer, scopes)
 
 builder = FixtureProfileReportTests()
@@ -181,6 +205,103 @@ try {
   await inspector.getByText('source-log', { exact: true }).waitFor();
 
   await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+  const timeline = comparison.getByRole('region', { name: 'Run timelines' });
+  const exactTimeline = timeline.getByRole('table', { name: 'Exact timeline observations' });
+  const findings = comparison.getByRole('list', { name: 'Reported findings' });
+  const focusTimeline = comparison.getByRole('button', { name: 'View finding timeline', exact: true });
+  const runStart = timeline.getByRole('button', { name: 'Show run start', exact: true });
+  const lateAnchors = [
+    { runId: 'a'.repeat(32), eventId: 'late-baseline-anchor', role: 'Baseline', timestamp: '9007199254741069' },
+    { runId: 'b'.repeat(32), eventId: 'late-candidate-anchor', role: 'Candidate', timestamp: '9007199254742069' },
+  ];
+  const matchesEventWindow = ({ runId, eventId }, url) => url.origin === session.origin &&
+    url.pathname.endsWith(`/runs/${runId}/event-window`) &&
+    url.searchParams.get('anchor_event_id') === eventId && url.searchParams.get('limit') === '64';
+  const eventWindow = anchor => page.waitForResponse(response => matchesEventWindow(anchor, new URL(response.url())));
+  const anchorRow = ({ eventId }) => exactTimeline.getByRole('row').filter({
+    has: page.getByRole('button', { name: eventId, exact: true }),
+  });
+  await exactTimeline.getByRole('button', { name: 'first-event', exact: true }).first().waitFor();
+  for (const anchor of lateAnchors) assert.equal(await anchorRow(anchor).count(), 0);
+
+  await findings.getByRole('button').filter({ hasText: '"phase":"finding-focus"' }).click();
+  const windowsPending = lateAnchors.map(eventWindow);
+  await focusTimeline.click();
+  const responses = await Promise.all(windowsPending);
+  for (const [index, anchor] of lateAnchors.entries()) {
+    assert.equal(responses[index].status(), 200);
+    const wire = await responses[index].text();
+    assert.match(wire, new RegExp(`"timestamp"\\s*:\\s*"?${anchor.timestamp}"?[,}]`));
+    const window = JSON.parse(wire);
+    assert.equal(window.experiment_id, anchor.runId);
+    assert.equal(window.anchor_event_id, anchor.eventId);
+    assert.equal(window.events.length, 64);
+    const position = window.events.findIndex(event => event.event_id === anchor.eventId);
+    assert.ok(position > 0 && position < window.events.length - 1);
+    assert.ok(window.start_index + position >= 64);
+    const anchorEvent = window.events[position];
+    assert.ok(window.events.every(event => event.collector.id === anchorEvent.collector.id &&
+      event.collector.version === anchorEvent.collector.version && event.observed_at.basis === anchorEvent.observed_at.basis &&
+      event.observed_at.clock_domain === anchorEvent.observed_at.clock_domain));
+    assert.equal(window.events.some(event => event.event_id === 'timeline-unrelated-resource'), false);
+    const row = anchorRow(anchor);
+    await row.getByText(anchor.role, { exact: true }).waitFor();
+    await row.getByText('Anchor', { exact: true }).waitFor();
+    await row.getByText('0 ns', { exact: true }).waitFor();
+    await row.getByText(`${anchor.timestamp} ns`, { exact: true }).waitFor();
+    for (const [eventId, expected] of [['timeline-padding-074', '−1 ns'], ['timeline-padding-076', '1 ns']]) {
+      const neighbor = anchorRow({ eventId }).filter({ has: page.getByText(anchor.role, { exact: true }) });
+      await neighbor.getByText(expected, { exact: true }).waitFor();
+    }
+  }
+  await timeline.getByText('Relative source offsets', { exact: true }).waitFor();
+  for (const anchor of lateAnchors) {
+    const rawPending = page.waitForResponse(response =>
+      new URL(response.url()).pathname.endsWith(`/runs/${anchor.runId}/events/${anchor.eventId}/raw`));
+    await anchorRow(anchor).getByRole('button', { name: anchor.eventId, exact: true }).click();
+    const rawResponse = await rawPending;
+    assert.equal(rawResponse.status(), 200);
+    const raw = await rawResponse.json();
+    assert.equal(raw.raw_ref.artifact_id, 'timeline-anchor-log');
+    assert.equal(Buffer.from(raw.data, 'base64').toString('ascii'), `${anchor.eventId} original timeline bytes\n`);
+    await inspector.locator('pre.run-preview').filter({ hasText: `${anchor.eventId} original timeline bytes` }).waitFor();
+    await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+  }
+  await runStart.click();
+  await exactTimeline.getByRole('button', { name: 'first-event', exact: true }).first().waitFor();
+  for (const anchor of lateAnchors) assert.equal(await anchorRow(anchor).count(), 0);
+
+  const oneSide = { runId: lateAnchors[0].runId, eventId: 'late-baseline-only-anchor' };
+  await findings.getByRole('button').filter({ hasText: '"phase":"single-finding-focus"' }).click();
+  const oneWindow = eventWindow(oneSide);
+  await focusTimeline.click();
+  assert.equal((await oneWindow).status(), 200);
+  await anchorRow(oneSide).getByText('Anchor', { exact: true }).waitFor();
+  await anchorRow(oneSide).getByText('0 ns', { exact: true }).waitFor();
+  await timeline.getByText('Anchor unavailable', { exact: true }).waitFor();
+  assert.equal(await timeline.getByText('Relative source offsets', { exact: true }).count(), 0);
+  await runStart.click();
+  await exactTimeline.getByRole('button', { name: 'first-event', exact: true }).first().waitFor();
+
+  const candidateAnchor = lateAnchors[1];
+  await page.route(url => matchesEventWindow(candidateAnchor, url), async route => {
+    const original = await route.fetch();
+    const wire = await original.text();
+    const altered = wire.replaceAll(/("clock_domain"\s*:\s*)"late-test-clock"/g, '$1"wrong-src-clock"');
+    assert.notEqual(altered, wire);
+    await route.fulfill({ response: original, body: altered });
+  }, { times: 1 });
+  await findings.getByRole('button').filter({ hasText: '"phase":"finding-focus"' }).click();
+  await focusTimeline.click();
+  await timeline.getByRole('alert').filter({ hasText: 'The event window does not match the selected anchor or source.' }).waitFor();
+  assert.equal(await anchorRow(candidateAnchor).count(), 0);
+  const retriedWindow = eventWindow(candidateAnchor);
+  await timeline.getByRole('button', { name: 'Retry candidate timeline', exact: true }).click();
+  assert.equal((await retriedWindow).status(), 200);
+  await anchorRow(candidateAnchor).getByText('0 ns', { exact: true }).waitFor();
+  await runStart.click();
+  await exactTimeline.getByRole('button', { name: 'first-event', exact: true }).first().waitFor();
+
   await comparison.getByLabel('Comparison mode', { exact: true }).selectOption('fixture-profiles');
   await baseline.getByRole('checkbox', { name: /cccccccc/ }).check();
   await candidate.getByRole('checkbox', { name: /dddddddd/ }).check();
@@ -227,7 +348,7 @@ try {
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
   assert.deepEqual(errors, []);
-  console.log('Browser checks passed for authentication, scoped evidence and process lineage, comparison across evidence roots, replay preparation, and world export.');
+  console.log('Browser checks passed for authentication, scoped evidence and process lineage, finding timelines, comparison across evidence roots, replay preparation, and world export.');
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

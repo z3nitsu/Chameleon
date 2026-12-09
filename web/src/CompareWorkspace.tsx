@@ -4,7 +4,7 @@ import type { FormEvent, ReactNode } from "react";
 import type { ComparisonReport, EvidenceSource, FixtureProfileReport, ResearchClient, RunSummary } from "./api";
 import "./compare-workspace.css";
 import { FixtureProfileResults } from "./FixtureProfileResults";
-import { RunTimelines } from "./RunTimelines";
+import { RunTimelines, type TimelineFocus } from "./RunTimelines";
 
 interface CompareWorkspaceProps {
   client: ResearchClient;
@@ -393,6 +393,16 @@ function RecordedTiming({ report }: { report: ComparisonReport }) {
   );
 }
 
+function findingTimeline(finding: Finding): TimelineFocus | null {
+  const baseline = finding.baseline.runs.find((run) => run.references.length > 0)?.references[0];
+  const candidate = finding.candidate.runs.find((run) => run.references.length > 0)?.references[0];
+  const source = { collector_id: finding.collector_id, event_type: finding.event_type };
+  return baseline || candidate ? {
+    baseline: baseline && { ...baseline, ...source },
+    candidate: candidate && { ...candidate, ...source },
+  } : null;
+}
+
 function ComparisonResults({ client, report, onEvidence }: {
   client: ResearchClient;
   report: ComparisonReport;
@@ -401,10 +411,13 @@ function ComparisonResults({ client, report, onEvidence }: {
   const [classification, setClassification] = useState("all");
   const [findingIndex, setFindingIndex] = useState<number | null>(null);
   const [scopeIndex, setScopeIndex] = useState(0);
+  const [timelineFocus, setTimelineFocus] = useState<TimelineFocus | null>(null);
+  const timelineSection = useRef<HTMLElement>(null);
   const filtered = report.findings.map((finding, index) => ({ finding, index })).filter(
     ({ finding }) => classification === "all" || finding.classification === classification
   );
   const active = filtered.find(({ index }) => index === findingIndex) ?? filtered[0];
+  const focusForFinding = active ? findingTimeline(active.finding) : null;
   const scope = report.scopes[scopeIndex];
   const matched = scope?.matched_controller_window_us;
   const resourceValue = (value: number | string) =>
@@ -416,6 +429,12 @@ function ComparisonResults({ client, report, onEvidence }: {
       (item) => item.collector_id === finding.collector_id && item.event_type === finding.event_type
     );
     if (matchedScope !== -1) setScopeIndex(matchedScope);
+  }
+
+  function showTimeline(focus: TimelineFocus | null) {
+    setTimelineFocus(focus);
+    timelineSection.current?.focus({ preventScroll: true });
+    timelineSection.current?.scrollIntoView({ block: "start" });
   }
 
   return (
@@ -457,7 +476,13 @@ function ComparisonResults({ client, report, onEvidence }: {
               ))}
             </ul>
             <div className="inspector compare-finding-detail">
-              <h4>{findingText(active.finding.classification)}</h4>
+              <div className="section-head">
+                <h4>{findingText(active.finding.classification)}</h4>
+                {focusForFinding && <button type="button" className="button" aria-controls="comparison-run-timelines"
+                  onClick={() => showTimeline(focusForFinding)}>
+                  View finding timeline
+                </button>}
+              </div>
               <pre className="mono compare-normalized">{JSON.stringify(active.finding.normalized, null, 2)}</pre>
               <div className="compare-two-columns">
                 {ROLES.map((role) => <CohortFinding key={role} role={role} cohort={active.finding[role]} onEvidence={onEvidence} />)}
@@ -500,7 +525,8 @@ function ComparisonResults({ client, report, onEvidence }: {
           </>
         ) : <p className="empty">No retained coverage scopes.</p>}
       </section>
-      <RunTimelines client={client} report={report} onEvidence={onEvidence} />
+      <RunTimelines client={client} report={report} onEvidence={onEvidence} focus={timelineFocus}
+        sectionRef={timelineSection} onClearFocus={() => showTimeline(null)} />
       <RecordedTiming report={report} />
       {(report.resource_measurements.length > 0 || report.omitted_resource_measurements > 0) &&
         <section className="panel">

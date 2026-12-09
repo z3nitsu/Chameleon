@@ -20,7 +20,7 @@ from time import monotonic
 
 from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import canonical_json
-from .research_api import MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
+from .research_api import MAX_EVENT_PAGE, MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
 from .worlds import validate_world
 
 
@@ -38,6 +38,7 @@ _FIELD_VALUE = re.compile(rb"[\x09\x20-\x7e]*")
 _LENGTH = re.compile(rb"(?:0|[1-9][0-9]{0,8})")
 _CURSOR = re.compile(r"(?:0|[1-9][0-9]{0,4})")
 _EVENTS = re.compile(rb"/api/v1/runs/([^/]+)/events")
+_EVENT_WINDOW = re.compile(rb"/api/v1/runs/([^/]+)/event-window")
 _RAW = re.compile(rb"/api/v1/runs/([^/]+)/events/([^/]+)/raw")
 _RECEIPT_RAW = re.compile(rb"/api/v1/runs/([^/]+)/fixture-receipts/([^/]+)/raw")
 _WORKSPACE_FILES = {
@@ -306,13 +307,22 @@ class _ResearchHandler(BaseRequestHandler):
                                  limit=_integer(values, "limit", MAX_RUN_PAGE), source=values.get("source", "primary")).to_dict()
 
         events = _EVENTS.fullmatch(path)
+        window = _EVENT_WINDOW.fullmatch(path)
         raw = _RAW.fullmatch(path)
         receipt = _RECEIPT_RAW.fullmatch(path)
-        if events is None and raw is None and receipt is None:
+        if events is None and window is None and raw is None and receipt is None:
             raise _HTTPProblem(HTTPStatus.NOT_FOUND, "not_found", "Research resource was not found.")
         _method(method, b"GET")
         if length or prefix:
             raise _invalid("GET requests do not carry a body.")
+        if window is not None:
+            values = _query(query, ("anchor_event_id", "limit", "source"))
+            if "anchor_event_id" not in values:
+                raise _invalid("An anchor event ID is required.")
+            return api.event_window(
+                window[1].decode("ascii"), values["anchor_event_id"],
+                limit=_integer(values, "limit", MAX_EVENT_PAGE), source=values.get("source", "primary"),
+            ).to_dict()
         if raw is not None:
             values = _query(query, ("source",))
             run_id, event_id = (part.decode("ascii") for part in raw.groups())

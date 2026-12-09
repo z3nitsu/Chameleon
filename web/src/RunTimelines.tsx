@@ -1,18 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useMemo, useState } from "react";
-import type { ComparisonReport, EventPage, ObservationTime, ResearchClient, ResearchEvent } from "./api";
+import type { Ref } from "react";
+import type { ComparisonReport, EventPage, EventReference, EventWindow, ObservationTime, ResearchClient, ResearchEvent } from "./api";
 import "./run-timelines.css";
 
 interface RunTimelinesProps {
   client: ResearchClient;
   report: ComparisonReport;
   onEvidence: (runId: string, eventId: string) => void;
+  focus: TimelineFocus | null;
+  onClearFocus: () => void;
+  sectionRef: Ref<HTMLElement>;
 }
 
 type Role = "baseline" | "candidate";
-type Result =
-  | { client: ResearchClient; runId: string; attempt: number; status: "ready"; page: EventPage }
-  | { client: ResearchClient; runId: string; attempt: number; status: "error"; message: string };
+interface TimelineAnchor extends EventReference {
+  collector_id: string;
+  event_type: string;
+}
+export type TimelineFocus = Partial<Record<Role, TimelineAnchor>>;
+
+type Result = { client: ResearchClient; runId: string; reference?: TimelineAnchor; attempt: number } & (
+  | { status: "ready"; page: EventPage | EventWindow }
+  | { status: "error"; message: string }
+);
 
 interface SourceGroup {
   collector: ResearchEvent["collector"];
@@ -24,6 +35,7 @@ interface SourceGroup {
 interface TimelineRow {
   event: ResearchEvent;
   offset: bigint | null;
+  anchor: boolean;
 }
 
 interface TimelineScale {
@@ -39,17 +51,30 @@ const BUCKETS = 12;
 const MAX_MONOTONIC = 2n ** 63n - 1n;
 const UTC = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(?:Z|\+00:00)$/;
 
-function useFirstPage(client: ResearchClient, runId: string | undefined) {
+function useTimelinePage(client: ResearchClient, runId: string | undefined, reference: TimelineAnchor | undefined) {
   const [result, setResult] = useState<Result | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const anchorId = reference?.event_id;
   useEffect(() => {
     if (!runId) return;
     const controller = new AbortController();
-    const identity = { client, runId, attempt };
-    client.events(runId, { limit: PAGE_LIMIT }, controller.signal).then((page) => {
+    const identity = { client, runId, reference, attempt };
+    const request = anchorId === undefined
+      ? client.events(runId, { limit: PAGE_LIMIT }, controller.signal)
+      : client.eventWindow(runId, anchorId, PAGE_LIMIT, controller.signal);
+    request.then((page) => {
       if (page.experiment_id !== runId || page.events.length > PAGE_LIMIT ||
           page.events.some((event) => event.experiment_id !== runId)) {
         throw new Error("The event page does not match the selected run or page limit.");
+      }
+      if (anchorId !== undefined) {
+        const anchor = page.events.find((event) => event.event_id === anchorId);
+        if (!("anchor_event_id" in page) || page.anchor_event_id !== anchorId || !anchor || !reference ||
+            !Number.isSafeInteger(page.start_index) || page.start_index < 0 ||
+            !Number.isSafeInteger(page.matching_count) || page.start_index + page.events.length > page.matching_count ||
+            page.events.some((event) => sourceKey(event) !== sourceKey(anchor)) || !matchesReference(anchor, reference)) {
+          throw new Error("The event window does not match the selected anchor or source.");
+        }
       }
       if (!controller.signal.aborted) setResult({ ...identity, status: "ready", page });
     }).catch((error: unknown) => {
@@ -59,8 +84,9 @@ function useFirstPage(client: ResearchClient, runId: string | undefined) {
       });
     });
     return () => controller.abort();
-  }, [client, runId, attempt]);
-  const current = result?.client === client && result.runId === runId && result.attempt === attempt ? result : null;
+  }, [client, runId, anchorId, reference, attempt]);
+  const current = result?.client === client && result.runId === runId && result.reference === reference &&
+    result.attempt === attempt ? result : null;
   return {
     page: current?.status === "ready" ? current.page : null,
     error: current?.status === "error" ? current.message : null,
@@ -69,12 +95,26 @@ function useFirstPage(client: ResearchClient, runId: string | undefined) {
   };
 }
 
-function groupSources(page: EventPage) {
+function matchesReference(event: ResearchEvent, reference: TimelineAnchor): boolean {
+  const original = reference.raw_ref;
+  const clock = reference.observed_at;
+  return event.collector.id === reference.collector_id && event.event_type === reference.event_type &&
+    event.raw_ref.artifact_id === original.artifact_id && event.raw_ref.offset === original.offset &&
+    event.raw_ref.length === original.length && event.observed_at.basis === clock.basis &&
+    event.observed_at.clock_domain === clock.clock_domain && event.observed_at.timestamp === clock.timestamp;
+}
+
+function sourceKey(event: ResearchEvent): string {
+  const { id, version } = event.collector;
+  const { basis, clock_domain } = event.observed_at;
+  return JSON.stringify([id, version, basis, clock_domain]);
+}
+
+function groupSources(page: EventPage | EventWindow) {
   const groups = new Map<string, SourceGroup>();
   for (const event of page.events) {
-    const { id, version } = event.collector;
     const { basis, clock_domain: domain } = event.observed_at;
-    const key = JSON.stringify([id, version, basis, domain]);
+    const key = sourceKey(event);
     let group = groups.get(key);
     if (!group) {
       group = { collector: event.collector, basis, domain, events: [] };
@@ -107,13 +147,25 @@ function exactNanoseconds(clock: ObservationTime): bigint | null {
   return BigInt(milliseconds) * 1_000_000n + BigInt(fraction.padEnd(6, "0")) * 1_000n;
 }
 
-function relativeRows(events: ResearchEvent[]) {
+function relativeRows(events: ResearchEvent[], anchorId?: string) {
   const times = events.map((event) => exactNanoseconds(event.observed_at));
-  const anchor = times.find((value) => value !== null) ?? null;
+  const anchorTime = (anchorId === undefined ? times.find((value) => value !== null)
+    : times[events.findIndex((event) => event.event_id === anchorId)]) ?? null;
   return events.map((event, index): TimelineRow => ({
     event,
-    offset: anchor === null || times[index] === null ? null : times[index] - anchor,
+    offset: anchorTime === null || times[index] === null ? null : times[index] - anchorTime,
+    anchor: event.event_id === anchorId,
   }));
+}
+
+function orderedOffsets(rows: TimelineRow[]): boolean {
+  let previous: bigint | null = null;
+  for (const { offset } of rows) {
+    if (offset === null) continue;
+    if (previous !== null && offset < previous) return false;
+    previous = offset;
+  }
+  return true;
 }
 
 function offsetLabel(value: bigint) {
@@ -175,10 +227,11 @@ function TimelineTable({ rows, scale, activeBucket, onEvidence }: {
         <tbody>
           {ROLES.flatMap((role) => rows[role].filter(({ offset }) =>
             activeBucket === null || (scale !== null && offset !== null && bucketIndex(offset, scale) === activeBucket)
-          ).map(({ event, offset }) => (
-            <tr key={`${role}-${event.event_id}`}>
+          ).map(({ event, offset, anchor }) => (
+            <tr key={`${role}-${event.event_id}`} className={anchor ? "run-timelines-anchor" : undefined}>
               <td>{ROLE_NAMES[role]}</td>
-              <td>{event.event_type.replaceAll("-", " ")} <span className="mono subtle">#{event.source_sequence}</span></td>
+              <td>{event.event_type.replaceAll("-", " ")} <span className="mono subtle">#{event.source_sequence}</span>
+                {anchor && <span className="run-timelines-anchor-label">Anchor</span>}</td>
               <td className="mono">{sourceTime(event.observed_at)}</td>
               <td className="mono">{offset === null ? "Unavailable" : offsetLabel(offset)}</td>
               <td>
@@ -196,16 +249,19 @@ function TimelineTable({ rows, scale, activeBucket, onEvidence }: {
   );
 }
 
-function RelativeChart({ rows, scale, activeBucket, onBucket }: {
+function RelativeChart({ rows, scale, activeBucket, onBucket, focused }: {
   rows: Record<Role, TimelineRow[]>;
   scale: TimelineScale;
   activeBucket: number | null;
   onBucket: (bucket: number | null) => void;
+  focused: boolean;
 }) {
   return (
     <figure className="run-timelines-chart">
       <figcaption>Relative source offsets</figcaption>
-      <p className="subtle">Each lane uses its first usable timestamp in stored order as zero. Equal offsets do not establish simultaneity or causation.</p>
+      <p className="subtle">{focused
+        ? "Each lane uses its selected anchor’s recorded timestamp as zero. The offsets describe timing within each run."
+        : "Each lane uses its first usable timestamp in stored order as zero. Equal offsets do not establish simultaneity or causation."}</p>
       <div className="run-timelines-lanes">
         <div className="run-timelines-axis subtle">
           <span>{offsetLabel(scale.min)}</span>{scale.max !== scale.min && <span>{offsetLabel(scale.max)}</span>}
@@ -245,16 +301,16 @@ function RelativeChart({ rows, scale, activeBucket, onBucket }: {
   );
 }
 
-export function RunTimelines({ client, report, onEvidence }: RunTimelinesProps) {
+export function RunTimelines({ client, report, onEvidence, focus, onClearFocus, sectionRef }: RunTimelinesProps) {
   const [chosenRuns, setChosenRuns] = useState<Partial<Record<Role, string>>>({});
   const [chosenSource, setChosenSource] = useState("");
   const [activeBucket, setActiveBucket] = useState<number | null>(null);
-  const runId = (role: Role) => report[role].runs.find((run) => run.experiment_id === chosenRuns[role])?.experiment_id
-    ?? report[role].runs[0]?.experiment_id;
-  const baselineId = runId("baseline");
-  const candidateId = runId("candidate");
-  const baseline = useFirstPage(client, baselineId);
-  const candidate = useFirstPage(client, candidateId);
+  useEffect(() => setActiveBucket(null), [focus]);
+  const runId = (role: Role) => focus ? focus[role]?.experiment_id : (
+    report[role].runs.find((run) => run.experiment_id === chosenRuns[role])?.experiment_id ?? report[role].runs[0]?.experiment_id
+  );
+  const baseline = useTimelinePage(client, runId("baseline"), focus?.baseline);
+  const candidate = useTimelinePage(client, runId("candidate"), focus?.candidate);
   const pages = { baseline, candidate };
   const sources = useMemo(() => {
     if (!baseline.page || !candidate.page) return [];
@@ -265,25 +321,42 @@ export function RunTimelines({ client, report, onEvidence }: RunTimelinesProps) 
       return other ? [{ key, baseline: source, candidate: other }] : [];
     });
   }, [baseline.page, candidate.page]);
-  const current = sources.find((item) => item.key === chosenSource) ?? sources[0];
-  const rows = current && {
+  const current = (focus ? undefined : sources.find((item) => item.key === chosenSource)) ?? sources[0];
+  const rows = focus ? {
+    baseline: relativeRows(baseline.page?.events ?? [], focus.baseline?.event_id),
+    candidate: relativeRows(candidate.page?.events ?? [], focus.candidate?.event_id),
+  } : current && {
     baseline: relativeRows(current.baseline.events), candidate: relativeRows(current.candidate.events),
   };
-  const scale = rows && ROLES.every((role) => rows[role].some(({ offset }) => offset !== null))
+  const hasRows = rows && ROLES.some((role) => rows[role].length > 0);
+  const ordered = rows && ROLES.every((role) => orderedOffsets(rows[role]));
+  const scale = rows && current && (!focus || ordered) && ROLES.every((role) => rows[role].some(({ offset }) => offset !== null))
     ? makeScale([...rows.baseline, ...rows.candidate]) : null;
   const unplaced = rows ? [...rows.baseline, ...rows.candidate].filter(({ offset }) => offset === null).length : 0;
   const loading = baseline.loading || candidate.loading;
 
   return (
-    <section className="panel run-timelines" aria-busy={loading}>
-      <div className="section-head"><h3>Run timelines</h3></div>
-      <p className="subtle">First {PAGE_LIMIT} stored events per selected run, before filtering by source.</p>
+    <section id="comparison-run-timelines" ref={sectionRef} className="panel run-timelines" tabIndex={-1}
+      aria-labelledby="run-timelines-heading" aria-busy={loading}>
+      <div className="section-head">
+        <h3 id="run-timelines-heading">Run timelines</h3>
+        {focus && <button type="button" className="button" onClick={onClearFocus}>Show run start</button>}
+      </div>
+      {!focus && <p className="subtle">First {PAGE_LIMIT} stored events per selected run, before filtering by source.</p>}
       <div className="compare-two-columns run-timelines-controls">
         {ROLES.map((role) => {
           const { page, error, loading: pageLoading, retry } = pages[role];
+          const reference = focus?.[role];
+          const source = page?.events[0];
           return (
             <div key={role}>
-              <label className="field">
+              {focus ? <>
+                <h4>{ROLE_NAMES[role]} anchor</h4>
+                {reference ? <p className="mono run-timelines-reference">
+                  {reference.event_id}<br /><span className="subtle">{reference.experiment_id}</span>
+                </p> : <p className="subtle">Anchor unavailable</p>}
+                {source && <p className="subtle">{source.collector.id} {source.collector.version} · {source.observed_at.basis} · {source.observed_at.clock_domain}</p>}
+              </> : <label className="field">
                 {ROLE_NAMES[role]} timeline run
                 <select value={runId(role) ?? ""} onChange={(event) => {
                   const id = event.target.value;
@@ -294,10 +367,12 @@ export function RunTimelines({ client, report, onEvidence }: RunTimelinesProps) 
                     <option key={run.experiment_id} value={run.experiment_id}>{run.experiment_id}</option>
                   ))}
                 </select>
-              </label>
+              </label>}
               {pageLoading && <p className="subtle" role="status">Verifying stored events…</p>}
-              {page && <p className="subtle">{page.events.length} of {page.matching_count} stored events loaded.
-                {page.next_cursor !== null && " Later events omitted."}</p>}
+              {page && ("anchor_event_id" in page
+                ? <p className="subtle">{page.start_index + 1}–{page.start_index + page.events.length} of {page.matching_count} stored events in this source.</p>
+                : <p className="subtle">{page.events.length} of {page.matching_count} stored events loaded.
+                  {page.next_cursor !== null && " Later events omitted."}</p>)}
               {error && <div className="run-timelines-error">
                 <p className="error" role="alert">{error}</p>
                 <button type="button" className="button" onClick={retry}>Retry {role} timeline</button>
@@ -306,9 +381,9 @@ export function RunTimelines({ client, report, onEvidence }: RunTimelinesProps) 
           );
         })}
       </div>
-      {current && rows ? (
+      {rows && hasRows ? (
         <>
-          <label className="field run-timelines-source">
+          {!focus && current && <label className="field run-timelines-source">
             Timeline source
             <select value={current.key} onChange={(event) => {
               setChosenSource(event.target.value);
@@ -320,14 +395,14 @@ export function RunTimelines({ client, report, onEvidence }: RunTimelinesProps) 
                 </option>
               ))}
             </select>
-          </label>
-          {scale
-            ? <RelativeChart rows={rows} scale={scale} activeBucket={activeBucket} onBucket={setActiveBucket} />
+          </label>}
+          {scale ? <RelativeChart rows={rows} scale={scale} activeBucket={activeBucket} onBucket={setActiveBucket} focused={focus !== null} />
+            : focus ? <p className="subtle">A shared graph requires two anchors with comparable source clocks and ordered timestamps.</p>
             : <p className="empty">A shared scale requires an exact timestamp in each lane.</p>}
           {unplaced > 0 && <p className="subtle">{unplaced} {unplaced === 1 ? "observation has" : "observations have"} no exact offset available.</p>}
           <TimelineTable rows={rows} scale={scale} activeBucket={scale ? activeBucket : null} onEvidence={onEvidence} />
         </>
-      ) : baseline.page && candidate.page && (
+      ) : !focus && baseline.page && candidate.page && (
         <p className="empty">No common collector ID, version, clock basis and domain in the loaded pages.</p>
       )}
     </section>

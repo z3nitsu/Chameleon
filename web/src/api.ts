@@ -74,6 +74,14 @@ export interface EventPage {
   collectors: { id: string; version: string }[];
 }
 
+export interface EventWindow {
+  experiment_id: string;
+  anchor_event_id: string;
+  events: ResearchEvent[];
+  start_index: number;
+  matching_count: number;
+}
+
 export interface RawInspection {
   experiment_id: string;
   event_id: string;
@@ -309,6 +317,10 @@ export class ResearchClient {
 
   events(runId: string, filters: EventFilters = {}, signal?: AbortSignal): Promise<EventPage> {
     return this.request(`/runs/${encodeURIComponent(runId)}/events${query({ ...filters })}`, signal);
+  }
+
+  eventWindow(runId: string, eventId: string, limit: number, signal?: AbortSignal): Promise<EventWindow> {
+    return this.request(`/runs/${encodeURIComponent(runId)}/event-window${query({ anchor_event_id: eventId, limit })}`, signal);
   }
 
   inspect(runId: string, eventId: string, signal?: AbortSignal, source?: EvidenceSource): Promise<RawInspection> {

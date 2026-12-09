@@ -19,6 +19,10 @@
   margin-block: 4px 0;
 }
 
+.run-timelines-reference {
+  overflow-wrap: anywhere;
+}
+
 .run-timelines-error .button {
   margin-top: 6px;
 }
@@ -123,6 +127,15 @@ button.run-timelines-cell {
 
 .run-timelines-table td {
   white-space: nowrap;
+}
+
+.run-timelines-anchor {
+  background: var(--accent-soft);
+}
+
+.run-timelines-anchor-label {
+  margin-inline-start: 8px;
+  font-weight: 650;
 }
 
 .run-timelines-evidence {

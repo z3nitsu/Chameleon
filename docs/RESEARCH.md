@@ -6,13 +6,14 @@
 | --- | --- |
 | `list_runs(after_run_id=None, limit=20)` | Lists direct run directories in ascending experiment ID order. It validates sealed manifests and initial metadata and reports unavailable runs without metadata. It scans at most 512 directory entries and returns up to 20 rows. |
 | `events(run_id, event_type=None, collector_id=None, after=0, limit=32)` | Returns up to 64 verified events in stored order, matching coverage records, collector versions, execution and cleanup outcomes, and an offset in the filtered stream for the next page. Use the same filters for subsequent pages. Interpret timestamps using each event's clock basis and domain. |
+| `event_window(run_id, anchor_event_id, limit=64)` | Returns a bounded window centered around a verified event, in stored order, on its exact collector and clock. The zero-based `start_index` and `matching_count` describe the window within that retained source. |
 | `inspect(run_id, event_id)` | Verifies the bundle and returns the raw artifact ID, byte offset, length, and Base64 encoding of the original span. The event determines the locator. |
 | `compare(baseline, candidate)` | Verifies and compares up to eight distinct run IDs per cohort, within the comparison engine's combined evidence limits. Comparison findings retain their raw evidence references. |
 | `fixture_profiles(baseline, candidate)` | Reads the baseline from the primary root and the candidate from the enrolled candidate root, or from the primary root when serving one. Returns the bounded descriptive report for the pinned `network-smoke` fixture. |
 | `inspect_fixture_receipt(run_id, kind, source="primary")` | Verifies the bundle and returns the exact retained DNS, HTTP, or terminal receipt bytes. The server derives the locator from the verified fixture stdout. |
 | `prepare_replay(run_id)` | Reads the verified source and returns its recorded lab, fixture, world, collector and coverage requirements. The [Blackout controller](COMPARISON.md) owns execution and admission. |
 
-Results serialize with `to_dict()` or, for fixture profiles, as a report dictionary. `ResearchAPIError.problem` carries a stable error code for invalid requests, unknown run or event IDs, unavailable evidence, budget limits, and incompatible operations. Inventory labels its verification scope as `manifest-only`. Event pages and inspection verify the event log and raw artifacts, so their I/O cost depends on the full run even for a small page.
+Results serialize with `to_dict()` or, for fixture profiles, as a report dictionary. `ResearchAPIError.problem` carries a stable error code for invalid requests, unknown run or event IDs, unavailable evidence, budget limits, and incompatible operations. Inventory labels its verification scope as `manifest-only`. Event pages, event windows, and inspection verify the event log and raw artifacts, so their I/O cost depends on the full run even for a small response.
 
 Keep the root, its ancestors, and evidence writers under trusted operator control. Bundle hashes verify integrity against stored metadata. Evidence and replay provenance can contain private data. Display observed payloads and inspected bytes as data in any client.
 
@@ -28,6 +29,7 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | --- | --- |
 | `GET /api/v1/runs` | Optional `after_run_id`, `limit`, and `source` query values |
 | `GET /api/v1/runs/{run_id}/events` | Optional `event_type`, `collector_id`, `after`, `limit`, and `source` query values |
+| `GET /api/v1/runs/{run_id}/event-window` | Required `anchor_event_id` and optional `limit` and `source` query values |
 | `GET /api/v1/runs/{run_id}/events/{event_id}/raw` | IDs from a verified event response and an optional `source` query value |
 | `GET /api/v1/runs/{run_id}/fixture-receipts/{kind}/raw` | Receipt kind `dns`, `http`, or `terminal` and an optional `source` query value |
 | `POST /api/v1/compare` | JSON object with `baseline` and `candidate` ID arrays |
@@ -49,7 +51,9 @@ python -m chameleon research serve /path/to/private/evidence --workspace
 
 Open the `workspace` URL printed by the service and enter its `bearer_token`. The browser holds the credential in the current page session. The inventory reads sealed manifests. Event views, byte inspection, comparison, and replay preparation use verified bundles. The comparison can open an exact raw reference in the original run. The editor accepts versioned world JSON and exports the validated canonical bytes with the SHA-256 in the filename. The operator launches experiments and eligible replay plans through the controller CLI.
 
-Comparison timelines align relative offsets from the first usable event in each selected run's first page of up to 64 stored events. The selected source must match collector ID, version, clock basis, and clock domain on both sides. Relative offsets describe observed timing within each run. Configuration exports are validated plans for sharing and admission review.
+Comparison timelines initially show relative offsets from the first usable event in each selected run's first page of up to 64 stored events. Use **View finding timeline** to open up to 64 events around the first retained reference in each cohort. Each window follows the anchor's exact collector and clock. The workspace checks the anchor's event type, collector, recorded timestamp, and raw byte locator against the finding before displaying that window. Use **Show run start** to return to the original view.
+
+An anchored offset uses its own event's recorded timestamp as zero. The shared chart requires compatible collector IDs and versions, compatible clock bases and domains, and ordered usable timestamps. Individual windows remain inspectable when the shared chart is unavailable. Relative offsets describe observed timing within each run.
 
 In Compare, select **Fixture profiles** to see the recorded `network-smoke` receipts across enrolled worlds. Start the workspace with `--candidate-root /path/to/other/private/evidence` to read the candidate cohort directly from another deployment. Open a receipt or trace reference to see its original byte range. The report describes the tested deployments and recorded observations. Network coverage and causal effects require independent evidence. [Fixture profile report](COMPARISON.md#fixture-profile-reports)
 
