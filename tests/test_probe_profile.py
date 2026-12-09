@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import unittest
+from hashlib import sha256
 from unittest.mock import Mock
 from xml.etree import ElementTree as ET
 
-from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE, validate_probe_profile
+from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE, validate_probe_from_baseline, validate_probe_profile
 from chameleon.virtualization import LabBinding, PreflightError, StaticPreflight
 from test_virtualization import ACTIVE_XML, DOMAIN_INFO, DOMAIN_XML, SNAPSHOT_XML, binding_data
 
@@ -64,6 +65,33 @@ class ProbeProfileTests(unittest.TestCase):
     def test_reviewed_probe_passes_with_and_without_active_domain(self):
         self.assertIsNone(verify())
         self.assertIsNone(verify(active=PAUSED, active_id=7))
+
+    def test_probe_reuses_the_pinned_original_blank_snapshot(self):
+        binding = LabBinding.from_mapping(binding_data(DOMAIN_XML, SNAPSHOT_XML))
+        fields = dict(
+            baseline_xml=DOMAIN_XML, snapshot_xml=SNAPSHOT_XML, inactive_xml=INACTIVE,
+            inactive_sha256=sha256(INACTIVE).hexdigest(), kernel_path=KERNEL, initrd_path=INITRD, output_path=OUTPUT,
+        )
+        self.assertIsNone(validate_probe_from_baseline(binding, **fields))
+        self.assertIsNone(validate_probe_from_baseline(binding, **fields, active_xml=PAUSED, active_id=7))
+        for key in ("baseline_xml", "snapshot_xml", "inactive_xml"):
+            with self.subTest(key=key), self.assertRaisesRegex(PreflightError, "differs from the reviewed digest"):
+                validate_probe_from_baseline(binding, **(fields | {key: fields[key] + b"\n"}))
+
+    def test_probe_refuses_core_drift_or_a_snapshot_with_added_devices(self):
+        binding = LabBinding.from_mapping(binding_data(DOMAIN_XML, SNAPSHOT_XML))
+        changed = INACTIVE.replace(b"3145728", b"3130000")
+        fields = dict(
+            baseline_xml=DOMAIN_XML, snapshot_xml=SNAPSHOT_XML, inactive_xml=changed,
+            inactive_sha256=sha256(changed).hexdigest(), kernel_path=KERNEL, initrd_path=INITRD, output_path=OUTPUT,
+        )
+        with self.assertRaisesRegex(PreflightError, "outside its boot settings"):
+            validate_probe_from_baseline(binding, **fields)
+        wrong = LabBinding.from_mapping(binding_data(DOMAIN_XML, SNAPSHOT))
+        with self.assertRaisesRegex(PreflightError, "outside the Blackout profile"):
+            validate_probe_from_baseline(wrong, **(fields | {
+                "snapshot_xml": SNAPSHOT, "inactive_xml": INACTIVE, "inactive_sha256": sha256(INACTIVE).hexdigest(),
+            }))
 
     def test_omitted_auto_generated_model_and_console_are_supported(self):
         inactive = add_extensions(DOMAIN_XML, console=False, model=False)

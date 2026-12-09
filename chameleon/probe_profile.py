@@ -19,6 +19,7 @@ from .virtualization import (
     _parse_pinned_xml,
     _parse_xml,
     _text,
+    _xml_shape,
 )
 
 PROBE_KERNEL_COMMAND_LINE = "console=ttyS0,115200 quiet loglevel=3 panic=0 rdinit=/init"
@@ -58,6 +59,59 @@ def validate_probe_profile(
     independently. This function performs no host operations or run admission.
     """
     paths = (kernel_path, initrd_path, output_path)
+    _check_paths_and_active_id(binding, paths, active_xml, active_id)
+    inactive = _pinned(inactive_xml, binding.domain_xml_sha256, "inactive probe domain")
+    snapshot = _pinned(snapshot_xml, binding.snapshot_xml_sha256, "probe snapshot")
+    name = _text(_element(inactive, "name"))
+    if not _IDENTIFIER.fullmatch(name):
+        raise PreflightError("The inactive probe domain has an unsupported name.")
+
+    _strip_probe_extensions(inactive, *paths, active=False)
+    _check_domain(inactive, binding, name)
+    _strip_probe_extensions(_element(snapshot, "domain"), *paths, active=False)
+    _check_snapshot(snapshot, binding, name)
+    _check_probe_active(binding, inactive, paths, active_xml, active_id)
+
+
+def validate_probe_from_baseline(
+    binding: LabBinding,
+    *,
+    baseline_xml: bytes,
+    snapshot_xml: bytes,
+    inactive_xml: bytes,
+    inactive_sha256: str,
+    kernel_path: str,
+    initrd_path: str,
+    output_path: str,
+    active_xml: bytes | None = None,
+    active_id: int | None = None,
+) -> None:
+    """Validate a per-run direct-boot definition against the preserved blank baseline.
+
+    The baseline binding pins the blank inactive XML and its original snapshot.
+    The caller separately persists the reviewed run definition digest and
+    verifies the boot bytes, pause state, process and console before execution.
+    """
+    paths = (kernel_path, initrd_path, output_path)
+    _check_paths_and_active_id(binding, paths, active_xml, active_id)
+    baseline = _pinned(baseline_xml, binding.domain_xml_sha256, "blank baseline domain")
+    snapshot = _pinned(snapshot_xml, binding.snapshot_xml_sha256, "blank baseline snapshot")
+    inactive = _pinned(inactive_xml, inactive_sha256, "inactive probe domain")
+    name = _text(_element(baseline, "name"))
+    if not _IDENTIFIER.fullmatch(name):
+        raise PreflightError("The blank baseline domain has an unsupported name.")
+    _check_domain(baseline, binding, name)
+    _check_snapshot(snapshot, binding, name)
+    _strip_probe_extensions(inactive, *paths, active=False)
+    _check_domain(inactive, binding, name)
+    if _xml_shape(inactive) != _xml_shape(baseline):
+        raise PreflightError("The direct-boot domain differs from the blank baseline outside its boot settings.")
+    _check_probe_active(binding, inactive, paths, active_xml, active_id)
+
+
+def _check_paths_and_active_id(
+    binding: LabBinding, paths: tuple[str, str, str], active_xml: bytes | None, active_id: int | None,
+) -> None:
     for path in paths:
         if (
             not isinstance(path, str) or len(path) > 4096 or not _LOCAL_PATH.fullmatch(path)
@@ -71,24 +125,22 @@ def validate_probe_profile(
     ):
         raise PreflightError("Probe active XML requires a separately observed positive active domain ID.")
 
-    _check_xml_size(inactive_xml)
-    _check_xml_size(snapshot_xml)
-    inactive = _parse_pinned_xml(inactive_xml, binding.domain_xml_sha256, "inactive probe domain")
-    snapshot = _parse_pinned_xml(snapshot_xml, binding.snapshot_xml_sha256, "probe snapshot")
-    name = _text(_element(inactive, "name"))
-    if not _IDENTIFIER.fullmatch(name):
-        raise PreflightError("The inactive probe domain has an unsupported name.")
 
-    _strip_probe_extensions(inactive, kernel_path, initrd_path, output_path, active=False)
-    _check_domain(inactive, binding, name)
-    _strip_probe_extensions(_element(snapshot, "domain"), kernel_path, initrd_path, output_path, active=False)
-    _check_snapshot(snapshot, binding, name)
+def _check_probe_active(
+    binding: LabBinding, inactive: ET.Element, paths: tuple[str, str, str],
+    active_xml: bytes | None, active_id: int | None,
+) -> None:
+    if active_xml is None:
+        return
+    _check_xml_size(active_xml)
+    active = _parse_xml(active_xml, "active probe domain")
+    _strip_probe_extensions(active, *paths, active=True)
+    _check_active_domain(active, inactive, binding.domain_uuid, str(active_id))
 
-    if active_xml is not None:
-        _check_xml_size(active_xml)
-        active = _parse_xml(active_xml, "active probe domain")
-        _strip_probe_extensions(active, kernel_path, initrd_path, output_path, active=True)
-        _check_active_domain(active, inactive, binding.domain_uuid, str(active_id))
+
+def _pinned(payload: bytes, digest: str, context: str) -> ET.Element:
+    _check_xml_size(payload)
+    return _parse_pinned_xml(payload, digest, context)
 
 
 def _check_xml_size(payload: bytes) -> None:
