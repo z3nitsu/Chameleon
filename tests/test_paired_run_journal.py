@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Paired startup gates with real SQLite and synthetic paused guests."""
+
+from contextlib import closing
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from chameleon.console_capture import ActiveConsolePrefix, LogIdentity
+from chameleon.controller import RecoveryRequired
+from chameleon.paired_run_journal import PairedBeforeStart, PairedRunJournal
+from chameleon.simulator_link import LinkRole
+from chameleon.simulator_paired_console import find_paired_simulator_readiness
+from chameleon.simulator_paired_observation import PairedSimulatorStartupPoll
+from chameleon.smoke_journal import Mutation, ProcessGeneration, SmokeJournal
+import test_paired_admission as fixture
+from test_simulator_paired_console import link_frame, ready_frame
+
+
+DEPLOYMENT = "d" * 64
+ANALYSIS = LinkRole.ANALYSIS
+SIMULATOR = LinkRole.SIMULATOR
+
+
+class PairedRunJournalTests(unittest.TestCase):
+    def setUp(self):
+        self.pair = fixture.PairedAdmissionTests()
+        self.addCleanup(self.pair.doCleanups)
+        self.pair.setUp()
+        self.run_id = self.pair.budget.run_id
+        self.boot, self.peer = self.pair.simulator.simulator_boot, self.pair.simulator.peer_enrollment
+        self.record = PairedBeforeStart.from_observations(
+            self.run_id, deployment_sha256=DEPLOYMENT, provider=self.pair.provider, link=self.pair.before,
+            boot=self.boot, peer=self.peer,
+        )
+        self.link_raw = link_frame(boot=self.boot, peer=self.peer)
+        self.service_raw = ready_frame(boot=self.boot)
+        self.raw = b"Kernel boot line\n" + self.link_raw + self.service_raw
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / "pair.sqlite3"
+        self.analysis = SmokeJournal(self.root / "analysis.sqlite3", deployment_sha256="a" * 64)
+        self.simulator = SmokeJournal(self.root / "simulator.sqlite3", deployment_sha256="b" * 64)
+        self.journal = self.open()
+
+    def open(self):
+        return PairedRunJournal(self.path, deployment_sha256=DEPLOYMENT, analysis=self.analysis, simulator=self.simulator)
+
+    def acknowledge(self, role, operation, *, gate=True):
+        if gate:
+            self.journal.require_mutation(role, self.run_id, operation, boot=self.boot, peer=self.peer)
+        journal = self.analysis if role is ANALYSIS else self.simulator
+        journal.acknowledge(journal.begin(self.run_id, operation))
+
+    def restore(self):
+        self.analysis.bind_host_boot(self.run_id, self.record.host_boot_id)
+        self.simulator.bind_host_boot(self.run_id, self.record.host_boot_id)
+        self.acknowledge(ANALYSIS, Mutation.RESTORE)
+        self.acknowledge(SIMULATOR, Mutation.RESTORE)
+
+    def define(self):
+        for role, journal, paused, operation in (
+            (ANALYSIS, self.analysis, self.pair.a_paused, Mutation.DEFINE_NETWORK_SMOKE),
+            (SIMULATOR, self.simulator, self.pair.s_paused, Mutation.DEFINE_SIMULATOR_PROBE),
+        ):
+            journal.enroll(self.run_id, output=paused.enrollment.output_identity, directory=paused.directory_identity)
+            journal.pin_definition(self.run_id, paused.enrollment.inactive_sha256)
+            self.acknowledge(role, operation)
+
+    def pause(self):
+        for role, journal, paused in ((ANALYSIS, self.analysis, self.pair.a_paused), (SIMULATOR, self.simulator, self.pair.s_paused)):
+            self.acknowledge(role, Mutation.START_PAUSED)
+            journal.pin_process(self.run_id, ProcessGeneration(paused.active.active_id, paused.qemu.pid, paused.qemu.start_ticks))
+
+    def prepare(self):
+        self.restore()
+        self.journal.record_before_start(self.record)
+        self.define()
+        self.pause()
+
+    def poll(self, raw=None):
+        raw = self.raw if raw is None else raw
+        paused = self.pair.s_paused
+        prefix = ActiveConsolePrefix(paused.enrollment.output_identity, len(raw), raw)
+        return PairedSimulatorStartupPoll(paused, prefix, find_paired_simulator_readiness(raw, boot=self.boot, peer=self.peer))
+
+    def retain(self, poll=None, analysis=None):
+        return self.journal.record_simulator_readiness(
+            self.run_id, analysis_paused=analysis or self.pair.a_paused, simulator_startup=poll or self.poll(),
+        )
+
+    def readiness(self, *, journal=None, peer=None):
+        return (journal or self.journal).simulator_readiness(self.run_id, boot=self.boot, peer=peer or self.peer)
+
+    def test_before_start_is_exact_immutable_and_required_before_both_starts(self):
+        self.restore()
+        self.define()
+        for role in (ANALYSIS, SIMULATOR):
+            with self.assertRaisesRegex(RecoveryRequired, "durable before-start"):
+                self.journal.require_mutation(role, self.run_id, Mutation.START_PAUSED)
+        self.assertIsNone(self.open().before_start(self.run_id))
+        self.journal.record_before_start(self.record)
+        self.open().record_before_start(self.record)
+        self.assertEqual(self.open().before_start(self.run_id), self.record)
+        with self.assertRaisesRegex(RecoveryRequired, "already has a different"):
+            self.open().record_before_start(replace(self.record, provider_sha256="e" * 64))
+        self.pause()
+
+    def test_before_start_refuses_missing_restore_wrong_boot_and_already_started(self):
+        for journal in (self.analysis, self.simulator):
+            journal.bind_host_boot(self.run_id, self.record.host_boot_id)
+        self.acknowledge(ANALYSIS, Mutation.RESTORE)
+        with self.assertRaisesRegex(RecoveryRequired, "both acknowledged restores"):
+            self.journal.record_before_start(self.record)
+        self.acknowledge(SIMULATOR, Mutation.RESTORE)
+        with self.assertRaisesRegex(RecoveryRequired, "analysis run.*host boot"):
+            self.journal.record_before_start(replace(self.record, host_boot_id="eeeeeeee-0000-4000-8000-000000000001"))
+        self.acknowledge(ANALYSIS, Mutation.START_PAUSED, gate=False)
+        with self.assertRaisesRegex(RecoveryRequired, "no prior start"):
+            self.journal.record_before_start(self.record)
+
+    def test_pair_and_both_role_digests_are_immutable_across_reopen(self):
+        with self.assertRaisesRegex(RecoveryRequired, "different deployment or role"):
+            PairedRunJournal(self.path, deployment_sha256=DEPLOYMENT, analysis=self.simulator, simulator=self.analysis)
+        with self.assertRaisesRegex(RecoveryRequired, "different deployment or role"):
+            PairedRunJournal(self.path, deployment_sha256="e" * 64, analysis=self.analysis, simulator=self.simulator)
+        with self.assertRaisesRegex(ValueError, "distinct typed"):
+            PairedRunJournal(self.path, deployment_sha256=DEPLOYMENT, analysis=self.analysis, simulator=self.analysis)
+        with self.assertRaisesRegex(ValueError, "distinct private"):
+            PairedRunJournal(self.root / "analysis.sqlite3", deployment_sha256=DEPLOYMENT, analysis=self.analysis, simulator=self.simulator)
+
+    def test_named_pending_rpc_quarantines_other_role_without_settling_it(self):
+        elsewhere = "1" * 32 if self.run_id != "1" * 32 else "2" * 32
+        pending = self.simulator.begin(elsewhere, Mutation.STOP)
+        for operation in (Mutation.RESTORE, Mutation.STOP, Mutation.DEFINE_BLANK, Mutation.RESET):
+            with self.subTest(operation=operation), self.assertRaisesRegex(RecoveryRequired, f"simulator stop for {elsewhere}"):
+                self.open().require_mutation(ANALYSIS, self.run_id, operation)
+        self.assertEqual(self.simulator.pending(), pending)
+        self.assertIsNone(self.analysis.pending())
+        self.simulator.acknowledge(pending)
+        self.journal.require_mutation(ANALYSIS, self.run_id, Mutation.RESET)
+        with self.assertRaisesRegex(RecoveryRequired, "cannot issue"):
+            self.journal.require_mutation(ANALYSIS, self.run_id, Mutation.DEFINE_SIMULATOR_PROBE)
+
+    def test_cleanup_checks_stable_policy_and_provider_but_allows_later_brackets(self):
+        self.journal.verify_cleanup_observations(self.run_id, provider=self.pair.provider, link=self.pair.after)
+        self.restore()
+        self.journal.record_before_start(self.record)
+        self.open().verify_cleanup_observations(self.run_id, provider=self.pair.provider, link=self.pair.after)
+        for later in (
+            replace(self.pair.after, ruleset_generation=self.pair.after.ruleset_generation + 1),
+            replace(self.pair.after, qdiscs=replace(self.pair.after.qdiscs, root_handles=(11, 12, 13))),
+            replace(self.pair.after, packet_sockets_after=replace(
+                self.pair.after.packet_sockets_after,
+                namespace=replace(self.pair.after.topology.namespace, inode=self.pair.after.topology.namespace.inode + 1),
+            )),
+        ):
+            with self.subTest(later=later), self.assertRaisesRegex(RecoveryRequired, "stable host link policy"):
+                self.open().verify_cleanup_observations(self.run_id, provider=self.pair.provider, link=later)
+        different = replace(self.pair.provider, config=replace(self.pair.provider.config, config_sha256="f" * 64))
+        with self.assertRaisesRegex(RecoveryRequired, "cleanup provider"):
+            self.open().verify_cleanup_observations(self.run_id, provider=different, link=self.pair.after)
+
+    def test_real_readiness_bytes_unlock_analysis_and_survive_reopen(self):
+        self.prepare()
+        with self.assertRaisesRegex(RecoveryRequired, "exact acknowledged startup order"):
+            self.journal.require_mutation(ANALYSIS, self.run_id, Mutation.RESUME, boot=self.boot, peer=self.peer)
+        with self.assertRaisesRegex(RecoveryRequired, "acknowledged resume while analysis is still paused"):
+            self.retain()
+        self.acknowledge(SIMULATOR, Mutation.RESUME)
+        with self.assertRaisesRegex(RecoveryRequired, "first durable simulator readiness"):
+            self.journal.require_mutation(ANALYSIS, self.run_id, Mutation.RESUME, boot=self.boot, peer=self.peer)
+        self.assertIsNone(self.readiness(journal=self.open()))
+        saved = self.retain()
+        self.assertEqual(saved.prefix, self.raw)
+        self.assertEqual(saved.prefix_sha256, sha256(self.raw).hexdigest())
+        self.assertEqual(saved.before_start_sha256, self.record.sha256)
+        self.assertEqual(saved.analysis, self.analysis.identity(self.run_id))
+        self.assertEqual(saved.simulator, self.simulator.identity(self.run_id))
+        self.assertEqual(self.raw[saved.link_offset:saved.link_offset + saved.link_length], self.link_raw)
+        self.assertEqual(self.raw[saved.service_offset:saved.service_offset + saved.service_length], self.service_raw)
+        self.assertEqual(self.readiness(journal=self.open()), saved)
+        self.assertEqual(self.retain(), saved)
+        with self.assertRaisesRegex(RecoveryRequired, "first simulator readiness observation is already retained"):
+            self.retain(self.poll(self.raw + b"Additional console output\n"))
+        self.acknowledge(ANALYSIS, Mutation.RESUME)
+        self.assertEqual(self.readiness(journal=self.open()), saved)
+        with self.assertRaisesRegex(RecoveryRequired, "while analysis is still paused"):
+            self.retain()
+
+    def test_refuses_stale_receipts_and_forged_raw_metadata_before_analysis_resume(self):
+        self.prepare()
+        self.acknowledge(SIMULATOR, Mutation.RESUME)
+        poll = self.poll()
+        for stale in (
+            replace(poll, prefix=replace(poll.prefix, identity=LogIdentity(9, 99))),
+            replace(poll, prefix=replace(poll.prefix, observed_size_bytes=len(self.raw) - 1)),
+            replace(poll, prefix=replace(poll.prefix, data=self.raw[:-4])),
+            replace(poll, ready=replace(poll.ready, link=replace(poll.ready.link, offset=0))),
+            replace(poll, paused=replace(poll.paused, qemu=replace(poll.paused.qemu, start_ticks=123))),
+        ):
+            with self.subTest(stale=stale), self.assertRaises(RecoveryRequired):
+                self.retain(stale)
+        self.assertIsNone(self.readiness())
+        saved = self.retain()
+        with self.assertRaisesRegex(RecoveryRequired, "exact recorded paired boot, peer and world"):
+            self.readiness(peer=replace(self.peer, link_policy_sha256="e" * 64))
+        self.assertEqual(self.readiness(), saved)
+
+    def test_prefix_corruption_refuses_analysis_resume_and_allows_known_cleanup(self):
+        self.prepare()
+        self.acknowledge(SIMULATOR, Mutation.RESUME)
+        self.retain()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE paired_simulator_ready SET prefix = ?", (b"x" + self.raw[1:],))
+        self.assertEqual(self.open().before_start(self.run_id), self.record)
+        with self.assertRaisesRegex(RecoveryRequired, "recorded digests"):
+            self.journal.require_mutation(ANALYSIS, self.run_id, Mutation.RESUME, boot=self.boot, peer=self.peer)
+        self.journal.require_mutation(SIMULATOR, self.run_id, Mutation.STOP)
+
+    def test_changed_durable_generation_cannot_revalidate_original_ready_row(self):
+        self.prepare()
+        self.acknowledge(SIMULATOR, Mutation.RESUME)
+        self.retain()
+        with closing(sqlite3.connect(self.root / "analysis.sqlite3")) as db, db:
+            db.execute("UPDATE enrollments SET start_ticks = '9999'")
+        with self.assertRaisesRegex(RecoveryRequired, "pinned role identities"):
+            self.readiness(journal=self.open())
+
+    def test_missing_start_authorization_with_durable_start_refuses_cleanup_verification(self):
+        self.prepare()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM paired_before_start")
+        with self.assertRaisesRegex(RecoveryRequired, "startup without a before-start observation"):
+            self.open().verify_cleanup_observations(self.run_id, provider=self.pair.provider, link=self.pair.after)
+        self.journal.require_mutation(SIMULATOR, self.run_id, Mutation.STOP)
+
+    def test_missing_simulator_ready_row_with_durable_analysis_resume_refuses_readback(self):
+        self.prepare()
+        self.acknowledge(SIMULATOR, Mutation.RESUME)
+        self.retain()
+        self.acknowledge(ANALYSIS, Mutation.RESUME)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM paired_simulator_ready")
+        with self.assertRaisesRegex(RecoveryRequired, "analysis mutation history shows resume"):
+            self.readiness(journal=self.open())
+
+
+if __name__ == "__main__":
+    unittest.main()

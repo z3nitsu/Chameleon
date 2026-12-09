@@ -1,0 +1,355 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+from contextlib import nullcontext
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic
+import unittest
+from unittest.mock import Mock, patch
+
+from chameleon import libvirt_control, network_smoke_paired_observation, paired_domain_control as control, simulator_paired_observation
+from chameleon.console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
+from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
+from chameleon.direct_log_config import DirectLogConfigFacts
+from chameleon.direct_log_provider import DirectLogProviderFacts, DirectLogProviderPolicy
+from chameleon.host_link_identity import PinnedNetworkNamespace
+from chameleon.network_smoke_direct_logs import NetworkSmokeDirectLogPolicy, NetworkSmokeDirectProvider, NetworkSmokeDirectProviderPolicy
+from chameleon.qemu_console_attachment import DirectConsoleAttachment, PairedNetworkSmokeDirectConsoleAttachment
+from chameleon.simulator_link import LinkRole
+from chameleon.smoke_definition import _PreparedProbeDefinition
+from chameleon.smoke_journal import Mutation, SmokeJournal
+from chameleon.virtualization import PreflightError
+from test_libvirt_control import POLICY as DISK_POLICY, STORAGE
+from test_network_smoke_direct_logs import capacity, facts
+import test_network_smoke_paired_observation as a
+from test_qemu_console_attachment import EXECUTABLE, HOST_BOOT
+import test_simulator_paired_observation as s
+from test_virtualization import DOMAIN_INFO, DOMAIN_UUID
+
+
+class PairedDomainControlTests(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(self.enterContext(TemporaryDirectory()))
+        self.budget = Budget(a.RUN_ID, monotonic() + 15)
+        self.sim_dir = LogIdentity(9, 34)
+        self.sim_boot = replace(s.BOOT_FILES, directory_filesystem_device=self.sim_dir.device, directory_inode=self.sim_dir.inode)
+        a_storage = capacity(a.BOOT.directory, a.BOOT.directory_owner_uid, a._DIRECTORY, 31, 64 * 1024 * 1024)
+        s_storage = capacity(s.BOOT_POLICY.directory, s.BOOT_POLICY.directory_owner_uid, self.sim_dir, 32, 64 * 1024 * 1024)
+        d_storage = capacity("/var/log/libvirt/qemu", 0, LogIdentity(13, 35), 33, 8 * 1024 * 1024)
+        daemon = DirectLogProviderPolicy(
+            pid=101, start_ticks=123, executable_sha256="c" * 64, argv_sha256="d" * 64,
+            socket_path="/run/libvirt/virtqemud-sock", socket_identity=LogIdentity(21, 22),
+        )
+        provider = NetworkSmokeDirectProviderPolicy(NetworkSmokeDirectLogPolicy(a_storage, d_storage, EXECUTABLE.sha256), daemon, "a" * 64)
+        self.policy = control.PairedDirectLogPolicy(provider, s_storage)
+        endpoint = DirectLogProviderFacts(provider.uri, daemon.pid, daemon.start_ticks, LogIdentity(3, 19), 22,
+                                          a_storage.mount_namespace_identity, LogIdentity(3, 20), daemon.socket_identity,
+                                          40, facts(a_storage), facts(d_storage), facts(s_storage))
+        self.provider = NetworkSmokeDirectProvider(endpoint, DirectLogConfigFacts(
+            daemon.pid, daemon.start_ticks, HOST_BOOT, provider.driver_config_sha256, LogIdentity(3, 51), 23, 0o644, 30, 31,
+        ))
+
+    def configure(self, role=LinkRole.ANALYSIS):
+        self.role = role
+        self.writes, self.gates, self.queries = [], [], []
+        self.denied = self.lost_reply = self.cancel_after = None
+        self.reason = b"shut off (shutdown)"
+        topology = a._TOPOLOGY
+        common = dict(log=self.policy, topology=topology, deployment_sha256="e" * 64)
+        if role is LinkRole.ANALYSIS:
+            binding = a._BINDING
+            self.runtime, self.inactive, self.active = a._RUNTIME, a._INACTIVE, a._ACTIVE
+            self.baseline, self.snapshot, self.output = a._ARGUMENTS["baseline_xml"], a._ARGUMENTS["snapshot_xml"], a.OUTPUT
+            self.prepared_boot, self.output_identity = a._BOOT_FILES, a._OUTPUT_IDENTITY
+            self.lab = control.PairedAnalysisLab(
+                **common, lab_id="analysis", binding=binding, storage=self.disk_policy(binding), baseline_xml=self.baseline,
+                boot=a.BOOT, qemu=control.QemuProcessPolicy(a._QEMU_UID), peer_boot=s.BOOT_POLICY,
+                image=a.PAIRED_IMAGE, peer_enrollment=a.PEER,
+            )
+            self.definition_operation = Mutation.DEFINE_NETWORK_SMOKE
+            self.prepare_target = "prepare_network_smoke_definition"
+            self.runtime_target = "inspect_network_smoke_paired_qemu_runtime"
+            source_observer = network_smoke_paired_observation
+            native_tap = "inspect_network_smoke_paired_qemu_tap"
+            attachment = a._ATTACHMENT
+        else:
+            binding = s.BINDING
+            self.runtime, self.inactive, self.active = s.PAUSED_QEMU, s.INACTIVE, s.ACTIVE
+            self.baseline, self.snapshot, self.output = s.BASELINE, s.SNAPSHOT, s.CONSOLE
+            self.prepared_boot, self.output_identity = self.sim_boot, LogIdentity(self.sim_dir.device, 36)
+            self.lab = control.PairedSimulatorLab(
+                **common, lab_id="simulator", binding=binding, storage=self.disk_policy(binding), baseline_xml=self.baseline,
+                boot=s.BOOT_POLICY, qemu=control.QemuProcessPolicy(s.QEMU_UID), peer_boot=a.BOOT,
+                image=s.IMAGE, peer_enrollment=s.PEER, simulator_boot=s.BOOT,
+            )
+            self.definition_operation = Mutation.DEFINE_SIMULATOR_PROBE
+            self.prepare_target = "prepare_paired_simulator_definition"
+            self.runtime_target = "inspect_paired_simulator_qemu_runtime"
+            source_observer = simulator_paired_observation
+            native_tap = "inspect_enrolled_qemu_tap"
+            interface = replace(a._TAP.link, ifindex=topology.simulator_ifindex, name=topology.link.simulator.tap_name)
+            attachment = replace(a._ATTACHMENT, role=LinkRole.SIMULATOR, binding_sha256=binding.sha256,
+                                 runtime=self.runtime, descriptor=replace(a._TAP, link=interface))
+            self.enterContext(patch.object(source_observer, "read_host_boot_id", return_value=HOST_BOOT))
+        prepared = _PreparedProbeDefinition(self.budget.run_id, self.output, self.output_identity,
+                                            self.prepared_boot, self.inactive, sha256(self.inactive).hexdigest())
+        self.current_xml = self.baseline
+        self.journal = SmokeJournal(self.state / f"{role.value}.sqlite3", deployment_sha256=self.lab.sha256)
+        self.storage = replace(STORAGE, lab_binding_sha256=binding.sha256, disk_path=binding.disk_path,
+                               filesystem_device=self.lab.storage.filesystem_device)
+        self.capture = ConsoleCaptureResult(b"console", CaptureEnd.EOF, 7, self.output_identity)
+        pin = object.__new__(PinnedNetworkNamespace)
+        pin._identity = topology.namespace
+        pin.recheck = Mock()
+        self.enterContext(patch.object(control, "pin_network_namespace", return_value=nullcontext(pin)))
+        self.boot = self.enterContext(patch.object(control, "read_host_boot_id", return_value=HOST_BOOT))
+        self.log = self.enterContext(patch.object(control, "inspect_paired_direct_provider", return_value=self.provider))
+        self.enterContext(patch.object(control, self.prepare_target, return_value=prepared))
+        self.define = self.enterContext(patch.object(control, "_define_xml", side_effect=self.define_xml))
+        self.read_console = self.enterContext(patch.object(control, "_recover_probe_console", return_value=self.capture))
+        self.active_runtime = self.enterContext(patch.object(control, self.runtime_target, return_value=self.runtime))
+        self.enterContext(patch.object(libvirt_control, "inspect_storage", return_value=self.storage))
+        self.tap = self.enterContext(patch.object(source_observer, native_tap, return_value=attachment))
+        self.enterContext(patch.object(source_observer, "inspect_paused_boot_artifacts", return_value=self.prepared_boot))
+        self.enterContext(patch.object(source_observer, "verify_empty_console"))
+        self.enterContext(patch.object(control, "inspect_network_smoke_paired_direct_console", side_effect=self.serial))
+        self.enterContext(patch.object(control, "inspect_paired_direct_console", side_effect=self.serial))
+        self.enterContext(patch.object(control, "inspect_qemu_diagnostic_log", side_effect=self.diagnostics))
+        self.driver = self.reopen()
+
+    @staticmethod
+    def disk_policy(binding):
+        return replace(DISK_POLICY, lab_binding_sha256=binding.sha256, filesystem_device=14)
+
+    def reopen(self):
+        return control.PairedDomainControl(self.lab, self.journal, operator_authorized=True,
+                                          require_mutation=self.gate, runner=self.run_provider)
+
+    def gate(self, role, run_id, operation):
+        self.assertEqual((role, run_id, self.journal.pending()), (self.role, self.budget.run_id, None))
+        self.gates.append(operation)
+        if operation is self.denied:
+            raise RecoveryRequired("coordinator denied mutation")
+
+    def mutate(self, operation, budget, effect):
+        self.assertIs(self.gates[-1], operation)
+        pending = self.journal.pending()
+        self.assertEqual((pending.operation, pending.run_id), (operation, budget.run_id))
+        self.writes.append(operation)
+        effect()
+        if operation is self.cancel_after:
+            budget.cancellation.set()
+        if operation is self.lost_reply:
+            raise TimeoutError("ambiguous provider acknowledgement")
+        return b""
+
+    def define_xml(self, payload, budget, *, connection_uri):
+        self.assertEqual(connection_uri, self.policy.provider.uri)
+        self.assertTrue(self.reason.startswith(b"shut off"))
+        operation = Mutation.DEFINE_BLANK if payload == self.baseline else self.definition_operation
+        return self.mutate(operation, budget, lambda: setattr(self, "current_xml", payload))
+
+    def run_provider(self, argv, _limit, budget):
+        budget.check()
+        self.assertEqual(argv[:3], ("/usr/bin/virsh", "--connect", self.policy.provider.uri))
+        if argv[3] == "--readonly":
+            command, *args = argv[6:]
+            self.queries.append(command)
+            if command == "list":
+                link = self.lab.topology.link
+                return f"{link.simulator.domain_uuid}\n{link.analysis.domain_uuid}\n".encode()
+            self.assertEqual(args[:2], ["--domain", self.lab.binding.domain_uuid])
+            if command == "dominfo":
+                base = DOMAIN_INFO.replace(DOMAIN_UUID.encode(), self.lab.binding.domain_uuid.encode())
+                base = base.replace(b"chameleon-analysis", self.runtime.domain_name.encode())
+                if self.reason.startswith((b"paused", b"running")):
+                    active = self.runtime.link.arguments.active_id
+                    base = base.replace(b"Id:             -", f"Id:             {active}".encode())
+                    base = base.replace(b"shut off", self.reason.split(b" ", 1)[0])
+                return base
+            if command == "domstate":
+                return self.reason + b"\n"
+            if command == "dumpxml":
+                return self.current_xml if "--inactive" in args else self.active
+            if command == "snapshot-current":
+                return self.lab.binding.snapshot_name.encode()
+            if command == "snapshot-dumpxml":
+                return self.snapshot
+            self.fail(f"unexpected paired read {command}")
+        command = argv[5]
+        if command == "snapshot-revert":
+            self.assertEqual(argv[6:], (self.lab.binding.domain_uuid, self.lab.binding.snapshot_name))
+            operation = self.journal.pending().operation
+            self.assertIn(operation, (Mutation.RESTORE, Mutation.RESET))
+            self.assertEqual(self.current_xml, self.baseline)
+            return self.mutate(operation, budget, lambda: setattr(self, "reason", b"shut off (from snapshot)"))
+        operation, reason = {
+            "start": (Mutation.START_PAUSED, b"paused (user)"), "resume": (Mutation.RESUME, b"running (unpaused)"),
+            "destroy": (Mutation.STOP, b"shut off (destroyed)"),
+        }[command]
+        if operation is Mutation.START_PAUSED:
+            self.assertEqual(argv[6:], ("--domain", self.lab.binding.domain_uuid, "--paused"))
+        else:
+            self.assertEqual(argv[6:], (self.lab.binding.domain_uuid,))
+        return self.mutate(operation, budget, lambda: setattr(self, "reason", reason))
+
+    def serial(self, projection, binding, *, output, directory, **_options):
+        common = (self.budget.run_id, HOST_BOOT, binding.sha256, self.runtime, EXECUTABLE, directory, output, (4, 5))
+        if self.role is LinkRole.ANALYSIS:
+            return PairedNetworkSmokeDirectConsoleAttachment(
+                *common, 31, projection.active_id, projection.domain_xml_sha256, self.lab.topology.link.sha256,
+            )
+        return DirectConsoleAttachment(*common, 32)
+
+    def diagnostics(self, runtime, _executable, *, directory, mount_id, **_options):
+        return control.QemuDiagnosticLog(self.budget.run_id, HOST_BOOT, runtime, directory, LogIdentity(13, runtime.pid), mount_id)
+
+    def prepare(self):
+        self.driver.restore(self.budget)
+        self.driver = self.reopen()
+        return self.driver.prepare_start(self.budget, provider=self.provider)
+
+    def authorize(self, request, budget):
+        self.assertEqual((request.role, request.run_id, request.serial.runtime), (self.role, budget.run_id, self.runtime))
+        self.assertIsNone(self.journal.pending())
+        return control.PairedResumeAuthorization(request)
+
+    def test_both_roles_restore_pause_resume_stop_capture_and_reset_on_dedicated_route(self):
+        for role in LinkRole:
+            with self.subTest(role=role):
+                self.configure(role)
+                self.assertTrue(self.driver.verify_idle(self.budget))
+                paused = self.prepare()
+                self.assertEqual(self.writes, [Mutation.RESTORE, self.definition_operation, Mutation.START_PAUSED])
+                self.driver.resume(self.budget, paused, authorize=self.authorize)
+                with self.assertRaises(RecoveryRequired):
+                    self.driver.capture_admitted(self.budget, paused)
+                self.driver.stop(self.budget)
+                self.assertFalse(self.driver.wait_for_shutdown(self.budget, paused))
+                self.assertEqual(self.driver.capture_admitted(self.budget, paused), self.capture)
+                self.driver.reset(self.budget)
+                self.reopen().reset(self.budget)
+                self.assertEqual(self.writes, [Mutation.RESTORE, self.definition_operation, Mutation.START_PAUSED,
+                                              Mutation.RESUME, Mutation.STOP, Mutation.DEFINE_BLANK, Mutation.RESET])
+                self.assertEqual(self.writes, self.gates)
+
+    def test_shutdown_wait_brackets_the_running_generation_and_verifies_graceful_off(self):
+        self.configure()
+        paused = self.prepare()
+        self.driver.resume(self.budget, paused, authorize=self.authorize)
+        self.active_runtime.reset_mock()
+        with patch.object(control, "sleep", side_effect=lambda _: setattr(self, "reason", b"shut off (shutdown)")):
+            self.assertTrue(self.driver.wait_for_shutdown(self.budget, paused))
+        self.assertEqual(self.active_runtime.call_count, 2)
+        self.assertEqual(self.driver.capture_admitted(self.budget, paused), self.capture)
+        with self.assertRaises(ContainmentRejected):
+            self.reopen().capture_admitted(self.budget, paused)
+
+    def test_wait_does_not_discard_a_foreign_generation_on_immediate_shutdown(self):
+        self.configure()
+        paused = self.prepare()
+        self.driver.resume(self.budget, paused, authorize=self.authorize)
+
+        def replaced(*_args, **_kwargs):
+            self.reason = b"shut off (shutdown)"
+            return replace(self.runtime, start_ticks=self.runtime.start_ticks + 1)
+
+        self.active_runtime.side_effect = replaced
+        with self.assertRaisesRegex(ContainmentRejected, "generation or invocation changed"):
+            self.driver.wait_for_shutdown(self.budget, paused)
+
+    def test_missing_restore_changed_provider_or_failed_gate_blocks_start(self):
+        self.configure()
+        with self.assertRaises(ContainmentRejected):
+            self.driver.prepare_start(self.budget, provider=self.provider)
+        self.driver.restore(self.budget)
+        wrong = replace(self.provider, config=replace(self.provider.config, config_mtime_ns=100))
+        with self.assertRaises(ContainmentRejected):
+            self.driver.prepare_start(self.budget, provider=wrong)
+        self.denied = Mutation.START_PAUSED
+        with self.assertRaisesRegex(RecoveryRequired, "coordinator denied"):
+            self.driver.prepare_start(self.budget, provider=self.provider)
+        self.assertIsNone(self.journal.pending())
+        self.assertEqual(self.writes, [Mutation.RESTORE, self.definition_operation])
+        self.denied = None
+        self.reopen().stop(self.budget)
+        self.reopen().reset(self.budget)
+
+    def test_resume_rejects_foreign_authorization_and_consumes_pause(self):
+        self.configure()
+        paused = self.prepare()
+        with self.assertRaises(ContainmentRejected):
+            self.driver.resume(self.budget, paused, authorize=lambda request, _: control.PairedResumeAuthorization(
+                replace(request, deployment_sha256="f" * 64),
+            ))
+        with self.assertRaises(ContainmentRejected):
+            self.driver.resume(self.budget, paused, authorize=self.authorize)
+        self.assertNotIn(Mutation.RESUME, self.gates)
+        self.reopen().stop(self.budget)
+        self.reopen().reset(self.budget)
+
+    def test_cancellation_after_resume_effect_retains_acknowledged_console_for_cleanup(self):
+        self.configure()
+        paused = self.prepare()
+        self.assertFalse(self.driver.has_admitted_resume(self.budget.run_id, paused))
+        self.cancel_after = Mutation.RESUME
+        cancelled = replace(self.budget, cancellation=Event())
+        with self.assertRaises(RunCancelled):
+            self.driver.resume(cancelled, paused, authorize=self.authorize)
+        self.assertTrue(self.journal.acknowledged(self.budget.run_id, Mutation.RESUME))
+        self.assertIsNone(self.journal.pending())
+        queries = list(self.queries)
+        self.assertTrue(self.driver.has_admitted_resume(self.budget.run_id, paused))
+        self.assertFalse(self.driver.has_admitted_resume("f" * 32, paused))
+        self.assertFalse(self.reopen().has_admitted_resume(self.budget.run_id, paused))
+        self.assertEqual(self.queries, queries)
+        self.driver.stop(self.budget)
+        self.assertTrue(self.driver.has_admitted_resume(self.budget.run_id, paused))
+        self.assertEqual(self.driver.capture_admitted(self.budget, paused), self.capture)
+
+    def test_unacknowledged_resume_cannot_retain_console_authority(self):
+        self.configure()
+        paused = self.prepare()
+        self.lost_reply = Mutation.RESUME
+        with self.assertRaises(TimeoutError):
+            self.driver.resume(self.budget, paused, authorize=self.authorize)
+        self.assertFalse(self.journal.acknowledged(self.budget.run_id, Mutation.RESUME))
+        self.assertIs(self.journal.pending().operation, Mutation.RESUME)
+        self.assertIsNone(self.driver._running)
+        self.assertFalse(self.driver.has_admitted_resume(self.budget.run_id, paused))
+        with self.assertRaises(RecoveryRequired):
+            self.driver.capture_admitted(self.budget, paused)
+
+    def test_cleanup_refuses_a_changed_process_and_any_ambiguous_provider_call(self):
+        self.configure()
+        paused = self.prepare()
+        self.driver.resume(self.budget, paused, authorize=self.authorize)
+        self.active_runtime.return_value = replace(self.runtime, start_ticks=self.runtime.start_ticks + 1)
+        with self.assertRaises(RecoveryRequired):
+            self.reopen().stop(self.budget)
+        with self.assertRaises(ContainmentRejected):
+            self.driver.wait_for_shutdown(self.budget, paused)
+        self.active_runtime.return_value = self.runtime
+        self.lost_reply = Mutation.STOP
+        with self.assertRaises(TimeoutError):
+            self.reopen().stop(self.budget)
+        for action in (self.reopen().stop, self.reopen().reset):
+            with self.assertRaises(RecoveryRequired):
+                action(self.budget)
+        self.assertIs(self.journal.pending().operation, Mutation.STOP)
+        self.assertNotIn(Mutation.RESET, self.gates)
+
+    def test_untouched_cleanup_verifies_idle_without_mutation_or_binding(self):
+        self.configure()
+        self.driver.stop(self.budget)
+        self.driver.reset(self.budget)
+        self.assertEqual(self.gates, [])
+        with self.assertRaises(RecoveryRequired):
+            self.journal.require_host_boot(self.budget.run_id, HOST_BOOT)
+        self.reason = b"paused (user)"
+        with self.assertRaises(PreflightError):
+            self.driver.reset(self.budget)
+        self.assertEqual(self.gates, [])

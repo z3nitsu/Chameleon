@@ -11,8 +11,10 @@ import os
 import re
 import sys
 from time import monotonic, sleep
+from typing import Protocol
 
 from .boot_artifacts import BootArtifactsPolicy
+from .connected_qemu_runtime import ConnectedQemuRuntimeFacts
 from .console_capture import ConsoleCaptureResult, LogIdentity
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .libvirt_control import BoundLibvirtControl, CommandRunner, _READ_VIRSH, _VIRSH, _run_virsh
@@ -89,11 +91,20 @@ def _define_xml(payload: bytes, budget: Budget, *, connection_uri: str = _VIRSH[
         return _run_virsh((*endpoint, "define", f"/proc/self/fd/{fd}"), _MAX_INFO_BYTES, budget, pass_fds=(fd,))
 
 
-def _generation(runtime: QemuRuntimeFacts) -> ProcessGeneration:
-    return ProcessGeneration(runtime.active_id, runtime.pid, runtime.start_ticks)
+def _generation(runtime: QemuRuntimeFacts | ConnectedQemuRuntimeFacts) -> ProcessGeneration:
+    active_id = runtime.link.arguments.active_id if isinstance(runtime, ConnectedQemuRuntimeFacts) else runtime.active_id
+    return ProcessGeneration(active_id, runtime.pid, runtime.start_ticks)
 
 
-class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollment, FactsT: _PausedProbeFacts](ABC):
+class _DirectBootPaused(Protocol):
+    @property
+    def run_id(self) -> str: ...
+
+    @property
+    def qemu(self) -> QemuRuntimeFacts | ConnectedQemuRuntimeFacts: ...
+
+
+class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollment, FactsT: _DirectBootPaused](ABC):
     """Operate one enrolled direct-boot domain while the caller holds its lease."""
 
     _definition_operation: Mutation
@@ -129,9 +140,12 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
     def _before_mutation(self, budget: Budget) -> None:
         budget.check()
 
-    def _change(self, operation: Mutation, budget: Budget, call: Callable[[], bytes]) -> bytes:
+    def _begin_mutation(self, operation: Mutation, budget: Budget) -> MutationIntent:
         self._before_mutation(budget)
-        intent = self._journal.begin(budget.run_id, operation)
+        return self._journal.begin(budget.run_id, operation)
+
+    def _change(self, operation: Mutation, budget: Budget, call: Callable[[], bytes]) -> bytes:
+        intent = self._begin_mutation(operation, budget)
         result = call()
         self._journal.acknowledge(intent)
         budget.check()
@@ -157,8 +171,7 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
                 return self._runner(argv, limit, current_budget)
             if operation not in (Mutation.RESTORE, Mutation.RESET) or argv != expected or intent is not None:
                 raise ContainmentRejected("Unexpected libvirt call from the direct-boot baseline adapter")
-            self._before_mutation(current_budget)
-            intent = self._journal.begin(current_budget.run_id, operation)
+            intent = self._begin_mutation(operation, current_budget)
             return self._runner(argv, limit, current_budget)
 
         control = BoundLibvirtControl(self.lab.binding, self.lab.storage, runner=run)
@@ -269,13 +282,18 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
             budget.check()
             raise ContainmentRejected("The paused direct-boot admission check failed") from exc
 
-    def _resume(self, budget: Budget, facts: FactsT) -> tuple[EnrollmentT, FactsT]:
+    def _resume(
+        self, budget: Budget, facts: FactsT, *, authorize: Callable[[FactsT, Budget], None] | None = None,
+    ) -> tuple[EnrollmentT, FactsT]:
         prepared, self._prepared = self._prepared, None
         self._journal.require_settled()
         if prepared is None or prepared[1] != facts or facts.run_id != budget.run_id:
             raise ContainmentRejected("Resume requires the fresh same-run paused admission record")
-        if self._admission(prepared[0], budget) != facts:
+        current = self._admission(prepared[0], budget)
+        if current != facts:
             raise ContainmentRejected("Paused smoke admission changed before resume")
+        if authorize is not None:
+            authorize(current, budget)
         self._change(Mutation.RESUME, budget, lambda: self._runner(
             (*_VIRSH, "resume", self.lab.binding.domain_uuid), _MAX_INFO_BYTES, budget,
         ))
@@ -378,7 +396,7 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
             raise RecoveryRequired("Direct-boot cleanup requires a powered-off owned domain")
 
     @abstractmethod
-    def _active_runtime(self, name: str, active: int, budget: Budget) -> QemuRuntimeFacts:
+    def _active_runtime(self, name: str, active: int, budget: Budget) -> QemuRuntimeFacts | ConnectedQemuRuntimeFacts:
         raise NotImplementedError
 
     @abstractmethod
