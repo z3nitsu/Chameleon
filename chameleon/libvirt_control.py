@@ -199,10 +199,11 @@ def _poll_budget(budget: Budget) -> float:
     return max(0, min(_POLL_SECONDS, budget.deadline - monotonic()))
 
 
-def _run_virsh(argv: tuple[str, ...], limit: int, budget: Budget) -> bytes:
+def _run_virsh(argv: tuple[str, ...], limit: int, budget: Budget, *, pass_fds: tuple[int, ...] = ()) -> bytes:
     if sys.platform != "linux":
         raise LibvirtControlError("Bound libvirt control requires the Linux lab host")
     budget.check()
+    inherited = {"pass_fds": pass_fds} if pass_fds else {}
     with selectors.DefaultSelector() as selector:
         process = subprocess.Popen(
             argv,
@@ -211,6 +212,7 @@ def _run_virsh(argv: tuple[str, ...], limit: int, budget: Budget) -> bytes:
             stderr=subprocess.DEVNULL,
             cwd="/",
             env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+            **inherited,
         )
         assert process.stdout is not None
         try:

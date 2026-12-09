@@ -22,6 +22,8 @@ Use `python -m chameleon compare <root> --baseline <id> ... --candidate <id> ...
 
 On an authorized Linux host with a dedicated lab binding, `python -m chameleon preflight <binding.json>` checks the inactive VM and snapshot with read-only libvirt access. Configure it using the [binding template](examples/lab-binding.example.json) and the [preflight contract](docs/experiments/blackout-preflight.md). A passing result covers static inspection only. Fixture execution requires live qualification.
 
+On the qualified Linux lab, `python -m chameleon blackout run` runs the fixed Blackout smoke fixture after paused host admission, restores the blank snapshot, and publishes a verified evidence bundle. `blackout recover` reconciles pending controller state. Follow the [operator enrollment and recovery procedure](docs/experiments/blackout-controller.md).
+
 ## Project status
 
 This repository is in development. See [status and verification](docs/STATUS.md) for the checks performed in this workspace and the work still required on the Ubuntu host.

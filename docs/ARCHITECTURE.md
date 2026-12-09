@@ -37,9 +37,11 @@ Run lifecycle, fixture outcome, evidence coverage, and cleanup status are indepe
 
 The concrete libvirt path must verify snapshot identity, full restore metadata, inactive end state, and storage ownership before any restore. Snapshot reversion replaces guest state, so runtime binding and operator authorization are specific to the dedicated disposable domain. [libvirt snapshot commands](https://www.libvirt.org/manpages/virsh.html#snapshot-revert)
 
-The Blackout preflight can inspect an operator-enrolled offline QCOW2 disk and separately compare an already-paused domain with its pinned inactive definition. Both return structural receipts. A manual host confinement gate qualified the interface probe and the reviewed Blackout smoke fixture on the dedicated VM. The controller backend still needs to bind this host gate to the execution lifecycle. [Ubuntu probe results](experiments/ubuntu-blackout-qualification.md) · [Blackout smoke results](experiments/ubuntu-blackout-smoke.md)
+The Blackout preflight can inspect an operator-enrolled offline QCOW2 disk and separately compare an already-paused domain with its pinned inactive definition. Both return structural receipts. The Blackout controller binds live paused admission, a same-run resume receipt, and verified reset to one durable deployment. [Ubuntu probe results](experiments/ubuntu-blackout-qualification.md) · [Controller qualification](experiments/blackout-controller.md)
 
 The read-only paused smoke admission check takes the controller's run ID and a prepared enrollment. It brackets QEMU runtime inspection with matching paused libvirt state, the original current snapshot, and both XML definitions. The boot artifacts and virtlogd profile must still match preparation. The console must be the same enrolled private, empty file with no rollover backups. The caller holds the lab lease and owns the transition from these observations to execution.
+
+The CLI pins one state root per VM. The Blackout backend commits an intent before each libvirt mutation and separately records a successful reply. An unacknowledged call reserves the lab for independent reconciliation. The controller persists terminal outcome and cleanup before publishing the verified bundle, and keeps publication pending until it can confirm the published record.
 
 ## Worlds and fixtures
 

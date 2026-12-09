@@ -37,6 +37,8 @@ For each run, verify the current binding and policy against that qualification b
 
 Failure to prove a safe idle state quarantines the lab. Preserve the lifecycle trace and retained artifacts for investigation. Recovery must independently establish that the owned guest is off, the expected world resources are gone, and the verified baseline is restored before admitting a run.
 
+The Blackout controller registers the private state root beside the bound disk and keeps unacknowledged libvirt calls durable across controller restarts. An acknowledged paused startup still needs live admission. Boot input ownership may transition to the verified confined QEMU UID during libvirt setup. The admission check retains strict mode, inode, size, modification time, and digest checks under the same enrolled directory. The running QEMU process must carry the expected enforcing AppArmor profile. [Managed Blackout qualification](experiments/blackout-controller.md)
+
 ## Residual risks and release gates
 
 World compilation fixes simulator addresses and ports and emits provider configuration as data. The analysis guest must still be constrained to an independently verified lab topology. For evidence reading, the operator must keep storage private and prevent concurrent modification by untrusted processes. The bundle validates normalized records and file digests and treats raw bytes as inert data. After a writer interruption, pending inspection tests the integrity of indexed raw files and identifies unindexed raw bytes for reconciliation. [World export](WORLDS.md) · [Evidence bundles](EVIDENCE.md)

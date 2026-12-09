@@ -267,8 +267,8 @@ def _check_domain_info(output: bytes, uuid: str, *, state: str) -> tuple[str, st
         raise PreflightError("virsh dominfo returned invalid text.") from None
     for line in lines:
         label, _, value = line.partition(":")
-        if state == "paused" and label == "Messages":
-            raise PreflightError("virsh dominfo reported domain warnings during paused preflight.")
+        if state in {"paused", "running"} and label == "Messages":
+            raise PreflightError("virsh dominfo reported warnings for the active domain.")
         if label not in expected and label not in {"Id", "Name", "Autostart Once"}:
             continue
         if label in fields:
@@ -280,7 +280,7 @@ def _check_domain_info(output: bytes, uuid: str, *, state: str) -> tuple[str, st
     if fields.get("Autostart Once", "disable") != "disable":
         raise PreflightError("virsh dominfo reported unsafe one-time autostart state.")
     domain_id = fields.get("Id", "")
-    if state == "paused":
+    if state in {"paused", "running"}:
         if not re.fullmatch(r"[1-9][0-9]{0,9}", domain_id) or int(domain_id) > 2**31 - 1:
             raise PreflightError("virsh dominfo did not confirm a valid active domain ID.")
     elif domain_id != "-":

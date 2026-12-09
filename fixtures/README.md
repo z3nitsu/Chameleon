@@ -16,7 +16,7 @@ The fixture emits UTF-8 JSON Lines to stdout. Every line carries `schema_version
 
 For a positive control after containment qualification, independently observe the parent and child start and exit, their process relationship, and creation, modification, and deletion of `activity.txt` in the experiment window. Compare that telemetry with the fixture's stdout and the launcher's exit status. Keep stdout as a fixture-origin artifact and record the scope and completeness of each independent collector. Use the separate containment probes for network coverage. [Threat model](../docs/THREAT_MODEL.md) · [Experiment qualification](../docs/experiments/)
 
-The digest above describes the current source bytes. The private image builder and supervisor check the fixture digest against this reviewed value. The Ubuntu test retained the complete stdout receipt stream and the strace observations for the selected fixture. Controller-managed execution remains pending. [Blackout smoke results](../docs/experiments/ubuntu-blackout-smoke.md)
+The digest above describes the current source bytes. The private image builder and supervisor check the fixture digest against this reviewed value. The Ubuntu tests retained the complete stdout receipt stream and the strace observations for the selected fixture. [Blackout smoke results](../docs/experiments/ubuntu-blackout-smoke.md) · [Controller qualification](../docs/experiments/blackout-controller.md)
 
 ## Network smoke
 

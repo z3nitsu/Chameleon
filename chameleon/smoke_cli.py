@@ -1,0 +1,371 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Load a private operator enrollment for the fixed Blackout smoke controller."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import signal
+import sqlite3
+import stat
+import sys
+from contextlib import ExitStack, closing
+from dataclasses import asdict, replace
+from pathlib import Path, PurePosixPath
+from threading import Event, current_thread, main_thread
+from typing import TYPE_CHECKING, cast
+
+from . import boot_artifacts
+from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
+from .console_capture import LogIdentity
+from .controller import LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec
+from .qemu_runtime import QemuProcessPolicy
+from .storage import StoragePolicy
+from .virtlogd import VirtlogdPolicy
+from .virtualization import _MAX_XML_BYTES, LabBinding, PreflightError
+from .worlds import validate_world
+
+if TYPE_CHECKING:
+    from .controller import Controller
+    from .smoke_control import SmokeLab
+
+_LAB_FIELDS = frozenset({
+    "schema_version", "lab_id", "binding", "storage", "baseline_xml", "boot", "qemu_uid", "virtlogd_sha256",
+})
+_BOOT_FIELDS = frozenset({"directory", "directory_owner_uid", "kernel", "initrd"})
+_PIN_FIELDS = frozenset({"path", "owner_uid", "sha256"})
+_CONTROLLER_DB = "controller.sqlite3"
+_MUTATION_DB = "mutations.sqlite3"
+_SQLITE_SUFFIXES = ("", "-journal", "-wal", "-shm")
+_STATE_FILES = tuple(
+    base + suffix
+    for base in (_CONTROLLER_DB, _MUTATION_DB, f"{_CONTROLLER_DB}.lease")
+    for suffix in _SQLITE_SUFFIXES
+)
+_REGISTRY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS state_registration (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    deployment_sha256 TEXT NOT NULL,
+    state_path TEXT NOT NULL,
+    state_device TEXT NOT NULL,
+    state_inode TEXT NOT NULL
+)
+"""
+_MAX_ERROR_CHARS = 512
+
+
+def _require_linux() -> None:
+    if sys.platform != "linux":
+        raise ConfigurationError("Blackout run and recovery require the Linux lab host")
+
+
+def _fields(value: object, fields: frozenset[str], label: str) -> dict[str, object]:
+    if not isinstance(value, dict) or value.keys() != fields:
+        raise ConfigurationError(f"The {label} must contain exactly its enrolled fields")
+    return value
+
+
+def _private_path(path: Path, label: str) -> Path:
+    absolute = path.absolute()
+    if not boot_artifacts._canonical_path(absolute.as_posix()):
+        raise ConfigurationError(f"The {label} path must be a canonical Linux path")
+    return absolute
+
+
+def _read_operator_file(path: Path, *, limit: int, label: str) -> bytes:
+    absolute = _private_path(path, label)
+    account_uid = os.geteuid()
+    try:
+        directory_flags, file_flags = boot_artifacts._linux_flags()
+        with ExitStack() as stack:
+            parent_path = str(absolute.parent)
+            parent_uid = boot_artifacts._entry_stat(parent_path, None).st_uid
+            if parent_uid not in (0, account_uid):
+                raise ConfigurationError(f"The {label} directory must be owned by root or the operator")
+            chain = boot_artifacts._directory_chain(parent_path, parent_uid, directory_flags, stack)
+            parent = chain[-1]
+            initial = boot_artifacts._entry_stat(absolute.name, parent.fd)
+            if (
+                not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1 or initial.st_dev != parent.initial.st_dev
+                or initial.st_uid not in (0, account_uid) or initial.st_mode & 0o022 or not 0 < initial.st_size <= limit
+            ):
+                raise ConfigurationError(f"The {label} must be a bounded, protected regular file")
+            descriptor = os.open(absolute.name, file_flags, dir_fd=parent.fd)
+            stack.callback(os.close, descriptor)
+            expected = boot_artifacts._state(initial, exact=True)
+            if boot_artifacts._state(os.fstat(descriptor), exact=True) != expected:
+                raise ConfigurationError(f"The {label} changed while opening")
+            data = bytearray()
+            while len(data) <= initial.st_size:
+                chunk = os.read(descriptor, min(64 * 1024, initial.st_size + 1 - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            if (
+                len(data) != initial.st_size
+                or boot_artifacts._state(os.fstat(descriptor), exact=True) != expected
+                or boot_artifacts._state(boot_artifacts._entry_stat(absolute.name, parent.fd), exact=True) != expected
+            ):
+                raise ConfigurationError(f"The {label} changed during inspection")
+            boot_artifacts._check_chain(chain)
+            return bytes(data)
+    except (OSError, boot_artifacts.BootArtifactError) as exc:
+        raise ConfigurationError(f"The {label} could not be safely opened or read") from exc
+
+
+def _boot_pin(value: object) -> boot_artifacts.BootArtifactPin:
+    data = _fields(value, _PIN_FIELDS, "boot artifact pin")
+    return boot_artifacts.BootArtifactPin(
+        cast(str, data["path"]), cast(int, data["owner_uid"]), cast(str, data["sha256"]),
+    )
+
+
+def load_smoke_lab(path: Path) -> SmokeLab:
+    """Load a complete operator enrollment without probing or altering the lab."""
+    _require_linux()
+    data = _fields(
+        decode_json_object(_read_operator_file(path, limit=MAX_CONFIG_BYTES, label="Blackout operator configuration")),
+        _LAB_FIELDS,
+        "Blackout operator configuration",
+    )
+    if type(data["schema_version"]) is not int or data["schema_version"] != 1:
+        raise ConfigurationError("Only Blackout operator configuration schema version 1 is supported")
+    lab_id = data["lab_id"]
+    if not isinstance(lab_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", lab_id):
+        raise ConfigurationError("The lab ID must be a bounded provisioned identifier")
+    location = data["baseline_xml"]
+    if not isinstance(location, str) or not boot_artifacts._canonical_path(location):
+        raise ConfigurationError("The baseline XML requires a canonical absolute Linux path")
+    binding_data, storage_data = data["binding"], data["storage"]
+    if not isinstance(binding_data, dict) or not isinstance(storage_data, dict):
+        raise ConfigurationError("Blackout binding and storage policy must be JSON objects")
+    try:
+        binding = LabBinding.from_mapping(binding_data)
+        storage = StoragePolicy.from_mapping(storage_data)
+        if storage.lab_binding_sha256 != binding.sha256:
+            raise ConfigurationError("The storage policy belongs to a different lab binding")
+        boot_data = _fields(data["boot"], _BOOT_FIELDS, "boot policy")
+        boot = boot_artifacts.BootArtifactsPolicy(
+            cast(str, boot_data["directory"]), cast(int, boot_data["directory_owner_uid"]),
+            _boot_pin(boot_data["kernel"]), _boot_pin(boot_data["initrd"]),
+        )
+        qemu = QemuProcessPolicy(cast(int, data["qemu_uid"]))
+        log = VirtlogdPolicy(cast(str, data["virtlogd_sha256"]))
+        baseline = _read_operator_file(Path(location), limit=_MAX_XML_BYTES, label="blank baseline XML")
+        if hashlib.sha256(baseline).hexdigest() != binding.domain_xml_sha256:
+            raise ConfigurationError("The baseline XML differs from the binding's enrolled digest")
+        from .smoke_control import SmokeLab
+
+        return SmokeLab(lab_id, binding, storage, baseline, boot, qemu, log)
+    except PreflightError as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _entry_if_present(name: str, directory_fd: int) -> os.stat_result | None:
+    try:
+        return boot_artifacts._entry_stat(name, directory_fd)
+    except FileNotFoundError:
+        return None
+
+
+def _private_database(info: os.stat_result, directory_device: int, account_uid: int) -> bool:
+    return (
+        stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == account_uid
+        and info.st_dev == directory_device and not info.st_mode & 0o022
+    )
+
+
+def _prepare_state(state: Path, *, recover: bool) -> LogIdentity | None:
+    """Validate an existing private state root and identify any known durable state."""
+    account_uid = os.geteuid()
+    try:
+        directory_flags, _ = boot_artifacts._linux_flags()
+        with ExitStack() as stack:
+            chain = boot_artifacts._directory_chain(str(state), account_uid, directory_flags, stack)
+            root = chain[-1]
+            if stat.S_IMODE(root.initial.st_mode) != 0o700:
+                raise ConfigurationError("The existing state directory must be mode 0700 and owned by the operator")
+            present: set[str] = set()
+            for name in _STATE_FILES:
+                info = _entry_if_present(name, root.fd)
+                if info is None:
+                    continue
+                if not _private_database(info, root.initial.st_dev, account_uid):
+                    raise ConfigurationError("The state contains an unsafe journal or journal sidecar")
+                present.add(name)
+            evidence = _entry_if_present("evidence", root.fd)
+            if evidence is not None and (
+                not stat.S_ISDIR(evidence.st_mode) or stat.S_IMODE(evidence.st_mode) != 0o700
+                or evidence.st_uid != account_uid or evidence.st_dev != root.initial.st_dev
+            ):
+                raise ConfigurationError("The evidence directory must be an operator-owned local 0700 directory")
+            boot_artifacts._check_chain(chain)
+            if _CONTROLLER_DB not in present:
+                if present:
+                    raise ConfigurationError("The controller journal is missing from existing Blackout state")
+                if recover:
+                    return None
+            elif _MUTATION_DB not in present or evidence is None:
+                raise ConfigurationError("Existing Blackout state requires its mutations journal and evidence directory")
+            if evidence is None:
+                os.mkdir("evidence", mode=0o700, dir_fd=root.fd)
+            return LogIdentity(root.initial.st_dev, root.initial.st_ino)
+    except (OSError, boot_artifacts.BootArtifactError) as exc:
+        raise ConfigurationError("The existing private Blackout state could not be safely opened") from exc
+
+
+def _bind_registry(registry: Path, deployment: str, state: Path, state_identity: LogIdentity) -> None:
+    expected = (deployment, str(state), str(state_identity.device), str(state_identity.inode))
+    with closing(sqlite3.connect(f"{registry.as_uri()}?mode=rw", uri=True)) as db, db:
+        db.execute("PRAGMA synchronous = FULL")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute(_REGISTRY_SCHEMA)
+        db.execute(
+            "INSERT OR IGNORE INTO state_registration VALUES (1, ?, ?, ?, ?)",
+            expected,
+        )
+        recorded = db.execute(
+            "SELECT deployment_sha256, state_path, state_device, state_inode FROM state_registration WHERE singleton = 1"
+        ).fetchone()
+        if recorded != expected:
+            raise ConfigurationError("This VM is registered to a different deployment or private state root")
+
+
+def _registry_file(
+    name: str, anchor: boot_artifacts._Directory, account_uid: int,
+) -> os.stat_result | None:
+    current = None
+    sidecars_present = False
+    for suffix in _SQLITE_SUFFIXES:
+        info = _entry_if_present(f"{name}{suffix}", anchor.fd)
+        if info is None:
+            continue
+        if not _private_database(info, anchor.initial.st_dev, account_uid) or stat.S_IMODE(info.st_mode) != 0o600:
+            raise ConfigurationError("The VM state registry contains an unsafe database or sidecar")
+        if not suffix:
+            current = info
+        else:
+            sidecars_present = True
+    if current is None and sidecars_present:
+        raise ConfigurationError("The VM state registry database is missing while sidecars exist")
+    return current
+
+
+def _verify_state_root(state: Path, expected: LogIdentity, account_uid: int, directory_flags: int) -> None:
+    with ExitStack() as stack:
+        chain = boot_artifacts._directory_chain(str(state), account_uid, directory_flags, stack)
+        initial = chain[-1].initial
+        if stat.S_IMODE(initial.st_mode) != 0o700 or LogIdentity(initial.st_dev, initial.st_ino) != expected:
+            raise ConfigurationError("The private state root changed during enrollment")
+        boot_artifacts._check_chain(chain)
+
+
+def _register_state(lab: SmokeLab, state: Path, state_identity: LogIdentity) -> None:
+    """Bind the VM to one durable state root in its protected disk directory."""
+    directory = Path(lab.binding.disk_path).parent
+    name = f".chameleon-blackout-{lab.binding.domain_uuid}.sqlite3"
+    account_uid = os.geteuid()
+    try:
+        directory_flags, file_flags = boot_artifacts._linux_flags()
+        _verify_state_root(state, state_identity, account_uid, directory_flags)
+        with ExitStack() as stack:
+            chain = boot_artifacts._directory_chain(str(directory), account_uid, directory_flags, stack)
+            anchor = chain[-1]
+            registered = _registry_file(name, anchor, account_uid)
+            boot_artifacts._check_chain(chain)
+            if registered is None:
+                try:
+                    descriptor = os.open(name, file_flags | os.O_CREAT | os.O_EXCL, mode=0o600, dir_fd=anchor.fd)
+                except FileExistsError:
+                    pass
+                else:
+                    os.close(descriptor)
+                registered = _registry_file(name, anchor, account_uid)
+                if registered is None:
+                    raise ConfigurationError("The new VM state registry disappeared before opening")
+            _bind_registry(directory / name, lab.sha256, state, state_identity)
+            final = _registry_file(name, anchor, account_uid)
+            if final is None or boot_artifacts._identity(final) != boot_artifacts._identity(registered):
+                raise ConfigurationError("The VM state registry changed identity during registration")
+            os.fsync(anchor.fd)
+            after = os.fstat(anchor.fd)
+            if boot_artifacts._identity(after) != boot_artifacts._identity(anchor.initial):
+                raise ConfigurationError("The VM state registry directory changed identity or permissions")
+            boot_artifacts._check_chain([*chain[:-1], replace(anchor, initial=after)])
+        _verify_state_root(state, state_identity, account_uid, directory_flags)
+    except (OSError, boot_artifacts.BootArtifactError) as exc:
+        raise ConfigurationError("Could not safely open the private VM state registry") from exc
+
+
+def _record_result(record: RunRecord, *, recover: bool) -> tuple[int, dict[str, object]]:
+    if record.pending:
+        ok, status = False, "pending"
+    elif recover:
+        ok, status = True, "recovered"
+    else:
+        ok = record.outcome is Outcome.COMPLETED and record.exit_code == 0
+        status = "completed" if ok else "failed"
+    return (0 if ok else 1), {"ok": ok, "status": status, "record": asdict(record)}
+
+
+def _run_cancellable(controller: Controller, spec: RunSpec) -> RunRecord:
+    cancellation = Event()
+    if current_thread() is not main_thread():
+        return controller.run(spec, cancellation=cancellation)
+    old_handler = signal.signal(signal.SIGINT, lambda *_: cancellation.set())
+    try:
+        return controller.run(spec, cancellation=cancellation)
+    finally:
+        signal.signal(signal.SIGINT, old_handler)
+
+
+def run_blackout_command(
+    action: str, *, lab_path: Path, state_path: Path, world_path: Path,
+) -> tuple[int, dict[str, object]]:
+    """Run the one enrolled fixture or reconcile the current controller record."""
+    if action not in ("run", "recover"):
+        raise ConfigurationError("Unsupported Blackout controller action")
+    _require_linux()
+    recover = action == "recover"
+    try:
+        lab = load_smoke_lab(lab_path)
+        world = validate_world(decode_json_object(
+            _read_operator_file(world_path, limit=MAX_CONFIG_BYTES, label="Blackout world configuration")
+        ))
+        if world.settings()["name"] != "blackout":
+            raise ConfigurationError("The fixed Blackout smoke requires a Blackout v1 world")
+        state = _private_path(state_path, "Blackout state")
+        state_identity = _prepare_state(state, recover=recover)
+        if state_identity is None:
+            return 0, {"ok": True, "status": "no-pending-run", "record": None}
+        _register_state(lab, state, state_identity)
+
+        from .controller import Controller
+        from .smoke_backend import SmokeBackend, smoke_run_spec
+        from .smoke_control import SmokeLibvirtControl
+        from .smoke_evidence import SmokeEvidenceStore
+        from .smoke_journal import SmokeJournal
+
+        journal = SmokeJournal(state / _MUTATION_DB, deployment_sha256=lab.sha256)
+        journal.require_settled()
+        control = SmokeLibvirtControl(lab, journal)
+        evidence = SmokeEvidenceStore(state / "evidence")
+        backend = SmokeBackend(control, evidence, world)
+        controller = Controller(
+            state / _CONTROLLER_DB, lab.lab_id, backend, lab_binding_sha256=lab.sha256, publisher=evidence,
+        )
+        if recover:
+            result = controller.recover()
+            if result is None:
+                return 0, {"ok": True, "status": "no-pending-run", "record": None}
+        else:
+            result = _run_cancellable(controller, smoke_run_spec(world))
+        return _record_result(result, recover=recover)
+    except (LabBusy, RecoveryRequired) as exc:
+        status = "busy" if isinstance(exc, LabBusy) else "recovery-required"
+        return 1, {"ok": False, "status": status, "error": str(exc)[:_MAX_ERROR_CHARS]}
+    except (OSError, sqlite3.Error) as exc:
+        raise ConfigurationError("The enrolled Blackout state could not be opened or updated") from exc
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)[:_MAX_ERROR_CHARS]) from exc

@@ -173,7 +173,7 @@ class SmokeConsoleNativeTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), b"stranded")
 
     def test_refuses_symlink_listable_directory_rollovers_and_replaced_file(self):
-        self.path.symlink_to(self.boot.kernel)
+        self.path.symlink_to(self.boot.kernel.path)
         with self.assertRaises(SmokeDefinitionError):
             self.prepare()
         self.assertEqual(Path(self.boot.kernel.path).read_bytes(), KERNEL_BYTES)

@@ -30,6 +30,17 @@ def main(argv: list[str] | None = None) -> int:
     preflight_mode.add_argument("--paused", action="store_true", help="Inspect an already-paused Blackout domain")
     preflight_mode.add_argument("--storage-policy", type=Path, help="Also verify the enrolled offline QCOW2 file")
 
+    blackout = commands.add_parser("blackout", help="Run or recover the fixed Blackout smoke on an enrolled lab")
+    blackout_actions = blackout.add_subparsers(dest="action", required=True)
+    for action, description in (
+        ("run", "Run the reviewed Blackout smoke through the controller"),
+        ("recover", "Recover the lab's pending controller record"),
+    ):
+        operation = blackout_actions.add_parser(action, help=description)
+        operation.add_argument("--lab", required=True, type=Path, help="Private operator enrollment JSON")
+        operation.add_argument("--state", required=True, type=Path, help="Existing private state directory")
+        operation.add_argument("--world", required=True, type=Path, help="Reviewed Blackout v1 world JSON")
+
     evidence = commands.add_parser("evidence", help="Verify and inspect local evidence bundles")
     operations = evidence.add_subparsers(dest="action", required=True)
     verify = operations.add_parser("verify", help="Verify integrity and print the experiment manifest")
@@ -56,6 +67,14 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
+        if args.command == "blackout":
+            from .smoke_cli import run_blackout_command
+
+            exit_code, output = run_blackout_command(
+                args.action, lab_path=args.lab, state_path=args.state, world_path=args.world,
+            )
+            print(json.dumps(output, indent=2, sort_keys=True))
+            return exit_code
         if args.command == "world":
             plan = load_world(args.config)
             if args.action == "compile":

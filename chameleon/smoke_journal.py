@@ -123,6 +123,10 @@ class SmokeJournal:
             db.execute("PRAGMA synchronous = FULL")
             yield db
 
+    @property
+    def deployment_sha256(self) -> str:
+        return self._deployment_sha256
+
     def pending(self) -> MutationIntent | None:
         with self._database() as db:
             row = db.execute(
