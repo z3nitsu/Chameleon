@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Supervise the reviewed Blackout smoke inside its dedicated Linux guest."""
+"""Supervise the reviewed smoke fixtures inside their dedicated Linux guests."""
 
 from base64 import b64encode
 from contextlib import ExitStack
@@ -33,6 +33,9 @@ WAIT_LIMIT = 4096
 STDERR_LIMIT = 2048
 _FIXTURE_SOURCE_LIMIT = 16384
 _PREFIX = b"CHAMELEON_BLACKOUT_SMOKE_V1 "
+_NETWORK_PREFIX = b"CHAMELEON_NETWORK_SMOKE_V1 "
+_NETWORK_FIXTURE = "/fixture/network_smoke.py"
+_NETWORK_FIXTURE_SHA256 = "123c5139036b523dd4801eebf775ccafd42703a6519178bae40b5a9f4283091c"
 _SYSCALLS = "execve,clone,clone3,fork,vfork,openat,write,unlink,unlinkat,exit,exit_group"
 
 
@@ -104,14 +107,14 @@ def _check_program(path: Path, *, required_mode: int) -> None:
         raise SupervisionError("Program file is outside the reviewed root-owned layout")
 
 
-def _check_guest_layout() -> None:
-    fixture = Path(FIXTURE)
+def _check_guest_layout(fixture_path: str = FIXTURE, digest: str = FIXTURE_SHA256) -> None:
+    fixture = Path(fixture_path)
     _check_program(Path(PYTHON), required_mode=stat.S_IXOTH)
     _check_program(Path(STRACE), required_mode=stat.S_IXOTH)
     _check_program(fixture, required_mode=stat.S_IROTH)
     with fixture.open("rb") as source:
         data = source.read(_FIXTURE_SOURCE_LIMIT + 1)
-    if len(data) > _FIXTURE_SOURCE_LIMIT or sha256(data).hexdigest() != FIXTURE_SHA256:
+    if len(data) > _FIXTURE_SOURCE_LIMIT or sha256(data).hexdigest() != digest:
         raise SupervisionError("Fixture bytes do not match the reviewed digest")
     info = SCRATCH.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o1777:
@@ -142,12 +145,12 @@ def _apply_guest_limits() -> None:
         resource.setrlimit(limit, (cap, cap))
 
 
-def _launch(trace_path: Path) -> subprocess.Popen:
+def _launch(trace_path: Path, fixture_path: str = FIXTURE) -> subprocess.Popen:
     return subprocess.Popen(
         [
             STRACE, "-f", "-ttt", "-y", "-s", "128", "-q", "--kill-on-exit",
             "-e", f"trace={_SYSCALLS}", "-o", str(trace_path), "--",
-            PYTHON, "-I", "-S", "-B", FIXTURE,
+            PYTHON, "-I", "-S", "-B", fixture_path,
         ],
         cwd="/",
         env={"LC_ALL": "C"},
@@ -234,7 +237,7 @@ def _drain(
             capture.returncode = _stop_wrapper(process)
 
 
-def _capture() -> _Capture:
+def _capture(fixture_path: str = FIXTURE, digest: str = FIXTURE_SHA256) -> _Capture:
     stage = "invocation"
     try:
         if (
@@ -245,7 +248,7 @@ def _capture() -> _Capture:
         ):
             raise SupervisionError("Supervisor requires its fixed guest init invocation")
         stage = "guest-layout"
-        _check_guest_layout()
+        _check_guest_layout(fixture_path, digest)
         stage = "guest-limits"
         _apply_guest_limits()
         # Retain the direct child's wait status until the capture or cleanup reaps it.
@@ -255,7 +258,7 @@ def _capture() -> _Capture:
         with TemporaryDirectory(dir=SCRATCH, prefix=".chameleon-smoke-") as scratch, ExitStack() as stack:
             path, trace, hold = _open_trace_pipe(Path(scratch), stack)
             stage = "launch"
-            process = _launch(path)
+            process = _launch(path, fixture_path)
             stack.enter_context(process.stdout)
             stack.enter_context(process.stderr)
             stage = "trace-read"
@@ -264,15 +267,15 @@ def _capture() -> _Capture:
         return _Capture.unavailable(_Failure.from_error(stage, error))
 
 
-def _frame(console: BinaryIO, tag: bytes, data: bytes, omission: str | None = None) -> None:
+def _frame(console: BinaryIO, tag: bytes, data: bytes, omission: str | None = None, *, prefix: bytes = _PREFIX) -> None:
     if omission:
         body = b"OMITTED " + omission.encode("ascii")
     else:
         body = sha256(data).hexdigest().encode("ascii") + b" " + b64encode(data)
-    console.write(_PREFIX + tag + b" " + body + b"\n")
+    console.write(prefix + tag + b" " + body + b"\n")
 
 
-def _emit(console: BinaryIO, capture: _Capture) -> None:
+def _emit(console: BinaryIO, capture: _Capture, *, prefix: bytes = _PREFIX) -> None:
     # The trace itself and the captured stderr keep their original byte values.
     # A nonempty or omitted stderr can qualify how the trace may be interpreted.
     wait = {
@@ -286,16 +289,22 @@ def _emit(console: BinaryIO, capture: _Capture) -> None:
     if capture.failure is not None:
         wait["failure"] = asdict(capture.failure)
     response = json.dumps(wait, separators=(",", ":"), sort_keys=True).encode("ascii")
-    console.write(_PREFIX + b"BEGIN\n")
-    _frame(console, b"STDOUT", bytes(capture.stdout.buffer), capture.stdout.omission)
-    _frame(console, b"TRACE", bytes(capture.trace.buffer), capture.trace.omission)
-    _frame(console, b"WAIT", response, "limit" if len(response) > WAIT_LIMIT else None)
-    console.write(_PREFIX + b"END\n")
+    console.write(prefix + b"BEGIN\n")
+    _frame(console, b"STDOUT", bytes(capture.stdout.buffer), capture.stdout.omission, prefix=prefix)
+    _frame(console, b"TRACE", bytes(capture.trace.buffer), capture.trace.omission, prefix=prefix)
+    _frame(console, b"WAIT", response, "limit" if len(response) > WAIT_LIMIT else None, prefix=prefix)
+    console.write(prefix + b"END\n")
     console.flush()
 
 
 def main() -> int:
     _emit(sys.stdout.buffer, _capture())
+    return 0
+
+
+def run_network_smoke() -> int:
+    """Emit independent trace, wait and fixture streams for the fixed network fixture."""
+    _emit(sys.stdout.buffer, _capture(_NETWORK_FIXTURE, _NETWORK_FIXTURE_SHA256), prefix=_NETWORK_PREFIX)
     return 0
 
 

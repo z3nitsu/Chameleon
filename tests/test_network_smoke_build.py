@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import ast
+import gzip
+import json
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from chameleon.network_smoke_enrollment import AnalysisPeerEnrollment
+from test_blackout_probe_build import archive_entries, synthetic_elf
+from test_blackout_smoke_build import ENCODINGS, LIBC, LOADER, PYTHON, STRACE, runtime_elf, sha256
+from tools import build_network_smoke as smoke
+
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+GUEST_PACKAGE = "usr/lib/python3.14/chameleon"
+FIXTURE = "fixture/network_smoke.py"
+SUPERVISOR = f"{GUEST_PACKAGE}/network_smoke_supervisor.py"
+PEER = "etc/chameleon/analysis-peer.v1.json"
+IP = "usr/sbin/ip"
+INTERPRETER = b"/" + LOADER.encode("ascii") + b"\0"
+
+
+class NetworkSmokeBuildTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.stage = self.root / "runtime"
+        self.busybox = self.root / "busybox"
+        self.busybox_bytes = synthetic_elf()
+        self.busybox.write_bytes(self.busybox_bytes)
+        self.manifest = self.root / "runtime.json"
+        self.output = self.root / "network-smoke.cpio.gz"
+        self.peer_path = self.root / "peer.json"
+        self.peer = AnalysisPeerEnrollment("02:00:00:00:00:02", "a" * 64)
+        self.peer_path.write_bytes(self.peer.canonical_json)
+        self.contents: dict[str, bytes] = {}
+        for name, data in {
+            PYTHON: runtime_elf(INTERPRETER), STRACE: runtime_elf(INTERPRETER), LOADER: runtime_elf(),
+            LIBC: runtime_elf(), ENCODINGS: b"# Inert stdlib fixture.\n",
+        }.items():
+            self.stage_file(name, data)
+        for name in smoke._NETWORK_STDLIB:
+            self.stage_file(name, b"# Inert network stdlib fixture.\n")
+
+    def stage_file(self, name: str, data: bytes) -> None:
+        path = self.stage / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        self.contents[name] = data
+
+    def write_manifest(self) -> str:
+        raw = json.dumps({"schema_version": 1, "files": {name: sha256(data) for name, data in self.contents.items()}})
+        data = raw.encode("utf-8")
+        self.manifest.write_bytes(data)
+        return sha256(data)
+
+    def build(self, *, paired: bool = False, output: Path | None = None, digest: str | None = None):
+        manifest_digest = self.write_manifest() if digest is None else digest
+        return smoke.build_network_smoke(
+            self.busybox, sha256(self.busybox_bytes), self.stage, self.manifest, manifest_digest,
+            self.output if output is None else output, peer_enrollment=self.peer_path if paired else None,
+        )
+
+    def test_zero_nic_archive_has_fixed_inputs_and_complete_project_import_closure(self) -> None:
+        receipt = self.build()
+        raw = self.output.read_bytes()
+        entries = archive_entries(gzip.decompress(raw))
+        self.assertEqual(receipt.mode, "zero-nic")
+        self.assertTrue(receipt.kernel_command_line.endswith(" rdinit=/init chameleon.analysis=zero-nic-v1"))
+        self.assertIsNone(receipt.peer_enrollment_sha256)
+        self.assertNotIn(PEER, entries)
+        self.assertNotIn(IP, entries)
+        self.assertEqual(entries[FIXTURE][1], (REPOSITORY / "fixtures" / "network_smoke.py").read_bytes())
+        self.assertEqual(entries[SUPERVISOR][1], (REPOSITORY / "fixtures" / "blackout_smoke_supervisor.py").read_bytes())
+        self.assertEqual(entries["init"][1], (REPOSITORY / "fixtures" / "network_smoke_init.sh").read_bytes())
+        self.assertEqual(entries["init"][0][1], stat.S_IFREG | 0o755)
+        self.assertEqual(entries["tmp"][0][1], stat.S_IFDIR | 0o1777)
+        self.assertEqual(receipt.fixture_sha256, smoke.FIXTURE_SHA256)
+        self.assertEqual(receipt.fixture_sha256, sha256(entries[FIXTURE][1]))
+        self.assertEqual(receipt.supervisor_sha256, sha256(entries[SUPERVISOR][1]))
+        self.assertEqual(receipt.init_sha256, sha256(entries["init"][1]))
+        self.assertEqual(receipt.busybox_sha256, sha256(self.busybox_bytes))
+        self.assertEqual(receipt.runtime_manifest_sha256, sha256(self.manifest.read_bytes()))
+        self.assertEqual(
+            (receipt.runtime_files, receipt.runtime_bytes), (len(self.contents), sum(map(len, self.contents.values()))),
+        )
+        self.assertEqual((receipt.archive_sha256, receipt.archive_bytes), (sha256(raw), len(raw)))
+
+        modules = {
+            name.removeprefix(f"{GUEST_PACKAGE}/").removesuffix(".py"): data
+            for name, (_, data) in entries.items() if name.startswith(f"{GUEST_PACKAGE}/") and name.endswith(".py")
+        }
+        reached = {"__init__", "network_smoke_init", "network_smoke_supervisor"}
+        pending = list(reached)
+        while pending:
+            module = pending.pop()
+            self.assertIn(module, modules)
+            for node in ast.walk(ast.parse(modules[module])):
+                if isinstance(node, ast.ImportFrom) and node.level == 1:
+                    names = [node.module.split(".")[0]] if node.module else [alias.name for alias in node.names]
+                    pending.extend(name for name in names if name not in reached)
+                    reached.update(names)
+        self.assertEqual(set(modules), reached)
+
+    def test_paired_archive_keeps_fixture_bytes_and_pins_program_and_sidecar(self) -> None:
+        baseline = self.build()
+        self.stage_file(IP, runtime_elf(INTERPRETER))
+        output = self.root / "paired.cpio.gz"
+        receipt = self.build(paired=True, output=output)
+        entries = archive_entries(gzip.decompress(output.read_bytes()))
+        self.assertEqual(receipt.mode, "paired")
+        self.assertTrue(receipt.kernel_command_line.endswith(" rdinit=/init net.ifnames=0 chameleon.analysis=paired-v1"))
+        self.assertEqual(receipt.peer_enrollment_sha256, self.peer.sha256)
+        self.assertEqual(receipt.peer_enrollment_sha256, sha256(entries[PEER][1]))
+        self.assertEqual(entries[PEER][1], self.peer.canonical_json)
+        self.assertEqual(entries[PEER][0][1:4], (stat.S_IFREG | 0o444, 0, 0))
+        self.assertEqual(entries[IP][0][1:4], (stat.S_IFREG | 0o755, 0, 0))
+        self.assertEqual(entries[IP][1], self.contents[IP])
+        self.assertEqual(receipt.fixture_sha256, baseline.fixture_sha256)
+        self.assertEqual(entries[FIXTURE][1], archive_entries(gzip.decompress(self.output.read_bytes()))[FIXTURE][1])
+
+        repeated = self.root / "paired-repeat.cpio.gz"
+        self.assertEqual(self.build(paired=True, output=repeated), receipt)
+        self.assertEqual(repeated.read_bytes(), output.read_bytes())
+
+    def test_paired_requires_exact_reviewed_ip_program_and_manifest_pin(self) -> None:
+        with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "omits a required executable"):
+            self.build(paired=True)
+        self.stage_file(IP, runtime_elf())
+        with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "approved ELF interpreter"):
+            self.build(paired=True)
+        self.stage_file(IP, runtime_elf(b"/other/ld.so\0"))
+        with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "approved ELF interpreter"):
+            self.build(paired=True)
+        self.stage_file(IP, runtime_elf(INTERPRETER))
+        digest = self.write_manifest()
+        (self.stage / IP).write_bytes(runtime_elf(machine=183))
+        with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "SHA-256 mismatch"):
+            self.build(paired=True, digest=digest)
+        self.assertFalse(self.output.exists())
+
+    def test_zero_nic_runtime_rejects_paired_program_and_alternate_program_paths(self) -> None:
+        self.stage_file(IP, runtime_elf(INTERPRETER))
+        with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "approved runtime layout"):
+            self.build()
+        self.stage_file("usr/sbin/tc", runtime_elf(INTERPRETER))
+        with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "approved runtime layout"):
+            self.build(paired=True)
+        self.assertFalse(self.output.exists())
+
+    def test_runtime_requires_socket_and_http_imports(self) -> None:
+        for name in ("socket.py", "http/client.py", "email/feedparser.py"):
+            with self.subTest(name=name), patch.dict(self.contents):
+                del self.contents[f"usr/lib/python3.14/{name}"]
+                with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "required socket or HTTP"):
+                    self.build()
+        self.assertFalse(self.output.exists())
+
+    def test_sidecar_must_be_canonical_and_bounded(self) -> None:
+        self.stage_file(IP, runtime_elf(INTERPRETER))
+        for peer_bytes in (b"{}", self.peer.canonical_json + b" ", b"X" * 4096):
+            with self.subTest(peer_bytes=len(peer_bytes)):
+                self.peer_path.write_bytes(peer_bytes)
+                with self.assertRaises(smoke.NetworkSmokeBuildError):
+                    self.build(paired=True)
+        self.assertFalse(self.output.exists())
+
+    def test_stage_cannot_override_or_shadow_the_chameleon_package(self) -> None:
+        for name in (
+            SUPERVISOR, f"{GUEST_PACKAGE}/extra.py", f"{GUEST_PACKAGE}.py", "usr/lib/python3.14/Chameleon/extra.py",
+        ):
+            with self.subTest(name=name), patch.dict(self.contents):
+                self.contents[name] = b"untrusted"
+                with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "collides with the reviewed Chameleon package"):
+                    self.build()
+        self.assertFalse(self.output.exists())
+
+    def test_exclusive_output_and_boot_artifact_bound(self) -> None:
+        with patch.object(smoke, "MAX_BOOT_ARTIFACT_BYTES", 1024), self.assertRaisesRegex(
+            smoke.NetworkSmokeBuildError, "boot artifact byte limit",
+        ):
+            self.build()
+        self.assertFalse(self.output.exists())
+        self.output.write_bytes(b"existing archive")
+        with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "new path"):
+            self.build()
+        self.assertEqual(self.output.read_bytes(), b"existing archive")
+
+    def test_build_refuses_a_changed_fixture(self) -> None:
+        read_source = smoke.probe._read_source
+
+        def substituted(path: Path, maximum: int, label: str) -> bytes:
+            if path == REPOSITORY / "fixtures" / "network_smoke.py":
+                return b"# different bytes\n"
+            return read_source(path, maximum, label)
+
+        with patch.object(smoke.probe, "_read_source", side_effect=substituted), self.assertRaisesRegex(
+            smoke.NetworkSmokeBuildError, "fixture SHA-256 differs",
+        ):
+            self.build()
+        self.assertFalse(self.output.exists())
+
+    def test_paired_cli_emits_exact_archive_receipt(self) -> None:
+        self.stage_file(IP, runtime_elf(INTERPRETER))
+        command = [
+            sys.executable, "-B", "-m", "tools.build_network_smoke", "--busybox", str(self.busybox),
+            "--busybox-sha256", sha256(self.busybox_bytes), "--runtime-root", str(self.stage), "--runtime-manifest",
+            str(self.manifest), "--runtime-manifest-sha256", self.write_manifest(), "--peer-enrollment",
+            str(self.peer_path), "--output", str(self.output),
+        ]
+        result = subprocess.run(command, cwd=REPOSITORY, capture_output=True, timeout=10, check=True)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["mode"], "paired")
+        self.assertEqual(receipt["peer_enrollment_sha256"], self.peer.sha256)
+        self.assertEqual(receipt["archive_sha256"], sha256(self.output.read_bytes()))
+
+
+if __name__ == "__main__":
+    unittest.main()

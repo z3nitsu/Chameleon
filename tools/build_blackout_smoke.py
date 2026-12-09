@@ -82,14 +82,14 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _is_runtime_path(path: str) -> bool:
+def _is_runtime_path(path: str, *, extra_programs: frozenset[str] = frozenset()) -> bool:
     parts = tuple(path.split("/"))
     if (
         len(path) > 256 or len(parts) > 16
         or any(not _COMPONENT.fullmatch(part) or part in (".", "..") for part in parts)
     ):
         return False
-    if path in _EXECUTABLES:
+    if path in _EXECUTABLES or path in extra_programs:
         return True
     if len(parts) > 3 and parts[:3] == _STDLIB:
         if any(part in {"__pycache__", "site-packages", "dist-packages"} for part in parts[3:]):
@@ -102,7 +102,7 @@ def _is_runtime_path(path: str) -> bool:
     )
 
 
-def _manifest(data: bytes) -> dict[str, str]:
+def _manifest(data: bytes, *, extra_programs: frozenset[str] = frozenset()) -> dict[str, str]:
     try:
         value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
@@ -117,12 +117,12 @@ def _manifest(data: bytes) -> dict[str, str]:
         raise SmokeBuildError("The runtime manifest has an invalid file count")
     expected = {}
     for path, digest in supplied.items():
-        if not _is_runtime_path(path):
+        if not _is_runtime_path(path, extra_programs=extra_programs):
             raise SmokeBuildError("The runtime manifest contains a path outside the approved runtime layout")
         expected[path] = _check_digest(digest, "Runtime file")
     if len({path.casefold() for path in expected}) != len(expected):
         raise SmokeBuildError("The runtime manifest contains a case-folding path collision")
-    if not _REQUIRED <= expected.keys():
+    if not (_REQUIRED | extra_programs) <= expected.keys():
         raise SmokeBuildError("The runtime manifest omits a required executable, loader, or encoding package")
     return expected
 

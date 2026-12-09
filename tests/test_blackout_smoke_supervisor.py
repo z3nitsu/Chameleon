@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
-from chameleon.smoke_capture import decode_smoke_capture
+from chameleon.smoke_capture import decode_network_smoke_capture, decode_smoke_capture
 from chameleon.smoke_wait import WaitOutcome, decode_smoke_wait
 from fixtures import blackout_smoke_supervisor as supervisor
 
@@ -37,6 +37,22 @@ class _SelectedReads:
 
 
 class TestBlackoutSmokeSupervisor(unittest.TestCase):
+    def test_network_supervisor_pins_the_same_fixture_and_preserves_exit_one(self):
+        fixture = Path(supervisor.__file__).with_name("network_smoke.py")
+        expected = "123c5139036b523dd4801eebf775ccafd42703a6519178bae40b5a9f4283091c"
+        self.assertEqual(sha256(fixture.read_bytes()).hexdigest(), expected)
+        console = BytesIO()
+        capture = supervisor._Capture(outcome="exited", returncode=1)
+        with (
+            patch.object(supervisor, "_capture", return_value=capture) as collect,
+            patch.object(supervisor, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=console))),
+        ):
+            self.assertEqual(supervisor.run_network_smoke(), 0)
+        collect.assert_called_once_with("/fixture/network_smoke.py", expected)
+        decoded = decode_network_smoke_capture(console.getvalue(), artifact_id="console")
+        self.assertIsNone(decoded.problem)
+        self.assertEqual(decode_smoke_wait(decoded.frames[-1].data).returncode, 1)
+
     def test_fixture_pin_and_absolute_unprivileged_launch(self):
         fixture = Path(supervisor.__file__).with_name("blackout_smoke.py")
         self.assertEqual(sha256(fixture.read_bytes()).hexdigest(), supervisor.FIXTURE_SHA256)

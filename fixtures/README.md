@@ -26,12 +26,13 @@ The digest above describes the current source bytes. The private image builder a
 | Source | [`network_smoke.py`](network_smoke.py) |
 | Source format | UTF-8 with LF line endings |
 | Candidate SHA-256 | `123c5139036b523dd4801eebf775ccafd42703a6519178bae40b5a9f4283091c` |
-| Guest integration | Pending |
+| Guest integration | Offline zero-NIC and paired images built with synthetic runtime inputs. KVM qualification pending. |
 
 Launch the candidate through the reviewed guest inventory after the dedicated simulator topology passes containment qualification. The fixture accepts zero command-line arguments. It sends one direct IPv4 UDP query for the `fixture.test.` A record to `192.0.2.2:53`. It then opens a separate IPv4 TCP connection to `192.0.2.2:8080` and requests `GET /fixture` with `Host: fixture.test`, regardless of the DNS outcome. Each probe has its own two-second monotonic deadline. The request uses the connected literal-address socket and closes after inspecting the first HTTP status line.
 
 | World | Expected DNS header RCODE | Expected HTTP status |
 | --- | --- | --- |
+| Blackout | Unavailable | Unavailable |
 | Ghost Internet | `0` (NOERROR) | `200` |
 | Broken Internet | `3` (NXDOMAIN) | `503` |
 | Slow Internet | `0` (NOERROR), when a reply arrives within the deadline | `200`, when a status line arrives within the deadline |
@@ -41,4 +42,6 @@ The DNS receipt reports the header RCODE from a response of up to 512 bytes whos
 
 Normal invocation emits three bounded JSON Lines with `schema_version: 1`, `source: "fixture"` and `fixture_id: "network-smoke"`. A `dns_reply` or `http_reply` with `outcome: "observed"` includes `rcode` or `status_code` respectively. `outcome: "unavailable"` carries a bounded error category such as `timeout`, `socket-error` or `invalid-reply` and omits the unobserved value. `fixture_completed` carries exit status `0` if both probes produced observations, including NXDOMAIN and 503, and `1` if either result was unavailable. An argument rejection emits `invalid_arguments` and exits with status `2`. Packet loss, disabled services, and unavailable responses are evaluated separately from the fixture exit status and collector coverage.
 
-Bind the reviewed source hash to the installed guest image and inventory before qualification. Syntax and the source digest were checked locally. Guest execution and wire-level validation remain pending. [Threat model](../docs/THREAT_MODEL.md) · [Architecture](../docs/ARCHITECTURE.md)
+Build a zero-NIC image with `python -m tools.build_network_smoke` and the reviewed BusyBox and Ubuntu Python runtime pins. Include the socket, HTTP, email, and URL standard-library files in the runtime manifest. Ubuntu's reviewed Python builds in `_socket`. Add `--peer-enrollment` with the canonical record from `enroll_analysis_peer` for a paired image and pin `usr/sbin/ip` in its manifest. The receipt reports the fixed kernel command line and the exact fixture and image digests. [Image builder](../tools/build_network_smoke.py)
+
+Both images retain independent stdout, trace, and wrapper wait records. Use the network-smoke envelope to decode them. In Blackout, fixture exit `1` is expected when neither service can be reached. Corroborate the exit with process and wait evidence and record packet coverage separately. A native KVM run still requires paired host admission, collector qualification, and cleanup verification. [Threat model](../docs/THREAT_MODEL.md) · [Architecture](../docs/ARCHITECTURE.md)

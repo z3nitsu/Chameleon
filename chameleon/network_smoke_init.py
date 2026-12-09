@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Select the enrolled analysis boot profile before running the fixed fixture."""
+
+import os
+import signal
+import stat
+import subprocess
+import sys
+from contextlib import ExitStack
+from itertools import islice
+from time import monotonic
+from typing import NoReturn
+
+from .boot_artifacts import _check_chain, _directory_chain, _entry_stat, _linux_flags, _state
+from .host_link_identity import _descend, _open_directory, _read_entry, _require_procfs
+from .link_upper_state import _require_sysfs
+from .network_smoke_enrollment import MAX_ANALYSIS_PEER_BYTES, AnalysisPeerEnrollment, decode_analysis_peer
+from .simulator_peer import configure_analysis_peer
+
+
+_PYTHON = "/usr/bin/python3.14"
+_PROFILE_KEY = b"chameleon.analysis"
+_SIMULATOR_KEY = b"chameleon.simulator"
+_ZERO_NIC = b"chameleon.analysis=zero-nic-v1"
+_PAIRED = b"chameleon.analysis=paired-v1"
+_PEER_DIRECTORY = "/etc/chameleon"
+_PEER_FILE = "analysis-peer.v1.json"
+
+
+def _boot_profile() -> bytes:
+    with ExitStack() as stack:
+        proc = _open_directory(stack, "/proc")
+        _require_procfs(proc)
+        if not os.fstatvfs(proc).f_flag & os.ST_RDONLY:
+            raise ValueError("The analysis guest requires read-only procfs")
+        cmdline = _read_entry(proc, "cmdline", 4096)
+    if not cmdline.endswith(b"\n") or any(delimiter in cmdline for delimiter in (b"'", b'"', b"\\")):
+        raise ValueError("The analysis boot requires an unquoted kernel command line")
+    tokens = cmdline.split()
+    markers = [token for token in tokens if token.split(b"=", 1)[0] in {_PROFILE_KEY, _SIMULATOR_KEY}]
+    if len(markers) != 1 or markers[0] not in {_ZERO_NIC, _PAIRED}:
+        raise ValueError("The analysis boot requires exactly one reviewed profile")
+    if b"--" in tokens and tokens.index(markers[0]) > tokens.index(b"--"):
+        raise ValueError("The analysis boot profile must precede init arguments")
+    return markers[0]
+
+
+def _read_peer() -> AnalysisPeerEnrollment:
+    with ExitStack() as stack:
+        directory_flags, file_flags = _linux_flags()
+        chain = _directory_chain(_PEER_DIRECTORY, 0, directory_flags, stack)
+        if any(ancestor.initial.st_mode & 0o022 for ancestor in chain):
+            raise ValueError("The analysis peer record has a writable ancestor")
+        directory = chain[-1]
+        initial = _entry_stat(_PEER_FILE, directory.fd)
+        if (
+            not stat.S_ISREG(initial.st_mode) or stat.S_IMODE(initial.st_mode) != 0o444 or initial.st_uid != 0
+            or initial.st_nlink != 1 or initial.st_dev != directory.initial.st_dev
+            or not 0 < initial.st_size <= MAX_ANALYSIS_PEER_BYTES
+        ):
+            raise ValueError("The analysis peer record is outside the immutable file profile")
+        expected = _state(initial, exact=True)
+        fd = os.open(_PEER_FILE, file_flags, dir_fd=directory.fd)
+        stack.callback(os.close, fd)
+        source = stack.enter_context(os.fdopen(fd, "rb", closefd=False))
+        if _state(os.fstat(fd), exact=True) != expected:
+            raise ValueError("The analysis peer record changed while opening")
+        raw = source.read(MAX_ANALYSIS_PEER_BYTES + 1)
+        if (
+            len(raw) != initial.st_size or _state(os.fstat(fd), exact=True) != expected
+            or _state(_entry_stat(_PEER_FILE, directory.fd), exact=True) != expected
+        ):
+            raise ValueError("The analysis peer record changed during inspection")
+        _check_chain(chain)
+    return decode_analysis_peer(raw)
+
+
+def _verify_console() -> None:
+    import fcntl
+
+    info = os.fstat(1)
+    if (
+        not stat.S_ISCHR(info.st_mode) or info.st_uid != 0 or info.st_mode & stat.S_IRWXO
+        or (os.major(info.st_rdev), os.minor(info.st_rdev)) != (4, 64)
+        or fcntl.fcntl(1, fcntl.F_GETFL) & os.O_ACCMODE != os.O_WRONLY
+    ):
+        raise ValueError("The fixture requires the enrolled output-only UART")
+
+
+def _prepare_network(profile: bytes) -> None:
+    with ExitStack() as stack:
+        sysfs = _open_directory(stack, "/sys")
+        _require_sysfs(sysfs)
+        net = _descend(stack, sysfs, "class", "net")
+        with os.scandir(net) as entries:
+            names = sorted(item.name for item in islice(entries, 3))
+    expected = ["lo"] if profile == _ZERO_NIC else ["eth0", "lo"]
+    if names != expected:
+        raise ValueError("The analysis guest interface inventory differs from its boot profile")
+    if profile == _ZERO_NIC:
+        if os.path.lexists(f"{_PEER_DIRECTORY}/{_PEER_FILE}"):
+            raise ValueError("The zero-NIC image cannot contain a paired peer record")
+    else:
+        configure_analysis_peer(_read_peer().analysis_mac, deadline=monotonic() + 10)
+
+
+def _run_fixture() -> int:
+    # The offline builder installs the reviewed shared supervisor at this path.
+    from .network_smoke_supervisor import run_network_smoke
+
+    return run_network_smoke()
+
+
+def _park() -> NoReturn:
+    while True:
+        signal.pause()
+
+
+def _poweroff() -> NoReturn:
+    try:
+        subprocess.run(
+            ("/bin/busybox", "poweroff", "-f"), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, check=False, timeout=2.0, env={}, close_fds=True,
+        )
+    finally:
+        _park()
+
+
+def main() -> int:
+    """Launch only from the reviewed root PID 1 entry point."""
+    if (
+        sys.platform != "linux" or len(sys.argv) != 1 or os.getpid() != 1 or os.geteuid() != 0
+        or os.uname().machine != "x86_64" or sys.executable != _PYTHON
+        or not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
+    ):
+        return 2
+    try:
+        profile = _boot_profile()
+    except (OSError, ValueError, RuntimeError):
+        _park()
+    try:
+        _verify_console()
+        _prepare_network(profile)
+        return _run_fixture()
+    finally:
+        _poweroff()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

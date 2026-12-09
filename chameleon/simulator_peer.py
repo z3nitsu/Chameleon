@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Configure the one fixed IPv4 peer inside the admitted paired simulator guest."""
+"""Configure the enrolled IPv4 address inside either admitted paired guest."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import selectors
 import subprocess
 import sys
 from contextlib import ExitStack
+from dataclasses import dataclass
 from itertools import islice
 from math import isfinite
 from time import monotonic
@@ -17,24 +18,21 @@ from .config import ConfigurationError, _finite_float, _invalid_constant, _uniqu
 from .host_link_identity import _descend, _identity, _open_directory, _read_entry, pin_network_namespace
 from .link_topology import LinkTopologyError
 from .link_upper_state import _require_sysfs
-from .simulation import DNS_PORT, SIMULATOR_ADDRESS
+from .simulation import ANALYSIS_ADDRESS, DNS_PORT, SIMULATOR_ADDRESS
 from .simulator_link import _MAC_ADDRESS
 
 
 _IP = "/usr/sbin/ip"
-_PAIRED_MARKER = b"chameleon.simulator=paired-v1"
 _MAX_REPLY_BYTES = 32 * 1024
 _REAP_SECONDS = 0.5
 _INTERFACES = {"lo", "eth0"}
 _ADDRESSES = ("-j", "address", "show")
 _ROUTES4 = ("-j", "-4", "route", "show", "table", "all")
 _ROUTES6 = ("-j", "-6", "route", "show", "table", "all")
-_UPDATES = (
+_LINK_UPDATES = (
     ("link", "set", "dev", "lo", "up"),
     ("link", "set", "dev", "eth0", "up"),
-    ("-4", "address", "add", f"{SIMULATOR_ADDRESS}/30", "dev", "eth0"),
 )
-_OPERATIONS = frozenset((_ADDRESSES, _ROUTES4, _ROUTES6, *_UPDATES))
 _ZERO_MAC = "00:00:00:00:00:00"
 _LOOPBACK_ADDRESS = "127.0.0.1"
 _FOREVER = 2**32 - 1
@@ -45,11 +43,23 @@ _LOOPBACK_ROUTES = frozenset((
     (_LOOPBACK_ADDRESS, "lo", "local", "local", "host", _LOOPBACK_ADDRESS),
     ("127.255.255.255", "lo", "broadcast", "local", "link", _LOOPBACK_ADDRESS),
 ))
-_PEER_ROUTES = frozenset((
-    ("192.0.2.0/30", "eth0", "unicast", "main", "link", SIMULATOR_ADDRESS),
-    (SIMULATOR_ADDRESS, "eth0", "local", "local", "host", SIMULATOR_ADDRESS),
-    ("192.0.2.3", "eth0", "broadcast", "local", "link", SIMULATOR_ADDRESS),
-))
+
+
+@dataclass(frozen=True, slots=True)
+class _PeerProfile:
+    marker: bytes
+    address: str
+    port_floor: int
+
+    @property
+    def address_update(self) -> tuple[str, ...]:
+        return ("-4", "address", "add", f"{self.address}/30", "dev", "eth0")
+
+
+_SIMULATOR = _PeerProfile(b"chameleon.simulator=paired-v1", SIMULATOR_ADDRESS, DNS_PORT)
+_ANALYSIS = _PeerProfile(b"chameleon.analysis=paired-v1", ANALYSIS_ADDRESS, 1024)
+_ROLE_KEYS = {b"chameleon.analysis", b"chameleon.simulator"}
+_OPERATIONS = frozenset((_ADDRESSES, _ROUTES4, _ROUTES6, *_LINK_UPDATES, _SIMULATOR.address_update, _ANALYSIS.address_update))
 
 
 class SimulatorPeerError(LinkTopologyError):
@@ -146,7 +156,7 @@ def _require_addr(row: object, name: str, local: str, prefix: int, scope: str) -
         raise SimulatorPeerError("The paired simulator address is outside the reviewed fixed profile")
 
 
-def _interfaces(mac_address: str, deadline: float, *, configured: bool) -> tuple[dict[str, int], bool]:
+def _interfaces(mac_address: str, deadline: float, profile: _PeerProfile, *, configured: bool) -> tuple[dict[str, int], bool]:
     inventory = {}
     loopback_up = False
     for row in _rows(_ADDRESSES, deadline):
@@ -174,7 +184,7 @@ def _interfaces(mac_address: str, deadline: float, *, configured: bool) -> tuple
             loopback_up = up
             expected = (_LOOPBACK_ADDRESS, 8, "host") if up else None
         else:
-            expected = (SIMULATOR_ADDRESS, 30, "global") if configured else None
+            expected = (profile.address, 30, "global") if configured else None
         if len(addresses) != int(expected is not None):
             raise SimulatorPeerError("The paired simulator has a missing or unexpected interface address")
         if expected is not None:
@@ -185,10 +195,16 @@ def _interfaces(mac_address: str, deadline: float, *, configured: bool) -> tuple
     return inventory, loopback_up
 
 
-def _require_routes(deadline: float, *, loopback_up: bool, configured: bool) -> None:
+def _require_routes(deadline: float, profile: _PeerProfile, *, loopback_up: bool, configured: bool) -> None:
     if _rows(_ROUTES6, deadline):
         raise SimulatorPeerError("The paired simulator has an unexpected IPv6 route")
-    expected = (_LOOPBACK_ROUTES if loopback_up else frozenset()) | (_PEER_ROUTES if configured else frozenset())
+    expected = set(_LOOPBACK_ROUTES) if loopback_up else set()
+    if configured:
+        expected.update((
+            ("192.0.2.0/30", "eth0", "unicast", "main", "link", profile.address),
+            (profile.address, "eth0", "local", "local", "host", profile.address),
+            ("192.0.2.3", "eth0", "broadcast", "local", "link", profile.address),
+        ))
     found = set()
     for row in _rows(_ROUTES4, deadline):
         flags = row.get("flags")
@@ -205,13 +221,15 @@ def _require_routes(deadline: float, *, loopback_up: bool, configured: bool) -> 
         raise SimulatorPeerError("The paired simulator is missing a required local or connected IPv4 route")
 
 
-def _require_controls(proc: int) -> None:
+def _require_controls(proc: int, profile: _PeerProfile) -> None:
     if not os.fstatvfs(proc).f_flag & os.ST_RDONLY:
         raise SimulatorPeerError("The paired simulator requires its enrolled read-only proc mount")
     with ExitStack() as stack:
         root = _descend(stack, proc, "sys", "net")
         ipv4 = _open_directory(stack, "ipv4", parent=root)
-        for name, expected in (("ip_forward", b"0\n"), ("ip_unprivileged_port_start", f"{DNS_PORT}\n".encode("ascii"))):
+        for name, expected in (
+            ("ip_forward", b"0\n"), ("ip_unprivileged_port_start", f"{profile.port_floor}\n".encode("ascii")),
+        ):
             if _read_entry(ipv4, name, len(expected)) != expected:
                 raise SimulatorPeerError("A required paired guest IPv4 control differs from enrollment")
         for name in ("all", "default", "lo", "eth0"):
@@ -225,16 +243,15 @@ def _require_controls(proc: int) -> None:
                 raise SimulatorPeerError("IPv6 must be disabled for each paired guest interface")
 
 
-def _require_marker(proc: int) -> None:
+def _require_marker(proc: int, profile: _PeerProfile) -> None:
     raw = _read_entry(proc, "cmdline", 4096)
     if not raw.endswith(b"\n") or any(delimiter in raw for delimiter in (b'"', b"'", b"\\")):
         raise SimulatorPeerError("The paired simulator kernel command line differs from the unquoted profile")
     args = raw.split()
-    if b"--" in args:
-        args = args[:args.index(b"--")]
-    markers = [argument for argument in args if argument.split(b"=", 1)[0] == b"chameleon.simulator"]
-    if markers != [_PAIRED_MARKER]:
-        raise SimulatorPeerError("Paired simulator setup requires the exact paired guest boot marker")
+    markers = [argument for argument in args if argument.split(b"=", 1)[0] in _ROLE_KEYS]
+    kernel_args = args[:args.index(b"--")] if b"--" in args else args
+    if markers != [profile.marker] or profile.marker not in kernel_args:
+        raise SimulatorPeerError("Paired guest setup requires its exact, unambiguous boot marker")
 
 
 def _require_driver(sysfs: int, inventory: dict[str, int]) -> None:
@@ -261,7 +278,17 @@ def _require_driver(sysfs: int, inventory: dict[str, int]) -> None:
 
 
 def configure_simulator_peer(mac_address: str, *, deadline: float) -> None:
-    """Activate only lo and the fixed IPv4 peer inside the reviewed paired guest.
+    """Activate lo and the fixed IPv4 address inside the paired simulator guest."""
+    _configure_peer(mac_address, deadline, _SIMULATOR)
+
+
+def configure_analysis_peer(mac_address: str, *, deadline: float) -> None:
+    """Activate lo and the fixed IPv4 address inside the paired analysis guest."""
+    _configure_peer(mac_address, deadline, _ANALYSIS)
+
+
+def _configure_peer(mac_address: str, deadline: float, profile: _PeerProfile) -> None:
+    """Verify the selected paired boot and configure its fixed IPv4 address.
 
     Call from trusted PID 1 after verifying the paired boot marker and immutable
     enrollments. The caller excludes competing network writers and owns the
@@ -277,25 +304,25 @@ def configure_simulator_peer(mac_address: str, *, deadline: float) -> None:
     _remaining(deadline)
     try:
         with pin_network_namespace() as pinned, ExitStack() as stack:
-            _require_marker(pinned._proc_fd)
+            _require_marker(pinned._proc_fd, profile)
             sysfs = _open_directory(stack, "/sys")
             _require_sysfs(sysfs)
-            _require_controls(pinned._proc_fd)
-            before, loopback_up = _interfaces(mac_address, deadline, configured=False)
-            _require_routes(deadline, loopback_up=loopback_up, configured=False)
+            _require_controls(pinned._proc_fd, profile)
+            before, loopback_up = _interfaces(mac_address, deadline, profile, configured=False)
+            _require_routes(deadline, profile, loopback_up=loopback_up, configured=False)
             _require_driver(sysfs, before)
-            for argv in _UPDATES:
+            for argv in (*_LINK_UPDATES, profile.address_update):
                 _remaining(deadline)
                 pinned.recheck()
                 if _run_ip(argv, deadline):
                     raise SimulatorPeerError("The fixed simulator network change returned unexpected output")
 
-            after, _ = _interfaces(mac_address, deadline, configured=True)
+            after, _ = _interfaces(mac_address, deadline, profile, configured=True)
             if after != before:
                 raise SimulatorPeerError("A paired simulator interface changed identity during setup")
-            _require_routes(deadline, loopback_up=True, configured=True)
+            _require_routes(deadline, profile, loopback_up=True, configured=True)
             _require_driver(sysfs, after)
-            _require_controls(pinned._proc_fd)
+            _require_controls(pinned._proc_fd, profile)
             pinned.recheck()
             _remaining(deadline)
     except (SimulatorPeerError, TimeoutError):

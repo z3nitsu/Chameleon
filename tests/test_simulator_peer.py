@@ -11,12 +11,14 @@ from chameleon import simulator_peer as peer
 
 
 MAC = "02:00:00:00:00:02"
+ANALYSIS_MAC = "02:00:00:00:00:01"
 ADDRESS = ("-j", "address", "show")
 ROUTES4 = ("-j", "-4", "route", "show", "table", "all")
 ROUTES6 = ("-j", "-6", "route", "show", "table", "all")
 LO_UP = ("link", "set", "dev", "lo", "up")
 ETH_UP = ("link", "set", "dev", "eth0", "up")
 PEER_ADDRESS = ("-4", "address", "add", "192.0.2.2/30", "dev", "eth0")
+ANALYSIS_ADDRESS = ("-4", "address", "add", "192.0.2.1/30", "dev", "eth0")
 
 
 def address(name: str, value: str, prefix: int, scope: str) -> dict:
@@ -24,22 +26,23 @@ def address(name: str, value: str, prefix: int, scope: str) -> dict:
                 valid_life_time=4294967295, preferred_life_time=4294967295)
 
 
-def interfaces(*, loopback_up: bool = False, linked: bool = False) -> list[dict]:
+def interfaces(*, loopback_up: bool = False, linked: bool = False, mac: str = MAC,
+               local_ip: str = "192.0.2.2") -> list[dict]:
     lo_flags = ["LOOPBACK", "UP", "LOWER_UP"] if loopback_up or linked else ["LOOPBACK"]
     lo_addresses = [address("lo", "127.0.0.1", 8, "host")] if loopback_up or linked else []
     eth_flags = ["BROADCAST", "MULTICAST", "UP", "LOWER_UP"] if linked else ["BROADCAST", "MULTICAST"]
-    eth_addresses = [address("eth0", "192.0.2.2", 30, "global")] if linked else []
+    eth_addresses = [address("eth0", local_ip, 30, "global")] if linked else []
     return [
         dict(ifname="lo", ifindex=1, flags=lo_flags, addr_info=lo_addresses, address="00:00:00:00:00:00",
              link_type="loopback", mtu=65536, operstate="UNKNOWN"),
-        dict(ifname="eth0", ifindex=2, flags=eth_flags, addr_info=eth_addresses, address=MAC,
+        dict(ifname="eth0", ifindex=2, flags=eth_flags, addr_info=eth_addresses, address=mac,
              link_type="ether", mtu=1500, operstate="UP" if linked else "DOWN"),
     ]
 
 
-def routes(*, loopback_up: bool = False, linked: bool = False) -> list[dict]:
+def routes(*, loopback_up: bool = False, linked: bool = False, local_ip: str = "192.0.2.2") -> list[dict]:
     loopback = dict(dev="lo", table="local", protocol="kernel", prefsrc="127.0.0.1", flags=[])
-    ethernet = dict(dev="eth0", protocol="kernel", prefsrc="192.0.2.2", flags=[])
+    ethernet = dict(dev="eth0", protocol="kernel", prefsrc=local_ip, flags=[])
     rows = []
     if loopback_up or linked:
         rows.extend((
@@ -50,7 +53,7 @@ def routes(*, loopback_up: bool = False, linked: bool = False) -> list[dict]:
     if linked:
         rows.extend((
             ethernet | dict(dst="192.0.2.0/30", scope="link"),
-            ethernet | dict(dst="192.0.2.2", type="local", table="local", scope="host"),
+            ethernet | dict(dst=local_ip, type="local", table="local", scope="host"),
             ethernet | dict(dst="192.0.2.3", type="broadcast", table="local", scope="link"),
         ))
     return rows
@@ -94,9 +97,32 @@ class SimulatorPeerSetupTests(unittest.TestCase):
             ADDRESS, ROUTES6, ROUTES4, LO_UP, ETH_UP, PEER_ADDRESS, ADDRESS, ROUTES6, ROUTES4,
         )])
         self.assertEqual(self.driver.call_args_list, [call(9, {"lo": 1, "eth0": 2})] * 2)
-        self.assertEqual(self.controls.call_args_list, [call(6)] * 2)
-        self.marker.assert_called_once_with(6)
+        self.assertEqual(self.controls.call_args_list, [call(6, peer._SIMULATOR)] * 2)
+        self.marker.assert_called_once_with(6, peer._SIMULATOR)
         self.sysfs_check.assert_called_once_with(9)
+
+    def test_analysis_sets_only_its_fixed_address_and_rechecks_the_enrolled_link(self) -> None:
+        self.script(
+            before=interfaces(mac=ANALYSIS_MAC),
+            after=interfaces(linked=True, mac=ANALYSIS_MAC, local_ip="192.0.2.1"),
+            ipv4_after=routes(linked=True, local_ip="192.0.2.1"),
+        )
+        peer.configure_analysis_peer(ANALYSIS_MAC, deadline=self.deadline)
+        self.assertEqual(self.ip.call_args_list, [call(command, self.deadline) for command in (
+            ADDRESS, ROUTES6, ROUTES4, LO_UP, ETH_UP, ANALYSIS_ADDRESS, ADDRESS, ROUTES6, ROUTES4,
+        )])
+        self.assertEqual(self.controls.call_args_list, [call(6, peer._ANALYSIS)] * 2)
+        self.marker.assert_called_once_with(6, peer._ANALYSIS)
+        self.assertEqual(self.driver.call_args_list, [call(9, {"lo": 1, "eth0": 2})] * 2)
+
+    def test_analysis_refuses_the_simulator_address_or_simulator_routes(self) -> None:
+        for local_ip, route_ip, error in (
+            ("192.0.2.2", "192.0.2.1", "fixed profile"), ("192.0.2.1", "192.0.2.2", "unexpected IPv4 route"),
+        ):
+            self.script(before=interfaces(mac=ANALYSIS_MAC), after=interfaces(linked=True, mac=ANALYSIS_MAC, local_ip=local_ip),
+                        ipv4_after=routes(linked=True, local_ip=route_ip))
+            with self.subTest(local_ip=local_ip, route_ip=route_ip), self.assertRaisesRegex(peer.SimulatorPeerError, error):
+                peer.configure_analysis_peer(ANALYSIS_MAC, deadline=self.deadline)
 
     def test_accepts_only_the_standard_existing_loopback_and_connected_routes(self) -> None:
         after = routes(linked=True)
@@ -213,10 +239,28 @@ class SimulatorPeerNativeShapeTests(unittest.TestCase):
                 patch.object(peer, "_read_entry", return_value=value),
                 self.assertRaises(peer.SimulatorPeerError),
             ):
-                peer._require_marker(6)
+                peer._require_marker(6, peer._SIMULATOR)
         with patch.object(peer, "_read_entry", return_value=b"quiet " + marker + b" -- --init-opt\n") as read:
-            peer._require_marker(6)
+            peer._require_marker(6, peer._SIMULATOR)
         read.assert_called_once_with(6, "cmdline", 4096)
+
+    def test_analysis_requires_the_exact_marker_and_rejects_mixed_roles(self) -> None:
+        analysis = b"chameleon.analysis=paired-v1"
+        simulator = b"chameleon.simulator=paired-v1"
+        with patch.object(peer, "_read_entry", return_value=b"quiet " + analysis + b"\n"):
+            peer._require_marker(6, peer._ANALYSIS)
+        for profile, value in (
+            (peer._ANALYSIS, simulator), (peer._SIMULATOR, analysis),
+            (peer._ANALYSIS, b"ignored=" + analysis), (peer._ANALYSIS, analysis + b" " + analysis),
+            (peer._ANALYSIS, b"-- " + analysis), (peer._ANALYSIS, analysis + b" -- " + simulator),
+            (peer._ANALYSIS, analysis + b" chameleon.simulator"), (peer._SIMULATOR, simulator + b" " + analysis),
+        ):
+            with (
+                self.subTest(profile=profile, value=value),
+                patch.object(peer, "_read_entry", return_value=value + b"\n"),
+                self.assertRaisesRegex(peer.SimulatorPeerError, "boot marker"),
+            ):
+                peer._require_marker(6, profile)
 
     def test_required_controls_are_read_only_and_each_ipv4_ipv6_scope_is_checked(self) -> None:
         os_stub = SimpleNamespace(ST_RDONLY=1, fstatvfs=Mock(return_value=SimpleNamespace(f_flag=1)))
@@ -230,7 +274,7 @@ class SimulatorPeerNativeShapeTests(unittest.TestCase):
             patch.object(peer, "_open_directory", side_effect=lambda stack, name, *, parent: parent + (name,)),
             patch.object(peer, "_read_entry", reads),
         ):
-            peer._require_controls(())
+            peer._require_controls((), peer._SIMULATOR)
             self.assertEqual(reads.call_args_list, [
                 call((*network, "ipv4"), "ip_forward", 2),
                 call((*network, "ipv4"), "ip_unprivileged_port_start", 3),
@@ -241,7 +285,23 @@ class SimulatorPeerNativeShapeTests(unittest.TestCase):
             ])
             os_stub.fstatvfs.return_value.f_flag = 0
             with self.assertRaisesRegex(peer.SimulatorPeerError, "read-only proc"):
-                peer._require_controls(())
+                peer._require_controls((), peer._SIMULATOR)
+
+    def test_analysis_requires_unprivileged_port_floor_1024_and_simulator_requires_53(self) -> None:
+        os_stub = SimpleNamespace(ST_RDONLY=1, fstatvfs=Mock(return_value=SimpleNamespace(f_flag=1)))
+        with (
+            patch.object(peer, "os", os_stub), patch.object(peer, "_descend", return_value=6),
+            patch.object(peer, "_open_directory", return_value=6), patch.object(peer, "_read_entry") as reads,
+        ):
+            for accepted, rejected, floor in (
+                (peer._ANALYSIS, peer._SIMULATOR, b"1024\n"), (peer._SIMULATOR, peer._ANALYSIS, b"53\n"),
+            ):
+                reads.side_effect = lambda path, name, limit: {"ip_unprivileged_port_start": floor,
+                                                               "disable_ipv6": b"1\n"}.get(name, b"0\n")
+                peer._require_controls(6, accepted)
+                reads.assert_any_call(6, "ip_unprivileged_port_start", len(floor))
+                with self.assertRaisesRegex(peer.SimulatorPeerError, "IPv4 control"):
+                    peer._require_controls(6, rejected)
 
     def test_driver_check_compares_real_driver_inode_and_disclosed_ifindices(self) -> None:
         infos = {10: SimpleNamespace(st_dev=3, st_ino=1), 12: SimpleNamespace(st_dev=3, st_ino=20),
