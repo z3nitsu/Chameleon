@@ -10,6 +10,7 @@ from chameleon.packet_capture_pcap import (
     PacketCapturePcap,
     PacketCapturePcapError,
     PacketCapturePcapLimit,
+    iter_managed_pcap,
 )
 from chameleon.pcap import MAX_CAPTURE_BYTES, MAX_PACKET_RECORDS, PcapIssue, PcapStatus
 from test_pcap import A_RECORD, dns, frame, observe
@@ -29,6 +30,7 @@ class PacketCapturePcapTests(unittest.TestCase):
         self.assertIs(decoded.health.status, PcapStatus.PARSED)
         self.assertEqual(decoded.health.timestamp_resolution, "nanoseconds")
         self.assertEqual(decoded.health.capture_completeness, "unknown")
+        self.assertEqual(tuple(iter_managed_pcap(raw)), ())
 
     def test_dns_round_trip_preserves_raw_nanoseconds_bytes_and_record_locations(self):
         capture = PacketCapturePcap()
@@ -45,12 +47,24 @@ class PacketCapturePcapTests(unittest.TestCase):
         self.assertEqual(len(decoded.matches), 1)
         self.assertEqual(decoded.events[1].payload.answers, ("192.0.2.2",))
         offset = 24
-        for packet, nanos, event in zip(frames, (456_123_001, 456_123_007), decoded.events, strict=True):
+        for packet, nanos, event, managed in zip(
+            frames, (456_123_001, 456_123_007), decoded.events, iter_managed_pcap(raw), strict=True,
+        ):
             record = struct.pack("<4I", 1_780_537_621, nanos, len(packet), len(packet)) + packet
             self.assertEqual((event.raw_ref.offset, event.raw_ref.length), (offset, len(record)))
+            self.assertEqual((managed.offset, managed.length, managed.frame), (offset, len(record), packet))
+            self.assertEqual((managed.seconds, managed.nanoseconds), (1_780_537_621, nanos))
             self.assertEqual(raw[offset:offset + len(record)], record)
             offset += len(record)
         self.assertEqual((capture.record_count, capture.size_bytes), (2, offset))
+
+    def test_managed_reader_rejects_partial_headers_and_records_or_excess_count(self):
+        capture = PacketCapturePcap()
+        capture.append(frame(dns()), seconds=1, nanoseconds=2)
+        raw = capture.to_bytes()
+        for invalid in (b"", raw[:23], raw[:32], raw[:-1], raw + b"\0", raw + raw[24:] * MAX_MANAGED_PCAP_RECORDS):
+            with self.subTest(size=len(invalid)), self.assertRaises(PacketCapturePcapError):
+                tuple(iter_managed_pcap(invalid))
 
     def test_preserves_append_order_and_representable_timestamp_endpoints(self):
         capture = PacketCapturePcap()

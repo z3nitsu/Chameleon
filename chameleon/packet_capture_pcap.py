@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Encode a bounded prefix of complete Ethernet observations as classic PCAP."""
 
+from collections.abc import Iterator
+from dataclasses import dataclass
 import struct
 
 from .pcap import MAX_CAPTURE_BYTES, MAX_PACKET_RECORDS, PcapError, PcapIssue
@@ -29,6 +31,41 @@ class PacketCapturePcapLimit(PacketCapturePcapError):
     def __init__(self, reason: PcapIssue) -> None:
         self.reason = reason
         super().__init__(f"The managed PCAP reached its {reason.value} bound")
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedPcapRecord:
+    """A complete captured frame with its original timestamp and raw record range."""
+
+    seconds: int
+    nanoseconds: int
+    frame: bytes
+    offset: int
+    length: int
+
+
+def iter_managed_pcap(raw: bytes) -> Iterator[ManagedPcapRecord]:
+    """Iterate the exact bounded format written by PacketCapturePcap."""
+    if type(raw) is not bytes or len(raw) > MAX_MANAGED_PCAP_BYTES or not raw.startswith(_FILE_HEADER):
+        raise PacketCapturePcapError("The capture differs from the bounded managed Ethernet PCAP format")
+    offset = len(_FILE_HEADER)
+    for _ in range(MAX_MANAGED_PCAP_RECORDS):
+        if offset == len(raw):
+            return
+        if len(raw) - offset < _RECORD_HEADER.size:
+            raise PacketCapturePcapError("The managed PCAP ends inside a packet record header")
+        seconds, nanoseconds, captured, original = _RECORD_HEADER.unpack_from(raw, offset)
+        start = offset + _RECORD_HEADER.size
+        end = start + captured
+        if (
+            nanoseconds >= _NANOSECONDS_PER_SECOND or captured != original
+            or not _ETHERNET_HEADER_BYTES <= captured <= PCAP_SNAPLEN or end > len(raw)
+        ):
+            raise PacketCapturePcapError("The managed PCAP contains a malformed or incomplete packet record")
+        yield ManagedPcapRecord(seconds, nanoseconds, raw[start:end], offset, end - offset)
+        offset = end
+    if offset != len(raw):
+        raise PacketCapturePcapError("The managed PCAP exceeds its packet record bound")
 
 
 class PacketCapturePcap:
