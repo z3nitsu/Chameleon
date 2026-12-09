@@ -6,10 +6,13 @@ from dataclasses import replace
 from hashlib import sha256
 
 from chameleon.link_runtime import (
-    LinkRuntimeError, inspect_link_argv, inspect_link_runtime, inspect_paired_simulator_link_argv,
-    inspect_paired_simulator_link_runtime,
+    LinkRuntimeError, inspect_link_argv, inspect_link_runtime, inspect_network_smoke_paired_link_argv,
+    inspect_network_smoke_paired_link_runtime, inspect_paired_simulator_link_argv, inspect_paired_simulator_link_runtime,
 )
-from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PAIRED_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE
+from chameleon.probe_profile import (
+    NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE, NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE, PROBE_KERNEL_COMMAND_LINE,
+    SIMULATOR_PAIRED_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE,
+)
 from chameleon.simulator_link import LinkRole, LinkView, inspect_simulator_link
 from test_qemu_runtime import BINDING, CMDLINE, DISK, DOMAIN, INITRD, KERNEL, UUID, argv_bytes
 from test_simulator_link import ANALYSIS, POLICY, SIMULATOR, domain_xml, edit
@@ -59,6 +62,10 @@ def _simulator_argv(command_line=SIMULATOR_PAIRED_KERNEL_COMMAND_LINE):
     return _argv(role=LinkRole.SIMULATOR, device=_NIC | {"mac": SIMULATOR.mac_address}).replace(
         PROBE_KERNEL_COMMAND_LINE.encode("ascii") + b"\0", command_line.encode("ascii") + b"\0", 1,
     )
+
+
+def _network_smoke_argv(command_line=NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE):
+    return _argv().replace(PROBE_KERNEL_COMMAND_LINE.encode("ascii") + b"\0", command_line.encode("ascii") + b"\0", 1)
 
 
 class LinkRuntimeTests(unittest.TestCase):
@@ -128,6 +135,39 @@ class LinkRuntimeTests(unittest.TestCase):
                     inspect_argv(self.pair.simulator, _SIMULATOR_BINDING, argv=argv, **inputs)
                 with self.assertRaisesRegex(LinkRuntimeError, "direct boot artifacts"):
                     inspect_fdinfo(self.pair.simulator, _SIMULATOR_BINDING, argv=argv, fdinfo_fd=_TAP_FD, fdinfo=fdinfo, **inputs)
+
+    def test_network_smoke_link_binds_exact_paired_argv_and_analysis_fdinfo(self):
+        argv = _network_smoke_argv()
+        arguments = inspect_network_smoke_paired_link_argv(self.pair.analysis, BINDING, argv=argv, **self.inputs)
+        facts = inspect_network_smoke_paired_link_runtime(
+            self.pair.analysis, BINDING, argv=argv, fdinfo_fd=_TAP_FD, fdinfo=_FDINFO, **self.inputs,
+        )
+        self.assertEqual((arguments.tap_name, arguments.tap_fd, arguments.argv_sha256),
+                         (ANALYSIS.tap_name, _TAP_FD, sha256(argv).hexdigest()))
+        self.assertEqual(facts.arguments, arguments)
+        self.assertEqual(facts.fdinfo_sha256, sha256(_FDINFO).hexdigest())
+        self.assertFalse(facts.live_containment_verified)
+        with self.assertRaises(LinkRuntimeError):
+            inspect_network_smoke_paired_link_runtime(
+                self.pair.analysis, BINDING, argv=argv, fdinfo_fd=_TAP_FD + 1, fdinfo=_FDINFO, **self.inputs,
+            )
+
+    def test_network_smoke_link_wrappers_keep_boot_profiles_disjoint(self):
+        cases = (
+            (inspect_link_argv, inspect_link_runtime, NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE),
+            (inspect_paired_simulator_link_argv, inspect_paired_simulator_link_runtime, NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE),
+            *((inspect_network_smoke_paired_link_argv, inspect_network_smoke_paired_link_runtime, line) for line in (
+                PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PAIRED_KERNEL_COMMAND_LINE,
+                NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE, NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE + " ",
+            )),
+        )
+        for inspect_argv, inspect_fdinfo, line in cases:
+            with self.subTest(inspector=inspect_argv.__name__, line=line):
+                argv = _network_smoke_argv(line)
+                with self.assertRaisesRegex(LinkRuntimeError, "direct boot artifacts"):
+                    inspect_argv(self.pair.analysis, BINDING, argv=argv, **self.inputs)
+                with self.assertRaisesRegex(LinkRuntimeError, "direct boot artifacts"):
+                    inspect_fdinfo(self.pair.analysis, BINDING, argv=argv, fdinfo_fd=_TAP_FD, fdinfo=_FDINFO, **self.inputs)
 
     def test_requires_one_json_tap_with_only_an_inherited_decimal_fd(self):
         native = _TAP.copy()

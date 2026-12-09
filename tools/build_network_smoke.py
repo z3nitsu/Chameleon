@@ -5,19 +5,21 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
-from chameleon.network_smoke_enrollment import MAX_ANALYSIS_PEER_BYTES, decode_analysis_peer
-from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE
+from chameleon.network_smoke_enrollment import (
+    MAX_ANALYSIS_PEER_BYTES, NETWORK_SMOKE_FIXTURE_SHA256 as FIXTURE_SHA256,
+    NetworkSmokeBuildReceipt, decode_analysis_peer,
+)
+from chameleon.probe_profile import NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE, NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE
 
 from . import build_blackout_probe as probe
 from . import build_blackout_smoke as runtime
 
 
-FIXTURE_SHA256 = "123c5139036b523dd4801eebf775ccafd42703a6519178bae40b5a9f4283091c"
 _ROOT = Path(__file__).resolve().parents[1]
 _STDLIB = "usr/lib/python3.14"
 _PACKAGE = f"{_STDLIB}/chameleon"
@@ -26,8 +28,8 @@ _SUPERVISOR = f"{_PACKAGE}/network_smoke_supervisor.py"
 _PEER_FILE = "etc/chameleon/analysis-peer.v1.json"
 _PAIRED_PROGRAMS = frozenset({"usr/sbin/ip"})
 _KERNEL_COMMAND_LINES = {
-    "zero-nic": PROBE_KERNEL_COMMAND_LINE + " chameleon.analysis=zero-nic-v1",
-    "paired": PROBE_KERNEL_COMMAND_LINE + " net.ifnames=0 chameleon.analysis=paired-v1",
+    "zero-nic": NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE,
+    "paired": NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE,
 }
 # Ubuntu Python 3.14 builds _socket in. These modules supply the network
 # fixture's additional standard-library imports over the smoke supervisor.
@@ -47,22 +49,6 @@ _PROJECT_MODULES = (
 
 class NetworkSmokeBuildError(probe.ProbeBuildError):
     """The reviewed network fixture image could not be assembled."""
-
-
-@dataclass(frozen=True, slots=True)
-class NetworkSmokeBuildReceipt:
-    mode: Literal["zero-nic", "paired"]
-    kernel_command_line: str
-    busybox_sha256: str
-    fixture_sha256: str
-    init_sha256: str
-    supervisor_sha256: str
-    runtime_manifest_sha256: str
-    runtime_files: int
-    runtime_bytes: int
-    archive_sha256: str
-    archive_bytes: int
-    peer_enrollment_sha256: str | None
 
 
 def _require_unreserved_paths(expected: dict[str, str]) -> None:

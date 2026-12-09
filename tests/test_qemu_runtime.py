@@ -11,7 +11,10 @@ import unittest
 from unittest.mock import patch
 
 from chameleon import qemu_runtime as runtime
-from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE
+from chameleon.probe_profile import (
+    NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE, NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE, PROBE_KERNEL_COMMAND_LINE,
+    SIMULATOR_PAIRED_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE,
+)
 from chameleon.virtualization import LabBinding
 
 
@@ -219,6 +222,29 @@ class QemuRuntimeTests(unittest.TestCase):
             self.inspect(argv=SIMULATOR_CMDLINE)
         with self.assertRaisesRegex(runtime.QemuRuntimeError, "direct boot paths and command line"):
             self.inspect(argv=SIMULATOR_CMDLINE, kernel_cmdline=SIMULATOR_PROBE_KERNEL_COMMAND_LINE)
+
+    def test_network_smoke_zero_nic_runtime_observes_the_exact_analysis_boot(self):
+        inspector = runtime.inspect_network_smoke_zero_nic_runtime
+        argv = tuple(NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE if part == PROBE_KERNEL_COMMAND_LINE else part for part in CMDLINE)
+        facts, paths = self.inspect(inspector=inspector, argv=(*argv, "-nic", "none"))
+        self.assertEqual((facts.pid, facts.start_ticks, facts.serial_fdset, facts.serial_fd), (PID, 8413, 0, 33))
+        self.assertEqual(facts.argv_sha256, sha256(argv_bytes((*argv, "-nic", "none"))).hexdigest())
+        self.assertEqual(paths, self.inspect()[1])
+        self.assertFalse(facts.live_containment_verified)
+        for inspect_other in (runtime.inspect_qemu_runtime, runtime.inspect_simulator_probe_runtime):
+            with self.subTest(inspector=inspect_other.__name__), self.assertRaisesRegex(runtime.QemuRuntimeError, "direct boot artifacts"):
+                self.inspect(inspector=inspect_other, argv=argv)
+        with self.assertRaises(runtime.QemuRuntimeError):
+            self.inspect(inspector=inspector, argv=(*argv, "-nic", "user"))
+
+    def test_network_smoke_zero_nic_refuses_other_boot_markers(self):
+        for line in (
+            PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PAIRED_KERNEL_COMMAND_LINE,
+            NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE, NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE + " ",
+        ):
+            argv = tuple(line if part == PROBE_KERNEL_COMMAND_LINE else part for part in CMDLINE)
+            with self.subTest(line=line), self.assertRaisesRegex(runtime.QemuRuntimeError, "direct boot artifacts"):
+                self.inspect(inspector=runtime.inspect_network_smoke_zero_nic_runtime, argv=argv)
 
     def test_simulator_probe_rejects_network_devices_and_serial_input(self):
         cases = (

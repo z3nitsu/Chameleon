@@ -17,11 +17,17 @@ from chameleon import connected_qemu_runtime as runtime, qemu_runtime
 from chameleon.controller import Budget
 from chameleon.host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace
 from chameleon.link_topology import LinkTopologyPolicy, NetworkNamespaceIdentity
-from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PAIRED_KERNEL_COMMAND_LINE
+from chameleon.probe_profile import (
+    NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE, NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE, PROBE_KERNEL_COMMAND_LINE,
+    SIMULATOR_PAIRED_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE,
+)
 from chameleon.route_netlink import LinkIdentity
 from chameleon.simulator_link import LinkRole
 from chameleon.tap_descriptor import TapDescriptorFacts
-from test_link_runtime import _FDINFO, _SIMULATOR_BINDING, _SIMULATOR_NAME, _TAP, _TAP_FD, _argv, _endpoint_pair, _simulator_argv
+from test_link_runtime import (
+    _FDINFO, _SIMULATOR_BINDING, _SIMULATOR_NAME, _TAP, _TAP_FD, _argv, _endpoint_pair, _network_smoke_argv,
+    _simulator_argv,
+)
 from test_qemu_runtime import BINDING, DOMAIN, INITRD, KERNEL, LABEL, PID, POLICY, UID, UUID, proc_stat, proc_status
 from test_simulator_link import ANALYSIS, POLICY as LINK_POLICY, SIMULATOR
 
@@ -126,7 +132,7 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
         return [call for call in self.calls if call[:2] == ("proc-read", "fdinfo")]
 
     def inspect_enrolled_tap(self, *, role=LinkRole.ANALYSIS, reads=None, master=None, native_error=None,
-                             thread_self=_OBSERVER_THREAD, **overrides):
+                             thread_self=_OBSERVER_THREAD, inspector=runtime.inspect_enrolled_qemu_tap, **overrides):
         self.pinned = PinnedNetworkNamespace(1, 2, _TAP_NAMESPACE)
         self.budget = Budget("a" * 32, monotonic() + 60)
         inputs = {"topology": _TOPOLOGY, "pinned": self.pinned, "budget": self.budget, "operator_authorized": True}
@@ -159,8 +165,7 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
             patch.object(runtime.os, "readlink", return_value=thread_self) as self.proc_thread,
             patch.object(runtime, "_inspect_qemu_tap_descriptor", side_effect=observe_tap) as self.native_tap,
         ):
-            return self.inspect(inspector=runtime.inspect_enrolled_qemu_tap, reads=profile_reads | (reads or {}),
-                                **(inputs | overrides))
+            return self.inspect(inspector=inspector, reads=profile_reads | (reads or {}), **(inputs | overrides))
 
     def test_enrolled_tap_observes_each_role_between_proc_samples(self):
         for role, binding, selected, ifindex in (
@@ -254,12 +259,55 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
         endpoint = _endpoint_pair().simulator
         for inspector, line in (
             (runtime.inspect_paired_simulator_qemu_runtime, PROBE_KERNEL_COMMAND_LINE),
+            (runtime.inspect_paired_simulator_qemu_runtime, NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE),
             (runtime.inspect_connected_qemu_runtime, SIMULATOR_PAIRED_KERNEL_COMMAND_LINE),
+            (runtime.inspect_connected_qemu_runtime, NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE),
         ):
             with self.subTest(inspector=inspector.__name__), self.assertRaisesRegex(runtime.ConnectedQemuRuntimeError, "direct boot artifacts"):
                 self.inspect(inspector=inspector, endpoint=endpoint, binding=_SIMULATOR_BINDING, domain_name=_SIMULATOR_NAME,
                              reads={(_PID_DIR, "cmdline"): (_simulator_argv(line),)})
             self.assertEqual(self.fd_reads(), [])
+
+    def test_paired_network_smoke_pins_analysis_runtime_and_actual_tap(self):
+        argv = _network_smoke_argv()
+        reads = {(_PID_DIR, "cmdline"): (argv, argv)}
+        facts = self.inspect(inspector=runtime.inspect_network_smoke_paired_qemu_runtime, reads=reads)
+        self.assertEqual((facts.pid, facts.start_ticks, facts.link.arguments.tap_name), (PID, 8413, ANALYSIS.tap_name))
+        self.assertEqual(facts.link.arguments.argv_sha256, sha256(argv).hexdigest())
+        self.assertEqual(facts.link.fdinfo_sha256, sha256(_FDINFO).hexdigest())
+        tapped = self.inspect_enrolled_tap(inspector=runtime.inspect_network_smoke_paired_qemu_tap, reads=reads)
+        self.assertEqual((tapped.role, tapped.binding_sha256, tapped.runtime), (LinkRole.ANALYSIS, BINDING.sha256, facts))
+        self.assertEqual(tapped.descriptor, self.descriptor)
+        self.native_tap.assert_called_once_with(
+            self.pinned, PID, _TAP_FD, _TOPOLOGY.analysis_ifindex, expected_name=ANALYSIS.tap_name,
+            budget=self.budget, process_dir=_PID_DIR, start_ticks=8413,
+        )
+
+    def test_paired_network_smoke_rejects_wrong_markers_before_fdinfo_or_native_tap(self):
+        for line in (
+            PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PAIRED_KERNEL_COMMAND_LINE,
+            NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE, NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE + " ",
+        ):
+            reads = {(_PID_DIR, "cmdline"): (_network_smoke_argv(line),)}
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(runtime.ConnectedQemuRuntimeError, "direct boot artifacts"):
+                    self.inspect(inspector=runtime.inspect_network_smoke_paired_qemu_runtime, reads=reads)
+                self.assertEqual(self.fd_reads(), [])
+                with self.assertRaisesRegex(runtime.ConnectedQemuRuntimeError, "direct boot artifacts"):
+                    self.inspect_enrolled_tap(inspector=runtime.inspect_network_smoke_paired_qemu_tap, reads=reads)
+                self.native_tap.assert_not_called()
+                self.assertEqual(self.fd_reads(), [])
+        with self.assertRaisesRegex(runtime.ConnectedQemuRuntimeError, "direct boot artifacts"):
+            self.inspect_enrolled_tap(reads={(_PID_DIR, "cmdline"): (_network_smoke_argv(),)})
+        self.native_tap.assert_not_called()
+
+    def test_paired_network_smoke_tap_refuses_simulator_or_unauthorized_scope_before_proc_reads(self):
+        for overrides in ({"role": LinkRole.SIMULATOR}, {"operator_authorized": False}):
+            with self.subTest(overrides=overrides), self.assertRaises(runtime.ConnectedQemuRuntimeError):
+                self.inspect_enrolled_tap(inspector=runtime.inspect_network_smoke_paired_qemu_tap, **overrides)
+            self.assertEqual(self.calls, [])
+            self.proc_thread.assert_not_called()
+            self.native_tap.assert_not_called()
 
     def test_observes_the_same_process_generation_and_only_the_enrolled_argv_descriptor(self):
         facts = self.inspect(task_names=(_TASK_NAMES[::-1], _TASK_NAMES, _TASK_NAMES[::-1], _TASK_NAMES))

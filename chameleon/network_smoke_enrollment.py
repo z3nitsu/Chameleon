@@ -5,14 +5,75 @@ import json
 import re
 from dataclasses import dataclass, field
 from hashlib import sha256
+from typing import Literal
 
+from .boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from .config import ConfigurationError, decode_json_object
 from .simulator_link import SimulatorLinkPolicy, _MAC_ADDRESS
 
 
 MAX_ANALYSIS_PEER_BYTES = 2048
+NETWORK_SMOKE_FIXTURE_SHA256 = "123c5139036b523dd4801eebf775ccafd42703a6519178bae40b5a9f4283091c"
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _FIELDS = {"version", "analysis_mac", "link_policy_sha256"}
+_IMAGE_FIELDS = {
+    "mode", "kernel_command_line", "busybox_sha256", "fixture_sha256", "init_sha256",
+    "supervisor_sha256", "runtime_manifest_sha256", "runtime_files", "runtime_bytes",
+    "archive_sha256", "archive_bytes", "peer_enrollment_sha256",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkSmokeBuildReceipt:
+    """Pinned offline analysis image inputs available to host enrollment."""
+
+    mode: Literal["zero-nic", "paired"]
+    kernel_command_line: str
+    busybox_sha256: str
+    fixture_sha256: str
+    init_sha256: str
+    supervisor_sha256: str
+    runtime_manifest_sha256: str
+    runtime_files: int
+    runtime_bytes: int
+    archive_sha256: str
+    archive_bytes: int
+    peer_enrollment_sha256: str | None
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("zero-nic", "paired") or (self.mode == "paired") != (self.peer_enrollment_sha256 is not None):
+            raise ValueError("The analysis image mode differs from its peer enrollment")
+        if type(self.kernel_command_line) is not str or not re.fullmatch(r"[ -~]{1,4096}", self.kernel_command_line):
+            raise ValueError("The analysis image requires a bounded kernel command line")
+        digests = (
+            self.busybox_sha256, self.fixture_sha256, self.init_sha256, self.supervisor_sha256,
+            self.runtime_manifest_sha256, self.archive_sha256,
+        )
+        if self.peer_enrollment_sha256 is not None:
+            digests += (self.peer_enrollment_sha256,)
+        if self.fixture_sha256 != NETWORK_SMOKE_FIXTURE_SHA256 or any(
+            type(value) is not str or not _SHA256.fullmatch(value) for value in digests
+        ):
+            raise ValueError("The analysis image requires reviewed fixture and artifact digests")
+        if (
+            type(self.runtime_files) is not int or not 0 < self.runtime_files <= 4096
+            or type(self.runtime_bytes) is not int or not 0 < self.runtime_bytes <= MAX_BOOT_ARTIFACT_BYTES
+            or type(self.archive_bytes) is not int or not 0 < self.archive_bytes < MAX_BOOT_ARTIFACT_BYTES
+        ):
+            raise ValueError("The analysis image extents exceed the reviewed profile")
+
+
+def decode_network_smoke_image_receipt(raw: bytes) -> NetworkSmokeBuildReceipt:
+    """Load the offline builder's bounded, closed receipt schema."""
+    if type(raw) is not bytes or not 0 < len(raw) <= 8192:
+        raise ValueError("The analysis image receipt requires bounded bytes")
+    try:
+        data = decode_json_object(raw)
+    except ConfigurationError as exc:
+        raise ValueError("The analysis image receipt must be strict JSON") from exc
+    if data.keys() != _IMAGE_FIELDS:
+        raise ValueError("Unknown analysis image receipt fields")
+    return NetworkSmokeBuildReceipt(**data)
 
 
 @dataclass(frozen=True, slots=True)

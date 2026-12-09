@@ -12,7 +12,9 @@ from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 
 from .config import ConfigurationError, decode_json_object
-from .probe_profile import PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE, _LOCAL_PATH
+from .probe_profile import (
+    NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE, PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE, _LOCAL_PATH,
+)
 from .virtualization import LabBinding, PreflightError, _IDENTIFIER, _QEMU_EMULATOR
 
 
@@ -381,7 +383,7 @@ def inspect_qemu_runtime(
     """
     return _inspect_qemu_runtime(
         binding, domain_name=domain_name, active_id=active_id, kernel_path=kernel_path, initrd_path=initrd_path,
-        policy=policy, kernel_cmdline=kernel_cmdline, simulator=False,
+        policy=policy, kernel_cmdline=kernel_cmdline, expected_cmdline=PROBE_KERNEL_COMMAND_LINE,
     )
 
 
@@ -396,13 +398,25 @@ def inspect_simulator_probe_runtime(
     """
     return _inspect_qemu_runtime(
         binding, domain_name=domain_name, active_id=active_id, kernel_path=kernel_path, initrd_path=initrd_path,
-        policy=policy, kernel_cmdline=SIMULATOR_PROBE_KERNEL_COMMAND_LINE, simulator=True,
+        policy=policy, kernel_cmdline=SIMULATOR_PROBE_KERNEL_COMMAND_LINE, expected_cmdline=SIMULATOR_PROBE_KERNEL_COMMAND_LINE,
+    )
+
+
+def inspect_network_smoke_zero_nic_runtime(
+    binding: LabBinding, *, domain_name: str, active_id: int,
+    kernel_path: str, initrd_path: str, policy: QemuProcessPolicy,
+) -> QemuRuntimeFacts:
+    """Observe the analysis fixture's fixed zero-NIC invocation under its lab lease."""
+    return _inspect_qemu_runtime(
+        binding, domain_name=domain_name, active_id=active_id, kernel_path=kernel_path, initrd_path=initrd_path,
+        policy=policy, kernel_cmdline=NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE,
+        expected_cmdline=NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE,
     )
 
 
 def _inspect_qemu_runtime(
     binding: LabBinding, *, domain_name: str, active_id: int, kernel_path: str, initrd_path: str,
-    policy: QemuProcessPolicy, kernel_cmdline: str, simulator: bool,
+    policy: QemuProcessPolicy, kernel_cmdline: str, expected_cmdline: str,
 ) -> QemuRuntimeFacts:
     if sys.platform != "linux":
         raise QemuRuntimeError("QEMU runtime inspection requires the supported Linux host.")
@@ -411,7 +425,6 @@ def _inspect_qemu_runtime(
     if (not isinstance(domain_name, str) or not _IDENTIFIER.fullmatch(domain_name)
             or type(active_id) is not int or not 0 < active_id <= _MAX_NUMBER):
         raise QemuRuntimeError("QEMU runtime inspection requires the exact domain name and active ID.")
-    expected_cmdline = SIMULATOR_PROBE_KERNEL_COMMAND_LINE if simulator else PROBE_KERNEL_COMMAND_LINE
     if any(
         not isinstance(path, str) or len(path) > 4096 or not _LOCAL_PATH.fullmatch(path)
         or any(part in {".", ".."} for part in path.split("/"))

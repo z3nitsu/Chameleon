@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from chameleon.network_smoke_enrollment import AnalysisPeerEnrollment
+from chameleon.network_smoke_enrollment import AnalysisPeerEnrollment, decode_network_smoke_image_receipt
 from test_blackout_probe_build import archive_entries, synthetic_elf
 from test_blackout_smoke_build import ENCODINGS, LIBC, LOADER, PYTHON, STRACE, runtime_elf, sha256
 from tools import build_network_smoke as smoke
@@ -215,9 +215,19 @@ class NetworkSmokeBuildTests(unittest.TestCase):
         ]
         result = subprocess.run(command, cwd=REPOSITORY, capture_output=True, timeout=10, check=True)
         receipt = json.loads(result.stdout)
+        loaded = decode_network_smoke_image_receipt(result.stdout)
         self.assertEqual(receipt["mode"], "paired")
+        self.assertEqual(loaded.kernel_command_line, receipt["kernel_command_line"])
+        self.assertEqual(loaded.archive_sha256, receipt["archive_sha256"])
         self.assertEqual(receipt["peer_enrollment_sha256"], self.peer.sha256)
         self.assertEqual(receipt["archive_sha256"], sha256(self.output.read_bytes()))
+        for changed in (
+            receipt | {"archive_bytes": True},
+            receipt | {"peer_enrollment_sha256": None},
+            receipt | {"unexpected": "value"},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                decode_network_smoke_image_receipt(json.dumps(changed).encode("utf-8"))
 
 
 if __name__ == "__main__":
