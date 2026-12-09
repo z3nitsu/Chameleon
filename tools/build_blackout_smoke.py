@@ -102,7 +102,9 @@ def _is_runtime_path(path: str, *, extra_programs: frozenset[str] = frozenset())
     )
 
 
-def _manifest(data: bytes, *, extra_programs: frozenset[str] = frozenset()) -> dict[str, str]:
+def _manifest(
+    data: bytes, *, extra_programs: frozenset[str] = frozenset(), required: frozenset[str] = _REQUIRED,
+) -> dict[str, str]:
     try:
         value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
@@ -122,7 +124,7 @@ def _manifest(data: bytes, *, extra_programs: frozenset[str] = frozenset()) -> d
         expected[path] = _check_digest(digest, "Runtime file")
     if len({path.casefold() for path in expected}) != len(expected):
         raise SmokeBuildError("The runtime manifest contains a case-folding path collision")
-    if not (_REQUIRED | extra_programs) <= expected.keys():
+    if not (required | extra_programs) <= expected.keys():
         raise SmokeBuildError("The runtime manifest omits a required executable, loader, or encoding package")
     return expected
 

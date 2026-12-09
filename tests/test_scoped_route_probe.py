@@ -1,0 +1,188 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Verify the route probe's offline image and readiness boundary."""
+
+import gzip
+import json
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from io import BytesIO
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
+
+from chameleon import scoped_route_probe_init as entry
+from chameleon.guest_route_enrollment import GuestRouteEnrollmentError, compile_scoped_guest_routes, decode_scoped_guest_routes
+from chameleon.network_environment import validate_network_environment
+from test_blackout_probe_build import archive_entries, synthetic_elf
+from test_blackout_smoke_build import ENCODINGS, LIBC, LOADER, PYTHON, runtime_elf, sha256
+from test_network_environment import enterprise, grant
+from tools import build_scoped_route_probe as builder
+
+
+MAC = "02:00:00:00:00:15"
+MACHINE = "dev-client"
+GUEST_PACKAGE = "usr/lib/python3.14/chameleon"
+SIDECAR = "etc/chameleon/scoped-guest-routes.v1.json"
+IP = "usr/sbin/ip"
+
+
+def scoped_environment():
+    settings = enterprise()
+    settings["allow"].append(grant(MACHINE, "fin-client", "udp", 45450))
+    return validate_network_environment(settings)
+
+
+class GuestRouteEnrollmentTests(unittest.TestCase):
+    def test_compiler_keeps_only_outgoing_peers_and_selected_frontends(self):
+        plan = scoped_environment()
+        routes = compile_scoped_guest_routes(plan, MACHINE, MAC)
+        self.assertEqual((routes.environment_sha256, routes.machine_id, routes.address), (plan.sha256, MACHINE, "10.60.1.10"))
+        self.assertEqual(routes.destinations, ("10.60.1.11", "10.60.1.53", "10.60.1.80", "10.60.2.10"))
+        peer = compile_scoped_guest_routes(plan, "fin-client", MAC)
+        self.assertEqual(peer.destinations, ("10.60.1.11", "10.60.2.53", "10.60.2.80"))
+        self.assertEqual(decode_scoped_guest_routes(routes.canonical_json), routes)
+        self.assertEqual(routes.sha256, sha256(routes.canonical_json))
+        with self.assertRaises(GuestRouteEnrollmentError):
+            compile_scoped_guest_routes(plan, "vault", MAC)
+
+    def test_decoder_rejects_noncanonical_or_unsafe_targets(self):
+        expected = compile_scoped_guest_routes(scoped_environment(), MACHINE, MAC)
+        for payload in (
+            expected.canonical_json + b"\n",
+            expected.canonical_json.replace(b'"version":1', b'"version":true'),
+            expected.canonical_json.replace(b'"10.60.1.11"', b'"10.60.1.11/24"'),
+            expected.canonical_json.replace(b'"10.60.1.11"', b'"8.8.8.8"'),
+            expected.canonical_json.replace(b'"10.60.1.11"', b'"10.60.1.10"'),
+        ):
+            with self.subTest(payload=payload), self.assertRaises(GuestRouteEnrollmentError):
+                decode_scoped_guest_routes(payload)
+
+
+class ScopedRouteProbeBuildTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.stage = self.root / "runtime"
+        self.busybox = self.root / "busybox"
+        self.busybox.write_bytes(synthetic_elf())
+        self.manifest = self.root / "runtime.json"
+        self.output = self.root / "guest-route-probe.cpio.gz"
+        interpreter = b"/" + LOADER.encode("ascii") + b"\0"
+        self.files = {
+            PYTHON: runtime_elf(interpreter), IP: runtime_elf(interpreter), LOADER: runtime_elf(),
+            LIBC: runtime_elf(), ENCODINGS: b"# Inert encoding fixture.\n",
+        }
+
+    def build(self, *, output=None):
+        for name, data in self.files.items():
+            path = self.stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        manifest = json.dumps({
+            "schema_version": 1, "files": {name: sha256(data) for name, data in self.files.items()},
+        }).encode()
+        self.manifest.write_bytes(manifest)
+        image = self.output if output is None else output
+        return builder.build_scoped_route_probe(
+            self.busybox, sha256(self.busybox.read_bytes()), self.stage, self.manifest, sha256(manifest), image,
+            environment=scoped_environment(), machine_id=MACHINE, guest_mac=MAC,
+        )
+
+    def test_archive_contains_only_route_probe_artifacts_and_pin_matches(self):
+        receipt = self.build()
+        raw = self.output.read_bytes()
+        entries = archive_entries(gzip.decompress(raw))
+        routes = decode_scoped_guest_routes(entries[SIDECAR][1])
+        self.assertEqual((receipt.routes_sha256, receipt.environment_sha256), (routes.sha256, routes.environment_sha256))
+        self.assertEqual((receipt.archive_sha256, receipt.archive_bytes), (sha256(raw), len(raw)))
+        self.assertTrue(receipt.kernel_command_line.endswith(" net.ifnames=0 chameleon.analysis=scoped-routes-v1"))
+        self.assertEqual(entries[SIDECAR][0][1:4], (stat.S_IFREG | 0o444, 0, 0))
+        self.assertEqual(entries[IP][0][1:4], (stat.S_IFREG | 0o755, 0, 0))
+        self.assertNotIn("usr/bin/strace", entries)
+        self.assertNotIn(f"{GUEST_PACKAGE}/network_smoke_supervisor.py", entries)
+        self.assertNotIn("etc/chameleon/analysis-peer.v1.json", entries)
+        self.assertNotIn("fixture/network_smoke.py", entries)
+        second = self.root / "repeat.cpio.gz"
+        self.assertEqual(self.build(output=second), receipt)
+        self.assertEqual(second.read_bytes(), raw)
+
+    def test_probe_refuses_a_missing_ip_program_without_writing_an_image(self):
+        self.files.pop(IP)
+        with self.assertRaisesRegex(builder.ScopedRouteProbeBuildError, "omits a required executable"):
+            self.build()
+        self.assertFalse(self.output.exists())
+
+    def test_staged_guest_package_imports_and_decodes_with_archive_modules(self):
+        self.build()
+        entries = archive_entries(gzip.decompress(self.output.read_bytes()))
+        guest = self.root / "guest-import"
+        for name, (_, data) in entries.items():
+            if name.startswith(f"{GUEST_PACKAGE}/") and name.endswith(".py"):
+                path = guest / "chameleon" / name.removeprefix(f"{GUEST_PACKAGE}/")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+        route_path = self.root / "sidecar.json"
+        route_path.write_bytes(entries[SIDECAR][1])
+        script = (
+            "from pathlib import Path; import sys; sys.path.insert(0, sys.argv[1]); "
+            "from chameleon.scoped_route_probe_init import decode_scoped_guest_routes, expected_scoped_route_readiness; "
+            "routes = decode_scoped_guest_routes(Path(sys.argv[2]).read_bytes()); "
+            "sys.stdout.buffer.write(expected_scoped_route_readiness(routes))"
+        )
+        observed = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", script, str(guest), str(route_path)],
+            cwd=guest, check=True, capture_output=True, timeout=10,
+        ).stdout
+        routes = decode_scoped_guest_routes(route_path.read_bytes())
+        self.assertEqual(observed, entry.expected_scoped_route_readiness(routes))
+
+
+class ScopedRouteProbeEntryTests(unittest.TestCase):
+    def setUp(self):
+        self.routes = compile_scoped_guest_routes(scoped_environment(), MACHINE, MAC)
+        self.effects = Mock()
+        self.effects.reviewed.return_value = True
+        self.effects.read.return_value = self.routes.canonical_json
+        self.console = BytesIO()
+        for patcher in (
+            patch.object(entry, "_reviewed_invocation", self.effects.reviewed),
+            patch.object(entry, "_verify_console", self.effects.console),
+            patch.object(entry, "_read_sidecar", self.effects.read),
+            patch.object(entry, "configure_scoped_guest_routes", self.effects.configure),
+            patch.object(entry, "_poweroff", self.effects.poweroff),
+            patch.object(entry, "monotonic", return_value=100.0),
+            patch.object(entry.os.path, "lexists", return_value=False),
+            patch.object(entry, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=self.console))),
+        ):
+            self.enterContext(patcher)
+
+    def test_readiness_follows_verified_setup_and_the_guest_powers_off(self):
+        self.assertEqual(entry.main(), 0)
+        self.assertEqual(self.effects.mock_calls, [
+            call.reviewed(), call.console(),
+            call.read(entry.SCOPED_ROUTE_FILE, entry.MAX_GUEST_ROUTE_BYTES, "The guest route record"),
+            call.configure(self.routes, deadline=110.0), call.poweroff(),
+        ])
+        expected = entry.expected_scoped_route_readiness(self.routes)
+        self.assertEqual(self.console.getvalue(), expected)
+        payload = json.loads(expected.removeprefix(b"CHAMELEON_SCOPED_ROUTES READY "))
+        self.assertEqual((payload["routes_sha256"], payload["destination_count"]), (self.routes.sha256, 4))
+
+    def test_setup_failure_powers_off_without_a_readiness_record(self):
+        self.effects.configure.side_effect = ValueError("guest routing drift")
+        with self.assertRaisesRegex(ValueError, "routing drift"):
+            entry.main()
+        self.assertEqual(self.console.getvalue(), b"")
+        self.effects.poweroff.assert_called_once_with()
+
+    def test_rejects_unreviewed_invocation_before_reading_or_powering_off(self):
+        self.effects.reviewed.return_value = False
+        self.assertEqual(entry.main(), 2)
+        self.assertEqual(self.effects.mock_calls, [call.reviewed()])
+        self.assertEqual(self.console.getvalue(), b"")
+
+
+if __name__ == "__main__":
+    unittest.main()

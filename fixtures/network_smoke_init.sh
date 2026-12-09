@@ -23,7 +23,7 @@ set -f
 for token in $command_line; do
     case "$token" in
         --) init_args=yes ;;
-        chameleon.analysis=zero-nic-v1|chameleon.analysis=paired-v1)
+        chameleon.analysis=zero-nic-v1|chameleon.analysis=paired-v1|chameleon.analysis=scoped-routes-v1)
             [ "$init_args" = no ] && [ -z "$profile" ] || exit 1
             profile=${token#chameleon.analysis=}
             ;;
@@ -50,7 +50,7 @@ exec </dev/null >/dev/null 2>&1
 /bin/busybox mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /sys || fail
 [ -d /sys/class/net/lo ] || fail
 interfaces=lo
-if [ "$profile" = paired-v1 ]; then
+if [ "$profile" = paired-v1 ] || [ "$profile" = scoped-routes-v1 ]; then
     [ -d /sys/class/net/eth0 ] || fail
     interfaces='lo eth0'
 fi
@@ -58,7 +58,7 @@ for entry in /sys/class/net/* /sys/class/net/.[!.]* /sys/class/net/..?*; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     case "$entry" in
         /sys/class/net/lo) ;;
-        /sys/class/net/eth0) [ "$profile" = paired-v1 ] || fail ;;
+        /sys/class/net/eth0) [ "$profile" != zero-nic-v1 ] || fail ;;
         *) fail ;;
     esac
 done
@@ -80,4 +80,8 @@ done
 /bin/busybox mount -t tmpfs -o size=4m,nr_inodes=1024,mode=1777,nosuid,nodev,noexec tmpfs /tmp || fail
 cd / || fail
 [ -f /usr/bin/python3.14 ] && [ ! -L /usr/bin/python3.14 ] && [ -x /usr/bin/python3.14 ] || fail
-exec /bin/busybox env -i /usr/bin/python3.14 -I -S -B -m chameleon.network_smoke_init >&3 3>&-
+module=chameleon.network_smoke_init
+if [ "$profile" = scoped-routes-v1 ]; then
+    module=chameleon.scoped_route_probe_init
+fi
+exec /bin/busybox env -i /usr/bin/python3.14 -I -S -B -m "$module" >&3 3>&-

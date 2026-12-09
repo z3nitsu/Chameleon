@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Select the enrolled analysis boot profile before running the fixed fixture."""
 
+from __future__ import annotations
+
 import os
 import signal
 import stat
@@ -46,33 +48,37 @@ def _boot_profile() -> bytes:
 
 
 def _read_peer() -> AnalysisPeerEnrollment:
+    return decode_analysis_peer(_read_sidecar(_PEER_FILE, MAX_ANALYSIS_PEER_BYTES, "The analysis peer record"))
+
+
+def _read_sidecar(name: str, maximum: int, label: str) -> bytes:
     with ExitStack() as stack:
         directory_flags, file_flags = _linux_flags()
         chain = _directory_chain(_PEER_DIRECTORY, 0, directory_flags, stack)
         if any(ancestor.initial.st_mode & 0o022 for ancestor in chain):
-            raise ValueError("The analysis peer record has a writable ancestor")
+            raise ValueError(f"{label} has a writable ancestor")
         directory = chain[-1]
-        initial = _entry_stat(_PEER_FILE, directory.fd)
+        initial = _entry_stat(name, directory.fd)
         if (
             not stat.S_ISREG(initial.st_mode) or stat.S_IMODE(initial.st_mode) != 0o444 or initial.st_uid != 0
             or initial.st_nlink != 1 or initial.st_dev != directory.initial.st_dev
-            or not 0 < initial.st_size <= MAX_ANALYSIS_PEER_BYTES
+            or not 0 < initial.st_size <= maximum
         ):
-            raise ValueError("The analysis peer record is outside the immutable file profile")
+            raise ValueError(f"{label} is outside the immutable file profile")
         expected = _state(initial, exact=True)
-        fd = os.open(_PEER_FILE, file_flags, dir_fd=directory.fd)
+        fd = os.open(name, file_flags, dir_fd=directory.fd)
         stack.callback(os.close, fd)
         source = stack.enter_context(os.fdopen(fd, "rb", closefd=False))
         if _state(os.fstat(fd), exact=True) != expected:
-            raise ValueError("The analysis peer record changed while opening")
-        raw = source.read(MAX_ANALYSIS_PEER_BYTES + 1)
+            raise ValueError(f"{label} changed while opening")
+        raw = source.read(maximum + 1)
         if (
             len(raw) != initial.st_size or _state(os.fstat(fd), exact=True) != expected
-            or _state(_entry_stat(_PEER_FILE, directory.fd), exact=True) != expected
+            or _state(_entry_stat(name, directory.fd), exact=True) != expected
         ):
-            raise ValueError("The analysis peer record changed during inspection")
+            raise ValueError(f"{label} changed during inspection")
         _check_chain(chain)
-    return decode_analysis_peer(raw)
+    return raw
 
 
 def _verify_console() -> None:
@@ -126,13 +132,17 @@ def _poweroff() -> NoReturn:
         _park()
 
 
+def _reviewed_invocation() -> bool:
+    return (
+        sys.platform == "linux" and len(sys.argv) == 1 and os.getpid() == 1 and os.geteuid() == 0
+        and os.uname().machine == "x86_64" and sys.executable == _PYTHON
+        and bool(sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
+    )
+
+
 def main() -> int:
     """Launch only from the reviewed root PID 1 entry point."""
-    if (
-        sys.platform != "linux" or len(sys.argv) != 1 or os.getpid() != 1 or os.geteuid() != 0
-        or os.uname().machine != "x86_64" or sys.executable != _PYTHON
-        or not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
-    ):
+    if not _reviewed_invocation():
         return 2
     try:
         profile = _boot_profile()

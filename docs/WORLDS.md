@@ -34,6 +34,14 @@ The simulator's ingress policy resolves a shared service using the enrolled sour
 
 The Ethernet qualification worker answers ARP and unshaped UDP DNS for the enrolled frontend on a private QEMU-format stream. Native guest attachment and provider verification are a separate qualification step. [DNS over private Ethernet streams](adr/0006-multi-network-simulation.md#dns-over-private-ethernet-streams)
 
+### Scoped guest route probe
+
+`python -m tools.build_scoped_route_probe` derives one guest's exact host routes from a version 1 environment. Supply the environment JSON with `--environment`, the connected machine ID with `--machine-id`, and its enrolled locally administered unicast MAC with `--guest-mac`. Pass the pinned BusyBox, private runtime root and manifest, their digests, and an unused output path. Run the tool with `--help` for the full options. [Probe builder](../tools/build_scoped_route_probe.py)
+
+The manifest uses `schema_version` and `files`, with each file pinned by SHA-256. Include the reviewed Python 3.14 interpreter and runtime, loader, and `usr/sbin/ip` with their shared libraries. The image embeds the canonical route sidecar and prints a receipt with the expected kernel command line and image and enrollment digests. [Route enrollment](../chameleon/guest_route_enrollment.py)
+
+In a separately confined guest with its approved virtio NIC, the probe checks and applies the enrolled IPv4 address and routes, emits one `CHAMELEON_SCOPED_ROUTES READY` record on its output-only serial console, and powers off. The record contains the environment digest, machine ID, route enrollment digest and destination count. It establishes the guest-side route readback. A controlled connected run is required to verify packet delivery and host isolation. [Probe entry point](../chameleon/scoped_route_probe_init.py)
+
 ## Simulator export
 
 The compiler produces a JSON-ready export containing the expected services, deterministic provider files, and a structured simulator-egress netem plan when shaping is configured. The fixed address is `192.0.2.2` on the dedicated link. CoreDNS handles `fixture.test` on TCP and UDP port 53. NGINX serves the fixed response on TCP port 8080. The Broken Internet fixture can send HTTP to the simulator address directly after observing NXDOMAIN.

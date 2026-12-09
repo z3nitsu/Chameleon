@@ -8,6 +8,7 @@ import os
 import selectors
 import subprocess
 import sys
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from itertools import islice
@@ -50,10 +51,11 @@ class _PeerProfile:
     marker: bytes
     address: str
     port_floor: int
+    prefix_length: int = 30
 
     @property
     def address_update(self) -> tuple[str, ...]:
-        return ("-4", "address", "add", f"{self.address}/30", "dev", "eth0")
+        return ("-4", "address", "add", f"{self.address}/{self.prefix_length}", "dev", "eth0")
 
 
 _SIMULATOR = _PeerProfile(b"chameleon.simulator=paired-v1", SIMULATOR_ADDRESS, DNS_PORT)
@@ -76,6 +78,11 @@ def _remaining(deadline: float) -> float:
 def _run_ip(argv: tuple[str, ...], deadline: float) -> bytes:
     if argv not in _OPERATIONS:
         raise SimulatorPeerError("Unsupported paired simulator network operation")
+    return _execute_ip(argv, deadline)
+
+
+def _execute_ip(argv: tuple[str, ...], deadline: float) -> bytes:
+    """Execute an internal, profile-approved ip operation under one deadline."""
     _remaining(deadline)
     with selectors.DefaultSelector() as selector:
         child = subprocess.Popen(
@@ -128,7 +135,10 @@ def _run_ip(argv: tuple[str, ...], deadline: float) -> bytes:
 
 
 def _rows(argv: tuple[str, ...], deadline: float) -> list[dict[str, object]]:
-    raw = _run_ip(argv, deadline)
+    return _decode_ip_rows(_run_ip(argv, deadline))
+
+
+def _decode_ip_rows(raw: bytes) -> list[dict[str, object]]:
     if not 0 < len(raw) <= _MAX_REPLY_BYTES:
         raise SimulatorPeerError("The guest network observation has an invalid extent")
     try:
@@ -156,10 +166,14 @@ def _require_addr(row: object, name: str, local: str, prefix: int, scope: str) -
         raise SimulatorPeerError("The paired simulator address is outside the reviewed fixed profile")
 
 
-def _interfaces(mac_address: str, deadline: float, profile: _PeerProfile, *, configured: bool) -> tuple[dict[str, int], bool]:
+def _interfaces(
+    mac_address: str, deadline: float, profile: _PeerProfile, *, configured: bool,
+    read_rows: Callable[[tuple[str, ...], float], list[dict[str, object]]] | None = None,
+) -> tuple[dict[str, int], bool]:
     inventory = {}
     loopback_up = False
-    for row in _rows(_ADDRESSES, deadline):
+    rows = _rows if read_rows is None else read_rows
+    for row in rows(_ADDRESSES, deadline):
         name, index, flags, addresses = (row.get(key) for key in ("ifname", "ifindex", "flags", "addr_info"))
         if (
             type(name) is not str or name not in _INTERFACES or name in inventory
@@ -184,7 +198,7 @@ def _interfaces(mac_address: str, deadline: float, profile: _PeerProfile, *, con
             loopback_up = up
             expected = (_LOOPBACK_ADDRESS, 8, "host") if up else None
         else:
-            expected = (profile.address, 30, "global") if configured else None
+            expected = (profile.address, profile.prefix_length, "global") if configured else None
         if len(addresses) != int(expected is not None):
             raise SimulatorPeerError("The paired simulator has a missing or unexpected interface address")
         if expected is not None:

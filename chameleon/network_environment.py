@@ -19,6 +19,7 @@ from typing import Literal, cast
 
 from .config import MAX_CONFIG_BYTES, ConfigurationError
 from .evidence_manifest import canonical_json
+from .network_ipv4 import APPROVED_IPV4_SUBNETS
 from .worlds import validate_world
 
 MAX_NETWORKS = 32
@@ -28,10 +29,6 @@ MAX_SERVICE_FRONTENDS = 32
 MAX_ALLOW_RULES = 512
 
 _IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
-_APPROVED_SUBNETS = tuple(IPv4Network(subnet) for subnet in (
-    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-    "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24",
-))
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -108,7 +105,7 @@ def _networks(items: list[object]) -> dict[str, IPv4Network]:
             raise ConfigurationError("Network subnet must be a canonical IPv4 CIDR") from None
         if str(subnet) != text:
             raise ConfigurationError("Network subnet must be a canonical IPv4 CIDR")
-        if subnet.prefixlen > 30 or not any(subnet.subnet_of(approved) for approved in _APPROVED_SUBNETS):
+        if subnet.prefixlen > 30 or not any(subnet.subnet_of(approved) for approved in APPROVED_IPV4_SUBNETS):
             raise ConfigurationError("Network subnet must be inside RFC1918 or TEST-NET and have usable host addresses")
         if any(subnet.overlaps(existing) for existing in networks.values()):
             raise ConfigurationError("Network subnets must be disjoint")
