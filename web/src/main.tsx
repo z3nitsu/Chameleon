@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ResearchClient } from './api';
-import type { RunPage, RunSummary } from './api';
+import type { RecordedWorldSelection, RunPage, RunSummary } from './api';
 import { CompareWorkspace } from './CompareWorkspace';
 import { RunWorkspace } from './RunWorkspace';
 import { WorldWorkspace } from './WorldWorkspace';
@@ -115,6 +115,7 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
   const [focusEventId, setFocusEventId] = useState<string>();
   const [evidenceRevision, setEvidenceRevision] = useState(0);
   const [screen, setScreen] = useState<Screen>('evidence');
+  const [recordedWorld, setRecordedWorld] = useState<RecordedWorldSelection>();
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -133,6 +134,11 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
     setFocusEventId(eventId);
     if (eventId !== undefined) setEvidenceRevision(revision => revision + 1);
     setScreen('evidence');
+  }
+
+  function showRecordedWorld(selection: RecordedWorldSelection) {
+    setRecordedWorld(selection);
+    setScreen('worlds');
   }
 
   async function loadMore() {
@@ -201,10 +207,13 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
         </aside>
         <main className="workspace-main" id="workspace-main" tabIndex={-1}>
           <div hidden={screen !== 'evidence'}>
-            <RunWorkspace key={`${selected ?? 'none'}/${evidenceRevision}`} client={client} run={run} focusEventId={focusEventId} />
+            <RunWorkspace key={`${selected ?? 'none'}/${evidenceRevision}`} client={client} run={run}
+              focusEventId={focusEventId} onOpenWorld={showRecordedWorld} />
           </div>
-          <div hidden={screen !== 'compare'}><CompareWorkspace client={client} runs={runs} onEvidence={showEvidence} /></div>
-          <div hidden={screen !== 'worlds'}><WorldWorkspace client={client} /></div>
+          <div hidden={screen !== 'compare'}>
+            <CompareWorkspace client={client} runs={runs} onEvidence={showEvidence} onOpenWorld={showRecordedWorld} />
+          </div>
+          <div hidden={screen !== 'worlds'}><WorldWorkspace client={client} recordedWorld={recordedWorld} /></div>
         </main>
       </div>
     </div>

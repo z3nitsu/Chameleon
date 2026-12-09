@@ -11,6 +11,7 @@
 | `compare(baseline, candidate)` | Verifies and compares up to eight distinct run IDs per cohort, within the comparison engine's combined evidence limits. Comparison findings retain their raw evidence references. |
 | `fixture_profiles(baseline, candidate)` | Reads the baseline from the primary root and the candidate from the enrolled candidate root, or from the primary root when serving one. Returns the bounded descriptive report for the pinned `network-smoke` fixture. |
 | `inspect_fixture_receipt(run_id, kind, source="primary")` | Verifies the bundle and returns the exact retained DNS, HTTP, or terminal receipt bytes. The server derives the locator from the verified fixture stdout. |
+| `recorded_world(run_id, source="primary")` | Verifies the sealed bundle and returns the experiment ID, effective world, and world SHA-256. It accepts verified sealed runs with unsuccessful outcomes or unavailable collection coverage. |
 | `prepare_replay(run_id)` | Reads the verified source and returns its recorded lab, fixture, world, collector and coverage requirements. The [Blackout controller](COMPARISON.md) owns execution and admission. |
 
 Results serialize with `to_dict()` or, for fixture profiles, as a report dictionary. `ResearchAPIError.problem` carries a stable error code for invalid requests, unknown run or event IDs, unavailable evidence, budget limits, and incompatible operations. Inventory labels its verification scope as `manifest-only`. Event pages, event windows, and inspection verify the event log and raw artifacts, so their I/O cost depends on the full run even for a small response.
@@ -30,6 +31,7 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `GET /api/v1/runs` | Optional `after_run_id`, `limit`, and `source` query values |
 | `GET /api/v1/runs/{run_id}/events` | Optional `event_type`, `collector_id`, `after`, `limit`, and `source` query values |
 | `GET /api/v1/runs/{run_id}/event-window` | Required `anchor_event_id` and optional `limit` and `source` query values |
+| `GET /api/v1/runs/{run_id}/world` | Optional `source` query value. Returns `experiment_id`, `world`, and `world_sha256`. |
 | `GET /api/v1/runs/{run_id}/events/{event_id}/raw` | IDs from a verified event response and an optional `source` query value |
 | `GET /api/v1/runs/{run_id}/fixture-receipts/{kind}/raw` | Receipt kind `dns`, `http`, or `terminal` and an optional `source` query value |
 | `POST /api/v1/compare` | JSON object with `baseline` and `candidate` ID arrays |
@@ -50,6 +52,8 @@ python -m chameleon research serve /path/to/private/evidence --workspace
 ```
 
 Open the `workspace` URL printed by the service and enter its `bearer_token`. The browser holds the credential in the current page session. The inventory reads sealed manifests. Event views, byte inspection, comparison, and replay preparation use verified bundles. The comparison can open an exact raw reference in the original run. The editor accepts versioned world JSON and exports the validated canonical bytes with the SHA-256 in the filename. The operator launches experiments and eligible replay plans through the controller CLI.
+
+Use **Open recorded world** from a sealed run or from a row in the fixture profile comparison. The editor loads the world from that run's evidence root, checks the experiment ID and canonical SHA-256, and shows its origin. Export produces the standalone world JSON. Changing a field clears the recorded-world reference and requires validation again before export.
 
 Comparison timelines initially show relative offsets from the first usable event in each selected run's first page of up to 64 stored events. Use **View finding timeline** to open up to 64 events around the first retained reference in each cohort. Each window follows the anchor's exact collector and clock. The workspace checks the anchor's event type, collector, recorded timestamp, and raw byte locator against the finding before displaying that window. Use **Show run start** to return to the original view.
 

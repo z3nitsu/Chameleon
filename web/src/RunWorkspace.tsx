@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ResearchClient, RunSummary } from './api';
+import type { RecordedWorldSelection, ResearchClient, RunSummary } from './api';
 import './run-workspace.css';
 
 type Page = Awaited<ReturnType<ResearchClient['events']>>;
@@ -26,6 +26,7 @@ export interface RunWorkspaceProps {
   client: ResearchClient;
   run: RunSummary | undefined;
   focusEventId: string | undefined;
+  onOpenWorld: (selection: RecordedWorldSelection) => void;
 }
 
 type Request<T> = (signal: AbortSignal) => Promise<T>;
@@ -252,7 +253,7 @@ function downloadPlan(plan: Replay, runId: string) {
   }
 }
 
-function RunSession({ client, run, focusEventId }: RunWorkspaceProps & { run: RunSummary }) {
+function RunSession({ client, run, focusEventId, onOpenWorld }: RunWorkspaceProps & { run: RunSummary }) {
   const [view, setView] = useState<View>('Timeline');
   const [eventType, setEventType] = useState<EventKind | ''>('');
   const [collector, setCollector] = useState('');
@@ -267,6 +268,7 @@ function RunSession({ client, run, focusEventId }: RunWorkspaceProps & { run: Ru
   const inspector = useRef<HTMLElement>(null);
   const runId = run.experiment_id;
   const sealed = run.availability === 'sealed';
+  const worldSha256 = sealed ? run.world_sha256 : null;
   const after = history.at(-1) ?? 0;
   const selectedId = selection.client === client ? selection.id : focusEventId;
 
@@ -316,9 +318,14 @@ function RunSession({ client, run, focusEventId }: RunWorkspaceProps & { run: Ru
   return <section className="panel run-workspace" aria-label="Run evidence">
     <header className="section-head run-heading">
       <div><h2 ref={heading} tabIndex={-1}>Run evidence</h2><p className="mono subtle">{runId}</p></div>
-      {canReplay && <button className="button" type="button" disabled={replayResult.phase === 'loading'} onClick={() => setReplayRequest({ client })}>
-        {replayResult.phase === 'loading' ? 'Preparing replay…' : 'Prepare replay'}
-      </button>}
+      {(worldSha256 || canReplay) && <div className="toolbar">
+        {worldSha256 && <button className="button" type="button" onClick={() => onOpenWorld({
+          runId, worldSha256, source: 'primary',
+        })}>Open recorded world</button>}
+        {canReplay && <button className="button" type="button" disabled={replayResult.phase === 'loading'} onClick={() => setReplayRequest({ client })}>
+          {replayResult.phase === 'loading' ? 'Preparing replay…' : 'Prepare replay'}
+        </button>}
+      </div>}
     </header>
     {!sealed ? <p className="empty">The sealed manifest for this run is unavailable.</p> : <>
       <dl className="run-facts">
@@ -410,7 +417,8 @@ function RunSession({ client, run, focusEventId }: RunWorkspaceProps & { run: Ru
   </section>;
 }
 
-export function RunWorkspace({ client, run, focusEventId }: RunWorkspaceProps) {
+export function RunWorkspace({ client, run, focusEventId, onOpenWorld }: RunWorkspaceProps) {
   if (!run) return <section className="panel run-workspace" aria-label="Run evidence"><p className="empty">Select a run to inspect its evidence.</p></section>;
-  return <RunSession key={`${run.experiment_id}/${focusEventId ?? ''}`} client={client} run={run} focusEventId={focusEventId} />;
+  return <RunSession key={`${run.experiment_id}/${focusEventId ?? ''}`} client={client} run={run}
+    focusEventId={focusEventId} onOpenWorld={onOpenWorld} />;
 }

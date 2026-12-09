@@ -44,6 +44,7 @@ _LENGTH = re.compile(rb"(?:0|[1-9][0-9]{0,8})")
 _CURSOR = re.compile(r"(?:0|[1-9][0-9]{0,4})")
 _EVENTS = re.compile(rb"/api/v1/runs/([^/]+)/events")
 _EVENT_WINDOW = re.compile(rb"/api/v1/runs/([^/]+)/event-window")
+_RECORDED_WORLD = re.compile(rb"/api/v1/runs/([^/]+)/world")
 _RAW = re.compile(rb"/api/v1/runs/([^/]+)/events/([^/]+)/raw")
 _RECEIPT_RAW = re.compile(rb"/api/v1/runs/([^/]+)/fixture-receipts/([^/]+)/raw")
 _WORKSPACE_FILES = {
@@ -379,13 +380,17 @@ class _ResearchHandler(BaseRequestHandler):
 
         events = _EVENTS.fullmatch(path)
         window = _EVENT_WINDOW.fullmatch(path)
+        world = _RECORDED_WORLD.fullmatch(path)
         raw = _RAW.fullmatch(path)
         receipt = _RECEIPT_RAW.fullmatch(path)
-        if events is None and window is None and raw is None and receipt is None:
+        if events is None and window is None and world is None and raw is None and receipt is None:
             raise _HTTPProblem(HTTPStatus.NOT_FOUND, "not_found", "Research resource was not found.")
         _method(method, b"GET")
         if length or prefix:
             raise _invalid("GET requests do not carry a body.")
+        if world is not None:
+            values = _query(query, ("source",))
+            return api.recorded_world(world[1].decode("ascii"), source=values.get("source", "primary")).to_dict()
         if window is not None:
             values = _query(query, ("anchor_event_id", "limit", "source"))
             if "anchor_event_id" not in values:

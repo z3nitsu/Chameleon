@@ -30,7 +30,7 @@ import json
 import sys
 sys.path.insert(0, 'tests')
 from chameleon.evidence import EvidenceWriter
-from chameleon.worlds import load_world
+from chameleon.worlds import load_world, validate_world
 from test_evidence import coverage, metadata, observed, seal
 from test_fixture_profile_report import FixtureProfileReportTests
 
@@ -97,6 +97,13 @@ for identifier, world_name, phase in (('a' * 32, 'blackout', 'execute'), ('b' * 
         offset += len(line)
     seal(writer, scopes)
 
+recorded = load_world(Path('examples/custom.v1.json')).settings()
+recorded['experiment']['timeout_seconds'] = 117
+recorded['network'].update(latency_ms=237, packet_loss_percent=17, loss_seed=258)
+recorded = validate_world(recorded)
+fields = {**metadata(), 'experiment_id': 'e' * 32, 'world': recorded.settings(), 'world_sha256': recorded.sha256}
+seal(EvidenceWriter(root, fields), [coverage('unavailable')], outcome='failed', exit_code=None)
+
 builder = FixtureProfileReportTests()
 builder.root = root
 builder.next_run = int('c' * 32, 16)
@@ -104,7 +111,12 @@ builder.bundle(fixture_exit=1)
 builder.root = Path(sys.argv[2])
 builder.root.mkdir(mode=0o700)
 builder.next_run = int('d' * 32, 16)
-builder.bundle(world='broken-internet', fixture_exit=0, paired=True)
+candidate = builder.bundle(world='broken-internet', fixture_exit=0, paired=True, timeout=73)
+candidate_world = candidate.manifest.run.to_dict()
+print(json.dumps({
+    'primary': {'canonical': recorded.canonical_json.decode('ascii'), 'sha256': recorded.sha256},
+    'candidate': {'world': candidate_world['world'], 'sha256': candidate_world['world_sha256']},
+}))
 `;
 
 let server;
@@ -113,6 +125,7 @@ try {
   await mkdir(primaryRoot, { mode: 0o700 });
   const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, primaryRoot, candidateRoot], { ...pythonOptions, encoding: 'utf8', timeout: 10000 });
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
+  const { primary: expectedRecorded, candidate: expectedCandidate } = JSON.parse(seeded.stdout);
 
   let serverOptions = pythonOptions;
   if (installedCli !== undefined) {
@@ -217,6 +230,9 @@ try {
   const baseline = comparison.getByRole('group', { name: /^Baseline/ });
   const candidate = comparison.getByRole('group', { name: /^Candidate/ });
   await baseline.getByRole('checkbox', { name: /aaaaaaaa/ }).check();
+  const ghostWorld = await candidate.getByRole('option', { name: /^Ghost Internet/i }).getAttribute('value');
+  assert.ok(ghostWorld);
+  await candidate.getByRole('combobox').selectOption(ghostWorld);
   await candidate.getByRole('checkbox', { name: /bbbbbbbb/ }).check();
   await comparison.getByRole('button', { name: 'Compare', exact: true }).click();
   await comparison.getByRole('heading', { name: 'Findings' }).waitFor();
@@ -352,6 +368,84 @@ try {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   await page.setViewportSize({ width: 1400, height: 950 });
 
+  const worldEditor = page.getByRole('region', { name: 'World configuration' });
+  const provenance = worldEditor.getByText(/Recorded world from/i);
+  const timeout = worldEditor.getByLabel('Timeout (seconds)');
+  const exportWorld = worldEditor.getByRole('button', { name: 'Export JSON', exact: true });
+  const candidateRunId = 'd'.repeat(32);
+  const candidateWorldPending = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === session.origin && url.pathname === `/api/v1/runs/${candidateRunId}/world` &&
+      url.searchParams.get('source') === 'candidate';
+  });
+  await candidateReceipt.getByRole('button', { name: 'Open recorded world', exact: true }).click();
+  const candidateWorldResponse = await candidateWorldPending;
+  assert.equal(candidateWorldResponse.status(), 200);
+  assert.deepEqual(await candidateWorldResponse.json(), {
+    experiment_id: candidateRunId, world: expectedCandidate.world, world_sha256: expectedCandidate.sha256,
+  });
+  await worldEditor.getByText('Recorded world from candidate evidence', { exact: true }).waitFor();
+  await worldEditor.getByText(candidateRunId, { exact: true }).waitFor();
+  await worldEditor.getByText(expectedCandidate.sha256, { exact: true }).waitFor();
+  assert.equal(await timeout.inputValue(), '73');
+  assert.equal(await exportWorld.isEnabled(), true);
+
+  const recordedRunId = 'e'.repeat(32);
+  const recordedRun = page.getByRole('button', { name: `Custom run ${recordedRunId}`, exact: true });
+  const recordedButton = page.getByRole('button', { name: 'Open recorded world', exact: true });
+  const matchesRecordedWorld = url => url.origin === session.origin && url.pathname === `/api/v1/runs/${recordedRunId}/world`;
+  await recordedRun.click();
+  assert.match(await recordedRun.innerText(), /failed/i);
+  const worldPending = page.waitForResponse(response => matchesRecordedWorld(new URL(response.url())));
+  await recordedButton.click();
+  const worldResponse = await worldPending;
+  assert.equal(worldResponse.status(), 200);
+  assert.equal(worldResponse.request().method(), 'GET');
+  assert.ok(await worldResponse.request().headerValue('authorization') === `Bearer ${session.bearer_token}`,
+    'Recorded world request did not authenticate with the current session.');
+  const recorded = await worldResponse.json();
+  assert.equal(recorded.experiment_id, recordedRunId);
+  assert.equal(recorded.world_sha256, expectedRecorded.sha256);
+  assert.deepEqual(recorded.world, JSON.parse(expectedRecorded.canonical));
+
+  await worldEditor.getByText('Recorded world from', { exact: true }).waitFor();
+  await worldEditor.getByText(recordedRunId, { exact: true }).waitFor();
+  assert.equal(await worldEditor.getByLabel('Preset', { exact: true }).inputValue(), 'custom');
+  assert.equal(await timeout.inputValue(), '117');
+  assert.equal(await worldEditor.getByLabel('Delay (ms)').inputValue(), '237');
+  assert.equal(await worldEditor.getByLabel('Packet loss (%)').inputValue(), '17');
+  assert.equal(await worldEditor.getByLabel('Loss seed').inputValue(), '258');
+  const recordedDownloadPending = page.waitForEvent('download');
+  await exportWorld.click();
+  const recordedDownload = await recordedDownloadPending;
+  const originalWorldBytes = await readFile(await recordedDownload.path());
+  assert.deepEqual(originalWorldBytes, Buffer.from(expectedRecorded.canonical));
+  assert.equal(createHash('sha256').update(originalWorldBytes).digest('hex'), recorded.world_sha256);
+  assert.equal(recordedDownload.suggestedFilename(), `custom.v1.${recorded.world_sha256}.json`);
+
+  await timeout.fill('118');
+  await provenance.waitFor({ state: 'hidden' });
+  assert.equal(await exportWorld.isDisabled(), true);
+  await page.route(matchesRecordedWorld, async route => {
+    const original = await route.fetch();
+    const wire = await original.text();
+    // Keep the genuine run ID and digest while substituting a different valid world.
+    const altered = wire.replace(/("timeout_seconds"\s*:\s*)117/, (_, field) => `${field}247`);
+    assert.notEqual(altered, wire);
+    assert.equal(JSON.parse(altered).world.experiment.timeout_seconds, 247);
+    await route.fulfill({ response: original, body: altered });
+  }, { times: 1 });
+  await recordedRun.click();
+  await recordedButton.click();
+  await worldEditor.getByRole('alert').filter({ hasText: 'The recorded world does not match the selected run.' }).waitFor();
+  assert.equal(await timeout.inputValue(), '118');
+  await provenance.waitFor({ state: 'hidden' });
+  assert.equal(await exportWorld.isDisabled(), true);
+  await worldEditor.getByRole('button', { name: 'Validate configuration', exact: true }).click();
+  await worldEditor.getByText('Validated SHA-256', { exact: true }).waitFor();
+  assert.equal(await timeout.inputValue(), '118');
+  assert.equal(await exportWorld.isEnabled(), true);
+
   await nav.getByRole('button', { name: 'World editor' }).click();
   await page.getByRole('heading', { name: 'World configuration' }).waitFor();
   await page.getByLabel('Preset', { exact: true }).selectOption('slow-internet');
@@ -379,7 +473,7 @@ try {
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, finding timelines, comparison across evidence roots, replay preparation, and world export.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, finding timelines, comparison across evidence roots, replay preparation, and recorded world export.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent } from "react";
 import blackout from "../../examples/blackout.v1.json";
 import broken from "../../examples/broken-internet.v1.json";
 import custom from "../../examples/custom.v1.json";
 import ghost from "../../examples/ghost-internet.v1.json";
 import slow from "../../examples/slow-internet.v1.json";
-import type { ResearchClient, WorldConfig, WorldValidation } from "./api";
+import type { RecordedWorldSelection, ResearchClient, WorldConfig, WorldValidation } from "./api";
 import "./world-workspace.css";
 
 type WorldName = WorldConfig["name"];
@@ -30,7 +30,7 @@ type Activity =
   | { state: "idle" }
   | { state: "checking"; message: string; client: ResearchClient }
   | { state: "error"; message: string; field: NumericField | null; client: ResearchClient }
-  | { state: "valid"; result: WorldValidation; client: ResearchClient };
+  | { state: "valid"; result: WorldValidation; client: ResearchClient; recorded?: RecordedWorldSelection };
 
 const MAX_IMPORT_BYTES = 16 * 1024;
 
@@ -129,13 +129,17 @@ async function readWorldFile(file: File): Promise<unknown> {
   return world;
 }
 
-function downloadWorld(result: WorldValidation): void {
+function canonicalWorldJson(world: WorldConfig): string {
   // Match the canonical v1 encoding used for the server's digest.
-  const source = JSON.stringify(result.world, (_, value: unknown) => {
+  return JSON.stringify(world, (_, value: unknown) => {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
     const entries = Object.entries(value) as [string, unknown][];
     return Object.fromEntries(entries.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
   });
+}
+
+function downloadWorld(result: WorldValidation): void {
+  const source = canonicalWorldJson(result.world);
   const url = URL.createObjectURL(new Blob([source], { type: "application/json" }));
   const link = document.createElement("a");
   link.href = url;
@@ -209,8 +213,12 @@ function TopologyPreview({ draft }: { draft: Draft }) {
   );
 }
 
-export function WorldWorkspace({ client }: { client: ResearchClient }) {
+export function WorldWorkspace({ client, recordedWorld }: {
+  client: ResearchClient;
+  recordedWorld?: RecordedWorldSelection;
+}) {
   const title = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
   const [draft, setDraft] = useState(() => draftFromWorld(PRESETS.blackout.world));
   const [activity, setActivity] = useState<Activity>({ state: "idle" });
   const pending = useRef<AbortController | null>(null);
@@ -227,18 +235,18 @@ export function WorldWorkspace({ client }: { client: ResearchClient }) {
     setActivity({ state: "idle" });
   }
 
-  async function validate(source: () => unknown | Promise<unknown>, message: string) {
+  const load = useCallback(async (
+    getResult: (signal: AbortSignal) => Promise<WorldValidation>, message: string, recorded?: RecordedWorldSelection,
+  ) => {
     pending.current?.abort();
     const request = new AbortController();
     pending.current = request;
     setActivity({ state: "checking", message, client });
     try {
-      const world = await source();
-      if (request.signal.aborted) return;
-      const result = await client.validateWorld(world, request.signal);
+      const result = await getResult(request.signal);
       if (request.signal.aborted || pending.current !== request) return;
       setDraft(draftFromWorld(result.world));
-      setActivity({ state: "valid", result, client });
+      setActivity({ state: "valid", result, client, recorded });
     } catch (error) {
       if (request.signal.aborted || pending.current !== request) return;
       setActivity({
@@ -250,6 +258,30 @@ export function WorldWorkspace({ client }: { client: ResearchClient }) {
     } finally {
       if (pending.current === request) pending.current = null;
     }
+  }, [client]);
+
+  useLayoutEffect(() => {
+    if (!recordedWorld) return;
+    heading.current?.focus();
+    void load(async (signal) => {
+      const { runId, source, worldSha256 } = recordedWorld;
+      const result = await client.recordedWorld(runId, source, signal);
+      const mismatch = "The recorded world does not match the selected run.";
+      if (result.experiment_id !== runId || result.world_sha256 !== worldSha256) throw new Error(mismatch);
+      const bytes = new TextEncoder().encode(canonicalWorldJson(result.world));
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      const sha256 = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+      if (sha256 !== worldSha256) throw new Error(mismatch);
+      return result;
+    }, "Loading recorded world…", recordedWorld);
+  }, [client, load, recordedWorld]);
+
+  function validate(source: () => unknown | Promise<unknown>, message: string) {
+    return load(async (signal) => {
+      const world = await source();
+      signal.throwIfAborted();
+      return client.validateWorld(world, signal);
+    }, message);
   }
 
   function importFile(event: ChangeEvent<HTMLInputElement>) {
@@ -264,7 +296,9 @@ export function WorldWorkspace({ client }: { client: ResearchClient }) {
   }
 
   const canShape = draft.name === "slow-internet" || draft.name === "custom";
-  const validated = activity.state === "valid" && activity.client === client ? activity.result : null;
+  const valid = activity.state === "valid" && activity.client === client ? activity : null;
+  const validated = valid?.result;
+  const recorded = valid?.recorded;
   const checking = activity.state === "checking" && activity.client === client ? activity : null;
   const invalid = activity.state === "error" && activity.client === client ? activity : null;
 
@@ -277,7 +311,7 @@ export function WorldWorkspace({ client }: { client: ResearchClient }) {
   return (
     <section className="panel world-workspace" aria-labelledby={title}>
       <div className="section-head world-workspace__head">
-        <h2 id={title}>World configuration</h2>
+        <h2 ref={heading} id={title} tabIndex={-1}>World configuration</h2>
         <span className="subtle">Schema v1</span>
       </div>
       <div className="toolbar world-workspace__toolbar">
@@ -358,6 +392,10 @@ export function WorldWorkspace({ client }: { client: ResearchClient }) {
           {invalid && <p className="error" role="alert">{invalid.message}</p>}
           <div className="world-workspace__validation" role="status">
             {checking && <span className="subtle">{checking.message}</span>}
+            {recorded && <>
+              <span>Recorded world from{recorded.source === "candidate" ? " candidate evidence" : ""}</span>
+              <code>{recorded.runId}</code>
+            </>}
             {validated && <><span>Validated SHA-256</span><code>{validated.world_sha256}</code></>}
           </div>
         </form>

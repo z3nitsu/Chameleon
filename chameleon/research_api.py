@@ -18,6 +18,7 @@ from .comparison import (
     ComparisonReport,
     compare_bundles,
 )
+from .config import ConfigurationError
 from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .events import Event, EventType, EventValidationError, RawReference
 from .evidence import EvidenceBundle, EvidenceError
@@ -25,6 +26,7 @@ from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, art
 from .fixture_profile_report import FIXTURE_RECEIPT_KINDS, _fixture_profile_receipt, report_fixture_profiles
 from .normalization import NormalizationError
 from .replay import ReplayError, ReplayPlan, prepare_replay
+from .worlds import WorldPlan, validate_world
 
 MAX_INVENTORY_ENTRIES = 512
 MAX_RUN_PAGE = 20
@@ -163,6 +165,23 @@ class EventWindow:
             "events": [event.to_dict() for event in self.events],
             "start_index": self.start_index,
             "matching_count": self.matching_count,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class RecordedWorld:
+    experiment_id: str
+    world: WorldPlan
+
+    @property
+    def world_sha256(self) -> str:
+        return self.world.sha256
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "experiment_id": self.experiment_id,
+            "world": self.world.settings(),
+            "world_sha256": self.world_sha256,
         }
 
 
@@ -426,6 +445,22 @@ class ResearchAPI:
         index = next(index for index, event in enumerate(matched) if event.event_id == anchor_event_id)
         start = min(max(0, index - limit // 2), max(0, len(matched) - limit))
         return EventWindow(run_id, anchor_event_id, tuple(matched[start:start + limit]), start, len(matched))
+
+    def recorded_world(self, run_id: str, *, source: str = "primary") -> RecordedWorld:
+        """Return the effective configuration recorded in a verified sealed bundle."""
+        run_id = _run_id(run_id)
+        root = self._source(source)
+        bundle = root.open(run_id)
+        _verified_events(bundle)
+        metadata = bundle.manifest.run.to_dict()
+        try:
+            world = validate_world(metadata["world"])
+        except ConfigurationError:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Recorded world failed verification.") from None
+        if world.sha256 != metadata["world_sha256"]:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Recorded world failed verification.")
+        root.check()
+        return RecordedWorld(run_id, world)
 
     def inspect(self, run_id: str, event_id: str, *, source: str = "primary") -> RawInspection:
         """Return the original bytes selected by a verified event's recorded span."""

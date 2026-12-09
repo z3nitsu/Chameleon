@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import type { ComparisonReport, EvidenceSource, FixtureProfileReport, ResearchClient, RunSummary } from "./api";
+import type { ComparisonReport, EvidenceSource, FixtureProfileReport, RecordedWorldSelection, ResearchClient, RunSummary } from "./api";
 import "./compare-workspace.css";
 import { FixtureProfileResults } from "./FixtureProfileResults";
 import { RunTimelines, type TimelineFocus } from "./RunTimelines";
@@ -10,6 +10,7 @@ interface CompareWorkspaceProps {
   client: ResearchClient;
   runs: RunSummary[];
   onEvidence: (runId: string, eventId: string) => void;
+  onOpenWorld: (selection: RecordedWorldSelection) => void;
 }
 
 type Finding = ComparisonReport["findings"][number];
@@ -555,7 +556,7 @@ function ComparisonResults({ client, report, onEvidence }: {
   );
 }
 
-export function CompareWorkspace({ client, runs, onEvidence }: CompareWorkspaceProps) {
+export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: CompareWorkspaceProps) {
   const [mode, setMode] = useState<ComparisonMode>("strict");
   const [allDrafts, setAllDrafts] = useState<Record<ComparisonMode, Record<Role, Draft>>>(
     { strict: EMPTY_COHORTS, "fixture-profiles": EMPTY_COHORTS },
@@ -663,7 +664,7 @@ export function CompareWorkspace({ client, runs, onEvidence }: CompareWorkspaceP
         ) : <p className="empty">No sealed runs are available for comparison.</p>}
       </section>
       {current?.status === "strict-ready" && <ComparisonResults client={client} report={current.report} onEvidence={onEvidence} />}
-      {current?.status === "profiles-ready" && <FixtureProfileResults client={client} report={current.report} />}
+      {current?.status === "profiles-ready" && <FixtureProfileResults client={client} report={current.report} onOpenWorld={onOpenWorld} />}
     </div>
   );
 }

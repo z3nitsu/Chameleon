@@ -112,6 +112,16 @@ export interface WorldValidation {
   world_sha256: string;
 }
 
+export interface RecordedWorld extends WorldValidation {
+  experiment_id: string;
+}
+
+export interface RecordedWorldSelection {
+  runId: string;
+  worldSha256: string;
+  source: EvidenceSource;
+}
+
 export interface ReplayPlan extends WorldValidation {
   schema_version: number;
   scope: 'preparation-only';
@@ -321,6 +331,10 @@ export class ResearchClient {
 
   eventWindow(runId: string, eventId: string, limit: number, signal?: AbortSignal): Promise<EventWindow> {
     return this.request(`/runs/${encodeURIComponent(runId)}/event-window${query({ anchor_event_id: eventId, limit })}`, signal);
+  }
+
+  recordedWorld(runId: string, source: EvidenceSource, signal?: AbortSignal): Promise<RecordedWorld> {
+    return this.request(`/runs/${encodeURIComponent(runId)}/world${query({ source })}`, signal);
   }
 
   inspect(runId: string, eventId: string, signal?: AbortSignal, source?: EvidenceSource): Promise<RawInspection> {

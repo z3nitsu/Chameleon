@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import type {
   EvidenceSource, FixtureProfileIdentity, FixtureProfileReport, FixtureProfileRun, FixtureReceiptKind,
-  RawInspection, RawReference, ResearchClient, ResearchEvent, WorldConfig,
+  RawInspection, RawReference, RecordedWorldSelection, ResearchClient, ResearchEvent, WorldConfig,
 } from "./api";
 
 const COHORTS = ["baseline", "candidate"] as const;
@@ -144,7 +144,11 @@ function hexDump(bytes: Uint8Array, offset: number) {
   return rows.join("\n");
 }
 
-export function FixtureProfileResults({ client, report }: { client: ResearchClient; report: FixtureProfileReport }) {
+export function FixtureProfileResults({ client, report, onOpenWorld }: {
+  client: ResearchClient;
+  report: FixtureProfileReport;
+  onOpenWorld: (selection: RecordedWorldSelection) => void;
+}) {
   const [raw, setRaw] = useState<PreviewState | null>(null);
   const [format, setFormat] = useState<"text" | "hex">("text");
   const pending = useRef<AbortController | null>(null);
@@ -203,6 +207,9 @@ export function FixtureProfileResults({ client, report }: { client: ResearchClie
             {run.fixture_receipts.issues.length > 0 && <span className="subtle">
               Receipt issues · {[...new Set(run.fixture_receipts.issues.map((issue) => readable(issue.code)))].join(", ")}
             </span>}
+            <button className="compare-evidence-link" type="button" onClick={() => onOpenWorld({
+              runId: run.experiment_id, worldSha256: report[cohort].identity.world_sha256, source: COHORT_SOURCE[cohort],
+            })}>Open recorded world</button>
           </th>
           {RECEIPTS.map((kind) => <td key={kind}><ReceiptCell run={run} cohort={cohort} kind={kind} inspect={inspect} /></td>)}
           <td><TraceCell run={run} cohort={cohort} inspect={inspect} /></td>
