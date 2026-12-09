@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Decide bounded simulator ingress against a trusted attachment snapshot.
+
+An adapter supplies the observed interface identity and replaces its enrollment
+when attachments change. These decisions neither forward traffic nor verify
+that the adapter can enforce isolation, service dispatch, or impairment.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal, cast
+
+from .network_attribution import (
+    AttributedNetworkAttachment, NetworkAttachment, NetworkAttributionError, NetworkAttributor,
+    NetworkEnvironmentBindings,
+)
+from .network_environment import NetworkEnvironmentPlan
+from .simulation import DNS_PORT, HTTP_PORT
+from .worlds import validate_world
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkIngress:
+    """A trusted attachment observation and untrusted parsed packet fields."""
+
+    instance_id: str
+    adapter_id: str
+    segment_id: str
+    port_id: str
+    generation: str
+    source_address: str
+    destination_address: str
+    protocol: str
+    destination_port: int
+
+
+@dataclass(frozen=True, slots=True)
+class DnsService:
+    service_id: str
+    frontend_address: str
+    response: Literal["address", "nxdomain"]
+    answer_address: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class HttpService:
+    service_id: str
+    frontend_address: str
+    status_code: Literal[200, 503]
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkImpairment:
+    """The machine's requested shaping parameters, before adapter admission."""
+
+    delay_ms: int
+    packet_loss_percent: int
+    loss_seed: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkDecision:
+    source: AttributedNetworkAttachment
+    destination: NetworkAttachment | None
+    service: DnsService | HttpService | None
+    environment_sha256: str
+    world_sha256: str
+    shaping: NetworkImpairment
+
+
+@dataclass(frozen=True, slots=True)
+class _MachinePolicy:
+    world_sha256: str
+    shaping: NetworkImpairment
+    dns: DnsService | None
+    http: HttpService | None
+
+
+@dataclass(frozen=True, slots=True)
+class _InstancePolicy:
+    plan: NetworkEnvironmentPlan
+    environment_sha256: str
+    machines: dict[str, _MachinePolicy]
+    destinations: dict[str, NetworkAttachment]
+
+
+def _instance(environment: NetworkEnvironmentBindings) -> _InstancePolicy:
+    settings = environment.plan.settings()
+    machines = cast(list[dict[str, object]], settings["machines"])
+    services = cast(list[dict[str, object]], settings["services"])
+    frontends = {
+        (cast(str, service["id"]), frontend["network"]): frontend["address"]
+        for service in services for frontend in cast(list[dict[str, str]], service["frontends"])
+    }
+    attachments = {attachment.machine_id: attachment for attachment in environment.attachments}
+    policies: dict[str, _MachinePolicy] = {}
+    destinations: dict[str, NetworkAttachment] = {}
+    for machine in machines:
+        machine_id = cast(str, machine["id"])
+        attachment = attachments.get(machine_id)
+        if attachment is None:
+            continue  # The attributor already checked that only Blackout is detached.
+        destinations[cast(str, machine["address"])] = attachment
+        world = validate_world(machine["world"])
+        network = cast(dict[str, object], world.settings()["network"])
+        shaping = NetworkImpairment(
+            cast(int, network["latency_ms"]), cast(int, network["packet_loss_percent"]),
+            cast(int | None, network.get("loss_seed")),
+        )
+        http = None
+        http_id = cast(str | None, machine["http"])
+        if http_id is not None:
+            http_options = cast(dict[str, object], network["http"])
+            http = HttpService(
+                http_id, frontends[http_id, attachment.network_id], cast(Literal[200, 503], http_options["status_code"]),
+            )
+        dns = None
+        dns_id = cast(str | None, machine["dns"])
+        if dns_id is not None:
+            frontend = frontends[dns_id, attachment.network_id]
+            dns_options = cast(dict[str, object], network["dns"])
+            response = cast(Literal["address", "nxdomain"], dns_options["response"])
+            address = http.frontend_address if http is not None else frontend
+            dns = DnsService(dns_id, frontend, response, address if response == "address" else None)
+        policies[machine_id] = _MachinePolicy(world.sha256, shaping, dns, http)
+    return _InstancePolicy(environment.plan, environment.plan.sha256, policies, destinations)
+
+
+class NetworkPolicy:
+    """Default-deny policy over one immutable snapshot of enrolled environments."""
+
+    def __init__(self, environments: tuple[NetworkEnvironmentBindings, ...]) -> None:
+        self._attributor = NetworkAttributor(environments)
+        self._instances = {environment.instance_id: _instance(environment) for environment in environments}
+
+    def decide(self, ingress: NetworkIngress) -> NetworkDecision | None:
+        """Decide a local service request or a new directed machine flow within one instance."""
+        if (
+            type(ingress) is not NetworkIngress
+            or type(ingress.protocol) is not str or ingress.protocol not in ("tcp", "udp")
+            or type(ingress.destination_port) is not int or not 1 <= ingress.destination_port <= 65535
+            or any(type(value) is not str or not 1 <= len(value) <= 15 for value in (
+                ingress.source_address, ingress.destination_address,
+            ))
+        ):
+            return None
+        try:
+            source = self._attributor.attribute(
+                ingress.instance_id, ingress.adapter_id, ingress.segment_id, ingress.port_id, ingress.generation,
+            )
+        except NetworkAttributionError:
+            return None
+        if source.address != ingress.source_address:
+            return None
+        instance = self._instances[source.instance_id]
+        policy = instance.machines[source.machine_id]
+        destination = instance.destinations.get(ingress.destination_address)
+        service = None
+        if destination is not None:
+            if not instance.plan.allows_machine_flow(
+                source.machine_id, destination.machine_id, ingress.protocol, ingress.destination_port,
+            ):
+                return None
+        elif policy.dns is not None and (
+            ingress.destination_address, ingress.destination_port,
+        ) == (policy.dns.frontend_address, DNS_PORT):
+            service = policy.dns
+        elif policy.http is not None and (
+            ingress.destination_address, ingress.protocol, ingress.destination_port,
+        ) == (policy.http.frontend_address, "tcp", HTTP_PORT):
+            service = policy.http
+        else:
+            return None
+        return NetworkDecision(
+            source=source, destination=destination, service=service, environment_sha256=instance.environment_sha256,
+            world_sha256=policy.world_sha256, shaping=policy.shaping,
+        )

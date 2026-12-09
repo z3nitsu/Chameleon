@@ -30,6 +30,8 @@ The [enterprise example](../examples/enterprise-network.v1.json) models staff an
 
 The validator checks a closed topology document with up to 32 segments, 128 machines, 64 services, and 512 directed permissions within its 64 KiB configuration limit. The declared services have one address per selected segment. The effective world for each machine keeps its own timeout, simulated replies, and shaping. Live execution of these plans requires a separately qualified network adapter. [Network adapter and isolation design](adr/0006-multi-network-simulation.md)
 
+The simulator's ingress policy resolves a shared service using the enrolled source attachment and verifies its claimed IPv4 address. A DNS address reply selects the machine's local HTTP frontend when enrolled, or its DNS frontend when HTTP is disabled. The bounded worker sends only the reviewed DNS or HTTP fixture response on a supplied private channel. [Ingress and service dispatch](adr/0006-multi-network-simulation.md#ingress-and-service-dispatch)
+
 ## Simulator export
 
 The compiler produces a JSON-ready export containing the expected services, deterministic provider files, and a structured simulator-egress netem plan when shaping is configured. The fixed address is `192.0.2.2` on the dedicated link. CoreDNS handles `fixture.test` on TCP and UDP port 53. NGINX serves the fixed response on TCP port 8080. The Broken Internet fixture can send HTTP to the simulator address directly after observing NXDOMAIN.
