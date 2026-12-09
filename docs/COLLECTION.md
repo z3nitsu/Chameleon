@@ -36,7 +36,9 @@ These startup records describe simulator-local checks. The analysis console uses
 
 The paired operator session can opt into `capture_dns=True` for the fixed Ghost Internet fixture. It reserves the analysis TAP scope, verifies the locked socket before analysis resumes, and seals the original IPv4 UDP DNS PCAP and the socket receipt after closing the collector. The receipt records the namespace, interface and inode, monotonic observation brackets, kernel drop counters, and any capacity limit. Replay verifies both artifacts, the exact enrolled peer frames, and the DNS records and scopes derived from them. [Paired DNS capture](../chameleon/paired_dns_capture.py) · [Evidence store](../chameleon/network_smoke_store.py)
 
-Positive DNS observations carry partial coverage over their recorded timestamp extent. A silent capture, zero socket drops, or an empty collection supports no absence claim. Analysis-side TCP, guest delivery, and server-side HTTP need independent measurements. Native KVM qualification remains pending.
+Set `capture_tcp=True` together with `capture_dns=True` to collect TCP setup for the same fixture. The locked filter adds payload-free IPv4 TCP controls between the enrolled analysis peer and the simulator's port 8080. A client SYN provides an attempt locator. A linked outcome requires the matching SYN, SYN/ACK and ACK, or a consistent direct simulator reset. The original PCAP retains the intermediate SYN/ACK. An incomplete or ambiguous sequence leaves the outcome unknown. [TCP control reader](../chameleon/tcp_control_observation.py) · [TCP connection establishment](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.5)
+
+The combined profile records `host-pcap` version 2 and seals its own transport PCAP and capture metadata. Replay requires the original profile and verifies the reconstructed observations from the retained frames. Positive DNS and TCP observations carry partial coverage over their recorded timestamp extent. Guest delivery and server-side HTTP need independent measurements. Native KVM qualification remains pending.
 
 ## Host QEMU resource observations
 

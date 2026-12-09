@@ -9,18 +9,23 @@ from unittest.mock import patch, sentinel
 from chameleon import paired_network_smoke_backend as backend, paired_network_smoke_session as session
 from chameleon.controller import CleanupStatus, Controller, EvidenceStatus, Outcome
 from chameleon.evidence_manifest import CoverageStatus
-from chameleon.events import EventType
-from chameleon.network_smoke_store import DNS_METADATA_ARTIFACT, DNS_PCAP_ARTIFACT, read_paired_dns_capture_evidence
-from chameleon.packet_capture_pcap import PacketCapturePcap
+from chameleon.events import ConnectionAttempt, ConnectionOutcome, DnsResponse, EventType, RawReference
+from chameleon.network_smoke_store import (
+    DNS_METADATA_ARTIFACT, DNS_PCAP_ARTIFACT, TRANSPORT_METADATA_ARTIFACT, TRANSPORT_PCAP_ARTIFACT,
+    read_paired_dns_capture_evidence,
+)
+from chameleon.packet_capture_pcap import PacketCapturePcap, iter_managed_pcap
 from chameleon.packet_socket_observation import PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity
 from chameleon.paired_dns_capture import PairedDnsCaptureError, PairedDnsCaptureResult
-from chameleon.paired_dns_capture_evidence import PairedDnsCaptureEvidence
+from chameleon.paired_dns_capture_evidence import PAIRED_TRANSPORT_PCAP_COLLECTOR, PairedDnsCaptureEvidence
 from chameleon.paired_dns_filter import matches_paired_dns_frame
 from chameleon.pcap import PCAP_COLLECTOR
 from chameleon.replay import ReplayError
+from chameleon.simulation import HTTP_PORT, SIMULATOR_ADDRESS
 from chameleon.smoke_journal import Mutation
 import test_paired_network_smoke_backend as fixture
 from test_pcap import A_RECORD, dns, frame
+from test_tcp_control_observation import ACK, SYN, SYN_ACK, _frame as tcp_frame
 
 
 ANALYSIS = fixture.ANALYSIS
@@ -51,34 +56,43 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
         self.timeline = []
         self.startups = []
         self.finish_budgets = []
+        self.open_profiles = []
         self.handle_open = False
         self.reject_open = False
         topology = self.scenario.lab.analysis.topology
         self.scope = (topology.namespace, topology.analysis_ifindex)
         self.identity = PacketSocketIdentity(topology.analysis_ifindex, 91234, 1000)
         self.before = PacketSocketExclusivity(topology.namespace, 300, 301, self.identity)
-        after = PacketSocketExclusivity(topology.namespace, 350, 351, self.identity)
-        closed = PacketSocketAbsence(topology.namespace, 360, 361)
-        writer = PacketCapturePcap()
-        self.frames = []
-        analysis_mac = bytes.fromhex(topology.link.analysis.mac_address.replace(":", ""))
-        simulator_mac = bytes.fromhex(topology.link.simulator.mac_address.replace(":", ""))
-        for reply in (False, True):
-            # Replace the generic fixture's MACs with the enrolled Ethernet
-            # destination and sender for each respective direction.
-            macs = analysis_mac + simulator_mac if reply else simulator_mac + analysis_mac
-            message = dns(flags=0x8400, answers=(A_RECORD,)) if reply else dns()
-            packet = macs + frame(message, response=reply)[12:]
-            self.assertTrue(matches_paired_dns_frame(topology, packet))
-            self.frames.append(packet)
-            writer.append(packet, seconds=1_780_537_621, nanoseconds=456_123_001 + int(reply))
-        self.result = PairedDnsCaptureResult(
-            self.scenario.run_id, self.before, after, closed, writer.to_bytes(), writer.record_count, 3, 1, None,
-        )
-        self.dns_evidence = PairedDnsCaptureEvidence.from_capture(self.result)
+        self.configure_capture()
         self.enterContext(patch.object(session, "PairedDomainControl", side_effect=self.role_control))
         self.enterContext(patch.object(backend, "open_paired_dns_capture", side_effect=self.open_capture))
         self.enterContext(patch.object(backend, "observe_paired_startup", side_effect=self.observe_startup))
+
+    def configure_capture(self, *, include_tcp=False):
+        self.include_tcp = include_tcp
+        topology = self.scenario.lab.analysis.topology
+        after = PacketSocketExclusivity(topology.namespace, 350, 351, self.identity)
+        closed = PacketSocketAbsence(topology.namespace, 360, 361)
+        writer = PacketCapturePcap()
+        analysis_mac = bytes.fromhex(topology.link.analysis.mac_address.replace(":", ""))
+        simulator_mac = bytes.fromhex(topology.link.simulator.mac_address.replace(":", ""))
+        query = frame(dns())
+        answer = frame(dns(flags=0x8400, answers=(A_RECORD,)), response=True)
+        packets = [(query, False), (answer, True)]
+        if include_tcp:
+            packets.insert(1, (tcp_frame(SYN, 10), False))
+            packets.extend(((tcp_frame(SYN_ACK, 30, 11, response=True), True), (tcp_frame(ACK, 11, 31), False)))
+        self.frames = []
+        for ordinal, (packet, reply) in enumerate(packets):
+            macs = analysis_mac + simulator_mac if reply else simulator_mac + analysis_mac
+            packet = macs + packet[12:]
+            self.assertTrue(matches_paired_dns_frame(topology, packet, include_tcp=include_tcp))
+            self.frames.append(packet)
+            writer.append(packet, seconds=1_780_537_621, nanoseconds=456_123_001 + ordinal)
+        self.result = PairedDnsCaptureResult(
+            self.scenario.run_id, self.before, after, closed, writer.to_bytes(), writer.record_count, writer.record_count + 1, 1, None,
+        )
+        self.dns_evidence = PairedDnsCaptureEvidence.from_capture(self.result, include_tcp=include_tcp)
 
     def role_control(self, lab, journal, *, operator_authorized, require_mutation):
         self.assertIs(operator_authorized, True)
@@ -97,9 +111,11 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
         return observed
 
     @contextmanager
-    def open_capture(self, startup, budget, *, operator_authorized):
+    def open_capture(self, startup, budget, *, operator_authorized, include_tcp=False):
         budget.check()
         self.assertIs(operator_authorized, True)
+        self.assertIs(include_tcp, self.include_tcp)
+        self.open_profiles.append(include_tcp)
         self.assertEqual(startup, self.startups[-1][1])
         self.assertIsNotNone(self.startups[-1][0])
         self.assertEqual(self.scenario.states, {ANALYSIS: "paused", SIMULATOR: "running"})
@@ -136,8 +152,10 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
         self.timeline.append(("finish", self.scenario.states[SIMULATOR]))
         return self.result
 
-    def session(self):
-        return session.PairedNetworkSmokeSession(self.scenario.lab, self.scenario.root, operator_authorized=True, capture_dns=True)
+    def session(self, *, capture_tcp=False):
+        return session.PairedNetworkSmokeSession(
+            self.scenario.lab, self.scenario.root, operator_authorized=True, capture_dns=True, capture_tcp=capture_tcp,
+        )
 
     def assert_dns_bundle(self):
         bundle = self.scenario.bundle()
@@ -157,6 +175,7 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
             ("startup", None), ("startup", None), ("open",), ("verify",), ("startup", self.identity), ("verify",),
             ("drain",), ("finish", "running"), ("close",), ("stop", ANALYSIS, False), ("stop", SIMULATOR, False),
         ])
+        self.assertEqual(self.open_profiles, [False])
         self.assert_dns_bundle()
 
     def test_socket_setup_failure_blocks_analysis_and_resets_both_domains(self):
@@ -205,4 +224,46 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
             self.assertIs(self.session().replay(source.run_id), sentinel.replayed)
         dispatch.assert_called_once_with(source.spec, cancellation=None)
         read.assert_called_once()
-        self.assertEqual(read.call_args.kwargs, {"expected_scope": self.scope})
+        self.assertEqual(read.call_args.kwargs, {"expected_scope": self.scope, "include_tcp": False})
+
+    def test_combined_session_seals_ordered_dns_and_tcp_controls_and_binds_replay_profile(self):
+        self.configure_capture(include_tcp=True)
+        mixed = self.session(capture_tcp=True)
+        record = mixed.run()
+        self.assertEqual((record.outcome, record.cleanup, record.evidence, record.exit_code, record.pending),
+                         (Outcome.COMPLETED, CleanupStatus.VERIFIED, EvidenceStatus.COMPLETE, 0, False))
+        self.assertEqual(self.open_profiles, [True])
+        bundle = self.scenario.bundle()
+        self.assertEqual(read_paired_dns_capture_evidence(bundle, expected_scope=self.scope, include_tcp=True), self.dns_evidence)
+        self.assertEqual(dict(bundle.manifest.run.collectors)[PCAP_COLLECTOR.id], "2")
+        artifacts = {item.artifact_id for item in bundle.manifest.artifacts}
+        self.assertTrue({TRANSPORT_PCAP_ARTIFACT, TRANSPORT_METADATA_ARTIFACT} <= artifacts)
+        self.assertFalse({DNS_PCAP_ARTIFACT, DNS_METADATA_ARTIFACT} & artifacts)
+        packets = [event for event in bundle.verify() if event.collector.id == PCAP_COLLECTOR.id]
+        query, attempt, response, outcome = packets
+        self.assertEqual((query.event_type, attempt.event_type, response.event_type, outcome.event_type), (
+            EventType.DNS_QUERY, EventType.CONNECTION_ATTEMPT, EventType.DNS_RESPONSE, EventType.CONNECTION_OUTCOME,
+        ))
+        self.assertEqual(attempt.payload, ConnectionAttempt("tcp", SIMULATOR_ADDRESS, HTTP_PORT, None))
+        self.assertEqual(outcome.payload, ConnectionOutcome("connected", attempt.event_id, None, None))
+        self.assertEqual(response.payload, DnsResponse(query.payload.name, query.payload.query_type, 0, (SIMULATOR_ADDRESS,)))
+        records = tuple(iter_managed_pcap(self.result.pcap))
+        for sequence, (event, original) in enumerate(zip(packets, (records[0], records[1], records[2], records[4]), strict=True), 1):
+            self.assertEqual((event.collector, event.source_sequence), (PAIRED_TRANSPORT_PCAP_COLLECTOR, sequence))
+            self.assertEqual(event.raw_ref, RawReference(TRANSPORT_PCAP_ARTIFACT, original.offset, original.length))
+            self.assertEqual(bundle.inspect(event.raw_ref)[16:], original.frame)
+        coverage = {(item.event_type, item.status) for item in bundle.manifest.coverage if item.collector_id == PCAP_COLLECTOR.id}
+        self.assertEqual(coverage, {(event.event_type, CoverageStatus.PARTIAL) for event in packets})
+
+        with (
+            patch.object(Controller, "run", return_value=sentinel.replayed) as dispatch,
+            patch.object(session, "read_paired_dns_capture_evidence", wraps=read_paired_dns_capture_evidence) as read,
+        ):
+            with self.assertRaisesRegex(ReplayError, "collector policy"):
+                self.session().replay(record.run_id)
+            read.assert_not_called()
+            dispatch.assert_not_called()
+            self.assertIs(mixed.replay(record.run_id), sentinel.replayed)
+        dispatch.assert_called_once_with(record.spec, cancellation=None)
+        read.assert_called_once()
+        self.assertEqual(read.call_args.kwargs, {"expected_scope": self.scope, "include_tcp": True})

@@ -116,6 +116,29 @@ class PairedDnsCaptureStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "lacks the two reviewed"):
             storage.read_paired_dns_capture_evidence(bundle, expected_scope=_SCOPE)
 
+    def test_combined_profile_cannot_seal_or_replay_a_dns_only_capture(self):
+        with self.assertRaisesRegex(EvidenceError, "explicit paired packet scope"):
+            self.reserve(dns_scope=None, include_tcp=True)
+        self.reserve(include_tcp=True)
+        self.assertEqual(decode_json_object((self.stage / "reservation.json").read_bytes())["schema_version"], 4)
+        self.store.stage_simulator_readiness(RUN, self.prefix)
+        self.store.stage_capture(RUN, result(transcript(0)[0]))
+        with self.assertRaisesRegex(EvidenceError, "reserved protocol scope"):
+            self.store.stage_dns_capture(RUN, self.evidence)
+        self.assertFalse((self.stage / "paired-dns.stage").exists())
+        combined = replace(self.evidence, include_tcp=True)
+        self.store.stage_dns_capture(RUN, combined)
+        bundle = storage.NetworkSmokeEvidenceStore(self.root).publish(self.terminal())
+        self.assertEqual(dict(bundle.manifest.run.collectors)[PCAP_COLLECTOR.id], "2")
+        self.assertEqual([(item.event_type, item.status) for item in self.dns_coverage(bundle)], [
+            (EventType.CONNECTION_ATTEMPT, CoverageStatus.UNAVAILABLE), (EventType.CONNECTION_OUTCOME, CoverageStatus.UNAVAILABLE),
+            (EventType.DNS_QUERY, CoverageStatus.PARTIAL), (EventType.DNS_RESPONSE, CoverageStatus.PARTIAL),
+        ])
+        self.assertEqual(bundle.inspect(RawReference(storage.TRANSPORT_PCAP_ARTIFACT, 0, len(combined.pcap))), combined.pcap)
+        with self.assertRaisesRegex(EvidenceError, "optional DNS capture collector"):
+            storage.read_paired_dns_capture_evidence(bundle, expected_scope=_SCOPE)
+        self.assertEqual(storage.read_paired_dns_capture_evidence(bundle, expected_scope=_SCOPE, include_tcp=True), combined)
+
     def test_header_only_retains_capture_without_positive_or_absence_claim(self):
         self.prepare(analysis=False)
         empty = envelope(capture(), run_id=RUN, kernel_packets=2, kernel_drops=2)

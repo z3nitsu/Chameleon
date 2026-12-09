@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read scoped DNS frames from one enrolled Linux analysis TAP."""
+"""Read scoped DNS and optional TCP control frames from one enrolled Linux analysis TAP."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -86,8 +86,8 @@ class PairedDnsCaptureCheckpoint:
     limit: PcapIssue | None
 
 
-def _attach_filter(transport: socket.socket, policy: LinkTopologyPolicy) -> None:
-    instructions = compile_paired_dns_filter(policy)
+def _attach_filter(transport: socket.socket, policy: LinkTopologyPolicy, *, include_tcp: bool) -> None:
+    instructions = compile_paired_dns_filter(policy, include_tcp=include_tcp)
     program = (_SockFilter * len(instructions))(*(_SockFilter(*item) for item in instructions))
     header = _SockFprog(len(instructions), program)
     transport.setsockopt(socket.SOL_SOCKET, _SO_ATTACH_FILTER, bytes(header))
@@ -123,11 +123,11 @@ def _bound_identity(transport: socket.socket, policy: LinkTopologyPolicy) -> Pac
     return PacketSocketIdentity(policy.analysis_ifindex, identity.st_ino, identity.st_uid)
 
 
-def _configure_socket(transport: socket.socket, policy: LinkTopologyPolicy) -> PacketSocketIdentity:
+def _configure_socket(transport: socket.socket, policy: LinkTopologyPolicy, *, include_tcp: bool) -> PacketSocketIdentity:
     name = _require_tap(policy)
     # Protocol zero queues no packets. Lock the exact filter before enabling
     # the device tap for both ingress and egress at the analysis interface.
-    _attach_filter(transport, policy)
+    _attach_filter(transport, policy, include_tcp=include_tcp)
     transport.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _RECEIVE_BUFFER)
     if not 0 < transport.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF) <= 2 * _RECEIVE_BUFFER:
         raise PairedDnsCaptureError("The DNS packet receive buffer exceeds its bound")
@@ -139,8 +139,9 @@ def _configure_socket(transport: socket.socket, policy: LinkTopologyPolicy) -> P
 
 def _packet_metadata(
     frame: bytes, metadata: list[tuple[int, int, bytes]], flags: int, address: tuple, policy: LinkTopologyPolicy,
+    *, include_tcp: bool,
 ) -> tuple[int, int]:
-    if flags or not matches_paired_dns_frame(policy, frame):
+    if flags or not matches_paired_dns_frame(policy, frame, include_tcp=include_tcp):
         raise PairedDnsCaptureError("The packet socket returned a truncated or out-of-scope DNS frame")
     simulator_mac = bytes.fromhex(policy.link.simulator.mac_address.replace(":", ""))
     expected_types = (_PACKET_OUTGOING,) if frame[6:12] == simulator_mac else (_PACKET_HOST, _PACKET_OTHERHOST)
@@ -166,13 +167,14 @@ class PairedDnsCapture:
 
     def __init__(
         self, transport: socket.socket, policy: LinkTopologyPolicy, pin: PinnedNetworkNamespace,
-        before: PacketSocketExclusivity, run_id: str,
+        before: PacketSocketExclusivity, run_id: str, *, include_tcp: bool,
     ) -> None:
         self._transport = transport
         self._policy = policy
         self._pin = pin
         self._before = before
         self._run_id = run_id
+        self._include_tcp = include_tcp
         self._pcap = PacketCapturePcap()
         self._checkpoint: PairedDnsCaptureCheckpoint | None = None
         self._closed = False
@@ -236,7 +238,7 @@ class PairedDnsCapture:
                 frame, metadata, flags, address = self._transport.recvmsg(PAIRED_DNS_CAPTURE_BYTES, ancillary_bytes)
             except BlockingIOError:
                 return False
-            seconds, nanoseconds = _packet_metadata(frame, metadata, flags, address, self._policy)
+            seconds, nanoseconds = _packet_metadata(frame, metadata, flags, address, self._policy, include_tcp=self._include_tcp)
             try:
                 self._pcap.append(frame, seconds=seconds, nanoseconds=nanoseconds)
             except PacketCapturePcapLimit:
@@ -268,7 +270,7 @@ class PairedDnsCapture:
 
 @contextmanager
 def open_paired_dns_capture(
-    startup: PairedStartupObservation, budget: Budget, *, operator_authorized: bool,
+    startup: PairedStartupObservation, budget: Budget, *, operator_authorized: bool, include_tcp: bool = False,
 ) -> Iterator[PairedDnsCapture]:
     """Open the socket after paired readiness while analysis is still paused.
 
@@ -277,7 +279,8 @@ def open_paired_dns_capture(
     before execution. The result supplies no coverage or authority to resume.
     """
     if (
-        operator_authorized is not True or type(startup) is not PairedStartupObservation or type(budget) is not Budget
+        operator_authorized is not True or type(include_tcp) is not bool
+        or type(startup) is not PairedStartupObservation or type(budget) is not Budget
         or not isfinite(budget.deadline) or startup.paused.run_id != budget.run_id or startup.simulator.ready is None
     ):
         raise PairedDnsCaptureError("DNS collection requires authorized same-run paired startup and a finite budget")
@@ -292,10 +295,10 @@ def open_paired_dns_capture(
         pin.recheck()
         budget.check()
         with _open_socket() as transport:
-            identity = _configure_socket(transport, policy)
+            identity = _configure_socket(transport, policy, include_tcp=include_tcp)
             exclusive = inspect_packet_socket_exclusive(pin, expected=policy.namespace, identity=identity)
             budget.check()
-            capture = PairedDnsCapture(transport, policy, pin, exclusive, budget.run_id)
+            capture = PairedDnsCapture(transport, policy, pin, exclusive, budget.run_id, include_tcp=include_tcp)
             try:
                 yield capture
             finally:

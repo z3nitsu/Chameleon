@@ -98,13 +98,15 @@ class PairedNetworkSmokeBackend:
     def __init__(
         self, lab: PairedNetworkSmokeLab, analysis: PairedDomainControl, simulator: PairedDomainControl,
         journal: PairedRunJournal, evidence: NetworkSmokeEvidenceStore, *, operator_authorized: bool,
-        runner: CommandRunner = _run_virsh, replay_of: str | None = None, capture_dns: bool = False,
+        runner: CommandRunner = _run_virsh, replay_of: str | None = None, capture_dns: bool = False, capture_tcp: bool = False,
     ) -> None:
         if (
             operator_authorized is not True or type(capture_dns) is not bool
             or analysis.lab != lab.analysis or simulator.lab != lab.simulator
         ):
             raise ContainmentRejected("Paired execution requires the authorized enrollment and both role adapters")
+        if type(capture_tcp) is not bool or (capture_tcp and not capture_dns):
+            raise ContainmentRejected("TCP control capture requires the authorized paired packet collector")
         self.lab = lab
         self._analysis = analysis
         self._simulator = simulator
@@ -117,6 +119,7 @@ class PairedNetworkSmokeBackend:
         self._resumed: PausedPairedNetworkSmokeFacts | None = None
         topology = lab.analysis.topology
         self._dns_scope = (topology.namespace, topology.analysis_ifindex) if capture_dns else None
+        self._capture_tcp = capture_tcp
         self._dns_stack = ExitStack()
         self._dns: PairedDnsCapture | None = None
         self._dns_result: PairedDnsCaptureEvidence | None = None
@@ -168,6 +171,7 @@ class PairedNetworkSmokeBackend:
             vm_uuid=binding.domain_uuid, snapshot_name=binding.snapshot_name, baseline_sha256=binding.snapshot_xml_sha256,
             replay_of=self._replay_of, paired=self.lab.provenance,
             dns_scope=self._dns_scope,
+            include_tcp=self._capture_tcp,
         )
 
     def _receipt(self, facts: PairedStartupObservation) -> ContainmentReceipt:
@@ -246,7 +250,9 @@ class PairedNetworkSmokeBackend:
                 a.log, first.paused, self.lab.view, current, operator_authorized=True, runner=self._runner, first=first,
             )
             if self._dns_scope is not None:
-                self._dns = self._dns_stack.enter_context(open_paired_dns_capture(latest, current, operator_authorized=True))
+                self._dns = self._dns_stack.enter_context(open_paired_dns_capture(
+                    latest, current, operator_authorized=True, include_tcp=self._capture_tcp,
+                ))
                 socket_facts = self._dns.verify_socket(current)
                 observe_paired_startup(
                     a.log, first.paused, self.lab.view, current, operator_authorized=True, runner=self._runner,
@@ -293,7 +299,7 @@ class PairedNetworkSmokeBackend:
             result = self._dns.finish(budget)
         finally:
             self._close_dns()
-        self._dns_result = PairedDnsCaptureEvidence.from_capture(result)
+        self._dns_result = PairedDnsCaptureEvidence.from_capture(result, include_tcp=self._capture_tcp)
 
     def _stage_dns(self, budget: Budget) -> None:
         if self._dns_result is not None:

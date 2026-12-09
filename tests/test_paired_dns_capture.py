@@ -20,6 +20,7 @@ from chameleon.pcap import PcapStatus, normalize_pcap
 import test_paired_admission as pair_fixture
 from test_paired_dns_filter import execute
 import test_paired_startup as startup_fixture
+from test_paired_tcp_filter import execute as execute_transport, tcp_packet
 from test_pcap import A_RECORD, dns, frame
 
 
@@ -66,7 +67,8 @@ class _PacketSocket:
             # The pointer is only valid during this syscall. Decode it before
             # returning, using the Linux UAPI field layout independently.
             fprog = _FilterProgram.from_buffer_copy(value)
-            self.case.assertEqual(fprog.length, len(compile_paired_dns_filter(self.case.policy)))
+            expected = compile_paired_dns_filter(self.case.policy, include_tcp=self.case.include_tcp)
+            self.case.assertEqual(fprog.length, len(expected))
             self.case.assertTrue(fprog.instructions)
             self.instructions = tuple((i.code, i.jt, i.jf, i.k) for i in fprog.instructions[:fprog.length])
             self.calls.append("attach")
@@ -118,6 +120,13 @@ class _PacketSocket:
         self.calls.append("receive")
         return self.frames.popleft()
 
+    def deliver_to_filter(self, envelope):
+        self.case.assertTrue(self.locked)
+        if execute_transport(self.instructions, envelope[0]) == 0:
+            return False
+        self.frames.append(envelope)
+        return True
+
     def close(self):
         self.case.assertFalse(self.closed)
         self.closed = True
@@ -133,6 +142,7 @@ class PairedDnsCaptureTests(unittest.TestCase):
         self.budget = startup_case.pair.budget
         self.policy = self.startup.paused.analysis.enrollment.topology
         self.tap = self.policy.link.analysis.tap_name
+        self.include_tcp = False
         self.transport = _PacketSocket(self)
         self.identity = PacketSocketIdentity(self.policy.analysis_ifindex, 12345, 0)
         self.before = PacketSocketExclusivity(self.policy.namespace, 240, 241, self.identity)
@@ -178,21 +188,23 @@ class PairedDnsCaptureTests(unittest.TestCase):
         self.assertTrue(self.transport.closed)
         return self.closed
 
-    def envelope(self, *, reply=False, stamp=None, flags=0, packet_type=None):
+    def envelope(self, *, reply=False, stamp=None, flags=0, packet_type=None, full_frame=None):
         link = self.policy.link
         source, destination = (link.simulator, link.analysis) if reply else (link.analysis, link.simulator)
         source_mac = bytes.fromhex(source.mac_address.replace(":", ""))
         destination_mac = bytes.fromhex(destination.mac_address.replace(":", ""))
         message = dns(flags=0x8400, answers=(A_RECORD,)) if reply else dns()
-        ethernet = destination_mac + source_mac + frame(message, response=reply)[12:]
+        transport = frame(message, response=reply) if full_frame is None else full_frame
+        ethernet = destination_mac + source_mac + transport[12:]
         ancillary = [(_SOL_SOCKET, _SO_TIMESTAMPNS_NEW, pack("=qq", *(stamp or _TIMESTAMPS[reply]))),
                      (_SOL_PACKET, _PACKET_AUXDATA, pack("=III4H", 1, len(ethernet), len(ethernet), 0, 14, 0, 0))]
         if packet_type is None:
             packet_type = 4 if reply else 3
         return ethernet, ancillary, flags, (self.tap, _ETH_P_IP, packet_type, 1, source_mac)
 
-    def capture(self):
-        return capture.open_paired_dns_capture(self.startup, self.budget, operator_authorized=True)
+    def capture(self, *, include_tcp=False):
+        self.include_tcp = include_tcp
+        return capture.open_paired_dns_capture(self.startup, self.budget, operator_authorized=True, include_tcp=include_tcp)
 
     def test_filter_is_locked_before_tap_only_bind_and_pcap_preserves_both_directions(self):
         query, response = self.envelope(), self.envelope(reply=True)
@@ -230,6 +242,24 @@ class PairedDnsCaptureTests(unittest.TestCase):
         self.assertIsNone(self.transport.bound)
         self.assertEqual(self.transport.calls, ["attach", "lock", "check-lock", "close"])
         self.watch.assert_not_called()
+
+    def test_combined_attached_filter_delivers_controls_but_drops_tcp_data_before_receive(self):
+        query = self.envelope()
+        control = self.envelope(reply=True, full_frame=tcp_packet(reply=True, flags=0x12))
+        data = self.envelope(full_frame=tcp_packet(payload=b"application bytes"))
+        self.transport.statistics = pack("=II", 2, 0)
+        with self.capture(include_tcp=True) as opened:
+            self.assertEqual(self.transport.instructions, compile_paired_dns_filter(self.policy, include_tcp=True))
+            self.assertTrue(self.transport.deliver_to_filter(query))
+            self.assertFalse(self.transport.deliver_to_filter(data))
+            self.assertTrue(self.transport.deliver_to_filter(control))
+            observed = opened.finish(self.budget)
+        self.assertEqual(self.transport.calls.count("receive"), 2)
+        self.assertEqual(self.transport.calls.count("close"), 1)
+        records = [pack("<4I", *stamp, len(item[0]), len(item[0])) + item[0]
+                   for stamp, item in zip(_TIMESTAMPS, (query, control), strict=True)]
+        self.assertEqual(observed.pcap[24:], b"".join(records))
+        self.assertEqual((observed.packet_records, observed.kernel_packets, observed.kernel_drops), (2, 2, 0))
 
     def test_out_of_scope_frame_direction_and_kernel_metadata_close_the_socket(self):
         ethernet, ancillary, _, address = self.envelope()

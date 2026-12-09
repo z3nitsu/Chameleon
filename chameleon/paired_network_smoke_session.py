@@ -21,6 +21,7 @@ from .paired_network_smoke_evidence import (
 )
 from .paired_run_journal import PairedRunJournal
 from .paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _ROLE_FILES, _SIMULATOR_DB, register_paired_state
+from .paired_dns_capture_evidence import PAIRED_TRANSPORT_PCAP_COLLECTOR
 from .pcap import PCAP_COLLECTOR
 from .replay import ReplayError, ReplayLab, prepare_bundle_replay
 from .smoke_cli import (
@@ -41,12 +42,16 @@ class PairedNetworkSmokeSession:
 
     def __init__(
         self, lab: PairedNetworkSmokeLab, state_root: Path, *, operator_authorized: bool, capture_dns: bool = False,
+        capture_tcp: bool = False,
     ) -> None:
         if operator_authorized is not True or type(lab) is not PairedNetworkSmokeLab or type(capture_dns) is not bool:
             raise ConfigurationError("Paired network smoke requires an explicitly authorized lab")
+        if type(capture_tcp) is not bool or (capture_tcp and not capture_dns):
+            raise ConfigurationError("TCP control capture requires explicit paired DNS capture selection")
         _require_linux()
         self._lab = lab
         self._capture_dns = capture_dns
+        self._capture_tcp = capture_tcp
         self._state = _private_path(state_root, "paired network smoke state")
         policy = lab.analysis.log
         mounts = (policy.provider.logs.serial, policy.simulator_serial, policy.provider.logs.diagnostics)
@@ -93,14 +98,15 @@ class PairedNetworkSmokeSession:
             simulator = PairedDomainControl(lab.simulator, simulator_journal, operator_authorized=True, require_mutation=guard)
             evidence = NetworkSmokeEvidenceStore(state / "evidence")
             backend = PairedNetworkSmokeBackend(lab, analysis, simulator, journal, evidence,
-                                                operator_authorized=True, replay_of=replay_of, capture_dns=self._capture_dns)
+                                                operator_authorized=True, replay_of=replay_of, capture_dns=self._capture_dns,
+                                                capture_tcp=self._capture_tcp)
             controller = Controller(state / _CONTROLLER_DB, lab.lab_id, backend,
                                     lab_binding_sha256=lab.sha256, publisher=backend)
             os.fsync(fd)
         return controller
 
     def run(self, *, cancellation: Event | None = None) -> RunRecord:
-        """Start the reviewed fixture, with passive DNS capture by explicit opt-in."""
+        """Start the reviewed fixture, with scoped packet capture by explicit opt-in."""
         spec = paired_network_smoke_run_spec(self._lab.world)
         return self._controller(allow_new=True).run(spec, cancellation=cancellation)
 
@@ -119,7 +125,8 @@ class PairedNetworkSmokeSession:
         spec = paired_network_smoke_run_spec(self._lab.world)
         collectors = _PAIR_COLLECTORS
         if self._capture_dns:
-            collectors = tuple(sorted((*collectors, (PCAP_COLLECTOR.id, PCAP_COLLECTOR.version))))
+            source = PAIRED_TRANSPORT_PCAP_COLLECTOR if self._capture_tcp else PCAP_COLLECTOR
+            collectors = tuple(sorted((*collectors, (source.id, source.version))))
         if plan.lab != expected_lab or plan.run_spec() != spec or (
             plan.collectors != collectors or plan.required_coverage != NETWORK_SMOKE_REQUIRED_COVERAGE
         ):
@@ -130,5 +137,7 @@ class PairedNetworkSmokeSession:
         verify_paired_network_smoke_readiness(bundle, provenance)
         if self._capture_dns:
             topology = self._lab.analysis.topology
-            read_paired_dns_capture_evidence(bundle, expected_scope=(topology.namespace, topology.analysis_ifindex))
+            read_paired_dns_capture_evidence(
+                bundle, expected_scope=(topology.namespace, topology.analysis_ifindex), include_tcp=self._capture_tcp,
+            )
         return controller.run(spec, cancellation=cancellation)
