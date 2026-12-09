@@ -268,20 +268,42 @@ class QemuEthernetGroupTests(unittest.TestCase):
         self.assertEqual(self.prove.call_count, len(self.all_candidates()))
         self.assert_no_activation_or_owned_brokers()
 
-    def test_later_group_shaping_and_default_complete_scope_refuse_before_touching_any_broker(self):
+    def test_later_group_shaping_refuses_narrow_scopes_before_touching_any_broker(self):
         shaped_left = with_machine_world(self.left, GHOST, "slow-internet")
         settings = shaped_left.plan.settings()
         source = next(machine for machine in settings["machines"] if machine["id"] == GHOST)
         source["world"]["network"]["latency_ms"] = 0
         shaped_left = replace(shaped_left, plan=validate_network_environment(settings))
         groups = ((self.right, self.right_ports), (shaped_left, self.left_ports))
-        for options in ({"groups": groups}, {"groups": groups, "scope": None}, {"scope": "udp"}):
+        for options in ({"groups": groups}, {"groups": groups, "scope": "tcp-peer-qualification-v1"}, {"scope": "udp"}):
             with self.subTest(options=options), self.assertRaises(QemuFrameStreamError), self.open_groups(**options):
                 self.fail("Unsupported group exposed a runtime")
         self.prove.assert_not_called()
         self.assert_no_activation_or_owned_brokers()
         for item in self.all_candidates():
             item.broker.fileno.assert_not_called()
+
+    def test_default_group_admission_applies_loss_to_only_the_selected_source(self):
+        shaped_left = with_machine_world(self.left, GHOST, "slow-internet")
+        settings = shaped_left.plan.settings()
+        source = next(machine for machine in settings["machines"] if machine["id"] == GHOST)
+        source["world"]["network"].update(latency_ms=0, packet_loss_percent=100)
+        shaped_left = replace(shaped_left, plan=validate_network_environment(settings))
+        groups = ((self.right, self.right_ports), (shaped_left, self.left_ports))
+        left, right = self.left_ports[0], self.right_ports[0]
+        left_port = left.enrollment.port
+        raw = udp_query(source=source["address"], target=DNS_FRONTEND, source_mac=left_port.guest_mac,
+                        dest_mac=left_port.frontend_mac, question=QUESTION)
+        self.incoming(left, raw)
+        self.incoming(right, raw)
+        with self.open_groups(groups, scope=None) as (right_runtime, left_runtime):
+            missed = left_runtime.observe_frame(left_port, deadline=self.budget.deadline)
+            self.assertIsNone(missed.delivery)
+            self.assertEqual((missed.ingress_frame, missed.impairment.outcome, missed.impairment.egress),
+                             (raw, "loss", left_port))
+            self.assertEqual(unpack_from("!H", missed.impairment.frame, 44)[0], 0x8400)
+            left.broker.send.assert_not_called()
+            self.assert_dns_reply(right_runtime, right, 0x8403)
 
     def test_later_group_proof_failure_leaves_earlier_group_brokers_caller_owned(self):
         last = self.left_ports[-1].broker

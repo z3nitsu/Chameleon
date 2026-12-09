@@ -23,7 +23,9 @@ class DnsEthernetReply:
     frame: bytes
 
 
-def respond_to_dns_frame(policy: NetworkPolicy, port: DnsEthernetPort, frame: bytes) -> DnsEthernetReply | None:
+def respond_to_dns_frame(
+    policy: NetworkPolicy, port: DnsEthernetPort, frame: bytes, *, apply_shaping: bool = False,
+) -> DnsEthernetReply | None:
     """Answer approved neighbor discovery and fixture DNS on the unshaped port."""
     observed = decode_network_frame(frame)
     if observed is None or observed.source_mac != port.guest_mac:
@@ -43,7 +45,7 @@ def respond_to_dns_frame(policy: NetworkPolicy, port: DnsEthernetPort, frame: by
         return None
     if (decision.source.machine_id, decision.source.network_id) != (attachment.machine_id, attachment.network_id):
         return None
-    if decision.shaping.delay_ms or decision.shaping.packet_loss_percent:
+    if (decision.shaping.delay_ms or decision.shaping.packet_loss_percent) and apply_shaping is not True:
         return None
     if isinstance(observed, ArpRequest):
         return DnsEthernetReply(decision, "arp", encode_arp_reply(observed, frontend_mac=port.frontend_mac))

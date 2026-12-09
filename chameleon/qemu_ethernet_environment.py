@@ -2,7 +2,7 @@
 """Serve local DNS and peer traffic over verified private QEMU ports."""
 
 from _thread import LockType
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from threading import Event, Lock
@@ -13,6 +13,7 @@ from .host_link_identity import PinnedNetworkNamespace
 from .network_attribution import NetworkEnvironmentBindings
 from .network_dns_port import DnsEthernetReply, DnsEthernetSession, respond_to_dns_frame
 from .network_ethernet import EthernetPort
+from .network_ethernet_shaping import EthernetEgressShaper, ImpairmentObservation, SimulatedPacketLoss
 from .network_peer_port import EthernetPeerRouter, PeerEthernetDelivery
 from .network_policy import NetworkDecision, NetworkPolicy
 from .network_tcp_peer import TcpPeerRouter
@@ -43,12 +44,14 @@ class EthernetExchange:
     ingress: EthernetPort
     ingress_frame: bytes
     delivery: EthernetDelivery | None
+    impairment: ImpairmentObservation | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class _PortWorker:
     session: DnsEthernetSession
     tcp_service: TcpServicePort | None = None
+    shaper: EthernetEgressShaper | None = None
     active: LockType = field(default_factory=Lock)
 
 
@@ -57,18 +60,26 @@ class _QemuEthernetEnvironment:
 
     def __init__(
         self, environment: NetworkEnvironmentBindings, admitted: tuple[tuple[DnsEthernetSession, QemuStreamAttachment], ...],
-        *, service_batch: object | None = None, tcp_peers: bool = False, tcp_services: bool = False,
+        *, service_batch: object | None = None, tcp_peers: bool = False, tcp_services: bool = False, shaping: bool = False,
     ) -> None:
         self._instance_id = environment.instance_id
         self._ports = tuple(session.port for session, _ in admitted)
         self._attachments = tuple(attachment for _, attachment in admitted)
-        self._router = EthernetPeerRouter(environment, self._ports, tcp_peers=tcp_peers)
+        self._router = EthernetPeerRouter(environment, self._ports, tcp_peers=tcp_peers, apply_shaping=shaping)
         self._policy = NetworkPolicy((environment,))
-        self._workers = {
-            session.port: _PortWorker(session, TcpServicePort(self._policy, session.port) if tcp_services else None)
-            for session, _ in admitted
-        }
-        self._tcp = TcpPeerRouter(self._policy, self._ports) if tcp_peers else None
+        self._workers: dict[EthernetPort, _PortWorker] = {}
+        for session, _ in admitted:
+            port = session.port
+            shaper = None
+            if shaping:
+                profile = self._policy.impairment_at_attachment(port.instance_id, port.attachment)
+                if profile is None:
+                    raise ValueError("Ethernet shaping requires an enrolled source profile")
+                if profile.delay_ms or profile.packet_loss_percent:
+                    shaper = EthernetEgressShaper(port.attachment.machine_id, profile)
+            endpoint = TcpServicePort(self._policy, port, apply_shaping=shaping) if tcp_services else None
+            self._workers[port] = _PortWorker(session, endpoint, shaper)
+        self._tcp = TcpPeerRouter(self._policy, self._ports, apply_shaping=shaping) if tcp_peers else None
         self._revoked = Event()
         self._lifecycle = Lock()
         self._service_reserved = False
@@ -132,6 +143,32 @@ class _QemuEthernetEnvironment:
             raise QemuFrameStreamError("The Ethernet environment is closed")
         self._workers[egress].session.stream.write_frame(frame, deadline=deadline)
 
+    def _dispatch_frame(
+        self, ingress: EthernetPort, worker: _PortWorker, frame: bytes, deadline: float,
+        write: Callable[[EthernetPort, bytes, float], None],
+    ) -> EthernetDelivery | None:
+        peer = self._router.route(ingress, frame)
+        if peer is None and self._tcp is not None:
+            forwarded = self._tcp.forward(ingress, frame, deadline=deadline, write=write)
+            if forwarded is not None:
+                return EthernetDelivery(ingress, forwarded.egress, forwarded.decision, "tcp", forwarded.frame)
+        reply: PeerEthernetDelivery | DnsEthernetReply | None
+        if peer is not None:
+            egress, reply = peer.egress, peer
+        else:
+            egress = ingress
+            reply = respond_to_dns_frame(self._policy, ingress, frame, apply_shaping=worker.shaper is not None)
+            if reply is None and worker.tcp_service is not None:
+                service_reply = worker.tcp_service.forward(frame, deadline=deadline, write=write)
+                if service_reply is not None:
+                    return EthernetDelivery(ingress, ingress, service_reply.decision, service_reply.kind, service_reply.frame)
+        if self._revoked.is_set():
+            raise QemuFrameStreamError("The Ethernet environment is closed")
+        if reply is None:
+            return None
+        write(egress, reply.frame, deadline)
+        return EthernetDelivery(ingress, egress, reply.decision, reply.kind, reply.frame)
+
     def _observe_frame(self, ingress: EthernetPort, *, deadline: float, service: bool) -> EthernetExchange | None:
         with self._lifecycle:
             if self._revoked.is_set():
@@ -149,33 +186,27 @@ class _QemuEthernetEnvironment:
             frame = worker.session.stream.read_frame(deadline=deadline)
             if frame is None:
                 return None
-            peer = self._router.route(ingress, frame)
-            if peer is None and self._tcp is not None:
-                forwarded = self._tcp.forward(
-                    ingress, frame, deadline=deadline, write=self._write_frame,
-                )
-                if forwarded is not None:
-                    delivery = EthernetDelivery(ingress, forwarded.egress, forwarded.decision, "tcp", forwarded.frame)
-                    return EthernetExchange(ingress, frame, delivery)
-            reply: PeerEthernetDelivery | DnsEthernetReply | None
-            if peer is not None:
-                egress, reply = peer.egress, peer
-            else:
-                egress, reply = ingress, respond_to_dns_frame(self._policy, ingress, frame)
-                if reply is None and worker.tcp_service is not None:
-                    service_reply = worker.tcp_service.forward(frame, deadline=deadline, write=self._write_frame)
-                    if service_reply is not None:
-                        delivery = EthernetDelivery(
-                            ingress, ingress, service_reply.decision, service_reply.kind, service_reply.frame,
-                        )
-                        return EthernetExchange(ingress, frame, delivery)
-            if self._revoked.is_set():
-                raise QemuFrameStreamError("The Ethernet environment is closed")
-            if reply is None:
-                return EthernetExchange(ingress, frame, None)
-            self._write_frame(egress, reply.frame, deadline)
-            delivery = EthernetDelivery(ingress, egress, reply.decision, reply.kind, reply.frame)
-            return EthernetExchange(ingress, frame, delivery)
+            impairment: ImpairmentObservation | None = None
+            shaper = worker.shaper
+
+            def write(egress: EthernetPort, payload: bytes, write_deadline: float) -> None:
+                nonlocal impairment
+                if shaper is None:
+                    self._write_frame(egress, payload, write_deadline)
+                else:
+                    impairment = shaper.transmit(
+                        egress, payload, deadline=write_deadline, revoked=self._revoked, write=self._write_frame,
+                    )
+
+            try:
+                delivery = self._dispatch_frame(ingress, worker, frame, deadline, write)
+            except SimulatedPacketLoss as loss:
+                return EthernetExchange(ingress, frame, None, loss.observation)
+            except InterruptedError as exc:
+                if self._revoked.is_set():
+                    raise QemuFrameStreamError("The Ethernet environment is closed") from exc
+                raise
+            return EthernetExchange(ingress, frame, delivery, impairment)
         finally:
             worker.active.release()
 
@@ -197,6 +228,7 @@ def open_enrolled_qemu_ethernet_environment(
     ) as admitted:
         runtime = _QemuEthernetEnvironment(
             environment, admitted, tcp_peers=scope != "udp-qualification-v1", tcp_services=scope == "complete",
+            shaping=scope == "complete",
         )
         try:
             yield runtime
@@ -223,7 +255,7 @@ def open_enrolled_qemu_ethernet_environments(
         runtimes = tuple(
             _QemuEthernetEnvironment(
                 environment, sessions, service_batch=batch, tcp_peers=scope != "udp-qualification-v1",
-                tcp_services=scope == "complete",
+                tcp_services=scope == "complete", shaping=scope == "complete",
             )
             for (environment, _), sessions in zip(groups, admitted, strict=True)
         )

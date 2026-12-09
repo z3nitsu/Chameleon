@@ -16,15 +16,16 @@ from chameleon.controller import Budget
 from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.network_dns_port import DnsEthernetSession
 from chameleon.network_environment import validate_network_environment
+from chameleon.network_ethernet_shaping import ImpairmentObservation, SimulatedPacketLoss
 from chameleon.network_peer_port import EthernetPeerRouter
-from chameleon.network_policy import NetworkPolicy
+from chameleon.network_policy import NetworkImpairment, NetworkPolicy
 from chameleon.network_tcp_peer import TcpPeerRouter
 from chameleon.qemu_ethernet_environment import open_enrolled_qemu_ethernet_environment
 from chameleon.qemu_stream_network import QemuFrameStream
 from test_network_dns_port import OTHER_MAC, arp_request, checksum, frame_with_length, packed
 from test_network_environment import grant
 from test_network_peer_port import ports_for
-from test_network_policy import BROKEN, FINANCE, GHOST, machine_settings, policy_fixture
+from test_network_policy import BROKEN, FINANCE, GHOST, SLOW, machine_settings, policy_fixture
 from test_qemu_dns_environment import NAMESPACE, candidate, receipt, without_shaping
 
 
@@ -223,6 +224,53 @@ class NetworkTcpPeerTests(unittest.TestCase):
         self.assertIsNone(self.send(reverse=True))
         self.write.assert_not_called()
         self.establish()
+
+    def test_planned_loss_releases_initial_reservation_and_preserves_committed_flow(self):
+        document = self.environment.plan.settings()
+        shaped = machine_settings(self.environment, SLOW)["world"]
+        for machine in document["machines"]:
+            if machine["id"] in (GHOST, FINANCE):
+                machine["world"] = shaped
+        self.environment = replace(self.environment, plan=validate_network_environment(document))
+        self.policy = NetworkPolicy((self.environment,))
+        all_ports = tuple(self.ports.values())
+        self.router = TcpPeerRouter(self.policy, all_ports, max_flows=1)
+        self.assertIsNone(self.send())
+        self.write.assert_not_called()
+
+        with self.assertRaises(ValueError):
+            TcpPeerRouter(self.policy, all_ports, apply_shaping=1)
+        self.router = TcpPeerRouter(self.policy, all_ports, max_flows=1, apply_shaping=True)
+        impairment = NetworkImpairment(150, 5, 1)
+
+        def drop(egress, frame, _deadline):
+            raise SimulatedPacketLoss(ImpairmentObservation(impairment, 1, egress, frame, "loss", 0))
+
+        self.write.side_effect = drop
+        with self.assertRaises(SimulatedPacketLoss) as lost:
+            self.send()
+        self.assertEqual(lost.exception.observation.egress, self.recipient)
+        self.write.reset_mock(side_effect=True)
+        self.assertIsNone(self.send(reverse=True))
+        self.write.assert_not_called()
+        self.assertIsNotNone(self.send())
+
+        self.write.side_effect = drop
+        with self.assertRaises(SimulatedPacketLoss):
+            self.send(reverse=True)
+        self.write.reset_mock(side_effect=True)
+        third = dict(flags=ACK, sequence=CLIENT_ISN + 1, acknowledgment=SERVER_ISN + 1)
+        self.assertIsNone(self.send(**third))
+        self.write.assert_not_called()
+        self.assertIsNotNone(self.send(reverse=True))
+        self.assertIsNotNone(self.send(**third))
+
+        self.write.side_effect = drop
+        with self.assertRaises(SimulatedPacketLoss):
+            self.send(reverse=True, flags=RST | ACK, sequence=SERVER_ISN + 1)
+        self.write.reset_mock(side_effect=True)
+        self.assertIsNone(self.send(source_port=CLIENT_PORT + 1))
+        self.assertIsNotNone(self.send(**(third | dict(flags=PSH | ACK, payload=b"still connected"))))
 
     def test_concurrent_return_waits_for_forward_write_and_refuses_after_its_failure(self):
         writing, contending, release = Event(), Event(), Event()

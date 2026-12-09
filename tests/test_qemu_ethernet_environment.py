@@ -73,12 +73,12 @@ class QemuEthernetEnvironmentTests(unittest.TestCase):
         return open_enrolled_qemu_ethernet_environment(self.binding, self.candidates, namespace=self.namespace,
                                                        budget=self.budget, operator_authorized=True, **scope_option)
 
-    def test_complete_default_does_not_admit_any_port_of_unsupported_topology(self):
+    def test_udp_qualification_refuses_a_shaped_topology_before_socket_inspection(self):
         self.binding = with_machine_world(self.binding, GHOST, "slow-internet")
         self.admit.side_effect = _open_enrolled_qemu_frame_ports
         with patch("chameleon.qemu_dns_environment._inspect_enrolled_qemu_dns_port") as proof:
-            with self.assertRaises(QemuFrameStreamError), self.open_environment(scope=None):
-                self.fail("The default scope exposed a runtime without the requested shaping")
+            with self.assertRaises(QemuFrameStreamError), self.open_environment():
+                self.fail("The UDP scope exposed a runtime without the requested shaping")
         proof.assert_not_called()
         for port in self.candidates:
             self.assertEqual(port.broker.mock_calls, [])

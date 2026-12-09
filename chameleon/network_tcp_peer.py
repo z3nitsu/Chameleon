@@ -12,6 +12,7 @@ from time import monotonic
 from .network_attribution import NetworkAttachment
 from .network_environment import MAX_MACHINES
 from .network_ethernet import EthernetPort
+from .network_ethernet_shaping import SimulatedPacketLoss
 from .network_frames import decode_tcp_frame, route_tcp_frame
 from .network_peer_port import PeerEthernetDelivery
 from .network_policy import NetworkIngress, NetworkPolicy
@@ -43,7 +44,10 @@ class _Flow:
 class TcpPeerRouter:
     """Route only authorized TCP setup and the matching live flow in both directions."""
 
-    def __init__(self, policy: NetworkPolicy, ports: tuple[EthernetPort, ...], *, max_flows: int = _MAX_FLOWS) -> None:
+    def __init__(
+        self, policy: NetworkPolicy, ports: tuple[EthernetPort, ...], *,
+        max_flows: int = _MAX_FLOWS, apply_shaping: bool = False,
+    ) -> None:
         if (
             type(policy) is not NetworkPolicy or type(ports) is not tuple or not 1 <= len(ports) <= MAX_MACHINES
             or any(type(port) is not EthernetPort for port in ports)
@@ -51,11 +55,13 @@ class TcpPeerRouter:
             or any(port.instance_id != ports[0].instance_id
                    or not policy.has_attachment(port.instance_id, port.attachment) for port in ports)
             or type(max_flows) is not int or not 1 <= max_flows <= _MAX_FLOWS
+            or type(apply_shaping) is not bool
         ):
             raise ValueError("TCP peer routing requires enrolled ports in one environment and a bounded flow table")
         self._policy = policy
         self._ports: dict[NetworkAttachment, EthernetPort] = {port.attachment: port for port in ports}
         self._max_flows = max_flows
+        self._apply_shaping = apply_shaping
         self._guard = Lock()
         self._gates: dict[_FlowKey, _FlowGate] = {}
         self._flows: dict[_FlowKey, _Flow] = {}
@@ -105,7 +111,7 @@ class TcpPeerRouter:
     def forward(
         self, ingress: EthernetPort, frame: bytes, *, deadline: float, write: Callable[[EthernetPort, bytes, float], None],
     ) -> PeerEthernetDelivery | None:
-        """Write an approved segment and commit its flow transition after the write."""
+        """Commit a forwarded segment after write; shaping is owned by the opted-in writer."""
         if type(ingress) is not EthernetPort or self._ports.get(ingress.attachment) != ingress:
             return None
         segment = decode_tcp_frame(frame)
@@ -140,7 +146,7 @@ class TcpPeerRouter:
                 decision = self._policy.decide_tcp_peer_reply(packet, initiation) if reverse else self._policy.decide(packet)
             if (
                 decision is None or decision.destination is None
-                or decision.shaping.delay_ms or decision.shaping.packet_loss_percent
+                or (not self._apply_shaping and (decision.shaping.delay_ms or decision.shaping.packet_loss_percent))
                 or (egress := self._ports.get(decision.destination)) is None
             ):
                 return None
@@ -158,9 +164,15 @@ class TcpPeerRouter:
                 return None
             try:
                 write(egress, routed, write_deadline)
-            except BaseException:
-                with self._guard:
-                    self._flows.pop(key, None)
+            except BaseException as error:
+                planned_loss = (
+                    self._apply_shaping and decision.shaping.packet_loss_percent > 0
+                    and isinstance(error, SimulatedPacketLoss)
+                )
+                # A lost segment cannot teach the receiving peer anything about the flow.
+                if active is None or not planned_loss:
+                    with self._guard:
+                        self._flows.pop(key, None)
                 raise
             with self._guard:
                 if next_state is None:

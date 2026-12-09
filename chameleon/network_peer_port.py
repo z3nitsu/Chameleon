@@ -23,17 +23,22 @@ class PeerEthernetDelivery:
 class EthernetPeerRouter:
     """A default-deny UDP router over the immutable port inventory of one environment."""
 
-    def __init__(self, environment: NetworkEnvironmentBindings, ports: tuple[EthernetPort, ...], *, tcp_peers: bool = False) -> None:
+    def __init__(
+        self, environment: NetworkEnvironmentBindings, ports: tuple[EthernetPort, ...], *,
+        tcp_peers: bool = False, apply_shaping: bool = False,
+    ) -> None:
         if (
             type(environment) is not NetworkEnvironmentBindings or type(ports) is not tuple
             or not ports or len(ports) != len(environment.attachments)
             or any(type(port) is not EthernetPort or port.instance_id != environment.instance_id for port in ports)
             or {port.attachment for port in ports} != set(environment.attachments)
+            or type(apply_shaping) is not bool
         ):
             raise ValueError("Peer routing requires the full Ethernet inventory of one environment")
         self._policy = NetworkPolicy((environment,))
         self._ports = {port.attachment: port for port in ports}
         self._tcp_peers = tcp_peers
+        self._apply_shaping = apply_shaping
 
     def route(self, ingress: EthernetPort, frame: bytes) -> PeerEthernetDelivery | None:
         """Observe one frame on its trusted port and select at most one egress."""
@@ -60,7 +65,7 @@ class EthernetPeerRouter:
             decision = self._policy.decide(packet)
         if (
             decision is None or decision.destination is None
-            or decision.shaping.delay_ms or decision.shaping.packet_loss_percent
+            or ((decision.shaping.delay_ms or decision.shaping.packet_loss_percent) and not self._apply_shaping)
         ):
             return None
         if isinstance(observed, ArpRequest):

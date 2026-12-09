@@ -10,6 +10,7 @@ from time import monotonic
 from typing import Literal
 
 from .network_ethernet import EthernetPort
+from .network_ethernet_shaping import SimulatedPacketLoss
 from .network_frames import (
     ArpRequest, TCP_ACK, TCP_SYN, TcpFrame, decode_network_frame, decode_tcp_frame, encode_arp_reply, encode_tcp_reply,
 )
@@ -45,16 +46,21 @@ class _Connection:
 class TcpServicePort:
     """Serve DNS and HTTP on this enrolled link, with no listening host socket."""
 
-    def __init__(self, policy: NetworkPolicy, port: EthernetPort, *, max_connections: int = _MAX_CONNECTIONS) -> None:
+    def __init__(
+        self, policy: NetworkPolicy, port: EthernetPort, *,
+        max_connections: int = _MAX_CONNECTIONS, apply_shaping: bool = False,
+    ) -> None:
         if (
             type(policy) is not NetworkPolicy or type(port) is not EthernetPort
             or not policy.has_attachment(port.instance_id, port.attachment)
             or type(max_connections) is not int or not 1 <= max_connections <= _MAX_CONNECTIONS
+            or type(apply_shaping) is not bool
         ):
             raise ValueError("TCP service requires an enrolled port and bounded connection capacity")
         self._policy = policy
         self._port = port
         self._max_connections = max_connections
+        self._apply_shaping = apply_shaping
         self._connections: dict[_FlowKey, _Connection] = {}
         self._active = Lock()
 
@@ -62,7 +68,7 @@ class TcpServicePort:
         decision = self._policy.decide(self._port.ingress(source, destination, protocol="tcp", destination_port=port))
         if (
             decision is None or not isinstance(decision.service, (DnsService, HttpService))
-            or decision.shaping.delay_ms or decision.shaping.packet_loss_percent
+            or (not self._apply_shaping and (decision.shaping.delay_ms or decision.shaping.packet_loss_percent))
         ):
             return None
         return decision
@@ -79,7 +85,7 @@ class TcpServicePort:
         return None
 
     def forward(self, frame: bytes, *, deadline: float, write: _Writer) -> TcpServiceEthernetReply | None:
-        """Process one frame and keep state only after any selected reply is written."""
+        """Process one frame, with planned loss reported by the opted-in writer."""
         now = monotonic()
         if type(deadline) not in (int, float) or not -inf < deadline <= now + MAX_TIMEOUT_SECONDS:
             raise ValueError("TCP service forwarding requires a bounded monotonic deadline")
@@ -125,6 +131,7 @@ class TcpServicePort:
         if transition is None:
             return None
         reply = None
+        planned_loss = None
         effect_deadline = min(deadline, expires)
         if monotonic() >= effect_deadline:
             self._connections.pop(key, None)
@@ -137,13 +144,22 @@ class TcpServicePort:
                     acknowledgment=outgoing.acknowledgment, flags=outgoing.flags, payload=outgoing.payload,
                 )
                 write(self._port, reply, effect_deadline)
-            except BaseException:
-                self._connections.pop(key, None)
-                raise
+            except BaseException as error:
+                if not (
+                    self._apply_shaping and decision.shaping.packet_loss_percent > 0
+                    and isinstance(error, SimulatedPacketLoss)
+                ):
+                    self._connections.pop(key, None)
+                    raise
+                # The service's reply was selected but lost, so a retry must use the cached state.
+                planned_loss = error
         if transition.session is None:
             self._connections.pop(key, None)
         else:
             if transition.session.closed and (active is None or not active.session.closed):
-                expires = min(expires, monotonic() + _FINAL_ACK_GRACE_SECONDS)
+                grace = _FINAL_ACK_GRACE_SECONDS + 2 * decision.shaping.delay_ms / 1000
+                expires = min(expires, monotonic() + grace)
             self._connections[key] = _Connection(transition.session, expires)
+        if planned_loss is not None:
+            raise planned_loss
         return None if reply is None else TcpServiceEthernetReply(decision, "tcp-service", reply)

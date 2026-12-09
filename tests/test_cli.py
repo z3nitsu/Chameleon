@@ -57,24 +57,26 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(main(["network", "validate", str(path)]), 0)
             self.assertEqual(json.loads(rerun.getvalue()), report)
 
-    def test_network_adapter_check_reports_machine_scoped_execution_gaps(self) -> None:
+    def test_network_adapter_check_accepts_shaping_only_on_the_ethernet_data_path(self) -> None:
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = main(["network", "check-adapter", str(EXAMPLES / "enterprise-network.v1.json"),
                          "--adapter", "qemu-ethernet"])
-        self.assertEqual((code, stderr.getvalue()), (1, ""))
+        self.assertEqual((code, stderr.getvalue()), (0, ""))
         report = json.loads(stdout.getvalue())
-        self.assertIs(report["ok"], False)
+        self.assertIs(report["ok"], True)
         self.assertEqual(report["scope"], "declared-network-capabilities")
         self.assertEqual(report["adapter"], "qemu-ethernet")
         self.assertRegex(report["environment_sha256"], r"^[0-9a-f]{64}$")
-        scopes = {(item["machine_id"], item["capability"]) for item in report["missing"]}
-        self.assertEqual(scopes, {("application-server", "latency"), ("application-server", "seeded-loss")})
+        self.assertEqual(report["missing"], [])
         dns_only = io.StringIO()
         with contextlib.redirect_stdout(dns_only):
             self.assertEqual(main(["network", "check-adapter", str(EXAMPLES / "enterprise-network.v1.json"),
                                    "--adapter", "qemu-dns"]), 1)
         dns_missing = json.loads(dns_only.getvalue())["missing"]
+        shaping = {(item["machine_id"], item["capability"]) for item in dns_missing
+                   if item["capability"] in ("latency", "seeded-loss")}
+        self.assertEqual(shaping, {("application-server", "latency"), ("application-server", "seeded-loss")})
         self.assertIn("dns-tcp", {item["capability"] for item in dns_missing})
         self.assertIn("http-tcp", {item["capability"] for item in dns_missing})
         self.assertEqual([(item["peer_id"], item["destination_port"]) for item in dns_missing if item["capability"] == "peer-tcp"],

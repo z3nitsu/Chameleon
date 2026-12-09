@@ -15,7 +15,7 @@ A world is a versioned JSON object. Chameleon validates input, resolves defaults
 | [Custom](../examples/custom.v1.json) | Disabled, fixed address, or NXDOMAIN | Disabled, 200, or 503 | Bounded delay and loss, with at least one service enabled |
 
 - Required network settings are `external_access: false`, a `dns` object, and an `http` object. DNS accepts `mode: "disabled"` or `mode: "simulated"` with `response: "address"` or `"nxdomain"`. HTTP accepts `enabled: false` or `enabled: true` with `status_code: 200` or `503`.
-- Connected worlds accept integer `latency_ms` from 0 to 2000 and integer `packet_loss_percent` from 0 to 100. Both default to zero. `loss_seed` is an integer from 1 to 4294967295, applies only with nonzero loss, and defaults to 1 in that case. The seed describes a request for a specific netem implementation. Wire timings and packet delivery still require measurement.
+- Connected worlds accept integer `latency_ms` from 0 to 2000 and integer `packet_loss_percent` from 0 to 100. Both default to zero. `loss_seed` is an integer from 1 to 4294967295, applies only with nonzero loss, and defaults to 1 in that case. The paired Linux simulator uses netem. The private Ethernet adapter uses its per-machine seeded sequence. Wire timings and packet delivery still require measurement. [Ethernet impairment](adr/0006-multi-network-simulation.md#per-machine-ethernet-impairment)
 - `experiment.restore_snapshot` must be `true`. Execution `timeout_seconds` defaults to 60 and supports integers from 1 to 300. DNS and HTTP call deadlines belong to the reviewed fixture and form part of that fixture's reproducibility contract.
 
 ## Network environments
@@ -32,7 +32,7 @@ The validator checks a closed topology document with up to 32 segments, 128 mach
 
 Use `chameleon network check-adapter examples/enterprise-network.v1.json --adapter qemu-ethernet` to compare the declared topology with the selected data path. The command reports missing capabilities per machine and exits with status 1 when the adapter cannot implement the full plan. Simulated DNS requires UDP and TCP. The report is a configuration check. Host admission and containment are verified separately.
 
-The complete Ethernet scope serves one reviewed `fixture.test` DNS question or `GET /fixture` HTTP request per TCP connection. Multiple machines can share the same service address and receive the response selected by their own worlds. A requested delay or loss still blocks admission on this adapter. [TCP simulator services](adr/0006-multi-network-simulation.md#simulated-dns-and-http-over-tcp)
+The complete Ethernet scope serves one reviewed `fixture.test` DNS question or `GET /fixture` HTTP request per TCP connection. Multiple machines can share the same service address and receive the response selected by their own worlds, with their own delay and packet loss settings. [TCP simulator services](adr/0006-multi-network-simulation.md#simulated-dns-and-http-over-tcp) · [Per-machine shaping](adr/0006-multi-network-simulation.md#per-machine-ethernet-impairment)
 
 Use `chameleon network check-unix-diag` on the Linux operator host to check the current namespace's socket diagnostic prerequisites. The command reads pinned kernel metadata and reports the available handler source. Exact reciprocal peer observation and the QEMU attachment checks run during admission. [Linux socket diagnostic checks](adr/0006-multi-network-simulation.md#dns-over-private-ethernet-streams)
 

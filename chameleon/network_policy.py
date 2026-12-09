@@ -158,6 +158,12 @@ class NetworkPolicy:
             return False
         return (source.machine_id, source.network_id) == (attachment.machine_id, attachment.network_id)
 
+    def impairment_at_attachment(self, instance_id: str, attachment: NetworkAttachment) -> NetworkImpairment | None:
+        """Read the requested shaping for the exact currently enrolled port."""
+        if not self.has_attachment(instance_id, attachment):
+            return None
+        return self._instances[instance_id].machines[attachment.machine_id].shaping
+
     def _verified_source(self, ingress: NetworkIngress) -> AttributedNetworkAttachment | None:
         if any(type(value) is not str or not 1 <= len(value) <= 15 for value in (
             ingress.source_address, ingress.destination_address,

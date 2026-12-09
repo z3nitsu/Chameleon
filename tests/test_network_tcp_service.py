@@ -7,6 +7,8 @@ from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
 
+from chameleon.network_ethernet_shaping import ImpairmentObservation, SimulatedPacketLoss
+from chameleon.network_policy import NetworkImpairment
 from chameleon.network_tcp_service import TcpServicePort
 from chameleon.qemu_network_scope import require_qemu_network_scope
 from chameleon.qemu_stream_network import QemuFrameStreamError
@@ -251,10 +253,69 @@ class NetworkTcpServiceTests(unittest.TestCase):
         acknowledgment = self.handshake(endpoint, GHOST)
         self.assertIsNotNone(self.request(endpoint, GHOST, DNS_REQUEST, acknowledgment=acknowledgment))
 
-    def test_full_adapter_supports_unshaped_tcp_services_but_refuses_impairment(self):
+    def test_planned_loss_commits_syn_and_caches_the_service_response_for_retry(self):
+        port = self.ports[SLOW]
+        with self.assertRaises(ValueError):
+            TcpServicePort(self.policy, port, apply_shaping=1)
+        endpoint = TcpServicePort(self.policy, port, max_connections=1, apply_shaping=True)
+        impairment = NetworkImpairment(150, 5, 1)
+
+        def drop(egress, frame, _deadline):
+            raise SimulatedPacketLoss(ImpairmentObservation(impairment, 1, egress, frame, "loss", 0))
+
+        self.write.side_effect = drop
+        with self.assertRaises(SimulatedPacketLoss) as lost_syn:
+            self.forward(endpoint, SLOW)
+        self.write.reset_mock(side_effect=True)
+        syn = self.forward(endpoint, SLOW)
+        self.assertEqual(syn.frame, lost_syn.exception.observation.frame)
+        started = self.inspect(syn, SLOW)
+        acknowledgment = (started.sequence + 1) % 2**32
+        self.assertIsNone(self.forward(endpoint, SLOW, sequence=CLIENT_ISN + 1,
+                                       acknowledgment=acknowledgment, flags=ACK))
+
+        self.write.side_effect = drop
+        with self.assertRaises(SimulatedPacketLoss) as lost_reply:
+            self.request(endpoint, SLOW, DNS_REQUEST, acknowledgment=acknowledgment)
+        self.write.reset_mock(side_effect=True)
+        with patch("chameleon.network_tcp_service.classify_tcp_service_request") as classify:
+            retried = self.request(endpoint, SLOW, DNS_REQUEST, acknowledgment=acknowledgment, flags=ACK)
+        classify.assert_not_called()
+        self.assertEqual(retried.frame, lost_reply.exception.observation.frame)
+        self.assertEqual(self.inspect(retried, SLOW).flags, PSH | ACK | FIN)
+
+        self.write.side_effect = OSError("scripted egress failure on an opted-in service")
+        with self.assertRaises(OSError):
+            self.request(endpoint, SLOW, DNS_REQUEST, acknowledgment=acknowledgment)
+        self.write.reset_mock(side_effect=True)
+        self.assertIsNone(self.request(endpoint, SLOW, DNS_REQUEST, acknowledgment=acknowledgment))
+        self.write.assert_not_called()
+
+    def test_shaped_final_ack_grace_includes_two_delays_but_respects_original_expiry(self):
+        self.deadline = 130.0
+        for close, last_retry, expiration in ((100.0, 102.2, 102.31), (113.0, 114.99, 115.0)):
+            with self.subTest(close=close):
+                endpoint = TcpServicePort(self.policy, self.ports[SLOW], apply_shaping=True)
+                with patch("chameleon.network_tcp_service.monotonic", return_value=100.0) as clock:
+                    acknowledgment = self.handshake(endpoint, SLOW)
+                    response = self.inspect(self.request(endpoint, SLOW, DNS_REQUEST, acknowledgment=acknowledgment), SLOW)
+                    fin = dict(flags=FIN | ACK, sequence=CLIENT_ISN + 1 + len(DNS_REQUEST),
+                               acknowledgment=(response.sequence + len(response.payload) + 1) % 2**32)
+                    clock.return_value = close
+                    final = self.forward(endpoint, SLOW, **fin)
+                    self.assertEqual(self.inspect(final, SLOW).flags, ACK)
+                    clock.return_value = last_retry
+                    self.assertEqual(self.forward(endpoint, SLOW, **fin).frame, final.frame)
+                    clock.return_value = expiration
+                    self.write.reset_mock()
+                    self.assertIsNone(self.forward(endpoint, SLOW, **fin))
+                    self.write.assert_not_called()
+
+    def test_full_adapter_checks_tcp_service_and_impairment_capabilities(self):
         require_qemu_network_scope(without_shaping(self.environment).plan, scope="complete", peer_routing=True)
+        require_qemu_network_scope(self.environment.plan, scope="complete", peer_routing=True)
         with self.assertRaisesRegex(QemuFrameStreamError, "latency"):
-            require_qemu_network_scope(self.environment.plan, scope="complete", peer_routing=True)
+            require_qemu_network_scope(self.environment.plan, scope="tcp-peer-qualification-v1", peer_routing=True)
 
 
 if __name__ == "__main__":
