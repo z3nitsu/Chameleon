@@ -70,7 +70,7 @@ from .smoke_evidence import (
     _directory,
     _present,
 )
-from .worlds import WorldPlan, validate_world
+from .worlds import WorldPlan, validate_connected_world_plan, validate_world
 
 
 _CAPTURE_BYTES = MAX_SMOKE_CONSOLE_BYTES + _MAX_CAPTURE_HEADER
@@ -171,10 +171,10 @@ def _make_reservation(
     ):
         raise NetworkSmokeStoreError("Network smoke evidence requires bounded controller and world plans")
     try:
-        settings = world.settings()
-        resolved = validate_world(settings)
+        resolved = validate_world(world.settings()) if paired is None else validate_connected_world_plan(world)
     except (ValueError, RecursionError) as exc:
         raise NetworkSmokeStoreError("The reserved world plan is invalid") from exc
+    settings = resolved.settings()
     if (
         spec.fixture_id != FixtureId.NETWORK or spec.fixture_sha256 != NETWORK_SMOKE_FIXTURE_SHA256
         or resolved != world or spec.world_sha256 != resolved.sha256
@@ -185,12 +185,12 @@ def _make_reservation(
             raise NetworkSmokeStoreError("Network smoke evidence requires the pinned fixture and effective Blackout world")
         raise NetworkSmokeStoreError("Paired network smoke evidence requires the pinned fixture and effective world")
     if paired is not None and (type(paired) is not PairedNetworkSmokeProvenance or (
-        settings["name"] != "ghost-internet" or paired.simulator_boot.world != resolved
+        paired.simulator_boot.world != resolved
         or (lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256)
         != (paired.deployment_sha256, paired.analysis.vm_uuid, paired.analysis.snapshot_name, paired.analysis.baseline_sha256)
         or len(paired.encoded()) > MAX_PAIRED_ENROLLMENT_BYTES
     )):
-        raise NetworkSmokeStoreError("Paired evidence requires the exact Ghost Internet world and deployment enrollment")
+        raise NetworkSmokeStoreError("Paired evidence requires the exact enrolled connected world and deployment")
     if not all(type(value) is str and _DIGEST.fullmatch(value) for value in (lab_binding_sha256, baseline_sha256)):
         raise NetworkSmokeStoreError("Network smoke evidence requires enrolled lab and baseline digests")
     if type(snapshot_name) is not str or not _SNAPSHOT.fullmatch(snapshot_name):
@@ -206,6 +206,8 @@ def _make_reservation(
         raise NetworkSmokeStoreError("TCP control capture requires an explicit paired packet scope")
     if type(capture_http) is not bool or (capture_http and paired is None):
         raise NetworkSmokeStoreError("HTTP access capture requires an explicit paired simulator enrollment")
+    if capture_http and settings["network"]["http"]["enabled"] is not True:
+        raise NetworkSmokeStoreError("HTTP access capture requires HTTP enabled in the enrolled simulator world")
     if dns_scope is not None:
         _checked_dns_scope(dns_scope)
         if paired is None:

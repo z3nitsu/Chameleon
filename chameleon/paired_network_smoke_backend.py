@@ -7,6 +7,7 @@ from hashlib import sha256
 from time import monotonic, sleep
 from typing import Literal
 
+from .config import ConfigurationError
 from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
 from .controller import Budget, ContainmentReceipt, ContainmentRejected, EvidenceStatus, RunRecord, RunSpec, _require_lab_id
 from .evidence_manifest import canonical_json
@@ -31,19 +32,18 @@ from .paired_startup import PairedStartupObservation, observe_paired_startup
 from .paired_state import PairedStateEnrollment
 from .simulator_link import LinkRole
 from .simulator_paired_observation import PausedPairedSimulatorFacts
-from .worlds import WorldPlan, validate_world
+from .worlds import WorldPlan, validate_connected_world_plan
 
 
 _HTTP_RELAY_GRACE_SECONDS = 0.5
 
 
 def paired_network_smoke_run_spec(world: WorldPlan) -> RunSpec:
-    """Bind the reviewed fixture to an unshaped Ghost Internet world."""
-    if type(world) is not WorldPlan:
-        raise ContainmentRejected("Paired network smoke requires a canonical Ghost Internet world")
-    settings = world.settings()
-    if validate_world(settings) != world or settings["name"] != "ghost-internet":
-        raise ContainmentRejected("Paired network smoke requires a canonical Ghost Internet world")
+    """Bind the reviewed fixture to the exact enrolled connected world."""
+    try:
+        world = validate_connected_world_plan(world)
+    except ConfigurationError as exc:
+        raise ContainmentRejected("Paired network smoke requires a canonical connected world") from exc
     return RunSpec(FixtureId.NETWORK, NETWORK_SMOKE_FIXTURE_SHA256, world.sha256, world.timeout_seconds)
 
 
@@ -116,6 +116,8 @@ class PairedNetworkSmokeBackend:
             raise ContainmentRejected("TCP control capture requires the authorized paired packet collector")
         if type(capture_http) is not bool:
             raise ContainmentRejected("Paired HTTP access collection requires an explicit selection")
+        if capture_http and lab.world.settings()["network"]["http"]["enabled"] is not True:
+            raise ContainmentRejected("Paired HTTP access collection requires an enabled HTTP simulator")
         self.lab = lab
         self._analysis = analysis
         self._simulator = simulator

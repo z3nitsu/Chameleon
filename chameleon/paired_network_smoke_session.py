@@ -51,6 +51,8 @@ class PairedNetworkSmokeSession:
             raise ConfigurationError("TCP control capture requires explicit paired DNS capture selection")
         if type(capture_http) is not bool:
             raise ConfigurationError("Paired HTTP access collection requires an explicit selection")
+        if capture_http and lab.world.settings()["network"]["http"]["enabled"] is not True:
+            raise ConfigurationError("Paired HTTP access collection requires an enabled HTTP simulator")
         _require_linux()
         self._lab = lab
         self._capture_dns = capture_dns

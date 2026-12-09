@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from chameleon.config import MAX_CONFIG_BYTES, ConfigurationError, read_json_object
-from chameleon.worlds import MAX_LOSS_SEED, load_world, validate_world
+from chameleon.worlds import MAX_LOSS_SEED, WorldPlan, load_world, validate_connected_world_plan, validate_world
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 EXAMPLE_PATH = EXAMPLES / "blackout.v1.json"
@@ -88,6 +89,23 @@ class ConnectedWorldTests(unittest.TestCase):
                     network["loss_seed"] = seed
                 self.assertEqual(resolved["network"], network)
                 self.assertEqual(validate_world(resolved), plan)
+                self.assertEqual(validate_connected_world_plan(plan), plan)
+
+    def test_paired_plan_requires_exact_canonical_bytes_and_timeout_type(self) -> None:
+        settings = read_json_object(EXAMPLES / "ghost-internet.v1.json")
+        settings["experiment"]["timeout_seconds"] = 1
+        plan = validate_world(settings)
+        invalid = (
+            load_world(EXAMPLE_PATH),
+            WorldPlan(plan.canonical_json, True),
+            WorldPlan(plan.canonical_json, 2),
+            WorldPlan(json.dumps(plan.settings()).encode("utf-8"), 1),
+            WorldPlan(plan.canonical_json.replace(b'"version":1', b'"version":1,"version":1'), 1),
+            WorldPlan(plan.canonical_json.ljust(MAX_CONFIG_BYTES + 1), 1),
+        )
+        for index, candidate in enumerate(invalid):
+            with self.subTest(candidate=index), self.assertRaises(ConfigurationError):
+                validate_connected_world_plan(candidate)
 
     def test_defaults_and_object_key_order_are_canonical(self) -> None:
         ghost = read_json_object(EXAMPLES / "ghost-internet.v1.json")

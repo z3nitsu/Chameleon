@@ -8,7 +8,7 @@ from hashlib import sha256
 from uuid import UUID
 
 from .boot_artifacts import BootArtifactsPolicy
-from .config import decode_json_object
+from .config import ConfigurationError, decode_json_object
 from .evidence import EvidenceBundle
 from .evidence_manifest import MAX_EVENT_BYTES, EvidenceError, canonical_json
 from .events import Collector, RawReference
@@ -16,12 +16,13 @@ from .network_smoke_enrollment import (
     AnalysisPeerEnrollment, NetworkSmokeBuildReceipt, decode_analysis_peer, decode_network_smoke_image_receipt,
 )
 from .probe_profile import NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE
-from .simulator_boot import SimulatorBootEnrollment, SimulatorImageReceipt, decode_simulator_boot
+from .simulator_boot import SimulatorBootEnrollment, SimulatorBootError, SimulatorImageReceipt, decode_simulator_boot
 from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from .simulator_paired_console import PairedSimulatorConsoleReadiness, SimulatorPairedConsoleError, find_paired_simulator_readiness
 from .simulator_peer_enrollment import SimulatorPeerEnrollment, decode_simulator_peer
 from .smoke_evidence import _DIGEST, _SNAPSHOT
 from .virtualization import LabBinding
+from .worlds import validate_connected_world_plan
 
 
 PAIRED_ENROLLMENT_COLLECTOR = Collector("paired-enrollment", "1")
@@ -96,6 +97,13 @@ class PairedNetworkSmokeProvenance:
             or type(self.simulator_peer) is not SimulatorPeerEnrollment
         ):
             raise EvidenceError("Paired evidence requires both reviewed image and peer enrollments")
+        try:
+            validate_connected_world_plan(self.simulator_boot.world)
+            boot = decode_simulator_boot(self.simulator_boot.canonical_json)
+        except (ConfigurationError, SimulatorBootError) as exc:
+            raise EvidenceError("Paired evidence requires a canonical connected simulator world and boot enrollment") from exc
+        if boot != self.simulator_boot:
+            raise EvidenceError("The paired simulator boot differs from its canonical enrollment")
         if (
             self.analysis_image.mode != "paired" or self.analysis_image.kernel_command_line != NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE
             or self.analysis_image.peer_enrollment_sha256 != self.analysis_peer.sha256
@@ -106,11 +114,8 @@ class PairedNetworkSmokeProvenance:
             or self.analysis_peer.analysis_mac == self.simulator_peer.simulator_mac
         ):
             raise EvidenceError("Paired image or peer enrollment differs from the reviewed pair")
-        if (
-            self.simulator_boot.world.settings()["name"] != "ghost-internet"
-            or self.simulator_image.runtime_files > 2**31 - 1 or self.simulator_image.runtime_bytes > 2**63 - 1
-        ):
-            raise EvidenceError("Paired evidence requires the bounded Ghost Internet profile")
+        if self.simulator_image.runtime_files > 2**31 - 1 or self.simulator_image.runtime_bytes > 2**63 - 1:
+            raise EvidenceError("Paired evidence requires a bounded simulator runtime image")
 
     def to_dict(self) -> dict[str, object]:
         return {

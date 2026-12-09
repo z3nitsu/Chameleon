@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import ConfigurationError, read_json_object
+from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object, read_json_object
 
 DEFAULT_TIMEOUT_SECONDS = 60
 MAX_TIMEOUT_SECONDS = 300
@@ -146,6 +146,20 @@ def validate_world(value: object) -> WorldPlan:
         "experiment": {"timeout_seconds": timeout, "restore_snapshot": True},
     }
     return WorldPlan(json.dumps(resolved, sort_keys=True, separators=(",", ":")).encode("utf-8"), timeout)
+
+
+def validate_connected_world_plan(world: WorldPlan) -> WorldPlan:
+    """Require a canonical connected plan before binding it to a paired run."""
+    if (
+        type(world) is not WorldPlan or type(world.timeout_seconds) is not int
+        or type(world.canonical_json) is not bytes or len(world.canonical_json) > MAX_CONFIG_BYTES
+    ):
+        raise ConfigurationError("Paired execution requires a canonical connected world")
+    settings = decode_json_object(world.canonical_json)
+    resolved = validate_world(settings)
+    if resolved != world or settings["name"] == "blackout":
+        raise ConfigurationError("Paired execution requires a canonical connected world")
+    return resolved
 
 
 def load_world(path: Path) -> WorldPlan:
