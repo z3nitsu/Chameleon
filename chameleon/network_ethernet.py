@@ -8,6 +8,9 @@ from .network_frames import ArpRequest, _BROADCAST_MAC, _ZERO_MAC, valid_unicast
 from .network_policy import NetworkIngress
 
 
+MAX_FRAMES_PER_PORT = 256
+
+
 @dataclass(frozen=True, slots=True)
 class EthernetPort:
     """The adapter's trusted Ethernet enrollment for a private machine link."""

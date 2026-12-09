@@ -145,6 +145,12 @@ class _EventIndex:
         self._ids.add(event.event_id)
         self._sequences[event.collector.id] = event.source_sequence
 
+    def fork(self, artifacts: dict[str, ArtifactRecord]) -> _EventIndex:
+        index = _EventIndex(self._run, artifacts)
+        index._ids = self._ids.copy()
+        index._sequences = self._sequences.copy()
+        return index
+
 
 def _check_coverage(
     event: Event, coverage: dict[tuple[str, str], CoverageRecord]
@@ -195,6 +201,42 @@ class EvidenceWriter:
     def run_metadata(self) -> RunMetadata:
         """The immutable identity and declared collector versions for this writer."""
         return self._run
+
+    def check_append_budget(self, artifacts: dict[str, tuple[str, int]], events: tuple[Event, ...]) -> None:
+        """Preflight new artifact sizes and typed events without changing pending evidence."""
+        self._require_pending()
+        if type(artifacts) is not dict or type(events) is not tuple:
+            raise EvidenceError("Expected an artifact size mapping and a tuple of normalized events")
+        if len(self._artifacts) + len(artifacts) > MAX_ARTIFACTS or self._event_count + len(events) > MAX_EVENTS:
+            raise EvidenceError("Evidence would exceed its artifact or event count limit")
+
+        catalog = self._artifacts.copy()
+        raw_size = self._raw_size
+        for name, planned in artifacts.items():
+            artifact_id(name)
+            if name in catalog or type(planned) is not tuple or len(planned) != 2:
+                raise EvidenceError("Duplicate or invalid planned raw artifact")
+            collector_id, size = planned
+            if type(collector_id) is not str or collector_id not in self._sources:
+                raise EvidenceError("Planned artifact has an unknown collector")
+            if type(size) is not int or not 0 <= size <= MAX_ARTIFACT_BYTES:
+                raise EvidenceError("Planned artifact size exceeds its limit")
+            raw_size += size
+            if raw_size > MAX_RAW_BYTES:
+                raise EvidenceError("Raw evidence would exceed its size limit")
+            catalog[name] = ArtifactRecord(name, collector_id, size, "")
+
+        index = self._index.fork(catalog)
+        event_size = self._event_size
+        for event in events:
+            if type(event) is not Event:
+                raise EvidenceError("Expected a validated normalized event")
+            index.check(event)
+            line_size = len(event.canonical_json()) + 1
+            event_size += line_size
+            if line_size > MAX_EVENT_BYTES or event_size > MAX_EVENT_LOG_BYTES:
+                raise EvidenceError("Normalized evidence would exceed its size limit")
+            index.record(event)
 
     def add_artifact(self, name: str, collector_id: str, source: BinaryIO) -> ArtifactRecord:
         """Persist bounded raw bytes before recording events that reference them."""
@@ -373,6 +415,15 @@ class EvidenceBundle:
             with _checked_file(_raw_path(self._path, name), record):
                 pass
         return events
+
+    @contextmanager
+    def open_artifact(self, name: str) -> Iterator[BinaryIO]:
+        """Open a manifest-listed, verified raw artifact for bounded sequential reads."""
+        record = self._artifacts.get(artifact_id(name))
+        if record is None:
+            raise EvidenceError("Raw evidence artifact is absent from the manifest")
+        with _checked_file(_raw_path(self._path, name), record) as stream:
+            yield stream
 
     def inspect(self, reference: RawReference) -> bytes:
         """Read the original bytes at a bounded, verified event locator."""

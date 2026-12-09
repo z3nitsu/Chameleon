@@ -6,18 +6,17 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from math import inf
 from threading import Event, Lock
-from time import monotonic
+from time import monotonic, monotonic_ns
 from typing import Literal
 
 from .controller import Budget
 from .network_environment import MAX_MACHINES
-from .network_ethernet import EthernetPort
+from .network_ethernet import MAX_FRAMES_PER_PORT, EthernetPort
 from .qemu_ethernet_environment import EthernetExchange, _QemuEthernetEnvironment
 from .qemu_stream_network import QemuFrameStreamError
 from .worlds import MAX_TIMEOUT_SECONDS
 
 
-MAX_FRAMES_PER_PORT = 256
 _CHECK_INTERVAL_SECONDS = 0.05
 _StageStop = Literal["deadline", "cancelled"]
 _StopReason = Literal["ports-closed", "deadline", "cancelled", "capture-limit", "io-failure"]
@@ -25,22 +24,26 @@ _StopReason = Literal["ports-closed", "deadline", "cancelled", "capture-limit", 
 
 @dataclass(frozen=True, slots=True)
 class EthernetPortCapture:
-    """Completed broker exchanges in this ingress port's observation order."""
+    """Broker exchanges in ingress order and their host completion times."""
 
     port: EthernetPort
     exchanges: tuple[EthernetExchange, ...]
     eof: bool
+    completed_ns: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class EthernetServiceResult:
-    """Broker results and the reason this environment's channels retired."""
+    """Broker results within the shared host-monotonic service window."""
 
     instance_id: str
     reason: _StopReason
     trigger_port: EthernetPort | None
     captures: tuple[EthernetPortCapture, ...]
     cleanup_failed: bool
+    window_start_ns: int
+    window_end_ns: int
+    environment_sha256: str
 
 
 class _ServiceEnvironment:
@@ -72,9 +75,15 @@ class _ServiceEnvironment:
         if all_closed:
             self.retire("ports-closed")
 
-    def result(self, captures: tuple[EthernetPortCapture, ...]) -> EthernetServiceResult:
+    def result(
+        self, captures: tuple[EthernetPortCapture, ...], *, window_start_ns: int, window_end_ns: int,
+    ) -> EthernetServiceResult:
         assert self.reason is not None
-        return EthernetServiceResult(self.runtime.instance_id, self.reason, self.trigger_port, captures, self.cleanup_failed)
+        return EthernetServiceResult(
+            instance_id=self.runtime.instance_id, reason=self.reason, trigger_port=self.trigger_port, captures=captures,
+            cleanup_failed=self.cleanup_failed, window_start_ns=window_start_ns, window_end_ns=window_end_ns,
+            environment_sha256=self.runtime.environment_sha256,
+        )
 
 
 def _stage_stop(budget: Budget) -> _StageStop | None:
@@ -90,6 +99,7 @@ def _serve_port(
 ) -> EthernetPortCapture:
     start.wait()
     exchanges: list[EthernetExchange] = []
+    completed_ns: list[int] = []
     eof = False
     for _ in range(limit):
         if environment.retired.is_set():
@@ -112,11 +122,12 @@ def _serve_port(
             else:
                 environment.retire(stop)
             break
+        completed_ns.append(monotonic_ns())
         exchanges.append(exchange)
     else:
         stop = _stage_stop(budget)
         environment.retire(stop or "capture-limit", None if stop is not None else port)
-    return EthernetPortCapture(port, tuple(exchanges), eof)
+    return EthernetPortCapture(port, tuple(exchanges), eof, tuple(completed_ns))
 
 
 def serve_qemu_ethernet_environments(
@@ -125,8 +136,9 @@ def serve_qemu_ethernet_environments(
     """Serve a jointly admitted set until the stage ends or each environment retires.
 
     Each port has one bounded worker and a separate capture limit. This owns
-    frame I/O and retires the streams before returning. The caller holds the
-    admission contexts and verifies VM shutdown separately.
+    frame I/O and retires the streams before returning. Completion times share
+    one host monotonic clock and an inclusive start, exclusive end window.
+    The caller holds the admission contexts and verifies VM shutdown separately.
     """
     if (
         type(runtimes) is not tuple or not 1 <= len(runtimes) <= MAX_MACHINES
@@ -145,6 +157,7 @@ def serve_qemu_ethernet_environments(
     ):
         raise QemuFrameStreamError("Ethernet service requires bounded worker, capture and stage budgets")
 
+    window_start_ns = monotonic_ns()
     environments = tuple(_ServiceEnvironment(runtime) for runtime in runtimes)
     with ExitStack() as claims:
         for runtime in runtimes:
@@ -154,16 +167,27 @@ def serve_qemu_ethernet_environments(
         if stop is not None:
             for environment in environments:
                 environment.retire(stop)
-            return tuple(
-                environment.result(tuple(EthernetPortCapture(port, (), False) for port in environment.runtime.ports))
+            captures = tuple(
+                tuple(EthernetPortCapture(port, (), False) for port in environment.runtime.ports)
                 for environment in environments
             )
-        return _serve_environments(environments, budget, port_count, max_frames_per_port)
+        else:
+            captures = _serve_environments(environments, budget, port_count, max_frames_per_port)
+    last_completion_ns = max(
+        (capture.completed_ns[-1] for group in captures for capture in group if capture.completed_ns),
+        default=window_start_ns,
+    )
+    # A coarse clock can return the final completion value again at stage end.
+    window_end_ns = max(monotonic_ns(), last_completion_ns + 1)
+    return tuple(
+        environment.result(group, window_start_ns=window_start_ns, window_end_ns=window_end_ns)
+        for environment, group in zip(environments, captures, strict=True)
+    )
 
 
 def _serve_environments(
     environments: tuple[_ServiceEnvironment, ...], budget: Budget, port_count: int, frame_limit: int,
-) -> tuple[EthernetServiceResult, ...]:
+) -> tuple[tuple[EthernetPortCapture, ...], ...]:
     start = Event()
     with ThreadPoolExecutor(max_workers=port_count, thread_name_prefix="chameleon-ethernet") as workers:
         try:
@@ -191,7 +215,4 @@ def _serve_environments(
                 retirement.callback(start.set)
                 for environment in environments:
                     retirement.callback(environment.retire, "io-failure")
-    return tuple(
-        environment.result(tuple(task.result() for task in group))
-        for environment, group in zip(environments, tasks, strict=True)
-    )
+    return tuple(tuple(task.result() for task in group) for group in tasks)

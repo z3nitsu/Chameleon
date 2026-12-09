@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from chameleon.evidence import EvidenceBundle, EvidenceError, EvidenceWriter, inspect_pending
+from chameleon.events import Event
 from chameleon.worlds import load_world
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -93,6 +94,44 @@ class BundleTests(unittest.TestCase):
     def _write_event(self) -> None:
         self.writer.add_artifact("source-log", "test-source", io.BytesIO(ARTIFACT))
         self.writer.add_event(observed())
+
+    def test_append_preflight_checks_existing_objects_and_leaves_writer_unchanged(self) -> None:
+        self._write_event()
+        proposed = {"next-log": ("test-source", 3)}
+        next_event = Event(observed() | {
+            "event_id": "second-event", "source_sequence": 2,
+            "raw_ref": {"artifact_id": "next-log", "offset": 0, "length": 3},
+        })
+        self.writer.check_append_budget(proposed, (next_event,))
+        for artifacts, events in (
+            ({"source-log": ("test-source", 9)}, ()), ({"next-log": ("unknown", 3)}, (next_event,)),
+            ({"next-log": ("test-source", True)}, ()), ({"next-log": ("test-source", 2)}, (next_event,)),
+            (proposed, (Event(observed()),)), (proposed, (next_event, next_event)),
+            (proposed, (Event(next_event.to_dict() | {"source_sequence": 1}),)),
+        ):
+            with self.subTest(artifacts=artifacts, events=events), self.assertRaises(EvidenceError):
+                self.writer.check_append_budget(artifacts, events)
+        self.assertFalse((self.run_path / "artifact-next-log.raw").exists())
+        self.writer.check_append_budget(proposed, (next_event,))
+        self.writer.add_artifact("next-log", "test-source", io.BytesIO(b"new"))
+        self.assertEqual(self.writer.add_event(next_event.to_dict()), next_event)
+
+    def test_append_preflight_uses_remaining_raw_event_count_and_exact_log_budget(self) -> None:
+        self._write_event()
+        next_event = Event(observed() | {"event_id": "second-event", "source_sequence": 2})
+        original_log = len(Event(observed()).canonical_json()) + 1
+        updated_log = original_log + len(next_event.canonical_json()) + 1
+        for name, cap, artifacts, events in (
+            ("MAX_ARTIFACT_BYTES", 2, {"new-log": ("test-source", 3)}, ()),
+            ("MAX_RAW_BYTES", len(ARTIFACT) + 2, {"new-log": ("test-source", 3)}, ()),
+            ("MAX_ARTIFACTS", 1, {"new-log": ("test-source", 0)}, ()),
+            ("MAX_EVENTS", 1, {}, (next_event,)),
+            ("MAX_EVENT_LOG_BYTES", updated_log - 1, {}, (next_event,)),
+        ):
+            with self.subTest(limit=name), patch(f"chameleon.evidence.{name}", cap), self.assertRaises(EvidenceError):
+                self.writer.check_append_budget(artifacts, events)
+        with patch("chameleon.evidence.MAX_EVENT_LOG_BYTES", updated_log):
+            self.writer.check_append_budget({}, (next_event,))
 
     def test_sealed_bundle_preserves_raw_bytes_typed_events_and_coverage(self) -> None:
         self._write_event()

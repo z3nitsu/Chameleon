@@ -63,6 +63,7 @@ class _QemuEthernetEnvironment:
         *, service_batch: object | None = None, tcp_peers: bool = False, tcp_services: bool = False, shaping: bool = False,
     ) -> None:
         self._instance_id = environment.instance_id
+        self._environment_sha256 = environment.plan.sha256
         self._ports = tuple(session.port for session, _ in admitted)
         self._attachments = tuple(attachment for _, attachment in admitted)
         self._router = EthernetPeerRouter(environment, self._ports, tcp_peers=tcp_peers, apply_shaping=shaping)
@@ -88,6 +89,10 @@ class _QemuEthernetEnvironment:
     @property
     def instance_id(self) -> str:
         return self._instance_id
+
+    @property
+    def environment_sha256(self) -> str:
+        return self._environment_sha256
 
     @property
     def ports(self) -> tuple[EthernetPort, ...]:

@@ -10,6 +10,8 @@ from datetime import datetime, timedelta
 from typing import cast
 
 from .controller import Outcome
+from .ethernet_broker_inventory import verify_ethernet_broker_inventory
+from .ethernet_broker_verify import verify_ethernet_broker_events
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceManifest, canonical_json
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
@@ -264,6 +266,8 @@ def _read_run(bundle: EvidenceBundle) -> _Run:
     manifest = bundle.manifest
     try:
         events = bundle.verify()
+        verify_ethernet_broker_events(bundle, events)
+        verify_ethernet_broker_inventory(bundle, events)
     except EvidenceError as exc:
         raise ComparisonError(f"Evidence verification failed for experiment {manifest.run.experiment_id}") from exc
     fixture = cast(dict[str, str], manifest.run.to_dict()["fixture"])

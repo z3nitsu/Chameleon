@@ -8,6 +8,7 @@ import unittest
 from contextlib import ExitStack
 from dataclasses import replace
 from struct import unpack_from
+from threading import Event, Lock, get_ident, local
 from time import monotonic
 from unittest.mock import patch
 
@@ -16,7 +17,7 @@ from chameleon.host_link_identity import PinnedNetworkNamespace, pin_network_nam
 from chameleon.network_environment import validate_network_environment
 from chameleon.network_frames import TCP_ACK, TCP_FIN, TCP_PSH, TCP_SYN, decode_tcp_frame
 from chameleon.qemu_dns_session import _open_verified_dns_session
-from chameleon.qemu_ethernet_environment import open_enrolled_qemu_ethernet_environments
+from chameleon.qemu_ethernet_environment import _QemuEthernetEnvironment, open_enrolled_qemu_ethernet_environments
 from chameleon.qemu_ethernet_service import serve_qemu_ethernet_environments
 from chameleon.qemu_stream_attachment import QemuStreamAttachmentError
 from chameleon.qemu_stream_network import QemuFrameStream, QemuFrameStreamError
@@ -130,8 +131,9 @@ class QemuEthernetGroupTests(unittest.TestCase):
             item.broker.shutdown.assert_not_called()
             item.broker.close.assert_not_called()
 
-    def incoming(self, item, *frames):
-        item.broker.recv.side_effect = [part for frame in frames for part in (frame_with_length(frame)[:4], frame)]
+    def incoming(self, item, *frames, eof=False):
+        chunks = [part for frame in frames for part in (frame_with_length(frame)[:4], frame)]
+        item.broker.recv.side_effect = [*chunks, b""] if eof else chunks
 
     def assert_dns_reply(self, runtime, source, flags):
         port = source.enrollment.port
@@ -189,17 +191,87 @@ class QemuEthernetGroupTests(unittest.TestCase):
             item.broker.close.assert_called_once_with()
 
     def test_joint_admission_supplies_one_service_batch(self):
-        for candidate_port in self.all_candidates():
-            candidate_port.broker.recv.side_effect = [b""]
-        with self.open_groups() as runtimes:
-            results = serve_qemu_ethernet_environments(runtimes, budget=self.budget, max_ports=4, max_frames_per_port=2)
-            self.assertEqual([(item.instance_id, item.reason) for item in results],
-                             [("right", "ports-closed"), ("left", "ports-closed")])
-            for runtime, result in zip(runtimes, results, strict=True):
-                self.assertEqual([capture.port for capture in result.captures], list(runtime.ports))
-                self.assertTrue(all(capture.eof for capture in result.captures))
+        right_source, right_peer = self.right_ports
+        left_source, left_peer = self.left_ports
+        source_address = machine_settings(self.left, GHOST)["address"]
+        peer_address = machine_settings(self.right, BROKEN)["address"]
+        port = right_source.enrollment.port  # Same wire addresses as the left source.
+        ethernet = dict(source=source_address, source_mac=port.guest_mac, dest_mac=port.frontend_mac)
+        denied = udp_query(**ethernet, target=peer_address, port=UDP_PORT, question=b"no cross-group delivery")
+        dns = udp_query(**ethernet, target=DNS_FRONTEND, question=QUESTION)
+        self.incoming(right_source, denied, dns, eof=True)
+        self.incoming(left_source, dns, eof=True)
+        self.incoming(right_peer, eof=True)
+        self.incoming(left_peer, eof=True)
+        timestamps = {}
+        clock_lock = Lock()
+        stage_samples = iter((100, 130))
+        thread_timestamp = local()
+        supervisor = get_ident()
+        observe = _QemuEthernetEnvironment._observe_service_frame
+
+        def observed(runtime, ingress, *, deadline):
+            exchange = observe(runtime, ingress, deadline=deadline)
+            if exchange is not None:
+                thread_timestamp.frame = (runtime.instance_id, exchange.ingress_frame)
+            return exchange
+
+        def sample():
+            if get_ident() != supervisor:
+                with clock_lock:
+                    stamp = 110 + 10 * len(timestamps)
+                    timestamps[thread_timestamp.frame] = stamp
+                    return stamp
+            stamp = next(stage_samples)
             for item in self.all_candidates():
+                if stamp == 100:
+                    item.broker.recv.assert_not_called()
+                else:
+                    item.broker.close.assert_called_once_with()
+            return stamp
+
+        with self.open_groups() as runtimes, patch.object(
+            _QemuEthernetEnvironment, "_observe_service_frame", observed,
+        ), patch("chameleon.qemu_ethernet_service.monotonic_ns", side_effect=sample) as clock:
+            results = serve_qemu_ethernet_environments(runtimes, budget=self.budget, max_ports=4, max_frames_per_port=2)
+
+        self.assertEqual(clock.call_count, 5)
+        self.assertEqual(set(timestamps.values()), {110, 120, 130})
+        self.assertEqual([(item.instance_id, item.reason) for item in results],
+                         [("right", "capture-limit"), ("left", "ports-closed")])
+        right, left = results
+        self.assertEqual((right.environment_sha256, left.environment_sha256), (self.right.plan.sha256, self.left.plan.sha256))
+        self.assertEqual([(item.window_start_ns, item.window_end_ns) for item in results], [(100, 131), (100, 131)])
+        self.assertEqual(right.captures[0].completed_ns, (timestamps["right", denied], timestamps["right", dns]))
+        self.assertEqual(left.captures[0].completed_ns, (timestamps["left", dns],))
+        self.assertEqual([exchange.ingress_frame for exchange in right.captures[0].exchanges], [denied, dns])
+        self.assertIsNone(right.captures[0].exchanges[0].delivery)
+        self.assertEqual(left.captures[0].exchanges[0].delivery.kind, "dns")
+        for runtime, result in zip(runtimes, results, strict=True):
+            self.assertEqual([capture.port for capture in result.captures], list(runtime.ports))
+            self.assertEqual(result.captures[1].completed_ns, ())
+            for capture in result.captures:
+                self.assertEqual(len(capture.completed_ns), len(capture.exchanges))
+                self.assertTrue(all(result.window_start_ns <= ns < result.window_end_ns for ns in capture.completed_ns))
+
+    def assert_pre_stopped_service_window(self, budget, reason):
+        with self.open_groups() as runtimes, patch("chameleon.qemu_ethernet_service.monotonic_ns", side_effect=(7, 8)):
+            results = serve_qemu_ethernet_environments(runtimes, budget=budget, max_ports=4, max_frames_per_port=2)
+            for item in self.all_candidates():
+                item.broker.recv.assert_not_called()
                 item.broker.close.assert_called_once_with()
+        for result, (environment, _) in zip(results, self.groups, strict=True):
+            self.assertEqual((result.reason, result.window_start_ns, result.window_end_ns), (reason, 7, 8))
+            self.assertEqual(result.environment_sha256, environment.plan.sha256)
+            self.assertTrue(all(not capture.exchanges and not capture.completed_ns and not capture.eof for capture in result.captures))
+
+    def test_cancelled_service_still_reports_the_shared_window_without_port_io(self):
+        cancellation = Event()
+        cancellation.set()
+        self.assert_pre_stopped_service_window(replace(self.budget, cancellation=cancellation), "cancelled")
+
+    def test_expired_service_still_reports_the_shared_window_without_port_io(self):
+        self.assert_pre_stopped_service_window(replace(self.budget, deadline=0), "deadline")
 
     def test_complete_scope_serves_the_same_http_frontend_by_each_enrolled_profile(self):
         request = build_http_readiness_request()

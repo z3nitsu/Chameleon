@@ -11,6 +11,7 @@ from .events import (
     ConnectionOutcome,
     DnsQuery,
     DnsResponse,
+    EthernetBrokerExchange,
     Event,
     EventType,
     FileActivity,
@@ -178,6 +179,9 @@ def _normalize_event(event: Event, fixture_id: str, source: _Source, fixture_sha
                 limitations.append("The connection outcome's process does not match the attempt's observed lifetime")
             else:
                 key_payload["attempt"] = attempt.key_payload
+    elif isinstance(payload, EthernetBrokerExchange):
+        key_payload.pop("impairment_attempt", None)
+        key_payload.pop("wait_ns", None)
     elif isinstance(payload, FixtureExit) and payload.fixture_id != fixture_id:
         limitations.append("The exit observation identifies a different fixture")
     elif isinstance(payload, ResourceSample):

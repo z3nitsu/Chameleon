@@ -99,6 +99,7 @@ class EventType(StrEnum):
     HTTP_RESPONSE = "http-response"
     CONNECTION_ATTEMPT = "connection-attempt"
     CONNECTION_OUTCOME = "connection-outcome"
+    ETHERNET_EXCHANGE = "ethernet-exchange"
     FIXTURE_EXIT = "fixture-exit"
     RESOURCE_SAMPLE = "resource-sample"
     LIFECYCLE = "lifecycle"
@@ -247,6 +248,21 @@ class ConnectionOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class EthernetBrokerExchange:
+    """A consumed broker frame and its observed broker-level output disposition."""
+
+    environment_id: str
+    ingress_machine: str
+    ingress_network: str
+    disposition: str
+    egress_machine: str | None
+    egress_network: str | None
+    delivery_kind: str | None
+    impairment_attempt: int | None
+    wait_ns: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class FixtureExit:
     fixture_id: str
     exit_code: int
@@ -270,7 +286,7 @@ class Lifecycle:
 
 Payload = (
     ProcessStart | ProcessExit | FileActivity | DnsQuery | DnsResponse | HttpRequest
-    | HttpResponse | ConnectionAttempt | ConnectionOutcome | FixtureExit | ResourceSample | Lifecycle
+    | HttpResponse | ConnectionAttempt | ConnectionOutcome | EthernetBrokerExchange | FixtureExit | ResourceSample | Lifecycle
 )
 
 
@@ -388,6 +404,39 @@ def _connection_outcome(value: object) -> ConnectionOutcome:
     )
 
 
+def _ethernet_exchange(value: object) -> EthernetBrokerExchange:
+    data = _object(
+        value, "payload", ("environment_id", "ingress_machine", "ingress_network", "disposition"),
+        ("egress_machine", "egress_network", "delivery_kind", "impairment_attempt", "wait_ns"),
+    )
+    disposition = _choice(data["disposition"], "payload.disposition", ("no-output", "written", "simulated-loss"))
+    egress_machine = _optional(data, "egress_machine", _identifier)
+    egress_network = _optional(data, "egress_network", _identifier)
+    expects_egress = disposition != "no-output"
+    if (egress_machine is not None) != expects_egress or (egress_network is not None) != expects_egress:
+        raise EventValidationError("payload requires both egress identities for written or simulated-loss only")
+
+    delivery_kind = _optional(data, "delivery_kind", lambda kind, label: _choice(
+        kind, label, ("arp", "dns", "udp", "tcp", "tcp-service"),
+    ))
+    if (delivery_kind is not None) != (disposition == "written"):
+        raise EventValidationError("payload.delivery_kind is required only for written exchanges")
+
+    attempt = _optional(data, "impairment_attempt", lambda value, label: _integer(value, label, 1, MAX_COUNTER))
+    wait_ns = _optional(data, "wait_ns", _counter)
+    if (attempt is None) != (wait_ns is None) or (disposition == "no-output" and attempt is not None):
+        raise EventValidationError("payload impairment_attempt and wait_ns must appear together only for shaped outputs")
+    if disposition == "simulated-loss" and wait_ns != 0:
+        raise EventValidationError("payload simulated-loss requires an impairment attempt with wait_ns zero")
+
+    return EthernetBrokerExchange(
+        _identifier(data["environment_id"], "payload.environment_id"),
+        _identifier(data["ingress_machine"], "payload.ingress_machine"),
+        _identifier(data["ingress_network"], "payload.ingress_network"),
+        disposition, egress_machine, egress_network, delivery_kind, attempt, wait_ns,
+    )
+
+
 def _fixture_exit(value: object) -> FixtureExit:
     data = _object(value, "payload", ("fixture_id", "exit_code"))
     return FixtureExit(
@@ -425,6 +474,7 @@ _PAYLOAD_PARSERS: dict[EventType, Callable[[object], Payload]] = {
     EventType.HTTP_RESPONSE: _http_response,
     EventType.CONNECTION_ATTEMPT: _connection_attempt,
     EventType.CONNECTION_OUTCOME: _connection_outcome,
+    EventType.ETHERNET_EXCHANGE: _ethernet_exchange,
     EventType.FIXTURE_EXIT: _fixture_exit,
     EventType.RESOURCE_SAMPLE: _resource_sample,
     EventType.LIFECYCLE: _lifecycle,
