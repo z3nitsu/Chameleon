@@ -14,7 +14,7 @@ from contextlib import ExitStack, closing
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
 from threading import Event, current_thread, main_thread
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from . import boot_artifacts
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
@@ -215,16 +215,19 @@ def _prepare_state(state: Path, *, recover: bool) -> LogIdentity | None:
         raise ConfigurationError("The existing private Blackout state could not be safely opened") from exc
 
 
-def _bind_registry(registry: Path, deployment: str, state: Path, state_identity: LogIdentity) -> None:
+def _bind_registry(
+    registry: Path, deployment: str, state: Path, state_identity: LogIdentity, *, initialize: bool = True,
+) -> None:
     expected = (deployment, str(state), str(state_identity.device), str(state_identity.inode))
     with closing(sqlite3.connect(f"{registry.as_uri()}?mode=rw", uri=True)) as db, db:
         db.execute("PRAGMA synchronous = FULL")
         db.execute("BEGIN IMMEDIATE")
-        db.execute(_REGISTRY_SCHEMA)
-        db.execute(
-            "INSERT OR IGNORE INTO state_registration VALUES (1, ?, ?, ?, ?)",
-            expected,
-        )
+        if initialize:
+            db.execute(_REGISTRY_SCHEMA)
+            db.execute(
+                "INSERT OR IGNORE INTO state_registration VALUES (1, ?, ?, ?, ?)",
+                expected,
+            )
         recorded = db.execute(
             "SELECT deployment_sha256, state_path, state_device, state_inode FROM state_registration WHERE singleton = 1"
         ).fetchone()
@@ -261,10 +264,14 @@ def _verify_state_root(state: Path, expected: LogIdentity, account_uid: int, dir
         boot_artifacts._check_chain(chain)
 
 
-def _register_state(lab: SmokeLab, state: Path, state_identity: LogIdentity) -> None:
-    """Bind the VM to one durable state root in its protected disk directory."""
-    directory = Path(lab.binding.disk_path).parent
-    name = f".chameleon-blackout-{lab.binding.domain_uuid}.sqlite3"
+def _register_domain_state(
+    binding: LabBinding, deployment_sha256: str, state: Path, state_identity: LogIdentity,
+    *, registration: Literal["establish", "new", "existing"],
+) -> None:
+    """Use the same exclusive physical-domain registry across managed profiles."""
+    directory = Path(binding.disk_path).parent
+    # Keep the historical filename so a VM cannot acquire a second state authority.
+    name = f".chameleon-blackout-{binding.domain_uuid}.sqlite3"
     account_uid = os.geteuid()
     try:
         directory_flags, file_flags = boot_artifacts._linux_flags()
@@ -274,17 +281,22 @@ def _register_state(lab: SmokeLab, state: Path, state_identity: LogIdentity) -> 
             anchor = chain[-1]
             registered = _registry_file(name, anchor, account_uid)
             boot_artifacts._check_chain(chain)
+            if registered is not None and registration == "new":
+                raise ConfigurationError("The VM already has a state registration; its existing journals are required")
             if registered is None:
+                if registration == "existing":
+                    raise ConfigurationError("The VM has no existing state registration")
                 try:
                     descriptor = os.open(name, file_flags | os.O_CREAT | os.O_EXCL, mode=0o600, dir_fd=anchor.fd)
                 except FileExistsError:
-                    pass
+                    if registration == "new":
+                        raise ConfigurationError("Another process established the VM state registration") from None
                 else:
                     os.close(descriptor)
                 registered = _registry_file(name, anchor, account_uid)
                 if registered is None:
                     raise ConfigurationError("The new VM state registry disappeared before opening")
-            _bind_registry(directory / name, lab.sha256, state, state_identity)
+            _bind_registry(directory / name, deployment_sha256, state, state_identity, initialize=registration != "existing")
             final = _registry_file(name, anchor, account_uid)
             if final is None or boot_artifacts._identity(final) != boot_artifacts._identity(registered):
                 raise ConfigurationError("The VM state registry changed identity during registration")
@@ -296,6 +308,10 @@ def _register_state(lab: SmokeLab, state: Path, state_identity: LogIdentity) -> 
         _verify_state_root(state, state_identity, account_uid, directory_flags)
     except (OSError, boot_artifacts.BootArtifactError) as exc:
         raise ConfigurationError("Could not safely open the private VM state registry") from exc
+
+
+def _register_state(lab: SmokeLab, state: Path, state_identity: LogIdentity) -> None:
+    _register_domain_state(lab.binding, lab.sha256, state, state_identity, registration="establish")
 
 
 def _record_result(record: RunRecord, *, recover: bool) -> tuple[int, dict[str, object]]:

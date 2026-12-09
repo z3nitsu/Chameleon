@@ -71,6 +71,7 @@ class Mutation(StrEnum):
     RESTORE = "restore"
     DEFINE_SMOKE = "define-smoke"
     DEFINE_SIMULATOR_PROBE = "define-simulator-probe"
+    DEFINE_NETWORK_SMOKE = "define-network-smoke"
     START_PAUSED = "start-paused"
     RESUME = "resume"
     STOP = "stop"

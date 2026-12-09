@@ -5,6 +5,7 @@ import io
 import json
 import selectors
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -427,6 +428,7 @@ class StateRegistryTests(unittest.TestCase):
             deployment = "d" * 64
             smoke_cli._bind_registry(registry, deployment, state, identity)
             smoke_cli._bind_registry(registry, deployment, state, identity)
+            smoke_cli._bind_registry(registry, deployment, state, identity, initialize=False)
             for different in (
                 (deployment, state, LogIdentity(7, 10)),
                 (deployment, state, LogIdentity(8, 9)),
@@ -436,6 +438,15 @@ class StateRegistryTests(unittest.TestCase):
                 with self.subTest(different=different), self.assertRaisesRegex(ConfigurationError, "different deployment"):
                     smoke_cli._bind_registry(registry, *different)
             smoke_cli._bind_registry(registry, deployment, state, identity)
+
+    def test_existing_only_registry_never_claims_an_empty_registration(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            registry = root / "registry.sqlite3"
+            registry.touch()
+            with self.assertRaises(sqlite3.OperationalError):
+                smoke_cli._bind_registry(registry, "d" * 64, root / "state", LogIdentity(7, 9), initialize=False)
+            self.assertEqual(registry.read_bytes(), b"")
 
 
 @unittest.skipUnless(sys.platform == "linux", "Native private directory inspection requires Linux")
@@ -486,8 +497,16 @@ class NativeSmokeCLIPathsTests(unittest.TestCase):
             info = state.lstat()
             identity = LogIdentity(info.st_dev, info.st_ino)
             registry = disk / f".chameleon-blackout-{binding.domain_uuid}.sqlite3"
+            with self.assertRaisesRegex(ConfigurationError, "no existing state registration"):
+                smoke_cli._register_domain_state(binding, lab.sha256, state, identity, registration="existing")
+            self.assertFalse(registry.exists())
             smoke_cli._register_state(lab, state, identity)
             self.assertEqual(stat.S_IMODE(registry.lstat().st_mode), 0o600)
+            for registration in ("existing", "establish"):
+                with self.subTest(registration=registration), self.assertRaisesRegex(ConfigurationError, "different deployment"):
+                    smoke_cli._register_domain_state(binding, "e" * 64, state, identity, registration=registration)
+            with self.assertRaisesRegex(ConfigurationError, "existing journals are required"):
+                smoke_cli._register_domain_state(binding, lab.sha256, state, identity, registration="new")
             state.rename(root / "old-state")
             state.mkdir(mode=0o700)
             with self.assertRaisesRegex(ConfigurationError, "state root changed"):

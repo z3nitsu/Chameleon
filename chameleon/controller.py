@@ -541,18 +541,22 @@ class Controller:
             cleanup = CleanupStatus.FAILED
         return self._finish(run_id, outcome, cleanup)
 
-    def recover(self) -> RunRecord | None:
+    def recover(self, *, expected_spec: RunSpec | None = None) -> RunRecord | None:
+        """Reconcile the pending run, optionally requiring its exact enrolled inputs."""
         with self._lease():
             row = self._pending()
             if row is None:
                 return None
+            spec = self._spec(row)
+            if expected_spec is not None and expected_spec != spec:
+                raise RecoveryRequired("Recovery requires the original run specification")
             run_id = row["run_id"]
             self._record_event(run_id, Phase.RECOVER)
             if row["publication_pending"] and row["cleanup"] == CleanupStatus.VERIFIED:
                 return self._publish(self._record(row))
             if row["reset_required"]:
                 cleanup, _ = self._cleanup(
-                    self._spec(row),
+                    spec,
                     run_id,
                     collect=bool(row["collection_attempted"]),
                     evidence=EvidenceStatus(row["evidence"]),

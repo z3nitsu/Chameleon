@@ -43,6 +43,8 @@ The read-only paused smoke admission check takes the controller's run ID and a p
 
 The CLI pins one state root per VM. The Blackout backend commits an intent before each libvirt mutation and separately records a successful reply. An unacknowledged call reserves the lab for independent reconciliation. The controller persists terminal outcome and cleanup before publishing the verified bundle, and keeps publication pending until it can confirm the published record.
 
+`NetworkSmokeSession` adds an operator-started Blackout run for the reviewed network fixture. It shares the physical-domain registry with Blackout smoke and uses the same controller and mutation journal filenames. A competing deployment or incomplete state pair is refused. A qualified observer must independently attribute the bounded console to the paused QEMU generation and enrolled logger. Before resuming, the control adapter requires the same observation again. Recovery uses the original world and can publish committed evidence after verifying cleanup. The local console authorization lasts for the lifetime of the controller process. [Session](../chameleon/network_smoke_session.py) · [Control adapter](../chameleon/network_smoke_control.py)
+
 ## Worlds and fixtures
 
 A versioned schema validates supported keys, types, sizes, timeout ranges, and combinations. Start with strict JSON input and reject duplicate keys. Add YAML after choosing a safe parser that enforces the same duplicate-key and input limits. Hash the canonical resolved document, including defaults and schema version, and preserve the submitted document when supplied. The resolved plan must always prohibit external connectivity and require baseline restoration.
