@@ -25,7 +25,7 @@ from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchan
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.qemu_native_launcher import NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy
 from chameleon.qemu_native_state import NativeQemuStateEnrollment
-from chameleon.qemu_udp_peer_qualification import NativeUdpProbeGuest, run_native_udp_peer_probe
+from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun, NativeUdpProbeGuest, run_native_udp_peer_probe
 from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
 from chameleon.scoped_route_probe_receipt import ScopedRouteProbeReceipt
 from chameleon.udp_peer_probe_enrollment import (
@@ -174,9 +174,15 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
         return run_native_udp_peer_probe(self.state, self.environment, **(values | changes))
 
     def test_verified_captures_return_after_receiver_first_startup_clean_exits_and_retirement(self):
-        result = self.run_probe()
+        def reserve_output():
+            self.assertEqual(self.events, ["lease acquired"])
+            self.open_console.assert_not_called()
+            self.batch.serve.assert_not_called()
+            self.events.append("output reserved")
+
+        result = self.run_probe(reserve_output=reserve_output)
         self.assertEqual(self.events, [
-            "lease acquired", "resume receiver", "read receiver readiness", "read receiver readiness",
+            "lease acquired", "output reserved", "resume receiver", "read receiver readiness", "read receiver readiness",
             "resume sender", "exits proved", "capture sender", "capture receiver", "retired", "lease released",
         ])
         self.assertEqual(result.receiver_startup_prefix, self.receiver_ready)
@@ -222,11 +228,27 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
                 self.run_probe(**changes)
         self.open_batch.assert_not_called()
         self.active = "8" * 32
-        with self.assertRaisesRegex(RecoveryRequired, "Retire the existing"):
-            self.run_probe()
+        reserve_output = Mock()
+        with self.assertRaisesRegex(NativeUdpProbeActiveRun, "Retire the existing") as error:
+            self.run_probe(reserve_output=reserve_output)
+        self.assertEqual(error.exception.run_id, "8" * 32)
+        reserve_output.assert_not_called()
         self.open_console.assert_not_called()
+        self.batch.serve.assert_not_called()
         self.batch.stop.assert_not_called()
         self.assertEqual(self.active, "8" * 32)
+
+    def test_failed_or_cancelled_output_reservation_never_opens_console_or_reserves_run(self):
+        for reserve_output, error in ((Mock(side_effect=PermissionError), PermissionError), (self.cancel.set, RunCancelled)):
+            with self.subTest(error=error):
+                self.events.clear()
+                with self.assertRaises(error):
+                    self.run_probe(reserve_output=reserve_output)
+                self.assertEqual(self.events, ["lease acquired", "lease released"])
+                self.assertIsNone(self.active)
+        self.open_console.assert_not_called()
+        self.batch.serve.assert_not_called()
+        self.batch.stop.assert_not_called()
 
     def test_cleanup_failure_does_not_return_a_qualification(self):
         self.batch.stop.side_effect = RecoveryRequired("retirement unresolved")

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run the reviewed UDP peer qualification under one native deployment lease."""
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass, field
 from time import monotonic, sleep
@@ -24,6 +25,14 @@ from .udp_peer_probe_console import UdpPeerProbeStarted, find_udp_peer_receiver_
 from .udp_peer_probe_enrollment import UdpPeerProbeEnrollment, compile_udp_peer_probe, require_probe_routes
 from .udp_peer_probe_evidence import UdpPeerProbeEvidence, verify_udp_peer_probe_evidence
 from .worlds import MAX_TIMEOUT_SECONDS
+
+
+class NativeUdpProbeActiveRun(RecoveryRequired):
+    """The enrolled deployment has an earlier run that requires retirement."""
+
+    def __init__(self, run_id: str) -> None:
+        self.run_id = run_id
+        super().__init__("Retire the existing native batch before qualifying the UDP pair")
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +82,7 @@ def run_native_udp_peer_probe(
     state: NativeQemuStateEnrollment, environment: NetworkEnvironmentBindings, *, sender: NativeUdpProbeGuest,
     receiver: NativeUdpProbeGuest, policy: NativeQemuLaunchPolicy, namespace: PinnedNetworkNamespace,
     budget: Budget, cleanup_seconds: float, operator_authorized: bool, max_frames_per_port: int = 128,
+    reserve_output: Callable[[], None] | None = None,
 ) -> NativeUdpProbeResult:
     """Run a new enrolled pair and return evidence after durable retirement.
 
@@ -80,6 +90,8 @@ def run_native_udp_peer_probe(
     enrolled console files. This function waits for the receiver while the
     sender and broker remain gated. Cleanup has its own uncancelled budget.
     A reserved run that cannot be retired remains in the deployment journal.
+    The optional output callback runs under the lease while the journal is
+    idle, before console admission and durable launch reservation.
     """
     if (
         operator_authorized is not True or type(state) is not NativeQemuStateEnrollment
@@ -87,6 +99,7 @@ def run_native_udp_peer_probe(
         or type(namespace) is not PinnedNetworkNamespace
         or type(sender) is not NativeUdpProbeGuest or type(receiver) is not NativeUdpProbeGuest
         or type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS
+        or (reserve_output is not None and not callable(reserve_output))
     ):
         raise ContainmentRejected("Native UDP qualification requires an authorized pair and bounded cleanup")
     require_ethernet_service_budget(budget, port_count=2, max_ports=2, max_frames_per_port=max_frames_per_port)
@@ -123,8 +136,13 @@ def run_native_udp_peer_probe(
         state, (environment,), guests=(sender.guest, receiver.guest), policy=policy,
         namespace=namespace, open_console=open_console, operator_authorized=True,
     ) as batch:
-        if batch.active_run_id() is not None:
-            raise RecoveryRequired("Retire the existing native batch before qualifying the UDP pair")
+        active_run_id = batch.active_run_id()
+        if active_run_id is not None:
+            raise NativeUdpProbeActiveRun(active_run_id)
+        if reserve_output is not None:
+            budget.check()
+            reserve_output()
+            budget.check()
         sender_source = consoles.enter_context(open_native_udp_probe_console(
             sender.console, owner_uid=policy.uid, max_bytes=console_limit,
         ))

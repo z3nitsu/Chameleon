@@ -13,7 +13,7 @@ from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
 from .qemu_batch_journal import BatchOwner
 from .qemu_native_launcher import open_native_qemu_ethernet_batch
-from .qemu_udp_peer_qualification import run_native_udp_peer_probe
+from .qemu_udp_peer_qualification import NativeUdpProbeActiveRun, run_native_udp_peer_probe
 from .qemu_udp_probe_config import load_native_udp_probe_config
 from .smoke_cli import _cancellation_signals
 from .udp_peer_probe_packet import open_udp_probe_packet_output
@@ -41,18 +41,27 @@ def qualify_udp_probe_command(
     run_id = uuid4().hex
     try:
         with _cancellation_signals() as cancellation, ExitStack() as evidence:
-            with pin_network_namespace(expected=config.namespace) as namespace:
+            packet = None
+
+            def reserve_output() -> None:
+                nonlocal packet
                 packet = evidence.enter_context(open_udp_probe_packet_output(
                     output.absolute(), owner_uid=config.policy.uid, run_id=run_id,
                 ))
+
+            with pin_network_namespace(expected=config.namespace) as namespace:
                 result = run_native_udp_peer_probe(
                     config.state, config.environment, sender=config.sender, receiver=config.receiver,
                     policy=config.policy, namespace=namespace, budget=Budget(run_id, monotonic() + timeout, cancellation),
-                    cleanup_seconds=cleanup_timeout, operator_authorized=True,
+                    cleanup_seconds=cleanup_timeout, operator_authorized=True, reserve_output=reserve_output,
                 )
+            if packet is None:
+                raise RecoveryRequired("The native UDP result lacks its reserved output packet")
             report = packet.publish(
                 config.environment, sender=config.sender.guest.port, receiver=config.receiver.guest.port, result=result,
             )
+    except NativeUdpProbeActiveRun as exc:
+        return 1, {"ok": False, "run_id": exc.run_id, "scope": _PROBE_SCOPE, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
         return 1, {"ok": False, "run_id": run_id, "scope": _PROBE_SCOPE, "error": str(exc)}
     return 0, {"ok": True, **report}

@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from chameleon.__main__ import main
 from chameleon.controller import Budget, RecoveryRequired, RunCancelled
 from chameleon.evidence_manifest import EvidenceError
+from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun
 
 
 _RUN = "4" * 32
@@ -75,6 +76,7 @@ class NativeUdpProbeCliTests(unittest.TestCase):
         self.assertEqual(options["budget"], Budget(_RUN, 270.0, self.cancellation))
         self.assertEqual(options["cleanup_seconds"], 20)
         self.assertIs(options["operator_authorized"], True)
+        options["reserve_output"]()
         self.events.append("guest pair retired")
         return self.result
 
@@ -124,12 +126,25 @@ class NativeUdpProbeCliTests(unittest.TestCase):
         self.open_packet.side_effect = EvidenceError("output is unsafe")
         code, report = self.qualify()
         self.assertEqual((code, report["run_id"], report["error"]), (1, _RUN, "output is unsafe"))
-        self.native.assert_not_called()
+        self.assertEqual(self.events, ["namespace pinned", "namespace checked"])
+        self.native.assert_called_once()
+        self.packet.publish.assert_not_called()
+
+    def test_existing_active_run_reports_original_id_without_opening_output(self):
+        self.native.side_effect = NativeUdpProbeActiveRun(_OTHER_RUN)
+        code, report = self.qualify()
+        self.assertEqual((code, report["ok"], report["run_id"]), (1, False, _OTHER_RUN))
+        self.open_packet.assert_not_called()
+        self.packet.publish.assert_not_called()
 
     def test_failure_keeps_the_exact_run_id_and_leaves_packet_unpublished(self):
         for error in (RunCancelled("cancelled"), RecoveryRequired("retirement needs recovery")):
             with self.subTest(error=type(error).__name__):
-                self.native.side_effect = error
+                def fail_after_reservation(*_args, **options):
+                    options["reserve_output"]()
+                    raise error
+
+                self.native.side_effect = fail_after_reservation
                 code, report = self.qualify()
                 self.assertEqual((code, report["run_id"], report["error"]), (1, _RUN, str(error)))
         self.packet.publish.assert_not_called()
