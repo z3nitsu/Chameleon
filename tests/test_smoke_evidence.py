@@ -2,6 +2,8 @@
 """Publish synthetic captures through the real local evidence format."""
 
 import json
+import multiprocessing
+import os
 import tempfile
 import unittest
 from base64 import b64encode
@@ -15,7 +17,7 @@ from unittest.mock import patch
 from chameleon.console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
 from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RunCancelled, RunRecord, RunSpec
 from chameleon.events import EventType
-from chameleon.evidence import EvidenceBundle, EvidenceError
+from chameleon.evidence import EvidenceBundle, EvidenceError, _sync_directory
 from chameleon.evidence_manifest import CoverageStatus, canonical_json
 from chameleon.qemu_resource_capture import QEMU_RESOURCE_COLLECTOR, encode_qemu_resource_capture
 from chameleon.smoke_evidence import (
@@ -80,6 +82,16 @@ def console(*, wrapper_exit: int = 0, wait_bytes: bytes | None = None) -> bytes:
 def capture(raw: bytes, *, overflow: bool = False) -> ConsoleCaptureResult:
     return ConsoleCaptureResult(raw, CaptureEnd.OVERFLOW if overflow else CaptureEnd.EOF,
                                 len(raw) + int(overflow), LogIdentity(1, 9))
+
+
+def _exit_before_syncing_published_bundle(root: Path, record: RunRecord) -> None:
+    def sync_or_exit(path: Path) -> None:
+        if path == root:
+            os._exit(37)
+        _sync_directory(path)
+
+    with patch("chameleon.smoke_evidence._sync_directory", side_effect=sync_or_exit):
+        SmokeEvidenceStore(root).publish_terminal(record, Budget(record.run_id, monotonic() + 10))
 
 
 class SmokeEvidenceTests(unittest.TestCase):
@@ -328,6 +340,38 @@ class SmokeEvidenceTests(unittest.TestCase):
         event, = bundle.verify()
         self.assertEqual(event.payload.memory_bytes, first.rss_bytes)
         self.assertEqual(bundle.manifest.artifacts[0].sha256, sha256(original).hexdigest())
+
+    def test_recovery_confirms_resource_bundle_after_publisher_exits_before_acknowledgement(self) -> None:
+        self.store.reserve(RUN, **self.args, resource_capture=True)
+        sample = qemu_sample()
+        encoded = encode_qemu_resource_capture(((25, sample),), experiment_id=RUN)
+        self.store.stage_resources(RUN, encoded)
+        pending = self.terminal(
+            outcome=Outcome.INTERRUPTED, evidence=EvidenceStatus.UNAVAILABLE, exit_code=None,
+            pending=True, publication_pending=True,
+        )
+        process = multiprocessing.get_context("spawn").Process(
+            target=_exit_before_syncing_published_bundle, args=(self.root, pending),
+        )
+        process.start()
+        self.addCleanup(process.close)
+        process.join(15)
+        if process.is_alive():
+            process.terminate()
+            process.join(5)
+            self.fail("test publisher process did not exit")
+        self.assertEqual(process.exitcode, 37)
+
+        published = self.root / RUN
+        original = {path.name: path.read_bytes() for path in published.iterdir()}
+        reopened = SmokeEvidenceStore(self.root)
+        with patch("chameleon.smoke_evidence._sync_directory", wraps=_sync_directory) as synced:
+            self.assertIs(reopened.publish_terminal(pending, Budget(RUN, monotonic() + 5)), EvidenceStatus.PARTIAL)
+            synced.assert_any_call(self.root)
+        self.assertEqual({path.name: path.read_bytes() for path in published.iterdir()}, original)
+        bundle = EvidenceBundle.open(self.root, RUN)
+        event, = bundle.verify()
+        self.assertTrue(bundle.inspect(event.raw_ref).endswith(sample.raw_stat))
 
     def test_resource_stage_keeps_previous_capture_when_growth_fails_and_refuses_shrinking(self) -> None:
         self.store.reserve(RUN, **self.args, resource_capture=True)
