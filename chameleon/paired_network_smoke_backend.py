@@ -1,0 +1,287 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run the reviewed connected network fixture under one controller lease."""
+
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+from typing import Literal
+
+from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
+from .controller import Budget, ContainmentReceipt, ContainmentRejected, EvidenceStatus, RunRecord, RunSpec, _require_lab_id
+from .evidence_manifest import canonical_json
+from .fixture_receipts import FixtureId
+from .libvirt_control import CommandRunner, _run_virsh
+from .link_upper_state import SysfsNetworkView
+from .network_smoke_direct_logs import NetworkSmokeDirectProvider
+from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
+from .network_smoke_paired_observation import PausedPairedNetworkSmokeFacts
+from .network_smoke_store import NetworkSmokeEvidenceStore
+from .paired_admission import PairedPausedObservation, _read_only_provider, _require_visible_pair, observe_paused_pair
+from .paired_direct_logs import inspect_paired_direct_provider
+from .paired_domain_control import (
+    PairedAnalysisLab, PairedDomainControl, PairedResumeAuthorization, PairedResumeRequest, PairedSimulatorLab,
+)
+from .paired_network_smoke_evidence import PairedNetworkSmokeProvenance, PairedNetworkSmokeRole
+from .paired_run_journal import PairedBeforeStart, PairedRunJournal
+from .paired_startup import PairedStartupObservation, observe_paired_startup
+from .paired_state import PairedStateEnrollment
+from .simulator_link import LinkRole
+from .worlds import WorldPlan, validate_world
+
+
+def paired_network_smoke_run_spec(world: WorldPlan) -> RunSpec:
+    """Bind the reviewed fixture to an unshaped Ghost Internet world."""
+    if type(world) is not WorldPlan:
+        raise ContainmentRejected("Paired network smoke requires a canonical Ghost Internet world")
+    settings = world.settings()
+    if validate_world(settings) != world or settings["name"] != "ghost-internet":
+        raise ContainmentRejected("Paired network smoke requires a canonical Ghost Internet world")
+    return RunSpec(FixtureId.NETWORK, NETWORK_SMOKE_FIXTURE_SHA256, world.sha256, world.timeout_seconds)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PairedNetworkSmokeLab:
+    """Exact roles, shared provider, and host link view for one paired deployment."""
+
+    lab_id: str
+    analysis: PairedAnalysisLab
+    simulator: PairedSimulatorLab
+    view: SysfsNetworkView
+
+    def __post_init__(self) -> None:
+        _require_lab_id(self.lab_id)
+        if type(self.analysis) is not PairedAnalysisLab or type(self.simulator) is not PairedSimulatorLab:
+            raise ContainmentRejected("Pair enrollment requires the two reviewed domain roles")
+        a, s = self.analysis, self.simulator
+        if (
+            a.topology != s.topology or type(self.view) is not SysfsNetworkView or self.view.namespace != a.topology.namespace
+            or a.log != s.log or a.boot != s.peer_boot or s.boot != a.peer_boot or a.deployment_sha256 != s.deployment_sha256
+        ):
+            raise ContainmentRejected("The paired roles differ in provider, host link or boot enrollment")
+        paired_network_smoke_run_spec(self.world)
+
+    @property
+    def world(self) -> WorldPlan:
+        return self.simulator.simulator_boot.world
+
+    @property
+    def sha256(self) -> str:
+        return sha256(canonical_json({
+            "profile": "paired-network-smoke-v1", "lab_id": self.lab_id, "analysis": self.analysis.sha256,
+            "simulator": self.simulator.sha256, "view": asdict(self.view),
+        })).hexdigest()
+
+    @property
+    def enrollment(self) -> PairedStateEnrollment:
+        return PairedStateEnrollment(
+            analysis_binding=self.analysis.binding, analysis_storage=self.analysis.storage,
+            simulator_binding=self.simulator.binding, simulator_storage=self.simulator.storage, deployment_sha256=self.sha256,
+        )
+
+    @property
+    def provenance(self) -> PairedNetworkSmokeProvenance:
+        a, s = self.analysis, self.simulator
+        return PairedNetworkSmokeProvenance(
+            deployment_sha256=self.sha256, pair_enrollment_sha256=self.enrollment.sha256,
+            analysis=PairedNetworkSmokeRole.from_binding(a.binding, a.boot),
+            simulator=PairedNetworkSmokeRole.from_binding(s.binding, s.boot),
+            analysis_image=a.image, analysis_peer=a.peer_enrollment, simulator_image=s.image,
+            simulator_boot=s.simulator_boot, simulator_peer=s.peer_enrollment,
+        )
+
+
+class PairedNetworkSmokeBackend:
+    """Coordinate the role adapters while the Controller holds their common lease."""
+
+    def __init__(
+        self, lab: PairedNetworkSmokeLab, analysis: PairedDomainControl, simulator: PairedDomainControl,
+        journal: PairedRunJournal, evidence: NetworkSmokeEvidenceStore, *, operator_authorized: bool,
+        runner: CommandRunner = _run_virsh, replay_of: str | None = None,
+    ) -> None:
+        if operator_authorized is not True or analysis.lab != lab.analysis or simulator.lab != lab.simulator:
+            raise ContainmentRejected("Paired execution requires the authorized enrollment and both role adapters")
+        self.lab = lab
+        self._analysis = analysis
+        self._simulator = simulator
+        self._journal = journal
+        self._evidence = evidence
+        self._runner = runner
+        self._replay_of = replay_of
+        self._spec = paired_network_smoke_run_spec(lab.world)
+        self._startup: PairedStartupObservation | None = None
+        self._resumed: PausedPairedNetworkSmokeFacts | None = None
+
+    def validate(self, spec: RunSpec, budget: Budget) -> None:
+        budget.check()
+        if spec != self._spec:
+            raise ContainmentRejected("Requested fixture or world differs from the enrolled paired run")
+
+    def _provider(self, budget: Budget) -> NetworkSmokeDirectProvider:
+        a, s = self.lab.analysis, self.lab.simulator
+        provider = inspect_paired_direct_provider(a.log, a.boot, s.boot, budget, operator_authorized=True)
+        if provider.endpoint.uri != a.log.provider.uri:
+            raise ContainmentRejected("Paired execution requires the enrolled direct provider endpoint")
+        _require_visible_pair(_read_only_provider(provider.endpoint.uri, self._runner), a.topology, budget)
+        return provider
+
+    def _link(self, budget: Budget) -> ConnectedLinkPreCaptureFacts:
+        return inspect_connected_link_before_capture(self.lab.analysis.topology, self.lab.view, budget, operator_authorized=True)
+
+    def verify_idle(self, budget: Budget) -> bool:
+        self._journal.require_settled()
+        provider = self._provider(budget)
+        if self._analysis.verify_idle(budget) is not True or self._simulator.verify_idle(budget) is not True:
+            raise ContainmentRejected("Both enrolled domains must be idle")
+        link = self._link(budget)
+        if self._provider(budget) != provider:
+            raise ContainmentRejected("The paired provider changed during the idle check")
+        self._journal.verify_cleanup_observations(budget.run_id, provider=provider, link=link)
+        return True
+
+    def restore(self, spec: RunSpec, budget: Budget) -> None:
+        self.validate(spec, budget)
+        self._startup = self._resumed = None
+        self._provider(budget)
+        self._analysis.restore(budget)
+        self._simulator.restore(budget)
+
+    def apply_world(self, spec: RunSpec, budget: Budget) -> None:
+        self.validate(spec, budget)
+        self.verify_idle(budget)
+
+    def prepare_collection(self, spec: RunSpec, budget: Budget) -> None:
+        self.validate(spec, budget)
+        binding = self.lab.analysis.binding
+        self._evidence.reserve(
+            budget.run_id, spec=spec, world=self.lab.world, lab_binding_sha256=self.lab.sha256,
+            vm_uuid=binding.domain_uuid, snapshot_name=binding.snapshot_name, baseline_sha256=binding.snapshot_xml_sha256,
+            replay_of=self._replay_of, paired=self.lab.provenance,
+        )
+
+    def _receipt(self, facts: PairedStartupObservation) -> ContainmentReceipt:
+        return ContainmentReceipt(
+            facts.paused.run_id, self.lab.lab_id, self.lab.sha256, self._spec.fixture_sha256, self._spec.world_sha256, True,
+        )
+
+    def _require_local_resume(
+        self, request: PairedResumeRequest, paused: PairedPausedObservation, role: LinkRole, budget: Budget,
+    ) -> None:
+        if role is LinkRole.ANALYSIS:
+            local, serial, diag = paused.analysis, paused.logs.analysis_serial, paused.logs.analysis_diagnostics
+            deployment = self.lab.analysis.deployment_sha256
+        else:
+            local, serial, diag = paused.simulator, paused.logs.simulator_serial, paused.logs.simulator_diagnostics
+            deployment = self.lab.simulator.deployment_sha256
+        if type(request) is not PairedResumeRequest or (
+            request.run_id, request.role, request.deployment_sha256, request.paused, request.serial, request.diagnostics,
+        ) != (budget.run_id, role, deployment, local, serial, diag):
+            raise ContainmentRejected("Role resume facts differ from the admitted paired generation")
+
+    def prepare_start(self, spec: RunSpec, budget: Budget) -> ContainmentReceipt:
+        self.validate(spec, budget)
+        self._startup = None
+        provider = self._provider(budget)
+        before = self._link(budget)
+        if self._analysis.verify_idle(budget) is not True or self._simulator.verify_idle(budget) is not True:
+            raise ContainmentRejected("Pre-start observations require both restored domains to remain idle")
+        if self._provider(budget) != provider:
+            raise ContainmentRejected("The provider changed during paired pre-start observation")
+        a, s = self.lab.analysis, self.lab.simulator
+        self._journal.record_before_start(PairedBeforeStart.from_observations(
+            budget.run_id, deployment_sha256=self.lab.sha256, provider=provider, link=before,
+            boot=s.simulator_boot, peer=s.peer_enrollment,
+        ))
+        analysis = self._analysis.prepare_start(budget, provider=provider)
+        simulator = self._simulator.prepare_start(budget, provider=provider)
+        paired: PairedPausedObservation | None = None
+
+        def authorize_simulator(request: PairedResumeRequest, current: Budget) -> PairedResumeAuthorization:
+            nonlocal paired
+            observed = observe_paused_pair(
+                a.log, provider, self.lab.view, analysis.enrollment, simulator.enrollment, before, current,
+                operator_authorized=True, runner=self._runner,
+            )
+            if (observed.analysis, observed.simulator) != (analysis, simulator):
+                raise ContainmentRejected("A paired process changed after its role-specific paused start")
+            self._require_local_resume(request, observed, LinkRole.SIMULATOR, current)
+            paired = observed
+            return PairedResumeAuthorization(request)
+
+        self._simulator.resume(budget, simulator, authorize=authorize_simulator)
+        if paired is None:
+            raise ContainmentRejected("The simulator resume lacks its two-domain paused observation")
+        started = observe_paired_startup(a.log, paired, self.lab.view, budget, operator_authorized=True, runner=self._runner)
+        recorded = self._journal.record_simulator_readiness(
+            budget.run_id, analysis_paused=paired.analysis, simulator_startup=started.simulator,
+        )
+        self._evidence.stage_simulator_readiness(budget.run_id, recorded.prefix)
+        self._startup = started
+        return self._receipt(started)
+
+    def observe(self, spec: RunSpec, receipt: ContainmentReceipt, budget: Budget) -> int:
+        self.validate(spec, budget)
+        first, self._startup = self._startup, None
+        if first is None or first.paused.run_id != budget.run_id or receipt != self._receipt(first):
+            raise ContainmentRejected("Analysis resume requires the same run's durable simulator readiness")
+        a, s = self.lab.analysis, self.lab.simulator
+
+        def authorize_analysis(request: PairedResumeRequest, current: Budget) -> PairedResumeAuthorization:
+            recorded = self._journal.simulator_readiness(budget.run_id, boot=s.simulator_boot, peer=s.peer_enrollment)
+            if recorded is None or recorded.prefix != first.simulator.prefix.data:
+                raise ContainmentRejected("The first retained simulator readiness does not match the admitted pair")
+            self._require_local_resume(request, first.paused, LinkRole.ANALYSIS, current)
+            observe_paired_startup(
+                a.log, first.paused, self.lab.view, current, operator_authorized=True, runner=self._runner, first=first,
+            )
+            return PairedResumeAuthorization(request)
+
+        analysis = first.paused.analysis
+        self._resumed = analysis
+        self._analysis.resume(budget, analysis, authorize=authorize_analysis)
+        graceful = self._analysis.wait_for_shutdown(budget, analysis)
+        capture = self._analysis.capture_admitted(budget, analysis)
+        observed = self._evidence.stage_capture(budget.run_id, capture, interrupted=not graceful)
+        if not graceful or observed.exit_code is None:
+            raise RuntimeError("Paired network smoke exit could not be confirmed after shutdown")
+        return observed.exit_code
+
+    def stop(self, spec: RunSpec, budget: Budget) -> None:
+        self.validate(spec, budget)
+        self._startup = None
+        self._journal.require_settled()
+        self._provider(budget)
+        self._analysis.stop(budget)
+        self._simulator.stop(budget)
+
+    def _stage_readiness(self, budget: Budget) -> None:
+        budget.check()
+        simulator = self.lab.simulator
+        ready = self._journal.simulator_readiness(budget.run_id, boot=simulator.simulator_boot, peer=simulator.peer_enrollment)
+        if ready is not None:
+            self._evidence.stage_simulator_readiness(budget.run_id, ready.prefix)
+        budget.check()
+
+    def finalize(self, spec: RunSpec, budget: Budget, *, interrupted: bool) -> EvidenceStatus:
+        self.validate(spec, budget)
+        self._stage_readiness(budget)
+        if self._evidence.has_capture(budget.run_id):
+            return self._evidence.observation(budget.run_id, interrupted=interrupted).evidence_status
+        analysis = self._resumed
+        if analysis is None or not self._analysis.has_admitted_resume(budget.run_id, analysis):
+            return EvidenceStatus.UNAVAILABLE
+        capture = self._analysis.capture_admitted(budget, analysis)
+        return self._evidence.stage_capture(budget.run_id, capture, interrupted=True).evidence_status
+
+    def reset(self, spec: RunSpec, budget: Budget) -> None:
+        self.validate(spec, budget)
+        self._journal.require_settled()
+        self._provider(budget)
+        self._analysis.reset(budget)
+        self._simulator.reset(budget)
+        self._resumed = None
+
+    def publish_terminal(self, record: RunRecord, budget: Budget) -> Literal[EvidenceStatus.PARTIAL] | None:
+        """Keep publication pending until durable readiness reaches the evidence store."""
+        if record.run_id != budget.run_id:
+            raise ContainmentRejected("Paired publication requires the terminal record's same-run journal")
+        self._stage_readiness(budget)
+        return self._evidence.publish_terminal(record, budget)

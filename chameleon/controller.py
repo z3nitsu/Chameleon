@@ -19,6 +19,11 @@ from uuid import uuid4
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
+def _require_lab_id(lab_id: str) -> None:
+    if not isinstance(lab_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", lab_id):
+        raise ValueError("lab ID must be a bounded provisioned identifier")
+
+
 class LabBusy(RuntimeError):
     """Another controller is operating on the same lab journal."""
 
@@ -244,8 +249,7 @@ class Controller:
         cleanup_timeout_seconds: float = 30,
         publisher: TerminalEvidencePublisher | None = None,
     ) -> None:
-        if not isinstance(lab_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", lab_id):
-            raise ValueError("lab ID must be a bounded provisioned identifier")
+        _require_lab_id(lab_id)
         if not isinstance(lab_binding_sha256, str) or not _SHA256.fullmatch(lab_binding_sha256):
             raise ValueError("lab binding must have a lowercase SHA-256 digest")
         for duration in (operation_timeout_seconds, cleanup_timeout_seconds):

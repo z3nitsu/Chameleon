@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Operator-started paired network smoke runs, recovery and local replay."""
+
+import os
+import stat
+from functools import partial
+from pathlib import Path
+from threading import Event
+
+from .config import ConfigurationError
+from .console_capture import LogIdentity
+from .controller import Controller, RunRecord
+from .evidence import EvidenceBundle
+from .network_smoke_evidence import NETWORK_SMOKE_COLLECTORS, NETWORK_SMOKE_REQUIRED_COVERAGE
+from .network_smoke_store import NetworkSmokeEvidenceStore
+from .paired_domain_control import PairedDomainControl
+from .paired_network_smoke_backend import PairedNetworkSmokeBackend, PairedNetworkSmokeLab, paired_network_smoke_run_spec
+from .paired_network_smoke_evidence import (
+    PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR, read_paired_network_smoke_provenance,
+    verify_paired_network_smoke_readiness,
+)
+from .paired_run_journal import PairedRunJournal
+from .paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _ROLE_FILES, _SIMULATOR_DB, register_paired_state
+from .replay import ReplayError, ReplayLab, prepare_bundle_replay
+from .smoke_cli import (
+    _CONTROLLER_DB, _MUTATION_DB, _STATE_FILES, _entry_if_present, _private_database, _private_path, _require_linux,
+    _state_bootstrap_lock,
+)
+from .smoke_journal import SmokeJournal
+
+
+_PAIR_JOURNALS = frozenset((_CONTROLLER_DB, _ANALYSIS_DB, _SIMULATOR_DB, _PAIRED_RUN_DB))
+_PAIR_COLLECTORS = tuple(sorted((source.id, source.version) for source in (
+    *NETWORK_SMOKE_COLLECTORS, PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR,
+)))
+
+
+class PairedNetworkSmokeSession:
+    """Bind an operator-authorized pair to one private lifecycle journal and lease."""
+
+    def __init__(self, lab: PairedNetworkSmokeLab, state_root: Path, *, operator_authorized: bool) -> None:
+        if operator_authorized is not True or type(lab) is not PairedNetworkSmokeLab:
+            raise ConfigurationError("Paired network smoke requires an explicitly authorized lab")
+        _require_linux()
+        self._lab = lab
+        self._state = _private_path(state_root, "paired network smoke state")
+        policy = lab.analysis.log
+        mounts = (policy.provider.logs.serial, policy.simulator_serial, policy.provider.logs.diagnostics)
+        if any(self._state.is_relative_to(mount.directory) for mount in mounts):
+            raise ConfigurationError("Paired state and evidence must be outside the capped log mounts")
+        self._log_devices = frozenset(mount.directory_identity.device for mount in mounts)
+
+    def _controller(self, *, allow_new: bool, replay_of: str | None = None) -> Controller:
+        state, lab = self._state, self._lab
+        account = os.geteuid()
+        info = state.lstat()
+        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != account:
+            raise ConfigurationError("Paired state requires an existing operator-owned 0700 directory")
+        identity = LogIdentity(info.st_dev, info.st_ino)
+        if identity.device in self._log_devices:
+            raise ConfigurationError("Paired state and evidence must be outside the capped log filesystems")
+        register_paired_state(lab.enrollment, state, identity, existing_only=not allow_new)
+        with _state_bootstrap_lock(state, identity) as fd:
+            present = set()
+            for name in (*_STATE_FILES, *_ROLE_FILES):
+                entry = _entry_if_present(name, fd)
+                if entry is not None:
+                    if name.startswith(_MUTATION_DB) or not _private_database(entry, identity.device, account):
+                        raise ConfigurationError("The paired state contains an unsafe or single-domain journal or sidecar")
+                    present.add(name)
+            evidence_info = _entry_if_present("evidence", fd)
+            if present or evidence_info is not None or not allow_new:
+                if not _PAIR_JOURNALS <= present or evidence_info is None:
+                    raise ConfigurationError("Existing paired state requires the complete original journal and evidence set")
+                if (
+                    not stat.S_ISDIR(evidence_info.st_mode) or stat.S_IMODE(evidence_info.st_mode) != 0o700
+                    or evidence_info.st_uid != account or evidence_info.st_dev != identity.device
+                ):
+                    raise ConfigurationError("Paired evidence requires an operator-owned local 0700 directory")
+            else:
+                os.mkdir("evidence", mode=0o700, dir_fd=fd)
+
+            analysis_journal = SmokeJournal(state / _ANALYSIS_DB, deployment_sha256=lab.analysis.sha256)
+            simulator_journal = SmokeJournal(state / _SIMULATOR_DB, deployment_sha256=lab.simulator.sha256)
+            journal = PairedRunJournal(state / _PAIRED_RUN_DB, deployment_sha256=lab.sha256,
+                                       analysis=analysis_journal, simulator=simulator_journal)
+            guard = partial(journal.require_mutation, boot=lab.simulator.simulator_boot, peer=lab.simulator.peer_enrollment)
+            analysis = PairedDomainControl(lab.analysis, analysis_journal, operator_authorized=True, require_mutation=guard)
+            simulator = PairedDomainControl(lab.simulator, simulator_journal, operator_authorized=True, require_mutation=guard)
+            evidence = NetworkSmokeEvidenceStore(state / "evidence")
+            backend = PairedNetworkSmokeBackend(lab, analysis, simulator, journal, evidence,
+                                                operator_authorized=True, replay_of=replay_of)
+            controller = Controller(state / _CONTROLLER_DB, lab.lab_id, backend,
+                                    lab_binding_sha256=lab.sha256, publisher=backend)
+            os.fsync(fd)
+        return controller
+
+    def run(self, *, cancellation: Event | None = None) -> RunRecord:
+        """Start the reviewed paired fixture under the controller lease."""
+        spec = paired_network_smoke_run_spec(self._lab.world)
+        return self._controller(allow_new=True).run(spec, cancellation=cancellation)
+
+    def recover(self) -> RunRecord | None:
+        """Reconcile a pending paired run without resuming either guest."""
+        spec = paired_network_smoke_run_spec(self._lab.world)
+        return self._controller(allow_new=False).recover(expected_spec=spec)
+
+    def replay(self, source_experiment_id: str, *, cancellation: Event | None = None) -> RunRecord:
+        """Verify the sealed pair, world and collector policy before replay."""
+        controller = self._controller(allow_new=False, replay_of=source_experiment_id)
+        bundle = EvidenceBundle.open(self._state / "evidence", source_experiment_id)
+        plan = prepare_bundle_replay(bundle)
+        binding = self._lab.analysis.binding
+        expected_lab = ReplayLab(self._lab.sha256, binding.domain_uuid, binding.snapshot_name, binding.snapshot_xml_sha256)
+        spec = paired_network_smoke_run_spec(self._lab.world)
+        if plan.lab != expected_lab or plan.run_spec() != spec or (
+            plan.collectors != _PAIR_COLLECTORS or plan.required_coverage != NETWORK_SMOKE_REQUIRED_COVERAGE
+        ):
+            raise ReplayError("The source differs from the enrolled paired deployment, world or collector policy")
+        provenance = read_paired_network_smoke_provenance(bundle)
+        if provenance != self._lab.provenance:
+            raise ReplayError("The source paired provenance differs from the reviewed deployment")
+        verify_paired_network_smoke_readiness(bundle, provenance)
+        return controller.run(spec, cancellation=cancellation)

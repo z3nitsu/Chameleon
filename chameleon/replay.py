@@ -60,7 +60,11 @@ class ReplayPlan:
 
 def prepare_replay(root: Path, source_experiment_id: str) -> ReplayPlan:
     """Check the source bundle and freeze its fixture, world, and lab requirements."""
-    bundle = EvidenceBundle.open(root, source_experiment_id)
+    return prepare_bundle_replay(EvidenceBundle.open(root, source_experiment_id))
+
+
+def prepare_bundle_replay(bundle: EvidenceBundle) -> ReplayPlan:
+    """Freeze replay inputs from the bundle used for profile-specific checks."""
     manifest = bundle.manifest
     if manifest.outcome is not Outcome.COMPLETED:
         raise ReplayError("Replay requires a completed source experiment")

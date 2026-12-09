@@ -1,0 +1,349 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Paired session with scripted provider effects and durable local state."""
+
+from contextlib import nullcontext
+from dataclasses import replace
+from functools import partial
+from pathlib import Path
+import stat
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from uuid import UUID
+
+from chameleon import controller, paired_network_smoke_backend as backend, paired_network_smoke_session as session
+from chameleon.console_capture import ActiveConsolePrefix, CaptureEnd, ConsoleCaptureResult
+from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome
+from chameleon.evidence import EvidenceBundle
+from chameleon.evidence_manifest import CoverageStatus
+from chameleon.events import EventType, RawReference
+from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
+from chameleon.paired_admission import PairedPausedObservation
+from chameleon.paired_direct_logs import PairedDirectLogFacts
+from chameleon.paired_domain_control import PairedAnalysisLab, PairedResumeAuthorization, PairedResumeRequest, PairedSimulatorLab
+from chameleon.paired_network_smoke_evidence import PAIRED_STARTUP_ARTIFACT, read_paired_network_smoke_provenance
+from chameleon.paired_startup import PairedStartupObservation
+from chameleon.simulator_link import LinkRole
+from chameleon.simulator_paired_console import find_paired_simulator_readiness
+from chameleon.simulator_paired_observation import PairedSimulatorStartupPoll
+from chameleon.smoke_journal import Mutation, ProcessGeneration
+from test_libvirt_control import POLICY as DISK_POLICY
+from test_network_smoke_evidence import transcript
+import test_paired_admission as fixture
+from test_simulator_paired_console import link_frame, ready_frame
+
+
+ANALYSIS = LinkRole.ANALYSIS
+SIMULATOR = LinkRole.SIMULATOR
+
+
+class _ScriptedRole:
+    def __init__(self, scenario, lab, journal, require_mutation):
+        self.scenario, self.lab, self.journal = scenario, lab, journal
+        self.require_mutation = require_mutation
+        self.admitted = None
+
+    @property
+    def role(self):
+        return self.lab.role
+
+    @property
+    def state(self):
+        return self.scenario.states[self.role]
+
+    def _mutate(self, budget, operation, state):
+        budget.check()
+        self.require_mutation(self.role, budget.run_id, operation)
+        intent = self.journal.begin(budget.run_id, operation)
+        step = (self.role, operation)
+        self.scenario.mutations.append(step)
+        self.scenario.states[self.role] = state
+        if step == self.scenario.lost:
+            raise TimeoutError("scripted loss of the provider acknowledgement")
+        self.journal.acknowledge(intent)
+
+    def verify_idle(self, budget):
+        budget.check()
+        return self.state == "blank"
+
+    def restore(self, budget):
+        self.scenario.assertEqual(self.state, "blank")
+        self.journal.bind_host_boot(budget.run_id, self.lab.topology.namespace.boot_id)
+        self._mutate(budget, Mutation.RESTORE, "blank")
+
+    def prepare_start(self, budget, *, provider):
+        scenario = self.scenario
+        scenario.assertEqual((self.state, provider), ("blank", scenario.fixture.provider))
+        paused = scenario.paused[self.role]
+        enrolled = paused.enrollment
+        definition = Mutation.DEFINE_NETWORK_SMOKE if self.role is ANALYSIS else Mutation.DEFINE_SIMULATOR_PROBE
+        self.journal.enroll(budget.run_id, output=enrolled.output_identity, directory=paused.directory_identity)
+        self._mutate(budget, definition, "defined")
+        self.journal.pin_definition(budget.run_id, enrolled.inactive_sha256)
+        self._mutate(budget, Mutation.START_PAUSED, "paused")
+        self.journal.pin_process(budget.run_id, ProcessGeneration(paused.active.active_id, paused.qemu.pid, paused.qemu.start_ticks))
+        return paused
+
+    def resume(self, budget, paused, *, authorize):
+        scenario = self.scenario
+        scenario.assertEqual((self.state, paused), ("paused", scenario.paused[self.role]))
+        serial, diagnostics = scenario.writers[self.role]
+        request = PairedResumeRequest(budget.run_id, self.role, self.lab.deployment_sha256, paused, serial, diagnostics)
+        scenario.assertEqual(authorize(request, budget), PairedResumeAuthorization(request))
+        if self.role is ANALYSIS and scenario.cancel_analysis_before_intent:
+            budget.cancellation.set()
+        self._mutate(budget, Mutation.RESUME, "running")
+        self.admitted = paused
+        if self.role is ANALYSIS and scenario.cancel_analysis_after_ack:
+            budget.cancellation.set()
+        budget.check()
+
+    def wait_for_shutdown(self, budget, paused):
+        budget.check()
+        self.scenario.assertEqual((self.role, self.state, self.admitted), (ANALYSIS, "running", paused))
+        self.scenario.states[self.role] = "off"
+        return True
+
+    def has_admitted_resume(self, run_id, paused):
+        self.scenario.capture_checks.append((self.role, run_id))
+        return self.admitted == paused and self.journal.acknowledged(run_id, Mutation.RESUME)
+
+    def capture_admitted(self, budget, paused):
+        budget.check()
+        self.scenario.assertEqual((self.role, self.state, self.admitted), (ANALYSIS, "off", paused))
+        self.scenario.captures.append(budget.run_id)
+        raw, _, _ = transcript(0)
+        return ConsoleCaptureResult(raw, CaptureEnd.EOF, len(raw), paused.enrollment.output_identity)
+
+    def stop(self, budget):
+        self.journal.require_settled()
+        if self.state in ("paused", "running"):
+            self._mutate(budget, Mutation.STOP, "off")
+
+    def reset(self, budget):
+        self.journal.require_settled()
+        self.scenario.assertIn(self.state, ("off", "blank", "defined"))
+        if self.state != "blank":
+            self._mutate(budget, Mutation.DEFINE_BLANK, "blank")
+        if not self.journal.acknowledged(budget.run_id, Mutation.RESET):
+            self._mutate(budget, Mutation.RESET, "blank")
+
+
+class PairedNetworkSmokeBackendTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = fixture.PairedAdmissionTests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        pair = self.fixture
+        self.paused = {ANALYSIS: pair.a_paused, SIMULATOR: pair.s_paused}
+        self.writers = {ANALYSIS: (pair.a_console, pair.diag(pair.a_paused.qemu, pair.a_console.executable,
+                        directory=pair.provider.endpoint.diagnostics_storage.directory_identity, mount_id=33)),
+                        SIMULATOR: (pair.s_console, pair.diag(pair.s_paused.qemu, pair.s_console.executable,
+                        directory=pair.provider.endpoint.diagnostics_storage.directory_identity, mount_id=33))}
+        self.logs = PairedDirectLogFacts(pair.provider, self.writers[ANALYSIS][0], self.writers[SIMULATOR][0],
+                                         self.writers[ANALYSIS][1], self.writers[SIMULATOR][1])
+        self.run_id = pair.analysis.run_id
+        a, s = pair.analysis, pair.simulator
+        settings = dict(topology=a.topology, log=pair.policy, deployment_sha256="e" * 64)
+        analysis = PairedAnalysisLab(
+            **settings, lab_id="analysis", binding=a.binding, storage=self.disk(a.binding, 14), baseline_xml=a.baseline_xml,
+            boot=a.boot_policy, qemu=a.qemu_policy, peer_boot=s.boot_policy, image=a.image, peer_enrollment=a.peer_enrollment,
+        )
+        simulator = PairedSimulatorLab(
+            **settings, lab_id="simulator", binding=s.binding, storage=self.disk(s.binding, 15), baseline_xml=s.baseline_xml,
+            boot=s.boot_policy, qemu=s.qemu_policy, peer_boot=a.boot_policy, image=s.image, peer_enrollment=s.peer_enrollment,
+            simulator_boot=s.simulator_boot,
+        )
+        self.lab = backend.PairedNetworkSmokeLab(lab_id="paired-smoke", analysis=analysis, simulator=simulator, view=fixture._VIEW)
+        self.states = {ANALYSIS: "blank", SIMULATOR: "blank"}
+        self.roles, self.mutations, self.captures, self.capture_checks, self.startup_checks = {}, [], [], [], []
+        self.lost = None
+        self.cancel_analysis_before_intent = False
+        self.cancel_analysis_after_ack = False
+        boot, peer = s.simulator_boot, s.peer_enrollment
+        self.prefix = b"isolated fixture boot\n" + link_frame(boot=boot, peer=peer) + ready_frame(boot=boot)
+        self.ready = find_paired_simulator_readiness(self.prefix, boot=boot, peer=peer)
+        self.assertIsNotNone(self.ready)
+        # A short base also keeps the nested evidence publication paths within
+        # the legacy Windows path limit in the portable suite.
+        windows_base = Path(__file__).resolve().parents[1] if sys.platform == "win32" else None
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix=".paired-test-", dir=windows_base))).resolve()
+        self.evidence = self.root / "evidence"
+        # Exercise real Windows- or Linux-local SQLite and evidence. Only the
+        # Linux-specific path anchors and provider boundary are scripted here.
+        self.enterContext(patch.object(controller, "uuid4", return_value=UUID(self.run_id)))
+        self.enterContext(patch.object(session, "_require_linux"))
+        self.enterContext(patch.object(session, "_private_path", side_effect=lambda path, _: path))
+        self.registration = self.enterContext(patch.object(session, "register_paired_state"))
+        self.enterContext(patch.object(session, "_state_bootstrap_lock", return_value=nullcontext(31)))
+        self.enterContext(patch.object(session, "_entry_if_present", side_effect=self.state_entry))
+        self.enterContext(patch.object(session, "os", SimpleNamespace(
+            geteuid=lambda: 1000, mkdir=self.mkdir_evidence, fsync=lambda fd: self.assertEqual(fd, 31),
+        )))
+        original_lstat = type(self.root).lstat
+        self.enterContext(patch.object(type(self.root), "lstat", new=lambda path, *args, **kw: (
+            self.private_stat(original_lstat(path, *args, **kw)) if path == self.root else original_lstat(path, *args, **kw)
+        )))
+        self.enterContext(patch.object(session, "PairedDomainControl", side_effect=self.role_control))
+        self.enterContext(patch.object(session, "PairedNetworkSmokeBackend", new=partial(
+            backend.PairedNetworkSmokeBackend, runner=self.read_provider,
+        )))
+        self.enterContext(patch.object(backend, "inspect_paired_direct_provider", return_value=pair.provider))
+        self.enterContext(patch.object(backend, "inspect_connected_link_before_capture", return_value=pair.before))
+        self.enterContext(patch.object(backend, "observe_paused_pair", side_effect=self.observe_pair))
+        self.enterContext(patch.object(backend, "observe_paired_startup", side_effect=self.observe_startup))
+
+    @staticmethod
+    def disk(binding, inode):
+        return replace(DISK_POLICY, lab_binding_sha256=binding.sha256, filesystem_device=14, inode=inode)
+
+    @staticmethod
+    def private_stat(info):
+        permissions = 0o700 if stat.S_ISDIR(info.st_mode) else 0o600
+        return SimpleNamespace(st_mode=stat.S_IFMT(info.st_mode) | permissions, st_dev=info.st_dev, st_ino=info.st_ino,
+                               st_uid=1000, st_nlink=info.st_nlink)
+
+    def state_entry(self, name, fd):
+        self.assertEqual(fd, 31)
+        try:
+            return self.private_stat((self.root / name).lstat())
+        except FileNotFoundError:
+            return None
+
+    def mkdir_evidence(self, name, *, mode, dir_fd):
+        self.assertEqual((name, mode, dir_fd), ("evidence", 0o700, 31))
+        (self.root / name).mkdir(mode=mode)
+
+    def role_control(self, lab, journal, *, operator_authorized, require_mutation):
+        self.assertIs(operator_authorized, True)
+        role = _ScriptedRole(self, lab, journal, require_mutation)
+        self.roles[lab.role] = role
+        return role
+
+    def read_provider(self, argv, _limit, budget):
+        self.assertEqual(argv, ("/usr/bin/virsh", "--connect", self.lab.analysis.log.provider.uri, "--readonly",
+                                "--no-pkttyagent", "--quiet", "list", "--all", "--uuid"))
+        self.assertEqual(budget.run_id, self.run_id)
+        return self.fixture.inventory
+
+    def observe_pair(self, policy, provider, view, analysis, simulator, before, budget, **_options):
+        self.assertEqual((policy, provider, view, analysis, simulator, before, budget.run_id), (
+            self.fixture.policy, self.fixture.provider, self.lab.view, self.fixture.analysis, self.fixture.simulator,
+            self.fixture.before, self.run_id,
+        ))
+        self.assertEqual(self.states, {ANALYSIS: "paused", SIMULATOR: "paused"})
+        return PairedPausedObservation(self.run_id, self.fixture.a_paused, self.fixture.s_paused, self.logs, before, self.fixture.after)
+
+    def observe_startup(self, _policy, paused, _view, budget, *, first=None, **_options):
+        self.assertEqual((self.states, budget.run_id), ({ANALYSIS: "paused", SIMULATOR: "running"}, self.run_id))
+        self.assertTrue(self.roles[SIMULATOR].journal.acknowledged(self.run_id, Mutation.RESUME))
+        self.assertFalse(self.roles[ANALYSIS].journal.acknowledged(self.run_id, Mutation.RESUME))
+        prefix = ActiveConsolePrefix(paused.simulator.enrollment.output_identity, len(self.prefix), self.prefix)
+        poll = PairedSimulatorStartupPoll(paused.simulator, prefix, self.ready)
+        observed = PairedStartupObservation(paused, poll, *self.writers[SIMULATOR], fixture.host_facts(190, 210))
+        if first is not None:
+            self.assertEqual(first, observed)
+        self.startup_checks.append(first is not None)
+        return observed
+
+    def session(self):
+        return session.PairedNetworkSmokeSession(self.lab, self.root, operator_authorized=True)
+
+    def bundle(self):
+        bundle = EvidenceBundle.open(self.evidence, self.run_id)
+        self.assertEqual(read_paired_network_smoke_provenance(bundle), self.lab.provenance)
+        artifact = next(item for item in bundle.manifest.artifacts if item.artifact_id == PAIRED_STARTUP_ARTIFACT)
+        self.assertEqual(bundle.inspect(RawReference(artifact.artifact_id, 0, artifact.size_bytes)), self.prefix)
+        return bundle
+
+    def test_success_resumes_simulator_then_analysis_and_resets_both_roles(self):
+        result = self.session().run()
+        self.assertEqual((result.outcome, result.cleanup, result.evidence, result.exit_code, result.pending),
+                         (Outcome.COMPLETED, CleanupStatus.VERIFIED, EvidenceStatus.COMPLETE, 0, False))
+        self.assertEqual(self.mutations, [
+            (ANALYSIS, Mutation.RESTORE), (SIMULATOR, Mutation.RESTORE),
+            (ANALYSIS, Mutation.DEFINE_NETWORK_SMOKE), (ANALYSIS, Mutation.START_PAUSED),
+            (SIMULATOR, Mutation.DEFINE_SIMULATOR_PROBE), (SIMULATOR, Mutation.START_PAUSED),
+            (SIMULATOR, Mutation.RESUME), (ANALYSIS, Mutation.RESUME), (SIMULATOR, Mutation.STOP),
+            (ANALYSIS, Mutation.DEFINE_BLANK), (ANALYSIS, Mutation.RESET),
+            (SIMULATOR, Mutation.DEFINE_BLANK), (SIMULATOR, Mutation.RESET),
+        ])
+        self.assertEqual(self.startup_checks, [False, True])
+        self.assertEqual(self.captures, [self.run_id])
+        self.assertEqual([event.event_type for event in self.bundle().verify()],
+                         [EventType.PROCESS_START, EventType.PROCESS_EXIT, EventType.FIXTURE_EXIT])
+
+    def test_replay_checks_the_same_sealed_bundle_before_dispatch(self):
+        original = self.session().run()
+        cancel = Event()
+        with (
+            patch.object(EvidenceBundle, "open", wraps=EvidenceBundle.open) as opened,
+            patch.object(session, "verify_paired_network_smoke_readiness", wraps=session.verify_paired_network_smoke_readiness) as verify,
+            patch.object(controller.Controller, "run", autospec=True, return_value=original) as dispatch,
+        ):
+            self.assertIs(self.session().replay(self.run_id, cancellation=cancel), original)
+        opened.assert_called_once_with(self.evidence, self.run_id)
+        verify.assert_called_once()
+        verified_bundle, provenance = verify.call_args.args
+        self.assertEqual(verified_bundle.manifest.run.experiment_id, self.run_id)
+        self.assertEqual(provenance, self.lab.provenance)
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.args[1:], (original.spec,))
+        self.assertEqual(dispatch.call_args.kwargs, {"cancellation": cancel})
+        self.assertTrue(self.registration.call_args.kwargs["existing_only"])
+
+    def test_lost_simulator_start_acknowledgement_quarantines_both_before_resume(self):
+        self.lost = (SIMULATOR, Mutation.START_PAUSED)
+        result = self.session().run()
+        self.assertEqual((result.outcome, result.cleanup, result.evidence, result.pending),
+                         (Outcome.TIMED_OUT, CleanupStatus.FAILED, EvidenceStatus.UNAVAILABLE, True))
+        self.assertIs(self.roles[SIMULATOR].journal.pending().operation, Mutation.START_PAUSED)
+        self.assertFalse(any(operation in (Mutation.RESUME, Mutation.STOP, Mutation.RESET) for _, operation in self.mutations))
+        self.assertEqual(self.startup_checks, [])
+        mutations = list(self.mutations)
+        recovered = self.session().recover()
+        self.assertTrue(recovered.pending)
+        self.assertEqual(self.mutations, mutations)
+        self.assertFalse((self.evidence / self.run_id).exists())
+
+    def test_cancellation_after_acknowledged_analysis_resume_captures_partial_under_cleanup(self):
+        self.cancel_analysis_after_ack = True
+        record = self.session().run(cancellation=Event())
+        self.assertEqual((record.outcome, record.cleanup, record.evidence, record.exit_code, record.pending),
+                         (Outcome.CANCELLED, CleanupStatus.VERIFIED, EvidenceStatus.PARTIAL, None, False))
+        self.assertEqual(self.capture_checks, [(ANALYSIS, self.run_id)])
+        self.assertEqual(self.captures, [self.run_id])
+        self.assertIn((ANALYSIS, Mutation.STOP), self.mutations)
+        self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        bundle = self.bundle()
+        self.assertIsNone(bundle.manifest.exit_code)
+        self.assertEqual({scope.status for scope in bundle.manifest.coverage}, {CoverageStatus.PARTIAL})
+        self.assertEqual([event.event_type for event in bundle.verify()],
+                         [EventType.PROCESS_START, EventType.PROCESS_EXIT, EventType.FIXTURE_EXIT])
+
+    def test_cancellation_before_analysis_resume_intent_skips_unattributed_capture(self):
+        self.cancel_analysis_before_intent = True
+        record = self.session().run(cancellation=Event())
+        self.assertEqual((record.outcome, record.cleanup, record.evidence, record.exit_code, record.pending),
+                         (Outcome.CANCELLED, CleanupStatus.VERIFIED, EvidenceStatus.UNAVAILABLE, None, False))
+        self.assertNotIn((ANALYSIS, Mutation.RESUME), self.mutations)
+        self.assertEqual(self.capture_checks, [(ANALYSIS, self.run_id)])
+        self.assertEqual(self.captures, [])
+        self.assertEqual(self.bundle().verify(), ())
+
+    def test_recovery_retries_readiness_staging_without_mutating_either_role(self):
+        with patch.object(NetworkSmokeEvidenceStore, "stage_simulator_readiness", side_effect=OSError("scripted spool failure")):
+            record = self.session().run()
+        self.assertEqual((record.outcome, record.cleanup, record.evidence, record.publication_pending),
+                         (Outcome.FAILED, CleanupStatus.VERIFIED, EvidenceStatus.UNAVAILABLE, True))
+        self.assertNotIn((ANALYSIS, Mutation.RESUME), self.mutations)
+        self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        prior = list(self.mutations)
+        recovered = self.session().recover()
+        self.assertEqual((recovered.run_id, recovered.cleanup, recovered.evidence, recovered.pending, recovered.publication_pending),
+                         (self.run_id, CleanupStatus.VERIFIED, EvidenceStatus.UNAVAILABLE, False, False))
+        self.assertEqual(self.mutations, prior)
+        self.assertEqual(self.bundle().verify(), ())

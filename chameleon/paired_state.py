@@ -23,11 +23,17 @@ from . import boot_artifacts
 from .config import ConfigurationError
 from .console_capture import LogIdentity
 from .smoke_cli import (
-    _PAIR_REGISTRY, _STATE_FILES, _domain_registry_name, _entry_if_present, _private_path,
+    _PAIR_REGISTRY, _SQLITE_SUFFIXES, _STATE_FILES, _domain_registry_name, _entry_if_present, _private_path,
     _register_state_registry, _state_bootstrap_lock,
 )
 from .storage import StoragePolicy
 from .virtualization import LabBinding, _DIGEST
+
+
+_ANALYSIS_DB = "paired-analysis-mutations.sqlite3"
+_SIMULATOR_DB = "paired-simulator-mutations.sqlite3"
+_PAIRED_RUN_DB = "paired-runs.sqlite3"
+_ROLE_FILES = tuple(name + suffix for name in (_ANALYSIS_DB, _SIMULATOR_DB, _PAIRED_RUN_DB) for suffix in _SQLITE_SUFFIXES)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -92,14 +98,19 @@ def _require_disk_pin(binding: LabBinding, storage: StoragePolicy, *, require_in
 
 def register_paired_state(
     enrollment: PairedStateEnrollment, state_root: Path, state_identity: LogIdentity,
+    *, existing_only: bool = False,
 ) -> PairedStateRegistration:
     """Claim or verify both domains before creating controller or evidence state.
 
     Start with an existing operator-owned 0700 directory. An interrupted caller
     may retry with the same immutable enrollment and directory. After completion,
-    both historical registries must already exist on each invocation.
+    both historical registries must already exist on each invocation. Recovery
+    and replay set existing_only to require an already completed pair.
     """
-    if type(enrollment) is not PairedStateEnrollment or not isinstance(state_root, Path) or type(state_identity) is not LogIdentity:
+    if (
+        type(enrollment) is not PairedStateEnrollment or not isinstance(state_root, Path)
+        or type(state_identity) is not LogIdentity or type(existing_only) is not bool
+    ):
         raise ConfigurationError("Paired registration requires typed deployment and state root enrollment")
     state = _private_path(state_root, "paired state")
     digest = enrollment.sha256
@@ -109,7 +120,9 @@ def register_paired_state(
     claim_order = sorted(roles, key=lambda role: role[0].domain_uuid)
     with _state_bootstrap_lock(state, state_identity) as root:
         marker_present = _entry_if_present(_PAIR_REGISTRY, root) is not None
-        state_started = any(_entry_if_present(name, root) is not None for name in (*_STATE_FILES, "evidence"))
+        state_started = any(_entry_if_present(name, root) is not None for name in (*_STATE_FILES, *_ROLE_FILES, "evidence"))
+        if existing_only and not marker_present:
+            raise ConfigurationError("Recovery and replay require an existing paired enrollment")
         if not marker_present and state_started:
             raise ConfigurationError("Existing controller or evidence state cannot bootstrap a new paired enrollment")
         if not marker_present:
@@ -117,9 +130,9 @@ def register_paired_state(
                 _require_disk_pin(binding, storage, require_initial_owner=True)
         complete = _register_state_registry(
             state, _PAIR_REGISTRY, key, state, state_identity,
-            registration="existing" if state_started else "establish", pair_progress="read",
+            registration="existing" if state_started or existing_only else "establish", pair_progress="read",
         )
-        if state_started and not complete:
+        if (state_started or existing_only) and not complete:
             raise ConfigurationError("Existing paired controller state requires the original completed enrollment")
         # A completed claim can be reopened for recovery after libvirt changed
         # the pinned disk's owner during startup. The lifecycle checks the

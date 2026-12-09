@@ -113,9 +113,10 @@ class RegistryTests(unittest.TestCase):
         if name == self.fail_registry:
             raise ConfigurationError("simulated process interruption before the second claim")
         path = self.registry_path(parent, name)
-        if registration == "existing" and not path.is_file():
-            raise ConfigurationError("The VM has no existing state registration")
-        path.touch(exist_ok=True)
+        if not path.is_file():
+            if registration == "existing":
+                raise ConfigurationError("The VM has no existing state registration")
+            path.touch(exist_ok=False)
         return smoke_cli._bind_registry(path, deployment, state, identity, initialize=registration != "existing", pair_progress=pair_progress)
 
     def physical_registry(self, role):
@@ -206,6 +207,48 @@ class RegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigurationError, "original completed enrollment"):
             register_paired_state(PAIR, self.state, IDENTITY)
         self.assertEqual([item[0] for item in self.calls], [smoke_cli._PAIR_REGISTRY])
+
+    def test_existing_only_refuses_unclaimed_state_without_issuing_registration(self):
+        with self.assertRaisesRegex(ConfigurationError, "require an existing paired enrollment"):
+            register_paired_state(PAIR, self.state, IDENTITY, existing_only=True)
+        self.assertEqual(self.calls, [])
+        self.disk.assert_not_called()
+        self.assertFalse(self.registry_path(self.state, smoke_cli._PAIR_REGISTRY).exists())
+        self.assertFalse(self.physical_registry(ANALYSIS).exists())
+        self.assertFalse(self.physical_registry(SIMULATOR).exists())
+
+    def test_existing_only_refuses_interrupted_enrollment_without_finishing_it(self):
+        self.fail_registry = smoke_cli._domain_registry_name(SIMULATOR)
+        with self.assertRaisesRegex(ConfigurationError, "quarantined"):
+            register_paired_state(PAIR, self.state, IDENTITY)
+        self.fail_registry = None
+        marker = self.registry_path(self.state, smoke_cli._PAIR_REGISTRY)
+        analysis = self.physical_registry(ANALYSIS)
+        existing = (marker.read_bytes(), analysis.read_bytes())
+        self.calls.clear()
+        self.disk.reset_mock()
+
+        with self.assertRaisesRegex(ConfigurationError, "original completed enrollment"):
+            register_paired_state(PAIR, self.state, IDENTITY, existing_only=True)
+        self.assertEqual(self.calls, [(smoke_cli._PAIR_REGISTRY, f"paired:{PAIR.sha256}", IDENTITY, "existing", "read")])
+        self.disk.assert_not_called()
+        self.assertEqual((marker.read_bytes(), analysis.read_bytes()), existing)
+        self.assertFalse(self.physical_registry(SIMULATOR).exists())
+
+    def test_existing_only_reopens_completed_enrollment_and_verifies_both_claims(self):
+        original = register_paired_state(PAIR, self.state, IDENTITY)
+        registries = (self.registry_path(self.state, smoke_cli._PAIR_REGISTRY),
+                      self.physical_registry(ANALYSIS), self.physical_registry(SIMULATOR))
+        existing = tuple(path.read_bytes() for path in registries)
+        self.calls.clear()
+
+        self.assertEqual(register_paired_state(PAIR, self.state, IDENTITY, existing_only=True), original)
+        self.assertEqual([(name, registration, progress) for name, _, _, registration, progress in self.calls], [
+            (smoke_cli._PAIR_REGISTRY, "existing", "read"),
+            (smoke_cli._domain_registry_name(ANALYSIS), "existing", None),
+            (smoke_cli._domain_registry_name(SIMULATOR), "existing", None),
+        ])
+        self.assertEqual(tuple(path.read_bytes() for path in registries), existing)
 
     def test_prior_state_or_wrong_disk_stops_before_mutation(self):
         self.present.add("evidence")
