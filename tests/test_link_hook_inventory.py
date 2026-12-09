@@ -41,7 +41,7 @@ def _observed(query: HookQuery, priority: int, chain: str) -> HookRegistration:
 
 def _listing() -> dict[HookQuery, HookDump]:
     # Hand-authored typed fixture independent of the implementation projection.
-    bridge = {_bridge(hook): () for hook in range(6)}
+    bridge = {_bridge(hook): () for hook in range(5)}
     for hook, chain in ((1, "input"), (2, "forward"), (3, "output")):
         key = _bridge(hook)
         bridge[key] = (_observed(key, -200, chain),)
@@ -64,13 +64,13 @@ class LinkHookInventoryTests(unittest.TestCase):
         self.assertEqual(facts.namespace, NAMESPACE)
         self.assertEqual(facts.link_policy_sha256, LINK.sha256)
         self.assertEqual(facts.enrolled_devices, (("fixture_br", 20), ("fixture_tap0", 21), ("fixture_tap1", 22)))
-        self.assertEqual(facts.query_count, 12)
+        self.assertEqual(facts.query_count, 11)
         self.assertEqual(facts.matched_registrations, 5)
         self.assertFalse(facts.live_containment_verified)
 
     def test_missing_empty_slots_and_duplicate_dumps_are_not_evidence(self):
         listing = _listing()
-        for missing in (_bridge(0), _bridge(5), _device(1, "fixture_tap1"), _device(0, "fixture_br")):
+        for missing in (_bridge(0), _bridge(4), _device(1, "fixture_tap1"), _device(0, "fixture_br")):
             remaining = listing.copy()
             missing_dump = remaining.pop(missing)
             alternatives = (list(remaining.values()), [*remaining.values(), listing[_bridge(1)]],
@@ -85,7 +85,7 @@ class LinkHookInventoryTests(unittest.TestCase):
         dump = listing[key]
         for query in (
             replace(key, device="fixture_tap1"), replace(key, device="elsewhere"), replace(key, device=None),
-            replace(key, family=1), replace(key, hook=False), replace(key, hook=1),
+            replace(key, family=1), replace(key, hook=False), replace(key, hook=1), _bridge(5),
         ):
             listing[key] = replace(dump, query=query)
             with self.subTest(query=query), self.assertRaises(LinkHookInventoryError):

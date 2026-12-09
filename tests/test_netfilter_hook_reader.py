@@ -2,7 +2,7 @@
 
 import unittest
 from dataclasses import replace
-from errno import ENOBUFS, EPERM
+from errno import EINVAL, ENOBUFS, EPERM
 from struct import Struct, pack
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -101,10 +101,10 @@ class NetfilterHookReaderTests(unittest.TestCase):
         self.assertEqual(observation.dumps, tuple(_listing().values()))
         self.assertEqual(observation.namespace, NAMESPACE)
         facts = inspect_link_hook_inventory(POLICY, observation=observation)
-        self.assertEqual((facts.query_count, facts.matched_registrations), (12, 5))
+        self.assertEqual((facts.query_count, facts.matched_registrations), (11, 5))
         self.assertFalse(facts.live_containment_verified)
-        self.assertEqual(self.socket.call_count, 12)
-        self.assertEqual(self.recheck.call_count, 13)
+        self.assertEqual(self.socket.call_count, 11)
+        self.assertEqual(self.recheck.call_count, 12)
         for offset, (client, query) in enumerate(zip(clients, _listing(), strict=True)):
             client.bind.assert_called_once_with((0, 0))
             client.sendto.assert_called_once_with(expected_request(query, PORT + offset), KERNEL)
@@ -119,13 +119,13 @@ class NetfilterHookReaderTests(unittest.TestCase):
         clients = self.synthetic_batch()
         # Bridge prerouting and first enrolled device ingress are alternate slots.
         clients[0] = self.client(row(metadata=nla(4, b"legacy_hook\x00") + nla(5, b"legacy_mod\x00")), done())
-        clients[6] = self.client(row(5, 0, -12, metadata=nft_inet) + row(5, 0, 50, metadata=flowtable),
-                                 row(5, 0, 70, metadata=bpf) + done(PORT + 6), peer=PORT + 6)
+        clients[5] = self.client(row(5, 0, -12, metadata=nft_inet) + row(5, 0, 50, metadata=flowtable),
+                                 row(5, 0, 70, metadata=bpf) + done(PORT + 5), peer=PORT + 5)
         self.socket.side_effect = clients
         observation = self.read()
         self.assertEqual([record.kind for record in observation.dumps[0].registrations], [None])
-        self.assertEqual([record.kind for record in observation.dumps[6].registrations], [1, 3, 2])
-        self.assertEqual(observation.dumps[6].registrations[0].chain_family, 1)
+        self.assertEqual([record.kind for record in observation.dumps[5].registrations], [1, 3, 2])
+        self.assertEqual(observation.dumps[5].registrations[0].chain_family, 1)
         with self.assertRaises(LinkHookInventoryError):
             inspect_link_hook_inventory(POLICY, observation=observation)
 
@@ -153,16 +153,24 @@ class NetfilterHookReaderTests(unittest.TestCase):
 
     def test_namespace_drift_discards_an_otherwise_complete_batch(self) -> None:
         self.socket.side_effect = self.synthetic_batch()
-        self.recheck.side_effect = [None] * 12 + [HostLinkIdentityError("Network namespace changed")]
+        self.recheck.side_effect = [None] * 11 + [HostLinkIdentityError("Network namespace changed")]
         with self.assertRaisesRegex(NetfilterHookReaderError, "changed"):
             self.read()
-        self.assertEqual(self.socket.call_count, 12)
+        self.assertEqual(self.socket.call_count, 11)
 
     def test_capability_denial_fails_closed_and_does_not_retry(self) -> None:
         requested = expected_request(next(iter(_listing())), PORT)
         error = frame(2, pack("=i", -EPERM) + requested, peer=PORT, flags=0)
         self.socket.return_value = self.client(error)
         with self.assertRaisesRegex(NetfilterHookReaderError, "CAP_NET_ADMIN"):
+            self.read()
+        self.socket.assert_called_once()
+
+    def test_kernel_rejection_names_the_slot_without_inventing_an_empty_dump(self) -> None:
+        requested = expected_request(next(iter(_listing())), PORT)
+        error = frame(2, pack("=i", -EINVAL) + requested, peer=PORT, flags=0)
+        self.socket.return_value = self.client(error)
+        with self.assertRaisesRegex(NetfilterHookReaderError, r"family 7 hook 0 \(EINVAL\)"):
             self.read()
         self.socket.assert_called_once()
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import socket
 import sys
-from errno import EACCES, EPERM
+from errno import EACCES, EPERM, errorcode
 from struct import Struct
 from time import monotonic
 
@@ -189,10 +189,17 @@ def _reply_header(datagram: bytes, offset: int, port_id: int) -> tuple[int, int,
     return _message_header(datagram, offset, expected_port)
 
 
-def _kernel_error(payload: memoryview) -> NetfilterHookReaderError:
-    if len(payload) >= _I32.size + _NLMSG_HEADER.size and _I32.unpack_from(payload)[0] in (-EPERM, -EACCES):
+def _kernel_error(payload: memoryview, query: HookQuery) -> NetfilterHookReaderError:
+    if len(payload) < _I32.size + _NLMSG_HEADER.size:
+        return NetfilterHookReaderError("The kernel returned a truncated Netfilter hook error")
+    code = -_I32.unpack_from(payload)[0]
+    if code in (EPERM, EACCES):
         return NetfilterHookReaderError(_CAPABILITY_ERROR)
-    return NetfilterHookReaderError("The kernel rejected the Netfilter hook request")
+    if not 0 < code <= 4095:
+        return NetfilterHookReaderError("The kernel returned an invalid Netfilter hook error")
+    return NetfilterHookReaderError(
+        f"Netfilter rejected family {query.family} hook {query.hook} ({errorcode.get(code, code)})"
+    )
 
 
 def _receive_dump(client: socket.socket, query: HookQuery, port_id: int, deadline: float) -> HookDump:
@@ -211,7 +218,7 @@ def _receive_dump(client: socket.socket, query: HookQuery, port_id: int, deadlin
             if offset > len(datagram) or flags & _NLM_F_DUMP_INTR:
                 raise NetfilterHookReaderError("Netfilter hook dump was interrupted or truncated")
             if message_type == _NLMSG_ERROR:
-                raise _kernel_error(payload)
+                raise _kernel_error(payload, query)
             if flags != _NLM_F_MULTI:
                 raise NetfilterHookReaderError("Netfilter hook dump has unexpected message flags")
             if message_type == _NLMSG_DONE:

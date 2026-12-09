@@ -22,7 +22,9 @@ from .simulator_link import SimulatorLinkPolicy
 NFPROTO_NETDEV = 5
 NFPROTO_BRIDGE = 7
 NFNL_HOOK_TYPE_NFTABLES = 1
-_BRIDGE_SLOTS = {"prerouting": 0, "input": 1, "forward": 2, "output": 3, "postrouting": 4, "broute": 5}
+# Linux v7 netns_nf.hooks_bridge has NF_INET_NUMHOOKS entries. The legacy
+# NF_BR_BROUTING value is an ebtables table index, outside that array.
+_BRIDGE_SLOTS = {"prerouting": 0, "input": 1, "forward": 2, "output": 3, "postrouting": 4}
 _NETDEV_SLOTS = {"ingress": 0, "egress": 1}
 
 
@@ -161,8 +163,7 @@ def inspect_link_hook_inventory(
 ) -> LinkHookInventoryFacts:
     """Require exact nftables registrations and complete empty alternate slots.
 
-    The bridge query includes the legacy broute-number slot. In Linux v7
-    actual legacy broute registers at bridge prerouting, which is also
+    In Linux v7 legacy broute registers at bridge prerouting, which is
     required empty. Extra hooks of every kind fail regardless of priority.
     Device ingress includes inet ingress registrations on that device.
     """
