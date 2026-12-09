@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Prepare immutable replay requirements from verified local evidence."""
+
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import cast
+
+from .controller import CleanupStatus, EvidenceStatus, Outcome, RunSpec
+from .events import EventType
+from .evidence import EvidenceBundle, EvidenceError
+from .worlds import WorldPlan, validate_world
+
+
+class ReplayError(EvidenceError):
+    """A source experiment is ineligible for replay preparation."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayLab:
+    """The exact lab identity a later replay admission must verify."""
+
+    binding_sha256: str
+    vm_uuid: str
+    snapshot_name: str
+    baseline_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayPlan:
+    """Recorded replay inputs for subsequent controller admission."""
+
+    source_experiment_id: str
+    fixture_id: str
+    fixture_sha256: str
+    world: WorldPlan
+    lab: ReplayLab
+    collectors: tuple[tuple[str, str], ...]
+    required_coverage: tuple[tuple[str, EventType], ...]
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a portable description available for admission review."""
+        return {
+            "schema_version": 1,
+            "scope": "preparation-only",
+            "source_experiment_id": self.source_experiment_id,
+            "fixture": {"id": self.fixture_id, "sha256": self.fixture_sha256},
+            "world": self.world.settings(),
+            "world_sha256": self.world.sha256,
+            "lab": asdict(self.lab),
+            "collectors": [{"id": identifier, "version": version} for identifier, version in self.collectors],
+            "required_coverage": [
+                {"collector_id": identifier, "event_type": kind.value} for identifier, kind in self.required_coverage
+            ],
+        }
+
+    def run_spec(self) -> RunSpec:
+        """Return the fixture and world inputs used by the controller."""
+        return RunSpec(self.fixture_id, self.fixture_sha256, self.world.sha256, self.world.timeout_seconds)
+
+
+def prepare_replay(root: Path, source_experiment_id: str) -> ReplayPlan:
+    """Check the source bundle and freeze its fixture, world, and lab requirements."""
+    bundle = EvidenceBundle.open(root, source_experiment_id)
+    manifest = bundle.manifest
+    if manifest.outcome is not Outcome.COMPLETED:
+        raise ReplayError("Replay requires a completed source experiment")
+    if (
+        manifest.evidence_status is not EvidenceStatus.COMPLETE
+        or manifest.cleanup is not CleanupStatus.VERIFIED
+        or manifest.exit_code is None
+    ):
+        raise ReplayError("Replay requires complete evidence, verified cleanup, and an observed fixture exit code")
+    bundle.verify()
+
+    run = manifest.run
+    metadata = run.to_dict()
+    fixture = cast(dict[str, str], metadata["fixture"])
+    lab = cast(dict[str, str], metadata["lab"])
+    return ReplayPlan(
+        source_experiment_id=run.experiment_id,
+        fixture_id=run.fixture_id,
+        fixture_sha256=fixture["sha256"],
+        world=validate_world(metadata["world"]),
+        lab=ReplayLab(
+            binding_sha256=lab["binding_sha256"],
+            vm_uuid=lab["vm_uuid"],
+            snapshot_name=lab["snapshot_name"],
+            baseline_sha256=lab["baseline_sha256"],
+        ),
+        collectors=run.collectors,
+        required_coverage=run.required_coverage,
+    )

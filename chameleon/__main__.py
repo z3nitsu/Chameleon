@@ -38,6 +38,12 @@ def main(argv: list[str] | None = None) -> int:
     pending.add_argument("root", type=Path, help="Private evidence root directory")
     pending.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
 
+    replay = commands.add_parser("replay", help="Check inputs for replay from a sealed experiment")
+    replay_actions = replay.add_subparsers(dest="action", required=True)
+    prepare = replay_actions.add_parser("prepare", help="Verify and export a replay plan without starting a run")
+    prepare.add_argument("root", type=Path, help="Private evidence root directory")
+    prepare.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+
     args = parser.parse_args(argv)
     try:
         if args.command == "world":
@@ -50,8 +56,16 @@ def main(argv: list[str] | None = None) -> int:
                 output = {"ok": True, "world_sha256": plan.sha256, "world": plan.settings()}
         elif args.command == "preflight":
             output = _check_lab(args.binding)
-        else:
+        elif args.command == "evidence":
             output = _check_evidence(args.root, args.experiment_id, args.action, getattr(args, "event_id", None))
+        else:
+            from .evidence import EvidenceError
+            from .replay import prepare_replay
+
+            try:
+                output = {"ok": True, **prepare_replay(args.root, args.experiment_id).to_dict()}
+            except EvidenceError as exc:
+                raise ConfigurationError(str(exc)) from exc
     except ConfigurationError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
