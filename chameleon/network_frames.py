@@ -117,6 +117,26 @@ def decode_network_frame(frame: bytes) -> ArpRequest | UdpFrame | None:
     return None
 
 
+def route_udp_frame(frame: bytes, *, router_mac: bytes, guest_mac: bytes) -> bytes | None:
+    """Rewrite one reviewed UDP frame for a caller-authorized IPv4 next hop."""
+    if not valid_unicast_mac(router_mac) or not valid_unicast_mac(guest_mac) or router_mac == guest_mac:
+        return None
+    if not isinstance(decode_network_frame(frame), UdpFrame):
+        return None
+
+    ip_start = _ETHERNET.size
+    udp_start = ip_start + _IPV4.size
+    ip = bytearray(frame[ip_start:udp_start])
+    if ip[8] <= 1:
+        return None
+    ip_end = ip_start + int.from_bytes(ip[2:4], "big")
+    ip[8] -= 1
+    ip[10:12] = b"\0\0"
+    ip[10:12] = _checksum(bytes(ip)).to_bytes(2, "big")
+    ethernet = _ETHERNET.pack(guest_mac, router_mac, _IPV4_TYPE)
+    return (ethernet + bytes(ip) + frame[udp_start:ip_end]).ljust(_MIN_ETHERNET_FRAME_BYTES, b"\0")
+
+
 def _packed_ipv4(address: str) -> bytes:
     if type(address) is not str or not 1 <= len(address) <= 15:
         raise ValueError("Network reply requires canonical IPv4 addresses")

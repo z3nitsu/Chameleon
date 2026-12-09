@@ -8,36 +8,12 @@ from dataclasses import dataclass, field
 from threading import Lock
 from typing import Literal
 
-from .network_attribution import NetworkAttachment, _LOGICAL_ID, _identifier
-from .network_frames import ArpRequest, decode_network_frame, encode_arp_reply, encode_udp_reply, valid_unicast_mac
-from .network_policy import DnsService, NetworkDecision, NetworkIngress, NetworkPolicy
+from .network_ethernet import EthernetPort as DnsEthernetPort
+from .network_frames import ArpRequest, decode_network_frame, encode_arp_reply, encode_udp_reply
+from .network_policy import DnsService, NetworkDecision, NetworkPolicy
 from .network_service_wire import dns_reply
 from .qemu_stream_network import QemuFrameStream, QemuFrameStreamError
 from .simulation import DNS_PORT
-
-
-_BROADCAST_MAC = b"\xff" * 6
-_EMPTY_MAC = b"\x00" * 6
-
-
-@dataclass(frozen=True, slots=True)
-class DnsEthernetPort:
-    """The trusted adapter attachment and its approved Ethernet endpoints."""
-
-    instance_id: str
-    attachment: NetworkAttachment
-    guest_mac: bytes
-    frontend_mac: bytes
-
-    def __post_init__(self) -> None:
-        _identifier(self.instance_id, "environment instance ID", _LOGICAL_ID)
-        if type(self.attachment) is not NetworkAttachment:
-            raise ValueError("DNS Ethernet qualification requires an enrolled attachment")
-        if (
-            not valid_unicast_mac(self.guest_mac) or not valid_unicast_mac(self.frontend_mac)
-            or self.guest_mac == self.frontend_mac
-        ):
-            raise ValueError("DNS Ethernet qualification requires distinct unicast MAC addresses")
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,10 +29,7 @@ def respond_to_dns_frame(policy: NetworkPolicy, port: DnsEthernetPort, frame: by
     if observed is None or observed.source_mac != port.guest_mac:
         return None
     if isinstance(observed, ArpRequest):
-        if (
-            observed.destination_mac not in (_BROADCAST_MAC, port.frontend_mac)
-            or observed.target_mac not in (_EMPTY_MAC, port.frontend_mac)
-        ):
+        if not port.accepts_arp_target(observed):
             return None
         destination = observed.target_address
     else:
@@ -64,10 +37,7 @@ def respond_to_dns_frame(policy: NetworkPolicy, port: DnsEthernetPort, frame: by
             return None
         destination = observed.destination_address
     attachment = port.attachment
-    ingress = NetworkIngress(
-        port.instance_id, attachment.adapter_id, attachment.segment_id, attachment.port_id, attachment.generation,
-        observed.source_address, destination, "udp", DNS_PORT,
-    )
+    ingress = port.ingress(observed.source_address, destination, protocol="udp", destination_port=DNS_PORT)
     decision = policy.decide(ingress)
     if decision is None or not isinstance(decision.service, DnsService):
         return None
