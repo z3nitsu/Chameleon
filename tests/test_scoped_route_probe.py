@@ -16,6 +16,9 @@ from unittest.mock import Mock, call, patch
 from chameleon import scoped_route_probe_init as entry
 from chameleon.guest_route_enrollment import GuestRouteEnrollmentError, compile_scoped_guest_routes, decode_scoped_guest_routes
 from chameleon.network_environment import validate_network_environment
+from chameleon.udp_peer_probe_enrollment import (
+    CONTROL_PORT, RECEIVER_PORT, UdpPeerProbeEnrollmentError, compile_udp_peer_probe, decode_udp_peer_probe,
+)
 from test_blackout_probe_build import archive_entries, synthetic_elf
 from test_blackout_smoke_build import ENCODINGS, LIBC, LOADER, PYTHON, runtime_elf, sha256
 from test_network_environment import enterprise, grant
@@ -27,11 +30,19 @@ MACHINE = "dev-client"
 GUEST_PACKAGE = "usr/lib/python3.14/chameleon"
 SIDECAR = "etc/chameleon/scoped-guest-routes.v1.json"
 IP = "usr/sbin/ip"
+PEER = "fin-client"
+PEER_MAC = "02:00:00:00:00:16"
 
 
 def scoped_environment():
     settings = enterprise()
     settings["allow"].append(grant(MACHINE, "fin-client", "udp", 45450))
+    return validate_network_environment(settings)
+
+
+def udp_environment():
+    settings = scoped_environment().settings()
+    settings["allow"].extend((grant(MACHINE, PEER, "udp", RECEIVER_PORT), grant(PEER, MACHINE, "udp", CONTROL_PORT)))
     return validate_network_environment(settings)
 
 
@@ -75,7 +86,7 @@ class ScopedRouteProbeBuildTests(unittest.TestCase):
             LIBC: runtime_elf(), ENCODINGS: b"# Inert encoding fixture.\n",
         }
 
-    def build(self, *, output=None):
+    def build(self, *, output=None, environment=None, **options):
         for name, data in self.files.items():
             path = self.stage / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -87,7 +98,8 @@ class ScopedRouteProbeBuildTests(unittest.TestCase):
         image = self.output if output is None else output
         return builder.build_scoped_route_probe(
             self.busybox, sha256(self.busybox.read_bytes()), self.stage, self.manifest, sha256(manifest), image,
-            environment=scoped_environment(), machine_id=MACHINE, guest_mac=MAC,
+            environment=environment if environment is not None else scoped_environment(),
+            machine_id=MACHINE, guest_mac=MAC, **options,
         )
 
     def test_archive_contains_only_route_probe_artifacts_and_pin_matches(self):
@@ -103,10 +115,34 @@ class ScopedRouteProbeBuildTests(unittest.TestCase):
         self.assertNotIn("usr/bin/strace", entries)
         self.assertNotIn(f"{GUEST_PACKAGE}/network_smoke_supervisor.py", entries)
         self.assertNotIn("etc/chameleon/analysis-peer.v1.json", entries)
+        self.assertNotIn("etc/chameleon/udp-peer-probe.v1.json", entries)
+        self.assertNotIn(f"{GUEST_PACKAGE}/udp_peer_probe.py", entries)
         self.assertNotIn("fixture/network_smoke.py", entries)
         second = self.root / "repeat.cpio.gz"
         self.assertEqual(self.build(output=second), receipt)
         self.assertEqual(second.read_bytes(), raw)
+
+    def test_udp_image_pins_the_qualified_role_and_exact_route_sidecar(self):
+        plan = udp_environment()
+        expected, _ = compile_udp_peer_probe(plan, sender=MACHINE, receiver=PEER, sender_mac=MAC, receiver_mac=PEER_MAC)
+        receipt = self.build(environment=plan, udp_role="sender", peer_machine_id=PEER, peer_mac=PEER_MAC)
+        entries = archive_entries(gzip.decompress(self.output.read_bytes()))
+        probe_path = "etc/chameleon/udp-peer-probe.v1.json"
+        actual = decode_udp_peer_probe(entries[probe_path][1])
+        self.assertEqual(actual, expected)
+        self.assertEqual((receipt.udp_probe_sha256, receipt.routes_sha256), (actual.sha256, actual.routes_sha256))
+        self.assertEqual(entries[probe_path][0][1:4], (stat.S_IFREG | 0o444, 0, 0))
+        self.assertIn(f"{GUEST_PACKAGE}/udp_peer_probe.py", entries)
+        self.assertTrue(receipt.kernel_command_line.endswith(" net.ifnames=0 chameleon.analysis=scoped-udp-v1"))
+
+    def test_udp_image_requires_a_complete_authorized_pair(self):
+        for options in (
+            {"udp_role": "sender"},
+            {"udp_role": "sender", "peer_machine_id": PEER, "peer_mac": PEER_MAC},
+        ):
+            with self.subTest(options=options), self.assertRaises(builder.ScopedRouteProbeBuildError):
+                self.build(**options)
+        self.assertFalse(self.output.exists())
 
     def test_probe_refuses_a_missing_ip_program_without_writing_an_image(self):
         self.files.pop(IP)
@@ -144,14 +180,17 @@ class ScopedRouteProbeEntryTests(unittest.TestCase):
         self.routes = compile_scoped_guest_routes(scoped_environment(), MACHINE, MAC)
         self.effects = Mock()
         self.effects.reviewed.return_value = True
+        self.effects.profile.return_value = entry._ROUTE_MARKER
         self.effects.read.return_value = self.routes.canonical_json
         self.console = BytesIO()
         for patcher in (
             patch.object(entry, "_reviewed_invocation", self.effects.reviewed),
+            patch.object(entry, "_boot_profile", self.effects.profile),
             patch.object(entry, "_verify_console", self.effects.console),
             patch.object(entry, "_read_sidecar", self.effects.read),
             patch.object(entry, "configure_scoped_guest_routes", self.effects.configure),
             patch.object(entry, "_poweroff", self.effects.poweroff),
+            patch.object(entry.subprocess, "run", self.effects.run),
             patch.object(entry, "monotonic", return_value=100.0),
             patch.object(entry.os.path, "lexists", return_value=False),
             patch.object(entry, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=self.console))),
@@ -161,9 +200,9 @@ class ScopedRouteProbeEntryTests(unittest.TestCase):
     def test_readiness_follows_verified_setup_and_the_guest_powers_off(self):
         self.assertEqual(entry.main(), 0)
         self.assertEqual(self.effects.mock_calls, [
-            call.reviewed(), call.console(),
+            call.reviewed(), call.profile(allowed=frozenset({entry._ROUTE_MARKER, entry._UDP_MARKER})), call.console(),
             call.read(entry.SCOPED_ROUTE_FILE, entry.MAX_GUEST_ROUTE_BYTES, "The guest route record"),
-            call.configure(self.routes, deadline=110.0), call.poweroff(),
+            call.configure(self.routes, deadline=110.0, udp_probe=False), call.poweroff(),
         ])
         expected = entry.expected_scoped_route_readiness(self.routes)
         self.assertEqual(self.console.getvalue(), expected)
@@ -175,6 +214,34 @@ class ScopedRouteProbeEntryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "routing drift"):
             entry.main()
         self.assertEqual(self.console.getvalue(), b"")
+        self.effects.poweroff.assert_called_once_with()
+
+    def test_udp_profile_hands_only_the_checked_sidecar_to_an_unprivileged_worker(self):
+        plan = udp_environment()
+        expected, _ = compile_udp_peer_probe(plan, sender=MACHINE, receiver=PEER, sender_mac=MAC, receiver_mac=PEER_MAC)
+        routes = compile_scoped_guest_routes(plan, MACHINE, MAC)
+        self.effects.profile.return_value = entry._UDP_MARKER
+        self.effects.read.side_effect = (routes.canonical_json, expected.canonical_json)
+        self.assertEqual(entry.main(), 0)
+        self.effects.configure.assert_called_once_with(routes, deadline=110.0, udp_probe=True)
+        self.effects.run.assert_called_once_with(
+            (entry._PYTHON, "-I", "-S", "-B", "-m", "chameleon.udp_peer_probe"), input=expected.canonical_json,
+            cwd="/", env={}, user=65534, group=65534, extra_groups=(), umask=0o077, close_fds=True,
+            stderr=subprocess.DEVNULL, check=True, timeout=20,
+        )
+        self.assertEqual(self.console.getvalue(), entry.expected_scoped_route_readiness(routes))
+        self.effects.poweroff.assert_called_once_with()
+
+    def test_udp_profile_refuses_a_foreign_sidecar_before_applying_routes(self):
+        expected, _ = compile_udp_peer_probe(
+            udp_environment(), sender=MACHINE, receiver=PEER, sender_mac=MAC, receiver_mac=PEER_MAC,
+        )
+        self.effects.profile.return_value = entry._UDP_MARKER
+        self.effects.read.side_effect = (self.routes.canonical_json, expected.canonical_json)
+        with self.assertRaises(UdpPeerProbeEnrollmentError):
+            entry.main()
+        self.effects.configure.assert_not_called()
+        self.effects.run.assert_not_called()
         self.effects.poweroff.assert_called_once_with()
 
     def test_rejects_unreviewed_invocation_before_reading_or_powering_off(self):

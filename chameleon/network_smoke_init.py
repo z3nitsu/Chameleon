@@ -29,7 +29,7 @@ _PEER_DIRECTORY = "/etc/chameleon"
 _PEER_FILE = "analysis-peer.v1.json"
 
 
-def _boot_profile() -> bytes:
+def _boot_profile(*, allowed: frozenset[bytes] = frozenset({_ZERO_NIC, _PAIRED})) -> bytes:
     with ExitStack() as stack:
         proc = _open_directory(stack, "/proc")
         _require_procfs(proc)
@@ -40,7 +40,7 @@ def _boot_profile() -> bytes:
         raise ValueError("The analysis boot requires an unquoted kernel command line")
     tokens = cmdline.split()
     markers = [token for token in tokens if token.split(b"=", 1)[0] in {_PROFILE_KEY, _SIMULATOR_KEY}]
-    if len(markers) != 1 or markers[0] not in {_ZERO_NIC, _PAIRED}:
+    if len(markers) != 1 or markers[0] not in allowed:
         raise ValueError("The analysis boot requires exactly one reviewed profile")
     if b"--" in tokens and tokens.index(markers[0]) > tokens.index(b"--"):
         raise ValueError("The analysis boot profile must precede init arguments")

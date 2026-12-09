@@ -42,6 +42,12 @@ The manifest uses `schema_version` and `files`, with each file pinned by SHA-256
 
 In a separately confined guest with its approved virtio NIC, the probe checks and applies the enrolled IPv4 address and routes, emits one `CHAMELEON_SCOPED_ROUTES READY` record on its output-only serial console, and powers off. The record contains the environment digest, machine ID, route enrollment digest and destination count. Verify the stopped console with `verify_scoped_route_probe_console`. The verifier records the original byte range and the capture digest, and requires one complete readiness line matching the enrollment. A controlled connected run is required to verify packet delivery and host isolation. [Console verification](../chameleon/scoped_route_probe_console.py)
 
+### UDP peer qualification fixture
+
+Build one scoped image per participant with `--udp-role sender` or `--udp-role receiver`, `--peer-machine-id`, and `--peer-mac`. The two machines must occupy different segments and have unshaped profiles. The plan must grant sender-to-receiver UDP port 40532 and receiver-to-sender UDP port 40533. Receiver-to-sender UDP port 40531 must be denied. Each image contains its own exact route and UDP probe enrollments under the `scoped-udp-v1` boot marker. [Probe enrollment](../chameleon/udp_peer_probe_enrollment.py)
+
+After verifying the private channels and route setup, start the receiver before the sender and wait for its bound-socket record. The sender sends one fixed probe. The receiver checks its source and payload, then sends the fixed denied-port datagram and the allowed control. The sender checks the allowed control and observes its denied port for a bounded quiet period. Retain the broker's decision for all three datagrams and both guests' stopped consoles. A successful quiet observation requires a positive record that the denied datagram reached the selected policy boundary. [Guest fixture](../chameleon/udp_peer_probe.py)
+
 ## Simulator export
 
 The compiler produces a JSON-ready export containing the expected services, deterministic provider files, and a structured simulator-egress netem plan when shaping is configured. The fixed address is `192.0.2.2` on the dedicated link. CoreDNS handles `fixture.test` on TCP and UDP port 53. NGINX serves the fixed response on TCP port 8080. The Broken Internet fixture can send HTTP to the simulator address directly after observing NXDOMAIN.

@@ -10,8 +10,9 @@ from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from chameleon.config import read_json_object
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
 from chameleon.network_environment import NetworkEnvironmentPlan, validate_network_environment
-from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE
-from chameleon.scoped_route_probe_init import SCOPED_ROUTE_FILE
+from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE
+from chameleon.scoped_route_probe_init import SCOPED_ROUTE_FILE, UDP_PEER_PROBE_FILE
+from chameleon.udp_peer_probe_enrollment import UdpPeerProbeEnrollment, compile_udp_peer_probe, require_probe_routes
 
 from . import build_blackout_probe as probe
 from . import build_blackout_smoke as runtime
@@ -19,12 +20,13 @@ from . import build_network_smoke as network
 
 
 _ROUTE_PATH = f"etc/chameleon/{SCOPED_ROUTE_FILE}"
+_UDP_PROBE_PATH = f"etc/chameleon/{UDP_PEER_PROBE_FILE}"
 _BASE_PROGRAMS = frozenset({"usr/bin/python3.14", "lib64/ld-linux-x86-64.so.2"})
 _DYNAMIC_PROGRAMS = frozenset({"usr/bin/python3.14", "usr/sbin/ip"})
 _REQUIRED = _BASE_PROGRAMS | {"usr/lib/python3.14/encodings/__init__.py"}
 _PROJECT_MODULES = network._PROJECT_MODULES + (
     "guest_route_enrollment.py", "guest_scoped_network.py", "network_ipv4.py", "scoped_route_probe_console.py",
-    "scoped_route_probe_init.py",
+    "scoped_route_probe_init.py", "udp_peer_probe_enrollment.py",
 )
 
 
@@ -45,15 +47,39 @@ class ScopedRouteProbeReceipt:
     init_sha256: str
     archive_sha256: str
     archive_bytes: int
+    udp_probe_sha256: str | None = None
+
+
+def _udp_enrollment(
+    environment: NetworkEnvironmentPlan, machine_id: str, guest_mac: str,
+    udp_role: str | None, peer_machine_id: str | None, peer_mac: str | None,
+) -> UdpPeerProbeEnrollment | None:
+    if udp_role is None and peer_machine_id is None and peer_mac is None:
+        return None
+    if udp_role not in ("sender", "receiver") or peer_machine_id is None or peer_mac is None:
+        raise ScopedRouteProbeBuildError("A UDP probe requires a sender or receiver role and its enrolled peer")
+    if udp_role == "sender":
+        sender, _ = compile_udp_peer_probe(
+            environment, sender=machine_id, receiver=peer_machine_id, sender_mac=guest_mac, receiver_mac=peer_mac,
+        )
+        return sender
+    _, receiver = compile_udp_peer_probe(
+        environment, sender=peer_machine_id, receiver=machine_id, sender_mac=peer_mac, receiver_mac=guest_mac,
+    )
+    return receiver
 
 
 def build_scoped_route_probe(
     busybox: Path, busybox_sha256: str, runtime_root: Path, runtime_manifest: Path, runtime_manifest_sha256: str,
     output: Path, *, environment: NetworkEnvironmentPlan, machine_id: str, guest_mac: str,
+    udp_role: str | None = None, peer_machine_id: str | None = None, peer_mac: str | None = None,
 ) -> ScopedRouteProbeReceipt:
     """Compile one machine's route enrollment and write a new initramfs."""
     try:
         routes = compile_scoped_guest_routes(environment, machine_id, guest_mac)
+        udp_probe = _udp_enrollment(environment, machine_id, guest_mac, udp_role, peer_machine_id, peer_mac)
+        if udp_probe is not None:
+            require_probe_routes(udp_probe, routes)
         runtime._check_digest(busybox_sha256, "BusyBox")
         runtime._check_digest(runtime_manifest_sha256, "Scoped route runtime manifest")
         binary = probe._read_source(busybox, probe.MAX_BUSYBOX_BYTES, "BusyBox")
@@ -78,19 +104,26 @@ def build_scoped_route_probe(
         )
         if not init.startswith(b"#!/bin/busybox sh\n") or not init.endswith(b"\n") or b"\r" in init or b"\0" in init:
             raise ScopedRouteProbeBuildError("The scoped route init requires the reviewed BusyBox shebang and LF line endings")
+        modules = _PROJECT_MODULES if udp_probe is None else (*_PROJECT_MODULES, "udp_peer_probe.py")
         files.update({f"{network._PACKAGE}/{module}": probe._read_source(
             network._ROOT / "chameleon" / module, network._MAX_MODULE_BYTES, "Reviewed scoped route source",
-        ) for module in _PROJECT_MODULES})
+        ) for module in modules})
         files.update({"bin/busybox": binary, "init": init, _ROUTE_PATH: routes.canonical_json})
+        if udp_probe is not None:
+            files[_UDP_PROBE_PATH] = udp_probe.canonical_json
         directories.update({"dev", "proc", "sys", "tmp"})
         directories.update(str(parent) for name in files for parent in PurePosixPath(name).parents if parent.parts)
-        archive = runtime._archive(files, directories, runtime_executables=executables, read_only=frozenset({_ROUTE_PATH}))
+        archive = runtime._archive(
+            files, directories, runtime_executables=executables, read_only=frozenset({_ROUTE_PATH, _UDP_PROBE_PATH}),
+        )
         if len(archive) >= MAX_BOOT_ARTIFACT_BYTES:
             raise ScopedRouteProbeBuildError("The compressed route probe image exceeds the boot artifact byte limit")
         probe._write_new(output, archive)
+        cmdline = SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE if udp_probe is None else UDP_PEER_PROBE_KERNEL_COMMAND_LINE
         return ScopedRouteProbeReceipt(
-            SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, routes.machine_id, routes.environment_sha256, routes.sha256,
+            cmdline, routes.machine_id, routes.environment_sha256, routes.sha256,
             busybox_sha256, runtime_manifest_sha256, runtime._sha256(init), runtime._sha256(archive), len(archive),
+            udp_probe.sha256 if udp_probe is not None else None,
         )
     except ScopedRouteProbeBuildError:
         raise
@@ -109,6 +142,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--environment", required=True, type=Path)
     parser.add_argument("--machine-id", required=True)
     parser.add_argument("--guest-mac", required=True)
+    parser.add_argument("--udp-role", choices=("sender", "receiver"))
+    parser.add_argument("--peer-machine-id")
+    parser.add_argument("--peer-mac")
     args = parser.parse_args(argv)
     try:
         inputs = vars(args)
@@ -116,7 +152,10 @@ def main(argv: list[str] | None = None) -> int:
         receipt = build_scoped_route_probe(**inputs)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
-    print(json.dumps(asdict(receipt), sort_keys=True))
+    data = asdict(receipt)
+    if receipt.udp_probe_sha256 is None:
+        del data["udp_probe_sha256"]
+    print(json.dumps(data, sort_keys=True))
     return 0
 
 
