@@ -6,16 +6,18 @@ import type { FormEvent } from 'react';
 import { ResearchClient } from './api';
 import type { RecordedWorldSelection, RunPage, RunSummary } from './api';
 import { CompareWorkspace } from './CompareWorkspace';
+import { ControllerWorkspace } from './ControllerWorkspace';
 import { RunWorkspace } from './RunWorkspace';
 import { WorldWorkspace } from './WorldWorkspace';
 import './styles.css';
 
-type Screen = 'evidence' | 'compare' | 'worlds';
+type Screen = 'evidence' | 'compare' | 'worlds' | 'controller';
 
 const screens: { id: Screen; label: string }[] = [
   { id: 'evidence', label: 'Evidence' },
   { id: 'compare', label: 'Compare' },
   { id: 'worlds', label: 'World editor' },
+  { id: 'controller', label: 'Controller' },
 ];
 
 const timestampFormat = new Intl.DateTimeFormat('en', {
@@ -214,6 +216,7 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
             <CompareWorkspace client={client} runs={runs} onEvidence={showEvidence} onOpenWorld={showRecordedWorld} />
           </div>
           <div hidden={screen !== 'worlds'}><WorldWorkspace client={client} recordedWorld={recordedWorld} /></div>
+          {screen === 'controller' && <ControllerWorkspace client={client} />}
         </main>
       </div>
     </div>

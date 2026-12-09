@@ -149,6 +149,19 @@ input[type='checkbox'], input[type='radio'] { accent-color: var(--accent); }
 .data-table tbody tr:last-child td { border-bottom: 0; }
 .data-table tbody tr:hover { background: #faf6ef; }
 .inspector { min-width: 0; }
+.controller-workspace { display: grid; gap: 16px; max-width: 680px; }
+.controller-details {
+  display: grid;
+  grid-template-columns: minmax(6rem, 0.6fr) minmax(0, 1fr);
+  margin: 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+.controller-details > * { margin: 0; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+.controller-details > :nth-last-child(-n+2) { border-bottom: 0; }
+.controller-details dt { color: var(--muted); font-weight: 550; }
+.controller-details dd { overflow-wrap: anywhere; }
 
 @media (max-width: 820px) {
   .app-bar { gap: 14px; padding: 0 12px; }
@@ -162,8 +175,8 @@ input[type='checkbox'], input[type='radio'] { accent-color: var(--accent); }
 
 @media (max-width: 600px) {
   .app-bar { flex-wrap: wrap; row-gap: 0; padding-block: 8px 0; }
-  .app-nav { order: 3; flex-basis: 100%; min-height: 40px; }
-  .app-nav button { padding-inline: 12px; }
+  .app-nav { order: 3; flex-basis: 100%; min-height: 40px; flex-wrap: wrap; gap: 0; }
+  .app-nav button { padding-inline: clamp(6px, 2vw, 12px); }
   .workspace-layout { display: block; }
   .run-sidebar { border-right: 0; border-bottom: 1px solid var(--line); padding: 10px 12px; }
   .run-list { display: flex; overflow-x: auto; gap: 4px; padding: 3px; }

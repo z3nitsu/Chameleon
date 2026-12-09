@@ -23,6 +23,21 @@ export interface RunPage {
   verification: 'manifest-only';
 }
 
+export type ControllerObservation = { configured: false } | {
+  configured: true;
+  status: 'in-progress' | 'pending' | 'recovery-required' | 'publication-pending' | 'finished' | 'no-pending-run';
+  lease: 'observed' | 'not-observed' | 'unavailable';
+  record: {
+    run_id: string;
+    spec: { fixture_id: string };
+    start_utc: string;
+    outcome: string | null;
+    evidence: string;
+    cleanup: string;
+  } | null;
+  latest_event: { phase: string; timestamp_utc: string; error: string | null } | null;
+};
+
 /** Exact large integers are represented as decimal text at the browser boundary. */
 export type RecordedInteger = number | string;
 
@@ -381,6 +396,10 @@ export class ResearchClient {
 
   listRuns(afterRunId?: string, signal?: AbortSignal, source?: EvidenceSource): Promise<RunPage> {
     return this.request(`/runs${query({ after_run_id: afterRunId, limit: 20, source })}`, signal);
+  }
+
+  controllerStatus(signal?: AbortSignal): Promise<ControllerObservation> {
+    return this.request('/controller/status', signal);
   }
 
   events(runId: string, filters: EventFilters = {}, signal?: AbortSignal): Promise<EventPage> {

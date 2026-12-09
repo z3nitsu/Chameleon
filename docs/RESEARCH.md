@@ -42,6 +42,7 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | Request | Parameters |
 | --- | --- |
 | `GET /api/v1/runs` | Optional `after_run_id`, `limit`, and `source` query values |
+| `GET /api/v1/controller/status` | Empty query and body. Returns `configured` and, when enabled, the pending journal observation. |
 | `GET /api/v1/runs/{run_id}/events` | Optional `event_type`, `collector_id`, `after`, `limit`, and `source` query values |
 | `GET /api/v1/runs/{run_id}/event-window` | Required `anchor_event_id` and optional `limit` and `source` query values |
 | `GET /api/v1/runs/{run_id}/world` | Optional `source` query value. Returns `experiment_id`, `world`, and `world_sha256`. |
@@ -65,6 +66,8 @@ python -m chameleon research serve /path/to/private/evidence --workspace
 ```
 
 Open the `workspace` URL printed by the service and enter its `bearer_token`. The browser holds the credential in the current page session. The inventory reads sealed manifests. Event views, byte inspection, comparison, and replay preparation use verified bundles. The comparison can open an exact raw reference in the original run. The editor accepts versioned world JSON and exports the validated canonical bytes with the SHA-256 in the filename. The operator launches experiments and eligible replay plans through the controller CLI.
+
+To see experiment status before sealed evidence is available, add `--controller-state /path/to/private-state` when starting the research service. The **Controller** view reads the pending record, the last phase in the journal, and the sampled lease from that one operator-selected state directory. It refreshes every five seconds while visible and on **Refresh status**. Keep the state and its ancestors under trusted local operator control. Use the enrolled preflight to check actual VM state and the controller CLI to recover pending work. [Managed run status](#managed-run-status)
 
 Use **Open recorded world** from a sealed run or from a row in the fixture profile comparison. The editor loads the world from that run's evidence root, checks the experiment ID and canonical SHA-256, and shows its origin. Export produces the standalone world JSON. Changing a field clears the recorded-world reference and requires validation again before export.
 

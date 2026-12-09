@@ -6,6 +6,8 @@ import socket
 import tempfile
 import unittest
 from base64 import b64decode
+from contextlib import redirect_stdout
+from dataclasses import asdict
 from errno import EACCES, EADDRNOTAVAIL, EAFNOSUPPORT, EPERM
 from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
@@ -13,9 +15,12 @@ from socketserver import TCPServer
 from threading import Thread
 from unittest.mock import Mock, patch
 
+import test_controller as controller_fixture
 import test_evidence as evidence_fixture
+from chameleon.__main__ import main
+from chameleon.controller import Controller
 from chameleon.evidence import EvidenceWriter
-from chameleon.research_api import ResearchAPI
+from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.research_http import MAX_BODY_BYTES, MAX_HEADER_BYTES, create_research_server
 from chameleon.worlds import load_world
 
@@ -27,6 +32,7 @@ RUNS = "/api/v1/runs"
 EVENTS = f"{RUNS}/{FIRST}/events"
 COMPARE = "/api/v1/compare"
 REPLAY = "/api/v1/replay/prepare"
+CONTROLLER_STATUS = "/api/v1/controller/status"
 
 
 def seal(root: Path, run_id: str, world_name: str = "blackout") -> None:
@@ -132,6 +138,96 @@ class ResearchHTTPTests(unittest.TestCase):
         self.assertEqual(body["error"]["code"], code)
         self.assertNotIn(str(self.root), body["error"]["message"])
         self.assertNotIn(self.server.bearer_token, body["error"]["message"])
+
+    def _controller(self, state: Path):
+        backend = controller_fixture.RecordingBackend()
+        publisher = controller_fixture.RecordingPublisher()
+        control = Controller(
+            state / "controller.sqlite3", controller_fixture.LAB_ID, backend,
+            lab_binding_sha256=controller_fixture.LAB_BINDING_SHA256, publisher=publisher,
+        )
+        return control, backend, publisher
+
+    def test_controller_status_is_opt_in_and_refuses_request_selectors(self) -> None:
+        with patch("chameleon.research_api.inspect_controller_status") as inspect:
+            status, _, body = self.exchange("GET", CONTROLLER_STATUS)
+            self.assertEqual((status, body), (200, {"configured": False}))
+            self.assert_error(self.exchange("GET", CONTROLLER_STATUS, authorize=False), 401, "unauthorized")
+            self.assert_error(self.exchange("GET", CONTROLLER_STATUS, extra={"Host": "foreign.invalid"}), 403, "forbidden")
+            self.assert_error(
+                self.exchange("GET", CONTROLLER_STATUS, extra={"Origin": "http://foreign.invalid"}), 403, "forbidden",
+            )
+            self.assert_error(self.exchange("POST", CONTROLLER_STATUS, body={}), 405, "method_not_allowed")
+            self.assert_error(self.exchange("GET", CONTROLLER_STATUS, body={}), 400, "invalid_request")
+            for query in ("?source=candidate", "?path=state", f"?run_id={FIRST}"):
+                self.assert_error(self.exchange("GET", CONTROLLER_STATUS + query), 400, "invalid_request")
+            self.assert_error(self.exchange("GET", CONTROLLER_STATUS + f"/{FIRST}"), 404, "not_found")
+            inspect.assert_not_called()
+
+    def test_controller_status_reads_recovery_and_publication_without_effects(self) -> None:
+        state = self.root.resolve() / "state"
+        state.mkdir(mode=0o700)
+        control, backend, publisher = self._controller(state)
+        self.server._api = ResearchAPI(self.root, controller_state=state)
+        backend.hooks["reset"] = controller_fixture._fail
+
+        def read_status():
+            files = {path.name: path.read_bytes() for path in state.iterdir() if path.is_file()}
+            calls, records = backend.calls.copy(), publisher.records.copy()
+            status, _, body = self.exchange("GET", CONTROLLER_STATUS)
+            self.assertEqual(status, 200)
+            self.assertEqual(set(body), {"configured", "status", "lease", "record", "latest_event"})
+            self.assertIs(body["configured"], True)
+            self.assertEqual({path.name: path.read_bytes() for path in state.iterdir() if path.is_file()}, files)
+            self.assertEqual((backend.calls, publisher.records), (calls, records))
+            return body
+
+        pending = control.run(controller_fixture.SPEC)
+        body = read_status()
+        self.assertEqual((body["status"], body["record"]), ("recovery-required", asdict(pending)))
+        backend.hooks.clear()
+
+        def fail_publication(_record, _budget):
+            raise RuntimeError("private publisher detail")
+
+        publisher.hook = fail_publication
+        publication_pending = control.recover(expected_run_id=pending.run_id)
+        body = read_status()
+        self.assertEqual((body["status"], body["record"]), ("publication-pending", asdict(publication_pending)))
+        self.assertEqual(body["latest_event"]["error"], "RuntimeError")
+        self.assertNotIn("private publisher detail", json.dumps(body))
+        publisher.hook = None
+        control.recover(expected_run_id=pending.run_id)
+        body = read_status()
+        self.assertEqual((body["status"], body["record"], body["latest_event"]), ("no-pending-run", None, None))
+
+    def test_controller_status_never_reads_replacement_state(self) -> None:
+        state = self.root.resolve() / "state"
+        state.mkdir(mode=0o700)
+        self._controller(state)
+        self.server._api = ResearchAPI(self.root, controller_state=state)
+        state.rename(state.with_name("retired"))
+        state.mkdir(mode=0o700)
+        self._controller(state)
+        with patch("chameleon.research_api.inspect_controller_status") as inspect:
+            self.assert_error(self.exchange("GET", CONTROLLER_STATUS), 503, "unavailable")
+            inspect.assert_not_called()
+        with self.assertRaises(ResearchAPIError) as rejected:
+            ResearchAPI(self.root, controller_state=state / "missing")
+        self.assertIs(rejected.exception.problem, ResearchProblem.UNAVAILABLE)
+        self.assertNotIn(str(self.root), str(rejected.exception))
+
+    def test_research_cli_enrolls_status_before_starting_the_server(self) -> None:
+        state = self.root.resolve() / "state"
+        state.mkdir(mode=0o700)
+        self._controller(state)
+        with patch("chameleon.research_http.create_research_server") as factory, redirect_stdout(io.StringIO()):
+            server = factory.return_value
+            server.origin, server.bearer_token = self.server.origin, self.server.bearer_token
+            server.serve_forever.side_effect = KeyboardInterrupt
+            self.assertEqual(main(["research", "serve", str(self.root), "--controller-state", str(state)]), 0)
+        enrolled_api, = factory.call_args.args
+        self.assertIs(enrolled_api.controller_status()["configured"], True)
 
     def test_real_evidence_routes_preserve_provenance_and_do_not_create_runs(self) -> None:
         seal(self.root, FIRST)

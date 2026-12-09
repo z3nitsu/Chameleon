@@ -370,6 +370,13 @@ class _ResearchHandler(BaseRequestHandler):
                 raise _invalid("Replay preparation requires one experiment ID.")
             return api.prepare_replay(body["run_id"]).to_dict()
 
+        if path == b"/api/v1/controller/status":
+            _method(method, b"GET")
+            if length or prefix:
+                raise _invalid("GET requests do not carry a body.")
+            _query(query)
+            return api.controller_status()
+
         if path == b"/api/v1/runs":
             _method(method, b"GET")
             if length or prefix:

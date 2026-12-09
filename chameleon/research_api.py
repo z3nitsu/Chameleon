@@ -20,6 +20,7 @@ from .comparison import (
 )
 from .config import ConfigurationError
 from .controller import CleanupStatus, EvidenceStatus, Outcome
+from .controller_status import ControllerStatusError, _operator_path, inspect_controller_status
 from .events import Event, EventType, EventValidationError, RawReference
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, artifact_id, experiment_id
@@ -291,6 +292,18 @@ class _EvidenceRoot:
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Sealed experiment evidence is unavailable.") from None
 
 
+def _enroll_controller_state(path: Path) -> _EvidenceRoot:
+    try:
+        absolute = path.absolute()
+        state = _EvidenceRoot(absolute)
+        if state.path == absolute and _operator_path(absolute.lstat()):
+            state.check()
+            return state
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Controller state directory is unavailable or unsafe.")
+
+
 def _cohort_ids(
     baseline: list[str] | tuple[str, ...], candidate: list[str] | tuple[str, ...],
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -320,9 +333,25 @@ class ResearchAPI:
     local control. Clients select enrolled sources by name.
     """
 
-    def __init__(self, root: Path, *, candidate_root: Path | None = None) -> None:
+    def __init__(
+        self, root: Path, *, candidate_root: Path | None = None, controller_state: Path | None = None,
+    ) -> None:
         self._primary = _EvidenceRoot(root)
         self._candidate = self._primary if candidate_root is None else _EvidenceRoot(candidate_root)
+        self._controller_state = None if controller_state is None else _enroll_controller_state(controller_state)
+
+    def controller_status(self) -> dict[str, object]:
+        """Read only the current status of the operator-enrolled controller."""
+        state = self._controller_state
+        if state is None:
+            return {"configured": False}
+        try:
+            state.check()
+            status = inspect_controller_status(state.path)
+            state.check()
+        except (ControllerStatusError, ResearchAPIError):
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Controller status is unavailable.") from None
+        return {"configured": True, **status.to_dict()}
 
     def _source(self, source: str) -> _EvidenceRoot:
         if type(source) is str:

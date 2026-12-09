@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -23,14 +23,17 @@ const tempRoot = await realpath(tmpdir());
 const temporary = await mkdtemp(join(tempRoot, 'chameleon-browser-'));
 const primaryRoot = join(temporary, 'primary');
 const candidateRoot = join(temporary, 'candidate');
+const controllerState = join(temporary, 'controller');
 const evidenceSeed = `
 from pathlib import Path
 import io
 import json
 import sys
 sys.path.insert(0, 'tests')
+from chameleon.controller import CleanupStatus, Controller
 from chameleon.evidence import EvidenceWriter
 from chameleon.worlds import load_world, validate_world
+from test_controller import LAB_ID, LAB_BINDING_SHA256, SPEC, RecordingBackend, _fail
 from test_evidence import coverage, metadata, observed, seal
 from test_fixture_profile_report import FixtureProfileReportTests
 
@@ -113,19 +116,40 @@ builder.root.mkdir(mode=0o700)
 builder.next_run = int('d' * 32, 16)
 candidate = builder.bundle(world='broken-internet', fixture_exit=0, paired=True, timeout=73)
 candidate_world = candidate.manifest.run.to_dict()
+backend = RecordingBackend()
+backend.hooks['stop'] = _fail
+controller = Controller(Path(sys.argv[3]) / 'controller.sqlite3', LAB_ID, backend, lab_binding_sha256=LAB_BINDING_SHA256)
+pending = controller.run(SPEC)
+assert pending.recovery_required and pending.cleanup is CleanupStatus.FAILED
 print(json.dumps({
     'primary': {'canonical': recorded.canonical_json.decode('ascii'), 'sha256': recorded.sha256},
     'candidate': {'world': candidate_world['world'], 'sha256': candidate_world['world_sha256']},
+    'controller_run': pending.run_id,
 }))
+`;
+const recoverTestController = `
+from pathlib import Path
+import sys
+sys.path.insert(0, 'tests')
+from chameleon.controller import CleanupStatus, Controller
+from test_controller import LAB_ID, LAB_BINDING_SHA256, SPEC, RecordingBackend
+
+backend = RecordingBackend()
+controller = Controller(Path(sys.argv[1]) / 'controller.sqlite3', LAB_ID, backend, lab_binding_sha256=LAB_BINDING_SHA256)
+restored = controller.recover(expected_spec=SPEC, expected_run_id=sys.argv[2])
+assert restored.run_id == sys.argv[2] and not restored.pending and restored.cleanup is CleanupStatus.VERIFIED
+assert backend.calls == ['stop', 'finalize_interrupted', 'reset', 'verify_idle']
 `;
 
 let server;
 let browser;
 try {
-  await mkdir(primaryRoot, { mode: 0o700 });
-  const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, primaryRoot, candidateRoot], { ...pythonOptions, encoding: 'utf8', timeout: 10000 });
+  await Promise.all([primaryRoot, controllerState].map(path => mkdir(path, { mode: 0o700 })));
+  const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, primaryRoot, candidateRoot, controllerState], {
+    ...pythonOptions, encoding: 'utf8', timeout: 10000,
+  });
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
-  const { primary: expectedRecorded, candidate: expectedCandidate } = JSON.parse(seeded.stdout);
+  const { primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun } = JSON.parse(seeded.stdout);
 
   let serverOptions = pythonOptions;
   if (installedCli !== undefined) {
@@ -147,7 +171,7 @@ try {
     }
   }
 
-  const serve = ['research', 'serve', primaryRoot, '--candidate-root', candidateRoot, '--workspace'];
+  const serve = ['research', 'serve', primaryRoot, '--candidate-root', candidateRoot, '--controller-state', controllerState, '--workspace'];
   server = spawn(installedCli ?? python, installedCli === undefined ? ['-B', '-m', 'chameleon', ...serve] : serve, {
     ...serverOptions, stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -186,6 +210,8 @@ try {
   assert.match(entry.headers()['content-security-policy'], /connect-src 'self'/);
   const denied = await page.evaluate(async () => (await fetch('/api/v1/runs')).status);
   assert.equal(denied, 401);
+  const controllerDenied = await page.evaluate(async () => (await fetch('/api/v1/controller/status')).status);
+  assert.equal(controllerDenied, 401);
   await page.getByLabel('Bearer token', { exact: true }).fill('invalid-smoke-test-token');
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
   await page.getByRole('alert').filter({ hasText: 'valid bearer credential' }).waitFor();
@@ -538,13 +564,68 @@ try {
   await page.getByRole('alert').filter({ hasText: /external.access/i }).waitFor();
   await page.setViewportSize({ width: 390, height: 850 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+
+  const controllerStatus = page.getByRole('region', { name: 'Controller status' });
+  const statusResponse = () => page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === session.origin && url.pathname === '/api/v1/controller/status' && response.request().method() === 'GET';
+  });
+  const controllerFiles = async () => Object.fromEntries(await Promise.all((await readdir(controllerState)).map(async name => [
+    name, createHash('sha256').update(await readFile(join(controllerState, name))).digest('hex'),
+  ])));
+  const beforeReading = await controllerFiles();
+  const statusPending = statusResponse();
+  await nav.getByRole('button', { name: 'Controller', exact: true }).click();
+  const statusFromServer = await statusPending;
+  assert.equal(statusFromServer.status(), 200);
+  const status = await statusFromServer.json();
+  assert.equal(status.configured, true);
+  assert.equal(status.status, 'recovery-required');
+  assert.equal(status.record.run_id, controllerRun);
+  assert.equal(status.record.cleanup, 'failed');
+  assert.equal(status.latest_event.phase, 'finish');
+  await controllerStatus.getByRole('heading', { name: 'Controller status', exact: true }).waitFor();
+  await controllerStatus.getByText('Recovery required', { exact: true }).waitFor();
+  await controllerStatus.getByText('Latest recorded phase', { exact: true }).waitFor();
+  await controllerStatus.getByText(status.latest_event.timestamp_utc, { exact: true }).waitFor();
+  await controllerStatus.getByText(controllerRun, { exact: true }).waitFor();
+  const checkedAt = controllerStatus.locator('time').last();
+  const initialCheckedAt = Date.parse(await checkedAt.getAttribute('datetime'));
+  assert.ok(Number.isFinite(initialCheckedAt));
+  assert.deepEqual(await controllerFiles(), beforeReading);
+  for (const width of [320, 390, 400]) {
+    await page.setViewportSize({ width, height: 850 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+      `Controller status and navigation overflowed the ${width}px viewport.`);
+  }
+
+  const recovered = spawnSync(python, ['-B', '-c', recoverTestController, controllerState, controllerRun], {
+    ...pythonOptions, encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(recovered.status, 0, recovered.error?.message ?? recovered.stderr);
+  const afterRecovery = await controllerFiles();
+  assert.notDeepEqual(afterRecovery, beforeReading);
+  const refreshed = statusResponse();
+  await controllerStatus.getByRole('button', { name: 'Refresh status', exact: true }).click();
+  const refreshedResponse = await refreshed;
+  assert.equal(refreshedResponse.status(), 200);
+  const latest = await refreshedResponse.json();
+  assert.equal(latest.configured, true);
+  assert.equal(latest.status, 'no-pending-run');
+  assert.equal(latest.record, null);
+  assert.equal(latest.latest_event, null);
+  await controllerStatus.getByText('No pending run', { exact: true }).waitFor();
+  assert.equal(await controllerStatus.getByText(controllerRun, { exact: true }).count(), 0);
+  assert.ok(Date.parse(await checkedAt.getAttribute('datetime')) > initialCheckedAt);
+  assert.deepEqual(await controllerFiles(), afterRecovery);
+
   assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
   assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/fixture-profiles']);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, finding timelines, comparison reports and exports, replay preparation, and recorded world export.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, finding timelines, comparison reports and exports, replay preparation, recorded world export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {
