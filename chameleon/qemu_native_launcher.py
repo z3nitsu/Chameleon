@@ -32,6 +32,7 @@ from .qemu_dns_environment import QemuDnsPortCandidate
 from .qemu_dns_session import QemuDnsPortEnrollment
 from .qemu_exec_guard import spawn_guarded_qemu
 from .qemu_guard_identity import read_qemu_guard_identity
+from .qemu_guard_retirement import _require_initial_pid_namespace, _require_recoverable_scope
 from .qemu_executable import QemuExecutableFacts, _recheck_qemu_executable, open_qemu_launch_executable
 from .qemu_launch_inputs import open_qemu_boot_inputs
 from .qemu_managed_batch import ManagedQemuEthernetBatch, QemuEthernetBatchProvider, StartedBatchPort
@@ -232,7 +233,9 @@ def _require_native_launch(namespace: PinnedNetworkNamespace, policy: NativeQemu
         tasks = _open_directory(stack, "task", parent=caller)
         thread = _open_directory(stack, str(get_native_id()), parent=tasks)
         _require_apparmor(stack, thread, policy.apparmor_profile)
-        _require_no_launch_capabilities(_read_entry(thread, "status", _MAX_STATUS))
+        status = _read_entry(thread, "status", _MAX_STATUS)
+        _require_no_launch_capabilities(status)
+        _require_recoverable_scope(stack, thread, status)
     # This is a read-only check of already available kernel support.
     with hold_unix_diag_capability(namespace) as capability:
         capability.recheck()
@@ -480,6 +483,7 @@ def _open_direct_qemu_guest(
             proc_info = os.fstat(process)
             mount_info = os.fstat(namespace._proc_fd)
             guard = read_qemu_guard_identity(child.pid, pidfd, budget)
+            _require_initial_pid_namespace(guard.pid_namespace_inode)
             if (
                 guard.pid != child.pid or guard.boot_id != owner.boot_id
                 or (proc_info.st_dev, proc_info.st_ino) != (guard.process_device, guard.process_inode)

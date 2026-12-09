@@ -20,6 +20,11 @@ _PID_NS_INIT_INO = 0xEFFFFFFC  # Linux nsfs UAPI PID_NS_INIT_INO.
 _UNMEDIATED_STATUS = {b"TracerPid": b"\t0", b"Seccomp": b"\t0", b"Seccomp_filters": b"\t0"}
 
 
+def _require_initial_pid_namespace(inode: int) -> None:
+    if inode != _PID_NS_INIT_INO:
+        raise QemuGuardIdentityError("Native QEMU recovery requires the initial Linux PID namespace")
+
+
 def _require_unmediated_status(status: bytes) -> None:
     fields = {}
     for line in status.split(b"\n"):
@@ -29,7 +34,16 @@ def _require_unmediated_status(status: bytes) -> None:
                 raise QemuGuardIdentityError("The calling thread has ambiguous tracer or seccomp status")
             fields[name] = value
     if not status.endswith(b"\n") or fields != _UNMEDIATED_STATUS:
-        raise QemuGuardIdentityError("Guard retirement requires a directly observed untraced, seccomp-free calling thread")
+        raise QemuGuardIdentityError("Native QEMU recovery requires a directly observed untraced, seccomp-free calling thread")
+
+
+def _require_recoverable_scope(
+    stack: ExitStack, thread: int, status: bytes,
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    _require_unmediated_status(status)
+    namespaces = _namespace_identities(stack, thread)
+    _require_initial_pid_namespace(namespaces[0][1])
+    return namespaces
 
 
 def _require_scope(stack: ExitStack, proc: int, thread: int, identity: QemuGuardIdentity) -> None:
@@ -43,10 +57,9 @@ def _require_scope(stack: ExitStack, proc: int, thread: int, identity: QemuGuard
         _identity(os.fstat(proc)) != proc_identity
         or _identity(os.stat("/proc", follow_symlinks=False)) != proc_identity
         or _boot_id(proc) != identity.boot_id
-        or _namespace_identities(stack, thread) != expected
+        or _require_recoverable_scope(stack, thread, _read_entry(thread, "status", _MAX_STATUS)) != expected
     ):
         raise QemuGuardIdentityError("Guard retirement is outside the recorded Linux boot, proc or namespace scope")
-    _require_unmediated_status(_read_entry(thread, "status", _MAX_STATUS))
 
 
 def prove_qemu_guard_absent(identity: QemuGuardIdentity, budget: Budget) -> bool:

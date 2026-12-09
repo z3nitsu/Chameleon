@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Synthetic checks of Linux guard absence without native process operations."""
 
+from contextlib import ExitStack
 from dataclasses import replace
 import errno
 import os
@@ -49,6 +50,19 @@ class QemuGuardRetirementTests(unittest.TestCase):
             _read_entry=self.status, _boot_id=self.boot, _namespace_identities=self.namespaces,
             _require_caller_pid_namespace=self.caller_namespace,
         ))
+
+    def test_launch_scope_requires_the_initial_pid_namespace_and_unmediated_status(self):
+        with ExitStack() as stack:
+            self.assertEqual(retirement._require_recoverable_scope(stack, THREAD, STATUS), (PID_NS, TIME_NS))
+            self.namespaces.return_value = ((11, 0xF0000000), TIME_NS)
+            with self.assertRaisesRegex(QemuGuardIdentityError, "initial Linux PID namespace"):
+                retirement._require_recoverable_scope(stack, THREAD, STATUS)
+            self.namespaces.return_value = (PID_NS, TIME_NS)
+            for bad in (STATUS.replace(b"Seccomp:\t0", b"Seccomp:\t2"),
+                        STATUS.replace(b"TracerPid:\t0", b"TracerPid:\t17")):
+                with self.subTest(status=bad), self.assertRaisesRegex(QemuGuardIdentityError, "untraced, seccomp-free"):
+                    retirement._require_recoverable_scope(stack, THREAD, bad)
+        self.os.pidfd_open.assert_not_called()
 
     def test_exact_scope_and_unmediated_thread_bracket_one_esrch(self):
         self.assertTrue(retirement.prove_qemu_guard_absent(RECEIPT, self.budget))

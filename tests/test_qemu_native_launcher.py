@@ -23,7 +23,7 @@ from chameleon.network_environment import validate_network_environment
 from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE
 from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
-from chameleon.qemu_guard_identity import QemuGuardIdentity
+from chameleon.qemu_guard_identity import QemuGuardIdentity, QemuGuardIdentityError
 from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
 from chameleon.qemu_native_launcher import (
     NativeQemuEthernetBatch, NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy, _OwnedNativeQemuChild,
@@ -417,7 +417,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.enterContext(patch("chameleon.qemu_native_launcher._open_directory", return_value=_PROCESS_DIR))
         self.guard = QemuGuardIdentity(
             pid=_PID, boot_id=NAMESPACE.boot_id, start_ticks=_START_TICKS,
-            process_device=22, process_inode=77, pid_namespace_device=4, pid_namespace_inode=605,
+            process_device=22, process_inode=77, pid_namespace_device=4, pid_namespace_inode=0xEFFFFFFC,
             time_namespace_device=4, time_namespace_inode=606, proc_mount_device=22, proc_mount_inode=1,
             pidfd_device=28, pidfd_inode=2**32 + 911,
         )
@@ -691,6 +691,14 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.read_guard.return_value = replace(self.guard, proc_mount_inode=self.guard.proc_mount_inode + 1)
         with self.assertRaisesRegex(RecoveryRequired, "identity differs"), self.open_guest():
             self.fail("A receipt used a different proc mount than the launcher")
+        self.assertIsNone(self.journal.native_guard_dispatch(self.owner).identity)
+        self.assert_unreleased_guard_reaped()
+
+    def test_guard_in_nested_pid_scope_cannot_record_or_authorize_exec(self):
+        self.script_native_launch()
+        self.read_guard.return_value = replace(self.guard, pid_namespace_inode=0xF0000000)
+        with self.assertRaisesRegex(QemuGuardIdentityError, "initial Linux PID namespace"), self.open_guest():
+            self.fail("An unrecoverable guard scope authorized QEMU")
         self.assertIsNone(self.journal.native_guard_dispatch(self.owner).identity)
         self.assert_unreleased_guard_reaped()
 
