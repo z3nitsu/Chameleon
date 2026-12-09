@@ -79,6 +79,7 @@ class ConnectedLinkObservationTests(unittest.TestCase):
 
     def test_binds_all_pre_capture_checks_to_one_pinned_namespace(self):
         facts = self.inspect()
+        self.assertEqual(facts.run_id, self.budget.run_id)
         self.assertEqual(facts.topology.namespace, NAMESPACE)
         self.assertEqual(facts.topology.link_policy_sha256, LINK.sha256)
         self.assertEqual((facts.topology.before_ns, facts.topology.after_ns), (200, 220))

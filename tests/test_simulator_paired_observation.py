@@ -359,3 +359,27 @@ class PairedSimulatorObservationTests(unittest.TestCase):
             with self.assertRaisesRegex(PreflightError, "differs from its paused attachment"):
                 self.read_startup(paused)
             self.console.assert_called_once()
+
+    def test_alternate_logging_stays_enrolled_and_requires_native_tap_observation(self):
+        alternate = Mock(return_value="observed direct provider")
+        with self.assertRaisesRegex(PreflightError, "authorized namespace pin"):
+            observation.PairedSimulatorObserver(self.runner, inspect_log=alternate)
+        topology = self.enrolled.topology
+        pinned = PinnedNetworkNamespace(-1, -1, topology.namespace)
+        descriptor = TapDescriptorFacts(topology.namespace, LinkIdentity(
+            topology.simulator_ifindex, topology.link.simulator.tap_name, True, topology.link.bridge.ifindex,
+            "tun", "tap", True,
+        ), 0x5802)
+        attached = ConnectedQemuTapFacts(RUN_ID, LinkRole.SIMULATOR, BINDING.sha256, POLICY.sha256, PAUSED_QEMU, descriptor)
+        with patch.object(observation, "inspect_enrolled_qemu_tap", return_value=attached):
+            self.observer = observation.PairedSimulatorObserver(
+                self.runner, pinned=pinned, operator_authorized=True, inspect_log=alternate,
+            )
+            self.enrolled = replace(self.enrolled, log_policy="enrolled direct policy", log=alternate.return_value)
+            self.assertEqual(self.admitted().tap, descriptor)
+            self.logger.assert_not_called()
+            self.assertEqual(alternate.call_args_list, [call(self.budget)] * 2)
+            self.arrange()
+            alternate.return_value = "different direct provider"
+            with self.assertRaisesRegex(PreflightError, "logger identity or bounds changed"):
+                self.observer.check_paused(self.enrolled, self.budget)

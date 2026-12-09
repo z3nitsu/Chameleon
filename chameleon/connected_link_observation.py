@@ -27,6 +27,8 @@ from .tcx_observation import TCXObservation, read_tcx_observation
 class ConnectedLinkPreCaptureFacts:
     """Host link observations collected before any packet collector starts."""
 
+    run_id: str
+    view: SysfsNetworkView
     topology: LinkTopologyProjection
     firewall: LinkFirewallObservation
     ruleset_generation: int
@@ -92,6 +94,6 @@ def inspect_connected_link_before_capture(
     budget.check()
     topology = validate_link_topology(policy, before, after)
     return ConnectedLinkPreCaptureFacts(
-        topology=topology, firewall=firewall, ruleset_generation=generation, hooks=hooks, qdiscs=qdiscs,
+        run_id=budget.run_id, view=view, topology=topology, firewall=firewall, ruleset_generation=generation, hooks=hooks, qdiscs=qdiscs,
         tcx=tcx, packet_sockets_before=sockets_before, packet_sockets_after=sockets_after,
     )

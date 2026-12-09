@@ -10,16 +10,19 @@ from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
+from xml.etree import ElementTree as ET
 
 from chameleon import qemu_console_attachment as attachment
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget, RunCancelled
 from chameleon.link_topology import LinkTopologyPolicy, NetworkNamespaceIdentity
+from chameleon.network_smoke_definition import build_network_smoke_definition, validate_network_smoke_definition
 from chameleon.qemu_executable import QemuExecutableError, QemuExecutableFacts
 from chameleon.qemu_runtime import QemuProcessPolicy
 from chameleon.simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from chameleon.simulator_paired_definition import validate_paired_simulator_definition
-from test_network_smoke_definition import BOOT as ANALYSIS_BOOT
+from chameleon.smoke_capture import MAX_SMOKE_CONSOLE_BYTES
+from test_network_smoke_definition import BOOT as ANALYSIS_BOOT, inputs as network_inputs, provider_views
 from test_simulator_paired_definition import BOOT_POLICY, CONSOLE, POLICY, RUN_ID, enrollment
 from test_simulator_paired_observation import ACTIVE, BINDING, INACTIVE, NAME, PAUSED_QEMU, QEMU_UID
 from test_smoke_admission import BINDING as ANALYSIS_BINDING, QEMU as ANALYSIS_QEMU
@@ -49,6 +52,25 @@ ENDPOINT = validate_paired_simulator_definition(
     BINDING, **enrollment(), inactive_xml=INACTIVE, inactive_sha256=sha256(INACTIVE).hexdigest(),
     active_xml=ACTIVE, active_id=8,
 ).active
+
+
+def paired_analysis_projection():
+    binding, args = network_inputs(paired=True)
+    submitted = build_network_smoke_definition(binding, **args)
+    inactive, active = provider_views(submitted, paired=True)
+    endpoint = validate_network_smoke_definition(
+        binding, **args, inactive_xml=inactive, inactive_sha256=sha256(inactive).hexdigest(),
+        active_xml=active, active_id=7,
+    ).active
+    return binding, endpoint, ET.fromstring(active).findtext("name")
+
+
+PAIRED_BINDING, PAIRED_ENDPOINT, PAIRED_NAME = paired_analysis_projection()
+PAIRED_RUNTIME = replace(RUNTIME, domain_name=PAIRED_NAME, link=replace(RUNTIME.link, arguments=replace(
+    RUNTIME.link.arguments, domain_uuid=PAIRED_BINDING.domain_uuid, active_id=PAIRED_ENDPOINT.active_id,
+    domain_xml_sha256=PAIRED_ENDPOINT.domain_xml_sha256, tap_name=PAIRED_ENDPOINT.tap_name,
+    mac_address=PAIRED_ENDPOINT.mac_address, pci_address=PAIRED_ENDPOINT.pci_address,
+)))
 
 
 def fdinfo(*, flags=WRITER_FLAGS, mount=WRITER_MOUNT, inode=OUTPUT.inode, position=65):
@@ -85,6 +107,7 @@ class QemuConsoleAttachmentTests(unittest.TestCase):
         self.directory = Mock(side_effect=self._open_directory)
         self.runtime = Mock(return_value=RUNTIME)
         self.network_runtime = Mock(return_value=NETWORK_RUNTIME)
+        self.paired_network_runtime = Mock(return_value=PAIRED_RUNTIME)
         self.executable = Mock(return_value=EXECUTABLE)
         self.recheck_executable = Mock()
         self.boot = Mock(return_value=HOST_BOOT)
@@ -102,6 +125,7 @@ class QemuConsoleAttachmentTests(unittest.TestCase):
             patch.object(attachment, "read_host_boot_id", self.boot),
             patch.object(attachment, "inspect_paired_simulator_qemu_runtime", self.runtime),
             patch.object(attachment, "inspect_network_smoke_zero_nic_runtime", self.network_runtime),
+            patch.object(attachment, "inspect_network_smoke_paired_qemu_runtime", self.paired_network_runtime),
             patch.object(attachment, "inspect_qemu_executable", self.executable),
             patch.object(attachment, "_recheck_qemu_executable", self.recheck_executable),
             patch.object(attachment, "_linux_flags", return_value=(0x10000, 0)),
@@ -156,6 +180,60 @@ class QemuConsoleAttachmentTests(unittest.TestCase):
             "host_boot_id": HOST_BOOT, "qemu_sha256": EXECUTABLE.sha256, "output": OUTPUT,
             "directory": DIRECTORY, "budget": self.budget, "operator_authorized": True,
         } | overrides))
+
+    def observe_paired_network(self, *, endpoint=PAIRED_ENDPOINT, binding=PAIRED_BINDING, **overrides):
+        return attachment.inspect_network_smoke_paired_direct_console(endpoint, binding, **({
+            "domain_name": PAIRED_NAME, "active_id": PAIRED_ENDPOINT.active_id,
+            "boot_policy": ANALYSIS_BOOT, "qemu_policy": self.qemu_policy, "topology": self.topology,
+            "qemu_sha256": EXECUTABLE.sha256, "output": OUTPUT, "directory": DIRECTORY,
+            "budget": self.budget, "operator_authorized": True,
+        } | overrides))
+
+    def test_paired_network_binds_the_analysis_runtime_and_run_console(self):
+        result = self.observe_paired_network()
+        self.assertEqual(result, attachment.PairedNetworkSmokeDirectConsoleAttachment(
+            RUN_ID, HOST_BOOT, PAIRED_BINDING.sha256, PAIRED_RUNTIME, EXECUTABLE, DIRECTORY, OUTPUT,
+            (40, 41), WRITER_MOUNT, PAIRED_ENDPOINT.active_id, PAIRED_ENDPOINT.domain_xml_sha256, POLICY.sha256,
+        ))
+        self.assertEqual(self.paired_network_runtime.call_args_list, [call(
+            PAIRED_ENDPOINT, PAIRED_BINDING, domain_name=PAIRED_NAME, kernel_path=ANALYSIS_BOOT.kernel.path,
+            initrd_path=ANALYSIS_BOOT.initrd.path, policy=self.qemu_policy,
+        )] * 2)
+        self.assertEqual(self.path_stat.call_args_list, [call(f"network-{RUN_ID}.log", CONSOLE_PARENT)] * 2)
+        self.syscall.assert_called_once()
+        self.runtime.assert_not_called()
+        self.network_runtime.assert_not_called()
+
+    def test_paired_network_refuses_inactive_wrong_role_or_unmatched_active_projection(self):
+        other = self.topology.link.simulator
+        cases = (
+            {"operator_authorized": False}, {"active_id": 0}, {"active_id": 8},
+            {"endpoint": replace(PAIRED_ENDPOINT, active_id=None)},
+            {"endpoint": replace(PAIRED_ENDPOINT, domain_xml_sha256="unbound")},
+            {"binding": BINDING}, {"endpoint": replace(ENDPOINT, active_id=PAIRED_ENDPOINT.active_id)},
+            {"endpoint": replace(PAIRED_ENDPOINT, tap_name=other.tap_name)},
+            {"endpoint": replace(PAIRED_ENDPOINT, mac_address=other.mac_address)},
+            {"endpoint": replace(PAIRED_ENDPOINT, pci_address=(0, other.pci_bus + 1, 0, 0))},
+        )
+        for overrides in cases:
+            with self.subTest(overrides=overrides), self.assertRaises(attachment.DirectConsoleAttachmentError):
+                self.observe_paired_network(**overrides)
+        self.paired_network_runtime.assert_not_called()
+        self.directory.assert_not_called()
+
+    def test_paired_network_enforces_the_analysis_console_limit_and_runtime_bracket(self):
+        self.console_file.st_size = MAX_SMOKE_CONSOLE_BYTES + 1
+        with self.assertRaisesRegex(attachment.DirectConsoleAttachmentError, "startup byte limit"):
+            self.observe_paired_network()
+        self.console_file.st_size = MAX_SMOKE_CONSOLE_BYTES
+        self.info_for_fd["40"] = fdinfo(position=MAX_SMOKE_CONSOLE_BYTES + 1)
+        with self.assertRaisesRegex(attachment.DirectConsoleAttachmentError, "write-only append"):
+            self.observe_paired_network()
+        self.syscall.assert_not_called()
+        self.info_for_fd["40"] = fdinfo(position=MAX_SMOKE_CONSOLE_BYTES)
+        self.paired_network_runtime.side_effect = (PAIRED_RUNTIME, replace(PAIRED_RUNTIME, start_ticks=RUNTIME.start_ticks + 1))
+        with self.assertRaisesRegex(attachment.DirectConsoleAttachmentError, "runtime changed"):
+            self.observe_paired_network()
 
     def test_network_smoke_uses_the_zero_nic_runtime_and_run_console_only(self):
         result = self.observe_network()

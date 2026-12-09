@@ -28,6 +28,7 @@ SERIAL = DirectLogStoragePolicy(
 )
 DIAGNOSTICS = replace(SERIAL, directory=provider._DIAGNOSTIC_DIRECTORY, directory_owner_uid=0,
                       directory_identity=LogIdentity(43, 1), mount_id=42)
+PEER_SERIAL = replace(SERIAL, directory="/var/tmp/chameleon-peer-serial", directory_identity=LogIdentity(44, 1), mount_id=43)
 LISTENER = b"0000000000000000: 00000002 00000000 00010000 0001 01 1977 /run/libvirt/virtqemud-sock\n"
 UNIX_TABLE = provider._UNIX_HEADER + b"\n" + LISTENER
 PROC_STATUS = b"Name:\tvirtqemud\nTgid:\t411\nNSpid:\t411\nUid:\t0\t0\t0\t0\n"
@@ -190,9 +191,9 @@ class ProviderObservationTests(unittest.TestCase):
         self.exe_end = self.enterContext(patch.object(provider, "_executable_at"))
         self.peer = self.enterContext(patch.object(provider, "_check_peer"))
 
-    def observe(self, budget=None, diagnostics=DIAGNOSTICS):
+    def observe(self, budget=None, diagnostics=DIAGNOSTICS, peer=None):
         return provider.inspect_direct_log_provider(POLICY, serial_storage=SERIAL, diagnostics_storage=diagnostics,
-                                                    budget=budget or stage())
+                                                    budget=budget or stage(), peer_serial_storage=peer)
 
     def test_success_brackets_explicit_endpoint_with_root_generation_listener_and_caps(self):
         launch = stage()
@@ -212,6 +213,19 @@ class ProviderObservationTests(unittest.TestCase):
         self.pin.side_effect = [None, provider.DirectLogProviderError("provider namespace differs")]
         with self.assertRaisesRegex(provider.DirectLogProviderError, "namespace differs"):
             self.observe()
+        self.peer.assert_not_called()
+
+    def test_brackets_both_serial_mounts_and_shared_diagnostics_with_one_endpoint(self):
+        launch = stage()
+        got = self.observe(launch, peer=PEER_SERIAL)
+        self.assertEqual(got.peer_serial_storage, measured_storage(PEER_SERIAL, None))
+        self.assertEqual(self.storage.call_args_list, [call(policy, launch) for policy in (SERIAL, DIAGNOSTICS, PEER_SERIAL)] * 2)
+        self.peer.assert_called_once()
+
+    def test_rejects_a_peer_mount_alias_before_connecting(self):
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "separate enrolled"):
+            self.observe(peer=replace(PEER_SERIAL, directory_identity=SERIAL.directory_identity))
+        self.storage.assert_not_called()
         self.peer.assert_not_called()
 
     def test_wrong_root_wrong_executable_and_unowned_listener_all_prevent_probe(self):

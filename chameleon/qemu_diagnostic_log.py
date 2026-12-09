@@ -10,7 +10,7 @@ from math import isfinite
 from pathlib import PurePosixPath
 
 from .boot_artifacts import BootArtifactError, _canonical_path, _check_chain, _directory_chain, _entry_stat, _linux_flags
-from .connected_qemu_runtime import _require_caller_pid_namespace
+from .connected_qemu_runtime import ConnectedQemuRuntimeFacts, _require_caller_pid_namespace
 from .console_capture import ConsoleCaptureError, LogIdentity, _enrolled_console_state
 from .controller import Budget
 from .host_link_identity import _open_directory, _read_entry, _require_procfs, read_host_boot_id
@@ -34,12 +34,12 @@ class QemuDiagnosticLogError(PreflightError):
 
 
 @dataclass(frozen=True, slots=True)
-class QemuDiagnosticLog:
+class QemuDiagnosticLog[RuntimeT: (QemuRuntimeFacts, ConnectedQemuRuntimeFacts)]:
     """Observed stdout and stderr aliases of one driver-managed local file."""
 
     run_id: str
     host_boot_id: str
-    runtime: QemuRuntimeFacts
+    runtime: RuntimeT
     directory: LogIdentity
     output: LogIdentity
     mount_id: int
@@ -58,11 +58,11 @@ def _check_standard_writers(proc_fd: int, fdinfo: int, output: LogIdentity, moun
         _enrolled_console_state(os.stat(slot, dir_fd=proc_fd), output, 0)
 
 
-def inspect_qemu_diagnostic_log(
-    runtime: QemuRuntimeFacts, executable: QemuExecutableFacts, *, host_boot_id: str,
+def inspect_qemu_diagnostic_log[RuntimeT: (QemuRuntimeFacts, ConnectedQemuRuntimeFacts)](
+    runtime: RuntimeT, executable: QemuExecutableFacts, *, host_boot_id: str,
     directory_path: str, directory: LogIdentity, mount_id: int, serial: LogIdentity,
     budget: Budget, operator_authorized: bool,
-) -> QemuDiagnosticLog:
+) -> QemuDiagnosticLog[RuntimeT]:
     """Match both diagnostic descriptors to a dedicated root-owned provider log.
 
     The caller owns the paused-domain bracket and has verified the runtime and
@@ -77,7 +77,7 @@ def inspect_qemu_diagnostic_log(
         raise QemuDiagnosticLogError("Diagnostic log inspection requires a finite stage deadline")
     budget.check()
     if (
-        type(runtime) is not QemuRuntimeFacts or type(executable) is not QemuExecutableFacts
+        type(runtime) not in (QemuRuntimeFacts, ConnectedQemuRuntimeFacts) or type(executable) is not QemuExecutableFacts
         or type(runtime.domain_name) is not str or not _DOMAIN_NAME.fullmatch(runtime.domain_name)
         or type(runtime.pid) is not int or not 0 < runtime.pid < 2**31
         or not _canonical_path(directory_path) or PurePosixPath(directory_path) == PurePosixPath("/")
@@ -86,6 +86,7 @@ def inspect_qemu_diagnostic_log(
     ):
         raise QemuDiagnosticLogError("Diagnostic logging requires an enrolled domain, file, and mount")
     name = f"{runtime.domain_name}.log"
+    argv_sha256 = runtime.argv_sha256 if type(runtime) is QemuRuntimeFacts else runtime.link.arguments.argv_sha256
     try:
         if read_host_boot_id() != host_boot_id:
             raise QemuDiagnosticLogError("The current host boot differs from diagnostic log enrollment")
@@ -108,7 +109,7 @@ def inspect_qemu_diagnostic_log(
             fdinfo = _open_directory(stack, "fdinfo", parent=process)
             require_generation = partial(
                 _require_generation, process, pid=runtime.pid, start_ticks=runtime.start_ticks,
-                argv_sha256=runtime.argv_sha256,
+                argv_sha256=argv_sha256,
             )
             require_generation()
             _recheck_qemu_executable(process, executable, budget)

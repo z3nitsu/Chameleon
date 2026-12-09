@@ -15,7 +15,8 @@ from pathlib import Path
 
 from .boot_artifacts import BootArtifactsPolicy, _check_chain, _entry_stat, _linux_flags
 from .connected_qemu_runtime import (
-    ConnectedQemuRuntimeFacts, _require_caller_pid_namespace, inspect_paired_simulator_qemu_runtime,
+    ConnectedQemuRuntimeFacts, _require_caller_pid_namespace, inspect_network_smoke_paired_qemu_runtime,
+    inspect_paired_simulator_qemu_runtime,
 )
 from .console_capture import (
     ConsoleCaptureError, LogIdentity, _check_rollovers, _console_directory, _enrolled_console_path,
@@ -35,7 +36,7 @@ from .simulator_link import LinkEndpointProjection
 from .simulator_probe_definition import simulator_probe_console_path
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES
 from .tap_descriptor import _KCMP_FILE, _SYS_KCMP, _native_abi
-from .virtualization import LabBinding, PreflightError, _UUID
+from .virtualization import LabBinding, PreflightError, _DIGEST, _UUID
 
 
 _MAX_FDS = 128
@@ -76,6 +77,15 @@ class DirectConsoleAttachment(_DirectConsoleAttachment[ConnectedQemuRuntimeFacts
 @dataclass(frozen=True, slots=True)
 class NetworkSmokeDirectConsoleAttachment(_DirectConsoleAttachment[QemuRuntimeFacts]):
     """Direct serial attachment for the enrolled zero-NIC network fixture."""
+
+
+@dataclass(frozen=True, slots=True)
+class PairedNetworkSmokeDirectConsoleAttachment(_DirectConsoleAttachment[ConnectedQemuRuntimeFacts]):
+    """Direct serial attachment for the enrolled active analysis projection."""
+
+    active_id: int
+    active_xml_sha256: str
+    link_policy_sha256: str
 
 
 def _writer_slots(
@@ -215,6 +225,54 @@ def inspect_network_smoke_zero_nic_direct_console(
     )
     return NetworkSmokeDirectConsoleAttachment(
         budget.run_id, host_boot_id, binding.sha256, runtime, executable, directory, output, slots, mount,
+    )
+
+
+def inspect_network_smoke_paired_direct_console(
+    endpoint: LinkEndpointProjection, binding: LabBinding, *, domain_name: str, active_id: int,
+    boot_policy: BootArtifactsPolicy, qemu_policy: QemuProcessPolicy, topology: LinkTopologyPolicy,
+    qemu_sha256: str, output: LogIdentity, directory: LogIdentity, budget: Budget, operator_authorized: bool,
+) -> PairedNetworkSmokeDirectConsoleAttachment:
+    """Observe the direct serial writers of the enrolled paired analysis guest.
+
+    Under the deployment lease, the caller supplies the validated active
+    analysis projection, brackets the observation with exact paused provider
+    checks, and independently verifies native TAP attachment and log allocation
+    limits. The caller excludes other writers and changes to the provider,
+    monitor, file descriptions, or mounts throughout the observation.
+    """
+    _require_scope(budget, operator_authorized)
+    if (
+        type(topology) is not LinkTopologyPolicy or type(binding) is not LabBinding
+        or type(endpoint) is not LinkEndpointProjection or type(boot_policy) is not BootArtifactsPolicy
+        or type(qemu_policy) is not QemuProcessPolicy
+        or type(active_id) is not int or not 0 < active_id <= _MAX_NUMBER
+        or type(endpoint.active_id) is not int or endpoint.active_id != active_id
+        or type(endpoint.domain_xml_sha256) is not str or not _DIGEST.fullmatch(endpoint.domain_xml_sha256)
+    ):
+        raise DirectConsoleAttachmentError("Paired network smoke requires the enrolled active analysis projection")
+    analysis = topology.link.analysis
+    if (
+        binding.domain_uuid != analysis.domain_uuid or endpoint.domain_uuid != analysis.domain_uuid
+        or endpoint.tap_name != analysis.tap_name or endpoint.mac_address != analysis.mac_address
+        or endpoint.pci_address != (0, analysis.pci_bus, 0, 0)
+    ):
+        raise DirectConsoleAttachmentError("The direct console endpoint differs from the enrolled analysis role")
+
+    def observe_runtime() -> ConnectedQemuRuntimeFacts:
+        return inspect_network_smoke_paired_qemu_runtime(
+            endpoint, binding, domain_name=domain_name, kernel_path=boot_policy.kernel.path,
+            initrd_path=boot_policy.initrd.path, policy=qemu_policy,
+        )
+
+    host_boot = topology.namespace.boot_id
+    runtime, executable, slots, mount = _inspect_direct_console(
+        Path(network_smoke_console_path(boot_policy, budget.run_id)), host_boot, boot_policy.directory_owner_uid,
+        qemu_sha256, output, directory, budget, observe_runtime, max_bytes=MAX_SMOKE_CONSOLE_BYTES,
+    )
+    return PairedNetworkSmokeDirectConsoleAttachment(
+        budget.run_id, host_boot, binding.sha256, runtime, executable, directory, output, slots, mount,
+        active_id, endpoint.domain_xml_sha256, topology.link.sha256,
     )
 
 

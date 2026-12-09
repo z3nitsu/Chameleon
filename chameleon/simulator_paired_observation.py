@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read the enrolled paired simulator before resume and during startup."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
 from math import isfinite
@@ -28,7 +29,7 @@ from .simulator_paired_definition import _enrolled_output, _require_paired_archi
 from .simulator_peer_enrollment import SimulatorPeerEnrollment
 from .smoke_admission import _ProbeEnrollment, _ProbeObserver
 from .tap_descriptor import TapDescriptorFacts
-from .virtlogd import inspect_virtlogd
+from .virtlogd import VirtlogdPolicy, inspect_virtlogd
 from .virtualization import PreflightError
 
 
@@ -103,15 +104,18 @@ class PairedSimulatorObserver:
 
     def __init__(
         self, runner: CommandRunner = _run_virsh, *, pinned: PinnedNetworkNamespace | None = None,
-        operator_authorized: bool = False,
+        operator_authorized: bool = False, inspect_log: Callable[[Budget], object] | None = None,
     ) -> None:
         if not (
             (pinned is None and operator_authorized is False)
             or (type(pinned) is PinnedNetworkNamespace and operator_authorized is True)
         ):
             raise PreflightError("Paired TAP attribution requires an explicitly authorized namespace pin")
+        if inspect_log is not None and (pinned is None or not callable(inspect_log)):
+            raise PreflightError("Alternate paired logger observation requires the same authorized namespace pin")
         self._runner = runner
         self._pinned = pinned
+        self._inspect_log = inspect_log
 
     def check_paused(self, enrolled: PairedSimulatorEnrollment, budget: Budget) -> PausedPairedSimulatorFacts:
         """Observe the selected simulator and empty console before a separately authorized resume."""
@@ -196,8 +200,14 @@ class PairedSimulatorObserver:
             )
             qemu, tap = attached.runtime, attached.descriptor
         budget.check()
-        if inspect_virtlogd(enrolled.log_policy) != enrolled.log:
-            raise PreflightError("Virtlogd identity or bounds changed during paired simulator observation")
+        if self._inspect_log is None:
+            if type(enrolled.log_policy) is not VirtlogdPolicy:
+                raise PreflightError("Paired simulator observation requires a qualified observer for its logging policy")
+            log = inspect_virtlogd(enrolled.log_policy)
+        else:
+            log = self._inspect_log(budget)
+        if type(log) is not type(enrolled.log) or log != enrolled.log:
+            raise PreflightError("The logger identity or bounds changed during paired simulator observation")
         _require_host_boot(enrolled, budget)
         budget.check()
         return active, qemu, tap

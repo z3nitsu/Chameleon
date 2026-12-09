@@ -89,6 +89,7 @@ class DirectLogProviderFacts:
     listener_inode: int
     serial_storage: DirectLogStorageFacts
     diagnostics_storage: DirectLogStorageFacts
+    peer_serial_storage: DirectLogStorageFacts | None = None
 
 
 def _require_generation(process: int, policy: DirectLogProviderPolicy) -> None:
@@ -231,27 +232,30 @@ def _check_peer(policy: DirectLogProviderPolicy, budget: Budget) -> None:
 
 def inspect_direct_log_provider(
     policy: DirectLogProviderPolicy, *, serial_storage: DirectLogStoragePolicy, diagnostics_storage: DirectLogStoragePolicy,
-    budget: Budget,
+    budget: Budget, peer_serial_storage: DirectLogStoragePolicy | None = None,
 ) -> DirectLogProviderFacts:
     """Check the running provider and one exact endpoint before controller traffic."""
     if not _native_abi() or type(policy) is not DirectLogProviderPolicy:
         raise DirectLogProviderError("Provider verification requires native x86-64 Linux and an exact enrollment")
     if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -float("inf") < budget.deadline < float("inf"):
         raise DirectLogProviderError("Provider verification requires a finite stage deadline")
+    storage_policies = (serial_storage, diagnostics_storage)
+    if peer_serial_storage is not None:
+        storage_policies += (peer_serial_storage,)
+    if any(type(item) is not DirectLogStoragePolicy for item in storage_policies) or diagnostics_storage.directory != _DIAGNOSTIC_DIRECTORY:
+        raise DirectLogProviderError("Provider verification requires exact enrolled storage caps")
     if (
-        type(serial_storage) is not DirectLogStoragePolicy or type(diagnostics_storage) is not DirectLogStoragePolicy
-        or serial_storage.host_boot_id != diagnostics_storage.host_boot_id
-        or serial_storage.mount_namespace_identity != diagnostics_storage.mount_namespace_identity
-        or serial_storage.mount_id == diagnostics_storage.mount_id
-        or serial_storage.directory_identity.device == diagnostics_storage.directory_identity.device
-        or diagnostics_storage.directory != _DIAGNOSTIC_DIRECTORY
+        len({item.host_boot_id for item in storage_policies}) != 1
+        or len({item.mount_namespace_identity for item in storage_policies}) != 1
+        or len({item.mount_id for item in storage_policies}) != len(storage_policies)
+        or len({item.directory_identity.device for item in storage_policies}) != len(storage_policies)
+        or len({item.directory for item in storage_policies}) != len(storage_policies)
     ):
         raise DirectLogProviderError("Provider verification requires separate enrolled serial and diagnostics caps in the same host namespace")
 
     try:
         budget.check()
-        serial = inspect_direct_log_storage(serial_storage, budget)
-        diagnostics = inspect_direct_log_storage(diagnostics_storage, budget)
+        storage = tuple(inspect_direct_log_storage(item, budget) for item in storage_policies)
         namespace = serial_storage.mount_namespace_identity
         with ExitStack() as stack:
             proc = _open_directory(stack, "/proc")
@@ -311,7 +315,7 @@ def inspect_direct_log_provider(
             _check_peer(policy, budget)
             if require_listener() != listener_inode:
                 raise DirectLogProviderError("The dedicated listener changed across endpoint verification")
-            if inspect_direct_log_storage(serial_storage, budget) != serial or inspect_direct_log_storage(diagnostics_storage, budget) != diagnostics:
+            if tuple(inspect_direct_log_storage(item, budget) for item in storage_policies) != storage:
                 raise DirectLogProviderError("The enrolled log storage caps changed across endpoint verification")
             with ExitStack() as sample:
                 require_current_daemon(sample)
@@ -324,5 +328,5 @@ def inspect_direct_log_provider(
 
     return DirectLogProviderFacts(
         f"qemu+unix:///system?mode=direct&socket={policy.socket_path}", policy.pid, policy.start_ticks, root, root_mount,
-        namespace, LogIdentity(*_identity(executable)), policy.socket_identity, listener_inode, serial, diagnostics,
+        namespace, LogIdentity(*_identity(executable)), policy.socket_identity, listener_inode, *storage,
     )

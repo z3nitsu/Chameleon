@@ -118,6 +118,7 @@ def _require_boot_directory(policy: NetworkSmokeDirectLogPolicy, boot: BootArtif
 
 def inspect_network_smoke_direct_provider(
     policy: NetworkSmokeDirectProviderPolicy, boot: BootArtifactsPolicy, budget: Budget, *, operator_authorized: bool,
+    peer_serial_storage: DirectLogStoragePolicy | None = None,
 ) -> NetworkSmokeDirectProvider:
     """Check the dedicated provider's endpoint, launch provenance and log path view."""
     if operator_authorized is not True or type(policy) is not NetworkSmokeDirectProviderPolicy:
@@ -134,6 +135,7 @@ def inspect_network_smoke_direct_provider(
     before = read_config()
     endpoint = inspect_direct_log_provider(
         daemon, serial_storage=policy.logs.serial, diagnostics_storage=policy.logs.diagnostics, budget=budget,
+        peer_serial_storage=peer_serial_storage,
     )
     if endpoint.uri != policy.uri or read_config() != before:
         raise NetworkSmokeDirectLogsError("The direct provider URI or launch configuration differs from enrollment")
