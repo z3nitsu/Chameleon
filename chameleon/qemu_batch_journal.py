@@ -352,6 +352,17 @@ class QemuBatchJournal:
                 self._states(db, run_id)
             return run_id
 
+    def require_idle_launch_storage(self) -> None:
+        """Check the enrolled idle journal's core tables without making a reservation."""
+        with self._database() as db:
+            if self._active_run(db) is not None:
+                raise RecoveryRequired("Retire the existing QEMU batch before preparing another launch")
+            db.execute("SELECT run_id, boot_id, finished FROM batch_runs LIMIT 0")
+            db.execute(
+                "SELECT run_id, instance_id, machine_id, domain_uuid, launch_id, phase, pending, pid, start_ticks, argv_sha256 "
+                "FROM batch_members LIMIT 0",
+            )
+
     def states(self, run_id: str) -> tuple[BatchMemberState, ...]:
         _require_format(run_id, _HEX_ID, "run ID")
         with self._database() as db:

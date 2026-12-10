@@ -25,7 +25,9 @@ from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchan
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.qemu_native_launcher import NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy
 from chameleon.qemu_native_state import NativeQemuStateEnrollment
-from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun, NativeUdpProbeGuest, run_native_udp_peer_probe
+from chameleon.qemu_udp_peer_qualification import (
+    NativeUdpProbeActiveRun, NativeUdpProbeGuest, check_native_udp_peer_probe, run_native_udp_peer_probe,
+)
 from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
 from chameleon.scoped_route_probe_receipt import ScopedRouteProbeReceipt
 from chameleon.udp_peer_probe_enrollment import (
@@ -277,3 +279,32 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
             self.run_probe()
         self.assertEqual(self.active, RUN)
         self.assertEqual(self.events[-1], "lease released")
+
+    def test_check_opens_the_exact_enrollments_under_lease_without_start_or_retirement(self):
+        def check(*, budget):
+            self.assertEqual(budget, self.budget)
+            self.assertEqual(self.events, ["lease acquired"])
+            self.assertEqual([call.args[0] for call in self.open_console.call_args_list],
+                             [self.sender.console, self.receiver.console])
+
+        self.batch.check_launch_ready.side_effect = check
+        check_native_udp_peer_probe(
+            self.state, self.environment, sender=self.sender, receiver=self.receiver, policy=self.policy,
+            namespace=self.namespace, budget=self.budget, operator_authorized=True,
+        )
+        self.assertEqual(self.events, ["lease acquired", "lease released"])
+        self.batch.check_launch_ready.assert_called_once_with(budget=self.budget)
+        self.batch.serve.assert_not_called()
+        self.batch.stop.assert_not_called()
+
+    def test_check_of_pending_deployment_reports_the_original_run_and_refuses_console_admission(self):
+        self.active = "7" * 32
+        with self.assertRaises(NativeUdpProbeActiveRun) as raised:
+            check_native_udp_peer_probe(
+                self.state, self.environment, sender=self.sender, receiver=self.receiver, policy=self.policy,
+                namespace=self.namespace, budget=self.budget, operator_authorized=True,
+            )
+        self.assertEqual(raised.exception.run_id, self.active)
+        self.batch.check_launch_ready.assert_not_called()
+        self.open_console.assert_not_called()
+        self.batch.stop.assert_not_called()

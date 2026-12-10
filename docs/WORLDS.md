@@ -62,13 +62,17 @@ Each projected record has the original ingress bytes and any completed write. Th
 
 ### Run and retain a managed UDP probe
 
-Run these commands from the operator-enrolled namespace using the enrolled unprivileged account. `LAB_CONFIG` is the protected operator file. `EVIDENCE_ROOT` is an existing private 0700 directory owned by that account. The command prints the new run ID and stores its evidence under that ID. Reuse the topology and deployment pins for repeated probes, and enroll two fresh console files for each new run.
+Run these commands from the operator-enrolled namespace using the enrolled unprivileged account. `LAB_CONFIG` is the protected operator file. `EVIDENCE_ROOT` is an existing private 0700 directory owned by that account. Reuse the topology and deployment pins for repeated probes, and enroll two fresh console files for each new run.
 
 ```sh
+chameleon network check-udp-probe examples/networks/udp-peer.json \
+  --lab "$LAB_CONFIG" --operator-authorized
 chameleon network qualify-udp-probe examples/networks/udp-peer.json \
   --lab "$LAB_CONFIG" --output "$EVIDENCE_ROOT" --operator-authorized
 chameleon network verify-udp-probe-packet "$EVIDENCE_ROOT/$RUN_ID"
 ```
+
+The readiness command checks the enrolled topology, idle journal, two empty consoles, resident KVM API, namespace and confinement prerequisites, and pinned boot inputs. It opens the existing files for inspection and reserves no run or output. A reported run ID identifies existing state that requires retirement. A successful check covers those inputs at the time of observation. QMP admission, packet delivery, and retirement are measured by the qualification run, which prints its new run ID and stores evidence under that ID.
 
 The version 1 operator file has exactly `version`, `topology_sha256`, `state`, `policy`, `namespace`, `sender`, and `receiver`. The reader checks the topology digest before opening the deployment. Keep this file private and outside the tracked example data. [Enrollment fields](../chameleon/qemu_udp_probe_config.py)
 

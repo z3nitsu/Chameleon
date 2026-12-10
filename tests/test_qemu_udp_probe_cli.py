@@ -18,6 +18,7 @@ from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun
 
 _RUN = "4" * 32
 _OTHER_RUN = "5" * 32
+_ENVIRONMENT = "8" * 64
 _MODULE = "chameleon.qemu_udp_probe_cli"
 
 
@@ -25,7 +26,8 @@ class NativeUdpProbeCliTests(unittest.TestCase):
     def setUp(self):
         self.events = []
         self.config = SimpleNamespace(
-            state=object(), environment=object(), policy=SimpleNamespace(uid=1234), namespace=object(),
+            state=object(), environment=SimpleNamespace(plan=SimpleNamespace(sha256=_ENVIRONMENT)),
+            policy=SimpleNamespace(uid=1234), namespace=object(),
             sender=SimpleNamespace(guest=SimpleNamespace(port=object())),
             receiver=SimpleNamespace(guest=SimpleNamespace(port=object())),
         )
@@ -39,6 +41,7 @@ class NativeUdpProbeCliTests(unittest.TestCase):
         self.load = self.enterContext(patch(f"{_MODULE}.load_native_udp_probe_config", return_value=self.config))
         self.pin = self.enterContext(patch(f"{_MODULE}.pin_network_namespace", side_effect=self.pinned_namespace))
         self.open_packet = self.enterContext(patch(f"{_MODULE}.open_udp_probe_packet_output", side_effect=self.output_packet))
+        self.check_pair = self.enterContext(patch(f"{_MODULE}.check_native_udp_peer_probe"))
         self.native = self.enterContext(patch(f"{_MODULE}.run_native_udp_peer_probe", side_effect=self.run_guest_pair))
         self.recover = self.enterContext(patch(f"{_MODULE}.open_native_qemu_ethernet_batch", side_effect=self.native_batch))
         self.enterContext(patch(f"{_MODULE}._cancellation_signals", side_effect=self.cancel_scope))
@@ -108,6 +111,33 @@ class NativeUdpProbeCliTests(unittest.TestCase):
         if authorize:
             args.append("--operator-authorized")
         return self.command("qualify-udp-probe", *args)
+
+    def test_check_reports_prerequisites_in_intended_namespace_without_running_or_publishing(self):
+        code, report = self.command("check-udp-probe", "topology.json", "--lab", "private.json",
+                                    "--timeout", "70", "--operator-authorized")
+        self.assertEqual((code, report), (0, {
+            "ok": True, "scope": "managed-udp-peer-probe-readiness", "environment_sha256": _ENVIRONMENT,
+            "live_containment_verified": False,
+        }))
+        self.check_pair.assert_called_once_with(
+            self.config.state, self.config.environment, sender=self.config.sender, receiver=self.config.receiver,
+            policy=self.config.policy, namespace=self.namespace, budget=Budget(_RUN, 270.0, self.cancellation),
+            operator_authorized=True,
+        )
+        self.assertEqual(self.events, ["namespace pinned", "namespace checked"])
+        self.native.assert_not_called()
+        self.open_packet.assert_not_called()
+
+    def test_check_reports_original_active_id_and_never_attributes_an_error_to_a_new_run(self):
+        args = ("topology.json", "--lab", "private.json", "--operator-authorized")
+        self.check_pair.side_effect = NativeUdpProbeActiveRun(_OTHER_RUN)
+        code, report = self.command("check-udp-probe", *args)
+        self.assertEqual((code, report["ok"], report["run_id"]), (1, False, _OTHER_RUN))
+        self.check_pair.side_effect = RecoveryRequired("prerequisite unavailable")
+        code, report = self.command("check-udp-probe", *args)
+        self.assertEqual((code, report["ok"], report["error"]), (1, False, "prerequisite unavailable"))
+        self.assertNotIn("run_id", report)
+        self.open_packet.assert_not_called()
 
     def test_qualify_publishes_only_after_the_run_and_namespace_close(self):
         code, report = self.qualify()

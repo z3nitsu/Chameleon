@@ -35,6 +35,7 @@ from .qemu_exec_guard import spawn_guarded_qemu
 from .qemu_guard_identity import read_qemu_guard_identity
 from .qemu_guard_retirement import _require_initial_pid_namespace, _require_recoverable_scope
 from .qemu_executable import PinnedQemuExecutable, QemuExecutableFacts, _recheck_qemu_executable, open_qemu_launch_executable
+from .qemu_kvm import require_kvm_api
 from .qemu_launch_inputs import open_qemu_boot_inputs
 from .qemu_managed_batch import ManagedQemuEthernetBatch, QemuEthernetBatchProvider, StartedBatchPort
 from .qemu_native_state import NativeQemuStateEnrollment, NativeQemuStateLease, open_native_qemu_state
@@ -152,11 +153,20 @@ class NativeQemuEthernetBatch(ManagedQemuEthernetBatch):
         budget.check()
         if not self._active:
             raise RecoveryRequired("The native QEMU batch scope has closed")
+        if self._recovery_only:
+            raise RecoveryRequired("Native QEMU launch readiness requires a startup lease")
         if namespace is not self._namespace:
             raise ContainmentRejected("Native QEMU launch requires the original enrolled network namespace pin")
         self._lease.recheck()
+        self._journal.require_idle_launch_storage()
         _require_native_launch(self._namespace, self._launch_policy, budget)
+        require_kvm_api(self._namespace, uid=self._launch_policy.uid, budget=budget)
         return self._prepare_inputs(budget)
+
+    def check_launch_ready(self, *, budget: Budget) -> None:
+        """Check the idle deployment's prerequisites under its original lease."""
+        with self._prepare_launch(self._namespace, budget):
+            budget.check()
 
     def active_run_id(self) -> str | None:
         """Read the current run under its original state lease."""

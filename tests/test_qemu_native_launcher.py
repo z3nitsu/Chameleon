@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exact native QEMU launch ownership with scripted descriptors and child effects."""
 
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 import os
@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 import select
 import signal
 import socket
+import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic
@@ -26,6 +27,7 @@ from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOper
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.qemu_executable import PinnedQemuExecutable
 from chameleon.qemu_guard_identity import QemuGuardIdentity, QemuGuardIdentityError
+from chameleon.qemu_kvm import QemuKvmError
 from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
 from chameleon.qemu_native_launcher import (
     NativeQemuEthernetBatch, NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy, _OwnedNativeQemuChild,
@@ -54,6 +56,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.namespace = PinnedNetworkNamespace(_PROC_ROOT, 41, NAMESPACE)
         self.enterContext(patch.object(self.namespace, "recheck"))
         self.native_guard = self.enterContext(patch("chameleon.qemu_native_launcher._require_native_launch"))
+        self.kvm = self.enterContext(patch("chameleon.qemu_native_launcher.require_kvm_api"))
         original = environment("native-fixture")
         plan = original.plan.settings()
         plan["machines"] = [entry for entry in plan["machines"] if entry["network"] is not None]
@@ -115,6 +118,45 @@ class NativeQemuLauncherTests(unittest.TestCase):
                 with self.assertRaises(RecoveryRequired):
                     self.journal.states(RUN)
         self.assertEqual(self.native_guard.call_args_list, [call(self.namespace, self.policy, self.budget)] * 2)
+        self.open_console.assert_not_called()
+
+    def test_readiness_pins_inputs_without_creating_journal_rows_or_files(self):
+        original = self.journal_path.read_bytes()
+        before = self.journal_path.stat()
+        with self.open_batch() as managed:
+            managed.check_launch_ready(budget=self.budget)
+            self.assertIsNone(managed.active_run_id())
+            with self.assertRaises(RecoveryRequired):
+                self.journal.states(RUN)
+        self.assertEqual(self.journal_path.read_bytes(), original)
+        after = self.journal_path.stat()
+        self.assertEqual((after.st_ino, after.st_size, after.st_mtime_ns), (before.st_ino, before.st_size, before.st_mtime_ns))
+        self.assertEqual(list(self.journal_path.parent.iterdir()), [self.journal_path])
+        self.kvm.assert_called_once_with(self.namespace, uid=UID, budget=self.budget)
+        self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget)
+        self.assertEqual(self.open_boot.call_count, len(self.guests))
+        self.open_console.assert_not_called()
+
+    def test_idle_readiness_refuses_missing_member_schema_before_host_or_boot_checks(self):
+        with closing(sqlite3.connect(self.journal_path)) as db, db:
+            db.execute("DROP TABLE batch_members")
+        with self.open_batch() as managed:
+            with self.assertRaises(RecoveryRequired):
+                managed.check_launch_ready(budget=self.budget)
+        self.native_guard.assert_not_called()
+        self.kvm.assert_not_called()
+        self.open_executable.assert_not_called()
+
+    def test_kvm_refusal_prevents_readiness_and_real_launch_before_reservation(self):
+        self.kvm.side_effect = QemuKvmError("scripted missing resident KVM API")
+        with self.open_batch() as managed:
+            with self.assertRaises(QemuKvmError):
+                managed.check_launch_ready(budget=self.budget)
+            with self.assertRaises(QemuKvmError):
+                managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+            self.assertIsNone(managed.active_run_id())
+        self.open_executable.assert_not_called()
+        self.open_boot.assert_not_called()
         self.open_console.assert_not_called()
 
     def test_distinct_namespace_pin_is_refused_even_with_same_identity(self):

@@ -13,7 +13,7 @@ from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
 from .qemu_batch_journal import BatchOwner
 from .qemu_native_launcher import open_native_qemu_ethernet_batch
-from .qemu_udp_peer_qualification import NativeUdpProbeActiveRun, run_native_udp_peer_probe
+from .qemu_udp_peer_qualification import NativeUdpProbeActiveRun, check_native_udp_peer_probe, run_native_udp_peer_probe
 from .qemu_udp_probe_config import load_native_udp_probe_config
 from .smoke_cli import _cancellation_signals
 from .udp_peer_probe_packet import open_udp_probe_packet_output
@@ -21,6 +21,7 @@ from .worlds import MAX_TIMEOUT_SECONDS
 
 
 _PROBE_SCOPE = "managed-udp-peer-probe"
+_CHECK_SCOPE = "managed-udp-peer-probe-readiness"
 _RECOVERY_SCOPE = "managed-udp-peer-probe-recovery"
 _OPERATION_ERRORS = (ContainmentRejected, RecoveryRequired, RunCancelled, ConsoleCaptureError, OSError, ValueError)
 
@@ -30,6 +31,28 @@ def _require_operation(operator_authorized: bool, *durations: int) -> None:
         raise ConfigurationError("The native UDP operation requires explicit operator authorization")
     if any(type(value) is not int or not 1 <= value <= MAX_TIMEOUT_SECONDS for value in durations):
         raise ConfigurationError(f"Native UDP timeouts must be between 1 and {MAX_TIMEOUT_SECONDS} seconds")
+
+
+def check_udp_probe_command(
+    topology: Path, *, lab: Path, operator_authorized: bool, timeout: int,
+) -> tuple[int, dict[str, object]]:
+    """Check the enrolled native inputs from the intended launch context."""
+    _require_operation(operator_authorized, timeout)
+    config = load_native_udp_probe_config(topology, lab)
+    observation: dict[str, object] = {
+        "scope": _CHECK_SCOPE, "environment_sha256": config.environment.plan.sha256, "live_containment_verified": False,
+    }
+    try:
+        with _cancellation_signals() as cancellation, pin_network_namespace(expected=config.namespace) as namespace:
+            check_native_udp_peer_probe(
+                config.state, config.environment, sender=config.sender, receiver=config.receiver, policy=config.policy,
+                namespace=namespace, budget=Budget(uuid4().hex, monotonic() + timeout, cancellation), operator_authorized=True,
+            )
+    except NativeUdpProbeActiveRun as exc:
+        return 1, {**observation, "ok": False, "run_id": exc.run_id, "error": str(exc)}
+    except _OPERATION_ERRORS as exc:
+        return 1, {**observation, "ok": False, "error": str(exc)}
+    return 0, {**observation, "ok": True}
 
 
 def qualify_udp_probe_command(
