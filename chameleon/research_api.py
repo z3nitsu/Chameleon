@@ -8,6 +8,7 @@ import stat
 from base64 import b64encode
 from dataclasses import dataclass
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
@@ -18,15 +19,21 @@ from .comparison import (
     ComparisonReport,
     compare_bundles,
 )
-from .config import ConfigurationError
+from .config import ConfigurationError, decode_json_object
 from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .controller_status import ControllerStatusError, _operator_path, inspect_controller_status
 from .events import Event, EventType, EventValidationError, RawReference
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, artifact_id, experiment_id
 from .fixture_profile_report import FIXTURE_RECEIPT_KINDS, _fixture_profile_receipt, report_fixture_profiles
+from .network_attribution import _LOGICAL_ID
 from .normalization import NormalizationError
 from .replay import ReplayError, ReplayPlan, prepare_replay
+from .udp_peer_probe_batch_packet import (
+    BATCH_UDP_PROBE_SCOPE, _MAX_BATCH_MARKER_BYTES, _VerifiedUdpProbeBatchPacket, _read_verified_udp_probe_batch_packet,
+)
+from .udp_peer_probe_files import _read_file
+from .udp_peer_probe_packet import _SCOPE as _SINGLE_UDP_PROBE_SCOPE
 from .udp_peer_probe_packet import _COMPLETE, _VerifiedUdpProbePacket, _read_verified_udp_probe_packet
 from .worlds import WorldPlan, validate_world
 
@@ -409,15 +416,27 @@ class ResearchAPI:
             "next_after_run_id": ids[limit - 1] if len(ids) > limit else None,
         }
 
-    def _read_udp_probe_packet(self, run_id: str) -> _VerifiedUdpProbePacket:
+    def _read_udp_probe_packet(self, run_id: str) -> _VerifiedUdpProbePacket | _VerifiedUdpProbeBatchPacket:
         run_id = _run_id(run_id)
         root = self._udp_packets
         if root is None:
             raise ResearchAPIError(ResearchProblem.NOT_FOUND, "UDP packet storage is not configured.")
         root.require_run(run_id)
         try:
-            packet = _read_verified_udp_probe_packet(root.path / run_id)
-        except EvidenceError:
+            directory = root.path / run_id
+            if directory.resolve(strict=True) != directory:
+                raise EvidenceError("UDP probe packet path changed")
+            marker = _read_file(directory / _COMPLETE, _MAX_BATCH_MARKER_BYTES, "UDP probe packet complete marker")
+            scope = decode_json_object(marker).get("scope")
+            if scope == BATCH_UDP_PROBE_SCOPE:
+                packet = _read_verified_udp_probe_batch_packet(directory)
+            elif scope == _SINGLE_UDP_PROBE_SCOPE:
+                packet = _read_verified_udp_probe_packet(directory)
+            else:
+                raise EvidenceError("Unknown UDP probe packet scope")
+            if packet.report["manifest_sha256"] != sha256(marker).hexdigest():
+                raise EvidenceError("The UDP probe packet changed during format selection")
+        except (ConfigurationError, EvidenceError, OSError, RuntimeError):
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "UDP probe packet failed verification.") from None
         root.check()
         return packet
@@ -426,7 +445,9 @@ class ResearchAPI:
         """Verify one retained packet and return its recorded observations."""
         return self._read_udp_probe_packet(run_id).report
 
-    def inspect_udp_probe_exchange(self, run_id: str, outcome: str, *, manifest_sha256: str) -> dict[str, object]:
+    def inspect_udp_probe_exchange(
+        self, run_id: str, outcome: str, *, manifest_sha256: str, instance_id: str | None = None,
+    ) -> dict[str, object]:
         """Return the original broker row at a locator on the selected manifest."""
         if type(outcome) is not str or outcome not in _UDP_OUTCOMES:
             raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid UDP probe exchange.")
@@ -435,15 +456,32 @@ class ResearchAPI:
             or any(ch not in "0123456789abcdef" for ch in manifest_sha256)
         ):
             raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid UDP probe manifest digest.")
+        if instance_id is not None and (type(instance_id) is not str or not _LOGICAL_ID.fullmatch(instance_id)):
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid UDP probe environment instance.")
         packet = self._read_udp_probe_packet(run_id)
         if packet.report["manifest_sha256"] != manifest_sha256:
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "The UDP probe packet changed. Open it again before inspection.")
-        exchange = next(item for item in packet.evidence.exchanges if item.outcome == outcome)
-        row = packet.broker_trace[exchange.offset:exchange.offset + exchange.length]
-        return {
-            "run_id": run_id, "manifest_sha256": manifest_sha256, "outcome": outcome, "artifact": "broker.jsonl",
+        if isinstance(packet, _VerifiedUdpProbeBatchPacket):
+            if instance_id is None:
+                raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "UDP batch exchanges require an environment instance.")
+            selected = packet.pairs.get(instance_id)
+            if selected is None:
+                raise ResearchAPIError(ResearchProblem.NOT_FOUND, "UDP probe environment instance was not found.")
+            evidence, broker_trace = selected
+            artifact = f"{instance_id}.broker.jsonl"
+        else:
+            if instance_id is not None:
+                raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Single UDP probes do not accept an environment instance.")
+            evidence, broker_trace, artifact = packet.evidence, packet.broker_trace, "broker.jsonl"
+        exchange = next(item for item in evidence.exchanges if item.outcome == outcome)
+        row = broker_trace[exchange.offset:exchange.offset + exchange.length]
+        document: dict[str, object] = {
+            "run_id": run_id, "manifest_sha256": manifest_sha256, "outcome": outcome, "artifact": artifact,
             "offset": exchange.offset, "length": exchange.length, "text": row.decode("utf-8"),
         }
+        if instance_id is not None:
+            document["instance_id"] = instance_id
+        return document
 
     def list_runs(self, *, after_run_id: str | None = None, limit: int = MAX_RUN_PAGE, source: str = "primary") -> RunPage:
         """Page direct, canonical run directories by ascending experiment ID.

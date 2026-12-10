@@ -216,8 +216,14 @@ def publish_udp_probe_batch_packet(
     return report
 
 
-def verify_udp_probe_batch_packet(directory: Path) -> dict[str, object]:
-    """Replay every retained pair and verify the common recorded batch scope."""
+@dataclass(frozen=True, slots=True)
+class _VerifiedUdpProbeBatchPacket:
+    report: dict[str, object]
+    pairs: dict[str, tuple[UdpPeerProbeEvidence, bytes]]
+
+
+def _read_verified_udp_probe_batch_packet(directory: Path) -> _VerifiedUdpProbeBatchPacket:
+    """Keep the report and original broker bytes after full batch verification."""
     try:
         path = directory.absolute()
         run_id = experiment_id(path.name)
@@ -241,6 +247,7 @@ def verify_udp_probe_batch_packet(directory: Path) -> dict[str, object]:
                 raise EvidenceError("The UDP batch packet is incomplete")
 
         facts = []
+        verified_pairs = {}
         for instance in instances:
             payloads = {}
             for name, target in _artifact_names(instance).items():
@@ -254,13 +261,19 @@ def verify_udp_probe_batch_packet(directory: Path) -> dict[str, object]:
                 payloads[name] = raw
             evidence, started, exits = _verify_observations(payloads, run_id)
             facts.append(_pair_facts(instance, payloads, evidence, started, cast(list[dict[str, object]], exits["exits"])))
+            verified_pairs[instance] = evidence, payloads["broker.jsonl"]
         if (
             boot._state(path.lstat(), exact=True) != boot._state(declared, exact=True) or path.resolve(strict=True) != path
             or _read_file(marker, _MAX_BATCH_MARKER_BYTES, "UDP batch packet complete marker") != manifest
         ):
             raise EvidenceError("The UDP batch packet changed during verification")
-        return _batch_report(document, manifest, tuple(facts))
+        return _VerifiedUdpProbeBatchPacket(_batch_report(document, manifest, tuple(facts)), verified_pairs)
     except EvidenceError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:
         raise EvidenceError("Could not verify the retained UDP batch packet") from exc
+
+
+def verify_udp_probe_batch_packet(directory: Path) -> dict[str, object]:
+    """Replay every retained pair and verify the common recorded batch scope."""
+    return _read_verified_udp_probe_batch_packet(directory).report

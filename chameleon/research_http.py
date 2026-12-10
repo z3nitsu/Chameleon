@@ -409,10 +409,10 @@ class _ResearchHandler(BaseRequestHandler):
             if outcome is None:
                 _query(query)
                 return api.udp_probe_packet(run_id)
-            digest = _query(query, ("manifest_sha256",)).get("manifest_sha256", "")
-            if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            values = _query(query, ("manifest_sha256", "instance_id"))
+            if re.fullmatch(r"[0-9a-f]{64}", values.get("manifest_sha256", "")) is None:
                 raise _invalid("An exact lowercase manifest SHA-256 digest is required.")
-            return api.inspect_udp_probe_exchange(run_id, outcome.decode("ascii"), manifest_sha256=digest)
+            return api.inspect_udp_probe_exchange(run_id, outcome.decode("ascii"), **values)
         if world is not None:
             values = _query(query, ("source",))
             return api.recorded_world(world[1].decode("ascii"), source=values.get("source", "primary")).to_dict()

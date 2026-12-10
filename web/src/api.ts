@@ -33,27 +33,61 @@ export type UdpProbeOutcome = 'probe-forwarded' | 'reply-denied' | 'control-forw
 
 export interface UdpProbeExchange {
   outcome: UdpProbeOutcome;
-  offset: number;
-  length: number;
+  offset: RecordedInteger;
+  length: RecordedInteger;
   ingress_sha256: string;
   egress_sha256: string | null;
 }
 
-export interface UdpProbePacket {
+interface UdpProbePacketIdentity {
   run_id: string;
   manifest_sha256: string;
-  environment_sha256: string;
+}
+
+export interface UdpProbeEnvironment {
   instance_id: string;
+  environment_sha256: string;
+  traffic_tag_sha256?: string;
   exchanges: UdpProbeExchange[];
 }
+
+interface UdpProbeSinglePacket extends UdpProbePacketIdentity, UdpProbeEnvironment {
+  scope: 'retained-native-udp-peer-probe';
+}
+
+interface UdpProbeBatchEnvironment extends UdpProbeEnvironment {
+  traffic_tag_sha256: string;
+  artifacts: { 'broker.jsonl': string };
+  recorded_clean_exits: { role: 'sender' | 'receiver' }[];
+}
+
+interface UdpProbeResumeAcknowledgment {
+  instance_id: string;
+  machine_id: string;
+  domain_uuid: string;
+  monotonic_ns: RecordedInteger;
+}
+
+export interface UdpProbeBatchPacket extends UdpProbePacketIdentity {
+  scope: 'retained-native-udp-peer-probe-batch';
+  boot_id: string;
+  window_start_ns: RecordedInteger;
+  window_end_ns: RecordedInteger;
+  receiver_barrier_ns: RecordedInteger;
+  resume_ack_ns: UdpProbeResumeAcknowledgment[];
+  pairs: UdpProbeBatchEnvironment[];
+}
+
+export type UdpProbePacket = UdpProbeSinglePacket | UdpProbeBatchPacket;
 
 export interface RawUdpProbeExchange {
   run_id: string;
   manifest_sha256: string;
   outcome: UdpProbeOutcome;
-  artifact: 'broker.jsonl';
-  offset: number;
-  length: number;
+  instance_id?: string;
+  artifact: string;
+  offset: RecordedInteger;
+  length: RecordedInteger;
   text: string;
 }
 
@@ -328,6 +362,45 @@ export interface ReportDocument<T> {
 }
 
 const MAX_REPORT_BYTES = 2 * 1024 * 1024;
+const UDP_INSTANCE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+const UDP_OUTCOMES: ReadonlySet<string> = new Set(['probe-forwarded', 'reply-denied', 'control-forwarded']);
+
+function isUdpCounter(value: unknown): value is RecordedInteger {
+  return typeof value === 'number' ? Number.isSafeInteger(value) && value >= 0
+    : typeof value === 'string' && /^(?:0|[1-9][0-9]{0,18})$/.test(value);
+}
+
+function isDigest(value: unknown): value is string {
+  return typeof value === 'string' && SHA256.test(value);
+}
+
+function isUdpInstance(value: unknown): value is string {
+  return typeof value === 'string' && UDP_INSTANCE_ID.test(value);
+}
+
+function isUdpEnvironment(environment: UdpProbeEnvironment): boolean {
+  return isUdpInstance(environment?.instance_id) && isDigest(environment.environment_sha256)
+    && (environment.traffic_tag_sha256 === undefined || isDigest(environment.traffic_tag_sha256))
+    && Array.isArray(environment.exchanges) && environment.exchanges.length === UDP_OUTCOMES.size
+    && environment.exchanges.every(exchange => exchange && UDP_OUTCOMES.has(exchange.outcome)
+      && isUdpCounter(exchange.offset) && isUdpCounter(exchange.length) && String(exchange.length) !== '0'
+      && isDigest(exchange.ingress_sha256) && (exchange.egress_sha256 === null || isDigest(exchange.egress_sha256)))
+    && new Set(environment.exchanges.map(exchange => exchange.outcome)).size === UDP_OUTCOMES.size;
+}
+
+function isUdpBatch(packet: UdpProbeBatchPacket): boolean {
+  return typeof packet.boot_id === 'string' && isUdpCounter(packet.receiver_barrier_ns)
+    && isUdpCounter(packet.window_start_ns) && isUdpCounter(packet.window_end_ns)
+    && Array.isArray(packet.pairs) && packet.pairs.length >= 2 && packet.pairs.length <= 32
+    && packet.pairs.every(pair => isUdpEnvironment(pair) && isDigest(pair.traffic_tag_sha256)
+      && pair.artifacts?.['broker.jsonl'] === `${pair.instance_id}.broker.jsonl`
+      && Array.isArray(pair.recorded_clean_exits))
+    && new Set(packet.pairs.map(pair => pair.instance_id)).size === packet.pairs.length
+    && Array.isArray(packet.resume_ack_ns) && packet.resume_ack_ns.length === 2 * packet.pairs.length
+    && packet.resume_ack_ns.every(ack => ack && packet.pairs.some(pair => pair.instance_id === ack.instance_id)
+      && typeof ack.machine_id === 'string' && typeof ack.domain_uuid === 'string' && isUdpCounter(ack.monotonic_ns));
+}
 
 export class ResearchError extends Error {
   constructor(readonly code: string, message: string) {
@@ -438,18 +511,35 @@ export class ResearchClient {
 
   async udpProbePacket(runId: string, signal?: AbortSignal): Promise<UdpProbePacket> {
     const packet = await this.request<UdpProbePacket>(`/udp-probes/${encodeURIComponent(runId)}`, signal);
-    if (packet?.run_id !== runId || !/^[0-9a-f]{64}$/.test(packet.manifest_sha256) || !Array.isArray(packet.exchanges)) {
+    if (packet?.run_id !== runId || !isDigest(packet.manifest_sha256)) {
       throw new ResearchError('response', 'The packet response does not match the selected run.');
+    }
+    if (packet.scope === 'retained-native-udp-peer-probe-batch' ? !isUdpBatch(packet)
+      : packet.scope !== 'retained-native-udp-peer-probe' || !isUdpEnvironment(packet)) {
+      throw new ResearchError('response', 'The packet response has an invalid evidence layout.');
     }
     return packet;
   }
 
-  async inspectUdpProbeExchange(packet: UdpProbePacket, exchange: UdpProbeExchange, signal?: AbortSignal): Promise<RawUdpProbeExchange> {
+  async inspectUdpProbeExchange(
+    packet: UdpProbePacket, exchange: UdpProbeExchange, signal?: AbortSignal, instanceId?: string,
+  ): Promise<RawUdpProbeExchange> {
+    const pair = packet.scope === 'retained-native-udp-peer-probe-batch'
+      ? packet.pairs.find(candidate => candidate.instance_id === instanceId) : undefined;
+    if (packet.scope === 'retained-native-udp-peer-probe-batch' ? !pair?.exchanges.includes(exchange) : instanceId !== undefined) {
+      throw new ResearchError('response', 'Select an exact packet environment before opening its raw exchange.');
+    }
+    const artifact = pair?.artifacts['broker.jsonl'] ?? 'broker.jsonl';
     const path = `/udp-probes/${encodeURIComponent(packet.run_id)}/exchanges/${encodeURIComponent(exchange.outcome)}`;
-    const raw = await this.request<RawUdpProbeExchange>(`${path}${query({ manifest_sha256: packet.manifest_sha256 })}`, signal);
+    const raw = await this.request<RawUdpProbeExchange>(
+      `${path}${query({ manifest_sha256: packet.manifest_sha256, instance_id: instanceId })}`, signal,
+    );
+    const instanceMatches = packet.scope === 'retained-native-udp-peer-probe-batch' ? raw?.instance_id === instanceId
+      : raw?.instance_id === undefined || raw.instance_id === packet.instance_id;
     if (raw?.run_id !== packet.run_id || raw.manifest_sha256 !== packet.manifest_sha256 || raw.outcome !== exchange.outcome
-      || raw.artifact !== 'broker.jsonl' || raw.offset !== exchange.offset || raw.length !== exchange.length
-      || typeof raw.text !== 'string' || new TextEncoder().encode(raw.text).byteLength !== exchange.length) {
+      || !instanceMatches || raw.artifact !== artifact || !isUdpCounter(raw.offset) || !isUdpCounter(raw.length)
+      || String(raw.offset) !== String(exchange.offset) || String(raw.length) !== String(exchange.length)
+      || typeof raw.text !== 'string' || String(new TextEncoder().encode(raw.text).byteLength) !== String(exchange.length)) {
       throw new ResearchError('response', 'The raw exchange does not match the selected packet and byte range.');
     }
     return raw;

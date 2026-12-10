@@ -50,6 +50,7 @@ from test_network_peer_port import UDP_PORT, ports_for
 from test_network_policy import BROKEN, GHOST, machine_settings
 from test_qemu_dns_environment import with_machine_world
 from test_qemu_ethernet_groups import group_environments
+from test_udp_peer_probe_batch_packet import RUN as BATCH_RUN, UdpPeerProbeBatchPacketTests
 from test_udp_peer_probe_packet import UdpPeerProbePacketTests
 
 root = Path(sys.argv[1])
@@ -177,11 +178,20 @@ try:
     packet, report = udp.make_packet()
 finally:
     udp.doCleanups()
+batch = UdpPeerProbeBatchPacketTests()
+try:
+    batch.setUp()
+    batch.directory = Path(sys.argv[4]) / BATCH_RUN
+    batch.directory.mkdir(mode=0o700)
+    _, batch_report = batch.make_packet()
+finally:
+    batch.doCleanups()
 print(json.dumps({
     'primary': {'canonical': recorded.canonical_json.decode('ascii'), 'sha256': recorded.sha256},
     'candidate': {'world': candidate_world['world'], 'sha256': candidate_world['world_sha256']},
     'controller_run': pending.run_id,
     'udp_packet': report,
+    'udp_batch': batch_report,
 }))
 `;
 const recoverTestController = `
@@ -208,6 +218,7 @@ try {
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
   const {
     primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun, udp_packet: udpPacket,
+    udp_batch: udpBatch,
   } = JSON.parse(seeded.stdout);
 
   let serverOptions = pythonOptions;
@@ -309,6 +320,46 @@ try {
   const reverified = page.getByLabel('Broker JSONL bytes', { exact: true });
   await reverified.waitFor();
   assert.equal(await reverified.textContent(), brokerBytes.subarray(control.offset, control.offset + control.length).toString('utf8'));
+
+  await page.getByRole('combobox', { name: 'Packet run ID' }).selectOption(udpBatch.run_id);
+  await page.getByRole('heading', { name: 'Concurrent UDP probe batch', exact: true }).waitFor();
+  await page.getByText('Receiver barrier', { exact: true }).waitFor();
+  await page.getByText(`${udpBatch.receiver_barrier_ns} ns`, { exact: true }).waitFor();
+  const resumes = page.getByRole('table', { name: 'Resume acknowledgments', exact: true });
+  assert.equal(await resumes.getByRole('row').count(), udpBatch.resume_ack_ns.length + 1);
+  const instance = page.getByRole('combobox', { name: 'Environment instance' });
+  const batchRaw = page.getByLabel('Broker JSONL bytes', { exact: true });
+  const inspectBatchDenial = async pair => {
+    const denial = pair.exchanges.find(item => item.outcome === 'reply-denied');
+    assert.ok(denial);
+    const artifact = join(udpPacketRoot, udpBatch.run_id, pair.artifacts['broker.jsonl']);
+    const bytes = await readFile(artifact);
+    const expected = bytes.subarray(denial.offset, denial.offset + denial.length).toString('utf8');
+    await page.getByRole('button', { name: 'Inspect reply-denied', exact: true }).click();
+    await batchRaw.waitFor();
+    assert.equal(await batchRaw.textContent(), expected);
+    return { artifact, bytes, expected };
+  };
+  const [first, second] = udpBatch.pairs;
+  await instance.selectOption(first.instance_id);
+  const firstBroker = await inspectBatchDenial(first);
+  await instance.selectOption(second.instance_id);
+  await batchRaw.waitFor({ state: 'detached' });
+  const secondBroker = await inspectBatchDenial(second);
+  assert.notEqual(firstBroker.expected, secondBroker.expected);
+  try {
+    await writeFile(firstBroker.artifact, Buffer.concat([firstBroker.bytes, Buffer.from('\n')]));
+    await page.getByRole('button', { name: 'Inspect control-forwarded', exact: true }).click();
+    await page.getByRole('alert').filter({ hasText: 'failed verification' }).waitFor();
+    assert.equal(await batchRaw.count(), 0);
+  } finally {
+    await writeFile(firstBroker.artifact, firstBroker.bytes);
+  }
+  await page.getByRole('button', { name: 'Verify packet again', exact: true }).click();
+  await instance.waitFor();
+  assert.equal(await instance.inputValue(), second.instance_id);
+  await inspectBatchDenial(second);
+
   await page.getByRole('button', { name: 'Evidence', exact: true }).click();
   await page.getByRole('button', { name: `Blackout run ${'a'.repeat(32)}`, exact: true }).click();
   await page.getByRole('heading', { name: 'Run evidence' }).waitFor();

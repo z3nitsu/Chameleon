@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { RawUdpProbeExchange, ResearchClient, UdpProbeExchange, UdpProbePacket, UdpProbePage } from './api';
+import type {
+  RawUdpProbeExchange, ResearchClient, UdpProbeBatchPacket, UdpProbeEnvironment, UdpProbeExchange, UdpProbePacket, UdpProbePage,
+} from './api';
 import './udp-probe-workspace.css';
 
 function requestError(reason: unknown): string {
@@ -14,9 +16,17 @@ interface Inspection {
   error?: string;
 }
 
-function PacketExchanges({ client, packet, reverify }: { client: ResearchClient; packet: UdpProbePacket; reverify: () => void }) {
+function PacketExchanges({ client, packet, environment, recordedCleanExits, reverify }: {
+  client: ResearchClient;
+  packet: UdpProbePacket;
+  environment: UdpProbeEnvironment;
+  recordedCleanExits?: number;
+  reverify: () => void;
+}) {
   const request = useRef<AbortController | null>(null);
   const [inspection, setInspection] = useState<Inspection>();
+  const instanceId = packet.scope === 'retained-native-udp-peer-probe-batch' ? environment.instance_id : undefined;
+  const artifact = instanceId === undefined ? 'broker.jsonl' : `${instanceId}.broker.jsonl`;
 
   useEffect(() => () => request.current?.abort(), []);
 
@@ -26,7 +36,7 @@ function PacketExchanges({ client, packet, reverify }: { client: ResearchClient;
     request.current = controller;
     setInspection({ exchange });
     try {
-      const raw = await client.inspectUdpProbeExchange(packet, exchange, controller.signal);
+      const raw = await client.inspectUdpProbeExchange(packet, exchange, controller.signal, instanceId);
       if (!controller.signal.aborted) setInspection({ exchange, raw });
     } catch (reason) {
       if (!controller.signal.aborted) setInspection({ exchange, error: requestError(reason) });
@@ -36,14 +46,16 @@ function PacketExchanges({ client, packet, reverify }: { client: ResearchClient;
   return (
     <>
       <dl className="udp-probe-facts">
-        <dt>Environment instance</dt><dd className="mono">{packet.instance_id}</dd>
-        <dt>Environment SHA-256</dt><dd className="mono">{packet.environment_sha256}</dd>
-        <dt>Manifest SHA-256</dt><dd className="mono">{packet.manifest_sha256}</dd>
+        <dt>Environment instance</dt><dd className="mono">{environment.instance_id}</dd>
+        <dt>Environment SHA-256</dt><dd className="mono">{environment.environment_sha256}</dd>
+        {environment.traffic_tag_sha256 && <><dt>Traffic tag SHA-256</dt><dd className="mono">{environment.traffic_tag_sha256}</dd></>}
+        {instanceId === undefined && <><dt>Manifest SHA-256</dt><dd className="mono">{packet.manifest_sha256}</dd></>}
+        {recordedCleanExits !== undefined && <><dt>Recorded clean exits</dt><dd className="mono">{recordedCleanExits}</dd></>}
       </dl>
       <section className="udp-probe-exchanges" aria-labelledby="udp-probe-exchanges-heading">
         <header className="section-head">
-          <h2 id="udp-probe-exchanges-heading">Broker exchanges ({packet.exchanges.length})</h2>
-          <code>broker.jsonl</code>
+          <h2 id="udp-probe-exchanges-heading">Broker exchanges ({environment.exchanges.length})</h2>
+          <code>{artifact}</code>
         </header>
         <div className="panel udp-probe-table">
           <table className="data-table" aria-labelledby="udp-probe-exchanges-heading">
@@ -52,7 +64,7 @@ function PacketExchanges({ client, packet, reverify }: { client: ResearchClient;
               <th scope="col"><span className="sr-only">Inspect</span></th>
             </tr></thead>
             <tbody>
-              {packet.exchanges.map(exchange => (
+              {environment.exchanges.map(exchange => (
                 <tr key={exchange.outcome}>
                   <th scope="row" className="mono">{exchange.outcome}</th>
                   <td className="mono">{exchange.offset}</td><td className="mono">{exchange.length}</td>
@@ -68,7 +80,7 @@ function PacketExchanges({ client, packet, reverify }: { client: ResearchClient;
       {inspection && (
         <section className="inspector udp-probe-inspection" aria-labelledby="udp-probe-raw-heading">
           <h2 id="udp-probe-raw-heading">Raw broker exchange</h2>
-          <p className="subtle"><code>{inspection.exchange.outcome}</code> · Offset {inspection.exchange.offset} · {inspection.exchange.length} bytes</p>
+          <p className="subtle"><code>{artifact}</code> · <code>{inspection.exchange.outcome}</code> · Offset {inspection.exchange.offset} · {inspection.exchange.length} bytes</p>
           {!inspection.raw && !inspection.error && <p className="status" role="status">Reading retained bytes…</p>}
           {inspection.error && (
             <>
@@ -91,8 +103,41 @@ function PacketExchanges({ client, packet, reverify }: { client: ResearchClient;
   );
 }
 
+function BatchPacketSummary({ packet }: { packet: UdpProbeBatchPacket }) {
+  return (
+    <section className="udp-probe-batch" aria-labelledby="udp-probe-batch-heading">
+      <h2 id="udp-probe-batch-heading">Concurrent UDP probe batch</h2>
+      <dl className="udp-probe-facts">
+        <dt>Recorded host boot ID</dt><dd className="mono">{packet.boot_id}</dd>
+        <dt>Manifest SHA-256</dt><dd className="mono">{packet.manifest_sha256}</dd>
+        <dt>Broker window start</dt><dd className="mono">{packet.window_start_ns} ns</dd>
+        <dt>Receiver barrier</dt><dd className="mono">{packet.receiver_barrier_ns} ns</dd>
+        <dt>Broker window end</dt><dd className="mono">{packet.window_end_ns} ns</dd>
+      </dl>
+      <h3 id="udp-probe-resumes-heading">Resume acknowledgments</h3>
+      <div className="panel udp-probe-table udp-probe-resumes">
+        <table className="data-table" aria-labelledby="udp-probe-resumes-heading">
+          <thead><tr>
+            <th scope="col">Environment instance</th><th scope="col">Machine</th><th scope="col">Domain UUID</th>
+            <th scope="col">Host-monotonic time</th>
+          </tr></thead>
+          <tbody>
+            {packet.resume_ack_ns.map(ack => (
+              <tr key={ack.domain_uuid}>
+                <th scope="row" className="mono">{ack.instance_id}</th><td>{ack.machine_id}</td>
+                <td className="mono">{ack.domain_uuid}</td><td className="mono">{ack.monotonic_ns} ns</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
 function PacketDetail({ client, runId }: { client: ResearchClient; runId: string }) {
   const [packet, setPacket] = useState<UdpProbePacket>();
+  const [instance, setInstance] = useState('');
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
 
@@ -111,7 +156,29 @@ function PacketDetail({ client, runId }: { client: ResearchClient; runId: string
     setAttempt(previous => previous + 1);
   }
 
-  if (packet) return <PacketExchanges client={client} packet={packet} reverify={reverify} />;
+  if (packet?.scope === 'retained-native-udp-peer-probe-batch') {
+    const environment = packet.pairs.find(pair => pair.instance_id === instance);
+    return (
+      <>
+        <BatchPacketSummary packet={packet} />
+        <div className="toolbar">
+          <label className="field udp-probe-select" htmlFor="udp-probe-instance">
+            Environment instance
+            <select className="mono" id="udp-probe-instance" value={environment?.instance_id ?? ''}
+              onChange={event => setInstance(event.target.value)}>
+              <option value="">Choose an environment</option>
+              {packet.pairs.map(pair => <option value={pair.instance_id} key={pair.instance_id}>{pair.instance_id}</option>)}
+            </select>
+          </label>
+        </div>
+        {environment && (
+          <PacketExchanges key={environment.instance_id} client={client} packet={packet} environment={environment}
+            recordedCleanExits={environment.recorded_clean_exits.length} reverify={reverify} />
+        )}
+      </>
+    );
+  }
+  if (packet) return <PacketExchanges client={client} packet={packet} environment={packet} reverify={reverify} />;
   if (!error) return <p className="status" role="status">Verifying retained packet…</p>;
   return (
     <section className="udp-probe-exchanges" aria-label="Packet unavailable">

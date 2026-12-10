@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 
-.udp-probe-workspace, .udp-probe-exchanges, .udp-probe-inspection { display: grid; gap: 12px; min-width: 0; }
+.udp-probe-workspace, .udp-probe-batch, .udp-probe-exchanges, .udp-probe-inspection { display: grid; gap: 12px; min-width: 0; }
 .udp-probe-workspace { gap: 16px; }
 .udp-probe-select { min-width: 0; }
 .udp-probe-select select { max-width: 100%; }
@@ -14,6 +14,9 @@
 .udp-probe-facts dd { margin: 0; overflow-wrap: anywhere; }
 .udp-probe-table { overflow-x: auto; }
 .udp-probe-table tbody th { background: none; }
+.udp-probe-resumes { max-height: 20rem; overflow: auto; }
+.udp-probe-resumes thead { position: sticky; top: 0; }
+.udp-probe-exchanges code, .udp-probe-inspection code { overflow-wrap: anywhere; }
 .udp-probe-raw {
   max-height: 24rem;
   margin: 0;
