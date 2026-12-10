@@ -117,6 +117,23 @@ def main(argv: list[str] | None = None) -> int:
             operation.add_argument("--capture-http", action="store_true", help="Collect enrolled simulator HTTP access rows")
             operation.add_argument("--capture-resources", action="store_true", help="Sample the two enrolled host QEMU processes")
 
+    network_smoke = commands.add_parser("network-smoke", help="Run the reviewed network fixture in an enrolled zero-NIC lab")
+    network_smoke_actions = network_smoke.add_subparsers(dest="action", required=True)
+    for action, description in (
+        ("run", "Run the reviewed network fixture in Blackout"),
+        ("recover", "Recover the zero-NIC lab's pending controller record"),
+        ("replay", "Replay a sealed network fixture run in its original zero-NIC lab"),
+    ):
+        operation = network_smoke_actions.add_parser(action, help=description)
+        operation.add_argument("--lab", required=True, type=Path, help="Private zero-NIC network smoke enrollment JSON")
+        operation.add_argument("--state", required=True, type=Path, help="Private state directory for this deployment")
+        operation.add_argument("--operator-authorized", required=True, action="store_true",
+                               help="Confirm authority over the enrolled deployment")
+        if action == "replay":
+            operation.add_argument("experiment_id", help="Sealed source UUID as 32 lowercase hex characters")
+        else:
+            operation.add_argument("--world", required=True, type=Path, help="Reviewed Blackout v1 world JSON")
+
     blackout = commands.add_parser("blackout", help="Run or recover the fixed Blackout smoke on an enrolled lab")
     blackout_actions = blackout.add_subparsers(dest="action", required=True)
     for action, description in (
@@ -325,6 +342,15 @@ def main(argv: list[str] | None = None) -> int:
                 output = {"ok": True, "environment_sha256": environment.sha256, "environment": environment.settings()}
         elif args.command == "preflight":
             output = _check_lab(args.binding, paused=args.paused, storage_policy=args.storage_policy)
+        elif args.command == "network-smoke":
+            from .network_smoke_cli import run_network_smoke_command
+
+            exit_code, output = run_network_smoke_command(
+                args.action, lab_path=args.lab, state_path=args.state, operator_authorized=args.operator_authorized,
+                world_path=getattr(args, "world", None), source_experiment_id=getattr(args, "experiment_id", None),
+            )
+            print(json.dumps(output, indent=2, sort_keys=True))
+            return exit_code
         elif args.command == "paired":
             from .paired_cli import run_paired_command, run_paired_preflight
 

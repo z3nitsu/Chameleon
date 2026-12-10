@@ -92,24 +92,28 @@ def _log_mount(value: object, label: str) -> DirectLogStoragePolicy:
     }))
 
 
-def _logging(value: object) -> PairedDirectLogPolicy:
-    data = _fields(value, frozenset({"provider", "simulator_serial"}), "paired direct logging")
-    provider = _fields(data["provider"], frozenset({"logs", "daemon", "driver_config_sha256"}), "direct log provider")
+def _direct_log_provider(value: object) -> NetworkSmokeDirectProviderPolicy:
+    provider = _fields(value, frozenset({"logs", "daemon", "driver_config_sha256"}), "direct log provider")
     logs = _fields(provider["logs"], frozenset({"serial", "diagnostics", "qemu_sha256"}), "direct log storage")
     daemon_fields = frozenset({"pid", "start_ticks", "executable_sha256", "argv_sha256", "socket_path", "socket_identity"})
     daemon = _fields(provider["daemon"], daemon_fields, "provider daemon")
-    return PairedDirectLogPolicy(
-        provider=NetworkSmokeDirectProviderPolicy(
-            logs=NetworkSmokeDirectLogPolicy(
-                serial=_log_mount(logs["serial"], "analysis serial mount"),
-                diagnostics=_log_mount(logs["diagnostics"], "provider diagnostics mount"),
-                qemu_sha256=cast(str, logs["qemu_sha256"]),
-            ),
-            daemon=DirectLogProviderPolicy(**(daemon | {
-                "socket_identity": _log_identity(daemon["socket_identity"], "provider socket identity"),
-            })),
-            driver_config_sha256=cast(str, provider["driver_config_sha256"]),
+    return NetworkSmokeDirectProviderPolicy(
+        logs=NetworkSmokeDirectLogPolicy(
+            serial=_log_mount(logs["serial"], "analysis serial mount"),
+            diagnostics=_log_mount(logs["diagnostics"], "provider diagnostics mount"),
+            qemu_sha256=cast(str, logs["qemu_sha256"]),
         ),
+        daemon=DirectLogProviderPolicy(**(daemon | {
+            "socket_identity": _log_identity(daemon["socket_identity"], "provider socket identity"),
+        })),
+        driver_config_sha256=cast(str, provider["driver_config_sha256"]),
+    )
+
+
+def _logging(value: object) -> PairedDirectLogPolicy:
+    data = _fields(value, frozenset({"provider", "simulator_serial"}), "paired direct logging")
+    return PairedDirectLogPolicy(
+        provider=_direct_log_provider(data["provider"]),
         simulator_serial=_log_mount(data["simulator_serial"], "simulator serial mount"),
     )
 

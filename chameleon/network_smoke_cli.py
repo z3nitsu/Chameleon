@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Operator commands for the reviewed zero-NIC network fixture."""
+
+from pathlib import Path
+import sqlite3
+
+from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
+from .controller import CleanupStatus, ContainmentRejected, EvidenceStatus, LabBusy, Outcome, RecoveryRequired
+from .evidence_manifest import experiment_id
+from .network_smoke_lab_config import load_network_smoke_lab
+from .network_smoke_session import NetworkSmokeSession
+from .smoke_cli import _MAX_ERROR_CHARS, _cancellation_signals, _managed_record_result, _read_operator_file, _storage_capacity_result
+from .storage_capacity import is_storage_capacity_error
+from .worlds import validate_world
+
+
+def run_network_smoke_command(
+    action: str, *, lab_path: Path, state_path: Path, operator_authorized: bool,
+    world_path: Path | None = None, source_experiment_id: str | None = None,
+) -> tuple[int, dict[str, object]]:
+    """Run, reconcile, or replay a fixed fixture through its enrolled controller."""
+    if operator_authorized is not True:
+        raise ConfigurationError("Zero-NIC network smoke requires explicit operator authorization")
+    if action not in ("run", "recover", "replay"):
+        raise ConfigurationError("Unsupported zero-NIC network smoke action")
+    replaying = action == "replay"
+    if replaying != (source_experiment_id is not None) or replaying != (world_path is None):
+        raise ConfigurationError("Supply a Blackout world for run or recovery, or a sealed source for replay")
+
+    try:
+        if source_experiment_id is not None:
+            source_experiment_id = experiment_id(source_experiment_id)
+        world = None
+        if world_path is not None:
+            world = validate_world(decode_json_object(_read_operator_file(
+                world_path, limit=MAX_CONFIG_BYTES, label="zero-NIC network smoke world",
+            )))
+            if world.settings()["name"] != "blackout":
+                raise ConfigurationError("Zero-NIC network smoke requires a Blackout world")
+        session = NetworkSmokeSession(load_network_smoke_lab(lab_path), state_path, operator_authorized=True)
+        if action == "recover":
+            assert world is not None
+            record = session.recover(world)
+            if record is None:
+                return 0, {"ok": True, "status": "no-pending-run", "record": None}
+        else:
+            with _cancellation_signals() as cancellation:
+                if source_experiment_id is None:
+                    assert world is not None
+                    record = session.run(world, cancellation=cancellation)
+                else:
+                    record = session.replay(source_experiment_id, cancellation=cancellation)
+    except (LabBusy, RecoveryRequired) as exc:
+        status = "busy" if isinstance(exc, LabBusy) else "recovery-required"
+        return 1, {"ok": False, "status": status, "error": str(exc)[:_MAX_ERROR_CHARS]}
+    except (OSError, sqlite3.Error, ContainmentRejected, ValueError) as exc:
+        if is_storage_capacity_error(exc):
+            return _storage_capacity_result()
+        if isinstance(exc, (ContainmentRejected, ValueError)):
+            raise ConfigurationError(str(exc)[:_MAX_ERROR_CHARS]) from exc
+        raise ConfigurationError("The enrolled zero-NIC network smoke state could not be read or updated") from exc
+
+    if record.pending:
+        ok, status = False, "pending"
+    elif action == "recover":
+        ok, status = True, "recovered"
+    else:
+        ok = (
+            record.outcome is Outcome.COMPLETED and record.exit_code == 1 and record.evidence is EvidenceStatus.COMPLETE
+            and record.cleanup is CleanupStatus.VERIFIED
+        )
+        status = "completed" if ok else "failed"
+    code, output = _managed_record_result(record, ok=ok, status=status)
+    if source_experiment_id is not None:
+        output["replay_of"] = source_experiment_id
+    return code, output

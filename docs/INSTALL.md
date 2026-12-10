@@ -48,6 +48,23 @@ chameleon blackout recover --lab LAB.json --state STATE_DIRECTORY --world BLACKO
 
 Use the same enrollment, state directory, and Blackout world for recovery. It reconciles pending work and can retry publication after verified cleanup. [Controller lifecycle](ARCHITECTURE.md#lifecycle-and-recovery)
 
+### Zero-NIC network fixture
+
+Use `chameleon network-smoke` when the same reviewed `network-smoke` fixture must run in both Blackout and paired worlds. Build its zero-NIC image without a peer enrollment. Use the same fixture version in the paired image. This command uses the dedicated direct-file libvirt provider and its measured serial and diagnostics mounts. [Fixture behavior](../fixtures/README.md#network-smoke) · [Comparison procedure](COMPARISON.md#compare-blackout-and-paired-fixture-runs)
+
+Set `schema_version` to `1` in the protected zero-NIC lab JSON. The remaining fields are `lab_id`, `binding`, `storage`, `baseline_xml`, `boot`, `qemu_uid`, `image_receipt`, and `logging`. The `baseline_xml` and `image_receipt` values are absolute canonical paths to the protected baseline definition and builder receipt. The `binding`, `storage`, and `boot` objects enroll the same domain, snapshot, and direct boot files. The `logging` object uses the same `logs`, `daemon`, and `driver_config_sha256` fields as the paired enrollment's `logging.provider`. [Zero-NIC enrollment loader](../chameleon/network_smoke_lab_config.py)
+
+```sh
+chameleon network-smoke run --lab "$LAB" --state "$STATE" \
+  --world examples/blackout.v1.json --operator-authorized
+chameleon network-smoke recover --lab "$LAB" --state "$STATE" \
+  --world examples/blackout.v1.json --operator-authorized
+chameleon network-smoke replay "$SOURCE_ID" --lab "$LAB" --state "$STATE" \
+  --operator-authorized
+```
+
+Use a private state directory dedicated to this provider and fixture. Recovery takes the original world. Replay uses the original lab state, fixture, world, and collector policy from the sealed source. The zero-NIC qualification expects the fixture's exit code `1` because its simulated services are unavailable. A successful controller operation reports `status: "completed"` and retains the observed fixture code separately.
+
 ### Paired connected worlds
 
 `chameleon paired preflight --lab LAB.json` inspects the provider, host link, boot files, and idle domains from the protected connected enrollment. The managed commands use the same enrollment and an existing private paired state directory. Collector flags are optional and replay must match the source collection policy. [Paired architecture](ARCHITECTURE.md#managed-paired-connected-worlds) · [Paired enrollment loader](../chameleon/paired_lab_config.py)
