@@ -5,7 +5,7 @@ import argparse
 import base64
 import json
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .config import ConfigurationError, read_json_object
 from .worlds import DEFAULT_TIMEOUT_SECONDS, load_world
@@ -32,6 +32,14 @@ def main(argv: list[str] | None = None) -> int:
     check_adapter.add_argument("config", type=Path, help="Path to a versioned JSON network environment")
     check_adapter.add_argument("--adapter", required=True, choices=("qemu-ethernet", "qemu-dns"))
     network_actions.add_parser("check-unix-diag", help="Check Linux socket diagnostic prerequisites without opening a socket")
+    init_native_state = network_actions.add_parser("init-native-state", help="Initialize one private native QEMU batch journal")
+    init_native_state.add_argument("root", help="New absolute Linux state directory beneath an existing trusted parent")
+    init_native_state.add_argument("--deployment-sha256", required=True, help="Enrolled deployment SHA-256")
+    init_native_state.add_argument(
+        "--member", required=True, action="append", nargs=3, metavar=("INSTANCE", "MACHINE", "DOMAIN_UUID"),
+        help="One enrolled machine and its domain UUID. Repeat for each member.",
+    )
+    init_native_state.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
     verify_udp_probe = network_actions.add_parser("verify-udp-probe", help="Verify retained UDP probe captures offline")
     verify_udp_probe.add_argument("config", type=Path, help="Path to the probe's network environment JSON")
     verify_udp_probe.add_argument("--enrollment", required=True, type=Path, help="Independent adapter enrollment JSON")
@@ -180,6 +188,31 @@ def main(argv: list[str] | None = None) -> int:
                         output = {"ok": True, "scope": "read-only-linux-prerequisites", "handler": capability.source}
                 except LinkTopologyError as exc:
                     raise ConfigurationError(str(exc)) from exc
+            elif args.action == "init-native-state":
+                from .boot_artifacts import _canonical_path
+                from .controller import RecoveryRequired
+                from .network_environment import MAX_MACHINES
+                from .qemu_batch_journal import BatchMember
+                from .qemu_native_state import create_native_qemu_state
+
+                if args.operator_authorized is not True:
+                    raise ConfigurationError("Native QEMU state initialization requires explicit operator authorization")
+                if not _canonical_path(args.root):
+                    raise ConfigurationError("Native QEMU state requires a canonical absolute Linux directory")
+                if len(args.member) > MAX_MACHINES:
+                    raise ConfigurationError(f"Native QEMU state supports at most {MAX_MACHINES} members")
+                try:
+                    state = create_native_qemu_state(
+                        PurePosixPath(args.root), deployment_sha256=args.deployment_sha256,
+                        members=tuple(BatchMember(*member) for member in args.member), operator_authorized=True,
+                    )
+                except (OSError, RecoveryRequired, ValueError) as exc:
+                    raise ConfigurationError(str(exc)) from exc
+                output = {"ok": True, "state": {
+                    "root": state.root.as_posix(), "uid": state.uid, "device": state.device,
+                    "directory_inode": state.directory_inode, "journal_inode": state.journal_inode,
+                    "deployment_sha256": state.deployment_sha256,
+                }}
             elif args.action == "verify-udp-probe":
                 from .udp_peer_probe_files import verify_udp_peer_probe_files
 

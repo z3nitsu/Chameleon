@@ -151,14 +151,14 @@ class UdpPeerProbePacketTests(unittest.TestCase):
 
         libc = Mock()
         libc.renameat2.side_effect = fail_rename
-        with patch.object(packets.ctypes, "CDLL", return_value=libc) as load, self.assertRaises(OSError) as error:
+        with patch("chameleon.linux_file_publication.ctypes.CDLL", return_value=libc) as load, self.assertRaises(OSError) as error:
             packets._install_completion_marker(42)
         load.assert_called_once_with(None, use_errno=True)
         libc.renameat2.assert_called_once_with(42, b"complete.pending", 42, b"complete.json", 1)
         self.assertEqual(error.exception.errno, errno.ENOSPC)
 
     def test_completion_refuses_libc_without_atomic_rename(self):
-        with patch.object(packets.ctypes, "CDLL", return_value=object()), self.assertRaises(OSError) as error:
+        with patch("chameleon.linux_file_publication.ctypes.CDLL", return_value=object()), self.assertRaises(OSError) as error:
             packets._install_completion_marker(42)
         self.assertEqual(error.exception.errno, errno.ENOSYS)
 

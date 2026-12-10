@@ -5,9 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-import ctypes
 from dataclasses import asdict, replace
-import errno
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -21,6 +19,7 @@ from .ethernet_broker_evidence import _collect_rows
 from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _fields, canonical_json, experiment_id
 from .guest_route_enrollment import compile_scoped_guest_routes
+from .linux_file_publication import rename_noreplace
 from .network_attribution import NetworkEnvironmentBindings
 from .network_environment import validate_network_environment
 from .network_ethernet import MAX_FRAMES_PER_PORT, EthernetPort
@@ -44,7 +43,6 @@ if TYPE_CHECKING:
 _SCOPE = "retained-native-udp-peer-probe"
 _COMPLETE = "complete.json"
 _PENDING = "complete.pending"
-_RENAME_NOREPLACE = 1  # Linux UAPI, include/uapi/linux/fs.h
 _MAX_COMPLETE_BYTES = 4096
 _ROLES = ("sender", "receiver")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -303,15 +301,7 @@ def _write_new(directory_fd: int, file_flags: int, name: str, raw: bytes, uid: i
 
 
 def _install_completion_marker(directory_fd: int) -> None:
-    try:
-        rename = ctypes.CDLL(None, use_errno=True).renameat2
-    except (AttributeError, OSError) as exc:
-        raise OSError(errno.ENOSYS, "Atomic no-replace UDP packet completion is unavailable") from exc
-    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-    rename.restype = ctypes.c_int
-    ctypes.set_errno(0)
-    if rename(directory_fd, _PENDING.encode("ascii"), directory_fd, _COMPLETE.encode("ascii"), _RENAME_NOREPLACE):
-        raise OSError(ctypes.get_errno() or errno.EIO, "Could not atomically install the UDP packet completion marker")
+    rename_noreplace(directory_fd, _PENDING, _COMPLETE)
 
 
 class _UdpProbePacketOutput:

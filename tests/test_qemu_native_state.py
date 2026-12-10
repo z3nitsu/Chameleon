@@ -3,6 +3,7 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import replace
+import errno
 from multiprocessing import get_context
 import os
 from pathlib import Path, PurePosixPath
@@ -14,6 +15,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from chameleon import qemu_native_state as native_state
 from chameleon.controller import RecoveryRequired
 from chameleon.qemu_batch_journal import BatchMember, BatchOperation, QemuBatchJournal
 from chameleon.qemu_native_state import NativeQemuStateEnrollment, open_native_qemu_state
@@ -94,6 +96,112 @@ class NativeStateLeaseTests(unittest.TestCase):
 
     def open_state(self, *, recover=False):
         return open_native_qemu_state(self.enrollment, recover=recover, operator_authorized=True)
+
+    def create_state(self, root, *, members=_ROSTER):
+        return native_state.create_native_qemu_state(
+            PurePosixPath(root), deployment_sha256=_DEPLOYMENT, members=members, operator_authorized=True,
+        )
+
+    def observed_enrollment(self, root, members=_ROSTER):
+        directory, database = root.stat(), (root / "batch.sqlite3").stat()
+        self.assertEqual(stat.S_IMODE(directory.st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(database.st_mode), 0o600)
+        self.assertEqual(database.st_nlink, 1)
+        self.assertEqual((directory.st_uid, database.st_uid), (os.getuid(), os.getuid()))
+        self.assertEqual(directory.st_dev, database.st_dev)
+        self.assertEqual(set(root.iterdir()), {root / "batch.sqlite3"})
+        return NativeQemuStateEnrollment(
+            PurePosixPath(root), os.getuid(), directory.st_dev, directory.st_ino, database.st_ino, _DEPLOYMENT, members,
+        )
+
+    def test_bootstrap_publishes_original_idle_enrollment_for_two_environments(self):
+        root = self.temp_root / "new-state"
+        members = (*_ROSTER, BatchMember("another-environment", "probe", "9110e4e4-a5ed-4f13-be42-06dd95af3971"))
+        existing = self.database.read_bytes()
+        receipt = self.create_state(root, members=members)
+        self.assertEqual(receipt, self.observed_enrollment(root, members))
+        self.assertEqual(self.database.read_bytes(), existing)
+        self.assertEqual(set(self.temp_root.iterdir()), {self.root, root})
+        with open_native_qemu_state(receipt, operator_authorized=True) as lease:
+            self.assertFalse(lease.recover)
+            self.assertEqual(lease.journal.members, tuple(sorted(members)))
+            self.assertIsNone(lease.journal.active_run_id())
+            lease.journal.require_idle_launch_storage()
+            with self.assertRaises(RecoveryRequired):
+                lease.journal.states(_RUN)
+
+    def test_bootstrap_refuses_existing_state_files_and_links_without_replacing_them(self):
+        file = self.temp_root / "existing-file"
+        file.write_bytes(b"operator-owned contents")
+        link = self.temp_root / "existing-link"
+        link.symlink_to(file.name)
+        missing = self.temp_root / "missing-target"
+        dangling = self.temp_root / "dangling-link"
+        dangling.symlink_to(missing.name)
+        existing = self.database.read_bytes()
+        for root in (self.root, file, link, dangling):
+            with self.subTest(root=root.name):
+                before = root.lstat()
+                with self.assertRaises(RecoveryRequired):
+                    self.create_state(root)
+                after = root.lstat()
+                self.assertEqual(
+                    (after.st_dev, after.st_ino, after.st_mode, after.st_mtime_ns, after.st_ctime_ns),
+                    (before.st_dev, before.st_ino, before.st_mode, before.st_mtime_ns, before.st_ctime_ns),
+                )
+        self.assertEqual(self.database.read_bytes(), existing)
+        self.assertEqual(file.read_bytes(), b"operator-owned contents")
+        self.assertEqual(os.readlink(link), file.name)
+        self.assertEqual(os.readlink(dangling), missing.name)
+        self.assertFalse(missing.exists())
+
+    def test_bootstrap_lost_rename_race_preserves_the_competing_destination(self):
+        root = self.temp_root / "contested-state"
+        installed = []
+        original_rename = native_state.rename_noreplace
+
+        def collide(directory_fd, source_name, target_name):
+            self.assertEqual(target_name, root.name)
+            self.assertTrue(source_name.startswith(".chameleon-qemu-"))
+            self.assertEqual(os.fstat(directory_fd).st_ino, self.temp_root.stat().st_ino)
+            root.mkdir(mode=0o700)
+            installed.append(root.stat().st_ino)
+            original_rename(directory_fd, source_name, target_name)
+
+        with patch.object(native_state, "rename_noreplace", side_effect=collide) as rename:
+            with self.assertRaises(RecoveryRequired):
+                self.create_state(root)
+        rename.assert_called_once()
+        self.assertEqual(installed, [root.stat().st_ino])
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_bootstrap_parent_sync_failure_leaves_published_state_intact(self):
+        root = self.temp_root / "sync-uncertain-state"
+        parent = self.temp_root.stat()
+        original_fsync = os.fsync
+        failures = []
+
+        def fail_after_publication(fd):
+            current = os.fstat(fd)
+            if (current.st_dev, current.st_ino) == (parent.st_dev, parent.st_ino) and root.is_dir():
+                failures.append(root.stat().st_ino)
+                raise OSError(errno.EIO, "scripted post-publication parent sync failure")
+            original_fsync(fd)
+
+        with patch.object(native_state.os, "fsync", side_effect=fail_after_publication):
+            with self.assertRaisesRegex(RecoveryRequired, "may already be installed"):
+                self.create_state(root)
+        self.assertEqual(failures, [root.stat().st_ino])
+        enrollment = self.observed_enrollment(root)
+        database = root / "batch.sqlite3"
+        before = database.read_bytes()
+        with open_native_qemu_state(enrollment, operator_authorized=True) as lease:
+            lease.journal.require_idle_launch_storage()
+            self.assertIsNone(lease.journal.active_run_id())
+        with self.assertRaises(RecoveryRequired):
+            self.create_state(root)
+        self.assertEqual(self.observed_enrollment(root), enrollment)
+        self.assertEqual(database.read_bytes(), before)
 
     @contextmanager
     def start_worker(self, operation, expected):

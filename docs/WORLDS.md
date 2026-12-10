@@ -60,6 +60,24 @@ The native Python entry point `run_native_udp_peer_probe` accepts the original d
 
 Each projected record has the original ingress bytes and any completed write. The projection follows the probe's protocol order and preserves the receiver's reply order within its port. Cross-port worker completion times remain in the complete broker capture. The verifier replays policy and frame rewriting and returns the raw locators for both forwarded packets and the denied ingress. [Broker trace format](../chameleon/udp_peer_probe_trace.py) · [Evidence verification](../chameleon/udp_peer_probe_evidence.py)
 
+### Initialize a native UDP deployment
+
+Use the dedicated unprivileged Linux controller account. Set `STATE_ROOT` to a new absolute directory path under an existing parent owned by that account and writable only by its owner. Set `DEPLOYMENT_SHA256` to the stable physical deployment digest. The command atomically publishes a private state directory with an idle journal for the exact roster. It refuses an existing state root. Use the original configuration for existing deployments and runs.
+
+Use the topology's `sender` and `receiver` machine IDs. The command below uses one instance ID, `udp-peer-qualification`, for both roles. Supply two distinct enrolled domain UUIDs. [Two-guest topology](../examples/networks/udp-peer.json)
+
+```sh
+chameleon network init-native-state "$STATE_ROOT" \
+  --deployment-sha256 "$DEPLOYMENT_SHA256" \
+  --member udp-peer-qualification sender "$SENDER_DOMAIN_UUID" \
+  --member udp-peer-qualification receiver "$RECEIVER_DOMAIN_UUID" \
+  --operator-authorized
+```
+
+Copy the returned `state` object into the protected UDP lab configuration. In each role, use the same `port.instance_id`, `port.attachment.machine_id`, and `domain_uuid` that you supplied to `--member`.
+
+Use a local filesystem that supports directory sync and atomic no-replace rename. An interrupted initialization can leave a private `.chameleon-qemu-*` staging directory. If the tool reports that the destination may already be installed, preserve that directory and verify its identity and journal before using it.
+
 ### Run and retain a managed UDP probe
 
 Run these commands from the operator-enrolled namespace using the enrolled unprivileged account. `LAB_CONFIG` is the protected operator file. `EVIDENCE_ROOT` is an existing private 0700 directory owned by that account. Reuse the topology and deployment pins for repeated probes, and enroll two fresh console files for each new run.
@@ -78,7 +96,7 @@ The version 1 operator file has exactly `version`, `topology_sha256`, `state`, `
 
 | Field | Contents |
 | --- | --- |
-| `state` | The existing state root, owner UID, device, directory and journal inodes, and stable physical deployment digest. Initialize the existing `batch.sqlite3` using `QemuBatchJournal` with the same digest and two enrolled domain identities. |
+| `state` | The state root, owner UID, device, directory and journal inodes, and stable physical deployment digest. Use the object returned when you [initialize a new deployment](#initialize-a-native-udp-deployment), or preserve the existing enrollment. |
 | `policy` | The exact emulator hash, approved QEMU version array, enforcing AppArmor profile, owner UID, serial limit, and aggregate CPU and memory bounds. |
 | `namespace` | The enrolled Linux boot ID, device, and network namespace inode. |
 | `sender` and `receiver` | Each row supplies the complete enrolled `port`, the dedicated `domain_uuid`, `boot_artifacts`, the builder's `image` receipt, the anchored `console`, and `vcpus`, `memory_mib`, and `pci_slot`. |
