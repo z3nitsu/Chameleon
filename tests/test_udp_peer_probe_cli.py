@@ -124,6 +124,24 @@ class UdpPeerProbeCliTests(unittest.TestCase):
                     self.assertEqual((span["offset"], span["length"]), (raw.index(marker), len(marker)))
                     self.assertEqual(raw[span["offset"]:span["offset"] + span["length"]], marker)
 
+    def test_executable_verifies_tagged_bytes_using_the_retained_enrollment_version(self):
+        self.fixture.prepare_fixture(tagged=True)
+        self.paths["sender_console"].write_bytes(self.fixture.sender_console)
+        self.paths["receiver_console"].write_bytes(self.fixture.receiver_console)
+        self.paths["broker_trace"].write_bytes(self.fixture.trace)
+        enrollment = udp_peer_probe_capture_enrollment(
+            self.fixture.environment, sender=self.fixture.sender, receiver=self.fixture.receiver, tagged=True,
+        )
+        self.assertEqual(enrollment["version"], 2)
+        self.write_enrollment(enrollment)
+        before = self.snapshot()
+        code, stdout, stderr = self.command(process=True)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(json.loads(stdout)["traffic_tag_sha256"], self.fixture.sender_probe.traffic_tag_sha256)
+        self.assertEqual(self.snapshot(), before)
+        self.write_enrollment(enrollment | {"version": 1})
+        self.assert_refused(process=True)
+
     def test_executable_requires_the_separately_recorded_current_port_generation(self):
         stale = self.enrollment["sender"] | {"attachment": self.enrollment["sender"]["attachment"] | {"generation": "earlier"}}
         self.write_enrollment(self.enrollment | {"sender": stale})

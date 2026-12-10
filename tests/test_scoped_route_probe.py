@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Verify the route probe's offline image and readiness boundary."""
 
+from contextlib import redirect_stdout
+from dataclasses import asdict
 import gzip
 import json
 import stat
@@ -8,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -29,6 +31,7 @@ MAC = "02:00:00:00:00:15"
 MACHINE = "dev-client"
 GUEST_PACKAGE = "usr/lib/python3.14/chameleon"
 SIDECAR = "etc/chameleon/scoped-guest-routes.v1.json"
+UDP_SIDECAR = "etc/chameleon/udp-peer-probe.v1.json"
 IP = "usr/sbin/ip"
 PEER = "fin-client"
 PEER_MAC = "02:00:00:00:00:16"
@@ -99,7 +102,7 @@ class ScopedRouteProbeBuildTests(unittest.TestCase):
             LIBC: runtime_elf(), ENCODINGS: b"# Inert encoding fixture.\n",
         }
 
-    def build(self, *, output=None, environment=None, **options):
+    def build(self, *, output=None, environment=None, machine_id=MACHINE, guest_mac=MAC, **options):
         for name, data in self.files.items():
             path = self.stage / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -112,7 +115,7 @@ class ScopedRouteProbeBuildTests(unittest.TestCase):
         return builder.build_scoped_route_probe(
             self.busybox, sha256(self.busybox.read_bytes()), self.stage, self.manifest, sha256(manifest), image,
             environment=environment if environment is not None else scoped_environment(),
-            machine_id=MACHINE, guest_mac=MAC, **options,
+            machine_id=machine_id, guest_mac=guest_mac, **options,
         )
 
     def test_archive_contains_only_route_probe_artifacts_and_pin_matches(self):
@@ -140,13 +143,83 @@ class ScopedRouteProbeBuildTests(unittest.TestCase):
         expected, _ = compile_udp_peer_probe(plan, sender=MACHINE, receiver=PEER, sender_mac=MAC, receiver_mac=PEER_MAC)
         receipt = self.build(environment=plan, udp_role="sender", peer_machine_id=PEER, peer_mac=PEER_MAC)
         entries = archive_entries(gzip.decompress(self.output.read_bytes()))
-        probe_path = "etc/chameleon/udp-peer-probe.v1.json"
-        actual = decode_udp_peer_probe(entries[probe_path][1])
+        sidecar = entries[UDP_SIDECAR][1]
+        actual = decode_udp_peer_probe(sidecar)
         self.assertEqual(actual, expected)
+        expected_v1 = json.dumps({
+            "version": 1, "role": "sender", "local_address": "10.60.1.10", "peer_address": "10.60.2.10",
+            "routes_sha256": receipt.routes_sha256,
+        }, sort_keys=True, separators=(",", ":")).encode("ascii")
+        self.assertEqual(sidecar, expected_v1)
         self.assertEqual((receipt.udp_probe_sha256, receipt.routes_sha256), (actual.sha256, actual.routes_sha256))
-        self.assertEqual(entries[probe_path][0][1:4], (stat.S_IFREG | 0o444, 0, 0))
+        self.assertEqual(entries[UDP_SIDECAR][0][1:4], (stat.S_IFREG | 0o444, 0, 0))
         self.assertIn(f"{GUEST_PACKAGE}/udp_peer_probe.py", entries)
         self.assertTrue(receipt.kernel_command_line.endswith(" net.ifnames=0 chameleon.analysis=scoped-udp-v1"))
+        repeat = self.root / "explicit-default.cpio.gz"
+        self.assertEqual(self.build(
+            output=repeat, environment=plan, udp_role="sender", peer_machine_id=PEER, peer_mac=PEER_MAC, udp_instance_id=None,
+        ), receipt)
+        self.assertEqual(repeat.read_bytes(), self.output.read_bytes())
+
+    def test_tagged_udp_flag_binds_instance_to_both_roles_and_receipts(self):
+        plan = udp_environment()
+        first, second = "fixture-one", "fixture-two"
+        paired = dict(environment=plan, udp_role="sender", peer_machine_id=PEER, peer_mac=PEER_MAC)
+        receipt = self.build(**paired, udp_instance_id=first)
+        expected_sender, expected_receiver = compile_udp_peer_probe(
+            plan, sender=MACHINE, receiver=PEER, sender_mac=MAC, receiver_mac=PEER_MAC, instance_id=first,
+        )
+        image = self.output.read_bytes()
+        entries = archive_entries(gzip.decompress(image))
+        sidecar = entries[UDP_SIDECAR][1]
+        self.assertEqual(entries[UDP_SIDECAR][0][1:4], (stat.S_IFREG | 0o444, 0, 0))
+        self.assertEqual(sidecar, expected_sender.canonical_json)
+        self.assertEqual(json.loads(sidecar)["version"], 2)
+        self.assertEqual(json.loads(sidecar)["traffic_tag_sha256"], expected_sender.traffic_tag_sha256)
+        self.assertEqual((receipt.archive_sha256, receipt.archive_bytes), (sha256(image), len(image)))
+        self.assertEqual(receipt.udp_probe_sha256, sha256(sidecar))
+        self.assertEqual(receipt.routes_sha256, sha256(entries[SIDECAR][1]))
+
+        other = self.root / "other-instance.cpio.gz"
+        second_receipt = self.build(output=other, **paired, udp_instance_id=second)
+        second_entries = archive_entries(gzip.decompress(other.read_bytes()))
+        self.assertEqual(second_entries[SIDECAR], entries[SIDECAR])
+        self.assertNotEqual(second_entries[UDP_SIDECAR][1], sidecar)
+        self.assertNotEqual(second_receipt.udp_probe_sha256, receipt.udp_probe_sha256)
+        self.assertNotEqual(second_receipt.archive_sha256, receipt.archive_sha256)
+
+        output = self.root / "receiver.cpio.gz"
+        environment = self.root / "networks.json"
+        environment.write_bytes(plan.canonical_json)
+        argv = [
+            "--busybox", str(self.busybox), "--busybox-sha256", sha256(self.busybox.read_bytes()),
+            "--runtime-root", str(self.stage), "--runtime-manifest", str(self.manifest),
+            "--runtime-manifest-sha256", sha256(self.manifest.read_bytes()),
+            "--output", str(output), "--environment", str(environment),
+            "--machine-id", PEER, "--guest-mac", PEER_MAC,
+            "--udp-role", "receiver", "--peer-machine-id", MACHINE, "--peer-mac", MAC, "--udp-instance-id", first,
+        ]
+        with redirect_stdout(StringIO()) as stdout:
+            self.assertEqual(builder.main(argv), 0)
+        receiver_image = output.read_bytes()
+        receiver_entries = archive_entries(gzip.decompress(receiver_image))
+        self.assertEqual(receiver_entries[UDP_SIDECAR][1], expected_receiver.canonical_json)
+        self.assertEqual(expected_receiver.traffic_tag_sha256, expected_sender.traffic_tag_sha256)
+        self.assertEqual(json.loads(stdout.getvalue()), asdict(builder.ScopedRouteProbeReceipt(
+            receipt.kernel_command_line, PEER, receipt.environment_sha256, expected_receiver.routes_sha256,
+            receipt.busybox_sha256, receipt.runtime_manifest_sha256, receipt.init_sha256,
+            sha256(receiver_image), len(receiver_image), expected_receiver.sha256,
+        )))
+
+    def test_udp_instance_flag_requires_the_udp_role_and_valid_instance(self):
+        with self.assertRaisesRegex(builder.ScopedRouteProbeBuildError, "--udp-instance-id requires --udp-role"):
+            self.build(udp_instance_id="fixture-one")
+        with self.assertRaises(builder.ScopedRouteProbeBuildError):
+            self.build(
+                environment=udp_environment(), udp_role="sender", peer_machine_id=PEER, peer_mac=PEER_MAC,
+                udp_instance_id="../outside",
+            )
+        self.assertFalse(self.output.exists())
 
     def test_udp_image_requires_a_complete_authorized_pair(self):
         for options in (

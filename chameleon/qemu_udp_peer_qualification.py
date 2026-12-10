@@ -78,6 +78,28 @@ def _require_image(guest: NativeUdpProbeGuest, routes: ScopedGuestRoutes, probe:
         raise ContainmentRejected("The reviewed UDP image differs from the enrolled guest, routes or probe")
 
 
+def _reviewed_udp_peer_inputs(
+    environment: NetworkEnvironmentBindings, sender: NativeUdpProbeGuest, receiver: NativeUdpProbeGuest,
+) -> tuple[ScopedGuestRoutes, UdpPeerProbeEnrollment]:
+    """Select the fixture version using both reviewed images, before guest execution."""
+    reviewed_digests = (sender.image.udp_probe_sha256, receiver.image.udp_probe_sha256)
+    sender_port, receiver_port = sender.guest.port, receiver.guest.port
+    sender_id, receiver_id = sender_port.attachment.machine_id, receiver_port.attachment.machine_id
+    sender_mac, receiver_mac = sender_port.guest_mac.hex(":"), receiver_port.guest_mac.hex(":")
+    for instance_id in (None, environment.instance_id):
+        probes = compile_udp_peer_probe(
+            environment.plan, sender=sender_id, receiver=receiver_id, sender_mac=sender_mac, receiver_mac=receiver_mac,
+            instance_id=instance_id,
+        )
+        if (probes[0].sha256, probes[1].sha256) == reviewed_digests:
+            sender_routes = compile_scoped_guest_routes(environment.plan, sender_id, sender_mac)
+            receiver_routes = compile_scoped_guest_routes(environment.plan, receiver_id, receiver_mac)
+            _require_image(sender, sender_routes, probes[0])
+            _require_image(receiver, receiver_routes, probes[1])
+            return receiver_routes, probes[1]
+    raise ContainmentRejected("The reviewed UDP images require one matching fixture version and environment instance")
+
+
 @contextmanager
 def _open_native_udp_pair(
     state: NativeQemuStateEnrollment, environment: NetworkEnvironmentBindings, *, sender: NativeUdpProbeGuest,
@@ -103,14 +125,7 @@ def _open_native_udp_pair(
     ):
         raise ContainmentRejected("Native UDP qualification requires distinct images, consoles and exact enrolled ports")
     sender_id, receiver_id = sender_port.attachment.machine_id, receiver_port.attachment.machine_id
-    sender_mac, receiver_mac = sender_port.guest_mac.hex(":"), receiver_port.guest_mac.hex(":")
-    sender_probe, receiver_probe = compile_udp_peer_probe(
-        environment.plan, sender=sender_id, receiver=receiver_id, sender_mac=sender_mac, receiver_mac=receiver_mac,
-    )
-    sender_routes = compile_scoped_guest_routes(environment.plan, sender_id, sender_mac)
-    receiver_routes = compile_scoped_guest_routes(environment.plan, receiver_id, receiver_mac)
-    _require_image(sender, sender_routes, sender_probe)
-    _require_image(receiver, receiver_routes, receiver_probe)
+    receiver_routes, receiver_probe = _reviewed_udp_peer_inputs(environment, sender, receiver)
     roles = (sender, receiver)
     guests = tuple(replace(role.guest, initrd_bytes=role.image.archive_bytes) for role in roles)
 
@@ -222,6 +237,7 @@ def run_native_udp_peer_probe(
             evidence = verify_udp_peer_probe_evidence(
                 environment, sender=sender_port, receiver=receiver_port, sender_console=sender_bytes,
                 receiver_console=receiver_bytes, broker_trace=trace,
+                tagged=receiver_probe.traffic_tag_sha256 is not None,
             )
             budget.check()
             return NativeUdpProbeResult(budget.run_id, exits, started, prefix.data, receiver_bytes, sender_bytes,

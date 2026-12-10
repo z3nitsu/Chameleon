@@ -10,7 +10,6 @@ from .boot_artifacts import BootArtifactsPolicy, _canonical_path
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .console_capture import LogIdentity
 from .controller import ContainmentRejected
-from .guest_route_enrollment import compile_scoped_guest_routes
 from .link_topology import NetworkNamespaceIdentity
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings
 from .network_environment import NetworkEnvironmentPlan, validate_network_environment
@@ -19,11 +18,10 @@ from .qemu_batch_journal import BatchMember
 from .qemu_native_launcher import NativeQemuGuest, NativeQemuLaunchPolicy
 from .qemu_native_state import NativeQemuStateEnrollment
 from .qemu_stream_launch import NativeQemuBinding
-from .qemu_udp_peer_qualification import NativeUdpProbeGuest, _require_image
+from .qemu_udp_peer_qualification import NativeUdpProbeGuest, _reviewed_udp_peer_inputs
 from .qemu_udp_probe_consoles import NativeUdpProbeConsole
 from .scoped_route_probe_receipt import ScopedRouteProbeReceipt
 from .smoke_cli import _BOOT_FIELDS, _boot_pin, _fields, _read_operator_file
-from .udp_peer_probe_enrollment import compile_udp_peer_probe
 from .udp_peer_probe_trace import decode_udp_probe_port
 
 
@@ -100,15 +98,7 @@ def _environment(
         raise ConfigurationError("The UDP probe pair must belong to one enrolled network instance")
     environment = NetworkEnvironmentBindings(first.instance_id, plan, (first.attachment, second.attachment))
     NetworkAttributor((environment,))
-    sender_id, receiver_id = first.attachment.machine_id, second.attachment.machine_id
-    sender_mac, receiver_mac = first.guest_mac.hex(":"), second.guest_mac.hex(":")
-    probes = compile_udp_peer_probe(
-        plan, sender=sender_id, receiver=receiver_id, sender_mac=sender_mac, receiver_mac=receiver_mac,
-    )
-    for guest, probe in zip((sender, receiver), probes, strict=True):
-        port = guest.guest.port
-        routes = compile_scoped_guest_routes(plan, port.attachment.machine_id, port.guest_mac.hex(":"))
-        _require_image(guest, routes, probe)
+    _reviewed_udp_peer_inputs(environment, sender, receiver)
     if sender.image.archive_sha256 == receiver.image.archive_sha256:
         raise ConfigurationError("The UDP probe requires distinct reviewed images for its two roles")
 

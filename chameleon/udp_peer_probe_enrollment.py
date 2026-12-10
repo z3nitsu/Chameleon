@@ -25,8 +25,9 @@ PROBE_PAYLOAD = b"chameleon scoped udp probe"
 CONTROL_PAYLOAD = b"chameleon scoped udp control"
 DENIED_PAYLOAD = b"chameleon scoped udp denied"
 MAX_UDP_PEER_PROBE_BYTES = 512
-_VERSION = 1
-_FIELDS = {"version", "role", "local_address", "peer_address", "routes_sha256"}
+_FIELDS_V1 = {"version", "role", "local_address", "peer_address", "routes_sha256"}
+_FIELDS_BY_VERSION = {1: _FIELDS_V1, 2: _FIELDS_V1 | {"traffic_tag_sha256"}}
+_TRAFFIC_TAG_DOMAIN = b"chameleon.udp-peer.traffic-tag.v2\x00"
 
 
 class UdpPeerProbeEnrollmentError(ValueError):
@@ -35,12 +36,13 @@ class UdpPeerProbeEnrollmentError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class UdpPeerProbeEnrollment:
-    """One reviewed role and exact local route sidecar digest."""
+    """One reviewed role, exact local routes, and optional traffic discriminator."""
 
     role: Literal["sender", "receiver"]
     local_address: str
     peer_address: str
     routes_sha256: str
+    traffic_tag_sha256: str | None = None
     canonical_json: bytes = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -56,9 +58,13 @@ class UdpPeerProbeEnrollment:
         if type(self.routes_sha256) is not str or _DIGEST.fullmatch(self.routes_sha256) is None:
             raise UdpPeerProbeEnrollmentError("The UDP probe requires an exact route sidecar digest")
         record = {
-            "version": _VERSION, "role": self.role, "local_address": self.local_address,
+            "version": 1, "role": self.role, "local_address": self.local_address,
             "peer_address": self.peer_address, "routes_sha256": self.routes_sha256,
         }
+        if self.traffic_tag_sha256 is not None:
+            if type(self.traffic_tag_sha256) is not str or _DIGEST.fullmatch(self.traffic_tag_sha256) is None:
+                raise UdpPeerProbeEnrollmentError("The UDP probe requires a lowercase SHA-256 traffic tag")
+            record.update(version=2, traffic_tag_sha256=self.traffic_tag_sha256)
         canonical = json.dumps(record, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
         object.__setattr__(self, "canonical_json", canonical)
 
@@ -68,19 +74,33 @@ class UdpPeerProbeEnrollment:
 
 
 def decode_udp_peer_probe(raw: bytes) -> UdpPeerProbeEnrollment:
-    """Validate the exact canonical bytes of the reviewed version 1 sidecar."""
+    """Validate the exact bytes of a reviewed canonical UDP probe sidecar."""
     if type(raw) is not bytes or not 0 < len(raw) <= MAX_UDP_PEER_PROBE_BYTES:
         raise UdpPeerProbeEnrollmentError("The UDP probe sidecar requires bounded nonempty bytes")
     try:
         data = decode_json_object(raw)
     except ConfigurationError as exc:
         raise UdpPeerProbeEnrollmentError("The UDP probe sidecar requires strict JSON") from exc
-    if data.keys() != _FIELDS or type(data["version"]) is not int or data["version"] != _VERSION:
+    version = data.get("version")
+    if type(version) is not int or data.keys() != _FIELDS_BY_VERSION.get(version):
         raise UdpPeerProbeEnrollmentError("Unknown UDP probe sidecar version or fields")
-    probe = UdpPeerProbeEnrollment(data["role"], data["local_address"], data["peer_address"], data["routes_sha256"])
+    probe = UdpPeerProbeEnrollment(
+        data["role"], data["local_address"], data["peer_address"], data["routes_sha256"], data.get("traffic_tag_sha256"),
+    )
     if probe.canonical_json != raw:
         raise UdpPeerProbeEnrollmentError("The UDP probe sidecar requires exact canonical bytes")
     return probe
+
+
+def enrolled_udp_payload(base: bytes, probe: UdpPeerProbeEnrollment) -> bytes:
+    """Return the exact fixture bytes for an enrolled role's traffic profile."""
+    if type(base) is not bytes or base not in (PROBE_PAYLOAD, CONTROL_PAYLOAD, DENIED_PAYLOAD):
+        raise UdpPeerProbeEnrollmentError("The UDP probe requires a reviewed base payload")
+    if type(probe) is not UdpPeerProbeEnrollment:
+        raise UdpPeerProbeEnrollmentError("The UDP probe payload requires a typed enrollment")
+    if probe.traffic_tag_sha256 is None:
+        return base
+    return base + b"\x00" + bytes.fromhex(probe.traffic_tag_sha256)
 
 
 def require_probe_routes(probe: UdpPeerProbeEnrollment, routes: ScopedGuestRoutes) -> None:
@@ -101,6 +121,7 @@ def require_probe_routes(probe: UdpPeerProbeEnrollment, routes: ScopedGuestRoute
 
 def compile_udp_peer_probe(
     environment: NetworkEnvironmentPlan, *, sender: str, receiver: str, sender_mac: str, receiver_mac: str,
+    instance_id: str | None = None,
 ) -> tuple[UdpPeerProbeEnrollment, UdpPeerProbeEnrollment]:
     """Bind a forward probe, reverse control, and denied reverse port to one plan."""
     if type(sender) is not str or type(receiver) is not str or sender == receiver:
@@ -128,8 +149,21 @@ def compile_udp_peer_probe(
     ):
         raise UdpPeerProbeEnrollmentError("The UDP probe requires both positive grants and the denied reverse port")
 
-    outgoing = UdpPeerProbeEnrollment("sender", sender_routes.address, receiver_routes.address, sender_routes.sha256)
-    incoming = UdpPeerProbeEnrollment("receiver", receiver_routes.address, sender_routes.address, receiver_routes.sha256)
+    traffic_tag_sha256 = None
+    if instance_id is not None:
+        from .network_attribution import _LOGICAL_ID
+
+        if type(instance_id) is not str or _LOGICAL_ID.fullmatch(instance_id) is None:
+            raise UdpPeerProbeEnrollmentError("The tagged UDP probe requires a canonical environment instance ID")
+        tag_input = _TRAFFIC_TAG_DOMAIN + bytes.fromhex(sender_routes.environment_sha256) + instance_id.encode("ascii")
+        traffic_tag_sha256 = sha256(tag_input).hexdigest()
+
+    outgoing = UdpPeerProbeEnrollment(
+        "sender", sender_routes.address, receiver_routes.address, sender_routes.sha256, traffic_tag_sha256,
+    )
+    incoming = UdpPeerProbeEnrollment(
+        "receiver", receiver_routes.address, sender_routes.address, receiver_routes.sha256, traffic_tag_sha256,
+    )
     require_probe_routes(outgoing, sender_routes)
     require_probe_routes(incoming, receiver_routes)
     return outgoing, incoming

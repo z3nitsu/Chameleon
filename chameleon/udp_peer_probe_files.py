@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read retained UDP probe evidence and its independent port enrollment."""
 
-from dataclasses import asdict
 from os import fstat, stat_result
 from pathlib import Path
 from stat import FILE_ATTRIBUTE_REPARSE_POINT
@@ -20,11 +19,13 @@ from .udp_peer_probe_trace import (
 
 
 def udp_peer_probe_capture_enrollment(
-    environment: NetworkEnvironmentBindings, *, sender: EthernetPort, receiver: EthernetPort,
+    environment: NetworkEnvironmentBindings, *, sender: EthernetPort, receiver: EthernetPort, tagged: bool = False,
 ) -> dict[str, object]:
     """Export the adapter enrollment for retention separately from the captures."""
+    if type(tagged) is not bool:
+        raise ConfigurationError("UDP probe capture enrollment requires an explicit traffic tagging mode")
     return {
-        "version": 1, "environment_sha256": environment.plan.sha256,
+        "version": 2 if tagged else 1, "environment_sha256": environment.plan.sha256,
         "sender": udp_probe_port_document(sender), "receiver": udp_probe_port_document(receiver),
     }
 
@@ -70,7 +71,7 @@ def verify_udp_peer_probe_files(
     enrollment = decode_json_object(_read_file(enrollment_path, MAX_CONFIG_BYTES, "enrollment"))
     if (
         enrollment.keys() != {"version", "environment_sha256", "sender", "receiver"}
-        or type(enrollment["version"]) is not int or enrollment["version"] != 1
+        or type(enrollment["version"]) is not int or enrollment["version"] not in (1, 2)
     ):
         raise ConfigurationError("Unknown UDP probe capture enrollment version or fields")
     if enrollment["environment_sha256"] != plan.sha256:
@@ -84,7 +85,8 @@ def verify_udp_peer_probe_files(
             sender_console=_read_file(sender_path, MAX_ROUTE_PROBE_CONSOLE_BYTES, "sender console"),
             receiver_console=_read_file(receiver_path, MAX_ROUTE_PROBE_CONSOLE_BYTES, "receiver console"),
             broker_trace=_read_file(broker_path, MAX_UDP_PEER_TRACE_BYTES, "broker trace"),
+            tagged=enrollment["version"] == 2,
         )
     except (NetworkAttributionError, UdpPeerProbeTraceError, UdpPeerProbeEvidenceError) as exc:
         raise ConfigurationError(str(exc)) from exc
-    return {"version": 1, "scope": "retained-udp-peer-probe", **asdict(evidence)}
+    return {"version": 1, "scope": "retained-udp-peer-probe", **evidence.to_dict()}

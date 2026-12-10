@@ -37,8 +37,10 @@ class ScopedRouteProbeBuildError(probe.ProbeBuildError):
 
 def _udp_enrollment(
     environment: NetworkEnvironmentPlan, machine_id: str, guest_mac: str,
-    udp_role: str | None, peer_machine_id: str | None, peer_mac: str | None,
+    udp_role: str | None, peer_machine_id: str | None, peer_mac: str | None, udp_instance_id: str | None,
 ) -> UdpPeerProbeEnrollment | None:
+    if udp_instance_id is not None and udp_role is None:
+        raise ScopedRouteProbeBuildError("--udp-instance-id requires --udp-role")
     if udp_role is None and peer_machine_id is None and peer_mac is None:
         return None
     if udp_role not in ("sender", "receiver") or peer_machine_id is None or peer_mac is None:
@@ -46,10 +48,12 @@ def _udp_enrollment(
     if udp_role == "sender":
         sender, _ = compile_udp_peer_probe(
             environment, sender=machine_id, receiver=peer_machine_id, sender_mac=guest_mac, receiver_mac=peer_mac,
+            instance_id=udp_instance_id,
         )
         return sender
     _, receiver = compile_udp_peer_probe(
         environment, sender=peer_machine_id, receiver=machine_id, sender_mac=peer_mac, receiver_mac=guest_mac,
+        instance_id=udp_instance_id,
     )
     return receiver
 
@@ -58,12 +62,12 @@ def build_scoped_route_probe(
     busybox: Path, busybox_sha256: str, runtime_root: Path, runtime_manifest: Path, runtime_manifest_sha256: str,
     output: Path, *, environment: NetworkEnvironmentPlan, machine_id: str, guest_mac: str,
     udp_role: str | None = None, peer_machine_id: str | None = None, peer_mac: str | None = None,
-    tcp_peer_returns: bool = False,
+    tcp_peer_returns: bool = False, udp_instance_id: str | None = None,
 ) -> ScopedRouteProbeReceipt:
     """Compile one machine's route enrollment and write a new initramfs."""
     try:
         routes = compile_scoped_guest_routes(environment, machine_id, guest_mac, tcp_peer_returns=tcp_peer_returns)
-        udp_probe = _udp_enrollment(environment, machine_id, guest_mac, udp_role, peer_machine_id, peer_mac)
+        udp_probe = _udp_enrollment(environment, machine_id, guest_mac, udp_role, peer_machine_id, peer_mac, udp_instance_id)
         if udp_probe is not None:
             if tcp_peer_returns:
                 raise ScopedRouteProbeBuildError("The UDP peer probe requires its original route scope")
@@ -132,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--guest-mac", required=True)
     parser.add_argument("--tcp-peer-returns", action="store_true", help="Include host routes to authorized TCP initiators")
     parser.add_argument("--udp-role", choices=("sender", "receiver"))
+    parser.add_argument("--udp-instance-id", help="Bind the fixed UDP payloads to one enrolled environment instance")
     parser.add_argument("--peer-machine-id")
     parser.add_argument("--peer-mac")
     args = parser.parse_args(argv)

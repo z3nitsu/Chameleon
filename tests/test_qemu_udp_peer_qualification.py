@@ -32,6 +32,7 @@ from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
 from chameleon.scoped_route_probe_receipt import ScopedRouteProbeReceipt
 from chameleon.udp_peer_probe_enrollment import (
     CONTROL_PAYLOAD, CONTROL_PORT, DENIED_PAYLOAD, PROBE_PAYLOAD, RECEIVER_PORT, SENDER_PORT, compile_udp_peer_probe,
+    enrolled_udp_payload,
 )
 from chameleon.virtualization import LabBinding
 from test_boot_artifacts import UID, policy as boot_policy
@@ -44,7 +45,7 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
     def setUp(self):
         example = Path(__file__).resolve().parents[1] / "examples/networks/udp-peer.json"
         plan = validate_network_environment(read_json_object(example))
-        names, macs = ("sender", "receiver"), ("02:00:00:00:00:01", "02:00:00:00:00:02")
+        names = ("sender", "receiver")
         attachments = tuple(NetworkAttachment(role, f"{role}-segment", "eth", role, "port", "generation")
                             for role in names)
         self.environment = NetworkEnvironmentBindings("udp-world", plan, attachments)
@@ -52,12 +53,7 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
         self.cancel = Event()
         self.budget = Budget(RUN, monotonic() + 8, self.cancel)
         self.policy = NativeQemuLaunchPolicy(EXECUTABLE.sha256, UID, "chameleon-qemu", 128 * 1024, 2, 1024)
-        self.probes = compile_udp_peer_probe(plan, sender="sender", receiver="receiver", sender_mac=macs[0], receiver_mac=macs[1])
-        ((self.sender, self.sender_bytes), (self.receiver, self.receiver_bytes)) = (
-            self.guest(index, attachment, mac, probe)
-            for index, (attachment, mac, probe) in enumerate(zip(attachments, macs, self.probes, strict=True), 1)
-        )
-        self.receiver_ready = self.receiver_bytes[:self.receiver_bytes.index(b"guest status")]
+        self.enroll_fixtures()
         self.sender_handle, self.receiver_handle = Mock(writer_fd=31), Mock(writer_fd=32)
         self.sender_handle.read_stopped.side_effect = lambda: self.stopped("sender", self.sender_bytes)
         self.receiver_handle.read_stopped.side_effect = lambda: self.stopped("receiver", self.receiver_bytes)
@@ -81,6 +77,18 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
         self.open_batch = self.enterContext(patch(f"{module}.open_native_qemu_ethernet_batch", side_effect=self.native_batch))
         self.open_console = self.enterContext(patch(f"{module}.open_native_udp_probe_console", side_effect=self.console))
         self.enterContext(patch(f"{module}.sleep"))
+
+    def enroll_fixtures(self, instance_id=None):
+        macs = ("02:00:00:00:00:01", "02:00:00:00:00:02")
+        self.probes = compile_udp_peer_probe(
+            self.environment.plan, sender="sender", receiver="receiver", sender_mac=macs[0], receiver_mac=macs[1],
+            instance_id=instance_id,
+        )
+        ((self.sender, self.sender_bytes), (self.receiver, self.receiver_bytes)) = (
+            self.guest(index, attachment, mac, probe)
+            for index, (attachment, mac, probe) in enumerate(zip(self.environment.attachments, macs, self.probes, strict=True), 1)
+        )
+        self.receiver_ready = self.receiver_bytes[:self.receiver_bytes.index(b"guest status")]
 
     def guest(self, index, attachment, mac, probe):
         port = EthernetPort(self.environment.instance_id, attachment, bytes.fromhex(mac.replace(":", "")),
@@ -135,7 +143,7 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
         )
         exchanges = []
         for port, probe, source, destination, payload in flows:
-            raw = packet(port, probe.local_address, probe.peer_address, source, destination, payload)
+            raw = packet(port, probe.local_address, probe.peer_address, source, destination, enrolled_udp_payload(payload, probe))
             routed = router.route(port, raw)
             delivery = None if routed is None else EthernetDelivery(port, routed.egress, routed.decision, routed.kind, routed.frame)
             exchanges.append(EthernetExchange(port, raw, delivery))
@@ -210,6 +218,15 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
         self.assertNotIn("resume sender", self.events)
         self.sender_handle.read_stopped.assert_not_called()
         self.batch.require_clean_exits.assert_not_called()
+        self.assertEqual(self.events[-2:], ["retired", "lease released"])
+
+    def test_tagged_images_select_exact_instance_wire_checks_through_managed_start_and_collection(self):
+        self.enroll_fixtures(self.environment.instance_id)
+        result = self.run_probe()
+        self.assertIsNotNone(result.evidence.traffic_tag_sha256)
+        self.assertEqual(result.evidence.traffic_tag_sha256, self.probes[0].traffic_tag_sha256)
+        self.assertEqual(result.receiver_started.probe_sha256, self.probes[1].sha256)
+        self.assertEqual((result.sender_console, result.receiver_console), (self.sender_bytes, self.receiver_bytes))
         self.assertEqual(self.events[-2:], ["retired", "lease released"])
 
     def test_nonclean_exit_and_changed_retained_readiness_each_refuse_result(self):

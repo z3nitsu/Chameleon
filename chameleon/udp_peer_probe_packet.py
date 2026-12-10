@@ -62,9 +62,9 @@ def _json(value: object) -> bytes:
     return canonical_json(value) + b"\n"
 
 
-def _read_canonical(raw: bytes, label: str, fields: set[str]) -> dict[str, object]:
+def _read_canonical(raw: bytes, label: str, fields: set[str], *, versions: tuple[int, ...] = (1,)) -> dict[str, object]:
     document = _fields(decode_json_object(raw), label, fields)
-    if type(document.get("version")) is not int or document["version"] != 1 or _json(document) != raw:
+    if type(document.get("version")) is not int or document["version"] not in versions or _json(document) != raw:
         raise EvidenceError(f"Invalid {label} version or encoding")
     return document
 
@@ -202,11 +202,14 @@ def _verify_observations(
     plan = validate_network_environment(decode_json_object(payloads["topology.json"]))
     if plan.canonical_json != payloads["topology.json"]:
         raise EvidenceError("The UDP packet requires the canonical topology bytes")
-    enrollment = _read_canonical(payloads["ports.json"], "UDP port enrollment", {"version", "environment_sha256", *_ROLES})
+    enrollment = _read_canonical(
+        payloads["ports.json"], "UDP port enrollment", {"version", "environment_sha256", *_ROLES}, versions=(1, 2),
+    )
+    tagged = enrollment["version"] == 2
     ports = {role: decode_udp_probe_port(enrollment[role]) for role in _ROLES}
     sender, receiver = ports["sender"], ports["receiver"]
     environment = NetworkEnvironmentBindings(sender.instance_id, plan, (sender.attachment, receiver.attachment))
-    if payloads["ports.json"] != _json(udp_peer_probe_capture_enrollment(environment, **ports)):
+    if payloads["ports.json"] != _json(udp_peer_probe_capture_enrollment(environment, **ports, tagged=tagged)):
         raise EvidenceError("The UDP packet ports differ from the retained topology")
     trace = payloads["broker.jsonl"]
     if _trace_from_broker(payloads["broker-observations.json"], environment, ports) != trace:
@@ -215,8 +218,10 @@ def _verify_observations(
     if not receiver_console.startswith(prefix):
         raise EvidenceError("The stopped receiver console differs from the startup prefix")
     sender_id, receiver_id = sender.attachment.machine_id, receiver.attachment.machine_id
-    _, probe = compile_udp_peer_probe(plan, sender=sender_id, receiver=receiver_id,
-                                     sender_mac=sender.guest_mac.hex(":"), receiver_mac=receiver.guest_mac.hex(":"))
+    _, probe = compile_udp_peer_probe(
+        plan, sender=sender_id, receiver=receiver_id, sender_mac=sender.guest_mac.hex(":"),
+        receiver_mac=receiver.guest_mac.hex(":"), instance_id=environment.instance_id if tagged else None,
+    )
     routes = compile_scoped_guest_routes(plan, receiver_id, receiver.guest_mac.hex(":"))
     started = find_udp_peer_receiver_started(prefix, routes=routes, probe=probe)
     if started is None:
@@ -224,6 +229,7 @@ def _verify_observations(
     evidence = verify_udp_peer_probe_evidence(
         environment, sender=sender, receiver=receiver,
         sender_console=payloads["sender.raw"], receiver_console=receiver_console, broker_trace=trace,
+        tagged=tagged,
     )
     return evidence, started, _read_exits(payloads["exits.json"], run_id, ports)
 
@@ -232,7 +238,7 @@ def _report(
     manifest: bytes, run_id: str, evidence: UdpPeerProbeEvidence, started: UdpPeerProbeStarted, exits: dict[str, object],
 ) -> dict[str, object]:
     return {"version": 1, "scope": _SCOPE, "run_id": run_id, "manifest_sha256": sha256(manifest).hexdigest(),
-            **asdict(evidence), "receiver_started": asdict(started), "recorded_clean_exits": exits["exits"]}
+            **evidence.to_dict(), "receiver_started": asdict(started), "recorded_clean_exits": exits["exits"]}
 
 
 def _prepare_packet(
@@ -244,9 +250,10 @@ def _prepare_packet(
     if type(result) is not NativeUdpProbeResult or result.run_id != run_id:
         raise EvidenceError("The native UDP result differs from the reserved packet run")
     ports = {"sender": sender, "receiver": receiver}
+    tagged = result.evidence.traffic_tag_sha256 is not None
     payloads = {
         "topology.json": environment.plan.canonical_json,
-        "ports.json": _json(udp_peer_probe_capture_enrollment(environment, **ports)),
+        "ports.json": _json(udp_peer_probe_capture_enrollment(environment, **ports, tagged=tagged)),
         "sender.raw": result.sender_console, "receiver.raw": result.receiver_console,
         "receiver-startup.raw": result.receiver_startup_prefix, "broker.jsonl": result.broker_trace,
         "broker-observations.json": _json(_broker_document(environment, ports, result)),

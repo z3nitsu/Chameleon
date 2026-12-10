@@ -16,7 +16,7 @@ from chameleon.network_environment import validate_network_environment
 from chameleon.qemu_network_scope import require_qemu_network_scope
 from chameleon.udp_peer_probe_enrollment import (
     CONTROL_PAYLOAD, CONTROL_PORT, DENIED_PAYLOAD, MAX_UDP_PEER_PROBE_BYTES, PROBE_PAYLOAD, RECEIVER_PORT, SENDER_PORT,
-    UdpPeerProbeEnrollmentError, compile_udp_peer_probe, decode_udp_peer_probe, require_probe_routes,
+    UdpPeerProbeEnrollmentError, compile_udp_peer_probe, decode_udp_peer_probe, enrolled_udp_payload, require_probe_routes,
 )
 from test_network_environment import EXAMPLES, enterprise, grant
 from test_network_policy import FINANCE, GHOST, SLOW
@@ -38,8 +38,10 @@ def document(*grants):
     return settings
 
 
-def compile_probes(plan):
-    return compile_udp_peer_probe(plan, sender=GHOST, receiver=FINANCE, sender_mac=SENDER_MAC, receiver_mac=RECEIVER_MAC)
+def compile_probes(plan, instance_id=None):
+    return compile_udp_peer_probe(
+        plan, sender=GHOST, receiver=FINANCE, sender_mac=SENDER_MAC, receiver_mac=RECEIVER_MAC, instance_id=instance_id,
+    )
 
 
 class UdpPeerProbeEnrollmentTests(unittest.TestCase):
@@ -120,6 +122,46 @@ class UdpPeerProbeEnrollmentTests(unittest.TestCase):
                         raw.ljust(MAX_UDP_PEER_PROBE_BYTES + 1, b" "), bytearray(raw)):
             with self.subTest(changed=changed), self.assertRaises(UdpPeerProbeEnrollmentError):
                 decode_udp_peer_probe(changed)
+
+    def test_tag_binds_the_canonical_plan_and_instance_while_legacy_bytes_are_exact(self):
+        sender, receiver = compile_probes(self.plan, "first-lab")
+        other, _ = compile_probes(self.plan, "second-lab")
+        different_plan = validate_network_environment(document(FORWARD, REVERSE_CONTROL) | {"name": "alternate-plan"})
+        revised, _ = compile_probes(different_plan, "first-lab")
+        expected = sha256(b"chameleon.udp-peer.traffic-tag.v2\0" + bytes.fromhex(self.plan.sha256) + b"first-lab").hexdigest()
+        self.assertEqual((sender.traffic_tag_sha256, receiver.traffic_tag_sha256), (expected, expected))
+        self.assertEqual(len({expected, other.traffic_tag_sha256, revised.traffic_tag_sha256}), 3)
+        self.assertEqual(sender.routes_sha256, other.routes_sha256)
+        self.assertEqual(sender.local_address, other.local_address)
+        self.assertEqual(compile_probes(self.plan, "first-lab"), (sender, receiver))
+        self.assertIsNone(self.sender.traffic_tag_sha256)
+        legacy = {"version": 1, "role": "sender", "local_address": SENDER_IP, "peer_address": RECEIVER_IP,
+                  "routes_sha256": sender.routes_sha256}
+        self.assertEqual(self.sender.canonical_json, json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode("ascii"))
+        self.assertEqual(json.loads(sender.canonical_json), legacy | {"version": 2, "traffic_tag_sha256": expected})
+        for probe in (sender, receiver, self.sender):
+            self.assertEqual(decode_udp_peer_probe(probe.canonical_json), probe)
+        for base in (PROBE_PAYLOAD, DENIED_PAYLOAD, CONTROL_PAYLOAD):
+            self.assertEqual(enrolled_udp_payload(base, self.sender), base)
+            self.assertEqual(enrolled_udp_payload(base, sender), base + b"\0" + bytes.fromhex(expected))
+            self.assertEqual(enrolled_udp_payload(base, receiver), enrolled_udp_payload(base, sender))
+
+    def test_rejects_noncanonical_instance_and_tagged_schema_mismatches(self):
+        for invalid in (False, "", "Leading", "a.b", "a\n", "a" * 65, "caf\u00e9"):
+            with self.subTest(instance_id=invalid), self.assertRaises(UdpPeerProbeEnrollmentError):
+                compile_probes(self.plan, invalid)
+        sender, _ = compile_probes(self.plan, "first-lab")
+        record = json.loads(sender.canonical_json)
+        missing_tag = {key: value for key, value in record.items() if key != "traffic_tag_sha256"}
+        for invalid in (
+            record | {"version": 1}, record | {"version": 3}, missing_tag, record | {"unknown": "value"},
+            record | {"traffic_tag_sha256": None}, record | {"traffic_tag_sha256": True},
+            record | {"traffic_tag_sha256": "A" * 64}, record | {"traffic_tag_sha256": "a" * 63},
+        ):
+            with self.subTest(record=invalid), self.assertRaises(UdpPeerProbeEnrollmentError):
+                decode_udp_peer_probe(json.dumps(invalid, sort_keys=True, separators=(",", ":")).encode("ascii"))
+        with self.assertRaises(UdpPeerProbeEnrollmentError):
+            enrolled_udp_payload(PROBE_PAYLOAD + b"x", sender)
 
 
 class UdpPeerProbeTransportTests(unittest.TestCase):
@@ -260,6 +302,60 @@ class UdpPeerProbeTransportTests(unittest.TestCase):
         self.assert_phases(self.sender, "started")
         self.source.close.assert_called_once_with()
         self.control.close.assert_called_once_with()
+
+    def test_tagged_roles_exchange_exact_payloads_and_preserve_the_quiet_window(self):
+        sender, receiver = compile_probes(validate_network_environment(document(FORWARD, REVERSE_CONTROL)), "first-lab")
+        suffix = b"\0" + bytes.fromhex(sender.traffic_tag_sha256)
+        read_limit = RECV_LIMIT + len(suffix)
+
+        self.control.recvfrom.return_value = (CONTROL_PAYLOAD + suffix, (RECEIVER_IP, RECEIVER_PORT))
+        self.run_probe(sender)
+        self.source.sendto.assert_called_once_with(PROBE_PAYLOAD + suffix, (RECEIVER_IP, RECEIVER_PORT))
+        self.control.recvfrom.assert_called_once_with(read_limit)
+        self.source.recvfrom.assert_called_once_with(read_limit)
+        self.assertEqual(self.clock.return_value, 100.5)
+        self.assert_phases(sender, "started", "success")
+
+        self.output = BytesIO()
+        self.listener.recvfrom.return_value = (PROBE_PAYLOAD + suffix, (SENDER_IP, SENDER_PORT))
+        self.run_probe(receiver)
+        self.listener.recvfrom.assert_called_once_with(read_limit)
+        self.assertEqual(self.listener.sendto.call_args_list, [
+            call(DENIED_PAYLOAD + suffix, (SENDER_IP, SENDER_PORT)),
+            call(CONTROL_PAYLOAD + suffix, (SENDER_IP, CONTROL_PORT)),
+        ])
+        self.assert_phases(receiver, "started", "success")
+
+    def test_tagged_roles_reject_foreign_or_legacy_payloads_at_matching_endpoints(self):
+        plan = validate_network_environment(document(FORWARD, REVERSE_CONTROL))
+        sender, receiver = compile_probes(plan, "first-lab")
+        foreign, _ = compile_probes(plan, "second-lab")
+        for wrong_payload in (PROBE_PAYLOAD, enrolled_udp_payload(PROBE_PAYLOAD, foreign),
+                              enrolled_udp_payload(PROBE_PAYLOAD, receiver) + b"x"):
+            with self.subTest(payload=wrong_payload):
+                self.output = BytesIO()
+                self.listener.reset_mock()
+                self.listener.recvfrom.return_value = (wrong_payload, (SENDER_IP, SENDER_PORT))
+                with self.assertRaises(transport.UdpPeerProbeError):
+                    self.run_probe(receiver)
+                self.listener.sendto.assert_not_called()
+                self.assert_phases(receiver, "started")
+
+        self.output = BytesIO()
+        self.control.recvfrom.return_value = (enrolled_udp_payload(CONTROL_PAYLOAD, foreign), (RECEIVER_IP, RECEIVER_PORT))
+        with self.assertRaises(transport.UdpPeerProbeError):
+            self.run_probe(sender)
+        self.source.recvfrom.assert_not_called()
+        self.assert_phases(sender, "started")
+
+        self.output = BytesIO()
+        self.control.recvfrom.return_value = (enrolled_udp_payload(CONTROL_PAYLOAD, sender), (RECEIVER_IP, RECEIVER_PORT))
+        self.source.recvfrom.side_effect = None
+        self.source.recvfrom.return_value = (enrolled_udp_payload(DENIED_PAYLOAD, foreign), (RECEIVER_IP, RECEIVER_PORT))
+        with self.assertRaises(transport.UdpPeerProbeError):
+            self.run_probe(sender)
+        self.source.recvfrom.assert_called_once()
+        self.assert_phases(sender, "started")
 
 
 if __name__ == "__main__":

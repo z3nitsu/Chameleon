@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Verify the complete guest and broker evidence for one enrolled UDP exchange."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from typing import Literal
 
@@ -13,7 +13,7 @@ from .network_peer_port import EthernetPeerRouter
 from .udp_peer_probe_console import UdpPeerProbeConsoleError, UdpPeerProbeObservation, verify_udp_peer_probe_console
 from .udp_peer_probe_enrollment import (
     CONTROL_PAYLOAD, CONTROL_PORT, DENIED_PAYLOAD, PROBE_PAYLOAD, RECEIVER_PORT, SENDER_PORT, UdpPeerProbeEnrollment,
-    UdpPeerProbeEnrollmentError, compile_udp_peer_probe,
+    UdpPeerProbeEnrollmentError, compile_udp_peer_probe, enrolled_udp_payload,
 )
 from .udp_peer_probe_trace import UdpPeerProbeTraceError, UdpProbeTraceRecord, decode_udp_peer_probe_trace
 
@@ -46,6 +46,13 @@ class UdpPeerProbeEvidence:
     receiver: UdpPeerProbeObservation
     broker_sha256: str
     exchanges: tuple[UdpBrokerExchangeEvidence, ...]
+    traffic_tag_sha256: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        data = asdict(self)
+        if self.traffic_tag_sha256 is None:
+            del data["traffic_tag_sha256"]
+        return data
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,19 +95,22 @@ def _verify_exchange(router: EthernetPeerRouter, record: UdpProbeTraceRecord, ex
 
 def verify_udp_peer_probe_evidence(
     environment: NetworkEnvironmentBindings, *, sender: EthernetPort, receiver: EthernetPort,
-    sender_console: bytes, receiver_console: bytes, broker_trace: bytes,
+    sender_console: bytes, receiver_console: bytes, broker_trace: bytes, tagged: bool = False,
 ) -> UdpPeerProbeEvidence:
     """Tie both guest consoles to the recorded, policy-replayed data path.
 
     The caller verifies the admitted ports, capture origin and guest shutdown.
-    This verifier operates on their retained bytes.
+    Independent enrollment selects traffic tagging before verification.
     """
+    if type(tagged) is not bool:
+        raise UdpPeerProbeEvidenceError("UDP evidence requires an explicit traffic tagging mode")
     try:
         router = EthernetPeerRouter(environment, (sender, receiver))
         sender_id, receiver_id = sender.attachment.machine_id, receiver.attachment.machine_id
         sender_mac, receiver_mac = sender.guest_mac.hex(":"), receiver.guest_mac.hex(":")
         sender_probe, receiver_probe = compile_udp_peer_probe(
             environment.plan, sender=sender_id, receiver=receiver_id, sender_mac=sender_mac, receiver_mac=receiver_mac,
+            instance_id=environment.instance_id if tagged else None,
         )
         sender_routes = compile_scoped_guest_routes(environment.plan, sender_id, sender_mac)
         receiver_routes = compile_scoped_guest_routes(environment.plan, receiver_id, receiver_mac)
@@ -113,9 +123,12 @@ def verify_udp_peer_probe_evidence(
         raise UdpPeerProbeEvidenceError("The UDP probe requires its complete enrolled Ethernet inventory") from exc
 
     expected = (
-        _Expectation("probe-forwarded", sender, receiver, sender_probe, SENDER_PORT, RECEIVER_PORT, PROBE_PAYLOAD),
-        _Expectation("reply-denied", receiver, sender, receiver_probe, RECEIVER_PORT, SENDER_PORT, DENIED_PAYLOAD),
-        _Expectation("control-forwarded", receiver, sender, receiver_probe, RECEIVER_PORT, CONTROL_PORT, CONTROL_PAYLOAD),
+        _Expectation("probe-forwarded", sender, receiver, sender_probe, SENDER_PORT, RECEIVER_PORT,
+                     enrolled_udp_payload(PROBE_PAYLOAD, sender_probe)),
+        _Expectation("reply-denied", receiver, sender, receiver_probe, RECEIVER_PORT, SENDER_PORT,
+                     enrolled_udp_payload(DENIED_PAYLOAD, receiver_probe)),
+        _Expectation("control-forwarded", receiver, sender, receiver_probe, RECEIVER_PORT, CONTROL_PORT,
+                     enrolled_udp_payload(CONTROL_PAYLOAD, receiver_probe)),
     )
     exchanges = []
     offset = 0
@@ -127,4 +140,4 @@ def verify_udp_peer_probe_evidence(
         ))
         offset += len(line)
     return UdpPeerProbeEvidence(environment.plan.sha256, environment.instance_id, sent, received,
-                                sha256(broker_trace).hexdigest(), tuple(exchanges))
+                                sha256(broker_trace).hexdigest(), tuple(exchanges), sender_probe.traffic_tag_sha256)

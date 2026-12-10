@@ -8,6 +8,7 @@ import unittest
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import replace
 from struct import unpack
 from threading import Event
 from time import monotonic
@@ -19,11 +20,14 @@ from chameleon.network_policy import NetworkPolicy
 from chameleon.qemu_ethernet_environment import _QemuEthernetEnvironment
 from chameleon.qemu_ethernet_service import serve_qemu_ethernet_environments
 from chameleon.qemu_stream_network import QemuFrameStream, QemuFrameStreamError
+from chameleon.udp_peer_probe_capture import project_udp_peer_probe_trace
+from chameleon.udp_peer_probe_evidence import verify_udp_peer_probe_evidence
 from test_network_dns_port import QUESTION, frame_with_length, recv_exact, udp_query
 from test_network_peer_port import UDP_PORT
 from test_network_policy import BROKEN, DNS_FRONTEND, GHOST, machine_settings
-from test_qemu_dns_environment import receipt
+from test_qemu_dns_environment import candidate, receipt
 from test_qemu_ethernet_groups import group_candidates, group_environments
+import test_udp_peer_probe_evidence as udp_fixture
 
 
 class QemuEthernetServiceTests(unittest.TestCase):
@@ -284,6 +288,81 @@ class QemuEthernetServiceTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux" and hasattr(socket, "AF_UNIX"), "Requires Linux private Unix stream sockets")
 class NativeQemuEthernetServiceTests(unittest.TestCase):
+    def test_concurrent_tagged_udp_pairs_remain_isolated_on_overlapping_addresses(self):
+        with ExitStack() as stack:
+            batch = object()
+            fixtures, runtimes, peers, brokers = [], [], {}, []
+            for index, instance_id in enumerate(("tagged-left", "tagged-right"), 1):
+                fixture = udp_fixture.UdpPeerProbeEvidenceTests()
+                fixture.prepare_fixture(tagged=True, instance_id=instance_id)
+                attachments = tuple(replace(item, port_id=f"{instance_id}-{item.port_id}")
+                                    for item in fixture.environment.attachments)
+                environment = replace(fixture.environment, attachments=attachments)
+                policy = NetworkPolicy((environment,))
+                admitted = []
+                for slot, (port, attachment) in enumerate(
+                    zip((fixture.sender, fixture.receiver), attachments, strict=True), 1,
+                ):
+                    port = replace(port, attachment=attachment)
+                    broker, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                    brokers.append(stack.enter_context(broker))
+                    peers[port] = stack.enter_context(peer)
+                    peer.settimeout(3)
+                    stream = stack.enter_context(QemuFrameStream(broker, duplex=True))
+                    # The owned socketpair supplies the transport without a QEMU process.
+                    enrollment = candidate(environment, attachment.machine_id, index * 10 + slot)
+                    admitted.append((DnsEthernetSession(policy, port, stream), receipt(enrollment, enrollment.pid)))
+                fixtures.append((fixture, environment))
+                runtimes.append(_QemuEthernetEnvironment(environment, tuple(admitted), service_batch=batch))
+
+            (left, _), (right, _) = fixtures
+            self.assertEqual(left.environment.plan.sha256, right.environment.plan.sha256)
+            self.assertEqual(tuple(port.guest_mac for port in runtimes[0].ports),
+                             tuple(port.guest_mac for port in runtimes[1].ports))
+            self.assertNotEqual(left.sender_probe.traffic_tag_sha256, right.sender_probe.traffic_tag_sha256)
+            for (fixture, _), runtime in zip(fixtures, runtimes, strict=True):
+                sender, _ = runtime.ports
+                peers[sender].sendall(frame_with_length(fixture.records[0].ingress_frame))
+
+            cancellation = Event()
+            budget = Budget("two-tagged-private-stream-pairs", monotonic() + 12, cancellation)
+            with ThreadPoolExecutor(max_workers=1) as supervisor:
+                running = supervisor.submit(serve_qemu_ethernet_environments, tuple(runtimes), budget=budget,
+                                            max_ports=4, max_frames_per_port=4)
+                try:
+                    for (fixture, _), runtime in zip(fixtures, runtimes, strict=True):
+                        _, receiver = runtime.ports
+                        expected = frame_with_length(fixture.records[0].egress_frame)
+                        self.assertEqual(recv_exact(peers[receiver], len(expected)), expected)
+                    for (fixture, _), runtime in zip(fixtures, runtimes, strict=True):
+                        _, receiver = runtime.ports
+                        peers[receiver].sendall(b"".join(frame_with_length(row.ingress_frame) for row in fixture.records[1:]))
+                    for (fixture, _), runtime in zip(fixtures, runtimes, strict=True):
+                        sender, _ = runtime.ports
+                        expected = frame_with_length(fixture.records[2].egress_frame)
+                        self.assertEqual(recv_exact(peers[sender], len(expected)), expected)
+                    for peer in peers.values():
+                        peer.shutdown(socket.SHUT_WR)
+                    results = running.result(timeout=4)
+                finally:
+                    cancellation.set()
+
+            for (fixture, environment), runtime, result in zip(fixtures, runtimes, results, strict=True):
+                self.assertEqual((result.reason, result.cleanup_failed), ("ports-closed", False))
+                self.assertTrue(all(capture.eof for capture in result.captures))
+                sender, receiver = runtime.ports
+                trace = project_udp_peer_probe_trace(result, environment=environment, sender=sender, receiver=receiver)
+                evidence = verify_udp_peer_probe_evidence(
+                    environment, sender=sender, receiver=receiver, sender_console=fixture.sender_console,
+                    receiver_console=fixture.receiver_console, broker_trace=trace, tagged=True,
+                )
+                self.assertEqual(evidence.traffic_tag_sha256, fixture.sender_probe.traffic_tag_sha256)
+                self.assertEqual(tuple(item.outcome for item in evidence.exchanges),
+                                 ("probe-forwarded", "reply-denied", "control-forwarded"))
+            self.assertTrue(all(broker.fileno() == -1 for broker in brokers))
+            for peer in peers.values():
+                self.assertEqual(peer.recv(1), b"")
+
     def test_partial_frame_does_not_block_other_ingresses_and_cancellation_wakes_them(self):
         left, right = group_environments()
         with ExitStack() as stack:

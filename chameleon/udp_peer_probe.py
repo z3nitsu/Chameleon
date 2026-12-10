@@ -14,7 +14,7 @@ from typing import BinaryIO, Literal
 
 from .udp_peer_probe_enrollment import (
     CONTROL_PAYLOAD, CONTROL_PORT, DENIED_PAYLOAD, MAX_UDP_PEER_PROBE_BYTES, PROBE_PAYLOAD, RECEIVER_PORT,
-    SENDER_PORT, UdpPeerProbeEnrollment, UdpPeerProbeEnrollmentError, decode_udp_peer_probe,
+    SENDER_PORT, UdpPeerProbeEnrollment, UdpPeerProbeEnrollmentError, decode_udp_peer_probe, enrolled_udp_payload,
 )
 
 
@@ -23,7 +23,6 @@ _PYTHON = "/usr/bin/python3.14"
 _GUEST_UID = _GUEST_GID = 65534
 _PROBE_SECONDS = 18.0
 _QUIET_SECONDS = 0.5
-_MAX_DATAGRAM_READ = max(len(PROBE_PAYLOAD), len(CONTROL_PAYLOAD), len(DENIED_PAYLOAD)) + 1
 _PR_SET_NO_NEW_PRIVS = 38
 
 
@@ -86,21 +85,21 @@ def _send(channel: socket.socket, payload: bytes, peer: tuple[str, int], deadlin
     _remaining(deadline)
 
 
-def _receive(channel: socket.socket, payload: bytes, peer: tuple[str, int], deadline: float) -> None:
+def _receive(channel: socket.socket, payload: bytes, peer: tuple[str, int], deadline: float, read_limit: int) -> None:
     channel.settimeout(_remaining(deadline))
-    observed, source = channel.recvfrom(_MAX_DATAGRAM_READ)
+    observed, source = channel.recvfrom(read_limit)
     _remaining(deadline)
     if observed != payload or source != peer:
         raise UdpPeerProbeError("The UDP peer probe received an unexpected datagram")
 
 
-def _require_quiet(channel: socket.socket, deadline: float) -> None:
+def _require_quiet(channel: socket.socket, deadline: float, read_limit: int) -> None:
     until = monotonic() + _QUIET_SECONDS
     if until >= deadline:
         raise TimeoutError("The UDP peer probe lacks time for its required quiet observation")
     channel.settimeout(_remaining(until))
     try:
-        channel.recvfrom(_MAX_DATAGRAM_READ)
+        channel.recvfrom(read_limit)
     except TimeoutError:
         if monotonic() < until:
             raise UdpPeerProbeError("The UDP peer probe quiet observation ended early") from None
@@ -126,21 +125,25 @@ def run_udp_peer_probe(probe: UdpPeerProbeEnrollment, *, output: BinaryIO, deadl
     started = encode_udp_peer_probe_record(probe, phase="started")
     success = encode_udp_peer_probe_record(probe, phase="success")
     local, peer = probe.local_address, probe.peer_address
+    probe_payload = enrolled_udp_payload(PROBE_PAYLOAD, probe)
+    denied_payload = enrolled_udp_payload(DENIED_PAYLOAD, probe)
+    control_payload = enrolled_udp_payload(CONTROL_PAYLOAD, probe)
+    read_limit = max(len(probe_payload), len(denied_payload), len(control_payload)) + 1
     try:
         with ExitStack() as stack:
             if probe.role == "sender":
                 sender = _bind(stack, local, SENDER_PORT, deadline)
                 control = _bind(stack, local, CONTROL_PORT, deadline)
                 _emit(output, started, deadline)
-                _send(sender, PROBE_PAYLOAD, (peer, RECEIVER_PORT), deadline)
-                _receive(control, CONTROL_PAYLOAD, (peer, RECEIVER_PORT), deadline)
-                _require_quiet(sender, deadline)
+                _send(sender, probe_payload, (peer, RECEIVER_PORT), deadline)
+                _receive(control, control_payload, (peer, RECEIVER_PORT), deadline, read_limit)
+                _require_quiet(sender, deadline, read_limit)
             else:
                 receiver = _bind(stack, local, RECEIVER_PORT, deadline)
                 _emit(output, started, deadline)
-                _receive(receiver, PROBE_PAYLOAD, (peer, SENDER_PORT), deadline)
-                _send(receiver, DENIED_PAYLOAD, (peer, SENDER_PORT), deadline)
-                _send(receiver, CONTROL_PAYLOAD, (peer, CONTROL_PORT), deadline)
+                _receive(receiver, probe_payload, (peer, SENDER_PORT), deadline, read_limit)
+                _send(receiver, denied_payload, (peer, SENDER_PORT), deadline)
+                _send(receiver, control_payload, (peer, CONTROL_PORT), deadline)
         _emit(output, success, deadline)
     except TimeoutError:
         raise

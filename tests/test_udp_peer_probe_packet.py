@@ -21,7 +21,9 @@ from chameleon.guest_route_enrollment import compile_scoped_guest_routes
 from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
 from chameleon.qemu_native_launcher import NativeQemuExit
 from chameleon.qemu_udp_peer_qualification import NativeUdpProbeResult
-from chameleon.udp_peer_probe_console import find_udp_peer_receiver_started
+from chameleon.udp_peer_probe_console import UdpPeerProbeConsoleError, find_udp_peer_receiver_started
+from chameleon.udp_peer_probe_evidence import UdpPeerProbeEvidenceError
+from chameleon.udp_peer_probe_trace import encode_udp_peer_probe_trace
 import test_udp_peer_probe_evidence as fixture
 
 
@@ -31,8 +33,12 @@ _BOOT = "00000000-0000-0000-0000-000000000100"
 
 class UdpPeerProbePacketTests(unittest.TestCase):
     def setUp(self):
+        self.prepare_fixture()
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+
+    def prepare_fixture(self, *, tagged=False):
         self.fixture = fixture.UdpPeerProbeEvidenceTests()
-        self.fixture.setUp()
+        self.fixture.prepare_fixture(tagged=tagged)
         self.environment, self.sender, self.receiver = self.fixture.environment, self.fixture.sender, self.fixture.receiver
         route = compile_scoped_guest_routes(self.environment.plan, self.receiver.attachment.machine_id, self.receiver.guest_mac.hex(":"))
         prefix = self.fixture.receiver_console.partition(b"guest status\n")[0]
@@ -48,7 +54,6 @@ class UdpPeerProbePacketTests(unittest.TestCase):
             _RUN, exits, started, prefix, self.fixture.receiver_console, self.fixture.sender_console,
             self.fixture.completed_capture(), self.fixture.trace, self.fixture.verify(),
         )
-        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
 
     def prepare(self, result=None):
         return packets._prepare_packet(_RUN, self.environment, self.sender, self.receiver,
@@ -64,7 +69,9 @@ class UdpPeerProbePacketTests(unittest.TestCase):
         return directory, report
 
     def rewrite_artifact_with_new_manifest(self, directory, name, document):
-        raw = canonical_json(document) + b"\n"
+        self.rewrite_raw_artifact_with_new_manifest(directory, name, canonical_json(document) + b"\n")
+
+    def rewrite_raw_artifact_with_new_manifest(self, directory, name, raw):
         (directory / name).write_bytes(raw)
         marker = directory / "complete.json"
         manifest = decode_json_object(marker.read_bytes())
@@ -74,6 +81,8 @@ class UdpPeerProbePacketTests(unittest.TestCase):
     def test_packet_retains_all_original_console_and_capture_bytes_and_roles(self):
         directory, report = self.make_packet()
         self.assertEqual(packets.verify_udp_probe_packet(directory), report)
+        self.assertEqual(decode_json_object((directory / "ports.json").read_bytes())["version"], 1)
+        self.assertNotIn("traffic_tag_sha256", report)
         self.assertEqual((directory / "sender.raw").read_bytes(), self.result.sender_console)
         self.assertEqual((directory / "receiver.raw").read_bytes(), self.result.receiver_console)
         self.assertEqual((directory / "receiver-startup.raw").read_bytes(), self.result.receiver_startup_prefix)
@@ -89,6 +98,58 @@ class UdpPeerProbePacketTests(unittest.TestCase):
         self.assertEqual(datagram["write"]["frame"], self.fixture.records[0].egress_frame.hex())
         self.assertEqual([entry["role"] for entry in report["recorded_clean_exits"]], ["sender", "receiver"])
         self.assertEqual(report["recorded_clean_exits"][0]["generation"]["start_ticks"], 2**54 + 2)
+
+    def test_tagged_packet_round_trips_with_original_broker_and_console_spans(self):
+        self.prepare_fixture(tagged=True)
+        directory, prepared = self.make_packet()
+        report = packets.verify_udp_probe_packet(directory)
+        self.assertEqual(report, prepared)
+        ports = decode_json_object((directory / "ports.json").read_bytes())
+        self.assertEqual(set(ports), {"version", "environment_sha256", "sender", "receiver"})
+        self.assertEqual(ports["version"], 2)
+        self.assertEqual(ports["environment_sha256"], self.environment.plan.sha256)
+        self.assertEqual(report["traffic_tag_sha256"], self.fixture.sender_probe.traffic_tag_sha256)
+        self.assertEqual(report["manifest_sha256"], sha256((directory / "complete.json").read_bytes()).hexdigest())
+        self.assertEqual((directory / "receiver-startup.raw").read_bytes(), self.result.receiver_startup_prefix)
+        self.assertEqual((directory / "sender.raw").read_bytes(), self.result.sender_console)
+        self.assertEqual((directory / "receiver.raw").read_bytes(), self.result.receiver_console)
+        broker = (directory / "broker.jsonl").read_bytes()
+        self.assertEqual(broker, self.result.broker_trace)
+        for row, exchange in zip(broker.splitlines(keepends=True), report["exchanges"], strict=True):
+            start = exchange["offset"]
+            self.assertEqual(broker[start:start + exchange["length"]], row)
+
+    def test_resealed_tagged_packet_cannot_be_verified_as_legacy(self):
+        self.prepare_fixture(tagged=True)
+        directory, _ = self.make_packet()
+        ports = decode_json_object((directory / "ports.json").read_bytes())
+        ports["version"] = 1
+        self.rewrite_artifact_with_new_manifest(directory, "ports.json", ports)
+        with self.assertRaises(EvidenceError) as caught:
+            packets.verify_udp_probe_packet(directory)
+        self.assertIsInstance(caught.exception.__cause__, UdpPeerProbeConsoleError)
+
+    def test_resealed_raw_sources_still_refuse_a_probe_from_another_tagged_instance(self):
+        self.prepare_fixture(tagged=True)
+        directory, _ = self.make_packet()
+        foreign = fixture.UdpPeerProbeEvidenceTests()
+        foreign.prepare_fixture(tagged=True, instance_id="other-environment")
+        foreign_frame = foreign.records[0].ingress_frame
+        projected = self.fixture.replay(self.sender, foreign_frame)
+        self.assertEqual(projected.egress, self.receiver)
+        rows = (projected, *self.fixture.records[1:])
+        self.rewrite_raw_artifact_with_new_manifest(directory, "broker.jsonl", encode_udp_peer_probe_trace(rows))
+
+        broker = decode_json_object((directory / "broker-observations.json").read_bytes())
+        sender = next(port for port in broker["captures"] if port["role"] == "sender")
+        probe = sender["exchanges"][-1]
+        probe["ingress_frame"] = foreign_frame.hex()
+        probe["write"]["frame"] = projected.egress_frame.hex()
+        self.rewrite_artifact_with_new_manifest(directory, "broker-observations.json", broker)
+        with self.assertRaises(EvidenceError) as caught:
+            packets.verify_udp_probe_packet(directory)
+        self.assertIsInstance(caught.exception.__cause__, UdpPeerProbeEvidenceError)
+        self.assertRegex(str(caught.exception.__cause__), "UDP fixture datagram")
 
     def test_cli_reopens_the_completed_packet_without_writing_it(self):
         directory, report = self.make_packet()

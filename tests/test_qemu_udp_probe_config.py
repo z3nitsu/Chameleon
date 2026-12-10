@@ -165,6 +165,29 @@ class NativeUdpProbeConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigurationError, "denied reverse port"):
             self.load()
 
+    def test_matches_both_tagged_image_receipts_to_the_independent_instance(self):
+        fixture_ids = ("sender", "receiver")
+        original = copy.deepcopy(self.lab)
+        tagged = compile_udp_peer_probe(
+            validate_network_environment(self.topology), sender="sender", receiver="receiver",
+            sender_mac="02:00:00:00:00:01", receiver_mac="02:00:00:00:00:02",
+            instance_id=self.lab["sender"]["port"]["instance_id"],
+        )
+        for role, probe in zip(fixture_ids, tagged, strict=True):
+            self.lab[role]["image"]["udp_probe_sha256"] = probe.sha256
+        loaded = self.load()
+        self.assertEqual(loaded.receiver.image.udp_probe_sha256, tagged[1].sha256)
+        right_instance = copy.deepcopy(self.lab)
+
+        self.lab["receiver"]["image"]["udp_probe_sha256"] = original["receiver"]["image"]["udp_probe_sha256"]
+        with self.assertRaisesRegex(ConfigurationError, "fixture version and environment instance"):
+            self.load()
+        self.lab = right_instance
+        for role in fixture_ids:
+            self.lab[role]["port"]["instance_id"] = "different-environment"
+        with self.assertRaisesRegex(ConfigurationError, "fixture version and environment instance"):
+            self.load()
+
     def test_rejects_foreign_ports_role_receipts_and_aliased_consoles(self):
         mutations = (
             (("receiver", "port"), "instance_id", "other-environment"),
