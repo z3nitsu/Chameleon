@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Generate private native UDP enrollment from reviewed inputs and live file pins."""
 
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 import sys
@@ -12,11 +13,12 @@ from uuid import uuid4
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .console_capture import ConsoleCaptureError
 from .controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
-from .host_link_identity import pin_network_namespace
+from .host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from .qemu_batch_journal import BatchMember
-from .qemu_native_launcher import _open_native_launch_inputs
-from .qemu_native_state import open_native_qemu_state
+from .qemu_native_launcher import NativeQemuLaunchPolicy, _open_native_launch_inputs
+from .qemu_native_state import NativeQemuStateEnrollment, NativeQemuStateLease, open_native_qemu_state
 from .qemu_network_scope import require_qemu_network_scope
+from .qemu_udp_peer_qualification import NativeUdpProbeGuest
 from .qemu_udp_probe_config import _GUEST_FIELDS, _configuration, _launch_policy, _path, _read_udp_probe_plan, _state
 from .qemu_udp_probe_consoles import observe_empty_udp_probe_console, open_native_udp_probe_console
 from .route_netlink import require_loopback_only
@@ -31,6 +33,56 @@ _ROLE_FIELDS = (_GUEST_FIELDS - {"console"}) | {"console_path"}
 _ROLES = ("sender", "receiver")
 
 
+@contextmanager
+def _idle_udp_enrollment(state: NativeQemuStateEnrollment) -> Iterator[NativeQemuStateLease]:
+    with open_native_qemu_state(state, operator_authorized=True) as lease:
+        active = lease.journal.active_run_id()
+        if active is not None:
+            raise RecoveryRequired(f"Retire the existing native UDP probe run {active} before enrolling fresh consoles")
+        lease.journal.require_idle_launch_storage()
+        yield lease
+
+
+def _recipe_member(row: dict[str, object]) -> BatchMember:
+    port = decode_udp_probe_port(row["port"])
+    return BatchMember(port.instance_id, port.attachment.machine_id, cast(str, row["domain_uuid"]))
+
+
+def _observed_role(row: dict[str, object], role: str, uid: int) -> dict[str, object]:
+    console_path = _path(row["console_path"], f"UDP probe {role} console path")
+    console = observe_empty_udp_probe_console(console_path, owner_uid=uid)
+    return {
+        **{key: value for key, value in row.items() if key != "console_path"},
+        "console": {**asdict(console), "path": console.path.as_posix()},
+    }
+
+
+def _verify_udp_lab_files(
+    roles: dict[BatchMember, NativeUdpProbeGuest], policy: NativeQemuLaunchPolicy, namespace: PinnedNetworkNamespace,
+    lease: NativeQemuStateLease, budget: Budget,
+) -> None:
+    roster = {member: replace(role.guest, initrd_bytes=role.image.archive_bytes) for member, role in roles.items()}
+    with _open_native_launch_inputs(roster, policy, budget) as (executable, boot_inputs), ExitStack() as consoles:
+        console_limit = min(policy.serial_limit_bytes, MAX_ROUTE_PROBE_CONSOLE_BYTES)
+        sources = []
+        for role in roles.values():
+            budget.check()
+            sources.append(consoles.enter_context(open_native_udp_probe_console(
+                role.console, owner_uid=policy.uid, max_bytes=console_limit,
+            )))
+        executable.recheck()
+        for boot in boot_inputs.values():
+            budget.check()
+            boot.recheck()
+        for source in sources:
+            budget.check()
+            source.require_empty()
+        require_loopback_only()
+        namespace.recheck()
+        lease.recheck()
+        budget.check()
+
+
 def _enroll(topology: Path, recipe: Path, budget: Budget) -> dict[str, object]:
     budget.check()
     plan = _read_udp_probe_plan(topology)
@@ -43,22 +95,14 @@ def _enroll(topology: Path, recipe: Path, budget: Budget) -> dict[str, object]:
     if type(data["version"]) is not int or data["version"] != 1:
         raise ConfigurationError("Only native UDP probe recipe version 1 is supported")
     rows = {role: _fields(data[role], _ROLE_FIELDS, f"UDP probe {role} recipe") for role in _ROLES}
-    ports = {role: decode_udp_probe_port(row["port"]) for role, row in rows.items()}
-    members = {
-        role: BatchMember(port.instance_id, port.attachment.machine_id, cast(str, rows[role]["domain_uuid"]))
-        for role, port in ports.items()
-    }
+    members = {role: _recipe_member(row) for role, row in rows.items()}
     state = _state(data["state"], tuple(members.values()))
     policy = _launch_policy(data["policy"])
     if state.uid != policy.uid:
         raise ConfigurationError("The UDP probe state and launch policy require the same enrolled UID")
 
     budget.check()
-    with open_native_qemu_state(state, operator_authorized=True) as lease:
-        active = lease.journal.active_run_id()
-        if active is not None:
-            raise RecoveryRequired(f"Retire the existing native UDP probe run {active} before enrolling fresh consoles")
-        lease.journal.require_idle_launch_storage()
+    with _idle_udp_enrollment(state) as lease:
         budget.check()
         with pin_network_namespace() as namespace:
             require_loopback_only()
@@ -66,38 +110,11 @@ def _enroll(topology: Path, recipe: Path, budget: Budget) -> dict[str, object]:
             manifest = {**data, "topology_sha256": plan.sha256, "namespace": asdict(namespace.identity)}
             for role, row in rows.items():
                 budget.check()
-                console_path = _path(row["console_path"], f"UDP probe {role} console path")
-                console = observe_empty_udp_probe_console(console_path, owner_uid=policy.uid)
-                manifest[role] = {
-                    **{key: value for key, value in row.items() if key != "console_path"},
-                    "console": {**asdict(console), "path": console.path.as_posix()},
-                }
+                manifest[role] = _observed_role(row, role, policy.uid)
             config = _configuration(manifest, plan)
-            by_role = {"sender": config.sender, "receiver": config.receiver}
-            roster = {members[role]: replace(guest.guest, initrd_bytes=guest.image.archive_bytes)
-                      for role, guest in by_role.items()}
-            with (
-                _open_native_launch_inputs(roster, policy, budget) as (executable, boot_inputs),
-                ExitStack() as consoles,
-            ):
-                console_limit = min(policy.serial_limit_bytes, MAX_ROUTE_PROBE_CONSOLE_BYTES)
-                sources = []
-                for guest in by_role.values():
-                    budget.check()
-                    sources.append(consoles.enter_context(open_native_udp_probe_console(
-                        guest.console, owner_uid=policy.uid, max_bytes=console_limit,
-                    )))
-                executable.recheck()
-                for boot in boot_inputs.values():
-                    budget.check()
-                    boot.recheck()
-                for source in sources:
-                    budget.check()
-                    source.require_empty()
-                require_loopback_only()
-                namespace.recheck()
-                lease.recheck()
-                budget.check()
+            _verify_udp_lab_files(
+                {members["sender"]: config.sender, members["receiver"]: config.receiver}, policy, namespace, lease, budget,
+            )
     return manifest
 
 

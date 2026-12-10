@@ -51,6 +51,10 @@ def main(argv: list[str] | None = None) -> int:
     enroll_udp_probe.add_argument("--recipe", required=True, type=Path, help="Protected native UDP enrollment recipe")
     enroll_udp_probe.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
     enroll_udp_probe.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Enrollment deadline in seconds")
+    enroll_udp_batch = network_actions.add_parser("enroll-udp-probe-batch", help="Print the private native UDP batch enrollment JSON")
+    enroll_udp_batch.add_argument("--recipe", required=True, type=Path, help="Protected native UDP batch enrollment recipe")
+    enroll_udp_batch.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    enroll_udp_batch.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Enrollment deadline in seconds")
     check_udp_probe = network_actions.add_parser("check-udp-probe", help="Check native UDP probe readiness without starting guests")
     qualify_udp_probe = network_actions.add_parser("qualify-udp-probe", help="Run the enrolled native UDP peer fixture")
     recover_udp_probe = network_actions.add_parser("recover-udp-probe", help="Retire an enrolled native UDP probe run")
@@ -251,6 +255,12 @@ def main(argv: list[str] | None = None) -> int:
 
                 output = enroll_udp_probe_command(
                     args.config, recipe=args.recipe, operator_authorized=args.operator_authorized, timeout=args.timeout,
+                )
+            elif args.action == "enroll-udp-probe-batch":
+                from .qemu_udp_probe_batch_lab import enroll_udp_probe_batch_command
+
+                output = enroll_udp_probe_batch_command(
+                    recipe=args.recipe, operator_authorized=args.operator_authorized, timeout=args.timeout,
                 )
             elif args.action in ("check-udp-probe", "qualify-udp-probe", "recover-udp-probe"):
                 from .qemu_udp_probe_cli import check_udp_probe_command, qualify_udp_probe_command, recover_udp_probe_command

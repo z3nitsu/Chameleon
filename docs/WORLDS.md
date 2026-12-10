@@ -135,7 +135,18 @@ chameleon network recover-udp-probe examples/networks/udp-peer.json "$RUN_ID" \
 
 Initialize one native state directory for the full roster. Repeat `--member` for both roles of every environment. Use the same instance ID when building that pair's two tagged images. Distinct environments may use the same topology and guest addresses, MACs, and UDP ports. Give each its own adapter segment and port identities, guest UUIDs, and fresh consoles.
 
-The protected batch enrollment has exactly `version`, `state`, `policy`, `namespace`, and `pairs` at the top level. Use version 1 and the state record for the whole roster. Supply one launch policy with CPU and memory limits for the complete batch and the controller's enrolled namespace. Each of the 2–32 `pairs` entries contains `topology`, `topology_sha256`, `sender`, and `receiver`. The topology is its canonical absolute file path. The role records use the same verified boot image, console, and port fields as the single-pair enrollment.
+Prepare a protected batch recipe with exactly `version`, `state`, `policy`, and `pairs` at the top level. Use version 1, the state record for the whole roster, and one launch policy with CPU and memory limits for the complete batch. Each of the 2–32 pair recipes supplies `topology`, `sender`, and `receiver`. Give each topology as a canonical absolute path and each role the same reviewed fields as in the single-pair recipe, including its `console_path`.
+
+From the intended loopback-only namespace, use the enrolled account to generate the batch lab JSON. The command verifies every reviewed boot input and both consoles per pair under one idle state lease. It fills in the namespace, topology digests, and exact console identities. Use a new private output filename for `BATCH_LAB`.
+
+```sh
+(
+  umask 077
+  set -C
+  chameleon network enroll-udp-probe-batch --recipe "$BATCH_RECIPE" \
+    --operator-authorized > "$BATCH_LAB"
+)
+```
 
 ```sh
 chameleon network check-udp-probe-batch --lab "$BATCH_LAB" --operator-authorized
