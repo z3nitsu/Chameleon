@@ -69,22 +69,24 @@ class _QmpEthernetBatchProvider:
             raise RecoveryRequired("QEMU start requires the original host boot")
         budget.check()
         self._journal.claim_start_dispatch(intent, native_guard_required=self._native_guard_required)
-        guest = self._handles.enter_context(self._launch(intent, budget))
-        if type(guest) is not QemuLaunchedGuest or type(guest.started) is not StartedBatchPort:
-            raise ContainmentRejected("The QEMU launcher did not return a controlled paused candidate")
-        started = guest.started
-        with ExitStack() as unclaimed:
+        with ExitStack() as guest_handles, ExitStack() as unclaimed:
+            guest = guest_handles.enter_context(self._launch(intent, budget))
+            if type(guest) is not QemuLaunchedGuest or type(guest.started) is not StartedBatchPort:
+                raise ContainmentRejected("The QEMU launcher did not return a controlled paused candidate")
+            started = guest.started
             if isinstance(guest.monitor, socket):
                 unclaimed.callback(_close_unclaimed_socket, guest.monitor)
             if type(started.candidate) is not QemuDnsPortCandidate or not isinstance(started.candidate.broker, socket):
                 raise ContainmentRejected("The QEMU launcher did not return an owned Ethernet broker")
             unclaimed.callback(_close_unclaimed_socket, started.candidate.broker)
-            control = self._handles.enter_context(open_journaled_qemu_control(
+            control = guest_handles.enter_context(open_journaled_qemu_control(
                 self._journal, start_intent=intent, generation=started.generation, candidate=started.candidate,
                 monitor=guest.monitor, namespace=self._namespace, expected_version=self._version,
                 budget=budget, operator_authorized=True,
             ))
             unclaimed.pop_all()
+            # Keep per-guest handles for service only after the private monitor is admitted.
+            self._handles.push(guest_handles.pop_all())
         self._guests[intent.owner] = started.generation, control
         return started
 

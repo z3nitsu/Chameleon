@@ -124,16 +124,20 @@ class QmpEthernetProviderTests(unittest.TestCase):
         budget = self.managed._budget()
         return budget, self.journal.reserve(budget.run_id, self.managed.boot)
 
-    def _record_start_for_recovery(self, owner, *, native=True, receipt=True, acknowledged=False):
-        start = self.journal.begin(owner, BatchOperation.START_PAUSED)
-        self.journal.claim_start_dispatch(start, native_guard_required=native)
+    def _guard_identity(self, owner):
         generation = self.managed.generations[owner.member]
-        identity = QemuGuardIdentity(
+        return QemuGuardIdentity(
             pid=generation.pid, boot_id=owner.boot_id, start_ticks=generation.start_ticks,
             process_device=17, process_inode=generation.pid + 1, pid_namespace_device=4, pid_namespace_inode=23,
             time_namespace_device=4, time_namespace_inode=24, proc_mount_device=17, proc_mount_inode=1,
             pidfd_device=27, pidfd_inode=generation.pid + 2,
         )
+
+    def _record_start_for_recovery(self, owner, *, native=True, receipt=True, acknowledged=False):
+        start = self.journal.begin(owner, BatchOperation.START_PAUSED)
+        self.journal.claim_start_dispatch(start, native_guard_required=native)
+        generation = self.managed.generations[owner.member]
+        identity = self._guard_identity(owner)
         if native and receipt:
             self.journal.record_native_guard(start, identity=identity, argv_sha256=generation.argv_sha256)
         if acknowledged:
@@ -375,8 +379,8 @@ class QmpEthernetProviderTests(unittest.TestCase):
             self.assertIs(failure.exception, refused)
             candidate.broker.close.assert_called_once_with()
             monitor.close.assert_called_once_with()
-            self.assertEqual(self.launches, {first})
-            self.assertEqual(self.released, [])
+            self.assertFalse(self.launches)
+            self.assertEqual(self.released, [("launch", first)])
             self.assertFalse(self.controls)
             self.managed._assert_no_traffic()
             self.managed.group.prove.assert_not_called()
@@ -384,6 +388,7 @@ class QmpEthernetProviderTests(unittest.TestCase):
             pending = self.managed._states()[first].pending
             self.assertEqual(pending.operation, BatchOperation.START_PAUSED)
             self.assertEqual(self.journal.active_run_id(), pending.owner.run_id)
+            self.assertIs(provider.prove_retired(self.managed._states()[first], self.managed._budget()), False)
             with self.assertRaises(RecoveryRequired):
                 provider.start_paused(pending, self.managed._budget())
             self.assertEqual(self.managed._effects(BatchOperation.START_PAUSED), [first])
@@ -393,6 +398,63 @@ class QmpEthernetProviderTests(unittest.TestCase):
         self.assertEqual(self.managed._states()[first].pending, pending)
         candidate.broker.close.assert_called_once_with()
         monitor.close.assert_called_once_with()
+
+    def test_failed_native_monitor_admission_releases_only_its_launch_before_cleanup(self):
+        first, failed, *_ = self.journal.members
+        rejected = RecoveryRequired("Scripted second monitor admission refused")
+        launch = self._launch
+        cleanup_budget = self.managed._budget()
+        identities = {}
+
+        @contextmanager
+        def guarded_launch(intent, budget):
+            with launch(intent, budget) as guest:
+                identity = self._guard_identity(intent.owner)
+                self.journal.record_native_guard(intent, identity=identity, argv_sha256=guest.started.generation.argv_sha256)
+                identities[intent.owner.member] = identity
+                yield guest
+
+        @contextmanager
+        def admit_control(*args, **kwargs):
+            if kwargs["start_intent"].owner.member == failed:
+                raise rejected
+            with self._open_control(*args, **kwargs) as control:
+                yield control
+
+        def prove_absence(identity, budget):
+            self.assertEqual(identity, identities[failed])
+            self.assertIs(budget, cleanup_budget)
+            self.assertEqual(self.controls, {first})
+            self.assertEqual(self.launches, {first})
+            self.assertEqual(self.released, [("launch", failed)])
+            return True
+
+        self.open_control.side_effect = admit_control
+        absence = self._mock_guard_absence()
+        absence.side_effect = prove_absence
+        with patch.object(self, "_launch", guarded_launch), self._factory(native_guard_required=True) as provider:
+            manager = self._manager(provider)
+            with self.assertRaises(RecoveryRequired) as failure:
+                self._serve(manager)
+            self.assertIs(failure.exception, rejected)
+            states = self.managed._states()
+            self.assertEqual(self.released, [("launch", failed)])
+            self.assertIs(states[first].phase, BatchPhase.PAUSED)
+            self.assertIs(states[failed].pending.operation, BatchOperation.START_PAUSED)
+            absence.assert_not_called()
+
+            manager.stop(budget=cleanup_budget)
+            self.assertEqual(self.managed._effects(BatchOperation.STOP), [first])
+            self.assertTrue(all(state.phase is BatchPhase.RETIRED and state.pending is None
+                                for state in self.managed._states().values()))
+            self.assertIsNone(self.journal.active_run_id())
+            self.assertEqual(self.released, [("launch", failed)])
+
+        absence.assert_called_once_with(identities[failed], cleanup_budget)
+        self.assertEqual(self.released, [("launch", failed), ("control", first), ("launch", first)])
+        self.raw_signal.assert_not_called()
+        self.pidfd_signal.assert_not_called()
+        self.managed._assert_no_traffic()
 
 
 if __name__ == "__main__":
