@@ -92,7 +92,7 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
         routes = compile_scoped_guest_routes(self.environment.plan, attachment.machine_id, mac)
         image = ScopedRouteProbeReceipt(
             native.kernel_cmdline, routes.machine_id, routes.environment_sha256, routes.sha256,
-            "4" * 64, "5" * 64, "6" * 64, digest, 4096, probe.sha256,
+            "4" * 64, "5" * 64, "6" * 64, digest, 4096 + index, probe.sha256,
         )
         console = NativeUdpProbeConsole(PurePosixPath(f"{directory}/serial"), LogIdentity(7, 40 + index), LogIdentity(7, 50 + index))
         return NativeUdpProbeGuest(native, image, console), transcript(routes, probe)
@@ -188,6 +188,11 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
         self.assertEqual(result.receiver_startup_prefix, self.receiver_ready)
         self.assertEqual(result.receiver_started.route.console_sha256, sha256(self.receiver_ready).hexdigest())
         self.assertEqual((result.exits, result.broker_capture), (self.exits, self.broker_result()))
+        self.assertEqual(self.open_batch.call_args.kwargs["guests"], (
+            replace(self.sender.guest, initrd_bytes=4097), replace(self.receiver.guest, initrd_bytes=4098),
+        ))
+        self.assertIsNone(self.sender.guest.initrd_bytes)
+        self.assertIsNone(self.receiver.guest.initrd_bytes)
         self.assertEqual(tuple(exchange.outcome for exchange in result.evidence.exchanges),
                          ("probe-forwarded", "reply-denied", "control-forwarded"))
         self.assertIsNone(self.active)
@@ -246,6 +251,22 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
                     self.run_probe(reserve_output=reserve_output)
                 self.assertEqual(self.events, ["lease acquired", "lease released"])
                 self.assertIsNone(self.active)
+        self.open_console.assert_not_called()
+        self.batch.serve.assert_not_called()
+        self.batch.stop.assert_not_called()
+
+    def test_conflicting_initrd_extent_refuses_before_reservation_and_preserves_existing_run_priority(self):
+        conflicting = replace(self.receiver, guest=replace(self.receiver.guest, initrd_bytes=4097))
+        reserve_output = Mock()
+        with self.assertRaisesRegex(ContainmentRejected, "initrd extent"):
+            self.run_probe(receiver=conflicting, reserve_output=reserve_output)
+        self.assertIsNone(self.active)
+
+        self.active = "8" * 32
+        with self.assertRaises(NativeUdpProbeActiveRun) as error:
+            self.run_probe(receiver=conflicting, reserve_output=reserve_output)
+        self.assertEqual(error.exception.run_id, self.active)
+        reserve_output.assert_not_called()
         self.open_console.assert_not_called()
         self.batch.serve.assert_not_called()
         self.batch.stop.assert_not_called()

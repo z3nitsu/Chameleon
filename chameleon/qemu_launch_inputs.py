@@ -5,14 +5,14 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from math import inf
 
-from .boot_artifacts import BootArtifactError, BootArtifactsPolicy, BootArtifactsReceipt, _open_boot_artifacts
+from .boot_artifacts import BootArtifactError, BootArtifactsPolicy, _PinnedBootArtifacts, _open_boot_artifacts
 from .controller import Budget
 
 
 @contextmanager
 def open_qemu_boot_inputs(
     policy: BootArtifactsPolicy, budget: Budget,
-) -> Iterator[tuple[int, int, BootArtifactsReceipt]]:
+) -> Iterator[_PinnedBootArtifacts]:
     """Hold the pinned kernel and initrd FDs through an enrolled QEMU launch.
 
     The launch caller excludes concurrent writers with authority over these

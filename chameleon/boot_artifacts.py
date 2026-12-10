@@ -109,6 +109,14 @@ class BootArtifactsReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class _PinnedBootArtifacts:
+    kernel_fd: int
+    initrd_fd: int
+    receipt: BootArtifactsReceipt
+    recheck: Callable[[], None]
+
+
+@dataclass(frozen=True, slots=True)
 class _Directory:
     name: str
     parent_fd: int | None
@@ -174,12 +182,13 @@ def _directory_chain(directory: str, owner_uid: int, flags: int, stack: ExitStac
     return chain
 
 
-def _check_chain(chain: list[_Directory]) -> None:
+def _check_chain(chain: list[_Directory], *, exact_private: bool = True) -> None:
     for directory in chain:
-        expected = _state(directory.initial, exact=directory.private)
+        exact = exact_private and directory.private
+        expected = _state(directory.initial, exact=exact)
         if (
-            _state(os.fstat(directory.fd), exact=directory.private) != expected
-            or _state(_entry_stat(directory.name, directory.parent_fd), exact=directory.private) != expected
+            _state(os.fstat(directory.fd), exact=exact) != expected
+            or _state(_entry_stat(directory.name, directory.parent_fd), exact=exact) != expected
         ):
             raise BootArtifactError("The boot artifact directory path changed during inspection")
 
@@ -250,14 +259,14 @@ def inspect_paused_boot_artifacts(
 
 
 def _inspect_boot_artifacts(policy: BootArtifactsPolicy, qemu_uid: int | None) -> BootArtifactsReceipt:
-    with _open_boot_artifacts(policy, qemu_uid) as (_, _, receipt):
-        return receipt
+    with _open_boot_artifacts(policy, qemu_uid) as pinned:
+        return pinned.receipt
 
 
 @contextmanager
 def _open_boot_artifacts(
     policy: BootArtifactsPolicy, qemu_uid: int | None, *, check_budget: Callable[[], None] | None = None,
-) -> Iterator[tuple[int, int, BootArtifactsReceipt]]:
+) -> Iterator[_PinnedBootArtifacts]:
     if not isinstance(policy, BootArtifactsPolicy):
         raise BootArtifactError("Boot artifact inspection requires an enrolled policy")
     directory_flags, file_flags = _linux_flags()
@@ -291,11 +300,23 @@ def _open_boot_artifacts(
                     pin.path, info.st_dev, info.st_ino, info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode),
                     info.st_size, digest, info.st_mtime_ns, info.st_ctime_ns,
                 ))
-            for fd, info, name in zip(descriptors, identities, names, strict=True):
-                state = _state(info, exact=True)
-                if _state(os.fstat(fd), exact=True) != state or _state(_entry_stat(name, parent.fd), exact=True) != state:
-                    raise BootArtifactError("A boot artifact path or file changed during inspection")
-            _check_chain(chain)
+
+            # A sibling entry can change after hashing, including the state database's rollback journal.
+            def recheck(*, exact_private: bool = False) -> None:
+                try:
+                    for fd, info, name in zip(descriptors, identities, names, strict=True):
+                        expected = _state(info, exact=True)
+                        if (
+                            _state(os.fstat(fd), exact=True) != expected
+                            or _state(_entry_stat(name, parent.fd), exact=True) != expected
+                            or (check_budget is not None and os.get_inheritable(fd))
+                        ):
+                            raise BootArtifactError("A boot artifact path or file changed during inspection")
+                    _check_chain(chain, exact_private=exact_private)
+                except OSError as exc:
+                    raise BootArtifactError("An enrolled boot artifact or directory could not be rechecked") from exc
+
+            recheck(exact_private=True)
             if check_budget is not None:
                 for descriptor in descriptors:
                     if os.lseek(descriptor, 0, os.SEEK_SET) != 0:
@@ -311,4 +332,4 @@ def _open_boot_artifacts(
             policy.directory, directory.st_dev, directory.st_ino, directory.st_uid, directory.st_gid,
             stat.S_IMODE(directory.st_mode), *receipts,
         )
-        yield descriptors[0], descriptors[1], receipt
+        yield _PinnedBootArtifacts(*descriptors, receipt, recheck)

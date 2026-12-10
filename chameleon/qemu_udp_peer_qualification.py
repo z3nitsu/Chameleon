@@ -3,7 +3,7 @@
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import monotonic, sleep
 
 from .console_capture import ActiveConsolePrefix
@@ -121,6 +121,8 @@ def run_native_udp_peer_probe(
     receiver_routes = compile_scoped_guest_routes(environment.plan, receiver_id, receiver_mac)
     _require_image(sender, sender_routes, sender_probe)
     _require_image(receiver, receiver_routes, receiver_probe)
+    roles = (sender, receiver)
+    guests = tuple(replace(role.guest, initrd_bytes=role.image.archive_bytes) for role in roles)
 
     console_limit = min(policy.serial_limit_bytes, MAX_ROUTE_PROBE_CONSOLE_BYTES)
     sources = {}
@@ -133,12 +135,14 @@ def run_native_udp_peer_probe(
         return nullcontext(source.writer_fd)
 
     with ExitStack() as consoles, open_native_qemu_ethernet_batch(
-        state, (environment,), guests=(sender.guest, receiver.guest), policy=policy,
+        state, (environment,), guests=guests, policy=policy,
         namespace=namespace, open_console=open_console, operator_authorized=True,
     ) as batch:
         active_run_id = batch.active_run_id()
         if active_run_id is not None:
             raise NativeUdpProbeActiveRun(active_run_id)
+        if any(role.guest.initrd_bytes not in (None, role.image.archive_bytes) for role in roles):
+            raise ContainmentRejected("The native UDP initrd extent differs from the reviewed image receipt")
         if reserve_output is not None:
             budget.check()
             reserve_output()

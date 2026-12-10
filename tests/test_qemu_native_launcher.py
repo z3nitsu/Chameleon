@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, call, patch
 
+from chameleon.boot_artifacts import BootArtifactError, _PinnedBootArtifacts
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
 from chameleon.host_link_identity import PinnedNetworkNamespace
@@ -23,6 +24,7 @@ from chameleon.network_environment import validate_network_environment
 from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE
 from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from chameleon.qemu_executable import PinnedQemuExecutable
 from chameleon.qemu_guard_identity import QemuGuardIdentity, QemuGuardIdentityError
 from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
 from chameleon.qemu_native_launcher import (
@@ -73,6 +75,16 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.policy = NativeQemuLaunchPolicy(EXECUTABLE.sha256, UID, "chameleon-qemu", 64 * 1024, 2, 1024)
         self.open_console = Mock(side_effect=AssertionError("Factory must not acquire a console before launch"))
         self.budget = Budget(RUN, monotonic() + 10)
+        self.executable = PinnedQemuExecutable(_EXECUTABLE_FD, EXECUTABLE, Mock())
+        self.boots = tuple(_PinnedBootArtifacts(
+            _KERNEL_FD + 60 * index, _INITRD_FD + 60 * index,
+            SimpleNamespace(initrd=SimpleNamespace(file_bytes=4096 + index)), Mock(),
+        ) for index, _ in enumerate(self.guests))
+        self.boot_policies = dict(zip((guest.boot_artifacts for guest in self.guests), self.boots, strict=True))
+        self.open_executable = self.enterContext(patch("chameleon.qemu_native_launcher.open_qemu_launch_executable",
+                                                      return_value=nullcontext(self.executable)))
+        self.open_boot = self.enterContext(patch("chameleon.qemu_native_launcher.open_qemu_boot_inputs",
+                                                side_effect=lambda policy, _budget: nullcontext(self.boot_policies[policy])))
 
     def open_batch(self, **overrides):
         options = dict(guests=self.guests, policy=self.policy, namespace=self.namespace,
@@ -86,6 +98,8 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.assertIsNone(managed.active_run_id())
             launch.assert_not_called()
             self.open_console.assert_not_called()
+            self.open_executable.assert_not_called()
+            self.open_boot.assert_not_called()
         self.open_state.assert_called_once_with(self.enrollment, recover=False, operator_authorized=True)
         with self.assertRaisesRegex(RecoveryRequired, "scope has closed"):
             managed.active_run_id()
@@ -122,6 +136,8 @@ class NativeQemuLauncherTests(unittest.TestCase):
             managed.stop(budget=self.budget)
         self.native_guard.assert_not_called()
         self.open_console.assert_not_called()
+        self.open_executable.assert_not_called()
+        self.open_boot.assert_not_called()
 
     def test_native_preflight_precedes_reservation_and_normal_start_dispatch(self):
         candidates = {item.enrollment.domain_uuid: item for item in self.candidates}
@@ -136,35 +152,91 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.assertIsNone(self.journal.active_run_id())
             order.append("preflight")
 
-        def start(intent, _budget):
+        @contextmanager
+        def direct_guest(intent, *, executable, boot, **_kwargs):
+            guest = next(guest for guest in self.guests if guest.binding.domain_uuid == intent.owner.member.domain_uuid)
+            self.assertIs(executable, self.executable)
+            self.assertIs(boot, self.boot_policies[guest.boot_artifacts])
+            yield
+
+        def start(intent, budget):
             self.assertEqual(self.journal.active_run_id(), RUN)
             state = next(state for state in self.journal.states(RUN) if state.owner == intent.owner)
             self.assertEqual(state.pending, intent)
             order.append("start")
             item = candidates[intent.owner.member.domain_uuid]
-            return StartedBatchPort(item, BatchGeneration(item.pid, item.start_ticks, EXECUTABLE.sha256))
+            with open_provider.call_args.kwargs["launch"](intent, budget):
+                return StartedBatchPort(item, BatchGeneration(item.pid, item.start_ticks, EXECUTABLE.sha256))
+
+        @contextmanager
+        def pin_boot(policy, _budget):
+            self.assertIsNone(self.journal.active_run_id())
+            order.append("boot-open")
+            try:
+                yield self.boot_policies[policy]
+            finally:
+                order.append("boot-close")
 
         self.native_guard.side_effect = verify_prerequisites
         provider.start_paused.side_effect = start
+        self.open_boot.side_effect = pin_boot
+        self.open_console.side_effect = None
+        self.open_console.return_value = nullcontext(_SERIAL_FD)
+        guests = tuple(replace(guest, initrd_bytes=self.boots[index].receipt.initrd.file_bytes)
+                       for index, guest in enumerate(self.guests))
         result = (EthernetServiceResult(
             instance_id=self.environment.instance_id, reason="ports-closed", trigger_port=None,
             captures=tuple(EthernetPortCapture(item.enrollment.port, (), True) for item in self.candidates),
             cleanup_failed=False, window_start_ns=1, window_end_ns=2, environment_sha256=self.environment.plan.sha256,
         ),)
         with (
-            patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(provider)),
+            patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(provider)) as open_provider,
+            patch("chameleon.qemu_native_launcher._open_direct_qemu_guest", side_effect=direct_guest),
             patch("chameleon.qemu_managed_batch.open_enrolled_qemu_ethernet_environments", return_value=nullcontext(())),
             patch("chameleon.qemu_managed_batch.serve_paused_qemu_ethernet_batch", return_value=result) as serve,
-            self.open_batch() as managed,
+            self.open_batch(guests=guests) as managed,
         ):
             self.assertIs(managed.serve(
                 self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True,
             ), result)
-            self.assertEqual(order, ["preflight", "start", "start"])
+            self.assertEqual(order, ["preflight", "boot-open", "boot-open", "start", "start", "boot-close", "boot-close"])
+            self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget)
             self.assertTrue(all(state.phase is BatchPhase.PAUSED for state in self.journal.states(RUN)))
             serve.assert_called_once()
             managed.stop(budget=self.budget)
             self.assertIsNone(managed.active_run_id())
+
+    def test_second_guest_preflight_failure_releases_pins_without_reserving_run(self):
+        for invalid_file in (True, False):
+            released = []
+
+            @contextmanager
+            def pin(name, opened):
+                try:
+                    yield opened
+                finally:
+                    released.append(name)
+
+            @contextmanager
+            def second_boot():
+                if invalid_file:
+                    raise BootArtifactError("scripted digest mismatch")
+                with pin("second", self.boots[1]) as boot:
+                    yield boot
+
+            guests = self.guests[0], replace(self.guests[1], initrd_bytes=1)
+            self.open_executable.return_value = pin("emulator", self.executable)
+            self.open_boot.side_effect = (pin("first", self.boots[0]), second_boot())
+            failure = BootArtifactError if invalid_file else ContainmentRejected
+            with self.subTest(invalid_file=invalid_file), self.open_batch(guests=guests) as managed:
+                with self.assertRaises(failure):
+                    managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+                self.assertIsNone(managed.active_run_id())
+                with self.assertRaises(RecoveryRequired):
+                    self.journal.states(RUN)
+            expected = ["first", "emulator"] if invalid_file else ["second", "first", "emulator"]
+            self.assertEqual(released, expected)
+        self.open_console.assert_not_called()
 
     def test_native_enrolled_10_2_1_binds_provider_qmp_profile_and_guard_argv(self):
         self.policy = replace(self.policy, qemu_version=(10, 2, 1))
@@ -174,7 +246,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.open_console.side_effect = None
         self.open_console.return_value = nullcontext(_SERIAL_FD)
         with patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(Mock())) as provider:
-            with self.open_batch():
+            with self.open_batch() as managed, managed._prepare_launch(self.namespace, self.budget):
                 options = provider.call_args.kwargs
                 self.assertEqual(options["expected_version"], (10, 2, 1))
                 self.assertTrue(options["native_guard_required"])
@@ -294,6 +366,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
             contexts.enter_context(patch.object(signal, "SIGCHLD", 17, create=True))
             self.exit_signal = contexts.enter_context(patch.object(signal, "pidfd_send_signal", create=True))
             managed = contexts.enter_context(self.open_batch())
+            contexts.enter_context(managed._prepare_launch(self.namespace, self.budget))
             owners = self.journal.reserve(RUN, NAMESPACE.boot_id)
             for index, owner in enumerate(owners):
                 generation = BatchGeneration(_PID + index, _START_TICKS + index, EXECUTABLE.sha256)
@@ -406,10 +479,6 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.child = Mock(pid=_PID)
         self.child.poll.return_value = None
         self.child.wait.side_effect = self.wait_for_child
-        self.enterContext(patch("chameleon.qemu_native_launcher.open_qemu_launch_executable",
-                                return_value=nullcontext((_EXECUTABLE_FD, EXECUTABLE))))
-        self.enterContext(patch("chameleon.qemu_native_launcher.open_qemu_boot_inputs",
-                                return_value=nullcontext((_KERNEL_FD, _INITRD_FD, None))))
         self.check_serial = self.enterContext(patch("chameleon.qemu_native_launcher._check_serial", return_value=LogIdentity(9, 54)))
         self.socketpair = self.enterContext(patch("chameleon.qemu_native_launcher.socket.socketpair",
                                                    side_effect=(self.channels[:2], self.channels[2:])))
@@ -516,7 +585,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
     def open_guest(self, *, native_guard_required=True):
         intent = self.start_intent(native_guard_required=native_guard_required)
         return _open_direct_qemu_guest(intent, journal=self.journal, guest=self.guests[0], policy=self.policy, namespace=self.namespace,
-                                       serial_fd=_SERIAL_FD, budget=self.budget)
+                                       serial_fd=_SERIAL_FD, budget=self.budget, executable=self.executable, boot=self.boots[0])
 
     def assert_child_reaped_through_owned_pidfd(self):
         self.pidfd_open.assert_called_once_with(_PID, 0)
@@ -683,6 +752,14 @@ class NativeQemuLauncherTests(unittest.TestCase):
         with patch.object(self.journal, "record_native_guard", side_effect=record_then_cancel):
             with self.assertRaises(RunCancelled), self.open_guest():
                 self.fail("A cancelled guard crossed the release gate")
+        self.assertEqual(self.journal.native_guard_dispatch(self.owner).identity, self.guard)
+        self.assert_unreleased_guard_reaped()
+
+    def test_boot_drift_after_guard_commit_preserves_receipt_without_release(self):
+        self.script_native_launch()
+        self.boots[0].recheck.side_effect = (None, BootArtifactError("scripted metadata drift"))
+        with self.assertRaisesRegex(BootArtifactError, "metadata drift"), self.open_guest():
+            self.fail("The guard received authorization for changed boot bytes")
         self.assertEqual(self.journal.native_guard_dispatch(self.owner).identity, self.guard)
         self.assert_unreleased_guard_reaped()
 

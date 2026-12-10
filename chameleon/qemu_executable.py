@@ -7,7 +7,7 @@ import platform
 import re
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -45,6 +45,13 @@ class QemuExecutableFacts:
     mode: int
     modified_ns: int
     changed_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedQemuExecutable:
+    fd: int
+    facts: QemuExecutableFacts
+    recheck: Callable[[], None]
 
 
 def _native_abi() -> bool:
@@ -109,7 +116,7 @@ def _require_no_file_capabilities(descriptor: int) -> None:
 
 
 @contextmanager
-def open_qemu_launch_executable(expected_sha256: str, budget: Budget) -> Iterator[tuple[int, QemuExecutableFacts]]:
+def open_qemu_launch_executable(expected_sha256: str, budget: Budget) -> Iterator[PinnedQemuExecutable]:
     """Hold the exact native executable FD for an enrolled descriptor-based launch.
 
     The caller protects the host's privileged writers, loader, and libraries
@@ -143,15 +150,23 @@ def open_qemu_launch_executable(expected_sha256: str, budget: Budget) -> Iterato
             _require_no_file_capabilities(descriptor)
             _require_native_elf(descriptor)
             digest = _hash_executable(descriptor, initial.st_size, budget)
-            _require_no_file_capabilities(descriptor)
-            if (
-                _state(os.fstat(descriptor), exact=True) != expected
-                or _state(_entry_stat(path.name, directory.fd), exact=True) != expected
-            ):
-                raise QemuExecutableError("The enrolled QEMU executable changed during inspection.")
+
+            def recheck(*, exact_private: bool = False) -> None:
+                try:
+                    _require_no_file_capabilities(descriptor)
+                    if (
+                        os.get_inheritable(descriptor)
+                        or _state(os.fstat(descriptor), exact=True) != expected
+                        or _state(_entry_stat(path.name, directory.fd), exact=True) != expected
+                    ):
+                        raise QemuExecutableError("The enrolled QEMU executable changed during inspection.")
+                    _check_chain(chain, exact_private=exact_private)
+                except (OSError, BootArtifactError) as exc:
+                    raise QemuExecutableError("Could not recheck the enrolled QEMU executable.") from exc
+
+            recheck(exact_private=True)
             if digest != expected_sha256:
                 raise QemuExecutableError("The enrolled QEMU executable digest differs from its enrollment.")
-            _check_chain(chain)
             if os.lseek(descriptor, 0, os.SEEK_SET) != 0:
                 raise QemuExecutableError("Could not rewind the enrolled QEMU executable.")
         except TimeoutError:
@@ -159,7 +174,7 @@ def open_qemu_launch_executable(expected_sha256: str, budget: Budget) -> Iterato
         except (OSError, BootArtifactError) as exc:
             raise QemuExecutableError("Could not safely pin the enrolled QEMU executable.") from exc
         budget.check()
-        yield descriptor, _executable_facts(initial, digest)
+        yield PinnedQemuExecutable(descriptor, _executable_facts(initial, digest), recheck)
 
 
 def _recheck_qemu_executable(process_dir: int, expected: QemuExecutableFacts, budget: Budget) -> None:

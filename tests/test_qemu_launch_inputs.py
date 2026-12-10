@@ -4,8 +4,12 @@
 from contextlib import contextmanager
 from errno import EACCES, ENODATA
 from hashlib import sha256
+import os
+from pathlib import Path
 import stat
 from struct import pack_into
+import sys
+from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic
 import unittest
@@ -93,7 +97,8 @@ class LaunchInputsTests(unittest.TestCase):
 
     def test_executable_is_the_held_anchored_file_checked_before_and_after_hash(self):
         fs = _LaunchFilesystem()
-        with self._files(fs), self._open_executable(fs) as (descriptor, facts):
+        with self._files(fs), self._open_executable(fs) as pin:
+            descriptor, facts = pin.fd, pin.facts
             self.assertEqual(descriptor, _EXE)
             self.assertEqual(facts.path, "/usr/bin/qemu-system-x86_64")
             self.assertEqual((facts.inode, facts.sha256), (_EXE, sha256(fs.original[_EXE]).hexdigest()))
@@ -131,13 +136,41 @@ class LaunchInputsTests(unittest.TestCase):
         with self._files(_LaunchFilesystem()):
             expected = boot.inspect_boot_artifacts(policy())
         fs = _LaunchFilesystem()
-        with self._files(fs), open_qemu_boot_inputs(policy(), self.budget) as (kernel, initrd, receipt):
-            self.assertEqual(receipt, expected)
+        with self._files(fs), open_qemu_boot_inputs(policy(), self.budget) as pin:
+            kernel, initrd = pin.kernel_fd, pin.initrd_fd
+            self.assertEqual(pin.receipt, expected)
             self.assertEqual((kernel, initrd), (20, 21))
             self.assertEqual((fs.read(kernel, len(KERNEL)), fs.read(initrd, len(INITRD))), (KERNEL, INITRD))
             self.assertEqual(fs.closed, [])
         self.assertEqual(fs.rewinds, [20, 21])
         self.assertEqual(fs.closed, [21, 20, 13, 12, 11, 10])
+
+    def test_held_executable_recheck_refuses_replaced_entry_and_new_capability(self):
+        fs = _LaunchFilesystem()
+        with self._files(fs), self._open_executable(fs) as pin:
+            fs.capability_states.append(b"new capability")
+            with self.assertRaises(executable.QemuExecutableError):
+                pin.recheck()
+            fs.states[33] = state(33, uid=0, mode=stat.S_IFREG | 0o755, size=len(_elf()))
+            fs.paths[_PARENT, _EXE_NAME] = 33
+            with self.assertRaisesRegex(executable.QemuExecutableError, "changed during inspection"):
+                pin.recheck()
+            self.assertEqual(len(fs.opens), 4)
+
+    def test_held_boot_recheck_refuses_same_inode_changes_and_anchor_replacement(self):
+        fs = _LaunchFilesystem()
+        with self._files(fs), open_qemu_boot_inputs(policy(), self.budget) as pin:
+            initial = fs.states[pin.initrd_fd]
+            fs.states[pin.initrd_fd] = state(pin.initrd_fd, mode=initial.st_mode, size=initial.st_size, uid=initial.st_uid)
+            fs.states[pin.initrd_fd].st_ctime_ns += 1
+            with self.assertRaisesRegex(boot.BootArtifactError, "file changed"):
+                pin.recheck()
+            fs.states[pin.initrd_fd] = initial
+            directory = fs.states[13]
+            fs.states[13] = state(13, uid=directory.st_uid, mode=directory.st_mode | stat.S_IWOTH)
+            with self.assertRaisesRegex(boot.BootArtifactError, "directory path changed"):
+                pin.recheck()
+            self.assertEqual(len(fs.opens), 6)
 
     def test_inheritable_launch_input_is_rejected_before_hashing(self):
         exe_fs = _LaunchFilesystem()
@@ -158,6 +191,32 @@ class LaunchInputsTests(unittest.TestCase):
             self.fail("Cancelled boot verification exposed a launch descriptor")
         self.assertEqual(fs.reads, [(20, len(KERNEL))])
         self.assertEqual(fs.closed, [21, 20, 13, 12, 11, 10])
+
+    @unittest.skipUnless(sys.platform == "linux", "Native descriptor pinning requires Linux")
+    def test_linux_boot_pin_keeps_original_bytes_and_rejects_path_replacement(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory)
+            kernel, initrd = source / "kernel", source / "initrd"
+            for path, raw in ((kernel, KERNEL), (initrd, INITRD)):
+                path.write_bytes(raw)
+                path.chmod(0o444)
+            with open_qemu_boot_inputs(policy(directory, os.getuid()), self.budget) as pin:
+                pin.recheck()
+                journal_sidecar = source / "batch.sqlite3-journal"
+                journal_sidecar.write_bytes(b"a sibling file can change")
+                pin.recheck()
+                journal_sidecar.unlink()
+                pin.recheck()
+                old_descriptor = pin.initrd_fd
+                replacement = source / "replacement"
+                replacement.write_bytes(b"different fixture")
+                replacement.chmod(0o444)
+                replacement.replace(initrd)
+                self.assertEqual(os.pread(old_descriptor, len(INITRD) + 1, 0), INITRD)
+                with self.assertRaisesRegex(boot.BootArtifactError, "file changed"):
+                    pin.recheck()
+            with self.assertRaises(OSError):
+                os.fstat(old_descriptor)
 
 
 if __name__ == "__main__":
