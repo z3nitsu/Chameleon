@@ -28,6 +28,7 @@ from .qemu_batch_journal import (
     BatchGeneration, BatchIntent, BatchMember, BatchMemberState, BatchOperation, BatchOwner, BatchPhase, NativeGuardDispatch,
     QemuBatchJournal,
 )
+from .qemu_descriptor_capacity import require_native_qemu_descriptor_capacity
 from .qemu_direct_launch import build_direct_qemu_argv
 from .qemu_dns_environment import QemuDnsPortCandidate
 from .qemu_dns_session import QemuDnsPortEnrollment
@@ -602,6 +603,7 @@ def open_native_qemu_ethernet_batch(
             with _open_native_launch_inputs(roster, policy, budget) as (executable, boot_inputs):
                 namespace.recheck()
                 lease.recheck()
+                require_native_qemu_descriptor_capacity(namespace, guest_count=len(roster), budget=budget)
                 prepared = budget.run_id, executable, boot_inputs
                 try:
                     yield

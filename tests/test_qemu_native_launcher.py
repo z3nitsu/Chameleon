@@ -24,6 +24,7 @@ from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.network_environment import validate_network_environment
 from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE
 from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
+from chameleon.qemu_descriptor_capacity import QemuDescriptorCapacityError
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.qemu_exec_guard import QemuExecGuardError
 from chameleon.qemu_executable import PinnedQemuExecutable
@@ -59,6 +60,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.native_guard = self.enterContext(patch("chameleon.qemu_native_launcher._require_native_launch"))
         self.guard_preflight = self.enterContext(patch("chameleon.qemu_native_launcher.require_qemu_guard_preflight"))
         self.kvm = self.enterContext(patch("chameleon.qemu_native_launcher.require_kvm_api"))
+        self.descriptor_capacity = self.enterContext(patch("chameleon.qemu_native_launcher.require_native_qemu_descriptor_capacity"))
         original = environment("native-fixture")
         plan = original.plan.settings()
         plan["machines"] = [entry for entry in plan["machines"] if entry["network"] is not None]
@@ -137,6 +139,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.kvm.assert_called_once_with(self.namespace, uid=UID, budget=self.budget)
         self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget)
         self.assertEqual(self.open_boot.call_count, len(self.guests))
+        self.descriptor_capacity.assert_called_once_with(self.namespace, guest_count=len(self.guests), budget=self.budget)
         self.open_console.assert_not_called()
 
     def test_idle_readiness_refuses_missing_member_schema_before_host_or_boot_checks(self):
@@ -169,6 +172,37 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.assertIsNone(managed.active_run_id())
         self.guard_preflight.assert_called_once_with(source_uid=UID, serial_limit_bytes=self.policy.serial_limit_bytes)
         self.open_executable.assert_not_called()
+        self.open_console.assert_not_called()
+
+    def test_descriptor_capacity_checks_held_inputs_before_readiness_or_reservation(self):
+        held = set()
+
+        @contextmanager
+        def pin_boot(policy, _budget):
+            held.add(policy)
+            try:
+                yield self.boot_policies[policy]
+            finally:
+                held.remove(policy)
+
+        def reject_capacity(namespace, *, guest_count, budget):
+            self.assertEqual((namespace, guest_count, budget), (self.namespace, len(self.guests), self.budget))
+            self.assertEqual(held, set(self.boot_policies))
+            self.assertIsNone(self.journal.active_run_id())
+            raise QemuDescriptorCapacityError("scripted insufficient descriptor headroom")
+
+        self.open_boot.side_effect = pin_boot
+        self.descriptor_capacity.side_effect = reject_capacity
+        with patch.object(self.journal, "reserve", wraps=self.journal.reserve) as reserve, self.open_batch() as managed:
+            with self.assertRaises(QemuDescriptorCapacityError):
+                managed.check_launch_ready(budget=self.budget)
+            self.assertFalse(held)
+            with self.assertRaises(QemuDescriptorCapacityError):
+                managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+            self.assertFalse(held)
+            self.assertIsNone(managed.active_run_id())
+        reserve.assert_not_called()
+        self.assertEqual(self.descriptor_capacity.call_count, 2)
         self.open_console.assert_not_called()
 
     def test_distinct_namespace_pin_is_refused_even_with_same_identity(self):
@@ -206,6 +240,11 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.assertIsNone(self.journal.active_run_id())
             order.append("preflight")
 
+        def check_capacity(namespace, *, guest_count, budget):
+            self.assertEqual((namespace, guest_count, budget), (self.namespace, len(self.guests), self.budget))
+            self.assertIsNone(self.journal.active_run_id())
+            order.append("descriptor-capacity")
+
         @contextmanager
         def direct_guest(intent, *, executable, boot, **_kwargs):
             guest = next(guest for guest in self.guests if guest.binding.domain_uuid == intent.owner.member.domain_uuid)
@@ -232,6 +271,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
                 order.append("boot-close")
 
         self.native_guard.side_effect = verify_prerequisites
+        self.descriptor_capacity.side_effect = check_capacity
         provider.start_paused.side_effect = start
         self.open_boot.side_effect = pin_boot
         self.open_console.side_effect = None
@@ -253,7 +293,9 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.assertIs(managed.serve(
                 self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True,
             ), result)
-            self.assertEqual(order, ["preflight", "boot-open", "boot-open", "start", "start", "boot-close", "boot-close"])
+            self.assertEqual(order, [
+                "preflight", "boot-open", "boot-open", "descriptor-capacity", "start", "start", "boot-close", "boot-close",
+            ])
             self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget)
             self.assertTrue(all(state.phase is BatchPhase.PAUSED for state in self.journal.states(RUN)))
             serve.assert_called_once()
