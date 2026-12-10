@@ -74,9 +74,28 @@ chameleon network init-native-state "$STATE_ROOT" \
   --operator-authorized
 ```
 
-Copy the returned `state` object into the protected UDP lab configuration. In each role, use the same `port.instance_id`, `port.attachment.machine_id`, and `domain_uuid` that you supplied to `--member`.
+Copy the returned `state` object into the enrollment recipe. In each role, use the same `port.instance_id`, `port.attachment.machine_id`, and `domain_uuid` that you supplied to `--member`.
 
 Use a local filesystem that supports directory sync and atomic no-replace rename. An interrupted initialization can leave a private `.chameleon-qemu-*` staging directory. If the tool reports that the destination may already be installed, preserve that directory and verify its identity and journal before using it.
+
+### Enroll a native UDP probe
+
+Prepare a protected recipe with exactly `version`, `state`, `policy`, `sender`, and `receiver`. Set `version` to `1` and use the `state` object from initialization. Use the same `policy` and role fields as the lab configuration below, replacing each role's `console` with `console_path`. Supply canonical absolute paths to two existing empty, private `0600` console files in protected directories. Provide the independently enrolled port metadata and boot pins, and the reviewed image receipt for each role.
+
+Run enrollment as the dedicated controller account in the intended loopback-only namespace. The command observes the namespace and console identities, checks the original idle journal, and verifies the boot inputs and QEMU executable against the supplied pins. Its standard output is the complete version 1 lab configuration. Use `--timeout N` to set the inspection budget in seconds.
+
+Set `RECIPE` to the protected recipe file and `LAB_CONFIG` to a new filename in a private directory. The shell block creates the output with private permissions and refuses to overwrite an existing file.
+
+```sh
+(
+  umask 077
+  set -C
+  chameleon network enroll-udp-probe examples/networks/udp-peer.json \
+    --recipe "$RECIPE" --operator-authorized > "$LAB_CONFIG"
+)
+```
+
+Use the generated lab configuration only after a successful exit. A failed command can leave an empty or incomplete file. Use `check-udp-probe` to verify launch readiness and `qualify-udp-probe` to measure the live fixture.
 
 ### Run and retain a managed UDP probe
 

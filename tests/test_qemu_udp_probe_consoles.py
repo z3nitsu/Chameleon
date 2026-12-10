@@ -27,7 +27,7 @@ class NativeUdpProbeConsoleTests(unittest.TestCase):
         self.entry_inode = 50
         self.owner_uid = 1000
         self.rollover = False
-        self.parent = SimpleNamespace(fd=31)
+        self.parent = SimpleNamespace(fd=31, initial=SimpleNamespace(st_dev=10, st_ino=40))
         self.reader, self.writer = 32, 33
         self.file_flags = 0x10000 | 0x20000
         self.assertFalse(self.file_flags & (os.O_WRONLY | os.O_APPEND))
@@ -75,6 +75,30 @@ class NativeUdpProbeConsoleTests(unittest.TestCase):
 
     def opened(self, *, max_bytes=32):
         return native.open_native_udp_probe_console(self.enrollment, owner_uid=1000, max_bytes=max_bytes)
+
+    def test_observation_uses_discovered_pins_and_checks_existing_append_access_without_writing(self):
+        with patch.object(native.boot, "_directory_chain", return_value=[self.parent]) as directories:
+            console = native.observe_empty_udp_probe_console(self.enrollment.path, owner_uid=1000)
+        self.assertEqual(console, self.enrollment)
+        self.assertEqual(directories.call_args.args[:3], ("/private/qualification", 1000, 0x40000))
+        self.assertEqual(self.filesystem.open.call_args_list, [
+            call("sender.log", self.file_flags, dir_fd=self.parent.fd),
+            call("sender.log", self.file_flags | os.O_WRONLY | os.O_APPEND, dir_fd=self.parent.fd),
+        ])
+        self.assertEqual(self.filesystem.pread.call_args_list, [call(self.reader, 1, 0)])
+        self.filesystem.write.assert_not_called()
+        self.filesystem.ftruncate.assert_not_called()
+        self.assertEqual(self.chain.call_args_list, [call([self.parent], exact_private=True)] * 4)
+        self.assertEqual(self.filesystem.close.call_args_list, [call(self.writer), call(self.reader)])
+
+    def test_observation_refuses_file_substituted_after_discovering_its_identity(self):
+        self.filesystem.fstat.side_effect = lambda fd: self.info(50 if fd == self.reader else 51)
+        with patch.object(native.boot, "_directory_chain", return_value=[self.parent]):
+            with self.assertRaisesRegex(ConsoleCaptureError, "enrolled identity"):
+                native.observe_empty_udp_probe_console(self.enrollment.path, owner_uid=1000)
+        self.filesystem.pread.assert_not_called()
+        self.filesystem.write.assert_not_called()
+        self.assertEqual(self.filesystem.close.call_args_list, [call(self.writer), call(self.reader)])
 
     def test_exact_open_flags_append_prefix_terminal_and_scope(self):
         with self.opened() as held:
@@ -216,6 +240,55 @@ class NativeUdpProbeConsoleTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "Requires native Linux held file descriptors")
 class NativeUdpConsoleFilesystemTests(unittest.TestCase):
+    def test_observe_existing_empty_console_preserves_file_and_checks_live_admission(self):
+        with tempfile.TemporaryDirectory(prefix="native-udp-enrollment-") as temp:
+            directory = Path(temp).resolve()
+            path = directory / "probe.log"
+            path.touch(mode=0o600, exist_ok=False)
+            before, parent = path.stat(), directory.stat()
+            receipt = native.observe_empty_udp_probe_console(PurePosixPath(path), owner_uid=os.getuid())
+            self.assertEqual(receipt, native.NativeUdpProbeConsole(
+                PurePosixPath(path), LogIdentity(before.st_dev, before.st_ino), LogIdentity(parent.st_dev, parent.st_ino),
+            ))
+            self.assertEqual(set(directory.iterdir()), {path})
+            after = path.stat()
+            self.assertEqual(native.boot._state(after, exact=True), native.boot._state(before, exact=True))
+            with native.open_native_udp_probe_console(receipt, owner_uid=os.getuid(), max_bytes=32) as held:
+                self.assertEqual(held.read_prefix().data, b"")
+            self.assertEqual(path.read_bytes(), b"")
+
+    def test_observe_rejects_unsafe_paths_and_preserves_existing_files(self):
+        with tempfile.TemporaryDirectory(prefix="native-udp-enrollment-") as temp:
+            directory = Path(temp).resolve()
+            protected = directory / "private"
+            protected.mkdir(mode=0o700)
+            empty, nonempty, unsafe, missing, linked = (
+                protected / name for name in ("empty", "used", "unsafe", "missing", "linked")
+            )
+            for path, data, mode in (
+                (empty, b"", 0o600), (nonempty, b"retained log", 0o600), (unsafe, b"", 0o640), (linked, b"", 0o600),
+            ):
+                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
+                    output.write(data)
+                path.chmod(mode)
+            file_link, parent_link, hardlink = protected / "file-link", directory / "parent-link", protected / "hardlink"
+            file_link.symlink_to(empty.name)
+            parent_link.symlink_to(protected.name)
+            os.link(linked, hardlink)
+            before = {path: native.boot._state(path.lstat(), exact=True)
+                      for path in (empty, nonempty, unsafe, file_link, parent_link, linked, hardlink)}
+
+            for path in (nonempty, unsafe, missing, file_link, parent_link / empty.name, hardlink):
+                with self.subTest(path=path.name), self.assertRaises(ConsoleCaptureError):
+                    native.observe_empty_udp_probe_console(PurePosixPath(path), owner_uid=os.getuid())
+            with self.assertRaises(ConsoleCaptureError):
+                native.observe_empty_udp_probe_console(PurePosixPath(empty), owner_uid=os.getuid() + 1)
+
+            self.assertFalse(missing.exists())
+            self.assertEqual(nonempty.read_bytes(), b"retained log")
+            self.assertEqual(empty.read_bytes(), b"")
+            self.assertEqual({path: native.boot._state(path.lstat(), exact=True) for path in before}, before)
+
     def test_owned_temporary_console_keeps_writer_and_reader_pinned(self):
         with tempfile.TemporaryDirectory(prefix="native-udp-console-") as temp:
             directory = Path(temp).resolve() / "state"

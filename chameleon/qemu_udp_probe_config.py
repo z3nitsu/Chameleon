@@ -126,6 +126,29 @@ def _environment(
     return environment
 
 
+def _state(value: object, members: tuple[BatchMember, ...]) -> NativeQemuStateEnrollment:
+    data = _fields(value, _STATE_FIELDS, "native UDP probe state")
+    return NativeQemuStateEnrollment(
+        _path(data["root"], "UDP probe state root"), cast(int, data["uid"]), cast(int, data["device"]),
+        cast(int, data["directory_inode"]), cast(int, data["journal_inode"]), cast(str, data["deployment_sha256"]),
+        tuple(sorted(members)),
+    )
+
+
+def _launch_policy(value: object) -> NativeQemuLaunchPolicy:
+    data = _fields(value, _POLICY_FIELDS, "native UDP probe launch policy")
+    version = data["qemu_version"]
+    if type(version) is not list or len(version) != 3:
+        raise ConfigurationError("The UDP probe requires an exact three-part QEMU version array")
+    return NativeQemuLaunchPolicy(**{**data, "qemu_version": tuple(version)})
+
+
+def _read_udp_probe_plan(topology: Path) -> NetworkEnvironmentPlan:
+    return validate_network_environment(decode_json_object(
+        _read_operator_file(topology, limit=MAX_CONFIG_BYTES, label="UDP probe topology"),
+    ))
+
+
 def _configuration(raw: dict[str, object], plan: NetworkEnvironmentPlan) -> NativeUdpProbeConfiguration:
     data = _fields(raw, _CONFIG_FIELDS, "native UDP probe enrollment")
     if type(data["version"]) is not int or data["version"] != 1:
@@ -137,21 +160,10 @@ def _configuration(raw: dict[str, object], plan: NetworkEnvironmentPlan) -> Nati
     environment = _environment(plan, sender, receiver)
     guests = (sender.guest, receiver.guest)
 
-    state_data = _fields(data["state"], _STATE_FIELDS, "native UDP probe state")
-    members = tuple(sorted(
-        (BatchMember(guest.port.instance_id, guest.port.attachment.machine_id, guest.binding.domain_uuid) for guest in guests),
-        key=lambda member: (member.instance_id, member.machine_id),
-    ))
-    state = NativeQemuStateEnrollment(
-        _path(state_data["root"], "UDP probe state root"), cast(int, state_data["uid"]),
-        cast(int, state_data["device"]), cast(int, state_data["directory_inode"]),
-        cast(int, state_data["journal_inode"]), cast(str, state_data["deployment_sha256"]), members,
-    )
-    policy_data = _fields(data["policy"], _POLICY_FIELDS, "native UDP probe launch policy")
-    version = policy_data["qemu_version"]
-    if type(version) is not list or len(version) != 3:
-        raise ConfigurationError("The UDP probe requires an exact three-part QEMU version array")
-    policy = NativeQemuLaunchPolicy(**{**policy_data, "qemu_version": tuple(version)})
+    members = tuple(BatchMember(guest.port.instance_id, guest.port.attachment.machine_id, guest.binding.domain_uuid)
+                    for guest in guests)
+    state = _state(data["state"], members)
+    policy = _launch_policy(data["policy"])
     if state.uid != policy.uid:
         raise ConfigurationError("The UDP probe state and launch policy require the same enrolled UID")
     if sum(guest.vcpus for guest in guests) > policy.max_vcpus or sum(guest.memory_mib for guest in guests) > policy.max_memory_mib:
@@ -167,9 +179,7 @@ def load_native_udp_probe_config(topology: Path, lab: Path) -> NativeUdpProbeCon
     if not isinstance(topology, Path) or not isinstance(lab, Path):
         raise ConfigurationError("Native UDP probe enrollment requires paths to the topology and operator files")
     try:
-        plan = validate_network_environment(decode_json_object(
-            _read_operator_file(topology, limit=MAX_CONFIG_BYTES, label="UDP probe topology")
-        ))
+        plan = _read_udp_probe_plan(topology)
         data = decode_json_object(_read_operator_file(
             lab, limit=MAX_CONFIG_BYTES, label="native UDP probe enrollment",
         ))

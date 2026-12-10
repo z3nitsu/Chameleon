@@ -12,6 +12,14 @@ from . import console_capture as capture
 from .console_capture import ActiveConsolePrefix, ConsoleCaptureError, LogIdentity
 
 
+def _valid_console_path(path: object) -> bool:
+    return (
+        isinstance(path, PurePosixPath)
+        and boot._canonical_path(str(path))
+        and path.parent != PurePosixPath("/")
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class NativeUdpProbeConsole:
     path: PurePosixPath
@@ -20,9 +28,7 @@ class NativeUdpProbeConsole:
 
     def __post_init__(self) -> None:
         if (
-            not isinstance(self.path, PurePosixPath)
-            or not boot._canonical_path(str(self.path))
-            or self.path.parent == PurePosixPath("/")
+            not _valid_console_path(self.path)
             or type(self.identity) is not LogIdentity
             or type(self.directory_identity) is not LogIdentity
             or self.identity.device != self.directory_identity.device
@@ -158,6 +164,55 @@ class _HeldConsole:
         """Read the stable full extent after the caller proves unforced guest exit."""
         return self._sample(stopped=True).data
 
+    def require_empty(self) -> None:
+        """Check that the original pinned output file is still empty."""
+        if self._observe(self._state, stopped=True).size:
+            raise ConsoleCaptureError("The enrolled native probe console must be empty")
+
+
+def _open_empty_console(
+    console: NativeUdpProbeConsole, *, owner_uid: int, max_bytes: int, chain: list[boot._Directory],
+    entry: os.stat_result, flags: int, stack: ExitStack,
+) -> _HeldConsole:
+    if not hasattr(os, "pread"):
+        raise ConsoleCaptureError("Native probe console requires offset-based Linux reads")
+    name, parent = console.path.name, chain[-1].fd
+    initial = capture._empty_console_state(entry, console.identity, owner_uid)
+    capture._check_rollovers(name, parent)
+    reader = os.open(name, flags, dir_fd=parent)
+    stack.callback(os.close, reader)
+    writer = os.open(name, (flags & ~os.O_ACCMODE) | os.O_WRONLY | os.O_APPEND, dir_fd=parent)
+    stack.callback(os.close, writer)
+    held = _HeldConsole(console, owner_uid, max_bytes, chain, reader, writer, initial)
+    held._observe(initial, stopped=True, exact_private=True)
+    if os.pread(reader, 1, 0):
+        raise ConsoleCaptureError("The enrolled native probe console must be empty")
+    held._observe(initial, stopped=True, exact_private=True)
+    return held
+
+
+def observe_empty_udp_probe_console(path: PurePosixPath, *, owner_uid: int) -> NativeUdpProbeConsole:
+    """Return verified pins for an existing empty probe console and its directory."""
+    if not _valid_console_path(path) or not boot._valid_uid(owner_uid):
+        raise ValueError("Native probe console observation requires a canonical Linux path and exact numeric owner")
+
+    with ExitStack() as stack:
+        try:
+            directory_flags, file_flags = boot._linux_flags()
+            chain = boot._directory_chain(str(path.parent), owner_uid, directory_flags, stack)
+            parent = chain[-1]
+            entry = boot._entry_stat(path.name, parent.fd)
+            console = NativeUdpProbeConsole(
+                path, LogIdentity(entry.st_dev, entry.st_ino), LogIdentity(parent.initial.st_dev, parent.initial.st_ino),
+            )
+            _open_empty_console(
+                console, owner_uid=owner_uid, max_bytes=capture.DEFAULT_CONSOLE_BYTES,
+                chain=chain, entry=entry, flags=file_flags, stack=stack,
+            )
+            return console
+        except (OSError, ValueError) as exc:
+            raise ConsoleCaptureError("The native probe console could not be safely enrolled") from exc
+
 
 @contextmanager
 def open_native_udp_probe_console(
@@ -178,21 +233,12 @@ def open_native_udp_probe_console(
     with ExitStack() as stack:
         try:
             directory_flags, file_flags = boot._linux_flags()
-            if not hasattr(os, "pread"):
-                raise ConsoleCaptureError("Native probe console requires offset-based Linux reads")
             chain = capture._console_directory(console.path, console.directory_identity, owner_uid, directory_flags, stack)
-            name, parent = console.path.name, chain[-1].fd
-            initial = capture._empty_console_state(boot._entry_stat(name, parent), console.identity, owner_uid)
-            capture._check_rollovers(name, parent)
-            reader = os.open(name, file_flags, dir_fd=parent)
-            stack.callback(os.close, reader)
-            writer = os.open(name, (file_flags & ~os.O_ACCMODE) | os.O_WRONLY | os.O_APPEND, dir_fd=parent)
-            stack.callback(os.close, writer)
-            held = _HeldConsole(console, owner_uid, max_bytes, chain, reader, writer, initial)
-            held._observe(initial, stopped=True, exact_private=True)
-            if os.pread(reader, 1, 0):
-                raise ConsoleCaptureError("The enrolled native probe console must be empty")
-            held._observe(initial, stopped=True, exact_private=True)
+            entry = boot._entry_stat(console.path.name, chain[-1].fd)
+            held = _open_empty_console(
+                console, owner_uid=owner_uid, max_bytes=max_bytes, chain=chain,
+                entry=entry, flags=file_flags, stack=stack,
+            )
         except (OSError, boot.BootArtifactError) as exc:
             raise ConsoleCaptureError("The enrolled native probe console could not be safely opened") from exc
 

@@ -46,6 +46,11 @@ def main(argv: list[str] | None = None) -> int:
     verify_udp_probe.add_argument("--sender-console", required=True, type=Path, help="Stopped sender console bytes")
     verify_udp_probe.add_argument("--receiver-console", required=True, type=Path, help="Stopped receiver console bytes")
     verify_udp_probe.add_argument("--broker-trace", required=True, type=Path, help="Canonical broker trace JSONL")
+    enroll_udp_probe = network_actions.add_parser("enroll-udp-probe", help="Print the private native UDP deployment JSON")
+    enroll_udp_probe.add_argument("config", metavar="TOPOLOGY", type=Path, help="Path to the probe's network environment JSON")
+    enroll_udp_probe.add_argument("--recipe", required=True, type=Path, help="Protected native UDP enrollment recipe")
+    enroll_udp_probe.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    enroll_udp_probe.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Enrollment deadline in seconds")
     check_udp_probe = network_actions.add_parser("check-udp-probe", help="Check native UDP probe readiness without starting guests")
     qualify_udp_probe = network_actions.add_parser("qualify-udp-probe", help="Run the enrolled native UDP peer fixture")
     recover_udp_probe = network_actions.add_parser("recover-udp-probe", help="Retire an enrolled native UDP probe run")
@@ -220,6 +225,12 @@ def main(argv: list[str] | None = None) -> int:
                     args.config, enrollment_path=args.enrollment, sender_path=args.sender_console,
                     receiver_path=args.receiver_console, broker_path=args.broker_trace,
                 )}
+            elif args.action == "enroll-udp-probe":
+                from .qemu_udp_probe_lab import enroll_udp_probe_command
+
+                output = enroll_udp_probe_command(
+                    args.config, recipe=args.recipe, operator_authorized=args.operator_authorized, timeout=args.timeout,
+                )
             elif args.action in ("check-udp-probe", "qualify-udp-probe", "recover-udp-probe"):
                 from .qemu_udp_probe_cli import check_udp_probe_command, qualify_udp_probe_command, recover_udp_probe_command
 

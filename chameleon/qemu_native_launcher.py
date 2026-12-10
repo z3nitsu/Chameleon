@@ -531,6 +531,25 @@ def _open_direct_qemu_guest(
 
 
 @contextmanager
+def _open_native_launch_inputs(
+    roster: dict[BatchMember, NativeQemuGuest], policy: NativeQemuLaunchPolicy, budget: Budget,
+) -> Iterator[tuple[PinnedQemuExecutable, dict[BatchMember, _PinnedBootArtifacts]]]:
+    with ExitStack() as inputs:
+        executable = inputs.enter_context(open_qemu_launch_executable(policy.executable_sha256, budget))
+        boot_inputs = {}
+        for member, guest in roster.items():
+            boot = inputs.enter_context(open_qemu_boot_inputs(guest.boot_artifacts, budget))
+            if guest.initrd_bytes is not None and boot.receipt.initrd.file_bytes != guest.initrd_bytes:
+                raise ContainmentRejected("The measured QEMU initrd extent differs from the reviewed image")
+            boot_inputs[member] = boot
+        executable.recheck()
+        for boot in boot_inputs.values():
+            budget.check()
+            boot.recheck()
+        yield executable, boot_inputs
+
+
+@contextmanager
 def open_native_qemu_ethernet_batch(
     enrollment: NativeQemuStateEnrollment, environments: tuple[NetworkEnvironmentBindings, ...], *,
     guests: tuple[NativeQemuGuest, ...], policy: NativeQemuLaunchPolicy, namespace: PinnedNetworkNamespace,
@@ -577,18 +596,7 @@ def open_native_qemu_ethernet_batch(
             nonlocal prepared
             if prepared is not None:
                 raise RecoveryRequired("The native QEMU scope already holds prepared launch inputs")
-            with ExitStack() as inputs:
-                executable = inputs.enter_context(open_qemu_launch_executable(policy.executable_sha256, budget))
-                boot_inputs = {}
-                for member, guest in roster.items():
-                    boot = inputs.enter_context(open_qemu_boot_inputs(guest.boot_artifacts, budget))
-                    if guest.initrd_bytes is not None and boot.receipt.initrd.file_bytes != guest.initrd_bytes:
-                        raise ContainmentRejected("The measured QEMU initrd extent differs from the reviewed image")
-                    boot_inputs[member] = boot
-                executable.recheck()
-                for boot in boot_inputs.values():
-                    budget.check()
-                    boot.recheck()
+            with _open_native_launch_inputs(roster, policy, budget) as (executable, boot_inputs):
                 namespace.recheck()
                 lease.recheck()
                 prepared = budget.run_id, executable, boot_inputs
