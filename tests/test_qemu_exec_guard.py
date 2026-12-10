@@ -31,8 +31,10 @@ class GuardedQemuSpawnTests(unittest.TestCase):
             execve=execve, supports_fd={execve}, getresuid=Mock(return_value=(_UID,) * 3),
             getresgid=Mock(return_value=(_GID,) * 3), getpid=Mock(return_value=_PARENT),
         )
+        self.resource = SimpleNamespace(RLIMIT_FSIZE=1, RLIM_INFINITY=-1, getrlimit=Mock(return_value=(16, -1)))
         self.enterContext(patch.object(guard, "_native_abi", return_value=True))
         self.enterContext(patch.object(guard, "os", self.os))
+        self.enterContext(patch.dict(sys.modules, {"resource": self.resource}))
         self.popen = self.enterContext(patch.object(guard.subprocess, "Popen"))
 
     def _spawn(self, argv=_ARGV, **overrides):
@@ -80,6 +82,39 @@ class GuardedQemuSpawnTests(unittest.TestCase):
         self.cancel.set()
         with self.assertRaises(RunCancelled):
             self._spawn()
+        self.popen.assert_not_called()
+
+    def test_read_only_preflight_accepts_exact_hard_limit_even_with_lower_soft_limit(self):
+        self.resource.getrlimit.return_value = (16, _LIMIT)
+
+        self.assertIsNone(guard.require_qemu_guard_preflight(source_uid=_UID, serial_limit_bytes=_LIMIT))
+
+        self.resource.getrlimit.assert_called_once_with(self.resource.RLIMIT_FSIZE)
+        self.popen.assert_not_called()
+
+    def test_preflight_refuses_unsupported_execution_or_mixed_group_before_limits(self):
+        with patch.object(guard, "_native_abi", return_value=False):
+            with self.assertRaisesRegex(guard.QemuExecGuardError, "descriptor-based exec"):
+                guard.require_qemu_guard_preflight(source_uid=_UID, serial_limit_bytes=_LIMIT)
+        with patch.object(self.os, "supports_fd", set()):
+            with self.assertRaisesRegex(guard.QemuExecGuardError, "descriptor-based exec"):
+                guard.require_qemu_guard_preflight(source_uid=_UID, serial_limit_bytes=_LIMIT)
+        self.os.getresgid.return_value = (_GID, _GID + 1, _GID)
+        with self.assertRaisesRegex(guard.QemuExecGuardError, "group credentials"):
+            guard.require_qemu_guard_preflight(source_uid=_UID, serial_limit_bytes=_LIMIT)
+        self.resource.getrlimit.assert_not_called()
+        self.popen.assert_not_called()
+
+    def test_preflight_and_spawn_refuse_insufficient_or_unavailable_hard_limit(self):
+        self.resource.getrlimit.return_value = (_LIMIT - 1, _LIMIT - 1)
+        with self.assertRaisesRegex(guard.QemuExecGuardError, "below the enrolled serial limit"):
+            guard.require_qemu_guard_preflight(source_uid=_UID, serial_limit_bytes=_LIMIT)
+        with self.assertRaisesRegex(guard.QemuExecGuardError, "below the enrolled serial limit"):
+            self._spawn()
+        self.resource.getrlimit.side_effect = OSError("scripted unavailable limit")
+        with self.assertRaisesRegex(guard.QemuExecGuardError, "Could not read") as error:
+            guard.require_qemu_guard_preflight(source_uid=_UID, serial_limit_bytes=_LIMIT)
+        self.assertIsInstance(error.exception.__cause__, OSError)
         self.popen.assert_not_called()
 
 

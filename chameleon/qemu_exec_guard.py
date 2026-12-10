@@ -67,6 +67,36 @@ except Exception:
 """
 
 
+def _checked_guard_gid(*, source_uid: int, serial_limit_bytes: int) -> int:
+    if not _native_abi() or sys.implementation.name != "cpython" or os.execve not in os.supports_fd:
+        raise QemuExecGuardError("Guarded QEMU launch requires x86-64 Linux CPython with descriptor-based exec")
+    if type(source_uid) is not int or not 1 <= source_uid < 2**32 - 1 or os.getresuid() != (source_uid,) * 3:
+        raise QemuExecGuardError("Guarded QEMU launch requires the enrolled unprivileged UID")
+    gid, effective_gid, saved_gid = os.getresgid()
+    if gid != effective_gid or gid != saved_gid or not 0 <= gid < 2**32 - 1:
+        raise QemuExecGuardError("Guarded QEMU launch requires unchanged process group credentials")
+    if type(serial_limit_bytes) is not int or not 1 <= serial_limit_bytes <= MAX_CONSOLE_BYTES:
+        raise QemuExecGuardError("Guarded QEMU launch requires a bounded serial output size")
+    try:
+        import resource
+
+        _, hard_file_limit = resource.getrlimit(resource.RLIMIT_FSIZE)
+    except (ImportError, OSError, ValueError) as exc:
+        raise QemuExecGuardError("Could not read the guarded QEMU hard file size limit") from exc
+    if hard_file_limit != resource.RLIM_INFINITY and hard_file_limit < serial_limit_bytes:
+        raise QemuExecGuardError("The guarded QEMU hard file size limit is below the enrolled serial limit")
+    return gid
+
+
+def require_qemu_guard_preflight(*, source_uid: int, serial_limit_bytes: int) -> None:
+    """Check the host context needed by the fixed exec guard without spawning.
+
+    The launcher repeats these checks. The child still checks its inherited
+    credentials and limits and verifies that its own guards take effect.
+    """
+    _checked_guard_gid(source_uid=source_uid, serial_limit_bytes=serial_limit_bytes)
+
+
 def spawn_guarded_qemu(
     argv: tuple[str, ...], *, executable_fd: int, inherited: tuple[int, ...],
     release_fd: int, serial_limit_bytes: int, source_uid: int, budget: Budget,
@@ -80,15 +110,7 @@ def spawn_guarded_qemu(
     one byte (0x01) to allow QEMU to execute. Closing the writer without that
     byte causes guard exit. The caller retains and reaps the returned child.
     """
-    if not _native_abi() or sys.implementation.name != "cpython" or os.execve not in os.supports_fd:
-        raise QemuExecGuardError("Guarded QEMU launch requires x86-64 Linux CPython with descriptor-based exec")
-    if type(source_uid) is not int or not 1 <= source_uid < 2**32 - 1 or os.getresuid() != (source_uid,) * 3:
-        raise QemuExecGuardError("Guarded QEMU launch requires the enrolled unprivileged UID")
-    gid, effective_gid, saved_gid = os.getresgid()
-    if gid != effective_gid or gid != saved_gid or not 0 <= gid < 2**32 - 1:
-        raise QemuExecGuardError("Guarded QEMU launch requires unchanged process group credentials")
-    if type(serial_limit_bytes) is not int or not 1 <= serial_limit_bytes <= MAX_CONSOLE_BYTES:
-        raise QemuExecGuardError("Guarded QEMU launch requires a bounded serial output size")
+    gid = _checked_guard_gid(source_uid=source_uid, serial_limit_bytes=serial_limit_bytes)
     if type(inherited) is not tuple or len(inherited) != 5:
         raise QemuExecGuardError("Guarded QEMU launch requires exactly five inherited guest descriptors")
     descriptors = (executable_fd, *inherited, release_fd)

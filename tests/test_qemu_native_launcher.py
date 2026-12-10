@@ -25,6 +25,7 @@ from chameleon.network_environment import validate_network_environment
 from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE
 from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from chameleon.qemu_exec_guard import QemuExecGuardError
 from chameleon.qemu_executable import PinnedQemuExecutable
 from chameleon.qemu_guard_identity import QemuGuardIdentity, QemuGuardIdentityError
 from chameleon.qemu_kvm import QemuKvmError
@@ -56,6 +57,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.namespace = PinnedNetworkNamespace(_PROC_ROOT, 41, NAMESPACE)
         self.enterContext(patch.object(self.namespace, "recheck"))
         self.native_guard = self.enterContext(patch("chameleon.qemu_native_launcher._require_native_launch"))
+        self.guard_preflight = self.enterContext(patch("chameleon.qemu_native_launcher.require_qemu_guard_preflight"))
         self.kvm = self.enterContext(patch("chameleon.qemu_native_launcher.require_kvm_api"))
         original = environment("native-fixture")
         plan = original.plan.settings()
@@ -157,6 +159,16 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.assertIsNone(managed.active_run_id())
         self.open_executable.assert_not_called()
         self.open_boot.assert_not_called()
+        self.open_console.assert_not_called()
+
+    def test_failed_guard_preflight_prevents_launch_before_reservation(self):
+        self.guard_preflight.side_effect = QemuExecGuardError("scripted hard serial limit")
+        with self.open_batch() as managed:
+            with self.assertRaises(QemuExecGuardError):
+                managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+            self.assertIsNone(managed.active_run_id())
+        self.guard_preflight.assert_called_once_with(source_uid=UID, serial_limit_bytes=self.policy.serial_limit_bytes)
+        self.open_executable.assert_not_called()
         self.open_console.assert_not_called()
 
     def test_distinct_namespace_pin_is_refused_even_with_same_identity(self):
