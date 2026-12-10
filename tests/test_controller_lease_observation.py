@@ -52,14 +52,15 @@ class ControllerLeaseObservationTests(unittest.TestCase):
         table = SimpleNamespace(st_dev=72, st_ino=_KEY[2], st_mode=0o100600) if mounted_lease else SimpleNamespace(
             st_dev=20, st_ino=2, st_mode=0o100444,
         )
-        thread = f"{os.getpid()}/task/{lease.get_native_id()}"
+        thread_id = lease.get_native_id()
+        observed_thread = f"{os.getpid()}/task/{thread_id if same_thread else thread_id + 1}"
         with (
             patch.object(lease.sys, "platform", "linux"),
             patch.object(lease, "_lease_metadata", side_effect=before_after or (metadata, metadata)),
             patch.object(lease.os, "major", return_value=_KEY[0], create=True),
             patch.object(lease.os, "minor", return_value=_KEY[1], create=True),
             patch.object(lease.os, "open", side_effect=AssertionError("opened a lease descriptor")),
-            patch.object(lease.os, "readlink", return_value=thread if same_thread else "1/task/1"),
+            patch.object(lease.os, "readlink", return_value=observed_thread),
             patch.object(lease.os, "stat", side_effect=lambda name, **_: table if name == "locks" else proc),
             patch.object(lease.os, "fstat", return_value=proc),
             patch.object(lease, "_open_directory", return_value=42) as open_proc,
