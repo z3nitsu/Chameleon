@@ -80,13 +80,15 @@ class _HeldConsole:
         if self._closed:
             raise ConsoleCaptureError("The native probe console scope has closed")
 
-    def _observe(self, before: capture._FileState, *, stopped: bool = False) -> capture._FileState:
+    def _observe(
+        self, before: capture._FileState, *, stopped: bool = False, exact_private: bool = False,
+    ) -> capture._FileState:
         self._require_open()
         parent = self._chain[-1].fd
         name = self._enrollment.path.name
         identity = self._enrollment.identity
         try:
-            boot._check_chain(self._chain)
+            boot._check_chain(self._chain, exact_private=exact_private)
             capture._check_rollovers(name, parent)
             for fd, required in ((self._reader, os.O_RDONLY), (self._writer, os.O_WRONLY | os.O_APPEND)):
                 status = _status_flags(fd)
@@ -100,7 +102,7 @@ class _HeldConsole:
             )
             _require_progress(before, entry, self._limit, stopped=stopped)
             capture._check_rollovers(name, parent)
-            boot._check_chain(self._chain)
+            boot._check_chain(self._chain, exact_private=exact_private)
         except (OSError, boot.BootArtifactError) as exc:
             raise ConsoleCaptureError("The enrolled native probe console could not be safely inspected") from exc
         return entry
@@ -161,10 +163,12 @@ class _HeldConsole:
 def open_native_udp_probe_console(
     console: NativeUdpProbeConsole, *, owner_uid: int, max_bytes: int,
 ) -> Iterator[_HeldConsole]:
-    """Hold an existing empty output file in a protected, unchanged directory.
+    """Hold an existing empty output file in its protected directory.
 
-    The operator excludes other writers. The limit bounds inspection, and the
-    launcher separately enforces the bound on guest writes.
+    Admission checks the parent metadata exactly. Later checks preserve its
+    identity and permissions while permitting unrelated sibling changes.
+    The operator excludes other writers to the console. The limit bounds
+    inspection, and the launcher separately enforces the bound on guest writes.
     """
     if type(console) is not NativeUdpProbeConsole or not boot._valid_uid(owner_uid):
         raise ValueError("Native probe console requires a typed enrollment and exact numeric owner")
@@ -185,10 +189,10 @@ def open_native_udp_probe_console(
             writer = os.open(name, (file_flags & ~os.O_ACCMODE) | os.O_WRONLY | os.O_APPEND, dir_fd=parent)
             stack.callback(os.close, writer)
             held = _HeldConsole(console, owner_uid, max_bytes, chain, reader, writer, initial)
-            held._observe(initial, stopped=True)
+            held._observe(initial, stopped=True, exact_private=True)
             if os.pread(reader, 1, 0):
                 raise ConsoleCaptureError("The enrolled native probe console must be empty")
-            held._observe(initial, stopped=True)
+            held._observe(initial, stopped=True, exact_private=True)
         except (OSError, boot.BootArtifactError) as exc:
             raise ConsoleCaptureError("The enrolled native probe console could not be safely opened") from exc
 

@@ -1,9 +1,10 @@
 import os
+import sqlite3
 import stat
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -77,7 +78,9 @@ class NativeUdpProbeConsoleTests(unittest.TestCase):
 
     def test_exact_open_flags_append_prefix_terminal_and_scope(self):
         with self.opened() as held:
+            self.assertEqual(self.chain.call_args_list, [call([self.parent], exact_private=True)] * 4)
             self.assertEqual(held.writer_fd, self.writer)
+            self.assertEqual(self.chain.call_args_list[-2:], [call([self.parent], exact_private=False)] * 2)
             self.assertEqual(self.filesystem.open.call_args_list, [
                 call("sender.log", self.file_flags, dir_fd=self.parent.fd),
                 call("sender.log", self.file_flags | os.O_WRONLY | os.O_APPEND, dir_fd=self.parent.fd),
@@ -119,6 +122,14 @@ class NativeUdpProbeConsoleTests(unittest.TestCase):
             self.replace_data(b"wrong-more")
             with self.assertRaisesRegex(ConsoleCaptureError, "observed prefix"):
                 held.read_prefix()
+
+    def test_observed_console_drain_is_refused(self):
+        with self.opened() as held:
+            self.replace_data(b"start")
+            held.read_prefix()
+            self.replace_data(b"")
+            with self.assertRaisesRegex(ConsoleCaptureError, "shortened"):
+                held.read_stopped()
 
     def test_short_read_stopped_drift_foreign_prefix_and_limit_refuse(self):
         with self.opened(max_bytes=8) as held:
@@ -207,24 +218,51 @@ class NativeUdpProbeConsoleTests(unittest.TestCase):
 class NativeUdpConsoleFilesystemTests(unittest.TestCase):
     def test_owned_temporary_console_keeps_writer_and_reader_pinned(self):
         with tempfile.TemporaryDirectory(prefix="native-udp-console-") as temp:
-            directory = Path(temp).resolve()
+            directory = Path(temp).resolve() / "state"
+            directory.mkdir(mode=0o700)
             path = directory / "probe.log"
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.close(fd)
-            file_info, directory_info = path.stat(), directory.stat()
-            console = native.NativeUdpProbeConsole(
-                PurePosixPath(path),
-                LogIdentity(file_info.st_dev, file_info.st_ino),
-                LogIdentity(directory_info.st_dev, directory_info.st_ino),
-            )
-            with native.open_native_udp_probe_console(console, owner_uid=os.getuid(), max_bytes=32) as held:
-                writer = held.writer_fd
+            sidecar = directory / "batch.sqlite3-journal"
+            with closing(sqlite3.connect(directory / "batch.sqlite3")) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",))
+                db.execute("CREATE TABLE reservation (run_id TEXT)")
+                now = directory.stat()
+                os.utime(directory, ns=(now.st_atime_ns, now.st_mtime_ns - 2_000_000_000))
+                file_info, directory_info = path.stat(), directory.stat()
+                console = native.NativeUdpProbeConsole(
+                    PurePosixPath(path),
+                    LogIdentity(file_info.st_dev, file_info.st_ino),
+                    LogIdentity(directory_info.st_dev, directory_info.st_ino),
+                )
+                with native.open_native_udp_probe_console(console, owner_uid=os.getuid(), max_bytes=32) as held:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("INSERT INTO reservation VALUES ('test run')")
+                    self.assertTrue(sidecar.exists())
+                    self.assertNotEqual(directory.stat().st_mtime_ns, directory_info.st_mtime_ns)
+                    writer = held.writer_fd
+                    db.commit()
+                    self.assertFalse(sidecar.exists())
+                    with self.assertRaises(OSError):
+                        os.read(writer, 1)
+                    self.assertFalse(os.get_inheritable(writer))
+                    os.write(writer, b"started\n")
+                    before_exit = held.read_prefix()
+                    os.write(writer, b"success\n")
+                    self.assertEqual(held.read_stopped(), before_exit.data + b"success\n")
+
+                    rollover = path.with_name(path.name + ".0")
+                    rollover.write_bytes(b"other output")
+                    with self.assertRaisesRegex(ConsoleCaptureError, "rollover"):
+                        held.read_prefix()
+                    rollover.unlink()
+                    directory.chmod(0o750)
+                    with self.assertRaisesRegex(ConsoleCaptureError, "safely inspected"):
+                        _ = held.writer_fd
+                    directory.chmod(0o700)
+                    directory.rename(directory.with_name("original-state"))
+                    directory.mkdir(mode=0o700)
+                    with self.assertRaisesRegex(ConsoleCaptureError, "safely inspected"):
+                        held.read_stopped()
                 with self.assertRaises(OSError):
-                    os.read(writer, 1)
-                self.assertFalse(os.get_inheritable(writer))
-                os.write(writer, b"started\n")
-                before_exit = held.read_prefix()
-                os.write(writer, b"success\n")
-                self.assertEqual(held.read_stopped(), before_exit.data + b"success\n")
-            with self.assertRaises(OSError):
-                os.fstat(writer)
+                    os.fstat(writer)
