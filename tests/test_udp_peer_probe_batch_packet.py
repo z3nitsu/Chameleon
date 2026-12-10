@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Round-trip retained concurrent UDP evidence using synthetic provider facts."""
+
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from chameleon import udp_peer_probe_batch_packet as batch_packet
+from chameleon import udp_peer_probe_packet as packet
+from chameleon.config import decode_json_object
+from chameleon.evidence_manifest import EvidenceError, canonical_json
+from chameleon.guest_route_enrollment import compile_scoped_guest_routes
+from chameleon.network_environment import validate_network_environment
+from chameleon.network_peer_port import EthernetPeerRouter
+from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
+from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange
+from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from chameleon.qemu_native_launcher import NativeQemuExit
+from chameleon.qemu_udp_peer_batch import NativeUdpProbeBatchResult, NativeUdpProbePair
+from chameleon.qemu_udp_peer_qualification import NativeUdpProbeResult
+from chameleon.qemu_udp_probe_config import _configuration
+from chameleon.udp_peer_probe_capture import project_udp_peer_probe_trace
+from chameleon.udp_peer_probe_console import find_udp_peer_receiver_started
+from chameleon.udp_peer_probe_enrollment import (
+    CONTROL_PAYLOAD, CONTROL_PORT, DENIED_PAYLOAD, PROBE_PAYLOAD, RECEIVER_PORT, SENDER_PORT,
+    compile_udp_peer_probe, enrolled_udp_payload,
+)
+from chameleon.udp_peer_probe_evidence import verify_udp_peer_probe_evidence
+from test_qemu_udp_probe_config import _document
+from test_udp_peer_probe_evidence import packet as udp_frame, transcript
+
+
+RUN = "a" * 32
+BOOT = "00000000-0000-0000-0000-000000000100"
+
+
+def _json(data):
+    return canonical_json(data) + b"\n"
+
+
+def _probes(plan, instance):
+    return compile_udp_peer_probe(plan, sender="sender", receiver="receiver", sender_mac="02:00:00:00:00:01",
+                                  receiver_mac="02:00:00:00:00:02", instance_id=instance)
+
+
+def _pair(instance, first_id, *, physical_instance=None):
+    topology, document = _document()
+    plan = validate_network_environment(topology)
+    for index, probe in enumerate(_probes(plan, instance), first_id):
+        guest = document[probe.role]
+        guest["port"]["instance_id"] = instance
+        guest["port"]["attachment"]["segment_id"] = f"{physical_instance or instance}-{probe.role}"
+        guest["domain_uuid"] = f"00000000-0000-0000-0000-{index:012x}"
+        guest["image"]["udp_probe_sha256"] = probe.sha256
+        guest["image"]["archive_sha256"] = f"{index:064x}"
+        guest["boot_artifacts"]["initrd"]["sha256"] = guest["image"]["archive_sha256"]
+    config = _configuration(document, plan)
+    return NativeUdpProbePair(config.environment, config.sender, config.receiver)
+
+
+def _retained(pair, first_id, *, tagged=True):
+    environment = pair.environment
+    sender, receiver = pair.sender.guest.port, pair.receiver.guest.port
+    sender_probe, receiver_probe = _probes(environment.plan, environment.instance_id if tagged else None)
+    router = EthernetPeerRouter(environment, (sender, receiver))
+    created = []
+    for port, probe, base, source, destination in (
+        (sender, sender_probe, PROBE_PAYLOAD, SENDER_PORT, RECEIVER_PORT),
+        (receiver, receiver_probe, DENIED_PAYLOAD, RECEIVER_PORT, SENDER_PORT),
+        (receiver, receiver_probe, CONTROL_PAYLOAD, RECEIVER_PORT, CONTROL_PORT),
+    ):
+        frame = udp_frame(port, probe.local_address, probe.peer_address, source, destination, enrolled_udp_payload(base, probe))
+        route = router.route(port, frame)
+        delivery = None if route is None else EthernetDelivery(port, route.egress, route.decision, route.kind, route.frame)
+        created.append(EthernetExchange(port, frame, delivery))
+    capture = EthernetServiceResult(
+        environment.instance_id, "ports-closed", None,
+        (EthernetPortCapture(sender, tuple(created[:1]), True, (40,)),
+         EthernetPortCapture(receiver, tuple(created[1:]), True, (45, 50))),
+        False, 10, 100, environment.plan.sha256,
+    )
+    sender_routes, receiver_routes = (compile_scoped_guest_routes(environment.plan, probe.role, port.guest_mac.hex(":"))
+                                     for probe, port in ((sender_probe, sender), (receiver_probe, receiver)))
+    sender_console = transcript(sender_routes, sender_probe)
+    receiver_console = transcript(receiver_routes, receiver_probe)
+    prefix = receiver_console.partition(b"guest status\n")[0]
+    started = find_udp_peer_receiver_started(prefix, routes=receiver_routes, probe=receiver_probe)
+    trace = project_udp_peer_probe_trace(capture, environment=environment, sender=sender, receiver=receiver)
+    evidence = verify_udp_peer_probe_evidence(environment, sender=sender, receiver=receiver, sender_console=sender_console,
+                                              receiver_console=receiver_console, broker_trace=trace, tagged=tagged)
+    exits = tuple(
+        NativeQemuExit(
+            BatchOwner(RUN, BOOT, BatchMember(environment.instance_id, guest.guest.port.attachment.machine_id,
+                                             guest.guest.binding.domain_uuid), f"{index:032x}"),
+            BatchGeneration(2000 + index, 6000 + index, f"{index:064x}"),
+        )
+        for index, guest in enumerate((pair.sender, pair.receiver), first_id)
+    )
+    return NativeUdpProbeResult(RUN, exits, started, prefix, receiver_console, sender_console, capture, trace, evidence)
+
+
+class UdpPeerProbeBatchPacketTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.directory = self.root / RUN
+        self.directory.mkdir()
+        self.pairs = (_pair("alpha", 1), _pair("beta", 3))
+        retained = tuple(_retained(pair, index) for pair, index in zip(self.pairs, (1, 3), strict=True))
+        owners = tuple(pair.exits[role].owner.member for role in (1, 0) for pair in retained)
+        self.result = NativeUdpProbeBatchResult(RUN, retained, tuple(zip(owners, (16, 20, 28, 30), strict=True)), 22)
+
+    def prepare(self, *, pairs=None, result=None):
+        return batch_packet._prepare_batch(RUN, self.pairs if pairs is None else pairs, self.result if result is None else result)
+
+    def make_packet(self):
+        payloads, raw, report = self.prepare()
+        for name, value in payloads.items():
+            (self.directory / name).write_bytes(value)
+        (self.directory / "complete.json").write_bytes(raw)
+        return decode_json_object(raw), report
+
+    def rewrite(self, marker, name, raw):
+        (self.directory / name).write_bytes(raw)
+        marker["artifacts"][name] = {"size_bytes": len(raw), "sha256": sha256(raw).hexdigest()}
+
+    def install_marker(self, marker):
+        (self.directory / "complete.json").write_bytes(_json(marker))
+
+    def test_reopens_both_pairs_and_preserves_original_artifact_locators(self):
+        marker, report = self.make_packet()
+        self.assertEqual(marker["instances"], ["alpha", "beta"])
+        self.assertEqual(report, batch_packet.verify_udp_probe_batch_packet(self.directory))
+        self.assertEqual(report["scope"], batch_packet.BATCH_UDP_PROBE_SCOPE)
+        self.assertEqual((report["window_start_ns"], report["receiver_barrier_ns"], report["window_end_ns"]), (10, 22, 100))
+        self.assertEqual([row["machine_id"] for row in report["resume_ack_ns"]], ["receiver", "receiver", "sender", "sender"])
+        self.assertEqual(report["manifest_sha256"], sha256((self.directory / "complete.json").read_bytes()).hexdigest())
+        for retained, row in zip(self.result.pairs, report["pairs"], strict=True):
+            trace = (self.directory / row["artifacts"]["broker.jsonl"]).read_bytes()
+            self.assertEqual(trace, retained.broker_trace)
+            self.assertEqual(row["traffic_tag_sha256"], retained.evidence.traffic_tag_sha256)
+            self.assertEqual([trace[item["offset"]:item["offset"] + item["length"]] for item in row["exchanges"]],
+                             trace.splitlines(keepends=True))
+        with self.assertRaises(EvidenceError):
+            packet.verify_udp_probe_packet(self.directory)
+
+    def test_public_publisher_claims_one_output_and_passes_exact_prepared_bytes(self):
+        payloads, marker, report = self.prepare()
+        output = packet._UdpProbePacketOutput([], 1000, RUN, (0, 0))
+        with patch.object(output, "_recheck"), patch.object(output, "_publish_prepared") as publish:
+            self.assertEqual(batch_packet.publish_udp_probe_batch_packet(output, self.pairs, self.result), report)
+            publish.assert_called_once_with(payloads, marker)
+            with self.assertRaisesRegex(EvidenceError, "already attempted"):
+                batch_packet.publish_udp_probe_batch_packet(output, self.pairs, self.result)
+
+    def test_rehashed_packet_refuses_legacy_pair_without_tagged_binding(self):
+        marker, _ = self.make_packet()
+        pair = self.pairs[1]
+        legacy = _retained(pair, 3, tagged=False)
+        payloads, _, _ = packet._prepare_packet(RUN, pair.environment, pair.sender.guest.port, pair.receiver.guest.port, legacy)
+        for name, raw in payloads.items():
+            self.rewrite(marker, f"beta.{name}", raw)
+        self.install_marker(marker)
+        with self.assertRaisesRegex(EvidenceError, "exact tagged evidence"):
+            batch_packet.verify_udp_probe_batch_packet(self.directory)
+
+    def test_refuses_wrong_resume_order_or_out_of_window_and_accepts_clock_ties(self):
+        marker, _ = self.make_packet()
+        rows = marker["resume_ack_ns"]
+        for modified, message in (
+            (marker | {"resume_ack_ns": [rows[2], rows[1], rows[0], rows[3]]}, "receiver-first order"),
+            (marker | {"receiver_barrier_ns": 15}, "receiver barrier"),
+            (marker | {"resume_ack_ns": [*rows[:3], rows[-1] | {"monotonic_ns": 100}]}, "ordered broker window"),
+            (marker | {"resume_ack_ns": [*rows[:3], rows[-1] | {"monotonic_ns": 42}]}, "before all guests"),
+            (marker | {"receiver_barrier_ns": True}, "bounded monotonic"),
+        ):
+            with self.subTest(message=message):
+                self.install_marker(modified)
+                with self.assertRaisesRegex(EvidenceError, message):
+                    batch_packet.verify_udp_probe_batch_packet(self.directory)
+        tied = [row | {"monotonic_ns": 22} for row in rows]
+        self.install_marker(marker | {"resume_ack_ns": tied})
+        self.assertEqual(batch_packet.verify_udp_probe_batch_packet(self.directory)["receiver_barrier_ns"], 22)
+
+    def test_rehashed_pair_must_share_boot_window_and_distinct_processes(self):
+        for key, change in (
+            ("beta.broker-observations.json", lambda row: row.update(window_end_ns=101)),
+            ("beta.exits.json", lambda row: row["exits"][0]["generation"].update(pid=2001)),
+            ("beta.exits.json", lambda row: [exit["owner"].update(boot_id="00000000-0000-0000-0000-000000000101")
+                                             for exit in row["exits"]]),
+        ):
+            with self.subTest(key=key):
+                marker, _ = self.make_packet()
+                changed = decode_json_object((self.directory / key).read_bytes())
+                change(changed)
+                self.rewrite(marker, key, _json(changed))
+                self.install_marker(marker)
+                with self.assertRaisesRegex(EvidenceError, "one boot and broker window"):
+                    batch_packet.verify_udp_probe_batch_packet(self.directory)
+
+    def test_rejects_cross_pair_segment_alias_and_configured_domain_mismatch(self):
+        second = _pair("beta", 3, physical_instance="alpha")
+        changed_result = replace(self.result, pairs=(self.result.pairs[0], _retained(second, 3)))
+        with self.assertRaisesRegex(EvidenceError, "independent enrolled adapter segments"):
+            self.prepare(pairs=(self.pairs[0], second), result=changed_result)
+        other_domain = _pair("beta", 9)
+        with self.assertRaisesRegex(EvidenceError, "enrolled tag or domain"):
+            self.prepare(pairs=(self.pairs[0], other_domain))
+
+    def test_rejects_incomplete_marker_bad_digest_and_unexpected_files(self):
+        self.make_packet()
+        (self.directory / "beta.sender.raw").write_bytes(b"wrong bytes")
+        with self.assertRaisesRegex(EvidenceError, "integrity verification"):
+            batch_packet.verify_udp_probe_batch_packet(self.directory)
+        self.make_packet()
+        (self.directory / "unexpected").write_bytes(b"ignored by no reader")
+        with self.assertRaisesRegex(EvidenceError, "unexpected entries"):
+            batch_packet.verify_udp_probe_batch_packet(self.directory)
+        (self.directory / "unexpected").unlink()
+        (self.directory / "complete.json").unlink()
+        with self.assertRaises(EvidenceError):
+            batch_packet.verify_udp_probe_batch_packet(self.directory)

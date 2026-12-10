@@ -1,0 +1,443 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise tagged native probe batching through a scripted launch boundary."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
+import os
+from pathlib import Path, PurePosixPath
+import socket
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic, monotonic_ns
+import unittest
+from unittest.mock import Mock, patch
+
+from chameleon import qemu_udp_peer_batch as probes
+from chameleon.config import read_json_object
+from chameleon.console_capture import ActiveConsolePrefix, LogIdentity
+from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
+from chameleon.guest_route_enrollment import compile_scoped_guest_routes
+from chameleon.host_link_identity import PinnedNetworkNamespace
+from chameleon.network_attribution import NetworkAttachment, NetworkEnvironmentBindings
+from chameleon.network_dns_port import DnsEthernetSession
+from chameleon.network_environment import validate_network_environment
+from chameleon.network_ethernet import EthernetPort
+from chameleon.network_peer_port import EthernetPeerRouter
+from chameleon.network_policy import NetworkPolicy
+from chameleon.probe_profile import UDP_PEER_PROBE_KERNEL_COMMAND_LINE
+from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
+from chameleon.qemu_ethernet_batch import serve_paused_qemu_ethernet_batch
+from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange, _QemuEthernetEnvironment
+from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from chameleon.qemu_native_launcher import NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy
+from chameleon.qemu_native_state import NativeQemuStateEnrollment
+from chameleon.qemu_stream_launch import NativeQemuBinding
+from chameleon.qemu_stream_network import QemuFrameStream
+from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun, NativeUdpProbeGuest
+from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
+from chameleon.scoped_route_probe_receipt import ScopedRouteProbeReceipt
+from chameleon.udp_peer_probe_batch_packet import publish_udp_probe_batch_packet, verify_udp_probe_batch_packet
+from chameleon.udp_peer_probe_console import UdpPeerProbeConsoleError
+from chameleon.udp_peer_probe_enrollment import (
+    CONTROL_PAYLOAD, CONTROL_PORT, DENIED_PAYLOAD, PROBE_PAYLOAD, RECEIVER_PORT, SENDER_PORT,
+    compile_udp_peer_probe, enrolled_udp_payload,
+)
+from chameleon.udp_peer_probe_evidence import UdpPeerProbeEvidenceError
+from chameleon.udp_peer_probe_packet import open_udp_probe_packet_output
+from test_boot_artifacts import UID, policy as boot_policy
+from test_network_dns_port import frame_with_length, recv_exact
+from test_qemu_batch_journal import DEPLOYMENT, RUN
+from test_qemu_dns_environment import EXECUTABLE, NAMESPACE, candidate, receipt
+from test_udp_peer_probe_evidence import packet, transcript
+
+
+_MACS = ("02:00:00:00:00:01", "02:00:00:00:00:02")
+
+
+class NativeUdpPeerBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.namespace = PinnedNetworkNamespace(24, 25, NAMESPACE)
+        self.cancellation = Event()
+        self.budget = Budget(RUN, monotonic() + 8, self.cancellation)
+        self.policy = NativeQemuLaunchPolicy(EXECUTABLE.sha256, UID, "chameleon-qemu", 128 * 1024, 4, 2048)
+        self.events = []
+        self.resumed = []
+        self.ready_counts = {}
+        self.ready = {}
+        self.transcripts = {}
+        self.frames = {}
+        self.handles = {}
+        self.member_by_port = {}
+        example = Path(__file__).resolve().parents[1] / "examples/networks/udp-peer.json"
+        self.plan = validate_network_environment(read_json_object(example))
+        self.pairs = tuple(self.enroll_pair(instance, index) for index, instance in enumerate(("tagged-left", "tagged-right")))
+        members = tuple(self.member_by_port.values())
+        self.state = NativeQemuStateEnrollment(PurePosixPath("/var/lib/chameleon/batch-state"), UID, 7, 20, 21, DEPLOYMENT, members)
+        self.exits = tuple(
+            NativeQemuExit(BatchOwner(RUN, NAMESPACE.boot_id, member, f"{index:032x}"),
+                           BatchGeneration(600 + index, 44, f"{index:064x}"))
+            for index, member in enumerate(members, 1)
+        )
+        self.active = None
+        self.batch = Mock()
+        self.batch.active_run_id.side_effect = lambda: self.active
+        self.batch.serve.side_effect = self.serve
+        self.batch.require_clean_exits.side_effect = self.observe_exits
+        self.batch.stop.side_effect = self.stop
+        self.launch = self.enterContext(patch.object(probes, "open_native_qemu_ethernet_batch", side_effect=self.launch_batch))
+        self.console = self.enterContext(patch.object(probes, "open_native_udp_probe_console", side_effect=self.open_console))
+        self.enterContext(patch.object(probes, "sleep"))
+
+    def compile_probes(self, instance=None):
+        return compile_udp_peer_probe(self.plan, sender="sender", receiver="receiver",
+                                      sender_mac=_MACS[0], receiver_mac=_MACS[1], instance_id=instance)
+
+    def enroll_pair(self, instance, index):
+        enrollment = self.compile_probes(instance)
+        attachments = tuple(NetworkAttachment(probe.role, f"{probe.role}-segment", "eth", f"{instance}-{probe.role}",
+                                              f"{instance}-{probe.role}", "generation") for probe in enrollment)
+        environment = NetworkEnvironmentBindings(instance, self.plan, attachments)
+        guests = []
+        for slot, (attachment, probe, mac) in enumerate(zip(attachments, enrollment, _MACS, strict=True), 1):
+            number = 2 * index + slot
+            port = EthernetPort(instance, attachment, bytes.fromhex(mac.replace(":", "")), bytes((2, 250, 0, 0, 0, slot)))
+            guest, raw = self.enroll_guest(number, environment, port, probe)
+            guests.append(guest)
+            self.transcripts[port] = raw
+            handle = Mock(writer_fd=30 + number)
+            handle.read_stopped.side_effect = lambda port=port: self.read_stopped(port)
+            self.handles[guest.console] = handle
+            if probe.role == "receiver":
+                self.ready[port] = raw.partition(b"guest status\n")[0]
+                handle.read_prefix.side_effect = lambda previous, port=port: self.read_ready(port, previous)
+        sender, receiver = (item.guest.port for item in guests)
+        flows = ((sender, enrollment[0], SENDER_PORT, RECEIVER_PORT, PROBE_PAYLOAD),
+                 (receiver, enrollment[1], RECEIVER_PORT, SENDER_PORT, DENIED_PAYLOAD),
+                 (receiver, enrollment[1], RECEIVER_PORT, CONTROL_PORT, CONTROL_PAYLOAD))
+        self.frames[instance] = tuple(
+            packet(port, probe.local_address, probe.peer_address, source, destination, enrolled_udp_payload(payload, probe))
+            for port, probe, source, destination, payload in flows
+        )
+        return probes.NativeUdpProbePair(environment, *guests)
+
+    def enroll_guest(self, number, environment, port, probe):
+        directory = f"/var/lib/chameleon/udp-batch-{number}"
+        boot = boot_policy(directory)
+        digest = f"{number:064x}"
+        boot = replace(boot, initrd=replace(boot.initrd, sha256=digest))
+        binding = NativeQemuBinding(f"b13f0a5e-7e21-4a3e-9655-{number:012x}")
+        guest = NativeQemuGuest(binding, port, boot, UDP_PEER_PROBE_KERNEL_COMMAND_LINE, 1, 512, 5)
+        routes = compile_scoped_guest_routes(environment.plan, port.attachment.machine_id, port.guest_mac.hex(":"))
+        image = ScopedRouteProbeReceipt(
+            guest.kernel_cmdline, routes.machine_id, routes.environment_sha256, routes.sha256,
+            "4" * 64, "5" * 64, "6" * 64, digest, 8192 + number, probe.sha256,
+        )
+        console = NativeUdpProbeConsole(PurePosixPath(f"{directory}/serial"), LogIdentity(7, 40 + number), LogIdentity(7, 50 + number))
+        self.member_by_port[port] = BatchMember(environment.instance_id, routes.machine_id, binding.domain_uuid)
+        return NativeUdpProbeGuest(guest, image, console), transcript(routes, probe)
+
+    @contextmanager
+    def launch_batch(self, state, environments, *, guests, policy, namespace, open_console, operator_authorized):
+        self.assertEqual((state, policy, namespace, operator_authorized), (self.state, self.policy, self.namespace, True))
+        self.assertEqual(environments, tuple(pair.environment for pair in self.pairs))
+        self.assertEqual(guests, tuple(replace(guest.guest, initrd_bytes=guest.image.archive_bytes)
+                                      for pair in self.pairs for guest in (pair.sender, pair.receiver)))
+        self.launch_console = open_console
+        self.events.append("lease acquired")
+        try:
+            yield self.batch
+        finally:
+            self.events.append("lease released")
+
+    def open_console(self, console, *, owner_uid, max_bytes):
+        self.assertEqual((owner_uid, max_bytes), (UID, self.policy.serial_limit_bytes))
+        return nullcontext(self.handles[console])
+
+    def read_ready(self, port, previous):
+        self.assertEqual(set(self.resumed), set(self.ready), "Readiness must follow both receiver resumes and precede all senders")
+        raw = self.ready[port]
+        self.ready_counts[port] = self.ready_counts.get(port, 0) + 1
+        self.events.append(("read readiness", port))
+        if previous is None:
+            raw = raw[:raw.index(b"CHAMELEON_")]
+        else:
+            self.assertTrue(raw.startswith(previous.data))
+        console = next(pair.receiver.console for pair in self.pairs if pair.receiver.guest.port == port)
+        return ActiveConsolePrefix(console.identity, len(raw), raw)
+
+    def read_stopped(self, port):
+        self.assertIn("exits proved", self.events)
+        self.events.append(("read stopped", port))
+        return self.transcripts[port]
+
+    def serve(self, namespace, *, budget, max_ports, max_frames_per_port, operator_authorized, startup):
+        self.assertEqual((namespace, budget, max_ports, max_frames_per_port, operator_authorized),
+                         (self.namespace, self.budget, 4, 128, True))
+        self.active = RUN
+        by_member = {self.member_by_port[guest.guest.port]: guest for pair in self.pairs for guest in (pair.sender, pair.receiver)}
+        for exit_receipt in self.exits:
+            guest = by_member[exit_receipt.owner.member]
+            with self.launch_console(exit_receipt.owner, budget) as fd:
+                self.assertEqual(fd, self.handles[guest.console].writer_fd)
+        self.assertEqual(set(startup.order[:2]), set(self.ready))
+        self.assertEqual(set(startup.order[2:]), set(self.member_by_port) - set(self.ready))
+        self.window_start = monotonic_ns()
+        for port in startup.order:
+            if port not in self.ready:
+                for receiver in self.ready:
+                    self.assertGreaterEqual(self.ready_counts.get(receiver, 0), 2,
+                                            "Every full readiness prefix must precede the first sender")
+            self.resumed.append(port)
+            self.events.append(("resume", port))
+            startup.after_resume(port, budget)
+        self.events.append("broker released")
+        stamp = monotonic_ns()
+        # Deliberately reverse the broker inventory to exercise source matching by instance.
+        return tuple(self.capture(pair, stamp) for pair in reversed(self.pairs))
+
+    def capture(self, pair, stamp):
+        environment = pair.environment
+        sender, receiver = pair.sender.guest.port, pair.receiver.guest.port
+        router = EthernetPeerRouter(environment, (sender, receiver))
+        exchanges = []
+        for port, frame in zip((sender, receiver, receiver), self.frames[environment.instance_id], strict=True):
+            routed = router.route(port, frame)
+            delivery = None if routed is None else EthernetDelivery(port, routed.egress, routed.decision, routed.kind, routed.frame)
+            exchanges.append(EthernetExchange(port, frame, delivery))
+        captures = (EthernetPortCapture(sender, tuple(exchanges[:1]), True, (stamp,)),
+                    EthernetPortCapture(receiver, tuple(exchanges[1:]), True, (stamp, stamp)))
+        return EthernetServiceResult(environment.instance_id, "ports-closed", None, captures, False,
+                                     self.window_start, stamp + 1, environment.plan.sha256)
+
+    def observe_exits(self, *, budget):
+        self.assertIs(budget, self.budget)
+        self.events.append("exits proved")
+        return self.exits[::-1]
+
+    def stop(self, *, budget):
+        self.assertEqual(budget.run_id, RUN)
+        self.assertIsNone(budget.cancellation)
+        self.assertGreater(budget.deadline, monotonic())
+        self.events.append("retired")
+        self.active = None
+
+    def run_probe(self, **changes):
+        options = dict(policy=self.policy, namespace=self.namespace, budget=self.budget,
+                       cleanup_seconds=5, operator_authorized=True) | changes
+        return probes.run_native_udp_peer_probe_batch(self.state, options.pop("pairs", self.pairs), **options)
+
+    def open_private_streams(self, streams):
+        runtimes, peers = [], {}
+        service_batch = object()
+        for index, pair in enumerate(self.pairs):
+            policy = NetworkPolicy((pair.environment,))
+            admitted = []
+            for slot, role in enumerate((pair.sender, pair.receiver), 1):
+                port = role.guest.port
+                broker, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                streams.enter_context(broker)
+                peers[port] = streams.enter_context(peer)
+                peer.settimeout(2)
+                stream = streams.enter_context(QemuFrameStream(broker, duplex=True))
+                identity = 10 * index + slot
+                observed = receipt(candidate(pair.environment, port.attachment.machine_id, identity), identity)
+                admitted.append((DnsEthernetSession(policy, port, stream), observed))
+            runtimes.append(_QemuEthernetEnvironment(
+                pair.environment, tuple(admitted), service_batch=service_batch, service_batch_size=len(self.pairs),
+            ))
+        return tuple(runtimes), peers
+
+    def exchange_private_frames(self, peers):
+        for pair in self.pairs:
+            frame, _, _ = self.frames[pair.environment.instance_id]
+            peers[pair.sender.guest.port].sendall(frame_with_length(frame))
+        for pair in self.pairs:
+            sender, receiver = pair.sender.guest.port, pair.receiver.guest.port
+            frame, deny, control = self.frames[pair.environment.instance_id]
+            router = EthernetPeerRouter(pair.environment, (sender, receiver))
+            forward = frame_with_length(router.route(sender, frame).frame)
+            self.assertEqual(recv_exact(peers[receiver], len(forward)), forward)
+            peers[receiver].sendall(frame_with_length(deny) + frame_with_length(control))
+            response = frame_with_length(router.route(receiver, control).frame)
+            self.assertEqual(recv_exact(peers[sender], len(response)), response)
+        for peer in peers.values():
+            peer.shutdown(socket.SHUT_WR)
+
+    @unittest.skipUnless(sys.platform == "linux" and hasattr(socket, "AF_UNIX"), "Requires Linux private Unix stream sockets")
+    def test_managed_receiver_barrier_drives_one_real_broker_for_overlapping_tagged_pairs(self):
+        def serve(namespace, *, budget, max_ports, max_frames_per_port, operator_authorized, startup):
+            self.assertEqual((namespace, operator_authorized), (self.namespace, True))
+            self.active = RUN
+            with ExitStack() as streams:
+                runtimes, peers = self.open_private_streams(streams)
+
+                def resume(port, _attachment, _budget):
+                    if port not in self.ready:
+                        self.assertTrue(all(self.ready_counts.get(receiver, 0) >= 2 for receiver in self.ready))
+                    self.resumed.append(port)
+                    return True
+
+                control = Mock()
+                control.verify_paused.return_value = True
+                control.resume_journaled.side_effect = resume
+                with ThreadPoolExecutor(max_workers=1) as fixture:
+                    workload = fixture.submit(self.exchange_private_frames, peers)
+                    try:
+                        captured = serve_paused_qemu_ethernet_batch(
+                            runtimes, control=control, budget=budget, max_ports=max_ports,
+                            max_frames_per_port=max_frames_per_port, startup=startup,
+                        )
+                        workload.result(timeout=3)
+                    finally:
+                        for peer in peers.values():
+                            peer.close()
+                return captured
+
+        self.batch.serve.side_effect = serve
+        result = self.run_probe()
+        self.assertEqual(len(result.pairs), 2)
+        self.assertEqual(tuple(item.evidence.traffic_tag_sha256 for item in result.pairs),
+                         tuple(pair.traffic_tag_sha256 for pair in self.pairs))
+        self.assertIsNone(self.active)
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            with open_udp_probe_packet_output(root, owner_uid=os.geteuid(), run_id=RUN) as output:
+                report = publish_udp_probe_batch_packet(output, self.pairs, result)
+            self.assertEqual(verify_udp_probe_batch_packet(root / RUN), report)
+
+    def test_one_lease_and_broker_retain_each_exact_tagged_pair_after_shared_receiver_barrier(self):
+        def reserve_output():
+            self.assertEqual(self.events, ["lease acquired"])
+            self.console.assert_not_called()
+            self.batch.serve.assert_not_called()
+            self.events.append("output reserved")
+
+        result = self.run_probe(reserve_output=reserve_output)
+        self.assertEqual(result.run_id, RUN)
+        self.assertEqual(self.events[-2:], ["retired", "lease released"])
+        self.launch.assert_called_once()
+        self.batch.serve.assert_called_once()
+        self.batch.require_clean_exits.assert_called_once()
+        self.batch.stop.assert_called_once()
+        self.assertIsNone(self.active)
+        self.assertEqual(tuple(member for member, _ in result.resume_ack_ns), tuple(self.member_by_port[port] for port in self.resumed))
+        ack_times = tuple(value for _, value in result.resume_ack_ns)
+        self.assertEqual(ack_times, tuple(sorted(ack_times)))
+        self.assertLessEqual(ack_times[1], result.receiver_barrier_ns)
+        self.assertLessEqual(result.receiver_barrier_ns, ack_times[2])
+        tags = set()
+        for pair, observed in zip(self.pairs, result.pairs, strict=True):
+            instance = pair.environment.instance_id
+            self.assertEqual((observed.run_id, observed.evidence.instance_id), (RUN, instance))
+            self.assertEqual({receipt.owner.member for receipt in observed.exits},
+                             {self.member_by_port[guest.guest.port] for guest in (pair.sender, pair.receiver)})
+            self.assertEqual(observed.receiver_startup_prefix, self.ready[pair.receiver.guest.port])
+            self.assertEqual(observed.receiver_started.probe_sha256, pair.receiver.image.udp_probe_sha256)
+            self.assertEqual(observed.evidence.traffic_tag_sha256, self.compile_probes(instance)[0].traffic_tag_sha256)
+            tags.add(observed.evidence.traffic_tag_sha256)
+            self.assertEqual(tuple(exchange.outcome for exchange in observed.evidence.exchanges),
+                             ("probe-forwarded", "reply-denied", "control-forwarded"))
+        self.assertEqual(len(tags), 2)
+
+    def test_cancelled_receiver_barrier_never_resumes_senders_and_still_retires(self):
+        receiver = self.pairs[0].receiver
+
+        def cancel(previous):
+            self.cancellation.set()
+            return self.read_ready(receiver.guest.port, previous)
+
+        self.handles[receiver.console].read_prefix.side_effect = cancel
+        with self.assertRaises(RunCancelled):
+            self.run_probe()
+        self.assertEqual(set(self.resumed), set(self.ready))
+        self.assertNotIn("broker released", self.events)
+        self.batch.require_clean_exits.assert_not_called()
+        self.assertEqual(self.events[-2:], ["retired", "lease released"])
+
+    def test_foreign_tagged_prefix_and_wire_payload_both_withhold_batch_evidence(self):
+        left, right = self.pairs
+        port = left.receiver.guest.port
+        original = self.ready[port]
+        self.ready[port] = self.ready[right.receiver.guest.port]
+        with self.assertRaisesRegex(UdpPeerProbeConsoleError, "expected phase or enrollment"):
+            self.run_probe()
+        self.assertEqual(set(self.resumed), set(self.ready))
+        self.assertNotIn("broker released", self.events)
+        self.assertEqual(self.events[-2:], ["retired", "lease released"])
+
+        self.events.clear()
+        self.resumed.clear()
+        self.ready_counts.clear()
+        self.ready[port] = original
+        left_id, right_id = left.environment.instance_id, right.environment.instance_id
+        self.frames[left_id] = (self.frames[right_id][0], *self.frames[left_id][1:])
+        with self.assertRaisesRegex(UdpPeerProbeEvidenceError, "UDP fixture datagram"):
+            self.run_probe()
+        self.assertIn("exits proved", self.events)
+        self.assertEqual(self.events[-2:], ["retired", "lease released"])
+
+    def test_capture_claiming_traffic_before_the_shared_broker_window_is_rejected(self):
+        def early_capture(*args, **kwargs):
+            first, second = self.serve(*args, **kwargs)
+            sender, receiver = first.captures
+            too_early = replace(sender, completed_ns=(first.window_start_ns - 1,))
+            return replace(first, captures=(too_early, receiver)), second
+
+        self.batch.serve.side_effect = early_capture
+        with self.assertRaisesRegex(ContainmentRejected, "traffic barriers"):
+            self.run_probe()
+        self.batch.require_clean_exits.assert_not_called()
+        self.assertEqual(self.events[-2:], ["retired", "lease released"])
+
+    def test_resume_and_capture_success_cannot_return_evidence_after_cleanup_failure(self):
+        self.batch.stop.side_effect = RecoveryRequired("scripted retirement unresolved")
+        with self.assertRaisesRegex(RecoveryRequired, "retirement unresolved"):
+            self.run_probe()
+        self.batch.require_clean_exits.assert_called_once()
+        self.assertEqual(self.active, RUN)
+        self.assertEqual(self.events[-1], "lease released")
+
+    def test_active_journal_preempts_output_console_and_serve(self):
+        self.active = "9" * 32
+        reserve_output = Mock()
+        with self.assertRaises(NativeUdpProbeActiveRun) as caught:
+            self.run_probe(reserve_output=reserve_output)
+        self.assertEqual(caught.exception.run_id, self.active)
+        reserve_output.assert_not_called()
+        self.console.assert_not_called()
+        self.batch.serve.assert_not_called()
+        self.batch.stop.assert_not_called()
+        self.assertEqual(self.events, ["lease acquired", "lease released"])
+
+    def test_failed_output_reservation_never_opens_consoles_or_starts_the_batch(self):
+        reserve_output = Mock(side_effect=PermissionError("scripted unsafe output"))
+        with self.assertRaisesRegex(PermissionError, "unsafe output"):
+            self.run_probe(reserve_output=reserve_output)
+        reserve_output.assert_called_once()
+        self.console.assert_not_called()
+        self.batch.serve.assert_not_called()
+        self.batch.stop.assert_not_called()
+        self.assertIsNone(self.active)
+        self.assertEqual(self.events, ["lease acquired", "lease released"])
+
+    def test_legacy_enrollment_and_duplicate_pair_refuse_before_opening_the_deployment(self):
+        left, right = self.pairs
+        legacy = self.compile_probes()
+        sender, receiver = tuple(replace(guest, image=replace(guest.image, udp_probe_sha256=probe.sha256))
+                                 for guest, probe in zip((left.sender, left.receiver), legacy, strict=True))
+        with self.assertRaises((ContainmentRejected, ValueError)):
+            probes.NativeUdpProbePair(left.environment, sender, receiver)
+        with self.assertRaises((ContainmentRejected, ValueError)):
+            self.run_probe(pairs=(left, left))
+        alias = replace(right.sender.console, identity=left.sender.console.identity)
+        conflicting = replace(right, sender=replace(right.sender, console=alias))
+        with self.assertRaisesRegex(ContainmentRejected, "distinct console"):
+            self.run_probe(pairs=(left, conflicting))
+        self.launch.assert_not_called()
+        self.console.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check, qualify and recover one protected concurrent UDP deployment."""
+
+from contextlib import ExitStack
+from pathlib import Path
+from time import monotonic
+from uuid import uuid4
+
+from .config import ConfigurationError
+from .controller import Budget, RecoveryRequired
+from .evidence_manifest import experiment_id
+from .host_link_identity import pin_network_namespace
+from .qemu_native_launcher import open_native_qemu_ethernet_batch
+from .qemu_udp_peer_batch import check_native_udp_peer_probe_batch, run_native_udp_peer_probe_batch
+from .qemu_udp_peer_qualification import NativeUdpProbeActiveRun
+from .qemu_udp_probe_batch_config import load_native_udp_probe_batch_config
+from .qemu_udp_probe_cli import _OPERATION_ERRORS, _refuse_recovery_console, _require_operation
+from .smoke_cli import _cancellation_signals
+from .udp_peer_probe_batch_packet import publish_udp_probe_batch_packet
+from .udp_peer_probe_packet import open_udp_probe_packet_output
+
+
+_PROBE_SCOPE = "managed-udp-peer-probe-batch"
+_CHECK_SCOPE = "managed-udp-peer-probe-batch-readiness"
+_RECOVERY_SCOPE = "managed-udp-peer-probe-batch-recovery"
+
+
+def check_udp_probe_batch_command(
+    *, lab: Path, operator_authorized: bool, timeout: int,
+) -> tuple[int, dict[str, object]]:
+    """Check the original native inputs without reserving another run."""
+    _require_operation(operator_authorized, timeout)
+    config = load_native_udp_probe_batch_config(lab)
+    observation: dict[str, object] = {
+        "scope": _CHECK_SCOPE, "live_containment_verified": False,
+        "instances": [
+            {"instance_id": pair.environment.instance_id, "environment_sha256": pair.environment.plan.sha256}
+            for pair in config.pairs
+        ],
+    }
+    try:
+        with _cancellation_signals() as cancellation, pin_network_namespace(expected=config.namespace) as namespace:
+            check_native_udp_peer_probe_batch(
+                config.state, config.pairs, policy=config.policy, namespace=namespace,
+                budget=Budget(uuid4().hex, monotonic() + timeout, cancellation), operator_authorized=True,
+            )
+    except NativeUdpProbeActiveRun as exc:
+        return 1, {**observation, "ok": False, "run_id": exc.run_id, "error": str(exc)}
+    except _OPERATION_ERRORS as exc:
+        return 1, {**observation, "ok": False, "error": str(exc)}
+    return 0, {**observation, "ok": True}
+
+
+def qualify_udp_probe_batch_command(
+    *, lab: Path, output: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
+) -> tuple[int, dict[str, object]]:
+    """Run the complete enrolled batch and publish a single packet after retirement."""
+    _require_operation(operator_authorized, timeout, cleanup_timeout)
+    config = load_native_udp_probe_batch_config(lab)
+    run_id = uuid4().hex
+    try:
+        with _cancellation_signals() as cancellation, ExitStack() as evidence:
+            packet = None
+
+            def reserve_output() -> None:
+                nonlocal packet
+                packet = evidence.enter_context(open_udp_probe_packet_output(
+                    output.absolute(), owner_uid=config.policy.uid, run_id=run_id,
+                ))
+
+            with pin_network_namespace(expected=config.namespace) as namespace:
+                result = run_native_udp_peer_probe_batch(
+                    config.state, config.pairs, policy=config.policy, namespace=namespace,
+                    budget=Budget(run_id, monotonic() + timeout, cancellation), cleanup_seconds=cleanup_timeout,
+                    operator_authorized=True, reserve_output=reserve_output,
+                )
+            if packet is None:
+                raise RecoveryRequired("The native UDP batch result lacks its reserved output packet")
+            report = publish_udp_probe_batch_packet(packet, config.pairs, result)
+    except NativeUdpProbeActiveRun as exc:
+        return 1, {"ok": False, "run_id": exc.run_id, "scope": _PROBE_SCOPE, "error": str(exc)}
+    except _OPERATION_ERRORS as exc:
+        return 1, {"ok": False, "run_id": run_id, "scope": _PROBE_SCOPE, "error": str(exc)}
+    return 0, {"ok": True, **report}
+
+
+def recover_udp_probe_batch_command(
+    *, lab: Path, run_id: str, operator_authorized: bool, cleanup_timeout: int,
+) -> tuple[int, dict[str, object]]:
+    """Retire the requested original run through the existing recovery lease."""
+    _require_operation(operator_authorized, cleanup_timeout)
+    try:
+        run_id = experiment_id(run_id)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    config = load_native_udp_probe_batch_config(lab)
+    environments = tuple(pair.environment for pair in config.pairs)
+    guests = tuple(role.guest for pair in config.pairs for role in (pair.sender, pair.receiver))
+    try:
+        with _cancellation_signals(), pin_network_namespace(expected=config.namespace) as namespace:
+            with open_native_qemu_ethernet_batch(
+                config.state, environments, guests=guests, policy=config.policy, namespace=namespace,
+                open_console=_refuse_recovery_console, operator_authorized=True, recover=True,
+            ) as batch:
+                active = batch.active_run_id()
+                if active is not None and active != run_id:
+                    raise RecoveryRequired("Native UDP batch recovery requires the original active run ID")
+                batch.stop(budget=Budget(run_id, monotonic() + cleanup_timeout))
+    except _OPERATION_ERRORS as exc:
+        return 1, {"ok": False, "run_id": run_id, "scope": _RECOVERY_SCOPE, "error": str(exc)}
+    return 0, {"ok": True, "run_id": run_id, "scope": _RECOVERY_SCOPE, "retired": True}

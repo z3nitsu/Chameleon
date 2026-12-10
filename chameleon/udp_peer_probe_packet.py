@@ -337,12 +337,25 @@ class _UdpProbePacketOutput:
         result: NativeUdpProbeResult,
     ) -> dict[str, object]:
         """Write the original packet once and install a canonical completion marker."""
+        run_id = self._claim_publication()
+        payloads, manifest, report = _prepare_packet(run_id, environment, sender, receiver, result)
+        self._publish_prepared(payloads, manifest)
+        return report
+
+    def _claim_publication(self) -> str:
         self._recheck()
         if self._attempted:
             raise EvidenceError("The native UDP packet has already attempted publication")
         self._attempted = True
-        payloads, manifest, report = _prepare_packet(self._run_id, environment, sender, receiver, result)
+        return self._run_id
+
+    def _publish_prepared(self, payloads: dict[str, bytes], manifest: bytes) -> None:
         self._recheck()
+        if not self._attempted or any(
+            name in (_COMPLETE, _PENDING) or re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)+", name) is None
+            for name in payloads
+        ):
+            raise EvidenceError("The UDP packet requires prepared direct artifact names")
         directory = self._chain[-1].fd
         file_flags = self._flags[1]
         self._require_names(set())
@@ -364,7 +377,6 @@ class _UdpProbePacketOutput:
         ):
             raise EvidenceError("The UDP packet completion marker changed during publication")
         self._require_names({*written, _COMPLETE})
-        return report
 
 
 @contextmanager

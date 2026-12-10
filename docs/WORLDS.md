@@ -131,6 +131,27 @@ chameleon network recover-udp-probe examples/networks/udp-peer.json "$RUN_ID" \
   --lab "$LAB_CONFIG" --operator-authorized
 ```
 
+### Qualify concurrent native UDP environments
+
+Initialize one native state directory for the full roster. Repeat `--member` for both roles of every environment. Use the same instance ID when building that pair's two tagged images. Distinct environments may use the same topology and guest addresses, MACs, and UDP ports. Give each its own adapter segment and port identities, guest UUIDs, and fresh consoles.
+
+The protected batch enrollment has exactly `version`, `state`, `policy`, `namespace`, and `pairs` at the top level. Use version 1 and the state record for the whole roster. Supply one launch policy with CPU and memory limits for the complete batch and the controller's enrolled namespace. Each of the 2–32 `pairs` entries contains `topology`, `topology_sha256`, `sender`, and `receiver`. The topology is its canonical absolute file path. The role records use the same verified boot image, console, and port fields as the single-pair enrollment.
+
+```sh
+chameleon network check-udp-probe-batch --lab "$BATCH_LAB" --operator-authorized
+chameleon network qualify-udp-probe-batch --lab "$BATCH_LAB" \
+  --output "$BATCH_EVIDENCE_ROOT" --operator-authorized
+chameleon network verify-udp-probe-batch-packet "$BATCH_EVIDENCE_ROOT/$RUN_ID"
+```
+
+The runner admits the full roster in one deployment lease. It resumes all receivers, waits for each receiver's exact socket-readiness record, and then resumes the senders. The broker starts traffic handling after the last resume acknowledgment. The retained packet includes the shared broker window, ordered resume acknowledgments, receiver barrier time, and the original per-instance evidence. Offline verification replays each pair and checks the recorded cross-pair roster, timing, and attribution.
+
+Recover a pending batch under the same enrollment and original run ID.
+
+```sh
+chameleon network recover-udp-probe-batch "$RUN_ID" --lab "$BATCH_LAB" --operator-authorized
+```
+
 ### Verify retained UDP probe captures
 
 Save the original topology and the adapter's exact sender and receiver port enrollment independently of the captures. The `udp_peer_probe_capture_enrollment` helper exports the version 1 JSON object from verified adapter bindings. Keep it with the lifecycle record and retain both stopped consoles and the canonical broker trace as separate files. Use private local files that will remain stable during verification. [Enrollment export](../chameleon/udp_peer_probe_files.py)

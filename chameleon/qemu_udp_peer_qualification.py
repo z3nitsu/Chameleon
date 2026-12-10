@@ -32,7 +32,7 @@ class NativeUdpProbeActiveRun(RecoveryRequired):
 
     def __init__(self, run_id: str) -> None:
         self.run_id = run_id
-        super().__init__("Retire the existing native batch before qualifying the UDP pair")
+        super().__init__("Retire the existing native batch before starting another UDP qualification")
 
 
 @dataclass(frozen=True, slots=True)

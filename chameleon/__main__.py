@@ -66,6 +66,26 @@ def main(argv: list[str] | None = None) -> int:
     recover_udp_probe.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
     verify_udp_packet = network_actions.add_parser("verify-udp-probe-packet", help="Verify a completed managed UDP probe packet")
     verify_udp_packet.add_argument("packet", type=Path, help="Completed probe packet directory")
+    for action, description in (
+        ("check", "Check native UDP batch readiness without starting guests"),
+        ("qualify", "Run the enrolled native UDP batch and retain its packet"),
+        ("recover", "Retire the original native UDP batch"),
+    ):
+        operation = network_actions.add_parser(f"{action}-udp-probe-batch", help=description)
+        operation.add_argument("--lab", required=True, type=Path, help="Private native UDP batch enrollment JSON")
+        operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+        if action != "recover":
+            operation.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Operation deadline in seconds")
+        if action != "check":
+            operation.add_argument("--cleanup-timeout", type=int, default=30, help="Independent cleanup budget in seconds")
+        if action == "qualify":
+            operation.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
+        if action == "recover":
+            operation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    verify_udp_batch_packet = network_actions.add_parser(
+        "verify-udp-probe-batch-packet", help="Verify a completed native UDP batch packet",
+    )
+    verify_udp_batch_packet.add_argument("packet", type=Path, help="Completed batch packet directory")
 
     preflight = commands.add_parser("preflight", help="Inspect one dedicated Blackout VM without changing it")
     preflight.add_argument("binding", type=Path, help="Path to the operator's JSON lab binding")
@@ -248,11 +268,32 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)
                 return code
-            elif args.action == "verify-udp-probe-packet":
-                from .udp_peer_probe_packet import verify_udp_probe_packet
+            elif args.action in ("check-udp-probe-batch", "qualify-udp-probe-batch", "recover-udp-probe-batch"):
+                from .qemu_udp_probe_batch_cli import (
+                    check_udp_probe_batch_command, qualify_udp_probe_batch_command, recover_udp_probe_batch_command,
+                )
+
+                options = {"lab": args.lab, "operator_authorized": args.operator_authorized}
+                if args.action == "check-udp-probe-batch":
+                    code, output = check_udp_probe_batch_command(timeout=args.timeout, **options)
+                elif args.action == "qualify-udp-probe-batch":
+                    code, output = qualify_udp_probe_batch_command(
+                        output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                    )
+                else:
+                    code, output = recover_udp_probe_batch_command(
+                        run_id=args.run_id, cleanup_timeout=args.cleanup_timeout, **options,
+                    )
+                print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)
+                return code
+            elif args.action in ("verify-udp-probe-packet", "verify-udp-probe-batch-packet"):
+                if args.action == "verify-udp-probe-batch-packet":
+                    from .udp_peer_probe_batch_packet import verify_udp_probe_batch_packet as verify_packet
+                else:
+                    from .udp_peer_probe_packet import verify_udp_probe_packet as verify_packet
 
                 try:
-                    output = {"ok": True, **verify_udp_probe_packet(args.packet)}
+                    output = {"ok": True, **verify_packet(args.packet)}
                 except (OSError, ValueError) as exc:
                     raise ConfigurationError(str(exc)) from exc
             else:
