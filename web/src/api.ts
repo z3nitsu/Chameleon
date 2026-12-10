@@ -23,6 +23,40 @@ export interface RunPage {
   verification: 'manifest-only';
 }
 
+export interface UdpProbePage {
+  configured: boolean;
+  run_ids: string[];
+  next_after_run_id: string | null;
+}
+
+export type UdpProbeOutcome = 'probe-forwarded' | 'reply-denied' | 'control-forwarded';
+
+export interface UdpProbeExchange {
+  outcome: UdpProbeOutcome;
+  offset: number;
+  length: number;
+  ingress_sha256: string;
+  egress_sha256: string | null;
+}
+
+export interface UdpProbePacket {
+  run_id: string;
+  manifest_sha256: string;
+  environment_sha256: string;
+  instance_id: string;
+  exchanges: UdpProbeExchange[];
+}
+
+export interface RawUdpProbeExchange {
+  run_id: string;
+  manifest_sha256: string;
+  outcome: UdpProbeOutcome;
+  artifact: 'broker.jsonl';
+  offset: number;
+  length: number;
+  text: string;
+}
+
 export type ControllerObservation = { configured: false } | {
   configured: true;
   status: 'in-progress' | 'pending' | 'recovery-required' | 'publication-pending' | 'finished' | 'no-pending-run';
@@ -396,6 +430,29 @@ export class ResearchClient {
 
   listRuns(afterRunId?: string, signal?: AbortSignal, source?: EvidenceSource): Promise<RunPage> {
     return this.request(`/runs${query({ after_run_id: afterRunId, limit: 20, source })}`, signal);
+  }
+
+  listUdpProbes(afterRunId?: string, signal?: AbortSignal): Promise<UdpProbePage> {
+    return this.request(`/udp-probes${query({ after_run_id: afterRunId, limit: 20 })}`, signal);
+  }
+
+  async udpProbePacket(runId: string, signal?: AbortSignal): Promise<UdpProbePacket> {
+    const packet = await this.request<UdpProbePacket>(`/udp-probes/${encodeURIComponent(runId)}`, signal);
+    if (packet?.run_id !== runId || !/^[0-9a-f]{64}$/.test(packet.manifest_sha256) || !Array.isArray(packet.exchanges)) {
+      throw new ResearchError('response', 'The packet response does not match the selected run.');
+    }
+    return packet;
+  }
+
+  async inspectUdpProbeExchange(packet: UdpProbePacket, exchange: UdpProbeExchange, signal?: AbortSignal): Promise<RawUdpProbeExchange> {
+    const path = `/udp-probes/${encodeURIComponent(packet.run_id)}/exchanges/${encodeURIComponent(exchange.outcome)}`;
+    const raw = await this.request<RawUdpProbeExchange>(`${path}${query({ manifest_sha256: packet.manifest_sha256 })}`, signal);
+    if (raw?.run_id !== packet.run_id || raw.manifest_sha256 !== packet.manifest_sha256 || raw.outcome !== exchange.outcome
+      || raw.artifact !== 'broker.jsonl' || raw.offset !== exchange.offset || raw.length !== exchange.length
+      || typeof raw.text !== 'string' || new TextEncoder().encode(raw.text).byteLength !== exchange.length) {
+      throw new ResearchError('response', 'The raw exchange does not match the selected packet and byte range.');
+    }
+    return raw;
   }
 
   controllerStatus(signal?: AbortSignal): Promise<ControllerObservation> {

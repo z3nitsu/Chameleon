@@ -13,14 +13,14 @@ from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
 from socketserver import TCPServer
 from threading import Thread
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import test_controller as controller_fixture
 import test_evidence as evidence_fixture
 from chameleon.__main__ import main
 from chameleon.controller import Controller
 from chameleon.evidence import EvidenceWriter
-from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
+from chameleon.research_api import MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.research_http import MAX_BODY_BYTES, MAX_HEADER_BYTES, create_research_server
 from chameleon.worlds import load_world
 
@@ -33,6 +33,8 @@ EVENTS = f"{RUNS}/{FIRST}/events"
 COMPARE = "/api/v1/compare"
 REPLAY = "/api/v1/replay/prepare"
 CONTROLLER_STATUS = "/api/v1/controller/status"
+UDP_PROBES = "/api/v1/udp-probes"
+UDP_MANIFEST = "a1" * 32
 
 
 def seal(root: Path, run_id: str, world_name: str = "blackout") -> None:
@@ -228,6 +230,72 @@ class ResearchHTTPTests(unittest.TestCase):
             self.assertEqual(main(["research", "serve", str(self.root), "--controller-state", str(state)]), 0)
         enrolled_api, = factory.call_args.args
         self.assertIs(enrolled_api.controller_status()["configured"], True)
+
+    def test_research_cli_passes_only_the_optional_udp_packet_root_to_api(self) -> None:
+        packets = self.root / "packets"
+        for options, expected in (((), None), (("--udp-packet-root", str(packets)), packets)):
+            with (
+                self.subTest(options=options), patch("chameleon.research_api.ResearchAPI") as api,
+                patch("chameleon.research_http.create_research_server") as factory, redirect_stdout(io.StringIO()),
+            ):
+                server = factory.return_value
+                server.origin, server.bearer_token = self.server.origin, self.server.bearer_token
+                server.serve_forever.side_effect = KeyboardInterrupt
+                self.assertEqual(main(["research", "serve", str(self.root), *options]), 0)
+                api.assert_called_once_with(self.root, candidate_root=None, controller_state=None, udp_packet_root=expected)
+                factory.assert_called_once_with(api.return_value, port=0, workspace=False)
+
+    def test_udp_packet_inventory_is_disabled_by_default(self) -> None:
+        self.assertEqual(self.exchange("GET", UDP_PROBES)[0::2], (200, {
+            "configured": False, "run_ids": [], "next_after_run_id": None,
+        }))
+        self.assert_error(self.exchange("GET", f"{UDP_PROBES}/{FIRST}"), 404, "not_found")
+        path = f"{UDP_PROBES}/{FIRST}/exchanges/probe-forwarded?manifest_sha256={UDP_MANIFEST}"
+        self.assert_error(self.exchange("GET", path), 404, "not_found")
+
+    def test_udp_packet_routes_pass_exact_paging_runs_and_exchange_pins(self) -> None:
+        api = Mock(spec=("list_udp_probe_packets", "udp_probe_packet", "inspect_udp_probe_exchange"))
+        self.server._api = api
+        page = {"configured": True, "run_ids": [FIRST], "next_after_run_id": None}
+        packet = {"run_id": FIRST, "manifest_sha256": UDP_MANIFEST}
+        api.list_udp_probe_packets.return_value = page
+        api.udp_probe_packet.return_value = packet
+        self.assertEqual(self.exchange("GET", UDP_PROBES)[0::2], (200, page))
+        self.assertEqual(self.exchange("GET", f"{UDP_PROBES}?after_run_id={SECOND}&limit=2")[0::2], (200, page))
+        self.assertEqual(api.list_udp_probe_packets.call_args_list,
+                         [call(after_run_id=None, limit=MAX_RUN_PAGE), call(after_run_id=SECOND, limit=2)])
+        self.assertEqual(self.exchange("GET", f"{UDP_PROBES}/{FIRST}")[0::2], (200, packet))
+        api.udp_probe_packet.assert_called_once_with(FIRST)
+
+        for outcome in ("probe-forwarded", "reply-denied", "control-forwarded"):
+            with self.subTest(outcome=outcome):
+                inspection = {"outcome": outcome, "manifest_sha256": UDP_MANIFEST}
+                api.inspect_udp_probe_exchange.return_value = inspection
+                path = f"{UDP_PROBES}/{FIRST}/exchanges/{outcome}?manifest_sha256={UDP_MANIFEST}"
+                self.assertEqual(self.exchange("GET", path)[0::2], (200, inspection))
+                api.inspect_udp_probe_exchange.assert_called_with(FIRST, outcome, manifest_sha256=UDP_MANIFEST)
+        self.assertEqual(api.inspect_udp_probe_exchange.call_count, 3)
+
+    def test_udp_packet_routes_reject_selectors_body_and_unauthenticated_requests(self) -> None:
+        api = Mock(spec=("list_udp_probe_packets", "udp_probe_packet", "inspect_udp_probe_exchange"))
+        self.server._api = api
+        packet = f"{UDP_PROBES}/{FIRST}"
+        exchange = f"{packet}/exchanges/probe-forwarded"
+        pinned = f"{exchange}?manifest_sha256={UDP_MANIFEST}"
+        for path in (
+            f"{UDP_PROBES}?source=candidate", f"{UDP_PROBES}?limit=01", f"{packet}?limit=1", exchange,
+            f"{exchange}?manifest_sha256=abc", f"{pinned}&manifest_sha256={UDP_MANIFEST}", f"{pinned}&path=elsewhere",
+        ):
+            with self.subTest(path=path):
+                self.assert_error(self.exchange("GET", path), 400, "invalid_request")
+        self.assert_error(self.exchange("GET", f"{packet}/exchanges/unknown"), 404, "not_found")
+        self.assert_error(self.exchange("GET", pinned, authorize=False), 401, "unauthorized")
+        self.assert_error(self.exchange("GET", packet, extra={"Host": "other.invalid"}), 403, "forbidden")
+        self.assert_error(self.exchange("GET", UDP_PROBES, body={"path": "elsewhere"}), 400, "invalid_request")
+        wrong_method = self.exchange("POST", pinned, body={})
+        self.assert_error(wrong_method, 405, "method_not_allowed")
+        self.assertEqual(wrong_method[1]["allow"], "GET")
+        self.assertEqual(api.mock_calls, [])
 
     def test_real_evidence_routes_preserve_provenance_and_do_not_create_runs(self) -> None:
         seal(self.root, FIRST)

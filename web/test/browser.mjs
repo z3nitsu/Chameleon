@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -24,6 +24,7 @@ const temporary = await mkdtemp(join(tempRoot, 'chameleon-browser-'));
 const primaryRoot = join(temporary, 'primary');
 const candidateRoot = join(temporary, 'candidate');
 const controllerState = join(temporary, 'controller');
+const udpPacketRoot = join(temporary, 'udp-packets');
 const evidenceSeed = `
 from pathlib import Path
 from dataclasses import replace
@@ -49,6 +50,7 @@ from test_network_peer_port import UDP_PORT, ports_for
 from test_network_policy import BROKEN, GHOST, machine_settings
 from test_qemu_dns_environment import with_machine_world
 from test_qemu_ethernet_groups import group_environments
+from test_udp_peer_probe_packet import UdpPeerProbePacketTests
 
 root = Path(sys.argv[1])
 for identifier, world_name, phase in (('a' * 32, 'blackout', 'execute'), ('b' * 32, 'ghost-internet', 'collect')):
@@ -168,10 +170,18 @@ backend.hooks['stop'] = _fail
 controller = Controller(Path(sys.argv[3]) / 'controller.sqlite3', LAB_ID, backend, lab_binding_sha256=LAB_BINDING_SHA256)
 pending = controller.run(SPEC)
 assert pending.recovery_required and pending.cleanup is CleanupStatus.FAILED
+udp = UdpPeerProbePacketTests()
+try:
+    udp.setUp()
+    udp.root = Path(sys.argv[4])
+    packet, report = udp.make_packet()
+finally:
+    udp.doCleanups()
 print(json.dumps({
     'primary': {'canonical': recorded.canonical_json.decode('ascii'), 'sha256': recorded.sha256},
     'candidate': {'world': candidate_world['world'], 'sha256': candidate_world['world_sha256']},
     'controller_run': pending.run_id,
+    'udp_packet': report,
 }))
 `;
 const recoverTestController = `
@@ -191,12 +201,14 @@ assert backend.calls == ['stop', 'finalize_interrupted', 'reset', 'verify_idle']
 let server;
 let browser;
 try {
-  await Promise.all([primaryRoot, controllerState].map(path => mkdir(path, { mode: 0o700 })));
-  const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, primaryRoot, candidateRoot, controllerState], {
+  await Promise.all([primaryRoot, controllerState, udpPacketRoot].map(path => mkdir(path, { mode: 0o700 })));
+  const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, primaryRoot, candidateRoot, controllerState, udpPacketRoot], {
     ...pythonOptions, encoding: 'utf8', timeout: 10000,
   });
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
-  const { primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun } = JSON.parse(seeded.stdout);
+  const {
+    primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun, udp_packet: udpPacket,
+  } = JSON.parse(seeded.stdout);
 
   let serverOptions = pythonOptions;
   if (installedCli !== undefined) {
@@ -218,7 +230,8 @@ try {
     }
   }
 
-  const serve = ['research', 'serve', primaryRoot, '--candidate-root', candidateRoot, '--controller-state', controllerState, '--workspace'];
+  const serve = ['research', 'serve', primaryRoot, '--candidate-root', candidateRoot, '--controller-state', controllerState,
+    '--udp-packet-root', udpPacketRoot, '--workspace'];
   server = spawn(installedCli ?? python, installedCli === undefined ? ['-B', '-m', 'chameleon', ...serve] : serve, {
     ...serverOptions, stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -259,12 +272,44 @@ try {
   assert.equal(denied, 401);
   const controllerDenied = await page.evaluate(async () => (await fetch('/api/v1/controller/status')).status);
   assert.equal(controllerDenied, 401);
+  const packetDenied = await page.evaluate(async () => (await fetch('/api/v1/udp-probes')).status);
+  assert.equal(packetDenied, 401);
   await page.getByLabel('Bearer token', { exact: true }).fill('invalid-smoke-test-token');
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
   await page.getByRole('alert').filter({ hasText: 'valid bearer credential' }).waitFor();
   await page.getByLabel('Bearer token', { exact: true }).fill(session.bearer_token);
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
 
+  await page.getByRole('button', { name: 'UDP probes', exact: true }).click();
+  await page.getByRole('heading', { name: 'UDP probe packets', exact: true }).waitFor();
+  await page.getByRole('combobox', { name: 'Packet run ID' }).selectOption(udpPacket.run_id);
+  const brokerPath = join(udpPacketRoot, udpPacket.run_id, 'broker.jsonl');
+  const brokerBytes = await readFile(brokerPath);
+  const denial = udpPacket.exchanges.find(item => item.outcome === 'reply-denied');
+  assert.ok(denial);
+  await page.getByRole('button', { name: 'Inspect reply-denied', exact: true }).click();
+  await page.getByRole('heading', { name: 'Raw broker exchange', exact: true }).waitFor();
+  const raw = page.locator('pre').filter({ hasText: '"egress":null' });
+  await raw.waitFor();
+  assert.equal(await raw.textContent(), brokerBytes.subarray(denial.offset, denial.offset + denial.length).toString('utf8'));
+  assert.deepEqual(await readFile(brokerPath), brokerBytes);
+
+  try {
+    await writeFile(brokerPath, Buffer.concat([brokerBytes, Buffer.from('\n')]));
+    await page.getByRole('button', { name: 'Inspect control-forwarded', exact: true }).click();
+    await page.getByRole('alert').filter({ hasText: 'failed verification' }).waitFor();
+    assert.equal(await raw.count(), 0);
+  } finally {
+    await writeFile(brokerPath, brokerBytes);
+  }
+  await page.getByRole('button', { name: 'Verify packet again', exact: true }).click();
+  await page.getByRole('button', { name: 'Inspect control-forwarded', exact: true }).click();
+  const control = udpPacket.exchanges.find(item => item.outcome === 'control-forwarded');
+  assert.ok(control);
+  const reverified = page.getByLabel('Broker JSONL bytes', { exact: true });
+  await reverified.waitFor();
+  assert.equal(await reverified.textContent(), brokerBytes.subarray(control.offset, control.offset + control.length).toString('utf8'));
+  await page.getByRole('button', { name: 'Evidence', exact: true }).click();
   await page.getByRole('button', { name: `Blackout run ${'a'.repeat(32)}`, exact: true }).click();
   await page.getByRole('heading', { name: 'Run evidence' }).waitFor();
   await page.locator('.run-event-link').first().click();
@@ -701,7 +746,7 @@ try {
   assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/fixture-profiles']);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker evidence, finding timelines, comparison reports and exports, replay preparation, recorded world export, and read-only controller status.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker and UDP packet evidence, finding timelines, comparison reports and exports, replay preparation, recorded world export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

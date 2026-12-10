@@ -27,11 +27,13 @@ from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, art
 from .fixture_profile_report import FIXTURE_RECEIPT_KINDS, _fixture_profile_receipt, report_fixture_profiles
 from .normalization import NormalizationError
 from .replay import ReplayError, ReplayPlan, prepare_replay
+from .udp_peer_probe_packet import _COMPLETE, _VerifiedUdpProbePacket, _read_verified_udp_probe_packet
 from .worlds import WorldPlan, validate_world
 
 MAX_INVENTORY_ENTRIES = 512
 MAX_RUN_PAGE = 20
 MAX_EVENT_PAGE = 64
+_UDP_OUTCOMES = frozenset({"probe-forwarded", "reply-denied", "control-forwarded"})
 
 
 class ResearchProblem(StrEnum):
@@ -284,6 +286,39 @@ class _EvidenceRoot:
             pass
         raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Experiment evidence is unavailable.")
 
+    def scan_run_ids(self, cursor: str, *, completion_marker: str | None = None) -> list[str]:
+        """List bounded direct run identities with an optional ordinary marker."""
+        self.check()
+        run_ids: list[str] = []
+        try:
+            with os.scandir(self.path) as entries:
+                for count, entry in enumerate(entries, 1):
+                    if count > MAX_INVENTORY_ENTRIES:
+                        raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Evidence inventory exceeds its scan limit.")
+                    if entry.name <= cursor or len(entry.name) != 32:
+                        continue
+                    try:
+                        run_id = experiment_id(entry.name)
+                    except EvidenceError:
+                        continue
+                    try:
+                        if not _plain_directory(entry.stat(follow_symlinks=False)):
+                            continue
+                        if completion_marker is not None:
+                            marker = (self.path / run_id / completion_marker).lstat()
+                            if (
+                                not stat.S_ISREG(marker.st_mode) or marker.st_nlink != 1
+                                or getattr(marker, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                            ):
+                                continue
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    run_ids.append(run_id)
+        except OSError:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence inventory is unavailable.") from None
+        self.check()
+        return sorted(run_ids)
+
     def open(self, run_id: str) -> EvidenceBundle:
         self.require_run(run_id)
         try:
@@ -335,10 +370,12 @@ class ResearchAPI:
 
     def __init__(
         self, root: Path, *, candidate_root: Path | None = None, controller_state: Path | None = None,
+        udp_packet_root: Path | None = None,
     ) -> None:
         self._primary = _EvidenceRoot(root)
         self._candidate = self._primary if candidate_root is None else _EvidenceRoot(candidate_root)
         self._controller_state = None if controller_state is None else _enroll_controller_state(controller_state)
+        self._udp_packets = None if udp_packet_root is None else _EvidenceRoot(udp_packet_root)
 
     def controller_status(self) -> dict[str, object]:
         """Read only the current status of the operator-enrolled controller."""
@@ -361,6 +398,53 @@ class ResearchAPI:
                 return self._candidate
         raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid evidence source.")
 
+    def list_udp_probe_packets(self, *, after_run_id: str | None = None, limit: int = MAX_RUN_PAGE) -> dict[str, object]:
+        """Page candidate packet IDs; opening a packet verifies its full evidence."""
+        _bounded_integer(limit, 1, MAX_RUN_PAGE, "Packet page limit")
+        cursor = "" if after_run_id is None else _run_id(after_run_id)
+        root = self._udp_packets
+        ids = [] if root is None else root.scan_run_ids(cursor, completion_marker=_COMPLETE)
+        return {
+            "configured": root is not None, "run_ids": ids[:limit],
+            "next_after_run_id": ids[limit - 1] if len(ids) > limit else None,
+        }
+
+    def _read_udp_probe_packet(self, run_id: str) -> _VerifiedUdpProbePacket:
+        run_id = _run_id(run_id)
+        root = self._udp_packets
+        if root is None:
+            raise ResearchAPIError(ResearchProblem.NOT_FOUND, "UDP packet storage is not configured.")
+        root.require_run(run_id)
+        try:
+            packet = _read_verified_udp_probe_packet(root.path / run_id)
+        except EvidenceError:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "UDP probe packet failed verification.") from None
+        root.check()
+        return packet
+
+    def udp_probe_packet(self, run_id: str) -> dict[str, object]:
+        """Verify one retained packet and return its recorded observations."""
+        return self._read_udp_probe_packet(run_id).report
+
+    def inspect_udp_probe_exchange(self, run_id: str, outcome: str, *, manifest_sha256: str) -> dict[str, object]:
+        """Return the original broker row at a locator on the selected manifest."""
+        if type(outcome) is not str or outcome not in _UDP_OUTCOMES:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid UDP probe exchange.")
+        if (
+            type(manifest_sha256) is not str or len(manifest_sha256) != 64
+            or any(ch not in "0123456789abcdef" for ch in manifest_sha256)
+        ):
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid UDP probe manifest digest.")
+        packet = self._read_udp_probe_packet(run_id)
+        if packet.report["manifest_sha256"] != manifest_sha256:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "The UDP probe packet changed. Open it again before inspection.")
+        exchange = next(item for item in packet.evidence.exchanges if item.outcome == outcome)
+        row = packet.broker_trace[exchange.offset:exchange.offset + exchange.length]
+        return {
+            "run_id": run_id, "manifest_sha256": manifest_sha256, "outcome": outcome, "artifact": "broker.jsonl",
+            "offset": exchange.offset, "length": exchange.length, "text": row.decode("utf-8"),
+        }
+
     def list_runs(self, *, after_run_id: str | None = None, limit: int = MAX_RUN_PAGE, source: str = "primary") -> RunPage:
         """Page direct, canonical run directories by ascending experiment ID.
 
@@ -371,29 +455,7 @@ class ResearchAPI:
         _bounded_integer(limit, 1, MAX_RUN_PAGE, "Run page limit")
         cursor = "" if after_run_id is None else _run_id(after_run_id)
         root = self._source(source)
-        root.check()
-        run_ids: list[str] = []
-        try:
-            with os.scandir(root.path) as entries:
-                for count, entry in enumerate(entries, 1):
-                    if count > MAX_INVENTORY_ENTRIES:
-                        raise ResearchAPIError(
-                            ResearchProblem.LIMIT_EXCEEDED, "Evidence inventory exceeds its scan limit."
-                        )
-                    if entry.name <= cursor or len(entry.name) != 32:
-                        continue
-                    try:
-                        run_id = experiment_id(entry.name)
-                    except EvidenceError:
-                        continue
-                    try:
-                        if _plain_directory(entry.stat(follow_symlinks=False)):
-                            run_ids.append(run_id)
-                    except FileNotFoundError:
-                        continue
-        except OSError:
-            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Evidence inventory is unavailable.") from None
-        run_ids.sort()
+        run_ids = root.scan_run_ids(cursor)
         summaries = []
         for run_id in run_ids[:limit]:
             try:

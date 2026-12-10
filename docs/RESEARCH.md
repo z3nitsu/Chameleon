@@ -11,6 +11,9 @@
 | `compare(baseline, candidate)` | Verifies and compares up to eight distinct run IDs per cohort, within the comparison engine's combined evidence limits. Comparison findings retain their raw evidence references. |
 | `fixture_profiles(baseline, candidate)` | Reads the baseline from the primary root and the candidate from the enrolled candidate root, or from the primary root when serving one. Returns the bounded descriptive report for the pinned `network-smoke` fixture. |
 | `inspect_fixture_receipt(run_id, kind, source="primary")` | Verifies the bundle and returns the exact retained DNS, HTTP, or terminal receipt bytes. The server derives the locator from the verified fixture stdout. |
+| `list_udp_probe_packets(after_run_id=None, limit=20)` | Lists canonical packet run IDs with ordinary completion markers in the operator-selected `udp_packet_root`. It scans at most 512 entries and returns up to 20 IDs. |
+| `udp_probe_packet(run_id)` | Runs the offline packet verifier and returns its report, including the manifest SHA-256 and broker evidence locators. |
+| `inspect_udp_probe_exchange(run_id, outcome, manifest_sha256=...)` | Re-verifies the selected packet and returns the exact broker JSONL record and its byte range from that manifest. |
 | `recorded_world(run_id, source="primary")` | Verifies the sealed bundle and returns the experiment ID, effective world, and world SHA-256. It accepts verified sealed runs with unsuccessful outcomes or unavailable collection coverage. |
 | `prepare_replay(run_id)` | Reads the verified source and returns its recorded lab, fixture, world, collector and coverage requirements. The [Blackout controller](COMPARISON.md) owns execution and admission. |
 
@@ -48,6 +51,9 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `GET /api/v1/runs/{run_id}/world` | Optional `source` query value. Returns `experiment_id`, `world`, and `world_sha256`. |
 | `GET /api/v1/runs/{run_id}/events/{event_id}/raw` | IDs from a verified event response and an optional `source` query value |
 | `GET /api/v1/runs/{run_id}/fixture-receipts/{kind}/raw` | Receipt kind `dns`, `http`, or `terminal` and an optional `source` query value |
+| `GET /api/v1/udp-probes` | Optional `after_run_id` and `limit` query values. Returns `configured`, `run_ids`, and `next_after_run_id`. |
+| `GET /api/v1/udp-probes/{run_id}` | Empty query. Returns the verified retained packet report. |
+| `GET /api/v1/udp-probes/{run_id}/exchanges/{outcome}` | Required `manifest_sha256` from the report. Outcome is `probe-forwarded`, `reply-denied`, or `control-forwarded`. |
 | `POST /api/v1/compare` | JSON object with `baseline` and `candidate` ID arrays |
 | `POST /api/v1/fixture-profiles` | JSON object with `baseline` and `candidate` ID arrays for a descriptive fixture profile report |
 | `POST /api/v1/replay/prepare` | JSON object with one `run_id` |
@@ -66,6 +72,8 @@ python -m chameleon research serve /path/to/private/evidence --workspace
 ```
 
 Open the `workspace` URL printed by the service and enter its `bearer_token`. The browser holds the credential in the current page session. The inventory reads sealed manifests. Event views, byte inspection, comparison, and replay preparation use verified bundles. The comparison can open an exact raw reference in the original run. The editor accepts versioned world JSON and exports the validated canonical bytes with the SHA-256 in the filename. The operator launches experiments and eligible replay plans through the controller CLI.
+
+Add `--udp-packet-root /path/to/private/udp-packets` to inspect retained network qualification packets in **UDP probes**. Select a run to verify its packet and see the two forwarded datagrams and the denied reply. Each exchange opens its original `broker.jsonl` text with a byte offset and length. The request pins the manifest from the displayed report, and a changed packet must be opened again. The view covers the retained fixture observations and their offline verification. [Managed UDP evidence](WORLDS.md#run-and-retain-a-managed-udp-probe)
 
 To see experiment status before sealed evidence is available, add `--controller-state /path/to/private-state` when starting the research service. The **Controller** view reads the pending record, the last phase in the journal, and the sampled lease from that one operator-selected state directory. It refreshes every five seconds while visible and on **Refresh status**. Keep the state and its ancestors under trusted local operator control. Use the enrolled preflight to check actual VM state and the controller CLI to recover pending work. [Managed run status](#managed-run-status)
 

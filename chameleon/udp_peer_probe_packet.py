@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -403,11 +403,18 @@ def open_udp_probe_packet_output(root: Path, *, owner_uid: int, run_id: str) -> 
             output._active = False
 
 
-def verify_udp_probe_packet(directory: Path) -> dict[str, object]:
-    """Verify a retained packet and replay its observed UDP evidence offline.
+@dataclass(frozen=True, slots=True)
+class _VerifiedUdpProbePacket:
+    report: dict[str, object]
+    evidence: UdpPeerProbeEvidence
+    broker_trace: bytes
+
+
+def _read_verified_udp_probe_packet(directory: Path) -> _VerifiedUdpProbePacket:
+    """Keep the verified report and the exact broker bytes from one read.
 
     Keep the packet and its ancestors under trusted reader control. The
-    result describes its verified bytes and recorded receipts.
+    result covers the retained bytes and recorded receipts.
     """
     try:
         path = directory.absolute()
@@ -444,8 +451,13 @@ def verify_udp_probe_packet(directory: Path) -> dict[str, object]:
             or path.resolve(strict=True) != path or _read_file(marker, _MAX_COMPLETE_BYTES, "UDP packet complete marker") != manifest
         ):
             raise EvidenceError("The UDP packet changed during verification")
-        return _report(manifest, run_id, evidence, started, exits)
+        return _VerifiedUdpProbePacket(_report(manifest, run_id, evidence, started, exits), evidence, payloads["broker.jsonl"])
     except EvidenceError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:
         raise EvidenceError("Could not verify the retained UDP probe packet") from exc
+
+
+def verify_udp_probe_packet(directory: Path) -> dict[str, object]:
+    """Verify a retained packet and replay its observed UDP evidence offline."""
+    return _read_verified_udp_probe_packet(directory).report

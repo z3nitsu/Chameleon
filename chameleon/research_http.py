@@ -47,6 +47,9 @@ _EVENT_WINDOW = re.compile(rb"/api/v1/runs/([^/]+)/event-window")
 _RECORDED_WORLD = re.compile(rb"/api/v1/runs/([^/]+)/world")
 _RAW = re.compile(rb"/api/v1/runs/([^/]+)/events/([^/]+)/raw")
 _RECEIPT_RAW = re.compile(rb"/api/v1/runs/([^/]+)/fixture-receipts/([^/]+)/raw")
+_UDP_PROBES = re.compile(
+    rb"/api/v1/udp-probes(?:/([^/]+)(?:/exchanges/(probe-forwarded|reply-denied|control-forwarded))?)?",
+)
 _WORKSPACE_FILES = {
     b"/workspace": ("workspace.html", b"text/html; charset=utf-8"),
     b"/workspace/app": ("workspace.js", b"text/javascript; charset=utf-8"),
@@ -390,11 +393,26 @@ class _ResearchHandler(BaseRequestHandler):
         world = _RECORDED_WORLD.fullmatch(path)
         raw = _RAW.fullmatch(path)
         receipt = _RECEIPT_RAW.fullmatch(path)
-        if events is None and window is None and world is None and raw is None and receipt is None:
+        udp_probe = _UDP_PROBES.fullmatch(path)
+        if not any((events, window, world, raw, receipt, udp_probe)):
             raise _HTTPProblem(HTTPStatus.NOT_FOUND, "not_found", "Research resource was not found.")
         _method(method, b"GET")
         if length or prefix:
             raise _invalid("GET requests do not carry a body.")
+        if udp_probe is not None:
+            raw_run_id, outcome = udp_probe.groups()
+            if raw_run_id is None:
+                values = _query(query, ("after_run_id", "limit"))
+                return api.list_udp_probe_packets(after_run_id=values.get("after_run_id"),
+                                                  limit=_integer(values, "limit", MAX_RUN_PAGE))
+            run_id = raw_run_id.decode("ascii")
+            if outcome is None:
+                _query(query)
+                return api.udp_probe_packet(run_id)
+            digest = _query(query, ("manifest_sha256",)).get("manifest_sha256", "")
+            if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                raise _invalid("An exact lowercase manifest SHA-256 digest is required.")
+            return api.inspect_udp_probe_exchange(run_id, outcome.decode("ascii"), manifest_sha256=digest)
         if world is not None:
             values = _query(query, ("source",))
             return api.recorded_world(world[1].decode("ascii"), source=values.get("source", "primary")).to_dict()

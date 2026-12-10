@@ -120,7 +120,7 @@ The version 1 operator file has exactly `version`, `topology_sha256`, `state`, `
 | `namespace` | The enrolled Linux boot ID, device, and network namespace inode. |
 | `sender` and `receiver` | Each row supplies the complete enrolled `port`, the dedicated `domain_uuid`, `boot_artifacts`, the builder's `image` receipt, the anchored `console`, and `vcpus`, `memory_mib`, and `pci_slot`. |
 
-The evidence directory contains the topology, port enrollment, stopped consoles, exact receiver startup prefix, projected trace, complete broker observations, and exit receipts. `complete.json` records their sizes and digests and is published last. The offline packet verifier rechecks the stored observations and reports their locators. A packet without the completion record represents an interrupted attempt. [Packet format](../chameleon/udp_peer_probe_packet.py)
+The evidence directory contains the topology, port enrollment, stopped consoles, exact receiver startup prefix, projected trace, complete broker observations, and exit receipts. `complete.json` records their sizes and digests and is published last. The offline packet verifier rechecks the stored observations and reports their locators. The research workspace can open the same packet and show the original broker records for the three dispositions. A packet without the completion record represents an interrupted attempt. [Packet format](../chameleon/udp_peer_probe_packet.py) · [Browser inspection](RESEARCH.md#browser-workspace)
 
 If execution stops with a pending run, use the same topology and deployment file with its original run ID. Recovery holds the existing deployment lease and verifies retirement.
 
