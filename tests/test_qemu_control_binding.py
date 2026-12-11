@@ -16,7 +16,7 @@ from chameleon.probe_profile import UDP_PEER_PROBE_KERNEL_COMMAND_LINE
 from chameleon.qemu_batch_journal import BatchGeneration, BatchIntent, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
 from chameleon.qemu_control_binding import open_journaled_qemu_control
 from chameleon.qemu_monitor import QmpMonitorError
-from chameleon.qemu_stream_attachment import QemuMonitorAttachment
+from chameleon.qemu_stream_attachment import QemuMonitorAttachment, QemuStreamAttachmentError
 from chameleon.qemu_stream_launch import NativeQemuBinding
 from chameleon.unix_stream_peer import _ObservedUnixStream
 from test_network_policy import GHOST
@@ -64,6 +64,7 @@ class QemuControlBindingTests(unittest.TestCase):
         self.pin_open = self.enterContext(patch("chameleon.qemu_control_binding.open_qemu_process_pin", side_effect=self.pin_context))
         self.inspect_monitor = self.enterContext(patch("chameleon.qemu_control_binding.inspect_pinned_qemu_monitor", return_value=monitor))
         self.observe_monitor = self.enterContext(patch("chameleon.qemu_control_binding._observe_stream", return_value=self.local_monitor))
+        self.backend_connected = True
 
     def journal(self):
         return QemuBatchJournal(self.path, deployment_sha256=DEPLOYMENT, members=(self.member,))
@@ -86,6 +87,18 @@ class QemuControlBindingTests(unittest.TestCase):
         options = dict(start_intent=self.start, generation=self.generation, candidate=self.candidate, monitor=channel,
                        namespace=self.namespace, expected_version=qmp_fixture.VERSION, budget=self.budget, operator_authorized=True)
         return open_journaled_qemu_control(self.journal(), **(options | overrides))
+
+    def native_candidate(self):
+        profile = replace(
+            self.candidate.profile, binding=NativeQemuBinding(self.member.domain_uuid), active_id=None,
+            kernel_cmdline=UDP_PEER_PROBE_KERNEL_COMMAND_LINE, native_qemu_version=qmp_fixture.VERSION,
+        )
+        return replace(self.candidate, profile=profile)
+
+    def monitor_after_backend_disconnect(self, *, backend_may_be_absent=False, **_kwargs):
+        if not self.backend_connected and not backend_may_be_absent:
+            raise QemuStreamAttachmentError("The pinned QEMU monitor attachment could not be verified")
+        return self.inspect_monitor.return_value
 
     @staticmethod
     def startup(peer):
@@ -174,11 +187,8 @@ class QemuControlBindingTests(unittest.TestCase):
         self.assertEqual(self.state().pending, self.start)
 
     def test_uuid_only_binding_requires_diskless_monitor_admission_and_matching_version(self):
-        profile = replace(
-            self.candidate.profile, binding=NativeQemuBinding(self.member.domain_uuid), active_id=None,
-            kernel_cmdline=UDP_PEER_PROBE_KERNEL_COMMAND_LINE, native_qemu_version=qmp_fixture.VERSION,
-        )
-        native = replace(self.candidate, profile=profile)
+        native = self.native_candidate()
+        profile = native.profile
         for changes in (
             {"candidate": replace(native, profile=replace(profile, active_id=2))},
             {"candidate": native, "expected_version": (10, 2, 1)},
@@ -254,16 +264,97 @@ class QemuControlBindingTests(unittest.TestCase):
                 control.resume(resume, self.budget)
             self.assertEqual((self.state().phase, self.state().pending), (BatchPhase.RUNNING, None))
 
+    def test_missing_native_backend_still_blocks_startup_and_resume(self):
+        self.inspect_monitor.side_effect = self.monitor_after_backend_disconnect
+        native = self.native_candidate()
+        self.backend_connected = False
+        with self.script(self.no_commands) as channel:
+            with self.assertRaises(QemuStreamAttachmentError), self.open(channel, candidate=native):
+                self.fail("Missing backend exposed a QMP session at startup")
+        self.assertEqual(self.state().pending, self.start)
+
+        def scenario(peer):
+            self.startup(peer)
+            peer.expect_closed()
+
+        self.backend_connected = True
+        with self.script(scenario) as channel, self.open(channel, candidate=native) as control:
+            self.journal().acknowledge(self.start, generation=self.generation)
+            self.backend_connected = False
+            with self.assertRaises(QemuStreamAttachmentError):
+                control.verify_paused(self.port, self.ethernet, self.budget)
+            resume = self.journal().begin(self.owner, RESUME)
+            with self.assertRaises(QemuStreamAttachmentError):
+                control.resume(resume, self.budget)
+            self.assertEqual(self.state().pending, resume)
+        self.assertTrue(all(not request.kwargs.get("backend_may_be_absent")
+                            for request in self.inspect_monitor.call_args_list))
+
+    def test_exact_native_stop_uses_original_monitor_and_pidfd_after_backend_disconnect(self):
+        def scenario(peer):
+            self.startup(peer)
+            self.resume(peer)
+            peer.reply(peer.command("quit"))
+            peer.expect_closed()
+
+        self.inspect_monitor.side_effect = self.monitor_after_backend_disconnect
+        with self.script(scenario) as channel, self.open(channel, candidate=self.native_candidate()) as control:
+            self.journal().acknowledge(self.start, generation=self.generation)
+            resume = self.journal().begin(self.owner, RESUME)
+            self.assertTrue(control.resume(resume, self.budget))
+            self.journal().acknowledge(resume)
+            self.backend_connected = False
+            with self.assertRaises(RecoveryRequired):
+                control.stop_verified(BatchIntent(self.owner, STOP, self.generation), self.budget)
+            self.assertFalse(self.inspect_monitor.call_args.kwargs.get("backend_may_be_absent"))
+
+            stop = self.journal().begin(self.owner, STOP)
+            self.assertTrue(control.stop_verified(stop, self.budget))
+            self.assertIs(self.inspect_monitor.call_args.kwargs["backend_may_be_absent"], True)
+            self.pin.wait_for_exit.assert_called_once_with(self.budget)
+            self.assertEqual(self.state().pending, stop)
+            self.assertTrue(self.process_exited)
+            self.journal().acknowledge(stop)
+        self.journal().finish(RUN)
+        self.assertEqual(self.state().phase, BatchPhase.RETIRED)
+        self.assertIsNone(self.journal().active_run_id())
+
+    def test_disconnected_native_stop_refuses_changed_process_or_monitor_without_sending_quit(self):
+        def scenario(peer):
+            self.startup(peer)
+            peer.expect_closed()
+
+        self.inspect_monitor.side_effect = self.monitor_after_backend_disconnect
+        with self.script(scenario) as channel, self.open(channel, candidate=self.native_candidate()) as control:
+            self.journal().acknowledge(self.start, generation=self.generation)
+            stop = self.journal().begin(self.owner, STOP)
+            self.backend_connected = False
+            self.pin.verify_live.side_effect = ContainmentRejected("different process generation")
+            with self.assertRaisesRegex(ContainmentRejected, "different process generation"):
+                control.stop_verified(stop, self.budget)
+            self.inspect_monitor.assert_called_once()
+            self.pin.verify_live.side_effect = None
+
+            original = self.inspect_monitor.return_value
+            peer = replace(original.pair.peer, cookie=original.pair.peer.cookie + 1)
+            self.inspect_monitor.return_value = replace(original, pair=replace(original.pair, peer=peer))
+            with self.assertRaisesRegex(ContainmentRejected, "no longer matches the admitted endpoint pair"):
+                control.stop_verified(stop, self.budget)
+            self.assertEqual(self.state().pending, stop)
+        self.pin.wait_for_exit.assert_not_called()
+
     def test_quit_ack_alone_does_not_release_a_process_when_exit_wait_fails(self):
         def scenario(peer):
             self.startup(peer)
             peer.reply(peer.command("quit"))
             peer.expect_closed()
 
+        self.inspect_monitor.side_effect = self.monitor_after_backend_disconnect
         self.pin.wait_for_exit.side_effect = TimeoutError("scripted process still active")
-        with self.script(scenario) as channel, self.open(channel) as control:
+        with self.script(scenario) as channel, self.open(channel, candidate=self.native_candidate()) as control:
             self.journal().acknowledge(self.start, generation=self.generation)
             stop = self.journal().begin(self.owner, STOP)
+            self.backend_connected = False
             with self.assertRaises(RecoveryRequired):
                 control.stop_verified(stop, self.budget)
             self.assertFalse(self.process_exited)

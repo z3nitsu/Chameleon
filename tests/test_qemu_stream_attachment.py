@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Pinned QEMU stream attachment with only scripted process and socket metadata."""
 
+import errno
 import socket
 import stat
 import unittest
@@ -15,13 +16,15 @@ from chameleon import qemu_stream_attachment as attachment
 from chameleon.controller import Budget, RunCancelled
 from chameleon.host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace
 from chameleon.link_topology import NetworkNamespaceIdentity
-from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE
+from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE
+from chameleon.qemu_batch_journal import BatchMember, BatchOwner
+from chameleon.qemu_direct_launch import build_direct_qemu_argv
 from chameleon.qemu_executable import QemuExecutableError, QemuExecutableFacts
-from chameleon.qemu_stream_launch import QemuStreamLaunchProfile
+from chameleon.qemu_stream_launch import NativeQemuBinding, QemuStreamLaunchProfile
 from chameleon.unix_stream_diag import UnixSocketIdentity
 from chameleon.unix_stream_peer import UnixStreamPair, UnixStreamPeerError
 from test_qemu_runtime import BINDING, CMDLINE, DOMAIN, INITRD, KERNEL, PID, UUID, proc_stat
-from test_qemu_stream_launch import ACTIVE_ID, BACKEND, BACKEND_FD, GUEST_MAC, NIC, PCI_SLOT, stream_argv
+from test_qemu_stream_launch import ACTIVE_ID, BACKEND, BACKEND_FD, GUEST_MAC, MONITOR_FD, NIC, PCI_SLOT, stream_argv
 
 
 PROC_ROOT = 20
@@ -35,6 +38,7 @@ LOCAL_TID = 1972
 START_TICKS = 8413
 SOCKET_DEV = 17
 SOCKET_INODE = 893211
+BACKEND_INODE = 893212
 NAMESPACE = NetworkNamespaceIdentity(boot_id="b0835684-ecdd-43fc-9ef3-d8a65dca06d7", device=3, inode=41)
 PAIR = UnixStreamPair(NAMESPACE, 443811, UnixSocketIdentity(893210, 9011), UnixSocketIdentity(SOCKET_INODE, 9012))
 EXECUTABLE = QemuExecutableFacts("/usr/bin/qemu-system-x86_64", "b" * 64, 31, 214, 1024, 0, 0, 0o755, 12, 13)
@@ -44,6 +48,15 @@ PROFILE = QemuStreamLaunchProfile(
     kernel_cmdline=PROBE_KERNEL_COMMAND_LINE, expected_mac=GUEST_MAC, expected_backend_fd=BACKEND_FD,
     pci_slot=PCI_SLOT,
 )
+MONITOR_OWNER = BatchOwner("a" * 32, NAMESPACE.boot_id, BatchMember("alpha", "sender", UUID), "b" * 32)
+MONITOR_PROFILE = replace(
+    PROFILE, binding=NativeQemuBinding(UUID), active_id=None, domain_name=f"chameleon-{MONITOR_OWNER.launch_id}",
+    kernel_cmdline=UDP_PEER_PROBE_KERNEL_COMMAND_LINE, expected_monitor_fd=MONITOR_FD,
+    firmware_directory="/var/lib/chameleon/lab/firmware",
+)
+MONITOR_ARGV = "\0".join((
+    *build_direct_qemu_argv(MONITOR_OWNER, MONITOR_PROFILE, serial_fd=33, vcpus=1, memory_mib=256), "",
+)).encode("ascii")
 
 
 class QemuStreamAttachmentTests(unittest.TestCase):
@@ -123,6 +136,28 @@ class QemuStreamAttachmentTests(unittest.TestCase):
         }
         return attachment.inspect_pinned_qemu_stream(**(inputs | overrides))
 
+    def inspect_monitor(self, **options):
+        self.observed_argv = MONITOR_ARGV
+        return attachment.inspect_pinned_qemu_monitor(
+            monitor=self.broker, process_dir=PROCESS_DIR, profile=MONITOR_PROFILE, pid=PID, start_ticks=START_TICKS,
+            executable=EXECUTABLE, namespace=self.namespace, budget=self.budget, operator_authorized=True, **options,
+        )
+
+    def read_monitor_slots(self, *backend_observations):
+        observations = iter(backend_observations)
+
+        def readlink(name, *, dir_fd):
+            self.assertEqual(dir_fd, PROC_FDS)
+            if name == str(MONITOR_FD):
+                return f"socket:[{SOCKET_INODE}]"
+            self.assertEqual(name, str(BACKEND_FD))
+            observation = next(observations)
+            if isinstance(observation, OSError):
+                raise observation
+            return observation
+
+        self.readlink.side_effect = readlink
+
     def syscall_args(self):
         return [tuple(getattr(arg, "value", arg) for arg in request.args) for request in self.syscall.call_args_list]
 
@@ -160,6 +195,59 @@ class QemuStreamAttachmentTests(unittest.TestCase):
         self.broker.recv.assert_not_called()
         self.broker.send.assert_not_called()
         self.broker.close.assert_not_called()
+
+    def test_missing_backend_refuses_strict_monitor_observation(self):
+        self.read_monitor_slots(FileNotFoundError(errno.ENOENT, "backend closed"))
+        with self.assertRaises(attachment.QemuStreamAttachmentError):
+            self.inspect_monitor()
+        self.syscall.assert_not_called()
+        self.pair.assert_not_called()
+
+    def test_native_stop_reobserves_exact_qmp_slot_after_backend_closes(self):
+        missing = FileNotFoundError(errno.ENOENT, "backend closed")
+        for first in (missing, f"socket:[{BACKEND_INODE}]"):
+            with self.subTest(first=first):
+                for mock in (self.close, self.peer, self.pair, self.syscall):
+                    mock.reset_mock()
+                self.syscall.side_effect = [DUPLICATE, 0, 0]
+                self.read_monitor_slots(first, missing)
+
+                result = self.inspect_monitor(backend_may_be_absent=True)
+
+                self.assertEqual(result, attachment.QemuMonitorAttachment(
+                    PID, START_TICKS, sha256(MONITOR_ARGV).hexdigest(), MONITOR_FD, PAIR,
+                ))
+                monitor_kcmp = (312, PID, LOCAL_TID, 0, MONITOR_FD, DUPLICATE)
+                self.assertEqual(self.syscall_args(), [(438, PIDFD, MONITOR_FD, 0), monitor_kcmp, monitor_kcmp])
+                self.pair.assert_called_once_with(self.broker, self.peer, namespace=self.namespace, budget=self.budget,
+                                                 operator_authorized=True)
+                self.assert_released_duplicate()
+
+    def test_native_stop_refuses_backend_errors_or_unexpected_present_slots(self):
+        original = f"socket:[{BACKEND_INODE}]"
+        missing = FileNotFoundError(errno.ENOENT, "backend closed")
+        for reason, observations, pair_count in (
+            ("permission denied", (PermissionError(errno.EACCES, "backend access denied"),), 0),
+            ("wrong type", ("anon_inode:[eventpoll]",), 0),
+            ("monitor alias", (f"socket:[{SOCKET_INODE}]",), 0),
+            ("present again", (missing, original), 1),
+            ("replaced while observing", (original, f"socket:[{BACKEND_INODE + 1}]"), 1),
+        ):
+            with self.subTest(reason=reason):
+                for mock in (self.close, self.peer, self.pair, self.syscall):
+                    mock.reset_mock()
+                self.syscall.side_effect = [DUPLICATE, 0, 0]
+                self.read_monitor_slots(*observations)
+
+                with self.assertRaises(attachment.QemuStreamAttachmentError):
+                    self.inspect_monitor(backend_may_be_absent=True)
+
+                self.assertEqual(self.pair.call_count, pair_count)
+                if pair_count:
+                    self.assert_released_duplicate()
+                else:
+                    self.syscall.assert_not_called()
+                    self.close.assert_called_once_with(PIDFD)
 
     def test_does_not_duplicate_when_generation_or_executable_is_unverified(self):
         def stale_entry(directory, name, limit):

@@ -46,12 +46,12 @@ def _pending_operation(
 
 def _observe_monitor(
     candidate: QemuDnsPortCandidate, monitor: socket, generation: BatchGeneration,
-    namespace: PinnedNetworkNamespace, budget: Budget,
+    namespace: PinnedNetworkNamespace, budget: Budget, *, backend_may_be_absent: bool = False,
 ) -> QemuMonitorAttachment:
     receipt = inspect_pinned_qemu_monitor(
         monitor=monitor, process_dir=candidate.process_dir, profile=candidate.profile, pid=generation.pid,
         start_ticks=generation.start_ticks, executable=candidate.executable, namespace=namespace,
-        budget=budget, operator_authorized=True,
+        budget=budget, operator_authorized=True, backend_may_be_absent=backend_may_be_absent,
     )
     if (
         type(receipt) is not QemuMonitorAttachment
@@ -91,9 +91,12 @@ class QemuGuestControl:
         self._qmp = qmp
         self._resume_attempted = False
 
-    def _require_current_monitor(self, budget: Budget) -> None:
+    def _require_current_monitor(self, budget: Budget, *, backend_may_be_absent: bool = False) -> None:
         self._process.verify_live(budget)
-        current = _observe_monitor(self._candidate, self._monitor, self._generation, self._namespace, budget)
+        current = _observe_monitor(
+            self._candidate, self._monitor, self._generation, self._namespace, budget,
+            backend_may_be_absent=backend_may_be_absent,
+        )
         if current != self._receipt:
             raise ContainmentRejected("The private QEMU monitor no longer matches the admitted endpoint pair")
 
@@ -138,7 +141,9 @@ class QemuGuestControl:
         if self._process.exited(budget):
             return True
         try:
-            self._require_current_monitor(budget)
+            self._require_current_monitor(
+                budget, backend_may_be_absent=type(self._candidate.profile.binding) is NativeQemuBinding,
+            )
         except TimeoutError:
             raise
         except (ContainmentRejected, PreflightError, LinkTopologyError, OSError):

@@ -23,7 +23,7 @@ from .host_link_identity import PinnedNetworkNamespace, _identity, _open_directo
 from .link_topology import LinkTopologyError
 from .qemu_executable import QemuExecutableFacts, _recheck_qemu_executable
 from .qemu_runtime import _MAX_ARGV, _MAX_NUMBER, _MAX_STAT, _start_ticks
-from .qemu_stream_launch import QemuStreamLaunchProfile
+from .qemu_stream_launch import NativeQemuBinding, QemuStreamLaunchProfile
 from .tap_descriptor import _KCMP_FILE, _SYS_KCMP, _SYS_PIDFD_GETFD, _native_abi
 from .unix_stream_peer import UnixStreamPair, inspect_unix_stream_pair
 from .virtualization import PreflightError
@@ -70,11 +70,24 @@ def _read_generation_argv(process: int, pid: int, start_ticks: int) -> bytes:
 
 
 def _socket_inode(descriptors: int, slot: int) -> int:
-    link = os.readlink(str(slot), dir_fd=descriptors)
+    return _socket_link_inode(os.readlink(str(slot), dir_fd=descriptors))
+
+
+def _socket_link_inode(link: str) -> int:
     match = _SOCKET_LINK.fullmatch(link)
     if match is None or (inode := int(match[1])) > 2**32 - 1:
         raise QemuStreamAttachmentError("The enrolled QEMU backend slot does not identify a Linux socket inode")
     return inode
+
+
+def _monitor_backend_inode(descriptors: int, slot: int, *, may_be_absent: bool) -> int | None:
+    try:
+        link = os.readlink(str(slot), dir_fd=descriptors)
+    except FileNotFoundError:
+        if may_be_absent:
+            return None
+        raise
+    return _socket_link_inode(link)
 
 
 def _require_same_file(syscall, watcher, *, pid: int, slot: int, duplicate: int) -> None:
@@ -122,17 +135,24 @@ def inspect_pinned_qemu_stream(
 def inspect_pinned_qemu_monitor(
     *, monitor: socket.socket, process_dir: int, profile: QemuStreamLaunchProfile, pid: int, start_ticks: int,
     executable: QemuExecutableFacts, namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool,
+    backend_may_be_absent: bool = False,
 ) -> QemuMonitorAttachment:
-    """Observe the enrolled monitor's private peer under the provider lease."""
+    """Observe the enrolled monitor's private peer under the provider lease.
+
+    Native control may allow the data slot to be absent only for journaled
+    STOP after broker retirement. The original monitor proof still applies.
+    """
     if type(profile) is not QemuStreamLaunchProfile:
         raise QemuStreamAttachmentError("QEMU monitor attribution requires an explicitly enrolled monitor slot")
+    if type(backend_may_be_absent) is not bool or (backend_may_be_absent and type(profile.binding) is not NativeQemuBinding):
+        raise QemuStreamAttachmentError("An absent Ethernet slot is permitted only for native QEMU retirement")
     expected_slot = profile.expected_monitor_fd
     if type(expected_slot) is not int or not 3 <= expected_slot <= _MAX_NUMBER or expected_slot == profile.expected_backend_fd:
         raise QemuStreamAttachmentError("QEMU monitor attribution requires an explicitly enrolled monitor slot")
     digest, slot, pair = _inspect_pinned_qemu_socket(
         broker=monitor, process_dir=process_dir, profile=profile, pid=pid, start_ticks=start_ticks,
         executable=executable, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
-        expected_monitor_fd=expected_slot,
+        expected_monitor_fd=expected_slot, backend_may_be_absent=backend_may_be_absent,
     )
     return QemuMonitorAttachment(pid, start_ticks, digest, slot, pair)
 
@@ -140,7 +160,7 @@ def inspect_pinned_qemu_monitor(
 def _inspect_pinned_qemu_socket(
     *, broker: socket.socket, process_dir: int, profile: QemuStreamLaunchProfile, pid: int, start_ticks: int,
     executable: QemuExecutableFacts, namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool,
-    expected_monitor_fd: int | None,
+    expected_monitor_fd: int | None, backend_may_be_absent: bool = False,
 ) -> tuple[str, int, UnixStreamPair]:
     purpose = "stream" if expected_monitor_fd is None else "monitor"
     if (
@@ -195,7 +215,7 @@ def _inspect_pinned_qemu_socket(
             inode = _socket_inode(descriptors, slot)
             backend_inode = None
             if expected_monitor_fd is not None:
-                backend_inode = _socket_inode(descriptors, launch.backend_fd)
+                backend_inode = _monitor_backend_inode(descriptors, launch.backend_fd, may_be_absent=backend_may_be_absent)
                 if backend_inode == inode:
                     raise QemuStreamAttachmentError("The QEMU monitor shares the enrolled Ethernet backend socket")
             budget.check()
@@ -215,9 +235,12 @@ def _inspect_pinned_qemu_socket(
             if (
                 _identity(os.stat("fd", dir_fd=process, follow_symlinks=False)) != _identity(os.fstat(descriptors))
                 or _socket_inode(descriptors, slot) != inode
-                or (backend_inode is not None and _socket_inode(descriptors, launch.backend_fd) != backend_inode)
             ):
                 raise QemuStreamAttachmentError("The enrolled QEMU socket slot changed during observation")
+            if expected_monitor_fd is not None:
+                current_backend = _monitor_backend_inode(descriptors, launch.backend_fd, may_be_absent=backend_may_be_absent)
+                if current_backend != backend_inode and not (backend_may_be_absent and current_backend is None):
+                    raise QemuStreamAttachmentError("The enrolled QEMU socket slot changed during observation")
             _require_same_file(syscall, watcher, pid=pid, slot=slot, duplicate=duplicate)
             namespace.recheck()
             budget.check()
