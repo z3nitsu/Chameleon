@@ -115,6 +115,33 @@ Use a private state directory dedicated to this provider and fixture. Recovery t
 
 ### Paired connected worlds
 
+#### Build and verify the paired images
+
+Use the `link` object from the reviewed paired topology as `LINK.json`. Use the canonical simulator boot record for the selected world and exact enabled provider binaries. Stage separate analysis and simulator runtime manifests. The analysis includes the reviewed tracer. The simulator includes its enabled providers and the reviewed `ip` and `tc` binaries. [Simulator boot inputs](WORLDS.md#simulator-boot-enrollment) · [Analysis image builder](../tools/build_network_smoke.py)
+
+```sh
+python -m tools.build_paired_images \
+  --link "$LINK" --boot-enrollment "$SIMULATOR_BOOT" \
+  --busybox "$BUSYBOX" --busybox-sha256 "$BUSYBOX_SHA256" \
+  --analysis-runtime-root "$ANALYSIS_RUNTIME" \
+  --analysis-runtime-manifest "$ANALYSIS_MANIFEST" \
+  --analysis-runtime-manifest-sha256 "$ANALYSIS_MANIFEST_SHA256" \
+  --simulator-runtime-root "$SIMULATOR_RUNTIME" \
+  --simulator-runtime-manifest "$SIMULATOR_MANIFEST" \
+  --simulator-runtime-manifest-sha256 "$SIMULATOR_MANIFEST_SHA256" \
+  --fixture-version v2 --output "$IMAGES"
+```
+
+Choose a new output directory under an existing protected parent. A complete set includes both boot archives, both image receipts, and the canonical boot and peer records. Retain the SHA-256 of `complete.json` independently. When the set moves to the intended lab, use that pin to verify its exact inventory and peer assignments before enrolling the role files.
+
+```sh
+python -m tools.verify_paired_images --images "$IMAGES" --manifest-sha256 "$IMAGES_SHA256"
+```
+
+Use `analysis-image.json` and `simulator-image.json` for the role receipts, and `simulator-boot.v1.json` for the simulator boot enrollment. Pin the corresponding archive for each role at its enrolled boot location. The image set is an offline artifact. The lab checks below establish provider, network, and snapshot readiness. [Paired image builder](../tools/build_paired_images.py) · [Image set verification](../tools/verify_paired_images.py)
+
+#### Qualify and run the pair
+
 `chameleon paired preflight --lab LAB.json` inspects the provider, host link, boot files, and idle domains from the protected connected enrollment. It also validates both proposed launch definitions against the enrolled snapshots without submitting them to libvirt. The managed commands use the same enrollment and an existing private paired state directory. Collector flags are optional and replay must match the source collection policy. [Paired architecture](ARCHITECTURE.md#managed-paired-connected-worlds) · [Paired enrollment loader](../chameleon/paired_lab_config.py)
 
 The controller account must own both enrolled boot and serial directories and have effective write and search access. Keep both directories protected from group and other listing and writes, and grant the enrolled QEMU processes the traversal and file access their profiles require. Preflight checks the original directory identities and permissions before checking the provider. Fresh runs, paused qualification, and replay repeat the directory checks before initializing controller state.
