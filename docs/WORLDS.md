@@ -307,6 +307,17 @@ The tool launches an owned controller worker. It pauses the worker immediately a
 
 Keep the report with the private enrollment and run state. If the result reports `idle_verified: false`, inspect the exact run and use its original enrollment for recovery. An unresolved run remains quarantined. [Native confinement](NATIVE_CONFINEMENT.md#qualify-the-enrolled-host-separately)
 
+#### Qualify cleanup after the execution deadline
+
+Use a fresh enrollment with empty consoles in the same dedicated Linux qualification scope.
+
+```sh
+python -m tools.qualify_udp_batch_timeout --lab "$BATCH_LAB" \
+  --output "$BATCH_EVIDENCE_ROOT" --timeout 60 --cleanup-timeout 30 --authorize-timeout
+```
+
+This run waits for the original execution deadline after the first receiver's resume becomes durable. The other guests remain paused and broker workers stay gated. The normal controller handles the timeout with its separate cleanup deadline. The tool checks that cleanup returned on time, the original journal records every member retired, the kernel confirms absence of those processes, and the reserved packet directory is empty. A successful qualification reports `outcome: "timed-out"` and the execution and cleanup timing. Recovery after a failed check remains a failed qualification, even if recovery subsequently verifies the lab idle. [Native confinement](NATIVE_CONFINEMENT.md#qualify-the-enrolled-host-separately)
+
 ### Verify retained UDP probe captures
 
 Save the original topology and the adapter's exact sender and receiver port enrollment independently of the captures. The `udp_peer_probe_capture_enrollment` helper exports the version 1 JSON object from verified adapter bindings. Keep it with the lifecycle record and retain both stopped consoles and the canonical broker trace as separate files. Use private local files that will remain stable during verification. [Enrollment export](../chameleon/udp_peer_probe_files.py)

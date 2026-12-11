@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Verify the interrupted native UDP lifecycle using real private SQLite state."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+from uuid import UUID
 
 from chameleon.controller import RecoveryRequired
+from chameleon.evidence_manifest import canonical_json
 from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, QemuBatchJournal
 from chameleon.qemu_guard_identity import QemuGuardIdentity
 from tools.udp_batch_recovery_journal import observe_resume_cut, verify_retired_resume_cut
@@ -104,6 +108,45 @@ class UdpBatchRecoveryJournalTests(unittest.TestCase):
         self.journal.acknowledge(intent)
         with self.assertRaisesRegex(RecoveryRequired, "first receiver|recorded paused"):
             self.observe()
+
+    def test_sole_acknowledged_resume_has_distinct_hash_and_verified_retirement(self):
+        launch_ids = (UUID(int=index) for index in range(1, len(MEMBERS) + 1))
+        with patch("chameleon.qemu_batch_journal.uuid4", side_effect=launch_ids):
+            _, intent = self.pending_resume()
+        pending = self.observe()
+        self.assertIs(pending.acknowledged, False)
+        self.assertEqual(pending.sha256, "6f15d689926f16742855a0a4adf3e08ee5d0801f91777736fb806c2af0f3c795")
+        with self.assertRaisesRegex(RecoveryRequired, "first receiver phase"):
+            self.observe(acknowledged=True)
+
+        self.journal.acknowledge(intent)
+        acknowledged = self.observe(acknowledged=True)
+        self.assertEqual(acknowledged, replace(pending, acknowledged=True))
+        document = {"schema_version": 1, "scope": "native-udp-batch-resume-cut", **asdict(acknowledged)}
+        self.assertEqual(acknowledged.sha256, sha256(canonical_json(document)).hexdigest())
+        self.assertNotEqual(acknowledged.sha256, pending.sha256)
+        self.assertEqual(self.observe(acknowledged=True).sha256, acknowledged.sha256)
+        with self.assertRaisesRegex(RecoveryRequired, "expected first receiver phase"):
+            self.observe(acknowledged=True, first_receiver=MEMBERS[1])
+        for invalid in (None, 1, "true"):
+            with self.subTest(mode=invalid), self.assertRaises(RecoveryRequired):
+                self.observe(acknowledged=invalid)
+            with self.subTest(receipt=invalid), self.assertRaises(RecoveryRequired):
+                replace(acknowledged, acknowledged=invalid)
+
+        self.retire()
+        self.journal.finish(RUN)
+        self.assertIsNone(verify_retired_resume_cut(self.reopen(), acknowledged))
+
+    def test_acknowledged_cut_rejects_pending_or_running_sibling(self):
+        owners, intent = self.pending_resume()
+        self.journal.acknowledge(intent)
+        sibling = self.journal.begin(owners[MEMBERS[1]], BatchOperation.RESUME)
+        with self.assertRaisesRegex(RecoveryRequired, "no pending mutation"):
+            self.observe(acknowledged=True)
+        self.journal.acknowledge(sibling)
+        with self.assertRaisesRegex(RecoveryRequired, "sibling recorded paused"):
+            self.observe(acknowledged=True)
 
     def test_missing_native_guard_refuses_even_with_valid_paused_roster_and_intent(self):
         owners = self.pause(native=False)

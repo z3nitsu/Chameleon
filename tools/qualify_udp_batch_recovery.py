@@ -208,12 +208,11 @@ def _recover_failed_cut(job: _Job) -> bool:
         return False
 
 
-def qualify(
-    lab: Path, output: Path, *, operator_authorized: bool, timeout: int = 60, cleanup_timeout: int = 30,
-) -> dict[str, object]:
-    """Interrupt exactly one authorized native batch and verify fresh same-run recovery."""
+def _prepare_job(
+    lab: Path, output: Path, *, operator_authorized: bool, timeout: int, cleanup_timeout: int, fault: str,
+) -> _Job:
     if operator_authorized is not True or sys.platform != "linux" or os.geteuid() == 0:
-        raise QualificationError("Process-death qualification requires explicit authorization and the enrolled non-root Linux account")
+        raise QualificationError(f"{fault} qualification requires explicit authorization and the enrolled non-root Linux account")
     if any(type(seconds) is not int or not 1 <= seconds <= _MAX_SECONDS for seconds in (timeout, cleanup_timeout)):
         raise QualificationError(f"Qualification timeouts must be from 1 through {_MAX_SECONDS} seconds")
     lab = _private_path(lab, "qualification lab")
@@ -223,6 +222,16 @@ def qualify(
     _require_original(job)
     with pin_network_namespace(expected=config.namespace), open_native_qemu_state(config.state, operator_authorized=True) as lease:
         lease.journal.require_idle_launch_storage()
+    return job
+
+
+def qualify(
+    lab: Path, output: Path, *, operator_authorized: bool, timeout: int = 60, cleanup_timeout: int = 30,
+) -> dict[str, object]:
+    """Interrupt exactly one authorized native batch and verify fresh same-run recovery."""
+    job = _prepare_job(lab, output, operator_authorized=operator_authorized, timeout=timeout,
+                       cleanup_timeout=cleanup_timeout, fault="Process-death")
+    config = job.config
 
     try:
         cut = _read_cut(job, _interrupt(job))
