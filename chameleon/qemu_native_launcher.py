@@ -21,6 +21,7 @@ from .connected_qemu_runtime import _require_caller_pid_namespace, _thread_ids
 from .console_capture import LogIdentity, MAX_CONSOLE_BYTES
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .host_link_identity import PinnedNetworkNamespace, _open_directory, _read_entry
+from .link_topology import NetworkNamespaceIdentity
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings
 from .network_environment import MAX_MACHINES
 from .network_ethernet import EthernetPort
@@ -178,21 +179,27 @@ class NativeQemuEthernetBatch(ManagedQemuEthernetBatch):
         with self._prepare_launch(self._namespace, budget):
             budget.check()
 
-    def _verify_retired_environment(self, budget: Budget) -> None:
+    def _verify_retired_environment(self, budget: Budget) -> NetworkNamespaceIdentity:
         budget.check()
         if not self._active:
             raise RecoveryRequired("Native QEMU retirement requires its original state lease")
         try:
             self._lease.recheck()
             self._namespace.recheck()
-            if self._journal.states(budget.run_id)[0].owner.boot_id != self._namespace.identity.boot_id:
+            observed = self._namespace.identity
+            recorded = self._journal.native_namespace(budget.run_id)
+            original_boot = recorded.boot_id if recorded is not None else self._journal.states(budget.run_id)[0].owner.boot_id
+            if original_boot != observed.boot_id:
                 raise RecoveryRequired("Native QEMU retirement requires its original host boot")
+            if recorded is not None and recorded != observed:
+                raise RecoveryRequired("Native QEMU retirement requires its original network namespace")
             require_loopback_only(deadline=budget.deadline)
             self._namespace.recheck()
             self._lease.recheck()
         except (OSError, ValueError) as exc:
             raise RecoveryRequired("Native QEMU retirement requires a verified loopback-only network namespace") from exc
         budget.check()
+        return observed
 
     def active_run_id(self) -> str | None:
         """Read the current run under its original state lease."""

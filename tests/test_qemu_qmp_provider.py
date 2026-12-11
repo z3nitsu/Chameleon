@@ -125,6 +125,24 @@ class QmpEthernetProviderTests(unittest.TestCase):
         budget = self.managed._budget()
         return budget, self.journal.reserve(budget.run_id, self.managed.boot, native_guard_required=native_guard_required)
 
+    def test_native_start_refuses_substituted_namespace_before_claim_and_launch(self):
+        budget = self.managed._budget()
+        original = self.managed.group.namespace
+        other = PinnedNetworkNamespace(24, 25, replace(original.identity, inode=original.identity.inode + 1))
+        owner, *_ = self.journal.reserve(
+            budget.run_id, self.managed.boot, native_guard_required=True, native_namespace=original.identity,
+        )
+        intent = self.journal.begin(owner, BatchOperation.START_PAUSED)
+        with (
+            patch.object(other, "recheck"),
+            self._factory(native_guard_required=True, namespace=other) as provider,
+            self.assertRaisesRegex(RecoveryRequired, "namespace"),
+        ):
+            provider.start_paused(intent, budget)
+        self.assertFalse(self.launches)
+        self.open_control.assert_not_called()
+        self.assertTrue(self.journal.retire_undispatched_native_start(intent))
+
     def _guard_identity(self, owner):
         generation = self.managed.generations[owner.member]
         return QemuGuardIdentity(

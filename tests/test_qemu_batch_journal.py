@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from chameleon.controller import RecoveryRequired
+from chameleon.link_topology import NetworkNamespaceIdentity
 from chameleon.paused_report import MAX_PAUSED_REPORT_BYTES, decode_paused_report, encode_paused_report
 from chameleon.qemu_batch_journal import (
     NATIVE_PAUSED_REPORT_SCOPE, BatchGeneration, BatchIntent, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal,
@@ -26,6 +27,7 @@ DEPLOYMENT = "d" * 64
 ENROLLMENT = "e" * 64
 BOOT = "a35cf345-23f7-4bf5-a902-98211777bb41"
 NEXT_BOOT = "0455bd96-dc07-4d30-8890-05925b28e307"
+NATIVE_NAMESPACE = NetworkNamespaceIdentity(boot_id=BOOT, device=2**64 - 1, inode=2**64 - 2)
 INGRESS = BatchMember("left", "analysis", "64fa0ef7-86d7-46dc-a068-feb7fd6af890")
 SERVICE = BatchMember("left", "fixture", "7cffe976-3ad0-44dc-bcdb-9df4fe84407b")
 SIBLING = BatchMember("right", "analysis", "b6bbea84-4653-4d49-a927-eba65319286f")
@@ -263,6 +265,105 @@ class QemuBatchJournalTests(unittest.TestCase):
             reopened.mark_retired(state)
         reopened.finish(NEXT_RUN)
         self.assertIsNone(reopened.paused_report(NEXT_RUN))
+
+    def test_native_namespace_binds_original_boot_and_exact_unsigned_identity_for_finish(self):
+        journal = self.open()
+        with self.assertRaisesRegex(ValueError, "guarded reservation"):
+            journal.reserve(RUN, BOOT, native_namespace=NATIVE_NAMESPACE)
+        with self.assertRaisesRegex(ValueError, "original host boot"):
+            journal.reserve(RUN, NEXT_BOOT, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)
+        self.assertIsNone(journal.active_run_id())
+
+        owners = journal.reserve(RUN, BOOT, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)
+        reopened = self.open(existing_only=True)
+        self.assertEqual(reopened.native_namespace(RUN), NATIVE_NAMESPACE)
+        self.assertEqual(reopened.reserve(RUN, BOOT, native_guard_required=True, native_namespace=NATIVE_NAMESPACE), owners)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute(
+                "SELECT namespace_device, typeof(namespace_device), namespace_inode, typeof(namespace_inode) "
+                "FROM batch_native_network_namespaces WHERE run_id=?", (RUN,),
+            ).fetchone(), (str(NATIVE_NAMESPACE.device), "text", str(NATIVE_NAMESPACE.inode), "text"))
+        foreign = replace(NATIVE_NAMESPACE, inode=NATIVE_NAMESPACE.inode - 1)
+        for scope in (None, foreign):
+            with self.subTest(scope=scope), self.assertRaisesRegex(RecoveryRequired, "different native network namespace"):
+                reopened.reserve(RUN, BOOT, native_guard_required=True, native_namespace=scope)
+
+        for state in reopened.states(RUN):
+            reopened.mark_retired(state)
+        for scope in (None, foreign, replace(NATIVE_NAMESPACE, boot_id=NEXT_BOOT)):
+            with self.subTest(scope=scope), self.assertRaisesRegex(RecoveryRequired, "original (host boot|reserved network namespace)"):
+                reopened.finish(RUN, native_namespace=scope)
+            self.assertEqual(reopened.active_run_id(), RUN)
+        reopened.finish(RUN, native_namespace=NATIVE_NAMESPACE)
+        self.assertIsNone(reopened.active_run_id())
+        self.assertEqual(reopened.native_namespace(RUN), NATIVE_NAMESPACE)
+        with self.assertRaisesRegex(RecoveryRequired, "original reserved network namespace"):
+            reopened.finish(RUN, native_namespace=foreign)
+        reopened.finish(RUN, native_namespace=NATIVE_NAMESPACE)
+
+    def test_scoped_start_checks_the_namespace_without_consuming_a_mismatched_claim(self):
+        journal = self.open()
+        owner = journal.reserve(RUN, BOOT, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)[0]
+        intent = journal.begin(owner, START)
+        foreign = replace(NATIVE_NAMESPACE, inode=NATIVE_NAMESPACE.inode - 1)
+        reopened = self.open(existing_only=True)
+        for scope in (None, foreign, replace(NATIVE_NAMESPACE, boot_id=NEXT_BOOT)):
+            with self.subTest(scope=scope), self.assertRaisesRegex(RecoveryRequired, "original (host boot|reserved network namespace)"):
+                reopened.claim_start_dispatch(intent, native_guard_required=True, native_namespace=scope)
+            self.assertIsNone(reopened.native_guard_dispatch(owner))
+        reopened.claim_start_dispatch(intent, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)
+        self.assertIsNotNone(reopened.native_guard_dispatch(owner))
+        with self.assertRaisesRegex(RecoveryRequired, "already consumed"):
+            reopened.claim_start_dispatch(intent, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)
+
+    def test_legacy_native_namespace_remains_absent_after_same_boot_recovery(self):
+        journal = self.open()
+        journal.reserve(RUN, BOOT, native_guard_required=True)
+        reopened = self.open(existing_only=True)
+        before = self.path.read_bytes()
+        self.assertIsNone(reopened.native_namespace(RUN))
+        self.assertEqual(self.path.read_bytes(), before)
+        with self.assertRaisesRegex(RecoveryRequired, "different native network namespace"):
+            reopened.reserve(RUN, BOOT, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)
+        for state in reopened.states(RUN):
+            reopened.mark_retired(state)
+        with self.assertRaisesRegex(RecoveryRequired, "original host boot"):
+            reopened.finish(RUN, native_namespace=replace(NATIVE_NAMESPACE, boot_id=NEXT_BOOT))
+        reopened.finish(RUN, native_namespace=NATIVE_NAMESPACE)
+        self.assertIsNone(reopened.native_namespace(RUN))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='batch_native_network_namespaces'").fetchone())
+        with self.assertRaisesRegex(RecoveryRequired, "no exact enrolled run"):
+            reopened.native_namespace(NEXT_RUN)
+
+    def test_native_namespace_refuses_corrupt_rows_and_tampered_schema(self):
+        journal = self.open()
+        journal.reserve(RUN, BOOT, native_guard_required=True, native_namespace=NATIVE_NAMESPACE)
+        for state in journal.states(RUN):
+            journal.mark_retired(state)
+        for bad in ("01", "1\0", "0", str(2**64), bytes(21)):
+            with self.subTest(bad=bad):
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute("UPDATE batch_native_network_namespaces SET namespace_inode=? WHERE run_id=?", (bad, RUN))
+                with self.assertRaisesRegex(RecoveryRequired, "stored native QEMU network namespace is invalid"):
+                    journal.native_namespace(RUN)
+                with self.assertRaisesRegex(RecoveryRequired, "stored native QEMU network namespace is invalid"):
+                    journal.finish(RUN, native_namespace=NATIVE_NAMESPACE)
+                self.assertEqual(journal.active_run_id(), RUN)
+
+        foreign = replace(NATIVE_NAMESPACE, inode=NATIVE_NAMESPACE.inode - 1)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE batch_native_network_namespaces SET namespace_inode=? WHERE run_id=?", (str(foreign.inode), RUN))
+        with self.assertRaisesRegex(RecoveryRequired, "original reserved network namespace"):
+            journal.finish(RUN, native_namespace=NATIVE_NAMESPACE)
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP TABLE batch_native_network_namespaces")
+            db.execute("CREATE TABLE BATCH_NATIVE_NETWORK_NAMESPACES (run_id TEXT)")
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(RecoveryRequired, "network namespace journal schema"):
+            self.open(existing_only=True).native_namespace(RUN)
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_v2_report_must_match_original_enrollment_to_finish_and_reopen(self):
         self.retire_paused(enrollment_sha256=ENROLLMENT)

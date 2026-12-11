@@ -44,7 +44,7 @@ from chameleon.qemu_stream_network import QemuFrameStreamError
 from chameleon.route_netlink import RouteNetlinkError
 from chameleon.unix_diag_capability import UnixDiagCapabilityError
 from test_boot_artifacts import UID, policy as boot_policy
-from test_qemu_batch_journal import DEPLOYMENT, RUN
+from test_qemu_batch_journal import DEPLOYMENT, RUN, _GUARD
 from test_qemu_dns_environment import EXECUTABLE, NAMESPACE, candidate, environment
 
 
@@ -365,7 +365,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
             generation = BatchGeneration(item.pid, item.start_ticks, EXECUTABLE.sha256)
             with self.assertRaisesRegex(RecoveryRequired, "requires a guarded dispatch"):
                 self.journal.claim_start_dispatch(intent)
-            self.journal.claim_start_dispatch(intent, native_guard_required=True)
+            self.journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=self.namespace.identity)
             with open_provider.call_args.kwargs["launch"](intent, budget):
                 self.journal.record_native_guard(intent, identity=QemuGuardIdentity(
                     pid=generation.pid, boot_id=NAMESPACE.boot_id, start_ticks=generation.start_ticks,
@@ -553,6 +553,78 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.guard_identity.assert_not_called()
         self.open_console.assert_not_called()
         self.open_firmware.assert_not_called()
+
+    def test_managed_start_reserves_exact_namespace_before_dispatch(self):
+        provider = Mock()
+        provider.read_boot_id.return_value = NAMESPACE.boot_id
+
+        def first_start(intent, budget):
+            witness = QemuBatchJournal(self.journal_path, deployment_sha256=DEPLOYMENT,
+                                       members=self.enrollment.members, existing_only=True)
+            self.assertEqual((intent.owner.run_id, budget.run_id, witness.active_run_id()), (RUN, RUN, RUN))
+            self.assertEqual(witness.native_namespace(RUN), NAMESPACE)
+            raise RecoveryRequired("scripted cutoff before starting first guest")
+
+        provider.start_paused.side_effect = first_start
+        with (
+            patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(provider)),
+            self.open_batch() as managed,
+            self.assertRaisesRegex(RecoveryRequired, "cutoff before starting"),
+        ):
+            managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+        provider.start_paused.assert_called_once()
+        provider.resume.assert_not_called()
+        self.open_console.assert_not_called()
+
+    def test_same_boot_foreign_namespace_retires_guests_without_finishing_until_original_returns(self):
+        owners = self.journal.reserve(RUN, NAMESPACE.boot_id, native_guard_required=True, native_namespace=NAMESPACE)
+        for index, owner in enumerate(owners, 1):
+            intent = self.journal.begin(owner, BatchOperation.START_PAUSED)
+            guard = replace(_GUARD, pid=400 + index, boot_id=owner.boot_id, pidfd_inode=_GUARD.pidfd_inode + index)
+            generation = BatchGeneration(guard.pid, guard.start_ticks, f"{index:064x}")
+            self.journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=NAMESPACE)
+            self.journal.record_native_guard(intent, identity=guard, argv_sha256=generation.argv_sha256)
+            self.journal.acknowledge(intent, generation=generation)
+
+        provider = Mock()
+        provider.read_boot_id.return_value = NAMESPACE.boot_id
+        provider.stop_verified.return_value = True
+        wrong_device = PinnedNetworkNamespace(_PROC_ROOT, 41, replace(NAMESPACE, device=NAMESPACE.device + 1))
+        wrong_inode = PinnedNetworkNamespace(_PROC_ROOT, 41, replace(NAMESPACE, inode=NAMESPACE.inode + 1))
+        with (
+            patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(provider)),
+            patch.object(wrong_device, "recheck"), patch.object(wrong_inode, "recheck"),
+        ):
+            with self.open_batch(recover=True, namespace=wrong_device) as recovery:
+                with self.assertRaisesRegex(RecoveryRequired, "original network namespace"):
+                    recovery.stop(budget=self.budget)
+            reopened = QemuBatchJournal(self.journal_path, deployment_sha256=DEPLOYMENT,
+                                        members=self.enrollment.members, existing_only=True)
+            self.assertEqual(reopened.active_run_id(), RUN)
+            self.assertEqual(reopened.native_namespace(RUN), NAMESPACE)
+            retired = reopened.states(RUN)
+            self.assertTrue(all(state.phase is BatchPhase.RETIRED and state.pending is None for state in retired))
+            self.assertEqual([item.args[0].owner for item in provider.stop_verified.call_args_list], list(reversed(owners)))
+
+            after_stops = self.journal_path.read_bytes()
+            with self.open_batch(recover=True, namespace=wrong_inode) as recovery:
+                with self.assertRaisesRegex(RecoveryRequired, "original network namespace"):
+                    recovery.stop(budget=self.budget)
+            self.assertEqual(self.journal_path.read_bytes(), after_stops)
+            self.loopback_inventory.assert_not_called()
+
+            with self.open_batch(recover=True) as recovery:
+                recovery.stop(budget=self.budget)
+                recovery.stop(budget=self.budget)
+        self.assertIsNone(reopened.active_run_id())
+        self.assertEqual(reopened.native_namespace(RUN), NAMESPACE)
+        self.assertEqual(reopened.states(RUN), retired)
+        self.assertEqual(provider.stop_verified.call_count, len(owners))
+        self.loopback_inventory.assert_called_once_with(deadline=self.budget.deadline)
+        provider.start_paused.assert_not_called()
+        provider.resume.assert_not_called()
+        provider.prove_retired.assert_not_called()
+        self.open_console.assert_not_called()
 
     def test_failed_post_retirement_inventory_keeps_run_active_until_recovery(self):
         owners = self.journal.reserve(RUN, NAMESPACE.boot_id, paused_only=True, enrollment_sha256="e" * 64)

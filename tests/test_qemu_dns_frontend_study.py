@@ -217,7 +217,7 @@ class _DnsFrontendFixture:
                 self.assertEqual(lease.journal.active_run_id(), RUN)
                 started = self.candidates[intent.owner.member]
                 generation = started.generation
-                lease.journal.claim_start_dispatch(intent, native_guard_required=True)
+                lease.journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=namespace.identity)
                 lease.journal.record_native_guard(intent, identity=QemuGuardIdentity(
                     pid=generation.pid, boot_id=intent.owner.boot_id, start_ticks=generation.start_ticks,
                     process_device=17, process_inode=generation.pid + 1, pid_namespace_device=4, pid_namespace_inode=23,

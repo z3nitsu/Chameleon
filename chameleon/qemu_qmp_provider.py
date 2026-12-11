@@ -68,7 +68,10 @@ class _QmpEthernetBatchProvider:
         if intent.owner.boot_id != self.read_boot_id(budget):
             raise RecoveryRequired("QEMU start requires the original host boot")
         budget.check()
-        self._journal.claim_start_dispatch(intent, native_guard_required=self._native_guard_required)
+        self._journal.claim_start_dispatch(
+            intent, native_guard_required=self._native_guard_required,
+            native_namespace=self._namespace.identity if self._native_guard_required else None,
+        )
         with ExitStack() as guest_handles, ExitStack() as unclaimed:
             guest = guest_handles.enter_context(self._launch(intent, budget))
             if type(guest) is not QemuLaunchedGuest or type(guest.started) is not StartedBatchPort:

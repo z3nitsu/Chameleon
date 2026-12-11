@@ -11,6 +11,7 @@ from typing import Protocol, cast
 
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .host_link_identity import PinnedNetworkNamespace
+from .link_topology import NetworkNamespaceIdentity
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings
 from .network_ethernet import EthernetPort
 from .paused_report import _SHA256, encode_paused_report
@@ -249,6 +250,7 @@ class ManagedQemuEthernetBatch:
             owners = self._journal.reserve(
                 budget.run_id, boot_id, paused_only=retire is not None, native_guard_required=self._native_guard_required,
                 enrollment_sha256=enrollment_sha256,
+                native_namespace=namespace.identity if self._native_guard_required else None,
             )
             complete = False
             try:
@@ -311,8 +313,9 @@ class ManagedQemuEthernetBatch:
         """Retire independently pinned guests and keep unresolved claims active."""
         self._retire(budget=budget)
 
-    def _verify_retired_environment(self, budget: Budget) -> None:
+    def _verify_retired_environment(self, budget: Budget) -> NetworkNamespaceIdentity | None:
         """Check provider-specific containment after all guest retirement is acknowledged."""
+        return None
 
     def _retire(self, *, budget: Budget, paused_report: tuple[bytes, str] | None = None) -> None:
         if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf:
@@ -352,5 +355,5 @@ class ManagedQemuEthernetBatch:
                 failures.append(exc)
         if failures:
             raise RecoveryRequired("QEMU Ethernet batch cleanup remains unresolved") from failures[0]
-        self._verify_retired_environment(budget)
-        self._journal.finish(active, paused_report=paused_report)
+        namespace = self._verify_retired_environment(budget)
+        self._journal.finish(active, paused_report=paused_report, native_namespace=namespace)

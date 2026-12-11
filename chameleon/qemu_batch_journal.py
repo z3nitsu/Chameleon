@@ -13,6 +13,7 @@ import sqlite3
 from uuid import UUID, uuid4
 
 from .controller import RecoveryRequired
+from .link_topology import LinkTopologyError, NetworkNamespaceIdentity
 from .network_attribution import _LOGICAL_ID
 from .network_environment import MAX_MACHINES
 from .paused_report import MAX_PAUSED_REPORT_BYTES, PausedReportError, decode_paused_report
@@ -80,6 +81,14 @@ _NATIVE_RESERVATIONS = "batch_native_launch_reservations"
 _NATIVE_RESERVATION_SQL = f"""CREATE TABLE {_NATIVE_RESERVATIONS} (
     run_id TEXT PRIMARY KEY NOT NULL REFERENCES batch_runs(run_id),
     protocol INTEGER NOT NULL CHECK (protocol = 1)
+)"""
+_NATIVE_NAMESPACES = "batch_native_network_namespaces"
+_NATIVE_NAMESPACE_INDEX = f"sqlite_autoindex_{_NATIVE_NAMESPACES}_1"
+_NATIVE_NAMESPACE_SQL = f"""CREATE TABLE {_NATIVE_NAMESPACES} (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES {_NATIVE_RESERVATIONS}(run_id),
+    protocol INTEGER NOT NULL CHECK (protocol = 1),
+    namespace_device TEXT NOT NULL,
+    namespace_inode TEXT NOT NULL
 )"""
 _PAUSED_TABLE = "batch_paused_qualifications"
 _PAUSED_TRIGGER = "batch_paused_qualification_no_resume"
@@ -439,6 +448,55 @@ class QemuBatchJournal:
             raise RecoveryRequired("The native QEMU launch reservation protocol is invalid")
         return True
 
+    @staticmethod
+    def _native_namespace_schema(db: sqlite3.Connection) -> bool:
+        entries = db.execute(
+            "SELECT type, name, sql FROM sqlite_schema WHERE name = ? COLLATE NOCASE OR tbl_name = ? COLLATE NOCASE LIMIT 3",
+            (_NATIVE_NAMESPACES, _NATIVE_NAMESPACES),
+        ).fetchall()
+        if not entries:
+            return False
+        if {tuple(entry) for entry in entries} != {
+            ("table", _NATIVE_NAMESPACES, _NATIVE_NAMESPACE_SQL), ("index", _NATIVE_NAMESPACE_INDEX, None),
+        }:
+            raise RecoveryRequired("The native QEMU network namespace journal schema differs from enrollment")
+        return True
+
+    @classmethod
+    def _native_namespace(cls, db: sqlite3.Connection, run_id: str, boot_id: str) -> NetworkNamespaceIdentity | None:
+        if not cls._native_namespace_schema(db):
+            return None
+        row = db.execute(
+            "SELECT protocol, CASE WHEN typeof(namespace_device) = 'text' "
+            "AND length(CAST(namespace_device AS BLOB)) BETWEEN 1 AND 20 THEN namespace_device END, "
+            "CASE WHEN typeof(namespace_inode) = 'text' "
+            "AND length(CAST(namespace_inode AS BLOB)) BETWEEN 1 AND 20 THEN namespace_inode END "
+            f"FROM {_NATIVE_NAMESPACES} WHERE run_id = ?", (run_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        protocol, device, inode = row
+        if (
+            type(protocol) is not int or protocol != 1
+            or any(type(value) is not str or _DECIMAL_U64.fullmatch(value) is None for value in (device, inode))
+            or not cls._native_reservation(db, run_id)
+        ):
+            raise RecoveryRequired("The stored native QEMU network namespace is invalid")
+        try:
+            return NetworkNamespaceIdentity(boot_id=boot_id, device=int(device), inode=int(inode))
+        except LinkTopologyError as exc:
+            raise RecoveryRequired("The stored native QEMU network namespace is invalid") from exc
+
+    @classmethod
+    def _require_native_namespace(
+        cls, db: sqlite3.Connection, run_id: str, boot_id: str, observed: NetworkNamespaceIdentity | None,
+    ) -> None:
+        if observed is not None and observed.boot_id != boot_id:
+            raise RecoveryRequired("Native QEMU requires the original host boot")
+        reserved = cls._native_namespace(db, run_id, boot_id)
+        if reserved is not None and reserved != observed:
+            raise RecoveryRequired("Native QEMU requires the original reserved network namespace")
+
     def _states(self, db: sqlite3.Connection, run_id: str) -> tuple[bool, tuple[BatchMemberState, ...]]:
         runs = db.execute("SELECT boot_id, finished FROM batch_runs WHERE run_id = ? LIMIT 2", (run_id,)).fetchall()
         if len(runs) != 1 or type(runs[0]["finished"]) is not int or runs[0]["finished"] not in (0, 1):
@@ -488,6 +546,7 @@ class QemuBatchJournal:
             self._paused_schema(db)
             self._paused_enrollment_schema(db)
             self._native_reservation_schema(db)
+            self._native_namespace_schema(db)
             db.execute("SELECT run_id, boot_id, finished FROM batch_runs LIMIT 0")
             db.execute(
                 "SELECT run_id, instance_id, machine_id, domain_uuid, launch_id, phase, pending, pid, start_ticks, argv_sha256 "
@@ -500,9 +559,16 @@ class QemuBatchJournal:
             _, states = self._states(db, run_id)
             return states
 
+    def native_namespace(self, run_id: str) -> NetworkNamespaceIdentity | None:
+        """Read the original native namespace pin if the existing run recorded one."""
+        _require_format(run_id, _HEX_ID, "run ID")
+        with self._database() as db:
+            _, states = self._states(db, run_id)
+            return self._native_namespace(db, run_id, states[0].owner.boot_id)
+
     def reserve(
         self, run_id: str, boot_id: str, *, paused_only: bool = False, native_guard_required: bool = False,
-        enrollment_sha256: str | None = None,
+        enrollment_sha256: str | None = None, native_namespace: NetworkNamespaceIdentity | None = None,
     ) -> tuple[BatchOwner, ...]:
         """Atomically assign launch identities to the entire roster before any effect."""
         _require_format(run_id, _HEX_ID, "run ID")
@@ -513,6 +579,11 @@ class QemuBatchJournal:
             _require_format(enrollment_sha256, _SHA256, "paused enrollment digest")
             if not paused_only:
                 raise ValueError("A QEMU enrollment digest requires paused-only mode")
+        if native_namespace is not None and (
+            type(native_namespace) is not NetworkNamespaceIdentity or not native_guard_required
+            or native_namespace.boot_id != boot_id
+        ):
+            raise ValueError("A native QEMU network namespace requires a guarded reservation on the original host boot")
         with self._database(write=True) as db:
             active = self._active_run(db)
             if active == run_id:
@@ -526,6 +597,8 @@ class QemuBatchJournal:
                     raise RecoveryRequired("QEMU batch is already bound to a different launch mode")
                 if self._paused_enrollment(db, run_id) != enrollment_sha256:
                     raise RecoveryRequired("QEMU batch is already bound to a different paused enrollment")
+                if self._native_namespace(db, run_id, boot_id) != native_namespace:
+                    raise RecoveryRequired("QEMU batch is already bound to a different native network namespace")
                 return tuple(state.owner for state in states)
             if active is not None:
                 raise RecoveryRequired("Resolve the active QEMU batch before reserving another run")
@@ -533,12 +606,25 @@ class QemuBatchJournal:
                 raise RecoveryRequired("A finished QEMU batch run ID cannot be reused")
             has_paused_schema = self._paused_schema(db)
             has_enrollment_schema = self._paused_enrollment_schema(db)
+            has_namespace_schema = self._native_namespace_schema(db)
+            if has_namespace_schema and db.execute(
+                f"SELECT 1 FROM {_NATIVE_NAMESPACES} WHERE run_id = ?", (run_id,),
+            ).fetchone() is not None:
+                raise RecoveryRequired("A native QEMU network namespace has no original run reservation")
             owners = tuple(BatchOwner(run_id, boot_id, member, uuid4().hex) for member in self._members)
             db.execute("INSERT INTO batch_runs (run_id, boot_id) VALUES (?, ?)", (run_id, boot_id))
             if native_guard_required:
                 if not self._native_reservation_schema(db):
                     db.execute(_NATIVE_RESERVATION_SQL)
                 db.execute(f"INSERT INTO {_NATIVE_RESERVATIONS} (run_id, protocol) VALUES (?, 1)", (run_id,))
+                if native_namespace is not None:
+                    if not has_namespace_schema:
+                        db.execute(_NATIVE_NAMESPACE_SQL)
+                    db.execute(
+                        f"INSERT INTO {_NATIVE_NAMESPACES} (run_id, protocol, namespace_device, namespace_inode) "
+                        "VALUES (?, 1, ?, ?)",
+                        (run_id, str(native_namespace.device), str(native_namespace.inode)),
+                    )
             if paused_only:
                 if not has_paused_schema:
                     db.execute(_PAUSED_TABLE_SQL)
@@ -608,7 +694,10 @@ class QemuBatchJournal:
             self._store_state(db, replace(state, pending=intent))
             return intent
 
-    def claim_start_dispatch(self, intent: BatchIntent, *, native_guard_required: bool = False) -> None:
+    def claim_start_dispatch(
+        self, intent: BatchIntent, *, native_guard_required: bool = False,
+        native_namespace: NetworkNamespaceIdentity | None = None,
+    ) -> None:
         """Consume the launch's durable dispatch claim before a provider effect.
 
         The marked native launch mode requires the guard protocol. Older
@@ -618,6 +707,10 @@ class QemuBatchJournal:
             raise ValueError("QEMU batch START dispatch requires a typed intent")
         if type(native_guard_required) is not bool:
             raise ValueError("QEMU batch START dispatch requires an explicit guard protocol selection")
+        if native_namespace is not None and (
+            type(native_namespace) is not NetworkNamespaceIdentity or not native_guard_required
+        ):
+            raise ValueError("A native QEMU network namespace requires guarded dispatch")
         if intent.operation is not BatchOperation.START_PAUSED:
             raise RecoveryRequired("QEMU batch START dispatch requires an exact pending start")
         with self._database(write=True) as db:
@@ -626,6 +719,8 @@ class QemuBatchJournal:
                 raise RecoveryRequired("QEMU batch START dispatch differs from the durable pending intent")
             if self._native_reservation(db, state.owner.run_id) and not native_guard_required:
                 raise RecoveryRequired("The native QEMU launch reservation requires a guarded dispatch")
+            if native_guard_required:
+                self._require_native_namespace(db, state.owner.run_id, state.owner.boot_id, native_namespace)
             if db.execute(
                 "SELECT 1 FROM sqlite_schema WHERE name = 'batch_start_dispatch' AND type = 'table' LIMIT 1",
             ).fetchone() is None:
@@ -960,15 +1055,21 @@ class QemuBatchJournal:
                 raise RecoveryRequired("The stored DNS packet publication differs from its original guest generations")
             return manifest, device, inode
 
-    def finish(self, run_id: str, *, paused_report: tuple[bytes, str] | None = None) -> None:
+    def finish(
+        self, run_id: str, *, paused_report: tuple[bytes, str] | None = None,
+        native_namespace: NetworkNamespaceIdentity | None = None,
+    ) -> None:
         """Release the active run and any paused report after exact roster retirement."""
         _require_format(run_id, _HEX_ID, "run ID")
         if paused_report is not None and (type(paused_report) is not tuple or len(paused_report) != 2):
             raise ValueError("QEMU paused qualification requires exact report bytes and their digest")
+        if native_namespace is not None and type(native_namespace) is not NetworkNamespaceIdentity:
+            raise ValueError("Native QEMU finish requires an exact network namespace identity")
         with self._database(write=True) as db:
             finished, states = self._states(db, run_id)
             if any(state.phase is not BatchPhase.RETIRED or state.pending is not None for state in states):
                 raise RecoveryRequired("QEMU batch cannot finish until every member is retired and settled")
+            self._require_native_namespace(db, run_id, states[0].owner.boot_id, native_namespace)
             if paused_report is not None:
                 marker = self._paused_marker(db, run_id)
                 if marker is None or any(state.generation is None for state in states):

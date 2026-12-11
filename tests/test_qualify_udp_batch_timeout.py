@@ -71,13 +71,13 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
         self.clock_seconds += seconds
 
     def record_paused_roster(self):
-        owners = self.journal.reserve(RUN, BOOT, native_guard_required=True)
+        owners = self.journal.reserve(RUN, BOOT, native_guard_required=True, native_namespace=self.config.namespace)
         generations = {}
         for index, owner in enumerate(owners, 1):
             intent = self.journal.begin(owner, BatchOperation.START_PAUSED)
             guard = replace(_GUARD, pid=3000 + index, start_ticks=100 + index, pidfd_inode=500 + index)
             generation = BatchGeneration(guard.pid, guard.start_ticks, f"{index:064x}")
-            self.journal.claim_start_dispatch(intent, native_guard_required=True)
+            self.journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=self.config.namespace)
             self.journal.record_native_guard(intent, identity=guard, argv_sha256=generation.argv_sha256)
             self.journal.acknowledge(intent, generation=generation)
             generations[owner.member] = owner, generation
@@ -196,6 +196,7 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
         rescue.assert_not_called()
         self.assertEqual(tuple((self.job.output / RUN).iterdir()), ())
         verify_retired_resume_cut(self.journal, self.cut)
+        self.assertEqual(self.journal.native_namespace(RUN), self.config.namespace)
         self.sleep.assert_called()
 
     def test_empty_replacement_cannot_satisfy_the_original_packet_reservation(self):
