@@ -4,8 +4,8 @@
 from .network_attribution import NetworkEnvironmentBindings
 from .network_ethernet import MAX_FRAMES_PER_PORT, EthernetPort
 from .network_frames import UdpFrame, decode_network_frame
-from .qemu_ethernet_environment import EthernetDelivery, EthernetExchange
-from .qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from .ethernet_broker_runtime import EthernetDelivery, EthernetExchange
+from .ethernet_broker_service import EthernetPortCapture, EthernetServiceResult
 from .udp_peer_probe_trace import UdpPeerProbeTraceError, UdpProbeTraceRecord, encode_udp_peer_probe_trace
 
 

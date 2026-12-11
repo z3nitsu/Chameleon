@@ -21,8 +21,8 @@ from .network_ethernet import MAX_FRAMES_PER_PORT, EthernetPort
 from .network_ethernet_shaping import ImpairmentObservation, _seeded_ethernet_drop
 from .network_frames import ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES
 from .network_policy import NetworkDecision, NetworkPolicy
-from .qemu_ethernet_environment import EthernetDelivery, EthernetExchange
-from .qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from .ethernet_broker_runtime import EthernetDelivery, EthernetExchange
+from .ethernet_broker_service import EthernetPortCapture, EthernetServiceResult
 from .worlds import validate_world
 
 

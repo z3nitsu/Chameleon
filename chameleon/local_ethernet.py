@@ -7,21 +7,21 @@ import socket
 import sys
 
 from .controller import Budget
+from .ethernet_broker_runtime import _EthernetEnvironment
+from .ethernet_broker_service import EthernetServiceResult, _serve_ethernet_batch
+from .ethernet_stream import EthernetFrameStream, EthernetFrameStreamError
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings, _MAX_ENVIRONMENTS
 from .network_dns_port import DnsEthernetSession
 from .network_environment import MAX_MACHINES
 from .network_ethernet import EthernetPort
 from .network_policy import NetworkPolicy
-from .qemu_ethernet_environment import _EthernetEnvironment
-from .qemu_ethernet_service import EthernetServiceResult, _serve_ethernet_batch
-from .qemu_stream_network import QemuFrameStream, QemuFrameStreamError
 
 
 class _LocalEthernetEnvironment(_EthernetEnvironment):
     """Broker runtime admitted exclusively through owned anonymous sockets."""
 
 
-type _LocalPeers = dict[EthernetPort, tuple[QemuFrameStream, socket.socket]]
+type _LocalPeers = dict[EthernetPort, tuple[EthernetFrameStream, socket.socket]]
 type _LocalGroups = tuple[tuple[NetworkEnvironmentBindings, tuple[EthernetPort, ...]], ...]
 
 
@@ -31,12 +31,12 @@ def open_local_ethernet_environments(
 ) -> Iterator[tuple[tuple[_LocalEthernetEnvironment, ...], _LocalPeers]]:
     """Give the broker and fixture separate ends of the full admitted port set."""
     if sys.platform != "linux":
-        raise QemuFrameStreamError("Local Ethernet demonstration streams require Linux")
+        raise EthernetFrameStreamError("Local Ethernet demonstration streams require Linux")
     if type(groups) is not tuple or not 1 <= len(groups) <= _MAX_ENVIRONMENTS or type(complete) is not bool:
-        raise QemuFrameStreamError("The local Ethernet adapter requires a bounded environment batch")
+        raise EthernetFrameStreamError("The local Ethernet adapter requires a bounded environment batch")
     for group in groups:
         if type(group) is not tuple or len(group) != 2:
-            raise QemuFrameStreamError("The local Ethernet adapter requires a plan and port inventory per environment")
+            raise EthernetFrameStreamError("The local Ethernet adapter requires a plan and port inventory per environment")
         environment, ports = group
         if (
             type(environment) is not NetworkEnvironmentBindings or type(ports) is not tuple
@@ -44,9 +44,9 @@ def open_local_ethernet_environments(
             or len(ports) != len(environment.attachments) or any(port.instance_id != environment.instance_id for port in ports)
             or {port.attachment for port in ports} != set(environment.attachments)
         ):
-            raise QemuFrameStreamError("The local Ethernet adapter requires each environment's complete port inventory")
+            raise EthernetFrameStreamError("The local Ethernet adapter requires each environment's complete port inventory")
     if sum(len(ports) for _, ports in groups) > MAX_MACHINES:
-        raise QemuFrameStreamError("The local Ethernet adapter exceeds its batch port limit")
+        raise EthernetFrameStreamError("The local Ethernet adapter exceeds its batch port limit")
     # Validate disjoint instance, segment, and port identities before socket allocation.
     NetworkAttributor(tuple(environment for environment, _ in groups))
     with ExitStack() as owned:
@@ -60,8 +60,8 @@ def open_local_ethernet_environments(
                 broker, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
                 owned.enter_context(broker)
                 owned.enter_context(peer)
-                stream = owned.enter_context(QemuFrameStream(broker, duplex=True, keep_write_on_eof=True))
-                fixture = owned.enter_context(QemuFrameStream(peer, duplex=True))
+                stream = owned.enter_context(EthernetFrameStream(broker, duplex=True, keep_write_on_eof=True))
+                fixture = owned.enter_context(EthernetFrameStream(peer, duplex=True))
                 sessions.append(DnsEthernetSession(policy, port, stream))
                 peers[port] = fixture, peer
             runtime = _LocalEthernetEnvironment(

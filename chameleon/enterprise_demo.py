@@ -12,12 +12,12 @@ from .controller import Budget, RunCancelled
 from .enterprise_demo_evidence import verify_enterprise_demo
 from .enterprise_demo_fixture import ENTERPRISE_SCOPE, EnterpriseDemoGroup, compile_enterprise_demo
 from .ethernet_broker_evidence import _collect_rows
+from .ethernet_broker_service import EthernetServiceResult
 from .local_ethernet import _LocalPeers, open_local_ethernet_environments, serve_local_ethernet_environments
 from .network_environment import NetworkEnvironmentPlan, validate_network_environment
 from .network_ethernet import EthernetPort
 from .network_frames import TCP_ACK, TCP_FIN, TCP_PSH, TCP_SYN, decode_tcp_frame
-from .qemu_ethernet_service import EthernetServiceResult
-from .smoke_cli import _cancellation_signals
+from .run_cancellation import cancellation_signals
 
 
 _STAGE_SECONDS = 10
@@ -119,7 +119,7 @@ def run_enterprise_demo(topology_path: Path, *, instances: int = 2) -> dict[str,
         plan = validate_network_environment(read_json_object(topology_path))
         fixtures = compile_enterprise_demo(plan, instances=instances)
         groups = tuple((fixture.environment, fixture.ports) for fixture in fixtures)
-        with _cancellation_signals() as cancellation, open_local_ethernet_environments(groups, complete=True) as (runtimes, peers):
+        with cancellation_signals() as cancellation, open_local_ethernet_environments(groups, complete=True) as (runtimes, peers):
             budget = Budget(ENTERPRISE_SCOPE, monotonic() + _STAGE_SECONDS, cancellation)
             with ThreadPoolExecutor(max_workers=1) as worker:
                 service = worker.submit(

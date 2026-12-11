@@ -8,8 +8,8 @@ from .network_attribution import NetworkEnvironmentBindings
 from .network_ethernet import EthernetPort
 from .network_frames import ETHERNET_HEADER_BYTES, UdpFrame, decode_network_frame
 from .network_peer_port import EthernetPeerRouter
-from .qemu_ethernet_environment import EthernetDelivery, EthernetExchange
-from .qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from .ethernet_broker_runtime import EthernetDelivery, EthernetExchange
+from .ethernet_broker_service import EthernetPortCapture, EthernetServiceResult
 
 
 _IPV4_TTL_OFFSET = ETHERNET_HEADER_BYTES + 8

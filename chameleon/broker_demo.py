@@ -12,15 +12,15 @@ from typing import cast
 
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object, read_json_object
 from .controller import Budget, RunCancelled
+from .ethernet_broker_service import EthernetServiceResult
+from .ethernet_stream import EthernetFrameStream
 from .events import MAX_COUNTER
 from .evidence_manifest import _fields, canonical_json
 from .network_attribution import NetworkAttachment, NetworkEnvironmentBindings, _MAX_ENVIRONMENTS
 from .network_environment import MAX_MACHINES, NetworkEnvironmentPlan, validate_network_environment
 from .network_ethernet import EthernetPort
 from .network_frames import MAX_ETHERNET_FRAME_BYTES, UdpFrame, _encode_udp_frame
-from .qemu_ethernet_service import EthernetServiceResult
-from .qemu_stream_network import QemuFrameStream
-from .smoke_cli import _cancellation_signals
+from .run_cancellation import cancellation_signals
 from .udp_peer_probe_capture import project_udp_peer_probe_trace
 from .udp_peer_probe_enrollment import (
     CONTROL_PAYLOAD, CONTROL_PORT, DENIED_PAYLOAD, PROBE_PAYLOAD, RECEIVER_PORT, SENDER_PORT,
@@ -96,7 +96,7 @@ def _demo_pairs(plan: NetworkEnvironmentPlan, *, instances: int = 2) -> tuple[_D
     return tuple(pairs)
 
 
-def _received(stream: QemuFrameStream, deadline: float) -> str:
+def _received(stream: EthernetFrameStream, deadline: float) -> str:
     frame = stream.read_frame(deadline=deadline)
     if frame is None:
         raise ConfigurationError("A demonstration peer closed without its expected UDP frame")
@@ -104,7 +104,7 @@ def _received(stream: QemuFrameStream, deadline: float) -> str:
 
 
 def _exercise_peers(
-    pairs: tuple[_DemoPair, ...], peers: dict[EthernetPort, tuple[QemuFrameStream, socket.socket]], deadline: float,
+    pairs: tuple[_DemoPair, ...], peers: dict[EthernetPort, tuple[EthernetFrameStream, socket.socket]], deadline: float,
 ) -> tuple[list[str], ...]:
     for pair in pairs:
         peers[pair.sender][0].write_frame(pair.forward, deadline=deadline)
@@ -142,7 +142,7 @@ def run_broker_demo(topology_path: Path, *, instances: int = 2) -> dict[str, obj
         plan = validate_network_environment(read_json_object(topology_path))
         pairs = _demo_pairs(plan, instances=instances)
         groups = tuple((pair.environment, (pair.sender, pair.receiver)) for pair in pairs)
-        with _cancellation_signals() as cancellation, open_local_ethernet_environments(groups) as (runtimes, peers):
+        with cancellation_signals() as cancellation, open_local_ethernet_environments(groups) as (runtimes, peers):
             budget = Budget(_SCOPE, monotonic() + _STAGE_SECONDS, cancellation)
             with ThreadPoolExecutor(max_workers=1) as worker:
                 service = worker.submit(

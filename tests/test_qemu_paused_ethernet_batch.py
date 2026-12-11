@@ -6,7 +6,7 @@ from dataclasses import replace
 from threading import Event, Lock
 from unittest.mock import Mock, patch
 
-from chameleon import qemu_ethernet_service
+from chameleon import ethernet_broker_service
 from chameleon.controller import ContainmentRejected, RecoveryRequired, RunCancelled
 from chameleon.network_environment import validate_network_environment
 from chameleon.qemu_ethernet_batch import QemuBatchStartup, serve_paused_qemu_ethernet_batch
@@ -116,7 +116,7 @@ class PausedEthernetBatchTests(unittest.TestCase):
 
         started = set()
         lock, armed = Lock(), Event()
-        worker = qemu_ethernet_service._serve_port
+        worker = ethernet_broker_service._serve_port
 
         def track_workers(environment, port, gate, budget, limit):
             with lock:
@@ -131,7 +131,7 @@ class PausedEthernetBatchTests(unittest.TestCase):
 
         self.control.verify_paused.side_effect = verify_when_armed
         with self.group.open_groups(scope=None) as runtimes, patch.object(
-            qemu_ethernet_service, "_serve_port", side_effect=track_workers,
+            ethernet_broker_service, "_serve_port", side_effect=track_workers,
         ):
             results = self._serve(runtimes)
             self._assert_retired()

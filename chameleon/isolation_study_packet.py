@@ -33,8 +33,8 @@ from .network_ethernet import EthernetPort
 from .network_frames import ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES
 from .network_peer_port import EthernetPeerRouter
 from .qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
-from .qemu_ethernet_environment import EthernetDelivery, EthernetExchange
-from .qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from .ethernet_broker_runtime import EthernetDelivery, EthernetExchange
+from .ethernet_broker_service import EthernetPortCapture, EthernetServiceResult
 from .qemu_native_launcher import NativeQemuExit
 from .scoped_route_probe_console import MAX_ROUTE_PROBE_CONSOLE_BYTES
 from .scoped_route_probe_receipt import ScopedIsolationProbeReceipt

@@ -6,7 +6,6 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import signal
 import sqlite3
 import stat
 import sys
@@ -14,7 +13,6 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
-from threading import Event, current_thread, main_thread
 from typing import TYPE_CHECKING, Literal, cast
 
 from . import boot_artifacts
@@ -24,6 +22,7 @@ from .console_capture import LogIdentity
 from .controller import STORAGE_CAPACITY_EXHAUSTED, LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec, TerminalLifecycleRow
 from .evidence_storage import EvidenceStorageBinding, EvidenceStoragePolicy
 from .qemu_runtime import QemuProcessPolicy
+from .run_cancellation import cancellation_signals as _cancellation_signals
 from .storage import StoragePolicy
 from .storage_capacity import is_storage_capacity_error
 from .virtlogd import VirtlogdPolicy
@@ -540,35 +539,6 @@ def _record_result(record: RunRecord, *, recover: bool) -> tuple[int, dict[str, 
         ok = record.outcome is Outcome.COMPLETED and record.exit_code == 0
         status = "completed" if ok else "failed"
     return _managed_record_result(record, ok=ok, status=status)
-
-
-@contextmanager
-def _cancellation_signals() -> Iterator[Event]:
-    """Give the caller a cooperative cancellation event for one managed operation."""
-    cancellation = Event()
-    if current_thread() is not main_thread():
-        # Process signal handlers can only be installed from the main thread.
-        yield cancellation
-        return
-
-    requested = False
-
-    def request_cancellation(*_args: object) -> None:
-        nonlocal requested
-        # Only this handler writes the private event; the controller polls is_set().
-        # Mark the request before set() takes its lock to avoid reentrant writes.
-        if not requested:
-            requested = True
-            cancellation.set()
-
-    with ExitStack() as handlers:
-        for signum in (signal.SIGINT, signal.SIGTERM):
-            previous = signal.getsignal(signum)
-            if previous is None:
-                raise ConfigurationError("Cannot preserve a native cancellation signal handler")
-            signal.signal(signum, request_cancellation)
-            handlers.callback(signal.signal, signum, previous)
-        yield cancellation
 
 
 def _run_cancellable(controller: Controller, spec: RunSpec) -> RunRecord:

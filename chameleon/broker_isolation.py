@@ -12,12 +12,13 @@ from .broker_isolation_capture import verify_isolation_broker_capture
 from .broker_isolation_fixture import IsolationEnvironment, isolation_fixture
 from .config import ConfigurationError, decode_json_object
 from .controller import Budget, RunCancelled
+from .ethernet_broker_service import EthernetPortCapture, EthernetServiceResult
+from .ethernet_stream import EthernetFrameStream
 from .events import MAX_COUNTER
 from .evidence_manifest import _fields, canonical_json
 from .network_ethernet import EthernetPort
 from .network_peer_port import EthernetPeerRouter
-from .qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
-from .qemu_stream_network import QemuFrameStream
+from .run_cancellation import cancellation_signals
 from .udp_peer_probe_files import _read_file
 
 
@@ -32,7 +33,7 @@ _ROW_FIELDS = {"case", "completed_ns", "ingress_frame", "write"}
 
 
 def _exercise(
-    fixtures: tuple[IsolationEnvironment, ...], peers: dict[EthernetPort, tuple[QemuFrameStream, socket.socket]],
+    fixtures: tuple[IsolationEnvironment, ...], peers: dict[EthernetPort, tuple[EthernetFrameStream, socket.socket]],
     deadline: float,
 ) -> dict[EthernetPort, list[str]]:
     counts = dict.fromkeys(peers, 0)
@@ -100,12 +101,11 @@ def run_broker_isolation() -> dict[str, object]:
     if sys.platform != "linux":
         raise ConfigurationError("The local broker isolation demonstration requires Linux Unix sockets")
     from .local_ethernet import open_local_ethernet_environments, serve_local_ethernet_environments
-    from .smoke_cli import _cancellation_signals
 
     fixtures = isolation_fixture()
     groups = tuple((fixture.binding, fixture.ports) for fixture in fixtures)
     try:
-        with _cancellation_signals() as cancellation, open_local_ethernet_environments(groups) as (runtimes, peers):
+        with cancellation_signals() as cancellation, open_local_ethernet_environments(groups) as (runtimes, peers):
             budget = Budget(_SCOPE, monotonic() + _STAGE_SECONDS, cancellation)
             with ThreadPoolExecutor(max_workers=1) as worker:
                 service = worker.submit(serve_local_ethernet_environments, runtimes, budget=budget,

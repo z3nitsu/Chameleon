@@ -8,11 +8,11 @@ from dataclasses import dataclass, field
 from threading import Lock
 from typing import Literal
 
+from .ethernet_stream import EthernetFrameStream, EthernetFrameStreamError
 from .network_ethernet import EthernetPort as DnsEthernetPort
 from .network_frames import ArpRequest, decode_network_frame, encode_arp_reply, encode_udp_reply
 from .network_policy import DnsService, NetworkDecision, NetworkPolicy
 from .network_service_wire import dns_reply
-from .qemu_stream_network import QemuFrameStream, QemuFrameStreamError
 from .simulation import DNS_PORT
 
 
@@ -63,20 +63,20 @@ class DnsEthernetSession:
 
     policy: NetworkPolicy
     port: DnsEthernetPort
-    stream: QemuFrameStream
+    stream: EthernetFrameStream
     _serving: LockType = field(default_factory=Lock, init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if (
             type(self.policy) is not NetworkPolicy or type(self.port) is not DnsEthernetPort
-            or type(self.stream) is not QemuFrameStream
+            or type(self.stream) is not EthernetFrameStream
         ):
-            raise ValueError("DNS Ethernet qualification requires a policy, enrolled port, and private QEMU frame stream")
+            raise ValueError("DNS Ethernet qualification requires a policy, enrolled port, and private frame stream")
 
     def serve_frame(self, *, deadline: float) -> DnsEthernetReply | None:
         """Inspect one frame and return any response over the same stream."""
         if not self._serving.acquire(blocking=False):
-            raise QemuFrameStreamError("The DNS Ethernet session already has an active exchange")
+            raise EthernetFrameStreamError("The DNS Ethernet session already has an active exchange")
         try:
             request = self.stream.read_frame(deadline=deadline)
             if request is None:

@@ -12,6 +12,7 @@ from threading import Event
 from time import monotonic
 from unittest.mock import Mock, patch
 
+from chameleon.ethernet_stream import EthernetFrameStream, EthernetFrameStreamError
 from chameleon.qemu_stream_network import QemuFrameStream, QemuFrameStreamError
 
 _MIN_FRAME = bytes(range(14))
@@ -25,7 +26,11 @@ def _encoded(frame: bytes) -> bytes:
 class QemuFrameStreamTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(socket, "AF_UNIX", getattr(socket, "AF_UNIX", 1), create=True))
-        self.enterContext(patch("chameleon.qemu_stream_network._POLL", None))
+        self.enterContext(patch("chameleon.ethernet_stream._POLL", None))
+
+    def test_legacy_qemu_names_alias_the_shared_implementation(self):
+        self.assertIs(QemuFrameStream, EthernetFrameStream)
+        self.assertIs(QemuFrameStreamError, EthernetFrameStreamError)
 
     def _channel(self):
         channel = Mock(spec=socket.socket)
@@ -56,7 +61,7 @@ class QemuFrameStreamTests(unittest.TestCase):
         channel = self._channel()
         channel.recv.side_effect = [b"\0", b"\0\0\x0E", _MIN_FRAME[:2], _MIN_FRAME[2:]]
         with QemuFrameStream(channel) as stream:
-            with patch("chameleon.qemu_stream_network.monotonic", side_effect=[1, 2, 3, 4, 5, 6]):
+            with patch("chameleon.ethernet_stream.monotonic", side_effect=[1, 2, 3, 4, 5, 6]):
                 self.assertEqual(stream.read_frame(deadline=10), _MIN_FRAME)
             self.assertEqual([call.args[0] for call in channel.recv.call_args_list], [4, 3, 14, 12])
             self.assertEqual([call.args[0] for call in channel.settimeout.call_args_list], [9, 8, 6, 5])
@@ -66,7 +71,7 @@ class QemuFrameStreamTests(unittest.TestCase):
         channel = self._channel()
         channel.recv.return_value = b"\0"
         stream = QemuFrameStream(channel)
-        with patch("chameleon.qemu_stream_network.monotonic", side_effect=[1, 3]):
+        with patch("chameleon.ethernet_stream.monotonic", side_effect=[1, 3]):
             with self.assertRaises(TimeoutError):
                 stream.read_frame(deadline=2)
         channel.recv.assert_called_once_with(4)
@@ -134,7 +139,7 @@ class QemuFrameStreamTests(unittest.TestCase):
     def test_write_uses_one_bounded_network_order_record(self):
         channel = self._channel()
         with QemuFrameStream(channel) as stream:
-            with patch("chameleon.qemu_stream_network.monotonic", side_effect=[10.5, 11.0]):
+            with patch("chameleon.ethernet_stream.monotonic", side_effect=[10.5, 11.0]):
                 stream.write_frame(_MAX_FRAME, deadline=11.5)
             channel.settimeout.assert_called_once_with(1.0)
             channel.sendall.assert_called_once_with(b"\x00\x00\x05\xEA" + _MAX_FRAME)
@@ -200,7 +205,7 @@ class QemuFrameStreamTests(unittest.TestCase):
 
         deadline = monotonic() + 2
         with QemuFrameStream(channel, duplex=True) as stream, ThreadPoolExecutor(max_workers=1) as worker:
-            with patch("chameleon.qemu_stream_network.select.select", side_effect=ready):
+            with patch("chameleon.ethernet_stream.select.select", side_effect=ready):
                 inbound = worker.submit(stream.read_frame, deadline=deadline)
                 try:
                     self.assertTrue(reading.wait(1))
@@ -237,7 +242,7 @@ class QemuFrameStreamTests(unittest.TestCase):
         channel.send.side_effect = send
         deadline = monotonic() + 2
         with QemuFrameStream(channel, duplex=True) as stream, ThreadPoolExecutor(max_workers=2) as worker:
-            with patch("chameleon.qemu_stream_network.select.select", side_effect=ready):
+            with patch("chameleon.ethernet_stream.select.select", side_effect=ready):
                 first = worker.submit(stream.write_frame, _MIN_FRAME, deadline=deadline)
                 try:
                     self.assertTrue(blocking.wait(1))
@@ -263,8 +268,8 @@ class QemuFrameStreamTests(unittest.TestCase):
         channel.send.side_effect = [BlockingIOError(errno.EAGAIN, "retry"), 3, 15]
         with (
             QemuFrameStream(channel, duplex=True) as stream,
-            patch("chameleon.qemu_stream_network.select.select", side_effect=lambda r, w, e, _t: (r, w, e)) as ready,
-            patch("chameleon.qemu_stream_network.sleep") as delay,
+            patch("chameleon.ethernet_stream.select.select", side_effect=lambda r, w, e, _t: (r, w, e)) as ready,
+            patch("chameleon.ethernet_stream.sleep") as delay,
         ):
             deadline = monotonic() + 1
             self.assertEqual(stream.read_frame(deadline=deadline), _MIN_FRAME)
@@ -290,7 +295,7 @@ class QemuFrameStreamTests(unittest.TestCase):
             return readers, writers, ()
 
         with QemuFrameStream(channel, duplex=True) as stream, ThreadPoolExecutor(max_workers=2) as worker:
-            with patch("chameleon.qemu_stream_network.select.select", side_effect=ready):
+            with patch("chameleon.ethernet_stream.select.select", side_effect=ready):
                 deadline = monotonic() + 2
                 inbound = worker.submit(stream.read_frame, deadline=deadline)
                 outbound = worker.submit(stream.write_frame, _MIN_FRAME, deadline=deadline)
@@ -311,7 +316,7 @@ class QemuFrameStreamTests(unittest.TestCase):
         cases = (([b""], None), ([b"\0", b""], "within a frame length"),
                  ([_encoded(_MIN_FRAME)[:4], b""], "within an Ethernet frame"),
                  ([b"\0" * 4], "length is outside"))
-        with patch("chameleon.qemu_stream_network.select.select", side_effect=lambda r, w, e, _t: (r, w, e)):
+        with patch("chameleon.ethernet_stream.select.select", side_effect=lambda r, w, e, _t: (r, w, e)):
             for received, error in cases:
                 channel = self._channel()
                 channel.recv.side_effect = received
@@ -340,7 +345,7 @@ class QemuFrameStreamTests(unittest.TestCase):
         channel.recv.return_value = b""
         record = _encoded(_MIN_FRAME)
         channel.send.return_value = len(record)
-        with patch("chameleon.qemu_stream_network.select.select", side_effect=lambda r, w, e, _t: (r, w, e)):
+        with patch("chameleon.ethernet_stream.select.select", side_effect=lambda r, w, e, _t: (r, w, e)):
             with QemuFrameStream(channel, duplex=True, keep_write_on_eof=True) as stream:
                 deadline = monotonic() + 1
                 self.assertIsNone(stream.read_frame(deadline=deadline))
@@ -377,11 +382,11 @@ class QemuFrameStreamTests(unittest.TestCase):
         poll.poll.side_effect = ready
         with (
             QemuFrameStream(channel, duplex=True) as stream,
-            patch("chameleon.qemu_stream_network._POLL", return_value=poll),
+            patch("chameleon.ethernet_stream._POLL", return_value=poll),
             patch.object(select, "POLLIN", 1, create=True),
             patch.object(select, "POLLNVAL", 32, create=True),
-            patch("chameleon.qemu_stream_network.monotonic", side_effect=lambda: now),
-            patch("chameleon.qemu_stream_network.select.select") as fallback,
+            patch("chameleon.ethernet_stream.monotonic", side_effect=lambda: now),
+            patch("chameleon.ethernet_stream.select.select") as fallback,
         ):
             self.assertEqual(stream.read_frame(deadline=deadline), _MIN_FRAME)
         self.assertEqual([call.args for call in poll.register.call_args_list], [(channel, 1), (channel, 1)])

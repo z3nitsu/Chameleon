@@ -19,8 +19,8 @@ from .network_environment import MAX_MACHINES
 from .network_ethernet import EthernetPort
 from .network_frames import ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES, ArpRequest, UdpFrame, decode_network_frame
 from .network_policy import NetworkPolicy
-from .qemu_ethernet_environment import EthernetDelivery, EthernetExchange
-from .qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from .ethernet_broker_runtime import EthernetDelivery, EthernetExchange
+from .ethernet_broker_service import EthernetPortCapture, EthernetServiceResult
 from .simulation import DNS_PORT
 
 

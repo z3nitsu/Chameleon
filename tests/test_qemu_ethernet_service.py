@@ -207,7 +207,7 @@ class QemuEthernetServiceTests(unittest.TestCase):
         frames = tuple(self.dns_packet(environment) for environment in (self.left, self.right))
         for environment, frame in zip((self.left, self.right), frames, strict=True):
             self.feed(self.port(environment), frame)
-        with patch("chameleon.qemu_ethernet_service.monotonic", return_value=monotonic()) as service_clock:
+        with patch("chameleon.ethernet_broker_service.monotonic", return_value=monotonic()) as service_clock:
             with ThreadPoolExecutor(max_workers=1) as worker:
                 pending = worker.submit(self.serve)
                 try:
@@ -249,7 +249,7 @@ class QemuEthernetServiceTests(unittest.TestCase):
 
     def test_a_pre_cancelled_valid_batch_closes_without_starting_any_workers(self):
         self.cancellation.set()
-        with patch("chameleon.qemu_ethernet_service.ThreadPoolExecutor") as pool:
+        with patch("chameleon.ethernet_broker_service.ThreadPoolExecutor") as pool:
             results = self.serve()
         pool.assert_not_called()
         self.assert_result_order(results)
@@ -275,8 +275,8 @@ class QemuEthernetServiceTests(unittest.TestCase):
             return shutdown(executor, *args, **kwargs)
 
         with (
-            patch("chameleon.qemu_ethernet_service.ThreadPoolExecutor.submit", autospec=True, side_effect=fail_second),
-            patch("chameleon.qemu_ethernet_service.ThreadPoolExecutor.shutdown", autospec=True, side_effect=shutdown_after_retiring) as join,
+            patch("chameleon.ethernet_broker_service.ThreadPoolExecutor.submit", autospec=True, side_effect=fail_second),
+            patch("chameleon.ethernet_broker_service.ThreadPoolExecutor.shutdown", autospec=True, side_effect=shutdown_after_retiring) as join,
             self.assertRaises(RuntimeError) as raised,
         ):
             self.serve()

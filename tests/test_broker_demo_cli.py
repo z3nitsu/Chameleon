@@ -21,11 +21,12 @@ from chameleon.__main__ import main
 from chameleon.broker_demo import DEMO_INSTANCES, _demo_pairs
 from chameleon.config import read_json_object
 from chameleon.controller import Budget
+from chameleon.ethernet_broker_service import _ServiceEnvironment
+from chameleon.ethernet_stream import EthernetFrameStreamError
 from chameleon.local_ethernet import open_local_ethernet_environments, serve_local_ethernet_environments
 from chameleon.network_environment import validate_network_environment
 from chameleon.network_frames import route_udp_frame
-from chameleon.qemu_ethernet_service import _ServiceEnvironment, serve_qemu_ethernet_environments
-from chameleon.qemu_stream_network import QemuFrameStreamError
+from chameleon.qemu_ethernet_service import serve_qemu_ethernet_environments
 
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +41,32 @@ def _cli(*args: str) -> subprocess.CompletedProcess:
 
 
 class BrokerDemoSelectorTests(unittest.TestCase):
+    def test_local_broker_and_evidence_can_run_without_importing_a_provider(self):
+        script = """
+from importlib.abc import MetaPathFinder
+from pathlib import Path
+import sys
+
+class ProviderGuard(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.startswith('chameleon.qemu_') or fullname == 'chameleon.libvirt_control':
+            raise AssertionError(f'Local broker imported {fullname}')
+
+sys.meta_path.insert(0, ProviderGuard())
+from chameleon.broker_demo import run_broker_demo
+from chameleon.broker_isolation import run_broker_isolation
+from chameleon.enterprise_demo import run_enterprise_demo
+from chameleon.ethernet_broker_inventory import verify_ethernet_broker_observations
+
+assert callable(verify_ethernet_broker_observations)
+if sys.platform == 'linux':
+    assert run_broker_demo(Path('examples/networks/udp-peer.json'))['scope'] == 'local-udp-broker-demo'
+    assert len(run_broker_isolation()['environments']) == 2
+    assert run_enterprise_demo(Path('examples/enterprise-network.v1.json'))['instance_count'] == 2
+"""
+        result = subprocess.run([sys.executable, "-B", "-S", "-c", script], cwd=_ROOT, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
     def test_requires_both_selectors_before_reading_the_packet(self):
         for selector in (["--instance", "beta"], ["--outcome", "reply-denied"],
                          ["--instance", "foreign", "--outcome", "reply-denied"]):
@@ -212,9 +239,9 @@ class BrokerDemoLinuxTests(unittest.TestCase):
             sockets = [channel for _, channel in peers.values()]
             self.assertEqual(len(sockets), 4)
             self.assertTrue(all(channel.family == socket.AF_UNIX and channel.getsockname() == "" for channel in sockets))
-            with self.assertRaises(QemuFrameStreamError):
+            with self.assertRaises(EthernetFrameStreamError):
                 serve_qemu_ethernet_environments(runtimes, **options)
-            with self.assertRaises(QemuFrameStreamError):
+            with self.assertRaises(EthernetFrameStreamError):
                 serve_local_ethernet_environments(runtimes[:1], **options)
         self.assertTrue(all(channel.fileno() == -1 for channel in sockets))
 

@@ -233,7 +233,7 @@ class QemuEthernetGroupTests(unittest.TestCase):
 
         with self.open_groups() as runtimes, patch.object(
             _QemuEthernetEnvironment, "_observe_service_frame", observed,
-        ), patch("chameleon.qemu_ethernet_service.monotonic_ns", side_effect=sample) as clock:
+        ), patch("chameleon.ethernet_broker_service.monotonic_ns", side_effect=sample) as clock:
             results = serve_qemu_ethernet_environments(runtimes, budget=self.budget, max_ports=4, max_frames_per_port=2)
 
         self.assertEqual(clock.call_count, 5)
@@ -256,7 +256,7 @@ class QemuEthernetGroupTests(unittest.TestCase):
                 self.assertTrue(all(result.window_start_ns <= ns < result.window_end_ns for ns in capture.completed_ns))
 
     def assert_pre_stopped_service_window(self, budget, reason):
-        with self.open_groups() as runtimes, patch("chameleon.qemu_ethernet_service.monotonic_ns", side_effect=(7, 8)):
+        with self.open_groups() as runtimes, patch("chameleon.ethernet_broker_service.monotonic_ns", side_effect=(7, 8)):
             results = serve_qemu_ethernet_environments(runtimes, budget=budget, max_ports=4, max_frames_per_port=2)
             for item in self.all_candidates():
                 item.broker.recv.assert_not_called()

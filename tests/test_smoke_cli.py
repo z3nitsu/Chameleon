@@ -618,7 +618,7 @@ class SmokeCommandTests(unittest.TestCase):
             return replace(self.record, outcome=Outcome.CANCELLED, exit_code=None)
 
         self.controller.return_value.run.side_effect = run
-        with patch.object(smoke_cli, "Event", EventOnce):
+        with patch("chameleon.run_cancellation.Event", EventOnce):
             self.assertEqual(self.command("run")[0], 1)
 
     def test_restores_handlers_when_run_raises(self) -> None:
