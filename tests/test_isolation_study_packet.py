@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Verify the retained six-guest isolation packet and its exact evidence locators."""
 
+import base64
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
-from pathlib import Path, PurePosixPath
+import io
 import json
 import os
+from pathlib import Path, PurePosixPath
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 
 from chameleon import isolation_study_packet as packet
+from chameleon.__main__ import main
 from chameleon.broker_isolation_fixture import isolation_fixture
 from chameleon.cgroup_workload_evidence import (
     CGROUP_WORKLOAD_ARTIFACT, ISOLATION_CGROUP_WORKLOAD_SCOPE, NativeCgroupWorkload, encode_cgroup_workload,
@@ -164,6 +168,42 @@ class IsolationStudyPacketTests(unittest.TestCase):
         (self.path / CGROUP_WORKLOAD_ARTIFACT).unlink()
         with self.assertRaisesRegex(EvidenceError, "incomplete"):
             packet.verify_isolation_study_packet(self.path)
+
+    def test_cli_inspects_selected_original_bytes_against_the_manifest_pin(self):
+        groups, result = measured_observations()
+        payloads, marker = packet._prepare_packet(RUN, groups, result)
+        self.install_packet(payloads=payloads, marker=marker)
+        verified = packet.verify_isolation_study_packet(self.path)
+        digest = verified["manifest_sha256"]
+        control = next(item for item in verified["controls"] if item["instance_id"] == "beta")
+        console = next(item for item in verified["consoles"] if item["instance_id"] == "alpha" and item["role"] == "witness")
+        command = ["network", "inspect-isolation-study", str(self.path), "--manifest-sha256"]
+        for args, locator in (
+            (["--kind", "broker", "--instance", "beta", "--case", control["case"]], control["broker"]),
+            (["--kind", "console", "--instance", "alpha", "--role", "witness", "--phase", "routes"],
+             {"artifact": console["artifact"], **console["routes"]}),
+            (["--kind", "workload"],
+             {"artifact": CGROUP_WORKLOAD_ARTIFACT, "offset": 0, "length": len(payloads[CGROUP_WORKLOAD_ARTIFACT])}),
+        ):
+            with self.subTest(args=args):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(main([*command, digest, *args]), 0)
+                receipt = json.loads(output.getvalue())
+                start, length = locator["offset"], locator["length"]
+                raw = payloads[locator["artifact"]][start:start + length]
+                self.assertEqual({key: receipt[key] for key in (
+                    "ok", "run_id", "manifest_sha256", "kind", "artifact", "offset", "length", "encoding", "data", "sha256",
+                )}, {
+                    "ok": True, "run_id": RUN, "manifest_sha256": digest, "kind": args[1], **locator,
+                    "encoding": "base64", "data": base64.b64encode(raw).decode("ascii"),
+                    "sha256": packet.sha256(raw).hexdigest(),
+                })
+        output, error = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(error):
+            self.assertNotEqual(main([*command, "f" * 64, "--kind", "workload"]), 0)
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("manifest SHA-256", error.getvalue())
 
     def test_measured_packet_refuses_rehashed_foreign_membership_scope_or_timing(self):
         groups, result = measured_observations()

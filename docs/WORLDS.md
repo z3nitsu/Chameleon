@@ -120,6 +120,18 @@ Use an existing private `0700` evidence root owned by the controller account. Re
 
 Use `--measure-workload-cgroup` inside the dedicated cgroup to retain CPU, memory, and exact process membership for the controller and all six guests. Use `measure-packet-storage --kind isolation-study` with the recorded manifest digest to measure the retained packet on Linux. [Native workload measurement](COLLECTION.md#measure-the-native-udp-workload) · [Native packet storage](COLLECTION.md#measure-native-network-packet-storage)
 
+To read the original bytes for one reported control or console phase, supply the values from the verified packet report. For a measured packet, use `--kind workload` with the manifest digest alone. Each response gives the byte range relative to the original artifact, the base64 data, and the SHA-256 of the selected bytes.
+
+```sh
+chameleon network inspect-isolation-study "$EVIDENCE_ROOT/$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256" --kind broker --instance beta --case "$CASE"
+chameleon network inspect-isolation-study "$EVIDENCE_ROOT/$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256" --kind console --instance alpha --role witness --phase started
+chameleon research serve "$BUNDLE_ROOT" --workspace --isolation-study-root "$EVIDENCE_ROOT"
+```
+
+The workspace uses the same verifier for the selected run and its original bytes. Keep the evidence root and recorded digests under trusted custody. Use the packet alongside the original deployment checks when reporting qualification results. [Research workspace](RESEARCH.md#browser-workspace)
+
 If the original run requires retirement, use `chameleon network recover-isolation-study RUN_ID --lab "$LAB" --operator-authorized` in its enrolled namespace. A failed or interrupted run yields no completed qualification packet. The study still requires live qualification on the intended dedicated KVM deployment.
 
 ### Scoped guest route probe

@@ -30,6 +30,10 @@ from .events import Event, EventType, EventValidationError, RawReference
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, _SHA256, artifact_id, experiment_id
 from .fixture_profile_report import FIXTURE_RECEIPT_KINDS, _fixture_profile_receipt, report_fixture_profiles
+from .isolation_study_packet import (
+    IsolationStudyArtifactMissing, IsolationStudyManifestMismatch, IsolationStudySelectionError,
+    _IsolationArtifactSelection, _VerifiedIsolationStudy, _read_verified_isolation_study,
+)
 from .network_attribution import _LOGICAL_ID
 from .normalization import NormalizationError
 from .replay import ReplayError, ReplayPlan, prepare_bundle_replay
@@ -409,15 +413,21 @@ class ResearchAPI:
 
     def __init__(
         self, root: Path, *, candidate_root: Path | None = None, controller_state: Path | None = None,
-        udp_packet_root: Path | None = None, dns_study_root: Path | None = None,
+        udp_packet_root: Path | None = None, dns_study_root: Path | None = None, isolation_study_root: Path | None = None,
     ) -> None:
         self._primary = _EvidenceRoot(root)
         self._candidate = self._primary if candidate_root is None else _EvidenceRoot(candidate_root)
         self._controller_state = None if controller_state is None else _enroll_controller_state(controller_state)
         self._udp_packets = None if udp_packet_root is None else _EvidenceRoot(udp_packet_root)
         self._dns_studies = None if dns_study_root is None else _EvidenceRoot(dns_study_root)
+        self._isolation_studies = None if isolation_study_root is None else _EvidenceRoot(isolation_study_root)
         if self._dns_studies is not None and self._udp_packets is not None and self._dns_studies._identity == self._udp_packets._identity:
             raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "DNS study and UDP probe packets require distinct evidence roots.")
+        if self._isolation_studies is not None and any(
+            other is not None and self._isolation_studies._identity == other._identity
+            for other in (self._primary, self._candidate, self._udp_packets, self._dns_studies)
+        ):
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Isolation study packets require a separate evidence root.")
 
     def controller_status(self) -> dict[str, object]:
         """Read only the current status of the operator-enrolled controller."""
@@ -587,6 +597,65 @@ class ResearchAPI:
         if artifact is None:
             raise ResearchAPIError(ResearchProblem.NOT_FOUND, "DNS study client artifact was not found.")
         return artifact
+
+    def list_isolation_studies(self, *, after_run_id: str | None = None, limit: int = MAX_RUN_PAGE) -> dict[str, object]:
+        """Page candidate isolation packet IDs from the dedicated root."""
+        return _packet_page(self._isolation_studies, after_run_id=after_run_id, limit=limit)
+
+    def _read_isolation_study(self, run_id: str, *, manifest_sha256: str | None = None) -> _VerifiedIsolationStudy:
+        run_id = _run_id(run_id)
+        root = self._isolation_studies
+        if root is None:
+            raise ResearchAPIError(ResearchProblem.NOT_FOUND, "Isolation study packet storage is not configured.")
+        root.require_run(run_id)
+        try:
+            packet = _read_verified_isolation_study(root.path / run_id, expected_manifest_sha256=manifest_sha256)
+        except IsolationStudyManifestMismatch:
+            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The isolation packet changed. Open it again before inspection.") from None
+        except EvidenceError:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Isolation study packet failed verification.") from None
+        root.check()
+        return packet
+
+    def isolation_study(self, run_id: str) -> dict[str, object]:
+        """Return exact decimal strings for clocks and wide counters in the browser."""
+        report = self._read_isolation_study(run_id).report
+        exits = []
+        for row in cast(list[dict[str, object]], report["recorded_clean_exits"]):
+            generation = cast(dict[str, object], row["generation"])
+            exits.append({**row, "generation": {**generation, "start_ticks": str(generation["start_ticks"])}})
+        document = {
+            **report,
+            **{key: str(report[key]) for key in ("window_start_ns", "window_end_ns", "listener_barrier_ns")},
+            "resume_ack_ns": [
+                {**row, "monotonic_ns": str(row["monotonic_ns"])} for row in cast(list[dict[str, object]], report["resume_ack_ns"])
+            ],
+            "controls": [
+                {**row, "completed_ns": str(row["completed_ns"])} for row in cast(list[dict[str, object]], report["controls"])
+            ],
+            "recorded_clean_exits": exits,
+        }
+        workload = cast(dict[str, object] | None, report.get("workload_resources"))
+        if workload is not None:
+            fields = ("window_start_ns", "window_end_ns", "cpu_usage_delta_usec",
+                      "memory_peak_before_bytes", "lifetime_memory_peak_bytes")
+            document["workload_resources"] = workload | {key: str(workload[key]) for key in fields}
+        return document
+
+    def inspect_isolation_study_artifact(
+        self, run_id: str, kind: str, *, manifest_sha256: str, instance_id: str | None = None,
+        case: str | None = None, role: str | None = None, phase: str | None = None,
+    ) -> dict[str, object]:
+        """Return an exact broker row, console record, or whole workload artifact."""
+        try:
+            selection = _IsolationArtifactSelection(kind, manifest_sha256, instance_id, case, role, phase)
+        except IsolationStudySelectionError as exc:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, str(exc)) from None
+        packet = self._read_isolation_study(run_id, manifest_sha256=manifest_sha256)
+        try:
+            return packet.inspect_artifact(selection)
+        except IsolationStudyArtifactMissing as exc:
+            raise ResearchAPIError(ResearchProblem.NOT_FOUND, str(exc)) from None
 
     def list_runs(self, *, after_run_id: str | None = None, limit: int = MAX_RUN_PAGE, source: str = "primary") -> RunPage:
         """Page direct, canonical run directories by ascending experiment ID.

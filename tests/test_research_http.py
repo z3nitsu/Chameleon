@@ -246,11 +246,14 @@ class ResearchHTTPTests(unittest.TestCase):
         self.assertIs(enrolled_api.controller_status()["configured"], True)
 
     def test_research_cli_passes_independent_optional_packet_roots_to_api(self) -> None:
-        packets, studies = self.root / "packets", self.root / "studies"
-        for options, expected_udp, expected_dns in (
-            ((), None, None), (("--udp-packet-root", str(packets)), packets, None),
-            (("--dns-study-root", str(studies)), None, studies),
-            (("--udp-packet-root", str(packets), "--dns-study-root", str(studies)), packets, studies),
+        packets, dns, isolation = (self.root / name for name in ("packets", "dns", "isolation"))
+        for options, expected_udp, expected_dns, expected_isolation in (
+            ((), None, None, None),
+            (("--udp-packet-root", str(packets)), packets, None, None),
+            (("--dns-study-root", str(dns)), None, dns, None),
+            (("--isolation-study-root", str(isolation)), None, None, isolation),
+            (("--udp-packet-root", str(packets), "--dns-study-root", str(dns),
+              "--isolation-study-root", str(isolation)), packets, dns, isolation),
         ):
             with (
                 self.subTest(options=options), patch("chameleon.research_api.ResearchAPI") as api,
@@ -260,8 +263,10 @@ class ResearchHTTPTests(unittest.TestCase):
                 server.origin, server.bearer_token = self.server.origin, self.server.bearer_token
                 server.serve_forever.side_effect = KeyboardInterrupt
                 self.assertEqual(main(["research", "serve", str(self.root), *options]), 0)
-                api.assert_called_once_with(self.root, candidate_root=None, controller_state=None,
-                                            udp_packet_root=expected_udp, dns_study_root=expected_dns)
+                api.assert_called_once_with(
+                    self.root, candidate_root=None, controller_state=None, udp_packet_root=expected_udp,
+                    dns_study_root=expected_dns, isolation_study_root=expected_isolation,
+                )
                 factory.assert_called_once_with(api.return_value, port=0, workspace=False)
 
     def test_dns_study_routes_verify_and_read_original_packet_bytes(self) -> None:

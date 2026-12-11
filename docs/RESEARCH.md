@@ -20,6 +20,9 @@
 | `list_dns_frontend_studies(after_run_id=None, limit=20)` | Lists candidate run IDs within the dedicated `dns_study_root`, using the same bounded completion-marker inventory. |
 | `dns_frontend_study(run_id)` | Replays the complete retained DNS study and returns the verified report, including each client's response and original artifact ranges. |
 | `inspect_dns_frontend_study_artifact(run_id, kind, manifest_sha256=..., instance_id=..., machine_id=...)` | Replays the complete packet and returns the exact selected broker row or console receipt in base64 from the pinned manifest. |
+| `list_isolation_studies(after_run_id=None, limit=20)` | Lists candidate run IDs within the independent `isolation_study_root`, using the bounded completion-marker inventory. |
+| `isolation_study(run_id)` | Verifies the complete managed UDP isolation study across both enrolled environments and reports controls, recorded guest receipts, and any workload measurement. |
+| `inspect_isolation_study_artifact(run_id, kind, manifest_sha256=..., ...)` | Returns the exact selected broker row, console phase, or workload record from a fully verified pinned packet. |
 | `recorded_world(run_id, source="primary")` | Verifies the sealed bundle and returns the experiment ID, effective world, and world SHA-256. It accepts verified sealed runs with unsuccessful outcomes or unavailable collection coverage. |
 | `prepare_replay(run_id)` | Reads the verified source and returns its recorded lab, fixture, world, collector and coverage requirements. The [Blackout controller](COMPARISON.md) owns execution and admission. |
 
@@ -64,6 +67,9 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `GET /api/v1/dns-studies` | Optional `after_run_id` and `limit`. Returns `configured`, `run_ids`, and `next_after_run_id`. |
 | `GET /api/v1/dns-studies/{run_id}` | Empty query. Returns the verified study report. Host-monotonic nanosecond values are decimal strings so browser clients can preserve each digit. |
 | `GET /api/v1/dns-studies/{run_id}/artifacts/{kind}` | Requires `manifest_sha256`, `instance_id`, and `machine_id` from the verified report. Kind is `broker` or `console`. |
+| `GET /api/v1/isolation-studies` | Optional `after_run_id` and `limit`. Returns `configured`, `run_ids`, and `next_after_run_id`. |
+| `GET /api/v1/isolation-studies/{run_id}` | Empty query. Returns the verified report. Host-monotonic timestamps and wide resource counters are decimal strings. |
+| `GET /api/v1/isolation-studies/{run_id}/artifacts/{kind}` | Requires `manifest_sha256`. Use `broker` with `instance_id` and `case`, `console` with `instance_id`, `role`, and phase `routes`, `started`, or `success`, or `workload` with the digest alone. Returns the original artifact name, offset, length, base64 bytes, and SHA-256 of those bytes. |
 | `POST /api/v1/compare` | JSON object with `baseline` and `candidate` ID arrays |
 | `POST /api/v1/fixture-profiles` | JSON object with `baseline` and `candidate` ID arrays for a descriptive fixture profile report |
 | `POST /api/v1/reports/verify` | Original saved report bytes as `application/json`, up to 2 MiB plus 12 bytes for the CLI envelope. Optional `candidate_source` is `primary` or `candidate`. |
@@ -103,6 +109,8 @@ In **UDP probes**, use **Local broker isolation study** to open the JSON packet 
 
 Give `--dns-study-root /path/to/private/dns-packets` its own directory of retained DNS study packets. In **DNS studies**, select a run and environment to see the shared DNS service and each client's segment, frontend address, response, and broker completion time. The report includes the shared broker window, recorded resumes, and clean exit receipt count. **Broker** and **Console** open the exact selected bytes in base64, with their original file, offset, and length. The server replays every environment against the selected manifest before returning any bytes. [Managed DNS study](WORLDS.md#run-and-retain-a-shared-dns-study)
 
+Give `--isolation-study-root /path/to/private/isolation-packets` a separate directory containing completed managed UDP isolation packets. In **Isolation studies**, select a run and environment to inspect its allowed and denied controls, original broker rows, and route, start, and success records for each guest. Measured packets also show the retained CPU and memory summary and open the original counter record. The server verifies both environments against the selected manifest before returning any bytes. [Managed UDP isolation study](WORLDS.md#run-the-managed-udp-isolation-study)
+
 To see experiment status before sealed evidence is available, add `--controller-state /path/to/private-state` when starting the research service. The **Controller** view reads the pending record, the last phase in the journal, and the sampled lease from that one operator-selected state directory. It refreshes every five seconds while visible and on **Refresh status**. Keep the state and its ancestors under trusted local operator control. Use the enrolled preflight to check actual VM state and the controller CLI to recover pending work. [Managed run status](#managed-run-status)
 
 Use **Open recorded world** from a sealed run or from a row in the fixture profile comparison. The editor loads the world from that run's evidence root, checks the experiment ID and canonical SHA-256, and shows its origin. Export produces the standalone world JSON. Changing a field clears the recorded-world reference and requires validation again before export.
@@ -119,7 +127,7 @@ In Compare, select **Fixture profiles** to see the recorded `network-smoke` rece
 
 The process view links observed starts and exits within the loaded page and one collector. A source sequence gap clears the tracked process lifetimes. A reported parent PID can remain visible when the page cannot establish the corresponding parent observation.
 
-To exercise the browser workflow after building, run `npm --prefix web run test:browser` with Chrome installed. Set `CHAMELEON_CHROMIUM` to an alternative installed Chromium executable and `CHAMELEON_PYTHON` to the controller's Python executable if needed. Set `CHAMELEON_CLI` to the absolute installed executable to serve from a fresh directory using the wheel. The test seals synthetic evidence and launches a temporary loopback service. On Linux, it also generates the fixed isolation study through the selected CLI over private Unix sockets, verifies the exact bytes offline, and checks the same packet and original broker rows in the browser. Other platforms exercise packet inspection with a synthetic fixture.
+To exercise the browser workflow after building, run `npm --prefix web run test:browser` with Chrome installed. Set `CHAMELEON_CHROMIUM` to an alternative installed Chromium executable and `CHAMELEON_PYTHON` to the controller's Python executable if needed. Set `CHAMELEON_CLI` to the absolute installed executable to serve from a fresh directory using the wheel. The test seals synthetic evidence and launches a temporary loopback service. It checks that a replaced managed isolation packet invalidates earlier inspection links. On Linux, the test also generates the fixed local broker isolation study through the selected CLI over private Unix sockets, verifies the exact bytes offline, and checks the same packet and original broker rows in the browser. Other platforms exercise local broker packet inspection with a synthetic fixture.
 
 ### Topology editor
 

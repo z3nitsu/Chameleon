@@ -28,6 +28,7 @@ const candidateRoot = join(temporary, 'candidate');
 const controllerState = join(temporary, 'controller');
 const udpPacketRoot = join(temporary, 'udp-packets');
 const dnsStudyRoot = join(temporary, 'dns-studies');
+const isolationStudyRoot = join(temporary, 'isolation-studies');
 const evidenceSeed = `
 from pathlib import Path, PurePosixPath
 from dataclasses import replace
@@ -45,6 +46,7 @@ from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import canonical_json
 from chameleon.ethernet_broker_evidence import ETHERNET_BROKER_COLLECTOR, ingest_ethernet_broker_capture
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
+from chameleon.isolation_study_packet import _prepare_packet as prepare_isolation_study, verify_isolation_study_packet
 from chameleon.network_dns_port import respond_to_dns_frame
 from chameleon.network_environment import validate_network_environment
 from chameleon.network_ethernet_shaping import ImpairmentObservation
@@ -64,6 +66,7 @@ from test_cgroup_workload_evidence import snapshot
 from test_dns_frontend_probe_evidence import _dns_frame
 from test_evidence import coverage, metadata, observed, seal
 from test_fixture_profile_report import FixtureProfileReportTests
+from test_isolation_study_packet import measured_observations, original_observations
 from test_network_dns_port import arp_request, udp_query
 from test_network_environment import grant
 from test_network_peer_port import UDP_PORT, ports_for
@@ -302,6 +305,25 @@ for name, raw in dns_files.items():
     (dns_directory / name).write_bytes(raw)
 (dns_directory / 'complete.json').write_bytes(dns_marker)
 assert verify_dns_frontend_study_packet(dns_directory) == dns_report
+
+isolation_studies = {}
+isolation_study_root = Path(sys.argv[6])
+for label, run_id, generate in (('measured', '1' * 32, measured_observations), ('unmeasured', '2' * 32, original_observations)):
+    groups, result = generate()
+    exits = tuple(replace(exit, owner=replace(exit.owner, run_id=run_id)) for exit in result.exits)
+    workload = result.workload
+    if workload is not None:
+        retired = snapshot(100, 108, 1, peak=workload_peak, usage=14, pids=frozenset({workload.controller_pid}))
+        workload = replace(workload, run_id=run_id, retired=retired)
+    result = replace(result, run_id=run_id, exits=exits, workload=workload)
+    files, marker = prepare_isolation_study(run_id, groups, result)
+    directory = isolation_study_root / run_id
+    directory.mkdir(mode=0o700)
+    for name, raw in files.items():
+        (directory / name).write_bytes(raw)
+    (directory / 'complete.json').write_bytes(marker)
+    isolation_studies[label] = verify_isolation_study_packet(directory)
+
 print(json.dumps({
     'primary': {'canonical': recorded.canonical_json.decode('ascii'), 'sha256': recorded.sha256},
     'candidate': {'world': candidate_world['world'], 'sha256': candidate_world['world_sha256']},
@@ -311,6 +333,7 @@ print(json.dumps({
     'udp_workload_peak': str(workload_peak),
     'isolation_packet': (canonical_json(isolation_packet()) + b'\\n').decode('ascii'),
     'dns_study': dns_report,
+    'isolation_studies': isolation_studies,
     'dns_clock': {'start': str(dns_clock), 'end': str(dns_clock + 60), 'first_resume': str(dns_clock + 1),
                   'first_query': str(dns_clock + 41)},
 }))
@@ -337,15 +360,16 @@ function readIsolationDocument(text) {
 let server;
 let browser;
 try {
-  await Promise.all([primaryRoot, controllerState, udpPacketRoot, dnsStudyRoot].map(path => mkdir(path, { mode: 0o700 })));
-  const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, primaryRoot, candidateRoot, controllerState, udpPacketRoot, dnsStudyRoot], {
+  await Promise.all([primaryRoot, controllerState, udpPacketRoot, dnsStudyRoot, isolationStudyRoot].map(path => mkdir(path, { mode: 0o700 })));
+  const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, primaryRoot, candidateRoot, controllerState, udpPacketRoot, dnsStudyRoot,
+    isolationStudyRoot], {
     ...pythonOptions, encoding: 'utf8', timeout: 10000,
   });
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
   const {
     primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun, udp_packet: udpPacket,
     udp_batch: udpBatch, udp_workload_peak: workloadPeak, isolation_packet: syntheticIsolationPacket,
-    dns_study: dnsStudy, dns_clock: dnsClock,
+    dns_study: dnsStudy, dns_clock: dnsClock, isolation_studies: isolationStudies,
   } = JSON.parse(seeded.stdout);
 
   let serverOptions = pythonOptions;
@@ -395,7 +419,7 @@ try {
   assert.equal(isolationCliReport.packet_sha256, isolationDigest);
 
   const serve = ['research', 'serve', primaryRoot, '--candidate-root', candidateRoot, '--controller-state', controllerState,
-    '--udp-packet-root', udpPacketRoot, '--dns-study-root', dnsStudyRoot, '--workspace'];
+    '--udp-packet-root', udpPacketRoot, '--dns-study-root', dnsStudyRoot, '--isolation-study-root', isolationStudyRoot, '--workspace'];
   server = spawn(cliProgram, [...cliPrefix, ...serve], {
     ...serverOptions, stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -440,6 +464,8 @@ try {
   assert.equal(packetDenied, 401);
   const dnsDenied = await page.evaluate(async () => (await fetch('/api/v1/dns-studies')).status);
   assert.equal(dnsDenied, 401);
+  const isolationStudiesDenied = await page.evaluate(async () => (await fetch('/api/v1/isolation-studies')).status);
+  assert.equal(isolationStudiesDenied, 401);
   await page.getByLabel('Bearer token', { exact: true }).fill('invalid-smoke-test-token');
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
   await page.getByRole('alert').filter({ hasText: 'valid bearer credential' }).waitFor();
@@ -705,6 +731,120 @@ try {
   await inspectDnsArtifact(beta, 'console');
   await inspectDnsArtifact(beta, 'broker', 'nxdomain-client');
   await inspectDnsArtifact(beta, 'console', 'nxdomain-client');
+
+  await page.getByRole('button', { name: 'Isolation studies', exact: true }).click();
+  await page.getByRole('heading', { name: 'Isolation study packets', exact: true }).waitFor();
+  const studyRun = page.getByRole('combobox', { name: 'Packet run ID' });
+  const studyInstance = page.getByRole('combobox', { name: 'Environment instance' });
+  const studyControls = page.getByRole('table', { name: 'Isolation controls', exact: true });
+  const studyRaw = page.getByLabel('Original isolation bytes (base64)', { exact: true });
+  const studyWorkload = page.getByRole('heading', { name: 'Workload resources', exact: true });
+  const { unmeasured: plainStudy, measured: measuredStudy } = isolationStudies;
+  const plainDetail = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/isolation-studies/${plainStudy.run_id}`);
+  await studyRun.selectOption(plainStudy.run_id);
+  const plainResponse = await plainDetail;
+  assert.equal(plainResponse.status(), 200, await plainResponse.text());
+  assert.equal((await plainResponse.json()).manifest_sha256, plainStudy.manifest_sha256);
+  await studyControls.waitFor();
+  assert.equal(await studyWorkload.count(), 0);
+
+  const studyDetailPath = `/api/v1/isolation-studies/${measuredStudy.run_id}`;
+  const studyDetail = page.waitForResponse(response => new URL(response.url()).pathname === studyDetailPath);
+  await studyRun.selectOption(measuredStudy.run_id);
+  const studyDetailResponse = await studyDetail;
+  assert.equal(studyDetailResponse.status(), 200, await studyDetailResponse.text());
+  const studyReport = await studyDetailResponse.json();
+  assert.equal(studyReport.manifest_sha256, measuredStudy.manifest_sha256);
+  assert.equal(studyReport.scope, 'retained-native-udp-isolation-study');
+  assert.equal(studyReport.version, 2);
+  assert.equal(studyReport.controls.length, 14);
+  assert.equal(studyReport.consoles.length, 6);
+  assert.equal(studyReport.listener_barrier_ns, String(measuredStudy.listener_barrier_ns));
+  assert.equal(studyReport.workload_resources.membership_verification, 'exact-pid-set');
+  assert.equal(studyReport.workload_resources.lifetime_memory_peak_bytes, workloadPeak);
+  await studyWorkload.waitFor();
+
+  const studyDirectory = join(isolationStudyRoot, measuredStudy.run_id);
+  const openStudyArtifact = async (kind, selectors, button) => {
+    const artifactPath = `${studyDetailPath}/artifacts/${kind}`;
+    const pending = page.waitForResponse(response => new URL(response.url()).pathname === artifactPath
+      && response.request().method() === 'GET');
+    await page.getByRole('button', { name: button, exact: true }).click();
+    const response = await pending;
+    assert.deepEqual(Object.fromEntries(new URL(response.url()).searchParams), {
+      manifest_sha256: measuredStudy.manifest_sha256, ...selectors,
+    });
+    return response;
+  };
+  const inspectStudyArtifact = async (kind, selectors, button, locator) => {
+    const file = join(studyDirectory, locator.artifact);
+    const bytes = await readFile(file);
+    const { offset = 0, length = bytes.length } = locator;
+    const extent = bytes.subarray(offset, offset + length);
+    const data = extent.toString('base64');
+    const response = await openStudyArtifact(kind, selectors, button);
+    assert.equal(response.status(), 200, await response.text());
+    assert.deepEqual(await response.json(), {
+      run_id: measuredStudy.run_id, manifest_sha256: measuredStudy.manifest_sha256, kind,
+      artifact: locator.artifact, offset, length, encoding: 'base64', data,
+      sha256: createHash('sha256').update(extent).digest('hex'), ...selectors,
+    });
+    await studyRaw.filter({ hasText: data }).waitFor();
+    assert.equal(await studyRaw.textContent(), data);
+    return { file, bytes, extent };
+  };
+  const deniedControl = 'other-environment';
+  const deniedButton = `Inspect broker record for ${deniedControl}`;
+  const inspectDeniedControl = async (instanceId) => {
+    const locator = measuredStudy.controls.find(row => row.instance_id === instanceId && row.case === deniedControl).broker;
+    const row = studyControls.getByRole('row').filter({ has: page.getByRole('button', { name: deniedButton, exact: true }) });
+    await row.getByRole('cell', { name: 'Denied', exact: true }).waitFor();
+    const subject = await inspectStudyArtifact('broker', { instance_id: instanceId, case: deniedControl }, deniedButton, locator);
+    const record = JSON.parse(subject.extent.toString('ascii'));
+    assert.equal(record.payload.environment_id, instanceId);
+    assert.equal(record.egress_frame, '');
+    return subject.extent;
+  };
+  await studyInstance.selectOption('alpha');
+  const alphaDenial = await inspectDeniedControl('alpha');
+  const alphaWitness = measuredStudy.consoles.find(row => row.instance_id === 'alpha' && row.role === 'witness');
+  const alphaReceipt = await inspectStudyArtifact('console', { instance_id: 'alpha', role: 'witness', phase: 'started' },
+    'Inspect started receipt for witness', { artifact: alphaWitness.artifact, ...alphaWitness.started });
+  assert.match(alphaReceipt.extent.toString('ascii'), /"instance_id":"alpha","phase":"started"/);
+
+  await studyInstance.selectOption('beta');
+  await studyRaw.waitFor({ state: 'detached' });
+  const betaDenial = await inspectDeniedControl('beta');
+  assert.notDeepEqual(alphaDenial, betaDenial);
+  await inspectStudyArtifact('workload', {}, 'Inspect workload counters', studyReport.workload_resources);
+
+  const studyManifestFile = join(studyDirectory, 'complete.json');
+  const studyManifest = await readFile(studyManifestFile);
+  try {
+    // Preserve a valid packet while changing the exact bytes that bind the open report.
+    const changedConsole = Buffer.concat([alphaReceipt.bytes, Buffer.from('Another retained console line\n', 'ascii')]);
+    const changedManifest = JSON.parse(studyManifest);
+    changedManifest.artifacts[alphaWitness.artifact] = {
+      sha256: createHash('sha256').update(changedConsole).digest('hex'), size_bytes: changedConsole.length,
+    };
+    const changedManifestBytes = Buffer.from(JSON.stringify(changedManifest) + '\n');
+    await writeFile(alphaReceipt.file, changedConsole);
+    await writeFile(studyManifestFile, changedManifestBytes);
+    const fresh = await page.evaluate(async ({ path, token }) => {
+      const response = await fetch(path, { headers: { Authorization: `Bearer ${token}` } });
+      return { status: response.status, report: await response.json() };
+    }, { path: studyDetailPath, token: session.bearer_token });
+    assert.equal(fresh.status, 200);
+    assert.equal(fresh.report.manifest_sha256, createHash('sha256').update(changedManifestBytes).digest('hex'));
+    assert.notEqual(fresh.report.manifest_sha256, measuredStudy.manifest_sha256);
+    const stale = await openStudyArtifact('broker', { instance_id: 'beta', case: deniedControl }, deniedButton);
+    assert.equal(stale.status(), 409);
+    await page.getByRole('alert').waitFor();
+    assert.equal(await studyRaw.count(), 0);
+  } finally {
+    await writeFile(alphaReceipt.file, alphaReceipt.bytes);
+    await writeFile(studyManifestFile, studyManifest);
+  }
 
   await page.getByRole('button', { name: 'Evidence', exact: true }).click();
   await page.getByRole('button', { name: `Blackout run ${'a'.repeat(32)}`, exact: true }).click();
@@ -1587,7 +1727,7 @@ try {
   assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/compare', '/api/v1/fixture-profiles']);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packets, local broker isolation, DNS studies, finding timelines, comparison reports and exports, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packets, local broker isolation, native isolation and DNS study packets, finding timelines, comparison reports and exports, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

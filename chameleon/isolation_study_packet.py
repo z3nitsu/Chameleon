@@ -3,14 +3,15 @@
 
 from __future__ import annotations
 
+from base64 import b64encode
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import asdict, fields
+from dataclasses import asdict, dataclass, fields
 from hashlib import sha256
 import os
 from pathlib import Path
 import stat
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from . import boot_artifacts as boot
 from .broker_isolation_capture import verify_isolation_broker_capture
@@ -25,7 +26,7 @@ from .ethernet_broker_evidence import _collect_rows
 from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _SHA256, _fields, experiment_id
 from .isolation_probe_console import verify_isolation_probe_console
-from .isolation_probe_enrollment import compile_isolation_probe
+from .isolation_probe_enrollment import ISOLATION_INSTANCES, ISOLATION_ROLES, compile_isolation_probe, isolation_controls
 from .network_attribution import NetworkEnvironmentBindings
 from .network_ethernet import EthernetPort
 from .network_frames import ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES
@@ -54,6 +55,87 @@ _MARKER_FIELDS = {"version", "scope", "run_id", "window_start_ns", "window_end_n
 _BROKER_FIELDS = {"completed_ns", "port_sequence", "payload", "ingress_frame", "egress_frame"}
 _MEMBER_FIELDS = {"instance_id", "machine_id", "domain_uuid"}
 _RECEIPT_FIELDS = {field.name for field in fields(ScopedIsolationProbeReceipt)}
+_CASE_NAMES = frozenset(case.name for case in isolation_controls(ISOLATION_INSTANCES[0]))
+_CONSOLE_PHASES = ("routes", "started", "success")
+
+
+class IsolationStudySelectionError(EvidenceError):
+    """The requested artifact or manifest selection is invalid."""
+
+
+class IsolationStudyManifestMismatch(EvidenceError):
+    """The packet no longer matches the requested manifest."""
+
+
+class IsolationStudyArtifactMissing(EvidenceError):
+    """The requested artifact was not retained in the verified packet."""
+
+
+@dataclass(frozen=True, slots=True)
+class _IsolationArtifactSelection:
+    kind: str
+    manifest_sha256: str
+    instance_id: str | None = None
+    case: str | None = None
+    role: str | None = None
+    phase: str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.manifest_sha256) is not str or _SHA256.fullmatch(self.manifest_sha256) is None:
+            raise IsolationStudySelectionError("Isolation packet inspection requires a lowercase manifest SHA-256.")
+        if type(self.kind) is not str or self.kind not in ("broker", "console", "workload"):
+            raise IsolationStudySelectionError("Invalid isolation study artifact kind.")
+        if self.kind == "workload":
+            if any(field is not None for field in (self.instance_id, self.case, self.role, self.phase)):
+                raise IsolationStudySelectionError("Isolation workload inspection accepts only the manifest SHA-256.")
+            return
+        if type(self.instance_id) is not str or self.instance_id not in ISOLATION_INSTANCES:
+            raise IsolationStudySelectionError("Invalid isolation study environment instance.")
+        if self.kind == "broker":
+            if type(self.case) is not str or self.case not in _CASE_NAMES or self.role is not None or self.phase is not None:
+                raise IsolationStudySelectionError("Isolation broker inspection requires exactly one reviewed control case.")
+        elif (
+            self.case is not None or type(self.role) is not str or self.role not in ISOLATION_ROLES
+            or type(self.phase) is not str or self.phase not in _CONSOLE_PHASES
+        ):
+            raise IsolationStudySelectionError("Isolation console inspection requires an enrolled role and phase.")
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedIsolationStudy:
+    report: dict[str, object]
+    artifacts: dict[str, bytes]
+
+    def inspect_artifact(self, selection: _IsolationArtifactSelection) -> dict[str, object]:
+        if selection.manifest_sha256 != self.report["manifest_sha256"]:
+            raise IsolationStudyManifestMismatch("Isolation packet differs from its recorded manifest SHA-256.")
+        selectors: dict[str, object] = {}
+        if selection.kind == "workload":
+            artifact = CGROUP_WORKLOAD_ARTIFACT
+            if artifact not in self.artifacts:
+                raise IsolationStudyArtifactMissing("Isolation workload resources were not retained.")
+            offset, length = 0, len(self.artifacts[artifact])
+        elif selection.kind == "broker":
+            selectors = {"instance_id": selection.instance_id, "case": selection.case}
+            control = next(row for row in cast(list[dict[str, object]], self.report["controls"])
+                           if row["instance_id"] == selection.instance_id and row["case"] == selection.case)
+            locator = cast(dict[str, object], control["broker"])
+            artifact = cast(str, locator["artifact"])
+            offset, length = cast(int, locator["offset"]), cast(int, locator["length"])
+        else:
+            assert selection.phase is not None
+            selectors = {"instance_id": selection.instance_id, "role": selection.role, "phase": selection.phase}
+            console = next(row for row in cast(list[dict[str, object]], self.report["consoles"])
+                           if row["instance_id"] == selection.instance_id and row["role"] == selection.role)
+            locator = cast(dict[str, int], console[selection.phase])
+            artifact = cast(str, console["artifact"])
+            offset, length = locator["offset"], locator["length"]
+        raw = self.artifacts[artifact][offset:offset + length]
+        return {
+            "run_id": self.report["run_id"], "manifest_sha256": selection.manifest_sha256, "kind": selection.kind,
+            "artifact": artifact, "offset": offset, "length": length, "encoding": "base64",
+            "data": b64encode(raw).decode("ascii"), "sha256": sha256(raw).hexdigest(), **selectors,
+        }
 
 
 def _port_key(port: EthernetPort) -> tuple[str, str]:
@@ -219,9 +301,9 @@ def _artifact_limits() -> dict[str, int]:
     }}
 
 
-def _verify_packet(
+def _verify_packet_contents(
     run_id: str, manifest: bytes, read: Callable[[str, int], bytes], require_names: Callable[[set[str]], None],
-) -> dict[str, object]:
+) -> _VerifiedIsolationStudy:
     experiment_id(run_id)
     if type(manifest) is not bytes or not 0 < len(manifest) <= MAX_ISOLATION_STUDY_MARKER_BYTES:
         raise EvidenceError("Isolation packet completion marker has an invalid extent")
@@ -265,7 +347,14 @@ def _verify_packet(
             payloads[CGROUP_WORKLOAD_ARTIFACT], run_id=run_id, boot_id=boot_id, guests=generations,
             broker_window=(start, end), first_resume_ns=first_resume, expected_scope=ISOLATION_CGROUP_WORKLOAD_SCOPE,
         )
-    return {**report, "manifest_sha256": sha256(manifest).hexdigest(), "boot_id": boot_id, "controls": controls, "consoles": consoles}
+    report.update(manifest_sha256=sha256(manifest).hexdigest(), boot_id=boot_id, controls=controls, consoles=consoles)
+    return _VerifiedIsolationStudy(report, payloads)
+
+
+def _verify_packet(
+    run_id: str, manifest: bytes, read: Callable[[str, int], bytes], require_names: Callable[[set[str]], None],
+) -> dict[str, object]:
+    return _verify_packet_contents(run_id, manifest, read, require_names).report
 
 
 def _prepare_packet(
@@ -348,13 +437,14 @@ def publish_isolation_study_packet(
     return report
 
 
-def verify_isolation_study_packet(directory: Path, *, expected_manifest_sha256: str | None = None) -> dict[str, object]:
-    """Verify the packet and return original broker and console byte locators."""
+def _read_verified_isolation_study(
+    directory: Path, *, expected_manifest_sha256: str | None = None,
+) -> _VerifiedIsolationStudy:
     try:
         if expected_manifest_sha256 is not None and (
             type(expected_manifest_sha256) is not str or _SHA256.fullmatch(expected_manifest_sha256) is None
         ):
-            raise EvidenceError("Isolation packet pin requires a lowercase manifest SHA-256")
+            raise IsolationStudySelectionError("Isolation packet pin requires a lowercase manifest SHA-256")
         path = directory.absolute()
         run_id = experiment_id(path.name)
         initial = path.lstat()
@@ -371,15 +461,30 @@ def verify_isolation_study_packet(directory: Path, *, expected_manifest_sha256: 
         marker = path / _COMPLETE
         manifest = _read_file(marker, MAX_ISOLATION_STUDY_MARKER_BYTES, "isolation packet completion marker")
         if expected_manifest_sha256 is not None and sha256(manifest).hexdigest() != expected_manifest_sha256:
-            raise EvidenceError("Isolation packet differs from its recorded manifest SHA-256")
-        report = _verify_packet(run_id, manifest, lambda name, limit: _read_file(path / name, limit, name), require_names)
+            raise IsolationStudyManifestMismatch("Isolation packet differs from its recorded manifest SHA-256.")
+        verified = _verify_packet_contents(run_id, manifest, lambda name, limit: _read_file(path / name, limit, name), require_names)
         if (
             boot._state(path.lstat(), exact=True) != boot._state(initial, exact=True) or path.resolve(strict=True) != path
             or _read_file(marker, MAX_ISOLATION_STUDY_MARKER_BYTES, "isolation packet completion marker") != manifest
         ):
             raise EvidenceError("Isolation packet changed during verification")
-        return report
+        return verified
     except EvidenceError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:
         raise EvidenceError("Could not verify the retained isolation packet") from exc
+
+
+def verify_isolation_study_packet(directory: Path, *, expected_manifest_sha256: str | None = None) -> dict[str, object]:
+    """Verify the packet and return original broker and console byte locators."""
+    return _read_verified_isolation_study(directory, expected_manifest_sha256=expected_manifest_sha256).report
+
+
+def inspect_isolation_study_artifact(
+    directory: Path, *, manifest_sha256: str, kind: str, instance_id: str | None = None,
+    case: str | None = None, role: str | None = None, phase: str | None = None,
+) -> dict[str, object]:
+    """Return a fixed original byte range from the manifest-pinned verification pass."""
+    selection = _IsolationArtifactSelection(kind, manifest_sha256, instance_id, case, role, phase)
+    verified = _read_verified_isolation_study(directory, expected_manifest_sha256=manifest_sha256)
+    return verified.inspect_artifact(selection)

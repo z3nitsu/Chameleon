@@ -195,6 +195,14 @@ def main(argv: list[str] | None = None) -> int:
     verify_isolation_study = network_actions.add_parser("verify-isolation-study", help="Verify a completed native isolation study packet")
     verify_isolation_study.add_argument("packet", type=Path, help="Completed isolation study packet directory")
     verify_isolation_study.add_argument("--manifest-sha256", help="Previously recorded SHA-256 of the complete marker")
+    inspect_isolation_study = network_actions.add_parser("inspect-isolation-study", help="Read original verified isolation study bytes")
+    inspect_isolation_study.add_argument("packet", type=Path, help="Completed isolation study packet directory")
+    inspect_isolation_study.add_argument("--manifest-sha256", required=True, help="Manifest digest from the verified report")
+    inspect_isolation_study.add_argument("--kind", required=True, choices=("broker", "console", "workload"), help="Record to inspect")
+    inspect_isolation_study.add_argument("--instance", help="Enrolled environment instance ID for broker and console records")
+    inspect_isolation_study.add_argument("--case", help="Reported control case for a broker record")
+    inspect_isolation_study.add_argument("--role", choices=("sender", "receiver", "witness"), help="Enrolled role for a console record")
+    inspect_isolation_study.add_argument("--phase", choices=("routes", "started", "success"), help="Reported phase for a console record")
     packet_storage = network_actions.add_parser("measure-packet-storage", help="Measure the current Linux allocation of a verified native packet")
     packet_storage.add_argument("packet", type=Path, help="Completed native network packet directory")
     packet_storage.add_argument("--kind", required=True, choices=("udp-probe", "udp-batch", "dns-study", "isolation-study"))
@@ -337,6 +345,7 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--controller-state", type=Path, help="Optional existing private controller state directory")
     serve.add_argument("--udp-packet-root", type=Path, help="Optional existing private root for completed UDP probe packets")
     serve.add_argument("--dns-study-root", type=Path, help="Optional existing private root for completed shared DNS studies")
+    serve.add_argument("--isolation-study-root", type=Path, help="Optional existing private root for completed managed UDP isolation studies")
     serve.add_argument("--port", type=int, default=0, help="IPv4 loopback port, or 0 for an available port")
     serve.add_argument("--workspace", action="store_true", help="Serve the built graphical workspace")
 
@@ -363,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
             return _serve_research(
                 args.root, args.port, workspace=args.workspace, candidate_root=args.candidate_root,
                 controller_state=args.controller_state, udp_packet_root=args.udp_packet_root, dns_study_root=args.dns_study_root,
+                isolation_study_root=args.isolation_study_root,
             )
         if args.command == "blackout" or (args.command == "replay" and args.action == "execute"):
             from .smoke_cli import run_blackout_command
@@ -566,13 +576,20 @@ def main(argv: list[str] | None = None) -> int:
                     code, output = recover_isolation_study_command(run_id=args.run_id, cleanup_timeout=args.cleanup_timeout, **options)
                 print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)
                 return code
-            elif args.action == "verify-isolation-study":
-                from .isolation_study_packet import verify_isolation_study_packet
+            elif args.action in ("verify-isolation-study", "inspect-isolation-study"):
+                from .isolation_study_packet import inspect_isolation_study_artifact, verify_isolation_study_packet
 
                 try:
-                    output = {"ok": True, **verify_isolation_study_packet(args.packet, expected_manifest_sha256=args.manifest_sha256)}
+                    if args.action == "verify-isolation-study":
+                        report = verify_isolation_study_packet(args.packet, expected_manifest_sha256=args.manifest_sha256)
+                    else:
+                        report = inspect_isolation_study_artifact(
+                            args.packet, manifest_sha256=args.manifest_sha256, kind=args.kind,
+                            instance_id=args.instance, case=args.case, role=args.role, phase=args.phase,
+                        )
                 except (OSError, ValueError) as exc:
                     raise ConfigurationError(str(exc)) from exc
+                output = {"ok": True, **report}
             elif args.action == "measure-packet-storage":
                 from .native_packet_allocation import EvidenceAllocationError, measure_native_packet_allocation
 
@@ -773,6 +790,7 @@ def main(argv: list[str] | None = None) -> int:
 def _serve_research(
     root: Path, port: int, *, workspace: bool, candidate_root: Path | None = None, controller_state: Path | None = None,
     udp_packet_root: Path | None = None, dns_study_root: Path | None = None,
+    isolation_study_root: Path | None = None,
 ) -> int:
     from .research_api import ResearchAPI, ResearchAPIError
     from .research_http import create_research_server
@@ -783,6 +801,7 @@ def _serve_research(
         api = ResearchAPI(
             root, candidate_root=candidate_root, controller_state=controller_state,
             udp_packet_root=udp_packet_root, dns_study_root=dns_study_root,
+            isolation_study_root=isolation_study_root,
         )
         server = create_research_server(api, port=port, workspace=workspace)
     except ResearchAPIError as exc:

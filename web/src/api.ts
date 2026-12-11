@@ -172,6 +172,69 @@ export interface RawDnsStudyArtifact extends DnsStudyArtifactReference {
   data: string;
 }
 
+export type IsolationStudyPage = UdpProbePage;
+export type IsolationInstance = 'alpha' | 'beta';
+export type IsolationRole = 'sender' | 'receiver' | 'witness';
+export type IsolationConsolePhase = 'routes' | 'started' | 'success';
+export type IsolationControlCase = keyof typeof ISOLATION_CASE_ROUTES;
+
+export type IsolationArtifactSelection =
+  | { kind: 'broker'; instance_id: IsolationInstance; case: IsolationControlCase }
+  | { kind: 'console'; instance_id: IsolationInstance; role: IsolationRole; phase: IsolationConsolePhase }
+  | { kind: 'workload' };
+
+export interface IsolationStudyControl {
+  instance_id: IsolationInstance;
+  case: IsolationControlCase;
+  ingress_machine: IsolationRole;
+  egress_machine: IsolationRole | null;
+  completed_ns: string;
+  broker: DnsStudyArtifactReference;
+}
+
+export interface IsolationStudyConsole extends Record<IsolationConsolePhase, DnsStudyByteRange> {
+  instance_id: IsolationInstance;
+  role: IsolationRole;
+  artifact: string;
+  sha256: string;
+  image_sha256: string;
+  topology_sha256: string;
+}
+
+export interface IsolationStudyWorkload extends Omit<UdpProbeWorkloadResources, 'scope' | 'membership_verification'> {
+  scope: 'native-udp-isolation-study-cgroup-v2';
+  membership_verification: 'exact-pid-set';
+  window_start_ns: string;
+  window_end_ns: string;
+  cpu_usage_delta_usec: string;
+  memory_peak_before_bytes: string;
+  lifetime_memory_peak_bytes: string;
+}
+
+export interface IsolationStudyPacket {
+  version: 1 | 2;
+  scope: 'retained-native-udp-isolation-study';
+  run_id: string;
+  manifest_sha256: string;
+  boot_id: string;
+  window_start_ns: string;
+  window_end_ns: string;
+  listener_barrier_ns: string;
+  resume_ack_ns: (DnsStudyMember & { monotonic_ns: string })[];
+  recorded_clean_exits: DnsStudyPacket['recorded_clean_exits'];
+  controls: IsolationStudyControl[];
+  consoles: IsolationStudyConsole[];
+  workload_resources?: IsolationStudyWorkload;
+}
+
+export type RawIsolationStudyArtifact = DnsStudyArtifactReference & IsolationArtifactSelection & {
+  run_id: string;
+  manifest_sha256: string;
+  encoding: 'base64';
+  data: string;
+  sha256: string;
+};
+
 export type ControllerObservation = { configured: false } | {
   configured: true;
   status: 'in-progress' | 'pending' | 'recovery-required' | 'publication-pending' | 'finished' | 'no-pending-run';
@@ -563,6 +626,23 @@ const DNS_MAX_ENVIRONMENTS = 32;
 const DNS_MAX_CLIENTS = 128;
 const DNS_MAX_CLOCK_NS = 9_223_372_036_854_775_807n;
 const DNS_CLOCK_FIELDS: ReadonlySet<string> = new Set(['window_start_ns', 'window_end_ns', 'monotonic_ns', 'completed_ns']);
+const ISOLATION_CASE_ROUTES = {
+  'peer-before': ['sender', 'receiver'],
+  'ungranted-peer': ['sender', null],
+  'other-environment': ['sender', null],
+  'outside-topology': ['sender', null],
+  'peer-after': ['sender', 'receiver'],
+  'return-control': ['receiver', 'sender'],
+  'witness-control': ['receiver', 'witness'],
+} as const;
+const ISOLATION_PORTS = ['alpha/sender', 'alpha/receiver', 'alpha/witness', 'beta/sender', 'beta/receiver', 'beta/witness'];
+const ISOLATION_RESUME_ORDER = ['alpha/receiver', 'alpha/witness', 'beta/receiver', 'beta/witness', 'alpha/sender', 'beta/sender'];
+const ISOLATION_DECIMAL_FIELDS: ReadonlySet<string> = new Set([
+  ...DNS_CLOCK_FIELDS, 'listener_barrier_ns', 'start_ticks', 'cpu_usage_delta_usec',
+  'memory_peak_before_bytes', 'lifetime_memory_peak_bytes',
+]);
+const ISOLATION_MAX_BROKER_BYTES = 64 * 1024;
+const ISOLATION_MAX_CONSOLE_BYTES = 128 * 1024;
 
 function isUdpCounter(value: unknown): value is RecordedInteger {
   return typeof value === 'number' ? Number.isSafeInteger(value) && value >= 0
@@ -744,6 +824,88 @@ function isExactBase64(data: unknown, length: number): boolean {
   }
 }
 
+function isIsolationWorkload(packet: IsolationStudyPacket, start: bigint, end: bigint): boolean {
+  const workload = packet.workload_resources;
+  if (packet.version === 1) return workload === undefined;
+  if (packet.version !== 2 || workload?.scope !== 'native-udp-isolation-study-cgroup-v2' || !isDigest(workload.scope_sha256)
+    || !isDigest(workload.artifact_sha256) || workload.artifact !== UDP_WORKLOAD_ARTIFACT
+    || workload.guest_count !== ISOLATION_PORTS.length || workload.membership_verification !== 'exact-pid-set'
+    || !isDnsClock(workload.window_start_ns) || !isDnsClock(workload.window_end_ns)
+    || ![workload.cpu_usage_delta_usec, workload.memory_peak_before_bytes, workload.lifetime_memory_peak_bytes]
+      .every(value => typeof value === 'string' && isWorkloadCounter(value, MAX_UINT64))) return false;
+  const before = BigInt(workload.memory_peak_before_bytes);
+  const after = BigInt(workload.lifetime_memory_peak_bytes);
+  return BigInt(workload.window_start_ns) <= start && end <= BigInt(workload.window_end_ns)
+    && before <= after && workload.peak_increased_during_observation === (before < after);
+}
+
+function isIsolationStudy(packet: IsolationStudyPacket): boolean {
+  if (packet.scope !== 'retained-native-udp-isolation-study' || !isUuid(packet.boot_id)
+    || !isDnsClock(packet.window_start_ns) || !isDnsClock(packet.window_end_ns) || !isDnsClock(packet.listener_barrier_ns)
+    || !Array.isArray(packet.recorded_clean_exits) || packet.recorded_clean_exits.length !== ISOLATION_PORTS.length
+    || !Array.isArray(packet.resume_ack_ns) || packet.resume_ack_ns.length !== ISOLATION_PORTS.length
+    || !Array.isArray(packet.consoles) || packet.consoles.length !== ISOLATION_PORTS.length
+    || !Array.isArray(packet.controls) || packet.controls.length !== 2 * Object.keys(ISOLATION_CASE_ROUTES).length) return false;
+
+  const start = BigInt(packet.window_start_ns);
+  const end = BigInt(packet.window_end_ns);
+  const barrier = BigInt(packet.listener_barrier_ns);
+  if (start >= end || barrier < start || barrier >= end || !isIsolationWorkload(packet, start, end)) return false;
+  const members = new Map<string, string>();
+  const domains = new Set<string>();
+  const launches = new Set<string>();
+  const pids = new Set<number>();
+  for (const [index, exit] of packet.recorded_clean_exits.entries()) {
+    const owner = exit?.owner;
+    const generation = exit?.generation;
+    const member = owner?.member;
+    if (!member || !isUuid(member.domain_uuid) || dnsMemberKey(member) !== ISOLATION_PORTS[index]
+      || owner.run_id !== packet.run_id || owner.boot_id !== packet.boot_id || !isRunId(owner.launch_id)
+      || !generation || !isDigest(generation.argv_sha256)
+      || typeof generation.start_ticks !== 'string' || !isPositiveUint64(generation.start_ticks)
+      || !Number.isSafeInteger(generation.pid) || generation.pid < 1 || generation.pid > 2_147_483_647
+      || domains.has(member.domain_uuid) || launches.has(owner.launch_id) || pids.has(generation.pid)) return false;
+    members.set(ISOLATION_PORTS[index], member.domain_uuid);
+    domains.add(member.domain_uuid);
+    launches.add(owner.launch_id);
+    pids.add(generation.pid);
+  }
+
+  let previous = start;
+  for (const [index, acknowledgment] of packet.resume_ack_ns.entries()) {
+    const key = ISOLATION_RESUME_ORDER[index];
+    if (!acknowledgment || dnsMemberKey(acknowledgment) !== key || acknowledgment.domain_uuid !== members.get(key)
+      || !isDnsClock(acknowledgment.monotonic_ns)) return false;
+    const when = BigInt(acknowledgment.monotonic_ns);
+    if (when < previous || when >= end || (acknowledgment.machine_id === 'sender' ? when < barrier : when > barrier)) return false;
+    previous = when;
+  }
+
+  const cases = new Set<string>();
+  let offset = 0;
+  for (const control of packet.controls) {
+    if (!control || (control.instance_id !== 'alpha' && control.instance_id !== 'beta')
+      || typeof control.case !== 'string' || !Object.hasOwn(ISOLATION_CASE_ROUTES, control.case)
+      || !isDnsClock(control.completed_ns) || !isDnsRange(control.broker, ISOLATION_MAX_BROKER_BYTES)
+      || control.broker.artifact !== 'broker.jsonl' || control.broker.offset !== offset) return false;
+    const [ingress, egress] = ISOLATION_CASE_ROUTES[control.case];
+    const key = `${control.instance_id}/${control.case}`;
+    const when = BigInt(control.completed_ns);
+    if (control.ingress_machine !== ingress || control.egress_machine !== egress || cases.has(key)
+      || when < previous || when >= end) return false;
+    cases.add(key);
+    offset += control.broker.length;
+  }
+
+  return packet.consoles.every((console, index) => console && `${console.instance_id}/${console.role}` === ISOLATION_PORTS[index]
+    && console.artifact === `${console.instance_id}.${console.role}.console`
+    && isDigest(console.sha256) && isDigest(console.image_sha256) && isDigest(console.topology_sha256)
+    && isDnsRange(console.routes, ISOLATION_MAX_CONSOLE_BYTES) && isDnsRange(console.started, ISOLATION_MAX_CONSOLE_BYTES)
+    && isDnsRange(console.success, ISOLATION_MAX_CONSOLE_BYTES)
+    && console.routes.offset + console.routes.length <= console.started.offset
+    && console.started.offset + console.started.length <= console.success.offset);
+}
+
 export class ResearchError extends Error {
   constructor(readonly code: string, message: string) {
     super(message);
@@ -769,6 +931,12 @@ function decodeDnsStudy(text: string): unknown {
   // The DNS endpoint requires decimal strings for clocks. Preserve an invalid numeric wire type for validation.
   return JSON.parse(text, (key: string, value: unknown, context?: { source: string }) => (
     DNS_CLOCK_FIELDS.has(key) ? value : exactInteger(value, context)
+  ));
+}
+
+function decodeIsolationStudy(text: string): unknown {
+  return JSON.parse(text, (key: string, value: unknown, context?: { source: string }) => (
+    ISOLATION_DECIMAL_FIELDS.has(key) ? value : exactInteger(value, context)
   ));
 }
 
@@ -851,6 +1019,15 @@ export class ResearchClient {
   private async request<T>(path: string, signal?: AbortSignal, body?: string, parse = decode): Promise<T> {
     const response = await this.send(path, signal, body);
     const data = parse(await response.text());
+    if (!response.ok) throw responseError(response, data);
+    return data as T;
+  }
+
+  private async boundedGet<T>(path: string, limit: number, label: string, signal?: AbortSignal, parse = decode): Promise<T> {
+    const response = await this.send(path, signal);
+    const bytes = await readResponseBytes(response, limit, label, signal);
+    signal?.throwIfAborted();
+    const data = parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
     if (!response.ok) throw responseError(response, data);
     return data as T;
   }
@@ -987,6 +1164,73 @@ export class ResearchClient {
       || raw.offset !== expected.offset || raw.length !== expected.length || !isExactBase64(raw.data, expected.length)) {
       throw new ResearchError('response', 'The raw DNS study response does not match the selected artifact and byte range.');
     }
+    return raw;
+  }
+
+  async listIsolationStudies(afterRunId?: string, signal?: AbortSignal): Promise<IsolationStudyPage> {
+    if (afterRunId !== undefined && !isRunId(afterRunId)) {
+      throw new ResearchError('invalid_request', 'Use a canonical isolation study cursor.');
+    }
+    const path = `/isolation-studies${query({ after_run_id: afterRunId, limit: 20 })}`;
+    const page = await this.boundedGet<IsolationStudyPage>(path, 4096, 'isolation study inventory', signal);
+    if (typeof page?.configured !== 'boolean' || !Array.isArray(page.run_ids) || page.run_ids.length > 20
+      || page.run_ids.some((id, index) => !isRunId(id) || id <= (index === 0 ? afterRunId ?? '' : page.run_ids[index - 1]))
+      || (page.next_after_run_id !== null && (!isRunId(page.next_after_run_id) || page.next_after_run_id !== page.run_ids.at(-1)))
+      || (!page.configured && (page.run_ids.length > 0 || page.next_after_run_id !== null))) {
+      throw new ResearchError('response', 'The isolation study inventory page is invalid.');
+    }
+    return page;
+  }
+
+  async isolationStudyPacket(runId: string, signal?: AbortSignal): Promise<IsolationStudyPacket> {
+    if (!isRunId(runId)) throw new ResearchError('invalid_request', 'Use a canonical isolation study run ID.');
+    const packet = await this.boundedGet<IsolationStudyPacket>(`/isolation-studies/${encodeURIComponent(runId)}`,
+      64 * 1024, 'isolation study report', signal, decodeIsolationStudy);
+    if (packet?.run_id !== runId || !isDigest(packet.manifest_sha256) || !isIsolationStudy(packet)) {
+      throw new ResearchError('response', 'The isolation study response does not match the selected run and evidence layout.');
+    }
+    return packet;
+  }
+
+  async inspectIsolationStudyArtifact(
+    packet: IsolationStudyPacket, selection: IsolationArtifactSelection, signal?: AbortSignal,
+  ): Promise<RawIsolationStudyArtifact> {
+    const { kind, ...selectors } = selection;
+    let expected: { artifact: string; offset: number; length?: number; sha256?: string } | undefined;
+    if (selection.kind === 'broker') {
+      expected = packet.controls.find(control => control.instance_id === selection.instance_id && control.case === selection.case)?.broker;
+    } else if (selection.kind === 'console') {
+      const console = packet.consoles.find(item => item.instance_id === selection.instance_id && item.role === selection.role);
+      if (console && (selection.phase === 'routes' || selection.phase === 'started' || selection.phase === 'success')) {
+        expected = { artifact: console.artifact, ...console[selection.phase] };
+      }
+    } else if (selection.kind === 'workload' && packet.version === 2 && packet.workload_resources) {
+      const workload = packet.workload_resources;
+      expected = { artifact: workload.artifact, offset: 0, sha256: workload.artifact_sha256 };
+    }
+    if (!expected || !isRunId(packet.run_id) || !isDigest(packet.manifest_sha256)) {
+      throw new ResearchError('invalid_request', 'Select an exact isolation study artifact from the verified packet.');
+    }
+
+    const path = `/isolation-studies/${encodeURIComponent(packet.run_id)}/artifacts/${kind}`;
+    const limit = expected.length ?? MAX_UDP_WORKLOAD_BYTES;
+    const responseLimit = 4 * Math.ceil(limit / 3) + 1024;
+    const raw = await this.boundedGet<RawIsolationStudyArtifact>(`${path}${query({
+      manifest_sha256: packet.manifest_sha256, ...selectors,
+    })}`, responseLimit, 'isolation study artifact', signal);
+    const dimensionsMatch = raw?.offset === expected.offset && Number.isSafeInteger(raw.length) && raw.length > 0
+      && (expected.length === undefined ? raw.length <= limit : raw.length === expected.length);
+    const entries = Object.entries(selectors);
+    if (raw?.run_id !== packet.run_id || raw.manifest_sha256 !== packet.manifest_sha256 || raw.kind !== kind
+      || raw.artifact !== expected.artifact || !dimensionsMatch || raw.encoding !== 'base64' || !isDigest(raw.sha256)
+      || (expected.sha256 !== undefined && raw.sha256 !== expected.sha256) || Object.keys(raw).length !== 9 + entries.length
+      || entries.some(([name, value]) => (raw as unknown as Record<string, unknown>)[name] !== value)
+      || !isExactBase64(raw.data, raw.length)) {
+      throw new ResearchError('response', 'The raw isolation response does not match the selected artifact and byte range.');
+    }
+    const bytes = Uint8Array.from(atob(raw.data), character => character.charCodeAt(0));
+    const digest = await sha256Hex(bytes, 'This browser cannot hash the original isolation bytes.', signal);
+    if (digest !== raw.sha256) throw new ResearchError('response', 'The original isolation bytes failed their SHA-256 check.');
     return raw;
   }
 

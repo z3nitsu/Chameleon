@@ -58,6 +58,7 @@ _UDP_PROBES = re.compile(
     rb"/api/v1/udp-probes(?:/([^/]+)(?:/(workload-resources|exchanges/(?:probe-forwarded|reply-denied|control-forwarded)))?)?",
 )
 _DNS_STUDIES = re.compile(rb"/api/v1/dns-studies(?:/([^/]+)(?:/artifacts/(broker|console))?)?")
+_ISOLATION_STUDIES = re.compile(rb"/api/v1/isolation-studies(?:/([^/]+)(?:/artifacts/(broker|console|workload))?)?")
 _WORKSPACE_FILES = {
     b"/workspace": ("workspace.html", b"text/html; charset=utf-8"),
     b"/workspace/app": ("workspace.js", b"text/javascript; charset=utf-8"),
@@ -446,11 +447,29 @@ class _ResearchHandler(BaseRequestHandler):
         receipt = _RECEIPT_RAW.fullmatch(path)
         udp_probe = _UDP_PROBES.fullmatch(path)
         dns_study = _DNS_STUDIES.fullmatch(path)
-        if not any((events, window, world, raw, receipt, udp_probe, dns_study)):
+        isolation_study = _ISOLATION_STUDIES.fullmatch(path)
+        if not any((events, window, world, raw, receipt, udp_probe, dns_study, isolation_study)):
             raise _HTTPProblem(HTTPStatus.NOT_FOUND, "not_found", "Research resource was not found.")
         _method(method, b"GET")
         if length or prefix:
             raise _invalid("GET requests do not carry a body.")
+        if isolation_study is not None:
+            raw_run_id, kind = isolation_study.groups()
+            if raw_run_id is None:
+                values = _query(query, ("after_run_id", "limit"))
+                return api.list_isolation_studies(after_run_id=values.get("after_run_id"),
+                                                  limit=_integer(values, "limit", MAX_RUN_PAGE))
+            run_id = raw_run_id.decode("ascii")
+            if kind is None:
+                _query(query)
+                return api.isolation_study(run_id)
+            fields = ("manifest_sha256",) + {
+                b"broker": ("instance_id", "case"), b"console": ("instance_id", "role", "phase"), b"workload": (),
+            }[kind]
+            values = _query(query, fields)
+            if values.keys() != set(fields):
+                raise _invalid("The manifest SHA-256 and exact isolation artifact selectors are required.")
+            return api.inspect_isolation_study_artifact(run_id, kind.decode("ascii"), **values)
         if dns_study is not None:
             raw_run_id, kind = dns_study.groups()
             if raw_run_id is None:
