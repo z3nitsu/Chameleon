@@ -55,7 +55,7 @@ def check_udp_probe_batch_command(
     except NativeUdpProbeActiveRun as exc:
         return 1, {**observation, "ok": False, "run_id": exc.run_id, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
-        return 1, {**observation, "ok": False, "error": str(exc)}
+        return 1, {**observation, "ok": False, **_qualification_failure(exc)}
     return 0, {**observation, "ok": True}
 
 

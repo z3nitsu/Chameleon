@@ -60,7 +60,7 @@ def check_dns_frontend_study_command(*, lab: Path, operator_authorized: bool, ti
     except NativeDnsFrontendActiveRun as exc:
         return 1, {**summary, "ok": False, "run_id": exc.run_id, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
-        return 1, {**summary, "ok": False, "error": str(exc)}
+        return 1, {**summary, "ok": False, **_qualification_failure(exc)}
     return 0, {**summary, "ok": True}
 
 

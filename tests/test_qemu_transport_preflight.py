@@ -13,7 +13,7 @@ from unittest.mock import Mock, call, patch
 
 from chameleon import qemu_transport_preflight as probe
 from chameleon.config import ConfigurationError
-from chameleon.controller import Budget
+from chameleon.controller import Budget, RunCancelled
 from chameleon.unix_diag_capability import UnixDiagCapabilityError
 from chameleon.unix_stream_peer import UnixStreamPeerError
 
@@ -174,6 +174,107 @@ class QemuTransportPreflightTests(unittest.TestCase):
         self.assertNotIn("kcmp_file", report["checks"])
         self.assertEqual(self.exited, ["child", self.peer, self.broker])
 
+    def managed(self, budget, *, source_uid=1000):
+        return probe.require_native_transport_access(
+            self.namespace, budget, source_uid=source_uid, apparmor_profile="chameleon-transport-test",
+        )
+
+    def observe_apparmor(self):
+        self.enterContext(patch.object(probe, "_require_caller_pid_namespace"))
+        self.enterContext(patch.object(probe, "_descend", return_value=22))
+        return self.enterContext(patch.object(probe, "_require_apparmor"))
+
+    def test_managed_proof_brackets_syscalls_with_exact_controller_and_child_labels(self):
+        label = self.observe_apparmor()
+        samples = []
+        label.side_effect = lambda stack, fd, profile: samples.append((fd, profile, self.compare.call_count))
+        budget = Budget("1" * 32, monotonic() + 10)
+        self.assertIsNone(self.managed(budget))
+        self.assertEqual(samples, [
+            (22, "chameleon-transport-test", 0), (18, "chameleon-transport-test", 0),
+            (18, "chameleon-transport-test", 2), (22, "chameleon-transport-test", 2),
+        ])
+        self.assertEqual(self.scope.call_args_list, [call(self.namespace, budget)] * 2)
+        self.controller_guard.assert_called_once_with(self.namespace, budget)
+        self.assertEqual(self.platform.call_count, 2)
+        self.assertEqual(self.exited, ["child", self.peer, self.broker])
+
+    def test_managed_wrong_enrolled_uid_or_controller_label_opens_no_probe_resources(self):
+        label = self.observe_apparmor()
+        budget = Budget("1" * 32, monotonic() + 10)
+        with self.assertRaises(probe.NativeTransportReadinessError) as mismatch:
+            self.managed(budget, source_uid=1001)
+        self.assertEqual(mismatch.exception.stage, "scope")
+        label.assert_not_called()
+        label.side_effect = probe.ContainmentRejected("private label")
+        with self.assertRaises(probe.NativeTransportReadinessError) as denied:
+            self.managed(budget)
+        self.assertEqual(denied.exception.stage, "controller_apparmor")
+        self.assertNotIn("private label", str(denied.exception))
+        self.scope.assert_not_called()
+        self.capability.assert_not_called()
+        self.pair.assert_not_called()
+        self.hold.assert_not_called()
+
+    def test_managed_child_label_drift_refuses_retaining_transport_success(self):
+        label = self.observe_apparmor()
+        label.side_effect = (None, None, PermissionError(EACCES, "private filename"))
+        with self.assertRaises(probe.NativeTransportReadinessError) as denied:
+            self.managed(Budget("1" * 32, monotonic() + 10))
+        self.assertEqual(denied.exception.stage, "owned_child_apparmor")
+        self.assertIn("EACCES", str(denied.exception))
+        self.assertNotIn("private filename", str(denied.exception))
+        self.assertEqual(self.compare.call_count, 2)
+        self.assertEqual(self.exited, ["child", self.peer, self.broker])
+
+    def test_managed_kcmp_denial_keeps_only_fixed_stage_and_errno(self):
+        self.observe_apparmor()
+        self.compare.side_effect = (20, -1)
+        with (
+            patch.object(probe.ctypes, "get_errno", return_value=EPERM),
+            self.assertRaises(probe.NativeTransportReadinessError) as denied,
+        ):
+            self.managed(Budget("1" * 32, monotonic() + 10))
+        self.assertEqual(denied.exception.stage, "kcmp_file")
+        self.assertIn("EPERM", str(denied.exception))
+        self.assertEqual(self.exited, ["child", self.peer, self.broker])
+
+    def test_managed_deadline_during_held_child_preserves_timeout_and_releases_child(self):
+        self.observe_apparmor()
+        expired = TimeoutError("existing absolute deadline")
+        self.guard_identity.side_effect = expired
+        with self.assertRaises(TimeoutError) as denied:
+            self.managed(Budget("1" * 32, monotonic() + 10))
+        self.assertIs(denied.exception, expired)
+        self.assertEqual(self.exited, ["child", self.peer, self.broker])
+
+    def test_managed_scope_cancellation_never_starts_transport_or_child(self):
+        self.observe_apparmor()
+        cancelled = RunCancelled("stopped")
+        self.scope.side_effect = cancelled
+        with self.assertRaises(RunCancelled) as denied:
+            self.managed(Budget("1" * 32, monotonic() + 10))
+        self.assertIs(denied.exception, cancelled)
+        self.pair.assert_not_called()
+        self.hold.assert_not_called()
+
+    def test_managed_child_release_failure_refuses_readiness_after_successful_syscalls(self):
+        self.observe_apparmor()
+
+        @contextmanager
+        def held(*args):
+            with self._held(*args) as child:
+                yield child
+                raise probe._ChildCleanupError("private detail")
+
+        self.hold.side_effect = held
+        with self.assertRaises(probe.NativeTransportReadinessError) as denied:
+            self.managed(Budget("1" * 32, monotonic() + 10))
+        self.assertEqual(denied.exception.stage, "cleanup")
+        self.assertNotIn("private detail", str(denied.exception))
+        self.assertEqual(self.compare.call_count, 2)
+        self.assertEqual(self.exited, ["child", self.peer, self.broker])
+
 
 class OwnedTransportChildTests(unittest.TestCase):
     def setUp(self):
@@ -203,6 +304,7 @@ class OwnedTransportChildTests(unittest.TestCase):
             raise TimeoutError
         self.assertEqual(self.spawn.call_args.kwargs["pass_fds"], (17,))
         self.assertEqual(self.spawn.call_args.kwargs["executable"], "/proc/self/exe")
+        self.assertEqual(self.spawn.call_args.kwargs["env"], {})
         self.assertEqual(self.calls.mock_calls, [call.close(34), call.close(31), call.close(32),
                                                  call.child.wait(timeout=1.0), call.close(21), call.close(33)])
         self.kill.assert_not_called()

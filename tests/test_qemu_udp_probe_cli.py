@@ -2,6 +2,7 @@
 """Exercise the native UDP command, recovery and packet publication boundary."""
 
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from errno import EPERM
 import io
 import json
 from pathlib import Path
@@ -13,6 +14,7 @@ from unittest.mock import Mock, patch
 from chameleon.__main__ import main
 from chameleon.controller import Budget, RecoveryRequired, RunCancelled
 from chameleon.evidence_manifest import EvidenceError
+from chameleon.qemu_transport_preflight import NativeTransportReadinessError
 from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun
 
 
@@ -146,6 +148,18 @@ class NativeUdpProbeCliTests(unittest.TestCase):
         code, report = self.command("check-udp-probe", *args)
         self.assertEqual((code, report["ok"], report["error"]), (1, False, "prerequisite unavailable"))
         self.assertNotIn("run_id", report)
+        self.open_packet.assert_not_called()
+
+    def test_check_reports_the_failed_transport_stage_without_a_run_id(self):
+        self.check_pair.side_effect = NativeTransportReadinessError(
+            "pidfd_getfd", PermissionError(EPERM, "private kernel error"),
+        )
+        code, report = self.command("check-udp-probe", "topology.json", "--lab", "private.json", "--operator-authorized")
+        self.assertEqual((code, report["ok"], report["failed_stage"]), (1, False, "pidfd_getfd"))
+        self.assertNotIn("run_id", report)
+        self.assertIn("EPERM", report["error"])
+        self.assertNotIn("private kernel error", report["error"])
+        self.native.assert_not_called()
         self.open_packet.assert_not_called()
 
     def test_qualify_publishes_after_retirement_under_the_original_lease(self):

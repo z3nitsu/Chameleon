@@ -107,6 +107,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.open_executable = self.enterContext(patch("chameleon.qemu_native_launcher.open_qemu_launch_executable",
                                                       return_value=nullcontext(self.executable)))
         self.executable_version = self.enterContext(patch("chameleon.qemu_native_launcher.require_qemu_executable_version"))
+        self.transport_access = self.enterContext(patch("chameleon.qemu_native_launcher.require_native_transport_access"))
         self.open_boot = self.enterContext(patch("chameleon.qemu_native_launcher.open_qemu_boot_inputs",
                                                 side_effect=lambda policy, _budget: nullcontext(self.boot_policies[policy])))
 
@@ -246,6 +247,88 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.assertEqual(self.executable_version.call_args_list, [call(
             self.executable, expected_version=self.policy.qemu_version, source_uid=UID, budget=self.budget,
         )] * 3)
+        self.transport_access.assert_not_called()
+
+    def test_transport_refusal_blocks_readiness_and_admission_without_reserving_a_run(self):
+        original = self.journal_path.read_bytes()
+        failure = ContainmentRejected("The enrolled transport scope denied the owned socket sample.")
+        self.transport_access.side_effect = failure
+        provider = Mock()
+        provider.read_boot_id.return_value = NAMESPACE.boot_id
+        with (
+            patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(provider)),
+            patch("chameleon.qemu_native_launcher.spawn_guarded_qemu") as spawn,
+            patch.object(self.journal, "reserve", wraps=self.journal.reserve) as reserve,
+            self.open_batch() as managed,
+        ):
+            operations = (
+                ("readiness", lambda: managed.check_launch_ready(budget=self.budget)),
+                ("paused", lambda: managed.qualify_paused(
+                    self.namespace, budget=self.budget, cleanup_seconds=5, operator_authorized=True,
+                    enrollment_sha256="e" * 64,
+                )),
+                ("full", lambda: managed.serve(
+                    self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True,
+                )),
+            )
+            for scope, check in operations:
+                with self.subTest(scope=scope):
+                    with self.assertRaises(ContainmentRejected) as caught:
+                        check()
+                    self.assertIs(caught.exception, failure)
+                    self.assertIsNone(managed.active_run_id())
+        reserve.assert_not_called()
+        provider.start_paused.assert_not_called()
+        spawn.assert_not_called()
+        self.open_console.assert_not_called()
+        self.assertEqual(self.journal_path.read_bytes(), original)
+        self.assertEqual(list(self.journal_path.parent.iterdir()), [self.journal_path])
+        self.assertEqual(self.transport_access.call_args_list, [call(
+            self.namespace, self.budget, source_uid=UID, apparmor_profile=self.policy.apparmor_profile,
+        )] * 3)
+
+    def test_boot_drift_during_transport_refuses_reservation_and_releases_inputs(self):
+        original = self.journal_path.read_bytes()
+        held = []
+        released = []
+        input_order = ["executable", "firmware", "first boot", "second boot"]
+        failure = BootArtifactError("A boot artifact path or file changed during inspection")
+
+        @contextmanager
+        def pin(name, value):
+            held.append(name)
+            try:
+                yield value
+            finally:
+                held.remove(name)
+                released.append(name)
+
+        def observe_transport(*_args, **_kwargs):
+            self.assertEqual(held, input_order)
+            self.boots[1].recheck.side_effect = failure
+
+        self.open_executable.return_value = pin("executable", self.executable)
+        self.open_firmware.return_value = pin("firmware", self.firmware)
+        self.open_boot.side_effect = (pin("first boot", self.boots[0]), pin("second boot", self.boots[1]))
+        self.transport_access.side_effect = observe_transport
+        provider = Mock()
+        provider.read_boot_id.return_value = NAMESPACE.boot_id
+        with (
+            patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(provider)),
+            patch.object(self.journal, "reserve", wraps=self.journal.reserve) as reserve,
+            self.open_batch() as managed,
+        ):
+            with self.assertRaises(BootArtifactError) as caught:
+                managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+            self.assertIs(caught.exception, failure)
+            self.assertIsNone(managed.active_run_id())
+            self.assertEqual(held, [])
+            self.assertEqual(released, input_order[::-1])
+        reserve.assert_not_called()
+        provider.start_paused.assert_not_called()
+        self.open_console.assert_not_called()
+        self.transport_access.assert_called_once()
+        self.assertEqual(self.journal_path.read_bytes(), original)
 
     def test_failed_guard_preflight_prevents_launch_before_reservation(self):
         self.guard_preflight.side_effect = QemuExecGuardError("scripted hard serial limit")
@@ -339,6 +422,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.assertIsNone(managed.active_run_id())
         reserve.assert_not_called()
         self.assertEqual(self.descriptor_capacity.call_count, 2)
+        self.transport_access.assert_not_called()
         self.open_console.assert_not_called()
 
     def test_distinct_namespace_pin_is_refused_even_with_same_identity(self):
@@ -362,6 +446,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.open_console.assert_not_called()
         self.open_executable.assert_not_called()
         self.open_boot.assert_not_called()
+        self.transport_access.assert_not_called()
 
     def test_native_preflight_precedes_reservation_and_normal_start_dispatch(self):
         candidates = {item.enrollment.domain_uuid: item for item in self.candidates}
@@ -369,6 +454,8 @@ class NativeQemuLauncherTests(unittest.TestCase):
         provider.read_boot_id.return_value = NAMESPACE.boot_id
         provider.stop_verified.return_value = True
         order = []
+        checks_before_reserve = {}
+        reserve_run = self.journal.reserve
 
         def verify_prerequisites(namespace, policy, budget):
             self.assertEqual((namespace, policy, budget), (self.namespace, self.policy, self.budget))
@@ -395,6 +482,21 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.assertEqual((expected_version, source_uid, budget), (self.policy.qemu_version, UID, self.budget))
             self.assertIsNone(self.journal.active_run_id())
             order.append("executable-version")
+
+        def verify_transport(namespace, budget, *, source_uid, apparmor_profile):
+            self.assertIs(namespace, self.namespace)
+            self.assertIs(budget, self.budget)
+            self.assertEqual((source_uid, apparmor_profile), (UID, self.policy.apparmor_profile))
+            self.assertIsNone(self.journal.active_run_id())
+            checks_before_reserve[self.namespace.recheck] = self.namespace.recheck.call_count
+            checks_before_reserve[self.lease.recheck] = self.lease.recheck.call_count
+            order.append("transport-access")
+
+        def reserve_after_rechecks(*args, **kwargs):
+            for recheck, previous_calls in checks_before_reserve.items():
+                self.assertGreater(recheck.call_count, previous_calls)
+            order.append("reserve")
+            return reserve_run(*args, **kwargs)
 
         @contextmanager
         def direct_guest(intent, *, executable, boot, firmware, **_kwargs):
@@ -437,6 +539,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.kvm.side_effect = verify_kvm
         self.descriptor_capacity.side_effect = check_capacity
         self.executable_version.side_effect = verify_version
+        self.transport_access.side_effect = verify_transport
         provider.start_paused.side_effect = start
         self.open_boot.side_effect = pin_boot
         self.open_console.side_effect = None
@@ -453,6 +556,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
             patch("chameleon.qemu_native_launcher._open_direct_qemu_guest", side_effect=direct_guest),
             patch("chameleon.qemu_managed_batch.open_enrolled_qemu_ethernet_environments", return_value=nullcontext(())),
             patch("chameleon.qemu_managed_batch.serve_paused_qemu_ethernet_batch", return_value=result) as serve,
+            patch.object(self.journal, "reserve", side_effect=reserve_after_rechecks),
             self.open_batch(guests=guests) as managed,
         ):
             self.assertIs(managed.serve(
@@ -460,7 +564,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
             ), result)
             self.assertEqual(order, [
                 "preflight", "guard-identity", "kvm", "boot-open", "boot-open", "descriptor-capacity",
-                "executable-version", "start", "start", "boot-close", "boot-close",
+                "executable-version", "transport-access", "reserve", "start", "start", "boot-close", "boot-close",
             ])
             self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget)
             self.assertTrue(all(state.phase is BatchPhase.PAUSED for state in self.journal.states(RUN)))
@@ -592,6 +696,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.executable_version.side_effect = QemuExecutableVersionError(
             "The pinned QEMU executable version differs from the enrolled version.",
         )
+        self.transport_access.side_effect = ContainmentRejected("The reviewed transport is unavailable during recovery.")
         with self.open_batch(recover=True, policy=replace(self.policy, firmware=None)) as managed:
             self.assertEqual(managed.active_run_id(), RUN)
             with self.assertRaisesRegex(RecoveryRequired, "recovery scope"):
@@ -608,6 +713,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.open_firmware.assert_not_called()
         self.open_executable.assert_not_called()
         self.executable_version.assert_not_called()
+        self.transport_access.assert_not_called()
         retired = self.journal.run_snapshot(RUN)
         self.assertTrue(retired.finished)
         self.assertTrue(all(state.phase is BatchPhase.RETIRED for state in retired.members))
@@ -1082,10 +1188,13 @@ class NativeQemuLauncherTests(unittest.TestCase):
 
     def test_preparation_failure_settles_on_fresh_native_recovery_without_process_probe(self):
         self.script_native_launch()
-        self.open_console.side_effect = None
-        self.open_console.return_value = nullcontext(_SERIAL_FD)
         failure = QemuNativeFirmwareError("scripted launch firmware drift")
-        self.firmware.recheck.side_effect = (None, failure)
+
+        def open_console_after_reservation(*_args):
+            self.firmware.recheck.side_effect = failure
+            return nullcontext(_SERIAL_FD)
+
+        self.open_console.side_effect = open_console_after_reservation
         with self.open_batch() as managed, self.assertRaises(QemuPausedStartFailure) as caught:
             managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
         self.assertIs(caught.exception.stage, QemuPausedStartStage.LAUNCH_PREPARATION)

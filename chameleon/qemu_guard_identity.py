@@ -12,12 +12,12 @@ from threading import Event, get_native_id
 from uuid import UUID
 
 from .connected_qemu_runtime import _require_caller_pid_namespace
-from .controller import Budget
+from .controller import Budget, ContainmentRejected
 from .host_link_identity import (
     PinnedNetworkNamespace, _NS_GET_NSTYPE, _boot_id, _descend, _identity, _open_directory, _read_entry, _require_procfs,
 )
 from .link_topology import LinkTopologyError
-from .qemu_runtime import _MAX_NUMBER, _MAX_STAT, _start_ticks
+from .qemu_runtime import _MAX_LABEL, _MAX_NUMBER, _MAX_STAT, _start_ticks
 from .qemu_stream_attachment import _require_process_anchor
 from .tap_descriptor import _native_abi
 from .virtualization import PreflightError
@@ -27,11 +27,48 @@ _MAX_FDINFO = 1024
 _MAX_U64 = 2**64 - 1
 _PID_FS_MAGIC = 0x50494446  # Linux UAPI PID_FS_MAGIC.
 _PIDFD_THREAD = 0o200  # Linux x86-64 PIDFD_THREAD is O_EXCL.
+_WAIT_SAME_THREAD = 0x20000000  # Linux __WNOTHREAD excludes other threads' children.
 _NAMESPACE_TYPES = (("pid", 0x20000000), ("time", 0x00000080))  # CLONE_NEWPID, CLONE_NEWTIME.
 
 
 class QemuGuardIdentityError(PreflightError):
     """The live guard's process or Linux namespace identity could not be established."""
+
+
+def _require_apparmor(
+    stack: ExitStack, task: int, profile: str,
+) -> None:
+    attributes = _open_directory(stack, "attr", parent=task)
+    apparmor = _open_directory(stack, "apparmor", parent=attributes)
+    label = _read_entry(apparmor, "current", _MAX_LABEL).removesuffix(b"\n")
+    if label != f"{profile} (enforce)".encode("ascii"):
+        raise ContainmentRejected("QEMU launch requires the enrolled enforcing AppArmor profile")
+
+
+def _require_no_launch_capabilities(status: bytes) -> None:
+    names = {b"CapInh", b"CapPrm", b"CapEff", b"CapAmb"}
+    observed = []
+    for line in status.splitlines():
+        name, _, value = line.partition(b":")
+        if name in names:
+            observed.append((name, value.split()))
+    if sorted(observed) != [(name, [b"0000000000000000"]) for name in sorted(names)]:
+        raise ContainmentRejected("The native QEMU launcher must hold no inheritable, permitted, effective or ambient capabilities")
+
+
+def _require_guest_namespace(process: int, namespace: PinnedNetworkNamespace) -> None:
+    expected = namespace.identity
+    with ExitStack() as handles:
+        entries = _open_directory(handles, "ns", parent=process)
+        # This magic link intentionally opens the child's Linux namespace.
+        descriptor = os.open("net", os.O_RDONLY | os.O_CLOEXEC, dir_fd=entries)
+        handles.callback(os.close, descriptor)
+        info = os.fstat(descriptor)
+        if (
+            (info.st_dev, info.st_ino) != (expected.device, expected.inode)
+            or os.readlink("net", dir_fd=entries) != f"net:[{expected.inode}]"
+        ):
+            raise ContainmentRejected("The owned QEMU process is outside the enclosed host network namespace")
 
 
 @dataclass(frozen=True, slots=True)

@@ -21,9 +21,11 @@ from .connected_qemu_runtime import _require_caller_pid_namespace
 from .controller import Budget, ContainmentRejected, RunCancelled
 from .host_link_identity import PinnedNetworkNamespace, _descend, _identity, _open_directory, _read_entry, pin_network_namespace
 from .link_topology import LinkTopologyError
-from .qemu_guard_identity import QemuGuardIdentityError, read_qemu_guard_identity, require_current_qemu_guard_identity
+from .qemu_guard_identity import (
+    QemuGuardIdentityError, _WAIT_SAME_THREAD, _require_apparmor, _require_guest_namespace,
+    _require_no_launch_capabilities, read_qemu_guard_identity, require_current_qemu_guard_identity,
+)
 from .qemu_guard_retirement import _require_recoverable_scope
-from .qemu_native_launcher import _WAIT_SAME_THREAD, _require_guest_namespace, _require_no_launch_capabilities
 from .qemu_runtime import _MAX_STATUS
 from .qemu_stream_attachment import _adopt_sample, _require_process_anchor, _socket_inode
 from .route_netlink import require_loopback_only
@@ -37,6 +39,19 @@ _SCOPE = "native-transport-primitives"
 _MAX_SECONDS = 60
 _REAP_SECONDS = 1.0
 _READY = b"R"
+_STAGE_ERRORS = (RunCancelled, ContainmentRejected, TimeoutError, OSError, ValueError, LinkTopologyError)
+_MANAGED_DIAGNOSTICS = {
+    "scope": "The native transport probe could not verify the enrolled Linux caller scope.",
+    "controller_guard_identity": "The native transport probe could not verify the controller guard identity.",
+    "controller_apparmor": "The native transport probe requires the controller's enrolled enforcing AppArmor profile.",
+    "unix_diag_availability": "The native transport probe requires an already available Linux UNIX_DIAG handler.",
+    "reciprocal_sock_diag": "The native transport probe could not verify reciprocal private Unix endpoints.",
+    "owned_child": "The native transport probe could not verify its owned inert child.",
+    "owned_child_apparmor": "The native transport probe requires its owned child to retain the enrolled enforcing AppArmor profile.",
+    "pidfd_getfd": "The native transport probe could not sample the owned child's private socket descriptor.",
+    "kcmp_file": "The native transport probe could not verify the same private socket description with KCMP_FILE.",
+    "cleanup": "The native transport probe could not verify clean retirement of its owned child.",
+}
 _CHILD = """\
 import os
 import resource
@@ -61,8 +76,26 @@ class _TransportProbeError(ValueError):
     """A reviewed transport observation was refused or inconclusive."""
 
 
+class _TransportSyscallError(_TransportProbeError):
+    def __init__(self, message: str, number: int) -> None:
+        super().__init__(message)
+        self.errno = number
+
+
 class _ChildCleanupError(_TransportProbeError):
     pass
+
+
+class NativeTransportReadinessError(ContainmentRejected):
+    """A fixed readiness stage refused a launch before any guest reservation."""
+
+    def __init__(self, stage: str, error: Exception) -> None:
+        self.stage = stage
+        message = _MANAGED_DIAGNOSTICS[stage]
+        os_error = error if isinstance(error, (OSError, _TransportSyscallError)) else error.__cause__
+        if isinstance(os_error, (OSError, _TransportSyscallError)) and os_error.errno in errorcode:
+            message += f" Linux returned {errorcode[os_error.errno]}."
+        super().__init__(message)
 
 
 def _require_platform() -> tuple[int, int]:
@@ -91,6 +124,18 @@ def _require_scope(namespace: PinnedNetworkNamespace, budget: Budget) -> None:
         status = _read_entry(thread, "status", _MAX_STATUS)
         _require_no_launch_capabilities(status)
         _require_recoverable_scope(stack, thread, status)
+    namespace.recheck()
+    budget.check()
+
+
+def _require_controller_apparmor(namespace: PinnedNetworkNamespace, profile: str, budget: Budget) -> None:
+    budget.check()
+    namespace.recheck()
+    proc = namespace._proc_fd
+    _require_caller_pid_namespace(proc)
+    with ExitStack() as stack:
+        thread = _descend(stack, proc, str(os.getpid()), "task", str(get_native_id()))
+        _require_apparmor(stack, thread, profile)
     namespace.recheck()
     budget.check()
 
@@ -161,8 +206,12 @@ def _hold_child(peer: socket.socket, uid: int, gid: int, budget: Budget) -> Iter
             _wait_child_ready(ready_reader, budget)
             yield child.pid, pidfd
         finally:
-            release.close()
-            exit_code = _reap_child(child, owned_pidfd)
+            try:
+                release.close()
+            except OSError as exc:
+                raise _ChildCleanupError("The owned transport child could not be released for cleanup.") from exc
+            finally:
+                exit_code = _reap_child(child, owned_pidfd)
         if exit_code != 0:
             raise _ChildCleanupError("The fixed transport child did not exit cleanly.")
 
@@ -182,11 +231,12 @@ def _syscall_error(operation: str) -> _TransportProbeError:
         reason = "is unavailable"
     else:
         reason = "failed"
-    return _TransportProbeError(f"{operation} {reason} ({errorcode.get(number, 'unknown errno')}).")
+    return _TransportSyscallError(f"{operation} {reason} ({errorcode.get(number, 'unknown errno')}).", number)
 
 
 def _observe_owned_pair(
     namespace: PinnedNetworkNamespace, uid: int, gid: int, budget: Budget, checks: dict[str, object],
+    *, apparmor_profile: str | None = None,
 ) -> None:
     stage = "reciprocal_sock_diag"
     try:
@@ -215,6 +265,10 @@ def _observe_owned_pair(
                 ):
                     raise _TransportProbeError("The owned child or its sole inherited socket changed identity.")
                 checks[stage] = True
+                if apparmor_profile is not None:
+                    stage = "owned_child_apparmor"
+                    with ExitStack() as attributes:
+                        _require_apparmor(attributes, process, apparmor_profile)
                 stage = "pidfd_getfd"
                 budget.check()
                 invoke = _syscall()
@@ -241,6 +295,11 @@ def _observe_owned_pair(
                     raise _TransportProbeError("KCMP_FILE did not confirm the same private socket description.")
                 _require_process_anchor(proc, pid, process, process)
                 _require_guest_namespace(process, namespace)
+                if apparmor_profile is not None:
+                    stage = "owned_child_apparmor"
+                    with ExitStack() as attributes:
+                        _require_apparmor(attributes, process, apparmor_profile)
+                    stage = "kcmp_file"
                 if (
                     _socket_inode(descriptors, slot) != inode
                     or read_qemu_guard_identity(pid, pidfd, budget) != guard
@@ -249,7 +308,7 @@ def _observe_owned_pair(
                 namespace.recheck()
                 budget.check()
                 checks[stage] = True
-    except (RunCancelled, ContainmentRejected, TimeoutError, OSError, ValueError, LinkTopologyError) as exc:
+    except _STAGE_ERRORS as exc:
         if isinstance(exc, _ChildCleanupError):
             stage = "cleanup"
         raise _FailedStage(stage, exc) from exc
@@ -259,6 +318,67 @@ class _FailedStage(Exception):
     def __init__(self, stage: str, error: Exception) -> None:
         self.stage = stage
         self.error = error
+
+
+def _check_transport_access(
+    namespace: PinnedNetworkNamespace, uid: int, gid: int, budget: Budget, checks: dict[str, object],
+    *, apparmor_profile: str | None = None,
+) -> None:
+    stage = "scope"
+    try:
+        if apparmor_profile is not None:
+            stage = "controller_apparmor"
+            _require_controller_apparmor(namespace, apparmor_profile, budget)
+        stage = "scope"
+        _require_scope(namespace, budget)
+        checks[stage] = True
+        stage = "controller_guard_identity"
+        require_current_qemu_guard_identity(namespace, budget)
+        checks[stage] = True
+        stage = "unix_diag_availability"
+        with hold_unix_diag_capability(namespace) as capability:
+            capability.recheck()
+            checks[stage] = capability.source
+            _observe_owned_pair(namespace, uid, gid, budget, checks, apparmor_profile=apparmor_profile)
+        stage = "scope"
+        _require_scope(namespace, budget)
+        if apparmor_profile is not None:
+            if _require_platform() != (uid, gid):
+                raise _TransportProbeError("The transport probe caller's credentials changed.")
+            stage = "controller_apparmor"
+            _require_controller_apparmor(namespace, apparmor_profile, budget)
+    except _STAGE_ERRORS as exc:
+        checks.pop(stage, None)
+        raise _FailedStage(stage, exc) from exc
+
+
+def require_native_transport_access(
+    namespace: PinnedNetworkNamespace, budget: Budget, *, source_uid: int, apparmor_profile: str,
+) -> None:
+    """Prove current enrolled transport access before reserving any QEMU guest.
+
+    Use the original controller namespace and deadline. The inert child holds
+    only a private socket and its handshake pipes. Actual QEMU admission must
+    still verify its own process, confinement and endpoints.
+    """
+    try:
+        budget.check()
+        uid, gid = _require_platform()
+        if (
+            type(source_uid) is not int or source_uid != uid
+            or type(apparmor_profile) is not str or not 1 <= len(apparmor_profile) <= 93
+            or not apparmor_profile.isascii()
+        ):
+            raise _TransportProbeError("The transport probe requires the enrolled caller and AppArmor profile.")
+        _check_transport_access(namespace, uid, gid, budget, {}, apparmor_profile=apparmor_profile)
+    except _FailedStage as exc:
+        if isinstance(exc.error, (RunCancelled, TimeoutError)):
+            raise exc.error from None
+        raise NativeTransportReadinessError(exc.stage, exc.error) from exc.error
+    except (ContainmentRejected, OSError, ValueError, LinkTopologyError) as exc:
+        if isinstance(exc, TimeoutError):
+            raise
+        raise NativeTransportReadinessError("scope", exc) from exc
 
 
 def _diagnostic(stage: str, error: Exception) -> str:
@@ -290,27 +410,15 @@ def check_native_transport_primitives(*, operator_authorized: bool, timeout: int
 
     checks: dict[str, object] = {}
     report = {"scope": _SCOPE, "live_containment_verified": False, "checks": checks}
-    stage = "scope"
     deadline = monotonic() + timeout
     try:
         uid, gid = _require_platform()
         with _cancellation_signals() as cancellation, pin_network_namespace() as namespace:
             budget = Budget(uuid4().hex, deadline, cancellation)
-            _require_scope(namespace, budget)
-            checks[stage] = True
-            stage = "controller_guard_identity"
-            require_current_qemu_guard_identity(namespace, budget)
-            checks[stage] = True
-            stage = "unix_diag_availability"
-            with hold_unix_diag_capability(namespace) as capability:
-                capability.recheck()
-                checks[stage] = capability.source
-                _observe_owned_pair(namespace, uid, gid, budget, checks)
-            stage = "scope"
-            _require_scope(namespace, budget)
+            _check_transport_access(namespace, uid, gid, budget, checks)
     except _FailedStage as exc:
         return 1, {**report, "ok": False, "failed_stage": exc.stage, "error": _diagnostic(exc.stage, exc.error)}
-    except (RunCancelled, ContainmentRejected, TimeoutError, OSError, ValueError, LinkTopologyError) as exc:
-        checks.pop(stage, None)
-        return 1, {**report, "ok": False, "failed_stage": stage, "error": _diagnostic(stage, exc)}
+    except _STAGE_ERRORS as exc:
+        checks.pop("scope", None)
+        return 1, {**report, "ok": False, "failed_stage": "scope", "error": _diagnostic("scope", exc)}
     return 0, {**report, "ok": True}

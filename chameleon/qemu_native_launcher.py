@@ -33,7 +33,10 @@ from .qemu_direct_launch import build_direct_qemu_argv
 from .qemu_dns_environment import QemuDnsPortCandidate
 from .qemu_dns_session import QemuDnsPortEnrollment
 from .qemu_exec_guard import require_qemu_guard_preflight, spawn_guarded_qemu
-from .qemu_guard_identity import read_qemu_guard_identity, require_current_qemu_guard_identity
+from .qemu_guard_identity import (
+    _WAIT_SAME_THREAD, _require_apparmor, _require_guest_namespace, _require_no_launch_capabilities,
+    read_qemu_guard_identity, require_current_qemu_guard_identity,
+)
 from .qemu_guard_retirement import _require_initial_pid_namespace, _require_recoverable_scope
 from .qemu_executable import PinnedQemuExecutable, QemuExecutableFacts, _recheck_qemu_executable, open_qemu_launch_executable
 from .qemu_executable_version import require_qemu_executable_version
@@ -47,11 +50,12 @@ from .qemu_native_firmware import (
 )
 from .qemu_native_state import NativeQemuStateEnrollment, NativeQemuStateLease, open_native_qemu_state
 from .qemu_qmp_provider import QemuLaunchedGuest, open_qmp_ethernet_batch_provider
-from .qemu_runtime import _MAX_ARGV, _MAX_LABEL, _MAX_STAT, _MAX_STATUS, QemuProcessPolicy, QemuRuntimeError, _check_status, _start_ticks
+from .qemu_runtime import _MAX_ARGV, _MAX_STAT, _MAX_STATUS, QemuProcessPolicy, QemuRuntimeError, _check_status, _start_ticks
 from .qemu_stream_launch import (
     NativeQemuBinding, QemuStreamLaunchError, QemuStreamLaunchProfile, _DEFAULT_NATIVE_QEMU_VERSION,
     _NATIVE_BOOT_COMMAND_LINES, _native_qemu_machine, _stream_binding_is_supported,
 )
+from .qemu_transport_preflight import require_native_transport_access
 from .route_netlink import require_loopback_only
 from .tap_descriptor import _native_abi
 from .unix_diag_capability import hold_unix_diag_capability
@@ -62,7 +66,6 @@ _APPARMOR_NAME = re.compile(r"chameleon-[A-Za-z0-9._-]{1,83}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _CLEANUP_SECONDS = 5
 _CHECK_INTERVAL_SECONDS = 0.025
-_WAIT_SAME_THREAD = 0x20000000  # Linux __WNOTHREAD excludes other threads' children.
 
 
 def _integer(value: object, minimum: int, maximum: int) -> bool:
@@ -302,16 +305,6 @@ class NativeQemuEthernetBatch(ManagedQemuEthernetBatch):
         )
 
 
-def _require_apparmor(
-    stack: ExitStack, task: int, profile: str,
-) -> None:
-    attributes = _open_directory(stack, "attr", parent=task)
-    apparmor = _open_directory(stack, "apparmor", parent=attributes)
-    label = _read_entry(apparmor, "current", _MAX_LABEL).removesuffix(b"\n")
-    if label != f"{profile} (enforce)".encode("ascii"):
-        raise ContainmentRejected("QEMU launch requires the enrolled enforcing AppArmor profile")
-
-
 def _require_native_launch(namespace: PinnedNetworkNamespace, policy: NativeQemuLaunchPolicy, budget: Budget) -> None:
     budget.check()
     if (
@@ -339,32 +332,6 @@ def _require_native_launch(namespace: PinnedNetworkNamespace, policy: NativeQemu
     with hold_unix_diag_capability(namespace) as capability:
         capability.recheck()
     budget.check()
-
-
-def _require_no_launch_capabilities(status: bytes) -> None:
-    names = {b"CapInh", b"CapPrm", b"CapEff", b"CapAmb"}
-    observed = []
-    for line in status.splitlines():
-        name, _, value = line.partition(b":")
-        if name in names:
-            observed.append((name, value.split()))
-    if sorted(observed) != [(name, [b"0000000000000000"]) for name in sorted(names)]:
-        raise ContainmentRejected("The native QEMU launcher must hold no inheritable, permitted, effective or ambient capabilities")
-
-
-def _require_guest_namespace(process: int, namespace: PinnedNetworkNamespace) -> None:
-    expected = namespace.identity
-    with ExitStack() as handles:
-        entries = _open_directory(handles, "ns", parent=process)
-        # This magic link intentionally opens the child's Linux namespace.
-        descriptor = os.open("net", os.O_RDONLY | os.O_CLOEXEC, dir_fd=entries)
-        handles.callback(os.close, descriptor)
-        info = os.fstat(descriptor)
-        if (
-            (info.st_dev, info.st_ino) != (expected.device, expected.inode)
-            or os.readlink("net", dir_fd=entries) != f"net:[{expected.inode}]"
-        ):
-            raise ContainmentRejected("The owned QEMU process is outside the enclosed host network namespace")
 
 
 def _check_serial(serial_fd: int, uid: int) -> LogIdentity:
@@ -625,6 +592,18 @@ def _open_direct_qemu_guest(
         yield QemuLaunchedGuest(StartedBatchPort(candidate, generation), monitor)
 
 
+def _recheck_native_launch_inputs(
+    executable: PinnedQemuExecutable, firmware: PinnedNativeQemuFirmware,
+    boot_inputs: dict[BatchMember, _PinnedBootArtifacts], budget: Budget,
+) -> None:
+    budget.check()
+    executable.recheck()
+    firmware.recheck()
+    for boot in boot_inputs.values():
+        budget.check()
+        boot.recheck()
+
+
 @contextmanager
 def _open_native_launch_inputs(
     roster: dict[BatchMember, NativeQemuGuest], policy: NativeQemuLaunchPolicy, budget: Budget,
@@ -641,11 +620,7 @@ def _open_native_launch_inputs(
                 raise ContainmentRejected("The measured QEMU initrd extent differs from the reviewed image")
             require_native_linux_boot_image(boot.kernel_fd, budget)
             boot_inputs[member] = boot
-        executable.recheck()
-        firmware.recheck()
-        for boot in boot_inputs.values():
-            budget.check()
-            boot.recheck()
+        _recheck_native_launch_inputs(executable, firmware, boot_inputs, budget)
         yield executable, firmware, boot_inputs
 
 
@@ -705,6 +680,10 @@ def open_native_qemu_ethernet_batch(
                 require_qemu_executable_version(
                     executable, expected_version=policy.qemu_version, source_uid=policy.uid, budget=budget,
                 )
+                require_native_transport_access(
+                    namespace, budget, source_uid=policy.uid, apparmor_profile=policy.apparmor_profile,
+                )
+                _recheck_native_launch_inputs(executable, firmware, boot_inputs, budget)
                 namespace.recheck()
                 lease.recheck()
                 prepared = budget.run_id, executable, firmware, boot_inputs

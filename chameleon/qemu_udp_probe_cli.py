@@ -16,6 +16,7 @@ from .qemu_batch_journal import BatchOwner
 from .qemu_managed_batch import QemuPausedStartFailure, QemuPausedStartStage
 from .qemu_native_launcher import open_native_qemu_ethernet_batch
 from .qemu_native_state import open_native_qemu_state
+from .qemu_transport_preflight import NativeTransportReadinessError
 from .qemu_udp_peer_qualification import (
     NativeUdpProbeActiveRun, NativeUdpProbeResult, check_native_udp_peer_probe, run_native_udp_peer_probe,
     udp_probe_publication_enrollment_sha256,
@@ -34,7 +35,7 @@ _OPERATION_ERRORS = (ContainmentRejected, RecoveryRequired, RunCancelled, Consol
 
 
 def _qualification_failure(error: Exception) -> dict[str, object]:
-    """Retain a paused startup stage when cleanup supplies the terminal error."""
+    """Report the transport or paused startup stage, including after cleanup."""
     report: dict[str, object] = {"error": str(error)}
     pending: list[BaseException] = [error]
     seen: set[int] = set()
@@ -47,6 +48,9 @@ def _qualification_failure(error: Exception) -> dict[str, object]:
         seen.add(id(current))
         if type(current) is QemuPausedStartFailure and type(current.stage) is QemuPausedStartStage:
             report["failed_stage"] = current.stage.value
+            break
+        if type(current) is NativeTransportReadinessError:
+            report["failed_stage"] = current.stage
             break
         # A failure in a cleanup finally block can carry the startup error as
         # context even when an explicit cause records the cleanup problem.
@@ -82,7 +86,7 @@ def check_udp_probe_command(
     except NativeUdpProbeActiveRun as exc:
         return 1, {**observation, "ok": False, "run_id": exc.run_id, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
-        return 1, {**observation, "ok": False, "error": str(exc)}
+        return 1, {**observation, "ok": False, **_qualification_failure(exc)}
     return 0, {**observation, "ok": True}
 
 
