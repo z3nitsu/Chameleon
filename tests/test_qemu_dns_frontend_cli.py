@@ -13,12 +13,12 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from chameleon import qemu_dns_frontend_cli as cli, qemu_dns_frontend_lab as lab
 from chameleon.__main__ import main
 from chameleon.controller import Budget, RecoveryRequired, RunCancelled
-from chameleon.qemu_batch_journal import BatchMember
+from chameleon.qemu_batch_journal import NATIVE_PAUSED_REPORT_SCOPE, BatchMember
 from chameleon.qemu_dns_frontend_config import load_native_dns_frontend_config
 from chameleon.qemu_dns_frontend_study import NativeDnsFrontendActiveRun
 from chameleon.qemu_executable import _native_abi
@@ -32,6 +32,7 @@ _LAB = Path("private-lab.json")
 _OUTPUT = Path("evidence")
 _PAUSED_ACTION = "qualify-dns-frontend-study-paused"
 _PAUSED_SCOPE = "managed-dns-frontend-study-paused"
+_SHOW_PAUSED = "show-dns-frontend-study-paused"
 
 
 def _command(*args):
@@ -169,6 +170,72 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
         self.assertEqual(failure.exception.code, 2)
         self.load.assert_not_called()
         self.pin.assert_not_called()
+
+    def retained_report(self):
+        instances = [
+            {"instance_id": "alpha", "environment_sha256": "1" * 64, "machine_ids": ["address", "nxdomain"]},
+            {"instance_id": "beta", "environment_sha256": "2" * 64, "machine_ids": ["address", "nxdomain"]},
+        ]
+        self.config.groups = tuple(SimpleNamespace(environment=SimpleNamespace(
+            instance_id=entry["instance_id"], plan=SimpleNamespace(sha256=entry["environment_sha256"]),
+            attachments=(SimpleNamespace(machine_id="nxdomain"), SimpleNamespace(machine_id="address")),
+        )) for entry in reversed(instances))
+        return {
+            "version": 1, "scope": NATIVE_PAUSED_REPORT_SCOPE, "run_id": _ACTIVE,
+            "deployment_sha256": "3" * 64, "instances": instances,
+        }
+
+    def test_show_paused_reads_only_the_original_state_and_returns_exact_report(self):
+        retained, digest = self.retained_report(), "a" * 64
+        read = Mock(return_value=(retained, digest))
+        lease = SimpleNamespace(journal=SimpleNamespace(paused_report=read))
+        with (
+            patch.object(cli, "open_native_qemu_state", return_value=nullcontext(lease)) as state,
+            patch("chameleon.qemu_dns_frontend_study.open_native_qemu_ethernet_batch") as provider,
+            patch.object(cli, "open_dns_frontend_study_output") as output,
+            patch.object(cli, "publish_dns_frontend_study_packet") as publish,
+            patch.object(cli, "recover_native_dns_frontend_study") as recover,
+        ):
+            code, report = _command(_SHOW_PAUSED, _ACTIVE, "--lab", str(_LAB), "--operator-authorized")
+
+        self.assertEqual((code, report), (0, {
+            "scope": _PAUSED_SCOPE, "ok": True, "run_id": _ACTIVE,
+            "paused_observation": retained, "paused_report_sha256": digest,
+        }))
+        self.load.assert_called_once_with(_LAB)
+        state.assert_called_once_with(self.config.state, operator_authorized=True)
+        read.assert_called_once_with(_ACTIVE)
+        for operation in (self.pin, provider, output, publish, recover):
+            operation.assert_not_called()
+
+    def test_show_paused_rejects_invalid_authority_and_run_before_loading(self):
+        paths = ("--lab", str(_LAB))
+        self.assertEqual(_command(_SHOW_PAUSED, _ACTIVE, *paths)[0], 1)
+        code, response = _command(_SHOW_PAUSED, "../other", *paths, "--operator-authorized")
+        self.assertEqual((code, response), (1, {"ok": False, "error": "Invalid experiment ID"}))
+        self.load.assert_not_called()
+        self.pin.assert_not_called()
+
+    def test_show_paused_reports_absent_unfinished_and_foreign_observations(self):
+        retained = self.retained_report()
+        read = Mock()
+        lease = SimpleNamespace(journal=SimpleNamespace(paused_report=read))
+        args = (_SHOW_PAUSED, _ACTIVE, "--lab", str(_LAB), "--operator-authorized")
+        summary = {"scope": _PAUSED_SCOPE, "ok": False, "run_id": _ACTIVE}
+        with patch.object(cli, "open_native_qemu_state", return_value=nullcontext(lease)):
+            read.return_value = None
+            self.assertEqual(_command(*args), (1, {**summary, "status": "no-paused-report"}))
+            read.side_effect = RecoveryRequired("The QEMU paused qualification report requires the original finished run")
+            self.assertEqual(_command(*args), (1, {**summary, "error": str(read.side_effect)}))
+            read.side_effect = None
+
+            first, second = retained["instances"]
+            for change in ({"instance_id": "other"}, {"environment_sha256": "5" * 64}, {"machine_ids": ["address"]}):
+                with self.subTest(change=change):
+                    read.return_value = ({**retained, "instances": [first | change, second]}, "a" * 64)
+                    self.assertEqual(_command(*args), (1, {
+                        **summary, "error": "The paused report differs from the enrolled DNS environment plans",
+                    }))
 
     def test_recovery_validates_the_id_and_operator_before_accessing_the_lab(self):
         args = ("recover-dns-frontend-study", "../other", "--lab", str(_LAB), "--operator-authorized")

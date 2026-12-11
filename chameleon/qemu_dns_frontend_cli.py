@@ -17,6 +17,7 @@ from .qemu_dns_frontend_study import (
     NativeDnsFrontendActiveRun, check_native_dns_frontend_study, qualify_native_dns_frontend_study_paused,
     recover_native_dns_frontend_study, run_native_dns_frontend_study,
 )
+from .qemu_native_state import open_native_qemu_state
 from .smoke_cli import _cancellation_signals
 from .worlds import MAX_TIMEOUT_SECONDS
 
@@ -112,6 +113,35 @@ def qualify_dns_frontend_study_paused_command(
         "scope": _PAUSED_SCOPE, "ok": True, "run_id": run_id,
         "paused_observation": report, "paused_report_sha256": digest,
     }
+
+
+def show_dns_frontend_study_paused_command(
+    *, lab: Path, run_id: str, operator_authorized: bool,
+) -> tuple[int, dict[str, object]]:
+    """Read an original finished DNS admission report from its protected state."""
+    _require_operation(operator_authorized)
+    try:
+        run_id = experiment_id(run_id)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    config = load_native_dns_frontend_config(lab)
+    summary = {"scope": _PAUSED_SCOPE, "run_id": run_id}
+    try:
+        with open_native_qemu_state(config.state, operator_authorized=True) as lease:
+            retained = lease.journal.paused_report(run_id)
+        if retained is None:
+            return 1, {**summary, "ok": False, "status": "no-paused-report"}
+        report, digest = retained
+        environments = sorted((group.environment for group in config.groups), key=lambda environment: environment.instance_id)
+        expected = [{
+            "instance_id": environment.instance_id, "environment_sha256": environment.plan.sha256,
+            "machine_ids": sorted(attachment.machine_id for attachment in environment.attachments),
+        } for environment in environments]
+        if report["instances"] != expected:
+            raise RecoveryRequired("The paused report differs from the enrolled DNS environment plans")
+    except _OPERATION_ERRORS as exc:
+        return 1, {**summary, "ok": False, "error": str(exc)}
+    return 0, {**summary, "ok": True, "paused_observation": report, "paused_report_sha256": digest}
 
 
 def recover_dns_frontend_study_command(

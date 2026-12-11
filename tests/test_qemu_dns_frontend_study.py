@@ -3,7 +3,7 @@
 
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
@@ -39,6 +39,7 @@ from chameleon.network_frames import UdpFrame, _encode_udp_frame, decode_network
 from chameleon.network_policy import NetworkPolicy
 from chameleon.probe_profile import SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE
 from chameleon.qemu_batch_journal import BatchGeneration, BatchOperation, BatchPhase
+from chameleon.qemu_dns_frontend_config import NativeDnsFrontendConfiguration
 from chameleon.qemu_dns_session import QemuDnsPortEnrollment
 from chameleon.qemu_ethernet_environment import _QemuEthernetEnvironment
 from chameleon.qemu_managed_batch import StartedBatchPort
@@ -241,6 +242,32 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
             budget=Budget(RUN, monotonic() + 5), operator_authorized=True, cleanup_seconds=5,
         )
 
+    def assert_paused_readback(self, *, code, expected):
+        state = Path(self.state.root)
+        journal = state / "batch.sqlite3"
+        original_journal = journal.read_bytes()
+        original_entries = set(state.iterdir())
+        provider_calls = self.provider.mock_calls.copy()
+        config = NativeDnsFrontendConfiguration(self.state, self.policy, self.namespace.identity, self.groups)
+        lab = self.root / "dns-study.json"
+        stdout, stderr = StringIO(), StringIO()
+        with (
+            patch("chameleon.qemu_dns_frontend_cli.load_native_dns_frontend_config", return_value=config) as load,
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            actual = main(["network", "show-dns-frontend-study-paused", RUN, "--lab", str(lab), "--operator-authorized"])
+        load.assert_called_once_with(lab)
+        self.assertEqual(self.provider.mock_calls, provider_calls)
+        self.assertEqual(journal.read_bytes(), original_journal)
+        self.assertEqual(set(state.iterdir()), original_entries)
+        self.assertEqual(actual, code)
+        output, silent = (stderr, stdout) if code else (stdout, stderr)
+        self.assertEqual(silent.getvalue(), "")
+        self.assertEqual(json.loads(output.getvalue()), {
+            "run_id": RUN, "scope": "managed-dns-frontend-study-paused", **expected,
+        })
+
     def test_paused_study_verifies_all_ports_and_retains_report_after_retirement(self):
         def verify_paused(owner, generation, port, attachment, budget):
             self.assertEqual(budget.run_id, RUN)
@@ -286,6 +313,9 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
             self.assertTrue(all(entry.phase is BatchPhase.RETIRED and entry.pending is None for entry in states))
         for client in self.clients:
             self.assertEqual(Path(client.console.path).read_bytes(), b"")
+        self.assert_paused_readback(code=0, expected={
+            "ok": True, "paused_observation": report, "paused_report_sha256": digest,
+        })
 
     def test_paused_study_uncertain_retirement_stays_active_and_cannot_yield_report(self):
         self.retirement_failure = True
@@ -309,6 +339,7 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
         with open_native_qemu_state(self.state, operator_authorized=True, recover=True) as lease:
             self.assertIsNone(lease.journal.active_run_id())
             self.assertIsNone(lease.journal.paused_report(RUN))
+        self.assert_paused_readback(code=1, expected={"ok": False, "status": "no-paused-report"})
 
     def test_managed_study_retains_distinct_dns_responses_in_two_overlapping_environments(self):
         packet_root = self.root / "packets"

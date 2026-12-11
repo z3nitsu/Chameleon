@@ -127,6 +127,10 @@ def main(argv: list[str] | None = None) -> int:
             operation.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
         if action == "recover":
             operation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    show_paused_dns = network_actions.add_parser("show-dns-frontend-study-paused", help="Read a retired DNS admission report")
+    show_paused_dns.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    show_paused_dns.add_argument("--lab", required=True, type=Path, help="Protected native DNS study enrollment JSON")
+    show_paused_dns.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
     verify_dns_study = network_actions.add_parser("verify-dns-frontend-study", help="Verify a completed native DNS study packet")
     verify_dns_study.add_argument("packet", type=Path, help="Completed DNS study packet directory")
     inspect_dns_study = network_actions.add_parser("inspect-dns-frontend-study", help="Read original verified DNS study bytes")
@@ -383,11 +387,12 @@ def main(argv: list[str] | None = None) -> int:
                     return 1
             elif args.action in (
                 "check-dns-frontend-study", "qualify-dns-frontend-study", "qualify-dns-frontend-study-paused",
-                "recover-dns-frontend-study",
+                "recover-dns-frontend-study", "show-dns-frontend-study-paused",
             ):
                 from .qemu_dns_frontend_cli import (
                     check_dns_frontend_study_command, qualify_dns_frontend_study_command,
                     qualify_dns_frontend_study_paused_command, recover_dns_frontend_study_command,
+                    show_dns_frontend_study_paused_command,
                 )
 
                 options = {"lab": args.lab, "operator_authorized": args.operator_authorized}
@@ -401,6 +406,8 @@ def main(argv: list[str] | None = None) -> int:
                     code, output = qualify_dns_frontend_study_paused_command(
                         timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
                     )
+                elif args.action == "show-dns-frontend-study-paused":
+                    code, output = show_dns_frontend_study_paused_command(run_id=args.run_id, **options)
                 else:
                     code, output = recover_dns_frontend_study_command(run_id=args.run_id, cleanup_timeout=args.cleanup_timeout, **options)
                 print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)

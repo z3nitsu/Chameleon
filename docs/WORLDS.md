@@ -97,7 +97,13 @@ chameleon network check-dns-frontend-study --lab "$DNS_LAB" --operator-authorize
 chameleon network qualify-dns-frontend-study-paused --lab "$DNS_LAB" --operator-authorized
 ```
 
-Use a new filename for `DNS_LAB`. The paused command verifies the complete enrolled DNS roster and its private channels under one lease. It retires every guest before any resume and returns the journaled `paused_observation` and `paused_report_sha256` after retirement. The `--timeout` flag sets the admission deadline and `--cleanup-timeout` sets the independent retirement deadline. This step exercises host-side admission only. Run the full fixture separately when authorized for guest execution.
+Use a new filename for `DNS_LAB`. The paused command verifies the complete enrolled DNS roster and its private channels under one lease. It retires every guest before any resume and returns the journaled `paused_observation` and `paused_report_sha256` after retirement. The `--timeout` flag sets the admission deadline and `--cleanup-timeout` sets the independent retirement deadline. This step exercises host-side admission only.
+
+```sh
+chameleon network show-dns-frontend-study-paused "$PAUSED_RUN_ID" --lab "$DNS_LAB" --operator-authorized
+```
+
+Use the paused qualification's run ID and the original protected enrollment to read the same report from the journal. Readback uses only the protected enrollment and journal. It checks the retained digest, the operator's deployment pin, and the enrolled instance, topology, and machine IDs. Run the full fixture separately when authorized for guest execution.
 
 ```sh
 chameleon network qualify-dns-frontend-study --lab "$DNS_LAB" \
