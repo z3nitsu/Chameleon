@@ -1,21 +1,24 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Script the paired roles while exercising HTTP session journals and evidence."""
 
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
+from io import StringIO
+import json
 from threading import Event
 import unittest
 from unittest.mock import Mock, patch, sentinel
 
-from chameleon import paired_network_smoke_backend as backend, paired_network_smoke_session as session
+from chameleon import paired_cli, paired_network_smoke_backend as backend, paired_network_smoke_session as session
+from chameleon.__main__ import main
 from chameleon.config import decode_json_object
 from chameleon.console_capture import ActiveConsolePrefix, CaptureEnd, ConsoleCaptureResult
 from chameleon.controller import CleanupStatus, Controller, EvidenceStatus, Outcome
-from chameleon.evidence_manifest import CoverageStatus
+from chameleon.evidence_manifest import CoverageStatus, canonical_json
 from chameleon.events import EventType, HttpResponse, RawReference
 from chameleon.http_log import HTTP_LOG_COLLECTOR
 from chameleon.network_smoke_evidence import NETWORK_SMOKE_TRACE_COLLECTOR
-from chameleon.network_smoke_store import read_paired_http_evidence
+from chameleon.network_smoke_store import read_paired_http_evidence, verify_paired_http_events
 from chameleon.packet_socket_observation import PacketSocketExclusivity, PacketSocketIdentity
 from chameleon.paired_http_console import PAIRED_HTTP_CONSOLE_PREFIX, encode_http_console_row, encode_http_console_source
 from chameleon.paired_http_evidence import PAIRED_HTTP_CONSOLE_ARTIFACT, PAIRED_HTTP_INDEX, PAIRED_HTTP_LOG_ARTIFACT, PairedHttpEvidence
@@ -150,17 +153,17 @@ class PairedNetworkSmokeHttpSessionTests(unittest.TestCase):
 
         with (
             patch.object(Controller, "run", return_value=sentinel.replayed) as dispatch,
-            patch.object(session, "read_paired_http_evidence", wraps=read_paired_http_evidence) as read,
+            patch.object(session, "verify_paired_http_events", wraps=verify_paired_http_events) as verify,
         ):
             with self.assertRaisesRegex(ReplayError, "collector policy"):
                 self.session(capture_http=False).replay(run.run_id)
             dispatch.assert_not_called()
-            read.assert_not_called()
+            verify.assert_not_called()
             self.assertIs(configured.replay(run.run_id), sentinel.replayed)
         dispatch.assert_called_once_with(run.spec, cancellation=None)
-        read.assert_called_once()
+        verify.assert_called_once()
 
-    def test_invalid_stopped_http_export_preserves_complete_analysis_evidence(self):
+    def test_invalid_stopped_http_export_preserves_complete_analysis_evidence_for_replay(self):
         invalid = self.scenario.prefix + PAIRED_HTTP_CONSOLE_PREFIX + b'{"kind":"row"}\n'
         self.simulator_console = replace(self.simulator_console, data=invalid, size_bytes=len(invalid))
         run = self.session().run()
@@ -173,6 +176,49 @@ class PairedNetworkSmokeHttpSessionTests(unittest.TestCase):
                          {CoverageStatus.UNAVAILABLE})
         self.assertTrue(any("invalid HTTP access export" in text for text in bundle.manifest.limitations))
         self.assertFalse(any(item.collector_id == HTTP_LOG_COLLECTOR.id for item in bundle.manifest.artifacts))
+
+        def replay(pin):
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = main([
+                    "paired", "replay", run.run_id, "--lab", "fixture-lab.json", "--state", str(self.scenario.root),
+                    "--capture-http", "--manifest-sha256", pin,
+                ])
+            return code, stdout.getvalue(), stderr.getvalue()
+
+        mutations = tuple(self.scenario.mutations)
+        successor = replace(run, run_id="5" * 32)
+        with (
+            patch.object(paired_cli, "load_paired_lab", return_value=self.scenario.lab),
+            patch.object(Controller, "run", autospec=True, return_value=successor) as dispatch,
+        ):
+            code, output, error = replay(bundle.manifest.sha256)
+            self.assertEqual((code, error), (0, ""))
+            report = json.loads(output)
+            self.assertEqual((report["ok"], report["status"], report["replay_of"]), (True, "completed", run.run_id))
+            self.assertEqual(report["record"]["run_id"], successor.run_id)
+            dispatch.assert_called_once()
+            self.assertEqual(dispatch.call_args.args[1:], (run.spec,))
+            self.assertIsInstance(dispatch.call_args.kwargs["cancellation"], Event)
+            dispatch.reset_mock()
+
+            manifest = bundle.manifest.to_dict()
+            manifest["coverage"] = [
+                scope.to_dict() for scope in bundle.manifest.coverage
+                if (scope.collector_id, scope.event_type) != (HTTP_LOG_COLLECTOR.id, EventType.HTTP_RESPONSE)
+            ]
+            (self.scenario.evidence / run.run_id / "manifest.json").write_bytes(canonical_json(manifest) + b"\n")
+            changed = self.scenario.bundle()
+            self.assertNotEqual(changed.manifest.sha256, bundle.manifest.sha256)
+            self.assertEqual(changed.verify(), bundle.verify())
+
+            code, output, error = replay(changed.manifest.sha256)
+            self.assertEqual((code, output), (1, ""))
+            failure = json.loads(error)
+            self.assertFalse(failure["ok"])
+            self.assertIn("HTTP coverage must be unavailable", failure["error"])
+            dispatch.assert_not_called()
+        self.assertEqual(tuple(self.scenario.mutations), mutations)
 
     def test_missing_relay_source_blocks_analysis_resume_and_restores_both_domains(self):
         self.configure_console(include_source=False)

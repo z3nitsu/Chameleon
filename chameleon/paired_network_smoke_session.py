@@ -17,7 +17,7 @@ from .evidence_storage import EvidenceStorageBinding
 from .http_log import HTTP_LOG_COLLECTOR
 from .network_smoke_evidence import network_smoke_collection_profile
 from .network_smoke_store import (
-    NetworkSmokeEvidenceStore, read_paired_dns_capture_evidence, read_paired_http_evidence, read_paired_resource_evidence,
+    NetworkSmokeEvidenceStore, read_paired_dns_capture_evidence, read_paired_resource_evidence, verify_paired_http_events,
 )
 from .paired_domain_control import PairedDomainControl
 from .paired_network_smoke_backend import PairedNetworkSmokeBackend, PairedNetworkSmokeLab
@@ -287,7 +287,7 @@ class PairedNetworkSmokeSession:
                 bundle, expected_scope=(topology.namespace, topology.analysis_ifindex), include_tcp=self._capture_tcp,
             )
         if self._capture_http:
-            read_paired_http_evidence(bundle)
+            verify_paired_http_events(bundle, verified_events=bundle.events())
         if self._capture_resources:
             read_paired_resource_evidence(bundle)
         if storage is not None:

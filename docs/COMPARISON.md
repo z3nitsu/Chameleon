@@ -147,7 +147,7 @@ python3 -m chameleon paired replay "$SOURCE_ID" --lab "$LAB" --state "$STATE" \
   --manifest-sha256 "$SOURCE_MANIFEST_SHA256"
 ```
 
-Replay checks the source manifest, paired deployment, world digest, timeout, and collector policy before executing. It also reparses the sealed simulator readiness and any selected packet, HTTP, and QEMU resource artifacts. Paired resource observations retain separate analysis and simulator series. A successful replay seals a new bundle linked to the source ID and manifest digest. [Paired operations](INSTALL.md#paired-connected-worlds) · [Host resource observations](COLLECTION.md#host-qemu-resource-observations)
+Replay checks the source manifest, paired deployment, world digest, timeout, and collector policy before executing. It also reparses the sealed simulator readiness and any selected packet, HTTP, and QEMU resource artifacts. If the selected HTTP collector did not retain an export, replay verifies the source's unavailable HTTP coverage and keeps the collector enabled for the new run. Paired resource observations retain separate analysis and simulator series. A successful replay seals a new bundle linked to the source ID and manifest digest. [Paired operations](INSTALL.md#paired-connected-worlds) · [Host resource observations](COLLECTION.md#host-qemu-resource-observations)
 
 ## Verifying a completed replay
 
