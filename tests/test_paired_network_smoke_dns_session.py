@@ -1,30 +1,46 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Compose the opt-in DNS session with portable journals and evidence storage."""
 
-from contextlib import contextmanager
+from base64 import b64encode
+from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from threading import Event
 import unittest
-from unittest.mock import patch, sentinel
+from unittest.mock import Mock, patch, sentinel
 
 from chameleon import paired_network_smoke_backend as backend, paired_network_smoke_session as session
+from chameleon.console_capture import ActiveConsolePrefix, CaptureEnd, ConsoleCaptureResult
 from chameleon.controller import CleanupStatus, Controller, EvidenceStatus, Outcome
+from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import CoverageStatus
 from chameleon.events import ConnectionAttempt, ConnectionOutcome, DnsResponse, EventType, RawReference
+from chameleon.network_frames import UdpFrame, _encode_udp_frame
+from chameleon.network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256
 from chameleon.network_smoke_store import (
     DNS_METADATA_ARTIFACT, DNS_PCAP_ARTIFACT, TRANSPORT_METADATA_ARTIFACT, TRANSPORT_PCAP_ARTIFACT,
-    read_paired_dns_capture_evidence,
+    read_paired_dns_capture_evidence, read_paired_qdisc_evidence,
 )
 from chameleon.packet_capture_pcap import PacketCapturePcap, iter_managed_pcap
 from chameleon.packet_socket_observation import PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity
 from chameleon.paired_dns_capture import PairedDnsCaptureError, PairedDnsCaptureResult
 from chameleon.paired_dns_capture_evidence import PAIRED_TRANSPORT_PCAP_COLLECTOR, PairedDnsCaptureEvidence
 from chameleon.paired_dns_filter import matches_paired_dns_frame
+from chameleon.paired_dns_measurement_protocol import (
+    ATTEMPT_COUNT, ATTEMPT_WINDOW_NS, PROFILE, TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID, attempt_identity, build_query, encode_line,
+)
+from chameleon.paired_qdisc_console import encode_paired_qdisc_sample
 from chameleon.pcap import PCAP_COLLECTOR
 from chameleon.replay import ReplayError
-from chameleon.simulation import HTTP_PORT, SIMULATOR_ADDRESS
+from chameleon.simulation import ANALYSIS_ADDRESS, DNS_PORT, HTTP_PORT, SIMULATOR_ADDRESS
+from chameleon.simulator_dns_terminal import SimulatorDnsTerminalObservation
+from chameleon.simulator_paired_console import find_paired_simulator_readiness
+from chameleon.simulator_qdisc_sample import SimulatorQdiscSample
 from chameleon.smoke_journal import Mutation
 import test_paired_network_smoke_backend as fixture
+from test_network_smoke_measurement_evidence import _QDISC_SCRIPT, _console, _trace
+from test_paired_qdisc_console import BASELINE, _listing, _NAMESPACE, _OBSERVATION
 from test_pcap import A_RECORD, dns, frame
+from test_simulator_paired_console import link_frame, ready_frame
 from test_tcp_control_observation import ACK, SYN, SYN_ACK, _frame as tcp_frame
 
 
@@ -157,6 +173,98 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
             self.scenario.lab, self.scenario.root, operator_authorized=True, capture_dns=True, capture_tcp=capture_tcp,
         )
 
+    def configure_qdisc(self, *, include_initial=True, preserved_output=True, natural_shutdown=False):
+        a, s = self.scenario.lab.analysis, self.scenario.lab.simulator
+        analysis_image = replace(a.image, fixture_sha256=NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256)
+        simulator_image = replace(s.image, dns_qdisc_analysis_peer_sha256=a.peer_enrollment.sha256)
+        self.scenario.lab = replace(
+            self.scenario.lab, analysis=replace(a, image=analysis_image), simulator=replace(s, image=simulator_image),
+        )
+        pair = self.scenario.fixture
+        pair.analysis = replace(pair.analysis, image=analysis_image)
+        pair.simulator = replace(pair.simulator, image=simulator_image)
+        pair.a_paused = replace(pair.a_paused, enrollment=pair.analysis)
+        pair.s_paused = replace(pair.s_paused, enrollment=pair.simulator)
+        self.scenario.paused = {ANALYSIS: pair.a_paused, SIMULATOR: pair.s_paused}
+
+        writer = PacketCapturePcap()
+        analysis_mac = bytes.fromhex(a.peer_enrollment.analysis_mac.replace(":", ""))
+        simulator_mac = bytes.fromhex(s.peer_enrollment.simulator_mac.replace(":", ""))
+
+        def query(port, transaction):
+            raw = _encode_udp_frame(UdpFrame(analysis_mac, simulator_mac, ANALYSIS_ADDRESS, SIMULATOR_ADDRESS,
+                                             port, DNS_PORT, build_query(transaction)))
+            writer.append(raw, seconds=1_780_537_621, nanoseconds=writer.record_count + 1)
+            return raw
+
+        rows = [{"profile": PROFILE, "origin_ns": 1_000}]
+        for index in range(ATTEMPT_COUNT):
+            port, transaction = attempt_identity(index)
+            query(port, transaction)
+            reply = dns(transaction=transaction, flags=0x8400, answers=(A_RECORD,))
+            raw = _encode_udp_frame(UdpFrame(simulator_mac, analysis_mac, SIMULATOR_ADDRESS, ANALYSIS_ADDRESS,
+                                             DNS_PORT, port, reply))
+            writer.append(raw, seconds=1_780_537_621, nanoseconds=writer.record_count + 1)
+            start = index * 700_000_000
+            rows.append([index, port, transaction, start, start + 100, start + ATTEMPT_WINDOW_NS,
+                         start + 200, start + 300, "datagram", b64encode(reply).decode("ascii")])
+        rows.append({"end_ns": rows[-1][7] + 1, "attempts": ATTEMPT_COUNT, "exit_code": 0, "error": None})
+        terminal = query(TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID)
+        self.result = replace(self.result, pcap=writer.to_bytes(), packet_records=writer.record_count,
+                              kernel_packets=writer.record_count, kernel_drops=0)
+        analysis_raw = _console(b"".join(encode_line(row) for row in rows), _trace(0, script=_QDISC_SCRIPT))
+
+        boot, peer = s.simulator_boot, s.peer_enrollment
+        sample_options = {"boot": boot, "peer": peer, "analysis": a.peer_enrollment, "observation": _OBSERVATION}
+        before = encode_paired_qdisc_sample(
+            "before", sample=SimulatorQdiscSample(_NAMESPACE, 1_000, 1_010, _listing(BASELINE)), **sample_options,
+        )
+        after = encode_paired_qdisc_sample(
+            "after", sample=SimulatorQdiscSample(_NAMESPACE, 1_100, 1_120, _listing(BASELINE, bytes_count=768, packets=8)),
+            terminal=SimulatorDnsTerminalObservation(terminal, 1_090), **sample_options,
+        )
+        self.scenario.prefix = link_frame(boot=boot, peer=peer) + (before if include_initial else b"") + ready_frame(boot=boot)
+        self.scenario.ready = find_paired_simulator_readiness(self.scenario.prefix, boot=boot, peer=peer)
+        self.simulator_console = self.scenario.prefix + after
+
+        def poll(enrolled, paused, budget, *, previous):
+            self.assertEqual((enrolled, paused), (pair.simulator, pair.s_paused))
+            self.assertEqual(previous.prefix.data, self.scenario.prefix)
+            self.assertEqual(self.scenario.states, {ANALYSIS: "off", SIMULATOR: "running"})
+            self.assertFalse(self.handle_open)
+            self.timeline.append(("active-qdisc",))
+            prefix = ActiveConsolePrefix(previous.prefix.identity, len(self.simulator_console), self.simulator_console)
+            return replace(previous, prefix=prefix)
+
+        def naturally_stopped(role, budget, paused):
+            budget.check()
+            self.assertIs(role.role, SIMULATOR)
+            self.assertEqual(paused, pair.s_paused)
+            self.assertTrue(role.has_admitted_resume(budget.run_id, paused))
+            if natural_shutdown:
+                self.scenario.states[SIMULATOR] = "off"
+                self.timeline.append(("natural-qdisc",))
+            return natural_shutdown
+
+        def stopped(role, budget, paused):
+            budget.check()
+            self.assertTrue(role.has_admitted_resume(budget.run_id, paused))
+            self.assertEqual(role.state, "off")
+            if role.role is SIMULATOR:
+                self.assertEqual(paused, pair.s_paused)
+                self.assertEqual((SIMULATOR, Mutation.STOP) in self.scenario.mutations, not natural_shutdown)
+                self.assertNotIn((SIMULATOR, Mutation.RESET), self.scenario.mutations)
+                self.timeline.append(("stopped-qdisc",))
+                raw = self.simulator_console if preserved_output else self.scenario.prefix
+            else:
+                raw = analysis_raw
+            return ConsoleCaptureResult(raw, CaptureEnd.EOF, len(raw), paused.enrollment.output_identity)
+
+        self.enterContext(patch.object(_PollingRole, "capture_admitted", new=stopped))
+        self.enterContext(patch.object(_PollingRole, "is_naturally_stopped", new=naturally_stopped, create=True))
+        self.enterContext(patch.object(backend, "pin_network_namespace", return_value=nullcontext(Mock())))
+        self.enterContext(patch.object(backend, "PairedSimulatorObserver", return_value=Mock(poll_startup=poll)))
+
     def assert_dns_bundle(self):
         bundle = self.scenario.bundle()
         self.scenario.assert_retained_host_admission(bundle, capture_scope=self.scope)
@@ -194,6 +302,46 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
         self.assertFalse({DNS_PCAP_ARTIFACT, DNS_METADATA_ARTIFACT} & {item.artifact_id for item in bundle.manifest.artifacts})
         self.assertEqual({item.status for item in bundle.manifest.coverage if item.collector_id == PCAP_COLLECTOR.id},
                          {CoverageStatus.UNAVAILABLE})
+
+    def test_qdisc_record_observed_after_capture_close_and_reread_after_original_stop(self):
+        self.configure_qdisc()
+        record = self.session().run()
+        self.assertEqual((record.outcome, record.cleanup, record.evidence, record.exit_code, record.pending),
+                         (Outcome.COMPLETED, CleanupStatus.VERIFIED, EvidenceStatus.COMPLETE, 0, False))
+        self.assertEqual(self.timeline[-6:], [
+            ("finish", "running"), ("close",), ("active-qdisc",), ("stop", ANALYSIS, False), ("stop", SIMULATOR, False), ("stopped-qdisc",),
+        ])
+        evidence = read_paired_qdisc_evidence(self.scenario.bundle())
+        self.assertEqual((evidence.console, evidence.observation.delta.packets), (self.simulator_console, 8))
+
+    def test_qdisc_missing_initial_sample_blocks_analysis_and_resets_both_roles(self):
+        self.configure_qdisc(include_initial=False)
+        record = self.session().run()
+        self.assertEqual(record.cleanup, CleanupStatus.VERIFIED)
+        self.assertNotIn((ANALYSIS, Mutation.RESUME), self.scenario.mutations)
+        self.assertNotIn(("active-qdisc",), self.timeline)
+        self.assertEqual(self.scenario.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        bundle = EvidenceBundle.open(self.scenario.evidence, self.scenario.run_id)
+        bundle.verify()
+        self.assertIsNone(read_paired_qdisc_evidence(bundle))
+
+    def test_qdisc_original_naturally_stopped_console_does_not_require_an_active_read(self):
+        self.configure_qdisc(natural_shutdown=True)
+        record = self.session().run()
+        self.assertEqual((record.outcome, record.cleanup, record.exit_code), (Outcome.COMPLETED, CleanupStatus.VERIFIED, 0))
+        self.assertNotIn(("active-qdisc",), self.timeline)
+        self.assertEqual(self.timeline[-5:], [
+            ("close",), ("natural-qdisc",), ("stop", ANALYSIS, False), ("stop", SIMULATOR, False), ("stopped-qdisc",),
+        ])
+        self.assertEqual(read_paired_qdisc_evidence(self.scenario.bundle()).console, self.simulator_console)
+
+    def test_qdisc_changed_stopped_prefix_never_publishes_a_sample(self):
+        self.configure_qdisc(preserved_output=False)
+        record = self.session().run()
+        self.assertEqual((record.outcome, record.cleanup, record.exit_code), (Outcome.COMPLETED, CleanupStatus.VERIFIED, 0))
+        self.assertEqual(self.timeline[-1], ("stopped-qdisc",))
+        self.assertEqual(self.scenario.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        self.assertIsNone(read_paired_qdisc_evidence(self.scenario.bundle()))
 
     def test_cancellation_after_analysis_resume_finishes_capture_after_both_stops(self):
         self.scenario.cancel_analysis_after_ack = True

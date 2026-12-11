@@ -42,6 +42,9 @@ _NETWORK_FILES_FIXTURE = "/fixture/network_smoke_files.py"
 _NETWORK_FILES_FIXTURE_SHA256 = "c60e310bb9ba417181d3cdfd2b7ff9a3c613046f7c84767d5a84ee588522f6ac"
 _MEASUREMENT_FIXTURE = "/fixture/paired_dns_measurement.py"
 _MEASUREMENT_FIXTURE_SHA256 = "d24db2fce2d2de9c6702eac7a9524b9379402672b4b2393e2d59a619711b89d8"
+_DNS_QDISC_FIXTURE = "/fixture/paired_dns_qdisc_measurement.py"
+_DNS_QDISC_FIXTURE_SHA256 = "2ad6c010387c272fc72bc50ca7f9a0418a3222957d3db6de43c77593421214ed"
+_DNS_GUEST_WORKLOAD = "/usr/lib/python3.14/chameleon/paired_dns_guest_workload.py"
 _NETWORK_PROTOCOL = "/usr/lib/python3.14/chameleon/network_smoke_protocol.py"
 _SYSCALLS = "execve,clone,clone3,fork,vfork,openat,write,unlink,unlinkat,exit,exit_group"
 _QUIET_SYSCALLS = (
@@ -54,6 +57,7 @@ _FIXTURE_SYSCALLS = {
     _NETWORK_FIXTURE: _SYSCALLS,
     _NETWORK_FILES_FIXTURE: _SYSCALLS + ",close",
     _MEASUREMENT_FIXTURE: _SYSCALLS,
+    _DNS_QDISC_FIXTURE: _SYSCALLS,
 }
 
 
@@ -139,6 +143,8 @@ def _check_guest_layout(fixture_path: str = FIXTURE, digest: str = FIXTURE_SHA25
     _check_fixture_source(Path(fixture_path), digest)
     if fixture_path == _NETWORK_FILES_FIXTURE:
         _check_fixture_source(Path(_NETWORK_PROTOCOL), _NETWORK_FIXTURE_SHA256)
+    elif fixture_path == _DNS_QDISC_FIXTURE:
+        _check_fixture_source(Path(_DNS_GUEST_WORKLOAD), _MEASUREMENT_FIXTURE_SHA256)
     info = SCRATCH.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o1777:
         raise SupervisionError("Guest scratch directory is outside the reviewed layout")
@@ -351,7 +357,7 @@ def _network_fixture() -> tuple[str, str]:
     installed = []
     for path, digest in (
         (_NETWORK_FIXTURE, _NETWORK_FIXTURE_SHA256), (_NETWORK_FILES_FIXTURE, _NETWORK_FILES_FIXTURE_SHA256),
-        (_MEASUREMENT_FIXTURE, _MEASUREMENT_FIXTURE_SHA256),
+        (_MEASUREMENT_FIXTURE, _MEASUREMENT_FIXTURE_SHA256), (_DNS_QDISC_FIXTURE, _DNS_QDISC_FIXTURE_SHA256),
     ):
         try:
             os.lstat(path)
@@ -381,7 +387,7 @@ def run_network_smoke() -> int:
     """Emit independent trace, wait and fixture streams for the installed network fixture."""
     try:
         fixture, digest = _network_fixture()
-        if fixture == _MEASUREMENT_FIXTURE:
+        if fixture in (_MEASUREMENT_FIXTURE, _DNS_QDISC_FIXTURE):
             _require_paired_measurement_boot()
     except (SupervisionError, OSError) as error:
         capture = _Capture.unavailable(_Failure.from_error("guest-layout", error))

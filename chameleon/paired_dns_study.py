@@ -8,7 +8,7 @@ from typing import cast
 from .comparison import MAX_COMPARISON_EVENTS, MAX_COMPARISON_LOG_BYTES, MAX_COMPARISON_RAW_BYTES, MAX_REPORT_BYTES
 from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceError, canonical_json
-from .network_smoke_enrollment import NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
+from .network_smoke_enrollment import PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS
 from .paired_dns_measurement_evidence import _match_measurement_bundle, _measurement_report
 from .paired_dns_study_plan import PairedDnsStudyCohort, PairedDnsStudyPlan, decode_paired_dns_study_plan
 from .paired_dns_study_summary import compare_paired_dns_summaries, summarize_paired_dns_attempts
@@ -53,7 +53,8 @@ def _open_cohort(name: str, selection: PairedDnsStudyCohort, root: Path) -> tupl
         metadata = bundle.manifest.run.to_dict()
         if metadata["world_sha256"] != selection.world_sha256:
             raise PairedDnsStudyError(f"{name} run {pin.experiment_id} differs from its pinned world")
-        if metadata["fixture"] != {"id": "network-smoke", "sha256": NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256}:
+        fixture = metadata["fixture"]
+        if fixture["id"] != "network-smoke" or fixture["sha256"] not in PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS:
             raise PairedDnsStudyError(f"{name} run {pin.experiment_id} requires the reviewed DNS measurement fixture")
         bundles.append(bundle)
     return tuple(bundles)
@@ -157,6 +158,8 @@ def compare_paired_dns_study(plan: PairedDnsStudyPlan, *, reference_root: Path, 
 
     before = _open_cohort("reference", checked.reference, reference_root)
     after = _open_cohort("shaped", checked.shaped, shaped_root)
+    if len({bundle.manifest.run.to_dict()["fixture"]["sha256"] for bundle in before + after}) != 1:
+        raise PairedDnsStudyError("The reference and shaped runs require the same reviewed DNS fixture")
     _require_budget(before + after)
     reference_world = cast(dict[str, object], before[0].manifest.run.to_dict()["world"])
     shaped_world = cast(dict[str, object], after[0].manifest.run.to_dict()["world"])

@@ -26,12 +26,14 @@ COLLECTOR_ID = "network-smoke-strace"
 COLLECTOR_VERSION = "1"
 FILES_COLLECTOR_VERSION = "2"
 MEASUREMENT_COLLECTOR_VERSION = "3"
+DNS_QDISC_COLLECTOR_VERSION = "4"
 _NETWORK_EXEC = re.compile(
     rb'"/usr/bin/python3\.14", \["/usr/bin/python3\.14", "-I", "-S", "-B", "/fixture/network_smoke\.py"\], '
     rb'(?:0x[0-9a-f]+(?: /\* [0-9]+ vars? \*/)?|\[\]|NULL)'
 )
 _FILES_EXEC = re.compile(_NETWORK_EXEC.pattern.replace(rb"network_smoke\.py", rb"network_smoke_files\.py"))
 _MEASUREMENT_EXEC = re.compile(_NETWORK_EXEC.pattern.replace(rb"network_smoke\.py", rb"paired_dns_measurement\.py"))
+_DNS_QDISC_EXEC = re.compile(_NETWORK_EXEC.pattern.replace(rb"network_smoke\.py", rb"paired_dns_qdisc_measurement\.py"))
 _FILES_SYSCALLS = _SYSCALLS | {b"close"}
 _SCRATCH_PREFIX = b"/tmp/chameleon-network-"
 _PATH = _SCRATCH_PREFIX + rb"[a-z0-9_]{8}/activity\.txt"
@@ -210,6 +212,16 @@ def normalize_paired_dns_measurement_trace(
     return _normalize_network_trace(
         raw, experiment_id=experiment_id, artifact_id=artifact_id, source_sequence_start=source_sequence_start,
         filesystem=False, reviewed=_MEASUREMENT_EXEC, version=MEASUREMENT_COLLECTOR_VERSION,
+    )
+
+
+def normalize_paired_dns_qdisc_measurement_trace(
+    raw: bytes, *, experiment_id: str, artifact_id: str, source_sequence_start: int = 1,
+) -> SmokeTraceReport:
+    """Normalize process observations for the reviewed paired DNS terminal wrapper."""
+    return _normalize_network_trace(
+        raw, experiment_id=experiment_id, artifact_id=artifact_id, source_sequence_start=source_sequence_start,
+        filesystem=False, reviewed=_DNS_QDISC_EXEC, version=DNS_QDISC_COLLECTOR_VERSION,
     )
 
 

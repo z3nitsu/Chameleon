@@ -11,8 +11,9 @@ from chameleon import network_smoke_definition as definition
 from chameleon.boot_artifacts import BootArtifactReceipt, BootArtifactsReceipt
 from chameleon.console_capture import LogIdentity
 from chameleon.network_smoke_enrollment import (
-    NETWORK_SMOKE_FIXTURE_DIGESTS, NETWORK_SMOKE_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256,
-    PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS, NetworkSmokeBuildReceipt, enroll_analysis_peer,
+    NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_DIGESTS, NETWORK_SMOKE_FIXTURE_SHA256,
+    NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS, NetworkSmokeBuildReceipt,
+    enroll_analysis_peer,
 )
 from chameleon.probe_profile import (
     NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE, NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE,
@@ -81,21 +82,23 @@ def inspected_boot():
 
 class NetworkSmokeDefinitionTests(unittest.TestCase):
     def test_measurement_image_uses_the_original_paired_boot_definition(self):
-        measurement = NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
-        self.assertNotIn(measurement, NETWORK_SMOKE_FIXTURE_DIGESTS)
-        self.assertEqual(PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS, NETWORK_SMOKE_FIXTURE_DIGESTS | {measurement})
-        with self.assertRaisesRegex(ValueError, "reviewed fixture and artifact digests"):
-            replace(ZERO_NIC_IMAGE, fixture_sha256=measurement)
+        measurements = {NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256}
+        self.assertTrue(measurements.isdisjoint(NETWORK_SMOKE_FIXTURE_DIGESTS))
+        self.assertEqual(PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS, NETWORK_SMOKE_FIXTURE_DIGESTS | measurements)
+        for measurement in measurements:
+            with self.subTest(fixture=measurement):
+                with self.assertRaisesRegex(ValueError, "reviewed fixture and artifact digests"):
+                    replace(ZERO_NIC_IMAGE, fixture_sha256=measurement)
 
-        binding, args = inputs(paired=True)
-        args["image"] = replace(PAIRED_IMAGE, fixture_sha256=measurement)
-        submitted = definition.build_network_smoke_definition(binding, **args)
-        inactive, active = provider_views(submitted, paired=True)
-        pin = definition.verify_defined_network_smoke_xml(binding, **args, observed_xml=inactive)
-        facts = definition.validate_network_smoke_definition(
-            binding, **args, inactive_xml=inactive, inactive_sha256=pin, active_xml=active, active_id=7,
-        )
-        self.assertEqual((facts.output_path, facts.active.tap_name), (OUTPUT, POLICY.analysis.tap_name))
+                binding, args = inputs(paired=True)
+                args["image"] = replace(PAIRED_IMAGE, fixture_sha256=measurement)
+                submitted = definition.build_network_smoke_definition(binding, **args)
+                inactive, active = provider_views(submitted, paired=True)
+                pin = definition.verify_defined_network_smoke_xml(binding, **args, observed_xml=inactive)
+                facts = definition.validate_network_smoke_definition(
+                    binding, **args, inactive_xml=inactive, inactive_sha256=pin, active_xml=active, active_id=7,
+                )
+                self.assertEqual((facts.output_path, facts.active.tap_name), (OUTPUT, POLICY.analysis.tap_name))
 
     def test_both_modes_preserve_the_blank_definition_and_verify_raw_provider_views(self):
         for paired in (False, True):

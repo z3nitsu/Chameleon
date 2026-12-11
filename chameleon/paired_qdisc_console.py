@@ -9,9 +9,13 @@ from .config import ConfigurationError, decode_json_object
 from .events import MAX_COUNTER, RawReference
 from .evidence_manifest import EvidenceError, artifact_id as validate_artifact_id, canonical_json
 from .link_topology import LinkTopologyError, NetworkNamespaceIdentity
+from .network_smoke_enrollment import AnalysisPeerEnrollment
 from .qdisc_statistics import QdiscCounterDelta, QdiscCounters, QdiscStatisticsError, inspect_qdisc_statistics, qdisc_counter_delta
 from .simulation import NetemPlan, compile_simulation
 from .simulator_boot import SimulatorBootEnrollment
+from .simulator_dns_terminal import (
+    MAX_TERMINAL_FRAME_BYTES, SimulatorDnsTerminalError, SimulatorDnsTerminalObservation, require_terminal_dns_query,
+)
 from .simulator_netem import SimulatorNetemError, SimulatorNetemObservation, _MAX_OUTPUT_BYTES
 from .simulator_paired_console import (
     MAX_SIMULATOR_STARTUP_BYTES, SimulatorLinkReadback, SimulatorPairedConsoleError, _KERNEL_RELEASE, _TC_VERSION,
@@ -26,6 +30,7 @@ from .worlds import MAX_TIMEOUT_SECONDS
 
 
 PAIRED_QDISC_RECORD_PREFIX = b"CHAMELEON_PAIRED_QDISC_V1 "
+PAIRED_DNS_QDISC_RECORD_PREFIX = b"CHAMELEON_PAIRED_QDISC_V2 "
 MAX_PAIRED_QDISC_CONSOLE_BYTES = MAX_SIMULATOR_STARTUP_BYTES
 MAX_PAIRED_QDISC_RECORD_BYTES = 12 * 1024
 # The simulator worker allows 30 seconds of startup and five seconds beyond its work budget.
@@ -53,6 +58,7 @@ class PairedQdiscSampleReadback:
     qdisc_sha256: str
     counters: QdiscCounters
     raw_ref: RawReference
+    terminal: SimulatorDnsTerminalObservation | None = None
 
     @property
     def offset(self) -> int:
@@ -92,9 +98,31 @@ def _verified_counters(raw: bytes, plan: NetemPlan | None, seed: int | None) -> 
     return counters
 
 
+def _require_analysis_peer(analysis: AnalysisPeerEnrollment, peer: SimulatorPeerEnrollment) -> None:
+    if (
+        type(analysis) is not AnalysisPeerEnrollment or analysis.link_policy_sha256 != peer.link_policy_sha256
+        or analysis.analysis_mac == peer.simulator_mac
+    ):
+        raise PairedQdiscConsoleError("The terminal DNS observer requires the exact paired analysis peer")
+
+
+def _require_terminal(
+    terminal: SimulatorDnsTerminalObservation | None, *, analysis: AnalysisPeerEnrollment,
+    peer: SimulatorPeerEnrollment, sample_start_ns: int,
+) -> SimulatorDnsTerminalObservation:
+    if type(terminal) is not SimulatorDnsTerminalObservation or not 0 <= terminal.observed_ns <= sample_start_ns:
+        raise PairedQdiscConsoleError("The terminal DNS ingress must precede the final queue sample")
+    try:
+        require_terminal_dns_query(terminal.frame, analysis=analysis, peer=peer)
+    except SimulatorDnsTerminalError as exc:
+        raise PairedQdiscConsoleError("The terminal DNS ingress differs from the enrolled wire query") from exc
+    return terminal
+
+
 def encode_paired_qdisc_sample(
     phase: str, *, boot: SimulatorBootEnrollment, peer: SimulatorPeerEnrollment,
     observation: SimulatorNetemObservation, sample: SimulatorQdiscSample,
+    analysis: AnalysisPeerEnrollment | None = None, terminal: SimulatorDnsTerminalObservation | None = None,
 ) -> bytes:
     """Encode one sample from the enrolled simulator's verified scheduler."""
     if (
@@ -121,7 +149,22 @@ def encode_paired_qdisc_sample(
         "before_ns": sample.before_ns, "after_ns": sample.after_ns, "qdisc_sha256": sha256(sample.raw_qdisc).hexdigest(),
         "qdisc_base64": b64encode(sample.raw_qdisc).decode("ascii"),
     }
-    frame = PAIRED_QDISC_RECORD_PREFIX + canonical_json(record) + b"\n"
+    prefix = PAIRED_QDISC_RECORD_PREFIX
+    if analysis is not None:
+        _require_analysis_peer(analysis, peer)
+        record.update(version=2, analysis_peer_sha256=analysis.sha256)
+        prefix = PAIRED_DNS_QDISC_RECORD_PREFIX
+        if phase == "after":
+            terminal = _require_terminal(terminal, analysis=analysis, peer=peer, sample_start_ns=sample.before_ns)
+            record["terminal"] = {
+                "observed_ns": terminal.observed_ns, "frame_sha256": sha256(terminal.frame).hexdigest(),
+                "frame_base64": b64encode(terminal.frame).decode("ascii"),
+            }
+        elif terminal is not None:
+            raise PairedQdiscConsoleError("The first queue sample cannot contain terminal DNS ingress")
+    elif terminal is not None:
+        raise PairedQdiscConsoleError("Terminal DNS ingress requires the reviewed analysis peer")
+    frame = prefix + canonical_json(record) + b"\n"
     if len(frame) > MAX_PAIRED_QDISC_RECORD_BYTES:
         raise PairedQdiscConsoleError("The paired qdisc sample exceeds its console record limit")
     return frame
@@ -129,12 +172,20 @@ def encode_paired_qdisc_sample(
 
 def _decode_record(
     payload: bytes, link: SimulatorLinkReadback, plan: NetemPlan | None, raw_ref: RawReference,
+    *, analysis: AnalysisPeerEnrollment | None, peer: SimulatorPeerEnrollment,
 ) -> PairedQdiscSampleReadback:
     try:
         data = decode_json_object(payload)
     except ConfigurationError as exc:
         raise PairedQdiscConsoleError("The paired qdisc sample has invalid JSON framing") from exc
-    if data.keys() != _FIELDS or type(data["version"]) is not int or data["version"] != 1:
+    fields = _FIELDS
+    version = 1
+    if analysis is not None:
+        fields |= {"analysis_peer_sha256"}
+        if data.get("phase") == "after":
+            fields |= {"terminal"}
+        version = 2
+    if data.keys() != fields or type(data["version"]) is not int or data["version"] != version:
         raise PairedQdiscConsoleError("The paired qdisc sample has unknown fields or version")
     phase, before_ns, after_ns = data["phase"], data["before_ns"], data["after_ns"]
     _check_phase_and_clock(phase, before_ns, after_ns)
@@ -161,12 +212,33 @@ def _decode_record(
     if data["qdisc_sha256"] != digest or canonical_json(data) != payload:
         raise PairedQdiscConsoleError("The paired qdisc sample differs from its digest or canonical JSON")
     counters = _verified_counters(raw, plan, link.observed_seed)
-    return PairedQdiscSampleReadback(phase, scope, before_ns, after_ns, raw, digest, counters, raw_ref)
+    terminal = None
+    if analysis is not None:
+        if data["analysis_peer_sha256"] != analysis.sha256:
+            raise PairedQdiscConsoleError("The paired qdisc record changes the enrolled analysis peer")
+        if phase == "after":
+            terminal = _decode_terminal(data["terminal"], analysis=analysis, peer=peer, sample_start_ns=before_ns)
+    return PairedQdiscSampleReadback(phase, scope, before_ns, after_ns, raw, digest, counters, raw_ref, terminal)
+
+
+def _decode_terminal(
+    data: object, *, analysis: AnalysisPeerEnrollment, peer: SimulatorPeerEnrollment, sample_start_ns: int,
+) -> SimulatorDnsTerminalObservation:
+    if type(data) is not dict or data.keys() != {"observed_ns", "frame_sha256", "frame_base64"}:
+        raise PairedQdiscConsoleError("The paired qdisc record requires the exact terminal observation fields")
+    try:
+        frame = _wire_bytes(data["frame_base64"], MAX_TERMINAL_FRAME_BYTES)
+        terminal = SimulatorDnsTerminalObservation(frame, data["observed_ns"])
+    except (SimulatorReadinessError, SimulatorDnsTerminalError) as exc:
+        raise PairedQdiscConsoleError("The terminal DNS frame or observation time is invalid") from exc
+    if data["frame_sha256"] != sha256(frame).hexdigest():
+        raise PairedQdiscConsoleError("The terminal DNS frame differs from its recorded digest")
+    return _require_terminal(terminal, analysis=analysis, peer=peer, sample_start_ns=sample_start_ns)
 
 
 def verify_paired_qdisc_console(
     console: bytes, *, startup_prefix: bytes, boot: SimulatorBootEnrollment, peer: SimulatorPeerEnrollment,
-    artifact_id: str = "paired-simulator-qdisc-console",
+    artifact_id: str = "paired-simulator-qdisc-console", analysis: AnalysisPeerEnrollment | None = None,
 ) -> PairedQdiscObservation:
     """Bind both original samples to paired readiness and recheck their aggregate counters."""
     if (
@@ -185,27 +257,11 @@ def verify_paired_qdisc_console(
     if ready is None:
         raise PairedQdiscConsoleError("The paired qdisc console lacks complete original readiness")
 
-    plan = compile_simulation(boot.world).netem
-    records: dict[str, PairedQdiscSampleReadback] = {}
-    offset = 0
-    while offset < len(console):
-        newline = console.find(b"\n", offset)
-        end = len(console) if newline < 0 else newline
-        line = console[offset:end].removesuffix(b"\r")
-        partial_marker = bool(line) and _MARKER_STEM.startswith(line) and (newline < 0 or line.startswith(b"CHAMELEON_"))
-        if _MARKER_STEM in line or partial_marker:
-            length = end + 1 - offset
-            if newline < 0 or not line.startswith(PAIRED_QDISC_RECORD_PREFIX) or length > MAX_PAIRED_QDISC_RECORD_BYTES:
-                raise PairedQdiscConsoleError("The paired qdisc console contains a malformed or truncated sample marker")
-            reference = RawReference(artifact_id, offset, length)
-            record = _decode_record(line[len(PAIRED_QDISC_RECORD_PREFIX):], ready.link, plan, reference)
-            if record.phase in records:
-                raise PairedQdiscConsoleError("The paired qdisc console contains duplicate sample phases")
-            records[record.phase] = record
-        if newline < 0:
-            break
-        offset = newline + 1
-
+    if analysis is not None:
+        _require_analysis_peer(analysis, peer)
+    records = _read_samples(
+        console, link=ready.link, plan=compile_simulation(boot.world).netem, peer=peer, analysis=analysis, artifact_id=artifact_id,
+    )
     if records.keys() != {"before", "after"}:
         raise PairedQdiscConsoleError("The paired qdisc console requires one before and one after sample")
     before, after = records["before"], records["after"]
@@ -216,8 +272,61 @@ def verify_paired_qdisc_console(
         raise PairedQdiscConsoleError("The paired qdisc samples differ in guest namespace identity")
     if before.after_ns > after.before_ns or after.after_ns - before.before_ns > MAX_PAIRED_QDISC_WINDOW_NS:
         raise PairedQdiscConsoleError("The paired qdisc samples overlap or exceed the guest observation window")
+    if after.terminal is not None and after.terminal.observed_ns < before.after_ns:
+        raise PairedQdiscConsoleError("The terminal DNS ingress preceded the first queue sample")
     try:
         delta = qdisc_counter_delta(before.counters, after.counters)
     except QdiscStatisticsError as exc:
         raise PairedQdiscConsoleError(f"The paired qdisc counters disagree: {exc}") from exc
     return PairedQdiscObservation(before, after, delta)
+
+
+def _read_samples(
+    console: bytes, *, link: SimulatorLinkReadback, plan: NetemPlan | None, peer: SimulatorPeerEnrollment,
+    analysis: AnalysisPeerEnrollment | None, artifact_id: str,
+) -> dict[str, PairedQdiscSampleReadback]:
+    prefix = PAIRED_QDISC_RECORD_PREFIX if analysis is None else PAIRED_DNS_QDISC_RECORD_PREFIX
+    records: dict[str, PairedQdiscSampleReadback] = {}
+    offset = 0
+    while offset < len(console):
+        newline = console.find(b"\n", offset)
+        end = len(console) if newline < 0 else newline
+        line = console[offset:end].removesuffix(b"\r")
+        partial_marker = bool(line) and _MARKER_STEM.startswith(line) and (newline < 0 or line.startswith(b"CHAMELEON_"))
+        if _MARKER_STEM in line or partial_marker:
+            length = end + 1 - offset
+            if newline < 0 or not line.startswith(prefix) or length > MAX_PAIRED_QDISC_RECORD_BYTES:
+                raise PairedQdiscConsoleError("The paired qdisc console contains a malformed or truncated sample marker")
+            reference = RawReference(artifact_id, offset, length)
+            record = _decode_record(line[len(prefix):], link, plan, reference, analysis=analysis, peer=peer)
+            if record.phase in records:
+                raise PairedQdiscConsoleError("The paired qdisc console contains duplicate sample phases")
+            records[record.phase] = record
+        if newline < 0:
+            break
+        offset = newline + 1
+
+    return records
+
+
+def require_paired_qdisc_startup(
+    startup_prefix: bytes, *, boot: SimulatorBootEnrollment, peer: SimulatorPeerEnrollment, analysis: AnalysisPeerEnrollment,
+) -> PairedQdiscSampleReadback:
+    """Verify the DNS profile's first observation before admitting analysis traffic."""
+    _require_analysis_peer(analysis, peer)
+    try:
+        ready = find_paired_simulator_readiness(startup_prefix, boot=boot, peer=peer)
+    except SimulatorPairedConsoleError as exc:
+        raise PairedQdiscConsoleError("The DNS queue observation lacks original simulator readiness") from exc
+    if ready is None:
+        raise PairedQdiscConsoleError("The DNS queue observation lacks original simulator readiness")
+    records = _read_samples(
+        startup_prefix, link=ready.link, plan=compile_simulation(boot.world).netem, peer=peer,
+        analysis=analysis, artifact_id="paired-simulator-console",
+    )
+    if records.keys() != {"before"}:
+        raise PairedQdiscConsoleError("Simulator readiness requires one initial queue sample and no terminal sample")
+    before = records["before"]
+    if not ready.link.offset + ready.link.length <= before.offset < before.offset + before.length <= ready.service.offset:
+        raise PairedQdiscConsoleError("The DNS queue sample must follow link readback and precede service readiness")
+    return before

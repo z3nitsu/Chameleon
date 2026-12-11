@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from chameleon import network_smoke_init as init
-from chameleon.network_smoke_enrollment import NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
+from chameleon.network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
 from chameleon.smoke_capture import decode_network_smoke_capture, decode_smoke_capture
 from chameleon.smoke_wait import WaitOutcome, decode_smoke_wait
 from fixtures import blackout_smoke_supervisor as supervisor
@@ -137,7 +137,7 @@ class TestBlackoutSmokeSupervisor(unittest.TestCase):
         console = BytesIO()
         with (
             patch.object(supervisor, "_capture", return_value=supervisor._Capture()) as capture,
-            patch.object(supervisor.os, "lstat", side_effect=(FileNotFoundError, object(), FileNotFoundError)),
+            patch.object(supervisor.os, "lstat", side_effect=(FileNotFoundError, object(), FileNotFoundError, FileNotFoundError)),
             patch.object(supervisor, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=console))),
             patch.object(supervisor.subprocess, "Popen") as create,
         ):
@@ -149,37 +149,46 @@ class TestBlackoutSmokeSupervisor(unittest.TestCase):
         self.assertEqual(argv[-5:], [supervisor.PYTHON, "-I", "-S", "-B", "/fixture/network_smoke_files.py"])
 
     def test_measurement_supervisor_requires_the_paired_boot_for_the_fixed_trace(self):
-        script = "/fixture/paired_dns_measurement.py"
-        fixture = Path(supervisor.__file__).with_name("paired_dns_measurement.py")
-        self.assertEqual(sha256(fixture.read_bytes()).hexdigest(), NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256)
         sink = Path("/tmp/.chameleon-smoke-test/trace")
-        for marker, reviewed, launched in ((init._PAIRED, True, True), (init._ZERO_NIC, True, False), (init._PAIRED, False, False)):
-            console = BytesIO()
-            with (
-                self.subTest(marker=marker, reviewed=reviewed),
-                patch.object(supervisor, "_capture", return_value=supervisor._Capture(outcome="exited", returncode=0)) as capture,
-                patch.object(supervisor.os, "lstat", side_effect=(FileNotFoundError, FileNotFoundError, object())),
-                patch.object(supervisor, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=console))),
-                patch.object(init, "_reviewed_invocation", return_value=reviewed),
-                patch.object(init, "_open_directory", return_value=18), patch.object(init, "_require_procfs"),
-                patch.object(init, "_read_entry", return_value=marker + b"\n"),
-                patch.object(init, "os", SimpleNamespace(ST_RDONLY=1, fstatvfs=lambda fd: SimpleNamespace(f_flag=1))),
-            ):
-                self.assertEqual(supervisor.run_network_smoke(), 0)
-                if launched:
-                    capture.assert_called_once_with(script, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256)
-                else:
-                    capture.assert_not_called()
-                    frames = decode_network_smoke_capture(console.getvalue(), artifact_id="console").frames
-                    self.assertEqual(decode_smoke_wait(frames[-1].data).outcome, WaitOutcome.UNAVAILABLE)
-        with patch.object(supervisor.subprocess, "Popen") as create:
-            supervisor._launch(sink, script)
-        self.assertEqual(create.call_args.args[0], [
-            "/usr/bin/strace", "-f", "-ttt", "-y", "-s", "128", "-q", "--kill-on-exit", "-e",
-            "trace=execve,clone,clone3,fork,vfork,openat,write,unlink,unlinkat,exit,exit_group",
-            "-o", str(sink), "--", "/usr/bin/python3.14", "-I", "-S", "-B", script,
-        ])
-        self.assertEqual([create.call_args.kwargs[name] for name in ("user", "group", "extra_groups")], [65534, 65534, ()])
+        for basename, digest in (
+            ("paired_dns_measurement.py", NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256),
+            ("paired_dns_qdisc_measurement.py", NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256),
+        ):
+            script = f"/fixture/{basename}"
+            self.assertEqual(sha256(Path(supervisor.__file__).with_name(basename).read_bytes()).hexdigest(), digest)
+
+            def installed(path):
+                if path == script:
+                    return object()
+                raise FileNotFoundError
+
+            for marker, reviewed, launched in ((init._PAIRED, True, True), (init._ZERO_NIC, True, False), (init._PAIRED, False, False)):
+                console = BytesIO()
+                with (
+                    self.subTest(script=script, marker=marker, reviewed=reviewed),
+                    patch.object(supervisor, "_capture", return_value=supervisor._Capture(outcome="exited", returncode=0)) as capture,
+                    patch.object(supervisor.os, "lstat", side_effect=installed),
+                    patch.object(supervisor, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=console))),
+                    patch.object(init, "_reviewed_invocation", return_value=reviewed),
+                    patch.object(init, "_open_directory", return_value=18), patch.object(init, "_require_procfs"),
+                    patch.object(init, "_read_entry", return_value=marker + b"\n"),
+                    patch.object(init, "os", SimpleNamespace(ST_RDONLY=1, fstatvfs=lambda fd: SimpleNamespace(f_flag=1))),
+                ):
+                    self.assertEqual(supervisor.run_network_smoke(), 0)
+                    if launched:
+                        capture.assert_called_once_with(script, digest)
+                    else:
+                        capture.assert_not_called()
+                        frames = decode_network_smoke_capture(console.getvalue(), artifact_id="console").frames
+                        self.assertEqual(decode_smoke_wait(frames[-1].data).outcome, WaitOutcome.UNAVAILABLE)
+            with patch.object(supervisor.subprocess, "Popen") as create:
+                supervisor._launch(sink, script)
+            self.assertEqual(create.call_args.args[0], [
+                "/usr/bin/strace", "-f", "-ttt", "-y", "-s", "128", "-q", "--kill-on-exit", "-e",
+                "trace=execve,clone,clone3,fork,vfork,openat,write,unlink,unlinkat,exit,exit_group",
+                "-o", str(sink), "--", "/usr/bin/python3.14", "-I", "-S", "-B", script,
+            ])
+            self.assertEqual([create.call_args.kwargs[name] for name in ("user", "group", "extra_groups")], [65534, 65534, ()])
 
     def test_network_supervisor_refuses_both_installed_paths_before_launch(self):
         console = BytesIO()
@@ -204,6 +213,18 @@ class TestBlackoutSmokeSupervisor(unittest.TestCase):
         path, digest = check.call_args.args
         self.assertEqual(path.as_posix(), "/usr/lib/python3.14/chameleon/network_smoke_protocol.py")
         self.assertEqual(digest, supervisor._NETWORK_FIXTURE_SHA256)
+
+    def test_qdisc_guest_layout_rejects_an_altered_import_after_checking_the_wrapper(self):
+        with (
+            patch.object(supervisor, "_check_program"),
+            patch.object(supervisor, "_check_fixture_source", side_effect=(None, supervisor.SupervisionError("changed"))) as check,
+            self.assertRaisesRegex(supervisor.SupervisionError, "changed"),
+        ):
+            supervisor._check_guest_layout(supervisor._DNS_QDISC_FIXTURE, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256)
+        self.assertEqual([(entry.args[0].as_posix(), entry.args[1]) for entry in check.call_args_list], [
+            ("/fixture/paired_dns_qdisc_measurement.py", NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256),
+            ("/usr/lib/python3.14/chameleon/paired_dns_guest_workload.py", NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256),
+        ])
 
     def test_fixture_pin_and_absolute_unprivileged_launch(self):
         fixture = Path(supervisor.__file__).with_name("blackout_smoke.py")

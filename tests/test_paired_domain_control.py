@@ -261,6 +261,21 @@ class PairedDomainControlTests(unittest.TestCase):
         with self.assertRaisesRegex(ContainmentRejected, "generation or invocation changed"):
             self.driver.wait_for_shutdown(self.budget, paused)
 
+    def test_natural_stop_readback_requires_original_attribution_and_reason(self):
+        self.configure(LinkRole.SIMULATOR)
+        paused = self.prepare()
+        self.driver.resume(self.budget, paused, authorize=self.authorize)
+        before = tuple(self.writes)
+        self.assertFalse(self.driver.is_naturally_stopped(self.budget, paused))
+        self.reason = b"shut off (shutdown)"
+        self.assertTrue(self.driver.is_naturally_stopped(self.budget, paused))
+        with self.assertRaisesRegex(ContainmentRejected, "acknowledged attributed resume"):
+            self.reopen().is_naturally_stopped(self.budget, paused)
+        self.reason = b"shut off (destroyed)"
+        with self.assertRaisesRegex(ContainmentRejected, "natural shutdown"):
+            self.driver.is_naturally_stopped(self.budget, paused)
+        self.assertEqual(tuple(self.writes), before)
+
     def test_missing_restore_changed_provider_or_failed_gate_blocks_start(self):
         self.configure()
         with self.assertRaises(ContainmentRejected):

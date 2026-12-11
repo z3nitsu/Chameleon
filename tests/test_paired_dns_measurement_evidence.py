@@ -13,20 +13,30 @@ from unittest.mock import patch
 
 from chameleon.__main__ import main
 from chameleon.comparison import ComparisonError, compare_bundles
+from chameleon.console_capture import CaptureEnd, ConsoleCaptureResult
 from chameleon.controller import EvidenceStatus, Outcome
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.events import EventType, RawReference
-from chameleon.network_smoke_enrollment import NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
+from chameleon.network_frames import UdpFrame, _checksum, _encode_udp_frame
+from chameleon.network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
 from chameleon.network_smoke_store import NetworkSmokeStoreError
 from chameleon.paired_dns_measurement_evidence import PairedDnsMeasurementEvidenceError, verify_paired_dns_measurement
-from chameleon.paired_dns_measurement_protocol import ATTEMPT_COUNT, ATTEMPT_WINDOW_NS, PROFILE, attempt_identity, build_query, encode_line
+from chameleon.paired_dns_measurement_protocol import (
+    ATTEMPT_COUNT, ATTEMPT_WINDOW_NS, PROFILE, TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID, attempt_identity, build_query, encode_line,
+)
+from chameleon.paired_qdisc_console import encode_paired_qdisc_sample
 from chameleon.replay import ReplayError, prepare_bundle_replay
 from chameleon.replay_verification import verify_replay_bundles
+from chameleon.simulation import ANALYSIS_ADDRESS, DNS_PORT, SIMULATOR_ADDRESS
+from chameleon.simulator_dns_terminal import SimulatorDnsTerminalObservation
+from chameleon.simulator_qdisc_sample import SimulatorQdiscSample
 from fixtures import blackout_smoke_supervisor as supervisor
 from test_network_smoke_evidence import result
 from test_paired_dns_capture_evidence import NAMESPACE, SOCKET, capture, envelope
 import test_paired_network_smoke_store as paired_fixture
+from test_paired_qdisc_console import _NAMESPACE, _OBSERVATION, _listing
 from test_pcap import A_RECORD, dns, frame
+from test_simulator_dns_terminal import PARTIAL
 
 
 _BASELINE = "1" * 32
@@ -47,7 +57,7 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
         self.analysis_mac = bytes.fromhex(staged.provenance.analysis_peer.analysis_mac.replace(":", ""))
         self.simulator_mac = bytes.fromhex(staged.provenance.simulator_peer.simulator_mac.replace(":", ""))
 
-    def transcript(self, *, failed=False):
+    def transcript(self, *, failed=False, queue=False):
         rows = []
         packets = []
         count = 3 if failed else ATTEMPT_COUNT
@@ -68,9 +78,10 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
         exit_code = int(failed)
         terminal = {"end_ns": rows[-1][7] + 1, "attempts": count, "exit_code": exit_code, "error": "receive" if failed else None}
         stdout = b"".join(encode_line(row) for row in ({"profile": PROFILE, "origin_ns": 1_000}, *rows, terminal))
+        script = b"paired_dns_qdisc_measurement.py" if queue else b"paired_dns_measurement.py"
         trace = (
             b'72 1760001000.000000 execve("/usr/bin/python3.14", ["/usr/bin/python3.14", "-I", "-S", "-B", '
-            b'"/fixture/paired_dns_measurement.py"], NULL) = 0\n'
+            + b'"/fixture/' + script + b'"], NULL) = 0\n'
             + f"72 1760001001.500000 +++ exited with {exit_code} +++\n".encode("ascii")
         )
         recorded = supervisor._Capture(outcome="exited", returncode=exit_code)
@@ -100,12 +111,75 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
     def read(self, bundle):
         return verify_paired_dns_measurement(bundle, manifest_sha256=bundle.manifest.sha256)
 
-    def reseal(self, bundle, *, changed_artifact=None, change_exit_locator=False, extra_dns_source=False):
+    def seal_queue(self, *, change_ingress=False):
+        staged = self.staged
+        provenance = staged.provenance
+        digest = NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256
+        staged.spec = replace(staged.spec, fixture_sha256=digest)
+        staged.provenance = replace(
+            provenance, analysis_image=replace(provenance.analysis_image, fixture_sha256=digest),
+            simulator_image=replace(provenance.simulator_image, dns_qdisc_analysis_peer_sha256=provenance.analysis_peer.sha256),
+        )
+        boot, peer, analysis = provenance.simulator_boot, provenance.simulator_peer, provenance.analysis_peer
+        staged.reservation.update(spec=staged.spec, paired=staged.provenance)
+        tap = _encode_udp_frame(UdpFrame(
+            self.analysis_mac, self.simulator_mac, ANALYSIS_ADDRESS, SIMULATOR_ADDRESS,
+            TERMINAL_CLIENT_PORT, DNS_PORT, build_query(TERMINAL_TRANSACTION_ID),
+        ))
+        ingress = tap[:40] + PARTIAL[40:42] + tap[42:]
+        if change_ingress:
+            header = bytearray(ingress[14:34])
+            header[8] -= 1
+            header[10:12] = b"\0\0"
+            header[10:12] = _checksum(bytes(header)).to_bytes(2, "big")
+            ingress = ingress[:14] + bytes(header) + ingress[34:]
+        first = SimulatorQdiscSample(_NAMESPACE, 100, 110, _listing(_OBSERVATION.raw_qdisc))
+        last = SimulatorQdiscSample(_NAMESPACE, 300, 310, _listing(_OBSERVATION.raw_qdisc, bytes_count=400, packets=4, drops=3))
+        args = {"boot": boot, "peer": peer, "analysis": analysis, "observation": _OBSERVATION}
+        before = encode_paired_qdisc_sample("before", sample=first, **args)
+        after = encode_paired_qdisc_sample("after", sample=last, terminal=SimulatorDnsTerminalObservation(ingress, 200), **args)
+        staged.prefix = staged.prefix.replace(staged.service, before + staged.service)
+        staged.store.reserve(_BASELINE, **staged.reservation, dns_scope=_SCOPE, capture_qdisc=True)
+        admission = replace(
+            staged._host_admission(run_id=_BASELINE, host_boot_id=NAMESPACE.boot_id, retain_role_identities=True),
+            capture_scope=_SCOPE,
+        )
+        staged.store.stage_simulator_readiness(_BASELINE, staged.prefix, host_admission=admission)
+        captured, packets = self.transcript(queue=True)
+        staged.store.stage_capture(_BASELINE, captured)
+        staged.store.stage_dns_capture(_BASELINE, envelope(capture(*packets, tap), run_id=_BASELINE, kernel_packets=len(packets) + 1))
+        console = staged.prefix + b"\n" + after
+        staged.store.stage_qdisc_capture(_BASELINE, ConsoleCaptureResult(
+            console, CaptureEnd.EOF, len(console), admission.role_identities[1].output,
+        ))
+        return staged.store.publish(staged.terminal(run_id=_BASELINE))
+
+    def test_terminal_wire_links_the_sealed_queue_brackets(self):
+        bundle = self.seal_queue()
+        report = self.read(bundle)
+        window = report["queue_window"]
+        self.assertEqual(report["attempt_count"], 8)
+        self.assertEqual(window["delta"], {"bytes_count": 400, "packets": 4, "drops": 3})
+        self.assertNotEqual(window["terminal_query"]["tap_frame_sha256"], window["terminal_query"]["simulator_frame_sha256"])
+        record = bundle.inspect(RawReference.from_mapping(window["after"]["record"]))
+        self.assertTrue(record.startswith(b"CHAMELEON_PAIRED_QDISC_V2 "))
+
+    def test_terminal_wire_refuses_a_resealed_ip_header_change(self):
+        bundle = self.seal_queue(change_ingress=True)
+        with self.assertRaisesRegex(PairedDnsMeasurementEvidenceError, "differs between the analysis TAP and simulator console"):
+            self.read(bundle)
+
+    def test_terminal_wire_bundle_refuses_an_unreviewed_process_collector(self):
+        bundle = self.reseal(self.seal_queue(), extra_event=EventType.PROCESS_START)
+        with self.assertRaisesRegex(PairedDnsMeasurementEvidenceError, "reviewed DNS measurement collector roster"):
+            self.read(bundle)
+
+    def reseal(self, bundle, *, changed_artifact=None, change_exit_locator=False, extra_event=None):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         manifest = bundle.manifest
         metadata = manifest.run.to_dict()
         alternate = {"id": "alternate-network", "version": "1"}
-        if extra_dns_source:
+        if extra_event is not None:
             metadata["collectors"].append(alternate)
         writer = EvidenceWriter(root, metadata)
         for artifact in manifest.artifacts:
@@ -121,12 +195,12 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
             if change_exit_locator and event.event_type is EventType.FIXTURE_EXIT:
                 value["raw_ref"] = process_start.raw_ref.to_dict()
             writer.add_event(value)
-        if extra_dns_source:
-            query = next(event for event in events if event.event_type is EventType.DNS_QUERY)
-            raw = bundle.inspect(query.raw_ref)
-            writer.add_artifact("alternate-query", alternate["id"], BytesIO(raw))
-            writer.add_event({**query.to_dict(), "collector": alternate, "event_id": "alternate-dns-query",
-                              "source_sequence": 1, "raw_ref": RawReference("alternate-query", 0, len(raw)).to_dict()})
+        if extra_event is not None:
+            event = next(event for event in events if event.event_type is extra_event)
+            raw = bundle.inspect(event.raw_ref)
+            writer.add_artifact("alternate-source", alternate["id"], BytesIO(raw))
+            writer.add_event({**event.to_dict(), "collector": alternate, "event_id": "alternate-observation",
+                              "source_sequence": 1, "raw_ref": RawReference("alternate-source", 0, len(raw)).to_dict()})
         writer.seal(
             ended_at=manifest.ended_at, outcome=manifest.outcome.value, exit_code=manifest.exit_code,
             cleanup=manifest.cleanup.value, coverage=[scope.to_dict() for scope in manifest.coverage],
@@ -188,7 +262,7 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
                     self.read(bundle)
 
     def test_readback_replay_and_comparison_refuse_foreign_packet_observations(self):
-        forged = self.reseal(self.seal(), extra_dns_source=True)
+        forged = self.reseal(self.seal(), extra_event=EventType.DNS_QUERY)
         with self.assertRaisesRegex(NetworkSmokeStoreError, "reviewed packet collector"):
             self.read(forged)
         with self.assertRaises(ReplayError):

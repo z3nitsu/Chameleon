@@ -64,7 +64,7 @@ class SimulatorPairedConsoleTests(unittest.TestCase):
             patch.object(simulator_init, "configure_simulator_peer"),
             patch.object(simulator_init, "configure_simulator_netem", return_value=observed),
         ):
-            emitted = simulator_init._configure_paired_boot(20.0)
+            _, _, _, emitted = simulator_init._configure_paired_boot(20.0)
         self.assertEqual(emitted, link_frame())
         result = read(emitted + ready_frame())
         self.assertEqual(result.link.raw_qdisc, observed.raw_qdisc)

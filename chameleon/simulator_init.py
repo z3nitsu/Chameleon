@@ -13,6 +13,7 @@ from base64 import b64encode
 from collections.abc import Callable
 from contextlib import ExitStack
 from hashlib import sha256
+from threading import Event
 from time import monotonic
 from typing import NoReturn
 
@@ -21,15 +22,16 @@ from .evidence_manifest import canonical_json
 from .host_link_identity import _open_directory, _read_entry, _require_procfs
 from .netem_module import MAX_NETEM_MODULE_BYTES, validate_netem_module
 from .simulation import compile_simulation
-from .simulator_boot import decode_simulator_boot
+from .simulator_boot import DNS_QDISC_ANALYSIS_PEER_FILE, SimulatorBootEnrollment, decode_simulator_boot
 from .simulator_entry import _read_boot_record, _read_enrollment
 from .simulator_guest import (
     SIMULATOR_GID, SIMULATOR_UID, _console_writer, _STARTUP_ALLOWANCE_SECONDS, _write_console_frame,
 )
-from .simulator_netem import configure_simulator_netem
+from .simulator_netem import SimulatorNetemObservation, configure_simulator_netem
 from .simulator_peer import configure_simulator_peer
 from .simulator_peer_enrollment import (
-    MAX_SIMULATOR_LINK_RECORD_BYTES, MAX_SIMULATOR_PEER_BYTES, SIMULATOR_LINK_RECORD_PREFIX, decode_simulator_peer,
+    MAX_SIMULATOR_LINK_RECORD_BYTES, MAX_SIMULATOR_PEER_BYTES, SIMULATOR_LINK_RECORD_PREFIX, SimulatorPeerEnrollment,
+    decode_simulator_peer,
 )
 from .worlds import MAX_TIMEOUT_SECONDS
 
@@ -68,7 +70,7 @@ def _boot_profile() -> bytes:
     raise SimulatorInitError("Simulator init requires the reviewed boot marker and interface inventory")
 
 
-def _configure_paired_boot(deadline: float) -> bytes:
+def _configure_paired_boot(deadline: float) -> tuple[SimulatorBootEnrollment, SimulatorPeerEnrollment, SimulatorNetemObservation, bytes]:
     boot = decode_simulator_boot(_read_enrollment())
     peer = decode_simulator_peer(_read_boot_record(_PEER_ENROLLMENT, MAX_SIMULATOR_PEER_BYTES))
     if peer.boot_enrollment_sha256 != boot.sha256:
@@ -93,7 +95,7 @@ def _configure_paired_boot(deadline: float) -> bytes:
     frame = SIMULATOR_LINK_RECORD_PREFIX + canonical_json(record) + b"\n"
     if len(frame) > MAX_SIMULATOR_LINK_RECORD_BYTES:
         raise SimulatorInitError("The paired simulator link record exceeds its byte limit")
-    return frame
+    return boot, peer, netem, frame
 
 
 def _load_netem_module(deadline: float) -> None:
@@ -213,11 +215,14 @@ def main() -> int:
     except (OSError, ValueError, RuntimeError):
         _park()
 
+    cancellation = Event()
     stopped = False
 
     def request_stop(*_: object) -> None:
         nonlocal stopped
-        stopped = True
+        if not stopped:
+            stopped = True
+            cancellation.set()
 
     try:
         for signum in (signal.SIGINT, signal.SIGTERM):
@@ -228,15 +233,30 @@ def main() -> int:
             console = _open_console(owners)
             if profile == _PAIRED_BOOT_MARKER:
                 deadline = monotonic() + _PAIRED_SETUP_SECONDS
-                frame = _configure_paired_boot(deadline)
-                if stopped:
+                boot, peer, netem, frame = _configure_paired_boot(deadline)
+                if cancellation.is_set():
                     return 1
+                try:
+                    analysis_enrollment = _read_boot_record(DNS_QDISC_ANALYSIS_PEER_FILE, MAX_SIMULATOR_PEER_BYTES)
+                except FileNotFoundError:
+                    analysis_enrollment = None
+                if analysis_enrollment is not None:
+                    from .simulator_qdisc_window import run_simulator_qdisc_window
+
+                    def emit(raw: bytes, budget: Budget) -> None:
+                        _write_console_frame(console, _console_writer(console), raw, budget)
+
+                    run_simulator_qdisc_window(
+                        boot=boot, peer=peer, analysis_enrollment=analysis_enrollment, netem=netem, link_frame=frame,
+                        setup_deadline=deadline, cancellation=cancellation, start_worker=lambda: _start_worker(namespace, console), emit=emit,
+                    )
+                    return 0
                 _write_console_frame(
                     console, _console_writer(console), frame, Budget(sha256(frame).hexdigest()[:32], deadline),
                 )
             worker = _start_worker(namespace, console)
             try:
-                _wait_for_worker(worker, lambda: stopped)
+                _wait_for_worker(worker, cancellation.is_set)
             finally:
                 status = worker.poll()
                 if status is not None:

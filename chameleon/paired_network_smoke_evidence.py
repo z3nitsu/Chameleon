@@ -13,7 +13,8 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import MAX_EVENT_BYTES, EvidenceError, canonical_json
 from .events import Collector, RawReference
 from .network_smoke_enrollment import (
-    AnalysisPeerEnrollment, NetworkSmokeBuildReceipt, decode_analysis_peer, decode_network_smoke_image_receipt,
+    AnalysisPeerEnrollment, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NetworkSmokeBuildReceipt,
+    decode_analysis_peer, decode_network_smoke_image_receipt,
 )
 from .paired_host_admission import PairedHostAdmission
 from .probe_profile import NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE
@@ -115,6 +116,10 @@ class PairedNetworkSmokeProvenance:
             or self.analysis_peer.analysis_mac == self.simulator_peer.simulator_mac
         ):
             raise EvidenceError("Paired image or peer enrollment differs from the reviewed pair")
+        queue_peer = self.simulator_image.dns_qdisc_analysis_peer_sha256
+        queue_fixture = self.analysis_image.fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256
+        if (queue_peer is not None) != queue_fixture or (queue_fixture and queue_peer != self.analysis_peer.sha256):
+            raise EvidenceError("Paired queue evidence requires matching analysis and simulator image profiles")
         if self.simulator_image.runtime_files > 2**31 - 1 or self.simulator_image.runtime_bytes > 2**63 - 1:
             raise EvidenceError("Paired evidence requires a bounded simulator runtime image")
 

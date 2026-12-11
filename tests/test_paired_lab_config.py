@@ -16,6 +16,7 @@ from unittest.mock import patch
 from chameleon import paired_lab_config as config, paired_state, smoke_cli
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
+from chameleon.network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256
 from chameleon.simulator_boot import enroll_simulator_boot
 from chameleon.simulator_peer_enrollment import enroll_simulator_peer
 from chameleon.worlds import load_world
@@ -121,6 +122,29 @@ class PairedLabConfigTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ConfigurationError):
                 self._json("simulator-image.json", receipt | {key: invalid})
                 self._load()
+
+    def test_dns_qdisc_pair_requires_exact_analysis_peer_and_matching_fixture(self):
+        a, s = self.lab.analysis, self.lab.simulator
+        key = "dns_qdisc_analysis_peer_sha256"
+        digest = a.peer_enrollment.sha256
+        analysis = replace(a, image=replace(a.image, fixture_sha256=NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256))
+        simulator = replace(s, image=replace(s.image, dns_qdisc_analysis_peer_sha256=digest))
+        expected = replace(self.lab, analysis=analysis, simulator=simulator)
+        self._populate(expected)
+        self.assertEqual(self._load(), expected)
+        self.assertTrue(expected.capture_qdisc)
+
+        for value in (None, "A" * 64, "d" * 64):
+            with self.subTest(value=value), self.assertRaises(ConfigurationError):
+                self._json("simulator-image.json", s.image.to_dict() | {key: value})
+                self._load()
+        self._json("simulator-image.json", s.image.to_dict())
+        with self.assertRaisesRegex(ConfigurationError, "same analysis peer"):
+            self._load()
+        self._json("analysis-image.json", asdict(a.image))
+        self._json("simulator-image.json", simulator.image.to_dict())
+        with self.assertRaisesRegex(ConfigurationError, "same analysis peer"):
+            self._load()
 
     def test_version_two_binds_independent_evidence_storage_without_opening_it(self):
         volume = {

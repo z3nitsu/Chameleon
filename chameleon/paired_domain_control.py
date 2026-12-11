@@ -394,6 +394,22 @@ class PairedDomainControl(_DirectBootLibvirtControl[PairedAnalysisLab | PairedSi
             raise ContainmentRejected("Paired observation requires the same-run acknowledged attributed resume")
         return identity
 
+    def is_naturally_stopped(self, budget: Budget, paused: PairedDomainPause) -> bool:
+        """Recognize a settled natural shutdown of the original resumed role."""
+        identity = self._require_admitted(budget, paused)
+        reason, name, active = self._status(budget)
+        if active is not None:
+            self._require_running_status(paused, reason, name, active)
+            return False
+        if name != paused.qemu.domain_name or reason != b"shut off (shutdown)":
+            raise ContainmentRejected("The original paired process did not report a natural shutdown")
+        self._verify_provider(budget)
+        self._verify_stopped_probe(budget, identity)
+        if self._status(budget) != (reason, name, None):
+            raise ContainmentRejected("The paired process changed during its natural shutdown check")
+        self._require_admitted(budget, paused)
+        return True
+
     def wait_for_shutdown(
         self, budget: Budget, paused: PairedDomainPause, *, poll: Callable[[Budget], object] | None = None,
     ) -> bool:

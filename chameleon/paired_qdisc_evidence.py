@@ -45,6 +45,7 @@ def _verify_console(
         observed = verify_paired_qdisc_console(
             console, startup_prefix=startup.prefix, boot=provenance.simulator_boot, peer=provenance.simulator_peer,
             artifact_id=PAIRED_QDISC_CONSOLE,
+            analysis=provenance.analysis_peer if provenance.simulator_image.dns_qdisc_analysis_peer_sha256 is not None else None,
         )
     except PairedQdiscConsoleError as exc:
         raise PairedQdiscEvidenceError(f"Paired qdisc statistics could not be established: {exc}") from exc

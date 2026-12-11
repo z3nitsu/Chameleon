@@ -11,8 +11,9 @@ from typing import Literal
 
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from chameleon.network_smoke_enrollment import (
-    MAX_ANALYSIS_PEER_BYTES, NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_SHA256 as FIXTURE_SHA256,
-    NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, NetworkSmokeBuildReceipt, decode_analysis_peer,
+    MAX_ANALYSIS_PEER_BYTES, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FILES_FIXTURE_SHA256,
+    NETWORK_SMOKE_FIXTURE_SHA256 as FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, NetworkSmokeBuildReceipt,
+    decode_analysis_peer,
 )
 from chameleon.probe_profile import NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE, NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE
 
@@ -26,7 +27,15 @@ _PACKAGE = f"{_STDLIB}/chameleon"
 _FIXTURE = "fixture/network_smoke.py"
 _FILES_FIXTURE = "fixture/network_smoke_files.py"
 _MEASUREMENT_FIXTURE = "fixture/paired_dns_measurement.py"
-_FIXTURE_VERSIONS = ("v1", "v2", "dns-measurement")
+_DNS_QDISC_FIXTURE = "fixture/paired_dns_qdisc_measurement.py"
+_DNS_GUEST_WORKLOAD = f"{_PACKAGE}/paired_dns_guest_workload.py"
+_FIXTURE_SOURCES = {
+    "v1": (_FIXTURE, FIXTURE_SHA256),
+    "v2": (_FIXTURE, FIXTURE_SHA256),
+    "dns-measurement": (_MEASUREMENT_FIXTURE, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256),
+    "dns-qdisc": (_DNS_QDISC_FIXTURE, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256),
+}
+_FIXTURE_VERSIONS = tuple(_FIXTURE_SOURCES)
 _NETWORK_PROTOCOL = f"{_PACKAGE}/network_smoke_protocol.py"
 _SUPERVISOR = f"{_PACKAGE}/network_smoke_supervisor.py"
 _PEER_FILE = "etc/chameleon/analysis-peer.v1.json"
@@ -65,13 +74,14 @@ def _require_unreserved_paths(expected: dict[str, str]) -> None:
 
 def build_network_smoke(
     busybox: Path, busybox_sha256: str, runtime_root: Path, runtime_manifest: Path, runtime_manifest_sha256: str,
-    output: Path, *, peer_enrollment: Path | None = None, fixture_version: Literal["v1", "v2", "dns-measurement"] = "v1",
+    output: Path, *, peer_enrollment: Path | None = None,
+    fixture_version: Literal["v1", "v2", "dns-measurement", "dns-qdisc"] = "v1",
 ) -> NetworkSmokeBuildReceipt:
     """Assemble one reviewed fixture version in a new zero-NIC or paired image."""
     try:
         if type(fixture_version) is not str or fixture_version not in _FIXTURE_VERSIONS:
-            raise NetworkSmokeBuildError("Select one reviewed network fixture version, v1, v2, or dns-measurement")
-        measurement = fixture_version == "dns-measurement"
+            raise NetworkSmokeBuildError("Select one reviewed network fixture version, v1, v2, dns-measurement, or dns-qdisc")
+        measurement = fixture_version in ("dns-measurement", "dns-qdisc")
         if measurement and peer_enrollment is None:
             raise NetworkSmokeBuildError("The DNS measurement image requires a paired analysis peer enrollment")
         runtime._check_digest(busybox_sha256, "BusyBox")
@@ -106,9 +116,7 @@ def build_network_smoke(
             executables=executables, dynamic_programs=runtime._DYNAMIC_PROGRAMS | extra_programs,
         )
 
-        fixture_path, fixture_sha256 = (
-            (_MEASUREMENT_FIXTURE, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256) if measurement else (_FIXTURE, FIXTURE_SHA256)
-        )
+        fixture_path, fixture_sha256 = _FIXTURE_SOURCES[fixture_version]
         fixture = probe._read_source(_ROOT / "fixtures" / PurePosixPath(fixture_path).name, probe.MAX_INIT_BYTES, "Network fixture")
         if runtime._sha256(fixture) != fixture_sha256:
             raise NetworkSmokeBuildError("Network fixture SHA-256 differs from the reviewed baseline")
@@ -126,6 +134,13 @@ def build_network_smoke(
         if measurement:
             project_modules += _MEASUREMENT_MODULES
             read_only |= {fixture_path} | {f"{_PACKAGE}/{module}" for module in _MEASUREMENT_MODULES}
+        if fixture_version == "dns-qdisc":
+            workload = probe._read_source(_ROOT / "fixtures" / PurePosixPath(_MEASUREMENT_FIXTURE).name,
+                                          probe.MAX_INIT_BYTES, "Paired DNS guest workload")
+            if runtime._sha256(workload) != NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256:
+                raise NetworkSmokeBuildError("Paired DNS guest workload SHA-256 differs from the reviewed baseline")
+            files[_DNS_GUEST_WORKLOAD] = workload
+            read_only |= {_DNS_GUEST_WORKLOAD}
         init = probe._read_source(_ROOT / "fixtures" / "network_smoke_init.sh", probe.MAX_INIT_BYTES, "Network smoke init")
         if not init.startswith(b"#!/bin/busybox sh\n") or not init.endswith(b"\n") or b"\r" in init or b"\0" in init:
             raise NetworkSmokeBuildError("Network smoke init requires the reviewed BusyBox shebang and LF line endings")

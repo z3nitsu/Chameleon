@@ -87,7 +87,8 @@ class SimulatorPairedSetupTests(unittest.TestCase):
         ))
 
     def test_links_the_verified_qdisc_readback_to_both_enrollments(self):
-        frame = init._configure_paired_boot(12.5)
+        boot, peer, netem, frame = init._configure_paired_boot(12.5)
+        self.assertEqual((boot, peer, netem), (self.boot, self.peer, self.netem.return_value))
         marker, payload = frame.split(b" ", 1)
         self.assertEqual(marker, b"CHAMELEON_SIMULATOR_LINK_V1")
         record = json.loads(payload)

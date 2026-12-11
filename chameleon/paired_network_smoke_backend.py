@@ -9,16 +9,18 @@ from typing import Literal
 
 from .config import ConfigurationError
 from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
+from .console_capture import ActiveConsolePrefix, CaptureEnd, ConsoleCaptureResult
 from .controller import Budget, ContainmentReceipt, ContainmentRejected, EvidenceStatus, RunRecord, RunSpec, _require_lab_id
 from .evidence_manifest import canonical_json
 from .evidence_storage import EvidenceStoragePolicy
 from .fixture_receipts import FixtureId
+from .host_link_identity import pin_network_namespace
 from .libvirt_control import CommandRunner, _run_virsh
 from .link_upper_state import SysfsNetworkView
 from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .network_smoke_enrollment import (
-    NETWORK_SMOKE_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS,
-    _require_paired_measurement_capture,
+    NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_SHA256, PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS,
+    PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS, _require_paired_measurement_capture,
 )
 from .network_smoke_paired_observation import PausedPairedNetworkSmokeFacts
 from .network_smoke_store import NetworkSmokeEvidenceStore
@@ -32,6 +34,9 @@ from .paired_domain_control import (
     PairedAnalysisLab, PairedDomainControl, PairedResumeAuthorization, PairedResumeRequest, PairedSimulatorLab,
 )
 from .paired_network_smoke_evidence import PairedNetworkSmokeProvenance, PairedNetworkSmokeRole
+from .paired_qdisc_console import (
+    PairedQdiscConsoleError, PairedQdiscObservation, require_paired_qdisc_startup, verify_paired_qdisc_console,
+)
 from .paired_resource_evidence import PairedResourceCapture, QemuResourceSample
 from .paired_run_journal import PairedBeforeStart, PairedRunJournal, PairedSimulatorReady, _facts_sha256
 from .paired_startup import PairedStartupObservation, observe_paired_startup
@@ -39,7 +44,7 @@ from .paired_state import PairedStateEnrollment
 from .qemu_resource_capture import MAX_QEMU_RESOURCE_SAMPLES, QemuResourceCaptureError, encode_qemu_resource_capture
 from .qemu_resources import QemuResourceError, inspect_qemu_resources
 from .simulator_link import LinkRole
-from .simulator_paired_observation import PausedPairedSimulatorFacts
+from .simulator_paired_observation import PairedSimulatorObserver, PairedSimulatorStartupPoll, PausedPairedSimulatorFacts
 from .smoke_definition import inspect_smoke_console_directory
 from .smoke_evidence import SmokeResourceWriteError
 from .smoke_journal import Mutation
@@ -48,6 +53,8 @@ from .worlds import WorldPlan, validate_connected_world_plan
 
 
 _HTTP_RELAY_GRACE_SECONDS = 0.5
+_QDISC_FINAL_WAIT_SECONDS = 12.0
+_QDISC_POLL_SECONDS = 0.05
 
 
 def paired_network_smoke_run_spec(world: WorldPlan, *, fixture_sha256: str = NETWORK_SMOKE_FIXTURE_SHA256) -> RunSpec:
@@ -59,7 +66,7 @@ def paired_network_smoke_run_spec(world: WorldPlan, *, fixture_sha256: str = NET
     if type(fixture_sha256) is not str or fixture_sha256 not in PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS:
         raise ContainmentRejected("Paired network smoke requires an exact reviewed fixture digest")
     if (
-        fixture_sha256 == NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
+        fixture_sha256 in PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS
         and world.settings()["network"]["dns"]["mode"] != "simulated"
     ):
         raise ConfigurationError("The paired DNS measurement fixture requires an enabled DNS simulator.")
@@ -88,6 +95,9 @@ class PairedNetworkSmokeLab:
             or a.log != s.log or a.boot != s.peer_boot or s.boot != a.peer_boot or a.deployment_sha256 != s.deployment_sha256
         ):
             raise ContainmentRejected("The paired roles differ in provider, host link or boot enrollment")
+        expected_qdisc_peer = a.peer_enrollment.sha256 if self.capture_qdisc else None
+        if s.image.dns_qdisc_analysis_peer_sha256 != expected_qdisc_peer:
+            raise ConfigurationError("The paired DNS qdisc fixture and simulator image require exactly the same analysis peer")
         _ = self.run_spec
 
     def require_console_directories(self, controller_uid: int) -> None:
@@ -104,6 +114,10 @@ class PairedNetworkSmokeLab:
     @property
     def world(self) -> WorldPlan:
         return self.simulator.simulator_boot.world
+
+    @property
+    def capture_qdisc(self) -> bool:
+        return self.analysis.image.fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256
 
     @property
     def run_spec(self) -> RunSpec:
@@ -191,6 +205,9 @@ class PairedNetworkSmokeBackend:
         self._http_result: PairedHttpEvidence | None = None
         self._http_export_rejected = False
         self._capture_resources = capture_resources
+        self._qdisc_simulator: PausedPairedSimulatorFacts | None = None
+        self._qdisc_capture_prefix: ActiveConsolePrefix | None = None
+        self._qdisc_result: ConsoleCaptureResult | None = None
 
     def validate(self, spec: RunSpec, budget: Budget) -> None:
         budget.check()
@@ -225,6 +242,8 @@ class PairedNetworkSmokeBackend:
         self._dns_result = None
         self._http_simulator = self._http_result = None
         self._http_export_rejected = False
+        self._qdisc_simulator = self._qdisc_capture_prefix = None
+        self._qdisc_result = None
         self._provider(budget)
         self._analysis.restore(budget)
         self._simulator.restore(budget)
@@ -248,6 +267,7 @@ class PairedNetworkSmokeBackend:
             include_tcp=self._capture_tcp,
             capture_http=self._capture_http,
             capture_resources=self._capture_resources,
+            capture_qdisc=self.lab.capture_qdisc,
         )
 
     def _receipt(self, facts: PairedStartupObservation) -> ContainmentReceipt:
@@ -338,14 +358,19 @@ class PairedNetworkSmokeBackend:
         started = observe_paired_startup(
             self.lab.analysis.log, paired, self.lab.view, budget, operator_authorized=True, runner=self._runner,
         )
+        if self.lab.capture_qdisc:
+            self._require_qdisc_source(started.simulator.prefix.data)
         recorded = self._journal.record_simulator_readiness(
             budget.run_id, analysis_paused=paired.analysis, simulator_startup=started.simulator,
         )
         self._evidence.stage_simulator_readiness(
             budget.run_id, recorded.prefix, host_admission=PairedHostAdmission.from_journal(
-                prepared.before_start, recorded, capture_scope=self._dns_scope, retain_role_identities=self._capture_resources,
+                prepared.before_start, recorded, capture_scope=self._dns_scope,
+                retain_role_identities=self._capture_resources or self.lab.capture_qdisc,
             ),
         )
+        if self.lab.capture_qdisc:
+            self._qdisc_simulator = started.paused.simulator
         if self._capture_http:
             self._require_http_source(recorded.prefix)
             self._http_simulator = started.paused.simulator
@@ -358,14 +383,25 @@ class PairedNetworkSmokeBackend:
         except PairedHttpEvidenceError as exc:
             raise ContainmentRejected("The simulator HTTP access relay lacks an empty enrolled source") from exc
 
+    def _require_qdisc_source(self, prefix: bytes) -> None:
+        simulator = self.lab.simulator
+        try:
+            require_paired_qdisc_startup(
+                prefix, boot=simulator.simulator_boot, peer=simulator.peer_enrollment, analysis=self.lab.analysis.peer_enrollment,
+            )
+        except PairedQdiscConsoleError as exc:
+            raise ContainmentRejected("The simulator lacks its enrolled initial DNS qdisc observation") from exc
+
     def observe(self, spec: RunSpec, receipt: ContainmentReceipt, budget: Budget) -> int:
         self.validate(spec, budget)
         first, self._startup = self._startup, None
         if first is None or first.paused.run_id != budget.run_id or receipt != self._receipt(first):
             raise ContainmentRejected("Analysis resume requires the same run's durable simulator readiness")
         a, s = self.lab.analysis, self.lab.simulator
+        simulator_prefix = first.simulator
 
         def authorize_analysis(request: PairedResumeRequest, current: Budget) -> PairedResumeAuthorization:
+            nonlocal simulator_prefix
             recorded = self._journal.simulator_readiness(budget.run_id, boot=s.simulator_boot, peer=s.peer_enrollment)
             if recorded is None or recorded.prefix != first.simulator.prefix.data:
                 raise ContainmentRejected("The first retained simulator readiness does not match the admitted pair")
@@ -385,6 +421,9 @@ class PairedNetworkSmokeBackend:
                 self._dns.verify_socket(current)
             if self._capture_http:
                 self._require_http_source(latest.simulator.prefix.data)
+            if self.lab.capture_qdisc:
+                self._require_qdisc_source(latest.simulator.prefix.data)
+                simulator_prefix = latest.simulator
             return PairedResumeAuthorization(request)
 
         analysis = first.paused.analysis
@@ -398,7 +437,60 @@ class PairedNetworkSmokeBackend:
         observed = self._evidence.stage_capture(budget.run_id, capture, interrupted=not graceful)
         if not graceful or observed.exit_code is None:
             raise RuntimeError("Paired network smoke exit could not be confirmed after shutdown")
+        if self.lab.capture_qdisc and observed.exit_code == 0:
+            self._qdisc_capture_prefix = self._wait_for_qdisc(first, simulator_prefix, budget)
         return observed.exit_code
+
+    def _wait_for_qdisc(
+        self, first: PairedStartupObservation, previous: PairedSimulatorStartupPoll, budget: Budget,
+    ) -> ActiveConsolePrefix | None:
+        paused = self._qdisc_simulator
+        if paused is None or paused != first.paused.simulator or not self._simulator.has_admitted_resume(budget.run_id, paused):
+            raise ContainmentRejected("Terminal qdisc observation requires the same admitted simulator generation")
+        provider = first.paused.logs.provider
+        enrolled = paused.enrollment
+        window = Budget(budget.run_id, min(budget.deadline, monotonic() + _QDISC_FINAL_WAIT_SECONDS), budget.cancellation)
+
+        def require_provider(current: Budget) -> NetworkSmokeDirectProvider:
+            if self._provider(current) != provider:
+                raise ContainmentRejected("The simulator provider changed before terminal qdisc observation")
+            return provider
+
+        try:
+            with pin_network_namespace(expected=enrolled.topology.namespace) as pinned:
+                read = _read_only_provider(provider.endpoint.uri, self._runner)
+                observer = PairedSimulatorObserver(read, pinned=pinned, inspect_log=require_provider, operator_authorized=True)
+                while True:
+                    window.check()
+                    if self._simulator.is_naturally_stopped(window, paused):
+                        require_provider(window)
+                        pinned.recheck()
+                        window.check()
+                        return previous.prefix
+                    previous = observer.poll_startup(enrolled, paused, window, previous=previous)
+                    try:
+                        observed = self._verify_qdisc_console(previous.prefix.data, startup_prefix=first.simulator.prefix.data)
+                    except PairedQdiscConsoleError:
+                        sleep(min(_QDISC_POLL_SECONDS, max(0.0, window.deadline - monotonic())))
+                    else:
+                        if observed.after.offset < first.simulator.prefix.observed_size_bytes:
+                            return None
+                        pinned.recheck()
+                        window.check()
+                        return previous.prefix
+        except TimeoutError:
+            if monotonic() < window.deadline:
+                raise
+            # The optional observation may expire while the execution budget remains live.
+            budget.check()
+            return None
+
+    def _verify_qdisc_console(self, console: bytes, *, startup_prefix: bytes) -> PairedQdiscObservation:
+        simulator = self.lab.simulator
+        return verify_paired_qdisc_console(
+            console, startup_prefix=startup_prefix, boot=simulator.simulator_boot,
+            peer=simulator.peer_enrollment, analysis=self.lab.analysis.peer_enrollment,
+        )
 
     def _wait_for_analysis(self, budget: Budget, paused: PairedPausedObservation) -> bool:
         dns = self._dns
@@ -523,7 +615,7 @@ class PairedNetworkSmokeBackend:
             # Recovery may use different collector options. Keep the original
             # admission format and scope when rechecking an already staged receipt.
             scope = None if staged is None else staged.capture_scope
-            retain_roles = self._capture_resources if staged is None else staged.role_identities is not None
+            retain_roles = (self._capture_resources or self.lab.capture_qdisc) if staged is None else staged.role_identities is not None
             self._evidence.stage_simulator_readiness(
                 budget.run_id, ready.prefix,
                 host_admission=PairedHostAdmission.from_journal(
@@ -558,6 +650,32 @@ class PairedNetworkSmokeBackend:
             self._evidence.stage_http_export_rejection(budget.run_id)
             self._http_export_rejected = False
 
+    def _finish_qdisc(self, budget: Budget, ready: PairedSimulatorReady | None) -> None:
+        prefix, self._qdisc_capture_prefix = self._qdisc_capture_prefix, None
+        if prefix is None:
+            return
+        if ready is None or self._qdisc_simulator is None:
+            raise ContainmentRejected("Terminal qdisc capture requires the original admitted simulator readiness")
+        captured = self._simulator.capture_admitted(budget, self._qdisc_simulator)
+        if (
+            captured.end is not CaptureEnd.EOF or captured.identity != prefix.identity
+            or captured.size_bytes != len(captured.data) or captured.size_bytes < prefix.observed_size_bytes
+            or not captured.data.startswith(prefix.data)
+        ):
+            return
+        try:
+            observed = self._verify_qdisc_console(captured.data, startup_prefix=ready.prefix)
+        except PairedQdiscConsoleError:
+            return
+        if observed.after.offset >= ready.observed_size_bytes:
+            self._qdisc_result = captured
+
+    def _stage_qdisc(self, budget: Budget) -> None:
+        if self._qdisc_result is not None:
+            budget.check()
+            self._evidence.stage_qdisc_capture(budget.run_id, self._qdisc_result)
+            self._qdisc_result = None
+
     def finalize(self, spec: RunSpec, budget: Budget, *, interrupted: bool) -> EvidenceStatus:
         self.validate(spec, budget)
         analysis = self._resumed
@@ -580,6 +698,8 @@ class PairedNetworkSmokeBackend:
                     self._evidence.stage_capture(budget.run_id, capture, interrupted=True)
                 self._stage_dns(budget)
                 self._stage_http(budget)
+            self._finish_qdisc(budget, ready)
+            self._stage_qdisc(budget)
         return self._evidence.observation(budget.run_id, interrupted=interrupted).evidence_status
 
     def reset(self, spec: RunSpec, budget: Budget) -> None:
@@ -591,6 +711,7 @@ class PairedNetworkSmokeBackend:
         self._simulator.reset(budget)
         self._resumed = None
         self._http_simulator = None
+        self._qdisc_simulator = self._qdisc_capture_prefix = None
 
     def publish_terminal(self, record: RunRecord, budget: Budget) -> Literal[EvidenceStatus.PARTIAL] | None:
         """Keep publication pending until durable readiness reaches the evidence store."""
@@ -599,6 +720,7 @@ class PairedNetworkSmokeBackend:
         ready = self._stage_readiness(budget)
         self._stage_dns(budget)
         self._stage_http(budget)
+        self._stage_qdisc(budget)
         generations = None
         if ready is not None:
             analysis, simulator = ready.analysis.process, ready.simulator.process

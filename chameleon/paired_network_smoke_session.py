@@ -26,6 +26,7 @@ from .paired_network_smoke_evidence import (
     PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR, read_paired_network_smoke_provenance,
     verify_paired_network_smoke_readiness,
 )
+from .paired_qdisc_evidence import PAIRED_QDISC_COLLECTOR
 from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from .paired_run_journal import PairedRunJournal
 from .paired_state import (
@@ -281,6 +282,8 @@ class PairedNetworkSmokeSession:
             sources.append(HTTP_LOG_COLLECTOR)
         if self._capture_resources:
             sources.extend(PAIRED_RESOURCE_COLLECTORS)
+        if self._lab.capture_qdisc:
+            sources.append(PAIRED_QDISC_COLLECTOR)
         collectors = tuple(sorted((source.id, source.version) for source in sources))
         if plan.lab != expected_lab or plan.run_spec() != spec or (
             plan.collectors != collectors or plan.required_coverage != profile.required_coverage

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Match guest DNS measurements to exact records in a paired TAP capture."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import Literal
 
 from .events import RawReference
@@ -9,7 +10,7 @@ from .evidence_manifest import artifact_id as validate_artifact_id
 from .network_smoke_enrollment import AnalysisPeerEnrollment
 from .packet_capture_pcap import ManagedPcapRecord, iter_managed_pcap
 from .paired_dns_capture_evidence import PairedDnsCaptureEvidence
-from .paired_dns_measurement_protocol import MAX_REPLY_BYTES, build_query
+from .paired_dns_measurement_protocol import MAX_REPLY_BYTES, TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID, build_query
 from .paired_dns_measurement_receipts import PairedDnsMeasurementAttempt, decode_paired_dns_measurement_receipts
 from .pcap import _PacketIssue, _udp
 from .simulator_dns import SimulatorDnsError, verify_dns_readiness_reply
@@ -35,6 +36,17 @@ class PairedDnsMeasurementMatch:
         return attempt.observed_ns - attempt.send_finished_ns, attempt.observed_ns - attempt.send_started_ns
 
 
+@dataclass(frozen=True, slots=True)
+class PairedDnsMeasurementWindow:
+    """Verified attempts and the separate terminal query in one closed TAP capture."""
+
+    attempts: tuple[PairedDnsMeasurementMatch, ...]
+    terminal_query: RawReference
+    terminal_response: RawReference | None
+    terminal_query_frame_sha256: str
+    terminal_frame: bytes = field(repr=False)
+
+
 def match_paired_dns_measurement(
     stdout: bytes, capture: PairedDnsCaptureEvidence, *, analysis: AnalysisPeerEnrollment,
     simulator: SimulatorPeerEnrollment, expected_response: Literal["address", "nxdomain"],
@@ -46,6 +58,37 @@ def match_paired_dns_measurement(
     Capture accounting describes the socket sample. The caller verifies shared
     run provenance and capture admission before using these measurements.
     """
+    matches, _, _ = _match_paired_dns_measurement(
+        stdout, capture, analysis=analysis, simulator=simulator, expected_response=expected_response,
+        capture_artifact_id=capture_artifact_id, stdout_artifact_id=stdout_artifact_id, include_terminal=False,
+    )
+    return matches
+
+
+def match_paired_dns_measurement_window(
+    stdout: bytes, capture: PairedDnsCaptureEvidence, *, analysis: AnalysisPeerEnrollment,
+    simulator: SimulatorPeerEnrollment, expected_response: Literal["address", "nxdomain"],
+    capture_artifact_id: str, stdout_artifact_id: str,
+) -> PairedDnsMeasurementWindow:
+    """Match the eight attempts and the reviewed terminal query without counting it as an attempt."""
+    matches, query, response = _match_paired_dns_measurement(
+        stdout, capture, analysis=analysis, simulator=simulator, expected_response=expected_response,
+        capture_artifact_id=capture_artifact_id, stdout_artifact_id=stdout_artifact_id, include_terminal=True,
+    )
+    if query is None:
+        raise PairedDnsMeasurementError("The paired capture does not contain its scheduled terminal DNS query")
+    return PairedDnsMeasurementWindow(
+        matches, RawReference(capture_artifact_id, query.offset, query.length),
+        None if response is None else RawReference(capture_artifact_id, response.offset, response.length),
+        sha256(query.frame).hexdigest(), query.frame,
+    )
+
+
+def _match_paired_dns_measurement(
+    stdout: bytes, capture: PairedDnsCaptureEvidence, *, analysis: AnalysisPeerEnrollment,
+    simulator: SimulatorPeerEnrollment, expected_response: Literal["address", "nxdomain"],
+    capture_artifact_id: str, stdout_artifact_id: str, include_terminal: bool,
+) -> tuple[tuple[PairedDnsMeasurementMatch, ...], ManagedPcapRecord | None, ManagedPcapRecord | None]:
     validate_artifact_id(capture_artifact_id)
     if capture_artifact_id == stdout_artifact_id:
         raise PairedDnsMeasurementError("Guest stdout and TAP capture require distinct artifact identities")
@@ -61,6 +104,9 @@ def match_paired_dns_measurement(
     capture.require_peer_frames(analysis, simulator)
 
     attempts = {attempt.client_port: attempt for attempt in receipts.attempts}
+    schedule = {port: (attempt.index, attempt.transaction_id) for port, attempt in attempts.items()}
+    if include_terminal:
+        schedule[TERMINAL_CLIENT_PORT] = (len(attempts), TERMINAL_TRANSACTION_ID)
     queries: dict[int, ManagedPcapRecord] = {}
     responses: dict[int, tuple[ManagedPcapRecord, bytes]] = {}
     for record in iter_managed_pcap(capture.pcap):
@@ -69,24 +115,29 @@ def match_paired_dns_measurement(
         except _PacketIssue as exc:
             raise PairedDnsMeasurementError("A retained record is outside the paired UDP measurement") from exc
         port = datagram.client_port
-        attempt = attempts.get(port)
-        if attempt is None:
+        planned = schedule.get(port)
+        if planned is None:
             raise PairedDnsMeasurementError("A retained UDP record does not belong to a scheduled DNS attempt")
+        index, transaction = planned
         if datagram.response:
             if port not in queries or port in responses or len(datagram.data) > MAX_REPLY_BYTES:
                 raise PairedDnsMeasurementError("A retained DNS response is unpaired, repeated or oversized")
             try:
-                verify_dns_readiness_reply(datagram.data, transaction=attempt.transaction_id, expected=expected_response)
+                verify_dns_readiness_reply(datagram.data, transaction=transaction, expected=expected_response)
             except SimulatorDnsError as exc:
                 raise PairedDnsMeasurementError("A retained DNS response differs from the scheduled transaction or enrolled reply") from exc
             responses[port] = record, datagram.data
         else:
-            if attempt.index != len(queries) or datagram.data != build_query(attempt.transaction_id):
+            if index != len(queries) or datagram.data != build_query(transaction):
+                if port == TERMINAL_CLIENT_PORT:
+                    raise PairedDnsMeasurementError("The terminal DNS query is early, repeated or differs from its scheduled payload")
                 raise PairedDnsMeasurementError("A retained DNS query differs from the unique ordered schedule")
             queries[port] = record
 
-    if queries.keys() != attempts.keys():
+    if not attempts.keys() <= queries.keys():
         raise PairedDnsMeasurementError("The paired capture does not contain every scheduled DNS query")
+    terminal_query = queries.get(TERMINAL_CLIENT_PORT)
+    terminal_response = responses.get(TERMINAL_CLIENT_PORT)
     matches = []
     for port, attempt in attempts.items():
         query = queries[port]
@@ -98,4 +149,4 @@ def match_paired_dns_measurement(
             attempt, RawReference(capture_artifact_id, query.offset, query.length),
             None if reply_record is None else RawReference(capture_artifact_id, reply_record.offset, reply_record.length),
         ))
-    return tuple(matches)
+    return tuple(matches), terminal_query, None if terminal_response is None else terminal_response[0]

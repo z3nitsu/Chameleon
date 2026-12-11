@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read and corroborate one sealed, managed paired DNS measurement run."""
 
+from __future__ import annotations
+
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from hashlib import sha256
 from typing import Literal, cast
 
 from .controller import CleanupStatus, EvidenceStatus, Outcome
@@ -10,19 +13,32 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceError, RunMetadata, _SHA256
 from .events import Event, RawReference
 from .fixture_receipts import FixtureId
-from .network_smoke_enrollment import NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
+from .http_log import HTTP_LOG_COLLECTOR
+from .network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS
 from .network_smoke_evidence import (
     _CAPTURE_INCOMPLETE_LIMITATION, _CONSOLE_ID, _EXIT_UNVERIFIED_LIMITATION, _INTERRUPTED_LIMITATION, _STDOUT_ID,
     _assess_network_smoke_console, network_smoke_collection_profile,
 )
-from .network_smoke_store import DNS_PCAP_ARTIFACT, _read_verified_paired_packets, _retained_bytes
-from .network_smoke_trace import COLLECTOR_ID, MEASUREMENT_COLLECTOR_VERSION
+from .network_smoke_store import (
+    DNS_PCAP_ARTIFACT, _read_verified_paired_packets, _retained_bytes, read_paired_qdisc_evidence, read_paired_resource_events,
+    verify_paired_http_events,
+)
+from .network_smoke_trace import COLLECTOR_ID, DNS_QDISC_COLLECTOR_VERSION, MEASUREMENT_COLLECTOR_VERSION
 from .paired_dns_capture_evidence import PairedDnsCaptureEvidence
-from .paired_dns_measurement import PairedDnsMeasurementError, PairedDnsMeasurementMatch, match_paired_dns_measurement
+from .paired_dns_measurement import (
+    PairedDnsMeasurementError, PairedDnsMeasurementMatch, PairedDnsMeasurementWindow,
+    match_paired_dns_measurement, match_paired_dns_measurement_window,
+)
 from .paired_network_smoke_evidence import (
-    PAIRED_STARTUP_ARTIFACT, PairedNetworkSmokeProvenance, read_paired_network_smoke_provenance,
+    PAIRED_ENROLLMENT_ARTIFACT, PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_COLLECTOR,
+    PairedNetworkSmokeProvenance, read_paired_network_smoke_provenance,
     verify_paired_network_smoke_readiness,
 )
+from .paired_qdisc_console import PairedQdiscObservation
+from .paired_qdisc_evidence import PAIRED_QDISC_COLLECTOR
+from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
+from .pcap import PCAP_COLLECTOR
+from .simulator_dns_terminal import SimulatorDnsTerminalError, terminal_dns_frame_identity
 from .simulator_paired_console import PairedSimulatorConsoleReadiness
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES
 
@@ -38,25 +54,35 @@ class _MeasuredRun:
     readiness: PairedSimulatorConsoleReadiness
     capture: PairedDnsCaptureEvidence
     expected_response: Literal["address", "nxdomain"]
+    window: _MeasuredQueueWindow | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _MeasuredQueueWindow:
+    packets: PairedDnsMeasurementWindow
+    counters: PairedQdiscObservation
+    ingress_frame_identity: str
 
 
 def claims_paired_dns_measurement(run: RunMetadata) -> bool:
     """Reserve both the reviewed fixture digest and trace version for verification."""
     return (
-        run.to_dict()["fixture"]["sha256"] == NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
-        or dict(run.collectors).get(COLLECTOR_ID) == MEASUREMENT_COLLECTOR_VERSION
+        run.to_dict()["fixture"]["sha256"] in PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS
+        or dict(run.collectors).get(COLLECTOR_ID) in (MEASUREMENT_COLLECTOR_VERSION, DNS_QDISC_COLLECTOR_VERSION)
     )
 
 
 def _verify_analysis(bundle: EvidenceBundle, events: tuple[Event, ...]) -> bytes:
     manifest = bundle.manifest
     run = manifest.run
-    digest = NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
+    fixture = run.to_dict()["fixture"]
+    digest = fixture["sha256"]
+    if fixture["id"] != FixtureId.NETWORK or digest not in PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS:
+        raise PairedDnsMeasurementEvidenceError("The retained bundle lacks the reviewed DNS measurement fixture")
     profile = network_smoke_collection_profile(digest)
     expected_collectors = {(source.id, source.version) for source in profile.collectors}
     if (
-        run.to_dict()["fixture"] != {"id": FixtureId.NETWORK, "sha256": digest}
-        or run.required_coverage != profile.required_coverage
+        run.required_coverage != profile.required_coverage
         or not expected_collectors.issubset(run.collectors)
     ):
         raise PairedDnsMeasurementEvidenceError("The retained bundle lacks the reviewed DNS measurement analysis profile")
@@ -97,6 +123,39 @@ def _verify_analysis(bundle: EvidenceBundle, events: tuple[Event, ...]) -> bytes
     return expected[_STDOUT_ID][1]
 
 
+def _verify_auxiliary_collectors(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
+    manifest = bundle.manifest
+    run = manifest.run
+    digest = run.to_dict()["fixture"]["sha256"]
+    profile = network_smoke_collection_profile(digest)
+    required = {
+        (source.id, source.version) for source in (
+            *profile.collectors, PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR, PCAP_COLLECTOR,
+        )
+    }
+    resources = {(source.id, source.version) for source in PAIRED_RESOURCE_COLLECTORS}
+    qdisc = (PAIRED_QDISC_COLLECTOR.id, PAIRED_QDISC_COLLECTOR.version)
+    http = (HTTP_LOG_COLLECTOR.id, HTTP_LOG_COLLECTOR.version)
+    optional = resources | {qdisc, http}
+    enrolled = set(run.collectors)
+    if not required <= enrolled <= (required | optional) or (enrolled & resources) not in (set(), resources):
+        raise PairedDnsMeasurementEvidenceError("The bundle requires the reviewed DNS measurement collector roster")
+    raw_sources = {PAIRED_ENROLLMENT_COLLECTOR.id, PAIRED_STARTUP_COLLECTOR.id, PAIRED_QDISC_COLLECTOR.id}
+    if (
+        any(event.collector.id in raw_sources for event in events)
+        or any(scope.collector_id in raw_sources for scope in manifest.coverage)
+        or {item.artifact_id for item in manifest.artifacts if item.collector_id == PAIRED_ENROLLMENT_COLLECTOR.id}
+        != {PAIRED_ENROLLMENT_ARTIFACT}
+    ):
+        raise PairedDnsMeasurementEvidenceError("The raw-only paired collectors have unexpected observations or artifacts")
+    if http in enrolled:
+        verify_paired_http_events(bundle, verified_events=events)
+    if resources <= enrolled:
+        read_paired_resource_events(bundle, verified_events=events)
+    if qdisc in enrolled and digest != NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256:
+        read_paired_qdisc_evidence(bundle)
+
+
 def verify_paired_dns_measurement_evidence(bundle: EvidenceBundle, events: tuple[Event, ...]) -> _MeasuredRun:
     """Recheck original sources after the caller verifies the bundle and event log."""
     stdout = _verify_analysis(bundle, events)
@@ -107,7 +166,37 @@ def verify_paired_dns_measurement_evidence(bundle: EvidenceBundle, events: tuple
         raise PairedDnsMeasurementEvidenceError("The sealed paired world has no reviewed DNS measurement response")
     readiness = verify_paired_network_smoke_readiness(bundle, provenance)
     capture = _read_verified_paired_packets(bundle, expected_scope=None, include_tcp=False, verified_events=events)
-    return _MeasuredRun(stdout, provenance, readiness, capture, cast(Literal["address", "nxdomain"], response))
+    _verify_auxiliary_collectors(bundle, events)
+    expected = cast(Literal["address", "nxdomain"], response)
+    window = None
+    if provenance.analysis_image.fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256:
+        window = _verify_queue_window(bundle, stdout, capture, provenance, expected)
+    return _MeasuredRun(stdout, provenance, readiness, capture, expected, window)
+
+
+def _verify_queue_window(
+    bundle: EvidenceBundle, stdout: bytes, capture: PairedDnsCaptureEvidence,
+    provenance: PairedNetworkSmokeProvenance, expected: Literal["address", "nxdomain"],
+) -> _MeasuredQueueWindow:
+    analysis, peer = provenance.analysis_peer, provenance.simulator_peer
+    try:
+        packets = match_paired_dns_measurement_window(
+            stdout, capture, analysis=analysis, simulator=peer, expected_response=expected,
+            capture_artifact_id=DNS_PCAP_ARTIFACT, stdout_artifact_id=_STDOUT_ID,
+        )
+        retained = read_paired_qdisc_evidence(bundle)
+        if retained is None or retained.observation.after.terminal is None:
+            raise PairedDnsMeasurementEvidenceError("The simulator lacks its complete original DNS queue observation")
+        counters = retained.observation
+        ingress = terminal_dns_frame_identity(counters.after.terminal.frame, analysis=analysis, peer=peer)
+        tap = terminal_dns_frame_identity(packets.terminal_frame, analysis=analysis, peer=peer)
+    except PairedDnsMeasurementEvidenceError:
+        raise
+    except (EvidenceError, PairedDnsMeasurementError, SimulatorDnsTerminalError) as exc:
+        raise PairedDnsMeasurementEvidenceError(str(exc)) from exc
+    if ingress != tap:
+        raise PairedDnsMeasurementEvidenceError("The terminal DNS query differs between the analysis TAP and simulator console")
+    return _MeasuredQueueWindow(packets, counters, ingress)
 
 
 def _match_measurement_bundle(
@@ -119,6 +208,8 @@ def _match_measurement_bundle(
     if manifest.sha256 != manifest_sha256:
         raise PairedDnsMeasurementEvidenceError("The sealed DNS measurement manifest differs from its selected digest")
     measured = verify_paired_dns_measurement_evidence(bundle, bundle.verify())
+    if measured.window is not None:
+        return measured, measured.window.packets.attempts
     try:
         matches = match_paired_dns_measurement(
             measured.stdout, measured.capture, analysis=measured.provenance.analysis_peer,
@@ -136,7 +227,7 @@ def _measurement_report(
     outcomes = Counter(match.receipt.outcome for match in matches)
     link = measured.readiness.link
     manifest = bundle.manifest
-    return {
+    report = {
         "schema_version": 1, "scope": "retained-paired-dns-measurement",
         "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest.sha256,
         "world_sha256": measured.provenance.simulator_boot.world.sha256,
@@ -157,6 +248,38 @@ def _measurement_report(
             "Elapsed bounds describe guest userspace observations and include guest scheduling and endpoint processing.",
             "A receive cutoff describes this guest observation window. A retained TAP reply can coexist with a guest cutoff.",
             "The packet counts describe the bound capture socket. Device-specific loss and a causal shaping effect require separate controls.",
+        ],
+    }
+    if measured.window is not None:
+        report.update(schema_version=2, scope="retained-paired-dns-qdisc-measurement", queue_window=_queue_report(measured.window))
+    return report
+
+
+def _queue_report(window: _MeasuredQueueWindow) -> dict[str, object]:
+    before, after = window.counters.before, window.counters.after
+    terminal = after.terminal
+    assert terminal is not None
+    return {
+        "scope": "simulator-egress-qdisc-aggregate",
+        "before": {
+            "guest_bracket_ns": [before.before_ns, before.after_ns], "record": before.raw_ref.to_dict(),
+            "counters": asdict(before.counters),
+        },
+        "after": {
+            "guest_bracket_ns": [after.before_ns, after.after_ns], "record": after.raw_ref.to_dict(),
+            "counters": asdict(after.counters),
+        },
+        "delta": asdict(window.counters.delta),
+        "terminal_query": {
+            "tap_record": window.packets.terminal_query.to_dict(),
+            "tap_frame_sha256": window.packets.terminal_query_frame_sha256,
+            "simulator_frame_sha256": sha256(terminal.frame).hexdigest(),
+            "simulator_observed_ns": terminal.observed_ns,
+            "ingress_identity_sha256": window.ingress_frame_identity,
+        },
+        "limitations": [
+            "The simulator clock supplies both queue brackets and the terminal ingress time.",
+            "The total includes other frames that used the same queue during the interval.",
         ],
     }
 

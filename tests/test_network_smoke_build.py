@@ -12,8 +12,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from chameleon.network_smoke_enrollment import (
-    NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, AnalysisPeerEnrollment,
-    decode_network_smoke_image_receipt,
+    NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256,
+    AnalysisPeerEnrollment, decode_network_smoke_image_receipt,
 )
 from chameleon.probe_profile import NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE
 from test_blackout_probe_build import archive_entries, synthetic_elf
@@ -26,6 +26,8 @@ GUEST_PACKAGE = "usr/lib/python3.14/chameleon"
 FIXTURE = "fixture/network_smoke.py"
 FILES_FIXTURE = "fixture/network_smoke_files.py"
 MEASUREMENT_FIXTURE = "fixture/paired_dns_measurement.py"
+DNS_QDISC_FIXTURE = "fixture/paired_dns_qdisc_measurement.py"
+DNS_GUEST_WORKLOAD = f"{GUEST_PACKAGE}/paired_dns_guest_workload.py"
 MEASUREMENT_MODULES = ("network_service_wire.py", "paired_dns_measurement_protocol.py")
 PROTOCOL = f"{GUEST_PACKAGE}/network_smoke_protocol.py"
 SUPERVISOR = f"{GUEST_PACKAGE}/network_smoke_supervisor.py"
@@ -235,11 +237,13 @@ class NetworkSmokeBuildTests(unittest.TestCase):
             self.assertFalse(self.output.exists())
 
     def test_measurement_requires_paired_enrollment_and_its_runtime_dependency(self) -> None:
-        with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "requires a paired analysis peer"):
-            self.build(fixture_version="dns-measurement")
         self.stage_file(IP, runtime_elf(INTERPRETER))
-        with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "required ipaddress standard-library file"):
-            self.build(paired=True, fixture_version="dns-measurement")
+        for version in ("dns-measurement", "dns-qdisc"):
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "requires a paired analysis peer"):
+                    self.build(fixture_version=version)
+                with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "required ipaddress standard-library file"):
+                    self.build(paired=True, fixture_version=version)
         self.assertFalse(self.output.exists())
 
     def test_measurement_build_pins_one_read_only_fixture_and_its_imports(self) -> None:
@@ -250,6 +254,7 @@ class NetworkSmokeBuildTests(unittest.TestCase):
         entries = archive_entries(gzip.decompress(original))
         self.assertEqual({name for name in entries if name.startswith("fixture/")}, {MEASUREMENT_FIXTURE})
         self.assertNotIn(PROTOCOL, entries)
+        self.assertNotIn(DNS_GUEST_WORKLOAD, entries)
         self.assertEqual(receipt.mode, "paired")
         self.assertEqual(receipt.kernel_command_line, NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE)
         self.assertEqual(receipt.peer_enrollment_sha256, self.peer.sha256)
@@ -273,21 +278,54 @@ class NetworkSmokeBuildTests(unittest.TestCase):
         self.assertEqual(decode_network_smoke_image_receipt(result.stdout), receipt)
         self.assertEqual(repeat.read_bytes(), original)
 
+    def test_qdisc_wrapper_archives_the_original_workload_as_a_read_only_import(self) -> None:
+        self.stage_file(IP, runtime_elf(INTERPRETER))
+        self.stage_file("usr/lib/python3.14/ipaddress.py", b"# Inert stdlib fixture.\n")
+        receipt = self.build(paired=True, fixture_version="dns-qdisc")
+        original = self.output.read_bytes()
+        entries = archive_entries(gzip.decompress(original))
+        self.assertEqual({name for name in entries if name.startswith("fixture/")}, {DNS_QDISC_FIXTURE})
+        self.assertEqual((receipt.mode, receipt.kernel_command_line), ("paired", NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE))
+        self.assertEqual(receipt.fixture_sha256, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256)
+        for name, source, digest in (
+            (DNS_QDISC_FIXTURE, "paired_dns_qdisc_measurement.py", NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256),
+            (DNS_GUEST_WORKLOAD, "paired_dns_measurement.py", NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256),
+        ):
+            header, archived = entries[name]
+            self.assertEqual(header[1:4], (stat.S_IFREG | 0o444, 0, 0))
+            self.assertEqual(archived, (REPOSITORY / "fixtures" / source).read_bytes())
+            self.assertEqual(sha256(archived), digest)
+        for module in MEASUREMENT_MODULES:
+            self.assertEqual(entries[f"{GUEST_PACKAGE}/{module}"][1], (REPOSITORY / "chameleon" / module).read_bytes())
+        self.assertEqual(receipt.archive_sha256, sha256(original))
+        repeat = self.root / "qdisc-repeat.cpio.gz"
+        result = subprocess.run([
+            sys.executable, "-B", "-m", "tools.build_network_smoke", "--busybox", str(self.busybox),
+            "--busybox-sha256", sha256(self.busybox_bytes), "--runtime-root", str(self.stage),
+            "--runtime-manifest", str(self.manifest), "--runtime-manifest-sha256", sha256(self.manifest.read_bytes()),
+            "--output", str(repeat), "--peer-enrollment", str(self.peer_path), "--fixture-version", "dns-qdisc",
+        ], cwd=REPOSITORY, capture_output=True, timeout=10, check=True)
+        self.assertEqual(decode_network_smoke_image_receipt(result.stdout), receipt)
+        self.assertEqual(repeat.read_bytes(), original)
+
     def test_measurement_refuses_changed_script_before_publishing(self) -> None:
         self.stage_file(IP, runtime_elf(INTERPRETER))
         self.stage_file("usr/lib/python3.14/ipaddress.py", b"# Inert stdlib fixture.\n")
         read_source = smoke.probe._read_source
 
-        def substituted(path: Path, maximum: int, label: str) -> bytes:
-            if path == REPOSITORY / "fixtures" / "paired_dns_measurement.py":
-                return b"# different bytes\n"
-            return read_source(path, maximum, label)
+        for version, source in (("dns-measurement", "paired_dns_measurement.py"), ("dns-qdisc", "paired_dns_measurement.py"),
+                                ("dns-qdisc", "paired_dns_qdisc_measurement.py")):
+            def substituted(path: Path, maximum: int, label: str) -> bytes:
+                if path == REPOSITORY / "fixtures" / source:
+                    return b"# different bytes\n"
+                return read_source(path, maximum, label)
 
-        with patch.object(smoke.probe, "_read_source", side_effect=substituted), self.assertRaisesRegex(
-            smoke.NetworkSmokeBuildError, "fixture SHA-256 differs",
-        ):
-            self.build(paired=True, fixture_version="dns-measurement")
-        self.assertFalse(self.output.exists())
+            with (
+                self.subTest(version=version, source=source), patch.object(smoke.probe, "_read_source", side_effect=substituted),
+                self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "SHA-256 differs"),
+            ):
+                self.build(paired=True, fixture_version=version)
+            self.assertFalse(self.output.exists())
 
     def test_paired_cli_emits_exact_archive_receipt(self) -> None:
         self.stage_file(IP, runtime_elf(INTERPRETER))

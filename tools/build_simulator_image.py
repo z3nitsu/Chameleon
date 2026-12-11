@@ -12,8 +12,9 @@ from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from chameleon.config import decode_json_object
 from chameleon.evidence_manifest import canonical_json
 from chameleon.netem_module import MAX_NETEM_MODULE_BYTES, validate_netem_module
+from chameleon.network_smoke_enrollment import MAX_ANALYSIS_PEER_BYTES, decode_analysis_peer
 from chameleon.simulation import compile_simulation
-from chameleon.simulator_boot import MAX_SIMULATOR_BOOT_BYTES, SimulatorImageReceipt, decode_simulator_boot
+from chameleon.simulator_boot import DNS_QDISC_ANALYSIS_PEER_FILE, MAX_SIMULATOR_BOOT_BYTES, SimulatorImageReceipt, decode_simulator_boot
 from chameleon.simulator_peer_enrollment import MAX_SIMULATOR_PEER_BYTES, decode_simulator_peer
 
 from . import build_blackout_probe as probe
@@ -29,6 +30,8 @@ _PACKAGE = _STDLIB / "chameleon"
 _BOOT_FILE = "etc/chameleon/simulator-boot.v1.json"
 _PEER_FILE = "etc/chameleon/simulator-peer.v1.json"
 _NETEM_FILE = "etc/chameleon/sch_netem.ko"
+_DNS_QDISC_ANALYSIS_PEER = f"etc/chameleon/{DNS_QDISC_ANALYSIS_PEER_FILE}"
+_IPADDRESS = str(_STDLIB / "ipaddress.py")
 _WORLD_MEMBERS = frozenset({_BOOT_FILE, _PEER_FILE, _NETEM_FILE})
 _PROGRAMS = frozenset({"usr/bin/python3.14", "lib64/ld-linux-x86-64.so.2"})
 _NETWORK_PROGRAMS = frozenset({"usr/sbin/ip", "usr/sbin/tc"})
@@ -43,6 +46,11 @@ _PROJECT_MODULES = (
     "simulator_local_probe.py", "simulator_local_route.py", "simulator_netem.py", "simulator_peer.py",
     "simulator_peer_enrollment.py", "simulator_provider.py", "simulator_readiness.py",
     "simulator_service_plan.py", "simulator_supervisor.py", "storage_capacity.py", "virtlogd.py", "virtualization.py", "worlds.py",
+)
+_DNS_QDISC_PROJECT_MODULES = (
+    "network_frames.py", "network_service_wire.py", "network_smoke_enrollment.py", "paired_dns_measurement_protocol.py",
+    "paired_qdisc_console.py", "qdisc_statistics.py", "simulator_console.py", "simulator_dns_terminal.py",
+    "simulator_paired_console.py", "simulator_qdisc_sample.py", "simulator_qdisc_window.py",
 )
 
 
@@ -90,6 +98,7 @@ def build_simulator_image(
     busybox: Path, busybox_sha256: str, runtime_root: Path, runtime_manifest: Path, runtime_manifest_sha256: str,
     boot_enrollment: Path, output: Path, *, peer_enrollment: Path | None = None,
     netem_module: Path | None = None, netem_module_sha256: str | None = None,
+    dns_qdisc_analysis_peer: Path | None = None,
 ) -> SimulatorImageReceipt:
     """Write one new deterministic image from reviewed local files and enrolled digests."""
     try:
@@ -104,12 +113,23 @@ def build_simulator_image(
         enrollment = decode_simulator_boot(raw)
         peer_raw = None
         peer_sha256 = None
+        peer = None
         if peer_enrollment is not None:
             peer_raw = probe._read_source(peer_enrollment, MAX_SIMULATOR_PEER_BYTES, "Simulator peer enrollment")
             peer = decode_simulator_peer(peer_raw)
             if peer.boot_enrollment_sha256 != enrollment.sha256:
                 raise SimulatorImageBuildError("Simulator peer enrollment differs from the main boot record")
             peer_sha256 = peer.sha256
+        dns_qdisc_raw = None
+        dns_qdisc_sha256 = None
+        if dns_qdisc_analysis_peer is not None:
+            if peer is None or enrollment.pins.dns_sha256 is None:
+                raise SimulatorImageBuildError("A DNS qdisc analysis peer requires a paired world with simulated DNS")
+            dns_qdisc_raw = probe._read_source(dns_qdisc_analysis_peer, MAX_ANALYSIS_PEER_BYTES, "DNS qdisc analysis peer")
+            analysis = decode_analysis_peer(dns_qdisc_raw)
+            if analysis.link_policy_sha256 != peer.link_policy_sha256 or analysis.analysis_mac == peer.simulator_mac:
+                raise SimulatorImageBuildError("The DNS qdisc analysis peer must share the simulator link and have a distinct MAC")
+            dns_qdisc_sha256 = analysis.sha256
         module_raw = None
         if (netem_module is None) != (netem_module_sha256 is None):
             raise SimulatorImageBuildError("The staged netem module requires its exact SHA-256 pin")
@@ -131,6 +151,8 @@ def build_simulator_image(
         if runtime._sha256(manifest) != runtime_manifest_sha256:
             raise SimulatorImageBuildError("Simulator runtime manifest SHA-256 does not match")
         expected = _runtime_files(manifest, provider_pins, network_programs)
+        if dns_qdisc_raw is not None and _IPADDRESS not in expected:
+            raise SimulatorImageBuildError("The DNS qdisc simulator runtime manifest omits ipaddress.py")
         executables = _PROGRAMS | provider_pins.keys() | network_programs
         dynamic_programs = frozenset({"usr/bin/python3.14", "usr/sbin/nginx"}) | network_programs
         files, directories, total = runtime._collect_runtime(
@@ -141,9 +163,13 @@ def build_simulator_image(
         init = probe._read_source(_ROOT / "fixtures" / "simulator_guest_init.sh", probe.MAX_INIT_BYTES, "Simulator init")
         if not init.startswith(b"#!/bin/busybox sh\n") or not init.endswith(b"\n") or b"\r" in init or b"\0" in init:
             raise SimulatorImageBuildError("Simulator init requires the reviewed BusyBox shebang and LF line endings")
+        project_modules = _PROJECT_MODULES
+        if dns_qdisc_raw is not None:
+            files[_DNS_QDISC_ANALYSIS_PEER] = dns_qdisc_raw
+            project_modules += _DNS_QDISC_PROJECT_MODULES
         files.update({str(_PACKAGE / module): probe._read_source(
             _ROOT / "chameleon" / module, _MAX_MODULE_BYTES, "Reviewed simulator source",
-        ) for module in _PROJECT_MODULES})
+        ) for module in project_modules})
         files.update({"bin/busybox": binary, "init": init, _BOOT_FILE: raw})
         if peer_raw is not None:
             files[_PEER_FILE] = peer_raw
@@ -153,7 +179,7 @@ def build_simulator_image(
         directories.update(str(parent) for file in files for parent in PurePosixPath(file).parents if parent.parts)
         entries = tuple(runtime._archive_entries(
             files, directories, runtime_executables=frozenset(executables),
-            read_only=_WORLD_MEMBERS,
+            read_only=_WORLD_MEMBERS | {_DNS_QDISC_ANALYSIS_PEER},
         ))
         image = runtime._encode_archive(entries)
         if len(image) >= MAX_BOOT_ARTIFACT_BYTES:
@@ -162,6 +188,7 @@ def build_simulator_image(
             busybox_sha256, runtime_manifest_sha256, enrollment.sha256, runtime._sha256(init),
             len(expected), total, runtime._sha256(image), len(image), peer_sha256, netem_module_sha256,
             common_archive_members_v1_sha256=_common_archive_members_digest(entries),
+            dns_qdisc_analysis_peer_sha256=dns_qdisc_sha256,
         )
         probe._write_new(output, image)
         return receipt
@@ -182,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--peer-enrollment", type=Path)
     parser.add_argument("--netem-module", type=Path)
     parser.add_argument("--netem-module-sha256")
+    parser.add_argument("--dns-qdisc-analysis-peer", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:

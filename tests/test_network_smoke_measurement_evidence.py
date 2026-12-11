@@ -10,11 +10,14 @@ from chameleon.controller import EvidenceStatus
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import CoverageStatus
 from chameleon.events import EventType
-from chameleon.network_smoke_enrollment import NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
+from chameleon.network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
 from chameleon.network_smoke_evidence import (
     _assess_network_smoke_capture, _assess_network_smoke_console, network_smoke_collection_profile, verify_network_smoke_trace,
 )
-from chameleon.network_smoke_trace import normalize_network_smoke_trace, normalize_paired_dns_measurement_trace
+from chameleon.network_smoke_trace import (
+    DNS_QDISC_COLLECTOR_VERSION, normalize_network_smoke_trace, normalize_paired_dns_measurement_trace,
+    normalize_paired_dns_qdisc_measurement_trace,
+)
 from chameleon.paired_dns_measurement_protocol import PROFILE, encode_line
 from chameleon.smoke_trace import TraceStatus
 from fixtures import blackout_smoke_supervisor as supervisor
@@ -24,10 +27,11 @@ from test_paired_dns_measurement_receipts import _encode, _records
 
 
 _SCRIPT = "/fixture/paired_dns_measurement.py"
+_QDISC_SCRIPT = "/fixture/paired_dns_qdisc_measurement.py"
 
 
-def _trace(code):
-    return launch(script=_SCRIPT) + row(PID, f"+++ exited with {code} +++", "1796742000.865123")
+def _trace(code, *, script=_SCRIPT):
+    return launch(script=script) + row(PID, f"+++ exited with {code} +++", "1796742000.865123")
 
 
 def _console(stdout, trace, wait_code=0, *, stderr=b""):
@@ -40,9 +44,9 @@ def _console(stdout, trace, wait_code=0, *, stderr=b""):
     return output.getvalue()
 
 
-def _assessment(raw, *, overflow=False, interrupted=False):
+def _assessment(raw, *, overflow=False, interrupted=False, fixture_sha256=NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256):
     return _assess_network_smoke_capture(
-        RUN_ID, result(raw, overflow=overflow), interrupted=interrupted, fixture_sha256=NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256,
+        RUN_ID, result(raw, overflow=overflow), interrupted=interrupted, fixture_sha256=fixture_sha256,
     )
 
 
@@ -63,6 +67,24 @@ class NetworkSmokeMeasurementEvidenceTests(unittest.TestCase):
             self.assertFalse(normalize_paired_dns_measurement_trace(foreign, experiment_id=RUN_ID, artifact_id=ARTIFACT).events)
         for filesystem in (False, True):
             self.assertFalse(normalize_network_smoke_trace(raw, experiment_id=RUN_ID, artifact_id=ARTIFACT, filesystem=filesystem).events)
+
+    def test_qdisc_wrapper_has_its_own_process_profile_and_the_same_stdout(self):
+        profile = network_smoke_collection_profile(NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256)
+        self.assertTrue(profile.measurement)
+        self.assertEqual(profile.trace.version, DNS_QDISC_COLLECTOR_VERSION)
+        stdout, trace = _encode(_records()), _trace(0, script=_QDISC_SCRIPT)
+        assessment = _assessment(_console(stdout, trace), fixture_sha256=NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256)
+        observed = assessment.observation
+        self.assertEqual((observed.exit_code, observed.evidence), (0, EvidenceStatus.COMPLETE))
+        self.assertEqual(observed.measurement, _assessment(_console(stdout, _trace(0))).observation.measurement)
+        self.assertEqual(tuple(event.collector.version for event in observed.trace.events), ("4", "4"))
+        self.assertIn(("fixture-stdout", "fixture-stdout", stdout), assessment.artifacts)
+        self.assertFalse(normalize_paired_dns_measurement_trace(trace, experiment_id=RUN_ID, artifact_id=ARTIFACT).events)
+        self.assertFalse(normalize_paired_dns_qdisc_measurement_trace(_trace(0), experiment_id=RUN_ID, artifact_id=ARTIFACT).events)
+
+        failed_terminal = _console(stdout, _trace(1, script=_QDISC_SCRIPT), wait_code=1)
+        failed = _assessment(failed_terminal, fixture_sha256=NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256).observation
+        self.assertEqual((failed.exit_code, failed.exit_event, failed.evidence), (None, None, EvidenceStatus.PARTIAL))
 
     def test_sealed_measurement_retains_exact_artifacts_and_agreed_exit(self):
         stdout, trace = _encode(_records()), _trace(0)

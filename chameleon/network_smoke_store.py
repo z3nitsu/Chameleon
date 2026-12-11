@@ -23,7 +23,8 @@ from .http_log import HTTP_LOG_COLLECTOR
 from .link_topology import NetworkNamespaceIdentity
 from .managed_evidence import PUBLICATION_DIRECTORY, publish_managed_bundle
 from .network_smoke_enrollment import (
-    NETWORK_SMOKE_FIXTURE_DIGESTS, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS,
+    NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_DIGESTS, PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS,
+    PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS,
 )
 from .network_smoke_evidence import (
     _NetworkCaptureAssessment,
@@ -58,7 +59,7 @@ from .paired_network_smoke_evidence import (
     read_paired_network_smoke_provenance as read_paired_network_smoke_provenance,
     verify_paired_network_smoke_readiness,
 )
-from .paired_qdisc_console import MAX_PAIRED_QDISC_CONSOLE_BYTES
+from .paired_qdisc_console import MAX_PAIRED_QDISC_CONSOLE_BYTES, PairedQdiscConsoleError, require_paired_qdisc_startup
 from .paired_qdisc_evidence import (
     MAX_PAIRED_QDISC_INDEX_BYTES, PAIRED_QDISC_COLLECTOR, PAIRED_QDISC_CONSOLE, PAIRED_QDISC_INDEX,
     PairedQdiscEvidence, PairedQdiscEvidenceError, decode_paired_qdisc_evidence, verify_paired_qdisc_capture,
@@ -264,7 +265,7 @@ def _make_reservation(
         raise NetworkSmokeStoreError(str(exc)) from exc
     if type(include_tcp) is not bool or (include_tcp and dns_scope is None):
         raise NetworkSmokeStoreError("TCP control capture requires an explicit paired packet scope")
-    if spec.fixture_sha256 == NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256 and (
+    if spec.fixture_sha256 in PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS and (
         dns_scope is None or include_tcp or settings["network"]["dns"]["mode"] != "simulated"
     ):
         raise NetworkSmokeStoreError("Paired DNS measurements require an enrolled DNS service and DNS-only capture")
@@ -276,6 +277,8 @@ def _make_reservation(
         raise NetworkSmokeStoreError("QEMU resource capture requires an explicit paired simulator enrollment")
     if type(capture_qdisc) is not bool or (capture_qdisc and paired is None):
         raise NetworkSmokeStoreError("Qdisc statistics require an explicit paired simulator enrollment")
+    if spec.fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256 and not capture_qdisc:
+        raise NetworkSmokeStoreError("The reviewed DNS queue fixture requires reserved simulator counter capture")
     if dns_scope is not None:
         _checked_dns_scope(dns_scope)
         if paired is None:
@@ -343,6 +346,14 @@ def _require_startup_capture_scope(startup: _StagedSimulatorStartup, reservation
         raise NetworkSmokeStoreError("Paired host admission capture scope differs from the reserved analysis TAP")
     if reservation.capture_qdisc and (admission is None or admission.role_identities is None):
         raise NetworkSmokeStoreError("Paired qdisc statistics require the admitted simulator output identity")
+    if reservation.spec.fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256:
+        provenance = reservation.paired
+        try:
+            require_paired_qdisc_startup(
+                startup.prefix, boot=provenance.simulator_boot, peer=provenance.simulator_peer, analysis=provenance.analysis_peer,
+            )
+        except PairedQdiscConsoleError as exc:
+            raise NetworkSmokeStoreError("The enrolled DNS queue fixture requires an initial simulator counter sample") from exc
 
 
 def _startup(directory: Path, reservation: _Reservation) -> _StagedSimulatorStartup | None:
@@ -569,7 +580,7 @@ def _assessment(
                          if reservation.capture_http else
                          "Fixture network receipts are self-reports. Independent packet and server-side HTTP coverage are unavailable."),)
     else:
-        if reservation.spec.fixture_sha256 == NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256:
+        if reservation.spec.fixture_sha256 in PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS:
             limitations += (
                 "Paired DNS measurement readback checks guest replies and cutoffs against the enrolled TAP. Packet coverage has unknown completeness.",
             )

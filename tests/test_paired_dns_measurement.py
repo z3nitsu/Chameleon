@@ -2,11 +2,16 @@
 """Corroborate guest receipts against synthetic, byte-exact TAP observations."""
 
 from base64 import b64encode
+from hashlib import sha256
 import unittest
 
-from chameleon.paired_dns_measurement import PairedDnsMeasurementError, match_paired_dns_measurement
+from chameleon.paired_dns_capture_evidence import PairedDnsCaptureEvidenceError
+from chameleon.paired_dns_measurement import (
+    PairedDnsMeasurementError, match_paired_dns_measurement, match_paired_dns_measurement_window,
+)
 from chameleon.paired_dns_measurement_protocol import (
-    ATTEMPT_COUNT, ATTEMPT_WINDOW_NS, PROFILE, attempt_identity, build_query, encode_line,
+    ATTEMPT_COUNT, ATTEMPT_WINDOW_NS, PROFILE, TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID, attempt_identity,
+    build_query, encode_line,
 )
 from test_paired_dns_capture_evidence import ANALYSIS, ANALYSIS_MAC, SIMULATOR, SIMULATOR_MAC, capture, envelope
 from test_pcap import A_RECORD, dns, frame
@@ -35,6 +40,9 @@ class PairedDnsMeasurementTests(unittest.TestCase):
                 index, port, transaction, start, start + 100, cutoff, start + 200, start + 300,
                 "datagram", b64encode(reply).decode("ascii"),
             ])
+        self.terminal_query = peer_frame(build_query(TERMINAL_TRANSACTION_ID), port=TERMINAL_CLIENT_PORT)
+        terminal_reply = dns(transaction=TERMINAL_TRANSACTION_ID, flags=0x8400, answers=(A_RECORD,))
+        self.terminal_response = peer_frame(terminal_reply, port=TERMINAL_CLIENT_PORT, response=True)
 
     def stdout(self, *, failure=False):
         rows = self.rows[:3] if failure else self.rows
@@ -50,6 +58,12 @@ class PairedDnsMeasurementTests(unittest.TestCase):
     def match(self, evidence, *, expected="address", failure=False):
         return match_paired_dns_measurement(
             self.stdout(failure=failure), evidence, analysis=ANALYSIS, simulator=SIMULATOR, expected_response=expected,
+            capture_artifact_id="paired-dns-pcap", stdout_artifact_id="fixture-stdout",
+        )
+
+    def match_window(self, evidence):
+        return match_paired_dns_measurement_window(
+            self.stdout(), evidence, analysis=ANALYSIS, simulator=SIMULATOR, expected_response="address",
             capture_artifact_id="paired-dns-pcap", stdout_artifact_id="fixture-stdout",
         )
 
@@ -114,3 +128,51 @@ class PairedDnsMeasurementTests(unittest.TestCase):
         self.response_frames[0] = peer_frame(bytes(reply), port=port, response=True)
         with self.assertRaisesRegex(PairedDnsMeasurementError, "guest DNS datagram differs"):
             self.match(envelope(capture(*self.frames())))
+
+    def test_window_preserves_terminal_frame_identity_and_allows_later_attempt_replies(self):
+        self.rows[-1][7:] = [self.rows[-1][5], "deadline", None]
+        packets = self.frames()
+        terminal = self.terminal_query
+        later_attempt_reply = packets.pop()
+        evidence = envelope(capture(*packets, terminal, later_attempt_reply, self.terminal_response))
+        window = self.match_window(evidence)
+        self.assertEqual(len(window.attempts), ATTEMPT_COUNT)
+        self.assertEqual(window.terminal_frame, terminal)
+        self.assertEqual(window.terminal_query_frame_sha256, sha256(terminal).hexdigest())
+        self.assertEqual(window.attempts[-1].receipt.outcome, "deadline")
+        self.assertGreater(window.attempts[-1].response.offset, window.terminal_query.offset)
+        for ref, frame_bytes in ((window.terminal_query, terminal), (window.terminal_response, self.terminal_response)):
+            self.assertEqual(ref.artifact_id, "paired-dns-pcap")
+            self.assertEqual(evidence.pcap[ref.offset + 16:ref.offset + ref.length], frame_bytes)
+
+    def test_window_allows_no_terminal_response_but_legacy_refuses_the_extra_query(self):
+        evidence = envelope(capture(*self.frames(), self.terminal_query))
+        window = self.match_window(evidence)
+        self.assertIsNone(window.terminal_response)
+        with self.assertRaisesRegex(PairedDnsMeasurementError, "scheduled DNS attempt"):
+            self.match(evidence)
+
+    def test_window_refuses_early_missing_duplicate_or_malformed_terminal(self):
+        packets = self.frames()
+        wrong_query = peer_frame(build_query(TERMINAL_TRANSACTION_ID - 1), port=TERMINAL_CLIENT_PORT)
+        wrong_response = peer_frame(dns(transaction=TERMINAL_TRANSACTION_ID - 1, flags=0x8400, answers=(A_RECORD,)),
+                                    port=TERMINAL_CLIENT_PORT, response=True)
+        for sample, reason in (
+            (packets, "scheduled terminal"),
+            ([*packets[:2], self.terminal_query, *packets[2:]], "terminal DNS query is early"),
+            ([*packets, self.terminal_query, self.terminal_query], "repeated"),
+            ([*packets, wrong_query], "scheduled payload"),
+            ([*packets, self.terminal_response, self.terminal_query], "unpaired"),
+            ([*packets, self.terminal_query, wrong_response], "enrolled reply"),
+            ([*packets, self.terminal_query, self.terminal_response, self.terminal_response], "repeated"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(PairedDnsMeasurementError, reason):
+                self.match_window(envelope(capture(*sample)))
+
+    def test_window_requires_terminal_on_the_enrolled_peer_and_complete_socket_accounting(self):
+        wrong_peer = b"\x02\x00\x00\x00\x00\x01" + self.terminal_query[6:]
+        with self.assertRaisesRegex(PairedDnsCaptureEvidenceError, "outside the enrolled guest pair"):
+            self.match_window(envelope(capture(*self.frames(), wrong_peer)))
+        packets = [*self.frames(), self.terminal_query]
+        with self.assertRaisesRegex(PairedDnsMeasurementError, "socket accounting"):
+            self.match_window(envelope(capture(*packets), kernel_packets=len(packets) + 1, kernel_drops=1))

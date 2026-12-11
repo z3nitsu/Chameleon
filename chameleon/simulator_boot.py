@@ -16,6 +16,7 @@ from .worlds import WorldPlan, validate_world
 
 
 MAX_SIMULATOR_BOOT_BYTES = 8192
+DNS_QDISC_ANALYSIS_PEER_FILE = "dns-qdisc-analysis-peer.v1.json"
 _VERSION = 1
 _FIELDS = {"version", "world", "configuration_sha256", "providers"}
 _PROVIDERS = {"dns", "http"}
@@ -45,6 +46,7 @@ class SimulatorImageReceipt:
     peer_enrollment_sha256: str | None = None
     netem_module_sha256: str | None = None
     common_archive_members_v1_sha256: str | None = None
+    dns_qdisc_analysis_peer_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not all(map(_valid_digest, (
@@ -60,6 +62,10 @@ class SimulatorImageReceipt:
             raise SimulatorBootError("Simulator image receipt requires paired enrollment for its netem module digest")
         if self.common_archive_members_v1_sha256 is not None and not _valid_digest(self.common_archive_members_v1_sha256):
             raise SimulatorBootError("Simulator image receipt has an invalid common archive member digest")
+        if self.dns_qdisc_analysis_peer_sha256 is not None and (
+            self.peer_enrollment_sha256 is None or not _valid_digest(self.dns_qdisc_analysis_peer_sha256)
+        ):
+            raise SimulatorBootError("Simulator image receipt requires paired enrollment for its DNS qdisc analysis peer digest")
         if (
             type(self.runtime_files) is not int or self.runtime_files < 1
             or type(self.runtime_bytes) is not int or self.runtime_bytes < 1
@@ -68,10 +74,12 @@ class SimulatorImageReceipt:
             raise SimulatorBootError("Simulator image receipt has invalid file counts or byte extents")
 
     def to_dict(self) -> dict[str, object]:
-        """Preserve legacy receipt bytes when the builder commitment is absent."""
+        """Preserve legacy receipt bytes when optional build commitments are absent."""
         data = asdict(self)
         if self.common_archive_members_v1_sha256 is None:
             del data["common_archive_members_v1_sha256"]
+        if self.dns_qdisc_analysis_peer_sha256 is None:
+            del data["dns_qdisc_analysis_peer_sha256"]
         return data
 
 

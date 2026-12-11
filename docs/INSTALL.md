@@ -151,6 +151,8 @@ Build the analysis image with `python -m tools.build_network_smoke --fixture-ver
 
 Include `--capture-dns` on `paired run` and `paired replay`. This profile uses the DNS-only TAP collector. Use the ordinary paused qualification and recovery commands for the same enrollment. Live qualification still requires the intended KVM deployment. [Paired capture](COLLECTION.md#paired-network-smoke-startup)
 
+To bracket the same workload with simulator queue counters, build the analysis image with `--fixture-version dns-qdisc` and the simulator image with `python -m tools.build_simulator_image --dns-qdisc-analysis-peer ANALYSIS_PEER.json` alongside the existing paired builder inputs. Use the same analysis peer file for both builders. Include `usr/lib/python3.14/ipaddress.py` in both runtime manifests. Enroll the resulting receipts together and use `--capture-dns`. The simulator profile automatically selects the counter collector. Connected execution of this profile still needs live qualification. [Simulator builder](../tools/build_simulator_image.py) · [Queue evidence](COLLECTION.md#paired-network-smoke-startup)
+
 ### Native UDP peer probe
 
 For a new dedicated deployment, initialize the idle journal under a trusted parent as the enrolled unprivileged account. Put the returned `state` object and independently reviewed pins into a protected recipe. Run `chameleon network enroll-udp-probe` in the intended namespace to generate the private UDP lab configuration. [Initialize a native UDP deployment](WORLDS.md#initialize-a-native-udp-deployment) · [Enroll a native UDP probe](WORLDS.md#enroll-a-native-udp-probe)
