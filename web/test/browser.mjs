@@ -717,7 +717,7 @@ try {
   await nav.getByRole('button', { name: 'World editor' }).click();
   await page.getByRole('heading', { name: 'World configuration' }).waitFor();
   await page.getByLabel('Preset', { exact: true }).selectOption('slow-internet');
-  await page.getByLabel('Timeout (seconds)').fill('90');
+  await timeout.fill('90');
   await page.getByRole('button', { name: 'Validate configuration' }).click();
   await page.getByText('Validated SHA-256', { exact: true }).waitFor();
   const downloadPending = page.waitForEvent('download');
@@ -730,12 +730,119 @@ try {
   assert.equal(JSON.parse(exported).network.external_access, false);
   const invalid = JSON.parse(exported);
   invalid.network.external_access = true;
-  await page.locator('input[type=file]').setInputFiles({
+  await worldEditor.getByLabel('Import JSON', { exact: true }).setInputFiles({
     name: 'invalid-world.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(invalid)),
   });
   await page.getByRole('alert').filter({ hasText: /external.access/i }).waitFor();
   await page.setViewportSize({ width: 390, height: 850 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+
+  await nav.getByRole('button', { name: 'Topology editor', exact: true }).click();
+  await page.getByRole('heading', { name: 'Topology editor', exact: true }).waitFor();
+  const topologyName = page.getByLabel('Topology name', { exact: true });
+  const topologyDigest = page.getByLabel('Topology SHA-256', { exact: true });
+  const topologyImport = page.getByLabel('Import topology JSON', { exact: true });
+  const exportTopology = page.getByRole('button', { name: 'Download topology JSON', exact: true });
+  const validateTopologyButton = page.getByRole('button', { name: 'Validate topology', exact: true });
+  const grantPort = page.getByRole('region', { name: 'Directional allow rules', exact: true }).getByLabel('Port', { exact: true });
+  const validateTopologyFile = path => {
+    const command = ['network', 'validate', path];
+    const result = spawnSync(installedCli ?? python, installedCli === undefined ? ['-B', '-m', 'chameleon', ...command] : command, {
+      ...serverOptions, encoding: 'utf8', timeout: 10000,
+    });
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+    const { ok, ...verified } = JSON.parse(result.stdout);
+    assert.equal(ok, true);
+    return verified;
+  };
+  const topologyResponse = () => page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === session.origin && url.pathname === '/api/v1/network/validate' && response.request().method() === 'POST';
+  });
+  const assertValidatedTopology = async (expected, trigger = () => validateTopologyButton.click()) => {
+    const validated = topologyResponse();
+    await trigger();
+    const response = await validated;
+    assert.equal(response.status(), 200);
+    assert.ok(await response.request().headerValue('authorization') === `Bearer ${session.bearer_token}`,
+      'Topology validation request did not authenticate with the current session.');
+    assert.deepEqual(await response.json(), expected);
+    await page.getByText('Topology validated.', { exact: true }).waitFor();
+    assert.equal((await topologyDigest.textContent())?.trim(), expected.environment_sha256);
+    assert.equal(await exportTopology.isEnabled(), true);
+  };
+
+  const enterprise = validateTopologyFile(join(repository, 'examples', 'enterprise-network.v1.json'));
+  await page.getByRole('button', { name: 'Load enterprise example', exact: true }).click();
+  assert.equal(await topologyName.inputValue(), enterprise.environment.name);
+  const preview = page.getByRole('region', { name: 'Topology preview', exact: true });
+  for (const segment of enterprise.environment.networks) await preview.getByRole('heading', { name: segment.id, exact: true }).waitFor();
+  for (const machine of enterprise.environment.machines) await preview.getByText(machine.id, { exact: true }).waitFor();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  assert.equal(await grantPort.inputValue(), '8443');
+  assert.equal(await exportTopology.isDisabled(), true);
+  await assertValidatedTopology(enterprise);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const topologyDownloadPending = page.waitForEvent('download');
+  await exportTopology.click();
+  const topologyDownload = await topologyDownloadPending;
+  const topologyBytes = await readFile(await topologyDownload.path());
+  assert.equal(createHash('sha256').update(topologyBytes).digest('hex'), enterprise.environment_sha256);
+  assert.equal(topologyDownload.suggestedFilename(), `${enterprise.environment.name}.v1.${enterprise.environment_sha256}.json`);
+  const exportedTopologyPath = join(temporary, 'downloaded-topology.json');
+  await writeFile(exportedTopologyPath, topologyBytes, { flag: 'wx' });
+  assert.deepEqual(validateTopologyFile(exportedTopologyPath), enterprise);
+
+  const renamed = 'application-api';
+  const serverId = page.getByRole('group', { name: 'application-server', exact: true }).getByLabel('Machine ID', { exact: true });
+  await serverId.fill(renamed);
+  assert.equal(await exportTopology.isDisabled(), true);
+  assert.equal(await validateTopologyButton.isDisabled(), true);
+  await serverId.press('Tab');
+  await preview.getByText(renamed, { exact: true }).waitFor();
+  const renamedGroup = page.getByRole('group', { name: renamed, exact: true });
+  assert.equal(await renamedGroup.getByLabel('World preset', { exact: true }).evaluate(element => element === document.activeElement), true);
+  assert.equal(await validateTopologyButton.isEnabled(), true);
+  assert.equal(await page.getByLabel('Destination machine', { exact: true }).inputValue(), renamed);
+  const brokenMachine = page.getByRole('group', { name: 'workstation-b', exact: true });
+  await brokenMachine.getByLabel('World preset', { exact: true }).selectOption('ghost-internet');
+  const workstationGhost = enterprise.environment.machines.find(machine => machine.id === 'workstation-a').world;
+  const editedTopology = {
+    ...enterprise.environment, name: 'enterprise-browser-review',
+    machines: enterprise.environment.machines.map(machine => {
+      if (machine.id === 'application-server') return { ...machine, id: renamed };
+      if (machine.id === 'workstation-b') return { ...machine, world: workstationGhost };
+      return machine;
+    }),
+    allow: enterprise.environment.allow.map(rule => ({ ...rule, destination: renamed, port: 8444 })),
+  };
+  await topologyName.fill(editedTopology.name);
+  await topologyDigest.waitFor({ state: 'hidden' });
+  assert.equal(await exportTopology.isDisabled(), true);
+  await grantPort.fill('8444');
+  const revisedTopologyPath = join(temporary, 'edited-topology.json');
+  await writeFile(revisedTopologyPath, JSON.stringify(editedTopology), { flag: 'wx' });
+  const revisedTopology = validateTopologyFile(revisedTopologyPath);
+  assert.notEqual(revisedTopology.environment_sha256, enterprise.environment_sha256);
+  await assertValidatedTopology(revisedTopology);
+
+  const duplicateName = `{"name":"first-name",${JSON.stringify({ ...editedTopology, name: 'foreign-import' }).slice(1)}`;
+  const malformedTopology = topologyResponse();
+  await topologyImport.setInputFiles({
+    name: 'duplicate-topology.json', mimeType: 'application/json', buffer: Buffer.from(duplicateName),
+  });
+  assert.equal((await malformedTopology).status(), 400);
+  await page.getByRole('alert').filter({ hasText: /strict UTF-8 JSON/i }).waitFor();
+  assert.equal(await topologyName.inputValue(), editedTopology.name);
+  assert.equal(await grantPort.inputValue(), '8444');
+  assert.equal((await topologyDigest.textContent())?.trim(), revisedTopology.environment_sha256);
+  assert.equal(await exportTopology.isEnabled(), true);
+  await assertValidatedTopology(enterprise, () => topologyImport.setInputFiles({
+    name: topologyDownload.suggestedFilename(), mimeType: 'application/json', buffer: topologyBytes,
+  }));
+  assert.equal(await topologyName.inputValue(), enterprise.environment.name);
+  assert.equal(await grantPort.inputValue(), '8443');
 
   const controllerStatus = page.getByRole('region', { name: 'Controller status' });
   const statusResponse = () => page.waitForResponse(response => {
@@ -797,7 +904,7 @@ try {
   assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/fixture-profiles']);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker and UDP packet evidence, finding timelines, comparison reports and exports, replay preparation, recorded world export, and read-only controller status.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker and UDP packet evidence, finding timelines, comparison reports and exports, replay preparation, recorded world export, topology validation and export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

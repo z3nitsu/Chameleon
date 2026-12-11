@@ -24,7 +24,7 @@ Use `python -m chameleon compare <root> --baseline <id> ... --candidate <id> ...
 
 Local clients can list runs, filter verified events, inspect exact evidence bytes, compare cohorts, and prepare replay inputs through the Python research API or the authenticated IPv4-loopback service started with `python -m chameleon research serve <root>`. [Research API](docs/RESEARCH.md)
 
-The browser workspace adds an experiment inventory, evidence timelines, side-by-side comparison, and a visual world editor. Build it from `web/`, then start the same service with `--workspace` and open the local workspace URL it reports. [Build and launch the workspace](docs/RESEARCH.md#browser-workspace)
+The browser workspace adds an experiment inventory, evidence timelines, side-by-side comparison, and editors for world profiles and multi-VM topologies. Build it from `web/`, then start the same service with `--workspace` and open the local workspace URL it reports. [Build and launch the workspace](docs/RESEARCH.md#browser-workspace)
 
 On an authorized Linux host with a dedicated lab binding, `python -m chameleon preflight <binding.json>` checks the inactive VM and snapshot with read-only libvirt access. A passing result covers static inspection only. Fixture execution requires live qualification. [Binding template](examples/lab-binding.example.json) · [Linux operations](docs/INSTALL.md#live-linux-operations)
 

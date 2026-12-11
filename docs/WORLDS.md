@@ -28,6 +28,8 @@ chameleon network validate examples/enterprise-network.v1.json
 
 The [enterprise example](../examples/enterprise-network.v1.json) models staff and application segments with four machines. Two workstations share DNS and HTTP frontends while requesting different responses. One directional rule permits a workstation to reach the application server on TCP port 8443. The server has a Slow Internet profile, and the Blackout control has no network attachment.
 
+Open **Topology editor** in the research workspace to load the enterprise example, configure a draft, or import a topology. Validation returns the canonical plan and the same SHA-256 as the CLI. The downloaded file can be used with `chameleon network validate` and the appropriate adapter workflow. [Topology editor](RESEARCH.md#topology-editor)
+
 The validator checks a closed topology document with up to 32 segments, 128 machines, 64 services, and 512 directed permissions within its 64 KiB configuration limit. The declared services have one address per selected segment. The effective world for each machine keeps its own timeout, simulated replies, and shaping. Live execution of these plans requires a separately qualified network adapter. [Network environment validator](../chameleon/network_environment.py) · [Adapter scope](../chameleon/qemu_network_scope.py)
 
 Use `chameleon network check-adapter examples/enterprise-network.v1.json --adapter qemu-ethernet` to compare the declared topology with the selected data path. The command reports missing capabilities per machine and exits with status 1 when the adapter cannot implement the full plan. Simulated DNS requires UDP and TCP. The report is a configuration check. Host admission and containment are verified separately.

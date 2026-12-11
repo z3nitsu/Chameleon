@@ -91,3 +91,9 @@ In Compare, select **Fixture profiles** to see the recorded `network-smoke` rece
 The process view links observed starts and exits within the loaded page and one collector. A source sequence gap clears the tracked process lifetimes. A reported parent PID can remain visible when the page cannot establish the corresponding parent observation.
 
 To exercise the browser workflow after building, run `npm --prefix web run test:browser` with Chrome installed. Set `CHAMELEON_CHROMIUM` to an alternative installed Chromium executable and `CHAMELEON_PYTHON` to the controller's Python executable if needed. Set `CHAMELEON_CLI` to the absolute installed executable to serve from a fresh directory using the wheel. The test seals synthetic evidence and launches a temporary loopback service.
+
+### Topology editor
+
+Open **Topology editor** to build a v1 multi-VM plan. **Load enterprise example** starts a draft with two private segments, shared DNS and HTTP, and a directional TCP grant. Assign each machine its own world profile, segment, and simulated service frontends. The preview groups attachments by segment and shows detached machines separately. Keep peer traffic explicitly scoped by source, destination, protocol, and port. [Network environments](WORLDS.md#network-environments)
+
+Use **Validate topology** to check the draft with the CLI's validator. **Import topology JSON** validates the original file before replacing the draft. **Download topology JSON** exports the canonical bytes with the SHA-256 in the filename. An edit clears the validated export until the next successful check. Use the exported plan with `chameleon network validate` or the qualified adapter workflow. Live guest admission and containment are checked separately. [Network adapter workflows](WORLDS.md#network-environments)

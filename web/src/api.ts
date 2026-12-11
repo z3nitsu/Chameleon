@@ -195,6 +195,50 @@ export interface WorldValidation {
   world_sha256: string;
 }
 
+export interface TopologyNetwork {
+  id: string;
+  subnet: string;
+}
+
+export interface TopologyMachine {
+  id: string;
+  network: string | null;
+  address: string | null;
+  dns: string | null;
+  http: string | null;
+  world: WorldConfig;
+}
+
+export interface TopologyService {
+  id: string;
+  kind: 'dns' | 'http';
+  frontends: { network: string; address: string }[];
+}
+
+export interface TopologyRule {
+  source: string;
+  destination: string;
+  protocol: 'tcp' | 'udp';
+  port: number;
+}
+
+export interface NetworkTopology {
+  version: 1;
+  name: string;
+  networks: TopologyNetwork[];
+  machines: TopologyMachine[];
+  services: TopologyService[];
+  allow: TopologyRule[];
+}
+
+export interface TopologyValidation {
+  environment: NetworkTopology;
+  environment_sha256: string;
+  file: Blob;
+}
+
+export const MAX_TOPOLOGY_BYTES = 64 * 1024;
+
 export interface RecordedWorld extends WorldValidation {
   experiment_id: string;
 }
@@ -362,7 +406,7 @@ export interface ReportDocument<T> {
 }
 
 const MAX_REPORT_BYTES = 2 * 1024 * 1024;
-const UDP_INSTANCE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const LOGICAL_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const UDP_OUTCOMES: ReadonlySet<string> = new Set(['probe-forwarded', 'reply-denied', 'control-forwarded']);
 
@@ -375,12 +419,12 @@ function isDigest(value: unknown): value is string {
   return typeof value === 'string' && SHA256.test(value);
 }
 
-function isUdpInstance(value: unknown): value is string {
-  return typeof value === 'string' && UDP_INSTANCE_ID.test(value);
+function isLogicalId(value: unknown): value is string {
+  return typeof value === 'string' && LOGICAL_ID.test(value);
 }
 
 function isUdpEnvironment(environment: UdpProbeEnvironment): boolean {
-  return isUdpInstance(environment?.instance_id) && isDigest(environment.environment_sha256)
+  return isLogicalId(environment?.instance_id) && isDigest(environment.environment_sha256)
     && (environment.traffic_tag_sha256 === undefined || isDigest(environment.traffic_tag_sha256))
     && Array.isArray(environment.exchanges) && environment.exchanges.length === UDP_OUTCOMES.size
     && environment.exchanges.every(exchange => exchange && UDP_OUTCOMES.has(exchange.outcome)
@@ -426,6 +470,23 @@ function responseError(response: Response, data: unknown): ResearchError {
   return new ResearchError(detail?.code ?? 'response', detail?.message ?? `Request failed (${response.status}).`);
 }
 
+export function canonicalConfigJson(config: WorldConfig | NetworkTopology): string {
+  // Validated v1 configuration uses ASCII values and lexicographically sorted keys.
+  return JSON.stringify(config, (_, value: unknown) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+    const entries = Object.entries(value) as [string, unknown][];
+    return Object.fromEntries(entries.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
+  });
+}
+
+async function sha256Hex(bytes: Uint8Array<ArrayBuffer>, message: string, signal?: AbortSignal): Promise<string> {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle === undefined) throw new ResearchError('response', message);
+  const digest = new Uint8Array(await subtle.digest('SHA-256', bytes));
+  signal?.throwIfAborted();
+  return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
 async function readReportBytes(response: Response, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
   if (response.body === null) throw new ResearchError('response', 'The comparison report response was empty.');
   const reader = response.body.getReader();
@@ -461,13 +522,13 @@ function query(values: Record<string, string | number | undefined>): string {
 export class ResearchClient {
   constructor(private readonly token: string) {}
 
-  private send(path: string, signal?: AbortSignal, body?: unknown): Promise<Response> {
+  private send(path: string, signal?: AbortSignal, body?: string): Promise<Response> {
     return fetch(`/api/v1${path}`, {
       method: body === undefined ? 'GET' : 'POST',
       headers: body === undefined
         ? { Authorization: `Bearer ${this.token}` }
         : { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body,
       credentials: 'omit',
       cache: 'no-store',
       redirect: 'error',
@@ -476,7 +537,7 @@ export class ResearchClient {
     });
   }
 
-  private async request<T>(path: string, signal?: AbortSignal, body?: unknown): Promise<T> {
+  private async request<T>(path: string, signal?: AbortSignal, body?: string): Promise<T> {
     const response = await this.send(path, signal, body);
     const data = decode(await response.text());
     if (!response.ok) throw responseError(response, data);
@@ -484,20 +545,16 @@ export class ResearchClient {
   }
 
   private async requestReport<T>(path: string, signal: AbortSignal | undefined, body: unknown): Promise<ReportDocument<T>> {
-    const response = await this.send(path, signal, body);
+    const response = await this.send(path, signal, JSON.stringify(body));
     if (!response.ok) throw responseError(response, decode(await response.text()));
     const bytes = await readReportBytes(response, signal);
     signal?.throwIfAborted();
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     const report = decode(text) as T;
-    const subtle = globalThis.crypto?.subtle;
-    if (subtle === undefined) throw new ResearchError('response', 'This browser cannot hash the comparison report bytes.');
-    const digest = new Uint8Array(await subtle.digest('SHA-256', bytes));
-    signal?.throwIfAborted();
     return {
       report,
       file: new Blob([bytes], { type: 'application/json' }),
-      sha256: Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join(''),
+      sha256: await sha256Hex(bytes, 'This browser cannot hash the comparison report bytes.', signal),
     };
   }
 
@@ -578,10 +635,31 @@ export class ResearchClient {
   }
 
   prepareReplay(runId: string, signal?: AbortSignal): Promise<ReplayPlan> {
-    return this.request('/replay/prepare', signal, { run_id: runId });
+    return this.request('/replay/prepare', signal, JSON.stringify({ run_id: runId }));
   }
 
   validateWorld(world: unknown, signal?: AbortSignal): Promise<WorldValidation> {
-    return this.request('/world/validate', signal, world);
+    return this.request('/world/validate', signal, JSON.stringify(world));
+  }
+
+  async validateTopology(source: string, signal?: AbortSignal): Promise<TopologyValidation> {
+    const encoder = new TextEncoder();
+    if (encoder.encode(source).byteLength > MAX_TOPOLOGY_BYTES) {
+      throw new ResearchError('limit_exceeded', 'Topology JSON exceeds 64 KiB.');
+    }
+    // Keep import bytes intact so the server can reject duplicate JSON properties.
+    const validation = await this.request<Omit<TopologyValidation, 'file'>>('/network/validate', signal, source);
+    const environment = validation?.environment;
+    if (!isDigest(validation?.environment_sha256) || environment?.version !== 1
+      || !isLogicalId(environment.name) || !Array.isArray(environment.networks) || !Array.isArray(environment.machines)
+      || !Array.isArray(environment.services) || !Array.isArray(environment.allow)) {
+      throw new ResearchError('response', 'The topology validation response is incomplete.');
+    }
+    const bytes = encoder.encode(canonicalConfigJson(environment));
+    const sha256 = await sha256Hex(bytes, 'This browser cannot hash the topology bytes.', signal);
+    if (bytes.byteLength > MAX_TOPOLOGY_BYTES || sha256 !== validation.environment_sha256) {
+      throw new ResearchError('response', 'The validated topology bytes do not match the reported digest.');
+    }
+    return { ...validation, file: new Blob([bytes], { type: 'application/json' }) };
   }
 }

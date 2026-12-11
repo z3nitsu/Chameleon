@@ -7,6 +7,7 @@ import broken from "../../examples/broken-internet.v1.json";
 import custom from "../../examples/custom.v1.json";
 import ghost from "../../examples/ghost-internet.v1.json";
 import slow from "../../examples/slow-internet.v1.json";
+import { canonicalConfigJson } from "./api";
 import type { RecordedWorldSelection, ResearchClient, WorldConfig, WorldValidation } from "./api";
 import "./world-workspace.css";
 
@@ -129,17 +130,8 @@ async function readWorldFile(file: File): Promise<unknown> {
   return world;
 }
 
-function canonicalWorldJson(world: WorldConfig): string {
-  // Match the canonical v1 encoding used for the server's digest.
-  return JSON.stringify(world, (_, value: unknown) => {
-    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
-    const entries = Object.entries(value) as [string, unknown][];
-    return Object.fromEntries(entries.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
-  });
-}
-
 function downloadWorld(result: WorldValidation): void {
-  const source = canonicalWorldJson(result.world);
+  const source = canonicalConfigJson(result.world);
   const url = URL.createObjectURL(new Blob([source], { type: "application/json" }));
   const link = document.createElement("a");
   link.href = url;
@@ -268,7 +260,7 @@ export function WorldWorkspace({ client, recordedWorld }: {
       const result = await client.recordedWorld(runId, source, signal);
       const mismatch = "The recorded world does not match the selected run.";
       if (result.experiment_id !== runId || result.world_sha256 !== worldSha256) throw new Error(mismatch);
-      const bytes = new TextEncoder().encode(canonicalWorldJson(result.world));
+      const bytes = new TextEncoder().encode(canonicalConfigJson(result.world));
       const digest = await crypto.subtle.digest("SHA-256", bytes);
       const sha256 = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
       if (sha256 !== worldSha256) throw new Error(mismatch);

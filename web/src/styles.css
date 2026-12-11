@@ -173,10 +173,13 @@ input[type='checkbox'], input[type='radio'] { accent-color: var(--accent); }
   .run-row-meta { gap: 5px; }
 }
 
-@media (max-width: 600px) {
+@media (max-width: 900px) {
   .app-bar { flex-wrap: wrap; row-gap: 0; padding-block: 8px 0; }
   .app-nav { order: 3; flex-basis: 100%; min-height: 40px; flex-wrap: wrap; gap: 0; }
   .app-nav button { padding-inline: clamp(6px, 2vw, 12px); }
+}
+
+@media (max-width: 600px) {
   .workspace-layout { display: block; }
   .run-sidebar { border-right: 0; border-bottom: 1px solid var(--line); padding: 10px 12px; }
   .run-list { display: flex; overflow-x: auto; gap: 4px; padding: 3px; }
