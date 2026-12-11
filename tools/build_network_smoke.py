@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -66,6 +68,58 @@ class NetworkSmokeBuildError(probe.ProbeBuildError):
     """The reviewed network fixture image could not be assembled."""
 
 
+@dataclass(frozen=True, slots=True)
+class _ProjectInput:
+    member: str
+    source: Path
+    maximum: int
+    label: str
+
+
+def _analysis_project_inputs(fixture_version: str) -> tuple[_ProjectInput, ...]:
+    fixture_path, _ = _FIXTURE_SOURCES[fixture_version]
+    members = [_ProjectInput(
+        _NETWORK_PROTOCOL if fixture_version == "v2" else fixture_path,
+        _ROOT / "fixtures" / PurePosixPath(fixture_path).name, probe.MAX_INIT_BYTES, "Network fixture",
+    )]
+    if fixture_version == "v2":
+        members.append(_ProjectInput(
+            _FILES_FIXTURE, _ROOT / "fixtures" / "network_smoke_files.py", probe.MAX_INIT_BYTES, "Network filesystem fixture",
+        ))
+    if fixture_version == "dns-qdisc":
+        members.append(_ProjectInput(
+            _DNS_GUEST_WORKLOAD, _ROOT / "fixtures" / PurePosixPath(_MEASUREMENT_FIXTURE).name,
+            probe.MAX_INIT_BYTES, "Paired DNS guest workload",
+        ))
+    members.extend((
+        _ProjectInput("init", _ROOT / "fixtures" / "network_smoke_init.sh", probe.MAX_INIT_BYTES, "Network smoke init"),
+        _ProjectInput(_SUPERVISOR, _ROOT / "fixtures" / "blackout_smoke_supervisor.py",
+                      runtime.MAX_SUPERVISOR_BYTES, "Network smoke supervisor"),
+    ))
+    modules = _PROJECT_MODULES
+    if fixture_version in ("dns-measurement", "dns-qdisc"):
+        modules += _MEASUREMENT_MODULES
+    members.extend(_ProjectInput(
+        f"{_PACKAGE}/{module}", _ROOT / "chameleon" / module, _MAX_MODULE_BYTES, "Reviewed network smoke source",
+    ) for module in modules)
+    return tuple(members)
+
+
+def _read_project_members(
+    entries: tuple[_ProjectInput, ...], snapshot: Mapping[Path, bytes] | None,
+) -> dict[str, bytes]:
+    files = {}
+    for entry in entries:
+        if snapshot is None:
+            raw = probe._read_source(entry.source, entry.maximum, entry.label)
+        else:
+            raw = snapshot.get(entry.source)
+            if type(raw) is not bytes or not 0 < len(raw) <= entry.maximum:
+                raise probe.ProbeBuildError(f"{entry.label} is missing or outside its byte bounds in the project snapshot")
+        files[entry.member] = raw
+    return files
+
+
 def _require_unreserved_paths(expected: dict[str, str]) -> None:
     for path in expected:
         folded = path.casefold()
@@ -78,6 +132,7 @@ def build_network_smoke(
     output: Path, *, peer_enrollment: Path | None = None,
     fixture_version: Literal["v1", "v2", "dns-measurement", "dns-qdisc"] = "v1",
     dns_qdisc_simulator_peer: Path | None = None,
+    _project_snapshot: Mapping[Path, bytes] | None = None,
 ) -> NetworkSmokeBuildReceipt:
     """Assemble one reviewed fixture version in a new zero-NIC or paired image."""
     try:
@@ -129,41 +184,28 @@ def build_network_smoke(
             executables=executables, dynamic_programs=runtime._DYNAMIC_PROGRAMS | extra_programs,
         )
 
+        project = _read_project_members(_analysis_project_inputs(fixture_version), _project_snapshot)
         fixture_path, fixture_sha256 = _FIXTURE_SOURCES[fixture_version]
-        fixture = probe._read_source(_ROOT / "fixtures" / PurePosixPath(fixture_path).name, probe.MAX_INIT_BYTES, "Network fixture")
+        fixture = project[_NETWORK_PROTOCOL if fixture_version == "v2" else fixture_path]
         if runtime._sha256(fixture) != fixture_sha256:
             raise NetworkSmokeBuildError("Network fixture SHA-256 differs from the reviewed baseline")
         read_only = frozenset({_PEER_FILE})
-        project_modules = _PROJECT_MODULES
         if fixture_version == "v2":
-            wrapper = probe._read_source(_ROOT / "fixtures" / "network_smoke_files.py", probe.MAX_INIT_BYTES, "Network filesystem fixture")
-            if runtime._sha256(wrapper) != NETWORK_SMOKE_FILES_FIXTURE_SHA256:
+            if runtime._sha256(project[_FILES_FIXTURE]) != NETWORK_SMOKE_FILES_FIXTURE_SHA256:
                 raise NetworkSmokeBuildError("Network filesystem fixture SHA-256 differs from the reviewed baseline")
-            files.update({_FILES_FIXTURE: wrapper, _NETWORK_PROTOCOL: fixture})
             read_only |= {_FILES_FIXTURE, _NETWORK_PROTOCOL}
             fixture_sha256 = NETWORK_SMOKE_FILES_FIXTURE_SHA256
-        else:
-            files[fixture_path] = fixture
         if measurement:
-            project_modules += _MEASUREMENT_MODULES
             read_only |= {fixture_path} | {f"{_PACKAGE}/{module}" for module in _MEASUREMENT_MODULES}
         if fixture_version == "dns-qdisc":
-            workload = probe._read_source(_ROOT / "fixtures" / PurePosixPath(_MEASUREMENT_FIXTURE).name,
-                                          probe.MAX_INIT_BYTES, "Paired DNS guest workload")
-            if runtime._sha256(workload) != NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256:
+            if runtime._sha256(project[_DNS_GUEST_WORKLOAD]) != NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256:
                 raise NetworkSmokeBuildError("Paired DNS guest workload SHA-256 differs from the reviewed baseline")
-            files[_DNS_GUEST_WORKLOAD] = workload
             read_only |= {_DNS_GUEST_WORKLOAD}
-        init = probe._read_source(_ROOT / "fixtures" / "network_smoke_init.sh", probe.MAX_INIT_BYTES, "Network smoke init")
+        init = project["init"]
         if not init.startswith(b"#!/bin/busybox sh\n") or not init.endswith(b"\n") or b"\r" in init or b"\0" in init:
             raise NetworkSmokeBuildError("Network smoke init requires the reviewed BusyBox shebang and LF line endings")
-        supervisor = probe._read_source(
-            _ROOT / "fixtures" / "blackout_smoke_supervisor.py", runtime.MAX_SUPERVISOR_BYTES, "Network smoke supervisor",
-        )
-        files.update({f"{_PACKAGE}/{module}": probe._read_source(
-            _ROOT / "chameleon" / module, _MAX_MODULE_BYTES, "Reviewed network smoke source",
-        ) for module in project_modules})
-        files.update({"bin/busybox": binary, "init": init, _SUPERVISOR: supervisor})
+        files.update(project)
+        files["bin/busybox"] = binary
         if peer_raw is not None:
             files[_PEER_FILE] = peer_raw
         if neighbor is not None:
@@ -177,7 +219,7 @@ def build_network_smoke(
         probe._write_new(output, archive)
         return NetworkSmokeBuildReceipt(
             mode, _KERNEL_COMMAND_LINES[mode], busybox_sha256, fixture_sha256,
-            runtime._sha256(init), runtime._sha256(supervisor),
+            runtime._sha256(init), runtime._sha256(project[_SUPERVISOR]),
             runtime_manifest_sha256, len(expected), runtime_bytes, runtime._sha256(archive), len(archive), peer_sha256,
             dns_qdisc_simulator_neighbor_sha256=None if neighbor is None else neighbor.sha256,
         )

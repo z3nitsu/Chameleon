@@ -29,6 +29,7 @@ from test_netem_module import module, signed
 from test_simulator_link import POLICY
 from test_simulator_paired_image_build import GHOST, SLOW
 from tools import build_paired_images as paired
+from tools import build_blackout_probe as probe
 from tools.build_network_smoke import _NETWORK_STDLIB
 
 
@@ -137,6 +138,44 @@ class PairedImagesBuildTests(unittest.TestCase):
         self.assertEqual(self.build(output=duplicate), first)
         self.assertEqual({file.name: file.read_bytes() for file in output.iterdir()},
                          {file.name: file.read_bytes() for file in duplicate.iterdir()})
+
+    def test_shared_project_members_use_one_snapshot_across_the_two_archives(self):
+        source = REPO / "chameleon" / "simulation.py"
+        original = source.read_bytes()
+        after_analysis = False
+        sampled = []
+        read_source = paired._read_source
+        build_analysis = paired.build_network_smoke
+
+        def read_project(path, maximum, label):
+            raw = read_source(path, maximum, label)
+            if path == source:
+                sampled.append(after_analysis)
+                if after_analysis:
+                    return raw + b"\n# A later source revision.\n"
+            return raw
+
+        def build_then_change_source(*args, **kwargs):
+            nonlocal after_analysis
+            receipt = build_analysis(*args, **kwargs)
+            after_analysis = True
+            return receipt
+
+        with (
+            patch.object(paired, "_read_source", side_effect=read_project),
+            patch.object(probe, "_read_source", side_effect=read_project),
+            patch.object(paired, "build_network_smoke", side_effect=build_then_change_source),
+        ):
+            result = self.build()
+
+        self.assertTrue(after_analysis)
+        self.assertEqual(sampled, [False])
+        output = self.inputs["output"]
+        self.check_members(result, output)
+        for archive in ARCHIVE_NAMES:
+            with self.subTest(archive=archive):
+                entries = archive_entries(gzip.decompress((output / archive).read_bytes()))
+                self.assertEqual(entries["usr/lib/python3.14/chameleon/simulation.py"][1], original)
 
     def test_other_reviewed_profiles_select_exact_fixture_without_qdisc_sidecars(self):
         for version, digest in (("v1", NETWORK_SMOKE_FIXTURE_SHA256), ("dns-measurement", NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256)):

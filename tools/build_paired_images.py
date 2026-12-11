@@ -8,6 +8,7 @@ from dataclasses import asdict
 from hashlib import sha256
 from itertools import islice
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal
 
 from chameleon.evidence_manifest import canonical_json
@@ -19,8 +20,8 @@ from chameleon.simulator_peer_enrollment import enroll_simulator_peer
 
 from .build_blackout_probe import ProbeBuildError, _read_source, _write_new
 from .build_blackout_smoke import _check_digest
-from .build_network_smoke import _FIXTURE_SOURCES, _FIXTURE_VERSIONS, build_network_smoke
-from .build_simulator_image import build_simulator_image
+from .build_network_smoke import _FIXTURE_SOURCES, _FIXTURE_VERSIONS, _analysis_project_inputs, build_network_smoke
+from .build_simulator_image import _simulator_project_inputs, build_simulator_image
 from .scoped_image_set_output import create_image_set_output, publish_image_set_marker
 
 
@@ -69,6 +70,12 @@ def build_paired_images(
         if fixture_version in ("dns-measurement", "dns-qdisc") and boot.pins.dns_sha256 is None:
             raise PairedImagesBuildError("The paired DNS image set requires an enabled simulated DNS provider")
 
+        sources: dict[Path, bytes] = {}
+        for member in (*_analysis_project_inputs(fixture_version), *_simulator_project_inputs(qdisc=qdisc)):
+            if member.source not in sources:
+                sources[member.source] = _read_source(member.source, member.maximum, member.label)
+        project_snapshot = MappingProxyType(sources)
+
         directory = create_image_set_output(output)
         analysis_archive = directory / "analysis.cpio.gz"
         simulator_archive = directory / "simulator.cpio.gz"
@@ -86,13 +93,13 @@ def build_paired_images(
         analysis_image = build_network_smoke(
             busybox, busybox_sha256, analysis_runtime_root, analysis_runtime_manifest, analysis_runtime_manifest_sha256,
             analysis_archive, peer_enrollment=analysis_sidecar, fixture_version=fixture_version,
-            dns_qdisc_simulator_peer=simulator_sidecar if qdisc else None,
+            dns_qdisc_simulator_peer=simulator_sidecar if qdisc else None, _project_snapshot=project_snapshot,
         )
         simulator_image = build_simulator_image(
             busybox, busybox_sha256, simulator_runtime_root, simulator_runtime_manifest, simulator_runtime_manifest_sha256,
             boot_sidecar, simulator_archive, peer_enrollment=simulator_sidecar,
             netem_module=netem_module, netem_module_sha256=netem_module_sha256,
-            dns_qdisc_analysis_peer=analysis_sidecar if qdisc else None,
+            dns_qdisc_analysis_peer=analysis_sidecar if qdisc else None, _project_snapshot=project_snapshot,
         )
         image_set = PairedImageSet(link, boot, analysis_image, simulator_image)
         fixture_sha256 = NETWORK_SMOKE_FILES_FIXTURE_SHA256 if fixture_version == "v2" else _FIXTURE_SOURCES[fixture_version][1]

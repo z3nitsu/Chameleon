@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import stat
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
@@ -22,6 +23,7 @@ from chameleon.simulator_peer_enrollment import MAX_SIMULATOR_PEER_BYTES, decode
 
 from . import build_blackout_probe as probe
 from . import build_blackout_smoke as runtime
+from .build_network_smoke import _ProjectInput, _read_project_members
 
 
 MAX_RUNTIME_BYTES = 128 * 1024 * 1024
@@ -60,6 +62,15 @@ _DNS_QDISC_PROJECT_MODULES = (
 
 class SimulatorImageBuildError(probe.ProbeBuildError):
     """The reviewed simulator files cannot be assembled into an image."""
+
+
+def _simulator_project_inputs(*, qdisc: bool) -> tuple[_ProjectInput, ...]:
+    modules = _PROJECT_MODULES + _DNS_QDISC_PROJECT_MODULES if qdisc else _PROJECT_MODULES
+    return (
+        _ProjectInput("init", _ROOT / "fixtures" / "simulator_guest_init.sh", probe.MAX_INIT_BYTES, "Simulator init"),
+        *(_ProjectInput(str(_PACKAGE / name), _ROOT / "chameleon" / name, _MAX_MODULE_BYTES, "Reviewed simulator source")
+          for name in modules),
+    )
 
 
 def _runtime_files(data: bytes, provider_pins: dict[str, str], network_programs: frozenset[str]) -> dict[str, str]:
@@ -103,6 +114,7 @@ def build_simulator_image(
     boot_enrollment: Path, output: Path, *, peer_enrollment: Path | None = None,
     netem_module: Path | None = None, netem_module_sha256: str | None = None,
     dns_qdisc_analysis_peer: Path | None = None,
+    _project_snapshot: Mapping[Path, bytes] | None = None,
 ) -> SimulatorImageReceipt:
     """Write one new deterministic image from reviewed local files and enrolled digests."""
     try:
@@ -164,18 +176,15 @@ def build_simulator_image(
             executables=frozenset(executables), dynamic_programs=dynamic_programs,
         )
 
-        init = probe._read_source(_ROOT / "fixtures" / "simulator_guest_init.sh", probe.MAX_INIT_BYTES, "Simulator init")
+        project = _read_project_members(_simulator_project_inputs(qdisc=dns_qdisc_raw is not None), _project_snapshot)
+        init = project["init"]
         if not init.startswith(b"#!/bin/busybox sh\n") or not init.endswith(b"\n") or b"\r" in init or b"\0" in init:
             raise SimulatorImageBuildError("Simulator init requires the reviewed BusyBox shebang and LF line endings")
-        project_modules = _PROJECT_MODULES
         if dns_qdisc_raw is not None:
             files[_DNS_QDISC_ANALYSIS_PEER] = dns_qdisc_raw
             files[_DNS_QDISC_PERMANENT_NEIGHBORS] = DNS_QDISC_PERMANENT_NEIGHBORS_MARKER
-            project_modules += _DNS_QDISC_PROJECT_MODULES
-        files.update({str(_PACKAGE / module): probe._read_source(
-            _ROOT / "chameleon" / module, _MAX_MODULE_BYTES, "Reviewed simulator source",
-        ) for module in project_modules})
-        files.update({"bin/busybox": binary, "init": init, _BOOT_FILE: raw})
+        files.update(project)
+        files.update({"bin/busybox": binary, _BOOT_FILE: raw})
         if peer_raw is not None:
             files[_PEER_FILE] = peer_raw
         if module_raw is not None:
