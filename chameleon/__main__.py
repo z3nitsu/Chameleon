@@ -141,6 +141,9 @@ def main(argv: list[str] | None = None) -> int:
     paired_actions = paired.add_subparsers(dest="action", required=True)
     paired_preflight = paired_actions.add_parser("preflight", help="Verify the enrolled provider, link and idle domains")
     paired_preflight.add_argument("--lab", required=True, type=Path, help="Private paired operator enrollment JSON")
+    paired_paused_report = paired_actions.add_parser("show-paused", help="Read a retained successful paused qualification")
+    paired_paused_report.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
+    paired_paused_report.add_argument("--run", help="Run UUID as 32 lowercase hex characters (default: latest retained)")
     for action, description in (
         ("run", "Run the reviewed paired network fixture"),
         ("recover", "Recover the paired lab's pending controller record"),
@@ -468,10 +471,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(output, indent=2, sort_keys=True))
             return exit_code
         elif args.command == "paired":
-            from .paired_cli import run_paired_command, run_paired_preflight
+            from .paired_cli import run_paired_command, run_paired_preflight, show_paired_paused_report
 
             if args.action == "preflight":
                 output = run_paired_preflight(args.lab)
+            elif args.action == "show-paused":
+                exit_code, output = show_paired_paused_report(args.state, run_id=args.run)
+                print(json.dumps(output, indent=2, sort_keys=True))
+                return exit_code
             else:
                 exit_code, output = run_paired_command(
                     args.action, lab_path=args.lab, state_path=args.state,

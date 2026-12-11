@@ -23,6 +23,7 @@ from .controller import (
 from .controller_lease_observation import observe_controller_lease
 from .evidence import _read_regular
 from .evidence_manifest import EvidenceError, _utc, experiment_id
+from .paused_report import MAX_PAUSED_REPORT_BYTES, PausedReportError, decode_paused_report
 
 _CONTROLLER_DB = "controller.sqlite3"
 _JOURNAL_LIMIT = 64 * 1024 * 1024
@@ -50,6 +51,10 @@ _COLUMNS = (
     "run_id, fixture_id, fixture_sha256, world_sha256, timeout_seconds, start_utc, end_utc, "
     "outcome, exit_code, evidence, cleanup, pending, reset_required, collection_attempted"
 )
+_PAUSED_PHASES = (
+    Phase.VALIDATE, Phase.VERIFY_IDLE, Phase.RESTORE, Phase.APPLY_WORLD, Phase.VERIFY_PAUSED,
+    Phase.STOP, Phase.RESET, Phase.VERIFY_IDLE, Phase.FINISH,
+)
 
 type StatusLabel = Literal[
     "in-progress", "pending", "recovery-required", "publication-pending", "finished", "no-pending-run",
@@ -75,6 +80,13 @@ class ControllerStatus:
             "record": None if self.record is None else asdict(self.record),
             "latest_event": None if self.latest_event is None else asdict(self.latest_event),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class RetainedPausedReport:
+    record: RunRecord
+    observation: dict[str, object]
+    sha256: str
 
 
 def _identity(info: os.stat_result) -> tuple[int, ...]:
@@ -287,3 +299,87 @@ def inspect_controller_status(state: Path, *, run_id: str | None = None) -> Cont
         elif before == ("not-observed", None):
             lease = "not-observed"
     return ControllerStatus(_status(record, lease), lease, record, event)
+
+
+def _paused_row(db: sqlite3.Connection, run_id: str | None) -> tuple[str, bytes, str] | None:
+    table = db.execute("SELECT name, type FROM sqlite_schema WHERE name = 'paused_reports' COLLATE NOCASE").fetchone()
+    if table is None:
+        return None
+    if tuple(table) != ("paused_reports", "table"):
+        raise ControllerStatusError("The retained paused report table is invalid.")
+    if run_id is None:
+        newest = db.execute(
+            "SELECT CASE WHEN typeof(run_id) = 'text' AND length(run_id) = 32 THEN run_id END "
+            "FROM paused_reports ORDER BY rowid DESC LIMIT 1",
+        ).fetchone()
+        if newest is None:
+            return None
+        run_id = experiment_id(newest[0])
+    rows = tuple(db.execute(
+        "SELECT run_id, CASE WHEN typeof(report_json) = 'blob' AND length(report_json) BETWEEN 1 AND ? THEN report_json END, "
+        "CASE WHEN typeof(report_sha256) = 'text' AND length(report_sha256) = 64 THEN report_sha256 END "
+        "FROM paused_reports WHERE run_id = ? LIMIT 2",
+        (MAX_PAUSED_REPORT_BYTES, run_id),
+    ))
+    if not rows:
+        return None
+    if len(rows) != 1 or rows[0][0] != run_id or type(rows[0][1]) is not bytes or type(rows[0][2]) is not str:
+        raise ControllerStatusError("The retained paused report payload or digest is invalid.")
+    return run_id, rows[0][1], rows[0][2]
+
+
+def _require_completed_pause(db: sqlite3.Connection, row: sqlite3.Row, record: RunRecord) -> None:
+    if (
+        record.outcome is not Outcome.COMPLETED or record.cleanup is not CleanupStatus.VERIFIED
+        or record.pending or record.publication_pending or record.exit_code is not None
+        or record.evidence is not EvidenceStatus.UNAVAILABLE or _flag(row["collection_attempted"])
+        or not _flag(row["reset_required"])
+    ):
+        raise ControllerStatusError("The retained report does not belong to a completed paused qualification.")
+    history = tuple(_event(event) for event in db.execute(
+        "SELECT phase, timestamp_utc, error FROM events WHERE run_id = ? ORDER BY sequence LIMIT ?",
+        (record.run_id, len(_PAUSED_PHASES) + 1),
+    ))
+    if len(history) != len(_PAUSED_PHASES) or any(
+        event is None or event.phase is not phase or event.error is not None
+        for event, phase in zip(history, _PAUSED_PHASES, strict=True)
+    ):
+        raise ControllerStatusError("The retained report lacks a successful paused qualification lifecycle.")
+    terminal = history[-1]
+    if terminal is None or terminal.timestamp_utc != record.end_utc:
+        raise ControllerStatusError("The retained report lacks a successful paused qualification lifecycle.")
+
+
+def inspect_paused_report(state: Path, *, run_id: str | None = None) -> RetainedPausedReport | None:
+    """Read one verified historical paused qualification from existing state."""
+    if run_id is not None:
+        try:
+            run_id = experiment_id(run_id)
+        except EvidenceError:
+            raise ControllerStatusError("Invalid recorded run ID.") from None
+    try:
+        with _controller_database(state.absolute()) as database, _read_database(database) as db:
+            lab = _lab(db)
+            retained = _paused_row(db, run_id)
+            if retained is None:
+                return None
+            selected_id, raw, digest = retained
+            row = _run(db, selected_id)
+            if row is None:
+                raise ControllerStatusError("The retained paused report has no recorded run.")
+            record = _record(db, row, lab)
+            _require_completed_pause(db, row, record)
+            try:
+                observation = decode_paused_report(raw, digest)
+            except PausedReportError:
+                raise ControllerStatusError("The retained paused observation failed verification.") from None
+            if (
+                observation.get("scope"), observation.get("run_id"), observation.get("deployment_sha256"),
+                observation.get("world_sha256"),
+            ) != ("paired-paused-qualification", record.run_id, record.lab_binding_sha256, record.spec.world_sha256):
+                raise ControllerStatusError("The retained paused observation differs from its recorded run.")
+            return RetainedPausedReport(record, observation, digest)
+    except ControllerStatusError:
+        raise
+    except (OSError, RuntimeError, sqlite3.Error, ValueError):
+        raise ControllerStatusError("The retained paused report is unavailable or invalid.") from None

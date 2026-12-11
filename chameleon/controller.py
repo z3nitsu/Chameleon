@@ -16,6 +16,7 @@ from time import monotonic
 from typing import Literal, Protocol, TypeVar
 from uuid import uuid4
 
+from .paused_report import decode_paused_report, encode_paused_report
 from .storage_capacity import is_storage_capacity_error
 
 STORAGE_CAPACITY_EXHAUSTED = "storage-capacity-exhausted"
@@ -228,6 +229,11 @@ CREATE TABLE IF NOT EXISTS events (
     timestamp_utc TEXT NOT NULL,
     error TEXT
 );
+CREATE TABLE IF NOT EXISTS paused_reports (
+    run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+    report_json BLOB NOT NULL,
+    report_sha256 TEXT NOT NULL
+);
 """
 
 
@@ -405,6 +411,7 @@ class Controller:
 
     def _finish(
         self, run_id: str, outcome: Outcome, cleanup: CleanupStatus, *, evidence: EvidenceStatus | None,
+        paused_report: tuple[bytes, str] | None = None,
     ) -> RunRecord:
         with self._database() as db:
             timestamp = _now()
@@ -414,6 +421,12 @@ class Controller:
                 "end_utc = COALESCE(end_utc, ?) WHERE run_id = ?",
                 (outcome, cleanup, evidence, cleanup is CleanupStatus.FAILED, timestamp, run_id),
             )
+            if paused_report is not None and outcome is Outcome.COMPLETED and cleanup is CleanupStatus.VERIFIED:
+                payload, digest = paused_report
+                db.execute(
+                    "INSERT INTO paused_reports (run_id, report_json, report_sha256) VALUES (?, ?, ?)",
+                    (run_id, payload, digest),
+                )
             db.execute(
                 "INSERT INTO events (run_id, phase, timestamp_utc) VALUES (?, ?, ?)",
                 (run_id, Phase.FINISH, timestamp),
@@ -537,7 +550,7 @@ class Controller:
 
         The trusted observer starts the enrolled guests paused and must never
         resume them. Stop and reset use the ordinary durable recovery path.
-        The report is carried in memory and is discarded if the run fails.
+        Only successful observations are committed with the terminal run record.
         """
         if self._paused_observer is None:
             raise ValueError("paused qualification requires a configured observer")
@@ -553,7 +566,7 @@ class Controller:
         outcome = Outcome.FAILED
         cleanup = CleanupStatus.NOT_REQUIRED
         evidence: EvidenceStatus | None = None
-        report = None
+        encoded_report = None
         paused_observer = self._paused_observer
         try:
             self._stage(phase, self._budget(run_id, cancellation), lambda budget: self._backend.validate(spec, budget))
@@ -569,13 +582,10 @@ class Controller:
             if paused_observer is not None:
                 phase = Phase.VERIFY_PAUSED
 
-                def verify_paused(budget: Budget) -> dict[str, object]:
-                    observed = paused_observer(spec, budget)
-                    if type(observed) is not dict or any(type(key) is not str for key in observed):
-                        raise TypeError("paused observer must return a report with string keys")
-                    return observed
-
-                report = self._stage(phase, self._budget(run_id, cancellation), verify_paused)
+                encoded_report = self._stage(
+                    phase, self._budget(run_id, cancellation),
+                    lambda budget: encode_paused_report(paused_observer(spec, budget)),
+                )
             else:
                 phase = Phase.PREPARE_COLLECTION
                 with self._database() as db:
@@ -621,10 +631,10 @@ class Controller:
         elif phase is Phase.VERIFY_IDLE:
             # An idle result never arrived. Require explicit reconciliation.
             cleanup = CleanupStatus.FAILED
-        record = self._finish(run_id, outcome, cleanup, evidence=evidence)
+        record = self._finish(run_id, outcome, cleanup, evidence=evidence, paused_report=encoded_report)
         if record.pending or record.outcome is not Outcome.COMPLETED or record.cleanup is not CleanupStatus.VERIFIED:
-            report = None
-        return record, report
+            encoded_report = None
+        return record, decode_paused_report(*encoded_report) if encoded_report is not None else None
 
     def recover(self, *, expected_spec: RunSpec | None = None, expected_run_id: str | None = None) -> RunRecord | None:
         """Reconcile the pending run, optionally requiring its exact ID and enrolled inputs."""

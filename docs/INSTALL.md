@@ -77,6 +77,15 @@ chameleon paired qualify-paused --lab LAB.json --state STATE_DIRECTORY --operato
 
 If the controller reports a pending record or is interrupted, use `paired recover` with the original enrollment and state directory. Resolve any remaining quarantine before starting another operation. Save a successful JSON report in private qualification storage alongside its run ID and enrollment digest.
 
+When qualification completes with verified cleanup, the controller stores the exact paused observation and its SHA-256 in the same transaction as the terminal record. Retrieve it from the original private state directory. `show-paused` reads the protected local journal without contacting the provider. It shows the latest retained qualification by default. Supply `--run` for a specific run ID.
+
+```sh
+chameleon paired show-paused --state STATE_DIRECTORY
+chameleon paired show-paused --state STATE_DIRECTORY --run RUN_ID
+```
+
+On success, both commands report `status: "paused-verified"` with `record`, `paused_observation`, and `paused_report_sha256`. A lookup with no matching retained receipt reports `status: "no-paused-report"` and exits 1. That includes incomplete runs and runs recorded before receipt retention was introduced. Invalid or corrupt state is rejected. The receipt describes the original paused observations and verified cleanup. Use a fresh live qualification for the current deployment. [Scope and negative controls](THREAT_MODEL.md#admission-and-negative-controls)
+
 ```sh
 chameleon paired run --lab LAB.json --state STATE_DIRECTORY
 chameleon paired recover --lab LAB.json --state STATE_DIRECTORY

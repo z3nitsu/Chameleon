@@ -15,6 +15,7 @@ from chameleon import paired_cli
 from chameleon.__main__ import main
 from chameleon.config import ConfigurationError
 from chameleon.controller import CleanupStatus, ContainmentRejected, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec
+from chameleon.controller_status import RetainedPausedReport
 from chameleon.events import EventType
 from chameleon.fixture_receipts import FixtureId
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
@@ -184,6 +185,20 @@ class PairedControllerCliTests(unittest.TestCase):
         self.assert_cancellable(self.session.qualify_paused)
         self.session.run.assert_not_called()
 
+    def test_show_paused_refuses_an_observation_from_another_scope(self):
+        retained = RetainedPausedReport(RECORD, {"scope": "other"}, "c" * 64)
+        output, errors = io.StringIO(), io.StringIO()
+        with (
+            patch.object(paired_cli, "inspect_paused_report", return_value=retained) as inspect,
+            redirect_stdout(output), redirect_stderr(errors),
+        ):
+            code = main(["paired", "show-paused", "--state", str(STATE), "--run", SOURCE_ID])
+        self.assertEqual((code, output.getvalue()), (1, ""))
+        self.assertIn("valid paired paused qualification", json.loads(errors.getvalue())["error"])
+        inspect.assert_called_once_with(STATE, run_id=SOURCE_ID)
+        self.load.assert_not_called()
+        self.session_type.assert_not_called()
+
 
 class PairedControllerCliIntegrationTests(unittest.TestCase):
     def test_run_seals_verified_evidence_and_recover_finds_no_pending_work(self):
@@ -219,6 +234,8 @@ class PairedControllerCliIntegrationTests(unittest.TestCase):
             self.assertEqual([call.kwargs["existing_only"] for call in scenario.registration.call_args_list], [False, True])
 
     def test_paused_qualification_returns_observed_roles_after_both_original_resets(self):
+        path_type = type(Path())
+        real_lstat = path_type.lstat
         scenario = scripted_pair.PairedNetworkSmokeBackendTests()
         self.addCleanup(scenario.doCleanups)
         scenario.setUp()
@@ -248,11 +265,24 @@ class PairedControllerCliIntegrationTests(unittest.TestCase):
             self.assertEqual(scenario.startup_checks, [])
             self.assertEqual(self.invoke("recover", scenario.root), {"ok": True, "status": "no-pending-run", "record": None})
 
-    def invoke(self, operation, state, *flags):
+        with (
+            patch.object(path_type, "lstat", real_lstat),
+            patch.object(paired_cli, "load_paired_lab", side_effect=AssertionError("unexpected enrollment read")),
+            patch.object(paired_cli, "PairedNetworkSmokeSession", side_effect=AssertionError("unexpected provider setup")),
+        ):
+            self.assertEqual(self.invoke("show-paused", scenario.root), report)
+            self.assertEqual(self.invoke("show-paused", scenario.root, "--run", record["run_id"]), report)
+            self.assertEqual(self.invoke("show-paused", scenario.root, "--run", SOURCE_ID, expected_code=1), {
+                "ok": False, "status": "no-paused-report", "record": None,
+            })
+        self.assertRegex(report["paused_report_sha256"], r"^[0-9a-f]{64}$")
+
+    def invoke(self, operation, state, *flags, expected_code=0):
         output, errors = io.StringIO(), io.StringIO()
+        lab = [] if operation == "show-paused" else ["--lab", str(LAB)]
         with redirect_stdout(output), redirect_stderr(errors):
-            code = main(["paired", operation, "--lab", str(LAB), "--state", str(state), *flags])
-        self.assertEqual((code, errors.getvalue()), (0, ""))
+            code = main(["paired", operation, *lab, "--state", str(state), *flags])
+        self.assertEqual((code, errors.getvalue()), (expected_code, ""))
         return json.loads(output.getvalue())
 
 

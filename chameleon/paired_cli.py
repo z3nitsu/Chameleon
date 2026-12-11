@@ -1,20 +1,78 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Local operator commands for an enrolled connected lab."""
 
+import re
 import sqlite3
 from pathlib import Path
 from time import monotonic
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .config import ConfigurationError
-from .controller import Budget, CleanupStatus, EvidenceStatus, LabBusy, Outcome, RecoveryRequired
+from .controller import Budget, CleanupStatus, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord
+from .controller_status import ControllerStatusError, inspect_paused_report
 from .evidence_manifest import experiment_id
 from .paired_idle_preflight import inspect_idle_paired_lab
 from .paired_lab_config import load_paired_lab
 from .paired_network_smoke_session import PairedNetworkSmokeSession
+from .paused_report import encode_paused_report
 from .smoke_cli import _MAX_ERROR_CHARS, _cancellation_signals, _managed_record_result, _storage_capacity_result
 from .storage_capacity import is_storage_capacity_error
 from .virtualization import PreflightError
+
+
+_PAUSED_DIGEST_FIELDS = {
+    "deployment_sha256", "world_sha256", "before_start_sha256", "provider_sha256", "link_sha256", "paused_link_sha256",
+}
+_PAUSED_ROLE_CHECKS = {"tap_verified", "serial_writer_verified", "diagnostic_writer_verified"}
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def _paired_paused_report(record: RunRecord, observation: object) -> bool:
+    if (
+        type(observation) is not dict
+        or observation.keys() != _PAUSED_DIGEST_FIELDS | {"scope", "run_id", "roles"}
+        or observation["scope"] != "paired-paused-qualification"
+        or observation["run_id"] != record.run_id
+        or observation["deployment_sha256"] != record.lab_binding_sha256
+        or observation["world_sha256"] != record.spec.world_sha256
+    ):
+        return False
+    if any(type(observation[key]) is not str or not _DIGEST.fullmatch(observation[key]) for key in _PAUSED_DIGEST_FIELDS):
+        return False
+    roles = observation["roles"]
+    if type(roles) is not dict or roles.keys() != {"analysis", "simulator"}:
+        return False
+    domains = set()
+    for role in roles.values():
+        if (
+            type(role) is not dict or role.keys() != _PAUSED_ROLE_CHECKS | {"domain_uuid", "state"}
+            or role["state"] != "paused" or any(role[check] is not True for check in _PAUSED_ROLE_CHECKS)
+            or type(role["domain_uuid"]) is not str
+        ):
+            return False
+        try:
+            domain = UUID(role["domain_uuid"])
+        except ValueError:
+            return False
+        if domain.int == 0 or str(domain) != role["domain_uuid"]:
+            return False
+        domains.add(domain)
+    return len(domains) == 2
+
+
+def show_paired_paused_report(state: Path, *, run_id: str | None = None) -> tuple[int, dict[str, object]]:
+    """Read a completed qualification from the existing private state."""
+    try:
+        retained = inspect_paused_report(state, run_id=run_id)
+    except ControllerStatusError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    if retained is None:
+        return 1, {"ok": False, "status": "no-paused-report", "record": None}
+    if not _paired_paused_report(retained.record, retained.observation):
+        raise ConfigurationError("The retained observation is not a valid paired paused qualification")
+    code, result = _managed_record_result(retained.record, ok=True, status="paused-verified")
+    result.update(paused_observation=retained.observation, paused_report_sha256=retained.sha256)
+    return code, result
 
 
 def run_paired_preflight(lab_path: Path) -> dict[str, object]:
@@ -100,11 +158,7 @@ def run_paired_command(
         ok = (
             record.outcome is Outcome.COMPLETED and record.cleanup is CleanupStatus.VERIFIED
             and record.exit_code is None and record.evidence is EvidenceStatus.UNAVAILABLE
-            and type(paused_observation) is dict
-            and paused_observation.get("scope") == "paired-paused-qualification"
-            and paused_observation.get("run_id") == record.run_id
-            and paused_observation.get("deployment_sha256") == record.lab_binding_sha256
-            and paused_observation.get("world_sha256") == record.spec.world_sha256
+            and _paired_paused_report(record, paused_observation)
         )
         status = "paused-verified" if ok else "failed"
     else:
@@ -114,8 +168,9 @@ def run_paired_command(
         )
         status = "completed" if ok else "failed"
     code, result = _managed_record_result(record, ok=ok, status=status)
-    if paused_only and ok:
-        result["paused_observation"] = paused_observation
+    if paused_only and ok and paused_observation is not None:
+        _, digest = encode_paused_report(paused_observation)
+        result.update(paused_observation=paused_observation, paused_report_sha256=digest)
     if source_experiment_id is not None:
         result["replay_of"] = source_experiment_id
     return code, result

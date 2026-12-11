@@ -6,6 +6,7 @@ import sqlite3
 import unittest
 from contextlib import closing
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -15,6 +16,7 @@ from chameleon.controller import (
     Budget, CleanupStatus, ContainmentRejected, Controller, EvidenceStatus, LabBusy, Outcome, Phase, RecoveryRequired,
 )
 from chameleon.controller_status import inspect_controller_status
+from chameleon.paused_report import MAX_PAUSED_REPORT_BYTES, PausedReportError, decode_paused_report, encode_paused_report
 from test_controller import LAB_BINDING_SHA256, LAB_ID, SPEC, RecordingBackend, RecordingPublisher, _fail
 
 
@@ -40,10 +42,18 @@ class PausedControllerTests(unittest.TestCase):
             paused_observer=self.observer if paused else None,
         )
 
+    def stored_reports(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT run_id, report_json, report_sha256 FROM paused_reports").fetchall()
+
     def test_records_paused_phase_before_callback_and_retains_report_after_verified_cleanup(self):
         controller = self.controller()
         peer = self.controller()
-        self.backend.hooks["reset"] = lambda _: self.assertEqual(len(self.publisher.records), 0)
+        def reset(_budget):
+            self.assertEqual(self.stored_reports(), [])
+            self.observer.return_value["roles"].clear()
+
+        self.backend.hooks["reset"] = reset
 
         def observe(spec, budget):
             self.assertEqual(spec, SPEC)
@@ -58,7 +68,7 @@ class PausedControllerTests(unittest.TestCase):
 
         self.observer.side_effect = observe
         record, facts = controller.qualify_paused(SPEC)
-        self.assertEqual(facts, self.observer.return_value)
+        self.assertEqual(facts, {"scope": "qualification", "roles": ["analysis", "simulator"]})
         self.observer.assert_called_once()
         self.assertEqual(record.outcome, Outcome.COMPLETED)
         self.assertEqual(record.cleanup, CleanupStatus.VERIFIED)
@@ -73,6 +83,11 @@ class PausedControllerTests(unittest.TestCase):
         ])
         self.assertEqual(self.publisher.records, [])
         self.assertEqual(inspect_controller_status(self.root, run_id=record.run_id).record, record)
+        persisted_run, payload, digest = self.stored_reports()[0]
+        self.assertEqual(persisted_run, record.run_id)
+        self.assertEqual(payload, b'{"roles":["analysis","simulator"],"scope":"qualification"}')
+        self.assertEqual(digest, sha256(payload).hexdigest())
+        self.assertEqual(decode_paused_report(payload, digest), facts)
         self.assertIsNone(peer.recover(expected_spec=SPEC))
 
     def test_modes_reject_wrong_entry_before_reservation(self):
@@ -105,7 +120,10 @@ class PausedControllerTests(unittest.TestCase):
         self.observer.return_value = {1: "invalid report key"}
         record, facts = controller.qualify_paused(SPEC)
         self.assertEqual((record.outcome, record.cleanup, facts), (Outcome.FAILED, CleanupStatus.VERIFIED, None))
+        phase, = [event for event in controller.events(record.run_id) if event.error is not None]
+        self.assertEqual((phase.phase, phase.error), (Phase.VERIFY_PAUSED, "PausedReportError"))
         self.assertEqual(self.publisher.records, [])
+        self.assertEqual(self.stored_reports(), [])
 
     def test_cancellation_discards_partial_observations_and_keeps_fresh_cleanup_budgets(self):
         cancellation = Event()
@@ -120,6 +138,7 @@ class PausedControllerTests(unittest.TestCase):
         self.observer.side_effect = observe
         record, facts = self.controller().qualify_paused(SPEC, cancellation=cancellation)
         self.assertEqual((record.outcome, record.cleanup, facts), (Outcome.CANCELLED, CleanupStatus.VERIFIED, None))
+        self.assertEqual(self.stored_reports(), [])
         self.assertIs(cleanup_budgets[0].cancellation, cancellation)
         self.assertEqual(len(cleanup_budgets[1:]), 3)
         for budget in cleanup_budgets[1:]:
@@ -132,6 +151,7 @@ class PausedControllerTests(unittest.TestCase):
         record, facts = controller.qualify_paused(SPEC)
         self.assertEqual((record.outcome, record.cleanup, facts), (Outcome.FAILED, CleanupStatus.FAILED, None))
         self.assertTrue(record.recovery_required)
+        self.assertEqual(self.stored_reports(), [])
         self.assertNotIn("reset", self.backend.calls)
         with self.assertRaises(RecoveryRequired):
             controller.qualify_paused(SPEC)
@@ -146,6 +166,32 @@ class PausedControllerTests(unittest.TestCase):
         self.assertEqual(self.backend.calls, ["stop", "reset", "verify_idle"])
         self.observer.assert_called_once()
         self.assertEqual(self.publisher.records, [])
+        self.assertEqual(self.stored_reports(), [])
+
+    def test_report_write_failure_rolls_back_success_and_leaves_the_original_run_for_recovery(self):
+        controller = self.controller()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "CREATE TRIGGER denied_paused_report BEFORE INSERT ON paused_reports "
+                "BEGIN SELECT RAISE(ABORT, 'injected report write failure'); END"
+            )
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "injected report write failure"):
+            controller.qualify_paused(SPEC)
+        self.assertEqual(self.backend.calls[-3:], ["stop", "reset", "verify_idle"])
+        self.assertEqual(self.stored_reports(), [])
+        run_id = self.observer.call_args.args[1].run_id
+        record = self.controller(paused=False).get(run_id)
+        self.assertTrue(record.pending)
+        self.assertIsNone(record.outcome)
+        self.assertIsNone(record.end_utc)
+        self.assertNotIn(Phase.FINISH, [event.phase for event in controller.events(run_id)])
+
+        self.backend.calls.clear()
+        recovered = self.controller(paused=False).recover(expected_spec=SPEC, expected_run_id=run_id)
+        self.assertEqual((recovered.outcome, recovered.cleanup, recovered.pending), (Outcome.INTERRUPTED, CleanupStatus.VERIFIED, False))
+        self.assertEqual(self.backend.calls, ["stop", "reset", "verify_idle"])
+        self.assertEqual(self.stored_reports(), [])
+        self.observer.assert_called_once()
 
     def test_restart_after_observer_process_exit_does_not_collect_or_resume(self):
         child = multiprocessing.get_context("spawn").Process(target=_die_in_paused_observer, args=(self.path,))
@@ -171,6 +217,43 @@ class PausedControllerTests(unittest.TestCase):
         self.assertFalse(record.pending or record.publication_pending)
         self.assertEqual(self.backend.calls, ["stop", "reset", "verify_idle"])
         self.assertEqual(self.publisher.records, [])
+        self.assertEqual(self.stored_reports(), [])
+
+
+class PausedReportTests(unittest.TestCase):
+    def test_exact_utf8_and_maximum_size(self):
+        report = {"scope": "observación", "values": [True, None, -7, 0.125]}
+        expected = '{"scope":"observación","values":[true,null,-7,0.125]}'.encode("utf-8")
+        payload, digest = encode_paused_report(report)
+        self.assertEqual((payload, digest), (expected, sha256(expected).hexdigest()))
+        self.assertEqual(decode_paused_report(payload, digest), report)
+        at_limit = {"a": "x" * (MAX_PAUSED_REPORT_BYTES - len(b'{"a":""}'))}
+        payload, digest = encode_paused_report(at_limit)
+        self.assertEqual(len(payload), MAX_PAUSED_REPORT_BYTES)
+        self.assertEqual(decode_paused_report(payload, digest), at_limit)
+        with self.assertRaises(PausedReportError):
+            encode_paused_report({"a": at_limit["a"] + "x"})
+
+    def test_refuses_noncanonical_corrupt_or_unbounded_reports(self):
+        for raw in (b'{"a":{"x":1,"x":2}}', b'{"b":1,"a":2}', b'{}\n', b'{"a":1e999}', b'{"a":"\\ud800"}', b'\xff', b'[]'):
+            with self.subTest(raw=raw), self.assertRaises(PausedReportError):
+                decode_paused_report(raw, sha256(raw).hexdigest())
+        with self.assertRaises(PausedReportError):
+            decode_paused_report(b"{}", "0" * 64)
+        for value in ({"nested": {1: "value"}}, {"n": float("nan")}, {"n": float("inf")}, {"payload": b"bytes"}):
+            with self.subTest(value=value), self.assertRaises(PausedReportError):
+                encode_paused_report(value)
+        cycle = {}
+        cycle["cycle"] = cycle
+        with self.assertRaises(PausedReportError):
+            encode_paused_report(cycle)
+
+    def test_refuses_deeply_nested_bytes_within_size_bound(self):
+        for depth in (64, 2048):
+            raw = b'{"a":' + b"[" * depth + b"0" + b"]" * depth + b"}"
+            self.assertLess(len(raw), MAX_PAUSED_REPORT_BYTES)
+            with self.subTest(depth=depth), self.assertRaises(PausedReportError):
+                decode_paused_report(raw, sha256(raw).hexdigest())
 
 
 if __name__ == "__main__":
