@@ -5,17 +5,21 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Literal, cast
 
+from .config import ConfigurationError, decode_json_object
 from .dns_frontend_probe_console import DnsFrontendProbeObservation, verify_dns_frontend_console
 from .dns_frontend_probe_enrollment import DnsFrontendProbeEnrollment, compile_dns_frontend_probe
 from .ethernet_broker_evidence import _collect_rows
+from .ethernet_broker_format import ROW_HEADER, ROW_MAGIC
+from .events import MAX_COUNTER
+from .evidence_manifest import MAX_EVENT_BYTES
 from .guest_route_enrollment import compile_scoped_guest_routes
 from .network_attribution import NetworkEnvironmentBindings
 from .network_dns_port import respond_to_dns_frame
 from .network_environment import MAX_MACHINES
 from .network_ethernet import EthernetPort
-from .network_frames import ArpRequest, UdpFrame, decode_network_frame
+from .network_frames import ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES, ArpRequest, UdpFrame, decode_network_frame
 from .network_policy import NetworkPolicy
-from .qemu_ethernet_environment import EthernetDelivery
+from .qemu_ethernet_environment import EthernetDelivery, EthernetExchange
 from .qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from .simulation import DNS_PORT
 
@@ -52,6 +56,7 @@ class DnsFrontendProbeCaptureEvidence:
     environment_sha256: str
     window_start_ns: int
     window_end_ns: int
+    first_completed_ns: int
     broker_trace: bytes
     exchanges: tuple[DnsFrontendProbeExchangeEvidence, ...]
 
@@ -103,6 +108,21 @@ def _replay_port(
         raise DnsFrontendProbeEvidenceError("An enrolled port is missing its completed DNS exchange")
 
 
+def _require_probe_inventory(
+    environment: NetworkEnvironmentBindings, ports: tuple[EthernetPort, ...], consoles: dict[EthernetPort, bytes],
+) -> None:
+    if (
+        type(environment) is not NetworkEnvironmentBindings or type(ports) is not tuple
+        or not 1 <= len(ports) <= MAX_MACHINES or any(type(port) is not EthernetPort for port in ports)
+        or len(set(ports)) != len(ports) or len(ports) != len(environment.attachments)
+        or any(port.instance_id != environment.instance_id for port in ports)
+        or {port.attachment for port in ports} != set(environment.attachments)
+        or type(consoles) is not dict or len(consoles) != len(ports) or consoles.keys() != set(ports)
+        or any(type(port) is not EthernetPort for port in consoles)
+    ):
+        raise DnsFrontendProbeEvidenceError("DNS evidence requires the complete enrolled port and console roster")
+
+
 def verify_dns_frontend_probe_capture(
     environment: NetworkEnvironmentBindings, *, ports: tuple[EthernetPort, ...],
     consoles: dict[EthernetPort, bytes], capture: EthernetServiceResult,
@@ -113,15 +133,9 @@ def verify_dns_frontend_probe_capture(
     writer and shutdown. The returned window and row times are host monotonic.
     Validation does not confer admission, cleanup or whole-network coverage.
     """
+    _require_probe_inventory(environment, ports, consoles)
     if (
-        type(environment) is not NetworkEnvironmentBindings or type(ports) is not tuple
-        or not 1 <= len(ports) <= MAX_MACHINES or any(type(port) is not EthernetPort for port in ports)
-        or len(set(ports)) != len(ports) or len(ports) != len(environment.attachments)
-        or any(port.instance_id != environment.instance_id for port in ports)
-        or {port.attachment for port in ports} != set(environment.attachments)
-        or type(consoles) is not dict or len(consoles) != len(ports) or consoles.keys() != set(ports)
-        or any(type(port) is not EthernetPort for port in consoles)
-        or type(capture) is not EthernetServiceResult or type(capture.reason) is not str
+        type(capture) is not EthernetServiceResult or type(capture.reason) is not str
         or capture.reason != "ports-closed" or capture.cleanup_failed is not False
         or type(capture.captures) is not tuple or len(capture.captures) != len(ports)
         or any(
@@ -169,4 +183,92 @@ def verify_dns_frontend_probe_capture(
                 sha256(row.selected_egress).hexdigest(), offset, len(raw), row.completed_ns,
             ))
     return DnsFrontendProbeCaptureEvidence(environment.instance_id, environment.plan.sha256, *window,
-                                           bytes(trace), tuple(exchanges))
+                                           rows[0].completed_ns, bytes(trace), tuple(exchanges))
+
+
+def _read_broker_row(raw: bytes, offset: int) -> tuple[dict[str, object], bytes, bytes, int]:
+    if len(raw) - offset < ROW_HEADER.size:
+        raise DnsFrontendProbeEvidenceError("Truncated DNS frontend broker row header")
+    magic, metadata_size, ingress_size, egress_size = ROW_HEADER.unpack_from(raw, offset)
+    metadata_start = offset + ROW_HEADER.size
+    ingress_start = metadata_start + metadata_size
+    egress_start = ingress_start + ingress_size
+    next_offset = egress_start + egress_size
+    if (
+        magic != ROW_MAGIC or metadata_size == 0 or next_offset > len(raw) or next_offset - offset > MAX_EVENT_BYTES
+        or not ETHERNET_HEADER_BYTES <= ingress_size <= MAX_ETHERNET_FRAME_BYTES
+        or not ETHERNET_HEADER_BYTES <= egress_size <= MAX_ETHERNET_FRAME_BYTES
+    ):
+        raise DnsFrontendProbeEvidenceError("Invalid DNS frontend broker row framing")
+    try:
+        metadata = decode_json_object(raw[metadata_start:ingress_start])
+    except ConfigurationError as exc:
+        raise DnsFrontendProbeEvidenceError("Invalid DNS frontend broker metadata JSON") from exc
+    if metadata.keys() != {"completed_ns", "port_sequence", "payload"}:
+        raise DnsFrontendProbeEvidenceError("Unexpected DNS frontend broker metadata fields")
+    return metadata, raw[ingress_start:egress_start], raw[egress_start:next_offset], next_offset
+
+
+def replay_dns_frontend_broker_trace(
+    environment: NetworkEnvironmentBindings, *, ports: tuple[EthernetPort, ...],
+    consoles: dict[EthernetPort, bytes], broker_trace: bytes, window_start_ns: int, window_end_ns: int,
+) -> DnsFrontendProbeCaptureEvidence:
+    """Replay a retained complete trace against independently supplied enrollment.
+
+    The enclosing packet supplies the window and declares clean stream EOF.
+    The rows establish only the consistency of retained exchanges and their
+    console matches. The caller verifies the packet and its declared scope.
+    """
+    _require_probe_inventory(environment, ports, consoles)
+    if type(broker_trace) is not bytes or not 0 < len(broker_trace) <= MAX_DNS_FRONTEND_BROKER_BYTES:
+        raise DnsFrontendProbeEvidenceError("The DNS frontend broker trace is empty or exceeds its byte limit")
+    if (
+        type(window_start_ns) is not int or type(window_end_ns) is not int
+        or not 0 <= window_start_ns < window_end_ns <= MAX_COUNTER
+    ):
+        raise DnsFrontendProbeEvidenceError("Invalid DNS frontend broker window")
+    try:
+        policy = NetworkPolicy((environment,))
+    except ValueError as exc:
+        raise DnsFrontendProbeEvidenceError("Invalid DNS frontend broker enrollment") from exc
+
+    machine_ports = {port.attachment.machine_id: port for port in ports}
+    rows: dict[str, list[tuple[EthernetExchange, int]]] = {machine: [] for machine in machine_ports}
+    offset = 0
+    while offset < len(broker_trace):
+        metadata, ingress, egress, offset = _read_broker_row(broker_trace, offset)
+        payload, sequence, completed = metadata["payload"], metadata["port_sequence"], metadata["completed_ns"]
+        machine = payload.get("ingress_machine") if type(payload) is dict else None
+        if type(machine) is not str or machine not in machine_ports:
+            raise DnsFrontendProbeEvidenceError("The DNS frontend broker row names an unenrolled machine")
+        port = machine_ports[machine]
+        previous = rows[machine]
+        if (
+            type(sequence) is not int or sequence != len(previous) + 1 or sequence > _MAX_NEIGHBOR_EXCHANGES + 1
+            or type(completed) is not int or not window_start_ns <= completed < window_end_ns
+            or (previous and completed < previous[-1][1])
+        ):
+            raise DnsFrontendProbeEvidenceError("Invalid DNS frontend broker row sequence or completion time")
+        reply = respond_to_dns_frame(policy, port, ingress)
+        network = port.attachment.network_id
+        if reply is None or reply.frame != egress or payload != {
+            "environment_id": environment.instance_id, "ingress_machine": machine, "ingress_network": network,
+            "disposition": "written", "delivery_kind": reply.kind, "egress_machine": machine, "egress_network": network,
+        }:
+            raise DnsFrontendProbeEvidenceError("The DNS frontend broker row differs from its enrolled same-port reply")
+        delivery = EthernetDelivery(port, port, reply.decision, reply.kind, egress)
+        previous.append((EthernetExchange(port, ingress, delivery), completed))
+
+    captures = tuple(EthernetPortCapture(
+        machine_ports[machine], tuple(exchange for exchange, _ in records), True,
+        tuple(completed for _, completed in records),
+    ) for machine, records in rows.items())
+    evidence = verify_dns_frontend_probe_capture(
+        environment, ports=ports, consoles=consoles, capture=EthernetServiceResult(
+            environment.instance_id, "ports-closed", None, captures, False, window_start_ns, window_end_ns,
+            environment.plan.sha256,
+        ),
+    )
+    if evidence.broker_trace != broker_trace:
+        raise DnsFrontendProbeEvidenceError("The DNS frontend broker trace is not the canonical replay")
+    return evidence

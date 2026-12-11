@@ -10,8 +10,11 @@ from unittest.mock import patch
 
 from chameleon.dns_frontend_probe_console import encode_dns_frontend_result
 from chameleon.dns_frontend_probe_enrollment import compile_dns_frontend_probe
-from chameleon.dns_frontend_probe_evidence import DnsFrontendProbeEvidenceError, verify_dns_frontend_probe_capture
+from chameleon.dns_frontend_probe_evidence import (
+    DnsFrontendProbeEvidenceError, replay_dns_frontend_broker_trace, verify_dns_frontend_probe_capture,
+)
 from chameleon.ethernet_broker_format import ROW_HEADER, ROW_MAGIC
+from chameleon.evidence_manifest import canonical_json
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
 from chameleon.network_attribution import NetworkAttachment, NetworkEnvironmentBindings
 from chameleon.network_dns_port import respond_to_dns_frame
@@ -38,6 +41,22 @@ def _dns_frame(probe, port, *, source_port=None, payload=None):
     ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 1, 0x4000, 64, 17, 0, source, destination)
     ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
     return (port.frontend_mac + port.guest_mac + b"\x08\x00" + ip + udp).ljust(60, b"\0")
+
+
+def _broker_rows(raw):
+    offset = 0
+    while offset < len(raw):
+        _, metadata_size, ingress_size, egress_size = ROW_HEADER.unpack_from(raw, offset)
+        end = offset + ROW_HEADER.size + metadata_size + ingress_size + egress_size
+        yield raw[offset:end]
+        offset = end
+
+
+def _broker_row_metadata(row, transform):
+    magic, metadata_size, ingress_size, egress_size = ROW_HEADER.unpack_from(row)
+    data_start = ROW_HEADER.size + metadata_size
+    metadata = transform(row[ROW_HEADER.size:data_start])
+    return ROW_HEADER.pack(magic, len(metadata), ingress_size, egress_size) + metadata + row[data_start:]
 
 
 class DnsFrontendProbeEvidenceTests(unittest.TestCase):
@@ -92,6 +111,12 @@ class DnsFrontendProbeEvidenceTests(unittest.TestCase):
     def with_port_capture(self, **changes):
         left, right = self.capture.captures
         return replace(self.capture, captures=(replace(left, **changes), right))
+
+    def replay(self, trace, *, start=100, end=200, consoles=None):
+        return replay_dns_frontend_broker_trace(
+            self.environment, ports=self.ports, consoles=self.consoles if consoles is None else consoles,
+            broker_trace=trace, window_start_ns=start, window_end_ns=end,
+        )
 
     def test_contrasting_replies_bind_original_broker_rows_and_console_payloads(self):
         report = self.verify()
@@ -166,3 +191,61 @@ class DnsFrontendProbeEvidenceTests(unittest.TestCase):
         with patch("chameleon.dns_frontend_probe_evidence.MAX_DNS_FRONTEND_BROKER_BYTES", 64):
             with self.assertRaisesRegex(DnsFrontendProbeEvidenceError, "trace exceeds"):
                 self.verify()
+
+    def test_offline_replay_matches_original_trace_locators_and_first_arp_time(self):
+        original = self.verify()
+        self.assertEqual(original.first_completed_ns, 100)
+        self.assertLess(original.first_completed_ns, original.exchanges[0].completed_ns)
+        self.assertEqual(self.replay(original.broker_trace), original)
+
+    def test_offline_replay_refuses_corrupt_framing_and_unmatched_write(self):
+        trace = self.verify().broker_trace
+        rows = tuple(_broker_rows(trace))
+        first = rows[0]
+        magic, metadata_size, ingress_size, egress_size = ROW_HEADER.unpack_from(first)
+        cases = {
+            "missing rows": b"".join(rows[:2]),
+            "trailing data": trace + b"\x00",
+            "truncated egress": trace[:-1],
+            "altered write": trace[:-1] + bytes((trace[-1] ^ 1,)),
+            "wrong magic": b"CHE0" + trace[4:],
+            "truncated header": trace[:ROW_HEADER.size - 1],
+            "zero egress": ROW_HEADER.pack(magic, metadata_size, ingress_size, 0) + first[ROW_HEADER.size:-egress_size]
+                          + b"".join(rows[1:]),
+        }
+        for label, raw in cases.items():
+            with self.subTest(label=label), self.assertRaises(DnsFrontendProbeEvidenceError):
+                self.replay(raw)
+        with patch("chameleon.dns_frontend_probe_evidence.MAX_DNS_FRONTEND_BROKER_BYTES", len(trace) - 1):
+            with self.assertRaisesRegex(DnsFrontendProbeEvidenceError, "byte limit"):
+                self.replay(trace)
+
+    def test_offline_replay_requires_canonical_order_and_metadata(self):
+        trace = self.verify().broker_trace
+        first, second, *rest = _broker_rows(trace)
+        reordered = second + first + b"".join(rest)
+        with self.assertRaisesRegex(DnsFrontendProbeEvidenceError, "canonical replay"):
+            self.replay(reordered)
+        rewrites = {
+            "unknown metadata": lambda raw: canonical_json(json.loads(raw) | {"eof": True}),
+            "duplicate metadata": lambda raw: b'{"completed_ns":100,' + raw[1:],
+            "noncanonical JSON": lambda raw: raw + b" ",
+            "false row sequence": lambda raw: canonical_json(json.loads(raw) | {"port_sequence": True}),
+            "sequence gap": lambda raw: canonical_json(json.loads(raw) | {"port_sequence": 2}),
+            "float timestamp": lambda raw: canonical_json(json.loads(raw) | {"completed_ns": 100.0}),
+            "foreign instance": lambda raw: raw.replace(b'"study-1"', b'"study-2"'),
+            "foreign destination": lambda raw: raw.replace(b'"egress_machine":"a-client"', b'"egress_machine":"b-client"'),
+            "foreign origin": lambda raw: raw.replace(b'"ingress_machine":"a-client"', b'"ingress_machine":"b-client"'),
+        }
+        for label, rewrite in rewrites.items():
+            with self.subTest(label=label), self.assertRaises(DnsFrontendProbeEvidenceError):
+                self.replay(_broker_row_metadata(first, rewrite) + second + b"".join(rest))
+
+    def test_offline_replay_requires_valid_window_and_independent_console(self):
+        trace = self.verify().broker_trace
+        for start, end in ((False, 200), (101, 200), (100, 151), (100, 1 << 64)):
+            with self.subTest(start=start, end=end), self.assertRaises(DnsFrontendProbeEvidenceError):
+                self.replay(trace, start=start, end=end)
+        left, right = self.ports
+        with self.assertRaises(DnsFrontendProbeEvidenceError):
+            self.replay(trace, consoles={left: self.consoles[right], right: self.consoles[left]})

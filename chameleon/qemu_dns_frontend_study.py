@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Qualify distinct responses from shared DNS frontends in managed native batches."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from time import monotonic, monotonic_ns
@@ -160,8 +160,12 @@ def require_native_dns_frontend_layout(
 def _open_dns_study(
     state: NativeQemuStateEnrollment, groups: tuple[NativeDnsFrontendEnvironment, ...], *, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, max_frames_per_port: int,
+    reserve_output: Callable[[], None] | None = None,
 ) -> Iterator[tuple[NativeQemuEthernetBatch, dict[BatchMember, _HeldConsole]]]:
-    if operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace:
+    if (
+        operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace
+        or (reserve_output is not None and not callable(reserve_output))
+    ):
         raise ContainmentRejected("A native DNS study requires an authorized enrolled namespace")
     clients = require_native_dns_frontend_layout(state, groups, policy)
     require_ethernet_service_budget(budget, port_count=len(clients), max_ports=len(clients), max_frames_per_port=max_frames_per_port)
@@ -183,6 +187,9 @@ def _open_dns_study(
         active = batch.active_run_id()
         if active is not None:
             raise NativeDnsFrontendActiveRun(active)
+        if reserve_output is not None:
+            budget.check()
+            reserve_output()
         limit = min(policy.serial_limit_bytes, MAX_ROUTE_PROBE_CONSOLE_BYTES)
         for client in clients:
             budget.check()
@@ -226,14 +233,14 @@ def _verify_study_window(
 def run_native_dns_frontend_study(
     state: NativeQemuStateEnrollment, groups: tuple[NativeDnsFrontendEnvironment, ...], *, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, cleanup_seconds: float,
-    max_frames_per_port: int = 32,
+    max_frames_per_port: int = 32, reserve_output: Callable[[], None] | None = None,
 ) -> NativeDnsFrontendStudyResult:
     """Run the enrolled shared frontend workload and verify each client's original observations."""
     if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
         raise ContainmentRejected("A native DNS study requires a bounded cleanup budget")
     with _open_dns_study(
         state, groups, policy=policy, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
-        max_frames_per_port=max_frames_per_port,
+        max_frames_per_port=max_frames_per_port, reserve_output=reserve_output,
     ) as (batch, sources):
         clients = tuple(client for group in groups for client in group.clients)
         ports = tuple(client.guest.port for client in clients)

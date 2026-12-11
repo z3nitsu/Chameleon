@@ -1,0 +1,369 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Publish and replay the original evidence for a managed shared DNS study."""
+
+from __future__ import annotations
+
+from base64 import b64encode
+from contextlib import AbstractContextManager
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import os
+from pathlib import Path
+import stat
+from typing import TYPE_CHECKING
+
+from . import boot_artifacts as boot
+from .config import MAX_CONFIG_BYTES, decode_json_object
+from .dns_frontend_probe_enrollment import compile_dns_frontend_probe
+from .dns_frontend_probe_evidence import (
+    MAX_DNS_FRONTEND_BROKER_BYTES, replay_dns_frontend_broker_trace, verify_dns_frontend_probe_capture,
+)
+from .events import MAX_COUNTER
+from .evidence_manifest import EvidenceError, _fields, experiment_id
+from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings, _LOGICAL_ID, _MAX_ENVIRONMENTS
+from .network_environment import MAX_MACHINES, validate_network_environment
+from .network_ethernet import EthernetPort
+from .qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
+from .qemu_native_launcher import NativeQemuExit
+from .scoped_route_probe_console import MAX_ROUTE_PROBE_CONSOLE_BYTES
+from .udp_peer_probe_files import _read_file
+from .udp_peer_probe_packet import (
+    _COMPLETE, _SHA256, _UdpProbePacketOutput, _json, _known_names, _read_canonical, open_udp_probe_packet_output,
+)
+from .udp_peer_probe_trace import decode_udp_probe_port, udp_probe_port_document
+
+if TYPE_CHECKING:
+    from .qemu_dns_frontend_study import NativeDnsFrontendEnvironment, NativeDnsFrontendStudyResult
+
+
+DNS_FRONTEND_STUDY_SCOPE = "retained-native-dns-frontend-study"
+_MAX_MARKER_BYTES = 256 * 1024
+_MAX_PORT_INVENTORY_BYTES = MAX_MACHINES * 1024
+_MARKER = {"version", "scope", "run_id", "environments", "window_start_ns", "window_end_ns", "resume_ack_ns",
+           "recorded_clean_exits", "artifacts"}
+_MEMBER = {"instance_id", "machine_id", "domain_uuid"}
+
+
+@dataclass(frozen=True, slots=True)
+class _EnvironmentFiles:
+    instance_id: str
+    members: tuple[BatchMember, ...]
+
+    @property
+    def topology(self) -> str:
+        return f"{self.instance_id}.topology.json"
+
+    @property
+    def ports(self) -> str:
+        return f"{self.instance_id}.ports.json"
+
+    @property
+    def broker(self) -> str:
+        return f"{self.instance_id}.broker.bin"
+
+    def console(self, machine_id: str) -> str:
+        return f"{self.instance_id}.{machine_id}.console.raw"
+
+    def artifact_limits(self) -> dict[str, int]:
+        return {self.topology: MAX_CONFIG_BYTES, self.ports: _MAX_PORT_INVENTORY_BYTES, self.broker: MAX_DNS_FRONTEND_BROKER_BYTES,
+                **{self.console(member.machine_id): MAX_ROUTE_PROBE_CONSOLE_BYTES for member in self.members}}
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedStudy:
+    report: dict[str, object]
+    artifacts: dict[str, bytes]
+    locators: dict[tuple[str, str, str], tuple[str, int, int]]
+
+
+def _environment_files(value: object) -> tuple[_EnvironmentFiles, ...]:
+    if type(value) is not list or not 1 <= len(value) <= _MAX_ENVIRONMENTS:
+        raise EvidenceError("A DNS study packet requires a bounded set of environments")
+    groups: list[_EnvironmentFiles] = []
+    count = 0
+    for entry in value:
+        row = _fields(entry, "DNS study environment", {"instance_id", "members"})
+        instance, members = row["instance_id"], row["members"]
+        if (
+            type(instance) is not str or _LOGICAL_ID.fullmatch(instance) is None
+            or type(members) is not list or not 2 <= len(members) <= MAX_MACHINES - count
+        ):
+            raise EvidenceError("A DNS study environment requires a canonical instance and bounded client roster")
+        roster = tuple(BatchMember(**_fields(member, "DNS study member", _MEMBER)) for member in members)
+        if any(member.instance_id != instance for member in roster) or len({member.machine_id for member in roster}) != len(roster):
+            raise EvidenceError("A DNS study environment has foreign or repeated clients")
+        groups.append(_EnvironmentFiles(instance, roster))
+        count += len(roster)
+    if len({group.instance_id for group in groups}) != len(groups):
+        raise EvidenceError("A DNS study packet requires distinct environment instances")
+    if len({member.domain_uuid for group in groups for member in group.members}) != count:
+        raise EvidenceError("A DNS study packet requires distinct enrolled domains")
+    return tuple(groups)
+
+
+def _nanoseconds(value: object) -> int:
+    if type(value) is not int or not 0 <= value <= MAX_COUNTER:
+        raise EvidenceError("DNS study clocks require bounded monotonic nanoseconds")
+    return value
+
+
+def _check_shared_claims(document: dict[str, object], groups: tuple[_EnvironmentFiles, ...]) -> tuple[int, int, int, str]:
+    roster = tuple(member for group in groups for member in group.members)
+    run_id = experiment_id(document["run_id"])
+    start, end = _nanoseconds(document["window_start_ns"]), _nanoseconds(document["window_end_ns"])
+    acknowledgements, exits = document["resume_ack_ns"], document["recorded_clean_exits"]
+    if (
+        start >= end or type(acknowledgements) is not list or len(acknowledgements) != len(roster)
+        or type(exits) is not list or len(exits) != len(roster)
+    ):
+        raise EvidenceError("A DNS study packet requires one broker window and its complete lifecycle roster")
+    previous = start
+    boot_ids, launches, processes = set(), set(), set()
+    for member, ack, receipt in zip(roster, acknowledgements, exits, strict=True):
+        resume = _fields(ack, "DNS study resume acknowledgment", _MEMBER | {"monotonic_ns"})
+        stamp = _nanoseconds(resume["monotonic_ns"])
+        row = _fields(receipt, "DNS study exit receipt", {"owner", "generation"})
+        owner = _fields(row["owner"], "DNS study exit owner", {"run_id", "boot_id", "member", "launch_id"})
+        owned_member = BatchMember(**_fields(owner["member"], "DNS study exit member", _MEMBER))
+        record = BatchOwner(**(owner | {"member": owned_member}))
+        generation = BatchGeneration(**_fields(row["generation"], "DNS study process generation", {"pid", "start_ticks", "argv_sha256"}))
+        if (
+            resume != {**asdict(member), "monotonic_ns": stamp} or not previous <= stamp < end
+            or (record.run_id, owned_member) != (run_id, member)
+        ):
+            raise EvidenceError("DNS study lifecycle receipts differ from the enrolled run or ordered resume window")
+        previous = stamp
+        boot_ids.add(record.boot_id)
+        launches.add(record.launch_id)
+        processes.add(generation.pid)
+    if len(boot_ids) != 1 or len(launches) != len(roster) or len(processes) != len(roster):
+        raise EvidenceError("DNS study exits require one boot and distinct launches and processes")
+    return start, end, previous, next(iter(boot_ids))
+
+
+def _load_enrolled_ports(
+    group: _EnvironmentFiles, topology: bytes, ports_raw: bytes,
+) -> tuple[NetworkEnvironmentBindings, tuple[EthernetPort, ...]]:
+    plan = validate_network_environment(decode_json_object(topology))
+    ports_doc = _read_canonical(ports_raw, "DNS study ports", {"version", "instance_id", "environment_sha256", "ports"})
+    rows = ports_doc["ports"]
+    if (
+        topology != plan.canonical_json or ports_doc["instance_id"] != group.instance_id
+        or ports_doc["environment_sha256"] != plan.sha256 or type(rows) is not list
+        or len(rows) != len(group.members) or len(plan.settings()["machines"]) != len(group.members)
+    ):
+        raise EvidenceError("A DNS study packet differs from its canonical topology or port inventory")
+    ports = tuple(decode_udp_probe_port(row) for row in rows)
+    if (
+        any((port.instance_id, port.attachment.machine_id) != (member.instance_id, member.machine_id)
+            for port, member in zip(ports, group.members, strict=True))
+        or len({port.attachment.network_id for port in ports}) != 1
+    ):
+        raise EvidenceError("A DNS study packet requires each enrolled machine port on the shared segment")
+    return NetworkEnvironmentBindings(group.instance_id, plan, tuple(port.attachment for port in ports)), ports
+
+
+def _replay_packet(
+    document: dict[str, object], manifest: bytes, groups: tuple[_EnvironmentFiles, ...], payloads: dict[str, bytes],
+) -> _VerifiedStudy:
+    start, end, final_resume, boot_id = _check_shared_claims(document, groups)
+    environments = []
+    reports = []
+    locators: dict[tuple[str, str, str], tuple[str, int, int]] = {}
+    wire_slots: set[tuple[str, str, int, int]] = set()
+    for group in groups:
+        environment, ports = _load_enrolled_ports(group, payloads[group.topology], payloads[group.ports])
+        environments.append(environment)
+        probes = tuple(compile_dns_frontend_probe(environment.plan, port.attachment.machine_id, port.guest_mac.hex(":"),
+                                                  instance_id=group.instance_id) for port in ports)
+        if len({probe.frontend_address for probe in probes}) != 1 or {probe.response for probe in probes} != {"address", "nxdomain"}:
+            raise EvidenceError("A DNS study packet requires the shared frontend and both response profiles")
+        for probe in probes:
+            slot = probe.local_address, probe.frontend_address, probe.source_port, probe.transaction_id
+            if slot in wire_slots:
+                raise EvidenceError("A DNS study packet has repeated wire tuples")
+            wire_slots.add(slot)
+        evidence = replay_dns_frontend_broker_trace(
+            environment, ports=ports, consoles={port: payloads[group.console(port.attachment.machine_id)] for port in ports},
+            broker_trace=payloads[group.broker], window_start_ns=start, window_end_ns=end,
+        )
+        if evidence.first_completed_ns < final_resume:
+            raise EvidenceError("A DNS study broker observation precedes its final resume acknowledgment")
+        exchanges = []
+        for exchange in evidence.exchanges:
+            console, machine = exchange.console, exchange.machine_id
+            filename = group.console(machine)
+            locators[group.instance_id, machine, "broker"] = group.broker, exchange.offset, exchange.length
+            locators[group.instance_id, machine, "console"] = filename, console.result.offset, console.result.length
+            exchanges.append({
+                "machine_id": machine, "response": exchange.response, "completed_ns": exchange.completed_ns,
+                "broker": {"artifact": group.broker, "offset": exchange.offset, "length": exchange.length,
+                           "ingress_sha256": exchange.ingress_sha256, "egress_sha256": exchange.egress_sha256},
+                "console": {"artifact": filename, **asdict(console.result), "sha256": console.route.console_sha256,
+                            "routes": {"offset": console.route.offset, "length": console.route.length}},
+            })
+        reports.append({"instance_id": group.instance_id, "environment_sha256": environment.plan.sha256,
+                        "broker_artifact": group.broker, "broker_sha256": evidence.broker_sha256, "exchanges": exchanges})
+    NetworkAttributor(tuple(environments))
+    report = {
+        "version": 1, "scope": DNS_FRONTEND_STUDY_SCOPE, "run_id": document["run_id"],
+        "manifest_sha256": sha256(manifest).hexdigest(), "boot_id": boot_id, "window_start_ns": start, "window_end_ns": end,
+        "resume_ack_ns": document["resume_ack_ns"], "recorded_clean_exits": document["recorded_clean_exits"], "environments": reports,
+    }
+    return _VerifiedStudy(report, payloads, locators)
+
+
+def _artifact_limits(groups: tuple[_EnvironmentFiles, ...]) -> dict[str, int]:
+    return {name: limit for group in groups for name, limit in group.artifact_limits().items()}
+
+
+def _prepare_study(
+    run_id: str, groups: tuple[NativeDnsFrontendEnvironment, ...], result: NativeDnsFrontendStudyResult,
+) -> tuple[dict[str, bytes], bytes, dict[str, object]]:
+    from .qemu_dns_frontend_study import NativeDnsFrontendEnvironment, NativeDnsFrontendObservation, NativeDnsFrontendStudyResult
+
+    if (
+        type(groups) is not tuple or not 1 <= len(groups) <= _MAX_ENVIRONMENTS
+        or any(type(group) is not NativeDnsFrontendEnvironment for group in groups)
+        or type(result) is not NativeDnsFrontendStudyResult or result.run_id != run_id
+        or type(result.environments) is not tuple or len(result.environments) != len(groups)
+        or any(type(observed) is not NativeDnsFrontendObservation for observed in result.environments)
+    ):
+        raise EvidenceError("The DNS study result differs from its reserved run or enrolled environments")
+    scope = [{"instance_id": group.environment.instance_id, "members": [asdict(client.member) for client in group.clients]}
+             for group in groups]
+    files = _environment_files(scope)
+    roster = tuple(member for group in files for member in group.members)
+    if (
+        type(result.exits) is not tuple or len(result.exits) != len(roster)
+        or any(type(exit) is not NativeQemuExit or type(exit.owner) is not BatchOwner
+               or type(exit.generation) is not BatchGeneration for exit in result.exits)
+        or type(result.resume_ack_ns) is not tuple or len(result.resume_ack_ns) != len(roster)
+        or any(type(ack) is not tuple or len(ack) != 2 or type(ack[0]) is not BatchMember for ack in result.resume_ack_ns)
+    ):
+        raise EvidenceError("The original DNS study requires typed clean exits and resume acknowledgments")
+    exits = {entry.owner.member: entry for entry in result.exits}
+    if exits.keys() != set(roster):
+        raise EvidenceError("The original DNS study exits differ from its enrolled roster")
+
+    payloads = {}
+    windows = set()
+    for group, retained, names in zip(groups, result.environments, files, strict=True):
+        ports = tuple(client.guest.port for client in group.clients)
+        if type(retained.consoles) is not tuple or tuple(port for port, _ in retained.consoles) != ports:
+            raise EvidenceError("DNS study consoles differ from the enrolled port order")
+        evidence = verify_dns_frontend_probe_capture(
+            group.environment, ports=ports, consoles=dict(retained.consoles), capture=retained.capture,
+        )
+        if evidence != retained.evidence:
+            raise EvidenceError("The DNS study evidence differs from its original broker and console observations")
+        windows.add((evidence.window_start_ns, evidence.window_end_ns))
+        payloads[names.topology] = group.environment.plan.canonical_json
+        payloads[names.ports] = _json({"version": 1, "instance_id": names.instance_id,
+                                       "environment_sha256": group.environment.plan.sha256,
+                                       "ports": [udp_probe_port_document(port) for port in ports]})
+        payloads[names.broker] = evidence.broker_trace
+        payloads.update({names.console(port.attachment.machine_id): raw for port, raw in retained.consoles})
+    if len(windows) != 1 or any(not 0 < len(payloads[name]) <= limit for name, limit in _artifact_limits(files).items()):
+        raise EvidenceError("The original DNS study requires one window and bounded evidence files")
+    (start, end), = windows
+    document = {
+        "version": 1, "scope": DNS_FRONTEND_STUDY_SCOPE, "run_id": run_id, "environments": scope,
+        "window_start_ns": start, "window_end_ns": end,
+        "resume_ack_ns": [{**asdict(member), "monotonic_ns": _nanoseconds(stamp)} for member, stamp in result.resume_ack_ns],
+        "recorded_clean_exits": [asdict(exits[member]) for member in roster],
+        "artifacts": {name: {"size_bytes": len(raw), "sha256": sha256(raw).hexdigest()} for name, raw in payloads.items()},
+    }
+    manifest = _json(document)
+    if len(manifest) > _MAX_MARKER_BYTES:
+        raise EvidenceError("The DNS study completion marker exceeds its byte limit")
+    return payloads, manifest, _replay_packet(document, manifest, files, payloads).report
+
+
+def open_dns_frontend_study_output(root: Path, *, owner_uid: int, run_id: str) -> AbstractContextManager[_UdpProbePacketOutput]:
+    """Reserve a fresh packet using the native probe's private output transaction."""
+    return open_udp_probe_packet_output(root, owner_uid=owner_uid, run_id=run_id)
+
+
+def publish_dns_frontend_study_packet(
+    output: _UdpProbePacketOutput, groups: tuple[NativeDnsFrontendEnvironment, ...], result: NativeDnsFrontendStudyResult,
+) -> dict[str, object]:
+    """Commit the complete native study after the controller returns from retirement."""
+    if type(output) is not _UdpProbePacketOutput:
+        raise EvidenceError("The DNS study requires an anchored native packet output")
+    payloads, manifest, report = _prepare_study(output._claim_publication(), groups, result)
+    output._publish_prepared(payloads, manifest)
+    return report
+
+
+def _read_verified_study(directory: Path) -> _VerifiedStudy:
+    try:
+        path = directory.absolute()
+        run_id = experiment_id(path.name)
+        declared = path.lstat()
+        if (
+            path.resolve(strict=True) != path or not stat.S_ISDIR(declared.st_mode)
+            or getattr(declared, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise EvidenceError("The DNS study packet must be an ordinary directory")
+        marker = path / _COMPLETE
+        manifest = _read_file(marker, _MAX_MARKER_BYTES, "DNS study completion marker")
+        document = _read_canonical(manifest, "DNS study completion marker", _MARKER)
+        if document["scope"] != DNS_FRONTEND_STUDY_SCOPE or document["run_id"] != run_id:
+            raise EvidenceError("The DNS study packet marker differs from its reserved run or scope")
+        groups = _environment_files(document["environments"])
+        limits = _artifact_limits(groups)
+        records = _fields(document["artifacts"], "DNS study artifact inventory", set(limits))
+        allowed = {*limits, _COMPLETE}
+        with os.scandir(path) as entries:
+            if _known_names(entries, allowed) != allowed:
+                raise EvidenceError("The DNS study packet is incomplete")
+        payloads = {}
+        for name, limit in limits.items():
+            record = _fields(records[name], "DNS study artifact digest", {"size_bytes", "sha256"})
+            size, digest = record["size_bytes"], record["sha256"]
+            if type(size) is not int or not 0 < size <= limit or type(digest) is not str or not _SHA256.fullmatch(digest):
+                raise EvidenceError("A DNS study artifact has an invalid size or digest")
+            raw = _read_file(path / name, size, name)
+            if len(raw) != size or sha256(raw).hexdigest() != digest:
+                raise EvidenceError("A DNS study artifact failed integrity verification")
+            payloads[name] = raw
+        study = _replay_packet(document, manifest, groups, payloads)
+        if (
+            boot._state(path.lstat(), exact=True) != boot._state(declared, exact=True) or path.resolve(strict=True) != path
+            or _read_file(marker, _MAX_MARKER_BYTES, "DNS study completion marker") != manifest
+        ):
+            raise EvidenceError("The DNS study packet changed during verification")
+        return study
+    except EvidenceError:
+        raise
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise EvidenceError(f"Could not verify the retained DNS study packet. {exc}") from exc
+
+
+def verify_dns_frontend_study_packet(directory: Path) -> dict[str, object]:
+    """Reopen the complete retained study and replay all enrolled exchanges."""
+    return _read_verified_study(directory).report
+
+
+def inspect_dns_frontend_study_artifact(
+    directory: Path, *, instance_id: str, machine_id: str, kind: str, manifest_sha256: str,
+) -> dict[str, object]:
+    """Return one original binary broker row or console receipt from verified bytes."""
+    if (
+        any(type(value) is not str or _LOGICAL_ID.fullmatch(value) is None for value in (instance_id, machine_id))
+        or type(kind) is not str or kind not in ("broker", "console")
+        or type(manifest_sha256) is not str or _SHA256.fullmatch(manifest_sha256) is None
+    ):
+        raise EvidenceError("DNS study inspection requires an enrolled identity, artifact kind and manifest digest")
+    study = _read_verified_study(directory)
+    if manifest_sha256 != study.report["manifest_sha256"]:
+        raise EvidenceError("The DNS study packet differs from the selected manifest")
+    locator = study.locators.get((instance_id, machine_id, kind))
+    if locator is None:
+        raise EvidenceError("The selected DNS study client artifact was not found")
+    name, offset, length = locator
+    raw = study.artifacts[name][offset:offset + length]
+    return {"run_id": study.report["run_id"], "manifest_sha256": manifest_sha256, "instance_id": instance_id,
+            "machine_id": machine_id, "artifact": name, "offset": offset, "length": length, "encoding": "base64",
+            "data": b64encode(raw).decode("ascii")}

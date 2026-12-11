@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the managed DNS study with real local sockets and owned state."""
 
+from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
+from hashlib import sha256
+import json
 import os
 from pathlib import Path, PurePosixPath
 import socket
@@ -19,6 +22,11 @@ from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
 from chameleon.dns_frontend_probe_console import encode_dns_frontend_result
 from chameleon.dns_frontend_probe_enrollment import compile_dns_frontend_probe
 from chameleon.dns_frontend_probe_evidence import DnsFrontendProbeEvidenceError
+from chameleon.dns_frontend_study_packet import (
+    inspect_dns_frontend_study_artifact, open_dns_frontend_study_output,
+    publish_dns_frontend_study_packet, verify_dns_frontend_study_packet,
+)
+from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
 from chameleon.host_link_identity import pin_network_namespace
 from chameleon.network_attribution import NetworkAttachment, NetworkEnvironmentBindings
@@ -82,11 +90,11 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
         uid = os.geteuid()
         if uid == 0:
             self.skipTest("Native state and console qualification requires an unprivileged owner")
-        root = Path(self.enterContext(TemporaryDirectory())).resolve()
-        self.groups = _groups(root, uid)
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.groups = _groups(self.root, uid)
         self.clients = tuple(client for group in self.groups for client in group.clients)
         self.members = tuple(client.member for client in self.clients)
-        self.state = create_native_qemu_state(root / "state", deployment_sha256=DEPLOYMENT, members=self.members,
+        self.state = create_native_qemu_state(self.root / "state", deployment_sha256=DEPLOYMENT, members=self.members,
                                               operator_authorized=True)
         self.policy = NativeQemuLaunchPolicy(EXECUTABLE.sha256, uid, "chameleon-qemu", 128 * 1024, 4, 2048)
         self.namespace = self.enterContext(pin_network_namespace())
@@ -209,23 +217,115 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
                         peer.close()
                     self.assertEqual(lease.journal.active_run_id(), RUN if self.retirement_failure else None)
 
-    def qualify(self, groups=None):
+    def qualify(self, groups=None, *, reserve_output=None):
         return study.run_native_dns_frontend_study(
             self.state, self.groups if groups is None else groups, policy=self.policy, namespace=self.namespace,
-            budget=Budget(RUN, monotonic() + 12), operator_authorized=True, cleanup_seconds=5,
+            budget=Budget(RUN, monotonic() + 12), operator_authorized=True, cleanup_seconds=5, reserve_output=reserve_output,
         )
 
     def test_managed_study_retains_distinct_dns_responses_in_two_overlapping_environments(self):
-        result = self.qualify()
+        packet_root = self.root / "packets"
+        packet_root.mkdir(mode=0o700)
+        directory = packet_root / RUN
+        marker = directory / "complete.json"
+        output = None
+        with ExitStack() as artifacts:
+            def reserve_output():
+                nonlocal output
+                self.assertIsNone(output)
+                self.provider.start_paused.assert_not_called()
+                self.provider.resume.assert_not_called()
+                self.provider.stop_verified.assert_not_called()
+                output = artifacts.enter_context(open_dns_frontend_study_output(packet_root, owner_uid=self.policy.uid, run_id=RUN))
+                self.assertTrue(directory.is_dir())
+                self.assertFalse(marker.exists())
+
+            result = self.qualify(reserve_output=reserve_output)
+            self.assertIsNotNone(output)
+            self.assertEqual(self.provider.stop_verified.call_count, 4)
+            self.assertFalse(marker.exists())
+            report = publish_dns_frontend_study_packet(output, self.groups, result)
+        self.assertTrue(marker.is_file())
+        self.assertEqual(verify_dns_frontend_study_packet(directory), report)
+        self.assertEqual(report["manifest_sha256"], sha256(marker.read_bytes()).hexdigest())
+        self.assertEqual((report["scope"], report["run_id"], report["boot_id"]), (
+            "retained-native-dns-frontend-study", RUN, self.namespace.identity.boot_id,
+        ))
         self.assertEqual((result.run_id, len(result.exits), len(result.resume_ack_ns)), (RUN, 4, 4))
         self.assertEqual({summary.evidence.instance_id for summary in result.environments}, {"alpha", "beta"})
-        for environment in result.environments:
+        self.assertEqual([env["instance_id"] for env in report["environments"]], ["alpha", "beta"])
+        for environment, published in zip(result.environments, report["environments"], strict=True):
             self.assertEqual({exchange.response for exchange in environment.evidence.exchanges}, {"address", "nxdomain"})
             self.assertEqual(len(environment.consoles), 2)
             for capture in environment.capture.captures:
                 self.assertEqual([exchange.delivery.kind for exchange in capture.exchanges], ["arp", "dns"])
+            self.assert_retained_exchanges(directory, report["manifest_sha256"], environment, published)
         self.assertEqual((self.provider.start_paused.call_count, self.provider.resume.call_count,
                           self.provider.stop_verified.call_count), (4, 4, 4))
+
+        alpha, beta = report["environments"]
+        with self.assertRaisesRegex(EvidenceError, "selected manifest"):
+            inspect_dns_frontend_study_artifact(
+                directory, instance_id="beta", machine_id=beta["exchanges"][0]["machine_id"],
+                kind="broker", manifest_sha256="0" * 64,
+            )
+        original_marker = marker.read_bytes()
+        altered = json.loads(original_marker)
+        first_frame = min(item.evidence.first_completed_ns for item in result.environments)
+        first_query = min(row["completed_ns"] for env in report["environments"] for row in env["exchanges"])
+        self.assertLess(first_frame, first_query)
+        altered["resume_ack_ns"][-1]["monotonic_ns"] = first_query
+        marker.write_bytes(canonical_json(altered) + b"\n")
+        with self.assertRaisesRegex(EvidenceError, "precedes its final resume acknowledgment"):
+            verify_dns_frontend_study_packet(directory)
+        marker.write_bytes(original_marker)
+
+        corrupted = directory / alpha["exchanges"][0]["console"]["artifact"]
+        original = corrupted.read_bytes()
+        corrupted.write_bytes(bytes((original[0] ^ 1,)) + original[1:])
+        with self.assertRaises(EvidenceError):
+            verify_dns_frontend_study_packet(directory)
+        with self.assertRaises(EvidenceError):
+            inspect_dns_frontend_study_artifact(
+                directory, instance_id=beta["instance_id"], machine_id=beta["exchanges"][0]["machine_id"],
+                kind="broker", manifest_sha256=report["manifest_sha256"],
+            )
+
+    def assert_retained_exchanges(self, directory, manifest_sha256, environment, published):
+        evidence = environment.evidence
+        instance = evidence.instance_id
+        self.assertEqual((published["instance_id"], published["environment_sha256"], published["broker_sha256"]),
+                         (instance, evidence.environment_sha256, evidence.broker_sha256))
+        self.assertEqual(published["broker_artifact"], f"{instance}.broker.bin")
+        self.assertEqual((directory / published["broker_artifact"]).read_bytes(), evidence.broker_trace)
+        published_by_machine = {exchange["machine_id"]: exchange for exchange in published["exchanges"]}
+        self.assertEqual(set(published_by_machine), {exchange.machine_id for exchange in evidence.exchanges})
+        consoles = dict(environment.consoles)
+        for exchange in evidence.exchanges:
+            row = published_by_machine[exchange.machine_id]
+            self.assertEqual((row["response"], row["completed_ns"]), (exchange.response, exchange.completed_ns))
+            console = consoles[exchange.port]
+            self.assertEqual(row["console"]["routes"], {
+                "offset": exchange.console.route.offset, "length": exchange.console.route.length,
+            })
+            for kind, artifact, raw, offset, length in (
+                ("broker", f"{instance}.broker.bin", evidence.broker_trace, exchange.offset, exchange.length),
+                ("console", f"{instance}.{exchange.machine_id}.console.raw", console,
+                 exchange.console.result.offset, exchange.console.result.length),
+            ):
+                with self.subTest(instance=instance, machine=exchange.machine_id, kind=kind):
+                    self.assertEqual((row[kind]["artifact"], row[kind]["offset"], row[kind]["length"]),
+                                     (artifact, offset, length))
+                    inspection = inspect_dns_frontend_study_artifact(
+                        directory, instance_id=instance, machine_id=exchange.machine_id, kind=kind, manifest_sha256=manifest_sha256,
+                    )
+                    encoded = inspection.pop("data")
+                    self.assertEqual(inspection, {
+                        "encoding": "base64", "artifact": artifact, "offset": offset,
+                        "length": length, "instance_id": instance, "machine_id": exchange.machine_id, "run_id": RUN,
+                        "manifest_sha256": manifest_sha256,
+                    })
+                    self.assertEqual(b64decode(encoded, validate=True), raw[offset:offset + length])
 
     def test_missing_result_withholds_evidence_after_retiring_the_run(self):
         self.corrupt_console = True
