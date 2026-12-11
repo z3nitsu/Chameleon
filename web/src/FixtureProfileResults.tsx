@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useRef, useState } from "react";
 import type {
-  EvidenceSource, FixtureProfileIdentity, FixtureProfileReport, FixtureProfileRun, FixtureReceiptKind,
+  EvidenceSource, FixtureNetworkCorroborationReport, FixtureProfileIdentity, FixtureProfileReport, FixtureProfileRun,
+  FixtureReceipt, FixtureReceiptKind,
   RawInspection, RawReference, RecordedWorldSelection, ResearchClient, ResearchEvent, WorldConfig,
 } from "./api";
+import { FixtureNetworkCorroboration } from "./FixtureNetworkCorroboration";
 
 const COHORTS = ["baseline", "candidate"] as const;
 type Cohort = typeof COHORTS[number];
@@ -28,6 +30,7 @@ interface RawTarget {
   locator: RawReference;
   label: string;
   reference: { kind: "receipt"; id: FixtureReceiptKind } | { kind: "event"; id: string };
+  networkCheck?: true;
 }
 
 type PreviewState = { target: RawTarget } & (
@@ -36,8 +39,28 @@ type PreviewState = { target: RawTarget } & (
   | { status: "ready"; text: string | null; bytes: Uint8Array }
 );
 
+type CorroborationState = {
+  report: FixtureProfileReport;
+  client: ResearchClient;
+  cohort: Cohort;
+  run: FixtureProfileRun;
+  source: EvidenceSource;
+} & (
+  | { status: "loading" }
+  | { status: "error"; message: string }
+  | { status: "ready"; evidence: FixtureNetworkCorroborationReport }
+);
+
 function readable(value: string) {
   return value.replaceAll("-", " ").replaceAll("_", " ");
+}
+
+function sameReceipt(actual: FixtureReceipt | null, expected: FixtureReceipt | null): boolean {
+  if (!actual || !expected) return actual === expected;
+  return actual.event === expected.event && actual.outcome === expected.outcome && actual.rcode === expected.rcode
+    && actual.status_code === expected.status_code && actual.error === expected.error
+    && actual.raw_ref.artifact_id === expected.raw_ref.artifact_id && actual.raw_ref.offset === expected.raw_ref.offset
+    && actual.raw_ref.length === expected.raw_ref.length;
 }
 
 function valueLines(identity: FixtureProfileIdentity, field: string, fallback: unknown): string[] {
@@ -159,13 +182,25 @@ export function FixtureProfileResults({ client, report, candidateSource, onOpenW
   const [format, setFormat] = useState<"text" | "hex">("text");
   const pending = useRef<AbortController | null>(null);
   const inspector = useRef<HTMLElement>(null);
+  const [checked, setChecked] = useState<CorroborationState | null>(null);
+  const checkRequest = useRef<AbortController | null>(null);
+  const checkPanel = useRef<HTMLElement>(null);
+  const checkButton = useRef<HTMLButtonElement>(null);
   const sources: Record<Cohort, EvidenceSource> = { baseline: "primary", candidate: candidateSource };
+  const check = checked?.report === report && checked.client === client && checked.source === sources[checked.cohort]
+    ? checked : null;
 
-  useEffect(() => () => pending.current?.abort(), [client, report]);
+  useEffect(() => () => {
+    pending.current?.abort();
+    checkRequest.current?.abort();
+  }, [client, report, candidateSource]);
   const currentTarget = raw?.target;
   useEffect(() => {
     if (currentTarget) inspector.current?.focus();
   }, [currentTarget]);
+  useEffect(() => {
+    if (check?.status === "loading") checkPanel.current?.focus();
+  }, [check?.run, check?.status]);
 
   async function inspect(target: RawTarget) {
     pending.current?.abort();
@@ -186,6 +221,32 @@ export function FixtureProfileResults({ client, report, candidateSource, onOpenW
       });
     } finally {
       if (pending.current === controller) pending.current = null;
+    }
+  }
+
+  async function checkNetwork(run: FixtureProfileRun, cohort: Cohort) {
+    checkRequest.current?.abort();
+    pending.current?.abort();
+    setRaw(null);
+    const controller = new AbortController();
+    checkRequest.current = controller;
+    const source = sources[cohort];
+    const selection = { report, client, cohort, run, source };
+    setChecked({ ...selection, status: "loading" });
+    try {
+      const evidence = await client.networkCorroboration(run.experiment_id, run.manifest_sha256, source, controller.signal);
+      const { identity } = report[cohort];
+      if (evidence.world_sha256 !== identity.world_sha256 || evidence.fixture.id !== identity.fixture.id
+        || evidence.fixture.sha256 !== identity.fixture.sha256 || !sameReceipt(evidence.dns.fixture_receipt, run.fixture_receipts.dns)
+        || !sameReceipt(evidence.http.fixture_receipt, run.fixture_receipts.http)) {
+        throw new Error("The network corroboration does not match the selected fixture evidence.");
+      }
+      if (!controller.signal.aborted) setChecked({ ...selection, status: "ready", evidence });
+    } catch (error) {
+      if (!controller.signal.aborted) setChecked({ ...selection, status: "error",
+        message: error instanceof Error ? error.message : "Independent network evidence is unavailable." });
+    } finally {
+      if (checkRequest.current === controller) checkRequest.current = null;
     }
   }
 
@@ -220,12 +281,41 @@ export function FixtureProfileResults({ client, report, candidateSource, onOpenW
             <button className="compare-evidence-link" type="button" onClick={() => onOpenWorld({
               runId: run.experiment_id, worldSha256: report[cohort].identity.world_sha256, source: sources[cohort],
             })}>Open recorded world</button>
+            <button className="compare-evidence-link" type="button" onClick={(event) => {
+              checkButton.current = event.currentTarget;
+              void checkNetwork(run, cohort);
+            }}>
+              Check independent evidence
+            </button>
           </th>
           {RECEIPTS.map((kind) => <td key={kind}><ReceiptCell run={run} cohort={cohort} source={sources[cohort]} kind={kind} inspect={inspect} /></td>)}
           <td><TraceCell run={run} cohort={cohort} source={sources[cohort]} inspect={inspect} /></td>
         </tr>))}</tbody>
       </table>
     </div>
+    {check && <section className="inspector compare-profile-inspector" aria-label="Network corroboration"
+      aria-busy={check.status === "loading"} ref={checkPanel} tabIndex={-1}>
+      <div className="section-head">
+        <h4>Independent network evidence</h4>
+        <button className="button" type="button" onClick={() => {
+          checkRequest.current?.abort();
+          setChecked(null);
+          if (raw?.target.networkCheck) {
+            pending.current?.abort();
+            setRaw(null);
+          }
+          checkButton.current?.focus();
+        }}>Close check</button>
+      </div>
+      <p>{COHORT_LABEL[check.cohort]} run <code className="mono">{check.run.experiment_id}</code></p>
+      {check.status === "loading" && <p role="status">Checking retained observations…</p>}
+      {check.status === "error" && <p className="error" role="alert">{check.message}</p>}
+      {check.status === "ready" && <FixtureNetworkCorroboration report={check.evidence} inspectEvent={(reference, label) => {
+        void inspect({ run: check.run.experiment_id, manifestSha256: check.run.manifest_sha256,
+          source: check.source, cohort: check.cohort, locator: reference.raw_ref, label,
+          reference: { kind: "event", id: reference.event_id }, networkCheck: true });
+      }} />}
+    </section>}
     {raw && <section className="inspector compare-profile-inspector" aria-label="Fixture profile original bytes" tabIndex={-1}
       ref={inspector} aria-busy={raw.status === "loading"}>
       <h4>Original bytes</h4>

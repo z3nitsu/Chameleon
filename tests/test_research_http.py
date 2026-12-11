@@ -20,12 +20,14 @@ import test_broker_isolation as isolation_fixture
 import test_controller as controller_fixture
 import test_enterprise_demo as enterprise_fixture
 import test_evidence as evidence_fixture
+import test_fixture_network_corroboration as corroboration_fixture
 from chameleon.__main__ import main
 from chameleon.config import MAX_CONFIG_BYTES
 from chameleon.controller import Controller
 from chameleon.enterprise_demo_evidence import MAX_ENTERPRISE_DEMO_PACKET_BYTES
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import canonical_json
+from chameleon.events import RawReference
 from chameleon.research_api import MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.research_http import MAX_BODY_BYTES, MAX_HEADER_BYTES, MAX_NETWORK_FLOW_REQUEST_BYTES, create_research_server
 from chameleon.worlds import load_world
@@ -502,6 +504,76 @@ class ResearchHTTPTests(unittest.TestCase):
         unsafe["network"]["external_access"] = True
         self.assert_error(self.exchange("POST", path, body=unsafe), 400, "invalid_request")
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_run_corroboration_uses_selected_root_and_links_original_verified_bytes(self) -> None:
+        fixtures = corroboration_fixture.FixtureNetworkCorroborationTests()
+        self.addCleanup(fixtures.doCleanups)
+        line = corroboration_fixture.LINE
+        primary = fixtures.paired(frames=corroboration_fixture.exchange(), http_lines=(line,), retain_scope=True, kernel_drops=0)
+        candidate = fixtures.paired(
+            frames=corroboration_fixture.exchange(rcode=3), http_lines=(line.replace(b'"status":"200"', b'"status":"503"'),),
+            retain_scope=True, kernel_drops=0,
+        )
+        self.server._api = ResearchAPI(primary._path.parent, candidate_root=candidate._path.parent)
+        run_path = f"{RUNS}/{corroboration_fixture.RUN}"
+        for bundle, source, expected in ((primary, "", "corroborated"), (candidate, "&source=candidate", "mismatch")):
+            with self.subTest(source=source):
+                pin = f"manifest_sha256={bundle.manifest.sha256}{source}"
+                status, _, report = self.exchange("GET", f"{run_path}/network-corroboration?{pin}")
+                self.assertEqual(status, 200)
+                self.assertEqual(report, fixtures.corroborate(bundle, scope=None))
+                for kind in ("dns", "http"):
+                    self.assertEqual(report[kind]["status"], expected)
+                    pair, = report[kind]["independent"]["pairs"]
+                    for side in ("request", "response"):
+                        reference = pair[side]
+                        status, _, raw = self.exchange("GET", f"{run_path}/events/{reference['event_id']}/raw?{pin}")
+                        self.assertEqual(status, 200)
+                        self.assertEqual(raw["raw_ref"], reference["raw_ref"])
+                        self.assertEqual(b64decode(raw["data"]), bundle.inspect(RawReference.from_mapping(reference["raw_ref"])))
+                    receipt = report[kind]["fixture_receipt"]
+                    status, _, raw = self.exchange("GET", f"{run_path}/fixture-receipts/{kind}/raw?{pin}")
+                    self.assertEqual(status, 200)
+                    self.assertEqual(raw["raw_ref"], receipt["raw_ref"])
+                    self.assertEqual(b64decode(raw["data"]), bundle.inspect(RawReference.from_mapping(receipt["raw_ref"])))
+        self.assert_error(self.exchange(
+            "GET", f"{run_path}/network-corroboration?manifest_sha256={primary.manifest.sha256}&source=candidate",
+        ), 409, "incompatible")
+
+    def test_run_corroboration_keeps_unqualified_scope_and_rejects_request_overrides(self) -> None:
+        fixtures = corroboration_fixture.FixtureNetworkCorroborationTests()
+        self.addCleanup(fixtures.doCleanups)
+        legacy = fixtures.paired(frames=corroboration_fixture.exchange(), http_lines=(b'{"malformed":true}\n',))
+        self.server._api = ResearchAPI(legacy._path.parent)
+        path = f"{RUNS}/{corroboration_fixture.RUN}/network-corroboration"
+        pin = f"manifest_sha256={legacy.manifest.sha256}"
+        pinned = f"{path}?{pin}"
+        status, _, report = self.exchange("GET", pinned)
+        self.assertEqual(status, 200)
+        self.assertEqual(report, fixtures.corroborate(legacy, scope=None))
+        self.assertEqual((report["dns"]["status"], report["http"]["status"]), ("scope-required", "invalid"))
+        self.assertEqual(report["dns"]["independent"]["pairs"], [])
+
+        with patch("chameleon.research_api.corroborate_fixture_network") as verify:
+            for target in (
+                path, f"{path}?source=primary", f"{path}?manifest_sha256=abc", f"{pinned}&{pin}",
+                f"{pinned}&source=outside", f"{pinned}&path=outside", f"{pinned}&namespace=8", f"{pinned}&ifindex=19",
+                f"{RUNS}/../network-corroboration?{pin}",
+            ):
+                with self.subTest(target=target):
+                    self.assert_error(self.exchange("GET", target), 400, "invalid_request")
+            self.assert_error(self.exchange("GET", pinned, authorize=False), 401, "unauthorized")
+            self.assert_error(self.exchange("GET", pinned, extra={"Host": "foreign.invalid"}), 403, "forbidden")
+            self.assert_error(self.exchange("GET", pinned, body={"source": "primary"}), 400, "invalid_request")
+            self.assert_error(self.exchange("POST", pinned), 405, "method_not_allowed")
+            self.assert_error(self.exchange("GET", f"{RUNS}/{SECOND}/network-corroboration?{pin}"), 404, "not_found")
+            verify.assert_not_called()
+        with patch("chameleon.research_api.corroborate_fixture_network", side_effect=corroboration_fixture.FixtureNetworkCorroborationError(
+            "private parser state",
+        )):
+            response = self.exchange("GET", pinned)
+            self.assert_error(response, 503, "unavailable")
+            self.assertNotIn("private parser state", response[2]["error"]["message"])
 
     def test_network_validation_matches_the_cli_without_writing_evidence(self) -> None:
         example = evidence_fixture.REPOSITORY / "examples" / "enterprise-network.v1.json"

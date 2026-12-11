@@ -51,6 +51,7 @@ _CURSOR = re.compile(r"(?:0|[1-9][0-9]{0,4})")
 _EVENTS = re.compile(rb"/api/v1/runs/([^/]+)/events")
 _EVENT_WINDOW = re.compile(rb"/api/v1/runs/([^/]+)/event-window")
 _RECORDED_WORLD = re.compile(rb"/api/v1/runs/([^/]+)/world")
+_NETWORK_CORROBORATION = re.compile(rb"/api/v1/runs/([^/]+)/network-corroboration")
 _RAW = re.compile(rb"/api/v1/runs/([^/]+)/events/([^/]+)/raw")
 _RECEIPT_RAW = re.compile(rb"/api/v1/runs/([^/]+)/fixture-receipts/([^/]+)/raw")
 _NETWORK_VALIDATE = b"/api/v1/network/validate"
@@ -473,12 +474,13 @@ class _ResearchHandler(BaseRequestHandler):
         events = _EVENTS.fullmatch(path)
         window = _EVENT_WINDOW.fullmatch(path)
         world = _RECORDED_WORLD.fullmatch(path)
+        corroboration = _NETWORK_CORROBORATION.fullmatch(path)
         raw = _RAW.fullmatch(path)
         receipt = _RECEIPT_RAW.fullmatch(path)
         udp_probe = _UDP_PROBES.fullmatch(path)
         dns_study = _DNS_STUDIES.fullmatch(path)
         isolation_study = _ISOLATION_STUDIES.fullmatch(path)
-        if not any((events, window, world, raw, receipt, udp_probe, dns_study, isolation_study)):
+        if not any((events, window, world, corroboration, raw, receipt, udp_probe, dns_study, isolation_study)):
             raise _HTTPProblem(HTTPStatus.NOT_FOUND, "not_found", "Research resource was not found.")
         _method(method, b"GET")
         if length or prefix:
@@ -536,6 +538,13 @@ class _ResearchHandler(BaseRequestHandler):
         if world is not None:
             values = _query(query, ("source",))
             return api.recorded_world(world[1].decode("ascii"), source=values.get("source", "primary")).to_dict()
+        if corroboration is not None:
+            values = _query(query, ("manifest_sha256", "source"))
+            if "manifest_sha256" not in values:
+                raise _invalid("An exact lowercase manifest SHA-256 digest is required.")
+            return api.network_corroboration(
+                corroboration[1].decode("ascii"), manifest_sha256=values["manifest_sha256"], source=values.get("source", "primary"),
+            )
         if window is not None:
             values = _query(query, ("anchor_event_id", "limit", "source", "manifest_sha256"))
             if "anchor_event_id" not in values:

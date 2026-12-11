@@ -13,6 +13,7 @@
 | `verify_saved_report(raw, candidate_source=None)` | Recomputes a saved strict comparison or fixture profile report using the report's manifest digests. Returns `kind`, the SHA-256 of the original file bytes, the selected `candidate_source`, and the recomputed `report`. |
 | `verify_broker_isolation(raw)` | Replays a fixed local broker isolation packet up to 128 KiB. Returns its SHA-256 and the original ASCII trace row, including the terminating line feed, for each control. Offsets and lengths are relative to the decoded `broker_jsonl` field for that control's ingress port. |
 | `inspect_fixture_receipt(run_id, kind, source="primary", manifest_sha256=None)` | Verifies the bundle and returns the exact retained DNS, HTTP, or terminal receipt bytes. The server derives the locator from the verified fixture stdout. |
+| `network_corroboration(run_id, manifest_sha256=..., source="primary")` | Matches the pinned fixture receipts with independently retained TAP and simulator access log observations. Returns the protocol verdicts and original event locators. |
 | `list_udp_probe_packets(after_run_id=None, limit=20)` | Lists canonical packet run IDs with ordinary completion markers in the operator-selected `udp_packet_root`. It scans at most 512 entries and returns up to 20 IDs. |
 | `udp_probe_packet(run_id)` | Runs the offline packet verifier and returns its report, including the manifest SHA-256 and broker evidence locators. |
 | `inspect_udp_probe_exchange(run_id, outcome, manifest_sha256=...)` | Re-verifies the selected packet and returns the exact broker JSONL record and its byte range from that manifest. |
@@ -26,7 +27,7 @@
 | `recorded_world(run_id, source="primary")` | Verifies the sealed bundle and returns the experiment ID, effective world, and world SHA-256. It accepts verified sealed runs with unsuccessful outcomes or unavailable collection coverage. |
 | `prepare_replay(run_id)` | Reads the verified source and returns its recorded lab, fixture, world, collector and coverage requirements. The [Blackout controller](COMPARISON.md) owns execution and admission. |
 
-Results serialize with `to_dict()` or, for fixture profiles, as a report dictionary. `ResearchAPIError.problem` carries a stable error code for invalid requests, unknown run or event IDs, unavailable evidence, budget limits, and incompatible operations. Inventory labels its verification scope as `manifest-only`. Event pages, event windows, and inspection verify the event log and raw artifacts, so their I/O cost depends on the full run even for a small response.
+Typed results serialize with `to_dict()`. Methods such as fixture profiles and network corroboration return report dictionaries. `ResearchAPIError.problem` carries a stable error code for invalid requests, unknown run or event IDs, unavailable evidence, budget limits, and incompatible operations. Inventory labels its verification scope as `manifest-only`. Event pages, event windows, and inspection verify the event log and raw artifacts, so their I/O cost depends on the full run even for a small response.
 
 Keep the root, its ancestors, and evidence writers under trusted operator control. Bundle hashes verify integrity against stored metadata. Evidence and replay provenance can contain private data. Display observed payloads and inspected bytes as data in any client.
 
@@ -72,6 +73,7 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `GET /api/v1/runs/{run_id}/world` | Optional `source` query value. Returns `experiment_id`, `world`, and `world_sha256`. |
 | `GET /api/v1/runs/{run_id}/events/{event_id}/raw` | IDs from a verified event response and optional `source` and `manifest_sha256` query values |
 | `GET /api/v1/runs/{run_id}/fixture-receipts/{kind}/raw` | Receipt kind `dns`, `http`, or `terminal` and optional `source` and `manifest_sha256` query values |
+| `GET /api/v1/runs/{run_id}/network-corroboration` | Requires the exact `manifest_sha256` and takes optional `source`. Uses DNS capture scope from the retained paired admission. Returns verdicts and original event locators from the shared corroboration verifier. |
 | `GET /api/v1/udp-probes` | Optional `after_run_id` and `limit` query values. Returns `configured`, `run_ids`, and `next_after_run_id`. |
 | `GET /api/v1/udp-probes/{run_id}` | Empty query. Returns the verified retained single-pair or batch report, identified by its `scope`. |
 | `GET /api/v1/udp-probes/{run_id}/exchanges/{outcome}` | Required `manifest_sha256` from the report. Batch packets also require a reported `instance_id`. Outcome is `probe-forwarded`, `reply-denied`, or `control-forwarded`. |
@@ -140,6 +142,8 @@ Use **Export report JSON** on an active comparison or fixture profile result to 
 The workspace uses each run's source and manifest digest for timeline pages, finding windows, raw evidence, and fixture receipt inspection. Comparison links also work for runs outside the loaded experiment list. Select a run from **Experiments** to browse the current bundle, open its recorded world, or prepare a replay. Use `chameleon verify-report` with the original evidence roots to reproduce the saved result on the command line. [Saved report verification](COMPARISON.md#verifying-a-saved-report)
 
 In Compare, select **Fixture profiles** to see the recorded `network-smoke` receipts across enrolled worlds. Start the workspace with `--candidate-root /path/to/other/private/evidence` to read the candidate cohort directly from another deployment. Open a receipt or trace reference to see its original byte range. The report describes the tested deployments and recorded observations. Network coverage and causal effects require independent evidence. [Fixture profile report](COMPARISON.md#fixture-profile-reports)
+
+Select **Check independent evidence** on a fixture profile run to compare its reported DNS and HTTP codes with its retained TAP and simulator access log. The panel shows agreement, mismatches, and unavailable observations for that run. Open the TAP query or reply and the simulator access row in the original byte inspector. The check and each byte read use the selected cohort's root and manifest digest. Captures without an independently retained TAP scope show **Capture scope unavailable**. [Network corroboration](COMPARISON.md#corroborate-one-network-smoke-run)
 
 The process view links observed starts and exits within the loaded page and one collector. A source sequence gap clears the tracked process lifetimes. A reported parent PID can remain visible when the page cannot establish the corresponding parent observation.
 

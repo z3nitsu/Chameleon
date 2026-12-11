@@ -31,6 +31,7 @@ from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .events import Event, EventType, EventValidationError, RawReference
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, _SHA256, artifact_id, experiment_id
+from .fixture_network_corroboration import FixtureNetworkCorroborationError, corroborate_fixture_network
 from .fixture_profile_report import FIXTURE_RECEIPT_KINDS, _fixture_profile_receipt, report_fixture_profiles
 from .isolation_study_packet import (
     IsolationStudyArtifactMissing, IsolationStudyManifestMismatch, IsolationStudySelectionError,
@@ -773,6 +774,22 @@ class ResearchAPI:
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Recorded world failed verification.")
         root.check()
         return RecordedWorld(run_id, world)
+
+    def network_corroboration(self, run_id: str, *, manifest_sha256: str, source: str = "primary") -> dict[str, object]:
+        """Corroborate one pinned run using the independently retained capture scope."""
+        run_id = _run_id(run_id)
+        if manifest_sha256 is None:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "An exact lowercase manifest SHA-256 digest is required.")
+        root = self._source(source)
+        bundle = root.open(run_id, manifest_sha256=manifest_sha256)
+        try:
+            report = corroborate_fixture_network(bundle, manifest_sha256=manifest_sha256)
+        except (FixtureNetworkCorroborationError, EvidenceError, OSError) as exc:
+            if isinstance(exc.__cause__, ComparisonLimitError):
+                raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Network corroboration exceeds its supported budget.") from None
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Network corroboration evidence could not be verified.") from None
+        root.check()
+        return report
 
     def inspect(
         self, run_id: str, event_id: str, *, source: str = "primary", manifest_sha256: str | None = None,

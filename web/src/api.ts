@@ -507,6 +507,49 @@ export interface FixtureProfileReport {
   limitations: string[];
 }
 
+export type FixtureCorroborationStatus = typeof CORROBORATION_STATUSES[number];
+export type FixtureCorroborationIndependentStatus = typeof CORROBORATION_INDEPENDENT_STATUSES[number];
+export type FixtureCorroborationReference = Pick<ResearchEvent, 'event_id' | 'collector' | 'observed_at' | 'raw_ref'>;
+
+export interface FixtureCorroborationProtocol {
+  status: FixtureCorroborationStatus;
+  fixture_receipt: (FixtureReceipt & { outcome: 'observed' | 'unavailable' }) | null;
+  independent: {
+    status: FixtureCorroborationIndependentStatus;
+    matching_pairs: number;
+    pairs: {
+      code: number;
+      request: FixtureCorroborationReference;
+      response: FixtureCorroborationReference;
+      answers?: string[] | null;
+    }[];
+    issues: { code: string; count: number }[];
+    health: { status: string; capture_completeness: 'unknown' } | null;
+  };
+}
+
+type FixtureDnsTapReference = Pick<FixtureCorroborationReference, 'event_id' | 'raw_ref'> & { timestamp_ns: string };
+
+export interface FixtureDnsTapObservation {
+  status: typeof CORROBORATION_TAP_STATUSES[number];
+  clock: 'host-realtime';
+  request: FixtureDnsTapReference | null;
+  response: FixtureDnsTapReference | null;
+  timestamp_delta_ns: RecordedInteger | null;
+}
+
+export interface FixtureNetworkCorroborationReport {
+  schema_version: 1;
+  scope: 'fixture-network-corroboration';
+  experiment_id: string;
+  manifest_sha256: string;
+  fixture: { id: 'network-smoke'; sha256: string };
+  world_sha256: string;
+  dns: FixtureCorroborationProtocol & { tap_observation: FixtureDnsTapObservation };
+  http: FixtureCorroborationProtocol;
+  limitations: string[];
+}
+
 interface MatchedWindow {
   start_offset: RecordedInteger;
   duration: RecordedInteger;
@@ -685,6 +728,17 @@ const MAX_SAVED_REPORT_BYTES = MAX_REPORT_BYTES + 12;
 const MAX_VERIFIED_REPORT_RESPONSE_BYTES = MAX_REPORT_BYTES + 1024;
 const MAX_BROKER_ISOLATION_BYTES = 128 * 1024;
 const MAX_ENTERPRISE_DEMO_BYTES = 4 * 1024 * 1024;
+const MAX_CORROBORATION_REPORT_BYTES = 64 * 1024;
+const MAX_CORROBORATION_PAIRS = 4;
+const CORROBORATION_STATUSES = [
+  'ambiguous', 'corroborated', 'invalid', 'mismatch', 'missing-fixture', 'missing-independent', 'scope-required', 'unavailable',
+] as const;
+const CORROBORATION_INDEPENDENT_STATUSES = [
+  'ambiguous', 'invalid', 'matched', 'missing-artifacts', 'no-linked-exchange', 'not-selected', 'scope-required',
+] as const;
+const CORROBORATION_TAP_STATUSES = [
+  'ambiguous', 'capture-gaps', 'paired-timestamps', 'query-observed', 'timestamps-not-increasing', 'unavailable',
+] as const;
 const ENTERPRISE_MACHINES = ['workstation-a', 'workstation-b', 'application-server'] as const;
 const ENTERPRISE_CLOCK_FIELDS = new Set(['window_start_ns', 'window_end_ns', 'completed_ns']);
 const LOGICAL_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -817,6 +871,77 @@ function isIpv4Address(value: unknown): boolean {
     const number = Number(octet);
     return Number.isInteger(number) && number >= 0 && number <= 255 && String(number) === octet;
   });
+}
+
+function isCorroborationRange(reference: RawReference | undefined): boolean {
+  return !!reference && isLogicalId(reference.artifact_id) && isDnsRange(reference, 64 * 1024 * 1024)
+    && reference.length <= 32 * 1024;
+}
+
+function isCorroborationReference(reference: FixtureCorroborationReference): boolean {
+  if (!reference || !isLogicalId(reference.event_id) || !isCorroborationRange(reference.raw_ref)
+    || !isLogicalId(reference.collector?.id) || typeof reference.collector.version !== 'string'
+    || !/^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$/.test(reference.collector.version)) return false;
+  const time = reference.observed_at;
+  if (!isLogicalId(time?.clock_domain)) return false;
+  return time.basis === 'utc' ? typeof time.timestamp === 'string'
+    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$/.test(time.timestamp)
+    : time.basis === 'monotonic' && isWorkloadCounter(time.timestamp, MAX_MONOTONIC_NS);
+}
+
+function isCorroborationProtocol(protocol: FixtureCorroborationProtocol, kind: 'dns' | 'http'): boolean {
+  if (!protocol || !CORROBORATION_STATUSES.includes(protocol.status)) return false;
+  const isCode = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value)
+    && (kind === 'dns' ? value >= 0 && value <= 15 : value >= 100 && value <= 599);
+  const receipt = protocol.fixture_receipt;
+  const receiptCode = kind === 'dns' ? receipt?.rcode : receipt?.status_code;
+  if (receipt !== null && (!receipt || receipt.source !== 'fixture' || receipt.event !== `${kind}_reply`
+    || receipt.raw_ref?.artifact_id !== 'fixture-stdout' || !isCorroborationRange(receipt.raw_ref)
+    || (receipt.outcome === 'observed' ? !isCode(receiptCode) || receipt.error !== undefined
+      : receipt.outcome !== 'unavailable' || receiptCode !== undefined || !isLogicalId(receipt.error)))) {
+    return false;
+  }
+  const independent = protocol.independent;
+  if (!independent || !CORROBORATION_INDEPENDENT_STATUSES.includes(independent.status)
+    || !Number.isSafeInteger(independent.matching_pairs) || independent.matching_pairs < 0
+    || !Array.isArray(independent.pairs) || independent.pairs.length !== Math.min(independent.matching_pairs, MAX_CORROBORATION_PAIRS)
+    || (independent.status === 'matched' && independent.matching_pairs !== 1)
+    || !independent.pairs.every(pair => pair && isCode(pair.code)
+      && isCorroborationReference(pair.request) && isCorroborationReference(pair.response)
+      && (pair.answers === undefined || pair.answers === null
+        || (kind === 'dns' && Array.isArray(pair.answers) && pair.answers.length <= 16 && pair.answers.every(isIpv4Address))))
+    || !Array.isArray(independent.issues) || independent.issues.length > 32
+    || !independent.issues.every(issue => isLogicalId(issue?.code) && Number.isSafeInteger(issue.count) && issue.count > 0)
+    || (independent.health !== null && (!isLogicalId(independent.health?.status)
+      || independent.health.capture_completeness !== 'unknown'))) return false;
+  if (protocol.status === 'corroborated' || protocol.status === 'mismatch') {
+    return receipt?.outcome === 'observed' && independent.status === 'matched'
+      && (receiptCode === independent.pairs[0].code) === (protocol.status === 'corroborated');
+  }
+  return true;
+}
+
+function isCorroborationTap(tap: FixtureDnsTapObservation): boolean {
+  if (tap?.clock !== 'host-realtime' || !CORROBORATION_TAP_STATUSES.includes(tap.status)) return false;
+  const { request, response, timestamp_delta_ns: delta } = tap;
+  const isPacket = (packet: FixtureDnsTapReference | null) => !!packet && isLogicalId(packet.event_id)
+    && isCorroborationRange(packet.raw_ref) && isDnsClock(packet.timestamp_ns);
+  if ((request !== null && !isPacket(request)) || (response !== null && (!request || !isPacket(response)))) return false;
+  if (tap.status === 'paired-timestamps') {
+    return !!request && !!response && isWorkloadCounter(delta, MAX_MONOTONIC_NS) && BigInt(delta) > 0n
+      && BigInt(response.timestamp_ns) - BigInt(request.timestamp_ns) === BigInt(delta);
+  }
+  return delta === null;
+}
+
+function matchesCorroborationReport(report: FixtureNetworkCorroborationReport, runId: string, manifestSha256: string): boolean {
+  return report?.schema_version === 1 && report.scope === 'fixture-network-corroboration'
+    && report.experiment_id === runId && report.manifest_sha256 === manifestSha256
+    && report.fixture?.id === 'network-smoke' && isDigest(report.fixture.sha256) && isDigest(report.world_sha256)
+    && isCorroborationProtocol(report.dns, 'dns') && isCorroborationTap(report.dns.tap_observation)
+    && isCorroborationProtocol(report.http, 'http') && Array.isArray(report.limitations)
+    && report.limitations.length > 0 && report.limitations.length <= 16
+    && report.limitations.every(line => typeof line === 'string' && line.length > 0 && line.length <= 512);
 }
 
 function isFlowDecision(result: TopologyFlowInspection, source: TopologyMachine, settings: NetworkTopology): boolean {
@@ -1457,6 +1582,21 @@ export class ResearchClient {
   inspectFixtureReceipt(runId: string, kind: FixtureReceiptKind, source: EvidenceSource, signal?: AbortSignal, manifestSha256?: string): Promise<RawInspection> {
     const parameters = query({ source, manifest_sha256: manifestSha256 });
     return this.request(`/runs/${encodeURIComponent(runId)}/fixture-receipts/${kind}/raw${parameters}`, signal);
+  }
+
+  async networkCorroboration(runId: string, manifestSha256: string, source: EvidenceSource, signal?: AbortSignal): Promise<FixtureNetworkCorroborationReport> {
+    if (!isRunId(runId) || !isDigest(manifestSha256) || (source !== 'primary' && source !== 'candidate')) {
+      throw new ResearchError('invalid_request', 'Select a recorded experiment with its exact manifest and evidence source.');
+    }
+    const parameters = query({ manifest_sha256: manifestSha256, source });
+    const report = await this.boundedGet<FixtureNetworkCorroborationReport>(
+      `/runs/${encodeURIComponent(runId)}/network-corroboration${parameters}`, MAX_CORROBORATION_REPORT_BYTES,
+      'network corroboration report', signal,
+    );
+    if (!matchesCorroborationReport(report, runId, manifestSha256)) {
+      throw new ResearchError('response', 'The network corroboration does not match the selected fixture evidence.');
+    }
+    return report;
   }
 
   compare(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ReportDocument<ComparisonReport>> {

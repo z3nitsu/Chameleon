@@ -36,6 +36,8 @@ The positional path is the baseline evidence root. With `--candidate-root` omitt
 
 In the browser workspace, choose **Fixture profiles** on the Compare screen. Start the research service with `--candidate-root` to compare directly against a second deployment's evidence directory. The workspace shows the configuration differences and opens the original fixture receipts and trace spans. [Workspace and service](RESEARCH.md#browser-workspace)
 
+Use **Check independent evidence** on a run to corroborate its fixture receipts against the original TAP and simulator access log. The panel follows the run's exact manifest digest and uses the capture scope recorded in the paired admission. The saved profile report retains its existing descriptive format. [Corroboration workflow](#corroborate-one-network-smoke-run)
+
 The report shows fixture-origin DNS, HTTP and terminal receipts, positive process observations re-decoded from the retained trace, and any exit status recorded by the controller. Network smoke v2 reports also include reviewed filesystem observations. Each receipt and trace observation links to the run, raw artifact, byte offset and length. Counts distinguish a missing stdout artifact, a missing receipt in retained stdout, and an explicit `unavailable` outcome with the fixture's reported error. The report also shows stream decoding issues that can prevent later receipts from being read.
 
 Take the experiment ID and `manifest_sha256` from the report's run entry and use that run's evidence root. To inspect an event, supply the event ID from its trace reference. For a fixture receipt, select `dns`, `http`, or `terminal`. Both commands return the original bytes in base64 and reject a bundle that differs from the selected manifest.

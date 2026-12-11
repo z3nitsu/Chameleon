@@ -34,6 +34,7 @@ from pathlib import Path, PurePosixPath
 from dataclasses import replace
 import io
 import json
+from shutil import copytree
 import sys
 from unittest.mock import patch
 sys.path.insert(0, 'tests')
@@ -52,6 +53,7 @@ from chameleon.network_environment import validate_network_environment
 from chameleon.network_ethernet_shaping import ImpairmentObservation
 from chameleon.network_peer_port import EthernetPeerRouter
 from chameleon.network_policy import NetworkPolicy
+from chameleon.paired_http_console import encode_http_console_row
 from chameleon.qemu_batch_journal import BatchGeneration, BatchOwner
 from chameleon.qemu_dns_frontend_study import NativeDnsFrontendObservation, NativeDnsFrontendStudyResult
 from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange
@@ -66,12 +68,18 @@ from test_cgroup_workload_evidence import snapshot
 from test_dns_frontend_probe_evidence import _dns_frame
 from test_enterprise_demo import _offline_packet as enterprise_packet
 from test_evidence import coverage, metadata, observed, seal
+from test_fixture_network_corroboration import exchange, fixture_console
 from test_fixture_profile_report import FixtureProfileReportTests
+from test_http_log import LINE as HTTP_ACCESS_LINE
 from test_isolation_study_packet import listener_observations, measured_observations, original_observations
 from test_network_dns_port import arp_request, udp_query
 from test_network_environment import grant
 from test_network_peer_port import UDP_PORT, ports_for
 from test_network_policy import BROKEN, GHOST, machine_settings
+from test_paired_dns_capture_evidence import capture, envelope
+from test_paired_dns_capture_store import _SCOPE as TAP_SCOPE
+from test_paired_http_store import PairedHttpStoreTests
+from test_paired_network_smoke_store import PairedNetworkSmokeStoreTests
 from test_qemu_dns_environment import with_machine_world
 from test_qemu_dns_frontend_study import _groups
 from test_qemu_ethernet_groups import group_environments
@@ -223,6 +231,38 @@ builder.next_run = int('d' * 32, 16)
 candidate = builder.bundle(world='broken-internet', fixture_exit=0, paired=True, timeout=73)
 candidate_world = candidate.manifest.run.to_dict()
 
+def seed_corroboration(destination, run_id, *, rcode, status, retain_scope=True):
+    staged = PairedHttpStoreTests()
+    startup = PairedNetworkSmokeStoreTests()
+    try:
+        staged.setUp()
+        startup.setUp()
+        startup.prefix = staged.prefix
+        admission = startup._host_admission(run_id=run_id, host_boot_id=TAP_SCOPE[0].boot_id)
+        if retain_scope:
+            admission = replace(admission, capture_scope=TAP_SCOPE)
+        staged._reserve(run_id=run_id, dns_scope=TAP_SCOPE)
+        staged.store.stage_simulator_readiness(run_id, staged.prefix, host_admission=admission)
+        staged.store.stage_capture(run_id, fixture_console())
+        frames = exchange(rcode=rcode)
+        staged.store.stage_dns_capture(run_id, envelope(capture(*frames), run_id=run_id, kernel_packets=2, kernel_drops=0))
+        access = HTTP_ACCESS_LINE.replace(b'"status":"200"', f'"status":"{status}"'.encode('ascii'))
+        console = staged.prefix + encode_http_console_row(access, offset=0)
+        staged.store.stage_http_capture(run_id, staged._evidence(console, run_id=run_id))
+        bundle = staged.store.publish(staged._terminal(run_id=run_id))
+        copytree(staged.root / run_id, destination / run_id)
+        return {'id': run_id, 'world_sha256': bundle.manifest.run.to_dict()['world_sha256'],
+                'query': frames[0].hex(), 'response': frames[1].hex(), 'http': access.hex()}
+    finally:
+        startup.doCleanups()
+        staged.doCleanups()
+
+corroboration_inputs = {
+    'primary': seed_corroboration(root, '4' * 32, rcode=0, status=200),
+    'candidate': seed_corroboration(builder.root, '5' * 32, rcode=3, status=503),
+    'legacy': seed_corroboration(builder.root, '6' * 32, rcode=0, status=200, retain_scope=False),
+}
+
 # Keep a strict-compatible run outside the workspace's primary inventory.
 archived_id = '7' * 32
 archived_world = load_world(Path('examples/ghost-internet.v1.json'))
@@ -334,6 +374,7 @@ for label, run_id, generate in (('measured', '1' * 32, measured_observations),
 print(json.dumps({
     'primary': {'canonical': recorded.canonical_json.decode('ascii'), 'sha256': recorded.sha256},
     'candidate': {'world': candidate_world['world'], 'sha256': candidate_world['world_sha256']},
+    'corroboration': corroboration_inputs,
     'controller_run': pending.run_id,
     'udp_packet': report,
     'udp_batch': batch_report,
@@ -433,6 +474,7 @@ try {
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
   const {
     primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun, udp_packet: udpPacket,
+    corroboration: corroborationInputs,
     udp_batch: udpBatch, udp_workload_peak: workloadPeak, isolation_packet: syntheticIsolationPacket,
     enterprise_packet: syntheticEnterprisePacket,
     dns_study: dnsStudy, dns_clock: dnsClock,
@@ -1708,6 +1750,145 @@ try {
   await comparison.getByRole('heading', { name: 'Fixture profile results', exact: true }).waitFor();
   await assertReportExport(readProfiles, 'chameleon-fixture-profiles');
 
+  await baseline.getByRole('combobox').selectOption(corroborationInputs.primary.world_sha256);
+  await baseline.getByRole('checkbox', { name: new RegExp(corroborationInputs.primary.id) }).check();
+  await candidate.getByRole('combobox').selectOption(corroborationInputs.candidate.world_sha256);
+  for (const seed of [corroborationInputs.candidate, corroborationInputs.legacy]) {
+    await candidate.getByRole('checkbox', { name: new RegExp(seed.id) }).check();
+  }
+  const corroborationComparison = JSON.parse((await compareReport('/api/v1/fixture-profiles')).toString('utf8'));
+  const corroborationPanel = comparison.getByRole('region', { name: 'Network corroboration', exact: true });
+  const corroborationTable = corroborationPanel.getByRole('table', { name: 'Independent network observations', exact: true });
+  const corroborationRaw = comparison.getByRole('region', { name: 'Fixture profile original bytes', exact: true });
+  function isRunRoute(url, id, path) {
+    return url.origin === session.origin && url.pathname === `/api/v1/runs/${id}/${path}`;
+  }
+  function corroborationDescriptor(id, source) {
+    const runs = corroborationComparison[source === 'primary' ? 'baseline' : 'candidate'].runs;
+    const descriptor = runs.find(run => run.experiment_id === id);
+    assert.ok(descriptor);
+    return descriptor;
+  }
+  async function assertCorroborationRequest(response, run, source) {
+    assert.equal(response.request().method(), 'GET');
+    assert.equal(await response.request().headerValue('authorization'), `Bearer ${session.bearer_token}`);
+    const params = new URL(response.url()).searchParams;
+    assert.equal(params.get('manifest_sha256'), run.manifest_sha256);
+    assert.equal(params.get('source'), source);
+  }
+  async function checkIndependent(seed, source) {
+    const run = corroborationDescriptor(seed.id, source);
+    const directory = source === 'primary' ? primaryRoot : candidateRoot;
+    await assertManifestFingerprint(run, seed.id, directory);
+    const pending = page.waitForResponse(response => isRunRoute(new URL(response.url()), seed.id, 'network-corroboration'));
+    const runRow = comparison.getByRole('table', { name: 'Fixture receipts by run', exact: true })
+      .getByRole('row').filter({ hasText: seed.id });
+    await runRow.getByRole('button', { name: 'Check independent evidence', exact: true }).click();
+    const response = await pending;
+    await assertCorroborationRequest(response, run, source);
+    assert.equal(response.status(), 200);
+    return { report: await response.json(), run, directory, source };
+  }
+  async function inspectCorroboration(check, reference, label, bytes, { pcap = false } = {}) {
+    const pending = page.waitForResponse(response => isRunRoute(new URL(response.url()), check.run.experiment_id,
+      `events/${reference.event_id}/raw`));
+    await corroborationTable.getByRole('button', { name: label, exact: true }).click();
+    const response = await pending;
+    await assertCorroborationRequest(response, check.run, check.source);
+    assert.equal(response.status(), 200);
+    const raw = await response.json();
+    assert.equal(raw.experiment_id, check.run.experiment_id);
+    assert.equal(raw.event_id, reference.event_id);
+    assert.equal(raw.encoding, 'base64');
+    assert.deepEqual(raw.raw_ref, reference.raw_ref);
+    const { artifact_id: artifact, offset, length } = reference.raw_ref;
+    assert.equal(artifact, pcap ? 'paired-dns-pcap' : 'paired-simulator-http-log');
+    const retained = await readFile(join(check.directory, check.run.experiment_id, `artifact-${artifact}.raw`));
+    const original = Buffer.from(raw.data, 'base64');
+    assert.deepEqual(original, retained.subarray(offset, offset + length));
+    assert.deepEqual(original.subarray(pcap ? 16 : 0), Buffer.from(bytes, 'hex'));
+    await corroborationRaw.getByText(`${artifact} · offset ${offset} · ${length} bytes`, { exact: true }).waitFor();
+    const preview = corroborationRaw.locator('pre');
+    await preview.waitFor();
+    if (pcap) {
+      await corroborationRaw.getByLabel(/^Raw byte display/).selectOption('hex');
+      const header = original.subarray(0, 16).toString('hex').match(/../g).join(' ');
+      assert.ok((await preview.textContent()).startsWith(`${offset.toString(16).padStart(8, '0')}  ${header}`));
+    } else {
+      assert.equal(await preview.textContent(), original.toString('utf8'));
+    }
+  }
+
+  const beforeCheck = await checkIndependent(corroborationInputs.primary, 'primary');
+  assert.equal(beforeCheck.report.scope, 'fixture-network-corroboration');
+  assert.equal(beforeCheck.report.experiment_id, beforeCheck.run.experiment_id);
+  assert.equal(beforeCheck.report.manifest_sha256, beforeCheck.run.manifest_sha256);
+  assert.equal(beforeCheck.report.dns.status, 'corroborated');
+  assert.equal(beforeCheck.report.http.status, 'corroborated');
+  const matchedDns = corroborationTable.getByRole('row', { name: /^DNS\b/ });
+  const matchedHttp = corroborationTable.getByRole('row', { name: /^HTTP\b/ });
+  await matchedDns.getByText('Corroborated', { exact: true }).waitFor();
+  await matchedHttp.getByText('Corroborated', { exact: true }).waitFor();
+  const [tap] = beforeCheck.report.dns.independent.pairs;
+  await inspectCorroboration(beforeCheck, tap.request, 'Inspect TAP query', corroborationInputs.primary.query, { pcap: true });
+  await inspectCorroboration(beforeCheck, tap.response, 'Inspect TAP response', corroborationInputs.primary.response, { pcap: true });
+  await inspectCorroboration(beforeCheck, beforeCheck.report.http.independent.pairs[0].response,
+    'Inspect simulator access row', corroborationInputs.primary.http);
+
+  await page.setViewportSize({ width: 390, height: 850 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  await page.setViewportSize({ width: 1400, height: 950 });
+
+  await page.route(url => isRunRoute(url, corroborationInputs.candidate.id, 'network-corroboration'), async route => {
+    const upstream = await route.fetch();
+    assert.equal(upstream.status(), 200);
+    const value = await upstream.json();
+    await route.fulfill({ response: upstream, json: { ...value, manifest_sha256: beforeCheck.run.manifest_sha256 } });
+  }, { times: 1 });
+  const crossed = await checkIndependent(corroborationInputs.candidate, 'candidate');
+  assert.equal(crossed.report.manifest_sha256, beforeCheck.run.manifest_sha256);
+  assert.notEqual(crossed.report.manifest_sha256, crossed.run.manifest_sha256);
+  await corroborationPanel.getByRole('alert').getByText('The network corroboration does not match the selected fixture evidence.',
+    { exact: true }).waitFor();
+  assert.equal(await corroborationTable.count(), 0);
+  assert.equal(await corroborationRaw.count(), 0);
+
+  const candidateCheck = await checkIndependent(corroborationInputs.candidate, 'candidate');
+  assert.equal(candidateCheck.report.experiment_id, candidateCheck.run.experiment_id);
+  assert.equal(candidateCheck.report.manifest_sha256, candidateCheck.run.manifest_sha256);
+  assert.deepEqual([candidateCheck.report.dns.status, candidateCheck.report.http.status], ['mismatch', 'mismatch']);
+  await matchedDns.getByText('Mismatch', { exact: true }).waitFor();
+  await matchedDns.getByText('DNS RCODE 3 (NXDOMAIN)', { exact: true }).waitFor();
+  await matchedHttp.getByText('Mismatch', { exact: true }).waitFor();
+  await matchedHttp.getByText('HTTP 503', { exact: true }).waitFor();
+  await inspectCorroboration(candidateCheck, candidateCheck.report.http.independent.pairs[0].response,
+    'Inspect simulator access row', corroborationInputs.candidate.http);
+
+  const pendingTap = candidateCheck.report.dns.independent.pairs[0].request.event_id;
+  const tapRoute = url => isRunRoute(url, candidateCheck.run.experiment_id, `events/${pendingTap}/raw`);
+  const releaseTap = Promise.withResolvers();
+  await page.route(tapRoute, async route => {
+    await releaseTap.promise;
+    await route.continue();
+  }, { times: 1 });
+  const tapRequested = page.waitForRequest(request => tapRoute(new URL(request.url())));
+  try {
+    await corroborationTable.getByRole('button', { name: 'Inspect TAP query', exact: true }).click();
+    await tapRequested;
+    await corroborationRaw.getByText('Loading original bytes…', { exact: true }).waitFor();
+    await corroborationPanel.getByRole('button', { name: 'Close check', exact: true }).click();
+    await corroborationPanel.waitFor({ state: 'detached' });
+    assert.equal(await corroborationRaw.count(), 0);
+  } finally {
+    releaseTap.resolve();
+  }
+
+  const legacyCheck = await checkIndependent(corroborationInputs.legacy, 'candidate');
+  assert.equal(legacyCheck.report.dns.status, 'scope-required');
+  await matchedDns.getByRole('cell', { name: 'Capture scope unavailable', exact: true }).last().waitFor();
+  assert.equal(await matchedDns.getByRole('button', { name: /^Inspect TAP/ }).count(), 0);
+  await matchedHttp.getByText('Corroborated', { exact: true }).waitFor();
+
   const archivedRunId = '7'.repeat(32);
   assert.equal(await page.getByRole('complementary', { name: 'Experiment inventory' }).getByRole('button', {
     name: new RegExp(archivedRunId),
@@ -2068,10 +2249,10 @@ try {
   assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
-  assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/compare', '/api/v1/fixture-profiles']);
+  assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/compare', '/api/v1/fixture-profiles', '/api/v1/fixture-profiles']);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, fixture network corroboration, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {
