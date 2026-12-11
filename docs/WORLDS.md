@@ -219,7 +219,29 @@ chameleon network recover-udp-probe examples/networks/udp-peer.json "$RUN_ID" \
 
 ### Qualify concurrent native UDP environments
 
-Initialize one native state directory for the full roster. Repeat `--member` for both roles of every environment. Use the same instance ID when building that pair's two tagged images. Distinct environments may use the same topology and guest addresses, MACs, and UDP ports. Give each its own adapter segment and port identities, guest UUIDs, and fresh consoles.
+#### Build the tagged images offline
+
+From a reviewed source checkout on Linux or Windows, use the exact scoped runtime inputs, including independently reviewed BusyBox and runtime manifest digests. Supply 2–32 unique instance IDs. The builder sorts the IDs and builds a sender and receiver archive for each one. Set `IMAGES` to an unused output path under an existing protected, operator-owned directory. [Scoped runtime inputs](#scoped-guest-route-probe)
+
+```sh
+python -m tools.build_udp_probe_batch --environment examples/networks/udp-peer.json \
+  --sender sender --receiver receiver \
+  --sender-mac 02:00:00:00:00:01 --receiver-mac 02:00:00:00:00:02 \
+  --instance alpha --instance beta \
+  --busybox "$BUSYBOX" --busybox-sha256 "$BUSYBOX_SHA256" \
+  --runtime-root "$RUNTIME_ROOT" --runtime-manifest "$RUNTIME_MANIFEST" \
+  --runtime-manifest-sha256 "$RUNTIME_MANIFEST_SHA256" --output "$IMAGES"
+```
+
+The output contains the exact canonical `topology.json` and `udp-<instance>-<role>.cpio.gz` archives. The builder writes `complete.json` after all images succeed and prints the same canonical manifest to standard output. The manifest lists relative archive names and the existing scoped image receipts, including each archive's SHA-256 and byte count. POSIX builds set archive mode `0444`. The builder refuses an existing output directory. A failed build can leave a directory with partial candidates. Use a completed output from a successful build and retain its manifest with the archives. [Batch image builder](../tools/build_udp_probe_batch.py)
+
+For the existing version 1 batch recipe, use the retained topology at its canonical absolute Linux path. Copy each role's exact receipt into its `image` field and set `boot_artifacts.initrd.sha256` to the receipt's `archive_sha256`. During transfer or installation, verify the destination archive against that digest and `archive_bytes`. Enroll the installed kernel and initrd as distinct single-link `0444` files directly under the same protected boot directory, using their canonical absolute paths and actual owners. Verify the kernel against its independently reviewed pin. At early boot the guest requires the enrolled Ethernet interface as `eth0` with the `virtio_net` driver already bound. Review the guest kernel for that support independently of the image build. [Boot artifact checks](../chameleon/boot_artifacts.py) · [Guest init](../fixtures/network_smoke_init.sh) · [Guest interface checks](../chameleon/simulator_peer.py)
+
+Keep each recipe port's `instance_id` and machine ID aligned with the image. Encode `guest_mac` as twelve lowercase hexadecimal digits without colons in the recipe. Supply the independently enrolled port and adapter identities, domain UUIDs, console paths, journal state, and launch policy through the existing enrollment process.
+
+#### Enroll and qualify the roster
+
+Initialize one native state directory for the full roster. Repeat `--member` for both roles of every environment. Distinct environments may use the same topology and guest addresses, MACs, and UDP ports. Give each its own adapter segment and port identities, guest UUIDs, and fresh consoles.
 
 Prepare a protected batch recipe with exactly `version`, `state`, `policy`, and `pairs` at the top level. Use version 1, the state record for the whole roster, and one launch policy with CPU and memory limits for the complete batch. Each of the 2–32 pair recipes supplies `topology`, `sender`, and `receiver`. Give each topology as a canonical absolute path and each role the same reviewed fields as in the single-pair recipe, including its `console_path`.
 
