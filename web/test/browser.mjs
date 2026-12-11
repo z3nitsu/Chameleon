@@ -40,6 +40,7 @@ from chameleon.dns_frontend_probe_console import encode_dns_frontend_result
 from chameleon.dns_frontend_probe_evidence import verify_dns_frontend_probe_capture
 from chameleon.dns_frontend_study_packet import _prepare_study, verify_dns_frontend_study_packet
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
+from chameleon.evidence_manifest import canonical_json
 from chameleon.ethernet_broker_evidence import ETHERNET_BROKER_COLLECTOR, ingest_ethernet_broker_capture
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
 from chameleon.network_dns_port import respond_to_dns_frame
@@ -55,6 +56,7 @@ from chameleon.qemu_native_launcher import NativeQemuExit
 from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
 from chameleon.scoped_route_probe_console import expected_scoped_route_readiness
 from chameleon.worlds import load_world, validate_world
+from test_broker_isolation import _packet as isolation_packet
 from test_controller import LAB_ID, LAB_BINDING_SHA256, SPEC, RecordingBackend, _fail
 from test_cgroup_workload_evidence import snapshot
 from test_dns_frontend_probe_evidence import _dns_frame
@@ -294,6 +296,7 @@ print(json.dumps({
     'udp_packet': report,
     'udp_batch': batch_report,
     'udp_workload_peak': str(workload_peak),
+    'isolation_packet': (canonical_json(isolation_packet()) + b'\\n').decode('ascii'),
     'dns_study': dns_report,
     'dns_clock': {'start': str(dns_clock), 'end': str(dns_clock + 60), 'first_resume': str(dns_clock + 1),
                   'first_query': str(dns_clock + 41)},
@@ -323,7 +326,8 @@ try {
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
   const {
     primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun, udp_packet: udpPacket,
-    udp_batch: udpBatch, udp_workload_peak: workloadPeak, dns_study: dnsStudy, dns_clock: dnsClock,
+    udp_batch: udpBatch, udp_workload_peak: workloadPeak, isolation_packet: isolationPacket,
+    dns_study: dnsStudy, dns_clock: dnsClock,
   } = JSON.parse(seeded.stdout);
 
   let serverOptions = pythonOptions;
@@ -504,6 +508,73 @@ try {
   await instance.waitFor();
   assert.equal(await instance.inputValue(), second.instance_id);
   await inspectBatchDenial(second);
+
+  const isolation = page.getByRole('region', { name: 'Local broker isolation study', exact: true });
+  const isolationInput = isolation.getByLabel('Isolation packet', { exact: true });
+  const isolationButton = isolation.getByRole('button', { name: 'Verify isolation packet', exact: true });
+  const isolationRaw = isolation.getByLabel('Isolation broker JSONL bytes', { exact: true });
+  const isolationBytes = Buffer.from(isolationPacket, 'ascii');
+  const isolationDocument = JSON.parse(isolationPacket);
+  const isolationPath = '/api/v1/network/broker-isolation/verify';
+  const selectIsolation = (name, buffer) => isolationInput.setInputFiles({ name, mimeType: 'application/json', buffer });
+  const verifyIsolation = async () => {
+    const pending = page.waitForResponse(response => new URL(response.url()).pathname === isolationPath
+      && response.request().method() === 'POST');
+    await isolationButton.click();
+    return pending;
+  };
+  await isolation.waitFor();
+  assert.equal(await isolationButton.isEnabled(), false);
+  await selectIsolation('isolation.json', isolationBytes);
+  const isolationResponse = await verifyIsolation();
+  assert.equal(isolationResponse.status(), 200, await isolationResponse.text());
+  const isolationReport = await isolationResponse.json();
+  const isolationDigest = createHash('sha256').update(isolationBytes).digest('hex');
+  assert.equal(isolationReport.scope, 'local-udp-broker-isolation');
+  assert.equal(isolationReport.packet_sha256, isolationDigest);
+  assert.equal(isolationReport.window_start_ns, String(isolationDocument.window_start_ns));
+  assert.equal(isolationReport.window_end_ns, String(isolationDocument.window_end_ns));
+  assert.deepEqual(isolationReport.environments.map(environment => environment.instance_id), ['alpha', 'beta']);
+  await isolation.getByText(isolationDigest, { exact: true }).waitFor();
+  for (const [instanceId, caseName, egress, outcome] of [
+    ['alpha', 'other-environment', null, 'Denied'], ['beta', 'witness-control', 'witness', 'Forwarded to witness'],
+  ]) {
+    const table = isolation.getByRole('table', { name: `Isolation controls in ${instanceId}`, exact: true });
+    await table.waitFor();
+    assert.equal(await table.getByRole('row').count(), 8);
+    const inspect = { name: `Inspect ${caseName} in ${instanceId}`, exact: true };
+    const button = table.getByRole('button', inspect);
+    const row = table.getByRole('row').filter({ has: page.getByRole('button', inspect) });
+    await row.getByRole('cell', { name: outcome, exact: true }).waitFor();
+    const verified = isolationReport.environments.find(environment => environment.instance_id === instanceId);
+    const control = verified.controls.find(item => item.case === caseName);
+    const stored = isolationDocument.environments.find(environment => environment.instance_id === instanceId);
+    const recordedPort = stored.ports.find(port => port.machine_id === control.ingress_machine);
+    const originalRow = Buffer.from(recordedPort.broker_jsonl, 'ascii')
+      .subarray(control.offset, control.offset + control.length).toString('ascii');
+    assert.equal(control.egress_machine, egress);
+    assert.equal(control.raw_row, originalRow);
+    assert.ok(originalRow.endsWith('\n'));
+    await button.click();
+    await isolationRaw.waitFor();
+    assert.equal(await isolationRaw.textContent(), originalRow);
+  }
+
+  const tamperedIsolation = JSON.parse(isolationPacket);
+  tamperedIsolation.environments[1].ports.find(port => port.machine_id === 'witness').receive_eof = false;
+  for (const [name, bytes] of [
+    ['tampered.json', Buffer.from(`${JSON.stringify(tamperedIsolation)}\n`, 'ascii')],
+    ['malformed.json', Buffer.from('{"version":1,"version":1}', 'ascii')],
+  ]) {
+    await selectIsolation(name, bytes);
+    await isolationRaw.waitFor({ state: 'detached' });
+    assert.equal(await isolation.getByRole('table').count(), 0);
+    const rejected = await verifyIsolation();
+    assert.equal(rejected.status(), 400);
+    await isolation.getByRole('alert').filter({ hasText: 'could not be verified' }).waitFor();
+    assert.equal(await isolationRaw.count(), 0);
+    assert.equal(await isolation.getByRole('table').count(), 0);
+  }
 
   await page.getByRole('button', { name: 'DNS studies', exact: true }).click();
   await page.getByRole('heading', { name: 'DNS study packets', exact: true }).waitFor();
@@ -1375,7 +1446,7 @@ try {
   assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/compare', '/api/v1/fixture-profiles']);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packet and DNS study evidence, finding timelines, comparison reports and exports, replay preparation, recorded world export, topology validation and export, and read-only controller status.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packets, local broker isolation, DNS studies, finding timelines, comparison reports and exports, replay preparation, recorded world export, topology validation and export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

@@ -22,6 +22,7 @@ from pathlib import Path
 from socketserver import BaseRequestHandler, TCPServer
 from time import monotonic
 
+from .broker_isolation import MAX_BROKER_ISOLATION_PACKET_BYTES
 from .comparison_verification import MAX_SAVED_REPORT_BYTES
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .evidence import _read_regular
@@ -50,6 +51,7 @@ _RECORDED_WORLD = re.compile(rb"/api/v1/runs/([^/]+)/world")
 _RAW = re.compile(rb"/api/v1/runs/([^/]+)/events/([^/]+)/raw")
 _RECEIPT_RAW = re.compile(rb"/api/v1/runs/([^/]+)/fixture-receipts/([^/]+)/raw")
 _NETWORK_VALIDATE = b"/api/v1/network/validate"
+_BROKER_ISOLATION_VERIFY = b"/api/v1/network/broker-isolation/verify"
 _REPORT_VERIFY = b"/api/v1/reports/verify"
 _UDP_PROBES = re.compile(
     rb"/api/v1/udp-probes(?:/([^/]+)(?:/(workload-resources|exchanges/(?:probe-forwarded|reply-denied|control-forwarded)))?)?",
@@ -358,6 +360,12 @@ class _ResearchHandler(BaseRequestHandler):
     ) -> dict[str, object]:
         path, _, query = target.partition(b"?")
         api = self.server._api
+        if path == _BROKER_ISOLATION_VERIFY:
+            _method(method, b"POST")
+            _query(query)
+            length = self._body_length(headers, maximum=MAX_BROKER_ISOLATION_PACKET_BYTES)
+            return api.verify_broker_isolation(self._json_bytes(headers, prefix, length, deadline))
+
         if path == _REPORT_VERIFY:
             _method(method, b"POST")
             values = _query(query, ("candidate_source",))

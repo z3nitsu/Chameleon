@@ -487,9 +487,33 @@ export type VerifiedSavedReport = { candidateSource: EvidenceSource } & (
   | { kind: 'fixture-profiles'; document: ReportDocument<FixtureProfileReport> }
 );
 
+export interface BrokerIsolationControl {
+  case: string;
+  ingress_machine: string;
+  egress_machine: string | null;
+  offset: number;
+  length: number;
+  raw_row: string;
+}
+
+export interface BrokerIsolationReport {
+  ok: true;
+  version: 1;
+  scope: 'local-udp-broker-isolation';
+  packet_sha256: string;
+  window_start_ns: string;
+  window_end_ns: string;
+  environments: {
+    instance_id: string;
+    topology_sha256: string;
+    controls: BrokerIsolationControl[];
+  }[];
+}
+
 const MAX_REPORT_BYTES = 2 * 1024 * 1024;
 const MAX_SAVED_REPORT_BYTES = MAX_REPORT_BYTES + 12;
 const MAX_VERIFIED_REPORT_RESPONSE_BYTES = MAX_REPORT_BYTES + 1024;
+const MAX_BROKER_ISOLATION_BYTES = 128 * 1024;
 const LOGICAL_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const UDP_OUTCOMES: ReadonlySet<string> = new Set(['probe-forwarded', 'reply-denied', 'control-forwarded']);
@@ -979,6 +1003,31 @@ export class ResearchClient {
       }
     }
     throw new ResearchError('response', 'The verification response does not match the selected report and evidence source.');
+  }
+
+  async verifyBrokerIsolation(input: File, signal?: AbortSignal): Promise<BrokerIsolationReport> {
+    if (input.size === 0) throw new ResearchError('invalid_request', 'The isolation packet is empty.');
+    if (input.size > MAX_BROKER_ISOLATION_BYTES) {
+      throw new ResearchError('limit_exceeded', 'The isolation packet exceeds 128 KiB.');
+    }
+    const bytes = new Uint8Array(await input.arrayBuffer());
+    const sha256 = await sha256Hex(bytes, 'This browser cannot hash the isolation packet bytes.', signal);
+    const response = await this.send('/network/broker-isolation/verify', signal, new Blob([bytes], { type: 'application/json' }));
+    if (!response.ok) throw responseError(response, decode(await response.text()));
+    const verifiedBytes = await readResponseBytes(response, MAX_BROKER_ISOLATION_BYTES, 'isolation report', signal);
+    const verified = decodeJsonBytes(verifiedBytes) as BrokerIsolationReport | null;
+    if (verified?.ok === true && verified.version === 1 && verified.scope === 'local-udp-broker-isolation'
+        && verified.packet_sha256 === sha256 && Array.isArray(verified.environments) && verified.environments.length === 2
+        && verified.environments.every(environment => isLogicalId(environment?.instance_id)
+          && isDigest(environment.topology_sha256) && Array.isArray(environment.controls)
+          && environment.controls.every(control => isLogicalId(control?.case) && isLogicalId(control.ingress_machine)
+            && (control.egress_machine === null || isLogicalId(control.egress_machine))
+            && Number.isSafeInteger(control.offset) && control.offset >= 0 && Number.isSafeInteger(control.length)
+            && typeof control.raw_row === 'string' && control.raw_row.length === control.length
+            && control.raw_row.endsWith('\n')))) {
+      return verified;
+    }
+    throw new ResearchError('response', 'The verification response does not match the selected isolation packet.');
   }
 
   prepareReplay(runId: string, signal?: AbortSignal): Promise<ReplayPlan> {

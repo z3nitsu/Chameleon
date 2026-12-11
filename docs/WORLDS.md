@@ -77,6 +77,8 @@ Each sender sends an allowed datagram to its receiver before and after three den
 
 The `local-udp-broker-isolation` version 1 packet retains exact ingress frames, any completed writes, attributed ports, per-port completion times, and the bytes read independently from the peer streams. The verifier checks each port's fixed sequence and returns byte locators for the recorded cases. The TEST-NET address exists only in the fixture frame. These observations cover the local broker and its owned streams. Live guest delivery and containment on the native deployment require separate qualification. [Native qualification](#qualify-concurrent-native-udp-environments)
 
+Open `isolation.json` under **Local broker isolation study** in the workspace's **UDP probes** view to verify the same packet and inspect the original trace rows for either environment. [Browser workspace](RESEARCH.md#browser-workspace)
+
 ### Scoped guest route probe
 
 `python -m tools.build_scoped_route_probe` derives one guest's exact host routes from a version 1 environment. Supply the environment JSON with `--environment`, the connected machine ID with `--machine-id`, and its enrolled locally administered unicast MAC with `--guest-mac`. Pass the pinned BusyBox, private runtime root and manifest, their digests, and an unused output path. Run the tool with `--help` for the full options. [Probe builder](../tools/build_scoped_route_probe.py)

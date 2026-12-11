@@ -15,12 +15,14 @@ from socketserver import TCPServer
 from threading import Thread
 from unittest.mock import Mock, call, patch
 
+import test_broker_isolation as isolation_fixture
 import test_controller as controller_fixture
 import test_evidence as evidence_fixture
 from chameleon.__main__ import main
 from chameleon.config import MAX_CONFIG_BYTES
 from chameleon.controller import Controller
 from chameleon.evidence import EvidenceWriter
+from chameleon.evidence_manifest import canonical_json
 from chameleon.research_api import MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.research_http import MAX_BODY_BYTES, MAX_HEADER_BYTES, create_research_server
 from chameleon.worlds import load_world
@@ -36,6 +38,7 @@ COMPARE = "/api/v1/compare"
 REPLAY = "/api/v1/replay/prepare"
 CONTROLLER_STATUS = "/api/v1/controller/status"
 NETWORK_VALIDATE = "/api/v1/network/validate"
+BROKER_ISOLATION_VERIFY = "/api/v1/network/broker-isolation/verify"
 UDP_PROBES = "/api/v1/udp-probes"
 UDP_MANIFEST = "a1" * 32
 DNS_STUDIES = "/api/v1/dns-studies"
@@ -479,6 +482,58 @@ class ResearchHTTPTests(unittest.TestCase):
                       + b"Content-Type: application/json\r\nContent-Length: 8192\r\n\r\n{")
         self.assert_error(self.raw(incomplete), 408, "request_timeout")
         self.assert_error(self.raw(incomplete, close_input=True), 400, "invalid_request")
+
+    def test_broker_isolation_verification_preserves_exact_rows_and_64_bit_timestamps(self) -> None:
+        packet = isolation_fixture._packet()
+        clock = 2**53 + 1
+        for bound in ("window_start_ns", "window_end_ns"):
+            packet[bound] += clock
+        for environment in packet["environments"]:
+            for port in environment["ports"]:
+                rows = isolation_fixture._lines(port)
+                for row in rows:
+                    row["completed_ns"] += clock
+                isolation_fixture._set_lines(port, rows)
+        raw = canonical_json(packet) + b"\n"
+        headers = self.headers("POST", BROKER_ISOLATION_VERIFY) + (
+            f"Content-Length: {len(raw)}\r\nContent-Type: application/json; charset=utf-8\r\n\r\n"
+        ).encode("ascii")
+        status, _, report = self.raw(headers + raw, chunk_size=1024)
+        self.assertEqual(status, 200)
+        isolation_fixture._assert_report(self, raw, report)
+        self.assertEqual(report["window_start_ns"], str(packet["window_start_ns"]))
+        self.assertEqual(report["window_end_ns"], str(packet["window_end_ns"]))
+        for original, verified in zip(packet["environments"], report["environments"], strict=True):
+            self.assertEqual(len(verified["controls"]), 7)
+            for control in verified["controls"]:
+                port = isolation_fixture._port(original, control["ingress_machine"])
+                value = port["broker_jsonl"].encode("ascii")
+                offset, length = control["offset"], control["length"]
+                self.assertEqual(control["raw_row"].encode("ascii"), value[offset:offset + length])
+                self.assertTrue(control["raw_row"].endswith("\n"))
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_broker_isolation_verification_requires_authentication_and_closed_bounded_input(self) -> None:
+        route = BROKER_ISOLATION_VERIFY
+        self.assert_error(self.exchange("POST", route, body={}, authorize=False), 401, "unauthorized")
+        self.assert_error(self.exchange("GET", route), 405, "method_not_allowed")
+        self.assert_error(self.exchange("POST", route + "?source=primary", body={}), 400, "invalid_request")
+        self.assert_error(self.exchange("POST", route, body={}, extra={"Origin": "http://foreign.invalid"}),
+                          403, "forbidden")
+        self.assert_error(self.exchange("POST", route, body={}, extra={"Content-Type": "text/plain"}),
+                          415, "unsupported_media_type")
+        beyond = self.headers("POST", route) + b"Content-Type: application/json\r\nContent-Length: 131073\r\n\r\n"
+        self.assert_error(self.raw(beyond), 413, "limit_exceeded")
+
+        tampered = isolation_fixture._packet()
+        isolation_fixture._port(tampered["environments"][1], "witness")["receive_eof"] = False
+        for malformed in (b'{"version":1,"version":1}', b"[]", canonical_json(tampered) + b"\n"):
+            with self.subTest(length=len(malformed)):
+                request = self.headers("POST", route) + (
+                    f"Content-Length: {len(malformed)}\r\nContent-Type: application/json\r\n\r\n"
+                ).encode("ascii") + malformed
+                self.assert_error(self.raw(request), 400, "invalid_request")
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_default_http_port_uses_the_browser_canonical_authority(self) -> None:
         def bind(server, address, handler):

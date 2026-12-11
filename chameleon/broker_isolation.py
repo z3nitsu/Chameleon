@@ -18,13 +18,12 @@ from .network_ethernet import EthernetPort
 from .network_peer_port import EthernetPeerRouter
 from .qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from .qemu_stream_network import QemuFrameStream
-from .smoke_cli import _cancellation_signals
 from .udp_peer_probe_files import _read_file
 
 
 _SCOPE = "local-udp-broker-isolation"
 _STAGE_SECONDS = 10
-_MAX_PACKET_BYTES = 128 * 1024
+MAX_BROKER_ISOLATION_PACKET_BYTES = 128 * 1024
 _MAX_PORT_BYTES = 16 * 1024
 _PACKET_FIELDS = {"version", "scope", "window_start_ns", "window_end_ns", "environments"}
 _ENVIRONMENT_FIELDS = {"instance_id", "topology", "topology_sha256", "ports"}
@@ -106,6 +105,7 @@ def run_broker_isolation() -> dict[str, object]:
     if sys.platform != "linux":
         raise ConfigurationError("The local broker isolation demonstration requires Linux Unix sockets")
     from .local_ethernet import open_local_ethernet_environments, serve_local_ethernet_environments
+    from .smoke_cli import _cancellation_signals
 
     fixtures = isolation_fixture()
     groups = tuple((fixture.binding, fixture.ports) for fixture in fixtures)
@@ -130,7 +130,7 @@ def run_broker_isolation() -> dict[str, object]:
 
 
 def _verify_environment(
-    fixture: IsolationEnvironment, document: object, start: int, end: int,
+    fixture: IsolationEnvironment, document: object, start: int, end: int, *, include_raw_rows: bool,
 ) -> dict[str, object]:
     environment = _fields(document, "broker isolation environment", _ENVIRONMENT_FIELDS)
     binding = fixture.binding
@@ -180,15 +180,18 @@ def _verify_environment(
                 raise ConfigurationError("A broker isolation row has invalid serialization or completion time")
             if row["case"] != case.name or row["ingress_frame"] != case.frame.hex() or row["write"] != routed[case.name]:
                 raise ConfigurationError("The recorded isolation control differs from its enrolled frame or policy decision")
-            controls.append({"case": case.name, "ingress_machine": machine,
-                             "egress_machine": None if case.egress is None else case.egress.attachment.machine_id,
-                             "offset": offset, "length": len(line)})
+            control = {"case": case.name, "ingress_machine": machine,
+                       "egress_machine": None if case.egress is None else case.egress.attachment.machine_id,
+                       "offset": offset, "length": len(line)}
+            if include_raw_rows:
+                control["raw_row"] = line.decode("ascii")
+            controls.append(control)
             previous = completed
             offset += len(line)
     return {"instance_id": binding.instance_id, "topology_sha256": binding.plan.sha256, "controls": controls}
 
 
-def _verify_packet(packet: dict[str, object]) -> dict[str, object]:
+def _verify_packet(packet: dict[str, object], *, include_raw_rows: bool = False) -> dict[str, object]:
     data = _fields(packet, "broker isolation packet", _PACKET_FIELDS)
     start, end, environments = data["window_start_ns"], data["window_end_ns"], data["environments"]
     fixtures = isolation_fixture()
@@ -199,14 +202,22 @@ def _verify_packet(packet: dict[str, object]) -> dict[str, object]:
     ):
         raise ConfigurationError("The packet is outside the bounded local broker isolation format")
     return {"ok": True, "version": 1, "scope": _SCOPE, "window_start_ns": start, "window_end_ns": end,
-            "environments": [_verify_environment(fixture, document, start, end)
+            "environments": [_verify_environment(fixture, document, start, end, include_raw_rows=include_raw_rows)
                              for fixture, document in zip(fixtures, environments, strict=True)]}
+
+
+def verify_broker_isolation_bytes(raw: bytes, *, include_raw_rows: bool = False) -> dict[str, object]:
+    """Verify the fixed packet from a bounded byte string and hash those exact bytes."""
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_BROKER_ISOLATION_PACKET_BYTES:
+        raise ConfigurationError("The broker isolation packet is empty or exceeds its byte bound")
+    try:
+        report = _verify_packet(decode_json_object(raw), include_raw_rows=include_raw_rows)
+    except (ValueError, RecursionError) as exc:
+        raise ConfigurationError(str(exc)) from exc
+    return {**report, "packet_sha256": sha256(raw).hexdigest()}
 
 
 def verify_broker_isolation_packet(path: Path) -> dict[str, object]:
     """Replay an isolation packet offline and identify the original per-port row ranges."""
-    try:
-        raw = _read_file(path, _MAX_PACKET_BYTES, "broker isolation packet")
-        return {**_verify_packet(decode_json_object(raw)), "packet_sha256": sha256(raw).hexdigest()}
-    except ValueError as exc:
-        raise ConfigurationError(str(exc)) from exc
+    raw = _read_file(path, MAX_BROKER_ISOLATION_PACKET_BYTES, "broker isolation packet")
+    return verify_broker_isolation_bytes(raw)

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import cast
 
 from .blackout_observation_evidence import claims_quiet_blackout_observations, verify_blackout_observation_events
+from .broker_isolation import MAX_BROKER_ISOLATION_PACKET_BYTES, verify_broker_isolation_bytes
 from .comparison import (
     MAX_RUNS_PER_COHORT,
     ComparisonError,
@@ -788,6 +789,20 @@ class ResearchAPI:
             "report_sha256": selection.report_sha256,
             "candidate_source": candidate_source,
             "report": report,
+        }
+
+    def verify_broker_isolation(self, raw: bytes) -> dict[str, object]:
+        """Inspect original controls in one uploaded fixed broker isolation packet."""
+        if type(raw) is bytes and len(raw) > MAX_BROKER_ISOLATION_PACKET_BYTES:
+            raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Broker isolation packet exceeds its byte limit.")
+        try:
+            report = verify_broker_isolation_bytes(raw, include_raw_rows=True)
+        except ConfigurationError:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "The broker isolation packet could not be verified.") from None
+        return {
+            **report,
+            "window_start_ns": str(report["window_start_ns"]),
+            "window_end_ns": str(report["window_end_ns"]),
         }
 
     def prepare_replay(self, run_id: str) -> ReplayPlan:

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   RawUdpProbeExchange, ResearchClient, UdpProbeBatchPacket, UdpProbeEnvironment, UdpProbeExchange, UdpProbePacket, UdpProbePage,
 } from './api';
+import { BrokerIsolationStudy } from './BrokerIsolationStudy';
 import './udp-probe-workspace.css';
 
 function requestError(reason: unknown): string {
@@ -307,6 +308,7 @@ export function UdpProbeWorkspace({ client }: { client: ResearchClient }) {
           {selected && page.run_ids.includes(selected) && <PacketDetail key={selected} client={client} runId={selected} />}
         </>
       )}
+      <BrokerIsolationStudy client={client} />
     </section>
   );
 }
