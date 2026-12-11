@@ -3,11 +3,13 @@
 
 from dataclasses import dataclass
 from struct import pack, unpack_from
+from threading import Event
 from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
 
-from chameleon.network_ethernet_shaping import ImpairmentObservation, SimulatedPacketLoss
+from chameleon import network_tcp_service
+from chameleon.network_ethernet_shaping import EthernetEgressShaper, EthernetShapingTimeout, ImpairmentObservation, SimulatedPacketLoss
 from chameleon.network_policy import NetworkImpairment
 from chameleon.network_tcp_service import TcpServicePort
 from chameleon.qemu_network_scope import require_qemu_network_scope
@@ -310,6 +312,51 @@ class NetworkTcpServiceTests(unittest.TestCase):
                     self.write.reset_mock()
                     self.assertIsNone(self.forward(endpoint, SLOW, **fin))
                     self.write.assert_not_called()
+
+    def test_shaped_reply_drops_on_its_connection_expiry_and_propagates_stage_timeout(self):
+        shaper = EthernetEgressShaper(SLOW, NetworkImpairment(150, 0, None))
+        revoked = Event()
+        transport_write = Mock()
+        start = 100.0
+        expiry = start + network_tcp_service._CONNECTION_SECONDS
+        other_port = CLIENT_PORT + 1
+        for connection_deadline_first in (True, False):
+            with (
+                self.subTest(connection_deadline_first=connection_deadline_first),
+                patch("chameleon.network_tcp_service.monotonic", return_value=start) as clock,
+                patch("chameleon.network_ethernet_shaping.monotonic", clock),
+                patch("chameleon.network_ethernet_shaping.monotonic_ns",
+                      side_effect=lambda: round(clock.return_value * 1_000_000_000)),
+            ):
+                endpoint = TcpServicePort(self.policy, self.ports[SLOW], max_connections=2, apply_shaping=True)
+                self.deadline = start + 30
+                acknowledgment = self.handshake(endpoint, SLOW)
+                clock.return_value = start + 1
+                other_acknowledgment = self.handshake(endpoint, SLOW, client_port=other_port)
+                self.deadline = start + 30 if connection_deadline_first else expiry - 0.05
+                clock.return_value = expiry - 0.1
+
+                def expire_before_write(delay):
+                    self.assertGreater(delay, 0)
+                    clock.return_value = min(expiry, self.deadline)
+                    return False
+
+                self.write.side_effect = lambda port, frame, deadline: shaper.transmit(
+                    port, frame, deadline=deadline, revoked=revoked, write=transport_write,
+                )
+                with patch.object(revoked, "wait", side_effect=expire_before_write):
+                    if connection_deadline_first:
+                        self.assertIsNone(self.request(endpoint, SLOW, DNS_REQUEST, acknowledgment=acknowledgment))
+                    else:
+                        with self.assertRaises(EthernetShapingTimeout):
+                            self.request(endpoint, SLOW, DNS_REQUEST, acknowledgment=acknowledgment)
+                transport_write.assert_not_called()
+                self.write.reset_mock(side_effect=True)
+                self.deadline = start + 30
+                self.assertIsNone(self.request(endpoint, SLOW, DNS_REQUEST, acknowledgment=acknowledgment))
+                self.write.assert_not_called()
+                later = self.request(endpoint, SLOW, DNS_REQUEST, acknowledgment=other_acknowledgment, source_port=other_port)
+                self.assertTrue(self.inspect(later, SLOW, client_port=other_port).payload)
 
     def test_full_adapter_checks_tcp_service_and_impairment_capabilities(self):
         require_qemu_network_scope(without_shaping(self.environment).plan, scope="complete", peer_routing=True)

@@ -471,23 +471,31 @@ class NetworkTcpPeerTests(unittest.TestCase):
             self.assert_routed(self.send(**server_fin), egress=self.sender, original=self.packet(**server_fin),
                                deadline=clock.return_value + 10)
 
-    def test_shaped_close_retry_drops_on_flow_expiry_and_propagates_stage_timeout(self):
+    def test_shaped_segment_drops_on_its_flow_expiry_and_propagates_stage_timeout(self):
         self.use_shaped_peers()
         shaper = EthernetEgressShaper(FINANCE, NetworkImpairment(150, 0, None))
         revoked = Event()
         transport_write = Mock()
         start = 100.0
-        expiry = start + network_tcp_peer._CLOSE_GRACE_SECONDS
-        for flow_deadline_first in (True, False):
-            with self.subTest(flow_deadline_first=flow_deadline_first), patch(
-                "chameleon.network_tcp_peer.monotonic", return_value=start,
-            ) as clock, patch("chameleon.network_ethernet_shaping.monotonic", clock), patch(
-                "chameleon.network_ethernet_shaping.monotonic_ns", side_effect=lambda: round(clock.return_value * 1_000_000_000),
+        trials = ((False, True), (False, False), (True, True), (True, False))
+        for closed, flow_deadline_first in trials:
+            with (
+                self.subTest(closed=closed, flow_deadline_first=flow_deadline_first),
+                patch("chameleon.network_tcp_peer.monotonic", return_value=start) as clock,
+                patch("chameleon.network_ethernet_shaping.monotonic", clock),
+                patch("chameleon.network_ethernet_shaping.monotonic_ns",
+                      side_effect=lambda: round(clock.return_value * 1_000_000_000)),
             ):
                 self.router = TcpPeerRouter(self.policy, tuple(self.ports.values()), max_flows=1, apply_shaping=True)
                 self.deadline = start + 30
-                _, server_fin, final = self.send_fins()
-                self.assertIsNotNone(self.send(**final))
+                if closed:
+                    _, incoming, final = self.send_fins()
+                    self.assertIsNotNone(self.send(**final))
+                    expiry = start + network_tcp_peer._CLOSE_GRACE_SECONDS
+                else:
+                    self.assertIsNotNone(self.send())
+                    incoming = {"reverse": True}
+                    expiry = start + network_tcp_peer._HANDSHAKE_SECONDS
                 self.deadline = start + 30 if flow_deadline_first else expiry - 0.05
                 clock.return_value = expiry - 0.1
 
@@ -501,14 +509,14 @@ class NetworkTcpPeerTests(unittest.TestCase):
                 )
                 with patch.object(revoked, "wait", side_effect=expire_before_write):
                     if flow_deadline_first:
-                        self.assertIsNone(self.send(**server_fin))
+                        self.assertIsNone(self.send(**incoming))
                     else:
                         with self.assertRaises(EthernetShapingTimeout):
-                            self.send(**server_fin)
+                            self.send(**incoming)
                 transport_write.assert_not_called()
                 self.write.reset_mock(side_effect=True)
                 self.deadline = start + 30
-                self.assertIsNone(self.send(**server_fin))
+                self.assertIsNone(self.send(**incoming))
                 self.assertIsNotNone(self.send(source_port=CLIENT_PORT + 1))
 
     def test_public_qemu_context_writes_the_handshake_only_with_tcp_peer_scope(self):

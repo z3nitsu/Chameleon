@@ -167,10 +167,10 @@ class TcpPeerRouter:
                 write(egress, routed, write_deadline)
             except BaseException as error:
                 if (
-                    isinstance(error, EthernetShapingTimeout) and active is not None and active.state.closed
-                    and write_deadline < deadline
+                    self._apply_shaping and isinstance(error, EthernetShapingTimeout) and write_deadline < deadline
+                    and monotonic() < deadline
                 ):
-                    # The closed flow expired in shaping before it could write to the stream.
+                    # Only this flow expired, before shaping called the transport writer.
                     with self._guard:
                         self._flows.pop(key, None)
                     return None

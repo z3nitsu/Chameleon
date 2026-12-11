@@ -10,7 +10,7 @@ from time import monotonic
 from typing import Literal
 
 from .network_ethernet import EthernetPort
-from .network_ethernet_shaping import SimulatedPacketLoss
+from .network_ethernet_shaping import EthernetShapingTimeout, SimulatedPacketLoss
 from .network_frames import (
     ArpRequest, TCP_ACK, TCP_SYN, TcpFrame, decode_network_frame, decode_tcp_frame, encode_arp_reply, encode_tcp_reply,
 )
@@ -162,6 +162,13 @@ class TcpServicePort:
                 )
                 write(self._port, reply, effect_deadline)
             except BaseException as error:
+                if (
+                    self._apply_shaping and isinstance(error, EthernetShapingTimeout) and effect_deadline < deadline
+                    and monotonic() < deadline
+                ):
+                    # Only this connection expired, before shaping called the transport writer.
+                    self._connections.pop(key, None)
+                    return None
                 if not (
                     self._apply_shaping and decision.shaping.packet_loss_percent > 0
                     and isinstance(error, SimulatedPacketLoss)
