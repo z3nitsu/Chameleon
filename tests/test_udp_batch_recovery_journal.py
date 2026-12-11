@@ -13,7 +13,7 @@ from chameleon.controller import RecoveryRequired
 from chameleon.evidence_manifest import canonical_json
 from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, QemuBatchJournal
 from chameleon.qemu_guard_identity import QemuGuardIdentity
-from tools.udp_batch_recovery_journal import observe_resume_cut, verify_retired_resume_cut
+from tools.udp_batch_recovery_journal import MAX_RESUME_CUT_BYTES, decode_resume_cut, observe_resume_cut, verify_retired_resume_cut
 
 
 RUN = "b" * 32
@@ -72,6 +72,7 @@ class UdpBatchRecoveryJournalTests(unittest.TestCase):
     def test_exact_cut_survives_reopen_and_retirement_keeps_every_owner_and_generation(self):
         _, intent = self.pending_resume()
         cut = self.observe()
+        retained, retained_digest = canonical_json(cut.to_dict()), cut.sha256
         self.assertEqual((cut.run_id, cut.boot_id, cut.first_receiver, cut.deployment_sha256),
                          (RUN, BOOT, FIRST, DEPLOYMENT))
         self.assertEqual((cut.members[0].owner, cut.members[0].generation), (intent.owner, intent.generation))
@@ -87,12 +88,37 @@ class UdpBatchRecoveryJournalTests(unittest.TestCase):
             verify_retired_resume_cut(self.reopen(), cut)
         self.journal.finish(RUN)
         original = self.path.read_bytes()
+        del cut
 
         for _ in range(2):
-            self.assertIsNone(verify_retired_resume_cut(self.reopen(), cut))
+            decoded = decode_resume_cut(retained, expected_sha256=retained_digest)
+            self.assertIs(decoded.acknowledged, False)
+            self.assertIsNone(verify_retired_resume_cut(self.reopen(), decoded))
         self.assertEqual(self.path.read_bytes(), original)
         with self.assertRaisesRegex(RecoveryRequired, "exact active"):
             self.observe()
+
+    def test_readback_refuses_stale_digest_noncanonical_bytes_and_malformed_cut(self):
+        self.pending_resume()
+        cut = self.observe()
+        raw = canonical_json(cut.to_dict())
+        with self.assertRaisesRegex(RecoveryRequired, "pinned SHA-256"):
+            decode_resume_cut(raw, expected_sha256="0" * 64)
+        oversized = b" " * (MAX_RESUME_CUT_BYTES + 1)
+        with self.assertRaisesRegex(RecoveryRequired, "bounded bytes"):
+            decode_resume_cut(oversized, expected_sha256=sha256(oversized).hexdigest())
+        noncanonical = raw + b"\n"
+        with self.assertRaisesRegex(RecoveryRequired, "not canonical JSON"):
+            decode_resume_cut(noncanonical, expected_sha256=sha256(noncanonical).hexdigest())
+        malformed = (
+            b'{"schema_version":1,' + raw[1:],
+            canonical_json(cut.to_dict() | {"schema_version": True}),
+            canonical_json(cut.to_dict() | {"acknowledged": False}),
+            canonical_json(cut.to_dict() | {"members": list(reversed(cut.to_dict()["members"]))}),
+        )
+        for serialized in malformed:
+            with self.subTest(serialized=serialized[:40]), self.assertRaisesRegex(RecoveryRequired, "schema or roster"):
+                decode_resume_cut(serialized, expected_sha256=sha256(serialized).hexdigest())
 
     def test_rejects_other_run_boot_or_first_receiver_and_additional_pending_stop(self):
         owners, _ = self.pending_resume()
@@ -136,7 +162,9 @@ class UdpBatchRecoveryJournalTests(unittest.TestCase):
 
         self.retire()
         self.journal.finish(RUN)
-        self.assertIsNone(verify_retired_resume_cut(self.reopen(), acknowledged))
+        decoded = decode_resume_cut(canonical_json(acknowledged.to_dict()), expected_sha256=acknowledged.sha256)
+        self.assertEqual(decoded, acknowledged)
+        self.assertIsNone(verify_retired_resume_cut(self.reopen(), decoded))
 
     def test_acknowledged_cut_rejects_pending_or_running_sibling(self):
         owners, intent = self.pending_resume()
@@ -169,8 +197,14 @@ class UdpBatchRecoveryJournalTests(unittest.TestCase):
         first, *others = cut.members
         generation = replace(first.generation, argv_sha256="f" * 64)
         changed = replace(cut, members=(replace(first, generation=generation), *others))
+        decoded = decode_resume_cut(canonical_json(changed.to_dict()), expected_sha256=changed.sha256)
         with self.assertRaisesRegex(RecoveryRequired, "original retired owners and generations"):
-            verify_retired_resume_cut(self.reopen(), changed)
+            verify_retired_resume_cut(self.reopen(), decoded)
+        guard = replace(first.guard, process_inode=first.guard.process_inode + 1)
+        changed = replace(cut, members=(replace(first, guard=guard), *others))
+        decoded = decode_resume_cut(canonical_json(changed.to_dict()), expected_sha256=changed.sha256)
+        with self.assertRaisesRegex(RecoveryRequired, "original native guard receipts"):
+            verify_retired_resume_cut(self.reopen(), decoded)
         self.journal.reserve(OTHER_RUN, BOOT, native_guard_required=True)
         with self.assertRaisesRegex(RecoveryRequired, "still has an active run"):
             verify_retired_resume_cut(self.reopen(), cut)

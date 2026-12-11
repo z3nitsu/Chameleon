@@ -422,7 +422,7 @@ python -m tools.qualify_udp_batch_recovery --lab "$BATCH_LAB" \
 
 The tool launches an owned controller worker. It pauses the worker immediately after the first receiver's QMP resume acknowledgment, with the journal's resume intent still pending and the broker workers gated. The supervisor terminates its own worker and independently reopens the protected journal. It verifies the original roster and cut digest, waits for the kernel to confirm absence of every enrolled process, and runs the ordinary recovery twice. Success requires both readbacks to agree on the fully retired original roster and the reserved packet directory to stay empty. The QMP reply establishes acknowledgment of the command. Guest behavior and full batch execution have their own qualification run.
 
-Keep the report with the private enrollment and run state. If the result reports `idle_verified: false`, inspect the exact run and use its original enrollment for recovery. An unresolved run remains quarantined. [Native confinement](NATIVE_CONFINEMENT.md#qualify-the-enrolled-host-separately)
+Keep the report with the private enrollment and run state. A successful report retains the pre-cleanup observation as `resume_cut` alongside `resume_cut_sha256`. If the result reports `idle_verified: false`, inspect the exact run and use its original enrollment for recovery. An unresolved run remains quarantined. [Native confinement](NATIVE_CONFINEMENT.md#qualify-the-enrolled-host-separately)
 
 #### Qualify cleanup after the execution deadline
 
@@ -433,7 +433,13 @@ python -m tools.qualify_udp_batch_timeout --lab "$BATCH_LAB" \
   --output "$BATCH_EVIDENCE_ROOT" --timeout 60 --cleanup-timeout 30 --authorize-timeout
 ```
 
-This run waits for the original execution deadline after the first receiver's resume becomes durable. The other guests remain paused and broker workers stay gated. The normal controller handles the timeout with its separate cleanup deadline. The tool checks that cleanup returned on time, the original journal records every member retired, the kernel confirms absence of those processes, and the reserved packet directory is empty. A successful qualification reports `outcome: "timed-out"` and the execution and cleanup timing. Recovery after a failed check remains a failed qualification, even if recovery subsequently verifies the lab idle. [Native confinement](NATIVE_CONFINEMENT.md#qualify-the-enrolled-host-separately)
+This run waits for the original execution deadline after the first receiver's resume becomes durable. The other guests remain paused and broker workers stay gated. The normal controller handles the timeout with its separate cleanup deadline. The tool checks that cleanup returned on time, the original journal records every member retired, the kernel confirms absence of those processes, and the reserved packet directory is empty. A successful qualification reports `outcome: "timed-out"`, the acknowledged `resume_cut`, and the execution and cleanup timing. Recovery after a failed check remains a failed qualification, even if recovery subsequently verifies the lab idle. [Native confinement](NATIVE_CONFINEMENT.md#qualify-the-enrolled-host-separately)
+
+To recheck either retained observation, pass `canonical_json(report["resume_cut"])` and the recorded `resume_cut_sha256` to `decode_resume_cut` in `tools.udp_batch_recovery_journal`. Under the original protected state lease, use `verify_retired_resume_cut` with that decoded observation and the journal. The readback matches the retired roster and the original native guard receipts. A fresh process absence check still depends on the kernel and the enrolled scope.
+
+### Locate an interrupted native run
+
+When a native qualification exits without a report, read the original enrollment's journal to recover the run ID and identify pending mutations. If a killed writer left a hot SQLite journal, authorize rollback with `--rollback-interrupted-write` on the same status command. The journal lease must be free. Use the reported `active_run_id` for the matching `recover` command. When the selected run is retired, use its `run_id` for the matching publication command if a fully staged packet remains. [Native journal status](RESEARCH.md#native-qemu-run-journals)
 
 ### Verify a retained native paused receipt
 

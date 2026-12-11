@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 from chameleon import qemu_udp_probe_batch_cli as batch_cli
 from chameleon.controller import Budget, RecoveryRequired, RunCancelled
+from chameleon.evidence_manifest import canonical_json
 from chameleon.network_environment import validate_network_environment
 from chameleon.qemu_batch_journal import BatchGeneration, BatchOperation, QemuBatchJournal
 from chameleon.qemu_control_binding import QemuGuestControl
@@ -22,7 +23,7 @@ from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch
 from chameleon.qemu_monitor import QmpMonitorError, open_qmp_monitor
 from chameleon.qemu_udp_probe_batch_config import _batch_configuration
 from tools import qualify_udp_batch_recovery as qualification
-from tools.udp_batch_recovery_journal import observe_resume_cut, verify_retired_resume_cut
+from tools.udp_batch_recovery_journal import decode_resume_cut, observe_resume_cut, verify_retired_resume_cut
 from test_qemu_batch_journal import _GUARD, BOOT, DEPLOYMENT, NEXT_RUN, RUN
 import test_qemu_monitor as qmp_fixture
 from test_qemu_udp_probe_batch_config import _TOPOLOGY, batch_document
@@ -260,43 +261,66 @@ class UdpBatchRecoveryQualificationTests(unittest.TestCase):
         self.assertIs(result["ok"], False)
         self.assertIn("does not match the worker", result["error"])
         self.assertNotIn("retired", result)
+        self.assertNotIn("resume_cut", result)
         self.assertEqual(tuple((self.job.output / RUN).iterdir()), ())
         idle_journal.require_idle_launch_storage.assert_called_once_with()
         failed_cut.assert_called_once_with(self.job)
         recover.assert_not_called()
 
     def test_recovery_of_the_original_run_is_idempotent_against_the_real_journal(self):
+        (self.job.output / RUN).mkdir()
         provider = Mock()
         provider.read_boot_id.return_value = BOOT
         provider.stop_verified.return_value = True
         provider.prove_retired.return_value = True
         environments = tuple(pair.environment for pair in self.config.pairs)
+        recovery_states = []
+
+        def reopen(*args, **options):
+            self.assertEqual(args, (self.config.state, environments))
+            self.assertIs(options["recover"], True)
+            journal = self.journal()
+            recovery_states.append((journal.active_run_id(), self.path.read_bytes()))
+            managed = ManagedQemuEthernetBatch(journal, provider, environments, recovery_only=True,
+                                               native_guard_required=True)
+            return nullcontext(SimpleNamespace(active_run_id=journal.active_run_id, stop=managed.stop))
+
+        def portable_identity(path, _uid):
+            info = path.stat()
+            return info.st_dev, info.st_ino
+
         with (
+            redirect_stdout(StringIO()) as stdout,
+            patch.object(qualification, "_prepare_job", return_value=self.job),
             patch.object(qualification, "_require_original"),
+            patch.object(qualification, "_output_identity", side_effect=portable_identity),
+            patch.object(qualification, "_interrupt", return_value=self.cut.sha256),
+            patch.object(qualification, "pin_network_namespace", return_value=nullcontext(Mock())),
+            patch.object(qualification, "open_native_qemu_state", side_effect=lambda *args, **kw: nullcontext(
+                SimpleNamespace(journal=QemuBatchJournal(self.path, deployment_sha256=DEPLOYMENT,
+                                                        members=self.config.state.members, existing_only=True)),
+            )),
+            patch.object(qualification, "prove_qemu_guard_absent", return_value=True) as absence,
+            patch.object(qualification, "_recover_failed_cut") as rescue,
             patch.object(batch_cli, "load_native_udp_probe_batch_config", return_value=self.config),
             patch.object(batch_cli, "_cancellation_signals", return_value=nullcontext()),
             patch.object(batch_cli, "pin_network_namespace", return_value=nullcontext(Mock())),
-            patch.object(batch_cli, "open_native_qemu_ethernet_batch") as open_batch,
+            patch.object(batch_cli, "open_native_qemu_ethernet_batch", side_effect=reopen),
         ):
-            def reopen(*args, **options):
-                self.assertEqual(args, (self.config.state, environments))
-                self.assertIs(options["recover"], True)
-                journal = self.journal()
-                managed = ManagedQemuEthernetBatch(journal, provider, environments, recovery_only=True,
-                                                   native_guard_required=True)
-                return nullcontext(SimpleNamespace(active_run_id=journal.active_run_id, stop=managed.stop))
-
-            open_batch.side_effect = reopen
-            qualification._recover(self.job)
-            verify_retired_resume_cut(self.journal(), self.cut)
-            self.assertEqual(provider.stop_verified.call_count, len(self.config.state.members) - 1)
-            provider.prove_retired.assert_called_once()
-            ambiguous, _ = provider.prove_retired.call_args.args
-            self.assertEqual(ambiguous.pending, self.intent)
-            provider.reset_mock()
-            original_bytes = self.path.read_bytes()
-            qualification._recover(self.job)
-            provider.stop_verified.assert_not_called()
-            provider.prove_retired.assert_not_called()
-            verify_retired_resume_cut(self.journal(), self.cut)
-            self.assertEqual(self.path.read_bytes(), original_bytes)
+            code = qualification.main(["--lab", str(self.job.lab), "--output", str(self.job.output), "--authorize-process-death"])
+        report = json.loads(stdout.getvalue())
+        self.assertEqual((code, report["ok"], report["idempotent_recovery"]), (0, True, True))
+        self.assertIs(report["original_process_absence_verified"], True)
+        self.assertNotIn("acknowledged", report["resume_cut"])
+        retained = decode_resume_cut(canonical_json(report["resume_cut"]), expected_sha256=report["resume_cut_sha256"])
+        self.assertEqual(retained, self.cut)
+        self.assertEqual([call.args[0] for call in absence.call_args_list], [member.guard for member in retained.members])
+        rescue.assert_not_called()
+        self.assertEqual(provider.stop_verified.call_count, len(self.config.state.members) - 1)
+        provider.prove_retired.assert_called_once()
+        ambiguous, _ = provider.prove_retired.call_args.args
+        self.assertEqual(ambiguous.pending, self.intent)
+        self.assertEqual([active for active, _raw in recovery_states], [RUN, None])
+        self.assertEqual(tuple((self.job.output / RUN).iterdir()), ())
+        verify_retired_resume_cut(self.journal(), retained)
+        self.assertEqual(self.path.read_bytes(), recovery_states[-1][1])

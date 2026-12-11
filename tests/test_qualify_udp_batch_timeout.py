@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 from chameleon import qemu_udp_peer_batch
 from chameleon.controller import Budget, RecoveryRequired, RunCancelled
+from chameleon.evidence_manifest import canonical_json
 from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.network_environment import validate_network_environment
 from chameleon.qemu_batch_journal import BatchGeneration, BatchOperation, BatchPhase, QemuBatchJournal
@@ -24,7 +25,7 @@ from chameleon.qemu_native_launcher import NativeQemuEthernetBatch
 from chameleon.qemu_udp_probe_batch_config import _batch_configuration
 from tools import qualify_udp_batch_recovery as recovery, qualify_udp_batch_timeout as qualification
 from tools.qualify_udp_batch_recovery import _Job
-from tools.udp_batch_recovery_journal import observe_resume_cut, verify_retired_resume_cut
+from tools.udp_batch_recovery_journal import decode_resume_cut, observe_resume_cut, verify_retired_resume_cut
 from test_qemu_batch_journal import _GUARD, BOOT, DEPLOYMENT, RUN
 import test_qemu_monitor as qmp_fixture
 from test_qemu_udp_probe_batch_config import _TOPOLOGY, batch_document
@@ -176,6 +177,7 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
         self.assertEqual((report["ok"], report["outcome"], report["run_id"]), (True, "timed-out", RUN))
         self.assertIs(report["retired"], True)
         self.assertIs(report["packet_published"], False)
+        self.assertIs(report["original_process_absence_verified"], True)
         self.assertIs(self.cut.acknowledged, True)
         self.assertEqual(report["resume_cut_sha256"], self.cut.sha256)
         self.assertEqual(report["execution_deadline_ns"], 101_000_000_000)
@@ -195,7 +197,9 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
         proof.assert_called_once_with(self.config.state, operator_authorized=True)
         rescue.assert_not_called()
         self.assertEqual(tuple((self.job.output / RUN).iterdir()), ())
-        verify_retired_resume_cut(self.journal, self.cut)
+        retained = decode_resume_cut(canonical_json(report["resume_cut"]), expected_sha256=report["resume_cut_sha256"])
+        self.assertEqual(retained, self.cut)
+        verify_retired_resume_cut(self.journal, retained)
         self.assertEqual(self.journal.native_namespace(RUN), self.config.namespace)
         self.sleep.assert_called()
 

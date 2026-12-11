@@ -171,8 +171,10 @@ def qualify(
     cut = expired.cut
     return {
         "ok": True, "scope": _SCOPE, "run_id": job.run_id, "deployment_sha256": cut.deployment_sha256,
-        "outcome": "timed-out", "resume_cut_sha256": cut.sha256, "resumed_receiver": cut.first_receiver.instance_id,
+        "outcome": "timed-out", "resume_cut": cut.to_dict(), "resume_cut_sha256": cut.sha256,
+        "resumed_receiver": cut.first_receiver.instance_id,
         "member_count": len(cut.members), "retired": True, "packet_published": False,
+        "original_process_absence_verified": True,
         "execution_deadline_ns": int(expired.deadline * 1_000_000_000),
         "timeout_observed_ns": int(expired.observed_at * 1_000_000_000),
         "cleanup_started_ns": int(cleanup.started_at * 1_000_000_000),

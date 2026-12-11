@@ -253,8 +253,9 @@ def qualify(
     return {
         "ok": True, "scope": _SCOPE, "run_id": job.run_id, "deployment_sha256": cut.deployment_sha256,
         "fault": "owned-controller-sigkill-after-qmp-resume-ack-before-journal-ack",
-        "resume_cut_sha256": cut.sha256, "resumed_receiver": cut.first_receiver.instance_id,
+        "resume_cut": cut.to_dict(), "resume_cut_sha256": cut.sha256, "resumed_receiver": cut.first_receiver.instance_id,
         "member_count": len(cut.members), "retired": True, "idempotent_recovery": True, "packet_published": False,
+        "original_process_absence_verified": True,
         "kernel_release": platform.release(), "python_version": platform.python_version(),
     }
 

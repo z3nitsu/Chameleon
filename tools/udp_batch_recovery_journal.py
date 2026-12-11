@@ -1,16 +1,26 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Observe and verify an exact native UDP resume cut under the deployment lease."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from hashlib import sha256
 
+from chameleon.config import decode_json_object
 from chameleon.controller import RecoveryRequired
-from chameleon.evidence_manifest import _SHA256, canonical_json
+from chameleon.evidence_manifest import _SHA256, _fields, canonical_json
 from chameleon.network_environment import MAX_MACHINES
 from chameleon.qemu_batch_journal import (
-    BatchGeneration, BatchIntent, BatchMember, BatchMemberState, BatchOperation, BatchOwner, BatchPhase, QemuBatchJournal,
+    BatchGeneration, BatchIntent, BatchMember, BatchMemberState, BatchOperation, BatchOwner, BatchPhase,
+    NativeGuardDispatch, QemuBatchJournal,
 )
 from chameleon.qemu_guard_identity import QemuGuardIdentity
+
+
+MAX_RESUME_CUT_BYTES = 256 * 1024
+_SCOPE = "native-udp-batch-resume-cut"
+_MEMBER_FIELDS = {field.name for field in fields(BatchMember)}
+_GENERATION_FIELDS = {field.name for field in fields(BatchGeneration)}
+_OWNER_FIELDS = {field.name for field in fields(BatchOwner)}
+_GUARD_FIELDS = {field.name for field in fields(QemuGuardIdentity)}
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -58,14 +68,67 @@ class UdpBatchResumeCut:
         ):
             raise RecoveryRequired("The UDP resume cut differs from the native batch run, boot or roster")
 
-    @property
-    def sha256(self) -> str:
-        """Commit to the ordered native owners and full guard receipts for this cut."""
-        document = {"schema_version": 1, "scope": "native-udp-batch-resume-cut", **asdict(self)}
+    def to_dict(self) -> dict[str, object]:
+        """Return the exact private report object hashed for this cut."""
+        data = asdict(self)
+        document = {"schema_version": 1, "scope": _SCOPE, **data, "members": list(data["members"])}
         if not self.acknowledged:
             # Keep the original pending-resume encoding.
             del document["acknowledged"]
-        return sha256(canonical_json(document)).hexdigest()
+        return document
+
+    @property
+    def sha256(self) -> str:
+        """Commit to the ordered native owners and full guard receipts for this cut."""
+        return sha256(canonical_json(self.to_dict())).hexdigest()
+
+
+def _decode_cut_member(value: object) -> UdpBatchResumeMember:
+    member = _fields(value, "resume cut member", {"owner", "generation", "guard"})
+    owner = _fields(member["owner"], "resume cut owner", _OWNER_FIELDS)
+    return UdpBatchResumeMember(
+        owner=BatchOwner(**(owner | {"member": BatchMember(**_fields(owner["member"], "batch member", _MEMBER_FIELDS))})),
+        generation=BatchGeneration(**_fields(member["generation"], "resume cut generation", _GENERATION_FIELDS)),
+        guard=QemuGuardIdentity(**_fields(member["guard"], "resume cut guard", _GUARD_FIELDS)),
+    )
+
+
+def decode_resume_cut(raw: bytes, *, expected_sha256: str) -> UdpBatchResumeCut:
+    """Decode canonical_json(report['resume_cut']) with its original digest.
+
+    This verifies the retained observation's integrity and structure. Kernel
+    process absence was observed separately during the qualification.
+    """
+    if (
+        type(raw) is not bytes or not 0 < len(raw) <= MAX_RESUME_CUT_BYTES
+        or type(expected_sha256) is not str or _SHA256.fullmatch(expected_sha256) is None
+    ):
+        raise RecoveryRequired("A retained UDP resume cut requires bounded bytes and an exact SHA-256 pin")
+    if sha256(raw).hexdigest() != expected_sha256:
+        raise RecoveryRequired("The retained UDP resume cut differs from its pinned SHA-256")
+    try:
+        value = decode_json_object(raw)
+        keys = {"schema_version", "scope", "run_id", "boot_id", "deployment_sha256", "first_receiver", "members"}
+        if "acknowledged" in value:
+            keys.add("acknowledged")
+            if value["acknowledged"] is not True:
+                raise ValueError("Invalid UDP resume cut acknowledgement")
+        _fields(value, "UDP resume cut", keys)
+        if type(value["schema_version"]) is not int or value["schema_version"] != 1 or value["scope"] != _SCOPE:
+            raise ValueError("Invalid UDP resume cut scope or schema version")
+        members = value["members"]
+        if type(members) is not list or not 1 <= len(members) <= MAX_MACHINES:
+            raise ValueError("Invalid UDP resume cut roster size")
+        cut = UdpBatchResumeCut(
+            run_id=value["run_id"], boot_id=value["boot_id"], deployment_sha256=value["deployment_sha256"],
+            first_receiver=BatchMember(**_fields(value["first_receiver"], "first receiver", _MEMBER_FIELDS)),
+            members=tuple(_decode_cut_member(member) for member in members), acknowledged="acknowledged" in value,
+        )
+    except (ValueError, RecoveryRequired) as exc:
+        raise RecoveryRequired("The retained UDP resume cut has an invalid schema or roster") from exc
+    if canonical_json(cut.to_dict()) != raw:
+        raise RecoveryRequired("The retained UDP resume cut is not canonical JSON")
+    return cut
 
 
 def observe_resume_cut(
@@ -109,11 +172,14 @@ def verify_retired_resume_cut(journal: QemuBatchJournal, cut: UdpBatchResumeCut)
     """Check the original run's durable settlement under the caller's deployment lease."""
     if type(cut) is not UdpBatchResumeCut or journal.deployment_sha256 != cut.deployment_sha256:
         raise RecoveryRequired("The recovered UDP batch differs from the original deployment")
-    if journal.active_run_id() is not None:
+    snapshot = journal.run_snapshot(cut.run_id)
+    if snapshot.active_run_id is not None:
         raise RecoveryRequired("The recovered UDP batch still has an active run")
     expected = tuple(BatchMemberState(entry.owner, entry.generation, None, BatchPhase.RETIRED) for entry in cut.members)
-    if journal.states(cut.run_id) != expected:
+    if snapshot.members != expected:
         raise RecoveryRequired("The recovered UDP batch differs from the original retired owners and generations")
-    # The public lookup requires a finished original run. This run was never a paused-only qualification.
-    if journal.paused_report(cut.run_id) is not None:
-        raise RecoveryRequired("A recovered UDP resume cut cannot have a paused qualification report")
+    if snapshot.paused_only:
+        raise RecoveryRequired("A recovered UDP resume cut cannot belong to a paused-only run")
+    expected_dispatches = tuple(NativeGuardDispatch(entry.guard, entry.generation.argv_sha256) for entry in cut.members)
+    if journal.retired_native_guard_dispatches(cut.run_id) != expected_dispatches:
+        raise RecoveryRequired("The recovered UDP batch differs from the original native guard receipts")

@@ -845,6 +845,15 @@ class QemuBatchJournal:
             state, _ = self._owner_state(db, owner)
             return self._native_guard_dispatch(db, state)
 
+    def retired_native_guard_dispatches(self, run_id: str) -> tuple[NativeGuardDispatch | None, ...]:
+        """Read the original guard receipts in the roster order of a finished run."""
+        _require_format(run_id, _HEX_ID, "run ID")
+        with self._database() as db:
+            finished, states = self._states(db, run_id)
+            if not finished:
+                raise RecoveryRequired("Retired QEMU guard receipts require a finished run")
+            return tuple(self._native_guard_dispatch(db, state) for state in states)
+
     def record_native_guard(self, intent: BatchIntent, *, identity: QemuGuardIdentity, argv_sha256: str) -> None:
         """Commit the exact guard receipt before releasing its private exec pipe."""
         if type(intent) is not BatchIntent or type(identity) is not QemuGuardIdentity:
