@@ -25,6 +25,7 @@ from time import monotonic
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .evidence import _read_regular
 from .evidence_manifest import EvidenceError, canonical_json
+from .network_environment import validate_network_environment
 from .research_api import MAX_EVENT_PAGE, MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
 from .worlds import validate_world
 
@@ -47,6 +48,7 @@ _EVENT_WINDOW = re.compile(rb"/api/v1/runs/([^/]+)/event-window")
 _RECORDED_WORLD = re.compile(rb"/api/v1/runs/([^/]+)/world")
 _RAW = re.compile(rb"/api/v1/runs/([^/]+)/events/([^/]+)/raw")
 _RECEIPT_RAW = re.compile(rb"/api/v1/runs/([^/]+)/fixture-receipts/([^/]+)/raw")
+_NETWORK_VALIDATE = b"/api/v1/network/validate"
 _UDP_PROBES = re.compile(
     rb"/api/v1/udp-probes(?:/([^/]+)(?:/exchanges/(probe-forwarded|reply-denied|control-forwarded))?)?",
 )
@@ -308,7 +310,7 @@ class _ResearchHandler(BaseRequestHandler):
         if not hmac.compare_digest(headers.get(b"authorization", b""), self.server._authorization):
             raise _HTTPProblem(HTTPStatus.UNAUTHORIZED, "unauthorized", "A valid bearer credential is required.")
 
-    def _body_length(self, headers: dict[bytes, bytes]) -> int:
+    def _body_length(self, headers: dict[bytes, bytes], *, maximum: int = MAX_BODY_BYTES) -> int:
         if b"transfer-encoding" in headers or b"expect" in headers:
             raise _invalid("Unsupported HTTP request framing.")
         if b"content-encoding" in headers:
@@ -318,7 +320,7 @@ class _ResearchHandler(BaseRequestHandler):
         if not _LENGTH.fullmatch(declared):
             raise _invalid("Invalid Content-Length header.")
         length = int(declared)
-        if length > MAX_BODY_BYTES:
+        if length > maximum:
             raise _HTTPProblem(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "limit_exceeded", "Request body is too large.")
         return length
 
@@ -346,6 +348,17 @@ class _ResearchHandler(BaseRequestHandler):
         self, method: bytes, target: bytes, headers: dict[bytes, bytes], prefix: bytes, deadline: float,
     ) -> dict[str, object]:
         path, _, query = target.partition(b"?")
+        if path == _NETWORK_VALIDATE:
+            _method(method, b"POST")
+            _query(query)
+            length = self._body_length(headers, maximum=MAX_CONFIG_BYTES)
+            body = self._json_body(headers, prefix, length, deadline)
+            try:
+                environment = validate_network_environment(body)
+            except ConfigurationError as exc:
+                raise _invalid(str(exc)) from None
+            return {"environment": environment.settings(), "environment_sha256": environment.sha256}
+
         length = self._body_length(headers)
         api = self.server._api
 

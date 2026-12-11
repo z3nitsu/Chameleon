@@ -18,6 +18,7 @@ from unittest.mock import Mock, call, patch
 import test_controller as controller_fixture
 import test_evidence as evidence_fixture
 from chameleon.__main__ import main
+from chameleon.config import MAX_CONFIG_BYTES
 from chameleon.controller import Controller
 from chameleon.evidence import EvidenceWriter
 from chameleon.research_api import MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
@@ -33,6 +34,7 @@ EVENTS = f"{RUNS}/{FIRST}/events"
 COMPARE = "/api/v1/compare"
 REPLAY = "/api/v1/replay/prepare"
 CONTROLLER_STATUS = "/api/v1/controller/status"
+NETWORK_VALIDATE = "/api/v1/network/validate"
 UDP_PROBES = "/api/v1/udp-probes"
 UDP_MANIFEST = "a1" * 32
 
@@ -359,6 +361,64 @@ class ResearchHTTPTests(unittest.TestCase):
         unsafe["network"]["external_access"] = True
         self.assert_error(self.exchange("POST", path, body=unsafe), 400, "invalid_request")
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_network_validation_matches_the_cli_without_writing_evidence(self) -> None:
+        example = evidence_fixture.REPOSITORY / "examples" / "enterprise-network.v1.json"
+        cli = io.StringIO()
+        with redirect_stdout(cli):
+            self.assertEqual(main(["network", "validate", str(example)]), 0)
+        expected = json.loads(cli.getvalue())
+        self.assertIs(expected.pop("ok"), True)
+        self.assertEqual(set(expected), {"environment", "environment_sha256"})
+
+        raw = example.read_bytes()
+        payload = raw.ljust(MAX_CONFIG_BYTES, b" ")
+        headers = self.headers("POST", NETWORK_VALIDATE) + (
+            f"Content-Length: {len(payload)}\r\nContent-Type: application/json; charset=utf-8\r\n\r\n"
+        ).encode("ascii")
+        status, _, body = self.raw(headers + payload, chunk_size=1024)
+        self.assertEqual((status, body), (200, expected))
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_network_validation_enforces_authentication_and_endpoint_body_bounds(self) -> None:
+        for path, length in ((NETWORK_VALIDATE, MAX_CONFIG_BYTES + 1),
+                             ("/api/v1/world/validate", MAX_BODY_BYTES + 1),
+                             ("/api/v1/unknown", MAX_BODY_BYTES + 1)):
+            with self.subTest(path=path):
+                body_headers = f"Content-Length: {length}\r\nContent-Type: application/json\r\n\r\n".encode("ascii")
+                self.assert_error(self.raw(self.headers("POST", path) + body_headers), 413, "limit_exceeded")
+                unsigned = f"POST {path} HTTP/1.1\r\nHost: {self.host}\r\n".encode("ascii")
+                self.assert_error(self.raw(unsigned + body_headers), 401, "unauthorized")
+
+        self.assert_error(self.exchange("GET", NETWORK_VALIDATE), 405, "method_not_allowed")
+        self.assert_error(self.exchange("POST", NETWORK_VALIDATE + "?source=candidate", body={}), 400,
+                          "invalid_request")
+        for header in ("Host", "Origin"):
+            self.assert_error(self.exchange("POST", NETWORK_VALIDATE, body={}, extra={header: "other.invalid"}),
+                              403, "forbidden")
+        self.assert_error(self.exchange("POST", NETWORK_VALIDATE, body={}, extra={"Content-Type": "text/plain"}),
+                          415, "unsupported_media_type")
+
+    def test_network_validation_rejects_unsafe_topology_and_invalid_json(self) -> None:
+        example = evidence_fixture.REPOSITORY / "examples" / "enterprise-network.v1.json"
+        topology = json.loads(example.read_bytes())
+        self.assert_error(self.exchange("POST", NETWORK_VALIDATE, body={**topology, "path": "other"}),
+                          400, "invalid_request")
+        topology["networks"][0]["subnet"] = "8.8.8.0/24"
+        rejected = self.exchange("POST", NETWORK_VALIDATE, body=topology)
+        self.assert_error(rejected, 400, "invalid_request")
+        self.assertIn("RFC1918 or TEST-NET", rejected[2]["error"]["message"])
+
+        for raw in (b'{"version":1,"version":1}', b'{"version":NaN}', b'{"name":"\xff"}', b"[]", b"{}{}"):
+            with self.subTest(raw=raw):
+                headers = self.headers("POST", NETWORK_VALIDATE) + (
+                    f"Content-Length: {len(raw)}\r\nContent-Type: application/json\r\n\r\n"
+                ).encode("ascii")
+                self.assert_error(self.raw(headers + raw), 400, "invalid_request")
+        incomplete = (self.headers("POST", NETWORK_VALIDATE)
+                      + b"Content-Type: application/json\r\nContent-Length: 8192\r\n\r\n{")
+        self.assert_error(self.raw(incomplete), 408, "request_timeout")
+        self.assert_error(self.raw(incomplete, close_input=True), 400, "invalid_request")
 
     def test_default_http_port_uses_the_browser_canonical_authority(self) -> None:
         def bind(server, address, handler):

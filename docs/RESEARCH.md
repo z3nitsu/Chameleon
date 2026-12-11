@@ -58,8 +58,9 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `POST /api/v1/fixture-profiles` | JSON object with `baseline` and `candidate` ID arrays for a descriptive fixture profile report |
 | `POST /api/v1/replay/prepare` | JSON object with one `run_id` |
 | `POST /api/v1/world/validate` | A v1 world object. Returns canonical settings and their SHA-256. |
+| `POST /api/v1/network/validate` | A v1 network topology object up to 64 KiB. Returns `environment` and `environment_sha256`, matching `chameleon network validate`. |
 
-The optional `source` query accepts `primary` or `candidate`. Choose the candidate root at service startup with `--candidate-root`. Service requests select these fixed sources by name. Strict comparison and replay preparation use the primary root. The service handles one connection at a time with bounded HTTP headers, body, response, and socket time. Evidence verification follows the existing bundle and comparison budgets. Keep verified artifacts on trusted local storage because a filesystem read can outlast the socket deadline. Responses carry no-store and nosniff headers. [Controller replay](COMPARISON.md)
+The optional `source` query accepts `primary` or `candidate`. Choose the candidate root at service startup with `--candidate-root`. Service requests select these fixed sources by name. Strict comparison and replay preparation use the primary root. The service handles one connection at a time with bounded HTTP headers, body, response, and socket time. The topology validation route performs configuration validation in memory. Evidence verification follows the existing bundle and comparison budgets. Keep verified artifacts on trusted local storage because a filesystem read can outlast the socket deadline. Responses carry no-store and nosniff headers. [Controller replay](COMPARISON.md)
 
 ## Browser workspace
 
