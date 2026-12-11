@@ -20,7 +20,7 @@ from .qemu_native_launcher import NativeQemuEthernetBatch, NativeQemuLaunchPolic
 from .qemu_native_state import NativeQemuStateEnrollment
 from .qemu_network_scope import require_qemu_network_scope
 from .qemu_udp_peer_qualification import (
-    NativeUdpProbeActiveRun, NativeUdpProbeGuest, NativeUdpProbeResult, _reviewed_udp_peer_inputs,
+    UDP_PEER_BROKER_SCOPE, NativeUdpProbeActiveRun, NativeUdpProbeGuest, NativeUdpProbeResult, _reviewed_udp_peer_inputs,
 )
 from .qemu_udp_probe_consoles import _HeldConsole, open_native_udp_probe_console
 from .scoped_route_probe_console import MAX_ROUTE_PROBE_CONSOLE_BYTES
@@ -56,7 +56,7 @@ class NativeUdpProbePair:
             or len(cast(list[object], environment.plan.settings()["machines"])) != 2
         ):
             raise ContainmentRejected("A native UDP batch pair requires both exact ports of a two-machine environment")
-        require_qemu_network_scope(environment.plan, scope="complete", peer_routing=True)
+        require_qemu_network_scope(environment.plan, scope=UDP_PEER_BROKER_SCOPE, peer_routing=True)
         routes, probe = _reviewed_udp_peer_inputs(environment, self.sender, self.receiver)
         if probe.traffic_tag_sha256 is None:
             raise ContainmentRejected("Concurrent UDP qualification requires reviewed instance-tagged images")
@@ -185,7 +185,9 @@ def qualify_native_udp_peer_probe_batch_paused(
         state, pairs, policy=policy, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
         max_frames_per_port=128,
     ) as (batch, _):
-        return batch.qualify_paused(namespace, budget=budget, cleanup_seconds=cleanup_seconds, operator_authorized=True)
+        return batch.qualify_paused(
+            namespace, budget=budget, cleanup_seconds=cleanup_seconds, operator_authorized=True, scope=UDP_PEER_BROKER_SCOPE,
+        )
 
 
 def _ready_receivers(
@@ -266,7 +268,7 @@ def run_native_udp_peer_probe_batch(
         try:
             captures = batch.serve(
                 namespace, budget=budget, max_ports=len(owners), max_frames_per_port=max_frames_per_port,
-                operator_authorized=True, startup=QemuBatchStartup(order, after_resume),
+                operator_authorized=True, scope=UDP_PEER_BROKER_SCOPE, startup=QemuBatchStartup(order, after_resume),
             )
             if receiver_barrier_ns is None:
                 raise ContainmentRejected("The UDP batch never established its complete receiver barrier")

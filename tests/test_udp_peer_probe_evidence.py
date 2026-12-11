@@ -162,12 +162,24 @@ class UdpPeerProbeEvidenceTests(unittest.TestCase):
                 record.ingress, routed.egress, routed.decision, routed.kind, routed.frame,
             )
             exchanges.append(EthernetExchange(record.ingress, record.ingress_frame, delivery))
-        arp = EthernetExchange(self.sender, arp_request(source=SENDER_IP, target=RECEIVER_IP, source_mac=self.sender.guest_mac), None)
+        arp_request_frame = arp_request(
+            source=SENDER_IP, target=RECEIVER_IP, source_mac=self.sender.guest_mac, sender_mac=self.sender.guest_mac,
+        )
+        reply = self.router.route(self.sender, arp_request_frame)
+        self.assertIsNotNone(reply)
+        arp = EthernetExchange(
+            self.sender, arp_request_frame, EthernetDelivery(self.sender, reply.egress, reply.decision, reply.kind, reply.frame),
+        )
+        wrong_source = arp_request(
+            source=RECEIVER_IP, target=SENDER_IP, source_mac=self.sender.guest_mac, sender_mac=self.sender.guest_mac,
+        )
+        self.assertIsNone(self.router.route(self.sender, wrong_source))
+        dropped_arp = EthernetExchange(self.sender, wrong_source, None)
         # The sender worker can record completion after both responses are already captured.
         return EthernetServiceResult(
             self.environment.instance_id, "ports-closed", None,
             (EthernetPortCapture(self.receiver, tuple(exchanges[1:]), True, (30, 40)),
-             EthernetPortCapture(self.sender, (arp, exchanges[0]), True, (10, 50))),
+             EthernetPortCapture(self.sender, (arp, dropped_arp, exchanges[0]), True, (10, 20, 50))),
             False, 5, 55, self.environment.plan.sha256,
         )
 

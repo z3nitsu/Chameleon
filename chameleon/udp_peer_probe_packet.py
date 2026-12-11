@@ -21,9 +21,15 @@ from .evidence_manifest import EvidenceError, _fields, canonical_json, experimen
 from .guest_route_enrollment import compile_scoped_guest_routes
 from .linux_file_publication import rename_noreplace
 from .network_attribution import NetworkEnvironmentBindings
+from .network_dns_port import respond_to_dns_frame
 from .network_environment import validate_network_environment
 from .network_ethernet import MAX_FRAMES_PER_PORT, EthernetPort
-from .network_frames import ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES, UdpFrame, decode_network_frame
+from .network_frames import (
+    ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES, ArpRequest, UdpFrame, decode_network_frame, decode_tcp_frame,
+)
+from .network_peer_port import EthernetPeerRouter
+from .network_policy import NetworkPolicy
+from .network_tcp_service import TcpServicePort
 from .qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
 from .qemu_native_launcher import NativeQemuExit
 from .scoped_route_probe_console import MAX_ROUTE_PROBE_CONSOLE_BYTES
@@ -44,6 +50,7 @@ _SCOPE = "retained-native-udp-peer-probe"
 _COMPLETE = "complete.json"
 _PENDING = "complete.pending"
 _MAX_COMPLETE_BYTES = 4096
+_BROKER_VERSION = 2
 _ROLES = ("sender", "receiver")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _LIMITS = {
@@ -92,7 +99,7 @@ def _broker_document(
             })
         captures.append({"role": roles[port_capture.port], "eof": port_capture.eof, "exchanges": rows})
     return {
-        "version": 1, "instance_id": capture.instance_id, "environment_sha256": capture.environment_sha256,
+        "version": _BROKER_VERSION, "instance_id": capture.instance_id, "environment_sha256": capture.environment_sha256,
         "window_start_ns": capture.window_start_ns, "window_end_ns": capture.window_end_ns,
         "reason": capture.reason, "cleanup_failed": capture.cleanup_failed, "trigger_port": None, "captures": captures,
     }
@@ -106,7 +113,7 @@ def _trace_from_broker(raw: bytes, environment: NetworkEnvironmentBindings, port
     data = _read_canonical(raw, "UDP broker observations", {
         "version", "instance_id", "environment_sha256", "window_start_ns", "window_end_ns", "reason",
         "cleanup_failed", "trigger_port", "captures",
-    })
+    }, versions=(1, _BROKER_VERSION))
     start, end, captures = data["window_start_ns"], data["window_end_ns"], data["captures"]
     if (
         (data["instance_id"], data["environment_sha256"]) != (environment.instance_id, environment.plan.sha256)
@@ -116,6 +123,11 @@ def _trace_from_broker(raw: bytes, environment: NetworkEnvironmentBindings, port
     ):
         raise EvidenceError("The broker observations do not describe the completed enrolled UDP capture")
 
+    # Version 1 used the complete broker. Its peer ARP could also follow TCP grants.
+    legacy = data["version"] == 1
+    router = EthernetPeerRouter(environment, tuple(ports.values()), tcp_peers=legacy)
+    policy = NetworkPolicy((environment,))
+    roles = {port: role for role, port in ports.items()}
     selected: dict[str, list[UdpProbeTraceRecord]] = {}
     for entry in captures:
         capture = _fields(entry, "UDP broker port", {"role", "eof", "exchanges"})
@@ -125,6 +137,8 @@ def _trace_from_broker(raw: bytes, environment: NetworkEnvironmentBindings, port
             or type(exchanges) is not list or len(exchanges) > MAX_FRAMES_PER_PORT
         ):
             raise EvidenceError("The broker observations have an invalid port or extent")
+        ingress_port = ports[role]
+        tcp_service = TcpServicePort(policy, ingress_port) if legacy else None
         selected[role] = []
         previous = start
         for item in exchanges:
@@ -134,22 +148,21 @@ def _trace_from_broker(raw: bytes, environment: NetworkEnvironmentBindings, port
                 raise EvidenceError("A broker completion time is outside its port order or capture window")
             previous = completed
             ingress = _frame(row["ingress_frame"])
-            is_udp = isinstance(decode_network_frame(ingress), UdpFrame)
-            write = row["write"]
-            egress, delivered = None, None
-            if write is not None:
-                written = _fields(write, "UDP broker completed write", {"role", "kind", "frame"})
-                target, kind = written["role"], written["kind"]
-                if (
-                    type(target) is not str or target not in ports
-                    or kind not in ("arp", "dns", "udp", "tcp", "tcp-service")
-                    or (target != role) != (kind in ("udp", "tcp"))
-                    or (kind == "udp") != is_udp
-                ):
-                    raise EvidenceError("A completed broker write differs from its observed delivery scope")
-                egress, delivered = ports[target], _frame(written["frame"])
-            if is_udp:
-                selected[role].append(UdpProbeTraceRecord(ports[role], ingress, egress, delivered))
+            if legacy and decode_tcp_frame(ingress) is not None:
+                raise EvidenceError("A legacy UDP capture includes TCP traffic without replayable flow order")
+            observed = decode_network_frame(ingress)
+            peer = router.route(ingress_port, ingress)
+            reply = peer if peer is not None else respond_to_dns_frame(policy, ingress_port, ingress)
+            if reply is None and tcp_service is not None and isinstance(observed, ArpRequest):
+                reply = tcp_service.arp_reply(observed)
+            egress = peer.egress if peer is not None else ingress_port
+            write = None if reply is None else {"role": roles[egress], "kind": reply.kind, "frame": reply.frame.hex()}
+            if row["write"] != write:
+                raise EvidenceError("A recorded broker write differs from the enrolled frame policy")
+            if isinstance(observed, UdpFrame):
+                selected[role].append(UdpProbeTraceRecord(
+                    ingress_port, ingress, egress if reply is not None else None, reply.frame if reply is not None else None,
+                ))
     if len(selected["sender"]) != 1 or len(selected["receiver"]) != 2:
         raise EvidenceError("The probe requires exactly one sender UDP observation and two receiver observations")
     return encode_udp_peer_probe_trace(tuple(selected["sender"] + selected["receiver"]))

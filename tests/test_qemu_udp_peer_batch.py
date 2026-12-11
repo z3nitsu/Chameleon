@@ -172,9 +172,9 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         self.events.append(("read stopped", port))
         return self.transcripts[port]
 
-    def serve(self, namespace, *, budget, max_ports, max_frames_per_port, operator_authorized, startup):
-        self.assertEqual((namespace, budget, max_ports, max_frames_per_port, operator_authorized),
-                         (self.namespace, self.budget, 4, 128, True))
+    def serve(self, namespace, *, budget, max_ports, max_frames_per_port, operator_authorized, startup, scope):
+        self.assertEqual((namespace, budget, max_ports, max_frames_per_port, operator_authorized, scope),
+                         (self.namespace, self.budget, 4, 128, True, "udp-qualification-v1"))
         self.active = RUN
         by_member = {self.member_by_port[guest.guest.port]: guest for pair in self.pairs for guest in (pair.sender, pair.receiver)}
         for exit_receipt in self.exits:
@@ -267,8 +267,8 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux" and hasattr(socket, "AF_UNIX"), "Requires Linux private Unix stream sockets")
     def test_managed_receiver_barrier_drives_one_real_broker_for_overlapping_tagged_pairs(self):
-        def serve(namespace, *, budget, max_ports, max_frames_per_port, operator_authorized, startup):
-            self.assertEqual((namespace, operator_authorized), (self.namespace, True))
+        def serve(namespace, *, budget, max_ports, max_frames_per_port, operator_authorized, startup, scope):
+            self.assertEqual((namespace, operator_authorized, scope), (self.namespace, True, "udp-qualification-v1"))
             self.active = RUN
             with ExitStack() as streams:
                 runtimes, peers = self.open_private_streams(streams)
@@ -418,8 +418,9 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
             for pair in self.pairs for role in (pair.sender, pair.receiver)
         }
 
-        def qualify(namespace, *, budget, cleanup_seconds, operator_authorized):
-            self.assertEqual((namespace, budget, cleanup_seconds, operator_authorized), (self.namespace, self.budget, 2, True))
+        def qualify(namespace, *, budget, cleanup_seconds, operator_authorized, scope):
+            self.assertEqual((namespace, budget, cleanup_seconds, operator_authorized, scope),
+                             (self.namespace, self.budget, 2, True, "udp-qualification-v1"))
             self.assertEqual(self.events, ["lease acquired"])
             self.assertEqual(self.console.call_count, len(self.exits))
             for exit_receipt in self.exits:

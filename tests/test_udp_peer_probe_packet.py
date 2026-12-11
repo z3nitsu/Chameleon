@@ -18,12 +18,16 @@ from chameleon import udp_peer_probe_packet as packets
 from chameleon.config import decode_json_object
 from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
+from chameleon.network_frames import TCP_SYN, decode_network_frame, encode_arp_reply
 from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
 from chameleon.qemu_native_launcher import NativeQemuExit
 from chameleon.qemu_udp_peer_qualification import NativeUdpProbeResult
 from chameleon.udp_peer_probe_console import UdpPeerProbeConsoleError, find_udp_peer_receiver_started
 from chameleon.udp_peer_probe_evidence import UdpPeerProbeEvidenceError
 from chameleon.udp_peer_probe_trace import encode_udp_peer_probe_trace
+from test_network_dns_port import arp_request
+from test_network_policy import HTTP_FRONTEND
+from test_network_tcp_peer import tcp_peer_frame
 import test_udp_peer_probe_evidence as fixture
 
 
@@ -92,9 +96,11 @@ class UdpPeerProbePacketTests(unittest.TestCase):
         receiver, sender = document["captures"]
         self.assertEqual((receiver["role"], sender["role"]), ("receiver", "sender"))
         self.assertEqual([row["completed_ns"] for row in receiver["exchanges"]], [30, 40])
-        arp, datagram = sender["exchanges"]
-        self.assertEqual(arp["ingress_frame"], self.result.broker_capture.captures[1].exchanges[0].ingress_frame.hex())
-        self.assertIsNone(arp["write"])
+        arp, dropped_arp, datagram = sender["exchanges"]
+        original_arp = self.result.broker_capture.captures[1].exchanges[0]
+        self.assertEqual(arp["ingress_frame"], original_arp.ingress_frame.hex())
+        self.assertEqual(arp["write"], {"role": "sender", "kind": "arp", "frame": original_arp.delivery.frame.hex()})
+        self.assertIsNone(dropped_arp["write"])
         self.assertEqual(datagram["write"]["frame"], self.fixture.records[0].egress_frame.hex())
         self.assertEqual([entry["role"] for entry in report["recorded_clean_exits"]], ["sender", "receiver"])
         self.assertEqual(report["recorded_clean_exits"][0]["generation"]["start_ticks"], 2**54 + 2)
@@ -201,6 +207,76 @@ class UdpPeerProbePacketTests(unittest.TestCase):
         self.rewrite_artifact_with_new_manifest(directory, "exits.json", exits)
         with self.assertRaisesRegex(EvidenceError, "exit assignments"):
             packets.verify_udp_probe_packet(directory)
+
+    def test_resealed_non_udp_rows_must_match_complete_broker_decisions(self):
+        directory, _ = self.make_packet()
+        broker = "broker-observations.json"
+        original = (directory / broker).read_bytes()
+        protocol_trace = (directory / "broker.jsonl").read_bytes()
+        for changed_row in ("wrong-arp-reply", "missing-arp-reply", "unexpected-arp-write"):
+            with self.subTest(changed_row=changed_row):
+                document = decode_json_object(original)
+                sender = next(port for port in document["captures"] if port["role"] == "sender")
+                arp, dropped_arp, _ = sender["exchanges"]
+                if changed_row == "wrong-arp-reply":
+                    reply = bytes.fromhex(arp["write"]["frame"])
+                    arp["write"]["frame"] = (reply[:5] + bytes([reply[5] ^ 1]) + reply[6:]).hex()
+                elif changed_row == "missing-arp-reply":
+                    arp["write"] = None
+                else:
+                    dropped_arp["write"] = arp["write"].copy()
+                self.rewrite_artifact_with_new_manifest(directory, broker, document)
+                self.assertEqual((directory / "broker.jsonl").read_bytes(), protocol_trace)
+                with self.assertRaisesRegex(EvidenceError, "enrolled frame policy"):
+                    packets.verify_udp_probe_packet(directory)
+
+    def test_legacy_capture_replays_tcp_service_arp(self):
+        directory, original = self.make_packet()
+        broker = "broker-observations.json"
+        document = decode_json_object((directory / broker).read_bytes())
+        sender = next(port for port in document["captures"] if port["role"] == "sender")
+        request = arp_request(source=self.fixture.sender_probe.local_address, target=HTTP_FRONTEND,
+                              source_mac=self.sender.guest_mac, sender_mac=self.sender.guest_mac)
+        response = encode_arp_reply(decode_network_frame(request), frontend_mac=self.sender.frontend_mac)
+        sender["exchanges"].insert(0, {
+            "completed_ns": document["window_start_ns"], "ingress_frame": request.hex(),
+            "write": {"role": "sender", "kind": "arp", "frame": response.hex()},
+        })
+
+        self.rewrite_artifact_with_new_manifest(directory, broker, document)
+        with self.assertRaisesRegex(EvidenceError, "enrolled frame policy"):
+            packets.verify_udp_probe_packet(directory)
+
+        document["version"] = 1
+        self.rewrite_artifact_with_new_manifest(directory, broker, document)
+        self.assertEqual(packets.verify_udp_probe_packet(directory)["exchanges"], original["exchanges"])
+
+    def test_legacy_capture_verifies_stateless_rows_and_refuses_ambiguous_tcp(self):
+        directory, _ = self.make_packet()
+        broker = "broker-observations.json"
+        document = decode_json_object((directory / broker).read_bytes())
+        self.assertEqual(document["version"], 2)
+        document["version"] = 1
+        self.rewrite_artifact_with_new_manifest(directory, broker, document)
+        report = packets.verify_udp_probe_packet(directory)
+        self.assertEqual(len(report["exchanges"]), 3)
+
+        sender = next(port for port in document["captures"] if port["role"] == "sender")
+        frame = tcp_peer_frame(
+            source=self.fixture.sender_probe.local_address, target=self.fixture.sender_probe.peer_address,
+            source_mac=self.sender.guest_mac, destination_mac=self.sender.frontend_mac,
+            source_port=40531, destination_port=40532, sequence=1, acknowledgment=0, flags=TCP_SYN,
+        )
+        sender["exchanges"].insert(0, {
+            "completed_ns": document["window_start_ns"], "ingress_frame": frame.hex(), "write": None,
+        })
+        self.rewrite_artifact_with_new_manifest(directory, broker, document)
+        with self.assertRaisesRegex(EvidenceError, "legacy UDP capture includes TCP traffic"):
+            packets.verify_udp_probe_packet(directory)
+
+        document["version"] = 2
+        self.rewrite_artifact_with_new_manifest(directory, broker, document)
+        self.assertEqual(packets.verify_udp_probe_packet(directory)["exchanges"], report["exchanges"])
 
     def publish(self, output):
         return output.publish(self.environment, sender=self.sender, receiver=self.receiver, result=self.result)

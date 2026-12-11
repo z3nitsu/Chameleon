@@ -121,9 +121,9 @@ class NativeUdpPeerQualificationTests(unittest.TestCase):
         self.assertEqual((owner_uid, max_bytes), (UID, 128 * 1024))
         yield self.sender_handle if enrollment == self.sender.console else self.receiver_handle
 
-    def serve(self, namespace, *, budget, max_ports, max_frames_per_port, operator_authorized, startup):
-        self.assertEqual((namespace, budget, max_ports, max_frames_per_port, operator_authorized),
-                         (self.namespace, self.budget, 2, 128, True))
+    def serve(self, namespace, *, budget, max_ports, max_frames_per_port, operator_authorized, startup, scope):
+        self.assertEqual((namespace, budget, max_ports, max_frames_per_port, operator_authorized, scope),
+                         (self.namespace, self.budget, 2, 128, True, "udp-qualification-v1"))
         self.active = RUN
         self.assertEqual(startup.order, (self.receiver_port, self.sender_port))
         for owner, expected in zip(self.owners, (31, 32), strict=True):

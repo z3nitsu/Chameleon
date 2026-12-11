@@ -14,6 +14,8 @@ from chameleon.network_environment import validate_network_environment
 from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
 from chameleon.qemu_ethernet_batch import QemuBatchStartup
 from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
+from chameleon.qemu_stream_network import QemuFrameStreamError
+from chameleon import qemu_managed_batch
 import test_qemu_ethernet_groups as group_fixture
 from test_network_dns_port import frame_with_length, udp_query
 from test_network_policy import DNS_FRONTEND, GHOST, machine_settings
@@ -84,10 +86,10 @@ class ManagedQemuBatchTests(unittest.TestCase):
     def _stop(self):
         return self._managed(existing_only=True).stop(budget=self._budget())
 
-    def _qualify_paused(self, *, budget=None, authorized=True):
+    def _qualify_paused(self, *, budget=None, authorized=True, **settings):
         return self._managed().qualify_paused(
             self.group.namespace, budget=self._budget() if budget is None else budget,
-            cleanup_seconds=5, operator_authorized=authorized,
+            cleanup_seconds=5, operator_authorized=authorized, **settings,
         )
 
     def _assert_no_traffic(self):
@@ -169,7 +171,10 @@ class ManagedQemuBatchTests(unittest.TestCase):
             return next(chunks)
 
         source.broker.recv.side_effect = receive
-        results = self._serve()
+        with patch.object(qemu_managed_batch, "open_enrolled_qemu_ethernet_environments",
+                          wraps=qemu_managed_batch.open_enrolled_qemu_ethernet_environments) as admission:
+            results = self._serve()
+        self.assertEqual(admission.call_args.kwargs["scope"], "complete")
         self.assertEqual({result.instance_id for result in results}, {binding.instance_id for binding in self.environments})
         self.assertTrue(all(result.reason == "ports-closed" for result in results))
         capture, = (capture for result in results for capture in result.captures if capture.port == ingress)
@@ -190,9 +195,14 @@ class ManagedQemuBatchTests(unittest.TestCase):
         self.assertTrue(all(state.pending is None for state in self._states().values()))
 
     def test_paused_qualification_retains_exact_verified_roster_only_after_retirement(self):
-        with patch("chameleon.qemu_managed_batch.serve_paused_qemu_ethernet_batch") as serve:
-            report, digest = self._qualify_paused()
+        with (
+            patch.object(qemu_managed_batch, "serve_paused_qemu_ethernet_batch") as serve,
+            patch.object(qemu_managed_batch, "open_enrolled_qemu_ethernet_environments",
+                         wraps=qemu_managed_batch.open_enrolled_qemu_ethernet_environments) as admission,
+        ):
+            report, digest = self._qualify_paused(scope="udp-qualification-v1")
         serve.assert_not_called()
+        self.assertEqual(admission.call_args.kwargs["scope"], "udp-qualification-v1")
         self.assertEqual(report, {
             "version": 1, "scope": "native-qemu-batch-paused-qualification", "run_id": _RUN,
             "deployment_sha256": _DEPLOYMENT,
@@ -218,6 +228,21 @@ class ManagedQemuBatchTests(unittest.TestCase):
         self._assert_no_traffic()
         for candidate in self.candidates.values():
             candidate.broker.close.assert_called_once_with()
+
+    def test_udp_scope_refuses_shaping_before_provider_checks_or_reservation(self):
+        environment, *rest = self.environments
+        shaped = group_fixture.with_machine_world(environment, GHOST, "slow-internet")
+        self.environments = (shaped, *rest)
+        managed = self._managed()
+        scope = "udp-qualification-v1"
+        for operation, settings in (
+            (managed.serve, {"max_ports": len(self.members), "max_frames_per_port": 3}),
+            (managed.qualify_paused, {"cleanup_seconds": 5}),
+        ):
+            with self.subTest(operation=operation.__name__), self.assertRaisesRegex(QemuFrameStreamError, "cannot enforce latency"):
+                operation(self.group.namespace, budget=self._budget(), operator_authorized=True, scope=scope, **settings)
+        self.assertEqual(self.provider.mock_calls, [])
+        self.assertIsNone(self._journal().active_run_id())
 
     def test_cancelled_paused_verification_uses_fresh_cleanup_without_retaining_report(self):
         cancellation = Event()

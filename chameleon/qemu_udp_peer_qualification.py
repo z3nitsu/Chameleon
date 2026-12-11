@@ -17,6 +17,7 @@ from .qemu_ethernet_batch import QemuBatchStartup
 from .qemu_ethernet_service import EthernetServiceResult, require_ethernet_service_budget
 from .qemu_native_launcher import NativeQemuEthernetBatch, NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy, open_native_qemu_ethernet_batch
 from .qemu_native_state import NativeQemuStateEnrollment
+from .qemu_network_scope import QemuNetworkScope, require_qemu_network_scope
 from .qemu_udp_probe_consoles import NativeUdpProbeConsole, _HeldConsole, open_native_udp_probe_console
 from .scoped_route_probe_console import MAX_ROUTE_PROBE_CONSOLE_BYTES
 from .scoped_route_probe_receipt import ScopedRouteProbeReceipt
@@ -25,6 +26,9 @@ from .udp_peer_probe_console import UdpPeerProbeStarted, find_udp_peer_receiver_
 from .udp_peer_probe_enrollment import UdpPeerProbeEnrollment, compile_udp_peer_probe, require_probe_routes
 from .udp_peer_probe_evidence import UdpPeerProbeEvidence, verify_udp_peer_probe_evidence
 from .worlds import MAX_TIMEOUT_SECONDS
+
+
+UDP_PEER_BROKER_SCOPE: QemuNetworkScope = "udp-qualification-v1"
 
 
 class NativeUdpProbeActiveRun(RecoveryRequired):
@@ -125,6 +129,7 @@ def _open_native_udp_pair(
     ):
         raise ContainmentRejected("Native UDP qualification requires distinct images, consoles and exact enrolled ports")
     sender_id, receiver_id = sender_port.attachment.machine_id, receiver_port.attachment.machine_id
+    require_qemu_network_scope(environment.plan, scope=UDP_PEER_BROKER_SCOPE, peer_routing=True)
     receiver_routes, receiver_probe = _reviewed_udp_peer_inputs(environment, sender, receiver)
     roles = (sender, receiver)
     guests = tuple(replace(role.guest, initrd_bytes=role.image.archive_bytes) for role in roles)
@@ -223,7 +228,8 @@ def run_native_udp_peer_probe(
         try:
             captures = batch.serve(
                 namespace, budget=budget, max_ports=2, max_frames_per_port=max_frames_per_port,
-                operator_authorized=True, startup=QemuBatchStartup((receiver_port, sender_port), after_resume),
+                operator_authorized=True, scope=UDP_PEER_BROKER_SCOPE,
+                startup=QemuBatchStartup((receiver_port, sender_port), after_resume),
             )
             if started is None or prefix is None or len(captures) != 1:
                 raise ContainmentRejected("The native UDP probe lacks its receiver startup proof or complete broker batch")

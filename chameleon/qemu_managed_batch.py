@@ -24,7 +24,7 @@ from .qemu_dns_session import QemuDnsPortEnrollment
 from .qemu_ethernet_batch import QemuBatchStartup, serve_paused_qemu_ethernet_batch, verify_paused_qemu_ethernet_batch
 from .qemu_ethernet_environment import _QemuEthernetEnvironment, open_enrolled_qemu_ethernet_environments
 from .qemu_ethernet_service import EthernetServiceResult, require_ethernet_service_budget
-from .qemu_network_scope import require_qemu_network_scope
+from .qemu_network_scope import QemuNetworkScope, require_qemu_network_scope
 from .qemu_stream_attachment import QemuStreamAttachment
 from .worlds import MAX_TIMEOUT_SECONDS
 
@@ -152,7 +152,7 @@ class ManagedQemuEthernetBatch:
 
     def serve(
         self, namespace: PinnedNetworkNamespace, *, budget: Budget, max_ports: int, max_frames_per_port: int,
-        operator_authorized: bool, startup: QemuBatchStartup | None = None,
+        operator_authorized: bool, startup: QemuBatchStartup | None = None, scope: QemuNetworkScope = "complete",
     ) -> tuple[EthernetServiceResult, ...]:
         """Start a fresh batch paused, admit its entire roster, then run the broker."""
         self._require_launch_scope(namespace, operator_authorized)
@@ -169,7 +169,7 @@ class ManagedQemuEthernetBatch:
         require_ethernet_service_budget(
             budget, port_count=len(self._attachments), max_ports=max_ports, max_frames_per_port=max_frames_per_port,
         )
-        with self._admit_paused(namespace, budget, startup_ports=startup_ports) as (runtimes, ports):
+        with self._admit_paused(namespace, budget, scope=scope, startup_ports=startup_ports) as (runtimes, ports):
             return serve_paused_qemu_ethernet_batch(
                 runtimes, control=_ManagedResumeControl(self._journal, self._provider, ports), budget=budget,
                 max_ports=max_ports, max_frames_per_port=max_frames_per_port, startup=startup,
@@ -177,6 +177,7 @@ class ManagedQemuEthernetBatch:
 
     def qualify_paused(
         self, namespace: PinnedNetworkNamespace, *, budget: Budget, cleanup_seconds: float, operator_authorized: bool,
+        scope: QemuNetworkScope = "complete",
     ) -> tuple[dict[str, object], str]:
         """Verify the paused roster and retain its report after verified retirement."""
         self._require_launch_scope(namespace, operator_authorized)
@@ -193,7 +194,7 @@ class ManagedQemuEthernetBatch:
                 budget=Budget(budget.run_id, monotonic() + cleanup_seconds), paused_report=encoded if observed else None,
             )
 
-        with self._admit_paused(namespace, budget, retire=retire) as (runtimes, ports):
+        with self._admit_paused(namespace, budget, scope=scope, retire=retire) as (runtimes, ports):
             control = _ManagedPausedControl(self._journal, self._provider, ports)
             observed_ports = verify_paused_qemu_ethernet_batch(runtimes, verify_paused=control.verify_paused, budget=budget)
             if set(observed_ports) != ports.keys():
@@ -215,12 +216,15 @@ class ManagedQemuEthernetBatch:
 
     @contextmanager
     def _admit_paused(
-        self, namespace: PinnedNetworkNamespace, budget: Budget, *,
+        self, namespace: PinnedNetworkNamespace, budget: Budget, *, scope: QemuNetworkScope,
         startup_ports: dict[tuple[str, str], EthernetPort] | None = None, retire: Callable[[bool], None] | None = None,
     ) -> Iterator[tuple[tuple[_QemuEthernetEnvironment, ...], dict[EthernetPort, tuple[BatchOwner, BatchGeneration]]]]:
         budget.check()
         if self._journal.active_run_id() is not None:
             raise RecoveryRequired("Retire the existing QEMU Ethernet batch before launching another")
+        for environment in self._environments:
+            budget.check()
+            require_qemu_network_scope(environment.plan, scope=scope, peer_routing=True)
         namespace.recheck()
         boot_id = self._provider.read_boot_id(budget)
         if boot_id != namespace.identity.boot_id:
@@ -258,7 +262,7 @@ class ManagedQemuEthernetBatch:
                     for environment in self._environments
                 )
                 with open_enrolled_qemu_ethernet_environments(
-                    groups, namespace=namespace, budget=budget, operator_authorized=True,
+                    groups, namespace=namespace, budget=budget, operator_authorized=True, scope=scope,
                 ) as runtimes:
                     yield runtimes, ports
                 if retire is not None:

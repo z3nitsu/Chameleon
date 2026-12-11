@@ -73,14 +73,14 @@ class TcpServicePort:
             return None
         return decision
 
-    def _arp(self, request: ArpRequest, deadline: float, write: _Writer) -> TcpServiceEthernetReply | None:
+    def arp_reply(self, request: ArpRequest) -> TcpServiceEthernetReply | None:
+        """Select the stateless neighbor reply for an enrolled TCP service address."""
         if request.source_mac != self._port.guest_mac or not self._port.accepts_arp_target(request):
             return None
         for number in (DNS_PORT, HTTP_PORT):
             decision = self._decision(request.source_address, request.target_address, number)
             if decision is not None:
                 reply = encode_arp_reply(request, frontend_mac=self._port.frontend_mac)
-                write(self._port, reply, deadline)
                 return TcpServiceEthernetReply(decision, "arp", reply)
         return None
 
@@ -93,7 +93,10 @@ class TcpServicePort:
             raise TimeoutError("TCP service frame deadline elapsed")
         observed = decode_network_frame(frame)
         if isinstance(observed, ArpRequest):
-            return self._arp(observed, deadline, write)
+            reply = self.arp_reply(observed)
+            if reply is not None:
+                write(self._port, reply.frame, deadline)
+            return reply
         segment = decode_tcp_frame(frame)
         if segment is None or (segment.source_mac, segment.destination_mac) != (self._port.guest_mac, self._port.frontend_mac):
             return None

@@ -14,6 +14,7 @@ from chameleon.config import decode_json_object
 from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
 from chameleon.network_environment import validate_network_environment
+from chameleon.network_frames import ArpRequest, decode_network_frame, encode_arp_reply
 from chameleon.network_peer_port import EthernetPeerRouter
 from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
 from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange
@@ -29,6 +30,7 @@ from chameleon.udp_peer_probe_enrollment import (
     compile_udp_peer_probe, enrolled_udp_payload,
 )
 from chameleon.udp_peer_probe_evidence import verify_udp_peer_probe_evidence
+from test_network_dns_port import arp_request
 from test_qemu_udp_probe_config import _document
 from test_udp_peer_probe_evidence import packet as udp_frame, transcript
 
@@ -115,8 +117,8 @@ class UdpPeerProbeBatchPacketTests(unittest.TestCase):
     def prepare(self, *, pairs=None, result=None):
         return batch_packet._prepare_batch(RUN, self.pairs if pairs is None else pairs, self.result if result is None else result)
 
-    def make_packet(self):
-        payloads, raw, report = self.prepare()
+    def make_packet(self, *, result=None):
+        payloads, raw, report = self.prepare(result=result)
         for name, value in payloads.items():
             (self.directory / name).write_bytes(value)
         (self.directory / "complete.json").write_bytes(raw)
@@ -199,6 +201,42 @@ class UdpPeerProbeBatchPacketTests(unittest.TestCase):
                 self.install_marker(marker)
                 with self.assertRaisesRegex(EvidenceError, "one boot and broker window"):
                     batch_packet.verify_udp_probe_batch_packet(self.directory)
+
+    def test_rehashed_non_udp_write_must_replay_the_enrolled_broker_decision(self):
+        pair = self.pairs[1]
+        retained = self.result.pairs[1]
+        sender, receiver = pair.sender.guest.port, pair.receiver.guest.port
+        probe, _ = _probes(pair.environment.plan, pair.environment.instance_id)
+        request = arp_request(source=probe.local_address, target=probe.peer_address,
+                              source_mac=sender.guest_mac, sender_mac=sender.guest_mac)
+        route = EthernetPeerRouter(pair.environment, (sender, receiver)).route(sender, request)
+        self.assertIsNotNone(route)
+        self.assertEqual((route.kind, route.egress), ("arp", sender))
+        arp_exchange = EthernetExchange(sender, request, EthernetDelivery(sender, sender, route.decision, "arp", route.frame))
+        sender_capture, receiver_capture = retained.broker_capture.captures
+        sender_capture = replace(sender_capture, exchanges=(arp_exchange, *sender_capture.exchanges),
+                                 completed_ns=(35, *sender_capture.completed_ns))
+        with_arp = replace(retained, broker_capture=replace(retained.broker_capture, captures=(sender_capture, receiver_capture)))
+        marker, report = self.make_packet(result=replace(self.result, pairs=(self.result.pairs[0], with_arp)))
+        self.assertEqual(batch_packet.verify_udp_probe_batch_packet(self.directory), report)
+
+        full_capture = "beta.broker-observations.json"
+        projected_trace = self.directory / "beta.broker.jsonl"
+        original_trace = projected_trace.read_bytes()
+        broker = decode_json_object((self.directory / full_capture).read_bytes())
+        sender_rows = next(capture["exchanges"] for capture in broker["captures"] if capture["role"] == "sender")
+        observed = sender_rows[0]
+        self.assertEqual(observed["write"], {"role": "sender", "kind": "arp", "frame": route.frame.hex()})
+        decoded = decode_network_frame(bytes.fromhex(observed["ingress_frame"]))
+        self.assertIsInstance(decoded, ArpRequest)
+        altered = encode_arp_reply(decoded, frontend_mac=bytes.fromhex("020000001234"))
+        self.assertNotEqual(altered, route.frame)
+        observed["write"]["frame"] = altered.hex()
+        self.rewrite(marker, full_capture, _json(broker))
+        self.install_marker(marker)
+        self.assertEqual(projected_trace.read_bytes(), original_trace)
+        with self.assertRaisesRegex(EvidenceError, "enrolled frame policy"):
+            batch_packet.verify_udp_probe_batch_packet(self.directory)
 
     def test_rejects_cross_pair_segment_alias_and_configured_domain_mismatch(self):
         second = _pair("beta", 3, physical_instance="alpha")
