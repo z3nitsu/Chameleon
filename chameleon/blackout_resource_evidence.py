@@ -4,6 +4,7 @@
 from dataclasses import replace
 from typing import cast
 
+from .controller_lifecycle_evidence import CONTROLLER_LIFECYCLE_COLLECTOR, MAX_CONTROLLER_LIFECYCLE_BYTES
 from .evidence import EvidenceBundle
 from .evidence_manifest import CoverageRecord, CoverageStatus
 from .events import Event, EventType
@@ -13,16 +14,13 @@ from .qemu_resource_capture import (
 )
 from .smoke_capture import Stream
 from .smoke_evidence import (
-    FIXTURE_SHA256, FIXTURE_STDOUT_COLLECTOR, SMOKE_COLLECTORS, SMOKE_CONSOLE_COLLECTOR, SMOKE_REQUIRED_COVERAGE,
-    SMOKE_RESOURCE_COLLECTORS, SMOKE_TRACE_COLLECTOR, SMOKE_WAIT_COLLECTOR, _CONSOLE_ID, _STREAM_IDS,
+    FIXTURE_SHA256, FIXTURE_STDOUT_COLLECTOR, SMOKE_COLLECTOR_PROFILES, SMOKE_CONSOLE_COLLECTOR, SMOKE_REQUIRED_COVERAGE,
+    SMOKE_TRACE_COLLECTOR, SMOKE_WAIT_COLLECTOR, _CONSOLE_ID, _STREAM_IDS,
 )
 
 
 _RESOURCE_ID = QEMU_RESOURCE_COLLECTOR.id
-_PROFILES = {
-    tuple(sorted((collector.id, collector.version) for collector in profile)): selected
-    for profile, selected in ((SMOKE_COLLECTORS, False), (SMOKE_RESOURCE_COLLECTORS, True))
-}
+_LIFECYCLE_ID = CONTROLLER_LIFECYCLE_COLLECTOR.id
 _REQUIRED = tuple(sorted(SMOKE_REQUIRED_COVERAGE))
 _ARTIFACT_COLLECTORS = {
     _CONSOLE_ID: SMOKE_CONSOLE_COLLECTOR.id,
@@ -30,6 +28,7 @@ _ARTIFACT_COLLECTORS = {
     _STREAM_IDS[Stream.TRACE]: SMOKE_TRACE_COLLECTOR.id,
     _STREAM_IDS[Stream.WAIT]: SMOKE_WAIT_COLLECTOR.id,
     _RESOURCE_ID: _RESOURCE_ID,
+    _LIFECYCLE_ID: _LIFECYCLE_ID,
 }
 
 
@@ -54,10 +53,10 @@ def read_blackout_resource_events(
     if (
         metadata["fixture"] != {"id": FixtureId.BLACKOUT.value, "sha256": FIXTURE_SHA256}
         or cast(dict[str, object], metadata["world"])["name"] != "blackout"
-        or run.collectors not in _PROFILES or run.required_coverage != _REQUIRED
+        or run.collectors not in SMOKE_COLLECTOR_PROFILES or run.required_coverage != _REQUIRED
     ):
         raise BlackoutResourceEvidenceError("The bundle lacks the reviewed fixture, Blackout world or collector policy")
-    selected = _PROFILES[run.collectors]
+    selected, lifecycle_selected = SMOKE_COLLECTOR_PROFILES[run.collectors]
     resource = None
     for artifact in manifest.artifacts:
         if _ARTIFACT_COLLECTORS.get(artifact.artifact_id) != artifact.collector_id:
@@ -66,6 +65,10 @@ def read_blackout_resource_events(
             if not selected or not 0 < artifact.size_bytes <= MAX_QEMU_RESOURCE_CAPTURE_BYTES:
                 raise BlackoutResourceEvidenceError("The retained Blackout resource artifact is unselected or exceeds its bound")
             resource = artifact
+        if artifact.artifact_id == _LIFECYCLE_ID and (
+            not lifecycle_selected or not 0 < artifact.size_bytes <= MAX_CONTROLLER_LIFECYCLE_BYTES
+        ):
+            raise BlackoutResourceEvidenceError("The retained controller lifecycle artifact is unselected or exceeds its bound")
 
     expected: tuple[Event, ...] = ()
     if resource is not None:

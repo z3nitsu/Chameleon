@@ -20,6 +20,7 @@ from .paused_report import decode_paused_report, encode_paused_report
 from .storage_capacity import is_storage_capacity_error
 
 STORAGE_CAPACITY_EXHAUSTED = "storage-capacity-exhausted"
+MAX_TERMINAL_LIFECYCLE_ROWS = 256
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -194,8 +195,25 @@ class LifecycleEvent:
     error: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class TerminalLifecycleRow:
+    sequence: int
+    phase: Phase
+    timestamp_utc: str
+    error: str | None
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _is_journal_utc(value: object) -> bool:
+    if type(value) is not str or not 25 <= len(value) <= 32 or not value.endswith("+00:00"):
+        return False
+    try:
+        return datetime.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
 
 
 _SCHEMA = """
@@ -390,6 +408,120 @@ class Controller:
                 (run_id,),
             ).fetchall()
         return tuple(LifecycleEvent(Phase(row["phase"]), row["timestamp_utc"], row["error"]) for row in events)
+
+    def terminal_lifecycle(
+        self, record: RunRecord, check_budget: Callable[[], None],
+    ) -> tuple[TerminalLifecycleRow, ...] | None:
+        """Snapshot the terminal publication's original rows under the caller's existing lease.
+
+        The cutoff is the last successful FINISH, even when recovery kept an
+        earlier run end timestamp. Publication-only retries add no export rows.
+        An over-limit optional export is omitted in its entirety.
+        """
+        check_budget()
+        if (
+            type(record) is not RunRecord or type(record.run_id) is not str
+            or not re.fullmatch(r"[0-9a-f]{32}", record.run_id)
+            or record.lab_id != self._lab_id or record.lab_binding_sha256 != self._lab_binding_sha256
+            or type(record.spec) is not RunSpec or type(record.outcome) is not Outcome
+            or type(record.evidence) is not EvidenceStatus or record.cleanup is not CleanupStatus.VERIFIED
+            or record.pending is not True or record.publication_pending is not True
+            or not _is_journal_utc(record.start_utc) or not _is_journal_utc(record.end_utc)
+            or (record.exit_code is not None and (
+                type(record.exit_code) is not int or not -(2**31) <= record.exit_code < 2**31
+            ))
+        ):
+            raise RecoveryRequired("Lifecycle export requires the exact verified terminal record pending publication")
+
+        interrupted: Exception | None = None
+
+        def check_sqlite_progress() -> int:
+            nonlocal interrupted
+            try:
+                check_budget()
+            except Exception as exc:
+                interrupted = exc
+                return 1
+            return 0
+
+        try:
+            with closing(sqlite3.connect(self._journal.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+                db.set_progress_handler(check_sqlite_progress, 256)
+                db.execute("PRAGMA trusted_schema = OFF")
+                db.execute("BEGIN")
+                if not self._matches_terminal_lifecycle_record(db, record):
+                    raise RecoveryRequired("Lifecycle export record differs from the controller journal")
+                result = self._terminal_lifecycle_rows(db, record.run_id, check_budget)
+        except sqlite3.Error as exc:
+            if interrupted is not None:
+                raise interrupted from exc
+            raise RecoveryRequired("Could not read the terminal controller lifecycle journal") from exc
+        check_budget()
+        return result
+
+    @staticmethod
+    def _matches_terminal_lifecycle_record(db: sqlite3.Connection, record: RunRecord) -> bool:
+        # Compare stored fields in SQLite without loading unbounded journal text
+        # or the later diagnostic read by _record().
+        return db.execute(
+            "SELECT 1 FROM runs, lab WHERE runs.run_id = ? AND lab.singleton = 1 "
+            "AND lab.lab_id = ? AND lab.lab_binding_sha256 = ? "
+            "AND fixture_id = ? AND fixture_sha256 = ? AND world_sha256 = ? AND timeout_seconds = ? "
+            "AND start_utc = ? AND end_utc = ? AND outcome = ? AND exit_code IS ? "
+            "AND evidence = ? AND cleanup = ? AND pending = 1 AND publication_pending = 1",
+            (
+                record.run_id, record.lab_id, record.lab_binding_sha256,
+                record.spec.fixture_id, record.spec.fixture_sha256, record.spec.world_sha256, record.spec.timeout_seconds,
+                record.start_utc, record.end_utc, record.outcome, record.exit_code, record.evidence, record.cleanup,
+            ),
+        ).fetchone() is not None
+
+    @staticmethod
+    def _terminal_lifecycle_rows(
+        db: sqlite3.Connection, run_id: str, check_budget: Callable[[], None],
+    ) -> tuple[TerminalLifecycleRow, ...] | None:
+        cutoff = db.execute(
+            "SELECT sequence FROM events WHERE run_id = ? AND phase = ? AND error IS NULL "
+            "ORDER BY sequence DESC LIMIT 1",
+            (run_id, Phase.FINISH),
+        ).fetchone()
+        if cutoff is None or type(cutoff[0]) is not int or cutoff[0] <= 0:
+            raise RecoveryRequired("Terminal controller lifecycle lacks a successful finish")
+        rows = db.execute(
+            "SELECT sequence, "
+            "CASE WHEN length(CAST(phase AS BLOB)) <= 32 THEN phase END, "
+            "CASE WHEN length(CAST(timestamp_utc AS BLOB)) <= 32 THEN timestamp_utc END, "
+            "CASE WHEN length(CAST(error AS BLOB)) <= 256 THEN error END, "
+            "(length(CAST(phase AS BLOB)) > 32 OR length(CAST(timestamp_utc AS BLOB)) > 32 "
+            "OR COALESCE(length(CAST(error AS BLOB)) > 256, 0)) "
+            "FROM events WHERE run_id = ? AND sequence <= ? ORDER BY sequence LIMIT ?",
+            (run_id, cutoff[0], MAX_TERMINAL_LIFECYCLE_ROWS + 1),
+        )
+        observed = []
+        previous = 0
+        for sequence, phase, timestamp, error, oversized in rows:
+            check_budget()
+            if len(observed) == MAX_TERMINAL_LIFECYCLE_ROWS or oversized:
+                return None
+            if (
+                type(sequence) is not int or sequence <= previous or type(phase) is not str
+                or not _is_journal_utc(timestamp)
+                or (error is not None and (type(error) is not str or (
+                    error != STORAGE_CAPACITY_EXHAUSTED and not error.isidentifier()
+                )))
+            ):
+                raise RecoveryRequired("Invalid terminal controller lifecycle row")
+            try:
+                observed_phase = Phase(phase)
+            except ValueError as exc:
+                raise RecoveryRequired("Unknown terminal controller lifecycle phase") from exc
+            if observed_phase is Phase.PUBLISH or (observed_phase is Phase.FINISH and error is not None):
+                raise RecoveryRequired("Invalid phase before the terminal controller lifecycle cutoff")
+            observed.append(TerminalLifecycleRow(sequence, observed_phase, timestamp, error))
+            previous = sequence
+        if not observed or previous != cutoff[0] or observed[-1].phase is not Phase.FINISH:
+            raise RecoveryRequired("Terminal controller lifecycle did not reach the durable finish")
+        return tuple(observed)
 
     def _require_idle(self, budget: Budget) -> None:
         if self._backend.verify_idle(budget) is not True:

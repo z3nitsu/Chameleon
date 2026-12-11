@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from chameleon.console_capture import LogIdentity
-from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RunCancelled, RunRecord
+from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, Phase, RunCancelled, RunRecord, TerminalLifecycleRow
+from chameleon.controller_lifecycle_evidence import CONTROLLER_LIFECYCLE_COLLECTOR, ControllerLifecycleEvidenceError
 from chameleon.qemu_resource_capture import encode_qemu_resource_capture
 from chameleon.smoke_backend import smoke_run_spec
 from chameleon.smoke_control import SmokeLab
@@ -21,11 +22,19 @@ from tools import qualify_blackout_recovery as qualification
 from tools.blackout_recovery_journal import BlackoutResumeFacts
 from test_qemu_resource_capture import observation
 from test_smoke_control import BINDING, BOOT_POLICY, DOMAIN_XML, ENROLLED, GENERATION, HOST_BOOT, POLICY, QEMU, RUN
-from test_smoke_evidence import WORLD
+from test_smoke_evidence import WORLD, capture, console
 
 
 _STATE = LogIdentity(1, 2)
 _IDENTITY = SmokeRunIdentity(LogIdentity(1, 5), LogIdentity(1, 4), "a" * 64, GENERATION)
+_START = "2026-12-08T15:00:00+00:00"
+_END = "2026-12-08T15:00:01+00:00"
+_PHASES = (
+    Phase.VALIDATE, Phase.VERIFY_IDLE, Phase.RESTORE, Phase.APPLY_WORLD, Phase.PREPARE_COLLECTION,
+    Phase.VERIFY_LIVE, Phase.EXECUTE, Phase.RECOVER, Phase.STOP, Phase.FINALIZE, Phase.RESET, Phase.VERIFY_IDLE, Phase.FINISH,
+)
+_ROWS = tuple(TerminalLifecycleRow(index, phase, _END if phase is Phase.FINISH else _START, None)
+              for index, phase in enumerate(_PHASES, 1))
 
 
 def _waiting_child(pipe):
@@ -107,9 +116,56 @@ class BlackoutRecoveryQualificationTests(unittest.TestCase):
             resume = BlackoutResumeFacts(RUN, _STATE, self.lab.sha256, HOST_BOOT, manifest.run.started_at, _IDENTITY)
             result = qualification._verify_bundle(root, self.lab, self.spec, resume, {"record": asdict(record)})
             self.assertEqual((result["status"], result["event_count"]), ("partial", 1))
+            self.assertEqual(result["lifecycle"], {"status": "not-selected", "phases": []})
             self.assertEqual(result["canonical_manifest_sha256"], sha256((root / RUN / "manifest.json").read_bytes()).hexdigest())
             with self.assertRaisesRegex(qualification.QualificationError, "Sealed evidence did not match"):
                 qualification._verify_bundle(root, self.lab, self.spec, resume, {"record": asdict(replace(record, run_id="f" * 32))})
             other = replace(resume, identity=replace(_IDENTITY, process=replace(GENERATION, start_ticks=GENERATION.start_ticks + 1)))
             with self.assertRaisesRegex(qualification.QualificationError, "admitted generation"):
                 qualification._verify_bundle(root, self.lab, self.spec, other, {"record": asdict(record)})
+
+    def publish_modern(self, root, *, rows=_ROWS, guest_capture=False, resources=True):
+        store = SmokeEvidenceStore(root, lifecycle_reader=lambda record, check: rows)
+        store.reserve(RUN, spec=self.spec, world=self.world, lab_binding_sha256=self.lab.sha256,
+                      vm_uuid=BINDING.domain_uuid, snapshot_name=BINDING.snapshot_name,
+                      baseline_sha256=BINDING.snapshot_xml_sha256, resource_capture=True, lifecycle_capture=True)
+        if resources:
+            sample = observation(pid=GENERATION.pid, start=GENERATION.start_ticks)
+            store.stage_resources(RUN, encode_qemu_resource_capture([(10, sample)], experiment_id=RUN))
+        if guest_capture:
+            store.stage_capture(RUN, capture(console()), interrupted=True)
+        status = EvidenceStatus.PARTIAL if resources or guest_capture else EvidenceStatus.UNAVAILABLE
+        record = RunRecord(RUN, self.lab.lab_id, self.lab.sha256, self.spec, _START, _END, Outcome.INTERRUPTED,
+                           None, status, CleanupStatus.VERIFIED, False)
+        manifest = store.publish(record).manifest
+        resume = BlackoutResumeFacts(RUN, _STATE, self.lab.sha256, HOST_BOOT, _START, _IDENTITY)
+        return resume, {"record": asdict(replace(record, evidence=manifest.evidence_status))}
+
+    def test_modern_cut_replays_the_original_terminal_lifecycle_with_optional_resources(self) -> None:
+        for resources in (True, False):
+            with self.subTest(resources=resources), TemporaryDirectory() as directory:
+                root = Path(directory)
+                resume, response = self.publish_modern(root, resources=resources)
+                result = qualification._verify_bundle(root, self.lab, self.spec, resume, response)
+                self.assertEqual((result["status"], result["event_count"]), ("partial", len(_PHASES) + int(resources)))
+                self.assertEqual(result["lifecycle"], {"status": "retained", "phases": list(_PHASES)})
+                artifacts = {item["id"] for item in result["retained_artifacts"]}
+                self.assertIn(CONTROLLER_LIFECYCLE_COLLECTOR.id, artifacts)
+                self.assertEqual(len(artifacts), 1 + int(resources))
+
+    def test_modern_cut_refuses_missing_or_different_lifecycle_and_guest_evidence(self) -> None:
+        for rows, guest_capture, message in (
+            (None, False, "original recovered cut"),
+            (tuple(row for row in _ROWS if row.phase is not Phase.RECOVER), False, "original recovered cut"),
+            (_ROWS, True, "unexpected raw evidence"),
+        ):
+            with self.subTest(rows=rows, guest_capture=guest_capture), TemporaryDirectory() as directory:
+                root = Path(directory)
+                resume, response = self.publish_modern(root, rows=rows, guest_capture=guest_capture)
+                with self.assertRaisesRegex(qualification.QualificationError, message):
+                    qualification._verify_bundle(root, self.lab, self.spec, resume, response)
+
+    def test_modern_cut_cannot_publish_with_a_conflicting_finish(self) -> None:
+        rows = (*_ROWS[:-1], replace(_ROWS[-1], timestamp_utc=_START))
+        with TemporaryDirectory() as directory, self.assertRaisesRegex(ControllerLifecycleEvidenceError, "cleanup boundary"):
+            self.publish_modern(Path(directory), rows=rows)

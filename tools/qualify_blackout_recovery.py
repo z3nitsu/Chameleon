@@ -19,16 +19,18 @@ import sqlite3
 import sys
 from time import monotonic
 
+from chameleon.blackout_observation_evidence import verify_blackout_observation_events
 from chameleon.config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RecoveryRequired, RunCancelled, RunSpec
-from chameleon.events import Event
-from chameleon.evidence import EvidenceBundle, EvidenceError, _checked_file, _raw_path
+from chameleon.controller_lifecycle_evidence import CONTROLLER_LIFECYCLE_COLLECTOR
+from chameleon.events import Event, Lifecycle
+from chameleon.evidence import EvidenceBundle, EvidenceError
 from chameleon.evidence_manifest import experiment_id
 from chameleon.host_link_identity import HostLinkIdentityError, read_host_boot_id
 from chameleon.libvirt_control import BoundLibvirtControl
 from chameleon.qemu_resource_capture import (
-    MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR, _decode_resource_records, normalize_qemu_resource_capture,
+    MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR, _decode_resource_records,
 )
 from chameleon.smoke_backend import smoke_run_spec
 from chameleon.smoke_cli import (
@@ -36,13 +38,14 @@ from chameleon.smoke_cli import (
     load_smoke_lab, run_blackout_command,
 )
 from chameleon.smoke_control import SmokeLab, SmokeLibvirtControl, _generation
-from chameleon.smoke_evidence import SMOKE_REQUIRED_COVERAGE, SMOKE_RESOURCE_COLLECTORS
+from chameleon.smoke_evidence import SMOKE_COLLECTOR_PROFILES, SMOKE_REQUIRED_COVERAGE
 from chameleon.smoke_journal import Mutation, ProcessGeneration, SmokeJournal
 from chameleon.storage import StorageReceipt
 from chameleon.virtualization import PreflightError
 from chameleon.worlds import validate_world
 from tools.blackout_recovery_journal import (
-    BlackoutJournalError, BlackoutResumeFacts, observe_acknowledged_resume, verify_idle_journals, verify_recovered_journals,
+    BlackoutJournalError, BlackoutResumeFacts, _EXECUTION_PHASES, _RECOVERY_PHASES,
+    observe_acknowledged_resume, verify_idle_journals, verify_recovered_journals,
 )
 
 
@@ -194,25 +197,31 @@ def _inspect_baseline(lab: SmokeLab, host_boot: str, run_id: str) -> StorageRece
     return receipt
 
 
-def _verify_resources(root: Path, bundle: EvidenceBundle, events: tuple[Event, ...], resume: BlackoutResumeFacts) -> None:
-    artifacts = bundle.manifest.artifacts
-    if not artifacts and not events:
+def _verify_resources(bundle: EvidenceBundle, resume: BlackoutResumeFacts) -> None:
+    resource_id = QEMU_RESOURCE_COLLECTOR.id
+    if not any(item.artifact_id == resource_id for item in bundle.manifest.artifacts):
         return
-    if len(artifacts) != 1 or resume.identity.process is None:
-        raise QualificationError("The interrupted run has unexpected raw evidence")
-    artifact, = artifacts
-    if (artifact.artifact_id, artifact.collector_id) != (QEMU_RESOURCE_COLLECTOR.id, QEMU_RESOURCE_COLLECTOR.id):
-        raise QualificationError("The interrupted run has unexpected raw evidence")
-    if artifact.size_bytes > MAX_QEMU_RESOURCE_CAPTURE_BYTES:
-        raise QualificationError("Retained QEMU resource evidence exceeds its capture limit")
-    with _checked_file(_raw_path(root / resume.run_id, artifact.artifact_id), artifact) as stream:
-        raw = stream.read(MAX_QEMU_RESOURCE_CAPTURE_BYTES + 1)
     process = resume.identity.process
+    if process is None:
+        raise QualificationError("Retained QEMU samples lack an admitted generation")
+    with bundle.open_artifact(resource_id) as stream:
+        raw = stream.read(MAX_QEMU_RESOURCE_CAPTURE_BYTES + 1)
     samples = _decode_resource_records(raw, bytes.fromhex(resume.run_id))
     if any((item.observation.pid, item.observation.start_ticks) != (process.pid, process.start_ticks) for item in samples):
         raise QualificationError("Retained QEMU samples do not belong to the admitted generation")
-    if normalize_qemu_resource_capture(raw, experiment_id=resume.run_id, artifact_id=artifact.artifact_id) != events:
-        raise QualificationError("Retained QEMU samples disagree with the normalized evidence")
+
+
+def _verify_lifecycle(bundle: EvidenceBundle, events: tuple[Event, ...], *, selected: bool) -> dict[str, object]:
+    if not selected:
+        return {"status": "not-selected", "phases": []}
+    lifecycle = tuple(event for event in events if event.collector == CONTROLLER_LIFECYCLE_COLLECTOR)
+    phases = (*_EXECUTION_PHASES, *_RECOVERY_PHASES[:-1])
+    if (
+        tuple(event.payload for event in lifecycle) != tuple(Lifecycle(phase.value, None) for phase in phases)
+        or lifecycle[-1].observed_at.timestamp != bundle.manifest.ended_at
+    ):
+        raise QualificationError("Retained lifecycle evidence does not match the original recovered cut")
+    return {"status": "retained", "phases": [phase.value for phase in phases]}
 
 
 def _verify_bundle(
@@ -222,6 +231,7 @@ def _verify_bundle(
     events = bundle.verify()
     manifest = bundle.manifest
     metadata = manifest.run.to_dict()
+    profile = SMOKE_COLLECTOR_PROFILES.get(manifest.run.collectors)
     record = response.get("record")
     if (
         type(record) is not dict or record.get("run_id") != resume.run_id
@@ -238,14 +248,23 @@ def _verify_bundle(
         or metadata["lab"] != {"binding_sha256": lab.sha256, "vm_uuid": lab.binding.domain_uuid,
                               "snapshot_name": lab.binding.snapshot_name, "baseline_sha256": lab.binding.snapshot_xml_sha256}
         or metadata["replay_of"] is not None
-        or manifest.run.collectors != tuple(sorted((item.id, item.version) for item in SMOKE_RESOURCE_COLLECTORS))
+        or profile is None or not profile[0]
         or manifest.run.required_coverage != tuple(sorted(SMOKE_REQUIRED_COVERAGE))
     ):
         raise QualificationError("Sealed evidence did not match the recovered, interrupted Blackout run")
-    _verify_resources(root, bundle, events, resume)
+    allowed = {QEMU_RESOURCE_COLLECTOR.id}
+    if profile[1]:
+        allowed.add(CONTROLLER_LIFECYCLE_COLLECTOR.id)
+    if any(artifact.artifact_id not in allowed or artifact.collector_id != artifact.artifact_id for artifact in manifest.artifacts):
+        raise QualificationError("The interrupted run has unexpected raw evidence")
+    if any(event.collector.id not in allowed for event in events):
+        raise QualificationError("The interrupted run has unexpected observations")
+    verify_blackout_observation_events(bundle, events)
+    _verify_resources(bundle, resume)
+    lifecycle = _verify_lifecycle(bundle, events, selected=profile[1])
     return {
         "status": manifest.evidence_status.value, "event_count": len(events),
-        "canonical_manifest_sha256": manifest.sha256,
+        "canonical_manifest_sha256": manifest.sha256, "lifecycle": lifecycle,
         "retained_artifacts": [{"id": item.artifact_id, "bytes": item.size_bytes, "sha256": item.sha256}
                                for item in manifest.artifacts],
     }

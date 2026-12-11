@@ -46,7 +46,7 @@ chameleon status STATE_DIRECTORY
 chameleon blackout recover --lab LAB.json --state STATE_DIRECTORY --world BLACKOUT.json
 ```
 
-Use the same enrollment, state directory, and Blackout world for recovery. It reconciles pending work and can retry publication after verified cleanup. [Controller lifecycle](ARCHITECTURE.md#lifecycle-and-recovery)
+Use the same enrollment, state directory, and Blackout world for recovery. It reconciles pending work and can retry publication after verified cleanup. New runs seal the controller lifecycle alongside the captured guest evidence. [Controller lifecycle](ARCHITECTURE.md#lifecycle-and-recovery) · [Retained lifecycle records](COLLECTION.md#controller-lifecycle-records)
 
 ### Zero-NIC network fixture
 

@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from . import boot_artifacts
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .console_capture import LogIdentity
-from .controller import STORAGE_CAPACITY_EXHAUSTED, LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec
+from .controller import STORAGE_CAPACITY_EXHAUSTED, LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec, TerminalLifecycleRow
 from .evidence_storage import EvidenceStorageBinding, EvidenceStoragePolicy
 from .qemu_runtime import QemuProcessPolicy
 from .storage import StoragePolicy
@@ -587,10 +587,11 @@ def run_blackout_command(
     try:
         lab = load_smoke_lab(lab_path)
         from .replay import prepare_replay
-        from .smoke_backend import SmokeBackend, smoke_replay_resources, smoke_replay_spec, smoke_run_spec
+        from .smoke_backend import SmokeBackend, smoke_replay_lifecycle, smoke_replay_resources, smoke_replay_spec, smoke_run_spec
 
         state = _private_path(state_path, "Blackout state")
         resource_capture = action == "run"
+        lifecycle_capture = action == "run"
         if replay_source is None:
             assert world_path is not None
             world = validate_world(decode_json_object(
@@ -619,6 +620,7 @@ def run_blackout_command(
                     storage.verify()
                 spec = smoke_replay_spec(plan, lab)
                 resource_capture = smoke_replay_resources(plan)
+                lifecycle_capture = smoke_replay_lifecycle(plan)
                 world = plan.world
             if state_identity is not None:
                 _register_state(lab, state, state_identity)
@@ -636,11 +638,18 @@ def run_blackout_command(
                 control = control_factory(lab, journal, spec)
                 if not isinstance(control, SmokeLibvirtControl) or control.lab is not lab or control._journal is not journal:
                     raise ConfigurationError("The Blackout qualification control must use the enrolled lab and mutation journal")
-            if storage is None:
-                evidence = SmokeEvidenceStore(evidence_root)
-            else:
-                evidence = SmokeEvidenceStore(evidence_root, verify_root=storage.verify)
-            backend = SmokeBackend(control, evidence, world, replay_of=replay_source, resource_capture=resource_capture)
+
+            def read_lifecycle(
+                record: RunRecord, check_budget: Callable[[], None],
+            ) -> tuple[TerminalLifecycleRow, ...] | None:
+                return controller.terminal_lifecycle(record, check_budget)
+
+            root_check = {} if storage is None else {"verify_root": storage.verify}
+            evidence = SmokeEvidenceStore(evidence_root, lifecycle_reader=read_lifecycle, **root_check)
+            backend = SmokeBackend(
+                control, evidence, world, replay_of=replay_source, resource_capture=resource_capture,
+                lifecycle_capture=lifecycle_capture,
+            )
             controller = Controller(
                 state / _CONTROLLER_DB, lab.lab_id, backend, lab_binding_sha256=lab.sha256, publisher=evidence,
             )

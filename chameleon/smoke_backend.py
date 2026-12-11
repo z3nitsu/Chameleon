@@ -13,7 +13,7 @@ from .replay import ReplayError, ReplayLab, ReplayPlan
 from .smoke_admission import PausedSmokeFacts
 from .smoke_control import SmokeLab, SmokeLibvirtControl
 from .smoke_evidence import (
-    FIXTURE_SHA256, SMOKE_COLLECTORS, SMOKE_REQUIRED_COVERAGE, SMOKE_RESOURCE_COLLECTORS,
+    FIXTURE_SHA256, SMOKE_COLLECTOR_PROFILES, SMOKE_REQUIRED_COVERAGE,
     SmokeEvidenceStore, SmokeResourceWriteError,
 )
 from .smoke_journal import ProcessGeneration
@@ -22,10 +22,6 @@ from .worlds import WorldPlan, validate_world
 
 _RESOURCE_SAMPLE_INTERVAL_NS = 1_000_000_000
 _REPLAY_COVERAGE = tuple(sorted(SMOKE_REQUIRED_COVERAGE))
-_REPLAY_COLLECTOR_PROFILES = {
-    tuple(sorted((collector.id, collector.version) for collector in collectors)): enabled
-    for collectors, enabled in ((SMOKE_COLLECTORS, False), (SMOKE_RESOURCE_COLLECTORS, True))
-}
 
 
 def smoke_run_spec(world: WorldPlan) -> RunSpec:
@@ -51,15 +47,24 @@ def smoke_replay_spec(plan: ReplayPlan, lab: SmokeLab) -> RunSpec:
         raise ReplayError("The source world is unavailable in the enrolled Blackout backend") from exc
     if plan.run_spec() != approved:
         raise ReplayError("The source fixture differs from the reviewed Blackout smoke fixture")
-    smoke_replay_resources(plan)
+    _replay_capture_policy(plan)
     return approved
 
 
-def smoke_replay_resources(plan: ReplayPlan) -> bool:
-    """Select the exact collector profile recorded by the source run."""
-    if plan.required_coverage != _REPLAY_COVERAGE or plan.collectors not in _REPLAY_COLLECTOR_PROFILES:
+def _replay_capture_policy(plan: ReplayPlan) -> tuple[bool, bool]:
+    if plan.required_coverage != _REPLAY_COVERAGE or plan.collectors not in SMOKE_COLLECTOR_PROFILES:
         raise ReplayError("The source collector versions or coverage policy differ from the current deployment")
-    return _REPLAY_COLLECTOR_PROFILES[plan.collectors]
+    return SMOKE_COLLECTOR_PROFILES[plan.collectors]
+
+
+def smoke_replay_resources(plan: ReplayPlan) -> bool:
+    """Preserve the source run's QEMU resource capture policy."""
+    return _replay_capture_policy(plan)[0]
+
+
+def smoke_replay_lifecycle(plan: ReplayPlan) -> bool:
+    """Preserve the source run's controller lifecycle capture policy."""
+    return _replay_capture_policy(plan)[1]
 
 
 class SmokeBackend:
@@ -67,16 +72,17 @@ class SmokeBackend:
 
     def __init__(
         self, control: SmokeLibvirtControl, evidence: SmokeEvidenceStore, world: WorldPlan, *,
-        replay_of: str | None = None, resource_capture: bool = False,
+        replay_of: str | None = None, resource_capture: bool = False, lifecycle_capture: bool = False,
     ) -> None:
-        if type(resource_capture) is not bool:
-            raise ValueError("Managed Blackout requires an explicit resource capture policy")
+        if type(resource_capture) is not bool or type(lifecycle_capture) is not bool:
+            raise ValueError("Managed Blackout capture policies must use explicit Boolean values")
         self._control = control
         self._evidence = evidence
         self._world = world
         self._spec = smoke_run_spec(world)
         self._replay_of = replay_of
         self._resource_capture = resource_capture
+        self._lifecycle_capture = lifecycle_capture
         self._paused: PausedSmokeFacts | None = None
 
     def validate(self, spec: RunSpec, budget: Budget) -> None:
@@ -103,7 +109,7 @@ class SmokeBackend:
             budget.run_id, spec=spec, world=self._world, lab_binding_sha256=lab.sha256,
             vm_uuid=lab.binding.domain_uuid, snapshot_name=lab.binding.snapshot_name,
             baseline_sha256=lab.binding.snapshot_xml_sha256, replay_of=self._replay_of,
-            resource_capture=self._resource_capture,
+            resource_capture=self._resource_capture, lifecycle_capture=self._lifecycle_capture,
         )
 
     def _receipt(self, spec: RunSpec, facts: PausedSmokeFacts) -> ContainmentReceipt:

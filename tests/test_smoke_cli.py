@@ -16,13 +16,14 @@ from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from chameleon import smoke_cli
 from chameleon.__main__ import main
 from chameleon.config import ConfigurationError
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome, RecoveryRequired, RunRecord
+from chameleon.controller_lifecycle_evidence import CONTROLLER_LIFECYCLE_COLLECTOR
 from chameleon.smoke_backend import smoke_run_spec
 from chameleon.smoke_control import SmokeLibvirtControl
 from chameleon.smoke_evidence import SMOKE_COLLECTORS, SMOKE_REQUIRED_COVERAGE, SMOKE_RESOURCE_COLLECTORS
@@ -262,7 +263,7 @@ class SmokeCommandTests(unittest.TestCase):
         bound.assert_called_once_with(deployment, self.state, allow_new=True)
         self.prepare.assert_not_called()
         self.register.assert_not_called()
-        self.evidence.assert_called_once_with(binding.root, verify_root=binding.verify)
+        self.evidence.assert_called_once_with(binding.root, verify_root=binding.verify, lifecycle_reader=ANY)
         self.journal.assert_called_once_with(self.state / "mutations.sqlite3", deployment_sha256=deployment.sha256)
 
     def test_external_evidence_replay_reads_only_from_the_verified_original_root(self) -> None:
@@ -275,6 +276,7 @@ class SmokeCommandTests(unittest.TestCase):
             patch("chameleon.replay.prepare_replay", return_value=SimpleNamespace(world=WORLD)) as prepare,
             patch("chameleon.smoke_backend.smoke_replay_spec", return_value=self.record.spec),
             patch("chameleon.smoke_backend.smoke_replay_resources", return_value=True),
+            patch("chameleon.smoke_backend.smoke_replay_lifecycle", return_value=False),
         ):
             code, result = smoke_cli.run_blackout_command(
                 "replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source,
@@ -283,7 +285,7 @@ class SmokeCommandTests(unittest.TestCase):
         bound.assert_called_once_with(deployment, self.state, allow_new=False)
         prepare.assert_called_once_with(binding.root, source)
         binding.verify.assert_called_once_with()
-        self.evidence.assert_called_once_with(binding.root, verify_root=binding.verify)
+        self.evidence.assert_called_once_with(binding.root, verify_root=binding.verify, lifecycle_reader=ANY)
         self.prepare.assert_not_called()
         self.register.assert_not_called()
 
@@ -295,9 +297,10 @@ class SmokeCommandTests(unittest.TestCase):
         self.register.assert_called_once_with(self.load_lab.return_value, self.state, self.state_identity)
         self.journal.assert_called_once_with(self.state / "mutations.sqlite3", deployment_sha256=self.record.lab_binding_sha256)
         self.control.assert_called_once_with(self.load_lab.return_value, self.journal.return_value)
-        self.evidence.assert_called_once_with(self.state / "evidence")
+        self.evidence.assert_called_once_with(self.state / "evidence", lifecycle_reader=ANY)
         self.backend.assert_called_once_with(
-            self.control.return_value, self.evidence.return_value, WORLD, replay_of=None, resource_capture=True,
+            self.control.return_value, self.evidence.return_value, WORLD,
+            replay_of=None, resource_capture=True, lifecycle_capture=True,
         )
         self.controller.assert_called_once_with(
             self.state / "controller.sqlite3",
@@ -306,6 +309,11 @@ class SmokeCommandTests(unittest.TestCase):
             lab_binding_sha256=self.record.lab_binding_sha256,
             publisher=self.evidence.return_value,
         )
+        callback = self.evidence.call_args.kwargs["lifecycle_reader"]
+        check_budget = Mock()
+        read = self.controller.return_value.terminal_lifecycle
+        self.assertIs(callback(self.record, check_budget), read.return_value)
+        read.assert_called_once_with(self.record, check_budget)
         self.assertEqual(self.controller.return_value.run.call_args.args, (smoke_run_spec(WORLD),))
         self.assertFalse(self.controller.return_value.run.call_args.kwargs["cancellation"].is_set())
         self.controller.return_value.recover.assert_not_called()
@@ -332,9 +340,9 @@ class SmokeCommandTests(unittest.TestCase):
             )
         self.assertEqual((code, result["status"]), (0, "completed"))
         factory.assert_called_once_with(self.load_lab.return_value, self.journal.return_value, self.record.spec)
-        self.evidence.assert_called_once_with(self.state / "evidence")
+        self.evidence.assert_called_once_with(self.state / "evidence", lifecycle_reader=ANY)
         self.backend.assert_called_once_with(
-            expected_control, self.evidence.return_value, WORLD, replay_of=None, resource_capture=True,
+            expected_control, self.evidence.return_value, WORLD, replay_of=None, resource_capture=True, lifecycle_capture=True,
         )
         self.controller.return_value.run.assert_called_once()
 
@@ -379,6 +387,7 @@ class SmokeCommandTests(unittest.TestCase):
         self.assertEqual((code, result["ok"], result["status"]), (0, True, "recovered"))
         self.assertEqual(result["record"]["outcome"], Outcome.FAILED)
         self.prepare.assert_called_once_with(self.state, recover=True)
+        self.assertIs(self.backend.call_args.kwargs["lifecycle_capture"], False)
         self.controller.return_value.recover.assert_called_once_with(expected_spec=self.record.spec)
         self.controller.return_value.run.assert_not_called()
 
@@ -430,14 +439,19 @@ class SmokeCommandTests(unittest.TestCase):
 
     def test_replay_passes_recorded_world_and_source_link_without_opening_a_world_file(self) -> None:
         source = "e" * 32
-        for collectors, enabled in ((SMOKE_COLLECTORS, False), (SMOKE_RESOURCE_COLLECTORS, True)):
+        for collectors, resources, lifecycle in (
+            (SMOKE_COLLECTORS, False, False),
+            (SMOKE_RESOURCE_COLLECTORS, True, False),
+            ((*SMOKE_COLLECTORS, CONTROLLER_LIFECYCLE_COLLECTOR), False, True),
+            ((*SMOKE_RESOURCE_COLLECTORS, CONTROLLER_LIFECYCLE_COLLECTOR), True, True),
+        ):
             self.backend.reset_mock()
             plan = SimpleNamespace(
                 world=WORLD, collectors=tuple(sorted((item.id, item.version) for item in collectors)),
                 required_coverage=tuple(sorted(SMOKE_REQUIRED_COVERAGE)),
             )
             with (
-                self.subTest(resource_capture=enabled),
+                self.subTest(resource_capture=resources, lifecycle_capture=lifecycle),
                 patch("chameleon.replay.prepare_replay", return_value=plan),
                 patch("chameleon.smoke_backend.smoke_replay_spec", return_value=self.record.spec) as validate,
             ):
@@ -448,7 +462,7 @@ class SmokeCommandTests(unittest.TestCase):
                 self.read.assert_not_called()
                 self.backend.assert_called_once_with(
                     self.control.return_value, self.evidence.return_value, WORLD,
-                    replay_of=source, resource_capture=enabled,
+                    replay_of=source, resource_capture=resources, lifecycle_capture=lifecycle,
                 )
                 self.assertEqual(self.controller.return_value.run.call_args.args, (self.record.spec,))
                 self.assertEqual((code, result["replay_of"]), (0, source))
@@ -487,6 +501,7 @@ class SmokeCommandTests(unittest.TestCase):
             patch("chameleon.replay.prepare_replay", return_value=SimpleNamespace(world=WORLD)),
             patch("chameleon.smoke_backend.smoke_replay_spec", return_value=self.record.spec),
             patch("chameleon.smoke_backend.smoke_replay_resources", return_value=False),
+            patch("chameleon.smoke_backend.smoke_replay_lifecycle", return_value=False),
         ):
             code, result = smoke_cli.run_blackout_command(
                 "replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source,

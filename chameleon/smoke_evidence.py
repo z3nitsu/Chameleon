@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
@@ -27,7 +28,11 @@ from .collection import (
 )
 from .config import decode_json_object
 from .console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
-from .controller import Budget, CleanupStatus, EvidenceStatus, RunRecord, RunSpec
+from .controller import Budget, CleanupStatus, EvidenceStatus, RunRecord, RunSpec, TerminalLifecycleRow
+from .controller_lifecycle_evidence import (
+    CONTROLLER_LIFECYCLE_COLLECTOR, check_controller_lifecycle_finish, encode_controller_lifecycle,
+    normalize_controller_lifecycle,
+)
 from .events import Event, EventType, ObservationTime
 from .evidence import EvidenceBundle, EvidenceWriter, _read_regular, _sync_directory
 from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceError, RunMetadata, canonical_json, experiment_id
@@ -50,12 +55,26 @@ _MAX_RESERVATION_BYTES = 8192
 _MAX_CAPTURE_HEADER = 1024
 _CONSOLE_ID = "smoke-console"
 _RESOURCE_ID = QEMU_RESOURCE_COLLECTOR.id
+_LIFECYCLE_ID = CONTROLLER_LIFECYCLE_COLLECTOR.id
 _CAPTURE_PREFIX_LIMITATION = "The retained console is a bounded prefix or has incomplete supervisor framing."
 _EXIT_UNVERIFIED_LIMITATION = "Trace, fixture stdout and supervisor wait did not establish an agreed fixture exit."
 _INTERRUPTED_LIMITATION = "Collection was interrupted or finalized during recovery."
+_LIFECYCLE_CAPTURE_LIMITATION = "Controller lifecycle rows describe recorded phase entries and controller errors."
+_LIFECYCLE_UNAVAILABLE_LIMITATION = "The controller lifecycle export exceeded its capture bounds."
 _STREAM_IDS = {Stream.STDOUT: "fixture-stdout", Stream.TRACE: "smoke-trace", Stream.WAIT: "smoke-wait"}
 SMOKE_COLLECTORS = (SMOKE_CONSOLE_COLLECTOR, FIXTURE_STDOUT_COLLECTOR, SMOKE_TRACE_COLLECTOR, SMOKE_WAIT_COLLECTOR)
 SMOKE_RESOURCE_COLLECTORS = (*SMOKE_COLLECTORS, QEMU_RESOURCE_COLLECTOR)
+# Keys select resource capture and controller lifecycle capture, respectively.
+_COLLECTOR_ROSTERS = {
+    (False, False): SMOKE_COLLECTORS,
+    (True, False): SMOKE_RESOURCE_COLLECTORS,
+    (False, True): (*SMOKE_COLLECTORS, CONTROLLER_LIFECYCLE_COLLECTOR),
+    (True, True): (*SMOKE_RESOURCE_COLLECTORS, CONTROLLER_LIFECYCLE_COLLECTOR),
+}
+SMOKE_COLLECTOR_PROFILES = {
+    tuple(sorted((collector.id, collector.version) for collector in roster)): policy
+    for policy, roster in _COLLECTOR_ROSTERS.items()
+}
 SMOKE_REQUIRED_COVERAGE = tuple((SMOKE_TRACE_COLLECTOR.id, kind) for kind in (
     EventType.PROCESS_START, EventType.PROCESS_EXIT,
     EventType.FILE_CREATE, EventType.FILE_MODIFY, EventType.FILE_DELETE,
@@ -89,9 +108,10 @@ class _Reservation:
     baseline_sha256: str
     replay_of: str | None
     resource_capture: bool
+    lifecycle_capture: bool
 
     def initial(self) -> dict[str, object]:
-        collectors = SMOKE_RESOURCE_COLLECTORS if self.resource_capture else SMOKE_COLLECTORS
+        collectors = _COLLECTOR_ROSTERS[self.resource_capture, self.lifecycle_capture]
         return {
             "experiment_id": self.run_id,
             "fixture": {"id": self.spec.fixture_id, "sha256": self.spec.fixture_sha256},
@@ -115,6 +135,7 @@ class _Reservation:
 def _make_reservation(
     run_id: str, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str,
     vm_uuid: str, snapshot_name: str, baseline_sha256: str, replay_of: str | None, *, resource_capture: bool,
+    lifecycle_capture: bool,
 ) -> _Reservation:
     run_id = experiment_id(run_id)
     if not isinstance(spec, RunSpec) or not isinstance(world, WorldPlan):
@@ -142,10 +163,11 @@ def _make_reservation(
         raise SmokeEvidenceError("Smoke evidence requires a canonical lab VM UUID") from exc
     if replay_of is not None and experiment_id(replay_of) == run_id:
         raise SmokeEvidenceError("A smoke run cannot replay itself")
-    if type(resource_capture) is not bool:
-        raise SmokeEvidenceError("Smoke resource capture enrollment must be an explicit Boolean")
+    if type(resource_capture) is not bool or type(lifecycle_capture) is not bool:
+        raise SmokeEvidenceError("Smoke capture policies must use explicit Boolean values")
     return _Reservation(
-        run_id, spec, resolved, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of, resource_capture,
+        run_id, spec, resolved, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of,
+        resource_capture, lifecycle_capture,
     )
 
 
@@ -156,15 +178,15 @@ def _decode_reservation(payload: bytes) -> _Reservation:
         fixture, lab = saved["fixture"], saved["lab"]
         spec = RunSpec(fixture["id"], fixture["sha256"], saved["world_sha256"], world.timeout_seconds)
         collectors = saved["collectors"]
-        if collectors == [collector.to_dict() for collector in SMOKE_COLLECTORS]:
-            resource_capture = False
-        elif collectors == [collector.to_dict() for collector in SMOKE_RESOURCE_COLLECTORS]:
-            resource_capture = True
-        else:
+        profile = next((flags for flags, roster in _COLLECTOR_ROSTERS.items()
+                        if collectors == [collector.to_dict() for collector in roster]), None)
+        if profile is None:
             raise SmokeEvidenceError("Smoke reservation has an unsupported collector list")
+        resource_capture, lifecycle_capture = profile
         reservation = _make_reservation(
             saved["experiment_id"], spec, world, lab["binding_sha256"], lab["vm_uuid"],
             lab["snapshot_name"], lab["baseline_sha256"], saved["replay_of"], resource_capture=resource_capture,
+            lifecycle_capture=lifecycle_capture,
         )
         if payload != reservation.encoded():
             raise SmokeEvidenceError("Smoke reservation differs from its canonical enrollment")
@@ -415,11 +437,18 @@ class _StagedResources:
 
 
 @dataclass(frozen=True, slots=True)
+class _LifecycleCapture:
+    raw: bytes = field(repr=False)
+    events: tuple[Event, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _Assessment:
     observation: SmokeEvidenceObservation
     trace: SmokeTraceReport | None
     streams: dict[Stream, bytes]
     resources: _StagedResources | None
+    lifecycle: _LifecycleCapture | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -540,7 +569,13 @@ def _assess(
 class SmokeEvidenceStore:
     """Keep durable source bytes under the caller's exclusive controller lease."""
 
-    def __init__(self, root: Path, *, verify_root: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self, root: Path, *, verify_root: Callable[[], None] | None = None,
+        lifecycle_reader: Callable[[RunRecord, Callable[[], None]], tuple[TerminalLifecycleRow, ...] | None] | None = None,
+    ) -> None:
+        if lifecycle_reader is not None and not callable(lifecycle_reader):
+            raise SmokeEvidenceError("Smoke lifecycle capture requires a controller journal reader")
+        self._lifecycle_reader = lifecycle_reader
         self._verify_root = verify_root
         self._check_root()
         try:
@@ -578,12 +613,14 @@ class SmokeEvidenceStore:
     def reserve(
         self, run_id: str, *, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str,
         vm_uuid: str, snapshot_name: str, baseline_sha256: str, replay_of: str | None = None,
-        resource_capture: bool = False,
+        resource_capture: bool = False, lifecycle_capture: bool = False,
     ) -> None:
         reservation = _make_reservation(
             run_id, spec, world, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of,
-            resource_capture=resource_capture,
+            resource_capture=resource_capture, lifecycle_capture=lifecycle_capture,
         )
+        if reservation.lifecycle_capture and self._lifecycle_reader is None:
+            raise SmokeEvidenceError("Smoke lifecycle capture requires a controller journal reader")
         directory = self._run_directory(run_id, create=True)
         _commit_once(directory / "reservation.json", reservation.encoded(), _MAX_RESERVATION_BYTES)
 
@@ -710,10 +747,12 @@ class SmokeEvidenceStore:
         assessment = _assess(
             reservation, staged, resources, interrupted=record.evidence is not EvidenceStatus.COMPLETE,
         )
+        if reservation.lifecycle_capture:
+            assessment = self._with_lifecycle(assessment, record, check_budget)
         observed = assessment.observation
         if (
             record.evidence is EvidenceStatus.UNAVAILABLE and observed.evidence_status is EvidenceStatus.PARTIAL
-            and resources is not None
+            and (resources is not None or assessment.lifecycle is not None)
         ):
             record = replace(record, evidence=EvidenceStatus.PARTIAL)
         if observed.evidence_status is not record.evidence or (
@@ -737,6 +776,28 @@ class SmokeEvidenceStore:
             raise SmokeEvidenceError("Could not confirm durable terminal smoke publication") from exc
         check()
         return bundle
+
+    def _with_lifecycle(
+        self, assessment: _Assessment, record: RunRecord, check_budget: Callable[[], None],
+    ) -> _Assessment:
+        if self._lifecycle_reader is None or record.cleanup is not CleanupStatus.VERIFIED:
+            raise SmokeEvidenceError("Smoke lifecycle publication requires its enrolled journal and verified cleanup")
+        rows = self._lifecycle_reader(record, check_budget)
+        observation = assessment.observation
+        if rows is None:
+            return replace(assessment, observation=replace(
+                observation, limitations=(*observation.limitations, _LIFECYCLE_UNAVAILABLE_LIMITATION),
+            ))
+        raw = encode_controller_lifecycle(rows, run_id=record.run_id)
+        capture = _LifecycleCapture(raw, normalize_controller_lifecycle(raw, run_id=record.run_id))
+        check_controller_lifecycle_finish(capture.events, ended_at=record.end_utc)
+        status = observation.evidence_status
+        if status is EvidenceStatus.UNAVAILABLE:
+            status = EvidenceStatus.PARTIAL
+        return replace(assessment, lifecycle=capture, observation=replace(
+            observation, evidence_status=status,
+            limitations=(*observation.limitations, _LIFECYCLE_CAPTURE_LIMITATION),
+        ))
 
     def _publish_bundle(
         self, directory: Path, metadata: RunMetadata, assessment: _Assessment,
@@ -762,6 +823,11 @@ class SmokeEvidenceStore:
                 check()
             if assessment.resources is not None:
                 ingest_qemu_resource_capture(writer, assessment.resources.capture, artifact_id=_RESOURCE_ID)
+                check()
+            if assessment.lifecycle is not None:
+                writer.add_artifact(_LIFECYCLE_ID, _LIFECYCLE_ID, BytesIO(assessment.lifecycle.raw))
+                for event in assessment.lifecycle.events:
+                    writer.add_event(event.to_dict())
                 check()
             writer.seal(
                 ended_at=record.end_utc,
@@ -799,6 +865,9 @@ class SmokeEvidenceStore:
         if assessment.resources is not None:
             artifacts[_RESOURCE_ID] = (QEMU_RESOURCE_COLLECTOR.id, assessment.resources.capture)
             events += assessment.resources.events
+        if assessment.lifecycle is not None:
+            artifacts[_LIFECYCLE_ID] = (_LIFECYCLE_ID, assessment.lifecycle.raw)
+            events += assessment.lifecycle.events
         expected_artifacts = {
             name: (owner, len(data), sha256(data).hexdigest()) for name, (owner, data) in artifacts.items()
         }

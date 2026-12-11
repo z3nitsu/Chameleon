@@ -4,8 +4,12 @@
 from collections import Counter
 import re
 
-from .blackout_resource_evidence import BlackoutResourceEvidenceError, _PROFILES, _REQUIRED, read_blackout_resource_events
-from .controller import EvidenceStatus, Outcome
+from .blackout_resource_evidence import BlackoutResourceEvidenceError, _REQUIRED, read_blackout_resource_events
+from .controller import CleanupStatus, EvidenceStatus, Outcome
+from .controller_lifecycle_evidence import (
+    CONTROLLER_LIFECYCLE_COLLECTOR, MAX_CONTROLLER_LIFECYCLE_BYTES, check_controller_lifecycle_finish,
+    normalize_controller_lifecycle,
+)
 from .evidence import EvidenceBundle
 from .evidence_manifest import ArtifactRecord, EvidenceError, RunMetadata
 from .events import Event
@@ -13,8 +17,9 @@ from .fixture_receipts import FixtureId, MAX_FIXTURE_STDOUT_BYTES
 from .qemu_resource_capture import MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BYTES, Stream
 from .smoke_evidence import (
-    FIXTURE_SHA256, _CAPTURE_PREFIX_LIMITATION, _CONSOLE_ID, _EXIT_UNVERIFIED_LIMITATION, _INTERRUPTED_LIMITATION,
-    _STREAM_IDS, _coverage, _read_smoke_console,
+    FIXTURE_SHA256, SMOKE_COLLECTOR_PROFILES, _CAPTURE_PREFIX_LIMITATION, _CONSOLE_ID, _EXIT_UNVERIFIED_LIMITATION,
+    _INTERRUPTED_LIMITATION, _LIFECYCLE_CAPTURE_LIMITATION, _LIFECYCLE_UNAVAILABLE_LIMITATION, _STREAM_IDS,
+    _coverage, _read_smoke_console,
 )
 from .smoke_trace import TraceStatus
 
@@ -26,6 +31,7 @@ _SOURCE_LIMITS = {
     _STREAM_IDS[Stream.TRACE]: MAX_TRACE_BYTES,
     _STREAM_IDS[Stream.WAIT]: MAX_WAIT_BYTES,
     QEMU_RESOURCE_COLLECTOR.id: MAX_QEMU_RESOURCE_CAPTURE_BYTES,
+    CONTROLLER_LIFECYCLE_COLLECTOR.id: MAX_CONTROLLER_LIFECYCLE_BYTES,
 }
 
 
@@ -37,7 +43,7 @@ def claims_managed_blackout_observations(run: RunMetadata) -> bool:
     """Select bundles that claim the reviewed fixture and managed collector roster."""
     return (
         run.to_dict()["fixture"] == {"id": FixtureId.BLACKOUT.value, "sha256": FIXTURE_SHA256}
-        and run.collectors in _PROFILES
+        and run.collectors in SMOKE_COLLECTOR_PROFILES
     )
 
 
@@ -62,6 +68,20 @@ def verify_blackout_observation_events(bundle: EvidenceBundle, events: tuple[Eve
     manifest = bundle.manifest
     try:
         resources = read_blackout_resource_events(bundle, verified_events=events)
+        lifecycle = artifacts.get(CONTROLLER_LIFECYCLE_COLLECTOR.id)
+        lifecycle_events: tuple[Event, ...] = ()
+        if SMOKE_COLLECTOR_PROFILES[manifest.run.collectors][1]:
+            if manifest.cleanup is not CleanupStatus.VERIFIED:
+                raise BlackoutObservationEvidenceError("Controller lifecycle publication requires recorded verified cleanup")
+            limitation = _LIFECYCLE_CAPTURE_LIMITATION if lifecycle is not None else _LIFECYCLE_UNAVAILABLE_LIMITATION
+            opposite = _LIFECYCLE_UNAVAILABLE_LIMITATION if lifecycle is not None else _LIFECYCLE_CAPTURE_LIMITATION
+            if limitation not in manifest.limitations or opposite in manifest.limitations:
+                raise BlackoutObservationEvidenceError("The controller lifecycle artifact differs from its recorded availability")
+            if lifecycle is not None:
+                lifecycle_events = normalize_controller_lifecycle(
+                    _read_source(bundle, lifecycle), run_id=manifest.run.experiment_id,
+                )
+                check_controller_lifecycle_finish(lifecycle_events, ended_at=manifest.ended_at)
         console = artifacts.get(_CONSOLE_ID)
         observed = _read_smoke_console(
             b"" if console is None else _read_source(bundle, console), manifest.run.experiment_id,
@@ -78,8 +98,8 @@ def verify_blackout_observation_events(bundle: EvidenceBundle, events: tuple[Eve
 
     trace = observed.trace
     expected_events = trace.events if trace is not None else ()
-    if events != (*expected_events, *(resources or ())):
-        raise BlackoutObservationEvidenceError("Blackout events or raw locators differ from the original trace and samples")
+    if events != (*expected_events, *(resources or ()), *lifecycle_events):
+        raise BlackoutObservationEvidenceError("Blackout events or raw locators differ from the retained original sources")
     complete = manifest.evidence_status is EvidenceStatus.COMPLETE
     # The sealed v1 manifest retains capture-end and interruption facts as limitations.
     exit_limited = any(limit in manifest.limitations for limit in (_CAPTURE_PREFIX_LIMITATION, _EXIT_UNVERIFIED_LIMITATION))

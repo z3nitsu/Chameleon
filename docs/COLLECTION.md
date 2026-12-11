@@ -39,6 +39,12 @@ chameleon evidence verify-blackout-observations "$EVIDENCE_ROOT" "$RUN_ID" \
 
 The `retained-blackout-observations` report gives the recorded evidence status and exit code, counts for observed event types, coverage records, and each retained source's byte length and SHA-256. A verified report can contain partial or unavailable coverage and a `null` exit code. Retained positive observations stay visible in partial evidence. Missing event types or unavailable scopes leave absence indeterminate. The command checks recorded observations and leaves current deployment containment and live execution to separate qualification. [Blackout operations](INSTALL.md#blackout)
 
+### Controller lifecycle records
+
+New managed Blackout runs enroll `controller-lifecycle` version 1. After verified cleanup, the controller exports up to 256 records from SQLite through the finish that opened publication. Each retained JSON line records the original run ID, journal sequence, UTC timestamp, phase, and error identifier. A normalized `lifecycle` event links to that exact line. Journal sequence preserves record order through wall-clock adjustments.
+
+The export describes discrete phase entries and recorded controller errors. Use the separate mutation journal and provider observations to establish when libvirt operations took effect. An export that exceeds its bounds is unavailable in full. Publication and acknowledgement retries reuse the same finish boundary. The pinned Blackout verifier replays the lifecycle events alongside the guest observations and any QEMU samples. Replays keep the collector roster from their original experiment. [Evidence bundles](EVIDENCE.md) · [Lifecycle codec](../chameleon/controller_lifecycle_evidence.py)
+
 ## Private Ethernet broker
 
 The host-side Ethernet supervisor returns a capture for each enrolled port in one admitted batch. Pass the original bindings and results to `chameleon.ethernet_broker_evidence.ingest_ethernet_broker_capture` with a pending writer that declares collector `ethernet-broker` version `1.0.0`. Include the returned coverage record when sealing the run. The caller owns workload lifecycle, VM shutdown verification, and the run outcome. [Broker evidence ingestion](../chameleon/ethernet_broker_evidence.py)
