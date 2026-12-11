@@ -61,6 +61,16 @@ def experiment_id(value: object) -> str:
     return _matching(value, "experiment ID", _RUN_ID)
 
 
+def validate_replay_source_manifest(replay_of: str | None, digest: str | None) -> None:
+    """Validate a recorded replay source digest when one was supplied."""
+    if digest is None:
+        return
+    if replay_of is None:
+        raise EvidenceError("A replay source manifest requires a replay source experiment")
+    experiment_id(replay_of)
+    _matching(digest, "replay source manifest digest", _SHA256)
+
+
 def artifact_id(value: object) -> str:
     return _matching(value, "artifact ID", _ID)
 
@@ -169,15 +179,15 @@ class RunMetadata:
     collectors: tuple[tuple[str, str], ...]
     required_coverage: tuple[tuple[str, EventType], ...]
     _canonical: bytes
+    replay_source_manifest_sha256: str | None = None
 
     @classmethod
     def from_mapping(cls, value: object) -> RunMetadata:
-        data = _fields(
-            value, "run metadata", {
-                "experiment_id", "fixture", "world", "world_sha256", "lab", "started_at",
-                "collectors", "required_coverage", "replay_of"
-            }
-        )
+        fields = {"experiment_id", "fixture", "world", "world_sha256", "lab", "started_at",
+                  "collectors", "required_coverage", "replay_of"}
+        if isinstance(value, dict) and "replay_source_manifest_sha256" in value:
+            fields.add("replay_source_manifest_sha256")
+        data = _fields(value, "run metadata", fields)
         run_id = experiment_id(data["experiment_id"])
         fixture = _fields(data["fixture"], "fixture", {"id", "sha256"})
         fixture_id = _matching(fixture["id"], "fixture ID", _ID)
@@ -198,9 +208,13 @@ class RunMetadata:
             raise EvidenceError("Invalid recorded world") from exc
         if world.sha256 != data["world_sha256"]:
             raise EvidenceError("World digest does not match the effective configuration")
-        replay_of = data["replay_of"]
-        if replay_of is not None and experiment_id(replay_of) == run_id:
+        replay_of = None if data["replay_of"] is None else experiment_id(data["replay_of"])
+        if replay_of == run_id:
             raise EvidenceError("An experiment cannot replay itself")
+        source_manifest = data.get("replay_source_manifest_sha256")
+        if "replay_source_manifest_sha256" in data and not isinstance(source_manifest, str):
+            raise EvidenceError("Invalid replay source manifest digest")
+        validate_replay_source_manifest(replay_of, source_manifest)
         sources: dict[str, str] = {}
         for entry in _items(data["collectors"], "collector", MAX_ARTIFACTS):
             try:
@@ -230,7 +244,7 @@ class RunMetadata:
             "collectors": [{"id": key, "version": version} for key, version in ordered],
             "required_coverage": [{"collector_id": source, "event_type": kind.value} for source, kind in scopes],
         })
-        return cls(run_id, fixture_id, start, ordered, scopes, canonical)
+        return cls(run_id, fixture_id, start, ordered, scopes, canonical, source_manifest)
 
     def to_dict(self) -> dict[str, object]:
         return json.loads(self._canonical)

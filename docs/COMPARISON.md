@@ -120,24 +120,28 @@ The workspace's **Open saved report** action performs the same verification with
 python -m chameleon replay prepare runs SOURCE_ID
 ```
 
-Replay preparation verifies a completed, fully observed, cleaned-up source experiment. The plan preserves its fixture digest, effective world and timeout, baseline identity, required coverage, and collector versions. It links to the source experiment and describes the immutable inputs needed by the scheduler. Preparation reads the sealed source and exports the plan.
+Replay preparation verifies a completed source with complete observations and verified cleanup. The plan preserves its fixture digest, effective world and timeout, baseline identity, required coverage, and collector versions. It identifies the source with `source_experiment_id` and `source_manifest_sha256`. To prepare from an independently recorded revision, pass its digest as `--manifest-sha256`.
 
 ## Executing a Blackout replay
 
 ```sh
-python -m chameleon replay execute SOURCE_ID --lab /path/to/lab.json --state /path/to/private-state
+python -m chameleon replay execute "$SOURCE_ID" --lab "$LAB" --state "$STATE" \
+  --manifest-sha256 "$SOURCE_MANIFEST_SHA256"
 ```
 
-The command reads the source from the enrolled state's evidence directory and verifies the original manifest, event log, and raw artifacts. It reconstructs managed Blackout observations from those artifacts before preparing the replay. It checks the recorded fixture, VM, snapshot, baseline digest, collector versions, and required coverage against the available Blackout backend. Execution uses the recorded effective world and timeout. The controller allocates a fresh run ID, verifies paused admission, and records `replay_of` in the new evidence bundle. Keep the deployment and private state root enrolled for the whole replay, including cleanup. [Blackout operations](INSTALL.md#blackout)
+Set `SOURCE_MANIFEST_SHA256` to the plan's `source_manifest_sha256`. A supplied pin must match the opened source before artifact verification and provider admission. The command reconstructs managed Blackout observations and checks the recorded fixture, VM, snapshot, baseline digest, collector versions, and required coverage. Execution uses the recorded effective world and timeout. The controller allocates a fresh run ID and verifies paused admission. New evidence records both `replay_of` and `replay_source_manifest_sha256`. Run-ID-only replay remains available and records the digest of the source it verifies. Keep the deployment and private state root enrolled through cleanup. [Blackout operations](INSTALL.md#blackout)
+
+For an enrolled zero-NIC network smoke source, use the same ID and manifest digest with `chameleon network-smoke replay`, its original `--lab` and `--state`, and `--operator-authorized`. [Zero-NIC operations](INSTALL.md#zero-nic-network-fixture)
 
 ### Execute a paired replay
 
 Use the original paired enrollment and state directory on the authorized lab. Pass the same optional collector flags used for the source run.
 
 ```sh
-python3 -m chameleon paired replay "$source_id" --lab "$lab" --state "$state"
+python3 -m chameleon paired replay "$SOURCE_ID" --lab "$LAB" --state "$STATE" \
+  --manifest-sha256 "$SOURCE_MANIFEST_SHA256"
 ```
 
-Replay checks the source manifest, paired deployment, world digest, timeout, and collector policy before executing. It also reparses the sealed simulator readiness and any selected packet, HTTP, and QEMU resource artifacts. Paired resource observations retain separate analysis and simulator series. A successful replay seals a new bundle linked to the source. [Paired operations](INSTALL.md#paired-connected-worlds) · [Host resource observations](COLLECTION.md#host-qemu-resource-observations)
+Replay checks the source manifest, paired deployment, world digest, timeout, and collector policy before executing. It also reparses the sealed simulator readiness and any selected packet, HTTP, and QEMU resource artifacts. Paired resource observations retain separate analysis and simulator series. A successful replay seals a new bundle linked to the source ID and manifest digest. [Paired operations](INSTALL.md#paired-connected-worlds) · [Host resource observations](COLLECTION.md#host-qemu-resource-observations)
 
 To share just the world, run `python -m chameleon world export examples/ghost-internet.v1.json`. Its output is a standalone effective world document and can be loaded by `world validate` or `world compile`.

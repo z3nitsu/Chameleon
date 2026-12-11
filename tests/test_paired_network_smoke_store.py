@@ -125,6 +125,27 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         bundle.verify()
         return bundle
 
+    def test_replay_source_pin_survives_paired_spool_reopen_and_publication(self):
+        source_id = "1" * 32
+        source_digest = "2" * 64
+        with self.assertRaises(EvidenceError):
+            self.store.reserve(RUN, **self.reservation, replay_source_manifest_sha256=source_digest)
+        self.assertFalse(self.stage.exists())
+
+        self.store.reserve(RUN, **self.reservation, replay_of=source_id, replay_source_manifest_sha256=source_digest)
+        self.store.stage_simulator_readiness(RUN, self.prefix)
+        self.store.stage_capture(RUN, result(transcript(0)[0]))
+        staged = decode_json_object((self.stage / "reservation.json").read_bytes())
+        self.assertEqual((staged["schema_version"], staged["replay_of"], staged["replay_source_manifest_sha256"]),
+                         (2, source_id, source_digest))
+        reopened = storage.NetworkSmokeEvidenceStore(self.root)
+        with self.assertRaisesRegex(EvidenceError, "differs"):
+            reopened.reserve(RUN, **self.reservation, replay_of=source_id, replay_source_manifest_sha256="3" * 64)
+        bundle = reopened.publish(self.terminal())
+        self.assertTrue(bundle.verify())
+        metadata = bundle.manifest.run.to_dict()
+        self.assertEqual((metadata["replay_of"], metadata["replay_source_manifest_sha256"]), (source_id, source_digest))
+
     def test_seals_exact_roles_prefix_locators_and_reported_replies_without_network_events(self):
         self.store.reserve(RUN, **self.reservation)
         ready = self.store.stage_simulator_readiness(RUN, self.prefix)

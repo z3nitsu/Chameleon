@@ -406,9 +406,12 @@ class _ResearchHandler(BaseRequestHandler):
                 if path == b"/api/v1/fixture-profiles":
                     return api.fixture_profiles(baseline, candidate)
                 return api.compare(baseline, candidate).to_dict()
-            if body.keys() != {"run_id"} or type(body["run_id"]) is not str:
-                raise _invalid("Replay preparation requires one experiment ID.")
-            return api.prepare_replay(body["run_id"]).to_dict()
+            if (
+                body.keys() not in ({"run_id"}, {"run_id", "manifest_sha256"}) or type(body["run_id"]) is not str
+                or ("manifest_sha256" in body and type(body["manifest_sha256"]) is not str)
+            ):
+                raise _invalid("Replay preparation requires an experiment ID and accepts an optional manifest digest.")
+            return api.prepare_replay(body["run_id"], manifest_sha256=body.get("manifest_sha256")).to_dict()
 
         if path == b"/api/v1/controller/status":
             _method(method, b"GET")

@@ -15,6 +15,8 @@ export interface RunSummary {
   artifact_count: number | null;
   exit_code: number | null;
   replay_of: string | null;
+  manifest_sha256: string | null;
+  replay_source_manifest_sha256: string | null;
 }
 
 export interface RunPage {
@@ -332,6 +334,7 @@ export interface ReplayPlan extends WorldValidation {
   schema_version: number;
   scope: 'preparation-only';
   source_experiment_id: string;
+  source_manifest_sha256: string;
   fixture: { id: string; sha256: string };
   lab: { binding_sha256: string; vm_uuid: string; snapshot_name: string; baseline_sha256: string };
   collectors: { id: string; version: string }[];
@@ -1046,8 +1049,13 @@ export class ResearchClient {
     throw new ResearchError('response', 'The verification response does not match the selected isolation packet.');
   }
 
-  prepareReplay(runId: string, signal?: AbortSignal): Promise<ReplayPlan> {
-    return this.request('/replay/prepare', signal, JSON.stringify({ run_id: runId }));
+  async prepareReplay(runId: string, signal?: AbortSignal, manifestSha256?: string): Promise<ReplayPlan> {
+    const plan = await this.request<ReplayPlan>('/replay/prepare', signal, JSON.stringify({ run_id: runId, manifest_sha256: manifestSha256 }));
+    if (plan?.source_experiment_id !== runId || !isDigest(plan.source_manifest_sha256)
+        || (manifestSha256 !== undefined && plan.source_manifest_sha256 !== manifestSha256)) {
+      throw new ResearchError('response', 'The replay plan does not match the selected source evidence.');
+    }
+    return plan;
   }
 
   validateWorld(world: unknown, signal?: AbortSignal): Promise<WorldValidation> {

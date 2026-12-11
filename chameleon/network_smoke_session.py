@@ -68,13 +68,17 @@ class NetworkSmokeSession:
         self._check_state_device(identity.device)
         _register_domain_state(self._lab.binding, self._lab.sha256, self._state, identity, registration="new")
 
-    def _controller(self, world: WorldPlan, *, replay_of: str | None = None) -> Controller:
+    def _controller(
+        self, world: WorldPlan, *, replay_of: str | None = None, replay_source_manifest_sha256: str | None = None,
+    ) -> Controller:
         lab = self._lab
         journal = SmokeJournal(self._state / _MUTATION_DB, deployment_sha256=lab.sha256)
         journal.require_settled()
         control = NetworkSmokeLibvirtControl(lab, journal, operator_authorized=True, observe_console=self._observe_console)
         evidence = NetworkSmokeEvidenceStore(self._state / "evidence")
-        backend = NetworkSmokeBackend(control, evidence, world, replay_of=replay_of)
+        backend = NetworkSmokeBackend(
+            control, evidence, world, replay_of=replay_of, replay_source_manifest_sha256=replay_source_manifest_sha256,
+        )
         return Controller(self._state / _CONTROLLER_DB, lab.lab_id, backend, lab_binding_sha256=lab.sha256, publisher=evidence)
 
     def run(self, world: WorldPlan, *, cancellation: Event | None = None) -> RunRecord:
@@ -89,11 +93,19 @@ class NetworkSmokeSession:
         self._register(allow_new=False)
         return self._controller(world).recover(expected_spec=spec)
 
-    def replay(self, source_experiment_id: str, *, cancellation: Event | None = None) -> RunRecord:
+    def replay(
+        self, source_experiment_id: str, *, cancellation: Event | None = None, manifest_sha256: str | None = None,
+    ) -> RunRecord:
         """Verify a sealed source from this exact deployment before allocating a new run."""
-        self._register(allow_new=False)
-        plan = prepare_replay(self._state / "evidence", source_experiment_id)
+        evidence_root = self._state / "evidence"
+        if evidence_root.resolve() != evidence_root:
+            raise ConfigurationError("Zero-NIC replay requires the original unlinked evidence directory")
+        plan = prepare_replay(evidence_root, source_experiment_id, manifest_sha256=manifest_sha256)
         binding = self._lab.binding
         lab = ReplayLab(self._lab.sha256, binding.domain_uuid, binding.snapshot_name, binding.snapshot_xml_sha256)
         spec = network_smoke_replay_spec(plan, lab, fixture_sha256=self._lab.image.fixture_sha256)
-        return self._controller(plan.world, replay_of=plan.source_experiment_id).run(spec, cancellation=cancellation)
+        self._register(allow_new=False)
+        controller = self._controller(
+            plan.world, replay_of=plan.source_experiment_id, replay_source_manifest_sha256=plan.source_manifest_sha256,
+        )
+        return controller.run(spec, cancellation=cancellation)

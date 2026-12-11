@@ -64,10 +64,11 @@ class PairedControllerCliTests(unittest.TestCase):
             capture_resources=resources,
         )
 
-    def assert_cancellable(self, operation, *args):
+    def assert_cancellable(self, operation, *args, **options):
         operation.assert_called_once()
         self.assertEqual(operation.call_args.args, args)
-        self.assertEqual(set(operation.call_args.kwargs), {"cancellation"})
+        self.assertEqual(set(operation.call_args.kwargs), {"cancellation", *options})
+        self.assertEqual({key: operation.call_args.kwargs[key] for key in options}, options)
         event = operation.call_args.kwargs["cancellation"]
         self.assertIsInstance(event, Event)
         self.assertFalse(event.is_set())
@@ -86,11 +87,14 @@ class PairedControllerCliTests(unittest.TestCase):
         self.session.replay.assert_not_called()
 
     def test_replay_forwards_exact_source_and_independent_capture_flags(self):
-        code, output, errors = self.invoke("replay", "--capture-http", "--capture-resources", source=SOURCE_ID)
+        digest = "3" * 64
+        code, output, errors = self.invoke(
+            "replay", "--capture-http", "--capture-resources", "--manifest-sha256", digest, source=SOURCE_ID,
+        )
         self.assertEqual((code, errors), (0, ""))
         self.assertEqual(json.loads(output)["replay_of"], SOURCE_ID)
         self.assert_session(http=True, resources=True)
-        self.assert_cancellable(self.session.replay, SOURCE_ID)
+        self.assert_cancellable(self.session.replay, SOURCE_ID, manifest_sha256=digest)
         self.session.run.assert_not_called()
         self.session.recover.assert_not_called()
 

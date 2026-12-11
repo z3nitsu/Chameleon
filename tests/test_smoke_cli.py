@@ -25,11 +25,13 @@ from chameleon.config import ConfigurationError
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome, RecoveryRequired, RunRecord
 from chameleon.controller_lifecycle_evidence import CONTROLLER_LIFECYCLE_COLLECTOR
+from chameleon.evidence import EvidenceBundle
 from chameleon.smoke_backend import smoke_run_spec
 from chameleon.smoke_control import SmokeLibvirtControl
-from chameleon.smoke_evidence import SMOKE_COLLECTORS, SMOKE_REQUIRED_COVERAGE, SMOKE_RESOURCE_COLLECTORS
+from chameleon.smoke_evidence import SMOKE_COLLECTORS, SMOKE_REQUIRED_COVERAGE, SMOKE_RESOURCE_COLLECTORS, SmokeEvidenceStore
 from chameleon.virtualization import LabBinding
 from chameleon.worlds import load_world
+from test_smoke_evidence import capture, console
 
 ROOT = Path(__file__).resolve().parents[1]
 XML = b'<domain type="kvm"><name>reviewed-smoke</name></domain>'
@@ -40,6 +42,7 @@ STATE_PATH = Path("state")
 WORLD_PATH = ROOT / "examples" / "blackout.v1.json"
 WORLD_BYTES = WORLD_PATH.read_bytes()
 WORLD = load_world(WORLD_PATH)
+REPLAY_MANIFEST = "9" * 64
 
 
 def lab_data() -> dict:
@@ -306,7 +309,8 @@ class SmokeCommandTests(unittest.TestCase):
         source = "e" * 32
         with (
             patch.object(smoke_cli, "_bind_blackout_evidence", return_value=nullcontext(binding)) as bound,
-            patch("chameleon.replay.prepare_replay", return_value=SimpleNamespace(world=WORLD)) as prepare,
+            patch("chameleon.replay.prepare_replay",
+                  return_value=SimpleNamespace(world=WORLD, source_manifest_sha256=REPLAY_MANIFEST)) as prepare,
             patch("chameleon.smoke_backend.smoke_replay_spec", return_value=self.record.spec),
             patch("chameleon.smoke_backend.smoke_replay_resources", return_value=True),
             patch("chameleon.smoke_backend.smoke_replay_lifecycle", return_value=False),
@@ -315,8 +319,9 @@ class SmokeCommandTests(unittest.TestCase):
                 "replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source,
             )
         self.assertEqual((code, result["replay_of"]), (0, source))
+        self.assertEqual(result["replay_source_manifest_sha256"], REPLAY_MANIFEST)
         bound.assert_called_once_with(deployment, self.state, allow_new=False)
-        prepare.assert_called_once_with(binding.root, source)
+        prepare.assert_called_once_with(binding.root, source, manifest_sha256=None)
         binding.verify.assert_called_once_with()
         self.evidence.assert_called_once_with(binding.root, verify_root=binding.verify, lifecycle_reader=ANY)
         self.prepare.assert_not_called()
@@ -333,8 +338,9 @@ class SmokeCommandTests(unittest.TestCase):
         self.evidence.assert_called_once_with(self.state / "evidence", lifecycle_reader=ANY)
         self.backend.assert_called_once_with(
             self.control.return_value, self.evidence.return_value, WORLD,
-            replay_of=None, resource_capture=True, lifecycle_capture=True,
+            replay_of=None, resource_capture=True, lifecycle_capture=True, replay_source_manifest_sha256=None,
         )
+        self.assertNotIn("replay_source_manifest_sha256", result)
         self.controller.assert_called_once_with(
             self.state / "controller.sqlite3",
             self.record.lab_id,
@@ -376,6 +382,7 @@ class SmokeCommandTests(unittest.TestCase):
         self.evidence.assert_called_once_with(self.state / "evidence", lifecycle_reader=ANY)
         self.backend.assert_called_once_with(
             expected_control, self.evidence.return_value, WORLD, replay_of=None, resource_capture=True, lifecycle_capture=True,
+            replay_source_manifest_sha256=None,
         )
         self.controller.return_value.run.assert_called_once()
 
@@ -475,11 +482,45 @@ class SmokeCommandTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ConfigurationError, "Source collectors differ"):
                 smoke_cli.run_blackout_command("replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source)
-        prepare.assert_called_once_with(self.state / "evidence", source)
+        prepare.assert_called_once_with(self.state / "evidence", source, manifest_sha256=None)
         self.prepare.assert_called_once_with(self.state, recover=True)
         self.register.assert_not_called()
         self.journal.assert_not_called()
         self.controller.assert_not_called()
+
+    def test_stale_pin_for_an_actual_sealed_source_refuses_before_artifacts_or_provider(self) -> None:
+        source = "e" * 32
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        evidence = state / "evidence"
+        evidence.mkdir()
+        store = SmokeEvidenceStore(evidence)
+        store.reserve(source, spec=self.record.spec, world=WORLD, lab_binding_sha256=self.record.lab_binding_sha256,
+                      vm_uuid="12345678-1234-4234-8234-123456789abc", snapshot_name="reviewed-blank", baseline_sha256="4" * 64)
+        store.stage_capture(source, capture(console()))
+        actual = store.publish(replace(self.record, run_id=source)).manifest.sha256
+        self.assertNotEqual(actual, REPLAY_MANIFEST)
+
+        with (
+            patch.object(smoke_cli, "_private_path", return_value=state),
+            patch.object(EvidenceBundle, "verify", side_effect=AssertionError("Stale replay read artifacts")),
+            self.assertRaisesRegex(ConfigurationError, "source manifest does not match the selected SHA-256"),
+        ):
+            smoke_cli.run_blackout_command(
+                "replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source, source_manifest_sha256=REPLAY_MANIFEST,
+            )
+        self.register.assert_not_called()
+        self.journal.assert_not_called()
+        self.control.assert_not_called()
+        self.backend.assert_not_called()
+        self.controller.assert_not_called()
+
+    def test_run_and_recovery_refuse_a_source_manifest_pin_before_loading_the_lab(self) -> None:
+        for action in ("run", "recover"):
+            with self.subTest(action=action), self.assertRaisesRegex(ConfigurationError, "requires Blackout replay"):
+                smoke_cli.run_blackout_command(
+                    action, lab_path=LAB_PATH, state_path=STATE_PATH, world_path=WORLD_PATH, source_manifest_sha256=REPLAY_MANIFEST,
+                )
+        self.load_lab.assert_not_called()
 
     def test_replay_passes_recorded_world_and_source_link_without_opening_a_world_file(self) -> None:
         source = "e" * 32
@@ -491,26 +532,30 @@ class SmokeCommandTests(unittest.TestCase):
         ):
             self.backend.reset_mock()
             plan = SimpleNamespace(
-                world=WORLD, fixture_id=BLACKOUT_SMOKE_FIXTURE_ID,
+                world=WORLD, fixture_id=BLACKOUT_SMOKE_FIXTURE_ID, source_manifest_sha256=REPLAY_MANIFEST,
                 collectors=tuple(sorted((item.id, item.version) for item in collectors)),
                 required_coverage=tuple(sorted(SMOKE_REQUIRED_COVERAGE)),
             )
             with (
                 self.subTest(resource_capture=resources, lifecycle_capture=lifecycle),
-                patch("chameleon.replay.prepare_replay", return_value=plan),
+                patch("chameleon.replay.prepare_replay", return_value=plan) as prepare,
                 patch("chameleon.smoke_backend.smoke_replay_spec", return_value=self.record.spec) as validate,
             ):
                 code, result = smoke_cli.run_blackout_command(
                     "replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source,
+                    source_manifest_sha256=REPLAY_MANIFEST if resources else None,
                 )
+                prepare.assert_called_once_with(self.state / "evidence", source, manifest_sha256=REPLAY_MANIFEST if resources else None)
                 validate.assert_called_once_with(plan, self.load_lab.return_value)
                 self.read.assert_not_called()
                 self.backend.assert_called_once_with(
                     self.control.return_value, self.evidence.return_value, WORLD,
                     replay_of=source, resource_capture=resources, lifecycle_capture=lifecycle,
+                    replay_source_manifest_sha256=REPLAY_MANIFEST,
                 )
                 self.assertEqual(self.controller.return_value.run.call_args.args, (self.record.spec,))
                 self.assertEqual((code, result["replay_of"]), (0, source))
+                self.assertEqual(result["replay_source_manifest_sha256"], REPLAY_MANIFEST)
 
     def test_unacknowledged_provider_call_does_not_enter_controller_recovery(self) -> None:
         self.journal.return_value.require_settled.side_effect = RecoveryRequired("Provider call is unacknowledged")
@@ -543,7 +588,7 @@ class SmokeCommandTests(unittest.TestCase):
 
         self.controller.return_value.run.side_effect = run
         with (
-            patch("chameleon.replay.prepare_replay", return_value=SimpleNamespace(world=WORLD)),
+            patch("chameleon.replay.prepare_replay", return_value=SimpleNamespace(world=WORLD, source_manifest_sha256=REPLAY_MANIFEST)),
             patch("chameleon.smoke_backend.smoke_replay_spec", return_value=self.record.spec),
             patch("chameleon.smoke_backend.smoke_replay_resources", return_value=False),
             patch("chameleon.smoke_backend.smoke_replay_lifecycle", return_value=False),
@@ -552,6 +597,7 @@ class SmokeCommandTests(unittest.TestCase):
                 "replay", lab_path=LAB_PATH, state_path=STATE_PATH, replay_source=source,
             )
         self.assertEqual((code, result["record"]["outcome"], result["replay_of"]), (1, Outcome.CANCELLED, source))
+        self.assertEqual(result["replay_source_manifest_sha256"], REPLAY_MANIFEST)
 
     def test_nested_signal_does_not_reenter_the_event_write(self) -> None:
         class EventOnce:

@@ -193,6 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         operation.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
         if action == "replay":
             operation.add_argument("experiment_id", help="Sealed source UUID as 32 lowercase hex characters")
+            operation.add_argument("--manifest-sha256", help="Expected source manifest SHA-256 from the replay plan")
         if action == "qualify-paused":
             operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority to start and restore both enrolled guests")
         if action in ("run", "replay"):
@@ -215,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
                                help="Confirm authority over the enrolled deployment")
         if action == "replay":
             operation.add_argument("experiment_id", help="Sealed source UUID as 32 lowercase hex characters")
+            operation.add_argument("--manifest-sha256", help="Expected source manifest SHA-256 from the replay plan")
         else:
             operation.add_argument("--world", required=True, type=Path, help="Reviewed Blackout v1 world JSON")
 
@@ -312,10 +314,12 @@ def main(argv: list[str] | None = None) -> int:
     prepare = replay_actions.add_parser("prepare", help="Verify and export a replay plan without starting a run")
     prepare.add_argument("root", type=Path, help="Private evidence root directory")
     prepare.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    prepare.add_argument("--manifest-sha256", help="Previously recorded source manifest SHA-256")
     execute = replay_actions.add_parser("execute", help="Replay an eligible source in its enrolled Blackout lab")
     execute.add_argument("experiment_id", help="Sealed source UUID as 32 lowercase hex characters")
     execute.add_argument("--lab", required=True, type=Path, help="Private operator enrollment JSON")
     execute.add_argument("--state", required=True, type=Path, help="Existing state directory containing source evidence")
+    execute.add_argument("--manifest-sha256", help="Expected source manifest SHA-256 from the replay plan")
 
     args = parser.parse_args(argv)
     try:
@@ -332,8 +336,9 @@ def main(argv: list[str] | None = None) -> int:
                     args.action, lab_path=args.lab, state_path=args.state, world_path=args.world,
                 )
             else:
+                pin = {} if args.manifest_sha256 is None else {"source_manifest_sha256": args.manifest_sha256}
                 exit_code, output = run_blackout_command(
-                    "replay", lab_path=args.lab, state_path=args.state, replay_source=args.experiment_id,
+                    "replay", lab_path=args.lab, state_path=args.state, replay_source=args.experiment_id, **pin,
                 )
             print(json.dumps(output, indent=2, sort_keys=True))
             return exit_code
@@ -571,9 +576,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "network-smoke":
             from .network_smoke_cli import run_network_smoke_command
 
+            manifest_sha256 = getattr(args, "manifest_sha256", None)
+            pin = {} if manifest_sha256 is None else {"source_manifest_sha256": manifest_sha256}
             exit_code, output = run_network_smoke_command(
                 args.action, lab_path=args.lab, state_path=args.state, operator_authorized=args.operator_authorized,
-                world_path=getattr(args, "world", None), source_experiment_id=getattr(args, "experiment_id", None),
+                world_path=getattr(args, "world", None), source_experiment_id=getattr(args, "experiment_id", None), **pin,
             )
             print(json.dumps(output, indent=2, sort_keys=True))
             return exit_code
@@ -587,13 +594,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(output, indent=2, sort_keys=True))
                 return exit_code
             else:
+                manifest_sha256 = getattr(args, "manifest_sha256", None)
+                pin = {} if manifest_sha256 is None else {"source_manifest_sha256": manifest_sha256}
                 exit_code, output = run_paired_command(
                     args.action, lab_path=args.lab, state_path=args.state,
                     source_experiment_id=getattr(args, "experiment_id", None),
                     capture_dns=getattr(args, "capture_dns", False), capture_tcp=getattr(args, "capture_tcp", False),
                     capture_http=getattr(args, "capture_http", False),
                     capture_resources=getattr(args, "capture_resources", False),
-                    operator_authorized=getattr(args, "operator_authorized", False),
+                    operator_authorized=getattr(args, "operator_authorized", False), **pin,
                 )
                 print(json.dumps(output, indent=2, sort_keys=True))
                 return exit_code
@@ -654,7 +663,7 @@ def main(argv: list[str] | None = None) -> int:
             from .replay import prepare_replay
 
             try:
-                output = {"ok": True, **prepare_replay(args.root, args.experiment_id).to_dict()}
+                output = {"ok": True, **prepare_replay(args.root, args.experiment_id, manifest_sha256=args.manifest_sha256).to_dict()}
             except EvidenceError as exc:
                 raise ConfigurationError(str(exc)) from exc
     except ConfigurationError as exc:

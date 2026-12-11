@@ -32,7 +32,7 @@ from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, _SH
 from .fixture_profile_report import FIXTURE_RECEIPT_KINDS, _fixture_profile_receipt, report_fixture_profiles
 from .network_attribution import _LOGICAL_ID
 from .normalization import NormalizationError
-from .replay import ReplayError, ReplayPlan, prepare_replay
+from .replay import ReplayError, ReplayPlan, prepare_bundle_replay
 from .udp_peer_probe_batch_packet import (
     BATCH_UDP_PROBE_SCOPE, _MAX_BATCH_MARKER_BYTES, _VerifiedUdpProbeBatchPacket, _read_verified_udp_probe_batch_packet,
 )
@@ -84,6 +84,8 @@ class RunSummary:
     artifact_count: int | None = None
     exit_code: int | None = None
     replay_of: str | None = None
+    manifest_sha256: str | None = None
+    replay_source_manifest_sha256: str | None = None
 
     @classmethod
     def _sealed(cls, manifest: EvidenceManifest) -> RunSummary:
@@ -104,6 +106,8 @@ class RunSummary:
             artifact_count=len(manifest.artifacts),
             exit_code=manifest.exit_code,
             replay_of=cast(str | None, metadata["replay_of"]),
+            manifest_sha256=manifest.sha256,
+            replay_source_manifest_sha256=manifest.run.replay_source_manifest_sha256,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -122,6 +126,8 @@ class RunSummary:
             "artifact_count": self.artifact_count,
             "exit_code": self.exit_code,
             "replay_of": self.replay_of,
+            "manifest_sha256": self.manifest_sha256,
+            "replay_source_manifest_sha256": self.replay_source_manifest_sha256,
         }
 
 
@@ -805,13 +811,13 @@ class ResearchAPI:
             "window_end_ns": str(report["window_end_ns"]),
         }
 
-    def prepare_replay(self, run_id: str) -> ReplayPlan:
+    def prepare_replay(self, run_id: str, *, manifest_sha256: str | None = None) -> ReplayPlan:
         """Prepare recorded replay inputs for a later controller admission."""
         run_id = _run_id(run_id)
         root = self._primary
-        root.require_run(run_id)
+        bundle = root.open(run_id, manifest_sha256=manifest_sha256)
         try:
-            plan = prepare_replay(root.path, run_id)
+            plan = prepare_bundle_replay(bundle)
         except ReplayError:
             raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The experiment is ineligible for replay.") from None
         except EvidenceError:

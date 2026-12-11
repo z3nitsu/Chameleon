@@ -161,7 +161,9 @@ class PairedManagedWorldTests(unittest.TestCase):
             patch.object(Controller, "run", return_value=original) as dispatch,
         ):
             self.assertIs(session.replay(original.run_id), original)
-        prepare.assert_called_once_with(allow_new=False, replay_of=original.run_id)
+        prepare.assert_called_once_with(
+            allow_new=False, replay_of=original.run_id, replay_source_manifest_sha256=self.scenario.bundle().manifest.sha256,
+        )
         dispatch.assert_called_once_with(original.spec, cancellation=None)
 
     def test_http_only_custom_retains_latency_and_enabled_service_reply(self):

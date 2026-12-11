@@ -675,8 +675,37 @@ try {
   if (process.env.CHAMELEON_SCREENSHOT) {
     await page.screenshot({ path: process.env.CHAMELEON_SCREENSHOT, fullPage: true });
   }
-  await page.getByRole('button', { name: 'Prepare replay', exact: true }).click();
+  const replaySource = 'a'.repeat(32);
+  const replayManifestPath = join(primaryRoot, replaySource, 'manifest.json');
+  const replayManifest = await readFile(replayManifestPath);
+  const replayManifestSha256 = createHash('sha256').update(replayManifest).digest('hex');
+  const prepareReplay = page.getByRole('button', { name: 'Prepare replay', exact: true });
+  async function requestReplayPlan() {
+    const waiting = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/replay/prepare'
+      && response.request().method() === 'POST');
+    await prepareReplay.click();
+    const response = await waiting;
+    assert.deepEqual(response.request().postDataJSON(), { run_id: replaySource, manifest_sha256: replayManifestSha256 });
+    return response;
+  }
+  try {
+    const resealed = JSON.parse(replayManifest);
+    resealed.limitations.push('A different retained evidence revision.');
+    await writeFile(replayManifestPath, JSON.stringify(resealed) + '\n');
+    assert.equal((await requestReplayPlan()).status(), 409);
+    await page.getByRole('alert').filter({ hasText: 'no longer matches the requested digest' }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Export plan', exact: true }).count(), 0);
+  } finally {
+    await writeFile(replayManifestPath, replayManifest);
+  }
+  const replayResponse = await requestReplayPlan();
+  assert.equal(replayResponse.status(), 200);
+  const replayPlan = await replayResponse.json();
+  assert.equal(replayPlan.source_manifest_sha256, replayManifestSha256);
   await page.getByRole('heading', { name: 'Replay plan prepared' }).waitFor();
+  const replayDownload = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Export plan', exact: true }).click();
+  assert.deepEqual(JSON.parse(await readFile(await (await replayDownload).path(), 'utf8')), replayPlan);
 
   await page.getByRole('button', { name: `Ghost Internet run ${'b'.repeat(32)}`, exact: true }).click();
   const views = page.getByRole('navigation', { name: 'Evidence views' });

@@ -9,18 +9,20 @@ from unittest.mock import Mock, call, patch
 
 from chameleon import libvirt_control, network_smoke_control as control, network_smoke_session as session
 from chameleon import smoke_admission, smoke_control
-from chameleon.config import ConfigurationError
+from chameleon.config import ConfigurationError, decode_json_object
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome, RecoveryRequired
 from chameleon.direct_log_config import DirectLogConfigFacts
 from chameleon.direct_log_provider import DirectLogProviderFacts, DirectLogProviderPolicy
 from chameleon.evidence import EvidenceBundle
+from chameleon.evidence_manifest import canonical_json
 from chameleon.network_smoke_definition import PreparedNetworkSmokeDefinition, build_network_smoke_definition
 from chameleon.network_smoke_direct_logs import (
     NetworkSmokeDirectLogPolicy, NetworkSmokeDirectLogs, NetworkSmokeDirectProvider, NetworkSmokeDirectProviderPolicy,
 )
 from chameleon.qemu_console_attachment import NetworkSmokeDirectConsoleAttachment
 from chameleon.qemu_diagnostic_log import QemuDiagnosticLog
+from chameleon.replay import ReplayError
 from chameleon.smoke_journal import Mutation
 from chameleon.worlds import load_world, validate_world
 from test_libvirt_control import POLICY, STORAGE
@@ -100,15 +102,35 @@ class NetworkSmokeSessionTests(unittest.TestCase):
             Mutation.RESTORE, Mutation.DEFINE_NETWORK_SMOKE, Mutation.START_PAUSED, Mutation.RESUME,
             Mutation.DEFINE_BLANK, Mutation.RESET,
         ])
-        replay = self.session.replay(run.run_id)
+        replay = self.session.replay(run.run_id, manifest_sha256=sealed.manifest.sha256)
         self.assertEqual((replay.outcome, replay.exit_code, replay.pending), (Outcome.COMPLETED, 1, False))
         self.assertNotEqual(replay.run_id, run.run_id)
-        self.assertEqual(EvidenceBundle.open(self.root, replay.run_id).manifest.run.to_dict()["replay_of"], run.run_id)
+        successor = EvidenceBundle.open(self.root, replay.run_id)
+        self.assertTrue(successor.verify())
+        self.assertEqual(successor.manifest.run.to_dict()["replay_of"], run.run_id)
+        self.assertEqual(successor.manifest.run.to_dict()["replay_source_manifest_sha256"], sealed.manifest.sha256)
         self.assertEqual(self.registration.call_args_list, [
             call(BINDING, self.lab.sha256, self.state, self.identity, registration="new"),
             call(BINDING, self.lab.sha256, self.state, self.identity, registration="existing"),
         ])
         self.assertEqual(self.observer.call_count, 4)
+
+    def test_pinned_replay_refuses_a_valid_same_id_reseal_before_opening_state(self):
+        run = self.session.run(self.world)
+        original = EvidenceBundle.open(self.root, run.run_id).manifest.sha256
+        path = self.root / run.run_id / "manifest.json"
+        reseal = decode_json_object(path.read_bytes())
+        reseal["limitations"].append("Synthetic replacement evidence under the same experiment ID")
+        path.write_bytes(canonical_json(reseal) + b"\n")
+        self.assertTrue(EvidenceBundle.open(self.root, run.run_id).verify())
+
+        self.prepare.reset_mock()
+        self.registration.reset_mock()
+        with patch.object(self.session, "_controller") as start, self.assertRaisesRegex(ReplayError, "source manifest"):
+            self.session.replay(run.run_id, manifest_sha256=original)
+        start.assert_not_called()
+        self.prepare.assert_not_called()
+        self.registration.assert_not_called()
 
     def test_recovery_rejects_a_different_world_before_mutation_or_publication(self):
         with patch.object(session.NetworkSmokeEvidenceStore, "publish_terminal", side_effect=OSError):
@@ -127,12 +149,15 @@ class NetworkSmokeSessionTests(unittest.TestCase):
         self.assertEqual(self.provider.writes, writes)
 
     def test_recovery_and_replay_require_existing_authority_and_journals(self):
+        run = self.session.run(self.world)
+        self.registration.reset_mock()
+        writes = tuple(self.provider.writes)
         self.prepare.return_value = None
-        for action, argument in ((self.session.recover, self.world), (self.session.replay, "a" * 32)):
+        for action, argument in ((self.session.recover, self.world), (self.session.replay, run.run_id)):
             with self.subTest(action=action.__name__), self.assertRaisesRegex(ConfigurationError, "existing registered"):
                 action(argument)
         self.registration.assert_not_called()
-        self.assertIsNone(self.provider)
+        self.assertEqual(tuple(self.provider.writes), writes)
 
     def use_dedicated_provider(self):
         diagnostic_dir = LogIdentity(13, 100)

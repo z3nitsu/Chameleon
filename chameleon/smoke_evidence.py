@@ -40,7 +40,9 @@ from .controller_lifecycle_evidence import (
 )
 from .events import Collector, Event, EventType, ObservationTime
 from .evidence import EvidenceBundle, EvidenceWriter, _read_regular, _sync_directory
-from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceError, RunMetadata, canonical_json, experiment_id
+from .evidence_manifest import (
+    CoverageRecord, CoverageStatus, EvidenceError, RunMetadata, canonical_json, experiment_id, validate_replay_source_manifest,
+)
 from .fixture_receipts import ReceiptStatus, decode_fixture_receipts
 from .managed_evidence import PUBLICATION_DIRECTORY, publish_managed_bundle
 from .qemu_resource_capture import (
@@ -144,12 +146,13 @@ class _Reservation:
     snapshot_name: str
     baseline_sha256: str
     replay_of: str | None
+    replay_source_manifest_sha256: str | None
     resource_capture: bool
     lifecycle_capture: bool
 
     def initial(self) -> dict[str, object]:
         collectors = _FIXTURE_ROSTERS[self.spec.fixture_id][self.resource_capture, self.lifecycle_capture]
-        return {
+        initial: dict[str, object] = {
             "experiment_id": self.run_id,
             "fixture": {"id": self.spec.fixture_id, "sha256": self.spec.fixture_sha256},
             "world": self.world.settings(),
@@ -165,6 +168,9 @@ class _Reservation:
             ],
             "replay_of": self.replay_of,
         }
+        if self.replay_source_manifest_sha256 is not None:
+            initial["replay_source_manifest_sha256"] = self.replay_source_manifest_sha256
+        return initial
 
     def encoded(self) -> bytes:
         return canonical_json({"schema_version": 1, **self.initial()}) + b"\n"
@@ -172,8 +178,8 @@ class _Reservation:
 
 def _make_reservation(
     run_id: str, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str,
-    vm_uuid: str, snapshot_name: str, baseline_sha256: str, replay_of: str | None, *, resource_capture: bool,
-    lifecycle_capture: bool,
+    vm_uuid: str, snapshot_name: str, baseline_sha256: str, replay_of: str | None, *,
+    replay_source_manifest_sha256: str | None, resource_capture: bool, lifecycle_capture: bool,
 ) -> _Reservation:
     run_id = experiment_id(run_id)
     if not isinstance(spec, RunSpec) or not isinstance(world, WorldPlan):
@@ -201,11 +207,15 @@ def _make_reservation(
         raise SmokeEvidenceError("Smoke evidence requires a canonical lab VM UUID") from exc
     if replay_of is not None and experiment_id(replay_of) == run_id:
         raise SmokeEvidenceError("A smoke run cannot replay itself")
+    try:
+        validate_replay_source_manifest(replay_of, replay_source_manifest_sha256)
+    except EvidenceError as exc:
+        raise SmokeEvidenceError(str(exc)) from exc
     if type(resource_capture) is not bool or type(lifecycle_capture) is not bool:
         raise SmokeEvidenceError("Smoke capture policies must use explicit Boolean values")
     return _Reservation(
         run_id, spec, resolved, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of,
-        resource_capture, lifecycle_capture,
+        replay_source_manifest_sha256, resource_capture, lifecycle_capture,
     )
 
 
@@ -224,8 +234,9 @@ def _decode_reservation(payload: bytes) -> _Reservation:
         resource_capture, lifecycle_capture = profile
         reservation = _make_reservation(
             saved["experiment_id"], spec, world, lab["binding_sha256"], lab["vm_uuid"],
-            lab["snapshot_name"], lab["baseline_sha256"], saved["replay_of"], resource_capture=resource_capture,
-            lifecycle_capture=lifecycle_capture,
+            lab["snapshot_name"], lab["baseline_sha256"], saved["replay_of"],
+            replay_source_manifest_sha256=saved.get("replay_source_manifest_sha256"),
+            resource_capture=resource_capture, lifecycle_capture=lifecycle_capture,
         )
         if payload != reservation.encoded():
             raise SmokeEvidenceError("Smoke reservation differs from its canonical enrollment")
@@ -664,11 +675,12 @@ class SmokeEvidenceStore:
     def reserve(
         self, run_id: str, *, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str,
         vm_uuid: str, snapshot_name: str, baseline_sha256: str, replay_of: str | None = None,
-        resource_capture: bool = False, lifecycle_capture: bool = False,
+        replay_source_manifest_sha256: str | None = None, resource_capture: bool = False, lifecycle_capture: bool = False,
     ) -> None:
         reservation = _make_reservation(
             run_id, spec, world, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of,
-            resource_capture=resource_capture, lifecycle_capture=lifecycle_capture,
+            replay_source_manifest_sha256=replay_source_manifest_sha256, resource_capture=resource_capture,
+            lifecycle_capture=lifecycle_capture,
         )
         if reservation.lifecycle_capture and self._lifecycle_reader is None:
             raise SmokeEvidenceError("Smoke lifecycle capture requires a controller journal reader")

@@ -47,13 +47,14 @@ class NetworkSmokeBackend:
 
     def __init__(
         self, control: NetworkSmokeLibvirtControl, evidence: NetworkSmokeEvidenceStore, world: WorldPlan,
-        *, replay_of: str | None = None,
+        *, replay_of: str | None = None, replay_source_manifest_sha256: str | None = None,
     ) -> None:
         self._control = control
         self._evidence = evidence
         self._world = world
         self._spec = network_smoke_run_spec(world, fixture_sha256=control.lab.image.fixture_sha256)
         self._replay_of = replay_of
+        self._replay_source_manifest_sha256 = replay_source_manifest_sha256
         self._paused: PausedNetworkSmokeFacts | None = None
         self._resumed: PausedNetworkSmokeFacts | None = None
 
@@ -82,6 +83,7 @@ class NetworkSmokeBackend:
             budget.run_id, spec=spec, world=self._world, lab_binding_sha256=lab.sha256,
             vm_uuid=lab.binding.domain_uuid, snapshot_name=lab.binding.snapshot_name,
             baseline_sha256=lab.binding.snapshot_xml_sha256, replay_of=self._replay_of,
+            replay_source_manifest_sha256=self._replay_source_manifest_sha256,
         )
 
     def _receipt(self, spec: RunSpec, facts: PausedNetworkSmokeFacts) -> ContainmentReceipt:

@@ -2,15 +2,18 @@
 
 import io
 import json
+from hashlib import sha256
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from chameleon.controller import RunSpec
-from chameleon.evidence import EvidenceError, EvidenceWriter
-from chameleon.replay import ReplayError, prepare_replay
+from chameleon.evidence import EvidenceBundle, EvidenceError, EvidenceWriter
+from chameleon.evidence_manifest import RunMetadata, validate_replay_source_manifest
+from chameleon.replay import ReplayError, prepare_bundle_replay, prepare_replay
 from chameleon.worlds import load_world, validate_world
 
 
@@ -54,10 +57,10 @@ class ReplayTests(unittest.TestCase):
 
     def _seal(
         self, *, outcome: str = "completed", exit_code: int | None = 7,
-        coverage_status: str = "complete", cleanup: str = "verified",
+        coverage_status: str = "complete", cleanup: str = "verified", root: Path | None = None, raw: bytes = RAW,
     ) -> None:
-        writer = EvidenceWriter(self.root, self.metadata)
-        writer.add_artifact("test-log", COLLECTOR["id"], io.BytesIO(RAW))
+        writer = EvidenceWriter(self.root if root is None else root, self.metadata)
+        writer.add_artifact("test-log", COLLECTOR["id"], io.BytesIO(raw))
         writer.add_event({
             "schema_version": 1,
             "experiment_id": SOURCE_ID,
@@ -66,7 +69,7 @@ class ReplayTests(unittest.TestCase):
             "collector": COLLECTOR,
             "source_sequence": 1,
             "observed_at": clock("2026-12-08T15:00:00.5Z"),
-            "raw_ref": {"artifact_id": "test-log", "offset": 0, "length": len(RAW)},
+            "raw_ref": {"artifact_id": "test-log", "offset": 0, "length": len(raw)},
             "payload": {"phase": "execute"},
         })
         writer.seal(
@@ -93,6 +96,9 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(report["schema_version"], 1)
         self.assertEqual(report["scope"], "preparation-only")
         self.assertEqual(report["source_experiment_id"], SOURCE_ID)
+        self.assertEqual(report["source_manifest_sha256"], sha256(before["manifest.json"]).hexdigest())
+        self.assertIsNone(EvidenceBundle.open(self.root, SOURCE_ID).manifest.run.replay_source_manifest_sha256)
+        self.assertNotIn("replay_source_manifest_sha256", json.loads(before["run.json"]))
         self.assertNotIn("experiment_id", report)
         for field in ("fixture", "lab", "world", "world_sha256", "collectors", "required_coverage"):
             with self.subTest(field=field):
@@ -123,6 +129,7 @@ class ReplayTests(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertEqual(report["scope"], "preparation-only")
         self.assertEqual(report["source_experiment_id"], SOURCE_ID)
+        self.assertEqual(report["source_manifest_sha256"], sha256((self.source_path / "manifest.json").read_bytes()).hexdigest())
         self.assertNotIn("experiment_id", report)
         self.assertEqual(tuple(self.root.iterdir()), (self.source_path,))
 
@@ -151,3 +158,48 @@ class ReplayTests(unittest.TestCase):
                 with self.assertRaisesRegex(EvidenceError, "integrity verification"):
                     prepare_replay(self.root, SOURCE_ID)
                 path.write_bytes(original)
+
+    def test_selected_manifest_refuses_a_valid_reseal_of_the_same_source_id_before_replay(self) -> None:
+        self._seal()
+        original = prepare_replay(self.root, SOURCE_ID)
+        self.assertEqual(prepare_replay(self.root, SOURCE_ID, manifest_sha256=original.source_manifest_sha256), original)
+
+        replacement_root = self.root / "replacement"
+        replacement_root.mkdir()
+        self._seal(root=replacement_root, raw=b"observe\n")
+        for artifact in (replacement_root / SOURCE_ID).iterdir():
+            (self.source_path / artifact.name).write_bytes(artifact.read_bytes())
+        bundle = EvidenceBundle.open(self.root, SOURCE_ID)
+        new_plan = prepare_replay(self.root, SOURCE_ID)
+        self.assertNotEqual(new_plan.source_manifest_sha256, original.source_manifest_sha256)
+        self.assertEqual(new_plan, prepare_bundle_replay(bundle, manifest_sha256=new_plan.source_manifest_sha256))
+
+        with patch.object(EvidenceBundle, "verify", autospec=True) as verify:
+            with self.assertRaisesRegex(ReplayError, "does not match the selected SHA-256"):
+                prepare_replay(self.root, SOURCE_ID, manifest_sha256=original.source_manifest_sha256)
+            for invalid in (True, "A" * 64, "a" * 63):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ReplayError, "lowercase source manifest"):
+                    prepare_bundle_replay(bundle, manifest_sha256=invalid)
+            verify.assert_not_called()
+
+    def test_sealed_metadata_retains_a_replay_manifest_pin_only_when_present(self) -> None:
+        digest = "d" * 64
+        self.metadata["replay_source_manifest_sha256"] = digest
+        self._seal()
+        bundle = EvidenceBundle.open(self.root, SOURCE_ID)
+        self.assertEqual(bundle.manifest.run.replay_source_manifest_sha256, digest)
+        self.assertEqual(bundle.manifest.run.to_dict(), self.metadata | {
+            "collectors": sorted(self.metadata["collectors"], key=lambda source: source["id"]),
+        })
+        self.assertEqual(len(bundle.verify()), 1)
+
+    def test_replay_source_manifest_metadata_requires_a_digest_and_a_replay_source(self) -> None:
+        self.assertIsNone(validate_replay_source_manifest("b" * 32, None))
+        legacy = RunMetadata.from_mapping(self.metadata)
+        self.assertIsNone(legacy.replay_source_manifest_sha256)
+        self.assertNotIn("replay_source_manifest_sha256", legacy.to_dict())
+        for invalid in (None, True, "A" * 64, "d" * 63):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(EvidenceError, "replay source manifest digest"):
+                RunMetadata.from_mapping(self.metadata | {"replay_source_manifest_sha256": invalid})
+        with self.assertRaisesRegex(EvidenceError, "requires a replay source experiment"):
+            RunMetadata.from_mapping(self.metadata | {"replay_of": None, "replay_source_manifest_sha256": "c" * 64})

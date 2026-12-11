@@ -328,6 +328,44 @@ class SmokeEvidenceTests(unittest.TestCase):
         bundle = self.store.publish(self.terminal())
         self.assertEqual(len(bundle.verify()), 8)
         self.assertNotIn((QEMU_RESOURCE_COLLECTOR.id, QEMU_RESOURCE_COLLECTOR.version), bundle.manifest.run.collectors)
+        self.assertNotIn("replay_source_manifest_sha256", bundle.manifest.run.to_dict())
+
+    def test_reopened_replay_reservation_keeps_the_original_source_pin(self) -> None:
+        source, digest = "b" * 32, "9" * 64
+        self.store.reserve(RUN, **self.args, replay_of=source, replay_source_manifest_sha256=digest)
+        path = self.root / ".blackout-smoke" / RUN / "reservation.json"
+        original = path.read_bytes()
+        saved = json.loads(original)
+        self.assertEqual((saved["replay_of"], saved["replay_source_manifest_sha256"]), (source, digest))
+        self.assertEqual(original, canonical_json(saved) + b"\n")
+
+        restarted = SmokeEvidenceStore(self.root)
+        with self.assertRaises(SmokeEvidenceError):
+            restarted.reserve(RUN, **self.args, replay_of=source, replay_source_manifest_sha256="8" * 64)
+        self.assertEqual(path.read_bytes(), original)
+        restarted.stage_capture(RUN, capture(console()))
+        bundle = restarted.publish(self.terminal())
+        self.assertEqual(bundle.manifest.run.to_dict()["replay_of"], source)
+        self.assertEqual(bundle.manifest.run.replay_source_manifest_sha256, digest)
+        self.assertEqual(len(bundle.verify()), 8)
+
+    def test_legacy_replay_without_a_pin_stays_readable_but_explicit_null_is_not_a_canonical_pin(self) -> None:
+        source = "b" * 32
+        self.store.reserve(RUN, **self.args, replay_of=source)
+        path = self.root / ".blackout-smoke" / RUN / "reservation.json"
+        original = path.read_bytes()
+        saved = json.loads(original)
+        self.assertEqual(saved["replay_of"], source)
+        self.assertNotIn("replay_source_manifest_sha256", saved)
+        path.write_bytes(canonical_json(saved | {"replay_source_manifest_sha256": None}) + b"\n")
+        with self.assertRaisesRegex(SmokeEvidenceError, "canonical enrollment"):
+            self.store.has_capture(RUN)
+
+        path.write_bytes(original)
+        self.store.stage_capture(RUN, capture(console()))
+        bundle = self.store.publish(self.terminal())
+        self.assertEqual(bundle.manifest.run.to_dict()["replay_of"], source)
+        self.assertNotIn("replay_source_manifest_sha256", bundle.manifest.run.to_dict())
 
     def test_unavailable_host_samples_preserve_complete_guest_trace(self) -> None:
         self.store.reserve(RUN, **self.args, resource_capture=True)

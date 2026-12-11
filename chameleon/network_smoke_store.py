@@ -14,7 +14,9 @@ from .config import decode_json_object
 from .console_capture import ConsoleCaptureResult
 from .controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RunRecord, RunSpec
 from .evidence import EvidenceBundle, EvidenceWriter, _sync_directory
-from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceError, RunMetadata, canonical_json, experiment_id
+from .evidence_manifest import (
+    CoverageRecord, CoverageStatus, EvidenceError, RunMetadata, canonical_json, experiment_id, validate_replay_source_manifest,
+)
 from .events import Event, EventType, ObservationTime
 from .fixture_receipts import FixtureId
 from .http_log import HTTP_LOG_COLLECTOR
@@ -141,6 +143,7 @@ class _Reservation:
     include_tcp: bool = False
     capture_http: bool = False
     capture_resources: bool = False
+    replay_source_manifest_sha256: str | None = None
 
     def initial(self) -> dict[str, object]:
         profile = network_smoke_collection_profile(self.spec.fixture_sha256)
@@ -153,7 +156,7 @@ class _Reservation:
             collectors += (HTTP_LOG_COLLECTOR,)
         if self.capture_resources:
             collectors += PAIRED_RESOURCE_COLLECTORS
-        return {
+        result = {
             "experiment_id": self.run_id,
             "fixture": {"id": self.spec.fixture_id, "sha256": self.spec.fixture_sha256},
             "world": self.world.settings(),
@@ -168,6 +171,9 @@ class _Reservation:
             ],
             "replay_of": self.replay_of,
         }
+        if self.replay_source_manifest_sha256 is not None:
+            result["replay_source_manifest_sha256"] = self.replay_source_manifest_sha256
+        return result
 
     def encoded(self) -> bytes:
         if self.paired is None:
@@ -190,6 +196,7 @@ def _make_reservation(
     vm_uuid: str, snapshot_name: str, baseline_sha256: str, replay_of: str | None,
     paired: PairedNetworkSmokeProvenance | None = None, dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None,
     include_tcp: bool = False, capture_http: bool = False, capture_resources: bool = False,
+    *, replay_source_manifest_sha256: str | None = None,
 ) -> _Reservation:
     run_id = experiment_id(run_id)
     if (
@@ -230,6 +237,10 @@ def _make_reservation(
         raise NetworkSmokeStoreError("Network smoke evidence requires a canonical lab VM UUID") from exc
     if replay_of is not None and experiment_id(replay_of) == run_id:
         raise NetworkSmokeStoreError("A network smoke run cannot replay itself")
+    try:
+        validate_replay_source_manifest(replay_of, replay_source_manifest_sha256)
+    except EvidenceError as exc:
+        raise NetworkSmokeStoreError(str(exc)) from exc
     if type(include_tcp) is not bool or (include_tcp and dns_scope is None):
         raise NetworkSmokeStoreError("TCP control capture requires an explicit paired packet scope")
     if type(capture_http) is not bool or (capture_http and paired is None):
@@ -245,6 +256,7 @@ def _make_reservation(
     return _Reservation(
         run_id, spec, resolved, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of,
         paired, dns_scope, include_tcp, capture_http, capture_resources,
+        replay_source_manifest_sha256=replay_source_manifest_sha256,
     )
 
 
@@ -271,7 +283,7 @@ def _decode_reservation(payload: bytes) -> _Reservation:
         reservation = _make_reservation(
             saved["experiment_id"], spec, world, lab["binding_sha256"], lab["vm_uuid"],
             lab["snapshot_name"], lab["baseline_sha256"], saved["replay_of"], paired, dns_scope, include_tcp,
-            capture_http, capture_resources,
+            capture_http, capture_resources, replay_source_manifest_sha256=saved.get("replay_source_manifest_sha256"),
         )
         if reservation.encoded() != payload:
             raise NetworkSmokeStoreError("Network smoke reservation differs from its canonical enrollment")
@@ -838,12 +850,13 @@ class NetworkSmokeEvidenceStore:
         self, run_id: str, *, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str, vm_uuid: str,
         snapshot_name: str, baseline_sha256: str, replay_of: str | None = None, paired: PairedNetworkSmokeProvenance | None = None,
         dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None, include_tcp: bool = False, capture_http: bool = False,
-        capture_resources: bool = False,
+        capture_resources: bool = False, replay_source_manifest_sha256: str | None = None,
     ) -> None:
         self._require_root()
         reservation = _make_reservation(
             run_id, spec, world, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of,
             paired, dns_scope, include_tcp, capture_http, capture_resources,
+            replay_source_manifest_sha256=replay_source_manifest_sha256,
         )
         if _present(self._root / reservation.run_id):
             directory, existing = self._reservation(reservation.run_id)

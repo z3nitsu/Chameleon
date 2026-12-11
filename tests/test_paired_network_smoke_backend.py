@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 from uuid import UUID
 
 from chameleon import controller, paired_network_smoke_backend as backend, paired_network_smoke_session as session
+from chameleon.config import decode_json_object
 from chameleon.console_capture import ActiveConsolePrefix, CaptureEnd, ConsoleCaptureResult
 from chameleon.controller import Budget, CleanupStatus, ContainmentRejected, EvidenceStatus, Outcome
 from chameleon.evidence import EvidenceBundle
@@ -32,6 +33,7 @@ from chameleon.paired_network_smoke_evidence import (
 )
 from chameleon.paired_run_journal import PairedRunJournal
 from chameleon.paired_startup import PairedStartupObservation
+from chameleon.replay import ReplayError
 from chameleon.simulator_link import LinkRole
 from chameleon.simulator_paired_console import find_paired_simulator_readiness
 from chameleon.simulator_paired_observation import PairedSimulatorStartupPoll
@@ -195,6 +197,17 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.enterContext(patch.object(type(self.root), "lstat", new=lambda path, *args, **kw: (
             self.private_stat(original_lstat(path, *args, **kw)) if path == self.root else original_lstat(path, *args, **kw)
         )))
+        check_evidence_directory = session._require_local_evidence_directory
+
+        def check_scripted_owner(info, identity, account):
+            observed = self.private_stat(info)
+            if sys.platform != "win32":
+                observed.st_mode = info.st_mode
+            observed.st_file_attributes = getattr(info, "st_file_attributes", 0)
+            check_evidence_directory(observed, identity, account)
+
+        # Keep the scripted operator UID out of real evidence publication stats.
+        self.enterContext(patch.object(session, "_require_local_evidence_directory", side_effect=check_scripted_owner))
         self.enterContext(patch.object(session, "PairedDomainControl", side_effect=self.role_control))
         self.enterContext(patch.object(session, "PairedNetworkSmokeBackend", new=partial(
             backend.PairedNetworkSmokeBackend, runner=self.read_provider,
@@ -373,13 +386,14 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
 
     def test_replay_checks_the_same_sealed_bundle_before_dispatch(self):
         original = self.session().run()
+        digest = self.bundle().manifest.sha256
         cancel = Event()
         with (
             patch.object(EvidenceBundle, "open", wraps=EvidenceBundle.open) as opened,
             patch.object(session, "verify_paired_network_smoke_readiness", wraps=session.verify_paired_network_smoke_readiness) as verify,
             patch.object(controller.Controller, "run", autospec=True, return_value=original) as dispatch,
         ):
-            self.assertIs(self.session().replay(self.run_id, cancellation=cancel), original)
+            self.assertIs(self.session().replay(self.run_id, cancellation=cancel, manifest_sha256=digest), original)
         opened.assert_called_once_with(self.evidence, self.run_id)
         verify.assert_called_once()
         verified_bundle, provenance = verify.call_args.args
@@ -389,6 +403,24 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual(dispatch.call_args.args[1:], (original.spec,))
         self.assertEqual(dispatch.call_args.kwargs, {"cancellation": cancel})
         self.assertTrue(self.registration.call_args.kwargs["existing_only"])
+
+    def test_pinned_replay_refuses_a_valid_same_id_reseal_before_controller_construction(self):
+        self.session().run()
+        original = self.bundle().manifest.sha256
+        path = self.evidence / self.run_id / "manifest.json"
+        replacement = decode_json_object(path.read_bytes())
+        replacement["limitations"].append("Synthetic replacement evidence under the same experiment ID")
+        path.write_bytes(canonical_json(replacement) + b"\n")
+        self.assertNotEqual(self.bundle().manifest.sha256, original)
+
+        operator = self.session()
+        self.registration.reset_mock()
+        prior_mutations = tuple(self.mutations)
+        with patch.object(operator, "_controller") as start, self.assertRaisesRegex(ReplayError, "source manifest"):
+            operator.replay(self.run_id, manifest_sha256=original)
+        start.assert_not_called()
+        self.registration.assert_not_called()
+        self.assertEqual(tuple(self.mutations), prior_mutations)
 
     def test_replays_legacy_v1_startup_without_fabricating_host_admission(self):
         stage = NetworkSmokeEvidenceStore.stage_simulator_readiness

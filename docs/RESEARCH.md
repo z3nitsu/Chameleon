@@ -67,7 +67,7 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `POST /api/v1/compare` | JSON object with `baseline` and `candidate` ID arrays |
 | `POST /api/v1/fixture-profiles` | JSON object with `baseline` and `candidate` ID arrays for a descriptive fixture profile report |
 | `POST /api/v1/reports/verify` | Original saved report bytes as `application/json`, up to 2 MiB plus 12 bytes for the CLI envelope. Optional `candidate_source` is `primary` or `candidate`. |
-| `POST /api/v1/replay/prepare` | JSON object with one `run_id` |
+| `POST /api/v1/replay/prepare` | JSON object with `run_id` and optional `manifest_sha256`. Returns the verified plan with `source_manifest_sha256`. |
 | `POST /api/v1/world/validate` | A v1 world object. Returns canonical settings and their SHA-256. |
 | `POST /api/v1/network/validate` | A v1 network topology object up to 64 KiB. Returns `environment` and `environment_sha256`, matching `chameleon network validate`. |
 | `POST /api/v1/network/broker-isolation/verify` | Original v1 isolation packet bytes as `application/json`, up to 128 KiB, with an empty query. Returns verified controls with exact `raw_row` text and nanosecond window endpoints as decimal strings. |
@@ -75,6 +75,8 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 The optional `source` query accepts `primary` or `candidate`. Choose the candidate root at service startup with `--candidate-root`. Service requests select these fixed sources by name. Strict comparison and replay preparation use the primary root. The service handles one connection at a time with bounded HTTP headers, body, response, and socket time. The topology validation route performs configuration validation in memory. Evidence verification follows the existing bundle and comparison budgets. Keep verified artifacts on trusted local storage because a filesystem read can outlast the socket deadline. Responses carry no-store and nosniff headers. [Controller replay](COMPARISON.md)
 
 Supply the comparison report's lowercase `manifest_sha256` when following its evidence references. The service checks the digest against the opened bundle before reading observations or raw bytes. A different digest returns HTTP 409, even if the run, event, and byte locator match the report.
+
+Sealed run summaries expose their verified manifest identity as `manifest_sha256`. The workspace carries that digest into replay preparation and exports it in the plan. A replacement bundle under the same ID causes HTTP 409 when it differs from the selected digest. Sealed replay summaries expose their recorded source digest when available. [Executing a pinned replay](COMPARISON.md#executing-a-blackout-replay)
 
 Saved report verification always opens the baseline in the primary root. The default candidate source is `primary` for strict comparisons and `candidate` for fixture profiles. Set `candidate_source` explicitly when the report used a different candidate root. The service verifies the report in memory and returns HTTP 409 if the pinned evidence is unavailable or the report differs from the recomputed result.
 

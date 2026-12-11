@@ -6,7 +6,7 @@ import sqlite3
 
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .controller import CleanupStatus, ContainmentRejected, EvidenceStatus, LabBusy, Outcome, RecoveryRequired
-from .evidence_manifest import experiment_id
+from .evidence_manifest import experiment_id, validate_replay_source_manifest
 from .network_smoke_lab_config import load_network_smoke_lab
 from .network_smoke_session import NetworkSmokeSession
 from .smoke_cli import _MAX_ERROR_CHARS, _cancellation_signals, _managed_record_result, _read_operator_file, _storage_capacity_result
@@ -16,7 +16,7 @@ from .worlds import validate_world
 
 def run_network_smoke_command(
     action: str, *, lab_path: Path, state_path: Path, operator_authorized: bool,
-    world_path: Path | None = None, source_experiment_id: str | None = None,
+    world_path: Path | None = None, source_experiment_id: str | None = None, source_manifest_sha256: str | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Run, reconcile, or replay a fixed fixture through its enrolled controller."""
     if operator_authorized is not True:
@@ -30,6 +30,7 @@ def run_network_smoke_command(
     try:
         if source_experiment_id is not None:
             source_experiment_id = experiment_id(source_experiment_id)
+        validate_replay_source_manifest(source_experiment_id, source_manifest_sha256)
         world = None
         if world_path is not None:
             world = validate_world(decode_json_object(_read_operator_file(
@@ -49,7 +50,9 @@ def run_network_smoke_command(
                     assert world is not None
                     record = session.run(world, cancellation=cancellation)
                 else:
-                    record = session.replay(source_experiment_id, cancellation=cancellation)
+                    record = session.replay(
+                        source_experiment_id, cancellation=cancellation, manifest_sha256=source_manifest_sha256,
+                    )
     except (LabBusy, RecoveryRequired) as exc:
         status = "busy" if isinstance(exc, LabBusy) else "recovery-required"
         return 1, {"ok": False, "status": status, "error": str(exc)[:_MAX_ERROR_CHARS]}

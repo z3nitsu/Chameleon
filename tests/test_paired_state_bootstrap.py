@@ -10,6 +10,7 @@ import test_paired_network_smoke_backend as scripted_pair
 from chameleon import paired_network_smoke_session as session
 from chameleon.config import ConfigurationError
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome
+from chameleon.evidence_manifest import EvidenceError
 from chameleon.smoke_journal import Mutation
 
 
@@ -58,11 +59,14 @@ class PairedStateBootstrapTests(unittest.TestCase):
     def assert_existing_only_refuses(self, fixture):
         initial_bytes = self.journal_bytes(fixture)
         self.assertEqual(fixture.mutations, [])
-        for operation in (lambda: fixture.session().recover(), lambda: fixture.session().replay(fixture.run_id)):
-            with self.assertRaises(ConfigurationError):
-                operation()
-            self.assertEqual(self.journal_bytes(fixture), initial_bytes)
-            self.assertEqual(fixture.mutations, [])
+        with self.assertRaises(ConfigurationError):
+            fixture.session().recover()
+        self.assertEqual(self.journal_bytes(fixture), initial_bytes)
+        self.assertEqual(fixture.mutations, [])
+        with self.assertRaises((ConfigurationError, EvidenceError)):
+            fixture.session().replay(fixture.run_id)
+        self.assertEqual(self.journal_bytes(fixture), initial_bytes)
+        self.assertEqual(fixture.mutations, [])
 
     def test_run_retries_initialization_at_every_partial_journal_boundary(self):
         for step, (constructor, database) in enumerate(_JOURNAL_STEPS):

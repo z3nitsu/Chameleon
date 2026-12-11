@@ -132,7 +132,7 @@ class PairedNetworkSmokeBackend:
         self, lab: PairedNetworkSmokeLab, analysis: PairedDomainControl, simulator: PairedDomainControl,
         journal: PairedRunJournal, evidence: NetworkSmokeEvidenceStore, *, operator_authorized: bool,
         runner: CommandRunner = _run_virsh, replay_of: str | None = None, capture_dns: bool = False, capture_tcp: bool = False,
-        capture_http: bool = False, capture_resources: bool = False,
+        capture_http: bool = False, capture_resources: bool = False, replay_source_manifest_sha256: str | None = None,
     ) -> None:
         if (
             operator_authorized is not True or type(capture_dns) is not bool
@@ -154,6 +154,7 @@ class PairedNetworkSmokeBackend:
         self._evidence = evidence
         self._runner = runner
         self._replay_of = replay_of
+        self._replay_source_manifest_sha256 = replay_source_manifest_sha256
         self._spec = lab.run_spec
         self._startup: PairedStartupObservation | None = None
         self._resumed: PausedPairedNetworkSmokeFacts | None = None
@@ -217,6 +218,7 @@ class PairedNetworkSmokeBackend:
             budget.run_id, spec=spec, world=self.lab.world, lab_binding_sha256=self.lab.sha256,
             vm_uuid=binding.domain_uuid, snapshot_name=binding.snapshot_name, baseline_sha256=binding.snapshot_xml_sha256,
             replay_of=self._replay_of, paired=self.lab.provenance,
+            replay_source_manifest_sha256=self._replay_source_manifest_sha256,
             dns_scope=self._dns_scope,
             include_tcp=self._capture_tcp,
             capture_http=self._capture_http,

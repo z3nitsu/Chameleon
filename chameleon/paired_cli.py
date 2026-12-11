@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 from .config import ConfigurationError
 from .controller import Budget, CleanupStatus, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord
 from .controller_status import ControllerStatusError, inspect_paused_report
-from .evidence_manifest import experiment_id
+from .evidence_manifest import experiment_id, validate_replay_source_manifest
 from .paired_idle_preflight import inspect_idle_paired_lab
 from .paired_lab_config import load_paired_lab
 from .paired_network_smoke_session import PairedNetworkSmokeSession
@@ -99,7 +99,7 @@ def run_paired_preflight(lab_path: Path) -> dict[str, object]:
 def run_paired_command(
     action: str, *, lab_path: Path, state_path: Path, source_experiment_id: str | None = None,
     capture_dns: bool = False, capture_tcp: bool = False, capture_http: bool = False, capture_resources: bool = False,
-    operator_authorized: bool = False,
+    operator_authorized: bool = False, source_manifest_sha256: str | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Dispatch a managed operation through the enrolled pair's controller."""
     paused_only = action == "qualify-paused"
@@ -123,6 +123,7 @@ def run_paired_command(
     try:
         if source_experiment_id is not None:
             source_experiment_id = experiment_id(source_experiment_id)
+        validate_replay_source_manifest(source_experiment_id, source_manifest_sha256)
         lab = load_paired_lab(lab_path)
         session = PairedNetworkSmokeSession(
             lab, state_path, operator_authorized=True, capture_dns=capture_dns, capture_tcp=capture_tcp,
@@ -139,7 +140,9 @@ def run_paired_command(
                 elif source_experiment_id is None:
                     record = session.run(cancellation=cancellation)
                 else:
-                    record = session.replay(source_experiment_id, cancellation=cancellation)
+                    record = session.replay(
+                        source_experiment_id, cancellation=cancellation, manifest_sha256=source_manifest_sha256,
+                    )
     except (LabBusy, RecoveryRequired) as exc:
         status = "busy" if isinstance(exc, LabBusy) else "recovery-required"
         return 1, {"ok": False, "status": status, "error": str(exc)[:_MAX_ERROR_CHARS]}

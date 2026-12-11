@@ -21,7 +21,7 @@ import test_evidence as evidence_fixture
 from chameleon.__main__ import main
 from chameleon.config import MAX_CONFIG_BYTES
 from chameleon.controller import Controller
-from chameleon.evidence import EvidenceWriter
+from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import canonical_json
 from chameleon.research_api import MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.research_http import MAX_BODY_BYTES, MAX_HEADER_BYTES, create_research_server
@@ -370,6 +370,8 @@ class ResearchHTTPTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(inventory["verification"], "manifest-only")
         self.assertEqual(inventory["runs"][0]["experiment_id"], FIRST)
+        digest = EvidenceBundle.open(self.root, FIRST).manifest.sha256
+        self.assertEqual(inventory["runs"][0]["manifest_sha256"], digest)
         self.assertEqual(inventory["next_cursor"], FIRST)
         filters = "event_type=lifecycle&collector_id=test-source&after=0&limit=1"
         status, _, page = self.exchange("GET", f"{EVENTS}?{filters}")
@@ -387,6 +389,12 @@ class ResearchHTTPTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(replay["scope"], "preparation-only")
         self.assertEqual(replay["source_experiment_id"], FIRST)
+        self.assertEqual(replay["source_manifest_sha256"], digest)
+        pinned = {"run_id": FIRST, "manifest_sha256": digest}
+        status, _, same_plan = self.exchange("POST", REPLAY, body=pinned)
+        self.assertEqual((status, same_plan), (200, replay))
+        self.assert_error(self.exchange("POST", REPLAY, body=pinned | {"manifest_sha256": "0" * 64}), 409, "incompatible")
+        self.assert_error(self.exchange("POST", REPLAY, body=pinned | {"manifest_sha256": None}), 400, "invalid_request")
         self.assertNotIn("experiment_id", replay)
         self.assertEqual({path.name for path in self.root.iterdir()}, {FIRST, SECOND})
         self.assertEqual(before, {path.relative_to(self.root): path.read_bytes()

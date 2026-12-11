@@ -11,6 +11,7 @@ from .blackout_observation_evidence import (
 from .controller import CleanupStatus, EvidenceStatus, Outcome, RunSpec
 from .events import EventType
 from .evidence import EvidenceBundle, EvidenceError
+from .evidence_manifest import _SHA256
 from .worlds import WorldPlan, validate_world
 
 
@@ -33,6 +34,7 @@ class ReplayPlan:
     """Recorded replay inputs for subsequent controller admission."""
 
     source_experiment_id: str
+    source_manifest_sha256: str
     fixture_id: str
     fixture_sha256: str
     world: WorldPlan
@@ -46,6 +48,7 @@ class ReplayPlan:
             "schema_version": 1,
             "scope": "preparation-only",
             "source_experiment_id": self.source_experiment_id,
+            "source_manifest_sha256": self.source_manifest_sha256,
             "fixture": {"id": self.fixture_id, "sha256": self.fixture_sha256},
             "world": self.world.settings(),
             "world_sha256": self.world.sha256,
@@ -61,14 +64,20 @@ class ReplayPlan:
         return RunSpec(self.fixture_id, self.fixture_sha256, self.world.sha256, self.world.timeout_seconds)
 
 
-def prepare_replay(root: Path, source_experiment_id: str) -> ReplayPlan:
+def prepare_replay(root: Path, source_experiment_id: str, *, manifest_sha256: str | None = None) -> ReplayPlan:
     """Check the source bundle and freeze its fixture, world, and lab requirements."""
-    return prepare_bundle_replay(EvidenceBundle.open(root, source_experiment_id))
+    return prepare_bundle_replay(EvidenceBundle.open(root, source_experiment_id), manifest_sha256=manifest_sha256)
 
 
-def prepare_bundle_replay(bundle: EvidenceBundle) -> ReplayPlan:
+def prepare_bundle_replay(bundle: EvidenceBundle, *, manifest_sha256: str | None = None) -> ReplayPlan:
     """Freeze replay inputs from the bundle used for profile-specific checks."""
     manifest = bundle.manifest
+    source_manifest = manifest.sha256
+    if manifest_sha256 is not None:
+        if type(manifest_sha256) is not str or _SHA256.fullmatch(manifest_sha256) is None:
+            raise ReplayError("Replay requires a lowercase source manifest SHA-256")
+        if manifest_sha256 != source_manifest:
+            raise ReplayError("The replay source manifest does not match the selected SHA-256")
     if manifest.outcome is not Outcome.COMPLETED:
         raise ReplayError("Replay requires a completed source experiment")
     if (
@@ -90,6 +99,7 @@ def prepare_bundle_replay(bundle: EvidenceBundle) -> ReplayPlan:
     lab = cast(dict[str, str], metadata["lab"])
     return ReplayPlan(
         source_experiment_id=run.experiment_id,
+        source_manifest_sha256=source_manifest,
         fixture_id=run.fixture_id,
         fixture_sha256=fixture["sha256"],
         world=validate_world(metadata["world"]),

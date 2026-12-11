@@ -280,7 +280,7 @@ function downloadPlan(plan: Replay, runId: string) {
 
 function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps & { runId: string }) {
   const focusEventId = pin?.eventId;
-  const manifestSha256 = pin?.manifestSha256;
+  const manifestSha256 = pin?.manifestSha256 ?? run?.manifest_sha256 ?? undefined;
   const source = pin?.source;
   const [view, setView] = useState<View>('Timeline');
   const [eventType, setEventType] = useState<EventKind | ''>('');
@@ -289,7 +289,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const [history, setHistory] = useState([0]);
   const [retry, setRetry] = useState(0);
   const [rawRetry, setRawRetry] = useState(0);
-  const [replayRequest, setReplayRequest] = useState<{ client: ResearchClient }>();
+  const [replayRequest, setReplayRequest] = useState<{ client: ResearchClient; manifestSha256: string }>();
   const [selection, setSelection] = useState<{ client: ResearchClient; id: string | undefined; event?: Observation }>({ client, id: focusEventId });
   const opener = useRef<HTMLButtonElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -332,11 +332,10 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
     }
     return { raw, observation };
   } : null, [client, runId, canReadEvidence, selectedId, rawRetry, source, manifestSha256, pin]);
-  const fetchReplay = useMemo<Request<Replay> | null>(() => !pin && canReadEvidence && replayRequest?.client === client ? async signal => {
-    const plan = await client.prepareReplay(runId, signal);
-    if (plan.source_experiment_id !== runId) throw new Error('The service returned a replay plan for a different run.');
-    return plan;
-  } : null, [client, runId, pin, canReadEvidence, replayRequest]);
+  const fetchReplay = useMemo<Request<Replay> | null>(() => (
+    !pin && canReadEvidence && replayRequest?.client === client && replayRequest.manifestSha256 === manifestSha256
+      ? signal => client.prepareReplay(runId, signal, replayRequest.manifestSha256) : null
+  ), [client, runId, pin, canReadEvidence, manifestSha256, replayRequest]);
 
   const rawResult = useLoad(fetchRaw);
   const pageResult = useLoad(fetchPage);
@@ -367,7 +366,8 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
         {worldSha256 && <button className="button" type="button" onClick={() => onOpenWorld({
           runId, worldSha256, source: 'primary',
         })}>Open recorded world</button>}
-        {canReplay && <button className="button" type="button" disabled={replayResult.phase === 'loading'} onClick={() => setReplayRequest({ client })}>
+        {canReplay && manifestSha256 && <button className="button" type="button" disabled={replayResult.phase === 'loading'}
+          onClick={() => setReplayRequest({ client, manifestSha256 })}>
           {replayResult.phase === 'loading' ? 'Preparing replay…' : 'Prepare replay'}
         </button>}
       </div>}
@@ -391,11 +391,12 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
           {run.started_at && <div><dt>Started UTC</dt><dd className="mono">{run.started_at}</dd></div>}
           {run.ended_at && <div><dt>Ended UTC</dt><dd className="mono">{run.ended_at}</dd></div>}
           {run.replay_of && <div><dt>Replay source</dt><dd className="mono">{run.replay_of}</dd></div>}
+          {run.replay_source_manifest_sha256 && <div><dt>Replay source manifest</dt><dd className="mono">{run.replay_source_manifest_sha256}</dd></div>}
         </>}
       </dl>
       {replayResult.phase === 'error' && <p className="error" role="alert">{replayResult.message}</p>}
       {replayResult.phase === 'ready' && <div className="run-replay">
-        <div><h3>Replay plan prepared</h3><p className="subtle">Review or export the recorded inputs. The Blackout controller CLI handles execution and admission.</p></div>
+        <div><h3>Replay plan prepared</h3><p className="subtle">Use the source manifest SHA-256 from the exported plan when running the replay.</p></div>
         <button className="button" type="button" onClick={() => downloadPlan(replayResult.value, runId)}>Export plan</button>
         <details><summary>View plan JSON</summary><pre className="run-preview run-preview-text" tabIndex={0}>{JSON.stringify(replayResult.value, null, 2)}</pre></details>
       </div>}

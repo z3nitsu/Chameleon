@@ -120,13 +120,17 @@ class SmokeBackendTests(unittest.TestCase):
         source = self.controller.run(smoke_run_spec(self.world))
         source_path = self.evidence_root / source.run_id
         originals = {path.name: path.read_bytes() for path in source_path.iterdir()}
+        original = EvidenceBundle.open(self.evidence_root, source.run_id)
+        self.assertNotIn("replay_source_manifest_sha256", original.manifest.run.to_dict())
         plan = prepare_replay(self.evidence_root, source.run_id)
+        self.assertEqual(plan.source_manifest_sha256, original.manifest.sha256)
         spec = smoke_replay_spec(plan, self.control.lab)
         self.assertFalse(smoke_replay_resources(plan))
         self.control.reset.reset_mock()
         reopened = Controller(
             self.journal, self.control.lab.lab_id,
-            SmokeBackend(self.control, self.evidence, plan.world, replay_of=source.run_id),
+            SmokeBackend(self.control, self.evidence, plan.world, replay_of=source.run_id,
+                         replay_source_manifest_sha256=plan.source_manifest_sha256),
             lab_binding_sha256=self.control.lab.sha256, publisher=SimpleNamespace(publish_terminal=self.publisher),
         )
         replay = reopened.run(spec)
@@ -135,6 +139,9 @@ class SmokeBackendTests(unittest.TestCase):
         self.assertNotEqual(replay.run_id, source.run_id)
         bundle = EvidenceBundle.open(self.evidence_root, replay.run_id)
         self.assertEqual(bundle.manifest.run.to_dict()["replay_of"], source.run_id)
+        self.assertEqual(bundle.manifest.run.replay_source_manifest_sha256, original.manifest.sha256)
+        self.assertEqual(json.loads((self.evidence_root / replay.run_id / "run.json").read_bytes())["replay_source_manifest_sha256"],
+                         original.manifest.sha256)
         self.assertEqual(len(bundle.verify()), 8)
         self.assertEqual({path.name: path.read_bytes() for path in source_path.iterdir()}, originals)
 

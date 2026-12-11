@@ -45,6 +45,15 @@ _PAIR_JOURNALS = frozenset((_CONTROLLER_DB, _ANALYSIS_DB, _SIMULATOR_DB, _PAIRED
 _ROLE_ACTIVITY = ("mutations", "enrollments", "simulator_host_boots", "simulator_ready_records")
 
 
+def _require_local_evidence_directory(info: os.stat_result, identity: LogIdentity, account: int) -> None:
+    if (
+        not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        or info.st_uid != account or info.st_dev != identity.device
+    ):
+        raise ConfigurationError("Paired evidence requires an operator-owned local 0700 directory")
+
+
 def _check_lifecycle_journals(
     state: Path, lab: PairedNetworkSmokeLab, present: set[str], *, initializing: bool,
 ) -> None:
@@ -130,7 +139,10 @@ class PairedNetworkSmokeSession:
         excluded = self._log_devices | {lab.analysis.storage.filesystem_device, lab.simulator.storage.filesystem_device}
         return EvidenceStorageBinding(lab.evidence_storage, self._state, identity, lab.sha256, excluded_devices=excluded)
 
-    def _controller(self, *, allow_new: bool, replay_of: str | None = None, paused_only: bool = False) -> Controller:
+    def _controller(
+        self, *, allow_new: bool, replay_of: str | None = None, paused_only: bool = False,
+        replay_source_manifest_sha256: str | None = None,
+    ) -> Controller:
         state, lab = self._state, self._lab
         account = os.geteuid()
         identity = self._state_identity()
@@ -151,11 +163,8 @@ class PairedNetworkSmokeSession:
             evidence_info = _entry_if_present("evidence", fd)
             if storage is not None and evidence_info is not None:
                 raise ConfigurationError("Separate paired evidence storage conflicts with existing state/evidence")
-            if evidence_info is not None and (
-                not stat.S_ISDIR(evidence_info.st_mode) or stat.S_IMODE(evidence_info.st_mode) != 0o700
-                or evidence_info.st_uid != account or evidence_info.st_dev != identity.device
-            ):
-                raise ConfigurationError("Paired evidence requires an operator-owned local 0700 directory")
+            if evidence_info is not None:
+                _require_local_evidence_directory(evidence_info, identity, account)
             if phase is None and allow_new and not present and evidence_info is None:
                 if storage is not None:
                     storage.bind(allow_new=True)
@@ -202,7 +211,8 @@ class PairedNetworkSmokeSession:
             backend = PairedNetworkSmokeBackend(lab, analysis, simulator, journal, evidence,
                                                 operator_authorized=True, replay_of=replay_of, capture_dns=self._capture_dns,
                                                 capture_tcp=self._capture_tcp, capture_http=self._capture_http,
-                                                capture_resources=self._capture_resources)
+                                                capture_resources=self._capture_resources,
+                                                replay_source_manifest_sha256=replay_source_manifest_sha256)
             operation = {"paused_observer": backend.qualify_paused} if paused_only else {"publisher": backend}
             controller = Controller(state / _CONTROLLER_DB, lab.lab_id, backend,
                                     lab_binding_sha256=lab.sha256, **operation)
@@ -227,14 +237,30 @@ class PairedNetworkSmokeSession:
         spec = self._lab.run_spec
         return self._controller(allow_new=False).recover(expected_spec=spec)
 
-    def replay(self, source_experiment_id: str, *, cancellation: Event | None = None) -> RunRecord:
+    def replay(
+        self, source_experiment_id: str, *, cancellation: Event | None = None, manifest_sha256: str | None = None,
+    ) -> RunRecord:
         """Verify the sealed pair, world and collector policy before replay."""
-        controller = self._controller(allow_new=False, replay_of=source_experiment_id)
-        storage = None if self._lab.evidence_storage is None else self._evidence_storage(self._state_identity())
+        identity = self._state_identity()
+        storage = self._evidence_storage(identity)
+        evidence_root = self._state / "evidence"
+        try:
+            evidence_info = evidence_root.lstat()
+        except FileNotFoundError:
+            evidence_info = None
         if storage is not None:
+            if evidence_info is not None:
+                raise ConfigurationError("Separate paired evidence storage conflicts with existing state/evidence")
             storage.verify()
-        bundle = EvidenceBundle.open(storage.root if storage is not None else self._state / "evidence", source_experiment_id)
-        plan = prepare_bundle_replay(bundle)
+            evidence_root = storage.root
+        else:
+            if evidence_info is None:
+                raise ConfigurationError("Existing paired state requires the complete original journal and evidence set")
+            if evidence_root.resolve(strict=True) != evidence_root:
+                raise ConfigurationError("Paired replay requires the original unlinked evidence directory")
+            _require_local_evidence_directory(evidence_info, identity, os.geteuid())
+        bundle = EvidenceBundle.open(evidence_root, source_experiment_id)
+        plan = prepare_bundle_replay(bundle, manifest_sha256=manifest_sha256)
         binding = self._lab.analysis.binding
         expected_lab = ReplayLab(self._lab.sha256, binding.domain_uuid, binding.snapshot_name, binding.snapshot_xml_sha256)
         spec = self._lab.run_spec
@@ -266,4 +292,7 @@ class PairedNetworkSmokeSession:
             read_paired_resource_evidence(bundle)
         if storage is not None:
             storage.verify()
+        controller = self._controller(
+            allow_new=False, replay_of=plan.source_experiment_id, replay_source_manifest_sha256=plan.source_manifest_sha256,
+        )
         return controller.run(spec, cancellation=cancellation)

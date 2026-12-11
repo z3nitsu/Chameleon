@@ -83,10 +83,10 @@ chameleon network-smoke run --lab "$LAB" --state "$STATE" \
 chameleon network-smoke recover --lab "$LAB" --state "$STATE" \
   --world examples/blackout.v1.json --operator-authorized
 chameleon network-smoke replay "$SOURCE_ID" --lab "$LAB" --state "$STATE" \
-  --operator-authorized
+  --manifest-sha256 "$SOURCE_MANIFEST_SHA256" --operator-authorized
 ```
 
-Use a private state directory dedicated to this provider and fixture. Recovery takes the original world. Replay uses the original lab state, fixture, world, and collector policy from the sealed source. The zero-NIC qualification expects the fixture's exit code `1` because its simulated services are unavailable. A successful controller operation reports `status: "completed"` and retains the observed fixture code separately.
+Use a private state directory dedicated to this provider and fixture. Recovery takes the original world. Replay uses the original lab state, fixture, world, and collector policy from the sealed source. Take `SOURCE_MANIFEST_SHA256` from the prepared replay plan. The zero-NIC qualification expects the fixture's exit code `1` because its simulated services are unavailable. A successful controller operation reports `status: "completed"` and retains the observed fixture code separately. [Manifest-pinned replay](COMPARISON.md#preparing-a-replay)
 
 ### Paired connected worlds
 
@@ -112,7 +112,8 @@ On success, both commands report `status: "paused-verified"` with `record`, `pau
 ```sh
 chameleon paired run --lab LAB.json --state STATE_DIRECTORY
 chameleon paired recover --lab LAB.json --state STATE_DIRECTORY
-chameleon paired replay EXPERIMENT_ID --lab LAB.json --state STATE_DIRECTORY
+chameleon paired replay "$SOURCE_ID" --lab LAB.json --state STATE_DIRECTORY \
+  --manifest-sha256 "$SOURCE_MANIFEST_SHA256"
 ```
 
 ### Native UDP peer probe

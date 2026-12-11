@@ -57,10 +57,12 @@ class NetworkSmokeCliTests(unittest.TestCase):
         self.assertEqual((code, response["status"], response["record"]["exit_code"]), (0, "completed", 1))
 
     def test_replay_uses_the_sealed_source_without_a_world_override(self):
-        code, response = self.invoke("replay", source_experiment_id=_SOURCE)
+        digest = "3" * 64
+        code, response = self.invoke("replay", source_experiment_id=_SOURCE, source_manifest_sha256=digest)
         self.reader.assert_not_called()
         self.assertEqual(self.session.replay.call_args.args, (_SOURCE,))
         self.assertIsInstance(self.session.replay.call_args.kwargs["cancellation"], threading.Event)
+        self.assertEqual(self.session.replay.call_args.kwargs["manifest_sha256"], digest)
         self.assertEqual((code, response["replay_of"]), (0, _SOURCE))
 
     def test_recovery_only_reconciles_the_original_world(self):
@@ -73,6 +75,8 @@ class NetworkSmokeCliTests(unittest.TestCase):
         for action, options in (
             ("run", {"operator_authorized": False}), ("run", {"world_path": None}),
             ("replay", {"source_experiment_id": "../foreign"}), ("recover", {"source_experiment_id": _SOURCE}),
+            ("run", {"source_manifest_sha256": "3" * 64}),
+            ("replay", {"source_experiment_id": _SOURCE, "source_manifest_sha256": "F" * 64}),
         ):
             with self.subTest(action=action, options=options), self.assertRaises(ConfigurationError):
                 self.invoke(action, **options)

@@ -5,6 +5,7 @@ from time import monotonic_ns
 
 from .blackout_profile import BLACKOUT_FIXTURE_DIGESTS, BLACKOUT_SMOKE_FIXTURE_ID
 from .controller import Budget, ContainmentReceipt, ContainmentRejected, EvidenceStatus, RunSpec
+from .evidence_manifest import validate_replay_source_manifest
 from .qemu_resource_capture import (
     MAX_QEMU_RESOURCE_SAMPLES, QemuResourceCaptureError, encode_qemu_resource_capture,
 )
@@ -75,15 +76,18 @@ class SmokeBackend:
 
     def __init__(
         self, control: SmokeLibvirtControl, evidence: SmokeEvidenceStore, world: WorldPlan, *,
-        replay_of: str | None = None, resource_capture: bool = False, lifecycle_capture: bool = False,
+        replay_of: str | None = None, replay_source_manifest_sha256: str | None = None,
+        resource_capture: bool = False, lifecycle_capture: bool = False,
     ) -> None:
         if type(resource_capture) is not bool or type(lifecycle_capture) is not bool:
             raise ValueError("Managed Blackout capture policies must use explicit Boolean values")
+        validate_replay_source_manifest(replay_of, replay_source_manifest_sha256)
         self._control = control
         self._evidence = evidence
         self._world = world
         self._spec = smoke_run_spec(world, fixture_id=control.lab.fixture_id)
         self._replay_of = replay_of
+        self._replay_source_manifest_sha256 = replay_source_manifest_sha256
         self._resource_capture = resource_capture
         self._lifecycle_capture = lifecycle_capture
         self._paused: PausedSmokeFacts | None = None
@@ -112,6 +116,7 @@ class SmokeBackend:
             budget.run_id, spec=spec, world=self._world, lab_binding_sha256=lab.sha256,
             vm_uuid=lab.binding.domain_uuid, snapshot_name=lab.binding.snapshot_name,
             baseline_sha256=lab.binding.snapshot_xml_sha256, replay_of=self._replay_of,
+            replay_source_manifest_sha256=self._replay_source_manifest_sha256,
             resource_capture=self._resource_capture, lifecycle_capture=self._lifecycle_capture,
         )
 

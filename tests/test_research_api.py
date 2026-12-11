@@ -43,7 +43,7 @@ class ResearchAPITests(unittest.TestCase):
 
     def write_bundle(
         self, run_id: str, world_name: str = "blackout", *, sealed: bool = True, completed: bool = True,
-        digest: str = "1" * 64,
+        digest: str = "1" * 64, replay_of: str | None = None, replay_source_manifest_sha256: str | None = None,
     ) -> None:
         """Make a real evidence bundle from clearly synthetic records."""
         world = load_world(EXAMPLES / f"{world_name}.v1.json")
@@ -61,7 +61,8 @@ class ResearchAPITests(unittest.TestCase):
             "started_at": START,
             "collectors": [TRACE, CONTROL],
             "required_coverage": [{"collector_id": TRACE["id"], "event_type": "file-create"}],
-            "replay_of": None,
+            "replay_of": replay_of,
+            **({"replay_source_manifest_sha256": replay_source_manifest_sha256} if replay_source_manifest_sha256 is not None else {}),
         })
         if not sealed:
             return
@@ -260,12 +261,25 @@ class ResearchAPITests(unittest.TestCase):
         plan = self.api.prepare_replay(FIRST).to_dict()
         self.assertEqual(plan["scope"], "preparation-only")
         self.assertEqual(plan["source_experiment_id"], FIRST)
+        self.assertEqual(plan["source_manifest_sha256"], EvidenceBundle.open(self.root, FIRST).manifest.sha256)
         self.assertNotIn("experiment_id", plan)
         self.assertEqual(before, {path.name: path.read_bytes() for path in (self.root / FIRST).iterdir()})
         self.assertEqual({entry.name for entry in self.root.iterdir()}, {FIRST, SECOND, THIRD})
         self.assert_problem(ResearchProblem.INCOMPATIBLE, self.api.prepare_replay, THIRD)
         (self.root / SECOND / "artifact-trace.raw").write_bytes(b"corrupt")
         self.assert_problem(ResearchProblem.UNAVAILABLE, self.api.compare, [FIRST], [SECOND])
+
+    def test_inventory_exposes_each_manifest_digest_and_sealed_replay_origin(self) -> None:
+        self.write_bundle(FIRST)
+        source_digest = EvidenceBundle.open(self.root, FIRST).manifest.sha256
+        self.write_bundle(SECOND, replay_of=FIRST, replay_source_manifest_sha256=source_digest)
+        self.write_bundle(THIRD, sealed=False)
+        source, successor, unavailable = self.api.list_runs().to_dict()["runs"]
+        self.assertEqual((source["manifest_sha256"], source["replay_source_manifest_sha256"]), (source_digest, None))
+        self.assertEqual((successor["replay_of"], successor["replay_source_manifest_sha256"]), (FIRST, source_digest))
+        self.assertEqual(successor["manifest_sha256"], EvidenceBundle.open(self.root, SECOND).manifest.sha256)
+        self.assertNotEqual(successor["manifest_sha256"], source_digest)
+        self.assertIsNone(unavailable["manifest_sha256"])
 
     def test_comparison_rejects_bad_cohorts_and_budgets(self) -> None:
         self.write_bundle(FIRST)

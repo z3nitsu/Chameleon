@@ -579,7 +579,7 @@ def _run_cancellable(controller: Controller, spec: RunSpec) -> RunRecord:
 
 def run_blackout_command(
     action: str, *, lab_path: Path, state_path: Path, world_path: Path | None = None,
-    replay_source: str | None = None,
+    replay_source: str | None = None, source_manifest_sha256: str | None = None,
     control_factory: Callable[[SmokeLab, SmokeJournal, RunSpec], SmokeLibvirtControl] | None = None,
     expected_run_id: str | None = None,
 ) -> tuple[int, dict[str, object]]:
@@ -591,6 +591,8 @@ def run_blackout_command(
     if expected_run_id is not None and action != "recover":
         raise ConfigurationError("An expected pending run ID requires Blackout recovery")
     replaying = action == "replay"
+    if source_manifest_sha256 is not None and not replaying:
+        raise ConfigurationError("A source manifest pin requires Blackout replay")
     if replaying != (replay_source is not None) or replaying != (world_path is None):
         raise ConfigurationError("Supply the sealed source for replay or the world file for run and recovery")
     _require_linux()
@@ -603,6 +605,7 @@ def run_blackout_command(
         state = _private_path(state_path, "Blackout state")
         resource_capture = action == "run"
         lifecycle_capture = action == "run"
+        replay_source_manifest_sha256 = None
         if replay_source is None:
             assert world_path is not None
             world = validate_world(decode_json_object(
@@ -626,13 +629,14 @@ def run_blackout_command(
         with storage_binding as storage:
             evidence_root = state / "evidence" if storage is None else storage.root
             if replay_source is not None:
-                plan = prepare_replay(evidence_root, replay_source)
+                plan = prepare_replay(evidence_root, replay_source, manifest_sha256=source_manifest_sha256)
                 if storage is not None:
                     storage.verify()
                 spec = smoke_replay_spec(plan, lab)
                 resource_capture = smoke_replay_resources(plan)
                 lifecycle_capture = smoke_replay_lifecycle(plan)
                 world = plan.world
+                replay_source_manifest_sha256 = plan.source_manifest_sha256
             if state_identity is not None:
                 _register_state(lab, state, state_identity)
 
@@ -659,7 +663,7 @@ def run_blackout_command(
             evidence = SmokeEvidenceStore(evidence_root, lifecycle_reader=read_lifecycle, **root_check)
             backend = SmokeBackend(
                 control, evidence, world, replay_of=replay_source, resource_capture=resource_capture,
-                lifecycle_capture=lifecycle_capture,
+                lifecycle_capture=lifecycle_capture, replay_source_manifest_sha256=replay_source_manifest_sha256,
             )
             controller = Controller(
                 state / _CONTROLLER_DB, lab.lab_id, backend, lab_binding_sha256=lab.sha256, publisher=evidence,
@@ -677,6 +681,7 @@ def run_blackout_command(
         code, response = _record_result(result, recover=recover)
         if replay_source is not None:
             response["replay_of"] = replay_source
+            response["replay_source_manifest_sha256"] = replay_source_manifest_sha256
         return code, response
     except (LabBusy, RecoveryRequired) as exc:
         status = "busy" if isinstance(exc, LabBusy) else "recovery-required"
