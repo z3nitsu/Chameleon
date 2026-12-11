@@ -3,11 +3,13 @@
 import socket
 import sys
 import unittest
+from dataclasses import replace
 from errno import ENOBUFS
 from struct import Struct, pack
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
+from chameleon.host_link_identity import pin_network_namespace
 from chameleon.route_netlink import (
     LinkIdentity,
     RouteNetlinkError,
@@ -587,3 +589,24 @@ class NativeLinuxLinkTests(unittest.TestCase):
     def test_reads_empty_master_filtered_dump_for_current_namespace_loopback(self) -> None:
         index = socket.if_nametoindex("lo")
         self.assertEqual(dump_bridge_members(index), ())
+
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux NETLINK_ROUTE")
+    def test_complete_kernel_inventory_refuses_pair_claiming_loopback_as_its_bridge(self) -> None:
+        with pin_network_namespace():
+            loopback = socket.if_nametoindex("lo")
+            expected, _ = paired_namespace_rows()
+            bridge, analysis, simulator = expected
+            first, second = [link.ifindex for link in expected if link.ifindex != loopback][:2]
+            # Keep the proposed roster internally consistent. The kernel's
+            # loopback alone makes this bridge enrollment impossible.
+            links = (
+                replace(bridge, ifindex=loopback),
+                replace(analysis, ifindex=first, master_ifindex=loopback),
+                replace(simulator, ifindex=second, master_ifindex=loopback),
+            )
+            with self.assertRaises(RouteNetlinkError) as rejected:
+                require_paired_link_inventory(links)
+            self.assertIn(str(rejected.exception), (
+                "The paired namespace must contain exactly loopback, the enrolled bridge, and both TAPs.",
+                "The paired namespace inventory differs from the observed bridge and TAPs.",
+            ))
