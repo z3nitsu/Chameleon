@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import cast
 
 from .comparison import MAX_COMPARISON_EVENTS, MAX_COMPARISON_LOG_BYTES, MAX_COMPARISON_RAW_BYTES, MAX_REPORT_BYTES
+from .controller import CleanupStatus, Outcome
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import canonical_json
 from .fixture_profile_report import _cohort_identity
@@ -69,6 +70,43 @@ def _require_study_budget(worlds: tuple[_WorldEvidence, ...]) -> None:
         raise WorldRepeatabilityError("The repeatability study exceeds the combined evidence verification budget")
 
 
+def _dns_tap_summary(reports: list[dict[str, object]]) -> dict[str, object]:
+    deltas: list[int] = []
+    fixture_runs = timeouts = retained_queries = retained_replies = 0
+    for report in reports:
+        receipts = cast(dict[str, object], report["fixture_receipts"])
+        terminal = cast(dict[str, object] | None, receipts["terminal"])
+        expected_exit = report["expected_exit_code"]
+        if (
+            report["outcome"] != Outcome.COMPLETED or report["cleanup"] != CleanupStatus.VERIFIED
+            or expected_exit is None or terminal is None or terminal["event"] != "fixture_completed"
+            or terminal["exit_code"] != expected_exit or report["recorded_exit_code"] != expected_exit
+            or report["supervisor_wait"] is None or report["trace_exit"] is None
+        ):
+            continue
+        fixture_runs += 1
+
+        dns = cast(dict[str, object], report["dns"])
+        tap = cast(dict[str, object] | None, dns.get("tap_observation"))
+        if tap is not None and dns["status"] == "corroborated" and tap["status"] == "paired-timestamps":
+            delta = tap["timestamp_delta_ns"]
+            if type(delta) is int and delta > 0:
+                deltas.append(delta)
+        receipt = cast(dict[str, object] | None, dns["fixture_receipt"])
+        if receipt is not None and receipt.get("outcome") == "unavailable" and receipt.get("error") == "timeout":
+            timeouts += 1
+            if tap is not None:
+                retained_queries += tap["request"] is not None
+                retained_replies += tap["response"] is not None
+
+    return {
+        "timestamp_pairs": len(deltas), "minimum_timestamp_delta_ns": min(deltas, default=None),
+        "maximum_timestamp_delta_ns": max(deltas, default=None), "completed_fixture_runs": fixture_runs,
+        "fixture_timeouts": timeouts, "timeouts_with_retained_query": retained_queries,
+        "timeouts_with_retained_reply": retained_replies,
+    }
+
+
 def _review_world(cohort: _WorldEvidence) -> dict[str, object]:
     name = cohort.selection.name
     reports = []
@@ -104,6 +142,7 @@ def _review_world(cohort: _WorldEvidence) -> dict[str, object]:
         "recorded_outcomes_met": not issues and all(report["matches"] is True for report in reports),
         "issues": issues,
         "protocols": protocols,
+        "dns_tap": _dns_tap_summary(reports),
         "runs": reports,
     }
 

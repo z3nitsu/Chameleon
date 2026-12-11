@@ -19,6 +19,7 @@ from chameleon.evidence_manifest import canonical_json
 from chameleon.fixture_receipts import FixtureId
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
+from chameleon.packet_capture_pcap import PacketCapturePcap
 from chameleon.paired_http_console import encode_http_console_row
 from chameleon.paired_http_evidence import PairedHttpEvidence
 from chameleon.simulator_supervisor import SimulatorProviderPins
@@ -30,7 +31,7 @@ from test_fixture_receipts import network
 from test_http_log import line
 from test_network_smoke_files_evidence import _transcript
 from test_network_smoke_store import BASELINE, DEPLOYMENT, SNAPSHOT, VM, result
-from test_paired_dns_capture_evidence import capture, envelope
+from test_paired_dns_capture_evidence import envelope
 from test_paired_dns_capture_store import _SCOPE
 from test_simulator_boot import BOTH
 import test_paired_world_evidence as paired_world
@@ -45,11 +46,11 @@ _EXPECTED = {
 }
 
 
-def fixture_capture(dns_code, http_code, directory):
+def fixture_capture(dns_code, http_code, directory, *, dns_error="socket-error"):
     exit_code = int(dns_code is None or http_code is None)
     _, trace, _, _ = _transcript(exit_code, directory=directory)
     dns = (network("dns_reply", outcome="observed", rcode=dns_code) if dns_code is not None else
-           network("dns_reply", outcome="unavailable", error="socket-error"))
+           network("dns_reply", outcome="unavailable", error=dns_error))
     http = (network("http_reply", outcome="observed", status_code=http_code) if http_code is not None else
             network("http_reply", outcome="unavailable", error="socket-error"))
     recorded = supervisor._Capture(outcome="exited", returncode=exit_code)
@@ -78,7 +79,10 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         for index, name in enumerate(("blackout", "blackout", *WORLD_NAMES), 1):
             self.bundles[name].append(self.seal(name, index))
 
-    def seal(self, name, index, *, baseline=BASELINE, crossed_dns=False):
+    def seal(
+        self, name, index, *, baseline=BASELINE, crossed_dns=False, dns_timeout=False,
+        dns_timestamps=(123, 246), kernel_drops=0, interrupted=False,
+    ):
         world = self.worlds[name]
         root = self.roots[name]
         run_id = f"{index:032x}"
@@ -110,19 +114,28 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
             store.stage_simulator_readiness(run_id, prefix)
             if dns_code is not None:
                 frames = exchange(rcode=3 if crossed_dns else dns_code)
-                store.stage_dns_capture(run_id, envelope(capture(*frames), run_id=run_id))
+                pcap = PacketCapturePcap()
+                for frame, timestamp in zip(frames[:len(dns_timestamps)], dns_timestamps, strict=True):
+                    pcap.append(frame, seconds=100, nanoseconds=timestamp)
+                store.stage_dns_capture(run_id, envelope(
+                    pcap, run_id=run_id, kernel_packets=pcap.record_count + kernel_drops, kernel_drops=kernel_drops,
+                ))
             assert http_code is not None
             console = prefix + encode_http_console_row(line(status=str(http_code)), offset=0)
             store.stage_http_capture(run_id, PairedHttpEvidence.from_capture(
                 run_id=run_id, provenance=paired, startup_prefix=prefix, capture=result(console),
             ))
 
-        exit_code, observed = fixture_capture(dns_code, http_code, f"{index:08x}".encode("ascii"))
-        staged = store.stage_capture(run_id, observed)
-        self.assertEqual((staged.exit_code, staged.evidence_status), (exit_code, EvidenceStatus.COMPLETE))
+        exit_code, observed = fixture_capture(
+            None if dns_timeout else dns_code, http_code, f"{index:08x}".encode("ascii"),
+            dns_error="timeout" if dns_timeout else "socket-error",
+        )
+        staged = store.stage_capture(run_id, observed, interrupted=interrupted)
+        expected_status = EvidenceStatus.PARTIAL if interrupted else EvidenceStatus.COMPLETE
+        self.assertEqual((staged.exit_code, staged.evidence_status), (exit_code, expected_status))
         store.publish(RunRecord(
             run_id, "synthetic-repeatability-lab", deployment, spec, "2026-12-08T00:00:00Z", "2026-12-08T00:00:02Z",
-            Outcome.COMPLETED, exit_code, EvidenceStatus.COMPLETE, CleanupStatus.VERIFIED, True, True,
+            Outcome.INTERRUPTED if interrupted else Outcome.COMPLETED, exit_code, expected_status, CleanupStatus.VERIFIED, True, True,
         ))
         return EvidenceBundle.open(root, run_id)
 
@@ -161,6 +174,12 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
             with self.subTest(world=name):
                 self.assertEqual(cohort["world_sha256"], self.worlds[name].sha256)
                 self.assertEqual(len(cohort["runs"]), len(self.bundles[name]))
+                timed = _EXPECTED[name][0] is not None
+                self.assertEqual(cohort["dns_tap"], {
+                    "timestamp_pairs": int(timed), "minimum_timestamp_delta_ns": 123 if timed else None,
+                    "maximum_timestamp_delta_ns": 123 if timed else None, "completed_fixture_runs": len(self.bundles[name]),
+                    "fixture_timeouts": 0, "timeouts_with_retained_query": 0, "timeouts_with_retained_reply": 0,
+                })
                 for protocol, expected_code in zip(("dns", "http"), _EXPECTED[name], strict=True):
                     observation = cohort["protocols"][protocol]
                     self.assertEqual(observation["expected_code"], expected_code)
@@ -175,6 +194,36 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         ghost = next(cohort for cohort in report["worlds"] if cohort["name"] == "ghost-internet")
         self.assertEqual(ghost["protocols"]["dns"]["counts"]["not-met"], 1)
         self.assertEqual(ghost["protocols"]["http"]["counts"]["corroborated"], 1)
+        self.assertEqual(ghost["dns_tap"]["timestamp_pairs"], 0)
+
+    def test_tap_aggregation_keeps_native_packet_time_separate_from_fixture_timeouts(self):
+        slow = "slow-internet"
+        self.bundles[slow].extend((
+            self.seal(slow, 8, dns_timestamps=(333, 150_000_372)),
+            self.seal(slow, 9, dns_timeout=True, dns_timestamps=(123,)),
+            self.seal(slow, 10, dns_timeout=True, dns_timestamps=()),
+            self.seal(slow, 11, dns_timestamps=(123, 400_000_031), kernel_drops=1),
+            self.seal(slow, 12, dns_timeout=True, dns_timestamps=(123, 500_000_013)),
+        ))
+        code, stdout, stderr = self.invoke(self.plan())
+        self.assertEqual((code, stderr), (0, ""))
+        report = json.loads(stdout)
+        cohorts = {cohort["name"]: cohort for cohort in report["worlds"]}
+        self.assertIs(report["recorded_outcomes_met"], True)
+        self.assertEqual(cohorts[slow]["dns_tap"], {
+            "timestamp_pairs": 2, "minimum_timestamp_delta_ns": 123, "maximum_timestamp_delta_ns": 150_000_039,
+            "completed_fixture_runs": 6, "fixture_timeouts": 3, "timeouts_with_retained_query": 2, "timeouts_with_retained_reply": 1,
+        })
+        self.assertEqual(cohorts["ghost-internet"]["dns_tap"]["maximum_timestamp_delta_ns"], 123)
+        self.assertEqual(cohorts["blackout"]["dns_tap"]["fixture_timeouts"], 0)
+
+        self.bundles[slow].append(self.seal(slow, 13, dns_timeout=True, dns_timestamps=(123,), interrupted=True))
+        code, stdout, stderr = self.invoke(self.plan())
+        self.assertEqual((code, stderr), (1, ""))
+        after = next(cohort for cohort in json.loads(stdout)["worlds"] if cohort["name"] == slow)
+        self.assertEqual(after["dns_tap"], cohorts[slow]["dns_tap"])
+        self.assertEqual(after["runs"][-1]["dns"]["fixture_receipt"]["error"], "timeout")
+        self.assertIsNone(after["runs"][-1]["supervisor_wait"])
 
     def test_wrong_pin_changed_bytes_and_a_mixed_blackout_baseline_are_hard_refusals(self):
         plan = self.plan()

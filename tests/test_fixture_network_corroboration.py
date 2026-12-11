@@ -13,6 +13,7 @@ from chameleon.controller import EvidenceStatus, Outcome
 from chameleon.evidence import EvidenceBundle, _raw_path
 from chameleon.events import RawReference
 from chameleon.fixture_network_corroboration import FixtureNetworkCorroborationError, corroborate_fixture_network
+from chameleon.packet_capture_pcap import PacketCapturePcap
 from chameleon.paired_http_console import encode_http_console_limit, encode_http_console_row
 from fixtures import blackout_smoke_supervisor as supervisor
 from test_fixture_receipts import network
@@ -51,6 +52,7 @@ def exchange(*, transaction=123, rcode=0, request_flags=0, reply_question=QUESTI
 class FixtureNetworkCorroborationTests(unittest.TestCase):
     def paired(
         self, *, frames=(), http_lines=(), include_tcp=False, fixture=True, retain_dns=True, retain_http=True, http_limit=False,
+        pcap=None, kernel_drops=1, unretained=0,
     ):
         staged = paired_fixture.PairedHttpStoreTests()
         self.addCleanup(staged.doCleanups)
@@ -59,7 +61,10 @@ class FixtureNetworkCorroborationTests(unittest.TestCase):
         if fixture:
             staged.store.stage_capture(RUN, fixture_console())
         if retain_dns:
-            observation = envelope(capture(*frames), run_id=RUN, kernel_packets=len(frames) + 1, kernel_drops=1)
+            pcap = capture(*frames) if pcap is None else pcap
+            observation = envelope(
+                pcap, run_id=RUN, kernel_packets=pcap.record_count + kernel_drops + unretained, kernel_drops=kernel_drops,
+            )
             staged.store.stage_dns_capture(RUN, replace(observation, include_tcp=include_tcp))
         if retain_http:
             offset = 0
@@ -110,10 +115,58 @@ class FixtureNetworkCorroborationTests(unittest.TestCase):
                 self.assertEqual(version, "2" if include_tcp else "1")
                 self.assertEqual(report["dns"]["independent"]["health"]["kernel_drops"], 1)
                 self.assertIsNone(report["dns"]["independent"]["health"]["capture_limit"])
+                tap = report["dns"]["tap_observation"]
+                self.assertEqual(tap["status"], "capture-gaps")
+                self.assertEqual(tap["request"]["timestamp_ns"], "100000000123")
+                self.assertEqual(tap["response"]["timestamp_ns"], "100000000246")
+                self.assertIsNone(tap["timestamp_delta_ns"])
                 self.assertEqual(report["http"]["independent"]["health"]["limit_reasons"], ["guest-export-limit"])
                 if include_tcp:
                     self.assertIn({"code": "outside-scope", "count": 1}, report["dns"]["independent"]["issues"])
                 self.assert_references(bundle, report, frames)
+
+    def test_tap_observation_preserves_original_nanoseconds_across_second_boundary(self):
+        query, reply = exchange()
+        pcap = PacketCapturePcap()
+        pcap.append(query, seconds=1_800_000_000, nanoseconds=999_999_831)
+        pcap.append(reply, seconds=1_800_000_001, nanoseconds=74)
+        bundle = self.paired(pcap=pcap, kernel_drops=0)
+        dns = self.corroborate(bundle)["dns"]
+        self.assertEqual(dns["status"], "corroborated")
+        tap = dns["tap_observation"]
+        self.assertEqual((tap["status"], tap["clock"], tap["timestamp_delta_ns"]), ("paired-timestamps", "host-realtime", 243))
+        pair, = dns["independent"]["pairs"]
+        for role, timestamp, frame in (
+            ("request", "1800000000999999831", query), ("response", "1800000001000000074", reply),
+        ):
+            with self.subTest(role=role):
+                self.assertEqual(tap[role], {key: pair[role][key] for key in ("event_id", "raw_ref")} | {"timestamp_ns": timestamp})
+                self.assertEqual(bundle.inspect(RawReference.from_mapping(tap[role]["raw_ref"]))[16:], frame)
+
+    def test_unique_query_remains_attributable_without_a_linked_reply(self):
+        query, _ = exchange()
+        for unretained, status in ((0, "query-observed"), (1, "capture-gaps")):
+            with self.subTest(unretained=unretained):
+                bundle = self.paired(frames=(query,), kernel_drops=0, unretained=unretained)
+                dns = self.corroborate(bundle)["dns"]
+                self.assertEqual(dns["independent"]["status"], "no-linked-exchange")
+                tap = dns["tap_observation"]
+                self.assertEqual(tap["status"], status)
+                self.assertEqual(tap["request"]["timestamp_ns"], "100000000123")
+                self.assertEqual(bundle.inspect(RawReference.from_mapping(tap["request"]["raw_ref"]))[16:], query)
+                self.assertIsNone(tap["response"])
+                self.assertIsNone(tap["timestamp_delta_ns"])
+
+    def test_nonincreasing_tap_timestamps_never_produce_a_numeric_interval(self):
+        query, reply = exchange()
+        for reply_stamp, status in ((123, "timestamps-not-increasing"), (122, "unavailable")):
+            with self.subTest(reply_stamp=reply_stamp):
+                pcap = PacketCapturePcap()
+                pcap.append(query, seconds=100, nanoseconds=123)
+                pcap.append(reply, seconds=100, nanoseconds=reply_stamp)
+                tap = self.corroborate(self.paired(pcap=pcap, kernel_drops=0))["dns"]["tap_observation"]
+                self.assertEqual(tap["status"], status)
+                self.assertIsNone(tap["timestamp_delta_ns"])
 
     def test_different_retained_codes_report_conflict_without_hiding_original_receipts(self):
         http_unavailable = LINE.replace(b'"status":"200"', b'"status":"503"')
@@ -132,6 +185,8 @@ class FixtureNetworkCorroborationTests(unittest.TestCase):
         for kind in ("dns", "http"):
             self.assertEqual(report[kind]["status"], "ambiguous")
             self.assertEqual(report[kind]["independent"]["matching_pairs"], 2)
+        self.assertEqual(report["dns"]["tap_observation"]["status"], "ambiguous")
+        self.assertIsNone(report["dns"]["tap_observation"]["timestamp_delta_ns"])
 
     def test_wrong_wire_profile_and_unretained_evidence_remain_distinct(self):
         numeric_host = LINE.replace(b'"host":"fixture.test"', b'"host":"192.0.2.2"')
@@ -167,6 +222,11 @@ class FixtureNetworkCorroborationTests(unittest.TestCase):
         wrong_scope = (_SCOPE[0], _SCOPE[1] + 1)
         invalid = self.corroborate(bundle, scope=wrong_scope)
         self.assertEqual(invalid["dns"]["status"], "invalid")
+        for report in (missing_scope, invalid):
+            self.assertEqual(report["dns"]["tap_observation"], {
+                "status": "unavailable", "clock": "host-realtime", "request": None, "response": None,
+                "timestamp_delta_ns": None,
+            })
         with self.assertRaisesRegex(FixtureNetworkCorroborationError, "independently enrolled"):
             self.corroborate(bundle, scope=(_SCOPE[0], True))
 

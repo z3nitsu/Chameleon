@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import cast
 
 from .comparison import ComparisonError
+from .dns_tap_observation import DnsTapPacket, describe_dns_tap
 from .evidence import EvidenceBundle, EvidenceError
 from .events import DnsQuery, DnsResponse, Event, HttpRequest, HttpResponse
 from .fixture_profile_report import _fixture_receipts, _identity, _trace_references
@@ -89,41 +90,48 @@ def _artifact_status(
 
 def _matched_dns(
     bundle: EvidenceBundle, events: tuple[Event, ...], expected_scope: tuple[NetworkNamespaceIdentity, int] | None,
-) -> _Independent:
+) -> tuple[_Independent, dict[str, object]]:
     combined = dict(bundle.manifest.run.collectors).get(PCAP_COLLECTOR.id) == PAIRED_TRANSPORT_PCAP_COLLECTOR.version
     collector = PAIRED_TRANSPORT_PCAP_COLLECTOR if combined else PCAP_COLLECTOR
     capture_id, expected = (TRANSPORT_PCAP_ARTIFACT, _TRANSPORT_ARTIFACTS) if combined else (DNS_PCAP_ARTIFACT, _DNS_ARTIFACTS)
     artifact_status = _artifact_status(bundle, collector_id=collector.id, version=collector.version,
                                        expected=expected, reserved=_DNS_ARTIFACTS | _TRANSPORT_ARTIFACTS)
+    unavailable = describe_dns_tap(None, None, match_status="unavailable")
     if artifact_status is not None:
-        return _Independent(artifact_status)
+        return _Independent(artifact_status), unavailable
     if expected_scope is None:
-        return _Independent("scope-required")
+        return _Independent("scope-required"), unavailable
     try:
         evidence = read_paired_dns_capture_evidence(bundle, expected_scope=expected_scope, include_tcp=combined)
         result = evidence.normalize(artifact_id=capture_id)
     except ValueError:
-        return _Independent("invalid")
+        return _Independent("invalid"), unavailable
 
     stored = {event.event_id: event for event in events if event.collector == collector}
     candidates = {event.raw_ref.offset: event for event in result.events}
-    exact_queries, exact_responses = set(), set()
+    exact_queries: dict[str, DnsTapPacket] = {}
+    exact_responses: dict[str, DnsTapPacket] = {}
     for record in iter_managed_pcap(evidence.pcap):
         event = candidates.get(record.offset)
         if event is None:
             continue
+        retained = stored.get(event.event_id)
+        if retained is None or retained.raw_ref != event.raw_ref or record.length != event.raw_ref.length:
+            return _Independent("invalid"), unavailable
         payload = _udp(memoryview(record.frame)).data
+        timestamp_ns = record.seconds * 1_000_000_000 + record.nanoseconds
         if isinstance(event.payload, DnsQuery):
             if payload == build_dns_readiness_query(int.from_bytes(payload[:2], "big")):
-                exact_queries.add(event.event_id)
+                exact_queries[event.event_id] = DnsTapPacket(retained, timestamp_ns)
         elif payload[_DNS_HEADER_BYTES:_DNS_HEADER_BYTES + len(_FIXTURE_QUESTION)] == _FIXTURE_QUESTION:
-            exact_responses.add(event.event_id)
+            exact_responses[event.event_id] = DnsTapPacket(retained, timestamp_ns)
 
     pairs = []
     for match in result.matches:
         if match.query_event_id not in exact_queries or match.response_event_id not in exact_responses:
             continue
-        request, response = stored[match.query_event_id], stored[match.response_event_id]
+        request = exact_queries[match.query_event_id].event
+        response = exact_responses[match.response_event_id].event
         payload = response.payload
         if isinstance(payload, DnsResponse):
             pairs.append(_Pair(payload.response_code, request, response))
@@ -135,6 +143,12 @@ def _matched_dns(
         state = "invalid"
     else:
         state = "matched" if pairs else "no-linked-exchange"
+    query_packet = next(iter(exact_queries.values())) if len(exact_queries) == 1 else None
+    response_packet = exact_responses[pairs[0].response.event_id] if state == "matched" else None
+    capture_gaps = evidence.kernel_drops > 0 or evidence.limit is not None or evidence.kernel_packets != evidence.packet_records
+    tap_observation = describe_dns_tap(
+        query_packet, response_packet, match_status=state, capture_gaps=capture_gaps,
+    )
     health = {
         "status": result.health.status.value, "packet_records": evidence.packet_records,
         "kernel_packets": evidence.kernel_packets, "kernel_drops": evidence.kernel_drops,
@@ -142,7 +156,7 @@ def _matched_dns(
         "timestamp_resolution": result.health.timestamp_resolution,
         "capture_completeness": result.health.capture_completeness,
     }
-    return _Independent(state, tuple(pairs), issues, health)
+    return _Independent(state, tuple(pairs), issues, health), tap_observation
 
 
 def _matched_http(bundle: EvidenceBundle) -> _Independent:
@@ -227,15 +241,17 @@ def corroborate_fixture_network(
     if len(exits) > 1:
         raise FixtureNetworkCorroborationError("The fixture terminal receipt contradicts the trace or recorded run exit")
 
+    dns, tap_observation = _matched_dns(bundle, events, expected_dns_scope)
     protocols = {}
     for kind, field, source in (
-        ("dns", "rcode", _matched_dns(bundle, events, expected_dns_scope)), ("http", "status_code", _matched_http(bundle)),
+        ("dns", "rcode", dns), ("http", "status_code", _matched_http(bundle)),
     ):
         receipt = cast(dict[str, object] | None, receipts[kind])
         protocols[kind] = {
             "status": _probe_status(receipt, receipt_kind=field, fixture_status=receipts["status"], source=source),
             "fixture_receipt": receipt, "independent": source.to_dict(),
         }
+    protocols["dns"]["tap_observation"] = tap_observation
     return {
         "schema_version": 1, "scope": "fixture-network-corroboration", "experiment_id": manifest.run.experiment_id,
         "manifest_sha256": manifest_sha256, "fixture": identity["fixture"], "world_sha256": identity["world_sha256"],
