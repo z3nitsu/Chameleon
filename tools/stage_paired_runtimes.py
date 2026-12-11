@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Stage the reviewed Linux package inputs for both paired images."""
+"""Stage reviewed Linux package inputs for paired images or link qualification."""
 
 from __future__ import annotations
 
@@ -129,17 +129,12 @@ def _source_path(source: Path, name: str) -> tuple[Path, tuple[Path, ...]]:
     return source / name, ()
 
 
-def _collect_role(
+def _collect_runtime_sources(
     common: tuple[str, ...], providers: dict[str, tuple[Path, str]], source: Path, owner_uid: int,
-    snapshots: dict[str, tuple[bytes, tuple[str, ...], str]], *, simulator_role: bool,
-) -> tuple[dict[str, str], bytes, int]:
-    platform_programs = simulator._NETWORK_PROGRAMS if simulator_role else analysis._PAIRED_PROGRAMS
-    role_providers = providers if simulator_role else {}
-    base_programs = simulator._PROGRAMS if simulator_role else runtime._EXECUTABLES
-    executables = base_programs | platform_programs | role_providers.keys()
+    snapshots: dict[str, tuple[bytes, tuple[str, ...], str]], *, executables: frozenset[str],
+    extra_programs: frozenset[str], max_file: int, max_total: int,
+) -> tuple[dict[str, str], int]:
     dynamic_programs = executables - {runtime._LOAD_PATH, _PROVIDER_PATHS["coredns"]}
-    max_file = simulator.MAX_RUNTIME_FILE_BYTES if simulator_role else runtime.MAX_RUNTIME_FILE_BYTES
-    max_total = simulator.MAX_RUNTIME_BYTES if simulator_role else runtime.MAX_RUNTIME_BYTES
     pending = deque((*common, *sorted(executables)))
     queued = set(pending)
     manifest: dict[str, str] = {}
@@ -149,13 +144,13 @@ def _collect_role(
     while pending:
         name = pending.popleft()
         if len(manifest) >= runtime.MAX_RUNTIME_FILES or (
-            name not in role_providers and not runtime._is_runtime_path(name, extra_programs=platform_programs)
+            name not in providers and not runtime._is_runtime_path(name, extra_programs=extra_programs)
         ):
             raise PairedRuntimeStageError("The runtime closure exceeds its file limit or contains an unsupported path")
         if name not in snapshots:
             try:
-                if name in role_providers:
-                    path, reviewed_pin = role_providers[name]
+                if name in providers:
+                    path, reviewed_pin = providers[name]
                     provider_owner = path.lstat().st_uid
                     if provider_owner not in (0, os.geteuid()):
                         raise PairedRuntimeStageError("A simulator provider must be owned by root or the operator")
@@ -172,7 +167,7 @@ def _collect_role(
             if reviewed_pin is not None and pin != reviewed_pin:
                 raise PairedRuntimeStageError(f"The SHA-256 of {name} differs from the simulator boot enrollment")
             dependencies = () if name.endswith(".py") else elf_dependencies(
-                name, data, executables=frozenset(executables), dynamic_programs=frozenset(dynamic_programs),
+                name, data, executables=executables, dynamic_programs=dynamic_programs,
             )
             snapshots[name] = (data, dependencies, pin)
         data, dependencies, manifest[name] = snapshots[name]
@@ -186,6 +181,22 @@ def _collect_role(
                     raise PairedRuntimeStageError("The runtime closure exceeds its file limit")
                 queued.add(dependency)
                 pending.append(dependency)
+    return manifest, size
+
+
+def _collect_role(
+    common: tuple[str, ...], providers: dict[str, tuple[Path, str]], source: Path, owner_uid: int,
+    snapshots: dict[str, tuple[bytes, tuple[str, ...], str]], *, simulator_role: bool,
+) -> tuple[dict[str, str], bytes, int]:
+    platform_programs = simulator._NETWORK_PROGRAMS if simulator_role else analysis._PAIRED_PROGRAMS
+    role_providers = providers if simulator_role else {}
+    base_programs = simulator._PROGRAMS if simulator_role else runtime._EXECUTABLES
+    manifest, size = _collect_runtime_sources(
+        common, role_providers, source, owner_uid, snapshots,
+        executables=base_programs | platform_programs | frozenset(role_providers), extra_programs=platform_programs,
+        max_file=simulator.MAX_RUNTIME_FILE_BYTES if simulator_role else runtime.MAX_RUNTIME_FILE_BYTES,
+        max_total=simulator.MAX_RUNTIME_BYTES if simulator_role else runtime.MAX_RUNTIME_BYTES,
+    )
 
     manifest_data = canonical_json({"version" if simulator_role else "schema_version": 1, "files": manifest}) + b"\n"
     if len(manifest_data) > runtime.MAX_MANIFEST_BYTES:
@@ -203,27 +214,40 @@ def _collect_role(
     return manifest, manifest_data, size
 
 
+def _stage_paths(source_root: Path, output: Path) -> tuple[Path, Path, int]:
+    if sys.platform != "linux":
+        raise PairedRuntimeStageError("Runtime package staging requires Linux with anchored file operations")
+    source = source_root.absolute()
+    output = output.absolute()
+    if source.resolve(strict=True) != source or ".." in source.parts:
+        raise PairedRuntimeStageError("The reviewed package tree requires a canonical source root")
+    flags, _ = _linux_flags()
+    with ExitStack() as stack:
+        owner_uid = source.lstat().st_uid
+        if owner_uid not in (0, os.geteuid()):
+            raise PairedRuntimeStageError("The source root must be owned by root or the operator")
+        _directory_chain(source.as_posix(), owner_uid, flags, stack)
+    if any(output.is_relative_to(source / name) for name in ("usr", "lib", "lib64")):
+        raise PairedRuntimeStageError("The output must be outside the reviewed package directories")
+    if os.path.lexists(output):
+        raise PairedRuntimeStageError("The runtime stage output must be a new directory")
+    return source, output, owner_uid
+
+
+def _write_runtime(root: Path, files: dict[str, str], sources: dict[str, tuple[bytes, tuple[str, ...], str]]) -> None:
+    root.mkdir(mode=0o700)
+    for name in sorted(files):
+        destination = root / name
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _write_new(destination, sources[name][0])
+
+
 def stage_paired_runtimes(
     *, source_root: Path, boot_enrollment: Path, output: Path, coredns: Path | None = None, nginx: Path | None = None,
 ) -> dict[str, object]:
     """Stage both roles without executing their binaries or consulting the host loader."""
-    if sys.platform != "linux":
-        raise PairedRuntimeStageError("Runtime package staging requires Linux with anchored file operations")
     try:
-        source = source_root.absolute()
-        output = output.absolute()
-        if source.resolve(strict=True) != source or ".." in source.parts:
-            raise PairedRuntimeStageError("The reviewed package tree requires a canonical source root")
-        flags, _ = _linux_flags()
-        with ExitStack() as stack:
-            owner_uid = source.lstat().st_uid
-            if owner_uid not in (0, os.geteuid()):
-                raise PairedRuntimeStageError("The source root must be owned by root or the operator")
-            _directory_chain(source.as_posix(), owner_uid, flags, stack)
-        if any(output.is_relative_to(source / name) for name in ("usr", "lib", "lib64")):
-            raise PairedRuntimeStageError("The output must be outside the reviewed package directories")
-        if os.path.lexists(output):
-            raise PairedRuntimeStageError("The runtime stage output must be a new directory")
+        source, output, owner_uid = _stage_paths(source_root, output)
         boot = decode_simulator_boot(_read_source(boot_enrollment, MAX_SIMULATOR_BOOT_BYTES, "Simulator boot enrollment"))
         providers = {}
         for role, path, pin in (
@@ -243,12 +267,7 @@ def stage_paired_runtimes(
         directory = create_image_set_output(output)
         role_records = {}
         for role, (files, manifest, size) in roles.items():
-            root = directory / f"{role}-runtime"
-            root.mkdir(mode=0o700)
-            for name in sorted(files):
-                destination = root / name
-                destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                _write_new(destination, snapshots[name][0])
+            _write_runtime(directory / f"{role}-runtime", files, snapshots)
             _write_new(directory / f"{role}-manifest.json", manifest)
             role_records[role] = {"manifest_sha256": runtime._sha256(manifest), "files": len(files), "bytes": size}
         result = {
@@ -262,15 +281,55 @@ def stage_paired_runtimes(
         raise PairedRuntimeStageError(str(exc)) from exc
 
 
+def stage_paired_link_runtime(*, source_root: Path, output: Path) -> dict[str, object]:
+    """Stage the Python, iproute2 and nftables closure without executing those binaries."""
+    from . import build_paired_link_qualification as qualification
+
+    try:
+        source, output, owner_uid = _stage_paths(source_root, output)
+        snapshots: dict[str, tuple[bytes, tuple[str, ...], str]] = {}
+        files, size = _collect_runtime_sources(
+            _python_sources(source, owner_uid), {}, source, owner_uid, snapshots,
+            executables=qualification._PROGRAMS, extra_programs=qualification._NETWORK_PROGRAMS,
+            max_file=runtime.MAX_RUNTIME_FILE_BYTES, max_total=runtime.MAX_RUNTIME_BYTES,
+        )
+        manifest = canonical_json({"schema_version": 1, "files": files}) + b"\n"
+        if len(manifest) > runtime.MAX_MANIFEST_BYTES:
+            raise PairedRuntimeStageError("The staged runtime manifest exceeds its byte limit")
+        runtime._manifest(manifest, extra_programs=qualification._NETWORK_PROGRAMS, required=qualification._REQUIRED)
+        directory = create_image_set_output(output)
+        _write_runtime(directory / "runtime", files, snapshots)
+        _write_new(directory / "manifest.json", manifest)
+        result = {
+            "schema_version": 1, "scope": "paired-link-runtime-stage", "manifest_sha256": runtime._sha256(manifest),
+            "files": len(files), "bytes": size,
+        }
+        publish_image_set_marker(directory, canonical_json(result) + b"\n")
+        return result
+    except PairedRuntimeStageError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise PairedRuntimeStageError(str(exc)) from exc
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", required=True, type=Path, help="Reviewed x86-64 Linux package filesystem")
-    parser.add_argument("--boot-enrollment", required=True, type=Path, help="Canonical simulator boot enrollment")
+    profile = parser.add_mutually_exclusive_group(required=True)
+    profile.add_argument("--boot-enrollment", type=Path, help="Canonical simulator boot enrollment")
+    profile.add_argument("--link-qualification", action="store_true", help="Stage the diskless paired link fixture runtime")
     parser.add_argument("--coredns", type=Path, help="Reviewed CoreDNS binary when enrolled")
     parser.add_argument("--nginx", type=Path, help="Reviewed NGINX binary when enrolled")
     parser.add_argument("--output", required=True, type=Path, help="New directory beneath a protected parent")
+    inputs = vars(parser.parse_args(argv))
+    link_only = inputs.pop("link_qualification")
     try:
-        result = stage_paired_runtimes(**vars(parser.parse_args(argv)))
+        if link_only:
+            if inputs["coredns"] is not None or inputs["nginx"] is not None:
+                parser.error("The link qualification runtime uses no simulator provider binaries")
+            result = stage_paired_link_runtime(source_root=inputs["source_root"], output=inputs["output"])
+        else:
+            result = stage_paired_runtimes(**inputs)
     except PairedRuntimeStageError as exc:
         parser.exit(1, f"{exc}\n")
     sys.stdout.buffer.write(canonical_json(result) + b"\n")

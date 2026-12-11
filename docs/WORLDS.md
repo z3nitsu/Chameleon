@@ -575,6 +575,29 @@ chameleon evidence verify-link-qualification "$CONSOLE" \
 
 The verifier checks the complete recorded sequence for initial loopback, ruleset identity, TAP traffic controls in both directions, eleven hook queries with five matched registrations, pass, and the poweroff request. The report gives the original byte range for each record. The report covers the guest fixture's observations. The provider's evidence establishes shutdown and restored state, and connected analysis guests require their own qualification. [Network scope](THREAT_MODEL.md#admission-and-negative-controls)
 
+### Qualify the paired link commands in a disposable guest
+
+This fixture prepares one bridge and two persistent TAPs in a guest that boots with loopback as its sole interface. It runs the documented `paired prepare-link`, renders the image policy and the firewall from the saved enrollment, checks and installs that firewall, then runs `paired check-link`. Before boot, independently confirm that the disposable VM has zero NICs, disks, shared filesystems, and passed-through devices. Use direct boot and a bounded output-only console. [Paired link setup](INSTALL.md#check-the-isolated-host-link) · [Guest fixture](../tools/qualify_paired_link_guest.py)
+
+Stage the reviewed Linux package filesystem with Python 3.14, iproute2, nftables, the matching standard library with ctypes and SQLite, and their shared libraries. The stager resolves the declared ELF dependencies from the reviewed package tree. Choose a new output directory under a protected parent. Retain the `manifest_sha256` from the completed stage before building the image.
+
+```sh
+python -m tools.stage_paired_runtimes --link-qualification --source-root "$SOURCE_ROOT" --output "$STAGE"
+python -m tools.build_paired_link_qualification \
+  --busybox "$BUSYBOX" --busybox-sha256 "$BUSYBOX_SHA256" \
+  --runtime "$STAGE/runtime" --runtime-manifest "$STAGE/manifest.json" \
+  --runtime-manifest-sha256 "$RUNTIME_MANIFEST_SHA256" \
+  --kernel-release "$KERNEL_RELEASE" --output "$INITRAMFS"
+```
+
+Add `--module NAME FILE SHA256` for each loadable module required by the exact guest kernel. The fixture supports `llc`, `stp`, `bridge`, `tun`, `nfnetlink`, `libcrc32c`, `nf_tables`, `nft_meta_bridge`, and `nfnetlink_hook` in dependency order. Use the verified, uncompressed `.ko` bytes from the matching signed distribution packages. Preserve the SHA-256 of the boot kernel independently and retain the builder receipt with the source revision. The guest kernel also needs the TCX query interface, the bridge VLAN database, and the IPv6 sysctls used to confirm that IPv6 is disabled on the enrolled devices. [Image builder](../tools/build_paired_link_qualification.py) · [Supported environments](ENVIRONMENT.md)
+
+Supply `chameleon.paired_link_qualification=1` and enable the output-only serial console in the pinned kernel command line. Set a 60-second host deadline and a 256 KiB console limit. Independently verify guest retirement before retaining the console and its digest. The verifier recomputes the expected firewall digest and binds the reported link check to the enrolled policy. Its byte range points to the original console record. A successful guest report covers the link inside that guest. The enrolled provider, live QEMU TAP ownership, and the connected deployment's containment require their own checks. [Paired qualification](INSTALL.md#qualify-and-run-the-pair)
+
+```sh
+chameleon evidence verify-paired-link-qualification "$CONSOLE" --sha256 "$CONSOLE_SHA256"
+```
+
 ### Guest-local netem calibration
 
 The separate Linux calibration tool uses the fixed `chameleon.netem_qualification=1 ipv6.disable=1` boot parameters. Start from the reviewed disposable image and exact kernel and iproute2 builds. Independently verify that the VM has zero NICs before boot and that it has stopped before retaining its original output-only console. Guest PID 1 starts with loopback as its sole interface and creates two guest-owned TAPs for the fixed Ethernet probes. [Calibration guest](../tools/qualify_netem_guest.py)

@@ -194,6 +194,47 @@ class StagePairedRuntimesTests(unittest.TestCase):
             self.assemble()
         self.assertFalse((self.output / "complete.json").exists())
 
+    def test_link_qualification_stages_nftables_and_python_sqlite_without_providers(self):
+        from tools.stage_paired_runtimes import stage_paired_link_runtime
+
+        sqlite_module = f"{STDLIB}/lib-dynload/_sqlite3.cpython-314-x86_64-linux-gnu.so"
+        link_files = {
+            f"{STDLIB}/ctypes/__init__.py": b"# ctypes fixture\n",
+            f"{STDLIB}/ctypes/_endian.py": b"# ctypes endian fixture\n",
+            f"{STDLIB}/sqlite3/__init__.py": b"# sqlite fixture\n",
+            f"{STDLIB}/sqlite3/dbapi2.py": b"# sqlite DB API fixture\n",
+            sqlite_module: dependency_elf((b"libsqlite3.so.0",), interpreter=False),
+            f"{MULTIARCH}/libsqlite3.so.0": dependency_elf(interpreter=False),
+            "usr/sbin/nft": dependency_elf((b"libnftables.so.1",)),
+            f"{MULTIARCH}/libnftables.so.1": dependency_elf((b"libleaf.so.1",), interpreter=False),
+        }
+        for name, data in link_files.items():
+            self.write(self.source / name, data)
+        receipt = stage_paired_link_runtime(source_root=self.source, output=self.output)
+        manifest = (self.output / "manifest.json").read_bytes()
+        expected = self.expected["simulator"].copy()
+        for name in (NGINX, COREDNS, f"{MULTIARCH}/libhttp.so.1"):
+            del expected[name]
+        expected.update(link_files)
+        self.assertEqual(json.loads(manifest), {
+            "schema_version": 1, "files": {name: sha256(data).hexdigest() for name, data in expected.items()},
+        })
+        self.assertEqual(receipt, {
+            "schema_version": 1, "scope": "paired-link-runtime-stage", "manifest_sha256": sha256(manifest).hexdigest(),
+            "files": len(expected), "bytes": sum(map(len, expected.values())),
+        })
+        self.assertEqual(json.loads((self.output / "complete.json").read_bytes()), receipt)
+        root = self.output / "runtime"
+        self.assertEqual({path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}, expected.keys())
+        for name, data in expected.items():
+            self.assertEqual((root / name).read_bytes(), data, name)
+
+        (self.source / sqlite_module).unlink()
+        incomplete = self.root / "missing-sqlite"
+        with self.assertRaisesRegex(self.stage_error, "required"):
+            stage_paired_link_runtime(source_root=self.source, output=incomplete)
+        self.assertFalse(incomplete.exists())
+
     def test_refuses_source_alias_escape_and_preserves_outside_bytes(self):
         ip = self.source / IP
         outside = self.root / "outside-ip"

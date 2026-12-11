@@ -90,13 +90,9 @@ def _link_inputs(topology_value: object, view_value: object) -> tuple[LinkTopolo
     return topology, view
 
 
-def load_paired_link(path: Path) -> tuple[LinkTopologyPolicy, SysfsNetworkView]:
-    """Load only the protected host link enrollment, without touching the network."""
-    _require_linux()
-    if not isinstance(path, Path):
-        raise ConfigurationError("Paired link enrollment requires a configuration file path")
-    raw = _read_operator_file(path, limit=MAX_CONFIG_BYTES, label="paired link enrollment")
-    data = _fields(decode_json_object(raw), _LINK_ENROLLMENT_FIELDS, "paired link enrollment")
+def parse_paired_link_enrollment(value: object) -> tuple[LinkTopologyPolicy, SysfsNetworkView]:
+    """Validate the closed host link record without consulting local host state."""
+    data = _fields(value, _LINK_ENROLLMENT_FIELDS, "paired link enrollment")
     version = data["schema_version"]
     if type(version) is not int or version != 1:
         raise ConfigurationError("Only paired link enrollment schema version 1 is supported")
@@ -104,6 +100,15 @@ def load_paired_link(path: Path) -> tuple[LinkTopologyPolicy, SysfsNetworkView]:
         return _link_inputs(data["topology"], data["sysfs_view"])
     except (TypeError, ValueError) as exc:
         raise ConfigurationError(f"The paired topology and sysfs view are invalid. {exc}") from exc
+
+
+def load_paired_link(path: Path) -> tuple[LinkTopologyPolicy, SysfsNetworkView]:
+    """Load only the protected host link enrollment, without touching the network."""
+    _require_linux()
+    if not isinstance(path, Path):
+        raise ConfigurationError("Paired link enrollment requires a configuration file path")
+    raw = _read_operator_file(path, limit=MAX_CONFIG_BYTES, label="paired link enrollment")
+    return parse_paired_link_enrollment(decode_json_object(raw))
 
 
 def load_paired_link_recipe(path: Path) -> tuple[str, LinkEndpoint, LinkEndpoint]:

@@ -390,6 +390,11 @@ def main(argv: list[str] | None = None) -> int:
     link.add_argument("console", type=Path, help="Original console from the bridge qualification guest")
     link.add_argument("--sha256", required=True, help="Previously recorded SHA-256 of the console bytes")
     link.add_argument("--ruleset-sha256", required=True, help="Previously recorded SHA-256 of the inspected ruleset")
+    paired_link = operations.add_parser(
+        "verify-paired-link-qualification", help="Verify the retained guest paired link qualification record",
+    )
+    paired_link.add_argument("console", type=Path, help="Original console from the paired link qualification guest")
+    paired_link.add_argument("--sha256", required=True, help="Previously recorded SHA-256 of the console bytes")
     prepare_repeatability = operations.add_parser(
         "prepare-world-repeatability", help="Pin explicit sealed run cohorts in a portable repeatability plan",
     )
@@ -883,6 +888,10 @@ def main(argv: list[str] | None = None) -> int:
                 output = {"ok": True, **verify_link_qualification_console(
                     args.console, sha256=args.sha256, ruleset_sha256=args.ruleset_sha256,
                 )}
+            elif args.action == "verify-paired-link-qualification":
+                from .paired_link_qualification_console import verify_paired_link_qualification_console
+
+                output = {"ok": True, **verify_paired_link_qualification_console(args.console, sha256=args.sha256)}
             elif args.action == "prepare-world-repeatability":
                 from .evidence_manifest import canonical_json
 
