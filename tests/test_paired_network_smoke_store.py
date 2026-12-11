@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from chameleon import network_smoke_store as storage
 from chameleon.config import decode_json_object
-from chameleon.console_capture import LogIdentity
+from chameleon.console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
 from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RunRecord, RunSpec
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import MAX_EVENT_BYTES, EvidenceError, canonical_json
@@ -30,14 +30,19 @@ from chameleon.paired_network_smoke_evidence import (
     read_paired_host_admission,
     verify_paired_network_smoke_readiness,
 )
+from chameleon.paired_qdisc_console import encode_paired_qdisc_sample
+from chameleon.paired_qdisc_evidence import PAIRED_QDISC_COLLECTOR, PAIRED_QDISC_CONSOLE, PAIRED_QDISC_INDEX
 from chameleon.paired_run_journal import PairedBeforeStart, PairedSimulatorReady
+from chameleon.qdisc_statistics import QdiscCounterDelta
 from chameleon.simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from chameleon.simulator_paired_console import find_paired_simulator_readiness
+from chameleon.simulator_qdisc_sample import SimulatorQdiscSample
 from chameleon.smoke_journal import ProcessGeneration, SmokeRunIdentity
 from chameleon.worlds import load_world
 from test_network_smoke_definition import BOOT as ANALYSIS_BOOT, PAIRED_IMAGE, PEER as ANALYSIS_PEER, ZERO_NIC_IMAGE, inputs
 from test_network_smoke_evidence import result, transcript
 from test_network_smoke_store import DEPLOYMENT, EXAMPLES, RUN
+from test_paired_qdisc_console import _NAMESPACE, _OBSERVATION, _listing
 from test_simulator_paired_console import link_frame, ready_frame
 from test_simulator_paired_definition import BOOT, BOOT_POLICY, IMAGE, PEER, bind
 
@@ -83,7 +88,7 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         record = self.terminal(outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE)
         return self.store.publish(record), ready
 
-    def _host_admission(self, *, retain_role_identities=False, **changes):
+    def _host_admission(self, *, retain_role_identities=False, observed_size_bytes=None, **changes):
         before = PairedBeforeStart(**({
             "run_id": RUN, "deployment_sha256": DEPLOYMENT,
             "host_boot_id": "11111111-2222-4333-8444-555555555555", "world_sha256": self.world.sha256,
@@ -96,7 +101,7 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         simulator = SmokeRunIdentity(LogIdentity(9, 1), LogIdentity(9, 2), "b" * 64, ProcessGeneration(8, 101, 201))
         ready = PairedSimulatorReady(
             run_id=before.run_id, before_start_sha256=before.sha256, analysis=analysis, simulator=simulator,
-            prefix=self.prefix, observed_size_bytes=len(self.prefix),
+            prefix=self.prefix, observed_size_bytes=len(self.prefix) if observed_size_bytes is None else observed_size_bytes,
             link_offset=parsed.link.offset, link_length=parsed.link.length,
             service_offset=parsed.service.offset, service_length=parsed.service.length,
         )
@@ -145,6 +150,74 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         self.assertTrue(bundle.verify())
         metadata = bundle.manifest.run.to_dict()
         self.assertEqual((metadata["replay_of"], metadata["replay_source_manifest_sha256"]), (source_id, source_digest))
+
+    def _qdisc_samples(self):
+        original = _OBSERVATION.raw_qdisc
+        first = SimulatorQdiscSample(_NAMESPACE, 100, 110, _listing(original, bytes_count=100, packets=1))
+        last = SimulatorQdiscSample(_NAMESPACE, 200, 210, _listing(original, bytes_count=200, packets=2, drops=1))
+        before, after = (
+            encode_paired_qdisc_sample(phase, boot=BOOT, peer=PEER, observation=_OBSERVATION, sample=sample)
+            for phase, sample in (("before", first), ("after", last))
+        )
+        self.prefix = self.prefix.replace(self.service, before + self.service)
+        admission = self._host_admission(retain_role_identities=True)
+        raw = self.prefix + b"\n" + after
+        capture = ConsoleCaptureResult(raw, CaptureEnd.EOF, len(raw), admission.role_identities[1].output)
+        return admission, capture, before, after
+
+    def test_qdisc_samples_survive_spool_reopen_with_exact_console_and_no_coverage_claim(self):
+        admission, capture, before, after = self._qdisc_samples()
+        self.store.reserve(RUN, **self.reservation, capture_qdisc=True)
+        with self.assertRaisesRegex(EvidenceError, "output identity"):
+            self.store.stage_simulator_readiness(RUN, self.prefix)
+        self.store.stage_simulator_readiness(RUN, self.prefix, host_admission=admission)
+        for invalid in (
+            replace(capture, identity=admission.role_identities[0].output),
+            replace(capture, end=CaptureEnd.OVERFLOW, size_bytes=len(capture.data) + 1),
+        ):
+            with self.subTest(invalid=invalid.identity), self.assertRaisesRegex(EvidenceError, "original simulator console"):
+                self.store.stage_qdisc_capture(RUN, invalid)
+        self.store.stage_qdisc_capture(RUN, capture)
+        self.store.stage_capture(RUN, result(transcript(0)[0]))
+        reopened = storage.NetworkSmokeEvidenceStore(self.root)
+        reopened.stage_qdisc_capture(RUN, capture)
+        observed = reopened.publish(self.terminal())
+        evidence = storage.read_paired_qdisc_evidence(observed)
+        self.assertEqual(evidence.observation.delta, QdiscCounterDelta(100, 1, 1))
+        self.assertEqual(_read_artifact(observed, PAIRED_QDISC_CONSOLE), capture.data)
+        self.assertEqual(evidence.console, capture.data)
+        index = decode_json_object(_read_artifact(observed, PAIRED_QDISC_INDEX))
+        self.assertEqual(observed.inspect(RawReference.from_mapping(index["before"])), before)
+        self.assertEqual(observed.inspect(RawReference.from_mapping(index["after"])), after)
+        self.assertFalse(any(item.collector_id == PAIRED_QDISC_COLLECTOR.id for item in observed.manifest.coverage))
+        self.assertFalse(any(event.collector.id == PAIRED_QDISC_COLLECTOR.id for event in observed.verify()))
+        stage = self.stage / "paired-qdisc.stage"
+        staged = stage.read_bytes()
+        index_line, newline, console = staged.partition(b"\n")
+        altered = decode_json_object(index_line)
+        altered["after"]["offset"] -= 1
+        stage.write_bytes(canonical_json(altered) + newline + console)
+        with self.assertRaisesRegex(EvidenceError, "staged paired qdisc evidence is invalid"):
+            reopened.observation(RUN)
+
+    def test_selected_qdisc_collection_with_no_terminal_sample_leaves_no_counter_claim(self):
+        admission, capture, _, _ = self._qdisc_samples()
+        self.store.reserve(RUN, **self.reservation, capture_qdisc=True)
+        self.store.stage_simulator_readiness(RUN, self.prefix, host_admission=admission)
+        record = self.terminal(outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE)
+        bundle = self.store.publish(record)
+        self.assertIsNone(storage.read_paired_qdisc_evidence(bundle))
+        with self.assertRaisesRegex(EvidenceError, "after paired evidence publication"):
+            self.store.stage_qdisc_capture(RUN, capture)
+
+    def test_qdisc_terminal_sample_must_follow_the_full_admitted_extent(self):
+        _, capture, _, after = self._qdisc_samples()
+        earlier_extent = len(capture.data) - len(after) + 1
+        admission = self._host_admission(retain_role_identities=True, observed_size_bytes=earlier_extent)
+        self.store.reserve(RUN, **self.reservation, capture_qdisc=True)
+        self.store.stage_simulator_readiness(RUN, self.prefix, host_admission=admission)
+        with self.assertRaisesRegex(EvidenceError, "overlaps the simulator output observed at admission"):
+            self.store.stage_qdisc_capture(RUN, capture)
 
     def test_seals_exact_roles_prefix_locators_and_reported_replies_without_network_events(self):
         self.store.reserve(RUN, **self.reservation)

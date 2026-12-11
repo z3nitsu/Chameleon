@@ -3,14 +3,14 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
-import json
 import re
 
-from .config import _finite_float, _invalid_constant, _unique_object, decode_json_object
+from .config import decode_json_object
 from .evidence_manifest import canonical_json
 from .events import MAX_COUNTER
+from .qdisc_statistics import QdiscStatisticsError, inspect_qdisc_statistics
 from .simulation import NetemPlan
-from .simulator_netem import SimulatorNetemError, _MAX_OUTPUT_BYTES, _qdisc_options, _verify_netem
+from .simulator_netem import _MAX_OUTPUT_BYTES
 
 
 MAX_NETEM_CALIBRATION_BYTES = 128 * 1024
@@ -26,9 +26,6 @@ _TC = re.compile(r"[0-9][A-Za-z0-9.+-]{0,47}")
 _DOCUMENT_FIELDS = {"schema_version", "scope", "kernel_release", "tc_version", "stages"}
 _STAGE_FIELDS = {"name", "qdisc_before", "qdisc_after", "samples"}
 _SAMPLE_FIELDS = {"sent_before_ns", "sent_after_ns", "observed_ns", "received_frame_hex"}
-# The modern iproute2 STATS2 representation places these fields beside options.
-_STATS_FIELDS = {"bytes", "packets", "drops", "overlimits", "requeues", "backlog", "qlen"}
-_EMPTY_FIELDS = {"overlimits", "requeues", "backlog", "qlen"}
 
 
 class NetemCalibrationError(ValueError):
@@ -85,34 +82,11 @@ def _unsigned(value: object, maximum: int) -> bool:
 def inspect_calibration_qdisc(case: CalibrationCase, raw: bytes) -> CalibrationQdisc:
     """Check the expected exact qdisc and empty queues before or after one case."""
     plan = CALIBRATION_CASES[_case_index(case)].plan
-    if type(raw) is not bytes or not 0 < len(raw) <= _MAX_OUTPUT_BYTES:
-        raise NetemCalibrationError("Calibration qdisc listing is missing or exceeds its byte limit")
     try:
-        listing = json.loads(raw.decode("ascii"), object_pairs_hook=_unique_object,
-                             parse_float=_finite_float, parse_constant=_invalid_constant)
-    except (ValueError, RecursionError) as exc:
-        raise NetemCalibrationError("Calibration qdisc listing is invalid ASCII JSON") from exc
-    if type(listing) is not list or len(listing) != 1 or type(listing[0]) is not dict:
-        raise NetemCalibrationError("Calibration requires exactly one root qdisc")
-    row = listing[0]
-    if not _STATS_FIELDS <= row.keys() or any(
-        not _unsigned(row[key], 2**64 - 1 if key in ("bytes", "packets") else 2**32 - 1) for key in _STATS_FIELDS
-    ):
-        raise NetemCalibrationError("Calibration qdisc listing lacks exact counters")
-    if any(row[key] != 0 for key in _EMPTY_FIELDS):
-        raise NetemCalibrationError("Calibration qdisc must report an empty queue with no overruns or requeues")
-    try:
-        plain = canonical_json([{key: value for key, value in row.items() if key not in _STATS_FIELDS}])
-        if plan is None:
-            options = _qdisc_options(plain, kind="pfifo", handle="1:")
-            if options != {"limit": 1000} or type(options["limit"]) is not int:
-                raise NetemCalibrationError("Calibration control requires the fixed pfifo packet limit")
-            seed = None
-        else:
-            seed = _verify_netem(plain, plan)
-    except (RecursionError, SimulatorNetemError) as exc:
-        raise NetemCalibrationError("Calibration qdisc options differ from the fixed case") from exc
-    return CalibrationQdisc(row["bytes"], row["packets"], row["drops"], seed)
+        counters = inspect_qdisc_statistics(raw, plan=plan, calibration_baseline=plan is None)
+    except QdiscStatisticsError as exc:
+        raise NetemCalibrationError(str(exc)) from exc
+    return CalibrationQdisc(counters.bytes_count, counters.packets, counters.drops, counters.seed)
 
 
 def _fields(value: object, keys: set[str], label: str) -> dict[str, object]:

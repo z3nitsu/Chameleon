@@ -1,0 +1,223 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Verify bracketed simulator qdisc samples in the original paired console."""
+
+from base64 import b64encode
+from dataclasses import asdict, dataclass, field
+from hashlib import sha256
+
+from .config import ConfigurationError, decode_json_object
+from .events import MAX_COUNTER, RawReference
+from .evidence_manifest import EvidenceError, artifact_id as validate_artifact_id, canonical_json
+from .link_topology import LinkTopologyError, NetworkNamespaceIdentity
+from .qdisc_statistics import QdiscCounterDelta, QdiscCounters, QdiscStatisticsError, inspect_qdisc_statistics, qdisc_counter_delta
+from .simulation import NetemPlan, compile_simulation
+from .simulator_boot import SimulatorBootEnrollment
+from .simulator_netem import SimulatorNetemError, SimulatorNetemObservation, _MAX_OUTPUT_BYTES
+from .simulator_paired_console import (
+    MAX_SIMULATOR_STARTUP_BYTES, SimulatorLinkReadback, SimulatorPairedConsoleError, _KERNEL_RELEASE, _TC_VERSION,
+    find_paired_simulator_readiness,
+)
+from .simulator_peer_enrollment import SimulatorPeerEnrollment
+from .simulator_qdisc_sample import (
+    MAX_SIMULATOR_QDISC_SAMPLE_NS as QDISC_SAMPLE_MAX_BRACKET_NS, SimulatorQdiscSample, _require_retained_settings,
+)
+from .simulator_readiness import SimulatorReadinessError, _wire_bytes
+from .worlds import MAX_TIMEOUT_SECONDS
+
+
+PAIRED_QDISC_RECORD_PREFIX = b"CHAMELEON_PAIRED_QDISC_V1 "
+MAX_PAIRED_QDISC_CONSOLE_BYTES = MAX_SIMULATOR_STARTUP_BYTES
+MAX_PAIRED_QDISC_RECORD_BYTES = 12 * 1024
+# The simulator worker allows 30 seconds of startup and five seconds beyond its work budget.
+MAX_PAIRED_QDISC_WINDOW_NS = (MAX_TIMEOUT_SECONDS + 35) * 1_000_000_000
+_MARKER_STEM = b"CHAMELEON_PAIRED_QDISC"
+_FIELDS = frozenset({
+    "version", "phase", "world_sha256", "peer_enrollment_sha256", "link_policy_sha256", "ifindex", "kernel_release",
+    "tc_version", "namespace", "before_ns", "after_ns", "qdisc_sha256", "qdisc_base64",
+})
+
+
+class PairedQdiscConsoleError(ValueError):
+    """The retained console cannot establish paired qdisc observations."""
+
+
+@dataclass(frozen=True, slots=True)
+class PairedQdiscSampleReadback:
+    """A guest-declared monotonic bracket and its original sample record."""
+
+    phase: str
+    namespace: NetworkNamespaceIdentity
+    before_ns: int
+    after_ns: int
+    raw_qdisc: bytes = field(repr=False)
+    qdisc_sha256: str
+    counters: QdiscCounters
+    raw_ref: RawReference
+
+    @property
+    def offset(self) -> int:
+        return self.raw_ref.offset
+
+    @property
+    def length(self) -> int:
+        return self.raw_ref.length
+
+
+@dataclass(frozen=True, slots=True)
+class PairedQdiscObservation:
+    """Original scheduler samples and their aggregate counter differences."""
+
+    before: PairedQdiscSampleReadback
+    after: PairedQdiscSampleReadback
+    delta: QdiscCounterDelta
+
+
+def _check_phase_and_clock(phase: object, before_ns: object, after_ns: object) -> None:
+    if type(phase) is not str or phase not in ("before", "after"):
+        raise PairedQdiscConsoleError("A paired qdisc sample requires the before or after phase")
+    if (
+        type(before_ns) is not int or type(after_ns) is not int or not 0 <= before_ns < after_ns <= MAX_COUNTER
+        or after_ns - before_ns > QDISC_SAMPLE_MAX_BRACKET_NS
+    ):
+        raise PairedQdiscConsoleError("The paired qdisc sample has an invalid guest monotonic bracket")
+
+
+def _verified_counters(raw: bytes, plan: NetemPlan | None, seed: int | None) -> QdiscCounters:
+    try:
+        counters = inspect_qdisc_statistics(raw, plan=plan)
+    except QdiscStatisticsError as exc:
+        raise PairedQdiscConsoleError(f"The paired qdisc listing is invalid: {exc}") from exc
+    if counters.seed != seed:
+        raise PairedQdiscConsoleError("The paired qdisc seed differs from the verified startup link")
+    return counters
+
+
+def encode_paired_qdisc_sample(
+    phase: str, *, boot: SimulatorBootEnrollment, peer: SimulatorPeerEnrollment,
+    observation: SimulatorNetemObservation, sample: SimulatorQdiscSample,
+) -> bytes:
+    """Encode one sample from the enrolled simulator's verified scheduler."""
+    if (
+        type(boot) is not SimulatorBootEnrollment or type(peer) is not SimulatorPeerEnrollment
+        or peer.boot_enrollment_sha256 != boot.sha256 or type(observation) is not SimulatorNetemObservation
+        or type(sample) is not SimulatorQdiscSample or type(sample.namespace) is not NetworkNamespaceIdentity
+    ):
+        raise PairedQdiscConsoleError("A paired qdisc sample requires the original boot, peer and link observations")
+    _check_phase_and_clock(phase, sample.before_ns, sample.after_ns)
+    plan = compile_simulation(boot.world).netem
+    try:
+        _require_retained_settings(observation)
+    except SimulatorNetemError as exc:
+        raise PairedQdiscConsoleError("The paired startup qdisc differs from the reviewed world") from exc
+    if (observation.plan != plan or _KERNEL_RELEASE.fullmatch(observation.kernel_release) is None
+            or _TC_VERSION.fullmatch(observation.tc_version) is None):
+        raise PairedQdiscConsoleError("The paired qdisc sample has invalid startup link metadata")
+    _verified_counters(sample.raw_qdisc, plan, observation.observed_seed)
+
+    record = {
+        "version": 1, "phase": phase, "world_sha256": boot.world.sha256, "peer_enrollment_sha256": peer.sha256,
+        "link_policy_sha256": peer.link_policy_sha256, "ifindex": observation.ifindex, "kernel_release": observation.kernel_release,
+        "tc_version": observation.tc_version, "namespace": asdict(sample.namespace),
+        "before_ns": sample.before_ns, "after_ns": sample.after_ns, "qdisc_sha256": sha256(sample.raw_qdisc).hexdigest(),
+        "qdisc_base64": b64encode(sample.raw_qdisc).decode("ascii"),
+    }
+    frame = PAIRED_QDISC_RECORD_PREFIX + canonical_json(record) + b"\n"
+    if len(frame) > MAX_PAIRED_QDISC_RECORD_BYTES:
+        raise PairedQdiscConsoleError("The paired qdisc sample exceeds its console record limit")
+    return frame
+
+
+def _decode_record(
+    payload: bytes, link: SimulatorLinkReadback, plan: NetemPlan | None, raw_ref: RawReference,
+) -> PairedQdiscSampleReadback:
+    try:
+        data = decode_json_object(payload)
+    except ConfigurationError as exc:
+        raise PairedQdiscConsoleError("The paired qdisc sample has invalid JSON framing") from exc
+    if data.keys() != _FIELDS or type(data["version"]) is not int or data["version"] != 1:
+        raise PairedQdiscConsoleError("The paired qdisc sample has unknown fields or version")
+    phase, before_ns, after_ns = data["phase"], data["before_ns"], data["after_ns"]
+    _check_phase_and_clock(phase, before_ns, after_ns)
+    identity = (data["world_sha256"], data["peer_enrollment_sha256"], data["link_policy_sha256"],
+                data["ifindex"], data["kernel_release"], data["tc_version"])
+    if type(data["ifindex"]) is not int or identity != (
+        link.world_sha256, link.peer_enrollment_sha256, link.link_policy_sha256,
+        link.ifindex, link.kernel_release, link.tc_version,
+    ):
+        raise PairedQdiscConsoleError("The paired qdisc sample differs from the verified startup link identity")
+
+    namespace = data["namespace"]
+    if type(namespace) is not dict or namespace.keys() != {"boot_id", "device", "inode"}:
+        raise PairedQdiscConsoleError("The paired qdisc sample requires the reviewed guest namespace fields")
+    try:
+        scope = NetworkNamespaceIdentity(**namespace)
+    except LinkTopologyError as exc:
+        raise PairedQdiscConsoleError("The paired qdisc sample has an invalid guest namespace identity") from exc
+    try:
+        raw = _wire_bytes(data["qdisc_base64"], _MAX_OUTPUT_BYTES)
+    except SimulatorReadinessError as exc:
+        raise PairedQdiscConsoleError("The paired qdisc sample has invalid listing encoding") from exc
+    digest = sha256(raw).hexdigest()
+    if data["qdisc_sha256"] != digest or canonical_json(data) != payload:
+        raise PairedQdiscConsoleError("The paired qdisc sample differs from its digest or canonical JSON")
+    counters = _verified_counters(raw, plan, link.observed_seed)
+    return PairedQdiscSampleReadback(phase, scope, before_ns, after_ns, raw, digest, counters, raw_ref)
+
+
+def verify_paired_qdisc_console(
+    console: bytes, *, startup_prefix: bytes, boot: SimulatorBootEnrollment, peer: SimulatorPeerEnrollment,
+    artifact_id: str = "paired-simulator-qdisc-console",
+) -> PairedQdiscObservation:
+    """Bind both original samples to paired readiness and recheck their aggregate counters."""
+    if (
+        type(console) is not bytes or not 0 < len(console) <= MAX_PAIRED_QDISC_CONSOLE_BYTES
+        or type(startup_prefix) is not bytes or not 0 < len(startup_prefix) < len(console)
+        or not console.startswith(startup_prefix)
+    ):
+        raise PairedQdiscConsoleError("A bounded paired qdisc console must preserve its original startup prefix")
+    try:
+        artifact_id = validate_artifact_id(artifact_id)
+        # Verify the full console too so a second claimed startup cannot follow the sealed prefix.
+        ready = find_paired_simulator_readiness(startup_prefix, boot=boot, peer=peer)
+        find_paired_simulator_readiness(console, boot=boot, peer=peer)
+    except (EvidenceError, SimulatorPairedConsoleError) as exc:
+        raise PairedQdiscConsoleError("The paired qdisc console lacks valid startup observations or an artifact identity") from exc
+    if ready is None:
+        raise PairedQdiscConsoleError("The paired qdisc console lacks complete original readiness")
+
+    plan = compile_simulation(boot.world).netem
+    records: dict[str, PairedQdiscSampleReadback] = {}
+    offset = 0
+    while offset < len(console):
+        newline = console.find(b"\n", offset)
+        end = len(console) if newline < 0 else newline
+        line = console[offset:end].removesuffix(b"\r")
+        partial_marker = bool(line) and _MARKER_STEM.startswith(line) and (newline < 0 or line.startswith(b"CHAMELEON_"))
+        if _MARKER_STEM in line or partial_marker:
+            length = end + 1 - offset
+            if newline < 0 or not line.startswith(PAIRED_QDISC_RECORD_PREFIX) or length > MAX_PAIRED_QDISC_RECORD_BYTES:
+                raise PairedQdiscConsoleError("The paired qdisc console contains a malformed or truncated sample marker")
+            reference = RawReference(artifact_id, offset, length)
+            record = _decode_record(line[len(PAIRED_QDISC_RECORD_PREFIX):], ready.link, plan, reference)
+            if record.phase in records:
+                raise PairedQdiscConsoleError("The paired qdisc console contains duplicate sample phases")
+            records[record.phase] = record
+        if newline < 0:
+            break
+        offset = newline + 1
+
+    if records.keys() != {"before", "after"}:
+        raise PairedQdiscConsoleError("The paired qdisc console requires one before and one after sample")
+    before, after = records["before"], records["after"]
+    if not (ready.link.offset + ready.link.length <= before.offset < before.offset + before.length <= ready.service.offset
+            and after.offset >= len(startup_prefix)):
+        raise PairedQdiscConsoleError("The paired qdisc samples do not bracket the original readiness and startup prefix")
+    if before.namespace != after.namespace:
+        raise PairedQdiscConsoleError("The paired qdisc samples differ in guest namespace identity")
+    if before.after_ns > after.before_ns or after.after_ns - before.before_ns > MAX_PAIRED_QDISC_WINDOW_NS:
+        raise PairedQdiscConsoleError("The paired qdisc samples overlap or exceed the guest observation window")
+    try:
+        delta = qdisc_counter_delta(before.counters, after.counters)
+    except QdiscStatisticsError as exc:
+        raise PairedQdiscConsoleError(f"The paired qdisc counters disagree: {exc}") from exc
+    return PairedQdiscObservation(before, after, delta)

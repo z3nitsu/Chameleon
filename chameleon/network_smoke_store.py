@@ -53,9 +53,15 @@ from .paired_network_smoke_evidence import (
     PairedNetworkSmokeProvenance,
     PairedNetworkSmokeRole as PairedNetworkSmokeRole,
     _StagedSimulatorStartup,
+    _read_paired_simulator_startup,
     read_paired_host_admission,
     read_paired_network_smoke_provenance as read_paired_network_smoke_provenance,
     verify_paired_network_smoke_readiness,
+)
+from .paired_qdisc_console import MAX_PAIRED_QDISC_CONSOLE_BYTES
+from .paired_qdisc_evidence import (
+    MAX_PAIRED_QDISC_INDEX_BYTES, PAIRED_QDISC_COLLECTOR, PAIRED_QDISC_CONSOLE, PAIRED_QDISC_INDEX,
+    PairedQdiscEvidence, PairedQdiscEvidenceError, decode_paired_qdisc_evidence, verify_paired_qdisc_capture,
 )
 from .paired_resource_evidence import (
     MAX_PAIRED_RESOURCE_BYTES,
@@ -94,6 +100,7 @@ _CAPTURE_BYTES = MAX_SMOKE_CONSOLE_BYTES + _MAX_CAPTURE_HEADER
 _PAIRED_RESERVATION_BYTES = _MAX_RESERVATION_BYTES + MAX_PAIRED_ENROLLMENT_BYTES
 _DNS_RESERVATION_BYTES = _PAIRED_RESERVATION_BYTES + 512
 _RESOURCE_RESERVATION_BYTES = _DNS_RESERVATION_BYTES + 256
+_QDISC_RESERVATION_BYTES = _RESOURCE_RESERVATION_BYTES + 256
 _STARTUP_STAGE = "simulator-startup.stage"
 _DNS_STAGE = "paired-dns.stage"
 _DNS_STAGE_BYTES = MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES + MAX_MANAGED_PCAP_BYTES
@@ -101,6 +108,8 @@ _HTTP_STAGE = "paired-http.stage"
 _HTTP_STAGE_BYTES = MAX_PAIRED_HTTP_INDEX_BYTES + 4 + MAX_SIMULATOR_STARTUP_BYTES + MAX_PAIRED_HTTP_BYTES
 _HTTP_REJECTION = "paired-http.rejected"
 _INVALID_HTTP_EXPORT = b"invalid-http-export\n"
+_QDISC_STAGE = "paired-qdisc.stage"
+_QDISC_STAGE_BYTES = MAX_PAIRED_QDISC_INDEX_BYTES + MAX_PAIRED_QDISC_CONSOLE_BYTES
 _RESOURCE_STAGE = f"{PAIRED_RESOURCE_KIND}.stage"
 _RESOURCE_SAMPLE_FIELDS = ("analysis_samples", "simulator_samples")
 PAIRED_RESOURCE_ARTIFACTS = (f"{PAIRED_RESOURCE_KIND}-analysis", f"{PAIRED_RESOURCE_KIND}-simulator")
@@ -150,6 +159,7 @@ class _Reservation:
     capture_http: bool = False
     capture_resources: bool = False
     replay_source_manifest_sha256: str | None = None
+    capture_qdisc: bool = False
 
     def initial(self) -> dict[str, object]:
         profile = network_smoke_collection_profile(self.spec.fixture_sha256)
@@ -162,6 +172,8 @@ class _Reservation:
             collectors += (HTTP_LOG_COLLECTOR,)
         if self.capture_resources:
             collectors += PAIRED_RESOURCE_COLLECTORS
+        if self.capture_qdisc:
+            collectors += (PAIRED_QDISC_COLLECTOR,)
         result = {
             "experiment_id": self.run_id,
             "fixture": {"id": self.spec.fixture_id, "sha256": self.spec.fixture_sha256},
@@ -192,7 +204,9 @@ class _Reservation:
             paired.update(schema_version=5, http_access=True)
         if self.capture_resources:
             paired.update(schema_version=6, resources=True)
-        if self.include_tcp and (self.capture_http or self.capture_resources):
+        if self.capture_qdisc:
+            paired.update(schema_version=7, qdisc_statistics=True)
+        if self.include_tcp and (self.capture_http or self.capture_resources or self.capture_qdisc):
             paired["include_tcp"] = True
         return canonical_json(paired) + b"\n"
 
@@ -202,7 +216,7 @@ def _make_reservation(
     vm_uuid: str, snapshot_name: str, baseline_sha256: str, replay_of: str | None,
     paired: PairedNetworkSmokeProvenance | None = None, dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None,
     include_tcp: bool = False, capture_http: bool = False, capture_resources: bool = False,
-    *, replay_source_manifest_sha256: str | None = None,
+    *, replay_source_manifest_sha256: str | None = None, capture_qdisc: bool = False,
 ) -> _Reservation:
     run_id = experiment_id(run_id)
     if (
@@ -260,6 +274,8 @@ def _make_reservation(
         raise NetworkSmokeStoreError("HTTP access capture requires HTTP enabled in the enrolled simulator world")
     if type(capture_resources) is not bool or (capture_resources and paired is None):
         raise NetworkSmokeStoreError("QEMU resource capture requires an explicit paired simulator enrollment")
+    if type(capture_qdisc) is not bool or (capture_qdisc and paired is None):
+        raise NetworkSmokeStoreError("Qdisc statistics require an explicit paired simulator enrollment")
     if dns_scope is not None:
         _checked_dns_scope(dns_scope)
         if paired is None:
@@ -267,7 +283,7 @@ def _make_reservation(
     return _Reservation(
         run_id, spec, resolved, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of,
         paired, dns_scope, include_tcp, capture_http, capture_resources,
-        replay_source_manifest_sha256=replay_source_manifest_sha256,
+        replay_source_manifest_sha256=replay_source_manifest_sha256, capture_qdisc=capture_qdisc,
     )
 
 
@@ -279,15 +295,18 @@ def _decode_reservation(payload: bytes) -> _Reservation:
         spec = RunSpec(fixture["id"], fixture["sha256"], saved["world_sha256"], world.timeout_seconds)
         paired = dns_scope = None
         version = saved["schema_version"]
-        capture_resources = version == 6
-        capture_http = version == 5 or (capture_resources and saved.get("http_access") is True)
-        include_tcp = version == 4 or (version in (5, 6) and saved.get("include_tcp") is True)
-        if version in (2, 3, 4, 5, 6):
+        capture_qdisc = version == 7
+        if not capture_qdisc and len(payload) > _RESOURCE_RESERVATION_BYTES:
+            raise NetworkSmokeStoreError("The network smoke reservation exceeds its byte limit")
+        capture_resources = version == 6 or (capture_qdisc and saved.get("resources") is True)
+        capture_http = version == 5 or (version in (6, 7) and saved.get("http_access") is True)
+        include_tcp = version == 4 or (version in (5, 6, 7) and saved.get("include_tcp") is True)
+        if version in (2, 3, 4, 5, 6, 7):
             paired = PairedNetworkSmokeProvenance.decode(canonical_json(saved["paired"]) + b"\n")
-            if version in (3, 4) or (version in (5, 6) and "dns_scope" in saved):
+            if version in (3, 4) or (version in (5, 6, 7) and "dns_scope" in saved):
                 scope = saved["dns_scope"]
                 dns_scope = (NetworkNamespaceIdentity(**scope["namespace"]), scope["ifindex"])
-            elif not capture_resources and len(payload) > _PAIRED_RESERVATION_BYTES:
+            elif not (capture_resources or capture_qdisc) and len(payload) > _PAIRED_RESERVATION_BYTES:
                 raise NetworkSmokeStoreError("The paired reservation exceeds its byte limit")
         elif len(payload) > _MAX_RESERVATION_BYTES:
             raise NetworkSmokeStoreError("The zero-NIC reservation exceeds its byte limit")
@@ -295,6 +314,7 @@ def _decode_reservation(payload: bytes) -> _Reservation:
             saved["experiment_id"], spec, world, lab["binding_sha256"], lab["vm_uuid"],
             lab["snapshot_name"], lab["baseline_sha256"], saved["replay_of"], paired, dns_scope, include_tcp,
             capture_http, capture_resources, replay_source_manifest_sha256=saved.get("replay_source_manifest_sha256"),
+            capture_qdisc=capture_qdisc,
         )
         if reservation.encoded() != payload:
             raise NetworkSmokeStoreError("Network smoke reservation differs from its canonical enrollment")
@@ -321,6 +341,8 @@ def _require_startup_capture_scope(startup: _StagedSimulatorStartup, reservation
     admission = startup.host_admission
     if admission is not None and admission.capture_scope not in (None, reservation.dns_scope):
         raise NetworkSmokeStoreError("Paired host admission capture scope differs from the reserved analysis TAP")
+    if reservation.capture_qdisc and (admission is None or admission.role_identities is None):
+        raise NetworkSmokeStoreError("Paired qdisc statistics require the admitted simulator output identity")
 
 
 def _startup(directory: Path, reservation: _Reservation) -> _StagedSimulatorStartup | None:
@@ -405,6 +427,24 @@ def _http_rejected(directory: Path, reservation: _Reservation, startup: _StagedS
     ):
         raise NetworkSmokeStoreError("The HTTP export rejection disagrees with its reservation or retained state")
     return True
+
+
+def _qdisc_capture(
+    directory: Path, reservation: _Reservation, startup: _StagedSimulatorStartup | None,
+) -> PairedQdiscEvidence | None:
+    path = directory / _QDISC_STAGE
+    if not _present(path):
+        return None
+    if not reservation.capture_qdisc or reservation.paired is None or startup is None:
+        raise NetworkSmokeStoreError("Staged qdisc evidence requires the paired reservation and admitted startup")
+    staged = _bounded_file(path, _QDISC_STAGE_BYTES)
+    index, newline, console = staged.partition(b"\n")
+    if not newline:
+        raise NetworkSmokeStoreError("The staged qdisc evidence index is incomplete")
+    try:
+        return decode_paired_qdisc_evidence(reservation.run_id, reservation.paired, startup, index + newline, console)
+    except PairedQdiscEvidenceError as exc:
+        raise NetworkSmokeStoreError("The staged paired qdisc evidence is invalid") from exc
 
 
 def _resource_capture(
@@ -507,6 +547,7 @@ def _assessment(
     reservation: _Reservation, staged: _StagedCapture | None, startup: _StagedSimulatorStartup | None, *,
     interrupted: bool, dns_capture: PairedDnsCaptureEvidence | None = None, http_capture: PairedHttpEvidence | None = None,
     http_rejected: bool = False, resource_capture: PairedResourceCapture | None = None,
+    qdisc_capture: PairedQdiscEvidence | None = None,
 ) -> _NetworkCaptureAssessment:
     if type(interrupted) is not bool:
         raise NetworkSmokeStoreError("Network smoke interruption must be an explicit Boolean")
@@ -586,6 +627,15 @@ def _assessment(
         limitations += ("Host QEMU resource measurements are discrete cumulative CPU and approximate RSS samples for each role.",)
         if resource_events and evidence is EvidenceStatus.UNAVAILABLE:
             evidence = EvidenceStatus.PARTIAL
+    if reservation.capture_qdisc:
+        if qdisc_capture is None:
+            limitations += ("Simulator qdisc collection was selected and no complete observation was committed.",)
+        else:
+            limitations += ("Simulator qdisc samples measure aggregate egress counters within guest-monotonic brackets.",)
+            artifacts += (
+                (PAIRED_QDISC_CONSOLE, PAIRED_QDISC_COLLECTOR.id, qdisc_capture.console),
+                (PAIRED_QDISC_INDEX, PAIRED_QDISC_COLLECTOR.id, qdisc_capture.index_bytes),
+            )
     if startup is None:
         limitations += ("No complete paired simulator startup prefix was committed for this experiment.",)
     else:
@@ -712,6 +762,36 @@ def verify_paired_packet_events(bundle: EvidenceBundle, *, verified_events: tupl
         or tuple(item for item in manifest.coverage if item.collector_id == source) != _packet_coverage((), include_tcp=include_tcp)
     ):
         raise NetworkSmokeStoreError("The sealed packet coverage must be unavailable without a retained paired capture")
+
+
+def read_paired_qdisc_evidence(bundle: EvidenceBundle) -> PairedQdiscEvidence | None:
+    """Reconstruct verified raw-only qdisc evidence, if committed for this run."""
+    manifest = bundle.manifest
+    source = PAIRED_QDISC_COLLECTOR
+    events = bundle.verify()
+    if (
+        dict(manifest.run.collectors).get(source.id) != source.version or manifest.cleanup is not CleanupStatus.VERIFIED
+        or any(collector == source.id for collector, _ in manifest.run.required_coverage)
+        or any(item.collector_id == source.id for item in manifest.coverage)
+        or any(event.collector.id == source.id for event in events)
+    ):
+        raise NetworkSmokeStoreError("The bundle requires the reviewed optional, raw-only qdisc collector")
+    provenance = read_paired_network_smoke_provenance(bundle)
+    expected = {PAIRED_QDISC_CONSOLE, PAIRED_QDISC_INDEX}
+    artifacts = {
+        item.artifact_id: item.collector_id for item in manifest.artifacts
+        if item.collector_id == source.id or item.artifact_id in expected
+    }
+    if not artifacts:
+        return None
+    if artifacts != dict.fromkeys(expected, source.id):
+        raise NetworkSmokeStoreError("The sealed qdisc evidence requires its exact console and index attributions")
+    startup = _read_paired_simulator_startup(bundle, provenance)
+    return decode_paired_qdisc_evidence(
+        manifest.run.experiment_id, provenance, startup,
+        _retained_bytes(bundle, PAIRED_QDISC_INDEX, MAX_PAIRED_QDISC_INDEX_BYTES),
+        _retained_bytes(bundle, PAIRED_QDISC_CONSOLE, MAX_PAIRED_QDISC_CONSOLE_BYTES),
+    )
 
 
 def read_paired_http_evidence(bundle: EvidenceBundle) -> PairedHttpEvidence:
@@ -884,7 +964,7 @@ class NetworkSmokeEvidenceStore:
 
     def _reservation(self, run_id: str) -> tuple[Path, _Reservation]:
         directory = self._run_directory(run_id)
-        reservation = _decode_reservation(_bounded_file(directory / "reservation.json", _RESOURCE_RESERVATION_BYTES))
+        reservation = _decode_reservation(_bounded_file(directory / "reservation.json", _QDISC_RESERVATION_BYTES))
         if reservation.run_id != run_id:
             raise NetworkSmokeStoreError("Network smoke reservation belongs to a different experiment")
         return directory, reservation
@@ -893,13 +973,13 @@ class NetworkSmokeEvidenceStore:
         self, run_id: str, *, spec: RunSpec, world: WorldPlan, lab_binding_sha256: str, vm_uuid: str,
         snapshot_name: str, baseline_sha256: str, replay_of: str | None = None, paired: PairedNetworkSmokeProvenance | None = None,
         dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None, include_tcp: bool = False, capture_http: bool = False,
-        capture_resources: bool = False, replay_source_manifest_sha256: str | None = None,
+        capture_resources: bool = False, replay_source_manifest_sha256: str | None = None, capture_qdisc: bool = False,
     ) -> None:
         self._require_root()
         reservation = _make_reservation(
             run_id, spec, world, lab_binding_sha256, vm_uuid, snapshot_name, baseline_sha256, replay_of,
             paired, dns_scope, include_tcp, capture_http, capture_resources,
-            replay_source_manifest_sha256=replay_source_manifest_sha256,
+            replay_source_manifest_sha256=replay_source_manifest_sha256, capture_qdisc=capture_qdisc,
         )
         if _present(self._root / reservation.run_id):
             directory, existing = self._reservation(reservation.run_id)
@@ -908,7 +988,9 @@ class NetworkSmokeEvidenceStore:
         else:
             directory = self._run_directory(reservation.run_id, create=True)
             limit = _PAIRED_RESERVATION_BYTES if paired is not None else _MAX_RESERVATION_BYTES
-            if reservation.capture_resources:
+            if reservation.capture_qdisc:
+                limit = _QDISC_RESERVATION_BYTES
+            elif reservation.capture_resources:
                 limit = _RESOURCE_RESERVATION_BYTES
             elif dns_scope is not None:
                 limit = _DNS_RESERVATION_BYTES
@@ -1001,6 +1083,22 @@ class NetworkSmokeEvidenceStore:
         _commit_once(path, _INVALID_HTTP_EXPORT, len(_INVALID_HTTP_EXPORT))
         _confirm_directory(directory)
 
+    def stage_qdisc_capture(self, run_id: str, capture: ConsoleCaptureResult) -> None:
+        """Commit the original admitted simulator console before cleanup publication."""
+        directory, reservation = self._reservation(run_id)
+        startup = _startup(directory, reservation)
+        if not reservation.capture_qdisc or reservation.paired is None or startup is None:
+            raise NetworkSmokeStoreError("Qdisc capture requires its explicit paired reservation and admitted startup")
+        path = directory / _QDISC_STAGE
+        if not _present(path) and _present(self._root / run_id):
+            raise NetworkSmokeStoreError("Qdisc capture cannot be added after paired evidence publication")
+        try:
+            evidence = verify_paired_qdisc_capture(run_id, reservation.paired, startup, capture)
+        except PairedQdiscEvidenceError as exc:
+            raise NetworkSmokeStoreError(str(exc)) from exc
+        _commit_once(path, evidence.index_bytes + evidence.console, _QDISC_STAGE_BYTES)
+        _confirm_directory(directory)
+
     def verify_resource_generations(
         self, run_id: str, *, generations: tuple[tuple[int, int], tuple[int, int]] | None,
     ) -> None:
@@ -1073,6 +1171,7 @@ class NetworkSmokeEvidenceStore:
             http_capture=_http_capture(directory, reservation, startup),
             http_rejected=_http_rejected(directory, reservation, startup),
             resource_capture=_resource_capture(directory, reservation, startup),
+            qdisc_capture=_qdisc_capture(directory, reservation, startup),
         ))
 
     def observation(self, run_id: str, *, interrupted: bool = False) -> SmokeEvidenceObservation:
@@ -1084,6 +1183,7 @@ class NetworkSmokeEvidenceStore:
             http_capture=_http_capture(directory, reservation, startup),
             http_rejected=_http_rejected(directory, reservation, startup),
             resource_capture=_resource_capture(directory, reservation, startup),
+            qdisc_capture=_qdisc_capture(directory, reservation, startup),
         ))
 
     def has_capture(self, run_id: str) -> bool:
@@ -1102,7 +1202,7 @@ class NetworkSmokeEvidenceStore:
             ):
                 raise NetworkSmokeStoreError("The terminal network smoke observation has no durable reservation")
             if _present(self._spool) and _present(self._storage_directory(self._spool, create=False) / run_id):
-                _clear_uncommitted_reservation(self._run_directory(run_id), _RESOURCE_RESERVATION_BYTES)
+                _clear_uncommitted_reservation(self._run_directory(run_id), _QDISC_RESERVATION_BYTES)
             return None
         bundle = self._publish(record, budget.check)
         if record.evidence is EvidenceStatus.UNAVAILABLE and bundle.manifest.evidence_status is EvidenceStatus.PARTIAL:
@@ -1116,7 +1216,7 @@ class NetworkSmokeEvidenceStore:
             if _present(directory / "reservation.json"):
                 return True
             if any(_present(directory / name) for name in (
-                "console.stage", _STARTUP_STAGE, _DNS_STAGE, _HTTP_STAGE, _HTTP_REJECTION, _RESOURCE_STAGE,
+                "console.stage", _STARTUP_STAGE, _DNS_STAGE, _HTTP_STAGE, _HTTP_REJECTION, _RESOURCE_STAGE, _QDISC_STAGE,
             )):
                 raise NetworkSmokeStoreError("A staged network smoke capture has no reservation")
         publication = self._spool / PUBLICATION_DIRECTORY
@@ -1150,6 +1250,7 @@ class NetworkSmokeEvidenceStore:
             http_capture=_http_capture(directory, reservation, startup),
             http_rejected=_http_rejected(directory, reservation, startup),
             resource_capture=_resource_capture(directory, reservation, startup),
+            qdisc_capture=_qdisc_capture(directory, reservation, startup),
         )
         observed = assessment.observation
         if record.evidence is EvidenceStatus.UNAVAILABLE and observed.evidence is EvidenceStatus.PARTIAL:
