@@ -186,7 +186,7 @@ def udp_paused_enrollment_sha256(
     state: NativeQemuStateEnrollment, pairs: tuple[NativeUdpProbePair, ...], *, policy: NativeQemuLaunchPolicy,
     namespace: NetworkNamespaceIdentity,
 ) -> str:
-    """Bind a paused receipt to the protected UDP deployment inputs."""
+    """Digest the exact reviewed UDP deployment used in durable receipts."""
     groups = tuple((pair.environment, (
         ("sender", pair.sender.guest, pair.sender.image, pair.sender.console),
         ("receiver", pair.receiver.guest, pair.receiver.image, pair.receiver.console),
@@ -260,12 +260,15 @@ def run_native_udp_peer_probe_batch(
     namespace: PinnedNetworkNamespace, budget: Budget, cleanup_seconds: float, operator_authorized: bool,
     max_frames_per_port: int = 128, reserve_output: Callable[[], None] | None = None,
     measure_workload_cgroup: bool = False,
+    publish_retired: Callable[[NativeUdpProbeBatchResult, Callable[[str, int, int], None]], None] | None = None,
 ) -> NativeUdpProbeBatchResult:
     """Run tagged environments together, then return evidence after verified retirement."""
     if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
         raise ContainmentRejected("Native UDP batch requires a bounded cleanup budget")
     if type(measure_workload_cgroup) is not bool:
         raise ContainmentRejected("Native UDP workload measurement requires an explicit Boolean selection")
+    if publish_retired is not None and not callable(publish_retired):
+        raise ContainmentRejected("The native UDP batch publication callback must be callable")
     group: _CurrentCgroup | None = None
     before: dict[str, object] | None = None
 
@@ -373,10 +376,10 @@ def run_native_udp_peer_probe_batch(
                     raise RecoveryRequired("Native UDP batch cleanup requires its original run ID")
                 cleanup_budget = Budget(budget.run_id, monotonic() + cleanup_seconds)
                 batch.stop(budget=cleanup_budget)
+        if cleanup_budget is None or batch.active_run_id() is not None:
+            raise RecoveryRequired("Native UDP batch evidence requires verified retirement of its original run")
         workload = None
         if group is not None:
-            if cleanup_budget is None or batch.active_run_id() is not None:
-                raise RecoveryRequired("The UDP workload requires verified batch retirement before its final cgroup observation")
             if before is None or admitted is None:
                 raise ContainmentRejected("The UDP workload lacks its before or paused cgroup observation")
             retired = _observe_workload_cgroup(group, namespace, cleanup_budget, frozenset({group.pid}))
@@ -385,4 +388,16 @@ def run_native_udp_peer_probe_batch(
                 guests=tuple(sorted(generations.values(), key=lambda generation: generation.pid)),
                 before=before, admitted=admitted, retired=retired,
             )
-        return NativeUdpProbeBatchResult(budget.run_id, tuple(results), acknowledgements, receiver_barrier_ns, workload)
+        result = NativeUdpProbeBatchResult(budget.run_id, tuple(results), acknowledgements, receiver_barrier_ns, workload)
+        if publish_retired is not None:
+            enrollment_sha256 = udp_paused_enrollment_sha256(state, pairs, policy=policy, namespace=namespace.identity)
+            retired_exits = tuple(entry for pair in result.pairs for entry in pair.exits)
+
+            def bind_publication(manifest_sha256: str, directory_device: int, directory_inode: int) -> None:
+                batch.record_udp_batch_packet_publication(
+                    result.run_id, retired_exits, enrollment_sha256=enrollment_sha256, manifest_sha256=manifest_sha256,
+                    directory_device=directory_device, directory_inode=directory_inode,
+                )
+
+            publish_retired(result, bind_publication)
+        return result

@@ -4,6 +4,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
+from errno import ENOSPC
 import os
 from pathlib import Path, PurePosixPath
 import socket
@@ -14,7 +15,7 @@ from time import monotonic, monotonic_ns
 import unittest
 from unittest.mock import Mock, patch
 
-from chameleon import qemu_udp_peer_batch as probes
+from chameleon import qemu_udp_peer_batch as probes, qemu_udp_probe_batch_cli as batch_cli, udp_peer_probe_packet
 from chameleon.cgroup_counters import CgroupResourceError
 from chameleon.cgroup_workload_evidence import encode_cgroup_workload, verify_cgroup_workload
 from chameleon.config import read_json_object
@@ -35,12 +36,13 @@ from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchan
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch
 from chameleon.qemu_native_firmware import parse_native_qemu_firmware
-from chameleon.qemu_native_launcher import NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy
-from chameleon.qemu_native_state import NativeQemuStateEnrollment
+from chameleon.qemu_native_launcher import NativeQemuEthernetBatch, NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy
+from chameleon.qemu_native_state import NativeQemuStateEnrollment, create_native_qemu_state, open_native_qemu_state
 from chameleon.qemu_stream_attachment import QemuStreamAttachment
 from chameleon.qemu_stream_launch import NativeQemuBinding
 from chameleon.qemu_stream_network import QemuFrameStream
 from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun, NativeUdpProbeGuest
+from chameleon.qemu_udp_probe_batch_config import NativeUdpProbeBatchConfiguration
 from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
 from chameleon.scoped_route_probe_receipt import ScopedRouteProbeReceipt
 from chameleon.udp_peer_probe_batch_packet import publish_udp_probe_batch_packet, verify_udp_probe_batch_packet
@@ -162,7 +164,7 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
             self.events.append("lease released")
 
     def open_console(self, console, *, owner_uid, max_bytes):
-        self.assertEqual((owner_uid, max_bytes), (UID, self.policy.serial_limit_bytes))
+        self.assertEqual((owner_uid, max_bytes), (self.policy.uid, self.policy.serial_limit_bytes))
         return nullcontext(self.handles[console])
 
     def read_ready(self, port, previous):
@@ -347,37 +349,37 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         for peer in peers.values():
             peer.shutdown(socket.SHUT_WR)
 
+    def serve_private_broker(self, namespace, *, budget, max_ports, max_frames_per_port, operator_authorized, startup, scope):
+        self.assertEqual((namespace, operator_authorized, scope), (self.namespace, True, "udp-qualification-v1"))
+        self.active = RUN
+        with ExitStack() as streams:
+            runtimes, peers = self.open_private_streams(streams)
+
+            def resume(port, _attachment, _budget):
+                if port not in self.ready:
+                    self.assertTrue(all(self.ready_counts.get(receiver, 0) >= 2 for receiver in self.ready))
+                self.resumed.append(port)
+                return True
+
+            control = Mock()
+            control.verify_paused.return_value = True
+            control.resume_journaled.side_effect = resume
+            with ThreadPoolExecutor(max_workers=1) as fixture:
+                workload = fixture.submit(self.exchange_private_frames, peers)
+                try:
+                    captured = serve_paused_qemu_ethernet_batch(
+                        runtimes, control=control, budget=budget, max_ports=max_ports,
+                        max_frames_per_port=max_frames_per_port, startup=startup,
+                    )
+                    workload.result(timeout=3)
+                finally:
+                    for peer in peers.values():
+                        peer.close()
+            return captured
+
     @unittest.skipUnless(sys.platform == "linux" and hasattr(socket, "AF_UNIX"), "Requires Linux private Unix stream sockets")
     def test_managed_receiver_barrier_drives_one_real_broker_for_overlapping_tagged_pairs(self):
-        def serve(namespace, *, budget, max_ports, max_frames_per_port, operator_authorized, startup, scope):
-            self.assertEqual((namespace, operator_authorized, scope), (self.namespace, True, "udp-qualification-v1"))
-            self.active = RUN
-            with ExitStack() as streams:
-                runtimes, peers = self.open_private_streams(streams)
-
-                def resume(port, _attachment, _budget):
-                    if port not in self.ready:
-                        self.assertTrue(all(self.ready_counts.get(receiver, 0) >= 2 for receiver in self.ready))
-                    self.resumed.append(port)
-                    return True
-
-                control = Mock()
-                control.verify_paused.return_value = True
-                control.resume_journaled.side_effect = resume
-                with ThreadPoolExecutor(max_workers=1) as fixture:
-                    workload = fixture.submit(self.exchange_private_frames, peers)
-                    try:
-                        captured = serve_paused_qemu_ethernet_batch(
-                            runtimes, control=control, budget=budget, max_ports=max_ports,
-                            max_frames_per_port=max_frames_per_port, startup=startup,
-                        )
-                        workload.result(timeout=3)
-                    finally:
-                        for peer in peers.values():
-                            peer.close()
-                return captured
-
-        self.batch.serve.side_effect = serve
+        self.batch.serve.side_effect = self.serve_private_broker
         result = self.run_probe()
         self.assertEqual(len(result.pairs), 2)
         self.assertEqual(tuple(item.evidence.traffic_tag_sha256 for item in result.pairs),
@@ -388,6 +390,86 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
             with open_udp_probe_packet_output(root, owner_uid=os.geteuid(), run_id=RUN) as output:
                 report = publish_udp_probe_batch_packet(output, self.pairs, result)
             self.assertEqual(verify_udp_probe_batch_packet(root / RUN), report)
+
+    @unittest.skipUnless(
+        sys.platform == "linux" and hasattr(socket, "AF_UNIX") and os.geteuid() != 0,
+        "Requires an unprivileged Linux account and private Unix stream sockets",
+    )
+    def test_runner_publication_recovers_real_staged_packet_without_provider_or_namespace(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        output_root = root / "packets"
+        output_root.mkdir(mode=0o700)
+        self.policy = replace(self.policy, uid=os.geteuid(), firmware=parse_native_qemu_firmware(_firmware_document()))
+        self.state = create_native_qemu_state(
+            PurePosixPath(root / "state"), deployment_sha256=DEPLOYMENT, members=self.state.members, operator_authorized=True,
+        )
+        config = NativeUdpProbeBatchConfiguration(self.state, self.policy, NAMESPACE, self.pairs)
+        environments = tuple(pair.environment for pair in self.pairs)
+        self.batch.serve.side_effect = self.serve_private_broker
+        provider = Mock()
+        provider.read_boot_id.return_value = NAMESPACE.boot_id
+        provider.stop_verified.return_value = True
+        with open_native_qemu_state(self.state, operator_authorized=True) as lease, ExitStack() as packet:
+            journal = lease.journal
+            owners = {owner.member: owner for owner in journal.reserve(RUN, NAMESPACE.boot_id)}
+            self.exits = tuple(replace(entry, owner=owners[entry.owner.member]) for entry in self.exits)
+            for entry in self.exits:
+                journal.acknowledge(journal.begin(entry.owner, BatchOperation.START_PAUSED), generation=entry.generation)
+            for entry in self.exits:
+                journal.acknowledge(journal.begin(entry.owner, BatchOperation.RESUME))
+            managed = ManagedQemuEthernetBatch(journal, provider, environments)
+            native = NativeQemuEthernetBatch(
+                lease, provider, environments, self.namespace, {}, policy=self.policy, prepare_inputs=lambda _: nullcontext(),
+                recovery_only=False,
+            )
+
+            def observe_exits(*, budget):
+                exits = self.observe_exits(budget=budget)
+                native._clean_exits.update(exits)
+                return exits
+
+            def stop(*, budget):
+                managed.stop(budget=budget)
+                self.stop(budget=budget)
+
+            output = None
+
+            def reserve_output():
+                nonlocal output
+                output = packet.enter_context(open_udp_probe_packet_output(output_root, owner_uid=self.policy.uid, run_id=RUN))
+
+            def publish_retired(result, bind_publication):
+                self.assertIsNone(journal.active_run_id())
+                self.assertTrue(all(state.phase is BatchPhase.RETIRED for state in journal.states(RUN)))
+                self.assertIsNotNone(output)
+                publish_udp_probe_batch_packet(output, self.pairs, result, bind_publication=bind_publication)
+
+            self.batch.require_clean_exits.side_effect = observe_exits
+            self.batch.stop.side_effect = stop
+            self.batch.record_udp_batch_packet_publication.side_effect = native.record_udp_batch_packet_publication
+            with (
+                patch.object(udp_peer_probe_packet, "_install_completion_marker", side_effect=OSError(ENOSPC, "scripted rename")),
+                self.assertRaises(OSError) as caught,
+            ):
+                self.run_probe(reserve_output=reserve_output, publish_retired=publish_retired)
+            self.assertEqual(caught.exception.errno, ENOSPC)
+            self.batch.record_udp_batch_packet_publication.assert_called_once()
+
+        directory = output_root / RUN
+        self.assertTrue((directory / "complete.pending").is_file())
+        self.assertFalse((directory / "complete.json").exists())
+        effects = provider.mock_calls[:]
+        with (
+            patch.object(batch_cli, "load_native_udp_probe_batch_config", return_value=config),
+            patch.object(batch_cli, "pin_network_namespace", side_effect=AssertionError("publication opened a live namespace")),
+        ):
+            code, reopened = batch_cli.resume_udp_probe_batch_publication_command(
+                lab=root / "lab.json", output=output_root, run_id=RUN, operator_authorized=True, timeout=10,
+            )
+        self.assertEqual((code, reopened), (0, {"ok": True, **verify_udp_probe_batch_packet(directory)}))
+        self.assertFalse((directory / "complete.pending").exists())
+        self.assertEqual(provider.mock_calls, effects)
+        self.launch.assert_called_once()
 
     def test_one_lease_and_broker_retain_each_exact_tagged_pair_after_shared_receiver_barrier(self):
         def reserve_output():
@@ -426,12 +508,28 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
 
     def test_workload_cgroup_brackets_output_reservation_admission_and_verified_retirement(self):
         group = self.scripted_workload_cgroup()
+        observed = []
 
         def reserve_output():
             self.assertEqual(self.events, ["lease acquired", "cgroup opened", "cgroup before"])
             self.events.append("output reserved")
 
-        result = self.run_probe(measure_workload_cgroup=True, reserve_output=reserve_output)
+        def publish_retired(result, bind_publication):
+            self.assertEqual(self.events[-2:], ["retired", "cgroup retired"])
+            self.assertIsNone(self.active)
+            self.assertIsNotNone(result.workload)
+            bind_publication("a" * 64, 21, 22)
+            observed.append(result)
+            self.events.append("published")
+
+        result = self.run_probe(measure_workload_cgroup=True, reserve_output=reserve_output, publish_retired=publish_retired)
+        self.assertEqual(observed, [result])
+        self.batch.record_udp_batch_packet_publication.assert_called_once_with(
+            RUN, self.exits, manifest_sha256="a" * 64, directory_device=21, directory_inode=22,
+            enrollment_sha256=probes.udp_paused_enrollment_sha256(
+                self.state, self.pairs, policy=self.policy, namespace=NAMESPACE,
+            ),
+        )
         workload = result.workload
         self.assertEqual((workload.run_id, workload.boot_id, workload.controller_pid), (RUN, NAMESPACE.boot_id, _CONTROLLER_PID))
         guests = tuple(entry.generation for entry in self.exits)
@@ -441,7 +539,7 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         self.assertEqual(workload.before["membership"], {"before": "500\n", "after": "500\n"})
         self.assertEqual(workload.retired["membership"], workload.before["membership"])
         self.assertNotEqual(workload.admitted["membership"]["before"], workload.admitted["membership"]["after"])
-        self.assertEqual(self.events[-4:], ["retired", "cgroup retired", "lease released", "cgroup closed"])
+        self.assertEqual(self.events[-5:], ["retired", "cgroup retired", "published", "lease released", "cgroup closed"])
         capture = result.pairs[0].broker_capture
         summary = verify_cgroup_workload(
             encode_cgroup_workload(workload), run_id=RUN, boot_id=NAMESPACE.boot_id, guests=guests,
@@ -495,13 +593,31 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
 
     def test_workload_cgroup_final_read_failure_preserves_verified_retirement(self):
         group = self.scripted_workload_cgroup(fail_at="retired")
+        publish_retired = Mock()
         with self.assertRaisesRegex(CgroupResourceError, "unavailable final counters"):
-            self.run_probe(measure_workload_cgroup=True)
+            self.run_probe(measure_workload_cgroup=True, publish_retired=publish_retired)
         self.assertEqual(group.observe.call_count, 3)
         self.assertEqual(len(self.resumed), len(self.exits))
         self.batch.stop.assert_called_once()
+        publish_retired.assert_not_called()
         self.assertIsNone(self.active)
         self.assertEqual(self.events[-4:], ["retired", "cgroup retired", "lease released", "cgroup closed"])
+
+    def test_publication_failure_leaves_batch_retired_and_releases_original_lease(self):
+        failure = OSError("scripted publication failure")
+
+        def publish_retired(_result, _bind_publication):
+            self.assertIsNone(self.active)
+            self.assertEqual(self.events[-1], "retired")
+            self.events.append("publish failed")
+            raise failure
+
+        with self.assertRaises(OSError) as caught:
+            self.run_probe(publish_retired=publish_retired)
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(self.events[-3:], ["retired", "publish failed", "lease released"])
+        self.batch.stop.assert_called_once()
+        self.batch.record_udp_batch_packet_publication.assert_not_called()
 
     def test_cancelled_receiver_barrier_never_resumes_senders_and_still_retires(self):
         receiver = self.pairs[0].receiver
@@ -569,6 +685,7 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         provider.stop_verified.return_value = True
         managed = ManagedQemuEthernetBatch(journal, provider, tuple(pair.environment for pair in self.pairs))
         self.batch.stop.side_effect = managed.stop
+        publish_retired = Mock()
 
         def refuse_inventory(budget):
             self.assertEqual(budget.run_id, RUN)
@@ -582,9 +699,10 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
             patch.object(managed, "_verify_retired_environment", side_effect=refuse_inventory) as verify_retirement,
             self.assertRaisesRegex(RecoveryRequired, "retirement inventory unavailable"),
         ):
-            self.run_probe()
+            self.run_probe(publish_retired=publish_retired)
         self.batch.require_clean_exits.assert_called_once()
         verify_retirement.assert_called_once()
+        publish_retired.assert_not_called()
         reopened = QemuBatchJournal(path, deployment_sha256=DEPLOYMENT, members=self.state.members, existing_only=True)
         self.assertEqual(reopened.active_run_id(), RUN)
         self.assertTrue(all(state.phase is BatchPhase.RETIRED and state.pending is None for state in reopened.states(RUN)))

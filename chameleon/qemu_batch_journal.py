@@ -113,8 +113,12 @@ _PAUSED_ENROLLMENT_SQL = f"""CREATE TABLE {_PAUSED_ENROLLMENTS} (
     protocol INTEGER NOT NULL CHECK (protocol = 1),
     enrollment_sha256 TEXT NOT NULL
 )"""
-_PacketKind = Literal["DNS", "isolation"]
-_PACKET_PUBLICATION_TABLES = {"DNS": "batch_dns_packet_publications", "isolation": "batch_isolation_packet_publications"}
+_PacketKind = Literal["DNS", "isolation", "UDP batch"]
+_PACKET_PUBLICATION_TABLES = {
+    "DNS": "batch_dns_packet_publications",
+    "isolation": "batch_isolation_packet_publications",
+    "UDP batch": "batch_udp_batch_packet_publications",
+}
 _PACKET_PUBLICATION_SQL = """CREATE TABLE {table} (
     run_id TEXT PRIMARY KEY NOT NULL REFERENCES batch_runs(run_id),
     protocol INTEGER NOT NULL CHECK (protocol = 1),
@@ -981,11 +985,15 @@ class QemuBatchJournal:
 
     @staticmethod
     def _packet_publication_generation_digest(
-        generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str | None,
+        generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str | None, *, kind: _PacketKind,
     ) -> str:
         roster = [(asdict(owner), asdict(generation)) for owner, generation in generations]
         value = roster if enrollment_sha256 is None else {"enrollment_sha256": enrollment_sha256, "generations": roster}
-        return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+        digest = sha256()
+        if kind == "UDP batch":
+            digest.update(b"udp-batch-packet-publication-v1\x00")
+        digest.update(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii"))
+        return digest.hexdigest()
 
     @staticmethod
     def _stored_packet_publication(
@@ -1034,6 +1042,17 @@ class QemuBatchJournal:
             directory_inode=directory_inode, generations=generations, enrollment_sha256=enrollment_sha256,
         )
 
+    def record_udp_batch_packet_publication(
+        self, run_id: str, *, manifest_sha256: str, directory_device: int, directory_inode: int,
+        generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str,
+    ) -> None:
+        """Bind the exact UDP batch packet, retired roster and reviewed enrollment under the held lease."""
+        _require_format(enrollment_sha256, _SHA256, "UDP batch enrollment digest")
+        self._record_packet_publication(
+            run_id, kind="UDP batch", manifest_sha256=manifest_sha256, directory_device=directory_device,
+            directory_inode=directory_inode, generations=generations, enrollment_sha256=enrollment_sha256,
+        )
+
     def _record_packet_publication(
         self, run_id: str, *, kind: _PacketKind, manifest_sha256: str, directory_device: int, directory_inode: int,
         generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str | None,
@@ -1057,7 +1076,7 @@ class QemuBatchJournal:
             expected = self._packet_publication_generations(states, kind)
             if set(generations) != set(expected):
                 raise RecoveryRequired(f"The {kind} packet guest generations differ from the original finished run")
-            roster_digest = self._packet_publication_generation_digest(expected, enrollment_sha256)
+            roster_digest = self._packet_publication_generation_digest(expected, enrollment_sha256, kind=kind)
             if not self._packet_publication_schema(db, table, kind):
                 db.execute(_PACKET_PUBLICATION_SQL.format(table=table))
             stored = self._stored_packet_publication(db, run_id, table, kind)
@@ -1080,6 +1099,11 @@ class QemuBatchJournal:
         _require_format(enrollment_sha256, _SHA256, "isolation enrollment digest")
         return self._packet_publication(run_id, kind="isolation", enrollment_sha256=enrollment_sha256)
 
+    def udp_batch_packet_publication(self, run_id: str, *, enrollment_sha256: str) -> tuple[str, int, int] | None:
+        """Read a retained UDP batch binding for the exact reviewed enrollment without changing state."""
+        _require_format(enrollment_sha256, _SHA256, "UDP batch enrollment digest")
+        return self._packet_publication(run_id, kind="UDP batch", enrollment_sha256=enrollment_sha256)
+
     def _packet_publication(
         self, run_id: str, *, kind: _PacketKind, enrollment_sha256: str | None,
     ) -> tuple[str, int, int] | None:
@@ -1094,7 +1118,7 @@ class QemuBatchJournal:
                 return None
             manifest, device, inode, roster_digest = stored
             expected = self._packet_publication_generations(states, kind)
-            if roster_digest != self._packet_publication_generation_digest(expected, enrollment_sha256):
+            if roster_digest != self._packet_publication_generation_digest(expected, enrollment_sha256, kind=kind):
                 identity = "original guest generations" if enrollment_sha256 is None else "original guest generations or enrollment"
                 raise RecoveryRequired(f"The stored {kind} packet publication differs from its {identity}")
             return manifest, device, inode

@@ -38,6 +38,7 @@ _ARGS = ("--lab", _LAB, "--operator-authorized")
 _PAUSED_ACTION = "qualify-udp-probe-batch-paused"
 _SHOW_PAUSED_ACTION = "show-udp-probe-batch-paused"
 _PAUSED_SCOPE = "managed-udp-peer-probe-batch-paused-qualification"
+_RESUME_PUBLICATION = "resume-udp-probe-batch-publication"
 
 
 class NativeUdpProbeBatchCliTests(unittest.TestCase):
@@ -65,6 +66,7 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         self.enterContext(patch(f"{_MODULE}._cancellation_signals", side_effect=self.cancellation_scope))
         self.enterContext(patch(f"{_MODULE}.uuid4", return_value=SimpleNamespace(hex=_RUN)))
         self.enterContext(patch(f"{_MODULE}.monotonic", return_value=200.0))
+        self.enterContext(patch("chameleon.controller.monotonic", return_value=200.0))
 
     @contextmanager
     def cancellation_scope(self):
@@ -100,12 +102,19 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         self.events.append("batch lease held")
         options["reserve_output"]()
         self.events.append("batch retired")
+        options["publish_retired"](self.result, self.bind_packet)
         return self.result
 
-    def publish_packet(self, packet, pairs, result):
+    def bind_packet(self, digest, device, inode):
+        self.assertEqual((digest, device, inode), ("a" * 64, 24, 32))
+        self.events.append("publication bound")
+
+    def publish_packet(self, packet, pairs, result, *, bind_publication, budget):
         self.assertIs(packet, self.packet)
         self.assertIs(pairs, self.config.pairs)
         self.assertIs(result, self.result)
+        self.assertEqual(budget, Budget(_RUN, 270.0, self.cancellation))
+        bind_publication("a" * 64, 24, 32)
         self.events.append("packet published")
         return {"scope": "retained-native-udp-peer-batch", "run_id": _RUN}
 
@@ -138,12 +147,12 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         self.open_packet.assert_not_called()
         self.publish.assert_not_called()
 
-    def test_qualification_publishes_only_after_retirement_and_namespace_close(self):
+    def test_qualification_publishes_after_retirement_under_the_original_lease(self):
         code, report = self.qualify_command()
         self.assertEqual((code, report), (0, {"ok": True, "scope": "retained-native-udp-peer-batch", "run_id": _RUN}))
         self.assertEqual(self.events, [
-            "namespace pinned", "batch lease held", "output reserved", "batch retired", "namespace checked",
-            "packet published", "output closed",
+            "namespace pinned", "batch lease held", "output reserved", "batch retired", "publication bound",
+            "packet published", "namespace checked", "output closed",
         ])
         self.assertIs(self.run_batch.call_args.kwargs["measure_workload_cgroup"], False)
         self.publish.assert_called_once()
@@ -152,6 +161,57 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         code, _ = self.qualify_command("--measure-workload-cgroup")
         self.assertEqual(code, 0)
         self.assertIs(self.run_batch.call_args.kwargs["measure_workload_cgroup"], True)
+
+    def test_late_cancellation_prevents_publication(self):
+        def cancel_before_publication(*args, **kwargs):
+            self.cancellation.set()
+            return self.run_native(*args, **kwargs)
+
+        self.run_batch.side_effect = cancel_before_publication
+        code, report = self.qualify_command()
+        self.assertEqual((code, report["run_id"], report["error"]), (1, _RUN, "cancellation requested"))
+        self.assertNotIn("publication_receipt_recorded", report)
+        self.publish.assert_not_called()
+        self.assertEqual(self.events[-3:], ["batch retired", "namespace checked", "output closed"])
+
+    def test_failed_marker_install_reports_durable_publication_binding(self):
+        def fail_after_binding(*_args, **kwargs):
+            kwargs["bind_publication"]("a" * 64, 24, 32)
+            raise OSError("completion marker failed")
+
+        self.publish.side_effect = fail_after_binding
+        code, report = self.qualify_command()
+        self.assertEqual((code, report["run_id"], report["publication_receipt_recorded"], report["error"]),
+                         (1, _RUN, True, "completion marker failed"))
+
+    def test_publication_resume_uses_original_state_without_guest_or_network_access(self):
+        enrollment, pin = "b" * 64, "a" * 64
+        lease = Mock()
+        lease.journal.udp_batch_packet_publication.return_value = (pin, 24, 32)
+        with (
+            patch(f"{_MODULE}.udp_paused_enrollment_sha256", return_value=enrollment) as digest,
+            patch(f"{_MODULE}.open_native_qemu_state", return_value=nullcontext(lease)) as state,
+            patch(f"{_MODULE}.resume_udp_probe_batch_packet", return_value={"run_id": _RUN, "manifest_sha256": pin}) as resume,
+        ):
+            options = _RUN, *_ARGS, "--output", "retained", "--timeout", "8"
+            self.assertEqual(self.command(_RESUME_PUBLICATION, *options), (0, {"ok": True, "run_id": _RUN, "manifest_sha256": pin}))
+            digest.assert_called_once_with(
+                self.config.state, self.config.pairs, policy=self.config.policy, namespace=self.config.namespace,
+            )
+            state.assert_called_once_with(self.config.state, operator_authorized=True)
+            lease.journal.udp_batch_packet_publication.assert_called_once_with(_RUN, enrollment_sha256=enrollment)
+            resume.assert_called_once_with(
+                Path("retained").absolute(), owner_uid=self.config.policy.uid, run_id=_RUN, manifest_sha256=pin,
+                directory_device=24, directory_inode=32, budget=Budget(_RUN, 208.0, self.cancellation),
+            )
+            lease.journal.udp_batch_packet_publication.return_value = None
+            resume.reset_mock()
+            code, report = self.command(_RESUME_PUBLICATION, *options)
+            self.assertEqual((code, report["ok"]), (1, False))
+            self.assertIn("no durable publication receipt", report["error"])
+            resume.assert_not_called()
+        for operation in (self.pin, self.run_batch, self.recover_batch, self.open_packet, self.publish):
+            operation.assert_not_called()
 
     def test_paused_qualification_calls_only_the_scoped_workflow_without_output(self):
         observation = {"version": 2, "run_id": _RUN, "enrollment_sha256": "3" * 64}
@@ -393,6 +453,8 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
             (_SHOW_PAUSED_ACTION, ("bad-id", *_ARGS)),
             ("qualify-udp-probe-batch", (*_ARGS, "--output", "retained", "--cleanup-timeout", "301")),
             ("recover-udp-probe-batch", ("bad-id", *_ARGS)),
+            (_RESUME_PUBLICATION, (_RUN, "--lab", _LAB, "--output", "retained")),
+            (_RESUME_PUBLICATION, ("bad-id", *_ARGS, "--output", "retained")),
         ):
             with self.subTest(action=action, args=args):
                 code, report = self.command(action, *args)

@@ -16,8 +16,10 @@ from .cgroup_workload_evidence import (
     CGROUP_WORKLOAD_ARTIFACT, MAX_CGROUP_WORKLOAD_BYTES, encode_cgroup_workload, verify_cgroup_workload,
 )
 from .config import decode_json_object
+from .controller import Budget
 from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _fields, experiment_id
+from .native_packet_publication import _require_publication_budget, _resume_native_packet
 from .network_attribution import NetworkAttributionError, NetworkAttributor, NetworkEnvironmentBindings, _LOGICAL_ID, _MAX_ENVIRONMENTS
 from .network_environment import MAX_MACHINES, validate_network_environment
 from .qemu_batch_journal import BatchGeneration, BatchMember
@@ -226,13 +228,26 @@ def _prepare_batch(
 
 def publish_udp_probe_batch_packet(
     output_handle: _UdpProbePacketOutput, pairs: tuple[NativeUdpProbePair, ...], result: NativeUdpProbeBatchResult,
+    *, bind_publication: Callable[[str, int, int], None] | None = None, budget: Budget | None = None,
 ) -> dict[str, object]:
     """Seal the original observations after the shared deployment retires."""
     if type(output_handle) is not _UdpProbePacketOutput:
         raise EvidenceError("The UDP batch requires an anchored native packet output")
+    if bind_publication is not None and not callable(bind_publication):
+        raise EvidenceError("UDP batch publication binding must be callable")
     run_id = output_handle._claim_publication()
+    if budget is not None:
+        _require_publication_budget(budget, run_id, label="UDP batch")
+        budget.check()
     payloads, manifest, report = _prepare_batch(run_id, pairs, result)
-    output_handle._publish_prepared(payloads, manifest)
+    if budget is not None:
+        budget.check()
+    if bind_publication is not None:
+        device, inode = output_handle._publication_identity()
+        if budget is not None:
+            budget.check()
+        bind_publication(sha256(manifest).hexdigest(), device, inode)
+    output_handle._publish_prepared(payloads, manifest, check_budget=budget.check if budget is not None else None)
     return report
 
 
@@ -324,3 +339,17 @@ def _read_verified_udp_probe_batch_packet(directory: Path) -> _VerifiedUdpProbeB
 def verify_udp_probe_batch_packet(directory: Path) -> dict[str, object]:
     """Replay every retained pair and verify the common recorded batch scope."""
     return _read_verified_udp_probe_batch_packet(directory).report
+
+
+def resume_udp_probe_batch_packet(
+    root: Path, *, owner_uid: int, run_id: str, manifest_sha256: str,
+    directory_device: int, directory_inode: int, budget: Budget,
+) -> dict[str, object]:
+    """Recover a fully staged batch under its original journal and private directory pin."""
+    def verify(manifest: bytes, read: Callable[[str, int], bytes], require_names: Callable[[set[str]], None]) -> dict[str, object]:
+        return _verify_udp_batch_packet_contents(run_id, manifest, read=read, require_names=require_names).report
+
+    return _resume_native_packet(
+        root, owner_uid=owner_uid, run_id=run_id, manifest_sha256=manifest_sha256, directory_device=directory_device,
+        directory_inode=directory_inode, budget=budget, label="UDP batch", marker_limit=_MAX_BATCH_MARKER_BYTES, verify=verify,
+    )

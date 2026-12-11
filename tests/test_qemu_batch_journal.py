@@ -226,7 +226,7 @@ class QemuBatchJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryRequired, "original guest generations or enrollment"):
             journal.isolation_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
 
-    def test_isolation_publication_requires_no_active_run_and_no_paused_only_marker(self):
+    def test_scoped_packet_publication_requires_no_active_run_and_no_paused_only_marker(self):
         owners = self.retire_paused()
         journal = self.open(existing_only=True)
         generations = tuple((owner, self.read(owner).generation) for owner in owners)
@@ -235,13 +235,74 @@ class QemuBatchJournalTests(unittest.TestCase):
             "enrollment_sha256": ENROLLMENT, "generations": generations,
         }
         for phase, reason in (("active", "idle QEMU batch journal"), ("finished", "without a paused-only reservation")):
-            with self.subTest(phase=phase):
-                with self.assertRaisesRegex(RecoveryRequired, reason):
-                    journal.record_isolation_packet_publication(RUN, **options)
-                with self.assertRaisesRegex(RecoveryRequired, reason):
-                    journal.isolation_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
+            for kind, record, observe in (
+                ("isolation", journal.record_isolation_packet_publication, journal.isolation_packet_publication),
+                ("UDP batch", journal.record_udp_batch_packet_publication, journal.udp_batch_packet_publication),
+            ):
+                with self.subTest(phase=phase, kind=kind):
+                    with self.assertRaisesRegex(RecoveryRequired, reason):
+                        record(RUN, **options)
+                    with self.assertRaisesRegex(RecoveryRequired, reason):
+                        observe(RUN, enrollment_sha256=ENROLLMENT)
             if phase == "active":
                 journal.finish(RUN)
+
+    def test_udp_batch_publication_is_idempotent_and_refuses_different_bound_inputs(self):
+        generations = self.finish_packet_run()
+        journal = self.open(existing_only=True)
+        original = self.path.read_bytes()
+        self.assertIsNone(journal.udp_batch_packet_publication(RUN, enrollment_sha256=ENROLLMENT))
+        self.assertEqual(self.path.read_bytes(), original)
+
+        options = {"manifest_sha256": "4" * 64, "directory_device": 2**64 - 1, "directory_inode": 2**63 + 11}
+        journal.record_udp_batch_packet_publication(
+            RUN, generations=generations[::-1], enrollment_sha256=ENROLLMENT, **options,
+        )
+        reopened = self.open(existing_only=True)
+        persisted = self.path.read_bytes()
+        self.assertEqual(reopened.udp_batch_packet_publication(RUN, enrollment_sha256=ENROLLMENT), tuple(options.values()))
+        reopened.record_udp_batch_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT, **options)
+        with self.assertRaisesRegex(RecoveryRequired, "original guest generations or enrollment"):
+            reopened.udp_batch_packet_publication(RUN, enrollment_sha256="7" * 64)
+        with self.assertRaisesRegex(ValueError, "UDP batch enrollment digest"):
+            reopened.udp_batch_packet_publication(RUN, enrollment_sha256="A" * 64)
+        owner, generation = generations[0]
+        changed_generations = ((owner, replace(generation, start_ticks=43)), *generations[1:])
+        for changes, error, reason in (
+            ({"generations": changed_generations}, RecoveryRequired, "guest generations differ"),
+            ({"directory_inode": 32}, RecoveryRequired, "different UDP batch packet"),
+            ({"enrollment_sha256": "7" * 64}, RecoveryRequired, "different UDP batch packet"),
+            ({"directory_device": True}, ValueError, "bounded directory identity"),
+            ({"enrollment_sha256": "A" * 64}, ValueError, "UDP batch enrollment digest"),
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(error, reason):
+                reopened.record_udp_batch_packet_publication(
+                    RUN, **(options | {"generations": generations, "enrollment_sha256": ENROLLMENT} | changes),
+                )
+        self.assertEqual(self.path.read_bytes(), persisted)
+
+    def test_udp_batch_publication_refuses_isolation_or_dns_receipts_for_the_same_run(self):
+        generations = self.finish_packet_run()
+        journal = self.open(existing_only=True)
+        options = {"manifest_sha256": "4" * 64, "directory_device": 0, "directory_inode": 22}
+        journal.record_dns_packet_publication(RUN, generations=generations, **options)
+        journal.record_isolation_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT, **options)
+        original = self.path.read_bytes()
+        self.assertIsNone(journal.udp_batch_packet_publication(RUN, enrollment_sha256=ENROLLMENT))
+        self.assertEqual(self.path.read_bytes(), original)
+
+        journal.record_udp_batch_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT, **options)
+        with closing(sqlite3.connect(self.path)) as db:
+            for table in ("batch_dns_packet_publications", "batch_isolation_packet_publications"):
+                with self.subTest(table=table):
+                    with db:
+                        digest, = db.execute(f"SELECT generations_sha256 FROM {table} WHERE run_id = ?", (RUN,)).fetchone()
+                        db.execute("UPDATE batch_udp_batch_packet_publications SET generations_sha256 = ? WHERE run_id = ?",
+                                   (digest, RUN))
+                    with self.assertRaisesRegex(RecoveryRequired, "original guest generations or enrollment"):
+                        journal.udp_batch_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
+        self.assertEqual(journal.dns_packet_publication(RUN), ("4" * 64, 0, 22))
+        self.assertEqual(journal.isolation_packet_publication(RUN, enrollment_sha256=ENROLLMENT), ("4" * 64, 0, 22))
 
     def test_paused_reservation_cannot_change_mode_and_sqlite_fences_an_older_resume_writer(self):
         owners = self.reserve(paused_only=True)

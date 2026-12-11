@@ -2,9 +2,15 @@
 """Round-trip retained concurrent UDP evidence using synthetic provider facts."""
 
 from dataclasses import replace
+import errno
 from hashlib import sha256
+import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +20,7 @@ from chameleon.cgroup_workload_evidence import (
     CGROUP_WORKLOAD_ARTIFACT, MAX_CGROUP_WORKLOAD_BYTES, NativeCgroupWorkload, encode_cgroup_workload,
 )
 from chameleon.config import decode_json_object
+from chameleon.controller import Budget, RunCancelled
 from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
 from chameleon.network_environment import validate_network_environment
@@ -246,9 +253,98 @@ class UdpPeerProbeBatchPacketTests(unittest.TestCase):
         output = packet._UdpProbePacketOutput([], 1000, RUN, (0, 0))
         with patch.object(output, "_recheck"), patch.object(output, "_publish_prepared") as publish:
             self.assertEqual(batch_packet.publish_udp_probe_batch_packet(output, self.pairs, self.result), report)
-            publish.assert_called_once_with(payloads, marker)
+            publish.assert_called_once_with(payloads, marker, check_budget=None)
             with self.assertRaisesRegex(EvidenceError, "already attempted"):
                 batch_packet.publish_udp_probe_batch_packet(output, self.pairs, self.result)
+
+    def test_publication_binds_the_exact_marker_and_passes_the_cancellation_budget(self):
+        _, marker, _ = self.prepare()
+        output = packet._UdpProbePacketOutput([SimpleNamespace(fd=42)], 1000, RUN, (0, 0))
+        cancellation = Event()
+        budget = Budget(RUN, monotonic() + 5, cancellation)
+
+        def bind(digest, device, inode):
+            self.assertEqual((digest, device, inode), (sha256(marker).hexdigest(), 7, 11))
+            write.assert_not_called()
+            cancellation.set()
+
+        with (
+            patch.object(output, "_recheck"), patch.object(output, "_publication_identity", return_value=(7, 11)),
+            patch.object(packet, "_write_new") as write,
+            patch.object(output, "_require_names"),
+        ):
+            with self.assertRaises(RunCancelled):
+                batch_packet.publish_udp_probe_batch_packet(output, self.pairs, self.result, bind_publication=bind, budget=budget)
+        write.assert_not_called()
+
+    def _stage_native_publication(self, name, result):
+        root = self.root / name
+        root.mkdir(mode=0o700)
+        directory = root / RUN
+        pin = {}
+
+        def bind(digest, device, inode):
+            self.assertEqual(tuple(directory.iterdir()), ())
+            info = directory.stat()
+            self.assertEqual((device, inode), (info.st_dev, info.st_ino))
+            pin.update(manifest_sha256=digest, directory_device=device, directory_inode=inode)
+
+        with packet.open_udp_probe_packet_output(root, owner_uid=os.geteuid(), run_id=RUN) as output, patch.object(
+            packet, "_install_completion_marker", side_effect=OSError(errno.EIO, "scripted interrupted completion"),
+        ):
+            with self.assertRaisesRegex(OSError, "interrupted completion"):
+                batch_packet.publish_udp_probe_batch_packet(
+                    output, self.pairs, result, bind_publication=bind, budget=Budget(RUN, monotonic() + 5),
+                )
+        self.assertEqual(sha256((directory / "complete.pending").read_bytes()).hexdigest(), pin["manifest_sha256"])
+        return root, pin
+
+    def _resume_native_publication(self, root, pin):
+        return batch_packet.resume_udp_probe_batch_packet(
+            root, owner_uid=os.geteuid(), run_id=RUN, budget=Budget(RUN, monotonic() + 5), **pin,
+        )
+
+    @unittest.skipUnless(sys.platform == "linux", "Native publication requires Linux")
+    def test_recovers_both_packet_versions_and_retries_the_original_completion_idempotently(self):
+        for version, result in ((1, self.result), (2, self.measured_result(exact_membership=True))):
+            with self.subTest(version=version):
+                root, pin = self._stage_native_publication(f"resume-v{version}", result)
+                directory = root / RUN
+                expected_payloads, expected_marker, expected_report = self.prepare(result=result)
+                with self.assertRaises(EvidenceError):
+                    batch_packet.verify_udp_probe_batch_packet(directory)
+                original_inode = (directory / "complete.pending").stat().st_ino
+                self.assertEqual(self._resume_native_publication(root, pin), expected_report)
+                self.assertEqual(batch_packet.verify_udp_probe_batch_packet(directory), expected_report)
+                complete = directory / "complete.json"
+                installed = complete.stat()
+                self.assertEqual((expected_report["version"], installed.st_ino), (version, original_inode))
+                self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()},
+                                 {**expected_payloads, complete.name: expected_marker})
+                self.assertEqual(self._resume_native_publication(root, pin), expected_report)
+                self.assertEqual((complete.stat().st_ino, complete.stat().st_mtime_ns), (installed.st_ino, installed.st_mtime_ns))
+
+    @unittest.skipUnless(sys.platform == "linux", "Native publication requires Linux")
+    def test_recovery_refuses_a_wrong_directory_pin_or_torn_marker_or_pair_artifact(self):
+        root, pin = self._stage_native_publication("torn-publication", self.measured_result(exact_membership=True))
+        directory = root / RUN
+        pending = directory / "complete.pending"
+        marker = pending.read_bytes()
+        with self.assertRaisesRegex(EvidenceError, "original private publication directory"):
+            self._resume_native_publication(root, pin | {"directory_inode": pin["directory_inode"] + 1})
+        pending.write_bytes(marker[:-1])
+        with self.assertRaisesRegex(EvidenceError, "journal's pinned SHA-256"):
+            self._resume_native_publication(root, pin)
+        self.assertEqual(pending.read_bytes(), marker[:-1])
+        pending.write_bytes(marker)
+        artifact = directory / "beta.sender.raw"
+        original = artifact.read_bytes()
+        artifact.write_bytes(original[:-1])
+        with self.assertRaisesRegex(EvidenceError, "artifact failed integrity verification"):
+            self._resume_native_publication(root, pin)
+        self.assertEqual(artifact.read_bytes(), original[:-1])
+        self.assertEqual(pending.read_bytes(), marker)
+        self.assertFalse((directory / "complete.json").exists())
 
     def test_rehashed_packet_refuses_legacy_pair_without_tagged_binding(self):
         marker, _ = self.make_packet()

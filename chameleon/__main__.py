@@ -115,6 +115,14 @@ def main(argv: list[str] | None = None) -> int:
     show_paused_udp_batch.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
     show_paused_udp_batch.add_argument("--lab", required=True, type=Path, help="Private native UDP batch enrollment JSON")
     show_paused_udp_batch.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    resume_udp_batch_publication = network_actions.add_parser(
+        "resume-udp-probe-batch-publication", help="Complete publication of a retired UDP batch packet",
+    )
+    resume_udp_batch_publication.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    resume_udp_batch_publication.add_argument("--lab", required=True, type=Path, help="Original protected UDP batch enrollment JSON")
+    resume_udp_batch_publication.add_argument("--output", required=True, type=Path, help="Original private evidence root directory")
+    resume_udp_batch_publication.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    resume_udp_batch_publication.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Publication deadline in seconds")
     verify_udp_batch_packet = network_actions.add_parser(
         "verify-udp-probe-batch-packet", help="Verify a completed native UDP batch packet",
     )
@@ -635,11 +643,11 @@ def main(argv: list[str] | None = None) -> int:
                 return code
             elif args.action in (
                 "check-udp-probe-batch", "qualify-udp-probe-batch", "qualify-udp-probe-batch-paused", "recover-udp-probe-batch",
-                "show-udp-probe-batch-paused",
+                "show-udp-probe-batch-paused", "resume-udp-probe-batch-publication",
             ):
                 from .qemu_udp_probe_batch_cli import (
                     check_udp_probe_batch_command, qualify_udp_probe_batch_command, qualify_udp_probe_batch_paused_command,
-                    recover_udp_probe_batch_command, show_udp_probe_batch_paused_command,
+                    recover_udp_probe_batch_command, resume_udp_probe_batch_publication_command, show_udp_probe_batch_paused_command,
                 )
 
                 options = {"lab": args.lab, "operator_authorized": args.operator_authorized}
@@ -656,6 +664,10 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 elif args.action == "show-udp-probe-batch-paused":
                     code, output = show_udp_probe_batch_paused_command(run_id=args.run_id, **options)
+                elif args.action == "resume-udp-probe-batch-publication":
+                    code, output = resume_udp_probe_batch_publication_command(
+                        output=args.output, run_id=args.run_id, timeout=args.timeout, **options,
+                    )
                 else:
                     code, output = recover_udp_probe_batch_command(
                         run_id=args.run_id, cleanup_timeout=args.cleanup_timeout, **options,

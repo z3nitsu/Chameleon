@@ -389,6 +389,17 @@ Recover a pending paused qualification or fixture batch under the same enrollmen
 chameleon network recover-udp-probe-batch "$RUN_ID" --lab "$BATCH_LAB" --operator-authorized
 ```
 
+#### Resume staged batch publication
+
+After verified retirement the controller binds the packet's manifest and directory to the exact guest generations and enrollment under the original journal lease. Publication gets a fresh `--timeout` budget. A failed qualification with `publication_receipt_recorded` includes the `run_id` of that binding. If the original directory contains the full staged packet, retry from the enrolled account while the deployment is idle.
+
+```sh
+chameleon network resume-udp-probe-batch-publication "$RUN_ID" \
+  --lab "$BATCH_LAB" --output "$BATCH_EVIDENCE_ROOT" --operator-authorized
+```
+
+The command verifies the original directory and every artifact before completing the marker. Repeating it also verifies a packet whose marker was already installed. Missing or changed artifacts leave staging incomplete. The retry uses the original state and evidence files. [Native workload measurement](COLLECTION.md#measure-the-native-udp-workload)
+
 #### Qualify recovery after controller death
 
 Use a dedicated Linux lab enrollment and fresh, empty consoles for this separate fault run. Run the tool as the enrolled account from the original network namespace and AppArmor scope. The output root must already exist with private permissions.
