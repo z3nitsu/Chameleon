@@ -1,6 +1,6 @@
 # Prepare AppArmor confinement for the native QEMU lab
 
-Use an exclusively controlled Ubuntu x86-64 lab and a dedicated unprivileged account in the enrolled loopback-only network namespace. This guide covers the diskless native provider used by the UDP and shared DNS studies. [Native lab prerequisites](INSTALL.md#native-udp-peer-probe) · [Launch and recovery boundary](THREAT_MODEL.md#admission-and-negative-controls)
+Use an exclusively controlled x86-64 Linux lab and a dedicated unprivileged account in the enrolled loopback-only network namespace. This guide uses Ubuntu's tools and package layout as the reference for the diskless native provider used by the UDP and shared DNS studies. [Host requirements](ENVIRONMENT.md#live-linux-deployments) · [Native lab prerequisites](INSTALL.md#native-udp-peer-probe) · [Launch and recovery boundary](THREAT_MODEL.md#admission-and-negative-controls)
 
 ## Review the policy and its inputs
 
