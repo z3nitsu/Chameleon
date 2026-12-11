@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from .network_environment import NetworkEnvironmentPlan
 
 
+ISOLATION_PROBE_FILE = "isolation-probe.v1.json"
 MAX_GUEST_ROUTE_BYTES = 8192
 MAX_GUEST_ROUTE_DESTINATIONS = 129  # 127 other v1 machines and two selected frontends.
 _VERSION = 1

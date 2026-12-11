@@ -7,7 +7,8 @@ import re
 from .boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from .network_attribution import _LOGICAL_ID
 from .probe_profile import (
-    SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE, SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE,
+    ISOLATION_PROBE_KERNEL_COMMAND_LINE, SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE, SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE,
+    UDP_PEER_PROBE_KERNEL_COMMAND_LINE,
 )
 
 
@@ -70,3 +71,15 @@ class ScopedDnsFrontendProbeReceipt(_ScopedProbeReceipt):
 
     def __post_init__(self) -> None:
         self._require_profile(SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE, self.dns_probe_sha256)
+
+
+@dataclass(frozen=True, slots=True)
+class ScopedIsolationProbeReceipt(_ScopedProbeReceipt):
+    """Reviewed image for a fixed role in the UDP isolation fixture."""
+
+    isolation_probe_sha256: str
+
+    def __post_init__(self) -> None:
+        self._require_profile(ISOLATION_PROBE_KERNEL_COMMAND_LINE, self.isolation_probe_sha256)
+        if self.machine_id not in ("sender", "receiver", "witness"):
+            raise ValueError("The isolation image receipt requires a reviewed fixture role")

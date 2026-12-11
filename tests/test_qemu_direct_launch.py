@@ -5,7 +5,9 @@ from hashlib import sha256
 import json
 import unittest
 
-from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE
+from chameleon.probe_profile import (
+    ISOLATION_PROBE_KERNEL_COMMAND_LINE, SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE,
+)
 from chameleon.qemu_batch_journal import BatchMember, BatchOwner
 from chameleon.qemu_direct_launch import build_direct_qemu_argv
 from chameleon.qemu_stream_launch import NativeQemuBinding, QemuStreamLaunchError, QemuStreamLaunchProfile
@@ -71,6 +73,17 @@ class DirectQemuLaunchTests(unittest.TestCase):
             self._build(profile=unpinned)
         with self.assertRaisesRegex(QemuStreamLaunchError, "firmware arguments differ"):
             unpinned.inspect(argv_bytes(argv))
+
+    def test_isolation_profile_uses_the_same_diskless_transport_and_exact_marker(self):
+        profile = replace(_PROFILE, kernel_cmdline=ISOLATION_PROBE_KERNEL_COMMAND_LINE)
+        argv = self._build(profile=profile)
+        self.assertEqual(argv, replace_value(self._build(), "-append", ISOLATION_PROBE_KERNEL_COMMAND_LINE))
+        data = argv_bytes(argv)
+        self.assertEqual(profile.inspect(data).argv_sha256, sha256(data).hexdigest())
+        with self.assertRaises(QemuStreamLaunchError):
+            _PROFILE.inspect(data)
+        with self.assertRaises(QemuStreamLaunchError):
+            self._build(profile=replace(profile, kernel_cmdline=ISOLATION_PROBE_KERNEL_COMMAND_LINE + " extra=1"))
 
     def test_diskless_direct_profile_rejects_implicit_acceleration_and_extra_devices(self):
         argv = self._build()

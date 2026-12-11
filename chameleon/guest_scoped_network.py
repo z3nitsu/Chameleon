@@ -8,9 +8,10 @@ import subprocess
 import sys
 from contextlib import ExitStack
 from math import isfinite
+from typing import TYPE_CHECKING
 
 from .guest_route_enrollment import GuestRouteEnrollmentError, ScopedGuestRoutes, decode_scoped_guest_routes
-from .host_link_identity import _open_directory, pin_network_namespace
+from .host_link_identity import _descend, _open_directory, _read_entry, pin_network_namespace
 from .link_topology import LinkTopologyError
 from .link_upper_state import _require_sysfs
 from .simulator_peer import (
@@ -19,12 +20,18 @@ from .simulator_peer import (
     _require_marker,
 )
 
+if TYPE_CHECKING:
+    from .isolation_probe_enrollment import IsolationProbeEnrollment
+
 
 _SCOPED_MARKER = b"chameleon.analysis=scoped-routes-v1"
 _UDP_PROBE_MARKER = b"chameleon.analysis=scoped-udp-v1"
 _DNS_PROBE_MARKER = b"chameleon.analysis=scoped-dns-v1"
+_ISOLATION_PROBE_MARKER = b"chameleon.analysis=scoped-isolation-v1"
 _RULES4 = ("-j", "-4", "rule", "show")
-_QUERIES = frozenset((_ADDRESSES, _ROUTES4, _ROUTES6, _RULES4))
+_NEIGHBORS4 = ("-j", "-4", "neigh", "show", "nud", "all")
+_PROXY_NEIGHBORS4 = ("-j", "-4", "neigh", "show", "proxy")
+_QUERIES = frozenset((_ADDRESSES, _ROUTES4, _ROUTES6, _RULES4, _NEIGHBORS4, _PROXY_NEIGHBORS4))
 _EXPECTED_RULES = (
     {"priority": 0, "src": "all", "table": "local"},
     {"priority": 32766, "src": "all", "table": "main"},
@@ -46,6 +53,28 @@ def _require_rules(deadline: float) -> None:
     observed = _read_rows(_RULES4, deadline)
     if tuple(observed) != _EXPECTED_RULES or any(type(row["priority"]) is not int for row in observed):
         raise ScopedGuestNetworkError("The scoped guest requires the exact default IPv4 policy rules")
+
+
+def _require_isolation_neighbors(destinations: tuple[str, ...], frontend_mac: str, deadline: float) -> None:
+    rows = _read_rows(_NEIGHBORS4, deadline)
+    expected = {dst: {"dst": dst, "dev": "eth0", "lladdr": frontend_mac, "state": ["PERMANENT"]} for dst in destinations}
+    found = set()
+    for row in rows:
+        dst = row.get("dst")
+        if type(dst) is not str or dst in found or expected.get(dst) != row:
+            raise ScopedGuestNetworkError("The isolation guest has an unexpected IPv4 neighbor")
+        found.add(dst)
+    if found != expected.keys() or _read_rows(_PROXY_NEIGHBORS4, deadline):
+        raise ScopedGuestNetworkError("The isolation guest requires exactly its enrolled permanent IPv4 neighbors")
+
+
+def _require_witness_receive_controls(proc: int) -> None:
+    # The witness receives a positive control from a peer for which it has no outbound route.
+    with ExitStack() as stack:
+        for scope in ("all", "eth0"):
+            directory = _descend(stack, proc, "sys", "net", "ipv4", "conf", scope)
+            if _read_entry(directory, "rp_filter", 2) != b"0\n":
+                raise ScopedGuestNetworkError("The isolation witness kernel must permit its route-free receive control")
 
 
 def _require_routes(
@@ -80,8 +109,9 @@ def _require_routes(
 
 def configure_scoped_guest_routes(
     enrollment: ScopedGuestRoutes, *, deadline: float, udp_probe: bool = False, dns_probe: bool = False,
+    isolation_probe: IsolationProbeEnrollment | None = None,
 ) -> None:
-    """Verify guest PID 1 and configure only the sidecar's IPv4 host routes.
+    """Verify guest PID 1 and configure the enrolled IPv4 routes and fixture neighbors.
 
     The caller supplies the immutable boot and ip tool and excludes competing
     guest network writers. It must power off on failure, including after any
@@ -95,11 +125,27 @@ def configure_scoped_guest_routes(
         _remaining(deadline)
         if type(enrollment) is not ScopedGuestRoutes or decode_scoped_guest_routes(enrollment.canonical_json) != enrollment:
             raise ScopedGuestNetworkError("Scoped guest route setup requires its canonical enrollment")
-        if type(udp_probe) is not bool or type(dns_probe) is not bool or (dns_probe and not udp_probe):
+        if (
+            type(udp_probe) is not bool or type(dns_probe) is not bool or (dns_probe and not udp_probe)
+            or (isolation_probe is not None and (udp_probe or dns_probe))
+        ):
             raise ScopedGuestNetworkError("The scoped guest requires an exact boot profile")
         marker = _UDP_PROBE_MARKER if udp_probe else _SCOPED_MARKER
         if dns_probe:
             marker = _DNS_PROBE_MARKER
+        neighbor_updates = ()
+        if isolation_probe is not None:
+            from .isolation_probe_enrollment import require_isolation_probe_routes
+
+            try:
+                require_isolation_probe_routes(isolation_probe, enrollment)
+            except ValueError as exc:
+                raise ScopedGuestNetworkError("The scoped guest requires the exact isolation probe enrollment") from exc
+            marker = _ISOLATION_PROBE_MARKER
+            neighbor_updates = tuple(
+                ("-4", "neigh", "add", destination, "lladdr", isolation_probe.frontend_mac, "nud", "permanent", "dev", "eth0")
+                for destination in enrollment.destinations
+            )
         profile = _PeerProfile(marker, enrollment.address, 1024, prefix_length=32)
         routes = tuple(
             ("-4", "route", "add", f"{destination}/32", "dev", "eth0", "scope", "link", "proto", "static",
@@ -117,8 +163,12 @@ def configure_scoped_guest_routes(
             _require_routes(enrollment, deadline, loopback_up=loopback_up, configured=False)
             _require_rules(deadline)
             _require_driver(sysfs, before)
+            if isolation_probe is not None:
+                _require_isolation_neighbors((), isolation_probe.frontend_mac, deadline)
+                if isolation_probe.role == "witness":
+                    _require_witness_receive_controls(pinned._proc_fd)
 
-            for argv in (*_LINK_UPDATES, profile.address_update, *routes):
+            for argv in (*_LINK_UPDATES, profile.address_update, *routes, *neighbor_updates):
                 _remaining(deadline)
                 pinned.recheck()
                 if _execute_ip(argv, deadline):
@@ -131,6 +181,10 @@ def configure_scoped_guest_routes(
             _require_rules(deadline)
             _require_driver(sysfs, after)
             _require_controls(pinned._proc_fd, profile)
+            if isolation_probe is not None:
+                _require_isolation_neighbors(enrollment.destinations, isolation_probe.frontend_mac, deadline)
+                if isolation_probe.role == "witness":
+                    _require_witness_receive_controls(pinned._proc_fd)
             pinned.recheck()
             _remaining(deadline)
     except (ScopedGuestNetworkError, TimeoutError):

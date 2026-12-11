@@ -23,7 +23,7 @@ set -f
 for token in $command_line; do
     case "$token" in
         --) init_args=yes ;;
-        chameleon.analysis=zero-nic-v1|chameleon.analysis=paired-v1|chameleon.analysis=scoped-routes-v1|chameleon.analysis=scoped-udp-v1|chameleon.analysis=scoped-dns-v1)
+        chameleon.analysis=zero-nic-v1|chameleon.analysis=paired-v1|chameleon.analysis=scoped-routes-v1|chameleon.analysis=scoped-udp-v1|chameleon.analysis=scoped-dns-v1|chameleon.analysis=scoped-isolation-v1)
             [ "$init_args" = no ] && [ -z "$profile" ] || exit 1
             profile=${token#chameleon.analysis=}
             ;;
@@ -38,7 +38,7 @@ stage=layout
 fail() {
     if [ "$console_open" = yes ]; then
         case "$profile" in
-            scoped-routes-v1|scoped-udp-v1|scoped-dns-v1) printf 'CHAMELEON_SCOPED_PROBE BOOT_FAILURE %s\n' "$stage" >&3 ;;
+            scoped-routes-v1|scoped-udp-v1|scoped-dns-v1|scoped-isolation-v1) printf 'CHAMELEON_SCOPED_PROBE BOOT_FAILURE %s\n' "$stage" >&3 ;;
         esac
     fi
     /bin/busybox poweroff -f 0<&- 1>&- 2>&-
@@ -93,6 +93,6 @@ cd / || fail
 [ -f /usr/bin/python3.14 ] && [ ! -L /usr/bin/python3.14 ] && [ -x /usr/bin/python3.14 ] || fail
 module=chameleon.network_smoke_init
 case "$profile" in
-    scoped-routes-v1|scoped-udp-v1|scoped-dns-v1) module=chameleon.scoped_route_probe_init ;;
+    scoped-routes-v1|scoped-udp-v1|scoped-dns-v1|scoped-isolation-v1) module=chameleon.scoped_route_probe_init ;;
 esac
 exec /bin/busybox env -i /usr/bin/python3.14 -I -S -B -m "$module" >&3 3>&-

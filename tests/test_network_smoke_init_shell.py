@@ -60,7 +60,7 @@ class NetworkSmokeInitShellTests(unittest.TestCase):
                 )
 
     def test_every_connected_profile_applies_eth0_controls_and_zero_nic_only_applies_loopback(self):
-        for profile in ("paired-v1", "scoped-routes-v1", "scoped-udp-v1", "scoped-dns-v1", "zero-nic-v1"):
+        for profile in ("paired-v1", "scoped-routes-v1", "scoped-udp-v1", "scoped-dns-v1", "scoped-isolation-v1", "zero-nic-v1"):
             with self.subTest(profile=profile):
                 self.run_profile(profile, connected=profile != "zero-nic-v1")
 

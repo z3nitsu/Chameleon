@@ -4,17 +4,16 @@
 from dataclasses import dataclass, replace
 
 from .config import ConfigurationError
+from .isolation_probe_enrollment import (
+    ISOLATION_DESTINATION_PORT, ISOLATION_INSTANCES, ISOLATION_ROLES, ISOLATION_SOURCE_PORT,
+    isolation_addresses, isolation_controls,
+)
 from .network_attribution import NetworkAttachment, NetworkAttributionError, NetworkAttributor, NetworkEnvironmentBindings
 from .network_environment import validate_network_environment
 from .network_ethernet import EthernetPort
 from .network_frames import UdpFrame, _encode_udp_frame, decode_network_frame
 
 
-_SENDER_ADDRESS = "192.0.2.10"
-_RECEIVER_ADDRESS = "198.51.100.10"
-_OUTSIDE_ADDRESS = "203.0.113.10"
-_SOURCE_PORT = 40531
-_DESTINATION_PORT = 40532
 _SENDER_NETWORK = "sender-segment"
 _RECEIVER_NETWORK = "receiver-segment"
 _DNS_SERVICE = "fixture-dns"
@@ -35,11 +34,11 @@ class IsolationEnvironment:
     cases: tuple[IsolationCase, ...]
 
 
-def _environment(instance: str, local_witness: str, other_witness: str) -> IsolationEnvironment:
-    machines = (
-        ("sender", _SENDER_NETWORK, _SENDER_ADDRESS),
-        ("receiver", _RECEIVER_NETWORK, _RECEIVER_ADDRESS),
-        ("witness", _SENDER_NETWORK, local_witness),
+def _environment(instance: str) -> IsolationEnvironment:
+    addresses = isolation_addresses(instance)
+    machines = tuple(
+        (role, _RECEIVER_NETWORK if role == "receiver" else _SENDER_NETWORK, addresses[role])
+        for role in ISOLATION_ROLES
     )
     world = {
         "version": 1, "name": "custom",
@@ -64,7 +63,7 @@ def _environment(instance: str, local_witness: str, other_witness: str) -> Isola
             {"network": _RECEIVER_NETWORK, "address": "198.51.100.53"},
         ]}],
         "allow": [
-            {"source": source, "destination": target, "protocol": "udp", "port": _DESTINATION_PORT}
+            {"source": source, "destination": target, "protocol": "udp", "port": ISOLATION_DESTINATION_PORT}
             for source, target in (("sender", "receiver"), ("receiver", "sender"), ("receiver", "witness"))
         ],
     })
@@ -77,33 +76,22 @@ def _environment(instance: str, local_witness: str, other_witness: str) -> Isola
         EthernetPort(instance, attachment, bytes((2, 0, 0, 0, 0, index)), bytes((2, 0, 0, 0, 1, index)))
         for index, attachment in enumerate(attachments, 1)
     )
-    sender, receiver, witness = ports
-
-    def case(name: str, ingress: EthernetPort, target: str, egress: EthernetPort | None) -> IsolationCase:
-        source = _SENDER_ADDRESS if ingress == sender else _RECEIVER_ADDRESS
-        payload = f"chameleon broker isolation v1 {instance} {name}".encode("ascii")
+    ports_by_role = {port.attachment.machine_id: port for port in ports}
+    cases = []
+    for control in isolation_controls(instance):
+        ingress = ports_by_role[control.source_role]
+        egress = ports_by_role[control.destination_role] if control.destination_role is not None else None
         frame = _encode_udp_frame(UdpFrame(
-            ingress.guest_mac, ingress.frontend_mac, source, target, _SOURCE_PORT, _DESTINATION_PORT, payload,
+            ingress.guest_mac, ingress.frontend_mac, addresses[control.source_role], control.destination_address,
+            ISOLATION_SOURCE_PORT, ISOLATION_DESTINATION_PORT, control.payload,
         ))
-        return IsolationCase(name, ingress, egress, frame)
-
-    return IsolationEnvironment(binding, ports, (
-        case("peer-before", sender, _RECEIVER_ADDRESS, receiver),
-        case("ungranted-peer", sender, local_witness, None),
-        case("other-environment", sender, other_witness, None),
-        case("outside-topology", sender, _OUTSIDE_ADDRESS, None),
-        case("peer-after", sender, _RECEIVER_ADDRESS, receiver),
-        case("return-control", receiver, _SENDER_ADDRESS, sender),
-        case("witness-control", receiver, local_witness, witness),
-    ))
+        cases.append(IsolationCase(control.name, ingress, egress, frame))
+    return IsolationEnvironment(binding, ports, tuple(cases))
 
 
 def isolation_fixture() -> tuple[IsolationEnvironment, ...]:
     """Return the exact environments, intended decisions and deterministic wire bytes."""
-    return (
-        _environment("alpha", "192.0.2.11", "192.0.2.12"),
-        _environment("beta", "192.0.2.12", "192.0.2.11"),
-    )
+    return tuple(_environment(instance_id) for instance_id in ISOLATION_INSTANCES)
 
 
 def _rebind_environment(

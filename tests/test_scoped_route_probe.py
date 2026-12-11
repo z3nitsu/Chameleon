@@ -20,12 +20,14 @@ from chameleon.dns_frontend_probe_enrollment import (
     MAX_DNS_FRONTEND_PROBE_BYTES, DnsFrontendProbeEnrollmentError, compile_dns_frontend_probe, decode_dns_frontend_probe,
 )
 from chameleon.guest_route_enrollment import GuestRouteEnrollmentError, compile_scoped_guest_routes, decode_scoped_guest_routes
+from chameleon.isolation_probe_enrollment import IsolationProbeEnrollmentError
 from chameleon.network_environment import validate_network_environment
 from chameleon.udp_peer_probe_enrollment import (
     CONTROL_PORT, RECEIVER_PORT, UdpPeerProbeEnrollmentError, compile_udp_peer_probe, decode_udp_peer_probe,
 )
 from test_blackout_probe_build import archive_entries, synthetic_elf
 from test_blackout_smoke_build import ENCODINGS, LIBC, LOADER, PYTHON, runtime_elf, sha256
+from test_guest_scoped_network import isolation_role
 from test_network_environment import enterprise, grant
 from tools import build_scoped_route_probe as builder
 
@@ -365,7 +367,9 @@ class ScopedRouteProbeEntryTests(unittest.TestCase):
     def test_readiness_follows_verified_setup_and_the_guest_powers_off(self):
         self.assertEqual(entry.main(), 0)
         self.assertEqual(self.effects.mock_calls, [
-            call.reviewed(), call.console(), call.profile(allowed=frozenset({entry._ROUTE_MARKER, entry._UDP_MARKER, entry._DNS_MARKER})),
+            call.reviewed(), call.console(), call.profile(allowed=frozenset({
+                entry._ROUTE_MARKER, entry._UDP_MARKER, entry._DNS_MARKER, entry._ISOLATION_PROBE_MARKER,
+            })),
             call.read(entry.SCOPED_ROUTE_FILE, entry.MAX_GUEST_ROUTE_BYTES, "The guest route record"),
             call.configure(self.routes, deadline=110.0, udp_probe=False), call.poweroff(),
         ])
@@ -458,6 +462,37 @@ class ScopedRouteProbeEntryTests(unittest.TestCase):
         self.assertEqual(entry.main(), 2)
         self.assertEqual(self.effects.mock_calls, [call.reviewed()])
         self.assertEqual(self.console.getvalue(), b"")
+
+    def test_isolation_profile_uses_only_the_pinned_worker_and_checks_the_routes_first(self):
+        routes, probe = isolation_role("sender")
+        self.effects.profile.return_value = entry._ISOLATION_PROBE_MARKER
+        self.effects.read.side_effect = (routes.canonical_json, probe.canonical_json)
+        self.effects.run.side_effect = lambda *args, **kwargs: self.assertEqual(
+            self.console.getvalue(), entry.expected_scoped_route_readiness(routes),
+        )
+        self.assertEqual(entry.main(), 0)
+        self.effects.configure.assert_called_once_with(routes, deadline=110.0, isolation_probe=probe)
+        self.effects.run.assert_called_once_with(
+            (entry._PYTHON, "-I", "-S", "-B", "-m", "chameleon.isolation_probe"), input=probe.canonical_json,
+            cwd="/", env={}, user=65534, group=65534, extra_groups=(), umask=0o077, close_fds=True,
+            stderr=subprocess.DEVNULL, check=True, timeout=20,
+        )
+        self.effects.poweroff.assert_called_once_with()
+
+    def test_isolation_sidecar_refuses_the_wrong_profile_or_role_before_setup(self):
+        with patch.object(entry.os.path, "lexists", side_effect=lambda path: path.endswith(entry.ISOLATION_PROBE_FILE)):
+            with self.assertRaisesRegex(ValueError, "cannot contain an isolation probe"):
+                entry.main()
+        routes, probe = isolation_role("witness")
+        sender_routes, _ = isolation_role("sender")
+        self.effects.profile.return_value = entry._ISOLATION_PROBE_MARKER
+        self.effects.read.side_effect = (sender_routes.canonical_json, probe.canonical_json)
+        self.assertNotEqual(routes.sha256, sender_routes.sha256)
+        with self.assertRaises(IsolationProbeEnrollmentError):
+            entry.main()
+        self.effects.configure.assert_not_called()
+        self.effects.run.assert_not_called()
+        self.assertEqual(self.effects.poweroff.call_count, 2)
 
 
 if __name__ == "__main__":

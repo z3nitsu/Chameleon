@@ -81,6 +81,21 @@ The `local-udp-broker-isolation` version 1 packet retains exact ingress frames, 
 
 Open `isolation.json` under **Local broker isolation study** in the workspace's **UDP probes** view to verify the same packet and inspect the original trace rows for either environment. [Browser workspace](RESEARCH.md#browser-workspace)
 
+### Guest images for the UDP isolation study
+
+Build the six images offline from the same fixed `alpha` and `beta` plans. Supply the manifest-pinned BusyBox and Python 3.14 runtime with `usr/sbin/ip` and its libraries. The builder writes the canonical topologies, role images, and a completion manifest with each archive's SHA-256 and size. Keep the exact `complete.json` bytes and record their SHA-256 alongside the original runtime pins. The output directory must be new. [Image builder](../tools/build_isolation_probe_images.py)
+
+```sh
+python -m tools.build_isolation_probe_images \
+  --busybox "$BUSYBOX" --busybox-sha256 "$BUSYBOX_SHA256" \
+  --runtime-root "$RUNTIME_ROOT" --runtime-manifest "$RUNTIME_MANIFEST" \
+  --runtime-manifest-sha256 "$RUNTIME_MANIFEST_SHA256" --output "$IMAGES"
+```
+
+The isolation boot profile verifies the fixed role, its `/32` targets, and each permanent neighbor address against the image enrollment. All targets use the role's private broker MAC, so the broker can observe a valid datagram even for a denied destination. The witness has no outbound target and requires the stock kernel's route-free receive behavior. Both witnesses and receivers must report their sockets bound before either sender resumes. The workers then check the exact allowed payloads and observe their receive sockets for a bounded quiet interval. [Guest network setup](../chameleon/guest_scoped_network.py) · [Linux reverse-path filtering](https://docs.kernel.org/networking/ip-sysctl.html#ip-variables)
+
+These images prepare the guest side of the study. Live qualification also needs the managed six-guest lifecycle, original broker captures and stopped consoles, and verified retirement. A successful guest console alone records only that role's observations. [Broker capture checks](../chameleon/broker_isolation_capture.py)
+
 ### Scoped guest route probe
 
 `python -m tools.build_scoped_route_probe` derives one guest's exact host routes from a version 1 environment. Supply the environment JSON with `--environment`, the connected machine ID with `--machine-id`, and its enrolled locally administered unicast MAC with `--guest-mac`. Pass the pinned BusyBox, private runtime root and manifest, their digests, and an unused output path. Run the tool with `--help` for the full options. [Probe builder](../tools/build_scoped_route_probe.py)

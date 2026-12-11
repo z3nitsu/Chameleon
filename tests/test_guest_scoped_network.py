@@ -8,7 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from chameleon import guest_scoped_network as scoped, simulator_peer
+from chameleon.broker_isolation_fixture import isolation_fixture
 from chameleon.guest_route_enrollment import ScopedGuestRoutes
+from chameleon.isolation_probe_enrollment import compile_isolation_probe
 from test_simulator_peer import ADDRESS, ETH_UP, LO_UP, ROUTES4, ROUTES6, interfaces, reply, routes
 
 
@@ -33,19 +35,28 @@ def rules():
     ]
 
 
-def configured_interfaces():
-    rows = interfaces(linked=True, mac=ENROLLMENT.guest_mac, local_ip=ENROLLMENT.address)
+def configured_interfaces(enrollment=ENROLLMENT):
+    rows = interfaces(linked=True, mac=enrollment.guest_mac, local_ip=enrollment.address)
     rows[1]["addr_info"][0]["prefixlen"] = 32
     return rows
 
 
-def configured_routes():
+def configured_routes(enrollment=ENROLLMENT):
     return routes(loopback_up=True) + [
-        {"dst": ENROLLMENT.address, "dev": "eth0", "type": "local", "table": "local", "protocol": "kernel",
-         "scope": "host", "prefsrc": ENROLLMENT.address, "flags": []},
-        *({"dst": dest, "dev": "eth0", "protocol": "static", "scope": "link", "prefsrc": ENROLLMENT.address, "flags": []}
-          for dest in ENROLLMENT.destinations),
+        {"dst": enrollment.address, "dev": "eth0", "type": "local", "table": "local", "protocol": "kernel",
+         "scope": "host", "prefsrc": enrollment.address, "flags": []},
+        *({"dst": dest, "dev": "eth0", "protocol": "static", "scope": "link", "prefsrc": enrollment.address, "flags": []}
+          for dest in enrollment.destinations),
     ]
+
+
+def isolation_role(role):
+    fixture = isolation_fixture()[0]
+    port = next(port for port in fixture.ports if port.attachment.machine_id == role)
+    return compile_isolation_probe(
+        "alpha", role, environment_sha256=fixture.binding.plan.sha256,
+        guest_mac=port.guest_mac.hex(":"), frontend_mac=port.frontend_mac.hex(":"),
+    )
 
 
 class GuestScopedNetworkTests(unittest.TestCase):
@@ -139,6 +150,64 @@ class GuestScopedNetworkTests(unittest.TestCase):
             self.configure(deadline=monotonic() - 1)
         self.pin.assert_not_called()
         self.ip.assert_not_called()
+
+    def isolation_script(self, enrollment, probe, *, before_neighbors=(), after_neighbors=None, after_proxies=()):
+        self.cmdline.return_value = b"chameleon.analysis=scoped-isolation-v1\n"
+        fixed_neighbors = [
+            {"dst": destination, "dev": "eth0", "lladdr": probe.frontend_mac, "state": ["PERMANENT"]}
+            for destination in enrollment.destinations
+        ]
+        before = (reply(interfaces(mac=enrollment.guest_mac)), reply([]), reply([]), reply(rules()),
+                  reply(before_neighbors), reply([]))
+        after = (reply(configured_interfaces(enrollment)), reply([]), reply(configured_routes(enrollment)), reply(rules()),
+                 reply(fixed_neighbors if after_neighbors is None else after_neighbors), reply(after_proxies))
+        self.ip.reset_mock()
+        self.ip.side_effect = (*before, *([b""] * (3 + 2 * len(enrollment.destinations))), *after)
+
+    def test_isolation_routes_and_neighbors_match_the_fixed_sender_controls(self):
+        enrollment, probe = isolation_role("sender")
+        self.isolation_script(enrollment, probe)
+        scoped.configure_scoped_guest_routes(enrollment, deadline=self.deadline, isolation_probe=probe)
+        targets = ("192.0.2.11", "192.0.2.12", "198.51.100.10", "203.0.113.10")
+        routes_to_targets = tuple(
+            ("-4", "route", "add", f"{dst}/32", "dev", "eth0", "scope", "link", "proto", "static", "src", "192.0.2.10")
+            for dst in targets
+        )
+        neighbors_to_targets = tuple(
+            ("-4", "neigh", "add", dst, "lladdr", probe.frontend_mac, "nud", "permanent", "dev", "eth0") for dst in targets
+        )
+        queries = (*QUERIES, ("-j", "-4", "neigh", "show", "nud", "all"), ("-j", "-4", "neigh", "show", "proxy"))
+        addr = ("-4", "address", "add", "192.0.2.10/32", "dev", "eth0")
+        self.assertEqual(self.ip_commands(), [*queries, LO_UP, ETH_UP, addr, *routes_to_targets, *neighbors_to_targets, *queries])
+        self.assertEqual(self.marker.call_args.args[1].marker, b"chameleon.analysis=scoped-isolation-v1")
+
+    def test_isolation_refuses_preexisting_missing_or_nonpermanent_neighbors(self):
+        enrollment, probe = isolation_role("sender")
+        foreign = {"dst": "192.0.2.11", "dev": "eth0", "lladdr": probe.frontend_mac, "state": ["REACHABLE"]}
+        self.isolation_script(enrollment, probe, before_neighbors=[foreign])
+        with self.assertRaisesRegex(scoped.ScopedGuestNetworkError, "unexpected IPv4 neighbor"):
+            scoped.configure_scoped_guest_routes(enrollment, deadline=self.deadline, isolation_probe=probe)
+        self.assertTrue(all(command[0] == "-j" for command in self.ip_commands()))
+        for options in ({"after_neighbors": []}, {"after_neighbors": [foreign]}, {"after_proxies": [foreign]}):
+            with self.subTest(options=options):
+                self.isolation_script(enrollment, probe, **options)
+                with self.assertRaisesRegex(scoped.ScopedGuestNetworkError, "IPv4 neighbor"):
+                    scoped.configure_scoped_guest_routes(enrollment, deadline=self.deadline, isolation_probe=probe)
+
+    def test_isolation_witness_checks_receive_policy_and_never_adds_a_peer_route(self):
+        enrollment, probe = isolation_role("witness")
+        self.isolation_script(enrollment, probe)
+        with patch.object(scoped, "_descend", side_effect=(30, 31, 32, 33)), patch.object(scoped, "_read_entry", return_value=b"0\n") as read:
+            scoped.configure_scoped_guest_routes(enrollment, deadline=self.deadline, isolation_probe=probe)
+        self.assertEqual(read.call_args_list, [call(fd, "rp_filter", 2) for fd in (30, 31, 32, 33)])
+        mutations = [cmd for cmd in self.ip_commands() if cmd[0] != "-j"]
+        self.assertEqual(mutations, [LO_UP, ETH_UP, ("-4", "address", "add", "192.0.2.11/32", "dev", "eth0")])
+
+        self.isolation_script(enrollment, probe)
+        with patch.object(scoped, "_descend", return_value=30), patch.object(scoped, "_read_entry", return_value=b"2\n"):
+            with self.assertRaisesRegex(scoped.ScopedGuestNetworkError, "route-free receive control"):
+                scoped.configure_scoped_guest_routes(enrollment, deadline=self.deadline, isolation_probe=probe)
+        self.assertTrue(all(command[0] == "-j" for command in self.ip_commands()))
 
     def test_declines_existing_gateway_or_extra_rule_before_any_change(self):
         self.script(ipv4_before=[{"dst": "default", "gateway": "10.72.8.1", "dev": "eth0", "flags": []}])

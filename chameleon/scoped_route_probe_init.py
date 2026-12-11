@@ -7,8 +7,8 @@ import subprocess
 import sys
 from time import monotonic
 
-from .guest_route_enrollment import MAX_GUEST_ROUTE_BYTES, decode_scoped_guest_routes
-from .guest_scoped_network import configure_scoped_guest_routes
+from .guest_route_enrollment import ISOLATION_PROBE_FILE, MAX_GUEST_ROUTE_BYTES, decode_scoped_guest_routes
+from .guest_scoped_network import _ISOLATION_PROBE_MARKER, configure_scoped_guest_routes
 from .network_smoke_init import (
     _PEER_DIRECTORY, _PEER_FILE, _PYTHON, _boot_profile, _poweroff, _read_sidecar, _reviewed_invocation, _verify_console,
 )
@@ -45,7 +45,7 @@ def main() -> int:
         _verify_console()
         console_verified = True
         stage = "boot-profile"
-        marker = _boot_profile(allowed=frozenset({_ROUTE_MARKER, _UDP_MARKER, _DNS_MARKER}))
+        marker = _boot_profile(allowed=frozenset({_ROUTE_MARKER, _UDP_MARKER, _DNS_MARKER, _ISOLATION_PROBE_MARKER}))
         stage = "route-enrollment"
         if os.path.lexists(f"{_PEER_DIRECTORY}/{_PEER_FILE}"):
             raise ValueError("The scoped route image cannot contain a paired peer record")
@@ -53,9 +53,12 @@ def main() -> int:
             raise ValueError("This scoped route profile cannot contain a UDP peer probe")
         if marker != _DNS_MARKER and os.path.lexists(f"{_PEER_DIRECTORY}/{DNS_FRONTEND_PROBE_FILE}"):
             raise ValueError("This scoped route profile cannot contain a DNS frontend probe")
+        if marker != _ISOLATION_PROBE_MARKER and os.path.lexists(f"{_PEER_DIRECTORY}/{ISOLATION_PROBE_FILE}"):
+            raise ValueError("This scoped route profile cannot contain an isolation probe")
         raw = _read_sidecar(SCOPED_ROUTE_FILE, MAX_GUEST_ROUTE_BYTES, "The guest route record")
         routes = decode_scoped_guest_routes(raw)
         worker = None
+        isolation_probe = None
         if marker == _UDP_MARKER:
             stage = "udp-enrollment"
             raw_probe = _read_sidecar(UDP_PEER_PROBE_FILE, MAX_UDP_PEER_PROBE_BYTES, "The UDP probe record")
@@ -72,8 +75,19 @@ def main() -> int:
             dns = decode_dns_frontend_probe(raw_dns)
             require_dns_probe_routes(dns, routes)
             worker = ("dns-worker", "chameleon.dns_frontend_probe", dns.canonical_json)
+        elif marker == _ISOLATION_PROBE_MARKER:
+            from .isolation_probe_enrollment import MAX_ISOLATION_PROBE_BYTES, decode_isolation_probe, require_isolation_probe_routes
+
+            stage = "isolation-enrollment"
+            isolation_probe = decode_isolation_probe(_read_sidecar(
+                ISOLATION_PROBE_FILE, MAX_ISOLATION_PROBE_BYTES, "The isolation probe record",
+            ))
+            require_isolation_probe_routes(isolation_probe, routes)
+            worker = ("isolation-worker", "chameleon.isolation_probe", isolation_probe.canonical_json)
         stage = "route-setup"
-        if marker == _DNS_MARKER:
+        if isolation_probe is not None:
+            configure_scoped_guest_routes(routes, deadline=monotonic() + 10, isolation_probe=isolation_probe)
+        elif marker == _DNS_MARKER:
             configure_scoped_guest_routes(routes, deadline=monotonic() + 10, udp_probe=True, dns_probe=True)
         else:
             configure_scoped_guest_routes(routes, deadline=monotonic() + 10, udp_probe=worker is not None)
