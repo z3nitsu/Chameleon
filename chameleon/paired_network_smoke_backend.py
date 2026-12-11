@@ -52,6 +52,7 @@ from .virtualization import PreflightError
 from .worlds import WorldPlan, validate_connected_world_plan
 
 
+PAIRED_PAUSED_REPORT_VERSION = 2
 _HTTP_RELAY_GRACE_SECONDS = 0.5
 _QDISC_FINAL_WAIT_SECONDS = 12.0
 _QDISC_POLL_SECONDS = 0.05
@@ -332,16 +333,24 @@ class PairedNetworkSmokeBackend:
         prepared = self._prepare_paired_start(spec, budget)
         observed = self._observe_prepared_pair(prepared, budget)
         before = prepared.before_start
+        self._journal.require_settled()
+        analysis = self._journal._observed_identity(observed.analysis)
+        simulator = self._journal._observed_identity(observed.simulator)
+        if (analysis, simulator) != self._journal._identities(observed.run_id):
+            raise ContainmentRejected("The paused pair differs from its durable role identities")
         roles = {
             role.value: {
                 "domain_uuid": facts.enrollment.binding.domain_uuid, "state": "paused", "tap_verified": True,
                 "serial_writer_verified": True, "diagnostic_writer_verified": True,
+                "identity_sha256": _facts_sha256(identity),
             }
-            for role, facts in ((LinkRole.ANALYSIS, observed.analysis), (LinkRole.SIMULATOR, observed.simulator))
+            for role, facts, identity in (
+                (LinkRole.ANALYSIS, observed.analysis, analysis), (LinkRole.SIMULATOR, observed.simulator, simulator),
+            )
         }
         budget.check()
         return {
-            "scope": "paired-paused-qualification", "run_id": observed.run_id,
+            "schema_version": PAIRED_PAUSED_REPORT_VERSION, "scope": "paired-paused-qualification", "run_id": observed.run_id,
             "deployment_sha256": before.deployment_sha256, "world_sha256": before.world_sha256,
             "before_start_sha256": before.sha256, "provider_sha256": before.provider_sha256,
             "link_sha256": before.link_sha256, "paused_link_sha256": _facts_sha256(observed.paused_link), "roles": roles,

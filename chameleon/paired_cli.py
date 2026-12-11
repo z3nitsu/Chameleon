@@ -24,6 +24,7 @@ from .paired_baseline_template import render_paired_baseline
 from .paired_idle_preflight import inspect_idle_paired_lab
 from .paired_lab_config import _require_linux, load_paired_lab, load_paired_link, load_paired_link_recipe
 from .paired_link_enrollment import observe_paired_link
+from .paired_network_smoke_backend import PAIRED_PAUSED_REPORT_VERSION
 from .paired_network_smoke_session import PairedNetworkSmokeSession
 from .paired_paused_journals import corroborate_paused_journals
 from .paired_provider_enrollment import observe_paired_provider
@@ -46,9 +47,17 @@ _LINK_REJECTIONS = (PreflightError, LinkFirewallError, LinkHookInventoryError, L
 
 
 def _paired_paused_report(record: RunRecord, observation: object) -> bool:
+    if type(observation) is not dict:
+        return False
+    version = observation.get("schema_version")
+    pinned_roles = type(version) is int and version == PAIRED_PAUSED_REPORT_VERSION
+    report_fields = _PAUSED_DIGEST_FIELDS | {"scope", "run_id", "roles"}
+    role_fields = _PAUSED_ROLE_CHECKS | {"domain_uuid", "state"}
+    if pinned_roles:
+        report_fields.add("schema_version")
+        role_fields.add("identity_sha256")
     if (
-        type(observation) is not dict
-        or observation.keys() != _PAUSED_DIGEST_FIELDS | {"scope", "run_id", "roles"}
+        observation.keys() != report_fields
         or observation["scope"] != "paired-paused-qualification"
         or observation["run_id"] != record.run_id
         or observation["deployment_sha256"] != record.lab_binding_sha256
@@ -63,10 +72,12 @@ def _paired_paused_report(record: RunRecord, observation: object) -> bool:
     domains = set()
     for role in roles.values():
         if (
-            type(role) is not dict or role.keys() != _PAUSED_ROLE_CHECKS | {"domain_uuid", "state"}
+            type(role) is not dict or role.keys() != role_fields
             or role["state"] != "paused" or any(role[check] is not True for check in _PAUSED_ROLE_CHECKS)
             or type(role["domain_uuid"]) is not str
         ):
+            return False
+        if pinned_roles and (type(role["identity_sha256"]) is not str or not _DIGEST.fullmatch(role["identity_sha256"])):
             return False
         try:
             domain = UUID(role["domain_uuid"])

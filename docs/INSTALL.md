@@ -409,6 +409,8 @@ chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
 
 This read-only check matches the pre-start record to the pinned report. The role journals supply the recorded host boot, distinct guest generations and console identities, and paused-only mutation histories with acknowledged resets. A resume or readiness record invalidates corroboration. Stop and blank-definition acknowledgments are optional when the original controller observed those steps were already satisfied. The `journal_corroboration` summary records acknowledged operations and each role's identity SHA-256. [Paired journal scope](THREAT_MODEL.md#managed-paired-connected-worlds)
 
+Version 2 paused observations include an `identity_sha256` for each role, covering the observed and journaled process generation, definition, and console identity. Corroboration checks both pins and reports `role_identities_pinned: true`. Earlier reports remain readable and their corroboration reports `role_identities_pinned: false`.
+
 ##### Run, recover, and replay
 
 ```sh

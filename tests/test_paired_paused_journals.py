@@ -74,10 +74,10 @@ class PairedPausedJournalTests(unittest.TestCase):
     def files(state: Path) -> dict[str, bytes]:
         return {entry.name: entry.read_bytes() for entry in state.iterdir() if entry.is_file()}
 
-    def invoke(self, state: Path, *, corroborate: bool = True) -> tuple[int, str, str]:
+    def invoke(self, state: Path, *, corroborate: bool = True, report_digest: str | None = None) -> tuple[int, str, str]:
         arguments = [
             "paired", "verify-paused", "--lab", str(self.lab_path), "--state", str(state),
-            "--run", self.run_id, "--report-sha256", self.report_digest,
+            "--run", self.run_id, "--report-sha256", self.report_digest if report_digest is None else report_digest,
         ]
         if corroborate:
             arguments.append("--corroborate-journals")
@@ -86,17 +86,17 @@ class PairedPausedJournalTests(unittest.TestCase):
             code = main(arguments)
         return code, stdout.getvalue(), stderr.getvalue()
 
-    def verified(self, state: Path, *, corroborate: bool = True) -> dict:
+    def verified(self, state: Path, *, corroborate: bool = True, report_digest: str | None = None) -> dict:
         before = self.files(state)
-        code, output, error = self.invoke(state, corroborate=corroborate)
+        code, output, error = self.invoke(state, corroborate=corroborate, report_digest=report_digest)
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(self.files(state), before)
         self.assertEqual(tuple(self.scenario.mutations), self.mutations)
         return json.loads(output)
 
-    def refused(self, state: Path) -> None:
+    def refused(self, state: Path, *, report_digest: str | None = None) -> None:
         before = self.files(state)
-        code, output, error = self.invoke(state)
+        code, output, error = self.invoke(state, report_digest=report_digest)
         self.assertEqual((code, output), (1, ""))
         result = json.loads(error)
         self.assertIs(result["ok"], False)
@@ -119,6 +119,7 @@ class PairedPausedJournalTests(unittest.TestCase):
         corroboration = verified.pop("journal_corroboration")
         self.assertEqual(verified, original)
         self.assertEqual(corroboration["scope"], "paired-paused-lifecycle")
+        self.assertIs(corroboration["role_identities_pinned"], True)
         self.assertEqual(set(corroboration["roles"]), {"analysis", "simulator"})
         for role, definition in (("analysis", "define-network-smoke"), ("simulator", "define-simulator-probe")):
             result = corroboration["roles"][role]
@@ -126,7 +127,31 @@ class PairedPausedJournalTests(unittest.TestCase):
                 "restore", definition, "start-paused", "stop", "define-blank", "reset",
             ])
             self.assertEqual(result["identity_sha256"], sha256(canonical_json(asdict(self.identities[role]))).hexdigest())
+            self.assertEqual(result["identity_sha256"], self.observation["roles"][role]["identity_sha256"])
         self.assertEqual(self.verified(self.backup())["journal_corroboration"], corroboration)
+
+    def test_rejects_a_different_valid_generation_under_a_pinned_role_digest(self) -> None:
+        backup = self.backup()
+        ticks = str(self.identities["simulator"].process.start_ticks + 1)
+        self.change(backup, _SIMULATOR_DB, "UPDATE enrollments SET start_ticks = ? WHERE run_id = ?", ticks)
+        self.assertTrue(self.verified(backup, corroborate=False)["enrollment_verified"])
+        self.refused(backup)
+
+    def test_legacy_reports_corroborate_without_role_pins_and_mixed_shapes_fail(self) -> None:
+        backup = self.backup()
+        legacy = {key: value for key, value in self.observation.items() if key != "schema_version"}
+        legacy["roles"] = {
+            name: {key: value for key, value in role.items() if key != "identity_sha256"}
+            for name, role in self.observation["roles"].items()
+        }
+        statement = "UPDATE paused_reports SET report_json = ?, report_sha256 = ? WHERE run_id = ?"
+        payload, digest = encode_paused_report(legacy)
+        self.change(backup, _CONTROLLER_DB, statement, payload, digest)
+        self.assertIs(self.verified(backup, report_digest=digest)["journal_corroboration"]["role_identities_pinned"], False)
+
+        payload, digest = encode_paused_report(legacy | {"schema_version": self.observation["schema_version"]})
+        self.change(backup, _CONTROLLER_DB, statement, payload, digest)
+        self.refused(backup, report_digest=digest)
 
     def test_controller_only_backup_keeps_default_behavior_but_cannot_corroborate(self) -> None:
         backup = self.backup((_CONTROLLER_DB,))

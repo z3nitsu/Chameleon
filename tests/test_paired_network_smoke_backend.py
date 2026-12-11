@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Paired session with scripted provider effects and durable local state."""
 
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import asdict, replace
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+import sqlite3
 import stat
 import sys
 from tempfile import TemporaryDirectory
@@ -435,8 +436,12 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         controller_backend, journal, evidence, budget = self.prepare_paused_qualification()
         report = controller_backend.qualify_paused(self.lab.run_spec, budget)
         before = journal.before_start(self.run_id)
+        identity_digests = {
+            role: sha256(canonical_json(asdict(self.roles[role].journal.identity(self.run_id)))).hexdigest()
+            for role in (ANALYSIS, SIMULATOR)
+        }
         self.assertEqual(report, {
-            "scope": "paired-paused-qualification", "run_id": self.run_id,
+            "schema_version": 2, "scope": "paired-paused-qualification", "run_id": self.run_id,
             "deployment_sha256": self.lab.sha256, "world_sha256": self.lab.world.sha256,
             "before_start_sha256": before.sha256,
             "provider_sha256": sha256(canonical_json(asdict(self.fixture.provider))).hexdigest(),
@@ -444,7 +449,8 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
             "paused_link_sha256": sha256(canonical_json(asdict(self.fixture.after))).hexdigest(),
             "roles": {
                 role.value: {"domain_uuid": paused.enrollment.binding.domain_uuid, "state": "paused", "tap_verified": True,
-                             "serial_writer_verified": True, "diagnostic_writer_verified": True}
+                             "serial_writer_verified": True, "diagnostic_writer_verified": True,
+                             "identity_sha256": identity_digests[role]}
                 for role, paused in self.paused.items()
             },
         })
@@ -464,6 +470,32 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
             with self.assertRaisesRegex(ContainmentRejected, "changed after its role-specific paused start"):
                 controller_backend.qualify_paused(self.lab.run_spec, budget)
         self.assert_still_paused_without_capture(evidence)
+
+    def test_qualification_does_not_publish_when_durable_generation_differs_from_paused_facts(self):
+        def change_durable_simulator(*args, **kwargs):
+            observed = self.observe_pair(*args, **kwargs)
+            ticks = str(observed.simulator.qemu.start_ticks + 1)
+            with closing(sqlite3.connect(self.root / session._SIMULATOR_DB)) as db, db:
+                changed = db.execute("UPDATE enrollments SET start_ticks = ? WHERE run_id = ?", (ticks, self.run_id))
+                self.assertEqual(changed.rowcount, 1)
+            return observed
+
+        with patch.object(backend, "observe_paused_pair", side_effect=change_durable_simulator) as observe:
+            record, report = self.session().qualify_paused()
+        observe.assert_called_once()
+        self.assertEqual((record.outcome, record.cleanup, record.evidence),
+                         (Outcome.REJECTED, CleanupStatus.VERIFIED, EvidenceStatus.UNAVAILABLE))
+        self.assertIsNone(report)
+        self.assertFalse(record.pending)
+        self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        self.assertFalse(any(operation is Mutation.RESUME for _, operation in self.mutations))
+        self.assertEqual((self.captures, self.capture_checks, self.startup_checks, list(self.evidence.iterdir())),
+                         ([], [], [], []))
+        with closing(sqlite3.connect(self.root / session._CONTROLLER_DB)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM paused_reports WHERE run_id = ?", (self.run_id,)).fetchone())
+            self.assertEqual(db.execute(
+                "SELECT phase, error FROM events WHERE run_id = ? AND error IS NOT NULL", (self.run_id,),
+            ).fetchall(), [("verify-paused", "ContainmentRejected")])
 
     def test_qualification_refuses_same_digest_on_a_different_simulator_inode_and_still_resets_both_roles(self):
         controller_backend, _, evidence, budget = self.prepare_paused_qualification()
