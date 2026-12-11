@@ -5,17 +5,18 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 from chameleon import qemu_resources as resources
 from chameleon.collection import ingest_qemu_resource_capture
-from chameleon.comparison import compare_bundles
+from chameleon.comparison import ComparisonError, compare_bundles
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import EvidenceError
 from chameleon.events import Collector, RawReference
 from chameleon.host_link_identity import HostLinkIdentityError
-from chameleon.qemu_resource_capture import QEMU_RESOURCE_COLLECTOR, encode_qemu_resource_capture
+from chameleon.qemu_resource_capture import QEMU_RESOURCE_COLLECTOR, encode_qemu_resource_capture, normalize_qemu_resource_capture
 from chameleon.qemu_runtime import _start_ticks
 from chameleon.worlds import load_world
 
@@ -233,6 +234,28 @@ class QemuResourceEvidenceTests(unittest.TestCase):
         writer = self.writer(run_id, Collector(QEMU_RESOURCE_COLLECTOR.id, "2"))
         with self.assertRaisesRegex(EvidenceError, "was not declared"):
             ingest_qemu_resource_capture(writer, capture, artifact_id="qemu-stat")
+
+    def test_comparison_refuses_resealed_standalone_counter_that_differs_from_raw(self):
+        bundles = []
+        for run_id in ("d" * 32, "e" * 32):
+            _, capture = self.capture(run_id, user=32, rss=64)
+            writer = self.writer(run_id)
+            if not bundles:
+                ingest_qemu_resource_capture(writer, capture, artifact_id="qemu-stat")
+            else:
+                sample, = normalize_qemu_resource_capture(capture, experiment_id=run_id, artifact_id="qemu-stat")
+                record = sample.to_dict()
+                record["payload"]["memory_bytes"] += PAGE
+                writer.add_artifact("qemu-stat", QEMU_RESOURCE_COLLECTOR.id, BytesIO(capture))
+                writer.add_event(record)
+            writer.seal(
+                ended_at="2026-12-08T00:00:01Z", outcome="failed", exit_code=None, cleanup="verified",
+                coverage=[], limitations=[],
+            )
+            bundles.append(EvidenceBundle.open(self.root, run_id))
+        self.assertEqual(len(bundles[1].verify()), 1)
+        with self.assertRaisesRegex(ComparisonError, "QEMU resource verification failed"):
+            compare_bundles(bundles[:1], bundles[1:])
 
 
 if __name__ == "__main__":

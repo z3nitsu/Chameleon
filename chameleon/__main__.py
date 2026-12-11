@@ -219,6 +219,10 @@ def main(argv: list[str] | None = None) -> int:
         "--dns-scope", nargs=4, metavar=("BOOT_UUID", "DEVICE", "NAMESPACE_INODE", "ANALYSIS_IFINDEX"),
         help="Independent analysis TAP and namespace identities from the original paired enrollment",
     )
+    resources = operations.add_parser("verify-qemu-resources", help="Verify retained QEMU resource samples and their raw evidence")
+    resources.add_argument("root", type=Path, help="Private evidence root directory")
+    resources.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    resources.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
     repeatability = operations.add_parser(
         "verify-world-repeatability", help="Check the recorded outcomes of a sealed network smoke study across worlds",
     )
@@ -502,6 +506,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "evidence":
             if args.action == "corroborate-network-smoke":
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
+            elif args.action == "verify-qemu-resources":
+                output = _verify_qemu_resources(args.root, args.experiment_id, args.manifest_sha256)
             elif args.action == "verify-world-repeatability":
                 output = _verify_world_repeatability(args.plan, args.root)
                 met = output["recorded_outcomes_met"] is True
@@ -643,6 +649,17 @@ def _corroborate_network_smoke(
         bundle = EvidenceBundle.open(root, experiment_id)
         return {"ok": True, **corroborate_fixture_network(bundle, manifest_sha256=manifest_sha256, expected_dns_scope=expected_scope)}
     except (EvidenceError, FixtureNetworkCorroborationError) as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _verify_qemu_resources(root: Path, experiment_id: str, manifest_sha256: str) -> dict[str, object]:
+    from .evidence import EvidenceBundle, EvidenceError
+    from .resource_qualification import ResourceQualificationError, verify_qemu_resources
+
+    try:
+        bundle = EvidenceBundle.open(root, experiment_id)
+        return {"ok": True, **verify_qemu_resources(bundle, manifest_sha256=manifest_sha256)}
+    except (EvidenceError, ResourceQualificationError) as exc:
         raise ConfigurationError(str(exc)) from exc
 
 

@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Replay resource measurements from original bytes in sealed paired bundles."""
+
+from dataclasses import replace
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from chameleon.comparison import ComparisonError, compare_bundles
+from chameleon.evidence import EvidenceBundle, EvidenceWriter
+from chameleon.events import Event, RawReference
+from chameleon.network_smoke_store import PAIRED_RESOURCE_ARTIFACTS
+from chameleon.paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS, PairedResourceCapture
+from chameleon.resource_qualification import ResourceQualificationError, verify_qemu_resources
+from test_network_smoke_evidence import result, transcript
+from test_network_smoke_store import DEPLOYMENT, RUN
+import test_paired_network_smoke_store as paired_fixture
+from test_qemu_resource_capture import frame, observation
+
+
+class ResourceQualificationTests(unittest.TestCase):
+    def setUp(self):
+        self.lab = paired_fixture.PairedNetworkSmokeStoreTests()
+        self.addCleanup(self.lab.doCleanups)
+        self.lab.setUp()
+        analysis_generation, simulator_generation = (100, 200), (101, 201)
+        self.capture = PairedResourceCapture(
+            RUN, DEPLOYMENT, analysis_generation, simulator_generation,
+            (
+                (100_000_000, observation(pid=100, start=200, rss=900)),
+                (1_400_000_000, observation(pid=100, start=200, user=39, system=7, rss=320)),
+            ),
+            ((115_000_000, observation(pid=101, start=201, user=12, rss=188)),),
+        )
+
+    def _seal(self, *, selected=True, capture=None, run_id=RUN, lab=None):
+        if lab is None:
+            lab = self.lab
+        store = lab.store
+        with patch.object(paired_fixture, "RUN", run_id):
+            store.reserve(run_id, **lab.reservation, capture_resources=selected)
+            store.stage_simulator_readiness(run_id, lab.prefix, host_admission=lab._host_admission())
+            if capture is not None:
+                store.stage_resources(run_id, capture)
+                store.verify_resource_generations(
+                    run_id, generations=(capture.analysis_generation, capture.simulator_generation),
+                )
+            console, _, _ = transcript(0)
+            store.stage_capture(run_id, result(console))
+            store.publish(lab.terminal())
+        return EvidenceBundle.open(lab.root, run_id)
+
+    def _verify(self, bundle):
+        return verify_qemu_resources(bundle, manifest_sha256=bundle.manifest.sha256)
+
+    def _reseal(self, original, *, events=None, artifacts=None):
+        manifest = original.manifest
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        writer = EvidenceWriter(root, manifest.run.to_dict())
+        for record in manifest.artifacts:
+            artifact = record.artifact_id
+            with original.open_artifact(artifact) as source:
+                raw = source.read()
+            if artifacts is not None and artifact in artifacts:
+                raw = artifacts[artifact]
+            writer.add_artifact(artifact, record.collector_id, BytesIO(raw))
+        retained_events = original.verify() if events is None else events
+        for event in retained_events:
+            writer.add_event(event.to_dict())
+        writer.seal(
+            ended_at=manifest.ended_at, outcome=manifest.outcome.value, exit_code=manifest.exit_code,
+            cleanup=manifest.cleanup.value, coverage=[scope.to_dict() for scope in manifest.coverage],
+            limitations=list(manifest.limitations),
+        )
+        rewritten = EvidenceBundle.open(root, manifest.run.experiment_id)
+        rewritten.verify()
+        self.assertNotEqual(rewritten.manifest.sha256, manifest.sha256)
+        return rewritten
+
+    def _assert_reference(self, bundle, locator, event, sample):
+        self.assertEqual(locator, {"event_id": event.event_id, "raw_ref": event.raw_ref.to_dict()})
+        reference = RawReference.from_mapping(locator["raw_ref"])
+        self.assertEqual(bundle.inspect(reference), frame(*sample))
+
+    def _assert_no_samples(self, report, collector, status):
+        self.assertEqual(report, {
+            "collector_id": collector.id, "status": status, "sample_count": 0,
+            "sample_interval_ns": None, "cpu_counter_delta_ns": None, "peak_sampled_rss_bytes": None,
+            "first_sample": None, "last_sample": None, "peak_rss_sample": None,
+        })
+
+    def test_reconstructs_role_measurements_and_exact_raw_record_locators(self):
+        bundle = self._seal(capture=self.capture)
+        report = self._verify(bundle)
+        self.assertEqual(report["schema_version"], 1)
+        self.assertEqual(report["scope"], "retained-qemu-resource-samples")
+        self.assertEqual(report["experiment_id"], RUN)
+        self.assertEqual(report["manifest_sha256"], bundle.manifest.sha256)
+        self.assertEqual(report["retained_bytes"], {
+            "raw_artifacts": sum(record.size_bytes for record in bundle.manifest.artifacts),
+            "normalized_events": bundle.manifest.events.size_bytes,
+        })
+
+        analysis_collector, simulator_collector = PAIRED_RESOURCE_COLLECTORS
+        events = bundle.verify()
+        first, last = (event for event in events if event.collector == analysis_collector)
+        simulator_event, = (event for event in events if event.collector == simulator_collector)
+        analysis, simulator = (report["resources"][role] for role in ("analysis", "simulator"))
+        self.assertEqual(set(report["resources"]), {"analysis", "simulator"})
+        self.assertEqual(analysis["collector_id"], analysis_collector.id)
+        self.assertEqual(analysis["status"], "sampled")
+        self.assertEqual(analysis["sample_count"], 2)
+        self.assertEqual(analysis["sample_interval_ns"], 1_300_000_000)
+        self.assertEqual(analysis["cpu_counter_delta_ns"], 90_000_000)
+        self.assertEqual(analysis["peak_sampled_rss_bytes"], 900 * 4096)
+        self._assert_reference(bundle, analysis["first_sample"], first, self.capture.analysis_samples[0])
+        self._assert_reference(bundle, analysis["last_sample"], last, self.capture.analysis_samples[1])
+        self._assert_reference(bundle, analysis["peak_rss_sample"], first, self.capture.analysis_samples[0])
+
+        self.assertEqual(simulator["collector_id"], simulator_collector.id)
+        self.assertEqual(simulator["status"], "sampled")
+        self.assertEqual(simulator["sample_count"], 1)
+        self.assertIsNone(simulator["sample_interval_ns"])
+        self.assertIsNone(simulator["cpu_counter_delta_ns"])
+        self.assertEqual(simulator["peak_sampled_rss_bytes"], 188 * 4096)
+        for key in ("first_sample", "last_sample", "peak_rss_sample"):
+            self._assert_reference(bundle, simulator[key], simulator_event, self.capture.simulator_samples[0])
+
+    def test_samples_for_one_role_do_not_replace_unavailable_other_role(self):
+        capture = replace(self.capture, simulator_samples=())
+        report = self._verify(self._seal(capture=capture))["resources"]
+        self.assertEqual(report["analysis"]["status"], "sampled")
+        self._assert_no_samples(report["simulator"], PAIRED_RESOURCE_COLLECTORS[1], "unavailable")
+
+    def test_unselected_paired_collectors_are_not_reported_as_unavailable(self):
+        report = self._verify(self._seal(selected=False))["resources"]
+        for role, collector in zip(("analysis", "simulator"), PAIRED_RESOURCE_COLLECTORS, strict=True):
+            self._assert_no_samples(report[role], collector, "not-selected")
+
+    def test_rejects_a_different_manifest_pin(self):
+        bundle = self._seal(capture=self.capture)
+        with self.assertRaises(ResourceQualificationError):
+            verify_qemu_resources(bundle, manifest_sha256="0" * 64)
+
+    def test_rejects_a_foreign_resource_event_even_without_coverage(self):
+        original = self._seal(selected=False)
+        events = original.verify()
+        guest_event = events[0]
+        foreign = Event.from_mapping(guest_event.to_dict() | {
+            "event_id": "foreign-resource-sample",
+            "event_type": "resource-sample",
+            "source_sequence": max(event.source_sequence for event in events if event.collector == guest_event.collector) + 1,
+            "payload": {"scope": "host", "cpu_time_ns": 0, "memory_bytes": 0},
+        })
+        rewritten = self._reseal(original, events=(*events, foreign))
+        with self.assertRaises(ResourceQualificationError):
+            self._verify(rewritten)
+
+    def test_rejects_resealed_counters_or_locators_even_with_the_new_manifest_pin(self):
+        original = self._seal(capture=self.capture)
+        events = original.verify()
+        sample = next(event for event in events if event.collector == PAIRED_RESOURCE_COLLECTORS[0])
+        data = sample.to_dict()
+        changes = {
+            "rss": data | {"payload": data["payload"] | {"memory_bytes": sample.payload.memory_bytes + 4096}},
+            "locator": data | {"raw_ref": data["raw_ref"] | {"offset": sample.raw_ref.offset + 1}},
+        }
+        for label, changed in changes.items():
+            with self.subTest(field=label):
+                altered = Event.from_mapping(changed)
+                rewritten = self._reseal(original, events=tuple(altered if event is sample else event for event in events))
+                self.assertEqual(rewritten.manifest.artifacts, original.manifest.artifacts)
+                with self.assertRaises(ResourceQualificationError):
+                    self._verify(rewritten)
+
+    def test_rejects_resealed_raw_records_swapped_between_roles(self):
+        original = self._seal(capture=replace(self.capture, analysis_samples=self.capture.analysis_samples[:1]))
+        analysis_id, simulator_id = PAIRED_RESOURCE_ARTIFACTS
+        with original.open_artifact(analysis_id) as analysis, original.open_artifact(simulator_id) as simulator:
+            swapped = {analysis_id: simulator.read(), simulator_id: analysis.read()}
+        # Equal extents keep the original locators in bounds after the swap.
+        self.assertEqual(len(swapped[analysis_id]), len(swapped[simulator_id]))
+        rewritten = self._reseal(original, artifacts=swapped)
+        with self.assertRaises(ResourceQualificationError):
+            self._verify(rewritten)
+
+        candidate_lab = paired_fixture.PairedNetworkSmokeStoreTests()
+        self.addCleanup(candidate_lab.doCleanups)
+        candidate_lab.setUp()
+        candidate_id = "1" * 32
+        candidate = self._seal(capture=replace(self.capture, run_id=candidate_id), run_id=candidate_id, lab=candidate_lab)
+        compare_bundles([original], [candidate])
+        with self.assertRaises(ComparisonError):
+            compare_bundles([rewritten], [candidate])
+
+
+if __name__ == "__main__":
+    unittest.main()

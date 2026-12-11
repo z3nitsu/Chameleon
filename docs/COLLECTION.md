@@ -79,3 +79,17 @@ Managed replay reproduces the exact collector profile in the source bundle. Use 
 For paired network smoke, select `--capture-resources` or set `capture_resources=True` in the Python session. After the acknowledged analysis resume, the controller samples the original analysis and simulator QEMU generations during verified running polls. The collectors `host-qemu-stat-analysis` and `host-qemu-stat-simulator` each retain up to 64 samples, with at most one sampling attempt per role per second. The simulator starts earlier, so its samples cover only the joint observation window. CPU counters include work performed before the first sample. RSS can include shared pages across roles, so report each process separately.
 
 The controller commits each accepted addition to the private spool. Before publication, it verifies both QEMU generation pins against the durable readiness journal. Each sealed role artifact binds the run, deployment, and both process generations, and contains that role's original records. Coverage is partial for a sampled role and unavailable when it has no samples. Replay rechecks the selected profile, artifact role, generation pins, and exact normalized events. A valid run may finish before resources can be sampled, and recovery uses any committed prefix. [Paired collector](../chameleon/paired_network_smoke_backend.py) · [Paired resource format](../chameleon/paired_resource_evidence.py)
+
+### Verify retained resource samples
+
+Use a previously recorded sealed manifest SHA-256 to verify a managed `blackout-smoke` bundle or paired `network-smoke` bundle.
+
+```sh
+chameleon evidence verify-qemu-resources "$EVIDENCE_ROOT" "$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+The report rechecks original resource records against their normalized events and reports `sampled`, `unavailable`, or `not-selected` per role. A successful verification can include unavailable or unselected roles. Invalid manifest pins, changed evidence, and unsupported fixture profiles produce an error. Blackout reports the analysis role. Paired runs report analysis and simulator separately.
+
+`sample_interval_ns` is the elapsed host-monotonic time from the first sample to the last. `cpu_counter_delta_ns` is the increase in the observed cumulative CPU counter over that interval. Both are `null` when fewer than two samples exist. `peak_sampled_rss_bytes` is the largest retained RSS sample for the role. The first, last, and peak RSS samples include event IDs and raw byte locators. Use `chameleon evidence inspect` with the corresponding event ID to open its original bytes.
+
+`retained_bytes` reports the logical lengths of all sealed raw artifacts and the full normalized event stream. The release procedure separately measures host or cgroup peaks, controller costs, and physical storage use, including files outside the sealed bundle. [Resource budget](ROADMAP.md#resource-budgets)

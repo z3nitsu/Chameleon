@@ -18,6 +18,7 @@ from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .network_smoke_evidence import NetworkSmokeTraceLimitError, network_smoke_collection_profile, verify_network_smoke_trace
 from .events import ClockBasis, Event, EventType, ResourceSample
 from .normalization import NORMALIZATION_VERSION, NormalizationError, normalize_events
+from .resource_qualification import ResourceQualificationError, verify_qemu_resource_events
 
 MAX_RUNS_PER_COHORT = 8
 MAX_COMPARISON_EVENTS = 20_000
@@ -270,6 +271,10 @@ def _read_run(bundle: EvidenceBundle) -> _Run:
         verify_ethernet_broker_inventory(bundle, events)
     except EvidenceError as exc:
         raise ComparisonError(f"Evidence verification failed for experiment {manifest.run.experiment_id}") from exc
+    try:
+        verify_qemu_resource_events(bundle, events)
+    except ResourceQualificationError as exc:
+        raise ComparisonError(f"QEMU resource verification failed for experiment {manifest.run.experiment_id}") from exc
     fixture = cast(dict[str, str], manifest.run.to_dict()["fixture"])
     if manifest.run.fixture_id == "network-smoke" and fixture["sha256"] == NETWORK_SMOKE_FILES_FIXTURE_SHA256:
         profile = network_smoke_collection_profile(fixture["sha256"])

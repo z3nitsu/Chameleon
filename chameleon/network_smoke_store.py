@@ -634,6 +634,19 @@ def read_paired_http_evidence(bundle: EvidenceBundle) -> PairedHttpEvidence:
 
 def read_paired_resource_evidence(bundle: EvidenceBundle) -> PairedResourceCapture | None:
     """Verify selected resource collectors, per-role raw bytes and reconstructed observations."""
+    capture, _ = _read_verified_paired_resources(bundle)
+    return capture
+
+
+def read_paired_resource_events(bundle: EvidenceBundle, *, verified_events: tuple[Event, ...]) -> tuple[Event, ...]:
+    """Return the samples rebuilt from the selected role artifacts."""
+    _, events = _read_verified_paired_resources(bundle, verified_events=verified_events)
+    return events
+
+
+def _read_verified_paired_resources(
+    bundle: EvidenceBundle, *, verified_events: tuple[Event, ...] | None = None,
+) -> tuple[PairedResourceCapture | None, tuple[Event, ...]]:
     provenance = read_paired_network_smoke_provenance(bundle)
     manifest = bundle.manifest
     collectors = dict(manifest.run.collectors)
@@ -674,13 +687,14 @@ def read_paired_resource_evidence(bundle: EvidenceBundle) -> PairedResourceCaptu
         except PairedResourceEvidenceError as exc:
             raise NetworkSmokeStoreError("The sealed paired QEMU resource roles disagree about their host sample scope") from exc
     expected = _resource_assessment(capture)
+    events = bundle.verify() if verified_events is None else verified_events
     if (
         retained != {name: data for name, _, data in expected.artifacts}
-        or tuple(event for event in bundle.verify() if event.collector.id in sources) != expected.events
+        or tuple(event for event in events if event.collector.id in sources) != expected.events
         or tuple(item for item in manifest.coverage if item.collector_id in sources) != expected.coverage
     ):
         raise NetworkSmokeStoreError("The sealed paired QEMU resource observations or coverage differ from the retained samples")
-    return capture
+    return capture, expected.events
 
 
 class NetworkSmokeEvidenceStore:
