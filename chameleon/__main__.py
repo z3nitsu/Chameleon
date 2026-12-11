@@ -224,6 +224,9 @@ def main(argv: list[str] | None = None) -> int:
     resources.add_argument("root", type=Path, help="Private evidence root directory")
     resources.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
     resources.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    calibration = operations.add_parser("verify-netem-calibration", help="Verify retained guest-local netem calibration evidence")
+    calibration.add_argument("console", type=Path, metavar="CONSOLE", help="Original console from the stopped calibration guest")
+    calibration.add_argument("--sha256", required=True, metavar="DIGEST", help="Previously recorded SHA-256 of the console bytes")
     repeatability = operations.add_parser(
         "verify-world-repeatability", help="Check the recorded outcomes of a sealed network smoke study across worlds",
     )
@@ -509,6 +512,8 @@ def main(argv: list[str] | None = None) -> int:
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
             elif args.action == "verify-qemu-resources":
                 output = _verify_qemu_resources(args.root, args.experiment_id, args.manifest_sha256)
+            elif args.action == "verify-netem-calibration":
+                output = _verify_netem_calibration(args.console, args.sha256)
             elif args.action == "verify-world-repeatability":
                 output = _verify_world_repeatability(args.plan, args.root)
                 met = output["recorded_outcomes_met"] is True
@@ -661,6 +666,16 @@ def _verify_qemu_resources(root: Path, experiment_id: str, manifest_sha256: str)
         bundle = EvidenceBundle.open(root, experiment_id)
         return {"ok": True, **verify_qemu_resources(bundle, manifest_sha256=manifest_sha256)}
     except (EvidenceError, ResourceQualificationError) as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _verify_netem_calibration(console: Path, sha256: str) -> dict[str, object]:
+    from .netem_calibration import NetemCalibrationError
+    from .netem_calibration_console import verify_netem_calibration_console
+
+    try:
+        return {"ok": True, **verify_netem_calibration_console(console, sha256=sha256)}
+    except NetemCalibrationError as exc:
         raise ConfigurationError(str(exc)) from exc
 
 

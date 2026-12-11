@@ -315,6 +315,22 @@ Under a uniquely registered domain lease, `SimulatorProbeLibvirtControl.qualify`
 
 The journal binds the run to the current host boot and pins its QEMU generation. The first accepted startup prefix is persisted with its digest and frame byte range before stop. On shutdown the retained console must still contain those exact prefix bytes. The independent cleanup budget covers stop, console capture, and blank snapshot restoration, including cancellation during startup. The qualification result describes local simulator readiness and verified cleanup. Paired guest execution and native qualification remain separate release gates. [Managed simulator probe](../chameleon/simulator_probe_control.py) · [Mutation journal](../chameleon/smoke_journal.py)
 
+### Guest-local netem calibration
+
+The separate Linux calibration tool uses the fixed `chameleon.netem_qualification=1 ipv6.disable=1` boot parameters. Start from the reviewed disposable image and exact kernel and iproute2 builds. Independently verify that the VM has zero NICs before boot and that it has stopped before retaining its original output-only console. Guest PID 1 starts with loopback as its sole interface and creates two guest-owned TAPs for the fixed Ethernet probes. [Calibration guest](../tools/qualify_netem_guest.py)
+
+Stage the reviewed Python runtime and Chameleon modules, `/usr/sbin/ip`, `/usr/sbin/tc`, and `/bin/busybox` with their runtime dependencies in the initramfs. Stage `tools/qualify_netem_guest.py`, `tools/netem_calibration_probe.py`, and `tools/qualify_link_guest.py` under the runtime's Python module search path. Provide TUN, bridge, `pfifo`, and netem support in the kernel or with matching modules loaded by the guest init. Mount procfs, sysfs and devtmpfs inside the guest, direct output to its bounded console, and `exec` the reviewed interpreter with `-I -B -m tools.qualify_netem_guest` so the tool runs as PID 1. Set an external guest deadline of 60 seconds and bound the retained console to 256 KiB.
+
+The five controls are an initial `pfifo` baseline, 150 ms delay with no configured loss, 100% configured loss, the Slow profile with 150 ms delay and 5% loss at seed 1, and the restored `pfifo` baseline. Each stage retains the original `tc -s -d -j qdisc show dev DEVICE invisible` JSON before and after its fixed probes. The verifier checks the effective queue options and checks packet and drop counter deltas against exact frames observed at the second TAP or receive windows that expired. Queue length and backlog provide a separate drain check. The listing can include invisible qdiscs, while kernel-built-in qdiscs are omitted. [iproute2 qdisc listing](https://github.com/iproute2/iproute2/blob/v6.19.0/tc/tc_qdisc.c#L250-L379) · [Linux qdisc dump](https://github.com/torvalds/linux/blob/v7.0/net/sched/sch_api.c#L894-L933) · [iproute2 statistics](https://github.com/iproute2/iproute2/blob/v6.19.0/tc/tc_util.c#L710-L777) · [Linux netem](https://github.com/torvalds/linux/blob/v7.0/net/sched/sch_netem.c)
+
+Verify a stopped guest's retained console against its previously recorded SHA-256 digest.
+
+```sh
+chameleon evidence verify-netem-calibration "$CONSOLE" --sha256 "$DIGEST"
+```
+
+The offline report gives stage counts and timing bounds from send completion to receipt on the guest's monotonic clock. Those intervals include guest scheduling and processing. The finite seeded Slow sample describes the recorded run. A population loss rate and end-to-end effects on the paired link require separate measurements. [Calibration verifier](../chameleon/netem_calibration.py) · [Release gates](ROADMAP.md#release-gates)
+
 ### Loopback HTTP qualification
 
 An isolated loopback fixture can check HTTP behavior without a VM. Substitute loopback addresses for the two enrolled guest addresses and use an owned ephemeral listener. Both sources should receive the exact configured body and status for Ghost Internet or Broken Internet. Verify that only the analysis source produces an access row, including when the simulator source supplies an analysis address in `X-Forwarded-For`. Decode the raw row to check matching request and response locators. Qualify simulator boot, CoreDNS replies, and peer delivery separately on the intended deployment. [HTTP evidence](COLLECTION.md)

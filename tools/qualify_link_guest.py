@@ -15,6 +15,7 @@ Their scope is native firewall qualification inside the disposable guest.
 from __future__ import annotations
 
 from base64 import b64encode
+from collections.abc import Callable
 import ipaddress
 import os
 import select
@@ -61,7 +62,7 @@ def _visible(message: str) -> str:
     return "".join(character if character.isascii() and character.isprintable() else "?" for character in message)
 
 
-def _check_guest() -> None:
+def _check_guest(marker: bytes = b"chameleon.link_qualification=1") -> None:
     from chameleon.host_link_identity import _read_entry, _require_procfs
 
     proc = os.open("/proc", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -72,7 +73,7 @@ def _check_guest() -> None:
         os.close(proc)
     if b"--" in tokens:
         raise QualificationError("Unexpected init argument separator")
-    for expected in (b"chameleon.link_qualification=1", b"ipv6.disable=1"):
+    for expected in (marker, b"ipv6.disable=1"):
         key = expected.partition(b"=")[0] + b"="
         if [token for token in tokens if token.startswith(key)] != [expected]:
             raise QualificationError("Missing or ambiguous boot marker")
@@ -286,24 +287,24 @@ def _qualify() -> None:
         _report("PASS")
 
 
-def _park_init(status: str) -> NoReturn:
+def _park_init(status: str, *, reporter: Callable[[str], None] = _report) -> NoReturn:
     # Keep PID 1 alive for the caller's external timeout if shutdown is
     # unauthorized or unavailable. Exiting PID 1 causes a kernel panic.
     try:
-        _report(status)
+        reporter(status)
     finally:
         while True:
             signal.pause()
 
 
-def _poweroff() -> NoReturn:
+def _poweroff(*, reporter: Callable[[str], None] = _report) -> NoReturn:
     try:
-        _report("POWEROFF")
+        reporter("POWEROFF")
     finally:
         try:
             _run((_BUSYBOX, "poweroff", "-f"))
         finally:
-            _park_init("FAIL POWEROFF")
+            _park_init("FAIL POWEROFF", reporter=reporter)
 
 
 def main() -> int:
