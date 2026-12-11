@@ -309,7 +309,7 @@ def _paused_row(db: sqlite3.Connection, run_id: str | None) -> tuple[str, bytes,
         raise ControllerStatusError("The retained paused report table is invalid.")
     if run_id is None:
         newest = db.execute(
-            "SELECT CASE WHEN typeof(run_id) = 'text' AND length(run_id) = 32 THEN run_id END "
+            "SELECT CASE WHEN typeof(run_id) = 'text' AND length(CAST(run_id AS BLOB)) = 32 THEN run_id END "
             "FROM paused_reports ORDER BY rowid DESC LIMIT 1",
         ).fetchone()
         if newest is None:
@@ -317,7 +317,7 @@ def _paused_row(db: sqlite3.Connection, run_id: str | None) -> tuple[str, bytes,
         run_id = experiment_id(newest[0])
     rows = tuple(db.execute(
         "SELECT run_id, CASE WHEN typeof(report_json) = 'blob' AND length(report_json) BETWEEN 1 AND ? THEN report_json END, "
-        "CASE WHEN typeof(report_sha256) = 'text' AND length(report_sha256) = 64 THEN report_sha256 END "
+        "CASE WHEN typeof(report_sha256) = 'text' AND length(CAST(report_sha256 AS BLOB)) = 64 THEN report_sha256 END "
         "FROM paused_reports WHERE run_id = ? LIMIT 2",
         (MAX_PAUSED_REPORT_BYTES, run_id),
     ))

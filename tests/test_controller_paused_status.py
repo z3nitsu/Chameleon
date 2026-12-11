@@ -115,6 +115,16 @@ class RetainedPausedReportStatusTests(unittest.TestCase):
             inspect_paused_report(self.root)
         self.assertEqual(inspect_paused_report(self.root, run_id=record.run_id).record, record)
 
+    def test_digest_with_data_after_a_nul_is_refused_before_decoding(self):
+        record, _ = self._qualify()
+        _, digest = self._saved(record.run_id)
+        self._write("UPDATE paused_reports SET report_sha256 = ? WHERE run_id = ?",
+                    (digest + "\0" + "a" * MAX_PAUSED_REPORT_BYTES, record.run_id))
+        with patch("chameleon.controller_status.decode_paused_report") as decoder:
+            with self.assertRaises(ControllerStatusError):
+                inspect_paused_report(self.root, run_id=record.run_id)
+            decoder.assert_not_called()
+
     def test_selected_report_requires_verified_cleanup_and_no_experiment_execution(self):
         record, _ = self._qualify()
         for column, value, original in (("collection_attempted", 1, 0), ("reset_required", 0, 1),
