@@ -1,14 +1,22 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+import io
+import json
 from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from chameleon.__main__ import main
 from chameleon.controller import RecoveryRequired
 from chameleon.native_paused_enrollment import native_paused_enrollment_sha256, verify_native_paused_enrollment
 from chameleon.network_environment import validate_network_environment
 from chameleon.qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES
-from chameleon.qemu_udp_probe_batch_config import _batch_configuration
+from chameleon.qemu_udp_probe_batch_config import _batch_configuration, load_native_udp_probe_batch_config
+from chameleon.qemu_udp_peer_batch import udp_paused_enrollment_sha256
 from test_qemu_udp_probe_batch_config import _TOPOLOGY, batch_document
 
 
@@ -85,6 +93,45 @@ class NativePausedEnrollmentTests(unittest.TestCase):
         for digest in (None, "0" * 64):
             with self.assertRaisesRegex(RecoveryRequired, "exact enrolled native configuration"):
                 verify_native_paused_enrollment(current, digest)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires protected Linux file reads")
+    def test_cli_refuses_the_previous_digest_after_a_protected_lab_file_changes(self):
+        topology, lab = batch_document()
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            config_path = root / "lab.json"
+            topology_path = root / "topology.json"
+            topology_path.write_text(json.dumps(topology), encoding="utf-8")
+            for pair in lab["pairs"]:
+                pair["topology"] = str(topology_path)
+            config_path.write_text(json.dumps(lab), encoding="utf-8")
+            original = load_native_udp_probe_batch_config(config_path)
+            digest = udp_paused_enrollment_sha256(
+                original.state, original.pairs, policy=original.policy, namespace=original.namespace,
+            )
+            lab["namespace"]["inode"] += 1
+            config_path.write_text(json.dumps(lab), encoding="utf-8")
+
+            for command, extra in (
+                ("qualify-udp-probe-batch", ["--output", str(root / "evidence")]),
+                ("qualify-udp-probe-batch-paused", []),
+            ):
+                with (
+                    self.subTest(command=command),
+                    patch("chameleon.qemu_udp_probe_batch_cli.pin_network_namespace") as pin,
+                    redirect_stdout(io.StringIO()) as out,
+                    redirect_stderr(io.StringIO()) as err,
+                ):
+                    code = main([
+                        "network", command, "--lab", str(config_path), "--operator-authorized",
+                        "--enrollment-sha256", digest, *extra,
+                    ])
+                    self.assertEqual((code, out.getvalue()), (1, ""))
+                    self.assertEqual(json.loads(err.getvalue()), {
+                        "ok": False, "error": "The native enrollment differs from the supplied SHA-256 pin",
+                    })
+                    pin.assert_not_called()
+            self.assertFalse((root / "evidence").exists())
 
 
 if __name__ == "__main__":

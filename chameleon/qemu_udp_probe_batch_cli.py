@@ -11,7 +11,7 @@ from .config import ConfigurationError
 from .controller import Budget, RecoveryRequired
 from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
-from .native_paused_enrollment import verify_native_paused_enrollment
+from .native_paused_enrollment import require_native_enrollment_sha256, verify_native_paused_enrollment
 from .qemu_native_launcher import open_native_qemu_ethernet_batch
 from .qemu_native_state import open_native_qemu_state
 from .qemu_udp_peer_batch import (
@@ -19,7 +19,7 @@ from .qemu_udp_peer_batch import (
     run_native_udp_peer_probe_batch, udp_paused_enrollment_sha256,
 )
 from .qemu_udp_peer_qualification import NativeUdpProbeActiveRun
-from .qemu_udp_probe_batch_config import load_native_udp_probe_batch_config
+from .qemu_udp_probe_batch_config import NativeUdpProbeBatchConfiguration, load_native_udp_probe_batch_config
 from .qemu_udp_probe_cli import _OPERATION_ERRORS, _qualification_failure, _refuse_recovery_console, _require_operation
 from .smoke_cli import _cancellation_signals
 from .udp_peer_probe_batch_packet import publish_udp_probe_batch_packet, resume_udp_probe_batch_packet
@@ -31,6 +31,10 @@ _CHECK_SCOPE = "managed-udp-peer-probe-batch-readiness"
 _PAUSED_SCOPE = "managed-udp-peer-probe-batch-paused-qualification"
 _RECOVERY_SCOPE = "managed-udp-peer-probe-batch-recovery"
 _PUBLICATION_SCOPE = "managed-udp-peer-probe-batch-publication"
+
+
+def _enrollment_sha256(config: NativeUdpProbeBatchConfiguration) -> str:
+    return udp_paused_enrollment_sha256(config.state, config.pairs, policy=config.policy, namespace=config.namespace)
 
 
 def check_udp_probe_batch_command(
@@ -52,22 +56,25 @@ def check_udp_probe_batch_command(
                 config.state, config.pairs, policy=config.policy, namespace=namespace,
                 budget=Budget(uuid4().hex, monotonic() + timeout, cancellation), operator_authorized=True,
             )
+        enrollment_sha256 = _enrollment_sha256(config)
     except NativeUdpProbeActiveRun as exc:
         return 1, {**observation, "ok": False, "run_id": exc.run_id, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
         return 1, {**observation, "ok": False, **_qualification_failure(exc)}
-    return 0, {**observation, "ok": True}
+    return 0, {**observation, "ok": True, "enrollment_sha256": enrollment_sha256}
 
 
 def qualify_udp_probe_batch_command(
     *, lab: Path, output: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
-    measure_workload_cgroup: bool = False,
+    measure_workload_cgroup: bool = False, expected_enrollment_sha256: str | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Run the complete enrolled batch and publish a single packet after retirement."""
     _require_operation(operator_authorized, timeout, cleanup_timeout)
     if type(measure_workload_cgroup) is not bool:
         raise ConfigurationError("The native UDP batch requires an explicit workload measurement selection")
     config = load_native_udp_probe_batch_config(lab)
+    if expected_enrollment_sha256 is not None:
+        require_native_enrollment_sha256(expected_enrollment_sha256, _enrollment_sha256(config))
     run_id = uuid4().hex
     publication_bound = False
     try:
@@ -132,9 +139,7 @@ def resume_udp_probe_batch_publication_command(
         with _cancellation_signals() as cancellation:
             budget = Budget(run_id, monotonic() + timeout, cancellation)
             budget.check()
-            enrollment_sha256 = udp_paused_enrollment_sha256(
-                config.state, config.pairs, policy=config.policy, namespace=config.namespace,
-            )
+            enrollment_sha256 = _enrollment_sha256(config)
             with open_native_qemu_state(config.state, operator_authorized=True) as lease:
                 receipt = lease.journal.udp_batch_packet_publication(run_id, enrollment_sha256=enrollment_sha256)
                 if receipt is None:
@@ -152,10 +157,13 @@ def resume_udp_probe_batch_publication_command(
 
 def qualify_udp_probe_batch_paused_command(
     *, lab: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
+    expected_enrollment_sha256: str | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Check and retire the complete batch with its guests still paused."""
     _require_operation(operator_authorized, timeout, cleanup_timeout)
     config = load_native_udp_probe_batch_config(lab)
+    if expected_enrollment_sha256 is not None:
+        require_native_enrollment_sha256(expected_enrollment_sha256, _enrollment_sha256(config))
     run_id = uuid4().hex
     try:
         with _cancellation_signals() as cancellation, pin_network_namespace(expected=config.namespace) as namespace:
@@ -198,11 +206,7 @@ def show_udp_probe_batch_paused_command(
             } for environment in environments]
             if report["instances"] != expected:
                 raise RecoveryRequired("The paused report differs from the enrolled UDP environment plans")
-            enrollment = None
-            if report["version"] == 2:
-                enrollment = udp_paused_enrollment_sha256(
-                    config.state, config.pairs, policy=config.policy, namespace=config.namespace,
-                )
+            enrollment = _enrollment_sha256(config) if report["version"] == 2 else None
             verification = verify_native_paused_enrollment(report, enrollment)
     except _OPERATION_ERRORS as exc:
         return 1, {**summary, "ok": False, "error": str(exc)}

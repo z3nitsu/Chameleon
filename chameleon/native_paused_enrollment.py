@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Bind a native paused admission receipt to its effective operator enrollment."""
+"""Bind native readiness and qualification to an effective operator enrollment."""
 
 from dataclasses import asdict
 from hashlib import sha256
 from typing import Literal
 
+from .config import ConfigurationError
 from .controller import RecoveryRequired
 from .evidence_manifest import canonical_json
 from .link_topology import NetworkNamespaceIdentity
@@ -71,6 +72,14 @@ def native_paused_enrollment_sha256(
         ],
     }
     return sha256(canonical_json(document)).hexdigest()
+
+
+def require_native_enrollment_sha256(expected_sha256: str, actual_sha256: str) -> None:
+    """Check an operator's recorded digest against the current typed enrollment."""
+    if type(expected_sha256) is not str or _SHA256.fullmatch(expected_sha256) is None:
+        raise ConfigurationError("The native enrollment pin must be a lowercase SHA-256 digest")
+    if expected_sha256 != actual_sha256:
+        raise ConfigurationError("The native enrollment differs from the supplied SHA-256 pin")
 
 
 def verify_native_paused_enrollment(

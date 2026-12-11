@@ -22,7 +22,7 @@ from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.isolation_probe_enrollment import compile_isolation_probe
 from chameleon.isolation_probe_images import MAX_ISOLATION_PROBE_IMAGES_BYTES
 from chameleon.probe_profile import ISOLATION_PROBE_KERNEL_COMMAND_LINE
-from chameleon.qemu_isolation_study import NativeIsolationActiveRun, NativeIsolationStudyResult
+from chameleon.qemu_isolation_study import NativeIsolationActiveRun, NativeIsolationStudyResult, isolation_paused_enrollment_sha256
 from chameleon.scoped_route_probe_receipt import ScopedIsolationProbeReceipt
 from chameleon.udp_peer_probe_trace import udp_probe_port_document
 from test_boot_artifacts import policy as boot_policy
@@ -153,8 +153,12 @@ class NativeIsolationCliTests(unittest.TestCase):
     def setUp(self):
         from chameleon import qemu_isolation_cli as cli
 
-        self.config = SimpleNamespace(state=object(), policy=SimpleNamespace(uid=_UID), namespace=object(),
-                                      groups=tuple(SimpleNamespace(environment=fixture.binding) for fixture in isolation_fixture()))
+        lab, marker = isolation_documents()
+        with patch.object(config, "_read_operator_file", return_value=marker):
+            self.config = config._configuration(lab)
+        self.enrollment = isolation_paused_enrollment_sha256(
+            self.config.state, self.config.groups, self.config.policy, self.config.namespace,
+        )
         self.cancellation = Event()
         self.namespace = object()
         self.packet = object()
@@ -208,7 +212,8 @@ class NativeIsolationCliTests(unittest.TestCase):
         return {"run_id": result.run_id}
 
     def test_qualification_publishes_after_retirement_under_the_original_lease(self):
-        code, report = _command("qualify-isolation-study", *self.args, "--output", str(_OUTPUT), "--timeout", "9", "--cleanup-timeout", "11")
+        code, report = _command("qualify-isolation-study", *self.args, "--output", str(_OUTPUT), "--timeout", "9",
+                                "--cleanup-timeout", "11", "--enrollment-sha256", self.enrollment)
 
         self.assertEqual((code, report["ok"]), (0, True))
         self.assertEqual(self.events, ["namespace pinned", "output reserved", "run retired", "bound journal receipt", "published",
@@ -291,6 +296,7 @@ class NativeIsolationCliTests(unittest.TestCase):
     def test_readiness_recovery_and_offline_verification_use_separate_entrypoints(self):
         code, readiness = _command("check-isolation-study", *self.args)
         self.assertEqual((code, readiness["ok"], readiness["live_containment_verified"]), (0, True, False))
+        self.assertEqual(readiness["enrollment_sha256"], self.enrollment)
         code, retired = _command("recover-isolation-study", _ACTIVE, *self.args)
         self.assertEqual((code, retired["ok"], retired["run_id"], retired["retired"]), (0, True, _ACTIVE, True))
         self.assertEqual(self.recover.call_args.kwargs["budget"].run_id, _ACTIVE)
@@ -310,9 +316,10 @@ class NativeIsolationCliTests(unittest.TestCase):
         self.load.assert_not_called()
 
     def test_paused_qualification_has_its_own_deadline_and_never_reserves_a_run_packet(self):
-        receipt = {"version": 2, "enrollment_sha256": "a" * 64}
+        receipt = {"version": 2, "enrollment_sha256": self.enrollment}
         with patch("chameleon.qemu_isolation_cli.qualify_native_isolation_study_paused", return_value=(receipt, "b" * 64)) as qualify:
-            code, payload = _command("qualify-isolation-study-paused", *self.args, "--timeout", "12", "--cleanup-timeout", "14")
+            code, payload = _command("qualify-isolation-study-paused", *self.args, "--timeout", "12",
+                                     "--cleanup-timeout", "14", "--enrollment-sha256", self.enrollment)
 
         self.assertEqual((code, payload["paused_observation"], payload["paused_report_sha256"]), (0, receipt, "b" * 64))
         self.assertEqual(payload["enrollment_verification"], "exact-enrollment")
@@ -324,6 +331,31 @@ class NativeIsolationCliTests(unittest.TestCase):
         self.assertIs(options["budget"].cancellation, self.cancellation)
         self.run.assert_not_called()
         self.output.assert_not_called()
+
+    def test_readiness_failure_omits_the_enrollment_pin(self):
+        self.check.side_effect = NativeIsolationActiveRun(_ACTIVE)
+        code, report = _command("check-isolation-study", *self.args)
+        self.assertEqual((code, report["ok"], report["run_id"]), (1, False, _ACTIVE))
+        self.assertNotIn("enrollment_sha256", report)
+
+    def test_changed_enrollment_refuses_both_qualifications_before_attempt_or_output(self):
+        from chameleon import qemu_isolation_cli as cli
+
+        self.load.return_value = replace(self.config, namespace=replace(self.config.namespace, inode=56))
+        with (
+            patch.object(cli, "uuid4") as start_attempt,
+            patch.object(cli, "qualify_native_isolation_study_paused") as start_paused,
+            patch.object(cli, "open_native_qemu_state") as journal,
+        ):
+            for action, extra in (("qualify-isolation-study", ("--output", str(_OUTPUT))),
+                                  ("qualify-isolation-study-paused", ())):
+                with self.subTest(action=action):
+                    code, report = _command(action, *self.args, *extra, "--enrollment-sha256", self.enrollment)
+                    self.assertEqual((code, report["ok"]), (1, False))
+                    self.assertIn("differs from the supplied SHA-256 pin", report["error"])
+                    self.assertNotIn("attempt_id", report)
+            for operation in (start_attempt, start_paused, journal, self.pin, self.run, self.output, self.publish):
+                operation.assert_not_called()
 
     def test_enrollment_returns_the_observed_lab_to_standard_output(self):
         recipe = _LAB.with_name("recipe.json")
@@ -344,12 +376,8 @@ class NativeIsolationCliTests(unittest.TestCase):
         self.assertIn("lab configuration byte limit", failure["error"])
 
     def test_show_paused_uses_the_original_enrollment_and_protected_journal_only(self):
-        from chameleon.qemu_isolation_study import isolation_paused_enrollment_sha256
-
-        lab, marker = isolation_documents()
-        with patch.object(config, "_read_operator_file", return_value=marker):
-            selected = config._configuration(lab)
-        expected = isolation_paused_enrollment_sha256(selected.state, selected.groups, selected.policy, selected.namespace)
+        selected = self.config
+        expected = self.enrollment
         instances = [{"instance_id": fixture.binding.instance_id, "environment_sha256": fixture.binding.plan.sha256,
                       "machine_ids": ["receiver", "sender", "witness"]} for fixture in isolation_fixture()]
         observation = {"version": 2, "instances": instances, "enrollment_sha256": expected}

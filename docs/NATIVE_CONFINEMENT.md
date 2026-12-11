@@ -44,6 +44,26 @@ Before enrolling `qemu_version` and the executable digest, record the version re
 
 The build probes check advertised support. `check-kvm` checks access to `/dev/kvm` and the kernel API. The paused qualification observes startup and enrolled attachments on live QEMU processes. Guest execution and containment require their live qualification checks. During qualification, a `failed_stage` of `launch-preparation`, `guard-startup`, `qemu-startup`, or `qmp-admission` identifies where the original start failed. The journal still determines whether the run needs recovery. [Native journal status](RESEARCH.md#native-qemu-run-journals)
 
+### Use the readiness enrollment in qualification
+
+Successful native readiness reports include `enrollment_sha256`. The digest binds the selected enrollment, including the host boot and namespace, journal, QEMU policy and firmware, topology, and each guest's boot and console pins. Preserve the report with the private lab record. For example, save a UDP batch readiness report to a new private path.
+
+```sh
+(umask 077; set -C; chameleon network check-udp-probe-batch --lab "$LAB" --operator-authorized > "$READINESS")
+```
+
+Pass its digest to the paused or full qualification. A malformed or mismatched pin is refused before run reservation or guest startup.
+
+```sh
+ENROLLMENT_SHA256=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["enrollment_sha256"])' < "$READINESS") &&
+chameleon network qualify-udp-probe-batch-paused --lab "$LAB" --operator-authorized \
+  --enrollment-sha256 "$ENROLLMENT_SHA256"
+```
+
+The single UDP probe and the DNS and isolation studies use the same option with their matching readiness command. Version 2 paused receipts for the batch, DNS, and isolation studies carry the same digest in `paused_observation.enrollment_sha256`. The readiness report describes launch prerequisites with `live_containment_verified: false`. Use the live qualification results to assess startup, traffic, and retirement. [Retained paused receipts](WORLDS.md#verify-a-retained-native-paused-receipt)
+
+### Verify interruption recovery
+
 The UDP resume interruption check runs the worker under the enrolled profile and sends SIGKILL only to that owned controller. The profile must permit the supervisor's signal to its worker and Linux parent-death signal delivery to QEMU. A trusted system reaper must reap the orphaned QEMU children. Recovery waits within a bounded deadline for exact kernel absence of the original PIDs. A still-visible PID keeps recovery pending. [UDP recovery qualification](WORLDS.md#qualify-recovery-after-controller-death)
 
 The Linux exec-guard regression runs the real shim with an inert child and verifies kernel parent-death delivery after descriptor-based exec. It checks the adopted child's exit status after signaling only its owned controller. Run it with `python -B -m unittest discover -s tests -p 'test_qemu_exec_guard*.py'` on unprivileged x86-64 Linux. Qualify the enrolled QEMU process and AppArmor policy separately.

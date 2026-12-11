@@ -65,7 +65,7 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         self.run_batch = self.enterContext(patch(f"{_MODULE}.run_native_udp_peer_probe_batch", side_effect=self.run_native))
         self.recover_batch = self.enterContext(patch(f"{_MODULE}.open_native_qemu_ethernet_batch", side_effect=self.recovery_scope))
         self.enterContext(patch(f"{_MODULE}._cancellation_signals", side_effect=self.cancellation_scope))
-        self.enterContext(patch(f"{_MODULE}.uuid4", return_value=SimpleNamespace(hex=_RUN)))
+        self.allocate_run = self.enterContext(patch(f"{_MODULE}.uuid4", return_value=SimpleNamespace(hex=_RUN)))
         self.enterContext(patch(f"{_MODULE}.monotonic", return_value=200.0))
         self.enterContext(patch("chameleon.controller.monotonic", return_value=200.0))
 
@@ -134,9 +134,12 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
                             *extra_args)
 
     def test_readiness_reports_all_instances_without_output_or_live_claim(self):
-        code, report = self.command("check-udp-probe-batch", *_ARGS, "--timeout", "70")
+        with patch(f"{_MODULE}.udp_paused_enrollment_sha256", return_value="b" * 64) as digest:
+            code, report = self.command("check-udp-probe-batch", *_ARGS, "--timeout", "70")
+        digest.assert_called_once_with(self.config.state, self.config.pairs, policy=self.config.policy, namespace=self.config.namespace)
         self.assertEqual((code, report), (0, {
             "ok": True, "scope": "managed-udp-peer-probe-batch-readiness", "live_containment_verified": False,
+            "enrollment_sha256": "b" * 64,
             "instances": [{"instance_id": label, "environment_sha256": "8" * 64} for label in ("north", "south")],
         }))
         self.load.assert_called_once_with(Path(_LAB))
@@ -157,6 +160,49 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         ])
         self.assertIs(self.run_batch.call_args.kwargs["measure_workload_cgroup"], False)
         self.publish.assert_called_once()
+
+    def test_readiness_pin_controls_both_batch_qualification_modes_before_any_effect(self):
+        topology, document = batch_document()
+        document["policy"]["firmware"] = _firmware_document()
+        config = _batch_configuration(document, {Path(document["pairs"][0]["topology"]): validate_network_environment(topology)})
+        self.config = self.load.return_value = config
+        code, readiness = self.command("check-udp-probe-batch", *_ARGS, "--timeout", "70")
+        self.assertEqual(code, 0)
+        pin = udp_paused_enrollment_sha256(config.state, config.pairs, policy=config.policy, namespace=config.namespace)
+        self.assertEqual(readiness["enrollment_sha256"], pin)
+        self.pin.reset_mock()
+        self.allocate_run.reset_mock()
+        self.events.clear()
+
+        def pause_with_pin(value):
+            return self.command(_PAUSED_ACTION, *_ARGS, "--timeout", "70", "--cleanup-timeout", "21", "--enrollment-sha256", value)
+
+        changed = replace(config, policy=replace(config.policy, apparmor_profile="chameleon-different-reviewed-profile"))
+        self.assertIs(changed.pairs, config.pairs)
+        for select in (lambda value: self.qualify_command("--enrollment-sha256", value), pause_with_pin):
+            for selected, expected, reason in (
+                (config, "A" * 64, "lowercase SHA-256"), (changed, pin, "differs from the supplied SHA-256 pin"),
+            ):
+                self.load.return_value = selected
+                code, refusal = select(expected)
+                self.assertEqual((code, refusal["ok"]), (1, False))
+                self.assertIn(reason, refusal["error"])
+                self.assertNotIn("run_id", refusal)
+                self.assertNotIn("enrollment_sha256", refusal)
+        for operation in (self.allocate_run, self.pin, self.run_batch, self.pause_batch, self.open_packet, self.publish, self.recover_batch):
+            operation.assert_not_called()
+
+        self.load.return_value = config
+        self.pause_batch.return_value = {"version": 2, "run_id": _RUN, "enrollment_sha256": pin}, "7" * 64
+        with patch(f"{_MODULE}.udp_paused_enrollment_sha256", wraps=udp_paused_enrollment_sha256) as digest:
+            self.assertEqual(pause_with_pin(pin)[0], 0)
+            digest.assert_called_once()
+            digest.reset_mock()
+            self.assertEqual(self.qualify_command("--enrollment-sha256", pin)[0], 0)
+            digest.assert_called_once()
+        self.pause_batch.assert_called_once()
+        self.run_batch.assert_called_once()
+        self.open_packet.assert_called_once()
 
     def test_qualification_routes_the_explicit_workload_measurement(self):
         code, _ = self.qualify_command("--measure-workload-cgroup")
@@ -423,10 +469,12 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         for operation in (self.qualify_command, lambda: self.command("check-udp-probe-batch", *_ARGS)):
             code, report = operation()
             self.assertEqual((code, report["ok"], report["run_id"]), (1, False, _OTHER_RUN))
+            self.assertNotIn("enrollment_sha256", report)
         self.check.side_effect = RecoveryRequired("prerequisite unavailable")
         code, report = self.command("check-udp-probe-batch", *_ARGS)
         self.assertEqual((code, report["error"]), (1, "prerequisite unavailable"))
         self.assertNotIn("run_id", report)
+        self.assertNotIn("enrollment_sha256", report)
         self.open_packet.assert_not_called()
         self.publish.assert_not_called()
 

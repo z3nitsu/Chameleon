@@ -465,6 +465,8 @@ When a native qualification exits without a report, read the original enrollment
 
 ### Verify a retained native paused receipt
 
+Use `--enrollment-sha256` with the digest from a successful readiness check to require the exact enrollment at qualification. For an exact-enrollment paused receipt, compare its `paused_observation.enrollment_sha256` with the saved readiness digest. [Pin the readiness enrollment](NATIVE_CONFINEMENT.md#use-the-readiness-enrollment-in-qualification)
+
 The native UDP batch, DNS, and isolation paused commands record the enrollment SHA-256 before any provider dispatch. They publish the version 2 report after the original roster retires and return `enrollment_verification: "exact-enrollment"`. Readback repeats this binding using the selected protected enrollment and the original journal. Earlier UDP batch and DNS version 1 receipts remain available with `enrollment_verification: "legacy-plan-only"`. That historical result covers the original deployment identifier, topology, and roster and carries the original report digest. Use a new live paused run to establish the current deployment state.
 
 Native paused qualifications and fixture runs bind the host boot and network namespace identity at reservation. Completion requires verified retirement and a fresh link inventory from that same namespace confirming it contains only loopback. If the final check fails, inspect the namespace and recover the original run after restoring its enrolled scope. The controller can repeat the final check without stopping guests already recorded as retired. The failed qualification yields no successful receipt or evidence packet. Older journals rely on the original protected namespace enrollment.

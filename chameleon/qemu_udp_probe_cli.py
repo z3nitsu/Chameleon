@@ -12,6 +12,7 @@ from .console_capture import ConsoleCaptureError
 from .controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
 from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
+from .native_paused_enrollment import require_native_enrollment_sha256
 from .qemu_batch_journal import BatchOwner
 from .qemu_managed_batch import QemuPausedStartFailure, QemuPausedStartStage
 from .qemu_native_launcher import open_native_qemu_ethernet_batch
@@ -21,7 +22,7 @@ from .qemu_udp_peer_qualification import (
     NativeUdpProbeActiveRun, NativeUdpProbeResult, check_native_udp_peer_probe, run_native_udp_peer_probe,
     udp_probe_publication_enrollment_sha256,
 )
-from .qemu_udp_probe_config import load_native_udp_probe_config
+from .qemu_udp_probe_config import NativeUdpProbeConfiguration, load_native_udp_probe_config
 from .smoke_cli import _cancellation_signals
 from .udp_peer_probe_packet import open_udp_probe_packet_output, resume_udp_probe_packet
 from .worlds import MAX_TIMEOUT_SECONDS
@@ -68,6 +69,13 @@ def _require_operation(operator_authorized: bool, *durations: int) -> None:
         raise ConfigurationError(f"Native UDP timeouts must be between 1 and {MAX_TIMEOUT_SECONDS} seconds")
 
 
+def _enrollment_sha256(config: NativeUdpProbeConfiguration) -> str:
+    return udp_probe_publication_enrollment_sha256(
+        config.state, config.environment, sender=config.sender, receiver=config.receiver,
+        policy=config.policy, namespace=config.namespace,
+    )
+
+
 def check_udp_probe_command(
     topology: Path, *, lab: Path, operator_authorized: bool, timeout: int,
 ) -> tuple[int, dict[str, object]]:
@@ -83,19 +91,23 @@ def check_udp_probe_command(
                 config.state, config.environment, sender=config.sender, receiver=config.receiver, policy=config.policy,
                 namespace=namespace, budget=Budget(uuid4().hex, monotonic() + timeout, cancellation), operator_authorized=True,
             )
+        enrollment_sha256 = _enrollment_sha256(config)
     except NativeUdpProbeActiveRun as exc:
         return 1, {**observation, "ok": False, "run_id": exc.run_id, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
         return 1, {**observation, "ok": False, **_qualification_failure(exc)}
-    return 0, {**observation, "ok": True}
+    return 0, {**observation, "ok": True, "enrollment_sha256": enrollment_sha256}
 
 
 def qualify_udp_probe_command(
     topology: Path, *, lab: Path, output: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
+    expected_enrollment_sha256: str | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Run one native probe and publish its evidence after verified retirement."""
     _require_operation(operator_authorized, timeout, cleanup_timeout)
     config = load_native_udp_probe_config(topology, lab)
+    if expected_enrollment_sha256 is not None:
+        require_native_enrollment_sha256(expected_enrollment_sha256, _enrollment_sha256(config))
     run_id = uuid4().hex
     publication_bound = False
     try:
@@ -161,10 +173,7 @@ def resume_udp_probe_publication_command(
         with _cancellation_signals() as cancellation:
             budget = Budget(run_id, monotonic() + timeout, cancellation)
             budget.check()
-            enrollment_sha256 = udp_probe_publication_enrollment_sha256(
-                config.state, config.environment, sender=config.sender, receiver=config.receiver,
-                policy=config.policy, namespace=config.namespace,
-            )
+            enrollment_sha256 = _enrollment_sha256(config)
             with open_native_qemu_state(config.state, operator_authorized=True) as lease:
                 receipt = lease.journal.udp_probe_packet_publication(run_id, enrollment_sha256=enrollment_sha256)
                 if receipt is None:

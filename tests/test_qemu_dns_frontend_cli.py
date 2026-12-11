@@ -2,7 +2,7 @@
 """Verify the DNS study CLI's authorization, lifecycle and output routing."""
 
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 import io
 import json
@@ -18,13 +18,15 @@ from unittest.mock import Mock, patch
 from chameleon import qemu_dns_frontend_cli as cli, qemu_dns_frontend_lab as lab
 from chameleon.__main__ import main
 from chameleon.controller import Budget, RecoveryRequired, RunCancelled
+from chameleon.network_environment import validate_network_environment
 from chameleon.qemu_batch_journal import NATIVE_PAUSED_REPORT_SCOPE, BatchMember
-from chameleon.qemu_dns_frontend_config import load_native_dns_frontend_config
-from chameleon.qemu_dns_frontend_study import NativeDnsFrontendActiveRun
+from chameleon.qemu_dns_frontend_config import _configuration, load_native_dns_frontend_config
+from chameleon.qemu_dns_frontend_study import NativeDnsFrontendActiveRun, dns_paused_enrollment_sha256
 from chameleon.qemu_executable import _native_abi
 from chameleon.qemu_native_state import create_native_qemu_state
 from chameleon.route_netlink import RouteNetlinkError, require_loopback_only
 from test_qemu_dns_frontend_config import dns_study_documents
+from test_qemu_udp_probe_config import _firmware_document
 
 
 _ACTIVE = "8" * 32
@@ -51,6 +53,15 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
         self.load = self.enterContext(patch.object(cli, "load_native_dns_frontend_config", return_value=self.config))
         self.pin = self.enterContext(patch.object(cli, "pin_network_namespace", side_effect=lambda **_: nullcontext(self.namespace)))
 
+    def select_typed_enrollment(self):
+        topology, document = dns_study_documents()
+        document["policy"]["firmware"] = _firmware_document()
+        topology_path = Path(document["environments"][0]["topology"])
+        self.config = _configuration(document, {topology_path: validate_network_environment(topology)})
+        self.load.return_value = self.config
+        return dns_paused_enrollment_sha256(self.config.state, self.config.groups,
+                                            policy=self.config.policy, namespace=self.config.namespace)
+
     def test_enrollment_uses_exact_document_and_reports_original_active_run(self):
         with patch.object(lab, "enroll_dns_frontend_study_command", return_value={"version": 1}) as enroll:
             args = ("enroll-dns-frontend-study", "--recipe", "private-recipe.json", "--operator-authorized", "--timeout", "7")
@@ -72,15 +83,26 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
                                            images=Path("complete.json"), images_sha256="a" * 64)
 
     def test_check_routes_the_original_namespace_and_discloses_readiness_scope(self):
+        enrollment = self.select_typed_enrollment()
         with patch.object(cli, "check_native_dns_frontend_study") as check:
             code, report = _command("check-dns-frontend-study", "--lab", str(_LAB), "--operator-authorized", "--timeout", "8")
         self.assertEqual((code, report["ok"], report["live_containment_verified"]), (0, True, False))
+        self.assertEqual(report["enrollment_sha256"], enrollment)
         self.load.assert_called_once_with(_LAB)
         self.pin.assert_called_once_with(expected=self.config.namespace)
         self.assertEqual(check.call_args.args, (self.config.state, self.config.groups))
         self.assertIs(check.call_args.kwargs["namespace"], self.namespace)
 
+    def test_failed_readiness_omits_the_enrollment_pin(self):
+        self.select_typed_enrollment()
+        for error in (NativeDnsFrontendActiveRun(_ACTIVE), RecoveryRequired("readiness refused")):
+            with self.subTest(error=type(error).__name__), patch.object(cli, "check_native_dns_frontend_study", side_effect=error):
+                code, report = _command("check-dns-frontend-study", "--lab", str(_LAB), "--operator-authorized")
+                self.assertEqual((code, report["ok"], report["error"]), (1, False, str(error)))
+                self.assertNotIn("enrollment_sha256", report)
+
     def test_qualification_reserves_before_return_and_publishes_after_retirement(self):
+        enrollment = self.select_typed_enrollment()
         order = []
         packet, retained = object(), object()
 
@@ -118,7 +140,8 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
         with patch.object(cli, "open_dns_frontend_study_output", side_effect=output), patch.object(
             cli, "run_native_dns_frontend_study", side_effect=run,
         ) as start, patch.object(cli, "publish_dns_frontend_study_packet", side_effect=publish) as publish_call:
-            self.assertEqual(_command(*args), (0, {"ok": True, "scope": "retained-native-dns-frontend-study"}))
+            self.assertEqual(_command(*args, "--enrollment-sha256", enrollment),
+                             (0, {"ok": True, "scope": "retained-native-dns-frontend-study"}))
             self.assertEqual(order, ["reserved", "retired", "bound", "published", "closed"])
 
             def fail_retirement(*args, **kwargs):
@@ -133,6 +156,41 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
             self.assertNotIn("run_id", report)
             self.assertEqual(order, ["reserved", "closed"])
             publish_call.assert_called_once()
+
+    def test_stale_or_invalid_enrollment_pin_refuses_both_qualifications_before_any_action(self):
+        self.select_typed_enrollment()
+        with patch.object(cli, "check_native_dns_frontend_study"):
+            code, readiness = _command("check-dns-frontend-study", "--lab", str(_LAB), "--operator-authorized")
+        self.assertEqual(code, 0)
+        enrollment = readiness["enrollment_sha256"]
+        self.pin.reset_mock()
+        changed = replace(self.config, policy=replace(self.config.policy, executable_sha256="3" * 64))
+        self.assertEqual(changed.groups, self.config.groups)
+        self.assertNotEqual(dns_paused_enrollment_sha256(changed.state, changed.groups, policy=changed.policy,
+                                                        namespace=changed.namespace), enrollment)
+        self.load.return_value = changed
+        with (
+            patch.object(cli, "uuid4") as run_id,
+            patch.object(cli, "_cancellation_signals") as signals,
+            patch.object(cli, "open_native_qemu_state") as state,
+            patch.object(cli, "run_native_dns_frontend_study") as run,
+            patch.object(cli, "qualify_native_dns_frontend_study_paused") as paused,
+            patch.object(cli, "open_dns_frontend_study_output") as reserve,
+            patch.object(cli, "publish_dns_frontend_study_packet") as publish,
+        ):
+            for action, options in (("qualify-dns-frontend-study", ("--output", str(_OUTPUT))), (_PAUSED_ACTION, ())):
+                for pin, error in ((enrollment, "differs from the supplied SHA-256 pin"),
+                                   ("invalid", "must be a lowercase SHA-256 digest")):
+                    with self.subTest(action=action, error=error):
+                        args = (action, *options, "--lab", str(_LAB), "--operator-authorized", "--enrollment-sha256", pin)
+                        with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                            code = main(["network", *args])
+                        self.assertEqual((code, stdout.getvalue()), (1, ""))
+                        report = json.loads(stderr.getvalue())
+                        self.assertEqual((report["ok"], set(report)), (False, {"ok", "error"}))
+                        self.assertIn(error, report["error"])
+        for operation in (run_id, signals, self.pin, state, run, paused, reserve, publish):
+            operation.assert_not_called()
 
     def test_resume_publication_holds_original_state_without_opening_namespace(self):
         digest = "b" * 64
@@ -187,7 +245,8 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
         resume.assert_not_called()
 
     def test_paused_qualification_uses_original_namespace_and_reserves_no_packet(self):
-        observation, digest = {"version": 2, "enrollment_sha256": "b" * 64}, "a" * 64
+        enrollment = self.select_typed_enrollment()
+        observation, digest = {"version": 2, "enrollment_sha256": enrollment}, "a" * 64
         cancellation = Event()
         with (
             patch.object(cli, "qualify_native_dns_frontend_study_paused", return_value=(observation, digest)) as qualify,
@@ -198,7 +257,7 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
             patch.object(cli, "monotonic", return_value=200.0),
         ):
             code, report = _command(_PAUSED_ACTION, "--lab", str(_LAB), "--operator-authorized",
-                                    "--timeout", "8", "--cleanup-timeout", "12")
+                                    "--timeout", "8", "--cleanup-timeout", "12", "--enrollment-sha256", enrollment)
 
         run_id = qualify.call_args.kwargs["budget"].run_id
         self.assertRegex(run_id, r"\A[0-9a-f]{32}\Z")

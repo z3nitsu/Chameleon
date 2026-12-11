@@ -105,6 +105,8 @@ def main(argv: list[str] | None = None) -> int:
     check_udp_probe.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Readiness deadline in seconds")
     qualify_udp_probe.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
     qualify_udp_probe.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Probe deadline in seconds")
+    enrollment_pin = {"metavar": "SHA256", "help": "Require the enrollment digest reported by readiness"}
+    qualify_udp_probe.add_argument("--enrollment-sha256", **enrollment_pin)
     recover_udp_probe.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
     resume_udp_probe_publication.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
     resume_udp_probe_publication.add_argument("--output", required=True, type=Path, help="Original private evidence root directory")
@@ -121,6 +123,8 @@ def main(argv: list[str] | None = None) -> int:
         operation = network_actions.add_parser(command, help=description)
         operation.add_argument("--lab", required=True, type=Path, help="Private native UDP batch enrollment JSON")
         operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+        if action in ("qualify", "qualify-paused"):
+            operation.add_argument("--enrollment-sha256", **enrollment_pin)
         if action != "recover":
             operation.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Operation deadline in seconds")
         if action != "check":
@@ -168,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
         operation = network_actions.add_parser(command, help=description)
         operation.add_argument("--lab", required=True, type=Path, help="Protected native DNS study enrollment JSON")
         operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+        if action in ("qualify", "qualify-paused"):
+            operation.add_argument("--enrollment-sha256", **enrollment_pin)
         if action != "recover":
             operation.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Operation deadline in seconds")
         if action != "check":
@@ -210,6 +216,8 @@ def main(argv: list[str] | None = None) -> int:
         operation = network_actions.add_parser(command, help=description)
         operation.add_argument("--lab", required=True, type=Path, help="Protected native isolation study enrollment JSON")
         operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+        if action in ("qualify", "qualify-paused"):
+            operation.add_argument("--enrollment-sha256", **enrollment_pin)
         if action != "recover":
             operation.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Operation deadline in seconds")
         if action != "check":
@@ -653,11 +661,13 @@ def main(argv: list[str] | None = None) -> int:
                     code, output = check_dns_frontend_study_command(timeout=args.timeout, **options)
                 elif args.action == "qualify-dns-frontend-study":
                     code, output = qualify_dns_frontend_study_command(
-                        output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                        output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout,
+                        expected_enrollment_sha256=args.enrollment_sha256, **options,
                     )
                 elif args.action == "qualify-dns-frontend-study-paused":
                     code, output = qualify_dns_frontend_study_paused_command(
-                        timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                        timeout=args.timeout, cleanup_timeout=args.cleanup_timeout,
+                        expected_enrollment_sha256=args.enrollment_sha256, **options,
                     )
                 elif args.action == "show-dns-frontend-study-paused":
                     code, output = show_dns_frontend_study_paused_command(run_id=args.run_id, **options)
@@ -710,11 +720,13 @@ def main(argv: list[str] | None = None) -> int:
                 elif args.action == "qualify-isolation-study":
                     code, output = qualify_isolation_study_command(
                         output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout,
-                        measure_workload_cgroup=args.measure_workload_cgroup, **options,
+                        measure_workload_cgroup=args.measure_workload_cgroup,
+                        expected_enrollment_sha256=args.enrollment_sha256, **options,
                     )
                 elif args.action == "qualify-isolation-study-paused":
                     code, output = qualify_isolation_study_paused_command(
-                        timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                        timeout=args.timeout, cleanup_timeout=args.cleanup_timeout,
+                        expected_enrollment_sha256=args.enrollment_sha256, **options,
                     )
                 elif args.action == "show-isolation-study-paused":
                     code, output = show_isolation_study_paused_command(run_id=args.run_id, **options)
@@ -759,7 +771,8 @@ def main(argv: list[str] | None = None) -> int:
                     code, output = check_udp_probe_command(args.config, timeout=args.timeout, **options)
                 elif args.action == "qualify-udp-probe":
                     code, output = qualify_udp_probe_command(
-                        args.config, output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                        args.config, output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout,
+                        expected_enrollment_sha256=args.enrollment_sha256, **options,
                     )
                 elif args.action == "resume-udp-probe-publication":
                     code, output = resume_udp_probe_publication_command(
@@ -786,11 +799,13 @@ def main(argv: list[str] | None = None) -> int:
                 elif args.action == "qualify-udp-probe-batch":
                     code, output = qualify_udp_probe_batch_command(
                         output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout,
-                        measure_workload_cgroup=args.measure_workload_cgroup, **options,
+                        measure_workload_cgroup=args.measure_workload_cgroup,
+                        expected_enrollment_sha256=args.enrollment_sha256, **options,
                     )
                 elif args.action == "qualify-udp-probe-batch-paused":
                     code, output = qualify_udp_probe_batch_paused_command(
-                        timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                        timeout=args.timeout, cleanup_timeout=args.cleanup_timeout,
+                        expected_enrollment_sha256=args.enrollment_sha256, **options,
                     )
                 elif args.action == "show-udp-probe-batch-paused":
                     code, output = show_udp_probe_batch_paused_command(run_id=args.run_id, **options)

@@ -15,8 +15,8 @@ from .dns_frontend_study_packet import (
 )
 from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
-from .native_paused_enrollment import verify_native_paused_enrollment
-from .qemu_dns_frontend_config import load_native_dns_frontend_config
+from .native_paused_enrollment import require_native_enrollment_sha256, verify_native_paused_enrollment
+from .qemu_dns_frontend_config import NativeDnsFrontendConfiguration, load_native_dns_frontend_config
 from .qemu_dns_frontend_study import (
     NativeDnsFrontendActiveRun, NativeDnsFrontendStudyResult, check_native_dns_frontend_study, dns_paused_enrollment_sha256,
     qualify_native_dns_frontend_study_paused, recover_native_dns_frontend_study, run_native_dns_frontend_study,
@@ -42,6 +42,10 @@ def _require_operation(operator_authorized: bool, *durations: int) -> None:
         raise ConfigurationError(f"DNS study timeouts must be between 1 and {MAX_TIMEOUT_SECONDS} seconds")
 
 
+def _enrollment_sha256(config: NativeDnsFrontendConfiguration) -> str:
+    return dns_paused_enrollment_sha256(config.state, config.groups, policy=config.policy, namespace=config.namespace)
+
+
 def check_dns_frontend_study_command(*, lab: Path, operator_authorized: bool, timeout: int) -> tuple[int, dict[str, object]]:
     """Check protected input identity and launch prerequisites without reserving a run."""
     _require_operation(operator_authorized, timeout)
@@ -57,19 +61,23 @@ def check_dns_frontend_study_command(*, lab: Path, operator_authorized: bool, ti
                 config.state, config.groups, policy=config.policy, namespace=namespace,
                 budget=Budget(uuid4().hex, monotonic() + timeout, cancellation), operator_authorized=True,
             )
+        enrollment_sha256 = _enrollment_sha256(config)
     except NativeDnsFrontendActiveRun as exc:
         return 1, {**summary, "ok": False, "run_id": exc.run_id, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
         return 1, {**summary, "ok": False, **_qualification_failure(exc)}
-    return 0, {**summary, "ok": True}
+    return 0, {**summary, "ok": True, "enrollment_sha256": enrollment_sha256}
 
 
 def qualify_dns_frontend_study_command(
     *, lab: Path, output: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
+    expected_enrollment_sha256: str | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Run the enrolled study and commit the original evidence after verified retirement."""
     _require_operation(operator_authorized, timeout, cleanup_timeout)
     config = load_native_dns_frontend_config(lab)
+    if expected_enrollment_sha256 is not None:
+        require_native_enrollment_sha256(expected_enrollment_sha256, _enrollment_sha256(config))
     run_id = uuid4().hex
     try:
         with _cancellation_signals() as cancellation, ExitStack() as evidence:
@@ -140,10 +148,13 @@ def resume_dns_frontend_study_publication_command(
 
 def qualify_dns_frontend_study_paused_command(
     *, lab: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
+    expected_enrollment_sha256: str | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Check and retire the enrolled DNS roster while all guests remain paused."""
     _require_operation(operator_authorized, timeout, cleanup_timeout)
     config = load_native_dns_frontend_config(lab)
+    if expected_enrollment_sha256 is not None:
+        require_native_enrollment_sha256(expected_enrollment_sha256, _enrollment_sha256(config))
     run_id = uuid4().hex
     try:
         with _cancellation_signals() as cancellation, pin_network_namespace(expected=config.namespace) as namespace:
@@ -186,11 +197,7 @@ def show_dns_frontend_study_paused_command(
         } for environment in environments]
         if report["instances"] != expected:
             raise RecoveryRequired("The paused report differs from the enrolled DNS environment plans")
-        expected_sha256 = None
-        if report["version"] != 1:
-            expected_sha256 = dns_paused_enrollment_sha256(
-                config.state, config.groups, policy=config.policy, namespace=config.namespace,
-            )
+        expected_sha256 = None if report["version"] == 1 else _enrollment_sha256(config)
         verification = verify_native_paused_enrollment(report, expected_sha256)
     except _OPERATION_ERRORS as exc:
         return 1, {**summary, "ok": False, "error": str(exc)}

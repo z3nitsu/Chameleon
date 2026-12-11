@@ -2,6 +2,7 @@
 """Exercise the native UDP command, recovery and packet publication boundary."""
 
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from errno import EPERM
 import io
 import json
@@ -14,8 +15,11 @@ from unittest.mock import Mock, patch
 from chameleon.__main__ import main
 from chameleon.controller import Budget, RecoveryRequired, RunCancelled
 from chameleon.evidence_manifest import EvidenceError
+from chameleon.network_environment import validate_network_environment
 from chameleon.qemu_transport_preflight import NativeTransportReadinessError
-from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun
+from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun, udp_probe_publication_enrollment_sha256
+from chameleon.qemu_udp_probe_config import _configuration
+from test_qemu_udp_probe_config import _document
 
 
 _RUN = "4" * 32
@@ -48,7 +52,7 @@ class NativeUdpProbeCliTests(unittest.TestCase):
         self.native = self.enterContext(patch(f"{_MODULE}.run_native_udp_peer_probe", side_effect=self.run_guest_pair))
         self.recover = self.enterContext(patch(f"{_MODULE}.open_native_qemu_ethernet_batch", side_effect=self.native_batch))
         self.enterContext(patch(f"{_MODULE}._cancellation_signals", side_effect=self.cancel_scope))
-        self.enterContext(patch(f"{_MODULE}.uuid4", return_value=SimpleNamespace(hex=_RUN)))
+        self.allocate_run = self.enterContext(patch(f"{_MODULE}.uuid4", return_value=SimpleNamespace(hex=_RUN)))
         self.enterContext(patch(f"{_MODULE}.monotonic", return_value=200.0))
         self.enterContext(patch("chameleon.controller.monotonic", return_value=200.0))
 
@@ -116,19 +120,26 @@ class NativeUdpProbeCliTests(unittest.TestCase):
             self.assertEqual(stderr.getvalue(), "")
         return code, json.loads(stderr.getvalue() if code else stdout.getvalue())
 
-    def qualify(self, *, authorize=True, timeout="70"):
+    def qualify(self, *, authorize=True, timeout="70", enrollment=None):
         args = ["topology.json", "--lab", "private.json", "--output", "private-output",
                 "--timeout", timeout, "--cleanup-timeout", "20"]
         if authorize:
             args.append("--operator-authorized")
+        if enrollment is not None:
+            args.extend(("--enrollment-sha256", enrollment))
         return self.command("qualify-udp-probe", *args)
 
     def test_check_reports_prerequisites_in_intended_namespace_without_running_or_publishing(self):
-        code, report = self.command("check-udp-probe", "topology.json", "--lab", "private.json",
-                                    "--timeout", "70", "--operator-authorized")
+        with patch(f"{_MODULE}.udp_probe_publication_enrollment_sha256", return_value="b" * 64) as digest:
+            code, report = self.command("check-udp-probe", "topology.json", "--lab", "private.json",
+                                        "--timeout", "70", "--operator-authorized")
+        digest.assert_called_once_with(
+            self.config.state, self.config.environment, sender=self.config.sender, receiver=self.config.receiver,
+            policy=self.config.policy, namespace=self.config.namespace,
+        )
         self.assertEqual((code, report), (0, {
             "ok": True, "scope": "managed-udp-peer-probe-readiness", "environment_sha256": _ENVIRONMENT,
-            "live_containment_verified": False,
+            "live_containment_verified": False, "enrollment_sha256": "b" * 64,
         }))
         self.check_pair.assert_called_once_with(
             self.config.state, self.config.environment, sender=self.config.sender, receiver=self.config.receiver,
@@ -144,10 +155,12 @@ class NativeUdpProbeCliTests(unittest.TestCase):
         self.check_pair.side_effect = NativeUdpProbeActiveRun(_OTHER_RUN)
         code, report = self.command("check-udp-probe", *args)
         self.assertEqual((code, report["ok"], report["run_id"]), (1, False, _OTHER_RUN))
+        self.assertNotIn("enrollment_sha256", report)
         self.check_pair.side_effect = RecoveryRequired("prerequisite unavailable")
         code, report = self.command("check-udp-probe", *args)
         self.assertEqual((code, report["ok"], report["error"]), (1, False, "prerequisite unavailable"))
         self.assertNotIn("run_id", report)
+        self.assertNotIn("enrollment_sha256", report)
         self.open_packet.assert_not_called()
 
     def test_check_reports_the_failed_transport_stage_without_a_run_id(self):
@@ -157,6 +170,7 @@ class NativeUdpProbeCliTests(unittest.TestCase):
         code, report = self.command("check-udp-probe", "topology.json", "--lab", "private.json", "--operator-authorized")
         self.assertEqual((code, report["ok"], report["failed_stage"]), (1, False, "pidfd_getfd"))
         self.assertNotIn("run_id", report)
+        self.assertNotIn("enrollment_sha256", report)
         self.assertIn("EPERM", report["error"])
         self.assertNotIn("private kernel error", report["error"])
         self.native.assert_not_called()
@@ -170,6 +184,43 @@ class NativeUdpProbeCliTests(unittest.TestCase):
             "namespace pinned", "output reserved", "guest pair retired", "publication bound", "packet published",
             "namespace checked", "output closed",
         ])
+
+    def test_check_pin_binds_policy_before_qualification_allocates_any_resources(self):
+        topology, document = _document()
+        config = _configuration(document, validate_network_environment(topology))
+        self.config = self.load.return_value = config
+        code, report = self.command("check-udp-probe", "topology.json", "--lab", "private.json", "--operator-authorized")
+        self.assertEqual(code, 0)
+        pin = udp_probe_publication_enrollment_sha256(
+            config.state, config.environment, sender=config.sender, receiver=config.receiver,
+            policy=config.policy, namespace=config.namespace,
+        )
+        self.assertEqual(report["enrollment_sha256"], pin)
+        self.pin.reset_mock()
+        self.allocate_run.reset_mock()
+        self.events.clear()
+
+        changed = replace(config, policy=replace(config.policy, apparmor_profile="chameleon-different-reviewed-profile"))
+        self.assertIs(changed.environment, config.environment)
+        for selected, expected, reason in (
+            (config, "A" * 64, "lowercase SHA-256"), (changed, pin, "differs from the supplied SHA-256 pin"),
+        ):
+            self.load.return_value = selected
+            code, refusal = self.qualify(enrollment=expected)
+            self.assertEqual((code, refusal["ok"]), (1, False))
+            self.assertIn(reason, refusal["error"])
+            self.assertNotIn("run_id", refusal)
+            self.assertNotIn("enrollment_sha256", refusal)
+        for operation in (self.allocate_run, self.pin, self.open_packet, self.native, self.recover):
+            operation.assert_not_called()
+
+        self.load.return_value = config
+        with patch(f"{_MODULE}.udp_probe_publication_enrollment_sha256", wraps=udp_probe_publication_enrollment_sha256) as digest:
+            code, result = self.qualify(enrollment=pin)
+        self.assertEqual((code, result["ok"], result["run_id"]), (0, True, _RUN))
+        digest.assert_called_once()
+        self.open_packet.assert_called_once()
+        self.native.assert_called_once()
 
     def test_invalid_authority_timeout_and_output_never_reach_guest_start(self):
         for changes in ({"authorize": False}, {"timeout": "301"}, {"timeout": "0"}):
