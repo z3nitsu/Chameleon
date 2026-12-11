@@ -115,6 +115,22 @@ Use a private state directory dedicated to this provider and fixture. Recovery t
 
 ### Paired connected worlds
 
+#### Stage the runtime packages
+
+Prepare a reviewed amd64 Linux package filesystem with matching Python 3.14 interpreter and standard-library packages, iproute2, strace, glibc, and their shared libraries. Ubuntu's package layout uses `usr/lib/python3.14` and `usr/lib/x86_64-linux-gnu`. Use a pinned package snapshot or a reviewed installation, and keep the recorded package versions and checksums for reproduction. [Ubuntu snapshots](https://snapshot.ubuntu.com/) · [Python interpreter](https://packages.ubuntu.com/resolute-updates/amd64/python3.14-minimal/filelist) · [Python standard library](https://packages.ubuntu.com/ca/resolute-updates/amd64/libpython3.14-stdlib/filelist)
+
+Run the stager on Linux. Set `SOURCE_ROOT` to the package filesystem root, or `/` for a reviewed installation. Supply the canonical simulator boot record and the exact binary for each enabled provider. This Ghost Internet example uses both providers. Omit the corresponding option for a disabled service.
+
+```sh
+python -m tools.stage_paired_runtimes --source-root "$SOURCE_ROOT" \
+  --boot-enrollment "$SIMULATOR_BOOT" --coredns "$COREDNS" --nginx "$NGINX" \
+  --output "$STAGES"
+```
+
+Choose an unused output directory under a protected parent outside the source package directories. Keep the source stable during staging. The stager copies selected Python source and native extension files, inspects the ELF dependency records without executing those files, and resolves libraries within the reviewed multiarch directory. Its explicit paths exclude host service configuration and third-party Python packages. Provider binaries must match the digests in the boot record. [Simulator boot enrollment](WORLDS.md#simulator-boot-enrollment) · [Runtime stager](../tools/stage_paired_runtimes.py)
+
+Set `ANALYSIS_RUNTIME` and `SIMULATOR_RUNTIME` to `analysis-runtime` and `simulator-runtime` under `STAGES`. The matching manifests are `analysis-manifest.json` and `simulator-manifest.json`. Retain their SHA-256 values from the corresponding `roles` entries in `complete.json` independently before building or transferring the images. The staging record covers the copied files and declared ELF libraries. Runtime-loaded dependencies, effective provider behavior, and network isolation require their own qualification.
+
 #### Build and verify the paired images
 
 Use the `link` object from the reviewed paired topology as `LINK.json`. Use the canonical simulator boot record for the selected world and exact enabled provider binaries. Stage separate analysis and simulator runtime manifests. The analysis includes the reviewed tracer. The simulator includes its enabled providers and the reviewed `ip` and `tc` binaries. [Simulator boot inputs](WORLDS.md#simulator-boot-enrollment) · [Analysis image builder](../tools/build_network_smoke.py)
