@@ -324,9 +324,11 @@ def run_native_dns_frontend_study(
                 batch.stop(budget=Budget(budget.run_id, monotonic() + cleanup_seconds))
 
         if publish_retired is not None:
+            enrollment_sha256 = dns_paused_enrollment_sha256(state, groups, policy=policy, namespace=namespace.identity)
+
             def bind_publication(manifest_sha256: str, directory_device: int, directory_inode: int) -> None:
                 batch.record_dns_packet_publication(
-                    result.run_id, result.exits, manifest_sha256=manifest_sha256,
+                    result.run_id, result.exits, enrollment_sha256=enrollment_sha256, manifest_sha256=manifest_sha256,
                     directory_device=directory_device, directory_inode=directory_inode,
                 )
 

@@ -114,20 +114,31 @@ _PAUSED_ENROLLMENT_SQL = f"""CREATE TABLE {_PAUSED_ENROLLMENTS} (
     enrollment_sha256 TEXT NOT NULL
 )"""
 _PacketKind = Literal["DNS", "isolation", "UDP batch", "UDP probe"]
+_LEGACY_DNS_PACKET_PUBLICATIONS = "batch_dns_packet_publications"
 _PACKET_PUBLICATION_TABLES = {
-    "DNS": "batch_dns_packet_publications",
+    "DNS": "batch_dns_packet_publications_v2",
     "isolation": "batch_isolation_packet_publications",
     "UDP batch": "batch_udp_batch_packet_publications",
     "UDP probe": "batch_udp_probe_packet_publications",
 }
 _PACKET_PUBLICATION_SQL = """CREATE TABLE {table} (
     run_id TEXT PRIMARY KEY NOT NULL REFERENCES batch_runs(run_id),
-    protocol INTEGER NOT NULL CHECK (protocol = 1),
+    protocol INTEGER NOT NULL CHECK (protocol = {protocol}),
     manifest_sha256 TEXT NOT NULL,
     directory_device TEXT NOT NULL,
     directory_inode TEXT NOT NULL,
     generations_sha256 TEXT NOT NULL
 )"""
+
+
+@dataclass(frozen=True, slots=True)
+class DnsPacketPublicationReceipt:
+    """Retained DNS packet binding and the enrollment scope it establishes."""
+
+    manifest_sha256: str
+    directory_device: int
+    directory_inode: int
+    enrollment_verification: Literal["exact-enrollment", "legacy-generations-only"]
 
 
 def _require_format(value: str, pattern: re.Pattern[str], label: str) -> None:
@@ -990,7 +1001,7 @@ class QemuBatchJournal:
             return report, digest
 
     @staticmethod
-    def _packet_publication_schema(db: sqlite3.Connection, table: str, kind: _PacketKind) -> bool:
+    def _packet_publication_schema(db: sqlite3.Connection, table: str, kind: _PacketKind, *, protocol: int = 1) -> bool:
         entries = db.execute(
             "SELECT type, name, sql FROM sqlite_schema WHERE name = ? COLLATE NOCASE OR tbl_name = ? COLLATE NOCASE LIMIT 3",
             (table, table),
@@ -998,7 +1009,8 @@ class QemuBatchJournal:
         if not entries:
             return False
         if {tuple(entry) for entry in entries} != {
-            ("table", table, _PACKET_PUBLICATION_SQL.format(table=table)), ("index", f"sqlite_autoindex_{table}_1", None),
+            ("table", table, _PACKET_PUBLICATION_SQL.format(table=table, protocol=protocol)),
+            ("index", f"sqlite_autoindex_{table}_1", None),
         }:
             raise RecoveryRequired(f"The {kind} packet publication journal schema differs from enrollment")
         return True
@@ -1038,7 +1050,9 @@ class QemuBatchJournal:
         roster = [(asdict(owner), asdict(generation)) for owner, generation in generations]
         value = roster if enrollment_sha256 is None else {"enrollment_sha256": enrollment_sha256, "generations": roster}
         digest = sha256()
-        if kind == "UDP batch":
+        if kind == "DNS" and enrollment_sha256 is not None:
+            digest.update(b"dns-packet-publication-v2\x00")
+        elif kind == "UDP batch":
             digest.update(b"udp-batch-packet-publication-v1\x00")
         elif kind == "UDP probe":
             digest.update(b"udp-probe-packet-publication-v1\x00")
@@ -1047,7 +1061,7 @@ class QemuBatchJournal:
 
     @staticmethod
     def _stored_packet_publication(
-        db: sqlite3.Connection, run_id: str, table: str, kind: _PacketKind,
+        db: sqlite3.Connection, run_id: str, table: str, kind: _PacketKind, *, protocol: int = 1,
     ) -> tuple[str, int, int, str] | None:
         row = db.execute(
             "SELECT protocol, "
@@ -1059,9 +1073,9 @@ class QemuBatchJournal:
         ).fetchone()
         if row is None:
             return None
-        protocol, manifest, device, inode, generations = row
+        stored_protocol, manifest, device, inode, generations = row
         if (
-            type(protocol) is not int or protocol != 1
+            type(stored_protocol) is not int or stored_protocol != protocol
             or any(type(digest) is not str or _SHA256.fullmatch(digest) is None for digest in (manifest, generations))
             or any(type(value) is not str or _DECIMAL_U64.fullmatch(value) is None for value in (device, inode))
         ):
@@ -1071,14 +1085,21 @@ class QemuBatchJournal:
             raise RecoveryRequired(f"The stored {kind} packet publication directory identity is invalid")
         return manifest, device, inode, generations
 
+    @classmethod
+    def _has_dns_packet_publication(cls, db: sqlite3.Connection, run_id: str, table: str, *, protocol: int) -> bool:
+        return cls._packet_publication_schema(db, table, "DNS", protocol=protocol) and db.execute(
+            f"SELECT 1 FROM {table} WHERE run_id = ? LIMIT 1", (run_id,),
+        ).fetchone() is not None
+
     def record_dns_packet_publication(
         self, run_id: str, *, manifest_sha256: str, directory_device: int, directory_inode: int,
-        generations: tuple[tuple[BatchOwner, BatchGeneration], ...],
+        generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str,
     ) -> None:
-        """Bind one exact DNS packet to its finished run under the original deployment lease."""
+        """Bind one exact DNS packet to the retired guests and reviewed enrollment under the held lease."""
+        _require_format(enrollment_sha256, _SHA256, "DNS enrollment digest")
         self._record_packet_publication(
             run_id, kind="DNS", manifest_sha256=manifest_sha256, directory_device=directory_device,
-            directory_inode=directory_inode, generations=generations, enrollment_sha256=None,
+            directory_inode=directory_inode, generations=generations, enrollment_sha256=enrollment_sha256,
         )
 
     def record_isolation_packet_publication(
@@ -1116,7 +1137,7 @@ class QemuBatchJournal:
 
     def _record_packet_publication(
         self, run_id: str, *, kind: _PacketKind, manifest_sha256: str, directory_device: int, directory_inode: int,
-        generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str | None,
+        generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str,
     ) -> None:
         _require_format(run_id, _HEX_ID, "run ID")
         _require_format(manifest_sha256, _SHA256, f"{kind} packet manifest SHA-256")
@@ -1132,28 +1153,67 @@ class QemuBatchJournal:
         ):
             raise ValueError(f"{kind} packet publication requires the exact typed guest generation roster")
         table = _PACKET_PUBLICATION_TABLES[kind]
+        protocol = 2 if kind == "DNS" else 1
         with self._database(write=True) as db:
             states = self._require_packet_publication_run(db, run_id, kind)
             expected = self._packet_publication_generations(states, kind)
             if set(generations) != set(expected):
                 raise RecoveryRequired(f"The {kind} packet guest generations differ from the original finished run")
+            if kind == "DNS" and self._has_dns_packet_publication(db, run_id, _LEGACY_DNS_PACKET_PUBLICATIONS, protocol=1):
+                raise RecoveryRequired("A legacy DNS packet publication is already bound to this run")
             roster_digest = self._packet_publication_generation_digest(expected, enrollment_sha256, kind=kind)
-            if not self._packet_publication_schema(db, table, kind):
-                db.execute(_PACKET_PUBLICATION_SQL.format(table=table))
-            stored = self._stored_packet_publication(db, run_id, table, kind)
+            if not self._packet_publication_schema(db, table, kind, protocol=protocol):
+                db.execute(_PACKET_PUBLICATION_SQL.format(table=table, protocol=protocol))
+            stored = self._stored_packet_publication(db, run_id, table, kind, protocol=protocol)
             if stored is not None:
                 if stored != (manifest_sha256, directory_device, directory_inode, roster_digest):
                     raise RecoveryRequired(f"A different {kind} packet publication is already bound to this run")
                 return
             db.execute(
                 f"INSERT INTO {table} (run_id, protocol, manifest_sha256, directory_device, directory_inode, "
-                "generations_sha256) VALUES (?, 1, ?, ?, ?, ?)",
-                (run_id, manifest_sha256, str(directory_device), str(directory_inode), roster_digest),
+                "generations_sha256) VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, protocol, manifest_sha256, str(directory_device), str(directory_inode), roster_digest),
             )
 
-    def dns_packet_publication(self, run_id: str) -> tuple[str, int, int] | None:
-        """Read one retained DNS packet binding without migrating legacy state."""
-        return self._packet_publication(run_id, kind="DNS", enrollment_sha256=None)
+    def dns_packet_publication(
+        self, run_id: str, *, enrollment_sha256: str, legacy_manifest_sha256: str | None = None,
+    ) -> DnsPacketPublicationReceipt | None:
+        """Verify the exact enrollment, or a legacy receipt using its explicit manifest pin."""
+        _require_format(run_id, _HEX_ID, "run ID")
+        _require_format(enrollment_sha256, _SHA256, "DNS enrollment digest")
+        if legacy_manifest_sha256 is not None:
+            _require_format(legacy_manifest_sha256, _SHA256, "legacy DNS packet manifest SHA-256")
+        bound_table, legacy_table = _PACKET_PUBLICATION_TABLES["DNS"], _LEGACY_DNS_PACKET_PUBLICATIONS
+        with self._database() as db:
+            states = self._require_packet_publication_run(db, run_id, "DNS")
+            bound = self._has_dns_packet_publication(db, run_id, bound_table, protocol=2)
+            legacy = self._has_dns_packet_publication(db, run_id, legacy_table, protocol=1)
+            if bound and legacy:
+                raise RecoveryRequired("The run has conflicting DNS packet publication receipts")
+            if not bound and not legacy:
+                return None
+            if legacy:
+                if legacy_manifest_sha256 is None:
+                    raise RecoveryRequired("The legacy DNS packet publication requires its explicit original manifest SHA-256 pin")
+                stored = self._stored_packet_publication(db, run_id, legacy_table, "DNS", protocol=1)
+                verification: Literal["exact-enrollment", "legacy-generations-only"] = "legacy-generations-only"
+                digest_enrollment = None
+            else:
+                if legacy_manifest_sha256 is not None:
+                    raise RecoveryRequired("A legacy manifest pin cannot select an enrollment-bound DNS packet publication")
+                stored = self._stored_packet_publication(db, run_id, bound_table, "DNS", protocol=2)
+                verification = "exact-enrollment"
+                digest_enrollment = enrollment_sha256
+            if stored is None:
+                raise RecoveryRequired("The DNS packet publication receipt disappeared during readback")
+            manifest, device, inode, roster_digest = stored
+            expected = self._packet_publication_generations(states, "DNS")
+            if roster_digest != self._packet_publication_generation_digest(expected, digest_enrollment, kind="DNS"):
+                identity = "original guest generations" if legacy else "original guest generations or enrollment"
+                raise RecoveryRequired(f"The stored DNS packet publication differs from its {identity}")
+            if legacy and manifest != legacy_manifest_sha256:
+                raise RecoveryRequired("The legacy DNS packet manifest differs from its explicit SHA-256 pin")
+            return DnsPacketPublicationReceipt(manifest, device, inode, verification)
 
     def isolation_packet_publication(self, run_id: str, *, enrollment_sha256: str) -> tuple[str, int, int] | None:
         """Read a retained isolation binding for the exact reviewed enrollment without changing state."""
@@ -1171,7 +1231,7 @@ class QemuBatchJournal:
         return self._packet_publication(run_id, kind="UDP probe", enrollment_sha256=enrollment_sha256)
 
     def _packet_publication(
-        self, run_id: str, *, kind: _PacketKind, enrollment_sha256: str | None,
+        self, run_id: str, *, kind: _PacketKind, enrollment_sha256: str,
     ) -> tuple[str, int, int] | None:
         _require_format(run_id, _HEX_ID, "run ID")
         table = _PACKET_PUBLICATION_TABLES[kind]
@@ -1185,8 +1245,7 @@ class QemuBatchJournal:
             manifest, device, inode, roster_digest = stored
             expected = self._packet_publication_generations(states, kind)
             if roster_digest != self._packet_publication_generation_digest(expected, enrollment_sha256, kind=kind):
-                identity = "original guest generations" if enrollment_sha256 is None else "original guest generations or enrollment"
-                raise RecoveryRequired(f"The stored {kind} packet publication differs from its {identity}")
+                raise RecoveryRequired(f"The stored {kind} packet publication differs from its original guest generations or enrollment")
             return manifest, device, inode
 
     def finish(

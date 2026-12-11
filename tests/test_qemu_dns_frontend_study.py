@@ -41,7 +41,7 @@ from chameleon.network_ethernet import EthernetPort
 from chameleon.network_frames import UdpFrame, _encode_udp_frame, decode_network_frame, encode_arp_reply
 from chameleon.network_policy import NetworkPolicy
 from chameleon.probe_profile import SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE
-from chameleon.qemu_batch_journal import BatchGeneration, BatchOperation, BatchPhase
+from chameleon.qemu_batch_journal import BatchGeneration, BatchOperation, BatchPhase, DnsPacketPublicationReceipt
 from chameleon.qemu_dns_frontend_config import NativeDnsFrontendConfiguration
 from chameleon.qemu_dns_session import QemuDnsPortEnrollment
 from chameleon.qemu_ethernet_environment import _QemuEthernetEnvironment
@@ -274,11 +274,10 @@ class _DnsFrontendFixture:
             budget=Budget(RUN, monotonic() + 5), operator_authorized=True, cleanup_seconds=5,
         )
 
+    def _enrollment_sha256(self):
+        return study.dns_paused_enrollment_sha256(self.state, self.groups, policy=self.policy, namespace=self.namespace.identity)
 
-@unittest.skipUnless(sys.platform == "linux", "Requires Linux native state and anonymous Unix socketpairs")
-class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
-
-    def _read_paused(self, config=None):
+    def _retained_cli(self, action, *options, config=None):
         state = Path(self.state.root)
         journal = state / "batch.sqlite3"
         original_journal = journal.read_bytes()
@@ -290,17 +289,29 @@ class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
         stdout, stderr = StringIO(), StringIO()
         with (
             patch("chameleon.qemu_dns_frontend_cli.load_native_dns_frontend_config", return_value=config) as load,
+            patch("chameleon.qemu_dns_frontend_cli.pin_network_namespace") as pin,
             redirect_stdout(stdout),
             redirect_stderr(stderr),
         ):
-            actual = main(["network", "show-dns-frontend-study-paused", RUN, "--lab", str(lab), "--operator-authorized"])
+            actual = main(["network", action, RUN, "--lab", str(lab), "--operator-authorized", *options])
         load.assert_called_once_with(lab)
+        pin.assert_not_called()
         self.assertEqual(self.provider.mock_calls, provider_calls)
         self.assertEqual(journal.read_bytes(), original_journal)
         self.assertEqual(set(state.iterdir()), original_entries)
         output, silent = (stderr, stdout) if actual else (stdout, stderr)
         self.assertEqual(silent.getvalue(), "")
         return actual, json.loads(output.getvalue())
+
+    def _resume_publication(self, packet_root, *, config=None):
+        return self._retained_cli("resume-dns-frontend-study-publication", "--output", str(packet_root), config=config)
+
+
+@unittest.skipUnless(sys.platform == "linux", "Requires Linux native state and anonymous Unix socketpairs")
+class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
+
+    def _read_paused(self, config=None):
+        return self._retained_cli("show-dns-frontend-study-paused", config=config)
 
     def assert_paused_readback(self, *, code, expected):
         self.assertEqual(self._read_paused(), (code, {
@@ -547,7 +558,7 @@ class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
         self.provider.prove_retired.assert_not_called()
         with open_native_qemu_state(self.state, operator_authorized=True, recover=True) as lease:
             self.assertIsNone(lease.journal.active_run_id())
-            self.assertIsNone(lease.journal.dns_packet_publication(RUN))
+            self.assertIsNone(lease.journal.dns_packet_publication(RUN, enrollment_sha256=self._enrollment_sha256()))
 
     def test_console_alias_blocks_provider_entry(self):
         left, right = self.groups
@@ -722,22 +733,42 @@ class NativeDnsFrontendSegmentIntegrationTests(_DnsFrontendFixture, unittest.Tes
             verify_dns_frontend_study_packet(directory)
         original_marker = pending.read_bytes()
         digest, device, inode = bindings[0]
+        enrollment = self._enrollment_sha256()
+        expected_binding = DnsPacketPublicationReceipt(
+            manifest_sha256=digest, directory_device=device, directory_inode=inode, enrollment_verification="exact-enrollment",
+        )
         self.assertEqual(sha256(original_marker).hexdigest(), digest)
         with open_native_qemu_state(self.state, operator_authorized=True) as lease:
             self.assertIsNone(lease.journal.active_run_id())
             self.assertTrue(all(entry.phase is BatchPhase.RETIRED for entry in lease.journal.states(RUN)))
-            self.assertEqual(lease.journal.dns_packet_publication(RUN), (digest, device, inode))
+            self.assertEqual(lease.journal.dns_packet_publication(RUN, enrollment_sha256=enrollment), expected_binding)
         retained = {path.name: path.read_bytes() for path in directory.iterdir()}
         self.assertEqual({name: retained[name] for name in original_traces}, original_traces)
         self.assertEqual(set(original_traces), {"alpha.broker.bin", "beta.broker.bin"})
         marker_stat = pending.stat()
 
+        config = NativeDnsFrontendConfiguration(self.state, self.policy, self.namespace.identity, self.groups)
+        wrong_inode = 2 if config.namespace.inode == 1 else 1
+        for label, changed in (
+            ("policy", replace(config, policy=replace(config.policy, executable_sha256="1" * 64))),
+            ("namespace", replace(config, namespace=replace(config.namespace, inode=wrong_inode))),
+        ):
+            with self.subTest(replaced=label), patch("chameleon.qemu_dns_frontend_cli.resume_dns_frontend_study_packet") as resume:
+                code, refused = self._resume_publication(packet_root, config=changed)
+                resume.assert_not_called()
+                self.assertEqual((code, refused["ok"], refused["run_id"]), (1, False, RUN))
+                self.assertIn("original guest generations or enrollment", refused["error"])
+                self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, retained)
+                self.assertEqual(pending.stat().st_ino, marker_stat.st_ino)
+
         def retry(root=packet_root):
             with open_native_qemu_state(self.state, operator_authorized=True) as lease:
-                self.assertEqual(lease.journal.dns_packet_publication(RUN), (digest, device, inode))
+                binding = lease.journal.dns_packet_publication(RUN, enrollment_sha256=enrollment)
+                self.assertEqual(binding, expected_binding)
                 return resume_dns_frontend_study_packet(
-                    root, owner_uid=self.policy.uid, run_id=RUN, manifest_sha256=digest,
-                    directory_device=device, directory_inode=inode, budget=Budget(RUN, monotonic() + 5),
+                    root, owner_uid=self.policy.uid, run_id=RUN, manifest_sha256=binding.manifest_sha256,
+                    directory_device=binding.directory_device, directory_inode=binding.directory_inode,
+                    budget=Budget(RUN, monotonic() + 5),
                 )
 
         foreign_root = self.root / "foreign-packets"
@@ -811,7 +842,7 @@ class NativeDnsFrontendSegmentIntegrationTests(_DnsFrontendFixture, unittest.Tes
         expected = {name: raw for name, raw in retained.items() if name != pending.name} | {complete.name: original_marker}
         self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, expected)
         finished = complete.stat()
-        self.assertEqual(retry(), report)
+        self.assertEqual(self._resume_publication(packet_root), (0, {"ok": True, "enrollment_verification": "exact-enrollment", **report}))
         self.assertEqual((complete.stat().st_ino, complete.stat().st_mtime_ns), (finished.st_ino, finished.st_mtime_ns))
         self.assertEqual((self.provider.start_paused.call_count, self.provider.resume.call_count,
                           self.provider.stop_verified.call_count), (4, 4, 4))
@@ -849,9 +880,11 @@ class NativeDnsFrontendSegmentIntegrationTests(_DnsFrontendFixture, unittest.Tes
         self.assertFalse((directory / "complete.json").exists())
         with open_native_qemu_state(self.state, operator_authorized=True) as lease:
             self.assertIsNone(lease.journal.active_run_id())
-            digest, device, inode = lease.journal.dns_packet_publication(RUN)
-            report = resume_dns_frontend_study_packet(
-                packet_root, owner_uid=self.policy.uid, run_id=RUN, manifest_sha256=digest,
-                directory_device=device, directory_inode=inode, budget=Budget(RUN, monotonic() + 5),
-            )
-        self.assertEqual(report, verify_dns_frontend_study_packet(directory))
+            binding = lease.journal.dns_packet_publication(RUN, enrollment_sha256=self._enrollment_sha256())
+            self.assertIsNotNone(binding)
+            self.assertEqual(binding.enrollment_verification, "exact-enrollment")
+        code, report = self._resume_publication(packet_root)
+        verified = verify_dns_frontend_study_packet(directory)
+        self.assertEqual(verified["manifest_sha256"], binding.manifest_sha256)
+        self.assertEqual((code, report), (0, {"ok": True, "enrollment_verification": "exact-enrollment", **verified}))
+        self.assertFalse((directory / "complete.pending").exists())

@@ -260,15 +260,16 @@ class NativeQemuEthernetBatch(ManagedQemuEthernetBatch):
         return tuple(receipts)
 
     def record_dns_packet_publication(
-        self, run_id: str, exits: tuple[NativeQemuExit, ...], *,
+        self, run_id: str, exits: tuple[NativeQemuExit, ...], *, enrollment_sha256: str,
         manifest_sha256: str, directory_device: int, directory_inode: int,
     ) -> None:
-        """Bind the staged packet to the exact clean exits while the original lease is held."""
+        """Bind the staged DNS packet to its reviewed enrollment and clean exits."""
         if not self._active or self._recovery_only or not exits or set(exits) != self._clean_exits:
             raise RecoveryRequired("DNS packet publication requires the original native clean exit observations")
+        self._namespace.recheck()
         self._lease.journal.record_dns_packet_publication(
             run_id, manifest_sha256=manifest_sha256, directory_device=directory_device, directory_inode=directory_inode,
-            generations=tuple((entry.owner, entry.generation) for entry in exits),
+            generations=tuple((entry.owner, entry.generation) for entry in exits), enrollment_sha256=enrollment_sha256,
         )
 
     def record_isolation_packet_publication(

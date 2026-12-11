@@ -20,10 +20,10 @@ from unittest.mock import ANY, MagicMock, Mock, call, patch
 from chameleon.boot_artifacts import BootArtifactError, _PinnedBootArtifacts
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
-from chameleon.host_link_identity import PinnedNetworkNamespace
+from chameleon.host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace
 from chameleon.network_environment import validate_network_environment
 from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE
-from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
+from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchPhase, DnsPacketPublicationReceipt, QemuBatchJournal
 from chameleon.qemu_descriptor_capacity import QemuDescriptorCapacityError
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.qemu_exec_guard import QemuExecGuardError
@@ -937,6 +937,26 @@ class NativeQemuLauncherTests(unittest.TestCase):
                 child.child.wait.assert_called_once()
             self.exit_signal.assert_not_called()
             self.assertTrue(all(state.phase is BatchPhase.RUNNING for state in self.journal.states(RUN)))
+
+    def test_dns_publication_records_enrollment_only_after_rechecking_the_original_scope(self):
+        enrollment = "c" * 64
+        binding = {"manifest_sha256": "d" * 64, "directory_device": 7, "directory_inode": 11}
+        with self.running_children() as (managed, _, _, _):
+            exits = managed.require_clean_exits(budget=self.budget)
+            for entry in exits:
+                self.journal.acknowledge(self.journal.begin(entry.owner, BatchOperation.STOP))
+            self.journal.finish(RUN)
+            self.namespace.recheck.side_effect = HostLinkIdentityError("The namespace changed before publication")
+            with self.assertRaisesRegex(HostLinkIdentityError, "namespace changed before publication"):
+                managed.record_dns_packet_publication(RUN, exits, enrollment_sha256=enrollment, **binding)
+            self.assertIsNone(self.journal.dns_packet_publication(RUN, enrollment_sha256=enrollment))
+
+            self.namespace.recheck.side_effect = None
+            managed.record_dns_packet_publication(RUN, exits, enrollment_sha256=enrollment, **binding)
+            self.assertEqual(self.journal.dns_packet_publication(RUN, enrollment_sha256=enrollment),
+                             DnsPacketPublicationReceipt(**binding, enrollment_verification="exact-enrollment"))
+            with self.assertRaisesRegex(RecoveryRequired, "original guest generations or enrollment"):
+                self.journal.dns_packet_publication(RUN, enrollment_sha256="e" * 64)
 
     def test_pending_stop_refuses_before_polling_any_pidfd(self):
         with self.running_children() as (managed, children, _, _):

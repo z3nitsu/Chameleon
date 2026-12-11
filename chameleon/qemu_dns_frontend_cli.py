@@ -13,7 +13,7 @@ from .controller import Budget, ContainmentRejected, RecoveryRequired, RunCancel
 from .dns_frontend_study_packet import (
     open_dns_frontend_study_output, publish_dns_frontend_study_packet, resume_dns_frontend_study_packet,
 )
-from .evidence_manifest import experiment_id
+from .evidence_manifest import _SHA256, experiment_id
 from .host_link_identity import pin_network_namespace
 from .native_paused_enrollment import require_native_enrollment_sha256, verify_native_paused_enrollment
 from .qemu_dns_frontend_config import NativeDnsFrontendConfiguration, load_native_dns_frontend_config
@@ -119,6 +119,7 @@ def qualify_dns_frontend_study_command(
 
 def resume_dns_frontend_study_publication_command(
     *, lab: Path, output: Path, run_id: str, operator_authorized: bool, timeout: int,
+    legacy_manifest_sha256: str | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Complete an interrupted evidence publication using its durable original pin."""
     _require_operation(operator_authorized, timeout)
@@ -126,24 +127,30 @@ def resume_dns_frontend_study_publication_command(
         run_id = experiment_id(run_id)
     except ValueError as exc:
         raise ConfigurationError(str(exc)) from exc
+    if legacy_manifest_sha256 is not None and (
+        type(legacy_manifest_sha256) is not str or _SHA256.fullmatch(legacy_manifest_sha256) is None
+    ):
+        raise ConfigurationError("The legacy DNS publication pin must be a lowercase manifest SHA-256 digest")
     config = load_native_dns_frontend_config(lab)
     try:
         with _cancellation_signals() as cancellation:
             budget = Budget(run_id, monotonic() + timeout, cancellation)
             budget.check()
+            enrollment_sha256 = _enrollment_sha256(config)
             with open_native_qemu_state(config.state, operator_authorized=True) as lease:
-                receipt = lease.journal.dns_packet_publication(run_id)
+                receipt = lease.journal.dns_packet_publication(
+                    run_id, enrollment_sha256=enrollment_sha256, legacy_manifest_sha256=legacy_manifest_sha256,
+                )
                 if receipt is None:
                     raise RecoveryRequired("The original DNS study has no durable publication receipt")
-                manifest_sha256, device, inode = receipt
                 lease.recheck()
                 report = resume_dns_frontend_study_packet(
-                    output.absolute(), owner_uid=config.policy.uid, run_id=run_id, manifest_sha256=manifest_sha256,
-                    directory_device=device, directory_inode=inode, budget=budget,
+                    output.absolute(), owner_uid=config.policy.uid, run_id=run_id, manifest_sha256=receipt.manifest_sha256,
+                    directory_device=receipt.directory_device, directory_inode=receipt.directory_inode, budget=budget,
                 )
     except _OPERATION_ERRORS as exc:
         return 1, {"scope": _PUBLICATION_SCOPE, "ok": False, "run_id": run_id, "error": str(exc)}
-    return 0, {"ok": True, **report}
+    return 0, {"ok": True, **report, "enrollment_verification": receipt.enrollment_verification}
 
 
 def qualify_dns_frontend_study_paused_command(

@@ -194,6 +194,8 @@ def main(argv: list[str] | None = None) -> int:
     resume_dns_publication.add_argument("--output", required=True, type=Path, help="Original private evidence root directory")
     resume_dns_publication.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
     resume_dns_publication.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Publication deadline in seconds")
+    resume_dns_publication.add_argument("--legacy-manifest-sha256", metavar="SHA256",
+                                        help="Original manifest digest for a legacy DNS publication receipt")
     verify_dns_study = network_actions.add_parser("verify-dns-frontend-study", help="Verify a completed native DNS study packet")
     verify_dns_study.add_argument("packet", type=Path, help="Completed DNS study packet directory")
     inspect_dns_study = network_actions.add_parser("inspect-dns-frontend-study", help="Read original verified DNS study bytes")
@@ -673,7 +675,8 @@ def main(argv: list[str] | None = None) -> int:
                     code, output = show_dns_frontend_study_paused_command(run_id=args.run_id, **options)
                 elif args.action == "resume-dns-frontend-study-publication":
                     code, output = resume_dns_frontend_study_publication_command(
-                        output=args.output, run_id=args.run_id, timeout=args.timeout, **options,
+                        output=args.output, run_id=args.run_id, timeout=args.timeout,
+                        legacy_manifest_sha256=args.legacy_manifest_sha256, **options,
                     )
                 else:
                     code, output = recover_dns_frontend_study_command(run_id=args.run_id, cleanup_timeout=args.cleanup_timeout, **options)

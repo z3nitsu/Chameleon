@@ -246,14 +246,16 @@ Inspection returns the exact original broker row or console receipt in base64, a
 
 ### Resume DNS study evidence publication
 
-After verified retirement, the controller records the manifest digest and reserved directory identity in the original journal. Publication has a fresh deadline of `--timeout` seconds. If publication stops after all artifacts and `complete.pending` reach disk, use the reported `attempt_id` as `RUN_ID` with the original enrollment and output root. Run this while the enrolled deployment is idle.
+After verified retirement, the controller records the exact enrollment, guest generations, manifest digest, and reserved directory identity in the original journal. Publication has a fresh deadline of `--timeout` seconds. If publication stops after all artifacts and `complete.pending` reach disk, use the reported `attempt_id` as `RUN_ID` with the original enrollment and output root. Run this while the enrolled deployment is idle.
 
 ```sh
 chameleon network resume-dns-frontend-study-publication "$RUN_ID" \
   --lab "$DNS_LAB" --output "$DNS_EVIDENCE_ROOT" --operator-authorized
 ```
 
-The command verifies the original retired generations, private directory, manifest, and complete evidence replay before atomically installing `complete.json`. It can also verify an already published packet if the prior command lost its acknowledgment. It opens only the original state and evidence files. Preserve incomplete evidence for diagnosis if the staging marker is missing, any required file is partial, or the journal has no original publication receipt. [Publication verifier](../chameleon/dns_frontend_study_packet.py)
+The command verifies the enrollment and retired generations before opening the output packet. It checks the private directory, manifest, and complete evidence replay before atomically installing `complete.json`. If a previous command lost its acknowledgment, the same checks verify the already published packet. Success returns `enrollment_verification: "exact-enrollment"`. Preserve incomplete evidence for diagnosis if the staging marker is missing, any required file is partial, or the journal has no original publication receipt. [Publication verifier](../chameleon/dns_frontend_study_packet.py)
+
+For a legacy receipt, pass `--legacy-manifest-sha256` with the original manifest digest from trusted custody. Recovery still verifies the retired generations, directory identity, and all retained bytes, and reports `enrollment_verification: "legacy-generations-only"`. Published packets remain available through `verify-dns-frontend-study`.
 
 ### UDP peer qualification fixture
 

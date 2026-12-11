@@ -19,7 +19,7 @@ from chameleon import qemu_dns_frontend_cli as cli, qemu_dns_frontend_lab as lab
 from chameleon.__main__ import main
 from chameleon.controller import Budget, RecoveryRequired, RunCancelled
 from chameleon.network_environment import validate_network_environment
-from chameleon.qemu_batch_journal import NATIVE_PAUSED_REPORT_SCOPE, BatchMember
+from chameleon.qemu_batch_journal import NATIVE_PAUSED_REPORT_SCOPE, BatchMember, DnsPacketPublicationReceipt
 from chameleon.qemu_dns_frontend_config import _configuration, load_native_dns_frontend_config
 from chameleon.qemu_dns_frontend_study import NativeDnsFrontendActiveRun, dns_paused_enrollment_sha256
 from chameleon.qemu_executable import _native_abi
@@ -35,6 +35,7 @@ _OUTPUT = Path("evidence")
 _PAUSED_ACTION = "qualify-dns-frontend-study-paused"
 _PAUSED_SCOPE = "managed-dns-frontend-study-paused"
 _SHOW_PAUSED = "show-dns-frontend-study-paused"
+_RESUME_PUBLICATION = "resume-dns-frontend-study-publication"
 
 
 def _command(*args):
@@ -193,8 +194,11 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
             operation.assert_not_called()
 
     def test_resume_publication_holds_original_state_without_opening_namespace(self):
+        enrollment = self.select_typed_enrollment()
         digest = "b" * 64
-        read = Mock(return_value=(digest, 7, 123))
+        read = Mock(return_value=DnsPacketPublicationReceipt(
+            manifest_sha256=digest, directory_device=7, directory_inode=123, enrollment_verification="exact-enrollment",
+        ))
         lease = SimpleNamespace(journal=SimpleNamespace(dns_packet_publication=read), recheck=Mock())
         retained = {"scope": "retained-native-dns-frontend-study", "run_id": _ACTIVE, "manifest_sha256": digest}
 
@@ -214,10 +218,10 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
             patch.object(cli, "monotonic", return_value=200.0),
             patch("chameleon.controller.monotonic", return_value=200.0),
         ):
-            code, report = _command("resume-dns-frontend-study-publication", _ACTIVE, "--lab", str(_LAB),
+            code, report = _command(_RESUME_PUBLICATION, _ACTIVE, "--lab", str(_LAB),
                                     "--output", str(_OUTPUT), "--operator-authorized", "--timeout", "8")
-        self.assertEqual((code, report), (0, {"ok": True, **retained}))
-        read.assert_called_once_with(_ACTIVE)
+        self.assertEqual((code, report), (0, {"ok": True, **retained, "enrollment_verification": "exact-enrollment"}))
+        read.assert_called_once_with(_ACTIVE, enrollment_sha256=enrollment, legacy_manifest_sha256=None)
         lease.recheck.assert_called_once_with()
         self.assertEqual(resume.call_args.args, (_OUTPUT.absolute(),))
         self.assertEqual(resume.call_args.kwargs, {
@@ -229,10 +233,11 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_resume_publication_refuses_unbound_or_unapproved_packet(self):
-        args = ("resume-dns-frontend-study-publication", _ACTIVE, "--lab", str(_LAB), "--output", str(_OUTPUT))
+        args = (_RESUME_PUBLICATION, _ACTIVE, "--lab", str(_LAB), "--output", str(_OUTPUT))
         self.assertEqual(_command(*args)[0], 1)
         self.assertEqual(_command(args[0], "../other", *args[2:], "--operator-authorized")[0], 1)
         self.load.assert_not_called()
+        self.select_typed_enrollment()
         lease = SimpleNamespace(journal=SimpleNamespace(dns_packet_publication=Mock(return_value=None)))
         with (
             patch.object(cli, "open_native_qemu_state", return_value=nullcontext(lease)),
@@ -243,6 +248,71 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
         self.assertIn("no durable publication receipt", report["error"])
         self.pin.assert_not_called()
         resume.assert_not_called()
+
+    def test_resume_publication_stale_enrollment_does_not_reach_the_packet(self):
+        original = self.select_typed_enrollment()
+        changed = replace(self.config, policy=replace(self.config.policy, executable_sha256="3" * 64))
+        current = dns_paused_enrollment_sha256(changed.state, changed.groups, policy=changed.policy, namespace=changed.namespace)
+        self.assertNotEqual(original, current)
+        self.load.return_value = changed
+        mismatch = RecoveryRequired("The DNS publication receipt differs from the original enrollment")
+        read = Mock(side_effect=mismatch)
+        lease = SimpleNamespace(journal=SimpleNamespace(dns_packet_publication=read), recheck=Mock())
+        with (
+            patch.object(cli, "open_native_qemu_state", return_value=nullcontext(lease)),
+            patch.object(cli, "resume_dns_frontend_study_packet") as resume,
+            patch.object(cli, "open_dns_frontend_study_output") as output,
+            patch.object(cli, "run_native_dns_frontend_study") as run,
+        ):
+            code, report = _command(_RESUME_PUBLICATION, _ACTIVE, "--lab", str(_LAB),
+                                    "--output", str(_OUTPUT), "--operator-authorized")
+        self.assertEqual((code, report["ok"], report["run_id"], report["error"]), (1, False, _ACTIVE, str(mismatch)))
+        self.assertNotIn("enrollment_verification", report)
+        read.assert_called_once_with(_ACTIVE, enrollment_sha256=current, legacy_manifest_sha256=None)
+        for operation in (lease.recheck, resume, output, run, self.pin):
+            operation.assert_not_called()
+
+    def test_resume_publication_requires_explicit_legacy_pin_and_reports_legacy_scope(self):
+        enrollment = self.select_typed_enrollment()
+        digest = "b" * 64
+        legacy = DnsPacketPublicationReceipt(
+            manifest_sha256=digest, directory_device=7, directory_inode=123, enrollment_verification="legacy-generations-only",
+        )
+        explicit = RecoveryRequired("The original legacy DNS receipt requires its saved manifest SHA-256")
+        read = Mock(side_effect=[explicit, legacy])
+        lease = SimpleNamespace(journal=SimpleNamespace(dns_packet_publication=read), recheck=Mock())
+        args = (_RESUME_PUBLICATION, _ACTIVE, "--lab", str(_LAB), "--output", str(_OUTPUT), "--operator-authorized")
+        with (
+            patch.object(cli, "open_native_qemu_state", return_value=nullcontext(lease)),
+            patch.object(cli, "resume_dns_frontend_study_packet", return_value={"manifest_sha256": digest}) as resume,
+        ):
+            code, rejected = _command(*args)
+            self.assertEqual((code, rejected["ok"], rejected["error"]), (1, False, str(explicit)))
+            read.assert_called_once_with(_ACTIVE, enrollment_sha256=enrollment, legacy_manifest_sha256=None)
+            lease.recheck.assert_not_called()
+            resume.assert_not_called()
+            code, report = _command(*args, "--legacy-manifest-sha256", digest)
+        self.assertEqual((code, report), (0, {
+            "ok": True, "manifest_sha256": digest, "enrollment_verification": "legacy-generations-only",
+        }))
+        read.assert_called_with(_ACTIVE, enrollment_sha256=enrollment, legacy_manifest_sha256=digest)
+        resume.assert_called_once()
+        self.assertEqual(resume.call_args.kwargs["manifest_sha256"], digest)
+        self.pin.assert_not_called()
+
+    def test_resume_publication_rejects_invalid_legacy_pin_before_accessing_lab(self):
+        args = (_RESUME_PUBLICATION, _ACTIVE, "--lab", str(_LAB), "--output", str(_OUTPUT), "--operator-authorized")
+        with (
+            patch.object(cli, "open_native_qemu_state") as open_state,
+            patch.object(cli, "resume_dns_frontend_study_packet") as resume,
+        ):
+            for pin in ("A" * 64, "b" * 63, ""):
+                with self.subTest(pin=pin):
+                    code, report = _command(*args, "--legacy-manifest-sha256", pin)
+                    self.assertEqual((code, report["ok"]), (1, False))
+                    self.assertIn("lowercase", report["error"])
+        for operation in (self.load, self.pin, open_state, resume):
+            operation.assert_not_called()
 
     def test_paused_qualification_uses_original_namespace_and_reserves_no_packet(self):
         enrollment = self.select_typed_enrollment()

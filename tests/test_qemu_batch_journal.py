@@ -3,6 +3,7 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
+from hashlib import sha256
 import json
 from multiprocessing import get_context
 from pathlib import Path
@@ -17,6 +18,7 @@ from chameleon.link_topology import NetworkNamespaceIdentity
 from chameleon.paused_report import MAX_PAUSED_REPORT_BYTES, decode_paused_report, encode_paused_report
 from chameleon.qemu_batch_journal import (
     NATIVE_PAUSED_REPORT_SCOPE, BatchGeneration, BatchIntent, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal,
+    DnsPacketPublicationReceipt,
 )
 from chameleon.qemu_guard_identity import QemuGuardIdentity
 
@@ -41,6 +43,14 @@ _GUARD = QemuGuardIdentity(
     proc_mount_device=17, proc_mount_inode=1, pidfd_device=28, pidfd_inode=2**32 + 712,
 )
 _GUARD_ARGV = "3" * 64
+_LEGACY_DNS_SQL = """CREATE TABLE batch_dns_packet_publications (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES batch_runs(run_id),
+    protocol INTEGER NOT NULL CHECK (protocol = 1),
+    manifest_sha256 TEXT NOT NULL,
+    directory_device TEXT NOT NULL,
+    directory_inode TEXT NOT NULL,
+    generations_sha256 TEXT NOT NULL
+)"""
 
 
 def _leave_dirty_sqlite_transaction(path, ready):
@@ -97,9 +107,9 @@ class QemuBatchJournalTests(unittest.TestCase):
             self.open().acknowledge(self.open().begin(owner, STOP))
         return owners
 
-    def finish_packet_run(self, *, members=ROSTER):
+    def finish_packet_run(self, *, members=ROSTER, run_id=RUN):
         journal = self.open(members=members)
-        owners = journal.reserve(RUN, BOOT)
+        owners = journal.reserve(run_id, BOOT)
         generations = tuple((owner, self.generation(owner, pid)) for pid, owner in enumerate(owners, 8001))
         for owner, generation in generations:
             journal.acknowledge(journal.begin(owner, START), generation=generation)
@@ -107,24 +117,39 @@ class QemuBatchJournalTests(unittest.TestCase):
             journal.acknowledge(journal.begin(owner, RESUME))
         for owner in reversed(owners):
             journal.acknowledge(journal.begin(owner, STOP))
-        journal.finish(RUN)
+        journal.finish(run_id)
         return generations
+
+    def seed_legacy_dns_publication(self, generations):
+        roster = [(asdict(owner), asdict(generation)) for owner, generation in generations]
+        digest = sha256(json.dumps(roster, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(_LEGACY_DNS_SQL)
+            db.execute("INSERT INTO batch_dns_packet_publications VALUES (?, 1, ?, '0', '22', ?)", (RUN, "f" * 64, digest))
 
     def test_dns_publication_binds_exact_retired_generations_and_full_unsigned_identity(self):
         generations = self.finish_packet_run()
         journal = self.open(existing_only=True)
         old_database = self.path.read_bytes()
-        self.assertIsNone(journal.dns_packet_publication(RUN))
+        self.assertIsNone(journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT))
         self.assertEqual(self.path.read_bytes(), old_database)
         binding = {"manifest_sha256": "f" * 64, "directory_device": 2**64 - 1, "directory_inode": 2**63 + 11}
-        journal.record_dns_packet_publication(RUN, generations=generations[::-1], **binding)
+        journal.record_dns_packet_publication(RUN, generations=generations[::-1], enrollment_sha256=ENROLLMENT, **binding)
 
         reopened = self.open(existing_only=True)
         original = self.path.read_bytes()
-        self.assertEqual(reopened.dns_packet_publication(RUN), tuple(binding.values()))
-        self.assertIsNone(reopened.record_dns_packet_publication(RUN, generations=generations, **binding))
-        with self.assertRaisesRegex(RecoveryRequired, "different DNS packet publication"):
-            reopened.record_dns_packet_publication(RUN, generations=generations, **(binding | {"directory_inode": 5}))
+        self.assertEqual(reopened.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT),
+                         DnsPacketPublicationReceipt(**binding, enrollment_verification="exact-enrollment"))
+        self.assertIsNone(reopened.record_dns_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT,
+                                                                 **binding))
+        with self.assertRaisesRegex(RecoveryRequired, "original guest generations or enrollment"):
+            reopened.dns_packet_publication(RUN, enrollment_sha256="7" * 64)
+        with self.assertRaisesRegex(RecoveryRequired, "legacy manifest pin cannot select"):
+            reopened.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256=binding["manifest_sha256"])
+        for changes in ({"directory_inode": 5}, {"enrollment_sha256": "7" * 64}, {"manifest_sha256": "2" * 64}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(RecoveryRequired, "different DNS packet publication"):
+                reopened.record_dns_packet_publication(RUN, generations=generations,
+                                                       **(binding | {"enrollment_sha256": ENROLLMENT} | changes))
         self.assertEqual(self.path.read_bytes(), original)
 
     def test_dns_publication_rejects_missing_duplicate_or_replaced_generations_and_active_run(self):
@@ -135,13 +160,13 @@ class QemuBatchJournalTests(unittest.TestCase):
         for bad in (generations[:-1], (generations[1], *generations[1:]),
                     ((owner, replace(generation, start_ticks=43)), *generations[1:])):
             with self.subTest(bad=bad), self.assertRaises((ValueError, RecoveryRequired)):
-                journal.record_dns_packet_publication(RUN, generations=bad, **options)
-        self.assertIsNone(journal.dns_packet_publication(RUN))
+                journal.record_dns_packet_publication(RUN, generations=bad, enrollment_sha256=ENROLLMENT, **options)
+        self.assertIsNone(journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT))
         journal.reserve(NEXT_RUN, BOOT)
         with self.assertRaisesRegex(RecoveryRequired, "idle QEMU batch journal"):
-            journal.record_dns_packet_publication(RUN, generations=generations, **options)
+            journal.record_dns_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT, **options)
         with self.assertRaisesRegex(RecoveryRequired, "idle QEMU batch journal"):
-            journal.dns_packet_publication(RUN)
+            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
 
     def test_dns_publication_refuses_a_finished_paused_only_run(self):
         owners = self.retire_paused()
@@ -151,25 +176,27 @@ class QemuBatchJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryRequired, "without a paused-only reservation"):
             journal.record_dns_packet_publication(
                 RUN, manifest_sha256="f" * 64, directory_device=0, directory_inode=22, generations=generations,
+                enrollment_sha256=ENROLLMENT,
             )
         with self.assertRaisesRegex(RecoveryRequired, "without a paused-only reservation"):
-            journal.dns_packet_publication(RUN)
+            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
 
     def test_dns_publication_rejects_noncanonical_rows_and_drift_of_original_generation(self):
         generations = self.finish_packet_run()
         journal = self.open(existing_only=True)
         journal.record_dns_packet_publication(
             RUN, manifest_sha256="f" * 64, directory_device=0, directory_inode=22, generations=generations,
+            enrollment_sha256=ENROLLMENT,
         )
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE batch_dns_packet_publications SET directory_inode = '022' WHERE run_id = ?", (RUN,))
+            db.execute("UPDATE batch_dns_packet_publications_v2 SET directory_inode = '022' WHERE run_id = ?", (RUN,))
         with self.assertRaisesRegex(RecoveryRequired, "receipt is invalid"):
-            journal.dns_packet_publication(RUN)
+            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
         with closing(sqlite3.connect(self.path)) as db, db:
-            db.execute("UPDATE batch_dns_packet_publications SET directory_inode = '22' WHERE run_id = ?", (RUN,))
+            db.execute("UPDATE batch_dns_packet_publications_v2 SET directory_inode = '22' WHERE run_id = ?", (RUN,))
             db.execute("UPDATE batch_members SET start_ticks = '1' WHERE launch_id = ?", (generations[0][0].launch_id,))
         with self.assertRaisesRegex(RecoveryRequired, "differs from its original guest generations"):
-            journal.dns_packet_publication(RUN)
+            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
 
     def test_dns_publication_refuses_an_unexpected_schema_without_migrating_it(self):
         self.finish_packet_run()
@@ -177,8 +204,69 @@ class QemuBatchJournalTests(unittest.TestCase):
             db.execute("CREATE TABLE BATCH_DNS_PACKET_PUBLICATIONS (run_id TEXT)")
         original = self.path.read_bytes()
         with self.assertRaisesRegex(RecoveryRequired, "schema differs from enrollment"):
-            self.open(existing_only=True).dns_packet_publication(RUN)
+            self.open(existing_only=True).dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
         self.assertEqual(self.path.read_bytes(), original)
+
+    def test_dns_publication_legacy_requires_the_exact_manifest_and_never_upgrades_its_row(self):
+        generations = self.finish_packet_run()
+        self.seed_legacy_dns_publication(generations)
+        journal = self.open(existing_only=True)
+        original = self.path.read_bytes()
+        expected = DnsPacketPublicationReceipt("f" * 64, 0, 22, "legacy-generations-only")
+        with self.assertRaisesRegex(RecoveryRequired, "requires its explicit original manifest"):
+            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
+        with self.assertRaisesRegex(RecoveryRequired, "manifest differs"):
+            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256="4" * 64)
+        with self.assertRaisesRegex(ValueError, "legacy DNS packet manifest SHA-256"):
+            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256="F" * 64)
+        self.assertEqual(journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256="f" * 64), expected)
+        with self.assertRaisesRegex(RecoveryRequired, "legacy DNS packet publication is already bound"):
+            journal.record_dns_packet_publication(
+                RUN, manifest_sha256="f" * 64, directory_device=0, directory_inode=22, generations=generations,
+                enrollment_sha256=ENROLLMENT,
+            )
+        self.assertEqual(self.path.read_bytes(), original)
+
+        newer = self.finish_packet_run(run_id=NEXT_RUN)
+        journal.record_dns_packet_publication(
+            NEXT_RUN, manifest_sha256="8" * 64, directory_device=1, directory_inode=23, generations=newer,
+            enrollment_sha256=ENROLLMENT,
+        )
+        self.assertEqual(journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256="f" * 64), expected)
+        self.assertEqual(journal.dns_packet_publication(NEXT_RUN, enrollment_sha256=ENROLLMENT),
+                         DnsPacketPublicationReceipt("8" * 64, 1, 23, "exact-enrollment"))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE batch_members SET start_ticks='1' WHERE launch_id=?", (generations[0][0].launch_id,))
+        with self.assertRaisesRegex(RecoveryRequired, "original guest generations"):
+            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256="f" * 64)
+
+    def test_dns_publication_rejects_invalid_enrollment_protocol_and_competing_legacy_receipt(self):
+        generations = self.finish_packet_run()
+        journal = self.open(existing_only=True)
+        options = {"manifest_sha256": "4" * 64, "directory_device": 0, "directory_inode": 22, "generations": generations}
+        original = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "DNS enrollment digest"):
+            journal.record_dns_packet_publication(RUN, enrollment_sha256="A" * 64, **options)
+        with self.assertRaisesRegex(ValueError, "DNS enrollment digest"):
+            journal.dns_packet_publication(RUN, enrollment_sha256="A" * 64)
+        self.assertEqual(self.path.read_bytes(), original)
+
+        journal.record_dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, **options)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            self.assertEqual(db.execute("SELECT protocol FROM batch_dns_packet_publications_v2").fetchone(), (2,))
+            db.execute("PRAGMA ignore_check_constraints = ON")
+            db.execute("UPDATE batch_dns_packet_publications_v2 SET protocol=1 WHERE run_id=?", (RUN,))
+        corrupt = self.path.read_bytes()
+        with self.assertRaisesRegex(RecoveryRequired, "receipt is invalid"):
+            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
+        with self.assertRaisesRegex(RecoveryRequired, "receipt is invalid"):
+            journal.record_dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, **options)
+        self.assertEqual(self.path.read_bytes(), corrupt)
+
+        self.seed_legacy_dns_publication(generations)
+        for pin in (None, "f" * 64):
+            with self.subTest(pin=pin), self.assertRaisesRegex(RecoveryRequired, "conflicting DNS packet publication"):
+                journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256=pin)
 
     def test_isolation_publication_binds_enrollment_separately_from_dns_without_mutating_reads(self):
         generations = self.finish_packet_run()
@@ -188,7 +276,7 @@ class QemuBatchJournalTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), original)
 
         dns = {"manifest_sha256": "f" * 64, "directory_device": 0, "directory_inode": 22}
-        journal.record_dns_packet_publication(RUN, generations=generations, **dns)
+        journal.record_dns_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT, **dns)
         self.assertIsNone(journal.isolation_packet_publication(RUN, enrollment_sha256=ENROLLMENT))
         binding = {"manifest_sha256": "4" * 64, "directory_device": 2**64 - 1, "directory_inode": 2**63 + 11}
         journal.record_isolation_packet_publication(
@@ -199,7 +287,8 @@ class QemuBatchJournalTests(unittest.TestCase):
         persisted = self.path.read_bytes()
         expected = (binding["manifest_sha256"], binding["directory_device"], binding["directory_inode"])
         self.assertEqual(reopened.isolation_packet_publication(RUN, enrollment_sha256=ENROLLMENT), expected)
-        self.assertEqual(reopened.dns_packet_publication(RUN), ("f" * 64, 0, 22))
+        self.assertEqual(reopened.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT),
+                         DnsPacketPublicationReceipt("f" * 64, 0, 22, "exact-enrollment"))
         reopened.record_isolation_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT, **binding)
         with self.assertRaisesRegex(RecoveryRequired, "original guest generations or enrollment"):
             reopened.isolation_packet_publication(RUN, enrollment_sha256="7" * 64)
@@ -288,7 +377,7 @@ class QemuBatchJournalTests(unittest.TestCase):
         generations = self.finish_packet_run()
         journal = self.open(existing_only=True)
         options = {"manifest_sha256": "4" * 64, "directory_device": 0, "directory_inode": 22}
-        journal.record_dns_packet_publication(RUN, generations=generations, **options)
+        journal.record_dns_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT, **options)
         journal.record_isolation_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT, **options)
         original = self.path.read_bytes()
         self.assertIsNone(journal.udp_batch_packet_publication(RUN, enrollment_sha256=ENROLLMENT))
@@ -296,7 +385,7 @@ class QemuBatchJournalTests(unittest.TestCase):
 
         journal.record_udp_batch_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT, **options)
         with closing(sqlite3.connect(self.path)) as db:
-            for table in ("batch_dns_packet_publications", "batch_isolation_packet_publications"):
+            for table in ("batch_dns_packet_publications_v2", "batch_isolation_packet_publications"):
                 with self.subTest(table=table):
                     with db:
                         digest, = db.execute(f"SELECT generations_sha256 FROM {table} WHERE run_id = ?", (RUN,)).fetchone()
@@ -304,7 +393,8 @@ class QemuBatchJournalTests(unittest.TestCase):
                                    (digest, RUN))
                     with self.assertRaisesRegex(RecoveryRequired, "original guest generations or enrollment"):
                         journal.udp_batch_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
-        self.assertEqual(journal.dns_packet_publication(RUN), ("4" * 64, 0, 22))
+        self.assertEqual(journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT),
+                         DnsPacketPublicationReceipt("4" * 64, 0, 22, "exact-enrollment"))
         self.assertEqual(journal.isolation_packet_publication(RUN, enrollment_sha256=ENROLLMENT), ("4" * 64, 0, 22))
 
     def test_single_udp_publication_is_idempotent_and_distinct_from_udp_batch(self):
