@@ -13,6 +13,8 @@ from .console_capture import ActiveConsolePrefix
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .guest_route_enrollment import ScopedGuestRoutes
 from .host_link_identity import PinnedNetworkNamespace
+from .link_topology import NetworkNamespaceIdentity
+from .native_paused_enrollment import native_paused_enrollment_sha256
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings, _MAX_ENVIRONMENTS
 from .network_ethernet import EthernetPort
 from .qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
@@ -180,6 +182,18 @@ def check_native_udp_peer_probe_batch(
         batch.check_launch_ready(budget=budget)
 
 
+def udp_paused_enrollment_sha256(
+    state: NativeQemuStateEnrollment, pairs: tuple[NativeUdpProbePair, ...], *, policy: NativeQemuLaunchPolicy,
+    namespace: NetworkNamespaceIdentity,
+) -> str:
+    """Bind a paused receipt to the protected UDP deployment inputs."""
+    groups = tuple((pair.environment, (
+        ("sender", pair.sender.guest, pair.sender.image, pair.sender.console),
+        ("receiver", pair.receiver.guest, pair.receiver.image, pair.receiver.console),
+    )) for pair in pairs)
+    return native_paused_enrollment_sha256("udp-peer-batch", state, policy=policy, namespace=namespace, groups=groups)
+
+
 def qualify_native_udp_peer_probe_batch_paused(
     state: NativeQemuStateEnrollment, pairs: tuple[NativeUdpProbePair, ...], *, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, budget: Budget, cleanup_seconds: float, operator_authorized: bool,
@@ -191,8 +205,10 @@ def qualify_native_udp_peer_probe_batch_paused(
         state, pairs, policy=policy, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
         max_frames_per_port=128,
     ) as (batch, _):
+        enrollment = udp_paused_enrollment_sha256(state, pairs, policy=policy, namespace=namespace.identity)
         return batch.qualify_paused(
             namespace, budget=budget, cleanup_seconds=cleanup_seconds, operator_authorized=True, scope=UDP_PEER_BROKER_SCOPE,
+            enrollment_sha256=enrollment,
         )
 
 

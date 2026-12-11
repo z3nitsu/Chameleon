@@ -13,7 +13,7 @@ from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .host_link_identity import PinnedNetworkNamespace
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings
 from .network_ethernet import EthernetPort
-from .paused_report import encode_paused_report
+from .paused_report import _SHA256, encode_paused_report
 from .qemu_batch_journal import (
     NATIVE_PAUSED_REPORT_SCOPE, BatchGeneration, BatchIntent, BatchMemberState, BatchOperation,
     BatchOwner, BatchPhase, QemuBatchJournal,
@@ -179,10 +179,15 @@ class ManagedQemuEthernetBatch:
 
     def qualify_paused(
         self, namespace: PinnedNetworkNamespace, *, budget: Budget, cleanup_seconds: float, operator_authorized: bool,
-        scope: QemuNetworkScope = "complete",
+        scope: QemuNetworkScope = "complete", enrollment_sha256: str | None = None,
     ) -> tuple[dict[str, object], str]:
         """Verify the paused roster and retain its report after verified retirement."""
         self._require_launch_scope(namespace, operator_authorized)
+        if enrollment_sha256 is None:
+            if self._native_guard_required:
+                raise ContainmentRejected("Native paused qualification requires an exact enrollment digest")
+        elif type(enrollment_sha256) is not str or _SHA256.fullmatch(enrollment_sha256) is None:
+            raise ContainmentRejected("Paused qualification requires a canonical enrollment SHA-256")
         if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
             raise ValueError("Paused Ethernet qualification requires a bounded cleanup timeout")
         require_ethernet_service_budget(
@@ -196,13 +201,16 @@ class ManagedQemuEthernetBatch:
                 budget=Budget(budget.run_id, monotonic() + cleanup_seconds), paused_report=encoded if observed else None,
             )
 
-        with self._admit_paused(namespace, budget, scope=scope, retire=retire) as (runtimes, ports):
+        with self._admit_paused(
+            namespace, budget, scope=scope, retire=retire, enrollment_sha256=enrollment_sha256,
+        ) as (runtimes, ports):
             control = _ManagedPausedControl(self._journal, self._provider, ports)
             observed_ports = verify_paused_qemu_ethernet_batch(runtimes, verify_paused=control.verify_paused, budget=budget)
             if set(observed_ports) != ports.keys():
                 raise ContainmentRejected("The paused Ethernet observation differs from the exact journaled roster")
             report: dict[str, object] = {
-                "version": 1, "scope": NATIVE_PAUSED_REPORT_SCOPE, "run_id": budget.run_id,
+                "version": 1 if enrollment_sha256 is None else 2,
+                "scope": NATIVE_PAUSED_REPORT_SCOPE, "run_id": budget.run_id,
                 "deployment_sha256": self._journal.deployment_sha256,
                 "instances": [
                     {
@@ -213,6 +221,8 @@ class ManagedQemuEthernetBatch:
                     for environment in sorted(self._environments, key=lambda value: value.instance_id)
                 ],
             }
+            if enrollment_sha256 is not None:
+                report["enrollment_sha256"] = enrollment_sha256
             encoded = encode_paused_report(report)
         return report, encoded[1]
 
@@ -220,6 +230,7 @@ class ManagedQemuEthernetBatch:
     def _admit_paused(
         self, namespace: PinnedNetworkNamespace, budget: Budget, *, scope: QemuNetworkScope,
         startup_ports: dict[tuple[str, str], EthernetPort] | None = None, retire: Callable[[bool], None] | None = None,
+        enrollment_sha256: str | None = None,
     ) -> Iterator[tuple[tuple[_QemuEthernetEnvironment, ...], dict[EthernetPort, tuple[BatchOwner, BatchGeneration]]]]:
         budget.check()
         if self._journal.active_run_id() is not None:
@@ -237,6 +248,7 @@ class ManagedQemuEthernetBatch:
             budget.check()
             owners = self._journal.reserve(
                 budget.run_id, boot_id, paused_only=retire is not None, native_guard_required=self._native_guard_required,
+                enrollment_sha256=enrollment_sha256,
             )
             complete = False
             try:

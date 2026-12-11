@@ -15,10 +15,11 @@ from .dns_frontend_study_packet import (
 )
 from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
+from .native_paused_enrollment import verify_native_paused_enrollment
 from .qemu_dns_frontend_config import load_native_dns_frontend_config
 from .qemu_dns_frontend_study import (
-    NativeDnsFrontendActiveRun, NativeDnsFrontendStudyResult, check_native_dns_frontend_study, qualify_native_dns_frontend_study_paused,
-    recover_native_dns_frontend_study, run_native_dns_frontend_study,
+    NativeDnsFrontendActiveRun, NativeDnsFrontendStudyResult, check_native_dns_frontend_study, dns_paused_enrollment_sha256,
+    qualify_native_dns_frontend_study_paused, recover_native_dns_frontend_study, run_native_dns_frontend_study,
 )
 from .qemu_native_state import open_native_qemu_state
 from .smoke_cli import _cancellation_signals
@@ -156,7 +157,7 @@ def qualify_dns_frontend_study_paused_command(
         return 1, {"scope": _PAUSED_SCOPE, "ok": False, "attempt_id": run_id, "error": str(exc)}
     return 0, {
         "scope": _PAUSED_SCOPE, "ok": True, "run_id": run_id,
-        "paused_observation": report, "paused_report_sha256": digest,
+        "enrollment_verification": "exact-enrollment", "paused_observation": report, "paused_report_sha256": digest,
     }
 
 
@@ -184,9 +185,18 @@ def show_dns_frontend_study_paused_command(
         } for environment in environments]
         if report["instances"] != expected:
             raise RecoveryRequired("The paused report differs from the enrolled DNS environment plans")
+        expected_sha256 = None
+        if report["version"] != 1:
+            expected_sha256 = dns_paused_enrollment_sha256(
+                config.state, config.groups, policy=config.policy, namespace=config.namespace,
+            )
+        verification = verify_native_paused_enrollment(report, expected_sha256)
     except _OPERATION_ERRORS as exc:
         return 1, {**summary, "ok": False, "error": str(exc)}
-    return 0, {**summary, "ok": True, "paused_observation": report, "paused_report_sha256": digest}
+    return 0, {
+        **summary, "ok": True, "enrollment_verification": verification,
+        "paused_observation": report, "paused_report_sha256": digest,
+    }
 
 
 def recover_dns_frontend_study_command(

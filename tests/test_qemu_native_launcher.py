@@ -229,6 +229,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
                 ("readiness", lambda: managed.check_launch_ready(budget=self.budget)),
                 ("paused", lambda: managed.qualify_paused(
                     self.namespace, budget=self.budget, cleanup_seconds=5, operator_authorized=True,
+                    enrollment_sha256="e" * 64,
                 )),
                 ("full", lambda: managed.serve(
                     self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True,
@@ -254,6 +255,16 @@ class NativeQemuLauncherTests(unittest.TestCase):
         after = self.journal_path.stat()
         self.assertEqual((after.st_ino, after.st_size, after.st_mtime_ns), (before.st_ino, before.st_size, before.st_mtime_ns))
         self.assertEqual(list(self.journal_path.parent.iterdir()), [self.journal_path])
+
+    def test_native_paused_qualification_requires_enrollment_digest_before_preflight(self):
+        original = self.journal_path.read_bytes()
+        with self.open_batch() as managed:
+            with self.assertRaisesRegex(ContainmentRejected, "exact enrollment digest"):
+                managed.qualify_paused(self.namespace, budget=self.budget, cleanup_seconds=5, operator_authorized=True)
+            self.assertIsNone(managed.active_run_id())
+        self.guard_identity.assert_not_called()
+        self.open_console.assert_not_called()
+        self.assertEqual(self.journal_path.read_bytes(), original)
 
     def test_descriptor_capacity_checks_held_inputs_before_readiness_or_reservation(self):
         held = set()

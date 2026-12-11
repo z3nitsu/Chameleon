@@ -2,6 +2,7 @@
 """Native UDP batch command routing without host, console or VM operations."""
 
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 import json
 import os
@@ -16,12 +17,17 @@ from unittest.mock import Mock, patch
 from chameleon.__main__ import main
 from chameleon.controller import Budget, RecoveryRequired, RunCancelled
 from chameleon.evidence_manifest import EvidenceError
+from chameleon.network_environment import validate_network_environment
 from chameleon.paused_report import encode_paused_report
 from chameleon.qemu_batch_journal import (
     NATIVE_PAUSED_REPORT_SCOPE, BatchGeneration, BatchMember, BatchOperation, QemuBatchJournal,
 )
 from chameleon.qemu_native_state import create_native_qemu_state, open_native_qemu_state
+from chameleon.qemu_udp_peer_batch import udp_paused_enrollment_sha256
 from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun
+from chameleon.qemu_udp_probe_batch_config import _batch_configuration
+from test_qemu_udp_probe_batch_config import batch_document
+from test_qemu_udp_probe_config import _firmware_document
 
 
 _MODULE = "chameleon.qemu_udp_probe_batch_cli"
@@ -148,13 +154,14 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         self.assertIs(self.run_batch.call_args.kwargs["measure_workload_cgroup"], True)
 
     def test_paused_qualification_calls_only_the_scoped_workflow_without_output(self):
-        observation = {"run_id": _RUN, "retired": True}
+        observation = {"version": 2, "run_id": _RUN, "enrollment_sha256": "3" * 64}
         digest = "7" * 64
         self.pause_batch.return_value = observation, digest
         code, report = self.command(_PAUSED_ACTION, *_ARGS, "--timeout", "70", "--cleanup-timeout", "21")
         self.assertEqual((code, report), (0, {
             "ok": True, "scope": _PAUSED_SCOPE, "run_id": _RUN,
             "paused_observation": observation, "paused_report_sha256": digest,
+            "enrollment_verification": "exact-enrollment",
         }))
         self.load.assert_called_once_with(Path(_LAB))
         self.pause_batch.assert_called_once_with(
@@ -255,6 +262,7 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
                     }))
             self.assertEqual(self.command(_SHOW_PAUSED_ACTION, _RUN, *_ARGS), (0, {
                 **expected, "ok": True, "paused_observation": report, "paused_report_sha256": encoded[1],
+                "enrollment_verification": "legacy-plan-only",
             }))
             self.assertEqual(self.command(_SHOW_PAUSED_ACTION, _OTHER_RUN, *_ARGS), (1, {
                 **expected, "run_id": _OTHER_RUN, "status": "no-paused-report",
@@ -265,6 +273,66 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
             }))
         self.assertEqual(path.read_bytes(), original)
         self.assertEqual(set(path.parent.iterdir()), {path})
+        for operation in (self.pin, self.check, self.recover_batch, self.pause_batch, self.run_batch, self.open_packet, self.publish):
+            operation.assert_not_called()
+
+    def test_show_pinned_report_requires_the_exact_enrollment_without_touching_state(self):
+        topology, document = batch_document()
+        document["policy"]["firmware"] = _firmware_document()
+        config = _batch_configuration(document, {Path(document["pairs"][0]["topology"]): validate_network_environment(topology)})
+        enrollment = udp_paused_enrollment_sha256(config.state, config.pairs, policy=config.policy, namespace=config.namespace)
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        path = directory / "batch.sqlite3"
+        deployment = config.state.deployment_sha256
+        members = config.state.members
+        journal = QemuBatchJournal(path, deployment_sha256=deployment, members=members)
+        owners = journal.reserve(_RUN, config.namespace.boot_id, paused_only=True, enrollment_sha256=enrollment)
+        for pid, owner in enumerate(owners, 100):
+            start = journal.begin(owner, BatchOperation.START_PAUSED)
+            journal.acknowledge(start, generation=BatchGeneration(pid, 44, "b" * 64))
+        for owner in owners:
+            journal.acknowledge(journal.begin(owner, BatchOperation.STOP))
+        report = {
+            "version": 2, "scope": NATIVE_PAUSED_REPORT_SCOPE, "run_id": _RUN, "deployment_sha256": deployment,
+            "enrollment_sha256": enrollment,
+            "instances": [{
+                "instance_id": pair.environment.instance_id, "environment_sha256": pair.environment.plan.sha256,
+                "machine_ids": sorted(attachment.machine_id for attachment in pair.environment.attachments),
+            } for pair in config.pairs],
+        }
+        payload, digest = encode_paused_report(report)
+        journal.finish(_RUN, paused_report=(payload, digest))
+        original = path.read_bytes()
+
+        def open_state(state, *, operator_authorized):
+            self.assertEqual((state, operator_authorized), (config.state, True))
+            return nullcontext(SimpleNamespace(journal=QemuBatchJournal(
+                path, deployment_sha256=deployment, members=members, existing_only=True,
+            )))
+
+        with patch(f"{_MODULE}.open_native_qemu_state", side_effect=open_state):
+            self.load.return_value = config
+            self.assertEqual(self.command(_SHOW_PAUSED_ACTION, _RUN, *_ARGS), (0, {
+                "ok": True, "scope": _PAUSED_SCOPE, "run_id": _RUN,
+                "paused_observation": report, "paused_report_sha256": digest, "enrollment_verification": "exact-enrollment",
+            }))
+            changed_firmware = replace(config.policy.firmware, directory="/other-reviewed-firmware")
+            first, *remaining = config.pairs
+            changed_sender = replace(first.sender, image=replace(first.sender.image, runtime_manifest_sha256="f" * 64))
+            alternatives = (
+                replace(config, policy=replace(config.policy, firmware=changed_firmware)),
+                replace(config, policy=replace(config.policy, firmware=None)),
+                replace(config, namespace=replace(config.namespace, inode=config.namespace.inode + 1)),
+                replace(config, pairs=(replace(first, sender=changed_sender), *remaining)),
+            )
+            for changed in alternatives:
+                self.load.return_value = changed
+                code, refusal = self.command(_SHOW_PAUSED_ACTION, _RUN, *_ARGS)
+                self.assertEqual((code, refusal), (1, {
+                    "ok": False, "scope": _PAUSED_SCOPE, "run_id": _RUN,
+                    "error": "The paused report differs from the exact enrolled native configuration",
+                }))
+        self.assertEqual(path.read_bytes(), original)
         for operation in (self.pin, self.check, self.recover_batch, self.pause_batch, self.run_batch, self.open_packet, self.publish):
             operation.assert_not_called()
 

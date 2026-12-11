@@ -96,6 +96,13 @@ WHEN (NEW.pending = 'resume' OR NEW.phase = 'running')
 BEGIN
     SELECT RAISE(ABORT, 'Paused-only QEMU batch forbids resume');
 END"""
+_PAUSED_ENROLLMENTS = "batch_paused_enrollments"
+_PAUSED_ENROLLMENT_INDEX = f"sqlite_autoindex_{_PAUSED_ENROLLMENTS}_1"
+_PAUSED_ENROLLMENT_SQL = f"""CREATE TABLE {_PAUSED_ENROLLMENTS} (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES {_PAUSED_TABLE}(run_id),
+    protocol INTEGER NOT NULL CHECK (protocol = 1),
+    enrollment_sha256 TEXT NOT NULL
+)"""
 _DNS_PUBLICATIONS = "batch_dns_packet_publications"
 _DNS_PUBLICATION_INDEX = f"sqlite_autoindex_{_DNS_PUBLICATIONS}_1"
 _DNS_PUBLICATION_SQL = f"""CREATE TABLE {_DNS_PUBLICATIONS} (
@@ -381,6 +388,36 @@ class QemuBatchJournal:
         ).fetchone()
 
     @staticmethod
+    def _paused_enrollment_schema(db: sqlite3.Connection) -> bool:
+        entries = db.execute(
+            "SELECT type, name, sql FROM sqlite_schema WHERE name = ? COLLATE NOCASE OR tbl_name = ? COLLATE NOCASE LIMIT 3",
+            (_PAUSED_ENROLLMENTS, _PAUSED_ENROLLMENTS),
+        ).fetchall()
+        if not entries:
+            return False
+        if {tuple(entry) for entry in entries} != {
+            ("table", _PAUSED_ENROLLMENTS, _PAUSED_ENROLLMENT_SQL), ("index", _PAUSED_ENROLLMENT_INDEX, None),
+        }:
+            raise RecoveryRequired("The QEMU paused enrollment journal schema differs from its expected format")
+        return True
+
+    @classmethod
+    def _paused_enrollment(cls, db: sqlite3.Connection, run_id: str) -> str | None:
+        if not cls._paused_enrollment_schema(db):
+            return None
+        row = db.execute(
+            "SELECT protocol, CASE WHEN typeof(enrollment_sha256) = 'text' "
+            "AND length(CAST(enrollment_sha256 AS BLOB)) = 64 THEN enrollment_sha256 END "
+            f"FROM {_PAUSED_ENROLLMENTS} WHERE run_id = ?", (run_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        protocol, digest = row
+        if type(protocol) is not int or protocol != 1 or type(digest) is not str or _SHA256.fullmatch(digest) is None:
+            raise RecoveryRequired("The stored QEMU paused enrollment digest is invalid")
+        return digest
+
+    @staticmethod
     def _native_reservation_schema(db: sqlite3.Connection) -> bool:
         entries = db.execute(
             "SELECT type, sql FROM sqlite_schema WHERE name = ? LIMIT 2", (_NATIVE_RESERVATIONS,),
@@ -449,6 +486,7 @@ class QemuBatchJournal:
             if self._active_run(db) is not None:
                 raise RecoveryRequired("Retire the existing QEMU batch before preparing another launch")
             self._paused_schema(db)
+            self._paused_enrollment_schema(db)
             self._native_reservation_schema(db)
             db.execute("SELECT run_id, boot_id, finished FROM batch_runs LIMIT 0")
             db.execute(
@@ -464,12 +502,17 @@ class QemuBatchJournal:
 
     def reserve(
         self, run_id: str, boot_id: str, *, paused_only: bool = False, native_guard_required: bool = False,
+        enrollment_sha256: str | None = None,
     ) -> tuple[BatchOwner, ...]:
         """Atomically assign launch identities to the entire roster before any effect."""
         _require_format(run_id, _HEX_ID, "run ID")
         _require_uuid(boot_id, "host boot ID")
         if type(paused_only) is not bool or type(native_guard_required) is not bool:
             raise ValueError("QEMU batch launch modes must be explicit")
+        if enrollment_sha256 is not None:
+            _require_format(enrollment_sha256, _SHA256, "paused enrollment digest")
+            if not paused_only:
+                raise ValueError("A QEMU enrollment digest requires paused-only mode")
         with self._database(write=True) as db:
             active = self._active_run(db)
             if active == run_id:
@@ -481,12 +524,15 @@ class QemuBatchJournal:
                     or self._native_reservation(db, run_id) is not native_guard_required
                 ):
                     raise RecoveryRequired("QEMU batch is already bound to a different launch mode")
+                if self._paused_enrollment(db, run_id) != enrollment_sha256:
+                    raise RecoveryRequired("QEMU batch is already bound to a different paused enrollment")
                 return tuple(state.owner for state in states)
             if active is not None:
                 raise RecoveryRequired("Resolve the active QEMU batch before reserving another run")
             if db.execute("SELECT 1 FROM batch_runs WHERE run_id = ? LIMIT 1", (run_id,)).fetchone() is not None:
                 raise RecoveryRequired("A finished QEMU batch run ID cannot be reused")
             has_paused_schema = self._paused_schema(db)
+            has_enrollment_schema = self._paused_enrollment_schema(db)
             owners = tuple(BatchOwner(run_id, boot_id, member, uuid4().hex) for member in self._members)
             db.execute("INSERT INTO batch_runs (run_id, boot_id) VALUES (?, ?)", (run_id, boot_id))
             if native_guard_required:
@@ -498,6 +544,13 @@ class QemuBatchJournal:
                     db.execute(_PAUSED_TABLE_SQL)
                     db.execute(_PAUSED_TRIGGER_SQL)
                 db.execute(f"INSERT INTO {_PAUSED_TABLE} (run_id) VALUES (?)", (run_id,))
+                if enrollment_sha256 is not None:
+                    if not has_enrollment_schema:
+                        db.execute(_PAUSED_ENROLLMENT_SQL)
+                    db.execute(
+                        f"INSERT INTO {_PAUSED_ENROLLMENTS} (run_id, protocol, enrollment_sha256) VALUES (?, 1, ?)",
+                        (run_id, enrollment_sha256),
+                    )
             db.executemany(
                 "INSERT INTO batch_members (run_id, instance_id, machine_id, domain_uuid, launch_id) VALUES (?, ?, ?, ?, ?)",
                 [(run_id, owner.member.instance_id, owner.member.machine_id, owner.member.domain_uuid, owner.launch_id)
@@ -728,18 +781,25 @@ class QemuBatchJournal:
             if state.phase is not BatchPhase.RETIRED:
                 self._store_state(db, replace(state, phase=BatchPhase.RETIRED, pending=None))
 
-    def _verify_paused_report(self, run_id: str, payload: bytes, digest: str) -> dict[str, object]:
+    def _verify_paused_report(
+        self, run_id: str, payload: bytes, digest: str, *, enrollment_sha256: str | None,
+    ) -> dict[str, object]:
         try:
             report = decode_paused_report(payload, digest)
         except PausedReportError as exc:
             raise RecoveryRequired("The QEMU paused qualification report is invalid") from exc
+        fields = {"version", "scope", "run_id", "deployment_sha256", "instances"}
+        version = 1
+        if enrollment_sha256 is not None:
+            fields.add("enrollment_sha256")
+            version = 2
         if (
-            report.keys() != {"version", "scope", "run_id", "deployment_sha256", "instances"}
-            or type(report["version"]) is not int or report["version"] != 1
+            report.keys() != fields or type(report["version"]) is not int or report["version"] != version
+            or report.get("enrollment_sha256") != enrollment_sha256
             or report["scope"] != NATIVE_PAUSED_REPORT_SCOPE or report["run_id"] != run_id
             or report["deployment_sha256"] != self._deployment_sha256
         ):
-            raise RecoveryRequired("The QEMU paused qualification report differs from the original run or deployment")
+            raise RecoveryRequired("The QEMU paused qualification report differs from the original run or deployment enrollment")
         roster: dict[str, list[str]] = {}
         for member in self._members:
             roster.setdefault(member.instance_id, []).append(member.machine_id)
@@ -774,10 +834,14 @@ class QemuBatchJournal:
             if not finished:
                 raise RecoveryRequired("The QEMU paused qualification report requires the original finished run")
             marker = self._paused_marker(db, run_id)
+            enrollment_sha256 = self._paused_enrollment(db, run_id)
+            if enrollment_sha256 is not None and marker is None:
+                raise RecoveryRequired("A QEMU paused enrollment lacks its original paused-only reservation")
             if marker is None or not marker["has_report"]:
                 return None
             payload, digest = self._stored_paused_report(db, run_id)
-            return self._verify_paused_report(run_id, payload, digest), digest
+            report = self._verify_paused_report(run_id, payload, digest, enrollment_sha256=enrollment_sha256)
+            return report, digest
 
     @staticmethod
     def _dns_publication_schema(db: sqlite3.Connection) -> bool:
@@ -909,7 +973,8 @@ class QemuBatchJournal:
                 marker = self._paused_marker(db, run_id)
                 if marker is None or any(state.generation is None for state in states):
                     raise RecoveryRequired("A QEMU paused qualification report requires every original paused generation")
-                self._verify_paused_report(run_id, *paused_report)
+                enrollment_sha256 = self._paused_enrollment(db, run_id)
+                self._verify_paused_report(run_id, *paused_report, enrollment_sha256=enrollment_sha256)
                 if finished:
                     if not marker["has_report"] or self._stored_paused_report(db, run_id) != paused_report:
                         raise RecoveryRequired("A finished QEMU run cannot acquire a different paused qualification report")

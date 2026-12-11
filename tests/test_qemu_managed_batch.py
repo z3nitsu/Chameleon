@@ -200,12 +200,13 @@ class ManagedQemuBatchTests(unittest.TestCase):
             patch.object(qemu_managed_batch, "open_enrolled_qemu_ethernet_environments",
                          wraps=qemu_managed_batch.open_enrolled_qemu_ethernet_environments) as admission,
         ):
-            report, digest = self._qualify_paused(scope="udp-qualification-v1")
+            report, digest = self._qualify_paused(scope="udp-qualification-v1", enrollment_sha256="e" * 64)
         serve.assert_not_called()
         self.assertEqual(admission.call_args.kwargs["scope"], "udp-qualification-v1")
         self.assertEqual(report, {
-            "version": 1, "scope": "native-qemu-batch-paused-qualification", "run_id": _RUN,
+            "version": 2, "scope": "native-qemu-batch-paused-qualification", "run_id": _RUN,
             "deployment_sha256": _DEPLOYMENT,
+            "enrollment_sha256": "e" * 64,
             "instances": [
                 {
                     "instance_id": environment.instance_id,

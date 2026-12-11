@@ -47,6 +47,7 @@ from chameleon.qemu_dns_session import QemuDnsPortEnrollment
 from chameleon.qemu_ethernet_environment import _QemuEthernetEnvironment
 from chameleon.qemu_guard_identity import QemuGuardIdentity
 from chameleon.qemu_managed_batch import StartedBatchPort
+from chameleon.qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES, NativeQemuFirmware
 from chameleon.qemu_native_launcher import NativeQemuEthernetBatch, NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy
 from chameleon.qemu_native_state import create_native_qemu_state, open_native_qemu_state
 from chameleon.qemu_stream_launch import NativeQemuBinding
@@ -109,7 +110,10 @@ class _DnsFrontendFixture:
         self.members = tuple(client.member for client in self.clients)
         self.state = create_native_qemu_state(self.root / "state", deployment_sha256=DEPLOYMENT, members=self.members,
                                               operator_authorized=True)
-        self.policy = NativeQemuLaunchPolicy(EXECUTABLE.sha256, uid, "chameleon-qemu", 128 * 1024, 4, 2048)
+        firmware = NativeQemuFirmware(
+            "/private/dns-study/firmware", 0, tuple((name, "7" * 64) for name in NATIVE_QEMU_FIRMWARE_FILES),
+        )
+        self.policy = NativeQemuLaunchPolicy(EXECUTABLE.sha256, uid, "chameleon-qemu", 128 * 1024, 4, 2048, firmware=firmware)
         self.namespace = self.enterContext(pin_network_namespace())
         self.owned = self.enterContext(ExitStack())
         self.candidates, self.attachments, self.peer_channels, self.files = {}, {}, {}, {}
@@ -272,13 +276,14 @@ class _DnsFrontendFixture:
 @unittest.skipUnless(sys.platform == "linux", "Requires Linux native state and anonymous Unix socketpairs")
 class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
 
-    def assert_paused_readback(self, *, code, expected):
+    def _read_paused(self, config=None):
         state = Path(self.state.root)
         journal = state / "batch.sqlite3"
         original_journal = journal.read_bytes()
         original_entries = set(state.iterdir())
         provider_calls = self.provider.mock_calls.copy()
-        config = NativeDnsFrontendConfiguration(self.state, self.policy, self.namespace.identity, self.groups)
+        if config is None:
+            config = NativeDnsFrontendConfiguration(self.state, self.policy, self.namespace.identity, self.groups)
         lab = self.root / "dns-study.json"
         stdout, stderr = StringIO(), StringIO()
         with (
@@ -291,12 +296,14 @@ class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
         self.assertEqual(self.provider.mock_calls, provider_calls)
         self.assertEqual(journal.read_bytes(), original_journal)
         self.assertEqual(set(state.iterdir()), original_entries)
-        self.assertEqual(actual, code)
-        output, silent = (stderr, stdout) if code else (stdout, stderr)
+        output, silent = (stderr, stdout) if actual else (stdout, stderr)
         self.assertEqual(silent.getvalue(), "")
-        self.assertEqual(json.loads(output.getvalue()), {
+        return actual, json.loads(output.getvalue())
+
+    def assert_paused_readback(self, *, code, expected):
+        self.assertEqual(self._read_paused(), (code, {
             "run_id": RUN, "scope": "managed-dns-frontend-study-paused", **expected,
-        })
+        }))
 
     def test_paused_study_verifies_all_ports_and_retains_report_after_retirement(self):
         def verify_paused(owner, generation, port, attachment, budget):
@@ -326,8 +333,11 @@ class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
         self.assertCountEqual((call.args[0].member for call in self.provider.verify_paused.call_args_list), self.members)
         self.assertCountEqual((call.args[0].owner.member for call in self.provider.stop_verified.call_args_list), self.members)
         self.assertEqual(report, {
-            "version": 1, "scope": "native-qemu-batch-paused-qualification", "run_id": RUN,
+            "version": 2, "scope": "native-qemu-batch-paused-qualification", "run_id": RUN,
             "deployment_sha256": DEPLOYMENT,
+            "enrollment_sha256": study.dns_paused_enrollment_sha256(
+                self.state, self.groups, policy=self.policy, namespace=self.namespace.identity,
+            ),
             "instances": [{
                 "instance_id": group.environment.instance_id,
                 "environment_sha256": group.environment.plan.sha256,
@@ -344,8 +354,19 @@ class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
         for client in self.clients:
             self.assertEqual(Path(client.console.path).read_bytes(), b"")
         self.assert_paused_readback(code=0, expected={
-            "ok": True, "paused_observation": report, "paused_report_sha256": digest,
+            "ok": True, "enrollment_verification": "exact-enrollment",
+            "paused_observation": report, "paused_report_sha256": digest,
         })
+        name, _ = self.policy.firmware.files[0]
+        firmware = replace(self.policy.firmware, files=((name, "8" * 64), *self.policy.firmware.files[1:]))
+        changed = NativeDnsFrontendConfiguration(
+            self.state, replace(self.policy, firmware=firmware), self.namespace.identity, self.groups,
+        )
+        code, rejected = self._read_paused(changed)
+        self.assertEqual((code, rejected["ok"], rejected["run_id"]), (1, False, RUN))
+        self.assertIn("exact enrolled native configuration", rejected["error"])
+        self.assertNotIn("paused_observation", rejected)
+        self.assertNotIn("paused_report_sha256", rejected)
 
     def test_paused_study_uncertain_retirement_stays_active_and_cannot_yield_report(self):
         self.retirement_failure = True

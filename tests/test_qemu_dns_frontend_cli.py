@@ -187,7 +187,7 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
         resume.assert_not_called()
 
     def test_paused_qualification_uses_original_namespace_and_reserves_no_packet(self):
-        observation, digest = {"retired": True}, "a" * 64
+        observation, digest = {"version": 2, "enrollment_sha256": "b" * 64}, "a" * 64
         cancellation = Event()
         with (
             patch.object(cli, "qualify_native_dns_frontend_study_paused", return_value=(observation, digest)) as qualify,
@@ -204,6 +204,7 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
         self.assertRegex(run_id, r"\A[0-9a-f]{32}\Z")
         self.assertEqual((code, report), (0, {
             "scope": _PAUSED_SCOPE, "ok": True, "run_id": run_id,
+            "enrollment_verification": "exact-enrollment",
             "paused_observation": observation, "paused_report_sha256": digest,
         }))
         self.load.assert_called_once_with(_LAB)
@@ -261,6 +262,7 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
         lease = SimpleNamespace(journal=SimpleNamespace(paused_report=read))
         with (
             patch.object(cli, "open_native_qemu_state", return_value=nullcontext(lease)) as state,
+            patch.object(cli, "dns_paused_enrollment_sha256") as enrollment_hash,
             patch("chameleon.qemu_dns_frontend_study.open_native_qemu_ethernet_batch") as provider,
             patch.object(cli, "open_dns_frontend_study_output") as output,
             patch.object(cli, "publish_dns_frontend_study_packet") as publish,
@@ -270,13 +272,38 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
 
         self.assertEqual((code, report), (0, {
             "scope": _PAUSED_SCOPE, "ok": True, "run_id": _ACTIVE,
+            "enrollment_verification": "legacy-plan-only",
             "paused_observation": retained, "paused_report_sha256": digest,
         }))
         self.load.assert_called_once_with(_LAB)
         state.assert_called_once_with(self.config.state, operator_authorized=True)
         read.assert_called_once_with(_ACTIVE)
-        for operation in (self.pin, provider, output, publish, recover):
+        for operation in (self.pin, provider, output, publish, recover, enrollment_hash):
             operation.assert_not_called()
+
+    def test_show_paused_checks_a_current_enrollment_before_exposing_the_observation(self):
+        retained = {**self.retained_report(), "version": 2, "enrollment_sha256": "c" * 64}
+        digest = "a" * 64
+        lease = SimpleNamespace(journal=SimpleNamespace(paused_report=Mock(return_value=(retained, digest))))
+        args = (_SHOW_PAUSED, _ACTIVE, "--lab", str(_LAB), "--operator-authorized")
+        with (
+            patch.object(cli, "open_native_qemu_state", return_value=nullcontext(lease)),
+            patch.object(cli, "dns_paused_enrollment_sha256", return_value="c" * 64) as enrollment_hash,
+        ):
+            self.assertEqual(_command(*args), (0, {
+                "scope": _PAUSED_SCOPE, "ok": True, "run_id": _ACTIVE, "enrollment_verification": "exact-enrollment",
+                "paused_observation": retained, "paused_report_sha256": digest,
+            }))
+            enrollment_hash.assert_called_once_with(
+                self.config.state, self.config.groups, policy=self.config.policy, namespace=self.config.namespace,
+            )
+            enrollment_hash.return_value = "d" * 64
+            code, rejected = _command(*args)
+        self.assertEqual((code, rejected["ok"], rejected["run_id"]), (1, False, _ACTIVE))
+        self.assertIn("exact enrolled native configuration", rejected["error"])
+        self.assertNotIn("paused_observation", rejected)
+        self.assertNotIn("paused_report_sha256", rejected)
+        self.pin.assert_not_called()
 
     def test_show_paused_rejects_invalid_authority_and_run_before_loading(self):
         paths = ("--lab", str(_LAB))

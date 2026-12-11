@@ -33,6 +33,7 @@ from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOwne
 from chameleon.qemu_ethernet_batch import serve_paused_qemu_ethernet_batch
 from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange, _QemuEthernetEnvironment
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from chameleon.qemu_native_firmware import parse_native_qemu_firmware
 from chameleon.qemu_native_launcher import NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy
 from chameleon.qemu_native_state import NativeQemuStateEnrollment
 from chameleon.qemu_stream_attachment import QemuStreamAttachment
@@ -55,6 +56,7 @@ from test_boot_artifacts import UID, policy as boot_policy
 from test_network_dns_port import frame_with_length, recv_exact
 from test_qemu_batch_journal import DEPLOYMENT, RUN
 from test_qemu_dns_environment import EXECUTABLE, NAMESPACE, NAMESPACE_COOKIE, candidate, receipt
+from test_qemu_udp_probe_config import _firmware_document
 from test_udp_peer_probe_evidence import packet, transcript
 
 
@@ -571,15 +573,18 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         self.assertEqual(self.events, ["lease acquired", "lease released"])
 
     def test_paused_qualification_holds_the_complete_enrollment_without_serving_or_collecting(self):
-        result = {"run_id": RUN, "deployment_sha256": DEPLOYMENT}, "e" * 64
+        self.policy = replace(self.policy, firmware=parse_native_qemu_firmware(_firmware_document()))
+        expected = probes.udp_paused_enrollment_sha256(self.state, self.pairs, policy=self.policy, namespace=NAMESPACE)
+        result = {"version": 2, "run_id": RUN, "deployment_sha256": DEPLOYMENT, "enrollment_sha256": expected}, "e" * 64
         descriptors = {
             self.member_by_port[role.guest.port]: self.handles[role.console].writer_fd
             for pair in self.pairs for role in (pair.sender, pair.receiver)
         }
 
-        def qualify(namespace, *, budget, cleanup_seconds, operator_authorized, scope):
+        def qualify(namespace, *, budget, cleanup_seconds, operator_authorized, scope, enrollment_sha256):
             self.assertEqual((namespace, budget, cleanup_seconds, operator_authorized, scope),
                              (self.namespace, self.budget, 2, True, "udp-qualification-v1"))
+            self.assertEqual(enrollment_sha256, expected)
             self.assertEqual(self.events, ["lease acquired"])
             self.assertEqual(self.console.call_count, len(self.exits))
             for exit_receipt in self.exits:

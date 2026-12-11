@@ -12,6 +12,8 @@ from .dns_frontend_probe_enrollment import (
 )
 from .dns_frontend_probe_evidence import DnsFrontendProbeCaptureEvidence, verify_dns_frontend_probe_capture
 from .host_link_identity import PinnedNetworkNamespace
+from .link_topology import NetworkNamespaceIdentity
+from .native_paused_enrollment import native_paused_enrollment_sha256
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings, _MAX_ENVIRONMENTS
 from .network_environment import MAX_MACHINES
 from .network_ethernet import EthernetPort
@@ -214,6 +216,18 @@ def check_native_dns_frontend_study(
         batch.check_launch_ready(budget=budget)
 
 
+def dns_paused_enrollment_sha256(
+    state: NativeQemuStateEnrollment, groups: tuple[NativeDnsFrontendEnvironment, ...], *, policy: NativeQemuLaunchPolicy,
+    namespace: NetworkNamespaceIdentity,
+) -> str:
+    """Hash the reviewed DNS client and deployment enrollment used for paused admission."""
+    enrollments = tuple(
+        (group.environment, tuple(("client", client.guest, client.image, client.console) for client in group.clients))
+        for group in groups
+    )
+    return native_paused_enrollment_sha256("dns-frontend-study", state, policy=policy, namespace=namespace, groups=enrollments)
+
+
 def qualify_native_dns_frontend_study_paused(
     state: NativeQemuStateEnrollment, groups: tuple[NativeDnsFrontendEnvironment, ...], *, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, budget: Budget, cleanup_seconds: float, operator_authorized: bool,
@@ -225,7 +239,11 @@ def qualify_native_dns_frontend_study_paused(
         state, groups, policy=policy, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
         max_frames_per_port=1,
     ) as (batch, _):
-        return batch.qualify_paused(namespace, budget=budget, cleanup_seconds=cleanup_seconds, operator_authorized=True)
+        enrollment_sha256 = dns_paused_enrollment_sha256(state, groups, policy=policy, namespace=namespace.identity)
+        return batch.qualify_paused(
+            namespace, budget=budget, cleanup_seconds=cleanup_seconds, operator_authorized=True,
+            enrollment_sha256=enrollment_sha256,
+        )
 
 
 def _verify_study_window(

@@ -10,10 +10,12 @@ from .config import ConfigurationError
 from .controller import Budget, RecoveryRequired
 from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
+from .native_paused_enrollment import verify_native_paused_enrollment
 from .qemu_native_launcher import open_native_qemu_ethernet_batch
 from .qemu_native_state import open_native_qemu_state
 from .qemu_udp_peer_batch import (
     check_native_udp_peer_probe_batch, qualify_native_udp_peer_probe_batch_paused, run_native_udp_peer_probe_batch,
+    udp_paused_enrollment_sha256,
 )
 from .qemu_udp_peer_qualification import NativeUdpProbeActiveRun
 from .qemu_udp_probe_batch_config import load_native_udp_probe_batch_config
@@ -111,7 +113,7 @@ def qualify_udp_probe_batch_paused_command(
         return 1, {"ok": False, "run_id": run_id, "scope": _PAUSED_SCOPE, "error": str(exc)}
     return 0, {
         "ok": True, "scope": _PAUSED_SCOPE, "run_id": run_id,
-        "paused_observation": report, "paused_report_sha256": digest,
+        "paused_observation": report, "paused_report_sha256": digest, "enrollment_verification": "exact-enrollment",
     }
 
 
@@ -129,19 +131,28 @@ def show_udp_probe_batch_paused_command(
     try:
         with open_native_qemu_state(config.state, operator_authorized=True) as lease:
             retained = lease.journal.paused_report(run_id)
-        if retained is None:
-            return 1, {**summary, "ok": False, "status": "no-paused-report"}
-        report, digest = retained
-        environments = sorted((pair.environment for pair in config.pairs), key=lambda environment: environment.instance_id)
-        expected = [{
-            "instance_id": environment.instance_id, "environment_sha256": environment.plan.sha256,
-            "machine_ids": sorted(attachment.machine_id for attachment in environment.attachments),
-        } for environment in environments]
-        if report["instances"] != expected:
-            raise RecoveryRequired("The paused report differs from the enrolled UDP environment plans")
+            if retained is None:
+                return 1, {**summary, "ok": False, "status": "no-paused-report"}
+            report, digest = retained
+            environments = sorted((pair.environment for pair in config.pairs), key=lambda environment: environment.instance_id)
+            expected = [{
+                "instance_id": environment.instance_id, "environment_sha256": environment.plan.sha256,
+                "machine_ids": sorted(attachment.machine_id for attachment in environment.attachments),
+            } for environment in environments]
+            if report["instances"] != expected:
+                raise RecoveryRequired("The paused report differs from the enrolled UDP environment plans")
+            enrollment = None
+            if report["version"] == 2:
+                enrollment = udp_paused_enrollment_sha256(
+                    config.state, config.pairs, policy=config.policy, namespace=config.namespace,
+                )
+            verification = verify_native_paused_enrollment(report, enrollment)
     except _OPERATION_ERRORS as exc:
         return 1, {**summary, "ok": False, "error": str(exc)}
-    return 0, {**summary, "ok": True, "paused_observation": report, "paused_report_sha256": digest}
+    return 0, {
+        **summary, "ok": True, "paused_observation": report, "paused_report_sha256": digest,
+        "enrollment_verification": verification,
+    }
 
 
 def recover_udp_probe_batch_command(

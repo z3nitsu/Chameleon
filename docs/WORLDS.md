@@ -142,7 +142,7 @@ Use a new filename for `DNS_LAB`. The paused command verifies the complete enrol
 chameleon network show-dns-frontend-study-paused "$PAUSED_RUN_ID" --lab "$DNS_LAB" --operator-authorized
 ```
 
-Use the paused qualification's run ID and the original protected enrollment to read the same report from the journal. Readback uses only the protected enrollment and journal. It checks the retained digest, the operator's deployment pin, and the enrolled instance, topology, and machine IDs. Run the full fixture separately when authorized for guest execution.
+Use the paused qualification's run ID and the original protected enrollment to read the same report from the journal. Readback checks the retained digest and recomputes the version 2 report's enrollment SHA-256 from the selected configuration. This binds the registered state, host namespace, launch policy and firmware pins, topology, and each client's boot files, image, attached port, console and launch resources. A configuration change blocks retrieval of that version 2 receipt. Run the full fixture separately when authorized for guest execution. [Receipt verification levels](#verify-a-retained-native-paused-receipt)
 
 ```sh
 chameleon network qualify-dns-frontend-study --lab "$DNS_LAB" \
@@ -239,7 +239,7 @@ The version 1 operator file has exactly `version`, `topology_sha256`, `state`, `
 | Field | Contents |
 | --- | --- |
 | `state` | The state root, owner UID, device, directory and journal inodes, and stable physical deployment digest. Use the object returned when you [initialize a new deployment](#initialize-a-native-udp-deployment), or preserve the existing enrollment. |
-| `policy` | The exact emulator hash, approved QEMU version array, enforcing AppArmor profile, owner UID, serial limit, and aggregate CPU and memory bounds. |
+| `policy` | The exact emulator hash, approved QEMU version array, enforcing AppArmor profile, owner UID, serial limit, aggregate CPU and memory bounds, and [firmware pins](INSTALL.md#enroll-qemu-firmware). |
 | `namespace` | The enrolled Linux boot ID, device, and network namespace inode. |
 | `sender` and `receiver` | Each row supplies the complete enrolled `port`, the dedicated `domain_uuid`, `boot_artifacts`, the builder's `image` receipt, the anchored `console`, and `vcpus`, `memory_mib`, and `pci_slot`. |
 
@@ -307,7 +307,7 @@ chameleon network qualify-udp-probe-batch-paused --lab "$BATCH_LAB" --operator-a
 chameleon network show-udp-probe-batch-paused "$PAUSED_RUN_ID" --lab "$BATCH_LAB" --operator-authorized
 ```
 
-Use the original run ID and protected enrollment to reopen the same receipt after retirement. The command checks the saved digest, deployment, instance IDs, topology digests, and machine roster from the local journal and enrollment. The receipt describes the original qualification. Retrieval needs only the enrolled account and protected files. A finished run with no retained paused receipt returns `no-paused-report` and exits 1.
+Use the original run ID and protected enrollment to reopen the same receipt after retirement. The command checks the saved digest, deployment, instance IDs, topology digests, and machine roster. It also checks the exact version 2 enrollment, including the role-to-image and port assignments for each pair. Retrieval needs only the enrolled account and protected files. A finished run with no retained paused receipt returns `no-paused-report` and exits 1. [Receipt verification levels](#verify-a-retained-native-paused-receipt)
 
 Run the full fixture separately when authorized for guest execution.
 
@@ -350,6 +350,10 @@ python -m tools.qualify_udp_batch_timeout --lab "$BATCH_LAB" \
 ```
 
 This run waits for the original execution deadline after the first receiver's resume becomes durable. The other guests remain paused and broker workers stay gated. The normal controller handles the timeout with its separate cleanup deadline. The tool checks that cleanup returned on time, the original journal records every member retired, the kernel confirms absence of those processes, and the reserved packet directory is empty. A successful qualification reports `outcome: "timed-out"` and the execution and cleanup timing. Recovery after a failed check remains a failed qualification, even if recovery subsequently verifies the lab idle. [Native confinement](NATIVE_CONFINEMENT.md#qualify-the-enrolled-host-separately)
+
+### Verify a retained native paused receipt
+
+The DNS and UDP paused commands record the enrollment SHA-256 before any provider dispatch. They publish the version 2 report after the original roster retires and return `enrollment_verification: "exact-enrollment"`. Readback repeats this binding using the selected protected enrollment and the original journal. Version 1 receipts remain available with `enrollment_verification: "legacy-plan-only"`. That historical result covers the original deployment identifier, topology and roster and carries the original report digest. Readback describes the completed qualification. Use a new live paused run to establish the current deployment state.
 
 ### Verify retained UDP probe captures
 

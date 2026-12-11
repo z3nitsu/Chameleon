@@ -23,6 +23,7 @@ from chameleon.qemu_guard_identity import QemuGuardIdentity
 RUN = "a" * 32
 NEXT_RUN = "b" * 32
 DEPLOYMENT = "d" * 64
+ENROLLMENT = "e" * 64
 BOOT = "a35cf345-23f7-4bf5-a902-98211777bb41"
 NEXT_BOOT = "0455bd96-dc07-4d30-8890-05925b28e307"
 INGRESS = BatchMember("left", "analysis", "64fa0ef7-86d7-46dc-a068-feb7fd6af890")
@@ -86,8 +87,8 @@ class QemuBatchJournalTests(unittest.TestCase):
             ],
         } | changes
 
-    def retire_paused(self):
-        owners = self.reserve(paused_only=True)
+    def retire_paused(self, *, enrollment_sha256=None):
+        owners = self.open().reserve(RUN, BOOT, paused_only=True, enrollment_sha256=enrollment_sha256)
         for index, owner in enumerate(owners, 8001):
             self.pause(owner, index)
         for owner in reversed(owners):
@@ -235,6 +236,79 @@ class QemuBatchJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryRequired, "finished QEMU run"):
             reopened.finish(RUN, paused_report=encode_paused_report(changed))
         self.assertEqual(reopened.paused_report(RUN), (report, encoded[1]))
+
+    def test_paused_enrollment_cannot_be_added_to_active_legacy_or_removed_from_new_run(self):
+        journal = self.open()
+        with self.assertRaisesRegex(ValueError, "requires paused-only mode"):
+            journal.reserve(RUN, BOOT, enrollment_sha256=ENROLLMENT)
+        with self.assertRaisesRegex(ValueError, "paused enrollment digest"):
+            journal.reserve(RUN, BOOT, paused_only=True, enrollment_sha256="E" * 64)
+        self.assertIsNone(journal.active_run_id())
+
+        journal.reserve(RUN, BOOT, paused_only=True)
+        with self.assertRaisesRegex(RecoveryRequired, "different paused enrollment"):
+            journal.reserve(RUN, BOOT, paused_only=True, enrollment_sha256=ENROLLMENT)
+        for state in journal.states(RUN):
+            journal.mark_retired(state)
+        journal.finish(RUN)
+        self.assertIsNone(journal.paused_report(RUN))
+
+        new = journal.reserve(NEXT_RUN, BOOT, paused_only=True, enrollment_sha256=ENROLLMENT)
+        reopened = self.open(existing_only=True)
+        for digest in (None, "f" * 64):
+            with self.subTest(digest=digest), self.assertRaisesRegex(RecoveryRequired, "different paused enrollment"):
+                reopened.reserve(NEXT_RUN, BOOT, paused_only=True, enrollment_sha256=digest)
+        self.assertEqual(reopened.reserve(NEXT_RUN, BOOT, paused_only=True, enrollment_sha256=ENROLLMENT), new)
+        for state in reopened.states(NEXT_RUN):
+            reopened.mark_retired(state)
+        reopened.finish(NEXT_RUN)
+        self.assertIsNone(reopened.paused_report(NEXT_RUN))
+
+    def test_v2_report_must_match_original_enrollment_to_finish_and_reopen(self):
+        self.retire_paused(enrollment_sha256=ENROLLMENT)
+        journal = self.open(existing_only=True)
+        report = self.paused_report(version=2, enrollment_sha256=ENROLLMENT)
+        replaced = encode_paused_report({**report, "enrollment_sha256": "f" * 64})
+        for wrong in (encode_paused_report(self.paused_report()), replaced):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(RecoveryRequired, "deployment enrollment"):
+                journal.finish(RUN, paused_report=wrong)
+            self.assertEqual(journal.active_run_id(), RUN)
+        encoded = encode_paused_report(report)
+        journal.finish(RUN, paused_report=encoded)
+        reopened = self.open(existing_only=True)
+        self.assertEqual(reopened.paused_report(RUN), (report, encoded[1]))
+        reopened.finish(RUN, paused_report=encoded)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE batch_paused_qualifications SET report_json=?, report_sha256=? WHERE run_id=?", (*replaced, RUN))
+        with self.assertRaisesRegex(RecoveryRequired, "deployment enrollment"):
+            reopened.paused_report(RUN)
+
+    def test_v2_report_rejects_corrupt_missing_or_replaced_reservation_binding(self):
+        self.retire_paused(enrollment_sha256=ENROLLMENT)
+        journal = self.open(existing_only=True)
+        journal.finish(RUN, paused_report=encode_paused_report(self.paused_report(version=2, enrollment_sha256=ENROLLMENT)))
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE batch_paused_enrollments SET enrollment_sha256=? WHERE run_id=?", ("E" * 64, RUN))
+        with self.assertRaisesRegex(RecoveryRequired, "stored QEMU paused enrollment digest is invalid"):
+            journal.paused_report(RUN)
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM batch_paused_enrollments WHERE run_id=?", (RUN,))
+        with self.assertRaisesRegex(RecoveryRequired, "deployment enrollment"):
+            journal.paused_report(RUN)
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP TABLE batch_paused_enrollments")
+        with self.assertRaisesRegex(RecoveryRequired, "deployment enrollment"):
+            journal.paused_report(RUN)
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("CREATE TABLE BATCH_PAUSED_ENROLLMENTS (run_id TEXT)")
+        original = self.path.read_bytes()
+        with self.assertRaisesRegex(RecoveryRequired, "enrollment journal schema"):
+            journal.paused_report(RUN)
+        self.assertEqual(self.path.read_bytes(), original)
 
     def test_unacknowledged_or_recovery_only_run_cannot_gain_a_paused_report(self):
         owners = self.reserve(paused_only=True)
