@@ -146,6 +146,13 @@ class ManagedQemuBatchTests(unittest.TestCase):
         self.live[member] = "retired"
         return True
 
+    def _stop_while_brokers_open(self, intent, budget):
+        # The provider must still be able to inspect each original QEMU backend.
+        for candidate in self.candidates.values():
+            self.assertGreaterEqual(candidate.broker.fileno(), 0)
+            candidate.broker.shutdown.assert_not_called()
+        return self._stop_verified(intent, budget)
+
     def _prove_retired(self, state, budget):
         self.assertEqual(budget.run_id, _RUN)
         status = self.live.get(state.owner.member)
@@ -195,6 +202,7 @@ class ManagedQemuBatchTests(unittest.TestCase):
         self.assertTrue(all(state.pending is None for state in self._states().values()))
 
     def test_paused_qualification_retains_exact_verified_roster_only_after_retirement(self):
+        self.provider.stop_verified.side_effect = self._stop_while_brokers_open
         with (
             patch.object(qemu_managed_batch, "serve_paused_qemu_ethernet_batch") as serve,
             patch.object(qemu_managed_batch, "open_enrolled_qemu_ethernet_environments",
@@ -247,6 +255,7 @@ class ManagedQemuBatchTests(unittest.TestCase):
 
     def test_cancelled_paused_verification_uses_fresh_cleanup_without_retaining_report(self):
         cancellation = Event()
+        self.provider.stop_verified.side_effect = self._stop_while_brokers_open
 
         def cancel_after_final_proof(*args):
             verified = self._verify_paused(*args)
@@ -262,13 +271,15 @@ class ManagedQemuBatchTests(unittest.TestCase):
         self.assertCountEqual(self._effects(BatchOperation.STOP), self.members)
         self.provider.resume.assert_not_called()
         self._assert_no_traffic()
+        for candidate in self.candidates.values():
+            candidate.broker.close.assert_called_once_with()
         witness = self._journal(existing_only=True)
         self.assertIsNone(witness.active_run_id())
         self.assertIsNone(witness.paused_report(_RUN))
 
     def test_paused_cleanup_lost_ack_stays_active_and_recovery_cannot_retain_report(self):
         def lose_ack(intent, budget):
-            confirmed = self._stop_verified(intent, budget)
+            confirmed = self._stop_while_brokers_open(intent, budget)
             if self.provider.stop_verified.call_count == 1:
                 raise TimeoutError("Controlled lost stop acknowledgement")
             return confirmed
@@ -280,6 +291,8 @@ class ManagedQemuBatchTests(unittest.TestCase):
         self.assertEqual(witness.active_run_id(), _RUN)
         pending, = (state.pending for state in witness.states(_RUN) if state.pending is not None)
         self.assertIs(pending.operation, BatchOperation.STOP)
+        for candidate in self.candidates.values():
+            candidate.broker.close.assert_called_once_with()
         self._stop()
         self.assertIsNone(witness.active_run_id())
         self.assertIsNone(witness.paused_report(_RUN))

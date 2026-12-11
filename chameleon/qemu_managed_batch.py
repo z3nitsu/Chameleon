@@ -297,10 +297,11 @@ class ManagedQemuEthernetBatch:
                     (environment, tuple(candidates[environment.instance_id, entry.machine_id] for entry in environment.attachments))
                     for environment in self._environments
                 )
-                with open_enrolled_qemu_ethernet_environments(
+                # Verified retirement still inspects each original Ethernet attachment.
+                runtimes = brokers.enter_context(open_enrolled_qemu_ethernet_environments(
                     groups, namespace=namespace, budget=budget, operator_authorized=True, scope=scope,
-                ) as runtimes:
-                    yield runtimes, ports
+                ))
+                yield runtimes, ports
                 if retire is not None:
                     budget.check()
                 complete = True
