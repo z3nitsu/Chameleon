@@ -19,6 +19,8 @@ const pythonOptions = {
 };
 const installedCli = process.env.CHAMELEON_CLI;
 assert.ok(installedCli === undefined || isAbsolute(installedCli), 'CHAMELEON_CLI must be an absolute executable path.');
+const cliProgram = installedCli ?? python;
+const cliPrefix = installedCli === undefined ? ['-B', '-m', 'chameleon'] : [];
 const tempRoot = await realpath(tmpdir());
 const temporary = await mkdtemp(join(tempRoot, 'chameleon-browser-'));
 const primaryRoot = join(temporary, 'primary');
@@ -327,6 +329,11 @@ assert restored.run_id == sys.argv[2] and not restored.pending and restored.clea
 assert backend.calls == ['stop', 'finalize_interrupted', 'reset', 'verify_idle']
 `;
 
+function readIsolationDocument(text) {
+  return JSON.parse(text, (key, value, context) =>
+    typeof value === 'number' && (key === 'window_start_ns' || key === 'window_end_ns') ? context.source : value);
+}
+
 let server;
 let browser;
 try {
@@ -337,7 +344,7 @@ try {
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
   const {
     primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun, udp_packet: udpPacket,
-    udp_batch: udpBatch, udp_workload_peak: workloadPeak, isolation_packet: isolationPacket,
+    udp_batch: udpBatch, udp_workload_peak: workloadPeak, isolation_packet: syntheticIsolationPacket,
     dns_study: dnsStudy, dns_clock: dnsClock,
   } = JSON.parse(seeded.stdout);
 
@@ -366,9 +373,30 @@ try {
     assert.deepEqual(JSON.parse(dnsVerified.stdout), { ok: true, ...dnsStudy });
   }
 
+  let isolationBytes = Buffer.from(syntheticIsolationPacket, 'ascii');
+  if (process.platform === 'linux') {
+    const generated = spawnSync(cliProgram, [...cliPrefix, 'network', 'demo-broker-isolation'], {
+      ...serverOptions, timeout: 15000,
+    });
+    assert.equal(generated.status, 0, generated.error?.message ?? generated.stderr?.toString('utf8'));
+    isolationBytes = generated.stdout;
+  }
+  const isolationDigest = createHash('sha256').update(isolationBytes).digest('hex');
+  const isolationText = isolationBytes.toString('ascii');
+  const isolationDocument = readIsolationDocument(isolationText);
+  const isolationFile = join(temporary, 'isolation.json');
+  await writeFile(isolationFile, isolationBytes);
+  const checkedIsolation = spawnSync(cliProgram, [...cliPrefix, 'network', 'verify-broker-isolation', isolationFile], {
+    ...serverOptions, encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(checkedIsolation.status, 0, checkedIsolation.error?.message ?? checkedIsolation.stderr);
+  const isolationCliReport = readIsolationDocument(checkedIsolation.stdout);
+  assert.equal(isolationCliReport.ok, true);
+  assert.equal(isolationCliReport.packet_sha256, isolationDigest);
+
   const serve = ['research', 'serve', primaryRoot, '--candidate-root', candidateRoot, '--controller-state', controllerState,
     '--udp-packet-root', udpPacketRoot, '--dns-study-root', dnsStudyRoot, '--workspace'];
-  server = spawn(installedCli ?? python, installedCli === undefined ? ['-B', '-m', 'chameleon', ...serve] : serve, {
+  server = spawn(cliProgram, [...cliPrefix, ...serve], {
     ...serverOptions, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';
@@ -532,8 +560,6 @@ try {
   const isolationInput = isolation.getByLabel('Isolation packet', { exact: true });
   const isolationButton = isolation.getByRole('button', { name: 'Verify isolation packet', exact: true });
   const isolationRaw = isolation.getByLabel('Isolation broker JSONL bytes', { exact: true });
-  const isolationBytes = Buffer.from(isolationPacket, 'ascii');
-  const isolationDocument = JSON.parse(isolationPacket);
   const isolationPath = '/api/v1/network/broker-isolation/verify';
   const selectIsolation = (name, buffer) => isolationInput.setInputFiles({ name, mimeType: 'application/json', buffer });
   const verifyIsolation = async () => {
@@ -544,15 +570,21 @@ try {
   };
   await isolation.waitFor();
   assert.equal(await isolationButton.isEnabled(), false);
-  await selectIsolation('isolation.json', isolationBytes);
+  await isolationInput.setInputFiles(isolationFile);
   const isolationResponse = await verifyIsolation();
   assert.equal(isolationResponse.status(), 200, await isolationResponse.text());
+  assert.deepEqual(isolationResponse.request().postDataBuffer(), isolationBytes);
   const isolationReport = await isolationResponse.json();
-  const isolationDigest = createHash('sha256').update(isolationBytes).digest('hex');
   assert.equal(isolationReport.scope, 'local-udp-broker-isolation');
   assert.equal(isolationReport.packet_sha256, isolationDigest);
-  assert.equal(isolationReport.window_start_ns, String(isolationDocument.window_start_ns));
-  assert.equal(isolationReport.window_end_ns, String(isolationDocument.window_end_ns));
+  assert.equal(isolationReport.window_start_ns, isolationDocument.window_start_ns);
+  assert.equal(isolationReport.window_end_ns, isolationDocument.window_end_ns);
+  assert.deepEqual({
+    ...isolationReport,
+    environments: isolationReport.environments.map(({ controls, ...environment }) => ({
+      ...environment, controls: controls.map(({ raw_row, ...control }) => control),
+    })),
+  }, isolationCliReport);
   assert.deepEqual(isolationReport.environments.map(environment => environment.instance_id), ['alpha', 'beta']);
   await isolation.getByText(isolationDigest, { exact: true }).waitFor();
   for (const [instanceId, caseName, egress, outcome] of [
@@ -579,10 +611,11 @@ try {
     assert.equal(await isolationRaw.textContent(), originalRow);
   }
 
-  const tamperedIsolation = JSON.parse(isolationPacket);
-  tamperedIsolation.environments[1].ports.find(port => port.machine_id === 'witness').receive_eof = false;
+  const witnessEof = '"machine_id":"witness","receive_eof":true';
+  const tamperedIsolation = isolationText.replace(witnessEof, witnessEof.replace('true', 'false'));
+  assert.notEqual(tamperedIsolation, isolationText);
   for (const [name, bytes] of [
-    ['tampered.json', Buffer.from(`${JSON.stringify(tamperedIsolation)}\n`, 'ascii')],
+    ['tampered.json', Buffer.from(tamperedIsolation, 'ascii')],
     ['malformed.json', Buffer.from('{"version":1,"version":1}', 'ascii')],
   ]) {
     await selectIsolation(name, bytes);
@@ -594,6 +627,7 @@ try {
     assert.equal(await isolationRaw.count(), 0);
     assert.equal(await isolation.getByRole('table').count(), 0);
   }
+  assert.deepEqual(await readFile(isolationFile), isolationBytes);
 
   await page.getByRole('button', { name: 'DNS studies', exact: true }).click();
   await page.getByRole('heading', { name: 'DNS study packets', exact: true }).waitFor();

@@ -119,7 +119,7 @@ In Compare, select **Fixture profiles** to see the recorded `network-smoke` rece
 
 The process view links observed starts and exits within the loaded page and one collector. A source sequence gap clears the tracked process lifetimes. A reported parent PID can remain visible when the page cannot establish the corresponding parent observation.
 
-To exercise the browser workflow after building, run `npm --prefix web run test:browser` with Chrome installed. Set `CHAMELEON_CHROMIUM` to an alternative installed Chromium executable and `CHAMELEON_PYTHON` to the controller's Python executable if needed. Set `CHAMELEON_CLI` to the absolute installed executable to serve from a fresh directory using the wheel. The test seals synthetic evidence and launches a temporary loopback service.
+To exercise the browser workflow after building, run `npm --prefix web run test:browser` with Chrome installed. Set `CHAMELEON_CHROMIUM` to an alternative installed Chromium executable and `CHAMELEON_PYTHON` to the controller's Python executable if needed. Set `CHAMELEON_CLI` to the absolute installed executable to serve from a fresh directory using the wheel. The test seals synthetic evidence and launches a temporary loopback service. On Linux, it also generates the fixed isolation study through the selected CLI over private Unix sockets, verifies the exact bytes offline, and checks the same packet and original broker rows in the browser. Other platforms exercise packet inspection with a synthetic fixture.
 
 ### Topology editor
 

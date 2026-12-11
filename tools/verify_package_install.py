@@ -1,0 +1,263 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Validate and smoke-test an operator-reviewed local Chameleon wheel offline."""
+
+from __future__ import annotations
+
+import argparse
+from base64 import urlsafe_b64encode
+from configparser import ConfigParser, Error as ConfigParserError
+import csv
+from email.parser import BytesParser
+from hashlib import sha256
+from io import BytesIO, StringIO
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+from tempfile import TemporaryDirectory, gettempdir
+import tomllib
+from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
+from zlib import error as ZlibError
+
+from chameleon.worlds import load_world
+
+from .build_package import _MODULE, _ROOT, _WORKSPACE, _tracked_files, _unlinked
+
+
+_MAX_WHEEL_BYTES = 16 * 1024 * 1024
+_MAX_EXPANDED_BYTES = 32 * 1024 * 1024
+_MAX_MEMBER_BYTES = 4 * 1024 * 1024
+_MAX_MEMBERS = 512
+_MAX_CLI_BYTES = 8192
+_WORLD_PATH = "examples/blackout.v1.json"
+_WORKSPACE_FILES = {f"chameleon/_workspace/{name}" for name in _WORKSPACE}
+_REQUIRED_DIST_FILES = {"METADATA", "WHEEL", "entry_points.txt", "licenses/LICENSE", "RECORD"}
+_WINDOWS_DEVICE_NAMES = {"con", "prn", "aux", "nul"} | {f"{prefix}{n}" for prefix in ("com", "lpt") for n in range(10)}
+_MIT_NOTICE = (
+    b"MIT License", b"Permission is hereby granted, free of charge",
+    b"The above copyright notice and this permission notice shall be included",
+    b'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND',
+)
+
+
+class PackageVerificationError(ValueError):
+    """The selected wheel did not pass the offline acceptance check."""
+
+
+def _file_identity(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size
+
+
+def _file_snapshot(info: os.stat_result) -> tuple[int, ...]:
+    return *_file_identity(info), info.st_mtime_ns, info.st_ctime_ns
+
+
+def _read_wheel(path: Path) -> bytes:
+    before = path.lstat()
+    if (
+        not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or not _unlinked(before)
+        or path.resolve(strict=True) != path or not 0 < before.st_size <= _MAX_WHEEL_BYTES
+    ):
+        raise PackageVerificationError("The wheel must be a bounded regular file at its original path")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if _file_identity(opened) != _file_identity(before):
+            raise PackageVerificationError("The wheel changed while opening")
+        raw = stream.read(_MAX_WHEEL_BYTES + 1)
+        if (
+            len(raw) != opened.st_size or _file_snapshot(os.fstat(stream.fileno())) != _file_snapshot(opened)
+            or _file_snapshot(path.lstat()) != _file_snapshot(before)
+        ):
+            raise PackageVerificationError("The wheel changed while reading")
+        return raw
+
+
+def _check_headers(data: bytes, expected: dict[str, str], *, forbidden: tuple[str, ...] = ()) -> None:
+    message = BytesParser().parsebytes(data, headersonly=True)
+    if message.defects or any(message.get_all(name) != [value] for name, value in expected.items()) or any(
+        name in message for name in forbidden
+    ):
+        raise PackageVerificationError("The wheel metadata differs from the Chameleon distribution contract")
+
+
+def _check_record(archive: ZipFile, record: str, actual: dict[str, tuple[str, str]]) -> None:
+    entries = {}
+    for row in csv.reader(StringIO(archive.read(record).decode("utf-8"), newline=""), strict=True):
+        if len(row) != 3 or row[0] in entries:
+            raise PackageVerificationError("Wheel RECORD contains a malformed or repeated row")
+        entries[row[0]] = row[1], row[2]
+    if entries != actual:
+        raise PackageVerificationError("Wheel RECORD does not match archive members, SHA-256 digests and sizes")
+
+
+def _verify_archive(
+    raw: bytes, *, distribution: str, version: str, workspace: bool, license_bytes: bytes,
+    modules: dict[str, bytes],
+) -> None:
+    dist = f"{distribution.replace('-', '_')}-{version}.dist-info"
+    required = {*modules, *(f"{dist}/{name}" for name in _REQUIRED_DIST_FILES)}
+    if workspace:
+        required.update(_WORKSPACE_FILES)
+    record = f"{dist}/RECORD"
+    with ZipFile(BytesIO(raw)) as archive:
+        members = archive.infolist()
+        if len(members) > _MAX_MEMBERS or sum(info.file_size for info in members) > _MAX_EXPANDED_BYTES:
+            raise PackageVerificationError("The wheel exceeds the archive member or expanded byte budget")
+        known_names: set[str] = set()
+        actual = {}
+        for info in members:
+            name = info.filename
+            if (
+                name != info.orig_filename or name.casefold() in known_names
+                or (name not in required and name != f"{dist}/top_level.txt")
+                or Path(name).stem.lower() in _WINDOWS_DEVICE_NAMES
+                or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG)
+                or info.external_attr & 0x10 or info.flag_bits & 1
+                or info.compress_type not in (ZIP_STORED, ZIP_DEFLATED) or info.file_size > _MAX_MEMBER_BYTES
+            ):
+                raise PackageVerificationError("The wheel contains an unsafe, unexpected or oversized archive member")
+            known_names.add(name.casefold())
+            if name == record:
+                actual[name] = "", ""
+                continue
+            content = archive.read(info)
+            actual[name] = _record_digest(sha256(content).digest()), str(len(content))
+        if not required <= actual.keys():
+            raise PackageVerificationError("The wheel is missing required distribution files or workspace assets")
+        _check_record(archive, record, actual)
+        if any(actual[name][0] != _record_digest(digest) for name, digest in modules.items()):
+            raise PackageVerificationError("Wheel Python sources differ from the tracked checkout files")
+        _check_headers(archive.read(f"{dist}/METADATA"), {
+            "Name": distribution, "Version": version, "Requires-Python": ">=3.12",
+            "License-Expression": "GPL-3.0-or-later", "License-File": "LICENSE",
+        }, forbidden=("Requires-Dist", "Provides-Extra"))
+        _check_headers(archive.read(f"{dist}/WHEEL"), {
+            "Wheel-Version": "1.0", "Root-Is-Purelib": "true", "Tag": "py3-none-any",
+        })
+        entry = ConfigParser(interpolation=None)
+        entry.optionxform = str
+        entry.read_string(archive.read(f"{dist}/entry_points.txt").decode("utf-8"))
+        if entry.defaults() or entry.sections() != ["console_scripts"] or dict(entry["console_scripts"]) != {
+            "chameleon": "chameleon.__main__:main",
+        }:
+            raise PackageVerificationError("The wheel console entry point differs from Chameleon")
+        if archive.read(f"{dist}/licenses/LICENSE") != license_bytes:
+            raise PackageVerificationError("The wheel's GPL license differs from the checkout")
+        if workspace:
+            if any(archive.getinfo(name).file_size == 0 for name in _WORKSPACE_FILES):
+                raise PackageVerificationError("The wheel contains an empty workspace asset")
+            script = archive.read("chameleon/_workspace/workspace.js")
+            if not all(notice in script for notice in _MIT_NOTICE):
+                raise PackageVerificationError("The workspace JavaScript lacks the runtime MIT license notice")
+
+
+def _subprocess_env(directory: Path) -> dict[str, str]:
+    environment = {
+        name: value for name, value in os.environ.items()
+        if not name.upper().startswith(("PYTHON", "PIP_")) and name.upper() not in ("VIRTUAL_ENV", "__PYVENV_LAUNCHER__")
+    }
+    scratch = str(directory)
+    environment.update(PIP_CONFIG_FILE=os.devnull, TMPDIR=scratch, TEMP=scratch, TMP=scratch, PYTHONNOUSERSITE="1",
+                       PYTHONDONTWRITEBYTECODE="1")
+    return environment
+
+
+def _run_step(argv: tuple[str, ...], directory: Path, environment: dict[str, str], *, label: str) -> None:
+    try:
+        subprocess.run(argv, cwd=directory, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=90, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PackageVerificationError(f"Could not {label} in the private temporary environment") from exc
+
+
+def _run_installed_cli(python: Path, config: Path, directory: Path, environment: dict[str, str]) -> bytes:
+    try:
+        completed = subprocess.run(
+            (str(python), "-I", "-B", "-m", "chameleon", "world", "validate", str(config)),
+            cwd=directory, env=environment, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20, check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PackageVerificationError("Installed world validation failed") from exc
+    if len(completed.stdout) > _MAX_CLI_BYTES:
+        raise PackageVerificationError("Installed world validation returned an oversized receipt")
+    return completed.stdout
+
+
+def _record_digest(digest: bytes) -> str:
+    return "sha256=" + urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+def _checkout_modules() -> dict[str, bytes]:
+    return {
+        name: sha256((_ROOT / name).read_bytes()).digest()
+        for name in _tracked_files(_ROOT) if _MODULE.fullmatch(name)
+    }
+
+
+def verify_package_install(wheel: Path, *, workspace: bool = False) -> dict[str, object]:
+    """Verify bytes and install only a reviewed local wheel into a disposable environment."""
+    try:
+        project = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        distribution, version = project["name"], project["version"]
+        name = f"{distribution.replace('-', '_')}-{version}-py3-none-any.whl"
+        if wheel.name != name:
+            raise PackageVerificationError("Select the current Chameleon py3-none-any wheel")
+        raw = _read_wheel(wheel.absolute())
+        _verify_archive(raw, distribution=distribution, version=version, workspace=workspace,
+                        license_bytes=(_ROOT / "LICENSE").read_bytes(), modules=_checkout_modules())
+        world = load_world(_ROOT / _WORLD_PATH)
+        temporary_parent = Path(gettempdir()).resolve(strict=True)
+        if temporary_parent.is_relative_to(_ROOT):
+            raise PackageVerificationError("The temporary directory for acceptance must be outside the checkout")
+        with TemporaryDirectory(prefix="chameleon-install-", dir=temporary_parent) as scratch:
+            directory = Path(scratch)
+            selected, config = directory / name, directory / "blackout.json"
+            selected.write_bytes(raw)
+            config.write_bytes(world.canonical_json)
+            virtualenv = directory / "venv"
+            environment = _subprocess_env(directory)
+            _run_step((sys.executable, "-I", "-B", "-m", "venv", str(virtualenv)), directory, environment,
+                      label="create a fresh Python venv with pip")
+            scripts = virtualenv / ("Scripts" if os.name == "nt" else "bin")
+            suffix = ".exe" if os.name == "nt" else ""
+            python = scripts / f"python{suffix}"
+            _run_step((str(python), "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-cache-dir",
+                       "install", "--no-index", "--no-deps", "--no-compile", str(selected)), directory, environment,
+                      label="install the verified wheel offline")
+            if not (scripts / f"chameleon{suffix}").is_file():
+                raise PackageVerificationError("The installed wheel is missing the Chameleon console launcher")
+            verified = json.loads(_run_installed_cli(python, config, directory, environment))
+        expected = {"ok": True, "world_sha256": world.sha256, "world": world.settings()}
+        if json.dumps(verified, sort_keys=True) != json.dumps(expected, sort_keys=True):
+            raise PackageVerificationError("Installed Chameleon returned a different Blackout configuration or digest")
+        return {
+            "ok": True, "scope": "verified-local-wheel-install", "variant": "workspace" if workspace else "core",
+            "distribution": distribution, "version": version, "wheel_sha256": sha256(raw).hexdigest(),
+            "world_sha256": world.sha256,
+        }
+    except PackageVerificationError:
+        raise
+    except (BadZipFile, ConfigParserError, EOFError, OSError, RuntimeError, ValueError, ZlibError, csv.Error) as exc:
+        raise PackageVerificationError("Could not verify the selected Chameleon wheel or its installed CLI") from exc
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("wheel", type=Path, help="Operator-reviewed local wheel built with tools.build_package")
+    parser.add_argument("--workspace", action="store_true", help="Require the three bundled workspace assets and browser notice")
+    args = parser.parse_args(argv)
+    try:
+        result = verify_package_install(args.wheel, workspace=args.workspace)
+    except PackageVerificationError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

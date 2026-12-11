@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+from base64 import urlsafe_b64encode
+import csv
+from hashlib import sha256
+from io import BytesIO, StringIO
+import json
+import os
+from pathlib import Path
+import stat
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile, ZipInfo
+
+from chameleon.worlds import load_world
+from tools import verify_package_install as verify
+
+
+_DIST = "chameleon_research-0.1.0.dev0.dist-info"
+_WHEEL = "chameleon_research-0.1.0.dev0-py3-none-any.whl"
+_RECORD = f"{_DIST}/RECORD"
+_LICENSE = (verify._ROOT / "LICENSE").read_bytes()
+
+
+def _members(*, workspace=False):
+    result = {
+        "chameleon/__init__.py": b"",
+        "chameleon/__main__.py": b"# synthetic fixture\n",
+        f"{_DIST}/METADATA": (
+            b"Metadata-Version: 2.4\nName: chameleon-research\nVersion: 0.1.0.dev0\nRequires-Python: >=3.12\n"
+            b"License-Expression: GPL-3.0-or-later\nLicense-File: LICENSE\n\n"
+        ),
+        f"{_DIST}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n\n",
+        f"{_DIST}/entry_points.txt": b"[console_scripts]\nchameleon = chameleon.__main__:main\n",
+        f"{_DIST}/licenses/LICENSE": _LICENSE,
+    }
+    if workspace:
+        result.update({
+            "chameleon/_workspace/workspace.html": b"<!doctype html>",
+            "chameleon/_workspace/workspace.css": b"body {}",
+            "chameleon/_workspace/workspace.js": b"/*\n" + b"\n".join(verify._MIT_NOTICE) + b"\n*/",
+        })
+    return result
+
+
+def _record(members):
+    rows = StringIO(newline="")
+    writer = csv.writer(rows)
+    for name, raw in members.items():
+        digest = urlsafe_b64encode(sha256(raw).digest()).rstrip(b"=").decode("ascii")
+        writer.writerow((name, f"sha256={digest}", len(raw)))
+    writer.writerow((_RECORD, "", ""))
+    return rows.getvalue().encode("utf-8")
+
+
+_MODULES = {name: sha256(content).digest() for name, content in _members().items() if name.startswith("chameleon/")}
+
+
+def _wheel(members, *, record=None, linked=None):
+    raw = BytesIO()
+    with ZipFile(raw, "w") as archive:
+        for name, data in members.items():
+            if name == linked:
+                info = ZipInfo(name)
+                info.create_system = 3
+                info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                archive.writestr(info, data)
+            else:
+                archive.writestr(name, data)
+        archive.writestr(_RECORD, _record(members) if record is None else record)
+    return raw.getvalue()
+
+
+class VerifyPackageInstallTests(unittest.TestCase):
+    def check_archive(self, raw, *, workspace=False):
+        verify._verify_archive(raw, distribution="chameleon-research", version="0.1.0.dev0",
+                               workspace=workspace, license_bytes=_LICENSE, modules=_MODULES)
+
+    def test_accepts_exact_core_or_workspace_asset_shape(self):
+        self.check_archive(_wheel(_members()))
+        assets = _members(workspace=True)
+        self.check_archive(_wheel(assets), workspace=True)
+        with self.assertRaisesRegex(verify.PackageVerificationError, "unexpected"):
+            self.check_archive(_wheel(assets))
+        with self.assertRaisesRegex(verify.PackageVerificationError, "missing"):
+            self.check_archive(_wheel(_members()), workspace=True)
+        assets["chameleon/_workspace/workspace.js"] = b"console.log(1)"
+        with self.assertRaisesRegex(verify.PackageVerificationError, "MIT license"):
+            self.check_archive(_wheel(assets), workspace=True)
+
+    def test_rejects_unsafe_members_even_with_matching_record(self):
+        for name in ("../__init__.py", "chameleon/aux.py", "CHAMELEON/__main__.py",
+                     "chameleon/__MAIN__.py", "chameleon/nested/module.py", "setup.py"):
+            with self.subTest(name=name), self.assertRaisesRegex(verify.PackageVerificationError, "unsafe"):
+                self.check_archive(_wheel(_members() | {name: b"unexpected"}))
+        with self.assertRaisesRegex(verify.PackageVerificationError, "unsafe"):
+            self.check_archive(_wheel(_members(), linked="chameleon/__main__.py"))
+        # ZipFile normalizes slashes on Windows when writing member names.
+        record = _record(_members() | {"chameleon\\file.py": b"unexpected"})
+        backslash = _wheel(_members() | {"chameleon/file.py": b"unexpected"}, record=record)
+        with self.assertRaisesRegex(verify.PackageVerificationError, "unsafe"):
+            self.check_archive(backslash.replace(b"chameleon/file.py", b"chameleon\\file.py"))
+
+    def test_rejects_stale_sizes_digests_and_repeated_record_names(self):
+        members = _members()
+        original = _record(members)
+        changed = members | {"chameleon/__main__.py": b"# altered\n"}
+        with self.assertRaisesRegex(verify.PackageVerificationError, "RECORD"):
+            self.check_archive(_wheel(changed, record=original))
+        with self.assertRaisesRegex(verify.PackageVerificationError, "differ from the tracked checkout"):
+            self.check_archive(_wheel(changed))
+        for record in (original.replace(b",0\r\n", b",1\r\n"), original + original.splitlines(keepends=True)[0]):
+            with self.subTest(record=record), self.assertRaisesRegex(verify.PackageVerificationError, "RECORD"):
+                self.check_archive(_wheel(members, record=record))
+
+    def test_rejects_wrong_wheel_metadata_entry_point_and_gpl_bytes(self):
+        members = _members()
+        for name, value in (
+            ("METADATA", members[f"{_DIST}/METADATA"].replace(b"\n\n", b"\nRequires-Dist: unexpected\n\n")),
+            ("WHEEL", members[f"{_DIST}/WHEEL"].replace(b"py3-none-any", b"py3-none-linux_x86_64")),
+            ("entry_points.txt", b"[console_scripts]\nchameleon = chameleon.other:main\n"),
+            ("licenses/LICENSE", b"different license\n"),
+        ):
+            with self.subTest(name=name), self.assertRaises(verify.PackageVerificationError):
+                self.check_archive(_wheel(members | {f"{_DIST}/{name}": value}))
+
+    def test_installs_only_verified_bytes_and_checks_the_isolated_installed_cli(self):
+        original = _wheel(_members())
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        path = root / _WHEEL
+        path.write_bytes(original)
+        world = load_world(verify._ROOT / verify._WORLD_PATH)
+        calls = []
+
+        def step(argv, directory, environment, *, label):
+            calls.append(argv)
+            self.assertFalse(directory.is_relative_to(verify._ROOT))
+            self.assertEqual((directory / _WHEEL).read_bytes(), original)
+            self.assertEqual(environment["PIP_CONFIG_FILE"], os.devnull)
+            for name in ("PYTHONPATH", "PYTHONHOME", "PIP_INDEX_URL", "VIRTUAL_ENV"):
+                self.assertNotIn(name, environment)
+            if "install" in argv:
+                self.assertIn("--no-index", argv)
+                self.assertIn("--no-deps", argv)
+                self.assertEqual(Path(argv[-1]), directory / _WHEEL)
+                scripts = Path(argv[0]).parent
+                scripts.mkdir(parents=True)
+                (scripts / ("chameleon.exe" if os.name == "nt" else "chameleon")).touch()
+
+        def validate(python, config, directory, environment):
+            self.assertEqual(python.parent.parent, directory / "venv")
+            self.assertEqual(config.read_bytes(), world.canonical_json)
+            self.assertIn(python.name, ("python", "python.exe"))
+            return json.dumps({"ok": True, "world_sha256": world.sha256, "world": world.settings()}).encode()
+
+        with (
+            patch.dict(os.environ, {"PYTHONPATH": "foreign", "PYTHONHOME": "foreign", "PIP_INDEX_URL": "foreign", "VIRTUAL_ENV": "foreign"}),
+            patch.object(verify, "_checkout_modules", return_value=_MODULES),
+            patch.object(verify, "_run_step", side_effect=step),
+            patch.object(verify, "_run_installed_cli", side_effect=validate),
+        ):
+            report = verify.verify_package_install(path)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("venv", calls[0])
+        self.assertEqual((report["scope"], report["variant"], report["wheel_sha256"], report["world_sha256"]),
+                         ("verified-local-wheel-install", "core", sha256(original).hexdigest(), world.sha256))
+        self.assertEqual(path.read_bytes(), original)
+
+        path.write_bytes(_wheel(_members() | {"unexpected": b"malformed"}))
+        with patch.object(verify, "_run_step") as run, self.assertRaises(verify.PackageVerificationError):
+            verify.verify_package_install(path)
+        run.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
