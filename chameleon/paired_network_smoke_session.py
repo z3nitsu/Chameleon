@@ -15,6 +15,7 @@ from .controller import ContainmentRejected, Controller, RunRecord
 from .evidence import EvidenceBundle
 from .evidence_storage import EvidenceStorageBinding
 from .http_log import HTTP_LOG_COLLECTOR
+from .network_smoke_enrollment import _require_paired_measurement_capture
 from .network_smoke_evidence import network_smoke_collection_profile
 from .network_smoke_store import (
     NetworkSmokeEvidenceStore, read_paired_dns_capture_evidence, read_paired_resource_evidence, verify_paired_http_events,
@@ -226,6 +227,9 @@ class PairedNetworkSmokeSession:
     def run(self, *, cancellation: Event | None = None) -> RunRecord:
         """Start the reviewed fixture with any explicitly selected collectors."""
         spec = self._lab.run_spec
+        _require_paired_measurement_capture(
+            spec.fixture_sha256, capture_dns=self._capture_dns, capture_tcp=self._capture_tcp,
+        )
         return self._controller(allow_new=True).run(spec, cancellation=cancellation)
 
     def qualify_paused(self, *, cancellation: Event | None = None) -> tuple[RunRecord, dict[str, object] | None]:
@@ -243,6 +247,10 @@ class PairedNetworkSmokeSession:
         self, source_experiment_id: str, *, cancellation: Event | None = None, manifest_sha256: str | None = None,
     ) -> RunRecord:
         """Verify the sealed pair, world and collector policy before replay."""
+        spec = self._lab.run_spec
+        _require_paired_measurement_capture(
+            spec.fixture_sha256, capture_dns=self._capture_dns, capture_tcp=self._capture_tcp,
+        )
         identity = self._state_identity()
         storage = self._evidence_storage(identity)
         evidence_root = self._state / "evidence"
@@ -265,7 +273,6 @@ class PairedNetworkSmokeSession:
         plan = prepare_bundle_replay(bundle, manifest_sha256=manifest_sha256)
         binding = self._lab.analysis.binding
         expected_lab = ReplayLab(self._lab.sha256, binding.domain_uuid, binding.snapshot_name, binding.snapshot_xml_sha256)
-        spec = self._lab.run_spec
         profile = network_smoke_collection_profile(spec.fixture_sha256)
         sources = [*profile.collectors, PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR]
         if self._capture_dns:

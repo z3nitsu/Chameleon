@@ -15,7 +15,9 @@ from .simulator_link import SimulatorLinkPolicy, _MAC_ADDRESS
 MAX_ANALYSIS_PEER_BYTES = 2048
 NETWORK_SMOKE_FIXTURE_SHA256 = "123c5139036b523dd4801eebf775ccafd42703a6519178bae40b5a9f4283091c"
 NETWORK_SMOKE_FILES_FIXTURE_SHA256 = "c60e310bb9ba417181d3cdfd2b7ff9a3c613046f7c84767d5a84ee588522f6ac"
+NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256 = "d24db2fce2d2de9c6702eac7a9524b9379402672b4b2393e2d59a619711b89d8"
 NETWORK_SMOKE_FIXTURE_DIGESTS = frozenset({NETWORK_SMOKE_FIXTURE_SHA256, NETWORK_SMOKE_FILES_FIXTURE_SHA256})
+PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS = NETWORK_SMOKE_FIXTURE_DIGESTS | {NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256}
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _FIELDS = {"version", "analysis_mac", "link_policy_sha256"}
 _IMAGE_FIELDS = {
@@ -23,6 +25,11 @@ _IMAGE_FIELDS = {
     "supervisor_sha256", "runtime_manifest_sha256", "runtime_files", "runtime_bytes",
     "archive_sha256", "archive_bytes", "peer_enrollment_sha256",
 }
+
+
+def _require_paired_measurement_capture(fixture_sha256: str, *, capture_dns: bool, capture_tcp: bool) -> None:
+    if fixture_sha256 == NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256 and (not capture_dns or capture_tcp):
+        raise ConfigurationError("Paired DNS measurement requires --capture-dns without --capture-tcp.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +60,9 @@ class NetworkSmokeBuildReceipt:
         )
         if self.peer_enrollment_sha256 is not None:
             digests += (self.peer_enrollment_sha256,)
+        fixture_digests = PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS if self.mode == "paired" else NETWORK_SMOKE_FIXTURE_DIGESTS
         if any(type(value) is not str or not _SHA256.fullmatch(value) for value in digests) or (
-            self.fixture_sha256 not in NETWORK_SMOKE_FIXTURE_DIGESTS
+            self.fixture_sha256 not in fixture_digests
         ):
             raise ValueError("The analysis image requires reviewed fixture and artifact digests")
         if (

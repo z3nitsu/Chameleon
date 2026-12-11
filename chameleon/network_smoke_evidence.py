@@ -12,9 +12,17 @@ from .controller import EvidenceStatus
 from .evidence import EvidenceBundle, EvidenceWriter
 from .evidence_manifest import MAX_EVENT_BYTES, CoverageRecord, CoverageStatus, EvidenceError
 from .events import Collector, Event, EventType, ObservationTime, RawReference
-from .fixture_receipts import FixtureId, FixtureReceiptReport, ReceiptStatus, decode_fixture_receipts
-from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_SHA256
-from .network_smoke_trace import COLLECTOR_ID, COLLECTOR_VERSION, FILES_COLLECTOR_VERSION, normalize_network_smoke_trace
+from .fixture_receipts import FixtureId, FixtureReceiptReport, decode_fixture_receipts
+from .network_smoke_enrollment import (
+    NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256,
+)
+from .network_smoke_trace import (
+    COLLECTOR_ID, COLLECTOR_VERSION, FILES_COLLECTOR_VERSION, MEASUREMENT_COLLECTOR_VERSION,
+    normalize_network_smoke_trace, normalize_paired_dns_measurement_trace,
+)
+from .paired_dns_measurement_receipts import (
+    PairedDnsMeasurementReceiptError, PairedDnsMeasurementReceipts, decode_paired_dns_measurement_receipts,
+)
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, SmokeCapture, SmokeCaptureProblem, Stream, decode_network_smoke_capture
 from .smoke_trace import SmokeTraceReport, TraceStatus
 from .smoke_wait import SmokeWait, SmokeWaitError, WaitOutcome, decode_smoke_wait
@@ -29,6 +37,9 @@ _CONSOLE_ID = "network-smoke-console"
 _TRACE_ID = "network-smoke-trace"
 _STDOUT_ID = "fixture-stdout"
 _WAIT_ID = "network-smoke-wait"
+_CAPTURE_INCOMPLETE_LIMITATION = "The retained console has incomplete framing or exceeds the capture window."
+_EXIT_UNVERIFIED_LIMITATION = "The root trace, fixture stdout and supervisor wait did not establish an agreed fixture exit."
+_INTERRUPTED_LIMITATION = "Collection was interrupted."
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +49,7 @@ class NetworkSmokeCollectionProfile:
     trace: Collector
     kinds: tuple[EventType, ...]
     filesystem: bool
+    measurement: bool = False
 
     @property
     def collectors(self) -> tuple[Collector, ...]:
@@ -47,9 +59,17 @@ class NetworkSmokeCollectionProfile:
     def required_coverage(self) -> tuple[tuple[str, EventType], ...]:
         return tuple(sorted((self.trace.id, kind) for kind in self.kinds))
 
+    def normalize_trace(self, raw: bytes, *, experiment_id: str, artifact_id: str) -> SmokeTraceReport:
+        if self.measurement:
+            return normalize_paired_dns_measurement_trace(raw, experiment_id=experiment_id, artifact_id=artifact_id)
+        return normalize_network_smoke_trace(raw, experiment_id=experiment_id, artifact_id=artifact_id, filesystem=self.filesystem)
+
 
 _NETWORK_PROFILE = NetworkSmokeCollectionProfile(NETWORK_SMOKE_TRACE_COLLECTOR, _PROCESS_KINDS, False)
 _FILES_PROFILE = NetworkSmokeCollectionProfile(Collector(COLLECTOR_ID, FILES_COLLECTOR_VERSION), _PROCESS_KINDS + _FILE_KINDS, True)
+_MEASUREMENT_PROFILE = NetworkSmokeCollectionProfile(
+    Collector(COLLECTOR_ID, MEASUREMENT_COLLECTOR_VERSION), _PROCESS_KINDS, False, measurement=True,
+)
 NETWORK_SMOKE_COLLECTORS = _NETWORK_PROFILE.collectors
 NETWORK_SMOKE_REQUIRED_COVERAGE = _NETWORK_PROFILE.required_coverage
 
@@ -60,6 +80,8 @@ def network_smoke_collection_profile(fixture_sha256: str) -> NetworkSmokeCollect
         return _NETWORK_PROFILE
     if fixture_sha256 == NETWORK_SMOKE_FILES_FIXTURE_SHA256:
         return _FILES_PROFILE
+    if fixture_sha256 == NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256:
+        return _MEASUREMENT_PROFILE
     raise EvidenceError("The fixture digest is outside the reviewed network smoke capture profile")
 
 
@@ -80,9 +102,7 @@ def verify_network_smoke_trace(
         bundle.inspect(RawReference(_TRACE_ID, offset, min(MAX_EVENT_BYTES, artifact.size_bytes - offset)))
         for offset in range(0, artifact.size_bytes, MAX_EVENT_BYTES)
     )
-    parsed = normalize_network_smoke_trace(
-        raw, experiment_id=bundle.manifest.run.experiment_id, artifact_id=_TRACE_ID, filesystem=profile.filesystem,
-    )
+    parsed = profile.normalize_trace(raw, experiment_id=bundle.manifest.run.experiment_id, artifact_id=_TRACE_ID)
     if any(event not in parsed.events for event in observations):
         description = "trace" if profile.filesystem else "process"
         raise EvidenceError(f"A sealed {description} record differs from the positive observations in its original trace")
@@ -102,6 +122,7 @@ class NetworkSmokeEvidenceObservation:
     fixture: FixtureReceiptReport | None
     wait: SmokeWait | None
     exit_event: Event | None
+    measurement: PairedDnsMeasurementReceipts | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,31 +217,51 @@ def _assess_network_smoke_capture(
     run_id: str, capture: ConsoleCaptureResult | None, *, interrupted: bool, fixture_sha256: str = NETWORK_SMOKE_FIXTURE_SHA256,
 ) -> _NetworkCaptureAssessment:
     """Assess staged bytes without creating a bundle or changing their coverage."""
+    return _assess_network_smoke_console(
+        run_id, capture.data if capture is not None else None,
+        console_eof=capture is not None and capture.end is CaptureEnd.EOF,
+        interrupted=interrupted, fixture_sha256=fixture_sha256,
+    )
+
+
+def _assess_network_smoke_console(
+    run_id: str, raw_console: bytes | None, *, console_eof: bool, interrupted: bool, fixture_sha256: str,
+) -> _NetworkCaptureAssessment:
+    """Reconstruct the network smoke observation under the supplied capture disposition."""
     limitations = ["Process coverage is limited to the reviewed root fixture under the guest strace clock."]
     profile = network_smoke_collection_profile(fixture_sha256)
     if profile.filesystem:
         limitations.append("Filesystem coverage is limited to the reviewed fixture scratch file under the guest strace clock.")
     artifacts: list[tuple[str, str, bytes]] = []
-    if capture is None:
+    if raw_console is None:
         decoded = SmokeCapture((), SmokeCaptureProblem.MISSING_END)
         framed = False
         limitations.append("No console capture was committed for this experiment.")
     else:
-        artifacts.append((_CONSOLE_ID, NETWORK_SMOKE_CONSOLE_COLLECTOR.id, capture.data))
-        decoded = decode_network_smoke_capture(capture.data, artifact_id=_CONSOLE_ID)
-        framed = decoded.problem is None and capture.end is CaptureEnd.EOF
+        artifacts.append((_CONSOLE_ID, NETWORK_SMOKE_CONSOLE_COLLECTOR.id, raw_console))
+        decoded = decode_network_smoke_capture(raw_console, artifact_id=_CONSOLE_ID)
+        framed = decoded.problem is None and console_eof
         if not framed:
-            limitations.append("The retained console has incomplete framing or exceeds the capture window.")
+            limitations.append(_CAPTURE_INCOMPLETE_LIMITATION)
     streams = {frame.stream: frame.data for frame in decoded.frames if frame.data is not None}
-    fixture, trace, wait = None, None, None
+    fixture, measurement, trace, wait, reported_exit = None, None, None, None, None
     if Stream.STDOUT in streams:
         stdout = streams[Stream.STDOUT]
         artifacts.append((_STDOUT_ID, FIXTURE_STDOUT_COLLECTOR.id, stdout))
-        fixture = decode_fixture_receipts(stdout, fixture_id=FixtureId.NETWORK, artifact_id=_STDOUT_ID)
+        if profile.measurement:
+            try:
+                measurement = decode_paired_dns_measurement_receipts(stdout, artifact_id=_STDOUT_ID)
+            except PairedDnsMeasurementReceiptError:
+                limitations.append("The retained DNS measurement stdout failed receipt validation.")
+            else:
+                reported_exit = measurement.reported_exit_code
+        else:
+            fixture = decode_fixture_receipts(stdout, fixture_id=FixtureId.NETWORK, artifact_id=_STDOUT_ID)
+            reported_exit = fixture.reported_exit_code
     if Stream.TRACE in streams:
         raw_trace = streams[Stream.TRACE]
         artifacts.append((_TRACE_ID, COLLECTOR_ID, raw_trace))
-        trace = normalize_network_smoke_trace(raw_trace, experiment_id=run_id, artifact_id=_TRACE_ID, filesystem=profile.filesystem)
+        trace = profile.normalize_trace(raw_trace, experiment_id=run_id, artifact_id=_TRACE_ID)
     if Stream.WAIT in streams:
         raw_wait = streams[Stream.WAIT]
         artifacts.append((_WAIT_ID, NETWORK_SMOKE_WAIT_COLLECTOR.id, raw_wait))
@@ -235,10 +276,9 @@ def _assess_network_smoke_capture(
     if (
         framed and trace is not None and trace.status is TraceStatus.OBSERVED and trace.root_exit_code in (0, 1)
         and terminal is not None and terminal.event_type is EventType.PROCESS_EXIT
-        and fixture is not None and fixture.status is ReceiptStatus.COMPLETE
         and wait is not None and wait.outcome is WaitOutcome.EXITED and wait.failure is None
         and wait.stderr == b"" and wait.stderr_omission is None
-        and trace.root_exit_code == fixture.reported_exit_code == wait.returncode
+        and trace.root_exit_code == reported_exit == wait.returncode
     ):
         exit_code = trace.root_exit_code
         exit_event = Event.from_mapping({
@@ -248,9 +288,9 @@ def _assess_network_smoke_capture(
             "raw_ref": terminal.raw_ref.to_dict(), "payload": {"fixture_id": FixtureId.NETWORK, "exit_code": exit_code},
         })
     if exit_code is None:
-        limitations.append("The root trace, fixture stdout and supervisor wait did not establish an agreed fixture exit.")
+        limitations.append(_EXIT_UNVERIFIED_LIMITATION)
     if interrupted:
-        limitations.append("Collection was interrupted.")
+        limitations.append(_INTERRUPTED_LIMITATION)
     coverage, complete = _trace_coverage(trace, exit_code is not None and not interrupted, limitations, profile)
     evidence = EvidenceStatus.UNAVAILABLE
     if complete:
@@ -258,6 +298,8 @@ def _assess_network_smoke_capture(
     elif trace is not None and trace.events:
         evidence = EvidenceStatus.PARTIAL
     return _NetworkCaptureAssessment(
-        NetworkSmokeEvidenceObservation(exit_code, evidence, coverage, tuple(limitations), decoded, trace, fixture, wait, exit_event),
+        NetworkSmokeEvidenceObservation(
+            exit_code, evidence, coverage, tuple(limitations), decoded, trace, fixture, wait, exit_event, measurement,
+        ),
         tuple(artifacts),
     )

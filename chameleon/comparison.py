@@ -22,6 +22,7 @@ from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .network_smoke_evidence import NetworkSmokeTraceLimitError, network_smoke_collection_profile, verify_network_smoke_trace
 from .network_smoke_store import verify_paired_http_events, verify_paired_packet_events
 from .normalization import NORMALIZATION_VERSION, NormalizationError, normalize_events
+from .paired_dns_measurement_evidence import claims_paired_dns_measurement, verify_paired_dns_measurement_evidence
 from .resource_qualification import ResourceQualificationError, verify_qemu_resource_events
 
 MAX_RUNS_PER_COHORT = 8
@@ -273,7 +274,10 @@ def _read_run(bundle: EvidenceBundle) -> _Run:
         events = bundle.verify()
         verify_ethernet_broker_events(bundle, events)
         verify_ethernet_broker_inventory(bundle, events)
-        verify_paired_packet_events(bundle, verified_events=events)
+        if claims_paired_dns_measurement(manifest.run):
+            verify_paired_dns_measurement_evidence(bundle, events)
+        else:
+            verify_paired_packet_events(bundle, verified_events=events)
         verify_paired_http_events(bundle, verified_events=events)
     except EvidenceError as exc:
         raise ComparisonError(f"Evidence verification failed for experiment {manifest.run.experiment_id}") from exc

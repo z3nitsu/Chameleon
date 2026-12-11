@@ -12,7 +12,7 @@ from typing import Literal
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from chameleon.network_smoke_enrollment import (
     MAX_ANALYSIS_PEER_BYTES, NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_SHA256 as FIXTURE_SHA256,
-    NetworkSmokeBuildReceipt, decode_analysis_peer,
+    NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, NetworkSmokeBuildReceipt, decode_analysis_peer,
 )
 from chameleon.probe_profile import NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE, NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE
 
@@ -25,6 +25,8 @@ _STDLIB = "usr/lib/python3.14"
 _PACKAGE = f"{_STDLIB}/chameleon"
 _FIXTURE = "fixture/network_smoke.py"
 _FILES_FIXTURE = "fixture/network_smoke_files.py"
+_MEASUREMENT_FIXTURE = "fixture/paired_dns_measurement.py"
+_FIXTURE_VERSIONS = ("v1", "v2", "dns-measurement")
 _NETWORK_PROTOCOL = f"{_PACKAGE}/network_smoke_protocol.py"
 _SUPERVISOR = f"{_PACKAGE}/network_smoke_supervisor.py"
 _PEER_FILE = "etc/chameleon/analysis-peer.v1.json"
@@ -47,6 +49,7 @@ _PROJECT_MODULES = (
     "link_topology.py", "link_upper_state.py", "network_smoke_enrollment.py", "network_smoke_init.py",
     "route_netlink.py", "simulation.py", "simulator_link.py", "simulator_peer.py", "virtualization.py", "worlds.py",
 )
+_MEASUREMENT_MODULES = ("network_service_wire.py", "paired_dns_measurement_protocol.py")
 
 
 class NetworkSmokeBuildError(probe.ProbeBuildError):
@@ -62,12 +65,15 @@ def _require_unreserved_paths(expected: dict[str, str]) -> None:
 
 def build_network_smoke(
     busybox: Path, busybox_sha256: str, runtime_root: Path, runtime_manifest: Path, runtime_manifest_sha256: str,
-    output: Path, *, peer_enrollment: Path | None = None, fixture_version: Literal["v1", "v2"] = "v1",
+    output: Path, *, peer_enrollment: Path | None = None, fixture_version: Literal["v1", "v2", "dns-measurement"] = "v1",
 ) -> NetworkSmokeBuildReceipt:
     """Assemble one reviewed fixture version in a new zero-NIC or paired image."""
     try:
-        if type(fixture_version) is not str or fixture_version not in ("v1", "v2"):
-            raise NetworkSmokeBuildError("Select one reviewed network fixture version, v1 or v2")
+        if type(fixture_version) is not str or fixture_version not in _FIXTURE_VERSIONS:
+            raise NetworkSmokeBuildError("Select one reviewed network fixture version, v1, v2, or dns-measurement")
+        measurement = fixture_version == "dns-measurement"
+        if measurement and peer_enrollment is None:
+            raise NetworkSmokeBuildError("The DNS measurement image requires a paired analysis peer enrollment")
         runtime._check_digest(busybox_sha256, "BusyBox")
         runtime._check_digest(runtime_manifest_sha256, "Network smoke runtime manifest")
         binary = probe._read_source(busybox, probe.MAX_BUSYBOX_BYTES, "BusyBox")
@@ -92,17 +98,22 @@ def build_network_smoke(
         _require_unreserved_paths(expected)
         if not _NETWORK_STDLIB <= expected.keys():
             raise NetworkSmokeBuildError("The network smoke runtime omits required socket or HTTP standard-library files")
+        if measurement and f"{_STDLIB}/ipaddress.py" not in expected:
+            raise NetworkSmokeBuildError("The DNS measurement runtime omits the required ipaddress standard-library file")
         executables = runtime._EXECUTABLES | extra_programs
         files, directories, runtime_bytes = runtime._collect_runtime(
             runtime_root, expected, max_bytes=runtime.MAX_RUNTIME_BYTES, max_file_bytes=runtime.MAX_RUNTIME_FILE_BYTES,
             executables=executables, dynamic_programs=runtime._DYNAMIC_PROGRAMS | extra_programs,
         )
 
-        fixture = probe._read_source(_ROOT / "fixtures" / "network_smoke.py", probe.MAX_INIT_BYTES, "Network fixture")
-        if runtime._sha256(fixture) != FIXTURE_SHA256:
+        fixture_path, fixture_sha256 = (
+            (_MEASUREMENT_FIXTURE, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256) if measurement else (_FIXTURE, FIXTURE_SHA256)
+        )
+        fixture = probe._read_source(_ROOT / "fixtures" / PurePosixPath(fixture_path).name, probe.MAX_INIT_BYTES, "Network fixture")
+        if runtime._sha256(fixture) != fixture_sha256:
             raise NetworkSmokeBuildError("Network fixture SHA-256 differs from the reviewed baseline")
-        fixture_sha256 = FIXTURE_SHA256
         read_only = frozenset({_PEER_FILE})
+        project_modules = _PROJECT_MODULES
         if fixture_version == "v2":
             wrapper = probe._read_source(_ROOT / "fixtures" / "network_smoke_files.py", probe.MAX_INIT_BYTES, "Network filesystem fixture")
             if runtime._sha256(wrapper) != NETWORK_SMOKE_FILES_FIXTURE_SHA256:
@@ -111,7 +122,10 @@ def build_network_smoke(
             read_only |= {_FILES_FIXTURE, _NETWORK_PROTOCOL}
             fixture_sha256 = NETWORK_SMOKE_FILES_FIXTURE_SHA256
         else:
-            files[_FIXTURE] = fixture
+            files[fixture_path] = fixture
+        if measurement:
+            project_modules += _MEASUREMENT_MODULES
+            read_only |= {fixture_path} | {f"{_PACKAGE}/{module}" for module in _MEASUREMENT_MODULES}
         init = probe._read_source(_ROOT / "fixtures" / "network_smoke_init.sh", probe.MAX_INIT_BYTES, "Network smoke init")
         if not init.startswith(b"#!/bin/busybox sh\n") or not init.endswith(b"\n") or b"\r" in init or b"\0" in init:
             raise NetworkSmokeBuildError("Network smoke init requires the reviewed BusyBox shebang and LF line endings")
@@ -120,7 +134,7 @@ def build_network_smoke(
         )
         files.update({f"{_PACKAGE}/{module}": probe._read_source(
             _ROOT / "chameleon" / module, _MAX_MODULE_BYTES, "Reviewed network smoke source",
-        ) for module in _PROJECT_MODULES})
+        ) for module in project_modules})
         files.update({"bin/busybox": binary, "init": init, _SUPERVISOR: supervisor})
         if peer_raw is not None:
             files[_PEER_FILE] = peer_raw
@@ -150,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runtime-manifest-sha256", required=True)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--peer-enrollment", type=Path)
-    parser.add_argument("--fixture-version", choices=("v1", "v2"), default="v1")
+    parser.add_argument("--fixture-version", choices=_FIXTURE_VERSIONS, default="v1")
     args = parser.parse_args(argv)
     try:
         receipt = build_network_smoke(**vars(args))

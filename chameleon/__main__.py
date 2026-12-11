@@ -335,6 +335,12 @@ def main(argv: list[str] | None = None) -> int:
         "--dns-scope", nargs=4, metavar=("BOOT_UUID", "DEVICE", "NAMESPACE_INODE", "ANALYSIS_IFINDEX"),
         help="Independent analysis TAP and namespace identities from the original paired enrollment",
     )
+    measurement = operations.add_parser(
+        "verify-paired-dns-measurement", help="Match retained DNS measurement attempts to their original TAP records",
+    )
+    measurement.add_argument("root", type=Path, help="Private evidence root directory")
+    measurement.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
+    measurement.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
     blackout_observations = operations.add_parser(
         "verify-blackout-observations", help="Verify retained Blackout observations against their original evidence",
     )
@@ -791,6 +797,8 @@ def main(argv: list[str] | None = None) -> int:
                 except ResearchAPIError as exc:
                     raise ConfigurationError(str(exc)) from exc
                 output = {"ok": True, "manifest_sha256": args.manifest_sha256, **receipt.to_dict()}
+            elif args.action == "verify-paired-dns-measurement":
+                output = _verify_paired_dns_measurement(args.root, args.experiment_id, args.manifest_sha256)
             elif args.action == "verify-blackout-observations":
                 output = _verify_blackout_observations(args.root, args.experiment_id, args.manifest_sha256)
             elif args.action == "verify-qemu-resources":
@@ -986,6 +994,17 @@ def _corroborate_network_smoke(
         bundle = EvidenceBundle.open(root, experiment_id)
         return {"ok": True, **corroborate_fixture_network(bundle, manifest_sha256=manifest_sha256, expected_dns_scope=expected_scope)}
     except (EvidenceError, FixtureNetworkCorroborationError) as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _verify_paired_dns_measurement(root: Path, experiment_id: str, manifest_sha256: str) -> dict[str, object]:
+    from .evidence import EvidenceBundle, EvidenceError
+    from .paired_dns_measurement_evidence import verify_paired_dns_measurement
+
+    try:
+        bundle = EvidenceBundle.open(root, experiment_id)
+        return {"ok": True, **verify_paired_dns_measurement(bundle, manifest_sha256=manifest_sha256)}
+    except EvidenceError as exc:
         raise ConfigurationError(str(exc)) from exc
 
 

@@ -40,6 +40,8 @@ _NETWORK_FIXTURE = "/fixture/network_smoke.py"
 _NETWORK_FIXTURE_SHA256 = "123c5139036b523dd4801eebf775ccafd42703a6519178bae40b5a9f4283091c"
 _NETWORK_FILES_FIXTURE = "/fixture/network_smoke_files.py"
 _NETWORK_FILES_FIXTURE_SHA256 = "c60e310bb9ba417181d3cdfd2b7ff9a3c613046f7c84767d5a84ee588522f6ac"
+_MEASUREMENT_FIXTURE = "/fixture/paired_dns_measurement.py"
+_MEASUREMENT_FIXTURE_SHA256 = "d24db2fce2d2de9c6702eac7a9524b9379402672b4b2393e2d59a619711b89d8"
 _NETWORK_PROTOCOL = "/usr/lib/python3.14/chameleon/network_smoke_protocol.py"
 _SYSCALLS = "execve,clone,clone3,fork,vfork,openat,write,unlink,unlinkat,exit,exit_group"
 _QUIET_SYSCALLS = (
@@ -51,6 +53,7 @@ _FIXTURE_SYSCALLS = {
     _QUIET_FIXTURE: _QUIET_SYSCALLS,
     _NETWORK_FIXTURE: _SYSCALLS,
     _NETWORK_FILES_FIXTURE: _SYSCALLS + ",close",
+    _MEASUREMENT_FIXTURE: _SYSCALLS,
 }
 
 
@@ -345,21 +348,41 @@ def main() -> int:
 
 
 def _network_fixture() -> tuple[str, str]:
-    try:
-        os.lstat(_NETWORK_FILES_FIXTURE)
-    except FileNotFoundError:
+    installed = []
+    for path, digest in (
+        (_NETWORK_FIXTURE, _NETWORK_FIXTURE_SHA256), (_NETWORK_FILES_FIXTURE, _NETWORK_FILES_FIXTURE_SHA256),
+        (_MEASUREMENT_FIXTURE, _MEASUREMENT_FIXTURE_SHA256),
+    ):
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            continue
+        installed.append((path, digest))
+    if not installed:
         return _NETWORK_FIXTURE, _NETWORK_FIXTURE_SHA256
+    if len(installed) != 1:
+        raise SupervisionError("The guest contains multiple reviewed network fixture paths")
+    return installed[0]
+
+
+def _require_paired_measurement_boot() -> None:
+    # Blackout images share this supervisor and do not install the analysis init module.
     try:
-        os.lstat(_NETWORK_FIXTURE)
-    except FileNotFoundError:
-        return _NETWORK_FILES_FIXTURE, _NETWORK_FILES_FIXTURE_SHA256
-    raise SupervisionError("The guest contains both reviewed network fixture paths")
+        from chameleon.network_smoke_init import _PAIRED, _boot_profile, _reviewed_invocation
+
+        if not _reviewed_invocation():
+            raise ValueError("Unexpected guest supervisor invocation")
+        _boot_profile(allowed=frozenset({_PAIRED}))
+    except (ImportError, OSError, ValueError, RuntimeError) as exc:
+        raise SupervisionError("The DNS measurement fixture requires the reviewed paired boot") from exc
 
 
 def run_network_smoke() -> int:
     """Emit independent trace, wait and fixture streams for the installed network fixture."""
     try:
         fixture, digest = _network_fixture()
+        if fixture == _MEASUREMENT_FIXTURE:
+            _require_paired_measurement_boot()
     except (SupervisionError, OSError) as error:
         capture = _Capture.unavailable(_Failure.from_error("guest-layout", error))
     else:

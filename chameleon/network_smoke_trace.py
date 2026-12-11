@@ -25,11 +25,13 @@ from .smoke_trace import (
 COLLECTOR_ID = "network-smoke-strace"
 COLLECTOR_VERSION = "1"
 FILES_COLLECTOR_VERSION = "2"
+MEASUREMENT_COLLECTOR_VERSION = "3"
 _NETWORK_EXEC = re.compile(
     rb'"/usr/bin/python3\.14", \["/usr/bin/python3\.14", "-I", "-S", "-B", "/fixture/network_smoke\.py"\], '
     rb'(?:0x[0-9a-f]+(?: /\* [0-9]+ vars? \*/)?|\[\]|NULL)'
 )
 _FILES_EXEC = re.compile(_NETWORK_EXEC.pattern.replace(rb"network_smoke\.py", rb"network_smoke_files\.py"))
+_MEASUREMENT_EXEC = re.compile(_NETWORK_EXEC.pattern.replace(rb"network_smoke\.py", rb"paired_dns_measurement\.py"))
 _FILES_SYSCALLS = _SYSCALLS | {b"close"}
 _SCRATCH_PREFIX = b"/tmp/chameleon-network-"
 _PATH = _SCRATCH_PREFIX + rb"[a-z0-9_]{8}/activity\.txt"
@@ -43,8 +45,7 @@ _ACTIVITY = b"chameleon network fixture\n"
 _FILE_CALLS = {b"openat", b"write", b"close", b"unlink", b"unlinkat"}
 
 
-def _reviewed_root(execs: list[_Call], artifact: str, issues: list[TraceIssue], *, filesystem: bool) -> _Call | None:
-    reviewed = _FILES_EXEC if filesystem else _NETWORK_EXEC
+def _reviewed_root(execs: list[_Call], artifact: str, issues: list[TraceIssue], reviewed: re.Pattern[bytes]) -> _Call | None:
     launches = [call for call in execs if call.result == b"0" and reviewed.fullmatch(call.arguments)]
     if len(launches) == 1:
         return launches[0]
@@ -195,6 +196,27 @@ def normalize_network_smoke_trace(
     directly observed operations on its single activity file. Parser health
     describes the trace. The caller establishes collection scope and origin.
     """
+    return _normalize_network_trace(
+        raw, experiment_id=experiment_id, artifact_id=artifact_id, source_sequence_start=source_sequence_start,
+        filesystem=filesystem, reviewed=_FILES_EXEC if filesystem is True else _NETWORK_EXEC,
+        version=FILES_COLLECTOR_VERSION if filesystem is True else COLLECTOR_VERSION,
+    )
+
+
+def normalize_paired_dns_measurement_trace(
+    raw: bytes, *, experiment_id: str, artifact_id: str, source_sequence_start: int = 1,
+) -> SmokeTraceReport:
+    """Normalize process observations for the exact reviewed paired DNS worker."""
+    return _normalize_network_trace(
+        raw, experiment_id=experiment_id, artifact_id=artifact_id, source_sequence_start=source_sequence_start,
+        filesystem=False, reviewed=_MEASUREMENT_EXEC, version=MEASUREMENT_COLLECTOR_VERSION,
+    )
+
+
+def _normalize_network_trace(
+    raw: bytes, *, experiment_id: str, artifact_id: str, source_sequence_start: int,
+    filesystem: bool, reviewed: re.Pattern[bytes], version: str,
+) -> SmokeTraceReport:
     if not isinstance(raw, bytes):
         raise TypeError("Trace must be retained as bytes")
     run = check_experiment(experiment_id)
@@ -210,7 +232,7 @@ def normalize_network_smoke_trace(
     lines = _read_lines(raw, artifact, issues)
     calls, exits = _calls_and_exits(lines, artifact, issues, syscalls=_FILES_SYSCALLS if filesystem else _SYSCALLS)
     execs = [call for call in calls if call.name == b"execve"]
-    root = _reviewed_root(execs, artifact, issues, filesystem=filesystem)
+    root = _reviewed_root(execs, artifact, issues, reviewed)
     if root is None:
         return SmokeTraceReport(TraceStatus.UNAVAILABLE, (), tuple(issues), None, None, None)
 
@@ -226,7 +248,6 @@ def normalize_network_smoke_trace(
         issues.append(TraceIssue("unexpected-fork", fork_call.line.reference(artifact)))
 
     ending = _terminal(lines, exits, root, other_execs, artifact, issues)
-    version = FILES_COLLECTOR_VERSION if filesystem else COLLECTOR_VERSION
     events = [_event(run, artifact, source_sequence_start, root.line, EventType.PROCESS_START,
                      {"pid": pid, "executable": _EXECUTABLE}, version=version)]
     if filesystem and not (foreign_task or other_execs or fork_call) and (

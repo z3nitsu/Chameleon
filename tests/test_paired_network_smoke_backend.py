@@ -17,12 +17,13 @@ from unittest.mock import Mock, patch
 from uuid import UUID
 
 from chameleon import controller, paired_network_smoke_backend as backend, paired_network_smoke_session as session
-from chameleon.config import decode_json_object
+from chameleon.config import ConfigurationError, decode_json_object
 from chameleon.console_capture import ActiveConsolePrefix, CaptureEnd, ConsoleCaptureResult
 from chameleon.controller import Budget, CleanupStatus, ContainmentRejected, EvidenceStatus, Outcome
 from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import CoverageStatus, canonical_json
 from chameleon.events import EventType, RawReference
+from chameleon.network_smoke_enrollment import NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
 from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
 from chameleon.paired_admission import PairedPausedObservation
 from chameleon.paired_direct_logs import PairedDirectLogFacts
@@ -40,6 +41,7 @@ from chameleon.simulator_paired_console import find_paired_simulator_readiness
 from chameleon.simulator_paired_observation import PairedSimulatorStartupPoll
 from chameleon.smoke_journal import Mutation, ProcessGeneration, SmokeJournal
 from chameleon.virtualization import PreflightError
+from chameleon.worlds import load_world
 from test_libvirt_control import POLICY as DISK_POLICY
 from test_network_smoke_evidence import transcript
 import test_paired_admission as fixture
@@ -282,6 +284,11 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
     def session(self):
         return session.PairedNetworkSmokeSession(self.lab, self.root, operator_authorized=True)
 
+    def measurement_lab(self):
+        analysis = self.lab.analysis
+        image = replace(analysis.image, fixture_sha256=NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256)
+        return replace(self.lab, analysis=replace(analysis, image=image))
+
     def bundle(self):
         bundle = EvidenceBundle.open(self.evidence, self.run_id)
         self.assertEqual(read_paired_network_smoke_provenance(bundle), self.lab.provenance)
@@ -337,6 +344,71 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
             (SIMULATOR, Mutation.DEFINE_SIMULATOR_PROBE), (SIMULATOR, Mutation.START_PAUSED),
         ])
         self.assertEqual((self.startup_checks, self.captures, self.capture_checks, evidence.mock_calls), ([], [], [], []))
+
+    def test_measurement_run_spec_requires_simulated_dns(self):
+        world = load_world(Path(__file__).resolve().parents[1] / "examples" / "custom.v1.json")
+        self.assertEqual(backend.paired_network_smoke_run_spec(world).world_sha256, world.sha256)
+        with self.assertRaisesRegex(ConfigurationError, "requires an enabled DNS simulator"):
+            backend.paired_network_smoke_run_spec(world, fixture_sha256=NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256)
+        self.assertEqual(self.measurement_lab().run_spec.fixture_sha256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256)
+
+    def test_measurement_execution_rejects_missing_or_combined_capture_before_state_access(self):
+        lab = self.measurement_lab()
+        with (
+            patch.object(session.PairedNetworkSmokeSession, "_state_identity") as state,
+            patch.object(EvidenceBundle, "open") as bundle,
+        ):
+            for capture_dns, capture_tcp in ((False, False), (True, True)):
+                with self.subTest(capture_dns=capture_dns, capture_tcp=capture_tcp):
+                    operation = session.PairedNetworkSmokeSession(lab, self.root, operator_authorized=True,
+                                                                  capture_dns=capture_dns, capture_tcp=capture_tcp)
+                    with self.assertRaisesRegex(ConfigurationError, "--capture-dns without --capture-tcp"):
+                        operation.run()
+                    with self.assertRaisesRegex(ConfigurationError, "--capture-dns without --capture-tcp"):
+                        operation.replay(self.run_id)
+        state.assert_not_called()
+        bundle.assert_not_called()
+        self.registration.assert_not_called()
+        self.bootstrap.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.mutations, [])
+
+    def test_measurement_pause_and_recovery_keep_the_no_collector_session(self):
+        lab = self.measurement_lab()
+        maintenance = session.PairedNetworkSmokeSession(lab, self.root, operator_authorized=True)
+        with patch.object(session.PairedNetworkSmokeSession, "_controller") as controller_factory:
+            controller_backend = controller_factory.return_value
+            self.assertIs(maintenance.qualify_paused(), controller_backend.qualify_paused.return_value)
+            controller_factory.assert_called_once_with(allow_new=True, paused_only=True)
+            controller_backend.qualify_paused.assert_called_once_with(lab.run_spec, cancellation=None)
+            controller_factory.reset_mock()
+            self.assertIs(maintenance.recover(), controller_backend.recover.return_value)
+            controller_factory.assert_called_once_with(allow_new=False)
+            controller_backend.recover.assert_called_once_with(expected_spec=lab.run_spec)
+
+    def test_measurement_backend_passes_only_the_enrolled_dns_scope_for_packet_capture(self):
+        lab = self.measurement_lab()
+        analysis = SimpleNamespace(lab=lab.analysis)
+        simulator = SimpleNamespace(lab=lab.simulator)
+        evidence = Mock(spec=NetworkSmokeEvidenceStore)
+        budget = Budget(self.run_id, monotonic() + 10)
+        for capture_dns, capture_tcp in ((False, False), (True, True), (True, False)):
+            with self.subTest(capture_dns=capture_dns, capture_tcp=capture_tcp):
+                controller_backend = backend.PairedNetworkSmokeBackend(
+                    lab, analysis, simulator, Mock(), evidence, operator_authorized=True, capture_dns=capture_dns,
+                    capture_tcp=capture_tcp, capture_resources=True,
+                )
+                if not capture_dns or capture_tcp:
+                    with self.assertRaises(ConfigurationError):
+                        controller_backend.prepare_collection(lab.run_spec, budget)
+                    evidence.reserve.assert_not_called()
+                else:
+                    controller_backend.prepare_collection(lab.run_spec, budget)
+        evidence.reserve.assert_called_once()
+        selected = evidence.reserve.call_args.kwargs
+        self.assertEqual(selected["dns_scope"], (lab.analysis.topology.namespace, lab.analysis.topology.analysis_ifindex))
+        self.assertIs(selected["include_tcp"], False)
+        self.assertIs(selected["capture_resources"], True)
 
     def test_qualification_returns_path_free_host_facts_without_resuming_or_collecting(self):
         controller_backend, journal, evidence, budget = self.prepare_paused_qualification()

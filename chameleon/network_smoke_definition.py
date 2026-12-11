@@ -12,7 +12,8 @@ from .boot_artifacts import (
 )
 from .console_capture import ConsoleCaptureError, LogIdentity
 from .network_smoke_enrollment import (
-    NETWORK_SMOKE_FIXTURE_DIGESTS, AnalysisPeerEnrollment, NetworkSmokeBuildReceipt, enroll_analysis_peer,
+    NETWORK_SMOKE_FIXTURE_DIGESTS, PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS, AnalysisPeerEnrollment,
+    NetworkSmokeBuildReceipt, enroll_analysis_peer,
 )
 from .probe_profile import (
     NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE, NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE,
@@ -65,7 +66,8 @@ def _enrolled_profile(
     if type(binding) is not LabBinding or type(image) is not NetworkSmokeBuildReceipt:
         raise NetworkSmokeDefinitionError("Network smoke requires typed domain and image enrollment")
     output = network_smoke_console_path(boot_policy, run_id)
-    if image.fixture_sha256 not in NETWORK_SMOKE_FIXTURE_DIGESTS or image.archive_sha256 != boot_policy.initrd.sha256:
+    fixture_digests = PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS if image.mode == "paired" else NETWORK_SMOKE_FIXTURE_DIGESTS
+    if image.fixture_sha256 not in fixture_digests or image.archive_sha256 != boot_policy.initrd.sha256:
         raise NetworkSmokeDefinitionError("The network smoke image differs from the enrolled fixture or initrd pin")
     if image.mode == "zero-nic":
         if link_policy is not None or peer_enrollment is not None or image.peer_enrollment_sha256 is not None:

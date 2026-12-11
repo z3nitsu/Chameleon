@@ -145,6 +145,12 @@ chameleon paired replay "$SOURCE_ID" --lab LAB.json --state STATE_DIRECTORY \
   --manifest-sha256 "$SOURCE_MANIFEST_SHA256"
 ```
 
+#### Paired DNS measurements
+
+Build the analysis image with `python -m tools.build_network_smoke --fixture-version dns-measurement` using the paired peer enrollment and reviewed runtime manifest. Include `usr/lib/python3.14/ipaddress.py` in that manifest. Enroll the new image receipt and archive digest in a connected world with simulated DNS enabled. The image contains only the reviewed DNS measurement workload. Keep the original artifacts and the matching source revision for replay. [Image builder](../tools/build_network_smoke.py) · [Verify a paired DNS measurement](COMPARISON.md#verify-a-paired-dns-measurement)
+
+Include `--capture-dns` on `paired run` and `paired replay`. This profile uses the DNS-only TAP collector. Use the ordinary paused qualification and recovery commands for the same enrollment. Live qualification still requires the intended KVM deployment. [Paired capture](COLLECTION.md#paired-network-smoke-startup)
+
 ### Native UDP peer probe
 
 For a new dedicated deployment, initialize the idle journal under a trusted parent as the enrolled unprivileged account. Put the returned `state` object and independently reviewed pins into a protected recipe. Run `chameleon network enroll-udp-probe` in the intended namespace to generate the private UDP lab configuration. [Initialize a native UDP deployment](WORLDS.md#initialize-a-native-udp-deployment) · [Enroll a native UDP probe](WORLDS.md#enroll-a-native-udp-probe)

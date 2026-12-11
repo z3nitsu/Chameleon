@@ -16,7 +16,10 @@ from .fixture_receipts import FixtureId
 from .libvirt_control import CommandRunner, _run_virsh
 from .link_upper_state import SysfsNetworkView
 from .network_smoke_direct_logs import NetworkSmokeDirectProvider
-from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS, NETWORK_SMOKE_FIXTURE_SHA256
+from .network_smoke_enrollment import (
+    NETWORK_SMOKE_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS,
+    _require_paired_measurement_capture,
+)
 from .network_smoke_paired_observation import PausedPairedNetworkSmokeFacts
 from .network_smoke_store import NetworkSmokeEvidenceStore
 from .paired_admission import PairedPausedObservation, _read_only_provider, _require_visible_pair, observe_paused_pair
@@ -53,8 +56,13 @@ def paired_network_smoke_run_spec(world: WorldPlan, *, fixture_sha256: str = NET
         world = validate_connected_world_plan(world)
     except ConfigurationError as exc:
         raise ContainmentRejected("Paired network smoke requires a canonical connected world") from exc
-    if type(fixture_sha256) is not str or fixture_sha256 not in NETWORK_SMOKE_FIXTURE_DIGESTS:
+    if type(fixture_sha256) is not str or fixture_sha256 not in PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS:
         raise ContainmentRejected("Paired network smoke requires an exact reviewed fixture digest")
+    if (
+        fixture_sha256 == NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
+        and world.settings()["network"]["dns"]["mode"] != "simulated"
+    ):
+        raise ConfigurationError("The paired DNS measurement fixture requires an enabled DNS simulator.")
     return RunSpec(FixtureId.NETWORK, fixture_sha256, world.sha256, world.timeout_seconds)
 
 
@@ -227,6 +235,9 @@ class PairedNetworkSmokeBackend:
 
     def prepare_collection(self, spec: RunSpec, budget: Budget) -> None:
         self.validate(spec, budget)
+        _require_paired_measurement_capture(
+            spec.fixture_sha256, capture_dns=self._dns_scope is not None, capture_tcp=self._capture_tcp,
+        )
         binding = self.lab.analysis.binding
         self._evidence.reserve(
             budget.run_id, spec=spec, world=self.lab.world, lab_binding_sha256=self.lab.sha256,

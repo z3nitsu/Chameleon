@@ -84,6 +84,19 @@ The DNS `tap_observation` reports `clock` as `host-realtime`. Available `request
 
 The interval describes two software timestamps on the analysis TAP and includes simulator turnaround. Clock stability remains unverified, so host clock adjustments can affect even an increasing pair. Establish receipt at the analysis guest through guest observations. A missing reply, fixture timeout, or capture socket drop leaves packet loss undetermined. Measuring loss requires identified attempts, receiver observations, and a defined waiting threshold. [Linux timestamping](https://docs.kernel.org/networking/timestamping.html#so-timestampns-also-so-timestampns-old-and-so-timestampns-new) · [IPPM round-trip delay](https://www.rfc-editor.org/rfc/rfc2681.html#section-2.7) · [IPPM round-trip loss](https://www.rfc-editor.org/rfc/rfc6673.html#section-4.3)
 
+### Verify a paired DNS measurement
+
+Use a sealed run from a paired DNS measurement image and verify it against its recorded manifest digest. [Build and enroll the measurement image](INSTALL.md#paired-dns-measurements)
+
+```sh
+chameleon evidence verify-paired-dns-measurement "$EVIDENCE_ROOT" "$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+The verifier rechecks the original supervisor frames, exact analysis exit and process coverage, enrollment, simulator qdisc readback, and sealed analysis TAP scope. Every scheduled query must appear in the captured packets. Replies must match the enrolled DNS response and the original guest bytes when a datagram reached userspace. Missing queries, conflicting records, or capture drops prevent a verified measurement report.
+
+The report links each guest receipt to its original TAP records and separates datagrams observed before the cutoff, elapsed receive cutoffs, and late datagrams. Guest elapsed bounds include endpoint processing and scheduling. Use separate controls to establish device-specific loss or a shaping effect. Replay and strict comparison verify the same retained analysis and capture scope. Replay can reproduce the reviewed inputs even when the recorded measurements were inconclusive. [Collection scope](COLLECTION.md#paired-network-smoke-startup)
+
 ### Verify recorded repeatability across worlds
 
 Use the same reviewed `network-smoke` v2 fixture and configured execution timeout for all runs. Select at least three distinct Blackout runs and at least one run in each of Ghost Internet, Broken Internet, Slow Internet, and Custom. Runs within each world must share their effective world, lab and snapshot, collector versions, and required collection policy. Retain the manifest digests and any independent DNS scopes needed to verify earlier captures.

@@ -22,7 +22,9 @@ from .fixture_receipts import FixtureId
 from .http_log import HTTP_LOG_COLLECTOR
 from .link_topology import NetworkNamespaceIdentity
 from .managed_evidence import PUBLICATION_DIRECTORY, publish_managed_bundle
-from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS
+from .network_smoke_enrollment import (
+    NETWORK_SMOKE_FIXTURE_DIGESTS, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS,
+)
 from .network_smoke_evidence import (
     _NetworkCaptureAssessment,
     _assess_network_smoke_capture,
@@ -213,8 +215,9 @@ def _make_reservation(
     except (ValueError, RecursionError) as exc:
         raise NetworkSmokeStoreError("The reserved world plan is invalid") from exc
     settings = resolved.settings()
+    reviewed = NETWORK_SMOKE_FIXTURE_DIGESTS if paired is None else PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS
     if (
-        spec.fixture_id != FixtureId.NETWORK or spec.fixture_sha256 not in NETWORK_SMOKE_FIXTURE_DIGESTS
+        spec.fixture_id != FixtureId.NETWORK or spec.fixture_sha256 not in reviewed
         or resolved != world or spec.world_sha256 != resolved.sha256
         or spec.timeout_seconds != resolved.timeout_seconds
         or (paired is None and settings["name"] != "blackout")
@@ -247,6 +250,10 @@ def _make_reservation(
         raise NetworkSmokeStoreError(str(exc)) from exc
     if type(include_tcp) is not bool or (include_tcp and dns_scope is None):
         raise NetworkSmokeStoreError("TCP control capture requires an explicit paired packet scope")
+    if spec.fixture_sha256 == NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256 and (
+        dns_scope is None or include_tcp or settings["network"]["dns"]["mode"] != "simulated"
+    ):
+        raise NetworkSmokeStoreError("Paired DNS measurements require an enrolled DNS service and DNS-only capture")
     if type(capture_http) is not bool or (capture_http and paired is None):
         raise NetworkSmokeStoreError("HTTP access capture requires an explicit paired simulator enrollment")
     if capture_http and settings["network"]["http"]["enabled"] is not True:
@@ -521,12 +528,17 @@ def _assessment(
                          if reservation.capture_http else
                          "Fixture network receipts are self-reports. Independent packet and server-side HTTP coverage are unavailable."),)
     else:
-        limitations += (
-            "Fixture network receipts are self-reports. DNS packet coverage is optional and has unknown completeness.",
-            ("DNS packets describe observations at the enrolled analysis TAP. Timestamps bound the recorded positives only."
-             if reservation.capture_http else
-             "DNS packets describe observations at the enrolled analysis TAP. Timestamps bound the recorded positives only. Peer delivery and server-side HTTP coverage are unavailable."),
-        )
+        if reservation.spec.fixture_sha256 == NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256:
+            limitations += (
+                "Paired DNS measurement readback checks guest replies and cutoffs against the enrolled TAP. Packet coverage has unknown completeness.",
+            )
+        else:
+            limitations += (
+                "Fixture network receipts are self-reports. DNS packet coverage is optional and has unknown completeness.",
+                ("DNS packets describe observations at the enrolled analysis TAP. Timestamps bound the recorded positives only."
+                 if reservation.capture_http else
+                 "DNS packets describe observations at the enrolled analysis TAP. Timestamps bound the recorded positives only. Peer delivery and server-side HTTP coverage are unavailable."),
+            )
         if reservation.include_tcp:
             limitations += (
                 "TCP records cover only observed payload-free setup at the analysis TAP. An incomplete handshake leaves the outcome unknown.",
@@ -608,6 +620,7 @@ def _read_verified_paired_packets(
     verified_events: tuple[Event, ...], allow_unqualified_scope: bool = False,
 ) -> PairedDnsCaptureEvidence:
     manifest = bundle.manifest
+    _require_paired_packet_sources(manifest.coverage, verified_events)
     collector = PAIRED_TRANSPORT_PCAP_COLLECTOR if include_tcp else PCAP_COLLECTOR
     if (
         type(include_tcp) is not bool or dict(manifest.run.collectors).get(collector.id) != collector.version
@@ -661,6 +674,16 @@ def _claims_paired_run(collectors: dict[str, str], artifact_names: set[str]) -> 
     )
 
 
+def _require_paired_packet_sources(coverage: tuple[CoverageRecord, ...], events: tuple[Event, ...]) -> None:
+    kinds = (*_DNS_TYPES, *_TCP_TYPES)
+    source = PCAP_COLLECTOR.id
+    if (
+        any(event.event_type in kinds and event.collector.id != source for event in events)
+        or any(item.event_type in kinds and item.collector_id != source for item in coverage)
+    ):
+        raise NetworkSmokeStoreError("Paired DNS and TCP observations and coverage require the reviewed packet collector")
+
+
 def verify_paired_packet_events(bundle: EvidenceBundle, *, verified_events: tuple[Event, ...]) -> None:
     """Rebuild the managed packet observations or verify explicitly unavailable coverage."""
     manifest = bundle.manifest
@@ -669,16 +692,8 @@ def verify_paired_packet_events(bundle: EvidenceBundle, *, verified_events: tupl
     source = PCAP_COLLECTOR.id
     if not (_claims_paired_run(collectors, names) or names & _PACKET_METADATA_ARTIFACTS):
         return
-    kinds = (*_DNS_TYPES, *_TCP_TYPES)
-    if (
-        any(event.event_type in kinds and event.collector.id != source for event in verified_events)
-        or any(item.event_type in kinds and item.collector_id != source for item in manifest.coverage)
-    ):
-        raise NetworkSmokeStoreError("Paired DNS and TCP observations and coverage require the reviewed packet collector")
     retained = bool(names & _PACKET_ARTIFACTS) or any(record.collector_id == source for record in manifest.artifacts)
     version = collectors.get(source)
-    if version is None and not retained:
-        return
     include_tcp = version == PAIRED_TRANSPORT_PCAP_COLLECTOR.version
     if retained:
         _read_verified_paired_packets(
@@ -686,6 +701,9 @@ def verify_paired_packet_events(bundle: EvidenceBundle, *, verified_events: tupl
         )
         return
 
+    _require_paired_packet_sources(manifest.coverage, verified_events)
+    if version is None:
+        return
     read_paired_network_smoke_provenance(bundle)
     if (
         version not in (PCAP_COLLECTOR.version, PAIRED_TRANSPORT_PCAP_COLLECTOR.version)
