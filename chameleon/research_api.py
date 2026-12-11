@@ -635,6 +635,10 @@ class ResearchAPI:
             ],
             "recorded_clean_exits": exits,
         }
+        if "listener_startup" in report:
+            document["listener_startup"] = [
+                {**row, "monotonic_ns": str(row["monotonic_ns"])} for row in cast(list[dict[str, object]], report["listener_startup"])
+            ]
         workload = cast(dict[str, object] | None, report.get("workload_resources"))
         if workload is not None:
             fields = ("window_start_ns", "window_end_ns", "cpu_usage_delta_usec",

@@ -118,6 +118,8 @@ chameleon network verify-isolation-study "$EVIDENCE_ROOT/$RUN_ID" --manifest-sha
 
 Use an existing private `0700` evidence root owned by the controller account. Read `RUN_ID` and `MANIFEST_SHA256` from the successful qualification report. The packet retains original broker frames, the stopped consoles, and the controller's recorded exit receipts and host monotonic timing. The verifier replays all 14 controls and reports the original broker row and console byte ranges. The three denied destinations per environment must appear on the enrolled ingress as valid UDP and produce no write. Each witness must also report receiving its permitted control. Use the run's independent host and lifecycle observations when assessing the deployment's containment. [Broker capture checks](../chameleon/broker_isolation_capture.py)
 
+Version 3 packets record the four exact console samples the controller accepted before releasing the senders. Each record pins the prefix length, SHA-256, and monotonic read time. The verifier replays those bytes from offset zero of the stopped console, checks that the enrolled listener was ready, and checks that the read fell between the last listener resume and the sender barrier. Versions 1 and 2 remain readable with their stopped-console records and original resume timing.
+
 Use `--measure-workload-cgroup` inside the dedicated cgroup to retain CPU, memory, and exact process membership for the controller and all six guests. Use `measure-packet-storage --kind isolation-study` with the recorded manifest digest to measure the retained packet on Linux. [Native workload measurement](COLLECTION.md#measure-the-native-udp-workload) · [Native packet storage](COLLECTION.md#measure-native-network-packet-storage)
 
 To read the original bytes for one reported control or console phase, supply the values from the verified packet report. For a measured packet, use `--kind workload` with the manifest digest alone. Each response gives the byte range relative to the original artifact, the base64 data, and the SHA-256 of the selected bytes.
@@ -126,11 +128,11 @@ To read the original bytes for one reported control or console phase, supply the
 chameleon network inspect-isolation-study "$EVIDENCE_ROOT/$RUN_ID" \
   --manifest-sha256 "$MANIFEST_SHA256" --kind broker --instance beta --case "$CASE"
 chameleon network inspect-isolation-study "$EVIDENCE_ROOT/$RUN_ID" \
-  --manifest-sha256 "$MANIFEST_SHA256" --kind console --instance alpha --role witness --phase started
+  --manifest-sha256 "$MANIFEST_SHA256" --kind console --instance alpha --role witness --phase startup-prefix
 chameleon research serve "$BUNDLE_ROOT" --workspace --isolation-study-root "$EVIDENCE_ROOT"
 ```
 
-The workspace uses the same verifier for the selected run and its original bytes. Keep the evidence root and recorded digests under trusted custody. Use the packet alongside the original deployment checks when reporting qualification results. [Research workspace](RESEARCH.md#browser-workspace)
+The workspace uses the same verifier for the selected run and its original bytes. Open **Startup sample** beside a listener to see the exact prefix and its recorded timestamp. Use **Started** to inspect the single readiness record in the stopped console. Keep the evidence root and recorded digests under trusted custody. Use the packet alongside the original deployment checks when reporting qualification results. [Research workspace](RESEARCH.md#browser-workspace)
 
 If the original run requires retirement, use `chameleon network recover-isolation-study RUN_ID --lab "$LAB" --operator-authorized` in its enrolled namespace. After verified retirement the controller binds the packet manifest and output directory to the original guest generations and deployment in the journal. A failure with `publication_receipt_recorded` confirms that binding. Use its `attempt_id` to retry a fully staged packet in the original evidence root.
 

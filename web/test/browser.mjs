@@ -66,7 +66,7 @@ from test_cgroup_workload_evidence import snapshot
 from test_dns_frontend_probe_evidence import _dns_frame
 from test_evidence import coverage, metadata, observed, seal
 from test_fixture_profile_report import FixtureProfileReportTests
-from test_isolation_study_packet import measured_observations, original_observations
+from test_isolation_study_packet import listener_observations, measured_observations, original_observations
 from test_network_dns_port import arp_request, udp_query
 from test_network_environment import grant
 from test_network_peer_port import UDP_PORT, ports_for
@@ -308,7 +308,9 @@ assert verify_dns_frontend_study_packet(dns_directory) == dns_report
 
 isolation_studies = {}
 isolation_study_root = Path(sys.argv[6])
-for label, run_id, generate in (('measured', '1' * 32, measured_observations), ('unmeasured', '2' * 32, original_observations)):
+for label, run_id, generate in (('measured', '1' * 32, measured_observations),
+                                ('unmeasured', '2' * 32, original_observations),
+                                ('startup', '3' * 32, listener_observations)):
     groups, result = generate()
     exits = tuple(replace(exit, owner=replace(exit.owner, run_id=run_id)) for exit in result.exits)
     workload = result.workload
@@ -316,6 +318,10 @@ for label, run_id, generate in (('measured', '1' * 32, measured_observations), (
         retired = snapshot(100, 108, 1, peak=workload_peak, usage=14, pids=frozenset({workload.controller_pid}))
         workload = replace(workload, run_id=run_id, retired=retired)
     result = replace(result, run_id=run_id, exits=exits, workload=workload)
+    if result.listener_startup is not None:
+        first, second, *other = result.listener_startup
+        result = replace(result, listener_startup=(replace(first, monotonic_ns=second.monotonic_ns),
+                                                   replace(second, monotonic_ns=first.monotonic_ns), *other))
     files, marker = prepare_isolation_study(run_id, groups, result)
     directory = isolation_study_root / run_id
     directory.mkdir(mode=0o700)
@@ -798,7 +804,7 @@ try {
   const studyControls = page.getByRole('table', { name: 'Isolation controls', exact: true });
   const studyRaw = page.getByLabel('Original isolation bytes (base64)', { exact: true });
   const studyWorkload = page.getByRole('heading', { name: 'Workload resources', exact: true });
-  const { unmeasured: plainStudy, measured: measuredStudy } = isolationStudies;
+  const { unmeasured: plainStudy, measured: measuredStudy, startup: startupStudy } = isolationStudies;
   const plainDetail = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/isolation-studies/${plainStudy.run_id}`);
   await studyRun.selectOption(plainStudy.run_id);
   const plainResponse = await plainDetail;
@@ -806,6 +812,7 @@ try {
   assert.equal((await plainResponse.json()).manifest_sha256, plainStudy.manifest_sha256);
   await studyControls.waitFor();
   assert.equal(await studyWorkload.count(), 0);
+  assert.equal(await page.getByRole('button', { name: /^Inspect startup sample for / }).count(), 0);
 
   const studyDetailPath = `/api/v1/isolation-studies/${measuredStudy.run_id}`;
   const studyDetail = page.waitForResponse(response => new URL(response.url()).pathname === studyDetailPath);
@@ -903,6 +910,64 @@ try {
   } finally {
     await writeFile(alphaReceipt.file, alphaReceipt.bytes);
     await writeFile(studyManifestFile, studyManifest);
+  }
+
+  const startupPath = `/api/v1/isolation-studies/${startupStudy.run_id}`;
+  const startupDetail = page.waitForResponse(response => new URL(response.url()).pathname === startupPath);
+  await studyRun.selectOption(startupStudy.run_id);
+  const startupResponse = await startupDetail;
+  assert.equal(startupResponse.status(), 200, await startupResponse.text());
+  const startupReport = await startupResponse.json();
+  assert.equal(startupReport.version, 3);
+  assert.deepEqual(startupReport.listener_startup, startupStudy.listener_startup.map(sample => ({
+    ...sample, monotonic_ns: String(sample.monotonic_ns),
+  })));
+  await studyInstance.waitFor();
+  assert.equal(await studyWorkload.count(), 0);
+  assert.equal(await page.getByRole('button', { name: 'Inspect startup sample for sender' }).count(), 0);
+  const startupTable = page.getByRole('table', { name: 'Guest console receipts', exact: true });
+  const startupButton = startupTable.getByRole('button', { name: 'Inspect startup sample for witness', exact: true });
+  const sample = startupReport.listener_startup.find(item => item.instance_id === 'alpha' && item.machine_id === 'witness');
+  await startupTable.getByText(`${sample.monotonic_ns} ns`, { exact: true }).waitFor();
+  const startupRawPath = `${startupPath}/artifacts/console`;
+  const matchesStartupRaw = url => url.pathname === startupRawPath && url.searchParams.get('phase') === 'startup-prefix';
+  const startupRead = page.waitForResponse(response => matchesStartupRaw(new URL(response.url())));
+  await startupButton.click();
+  const startupRawResponse = await startupRead;
+  assert.equal(startupRawResponse.status(), 200, await startupRawResponse.text());
+  const startupSelectors = { instance_id: 'alpha', role: 'witness', phase: 'startup-prefix' };
+  assert.deepEqual(Object.fromEntries(new URL(startupRawResponse.url()).searchParams), {
+    manifest_sha256: startupStudy.manifest_sha256, ...startupSelectors,
+  });
+  const startupFile = 'alpha.witness.console';
+  const startupConsole = await readFile(join(isolationStudyRoot, startupStudy.run_id, startupFile));
+  const startupBytes = startupConsole.subarray(0, sample.length);
+  assert.ok(startupConsole.length > startupBytes.length);
+  assert.match(startupBytes.toString('ascii'), /kernel console notice\r\n$/);
+  assert.equal(createHash('sha256').update(startupBytes).digest('hex'), sample.sha256);
+  assert.deepEqual(await startupRawResponse.json(), {
+    run_id: startupStudy.run_id, manifest_sha256: startupStudy.manifest_sha256, kind: 'console', artifact: startupFile,
+    offset: 0, length: sample.length, encoding: 'base64', data: startupBytes.toString('base64'), sha256: sample.sha256,
+    ...startupSelectors,
+  });
+  await studyRaw.filter({ hasText: startupBytes.toString('base64') }).waitFor();
+
+  // A self-consistent replacement slice still conflicts with the verified listener sample.
+  await page.route(matchesStartupRaw, async route => {
+    const original = await route.fetch();
+    const current = await original.json();
+    const changed = Buffer.from(current.data, 'base64');
+    changed[0] ^= 1;
+    await route.fulfill({ response: original, json: {
+      ...current, data: changed.toString('base64'), sha256: createHash('sha256').update(changed).digest('hex'),
+    } });
+  });
+  try {
+    await startupButton.click();
+    await page.getByRole('alert').filter({ hasText: 'does not match the selected artifact and byte range' }).waitFor();
+    assert.equal(await studyRaw.count(), 0);
+  } finally {
+    await page.unroute(matchesStartupRaw);
   }
 
   await page.getByRole('button', { name: 'Evidence', exact: true }).click();

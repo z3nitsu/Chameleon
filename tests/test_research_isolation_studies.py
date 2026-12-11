@@ -15,7 +15,7 @@ from unittest.mock import patch
 from chameleon import isolation_study_packet as packet
 from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.research_http import create_research_server
-from test_isolation_study_packet import RUN, measured_observations, original_observations
+from test_isolation_study_packet import RUN, listener_observations, original_observations
 from test_research_http import _RequestStream
 
 
@@ -32,7 +32,7 @@ class ResearchIsolationStudyTests(unittest.TestCase):
         self.primary.mkdir()
         self.directory.mkdir(parents=True)
         self.api = ResearchAPI(self.primary, isolation_study_root=self.studies)
-        groups, result = measured_observations()
+        groups, result = listener_observations(measured=True)
         high = 1 << 53
         workload = result.workload
         self.assertIsNotNone(workload)
@@ -52,6 +52,7 @@ class ResearchIsolationStudyTests(unittest.TestCase):
         shifted = replace(
             result, captures=captures, listener_barrier_ns=result.listener_barrier_ns + high,
             resume_ack_ns=tuple((member, when + high) for member, when in result.resume_ack_ns),
+            listener_startup=tuple(replace(sample, monotonic_ns=sample.monotonic_ns + high) for sample in result.listener_startup),
             workload=replace(workload, **observations),
         )
         self.install(groups, shifted)
@@ -92,6 +93,9 @@ class ResearchIsolationStudyTests(unittest.TestCase):
             self.assertEqual(detail[name], str(offline[name]))
         self.assertEqual(detail["controls"][0]["completed_ns"], str(offline["controls"][0]["completed_ns"]))
         self.assertEqual(detail["resume_ack_ns"][0]["monotonic_ns"], str(offline["resume_ack_ns"][0]["monotonic_ns"]))
+        self.assertEqual(detail["listener_startup"], [
+            {**row, "monotonic_ns": str(row["monotonic_ns"])} for row in offline["listener_startup"]
+        ])
         self.assertEqual(detail["workload_resources"]["lifetime_memory_peak_bytes"], str((1 << 53) + 15))
         self.assertEqual(detail["recorded_clean_exits"][0]["generation"]["start_ticks"], "51")
 
@@ -99,6 +103,7 @@ class ResearchIsolationStudyTests(unittest.TestCase):
         queries = (
             ("broker", {"instance_id": "alpha", "case": "ungranted-peer"}, "broker.jsonl"),
             ("console", {"instance_id": "beta", "role": "witness", "phase": "success"}, "beta.witness.console"),
+            ("console", {"instance_id": "beta", "role": "witness", "phase": "startup-prefix"}, "beta.witness.console"),
             ("workload", {}, "workload-resources.json"),
         )
         for kind, selectors, name in queries:
@@ -116,6 +121,12 @@ class ResearchIsolationStudyTests(unittest.TestCase):
                 self.assertEqual({key: receipt[key] for key in selectors}, selectors)
                 if kind == "workload":
                     self.assertEqual(exact, self.payloads[name])
+                if selectors.get("phase") == "startup-prefix":
+                    sample = next(row for row in self.api.isolation_study(RUN)["listener_startup"]
+                                  if (row["instance_id"], row["machine_id"]) == ("beta", "witness"))
+                    self.assertEqual((offset, length, receipt["sha256"]), (0, sample["length"], sample["sha256"]))
+        self.require_problem(ResearchProblem.NOT_FOUND, self.inspect, "console",
+                             instance_id="alpha", role="sender", phase="startup-prefix")
 
     def test_pin_or_unrelated_artifact_failure_withholds_original_bytes(self):
         selectors = {"instance_id": "alpha", "case": "peer-before"}
@@ -140,7 +151,9 @@ class ResearchIsolationStudyTests(unittest.TestCase):
         (self.directory / "workload-resources.json").unlink()
         self.install(groups, result)
         self.require_problem(ResearchProblem.NOT_FOUND, self.inspect, "workload")
-        self.assertNotIn("workload_resources", self.api.isolation_study(RUN))
+        self.require_problem(ResearchProblem.NOT_FOUND, self.inspect, "console",
+                             instance_id="alpha", role="receiver", phase="startup-prefix")
+        self.assertTrue({"workload_resources", "listener_startup"}.isdisjoint(self.api.isolation_study(RUN)))
         self.studies.rename(self.root / "retired")
         self.studies.mkdir()
         self.require_problem(ResearchProblem.UNAVAILABLE, self.api.list_isolation_studies)

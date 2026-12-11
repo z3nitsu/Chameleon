@@ -25,7 +25,7 @@ from .controller import Budget
 from .ethernet_broker_evidence import _collect_rows
 from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _SHA256, _fields, experiment_id
-from .isolation_probe_console import verify_isolation_probe_console
+from .isolation_probe_console import IsolationProbeConsoleError, find_isolation_probe_started, verify_isolation_probe_console
 from .isolation_probe_enrollment import ISOLATION_INSTANCES, ISOLATION_ROLES, compile_isolation_probe, isolation_controls
 from .native_packet_publication import _require_publication_budget, _resume_native_packet
 from .network_attribution import NetworkEnvironmentBindings
@@ -55,9 +55,10 @@ _MARKER_FIELDS = {"version", "scope", "run_id", "window_start_ns", "window_end_n
                   "resume_ack_ns", "recorded_clean_exits", "artifacts"}
 _BROKER_FIELDS = {"completed_ns", "port_sequence", "payload", "ingress_frame", "egress_frame"}
 _MEMBER_FIELDS = {"instance_id", "machine_id", "domain_uuid"}
+_STARTUP_FIELDS = _MEMBER_FIELDS | {"monotonic_ns", "length", "sha256"}
 _RECEIPT_FIELDS = {field.name for field in fields(ScopedIsolationProbeReceipt)}
 _CASE_NAMES = frozenset(case.name for case in isolation_controls(ISOLATION_INSTANCES[0]))
-_CONSOLE_PHASES = ("routes", "started", "success")
+_CONSOLE_PHASES = ("routes", "started", "success", "startup-prefix")
 
 
 class IsolationStudySelectionError(EvidenceError):
@@ -128,9 +129,17 @@ class _VerifiedIsolationStudy:
             selectors = {"instance_id": selection.instance_id, "role": selection.role, "phase": selection.phase}
             console = next(row for row in cast(list[dict[str, object]], self.report["consoles"])
                            if row["instance_id"] == selection.instance_id and row["role"] == selection.role)
-            locator = cast(dict[str, int], console[selection.phase])
             artifact = cast(str, console["artifact"])
-            offset, length = locator["offset"], locator["length"]
+            if selection.phase == "startup-prefix":
+                samples = cast(list[dict[str, object]], self.report.get("listener_startup", []))
+                sample = next((row for row in samples if (row["instance_id"], row["machine_id"])
+                               == (selection.instance_id, selection.role)), None)
+                if sample is None:
+                    raise IsolationStudyArtifactMissing("An active startup prefix was not retained for this isolation console.")
+                offset, length = 0, cast(int, sample["length"])
+            else:
+                locator = cast(dict[str, int], console[selection.phase])
+                offset, length = locator["offset"], locator["length"]
         raw = self.artifacts[artifact][offset:offset + length]
         return {
             "run_id": self.report["run_id"], "manifest_sha256": selection.manifest_sha256, "kind": selection.kind,
@@ -258,7 +267,7 @@ def _read_enrollment(raw: bytes) -> tuple[tuple[IsolationEnvironment, ...], dict
 
 def _read_lifecycle(
     run_id: str, document: dict[str, object], ports: tuple[EthernetPort, ...], window: tuple[int, int],
-) -> tuple[str, tuple[BatchGeneration, ...], int, int]:
+) -> tuple[str, tuple[BatchGeneration, ...], int, int, dict[EthernetPort, dict[str, object]]]:
     entries = document["recorded_clean_exits"]
     acks = document["resume_ack_ns"]
     barrier = _timestamp(document["listener_barrier_ns"])
@@ -293,7 +302,27 @@ def _read_lifecycle(
         ):
             raise EvidenceError("Isolation resume acknowledgment differs from the listener-first barrier")
         previous = when
-    return next(iter(boots)), tuple(exit.generation for exit in exits.values()), _timestamp(acks[0]["monotonic_ns"]), previous
+    samples = {}
+    if document["version"] == 3:
+        startup = document["listener_startup"]
+        if type(startup) is not list or len(startup) != len(listeners):
+            raise EvidenceError("Isolation startup samples must cover the exact listener roster")
+        last_listener_resume = _timestamp(acks[len(listeners) - 1]["monotonic_ns"])
+        for port, raw in zip(listeners, startup, strict=True):
+            row = _fields(raw, "isolation listener startup sample", _STARTUP_FIELDS)
+            member = BatchMember(**{key: row[key] for key in _MEMBER_FIELDS})
+            length, digest = row["length"], row["sha256"]
+            if member != exits[port].owner.member:
+                raise EvidenceError("An isolation startup sample differs from its original listener")
+            if not last_listener_resume <= _timestamp(row["monotonic_ns"]) <= barrier:
+                raise EvidenceError("An isolation startup sample is outside the listener barrier")
+            if (
+                type(length) is not int or not 0 < length <= MAX_ROUTE_PROBE_CONSOLE_BYTES
+                or type(digest) is not str or _SHA256.fullmatch(digest) is None
+            ):
+                raise EvidenceError("An isolation startup prefix has an invalid length or digest")
+            samples[port] = row
+    return next(iter(boots)), tuple(exit.generation for exit in exits.values()), _timestamp(acks[0]["monotonic_ns"]), previous, samples
 
 
 def _artifact_limits() -> dict[str, int]:
@@ -308,21 +337,28 @@ def _verify_packet_contents(
     experiment_id(run_id)
     if type(manifest) is not bytes or not 0 < len(manifest) <= MAX_ISOLATION_STUDY_MARKER_BYTES:
         raise EvidenceError("Isolation packet completion marker has an invalid extent")
-    document = _read_canonical(manifest, "isolation packet completion marker", _MARKER_FIELDS, versions=(1, 2))
+    label = "isolation packet completion marker"
+    document = decode_json_object(manifest)
+    version = document.get("version")
+    if type(version) is not int or version not in (1, 2, 3) or _json(document) != manifest:
+        raise EvidenceError(f"Invalid {label} version or encoding")
+    _fields(document, label, _MARKER_FIELDS | ({"listener_startup"} if version == 3 else set()))
     if document["scope"] != ISOLATION_STUDY_SCOPE or document["run_id"] != run_id:
         raise EvidenceError("Isolation packet differs from its reserved run or scope")
     start, end = _timestamp(document["window_start_ns"]), _timestamp(document["window_end_ns"])
     if start >= end:
         raise EvidenceError("Isolation packet has an invalid broker window")
     limits = _artifact_limits()
-    if document["version"] == 2:
+    inventory_data = document["artifacts"]
+    measured = version == 2 or (version == 3 and type(inventory_data) is dict and CGROUP_WORKLOAD_ARTIFACT in inventory_data)
+    if measured:
         limits[CGROUP_WORKLOAD_ARTIFACT] = MAX_CGROUP_WORKLOAD_BYTES
-    inventory = _fields(document["artifacts"], "isolation packet artifact inventory", set(limits))
+    inventory = _fields(inventory_data, "isolation packet artifact inventory", set(limits))
     require_names({*limits, _COMPLETE})
     payloads = {name: _read_batch_artifact(read, name, limit, inventory[name]) for name, limit in limits.items()}
     fixtures, images = _read_enrollment(payloads[_ENROLLMENT])
     ports = tuple(port for fixture in fixtures for port in fixture.ports)
-    boot_id, generations, first_resume, final_resume = _read_lifecycle(run_id, document, ports, (start, end))
+    boot_id, generations, first_resume, final_resume, samples = _read_lifecycle(run_id, document, ports, (start, end))
     controls = _replay_broker(fixtures, payloads[_BROKER], (start, end), final_resume)
     consoles = []
     for fixture in fixtures:
@@ -337,13 +373,26 @@ def _verify_packet_contents(
             ):
                 raise EvidenceError("Isolation packet image differs from its enrolled routes or probe")
             artifact = _console_name(port)
-            observed = verify_isolation_probe_console(payloads[artifact], routes=routes, probe=probe)
+            raw_console = payloads[artifact]
+            observed = verify_isolation_probe_console(raw_console, routes=routes, probe=probe)
+            if port in samples:
+                sample = samples[port]
+                length = cast(int, sample["length"])
+                prefix = raw_console[:length]
+                if len(prefix) != length or sha256(prefix).hexdigest() != sample["sha256"]:
+                    raise EvidenceError("An isolation startup prefix differs from its stopped console")
+                try:
+                    started = find_isolation_probe_started(prefix, routes=routes, probe=probe)
+                except IsolationProbeConsoleError as exc:
+                    raise EvidenceError("An isolation startup prefix contains an unexpected or completed probe record") from exc
+                if started is None:
+                    raise EvidenceError("An isolation startup prefix lacks complete listener readiness")
             consoles.append({"instance_id": instance, "role": role, "image_sha256": image.archive_sha256,
                              "topology_sha256": topology, "artifact": artifact, "sha256": observed.route.console_sha256,
                              "routes": {"offset": observed.route.offset, "length": observed.route.length},
                              "started": asdict(observed.started), "success": asdict(observed.success)})
     report = {key: value for key, value in document.items() if key != "artifacts"}
-    if document["version"] == 2:
+    if measured:
         report["workload_resources"] = verify_cgroup_workload(
             payloads[CGROUP_WORKLOAD_ARTIFACT], run_id=run_id, boot_id=boot_id, guests=generations,
             broker_window=(start, end), first_resume_ns=first_resume, expected_scope=ISOLATION_CGROUP_WORKLOAD_SCOPE,
@@ -361,7 +410,7 @@ def _verify_packet(
 def _prepare_packet(
     run_id: str, groups: tuple[NativeIsolationEnvironment, ...], result: NativeIsolationStudyResult,
 ) -> tuple[dict[str, bytes], bytes]:
-    from .qemu_isolation_study import NativeIsolationEnvironment, NativeIsolationStudyResult
+    from .qemu_isolation_study import NativeIsolationEnvironment, NativeIsolationListenerStartup, NativeIsolationStudyResult
 
     if type(result) is not NativeIsolationStudyResult or result.run_id != run_id or type(groups) is not tuple or any(
         type(group) is not NativeIsolationEnvironment for group in groups
@@ -399,12 +448,27 @@ def _prepare_packet(
     }
     if result.workload is not None:
         payloads[CGROUP_WORKLOAD_ARTIFACT] = encode_cgroup_workload(result.workload)
-    marker = _json({"version": 2 if result.workload is not None else 1, "scope": ISOLATION_STUDY_SCOPE, "run_id": run_id,
+    startup = result.listener_startup
+    version = 2 if result.workload is not None else 1
+    extra = {}
+    if startup is not None:
+        if type(startup) is not tuple or len(startup) != sum(port.attachment.machine_id != "sender" for port in ports) or any(
+            type(sample) is not NativeIsolationListenerStartup or type(sample.member) is not BatchMember
+            or type(sample.prefix) is not bytes or not 0 < len(sample.prefix) <= MAX_ROUTE_PROBE_CONSOLE_BYTES
+            for sample in startup
+        ):
+            raise EvidenceError("Isolation study requires typed startup observations for all listeners")
+        version = 3
+        extra["listener_startup"] = [
+            {**asdict(sample.member), "monotonic_ns": _timestamp(sample.monotonic_ns),
+             "length": len(sample.prefix), "sha256": sha256(sample.prefix).hexdigest()} for sample in startup
+        ]
+    marker = _json({"version": version, "scope": ISOLATION_STUDY_SCOPE, "run_id": run_id,
                     "window_start_ns": start, "window_end_ns": end, "listener_barrier_ns": result.listener_barrier_ns,
                     "resume_ack_ns": [{**asdict(member), "monotonic_ns": when} for member, when in result.resume_ack_ns],
                     "recorded_clean_exits": [asdict(exits[_port_key(port)]) for port in ports],
                     "artifacts": {name: {"size_bytes": len(raw), "sha256": sha256(raw).hexdigest()}
-                                  for name, raw in payloads.items()}})
+                                  for name, raw in payloads.items()}, **extra})
     if len(marker) > MAX_ISOLATION_STUDY_MARKER_BYTES:
         raise EvidenceError("Isolation packet completion marker exceeds its byte limit")
     return payloads, marker

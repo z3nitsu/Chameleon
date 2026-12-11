@@ -3,7 +3,7 @@
 
 import base64
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import replace
+from dataclasses import asdict, replace
 import errno
 import io
 import json
@@ -29,7 +29,9 @@ from chameleon.isolation_probe import encode_isolation_probe_record
 from chameleon.isolation_probe_enrollment import compile_isolation_probe
 from chameleon.probe_profile import ISOLATION_PROBE_KERNEL_COMMAND_LINE
 from chameleon.qemu_batch_journal import BatchGeneration, BatchOwner
-from chameleon.qemu_isolation_study import NativeIsolationEnvironment, NativeIsolationGuest, NativeIsolationStudyResult
+from chameleon.qemu_isolation_study import (
+    NativeIsolationEnvironment, NativeIsolationGuest, NativeIsolationListenerStartup, NativeIsolationStudyResult,
+)
 from chameleon.qemu_native_launcher import NativeQemuExit, NativeQemuGuest
 from chameleon.qemu_stream_launch import NativeQemuBinding
 from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
@@ -96,6 +98,25 @@ def measured_observations():
     return groups, replace(result, workload=workload)
 
 
+def listener_observations(*, measured=False):
+    groups, result = measured_observations() if measured else original_observations()
+    startup = []
+    stopped = {(port.instance_id, port.attachment.machine_id): (port, raw) for port, raw in result.consoles}
+    for (member, _), stamp in zip(result.resume_ack_ns[:4], (17, 14, 15, 18), strict=True):
+        key = member.instance_id, member.machine_id
+        port, raw = stopped[key]
+        *ready, success = raw.splitlines(keepends=True)
+        prefix = b"boot console output\r\n" + b"".join(line.removesuffix(b"\n") + b"\r\n" for line in ready)
+        prefix += b"kernel console notice\r\n"
+        startup.append(NativeIsolationListenerStartup(member, stamp, prefix))
+        stopped[key] = port, prefix + success
+    acknowledgments = tuple((member, stamp) for (member, _), stamp in zip(
+        result.resume_ack_ns, (11, 12, 13, 14, 19, 20), strict=True,
+    ))
+    return groups, replace(result, resume_ack_ns=acknowledgments, listener_barrier_ns=18,
+                           consoles=tuple(stopped.values()), listener_startup=tuple(startup))
+
+
 class IsolationStudyPacketTests(unittest.TestCase):
     def setUp(self):
         self.groups, self.result = original_observations()
@@ -121,6 +142,7 @@ class IsolationStudyPacketTests(unittest.TestCase):
         report = packet.verify_isolation_study_packet(self.path, expected_manifest_sha256=packet.sha256(self.marker).hexdigest())
         self.assertEqual(report["version"], 1)
         self.assertNotIn("workload_resources", report)
+        self.assertNotIn("listener_startup", report)
         self.assertEqual((report["run_id"], report["boot_id"], report["listener_barrier_ns"]), (RUN, BOOT, 14))
         controls = report["controls"]
         self.assertEqual(len(controls), 14)
@@ -161,6 +183,7 @@ class IsolationStudyPacketTests(unittest.TestCase):
         report = packet.verify_isolation_study_packet(self.path, expected_manifest_sha256=packet.sha256(marker).hexdigest())
 
         self.assertEqual(report["version"], 2)
+        self.assertNotIn("listener_startup", report)
         self.assertEqual((report["window_start_ns"], report["window_end_ns"]), (10, 100))
         self.assertEqual(report["workload_resources"], {
             "scope": ISOLATION_CGROUP_WORKLOAD_SCOPE, "scope_sha256": "d" * 64,
@@ -173,6 +196,101 @@ class IsolationStudyPacketTests(unittest.TestCase):
         (self.path / CGROUP_WORKLOAD_ARTIFACT).unlink()
         with self.assertRaisesRegex(EvidenceError, "incomplete"):
             packet.verify_isolation_study_packet(self.path)
+
+    def test_v3_retains_each_original_listener_prefix_with_or_without_workload(self):
+        for measured in (False, True):
+            with self.subTest(measured=measured):
+                groups, result = listener_observations(measured=measured)
+                payloads, marker = packet._prepare_packet(RUN, groups, result)
+                self.install_packet(payloads=payloads, marker=marker)
+                digest = packet.sha256(marker).hexdigest()
+                report = packet.verify_isolation_study_packet(self.path, expected_manifest_sha256=digest)
+                self.assertEqual(report["version"], 3)
+                self.assertEqual("workload_resources" in report, measured)
+                self.assertEqual(CGROUP_WORKLOAD_ARTIFACT in payloads, measured)
+                expected_rows = [
+                    {**asdict(row.member), "monotonic_ns": row.monotonic_ns,
+                     "length": len(row.prefix), "sha256": packet.sha256(row.prefix).hexdigest()}
+                    for row in result.listener_startup
+                ]
+                self.assertEqual(report["listener_startup"], expected_rows)
+                self.assertEqual(json.loads(marker)["listener_startup"], expected_rows)
+                for sample, row in zip(result.listener_startup, expected_rows, strict=True):
+                    instance, role = row["instance_id"], row["machine_id"]
+                    artifact = f"{instance}.{role}.console"
+                    raw = packet.inspect_isolation_study_artifact(
+                        self.path, manifest_sha256=digest, kind="console", instance_id=instance, role=role,
+                        phase="startup-prefix",
+                    )
+                    self.assertEqual((raw["artifact"], raw["offset"], raw["length"], raw["sha256"]),
+                                     (artifact, 0, row["length"], row["sha256"]))
+                    self.assertEqual(base64.b64decode(raw["data"], validate=True), sample.prefix)
+                    self.assertEqual(payloads[artifact][:row["length"]], sample.prefix)
+                    self.assertIn(b"kernel console notice\r\n", sample.prefix)
+                with self.assertRaises(packet.IsolationStudyArtifactMissing):
+                    packet.inspect_isolation_study_artifact(
+                        self.path, manifest_sha256=digest, kind="console", instance_id="alpha", role="sender",
+                        phase="startup-prefix",
+                    )
+
+    def test_legacy_packet_has_no_listener_prefix_to_inspect(self):
+        with self.assertRaises(packet.IsolationStudyArtifactMissing):
+            packet.inspect_isolation_study_artifact(
+                self.path, manifest_sha256=packet.sha256(self.marker).hexdigest(), kind="console",
+                instance_id="alpha", role="witness", phase="startup-prefix",
+            )
+
+    def test_v3_refuses_resealed_listener_missing_foreign_reordered_or_outside_barrier(self):
+        groups, result = listener_observations()
+        payloads, marker = packet._prepare_packet(RUN, groups, result)
+        sender = result.resume_ack_ns[4][0]
+        for case in ("missing field", "missing row", "sender", "foreign domain", "reordered", "early", "late"):
+            document = json.loads(marker)
+            rows = document["listener_startup"]
+            if case == "missing field":
+                del document["listener_startup"]
+            elif case == "missing row":
+                rows.pop()
+            elif case == "sender":
+                rows[0].update(asdict(sender))
+            elif case == "foreign domain":
+                rows[0]["domain_uuid"] = sender.domain_uuid
+            elif case == "reordered":
+                rows[0], rows[1] = rows[1], rows[0]
+            elif case == "early":
+                rows[0]["monotonic_ns"] = 13
+            else:
+                rows[-1]["monotonic_ns"] = 19
+            modified = packet._json(document)
+            self.install_packet(payloads=payloads, marker=modified)
+            with self.subTest(case=case), self.assertRaises(EvidenceError):
+                packet.verify_isolation_study_packet(self.path, expected_manifest_sha256=packet.sha256(modified).hexdigest())
+
+    def test_v3_refuses_wrong_prefix_digest_extent_and_rehashed_later_console(self):
+        groups, result = listener_observations()
+        payloads, marker = packet._prepare_packet(RUN, groups, result)
+        member = result.listener_startup[0].member
+        artifact = f"{member.instance_id}.{member.machine_id}.console"
+        stopped = payloads[artifact]
+        for case, change in (
+            ("mismatched digest", {"sha256": "0" * 64}),
+            ("out-of-bounds extent", {"length": len(stopped) + 1}),
+            ("missing readiness", {"length": len(b"boot console output\r\n"),
+                                   "sha256": packet.sha256(b"boot console output\r\n").hexdigest()}),
+            ("late success", {"length": len(stopped), "sha256": packet.sha256(stopped).hexdigest()}),
+        ):
+            document = json.loads(marker)
+            document["listener_startup"][0].update(change)
+            modified = packet._json(document)
+            self.install_packet(payloads=payloads, marker=modified)
+            with self.subTest(case=case), self.assertRaises(EvidenceError):
+                packet.verify_isolation_study_packet(self.path, expected_manifest_sha256=packet.sha256(modified).hexdigest())
+
+        self.payloads, self.marker = payloads, marker
+        self.replace_artifact(artifact, stopped.replace(b"boot console output", b"test console output", 1))
+        revised_pin = packet.sha256((self.path / "complete.json").read_bytes()).hexdigest()
+        with self.assertRaises(EvidenceError):
+            packet.verify_isolation_study_packet(self.path, expected_manifest_sha256=revised_pin)
 
     def test_cli_inspects_selected_original_bytes_against_the_manifest_pin(self):
         groups, result = measured_observations()
@@ -246,7 +364,7 @@ class IsolationStudyPacketTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Native publication requires Linux")
     def test_publication_on_owned_storage_has_the_same_verified_report(self):
-        for version, observations in ((1, original_observations), (2, measured_observations)):
+        for version, observations in ((1, original_observations), (2, measured_observations), (3, listener_observations)):
             with self.subTest(version=version):
                 groups, result = observations()
                 output = self.root / f"output-{version}"
@@ -270,6 +388,24 @@ class IsolationStudyPacketTests(unittest.TestCase):
 
             with self.assertRaisesRegex(EvidenceError, "scripted binding refusal"):
                 packet.publish_isolation_study_packet(output, self.groups, self.result, bind_publication=bind)
+        write.assert_not_called()
+
+    def test_v3_refuses_substituted_live_prefix_before_publication_binding(self):
+        groups, result = listener_observations()
+        sample, *remaining = result.listener_startup
+        changed = replace(sample, prefix=sample.prefix.replace(b"boot console output", b"test console output", 1))
+        result = replace(result, listener_startup=(changed, *remaining))
+        output = udp_peer_probe_packet._UdpProbePacketOutput([], 1, RUN, (0, 0))
+        with (
+            patch.object(output, "_recheck"),
+            patch.object(output, "_publication_identity", return_value=(7, 13)),
+            patch.object(output, "_publish_prepared") as write,
+            self.assertRaises(EvidenceError),
+        ):
+            def bind(*_):
+                self.fail("Mismatched live prefix reached the publication binding")
+
+            packet.publish_isolation_study_packet(output, groups, result, bind_publication=bind)
         write.assert_not_called()
 
     def _stage_publication(self, root, observations):
@@ -305,7 +441,10 @@ class IsolationStudyPacketTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Native publication requires Linux")
     def test_resumes_exact_staged_measured_and_unmeasured_packets_idempotently(self):
-        for version, observations in ((1, original_observations), (2, measured_observations)):
+        def measured_listener_observations():
+            return listener_observations(measured=True)
+
+        for version, observations in ((1, original_observations), (2, measured_observations), (3, measured_listener_observations)):
             with self.subTest(version=version):
                 root = self.root / f"recover-{version}"
                 pin = self._stage_publication(root, observations)

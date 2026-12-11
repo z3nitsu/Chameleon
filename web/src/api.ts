@@ -175,7 +175,7 @@ export interface RawDnsStudyArtifact extends DnsStudyArtifactReference {
 export type IsolationStudyPage = UdpProbePage;
 export type IsolationInstance = 'alpha' | 'beta';
 export type IsolationRole = 'sender' | 'receiver' | 'witness';
-export type IsolationConsolePhase = 'routes' | 'started' | 'success';
+export type IsolationConsolePhase = 'routes' | 'started' | 'success' | 'startup-prefix';
 export type IsolationControlCase = keyof typeof ISOLATION_CASE_ROUTES;
 
 export type IsolationArtifactSelection =
@@ -192,13 +192,21 @@ export interface IsolationStudyControl {
   broker: DnsStudyArtifactReference;
 }
 
-export interface IsolationStudyConsole extends Record<IsolationConsolePhase, DnsStudyByteRange> {
+export interface IsolationStudyConsole extends Record<Exclude<IsolationConsolePhase, 'startup-prefix'>, DnsStudyByteRange> {
   instance_id: IsolationInstance;
   role: IsolationRole;
   artifact: string;
   sha256: string;
   image_sha256: string;
   topology_sha256: string;
+}
+
+interface IsolationListenerStartup extends DnsStudyMember {
+  instance_id: IsolationInstance;
+  machine_id: Exclude<IsolationRole, 'sender'>;
+  monotonic_ns: string;
+  length: number;
+  sha256: string;
 }
 
 export interface IsolationStudyWorkload extends Omit<UdpProbeWorkloadResources, 'scope' | 'membership_verification'> {
@@ -212,7 +220,7 @@ export interface IsolationStudyWorkload extends Omit<UdpProbeWorkloadResources, 
 }
 
 export interface IsolationStudyPacket {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
   scope: 'retained-native-udp-isolation-study';
   run_id: string;
   manifest_sha256: string;
@@ -221,6 +229,7 @@ export interface IsolationStudyPacket {
   window_end_ns: string;
   listener_barrier_ns: string;
   resume_ack_ns: (DnsStudyMember & { monotonic_ns: string })[];
+  listener_startup?: IsolationListenerStartup[];
   recorded_clean_exits: DnsStudyPacket['recorded_clean_exits'];
   controls: IsolationStudyControl[];
   consoles: IsolationStudyConsole[];
@@ -658,7 +667,8 @@ const ISOLATION_CASE_ROUTES = {
   'witness-control': ['receiver', 'witness'],
 } as const;
 const ISOLATION_PORTS = ['alpha/sender', 'alpha/receiver', 'alpha/witness', 'beta/sender', 'beta/receiver', 'beta/witness'];
-const ISOLATION_RESUME_ORDER = ['alpha/receiver', 'alpha/witness', 'beta/receiver', 'beta/witness', 'alpha/sender', 'beta/sender'];
+const ISOLATION_LISTENER_ORDER = ['alpha/receiver', 'alpha/witness', 'beta/receiver', 'beta/witness'];
+const ISOLATION_RESUME_ORDER = [...ISOLATION_LISTENER_ORDER, 'alpha/sender', 'beta/sender'];
 const ISOLATION_DECIMAL_FIELDS: ReadonlySet<string> = new Set([
   ...DNS_CLOCK_FIELDS, 'listener_barrier_ns', 'start_ticks', 'cpu_usage_delta_usec',
   'memory_peak_before_bytes', 'lifetime_memory_peak_bytes',
@@ -878,7 +888,8 @@ function isExactBase64(data: unknown, length: number): boolean {
 function isIsolationWorkload(packet: IsolationStudyPacket, start: bigint, end: bigint): boolean {
   const workload = packet.workload_resources;
   if (packet.version === 1) return workload === undefined;
-  if (packet.version !== 2 || workload?.scope !== 'native-udp-isolation-study-cgroup-v2' || !isDigest(workload.scope_sha256)
+  if (packet.version === 3 && workload === undefined) return true;
+  if (workload?.scope !== 'native-udp-isolation-study-cgroup-v2' || !isDigest(workload.scope_sha256)
     || !isDigest(workload.artifact_sha256) || workload.artifact !== UDP_WORKLOAD_ARTIFACT
     || workload.guest_count !== ISOLATION_PORTS.length || workload.membership_verification !== 'exact-pid-set'
     || !isDnsClock(workload.window_start_ns) || !isDnsClock(workload.window_end_ns)
@@ -890,8 +901,25 @@ function isIsolationWorkload(packet: IsolationStudyPacket, start: bigint, end: b
     && before <= after && workload.peak_increased_during_observation === (before < after);
 }
 
+function isIsolationListenerStartup(packet: IsolationStudyPacket, members: Map<string, string>, barrier: bigint): boolean {
+  const samples = packet.listener_startup;
+  if (packet.version !== 3) return samples === undefined;
+  if (!Array.isArray(samples) || samples.length !== ISOLATION_LISTENER_ORDER.length) return false;
+  const lastListenerAck = BigInt(packet.resume_ack_ns[ISOLATION_LISTENER_ORDER.length - 1].monotonic_ns);
+  for (const [index, sample] of samples.entries()) {
+    const key = ISOLATION_LISTENER_ORDER[index];
+    if (!sample || dnsMemberKey(sample) !== key || sample.domain_uuid !== members.get(key)
+      || Object.keys(sample).length !== 6 || !isDnsClock(sample.monotonic_ns) || !isDigest(sample.sha256)
+      || !Number.isSafeInteger(sample.length) || sample.length <= 0 || sample.length > ISOLATION_MAX_CONSOLE_BYTES) return false;
+    const when = BigInt(sample.monotonic_ns);
+    if (when < lastListenerAck || when > barrier) return false;
+  }
+  return true;
+}
+
 function isIsolationStudy(packet: IsolationStudyPacket): boolean {
-  if (packet.scope !== 'retained-native-udp-isolation-study' || !isUuid(packet.boot_id)
+  if ((packet.version !== 1 && packet.version !== 2 && packet.version !== 3)
+    || packet.scope !== 'retained-native-udp-isolation-study' || !isUuid(packet.boot_id)
     || !isDnsClock(packet.window_start_ns) || !isDnsClock(packet.window_end_ns) || !isDnsClock(packet.listener_barrier_ns)
     || !Array.isArray(packet.recorded_clean_exits) || packet.recorded_clean_exits.length !== ISOLATION_PORTS.length
     || !Array.isArray(packet.resume_ack_ns) || packet.resume_ack_ns.length !== ISOLATION_PORTS.length
@@ -931,6 +959,7 @@ function isIsolationStudy(packet: IsolationStudyPacket): boolean {
     if (when < previous || when >= end || (acknowledgment.machine_id === 'sender' ? when < barrier : when > barrier)) return false;
     previous = when;
   }
+  if (!isIsolationListenerStartup(packet, members, barrier)) return false;
 
   const cases = new Set<string>();
   let offset = 0;
@@ -1252,10 +1281,14 @@ export class ResearchClient {
       expected = packet.controls.find(control => control.instance_id === selection.instance_id && control.case === selection.case)?.broker;
     } else if (selection.kind === 'console') {
       const console = packet.consoles.find(item => item.instance_id === selection.instance_id && item.role === selection.role);
-      if (console && (selection.phase === 'routes' || selection.phase === 'started' || selection.phase === 'success')) {
+      if (console && selection.phase === 'startup-prefix' && packet.version === 3) {
+        const sample = packet.listener_startup?.find(item => item.instance_id === selection.instance_id
+          && item.machine_id === selection.role);
+        if (sample) expected = { artifact: console.artifact, offset: 0, length: sample.length, sha256: sample.sha256 };
+      } else if (console && (selection.phase === 'routes' || selection.phase === 'started' || selection.phase === 'success')) {
         expected = { artifact: console.artifact, ...console[selection.phase] };
       }
-    } else if (selection.kind === 'workload' && packet.version === 2 && packet.workload_resources) {
+    } else if (selection.kind === 'workload' && packet.workload_resources) {
       const workload = packet.workload_resources;
       expected = { artifact: workload.artifact, offset: 0, sha256: workload.artifact_sha256 };
     }

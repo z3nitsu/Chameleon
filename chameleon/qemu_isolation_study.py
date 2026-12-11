@@ -105,6 +105,15 @@ class NativeIsolationEnvironment:
 
 
 @dataclass(frozen=True, slots=True)
+class NativeIsolationListenerStartup:
+    """One admitted listener's original active console prefix and host read time."""
+
+    member: BatchMember
+    monotonic_ns: int
+    prefix: bytes = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class NativeIsolationStudyResult:
     """Original observations from a run returned after verified retirement."""
 
@@ -115,6 +124,7 @@ class NativeIsolationStudyResult:
     captures: tuple[EthernetServiceResult, ...] = field(repr=False)
     consoles: tuple[tuple[EthernetPort, bytes], ...] = field(repr=False)
     workload: NativeCgroupWorkload | None = None
+    listener_startup: tuple[NativeIsolationListenerStartup, ...] | None = None
 
 
 class NativeIsolationActiveRun(RecoveryRequired):
@@ -279,9 +289,9 @@ def qualify_native_isolation_study_paused(
 
 def _ready_listeners(
     listeners: tuple[NativeIsolationGuest, ...], sources: dict[BatchMember, _HeldConsole], budget: Budget, limit: int,
-) -> dict[BatchMember, ActiveConsolePrefix]:
+) -> tuple[NativeIsolationListenerStartup, ...]:
     prefixes: dict[BatchMember, ActiveConsolePrefix] = {}
-    ready: dict[BatchMember, ActiveConsolePrefix] = {}
+    ready: dict[BatchMember, NativeIsolationListenerStartup] = {}
     while len(ready) != len(listeners):
         for entry in listeners:
             member = entry.member
@@ -289,15 +299,16 @@ def _ready_listeners(
                 continue
             budget.check()
             prefix = sources[member].read_prefix(prefixes.get(member))
+            sampled_at = monotonic_ns()
             prefixes[member] = prefix
             if find_isolation_probe_started(prefix.data, routes=entry.routes, probe=entry.probe) is not None:
-                ready[member] = prefix
+                ready[member] = NativeIsolationListenerStartup(member, sampled_at, prefix.data)
             elif len(prefix.data) >= limit:
                 raise ContainmentRejected("An isolation listener exhausted its console limit before binding")
         budget.check()
         if len(ready) != len(listeners):
             sleep(min(0.025, max(0.0, budget.deadline - monotonic())))
-    return ready
+    return tuple(ready[entry.member] for entry in listeners)
 
 
 def run_native_isolation_study(
@@ -337,7 +348,7 @@ def run_native_isolation_study(
         owners_by_port = {entry.guest.port: entry.member for entry in order}
         limit = min(policy.serial_limit_bytes, MAX_ROUTE_PROBE_CONSOLE_BYTES)
         resume_ack_ns: list[tuple[BatchMember, int]] = []
-        ready: dict[BatchMember, ActiveConsolePrefix] = {}
+        listener_startup: tuple[NativeIsolationListenerStartup, ...] = ()
         generations: dict[BatchMember, BatchGeneration] = {}
         listener_barrier_ns: int | None = None
         admitted: dict[str, object] | None = None
@@ -360,15 +371,19 @@ def run_native_isolation_study(
                 admitted = _observe_workload_cgroup(group, namespace, stage_budget, guest_pids | {group.pid})
 
         def after_resume(port: EthernetPort, stage_budget: Budget) -> None:
-            nonlocal ready, listener_barrier_ns
+            nonlocal listener_startup, listener_barrier_ns
             stage_budget.check()
             index = len(resume_ack_ns)
             if index >= len(ports) or ports[index] != port or (index >= len(listeners) and listener_barrier_ns is None):
                 raise ContainmentRejected("The native isolation resume differs from the listener-first order")
             resume_ack_ns.append((owners_by_port[port], monotonic_ns()))
             if index == len(listeners) - 1:
-                ready = _ready_listeners(listeners, sources, stage_budget, limit)
-                listener_barrier_ns = monotonic_ns()
+                startup = _ready_listeners(listeners, sources, stage_budget, limit)
+                barrier = monotonic_ns()
+                if any(not resume_ack_ns[-1][1] <= sample.monotonic_ns <= barrier for sample in startup):
+                    raise ContainmentRejected("An isolation listener sample falls outside the readiness barrier")
+                listener_startup = startup
+                listener_barrier_ns = barrier
 
         cleanup_budget: Budget | None = None
         try:
@@ -393,10 +408,11 @@ def run_native_isolation_study(
             ):
                 raise ContainmentRejected("Native isolation requires clean exits from the exact generations admitted paused")
             stopped = []
+            prefixes = {sample.member: sample.prefix for sample in listener_startup}
             for entry in guests:
                 budget.check()
                 data = sources[entry.member].read_stopped()
-                if entry.member in ready and not data.startswith(ready[entry.member].data):
+                if entry.member in prefixes and not data.startswith(prefixes[entry.member]):
                     raise ContainmentRejected("A stopped isolation listener lost its admitted readiness prefix")
                 verify_isolation_probe_console(data, routes=entry.routes, probe=entry.probe)
                 stopped.append((entry.guest.port, data))
@@ -425,6 +441,7 @@ def run_native_isolation_study(
         result = NativeIsolationStudyResult(
             budget.run_id, exits, tuple(resume_ack_ns), listener_barrier_ns,
             tuple(by_instance[instance_id] for instance_id in ISOLATION_INSTANCES), tuple(stopped), workload,
+            listener_startup=listener_startup,
         )
         if publish_retired is not None:
             enrollment_sha256 = isolation_paused_enrollment_sha256(state, groups, policy, namespace.identity)

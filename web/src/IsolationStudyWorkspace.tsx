@@ -33,7 +33,8 @@ function textPreview(data: string): string | undefined {
 function ArtifactInspection({ inspection, reverify }: { inspection: Inspection; reverify: () => void }) {
   const { selection, raw, error } = inspection;
   const title = selection.kind === 'broker' ? 'Original broker record'
-    : selection.kind === 'console' ? 'Original console receipt' : 'Original workload counters';
+    : selection.kind === 'workload' ? 'Original workload counters'
+    : selection.phase === 'startup-prefix' ? 'Original listener startup sample' : 'Original console receipt';
   const preview = raw ? textPreview(raw.data) : undefined;
   return (
     <section className="inspector dns-study-section" aria-labelledby="isolation-artifact-title">
@@ -167,17 +168,28 @@ function StudyDetail({ client, runId }: { client: ResearchClient; runId: string 
         <div className="panel dns-study-table">
           <table className="data-table" aria-labelledby="isolation-study-consoles">
             <thead><tr><th scope="col">Role</th><th scope="col">Original console receipts</th></tr></thead>
-            <tbody>{consoles.map(console => <tr key={console.role}>
-              <th scope="row" className="mono">{console.role}</th>
-              <td><div className="dns-study-actions">
-                {phases.map(phase => <button key={phase.id} type="button" className="button"
-                  aria-label={`Inspect ${phase.id} receipt for ${console.role}`}
-                  aria-pressed={selected?.kind === 'console' && selected.role === console.role && selected.phase === phase.id}
-                  onClick={() => void inspect({ kind: 'console', instance_id: instance, role: console.role, phase: phase.id })}>
-                  {phase.label}
-                </button>)}
-              </div></td>
-            </tr>)}</tbody>
+            <tbody>{consoles.map(console => {
+              const startup = packet.listener_startup?.find(sample => sample.instance_id === instance && sample.machine_id === console.role);
+              return <tr key={console.role}>
+                <th scope="row" className="mono">{console.role}</th>
+                <td><div className="dns-study-actions">
+                  {phases.map(phase => <button key={phase.id} type="button" className="button"
+                    aria-label={`Inspect ${phase.id} receipt for ${console.role}`}
+                    aria-pressed={selected?.kind === 'console' && selected.role === console.role && selected.phase === phase.id}
+                    onClick={() => void inspect({ kind: 'console', instance_id: instance, role: console.role, phase: phase.id })}>
+                    {phase.label}
+                  </button>)}
+                  {startup && <>
+                    <button type="button" className="button" aria-label={`Inspect startup sample for ${console.role}`}
+                      aria-pressed={selected?.kind === 'console' && selected.role === console.role && selected.phase === 'startup-prefix'}
+                      onClick={() => void inspect({ kind: 'console', instance_id: instance, role: console.role, phase: 'startup-prefix' })}>
+                      Startup sample
+                    </button>
+                    <span className="mono">{startup.monotonic_ns} ns</span>
+                  </>}
+                </div></td>
+              </tr>;
+            })}</tbody>
           </table>
         </div>
       </section>

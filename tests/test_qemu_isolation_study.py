@@ -3,7 +3,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 import os
 from pathlib import Path, PurePosixPath
@@ -21,6 +21,7 @@ from chameleon import udp_peer_probe_packet
 from chameleon.broker_isolation import _exercise
 from chameleon.broker_isolation_fixture import bind_isolation_fixture, isolation_fixture
 from chameleon.cgroup_workload_evidence import CGROUP_WORKLOAD_ARTIFACT, encode_cgroup_workload
+from chameleon.console_capture import ActiveConsolePrefix, LogIdentity
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
 from chameleon.evidence_manifest import canonical_json
 from chameleon.host_link_identity import pin_network_namespace
@@ -35,7 +36,7 @@ from chameleon.network_dns_port import DnsEthernetSession
 from chameleon.network_peer_port import EthernetPeerRouter
 from chameleon.network_policy import NetworkPolicy
 from chameleon.probe_profile import ISOLATION_PROBE_KERNEL_COMMAND_LINE
-from chameleon.qemu_batch_journal import BatchGeneration, BatchOperation, BatchPhase
+from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchPhase
 from chameleon.qemu_dns_environment import QemuDnsPortCandidate
 from chameleon.qemu_dns_session import QemuDnsPortEnrollment
 from chameleon.qemu_ethernet_environment import _QemuEthernetEnvironment
@@ -83,6 +84,39 @@ def _groups(root, uid):
     return tuple(groups)
 
 
+class IsolationListenerStartupTests(unittest.TestCase):
+    def test_samples_original_prefixes_in_resume_order_after_out_of_order_readiness(self):
+        fixture = isolation_fixture()[0]
+        listeners, sources, samples = [], {}, []
+        ports = tuple(port for port in fixture.ports if port.attachment.machine_id != "sender")
+        for index, port in enumerate(ports, 1):
+            role = port.attachment.machine_id
+            member = BatchMember(port.instance_id, role, f"b13f0a5e-7e21-4a3e-9655-{index:012x}")
+            routes, probe = compile_isolation_probe(
+                port.instance_id, role, environment_sha256=fixture.binding.plan.sha256,
+                guest_mac=port.guest_mac.hex(":"), frontend_mac=port.frontend_mac.hex(":"),
+            )
+            listeners.append(SimpleNamespace(member=member, probe=probe, routes=routes))
+            early = b"kernel startup\r\n" + expected_scoped_route_readiness(routes)
+            full = early + encode_isolation_probe_record(probe, phase="started").replace(b"\n", b"\r\n")
+            identity = LogIdentity(1, index)
+            samples.append(ActiveConsolePrefix(identity, len(full), full))
+            sources[member] = Mock()
+            if index == 1:
+                incomplete = ActiveConsolePrefix(identity, len(early), early)
+                sources[member].read_prefix.side_effect = (incomplete, samples[-1])
+            else:
+                sources[member].read_prefix.return_value = samples[-1]
+
+        with patch.object(study, "monotonic_ns", side_effect=(10, 20, 30)), patch.object(study, "sleep"):
+            result = study._ready_listeners(tuple(listeners), sources, Budget(RUN, monotonic() + 5), 4096)
+
+        self.assertEqual(result, tuple(study.NativeIsolationListenerStartup(listener.member, sampled_at, prefix.data)
+                                       for listener, sampled_at, prefix in zip(listeners, (30, 20), samples, strict=True)))
+        self.assertEqual(sources[listeners[0].member].read_prefix.call_args.args, (incomplete,))
+        sources[listeners[1].member].read_prefix.assert_called_once_with(None)
+
+
 @unittest.skipUnless(sys.platform == "linux", "Requires Linux native state and anonymous Unix socketpairs")
 class NativeIsolationStudyTests(unittest.TestCase):
     def setUp(self):
@@ -106,6 +140,7 @@ class NativeIsolationStudyTests(unittest.TestCase):
         self.provider.verify_paused.side_effect = self.verify_paused
         self.provider.stop_verified.return_value = True
         self.attachments, self.children, self.peers, self.writers, self.resumed = {}, {}, {}, {}, []
+        self.listener_prefixes = {}
         self.future = None
         self.invalid_listener = None
         self.packet_root = self.root / "packets"
@@ -165,7 +200,10 @@ class NativeIsolationStudyTests(unittest.TestCase):
                         self.assertIsNone(states[listener.member].pending)
                         raw = Path(listener.console.path).read_bytes()
                         self.assertIsNotNone(find_isolation_probe_started(raw, routes=listener.routes, probe=listener.probe))
+                        self.listener_prefixes.setdefault(listener.member, raw)
                 raw = expected_scoped_route_readiness(entry.routes) + encode_isolation_probe_record(entry.probe, phase="started")
+                if entry.probe.role != "sender":
+                    raw = b"kernel startup\r\n" + raw.replace(b"\n", b"\r\n")
                 if entry.member == self.invalid_listener:
                     raw = raw.replace(entry.probe.sha256.encode("ascii"), b"0" * 64)
                 self.assertEqual(os.write(self.writers[entry.member], raw), len(raw))
@@ -330,10 +368,24 @@ class NativeIsolationStudyTests(unittest.TestCase):
             stamps = tuple(stamp for _, stamp in result.resume_ack_ns)
             self.assertLessEqual(stamps[3], result.listener_barrier_ns)
             self.assertLessEqual(result.listener_barrier_ns, stamps[4])
+            samples = result.listener_startup
+            self.assertIsNotNone(samples)
+            stopped = dict(result.consoles)
+            for sample, listener in zip(samples, self.listeners, strict=True):
+                self.assertEqual(sample.member, listener.member)
+                self.assertLessEqual(stamps[3], sample.monotonic_ns)
+                self.assertLessEqual(sample.monotonic_ns, result.listener_barrier_ns)
+                self.assertEqual(sample.prefix, self.listener_prefixes[listener.member])
+                self.assertEqual(sample.prefix, stopped[listener.guest.port][:len(sample.prefix)])
             self.assertFalse((self.packet_root / RUN / "complete.json").exists())
             report = publish_isolation_study_packet(output, self.groups, result)
 
         self.assertEqual(report, verify_isolation_study_packet(self.packet_root / RUN))
+        self.assertEqual(report["version"], 3)
+        self.assertEqual(report["listener_startup"], [
+            {**asdict(sample.member), "monotonic_ns": sample.monotonic_ns, "length": len(sample.prefix),
+             "sha256": sha256(sample.prefix).hexdigest()} for sample in samples
+        ])
         self.assertEqual((len(report["recorded_clean_exits"]), len(report["consoles"]), len(report["controls"])), (6, 6, 14))
         self.assertCountEqual([(row["instance_id"], row["case"]) for row in report["controls"] if row["egress_machine"] is None],
                               [(instance, case) for instance in ("alpha", "beta")
@@ -416,7 +468,7 @@ class NativeIsolationStudyTests(unittest.TestCase):
 
         directory = self.packet_root / RUN
         self.assertEqual(report, verify_isolation_study_packet(directory))
-        self.assertEqual(report["version"], 2)
+        self.assertEqual(report["version"], 3)
         summary = report["workload_resources"]
         self.assertEqual((summary["scope"], summary["membership_verification"], summary["guest_count"]),
                          ("native-udp-isolation-study-cgroup-v2", "exact-pid-set", 6))

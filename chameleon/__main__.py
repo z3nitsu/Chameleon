@@ -235,7 +235,8 @@ def main(argv: list[str] | None = None) -> int:
     inspect_isolation_study.add_argument("--instance", help="Enrolled environment instance ID for broker and console records")
     inspect_isolation_study.add_argument("--case", help="Reported control case for a broker record")
     inspect_isolation_study.add_argument("--role", choices=("sender", "receiver", "witness"), help="Enrolled role for a console record")
-    inspect_isolation_study.add_argument("--phase", choices=("routes", "started", "success"), help="Reported phase for a console record")
+    inspect_isolation_study.add_argument("--phase", choices=("routes", "started", "success", "startup-prefix"),
+                                         help="Reported phase for a console record")
     packet_storage = network_actions.add_parser("measure-packet-storage", help="Measure the current Linux allocation of a verified native packet")
     packet_storage.add_argument("packet", type=Path, help="Completed native network packet directory")
     packet_storage.add_argument("--kind", required=True, choices=("udp-probe", "udp-batch", "dns-study", "isolation-study"))
