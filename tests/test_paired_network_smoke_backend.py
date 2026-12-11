@@ -192,6 +192,7 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.bootstrap_phase = None
         self.bootstrap = self.enterContext(patch.object(session, "paired_lifecycle_bootstrap", side_effect=self.lifecycle_bootstrap))
         self.enterContext(patch.object(session, "_entry_if_present", side_effect=self.state_entry))
+        self.serial_directories = self.enterContext(patch.object(backend, "inspect_smoke_console_directory"))
         self.enterContext(patch.object(session, "os", SimpleNamespace(
             geteuid=lambda: 1000, mkdir=self.mkdir_evidence, fsync=lambda fd: self.assertEqual(fd, 31),
         )))
@@ -408,6 +409,39 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual(dispatch.call_args.args[1:], (original.spec,))
         self.assertEqual(dispatch.call_args.kwargs, {"cancellation": cancel})
         self.assertTrue(self.registration.call_args.kwargs["existing_only"])
+
+    def test_fresh_run_and_paused_qualification_require_console_owner_before_bootstrap(self):
+        operator = self.session()
+        with patch.object(session.os, "geteuid", return_value=self.lab.analysis.boot.directory_owner_uid + 1):
+            for start in (operator.run, operator.qualify_paused):
+                with self.subTest(start=start.__name__), self.assertRaisesRegex(
+                    PreflightError, "controller must own both enrolled serial output directories",
+                ):
+                    start()
+        self.registration.assert_not_called()
+        self.bootstrap.assert_not_called()
+        self.serial_directories.assert_not_called()
+        self.assertEqual(self.mutations, [])
+
+    def test_replay_checks_console_parent_before_state_bootstrap_and_recovery_can_skip_the_launch_gate(self):
+        self.session().run()
+        digest = self.bundle().manifest.sha256
+        self.registration.reset_mock()
+        self.bootstrap.reset_mock()
+        self.serial_directories.reset_mock()
+        self.serial_directories.side_effect = PreflightError("scripted unsuitable serial directory")
+        prior_mutations = tuple(self.mutations)
+
+        with self.assertRaisesRegex(PreflightError, "unsuitable serial directory"):
+            self.session().replay(self.run_id, manifest_sha256=digest)
+        self.registration.assert_not_called()
+        self.bootstrap.assert_not_called()
+        self.serial_directories.assert_called_once()
+        self.serial_directories.reset_mock()
+
+        self.assertIsNone(self.session().recover())
+        self.serial_directories.assert_not_called()
+        self.assertEqual(tuple(self.mutations), prior_mutations)
 
     def test_pinned_replay_refuses_a_valid_same_id_reseal_before_controller_construction(self):
         self.session().run()

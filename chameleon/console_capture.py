@@ -126,7 +126,13 @@ def read_console_log(
 def _console_directory(
     path: PurePosixPath, directory_identity: LogIdentity, owner_uid: int, flags: int, stack: ExitStack
 ) -> list[boot_artifacts._Directory]:
-    chain = boot_artifacts._directory_chain(str(path.parent), owner_uid, flags, stack)
+    return _pinned_console_directory(path.parent, directory_identity, owner_uid, flags, stack)
+
+
+def _pinned_console_directory(
+    directory: PurePosixPath, directory_identity: LogIdentity, owner_uid: int, flags: int, stack: ExitStack
+) -> list[boot_artifacts._Directory]:
+    chain = boot_artifacts._directory_chain(str(directory), owner_uid, flags, stack)
     parent = chain[-1].initial
     if LogIdentity(parent.st_dev, parent.st_ino) != directory_identity:
         raise ConsoleCaptureError("The console directory differs from the verified boot directory")

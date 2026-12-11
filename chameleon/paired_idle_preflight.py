@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass, replace
 from math import isfinite
+import os
 
 from .boot_artifacts import BootArtifactsReceipt, inspect_boot_artifacts
 from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
@@ -46,6 +47,11 @@ def inspect_idle_paired_lab(
         raise PreflightError("Idle paired preflight requires explicit authorization and the enrolled lab")
     if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not isfinite(budget.deadline):
         raise PreflightError("Idle paired preflight requires a finite monotonic deadline")
+    budget.check()
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None:
+        raise PreflightError("Idle paired preflight requires a Linux controller account")
+    lab.require_console_directories(geteuid())
     budget.check()
     enrollment = lab.enrollment
     analysis, simulator = lab.analysis, lab.simulator

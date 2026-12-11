@@ -117,15 +117,28 @@ def _direct_boot_xml(
 
 
 def _private_console_directory(
-    path: PurePosixPath, boot_policy: BootArtifactsPolicy, directory_identity: LogIdentity,
+    directory: PurePosixPath, boot_policy: BootArtifactsPolicy, directory_identity: LogIdentity,
     flags: int, stack: ExitStack,
 ) -> list[boot_artifacts._Directory]:
-    chain = console_capture._console_directory(path, directory_identity, boot_policy.directory_owner_uid, flags, stack)
+    chain = console_capture._pinned_console_directory(directory, directory_identity, boot_policy.directory_owner_uid, flags, stack)
     # The boot files can be traversable by QEMU. Restrict listing and new files
     # to the enrolled directory owner.
     if stat.S_IMODE(chain[-1].initial.st_mode) & (stat.S_IRGRP | stat.S_IROTH):
         raise SmokeDefinitionError("The smoke console directory is listable by other accounts")
     return chain
+
+
+def inspect_smoke_console_directory(boot_policy: BootArtifactsPolicy, directory_identity: LogIdentity) -> None:
+    """Verify the enrolled parent for a new serial file without opening that file."""
+    flags, _ = boot_artifacts._linux_flags()
+    try:
+        with ExitStack() as stack:
+            chain = _private_console_directory(PurePosixPath(boot_policy.directory), boot_policy, directory_identity, flags, stack)
+            if not os.access(".", os.W_OK | os.X_OK, dir_fd=chain[-1].fd, effective_ids=True):
+                raise SmokeDefinitionError("The controller cannot write and search the enrolled smoke console directory")
+            boot_artifacts._check_chain(chain)
+    except (NotImplementedError, OSError, ConsoleCaptureError) as exc:
+        raise SmokeDefinitionError("The enrolled smoke console directory could not be verified") from exc
 
 
 def _console_state(
@@ -143,7 +156,7 @@ def _reserve_smoke_console(boot_policy: BootArtifactsPolicy, path: PurePosixPath
     if os.geteuid() != owner:
         raise SmokeDefinitionError("The smoke console must be reserved by the enrolled directory owner")
     with ExitStack() as stack:
-        chain = _private_console_directory(path, boot_policy, directory_identity, flags, stack)
+        chain = _private_console_directory(path.parent, boot_policy, directory_identity, flags, stack)
         parent = chain[-1]
         boot_artifacts._check_chain(chain)
         console_capture._check_rollovers(path.name, parent.fd)
@@ -232,7 +245,7 @@ def _recover_probe_console(
     try:
         flags, file_flags = boot_artifacts._linux_flags()
         with ExitStack() as stack:
-            chain = _private_console_directory(path, boot_policy, directory_identity, flags, stack)
+            chain = _private_console_directory(path.parent, boot_policy, directory_identity, flags, stack)
             parent = chain[-1]
             initial = boot_artifacts._entry_stat(path.name, parent.fd)
             state = _console_state(

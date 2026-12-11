@@ -15,7 +15,8 @@ from chameleon.console_capture import CaptureEnd, LogIdentity
 from chameleon.probe_profile import PROBE_KERNEL_COMMAND_LINE
 from chameleon.smoke_capture import MAX_SMOKE_CONSOLE_BYTES
 from chameleon.smoke_definition import (
-    SmokeDefinitionError, _recover_probe_console, build_smoke_definition, prepare_smoke_definition, recover_smoke_console,
+    SmokeDefinitionError, _recover_probe_console, build_smoke_definition, inspect_smoke_console_directory,
+    prepare_smoke_definition, recover_smoke_console,
     smoke_console_path, verify_defined_smoke_xml,
 )
 from chameleon.virtualization import LabBinding
@@ -198,13 +199,31 @@ class SmokeConsoleNativeTests(unittest.TestCase):
             self.prepare()
         self.assertEqual(self.path.read_bytes(), b"stranded")
 
+    def test_read_only_directory_probe_requires_effective_write_and_search_access(self):
+        self.addCleanup(self.directory.chmod, 0o711)
+        self.directory.chmod(0o511)
+        if os.access(self.directory, os.W_OK | os.X_OK, effective_ids=True):
+            self.skipTest("the test account can write a directory without owner write permission")
+        info = self.directory.stat()
+        with self.assertRaisesRegex(SmokeDefinitionError, "cannot write and search"):
+            inspect_smoke_console_directory(self.boot, LogIdentity(info.st_dev, info.st_ino))
+        self.assertFalse(self.path.exists())
+
     def test_refuses_symlink_listable_directory_rollovers_and_replaced_file(self):
+        info = self.directory.stat()
+        identity = LogIdentity(info.st_dev, info.st_ino)
+        inspect_smoke_console_directory(self.boot, identity)
+        self.assertFalse(self.path.exists())
+        with self.assertRaisesRegex(SmokeDefinitionError, "directory could not be verified"):
+            inspect_smoke_console_directory(self.boot, LogIdentity(info.st_dev, info.st_ino + 1))
         self.path.symlink_to(self.boot.kernel.path)
         with self.assertRaises(SmokeDefinitionError):
             self.prepare()
         self.assertEqual(Path(self.boot.kernel.path).read_bytes(), KERNEL_BYTES)
         self.path.unlink()
         self.directory.chmod(0o755)
+        with self.assertRaisesRegex(SmokeDefinitionError, "listable"):
+            inspect_smoke_console_directory(self.boot, identity)
         with self.assertRaisesRegex(SmokeDefinitionError, "listable"):
             self.prepare()
         self.assertFalse(self.path.exists())

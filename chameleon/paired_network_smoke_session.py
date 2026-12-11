@@ -145,6 +145,8 @@ class PairedNetworkSmokeSession:
     ) -> Controller:
         state, lab = self._state, self._lab
         account = os.geteuid()
+        if allow_new or replay_of is not None:
+            lab.require_console_directories(account)
         identity = self._state_identity()
         storage = self._evidence_storage(identity)
         if storage is not None:

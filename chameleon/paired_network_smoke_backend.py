@@ -37,6 +37,7 @@ from .qemu_resource_capture import MAX_QEMU_RESOURCE_SAMPLES, QemuResourceCaptur
 from .qemu_resources import QemuResourceError, inspect_qemu_resources
 from .simulator_link import LinkRole
 from .simulator_paired_observation import PausedPairedSimulatorFacts
+from .smoke_definition import inspect_smoke_console_directory
 from .smoke_evidence import SmokeResourceWriteError
 from .smoke_journal import Mutation
 from .virtualization import PreflightError
@@ -80,6 +81,17 @@ class PairedNetworkSmokeLab:
         ):
             raise ContainmentRejected("The paired roles differ in provider, host link or boot enrollment")
         _ = self.run_spec
+
+    def require_console_directories(self, controller_uid: int) -> None:
+        """Check the single controller account and both private serial parents."""
+        analysis, simulator = self.analysis, self.simulator
+        if type(controller_uid) is not int or any(
+            role.boot.directory_owner_uid != controller_uid for role in (analysis, simulator)
+        ):
+            raise PreflightError("The paired controller must own both enrolled serial output directories")
+        log = analysis.log
+        inspect_smoke_console_directory(analysis.boot, log.provider.logs.serial.directory_identity)
+        inspect_smoke_console_directory(simulator.boot, log.simulator_serial.directory_identity)
 
     @property
     def world(self) -> WorldPlan:

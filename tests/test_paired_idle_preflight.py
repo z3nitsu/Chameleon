@@ -3,13 +3,15 @@
 
 from dataclasses import replace
 from hashlib import sha256
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from chameleon import libvirt_control, paired_idle_preflight as preflight
+from chameleon import libvirt_control, paired_idle_preflight as preflight, paired_network_smoke_backend as backend
 from chameleon.link_topology import LinkTopologyError
 from chameleon.paired_domain_control import PairedAnalysisLab, PairedSimulatorLab
 from chameleon.paired_network_smoke_backend import PairedNetworkSmokeLab
+from chameleon.smoke_definition import SmokeDefinitionError
 from chameleon.virtualization import PreflightError
 from test_libvirt_control import POLICY as DISK_POLICY, STORAGE
 import test_paired_admission as fixture
@@ -33,6 +35,9 @@ class PairedIdlePreflightTests(TestCase):
             simulator_boot=s.simulator_boot,
         )
         self.lab = PairedNetworkSmokeLab(lab_id="paired-idle", analysis=analysis, simulator=simulator, view=fixture._VIEW)
+        self.controller_uid = analysis.boot.directory_owner_uid
+        self.enterContext(patch.object(preflight, "os", SimpleNamespace(geteuid=lambda: self.controller_uid)))
+        self.serial_directories = self.enterContext(patch.object(backend, "inspect_smoke_console_directory"))
         self.budget = pair.budget
         self.responses = {("list", "--all", "--uuid"): pair.inventory}
         self.storage, self.boot = {}, {}
@@ -66,7 +71,7 @@ class PairedIdlePreflightTests(TestCase):
         self.link = self.enterContext(patch.object(preflight, "inspect_connected_link_before_capture", return_value=pair.before))
         self.disks = self.enterContext(patch.object(libvirt_control, "inspect_storage", side_effect=lambda binding, _: self.storage[binding]))
         self.files = self.enterContext(patch.object(preflight, "inspect_boot_artifacts", side_effect=self.boot.__getitem__))
-        for name in ("runner", "provider", "link", "disks", "files"):
+        for name in ("runner", "provider", "link", "disks", "files", "serial_directories"):
             self.effects.attach_mock(getattr(self, name), name)
 
     @staticmethod
@@ -93,6 +98,25 @@ class PairedIdlePreflightTests(TestCase):
                 self.inspect(authorized=authorization)
         self.assertEqual(self.effects.mock_calls, [])
 
+    def test_refuses_unowned_serial_directories_before_provider_observation(self):
+        analysis, simulator = self.lab.analysis, self.lab.simulator
+        foreign_boot = replace(simulator.boot, directory_owner_uid=self.controller_uid + 1)
+        foreign_log = replace(simulator.log, simulator_serial=replace(
+            simulator.log.simulator_serial, directory_owner_uid=foreign_boot.directory_owner_uid,
+        ))
+        self.lab = replace(self.lab, analysis=replace(analysis, peer_boot=foreign_boot, log=foreign_log),
+                           simulator=replace(simulator, boot=foreign_boot, log=foreign_log))
+        with self.assertRaisesRegex(PreflightError, "controller must own both enrolled serial output directories"):
+            self.inspect()
+        self.assertEqual(self.effects.mock_calls, [])
+
+    def test_refuses_an_unsuitable_serial_parent_before_provider_observation(self):
+        self.serial_directories.side_effect = (None, SmokeDefinitionError("The smoke console directory is listable by other accounts"))
+        with self.assertRaisesRegex(PreflightError, "listable by other accounts"):
+            self.inspect()
+        self.provider.assert_not_called()
+        self.runner.assert_not_called()
+
     def test_brackets_both_offline_baselines_using_only_the_enrolled_provider(self):
         lab, pair = self.lab, self.pair
         checked = self.inspect()
@@ -100,6 +124,10 @@ class PairedIdlePreflightTests(TestCase):
         self.assertEqual((checked.analysis_storage, checked.simulator_storage),
                          (self.storage[lab.analysis.binding], self.storage[lab.simulator.binding]))
         self.assertEqual((checked.analysis_boot, checked.simulator_boot), (self.boot[lab.analysis.boot], self.boot[lab.simulator.boot]))
+        self.assertEqual([call.args for call in self.serial_directories.call_args_list], [
+            (lab.analysis.boot, lab.analysis.log.provider.logs.serial.directory_identity),
+            (lab.simulator.boot, lab.analysis.log.simulator_serial.directory_identity),
+        ])
         self.assertEqual(self.provider.call_count, 2)
         self.link.assert_called_once_with(lab.analysis.topology, lab.view, self.budget, operator_authorized=True)
         calls = [call.args[0][6:] for call in self.runner.call_args_list]
