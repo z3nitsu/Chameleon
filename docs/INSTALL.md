@@ -98,7 +98,7 @@ Use a private state directory dedicated to this provider and fixture. Recovery t
 
 ### Paired connected worlds
 
-`chameleon paired preflight --lab LAB.json` inspects the provider, host link, boot files, and idle domains from the protected connected enrollment. The managed commands use the same enrollment and an existing private paired state directory. Collector flags are optional and replay must match the source collection policy. [Paired architecture](ARCHITECTURE.md#managed-paired-connected-worlds) · [Paired enrollment loader](../chameleon/paired_lab_config.py)
+`chameleon paired preflight --lab LAB.json` inspects the provider, host link, boot files, and idle domains from the protected connected enrollment. It also validates both proposed launch definitions against the enrolled snapshots without submitting them to libvirt. The managed commands use the same enrollment and an existing private paired state directory. Collector flags are optional and replay must match the source collection policy. [Paired architecture](ARCHITECTURE.md#managed-paired-connected-worlds) · [Paired enrollment loader](../chameleon/paired_lab_config.py)
 
 The enrolled network namespace must contain exactly loopback, the experiment bridge, and the two enrolled TAPs. Keep management and uplink interfaces in another namespace. Both topology observations use a complete kernel link inventory and reject an unexpected interface even when it is administratively down. [Link inspection](../chameleon/host_link_topology.py)
 

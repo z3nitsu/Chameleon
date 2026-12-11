@@ -2,6 +2,7 @@
 """Exercise the read-only paired preflight with scripted native measurements."""
 
 from dataclasses import replace
+from hashlib import sha256
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -118,6 +119,34 @@ class PairedIdlePreflightTests(TestCase):
         checked = self.inspect()
         self.assertEqual((checked.analysis_storage.inode, checked.simulator_storage.inode), (41, 42))
         self.assertEqual(self.disks.call_count, 4)
+
+    def test_rejects_repinned_blank_xml_with_hotplug_enabled_for_either_launch_template(self):
+        original_lab = self.lab
+        original_responses = self.responses.copy()
+        for name in ("analysis", "simulator"):
+            with self.subTest(role=name):
+                role = getattr(original_lab, name)
+                binding = role.binding
+                domain = ("--domain", binding.domain_uuid)
+                snapshot_key = ("snapshot-dumpxml", *domain, "--snapshotname", binding.snapshot_name)
+                baseline = role.baseline_xml.replace(b" hotplug='off'", b" hotplug='on'")
+                snapshot = original_responses[snapshot_key].replace(role.baseline_xml, baseline)
+                self.assertNotEqual(baseline, role.baseline_xml)
+                self.assertNotEqual(snapshot, original_responses[snapshot_key])
+                repinned = replace(binding, domain_xml_sha256=sha256(baseline).hexdigest(),
+                                   snapshot_xml_sha256=sha256(snapshot).hexdigest())
+                disk = replace(role.storage, lab_binding_sha256=repinned.sha256)
+                self.storage[repinned] = replace(self.storage[binding], lab_binding_sha256=repinned.sha256)
+                self.responses = original_responses | {("dumpxml", *domain, "--inactive"): baseline, snapshot_key: snapshot}
+                self.lab = replace(original_lab, **{name: replace(role, binding=repinned, baseline_xml=baseline, storage=disk)})
+
+                control = libvirt_control.BoundLibvirtControl(
+                    repinned, disk, runner=preflight._read_only_provider(role.log.provider.uri, self.runner),
+                )
+                self.assertEqual(control.inspect_idle(self.budget), self.storage[repinned])
+                with self.assertRaisesRegex(PreflightError, f"{name} PCIe root port must explicitly disable hotplug"):
+                    self.inspect()
+                self.link.assert_not_called()
 
     def test_extra_provider_domain_stops_before_role_or_link_inspection(self):
         self.responses[("list", "--all", "--uuid")] += b"cccccccc-cccc-4ccc-8ccc-cccccccccccc\n"

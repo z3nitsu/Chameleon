@@ -8,13 +8,15 @@ from .boot_artifacts import BootArtifactsReceipt, inspect_boot_artifacts
 from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
 from .console_capture import LogIdentity
 from .controller import Budget
-from .libvirt_control import BoundLibvirtControl, CommandRunner, _run_virsh
+from .libvirt_control import BoundLibvirtControl, CommandRunner, _READ_VIRSH, _run_virsh
+from .network_smoke_definition import build_network_smoke_definition
 from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .paired_admission import _read_only_provider, _require_host_scope, _require_visible_pair
 from .paired_direct_logs import inspect_paired_direct_provider
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
+from .simulator_paired_definition import build_paired_simulator_definition
 from .storage import StorageReceipt
-from .virtualization import PreflightError
+from .virtualization import LabBinding, PreflightError, _MAX_XML_BYTES
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +64,22 @@ def inspect_idle_paired_lab(
     a_control = BoundLibvirtControl(analysis.binding, analysis.storage, runner=read_provider)
     s_control = BoundLibvirtControl(simulator.binding, simulator.storage, runner=read_provider)
     analysis_storage, simulator_storage = a_control.inspect_idle(budget), s_control.inspect_idle(budget)
+
+    def snapshot_xml(binding: LabBinding) -> bytes:
+        return read_provider((
+            *_READ_VIRSH, "snapshot-dumpxml", "--domain", binding.domain_uuid, "--snapshotname", binding.snapshot_name,
+        ), _MAX_XML_BYTES, budget)
+
+    build_network_smoke_definition(
+        analysis.binding, baseline_xml=analysis.baseline_xml, snapshot_xml=snapshot_xml(analysis.binding),
+        boot_policy=analysis.boot, run_id=budget.run_id, image=analysis.image,
+        link_policy=analysis.topology.link, peer_enrollment=analysis.peer_enrollment,
+    )
+    build_paired_simulator_definition(
+        simulator.binding, baseline_xml=simulator.baseline_xml, snapshot_xml=snapshot_xml(simulator.binding),
+        boot_policy=simulator.boot, run_id=budget.run_id, image=simulator.image, link_policy=simulator.topology.link,
+        peer_enrollment=simulator.peer_enrollment, simulator_boot=simulator.simulator_boot,
+    )
 
     boots = []
     for role, serial in ((analysis, log.provider.logs.serial), (simulator, log.simulator_serial)):
