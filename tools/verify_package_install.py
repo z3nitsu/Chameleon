@@ -154,7 +154,7 @@ def _subprocess_env(directory: Path) -> dict[str, str]:
     }
     scratch = str(directory)
     environment.update(PIP_CONFIG_FILE=os.devnull, TMPDIR=scratch, TEMP=scratch, TMP=scratch, PYTHONNOUSERSITE="1",
-                       PYTHONDONTWRITEBYTECODE="1")
+                       PYTHONDONTWRITEBYTECODE="1", PYTHONSAFEPATH="1")
     return environment
 
 
@@ -166,15 +166,18 @@ def _run_step(argv: tuple[str, ...], directory: Path, environment: dict[str, str
         raise PackageVerificationError(f"Could not {label} in the private temporary environment") from exc
 
 
-def _run_installed_cli(python: Path, config: Path, directory: Path, environment: dict[str, str]) -> bytes:
+def _run_installed_cli(launcher: Path, config: Path, directory: Path, environment: dict[str, str]) -> bytes:
     try:
         completed = subprocess.run(
-            (str(python), "-I", "-B", "-m", "chameleon", "world", "validate", str(config)),
+            (str(launcher), "world", "validate", str(config)),
             cwd=directory, env=environment, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20, check=True,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise PackageVerificationError("Installed world validation failed") from exc
+        message = "World validation through the installed Chameleon console launcher failed"
+        if os.name == "nt" and "#!" in str(launcher):
+            message += ". Set TMPDIR to a private Windows temporary directory outside the checkout without '#!' in its path"
+        raise PackageVerificationError(message) from exc
     if len(completed.stdout) > _MAX_CLI_BYTES:
         raise PackageVerificationError("Installed world validation returned an oversized receipt")
     return completed.stdout
@@ -232,9 +235,10 @@ def verify_package_install(wheel: Path, *, workspace: bool = False) -> dict[str,
             _run_step((str(python), "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-cache-dir",
                        "install", "--no-index", "--no-deps", "--no-compile", str(selected)), directory, environment,
                       label="install the verified wheel offline")
-            if not (scripts / f"chameleon{suffix}").is_file():
+            launcher = scripts / f"chameleon{suffix}"
+            if not launcher.is_file():
                 raise PackageVerificationError("The installed wheel is missing the Chameleon console launcher")
-            verified = json.loads(_run_installed_cli(python, config, directory, environment))
+            verified = json.loads(_run_installed_cli(launcher, config, directory, environment))
         expected = {"ok": True, "world_sha256": world.sha256, "world": world.settings()}
         if json.dumps(verified, sort_keys=True) != json.dumps(expected, sort_keys=True):
             raise PackageVerificationError("Installed Chameleon returned a different Blackout configuration or digest")

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -178,20 +179,31 @@ class VerifyPackageInstallTests(unittest.TestCase):
                 scripts.mkdir(parents=True)
                 (scripts / ("chameleon.exe" if os.name == "nt" else "chameleon")).touch()
 
-        def validate(python, config, directory, environment):
-            self.assertEqual(python.parent.parent, directory / "venv")
+        def validate(argv, *, cwd, env, stdin, stdout, stderr, timeout, check):
+            scripts, name = ("Scripts", "chameleon.exe") if os.name == "nt" else ("bin", "chameleon")
+            launcher = cwd / "venv" / scripts / name
+            config = cwd / "blackout.json"
+            self.assertEqual(argv, (str(launcher), "world", "validate", str(config)))
+            self.assertTrue(launcher.is_file())
             self.assertEqual(config.read_bytes(), world.canonical_json)
-            self.assertIn(python.name, ("python", "python.exe"))
-            return json.dumps({"ok": True, "world_sha256": world.sha256, "world": world.settings()}).encode()
+            self.assertEqual((env["PYTHONSAFEPATH"], env["PYTHONNOUSERSITE"]), ("1", "1"))
+            self.assertNotIn("PYTHONPATH", env)
+            self.assertTrue(check)
+            expected = {"ok": True, "world_sha256": world.sha256, "world": world.settings()}
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(expected).encode())
 
         with (
             patch.dict(os.environ, {"PYTHONPATH": "foreign", "PYTHONHOME": "foreign", "PIP_INDEX_URL": "foreign", "VIRTUAL_ENV": "foreign"}),
             patch.object(verify, "_checkout_modules", return_value=_MODULES),
             patch.object(verify, "_run_step", side_effect=step),
-            patch.object(verify, "_run_installed_cli", side_effect=validate),
+            patch.object(verify.subprocess, "run", side_effect=validate) as launch,
         ):
             report = verify.verify_package_install(path)
-        self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 2)
+            launch.assert_called_once()
+            launch.side_effect = OSError("The installed launcher exists but cannot execute")
+            with self.assertRaisesRegex(verify.PackageVerificationError, "console launcher failed"):
+                verify.verify_package_install(path)
         self.assertIn("venv", calls[0])
         self.assertEqual((report["scope"], report["variant"], report["wheel_sha256"], report["world_sha256"]),
                          ("verified-local-wheel-install", "core", sha256(original).hexdigest(), world.sha256))

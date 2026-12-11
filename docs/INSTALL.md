@@ -26,7 +26,9 @@ From the matching checkout, verify the reviewed local wheel before installing it
 python -B -m tools.verify_package_install "$wheel" --workspace
 ```
 
-The verifier checks the archive inventory, `RECORD` hashes and sizes, tracked Python sources, package metadata, and licenses. For the workspace wheel it matches the exact HTML, CSS, and JavaScript bytes to the local build. It installs the verified bytes offline in a fresh temporary virtual environment outside the checkout, checks for the console launcher, and uses the environment's isolated Python to validate the canonical Blackout configuration. Its report includes the wheel and world SHA-256 digests and, for the workspace variant, the digest of each bundled asset. The installed browser suite also runs the console launcher and exercises the workspace. [Browser verification](RESEARCH.md#browser-workspace)
+The verifier checks the archive inventory, `RECORD` hashes and sizes, tracked Python sources, package metadata, and licenses. For the workspace wheel it matches the exact HTML, CSS, and JavaScript bytes to the local build. It installs the verified bytes offline in a fresh temporary virtual environment outside the checkout and runs that environment's console launcher to validate the canonical Blackout configuration. Its report includes the wheel and world SHA-256 digests and, for the workspace variant, the digest of each bundled asset. The installed browser suite exercises the workspace. [Browser verification](RESEARCH.md#browser-workspace)
+
+On Windows, use `TMPDIR` to select a short private temporary directory outside the checkout if the default path exceeds pip's path limits or contains `#!`. Pip's Windows console launcher embeds the virtual environment's interpreter path, and `#!` in that path can prevent it from starting.
 
 Install the explicit wheel into a fresh virtual environment outside the source checkout. The example uses the absolute wheel and checkout paths saved above. [Offline wheel installation](https://pip.pypa.io/en/stable/topics/repeatable-installs/#using-a-wheelhouse-aka-installation-bundles)
 
@@ -48,7 +50,7 @@ chameleon-venv/bin/chameleon network demo-broker-isolation > isolation.json
 chameleon-venv/bin/chameleon network verify-broker-isolation isolation.json
 ```
 
-For a workspace wheel, launch the authenticated loopback server with `chameleon research serve /path/to/private/evidence --workspace`. Open the reported workspace URL and enter the private bearer token. The installed workspace serves its bundled browser assets. [Research API and workspace](RESEARCH.md)
+For a workspace wheel, launch the authenticated loopback server with `chameleon-venv/bin/chameleon research serve /path/to/private/evidence --workspace`. On Windows, use `chameleon-venv\Scripts\chameleon.exe` with the same arguments. Open the reported workspace URL and enter the private bearer token. [Research API and workspace](RESEARCH.md)
 
 ## Live Linux operations
 
