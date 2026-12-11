@@ -121,16 +121,18 @@ The protected `RECIPE` JSON uses `version: 1`, `state`, `policy`, `images_manife
 In the operator's enrolled scope, observe the namespace, boot files, and console identities and write the checked `LAB` JSON to a new private path. Enrollment checks host launch prerequisites and the existing idle journal without starting guests or reserving a run.
 
 ```sh
-(umask 077; set -C; chameleon network enroll-isolation-study --recipe "$RECIPE" --operator-authorized > "$LAB")
-chameleon network check-isolation-study --lab "$LAB" --operator-authorized
-chameleon network qualify-isolation-study-paused --lab "$LAB" --operator-authorized
-chameleon network show-isolation-study-paused "$PAUSED_RUN_ID" --lab "$LAB" --operator-authorized
+(umask 077; set -C; chameleon network enroll-isolation-study --recipe "$RECIPE" --operator-authorized > "$LAB") &&
+(umask 077; set -C; chameleon network check-isolation-study --lab "$LAB" --operator-authorized > "$ISOLATION_READINESS") &&
+ISOLATION_ENROLLMENT_SHA256=$(python -c 'import json, sys; print(json.load(sys.stdin)["enrollment_sha256"])' < "$ISOLATION_READINESS") &&
+chameleon network qualify-isolation-study-paused --lab "$LAB" \
+  --enrollment-sha256 "$ISOLATION_ENROLLMENT_SHA256" --operator-authorized
 ```
 
-Take `PAUSED_RUN_ID` from the paused qualification report. This step checks the exact six paused guests and their private attachments, retires all six, and stores the admission report in the journal. Readback verifies the original enrollment, including the host boot, namespace, firmware, image receipts, and console identities. Keep the original `LAB` and report digest with the qualification evidence. The paused receipt covers host admission and retirement. Run the full study to observe guest traffic.
+Use a new filename for `ISOLATION_READINESS`. The paused step checks the exact six guests and their attachments, retires all six, and stores the admission report in the journal. Reopen it with `chameleon network show-isolation-study-paused "$PAUSED_RUN_ID" --lab "$LAB" --operator-authorized`, using the ID from the paused report. Readback verifies the host boot, namespace, firmware, image receipts, and console identities. Keep the original `LAB` and report digest with the qualification evidence. Run the full study to observe guest traffic.
 
 ```sh
-chameleon network qualify-isolation-study --lab "$LAB" --output "$EVIDENCE_ROOT" --operator-authorized
+chameleon network qualify-isolation-study --lab "$LAB" --enrollment-sha256 "$ISOLATION_ENROLLMENT_SHA256" \
+  --output "$EVIDENCE_ROOT" --operator-authorized
 chameleon network verify-isolation-study "$EVIDENCE_ROOT/$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
 ```
 
