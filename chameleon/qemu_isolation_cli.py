@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Operator entry points for the fixed native isolation study."""
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 from time import monotonic
@@ -10,11 +11,13 @@ from .config import ConfigurationError
 from .controller import Budget, RecoveryRequired
 from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
-from .isolation_study_packet import open_isolation_study_output, publish_isolation_study_packet
+from .isolation_study_packet import (
+    open_isolation_study_output, publish_isolation_study_packet, resume_isolation_study_packet,
+)
 from .native_paused_enrollment import verify_native_paused_enrollment
 from .qemu_isolation_config import load_native_isolation_config
 from .qemu_isolation_study import (
-    NativeIsolationActiveRun, check_native_isolation_study, isolation_paused_enrollment_sha256,
+    NativeIsolationActiveRun, NativeIsolationStudyResult, check_native_isolation_study, isolation_paused_enrollment_sha256,
     qualify_native_isolation_study_paused, recover_native_isolation_study, run_native_isolation_study,
 )
 from .qemu_native_state import open_native_qemu_state
@@ -27,6 +30,7 @@ _CHECK_SCOPE = "managed-isolation-study-readiness"
 _STUDY_SCOPE = "managed-isolation-study"
 _PAUSED_SCOPE = "managed-isolation-study-paused"
 _RECOVERY_SCOPE = "managed-isolation-study-recovery"
+_PUBLICATION_SCOPE = "managed-isolation-study-publication"
 
 
 def _require_operation(operator_authorized: bool, *durations: int) -> None:
@@ -68,9 +72,11 @@ def qualify_isolation_study_command(
         raise ConfigurationError("Isolation workload measurement requires an explicit Boolean selection")
     config = load_native_isolation_config(lab)
     run_id = uuid4().hex
+    publication_bound = False
     try:
         with _cancellation_signals() as cancellation, ExitStack() as evidence:
             packet = None
+            report = None
 
             def reserve_output() -> None:
                 nonlocal packet
@@ -78,21 +84,71 @@ def qualify_isolation_study_command(
                     output.absolute(), owner_uid=config.policy.uid, run_id=run_id,
                 ))
 
+            def publish_retired(
+                result: NativeIsolationStudyResult, bind_publication: Callable[[str, int, int], None],
+            ) -> None:
+                nonlocal report
+                if packet is None:
+                    raise RecoveryRequired("The native isolation result lacks its reserved output packet")
+
+                def record_receipt(manifest_sha256: str, device: int, inode: int) -> None:
+                    nonlocal publication_bound
+                    bind_publication(manifest_sha256, device, inode)
+                    publication_bound = True
+
+                publication_budget = Budget(run_id, monotonic() + timeout, cancellation)
+                publication_budget.check()
+                report = publish_isolation_study_packet(
+                    packet, config.groups, result, bind_publication=record_receipt,
+                    budget=publication_budget,
+                )
+
             with pin_network_namespace(expected=config.namespace) as namespace:
-                result = run_native_isolation_study(
+                run_native_isolation_study(
                     config.state, config.groups, policy=config.policy, namespace=namespace,
                     budget=Budget(run_id, monotonic() + timeout, cancellation), cleanup_seconds=cleanup_timeout,
                     operator_authorized=True, reserve_output=reserve_output, measure_workload_cgroup=measure_workload_cgroup,
+                    publish_retired=publish_retired,
                 )
-            if packet is None:
-                raise RecoveryRequired("The native isolation result lacks its reserved output packet")
-            publication_budget = Budget(run_id, monotonic() + timeout, cancellation)
-            publication_budget.check()
-            report = publish_isolation_study_packet(packet, config.groups, result, budget=publication_budget)
+            if report is None:
+                raise RecoveryRequired("The retired isolation study did not publish a report")
     except NativeIsolationActiveRun as exc:
         return 1, {"scope": _STUDY_SCOPE, "ok": False, "run_id": exc.run_id, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
-        return 1, {"scope": _STUDY_SCOPE, "ok": False, "attempt_id": run_id, "error": str(exc)}
+        failure = {"scope": _STUDY_SCOPE, "ok": False, "attempt_id": run_id, "error": str(exc)}
+        if publication_bound:
+            failure["publication_receipt_recorded"] = True
+        return 1, failure
+    return 0, {"ok": True, **report}
+
+
+def resume_isolation_study_publication_command(
+    *, lab: Path, output: Path, run_id: str, operator_authorized: bool, timeout: int,
+) -> tuple[int, dict[str, object]]:
+    """Complete a fully staged packet under the original state lease."""
+    _require_operation(operator_authorized, timeout)
+    try:
+        run_id = experiment_id(run_id)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    config = load_native_isolation_config(lab)
+    try:
+        with _cancellation_signals() as cancellation:
+            budget = Budget(run_id, monotonic() + timeout, cancellation)
+            budget.check()
+            enrollment_sha256 = isolation_paused_enrollment_sha256(config.state, config.groups, config.policy, config.namespace)
+            with open_native_qemu_state(config.state, operator_authorized=True) as lease:
+                receipt = lease.journal.isolation_packet_publication(run_id, enrollment_sha256=enrollment_sha256)
+                if receipt is None:
+                    raise RecoveryRequired("The original isolation study has no durable publication receipt")
+                manifest_sha256, device, inode = receipt
+                lease.recheck()
+                report = resume_isolation_study_packet(
+                    output.absolute(), owner_uid=config.policy.uid, run_id=run_id, manifest_sha256=manifest_sha256,
+                    directory_device=device, directory_inode=inode, budget=budget,
+                )
+    except _OPERATION_ERRORS as exc:
+        return 1, {"scope": _PUBLICATION_SCOPE, "ok": False, "run_id": run_id, "error": str(exc)}
     return 0, {"ok": True, **report}
 
 

@@ -97,7 +97,7 @@ class QemuBatchJournalTests(unittest.TestCase):
             self.open().acknowledge(self.open().begin(owner, STOP))
         return owners
 
-    def finish_dns_run(self):
+    def finish_packet_run(self):
         journal = self.open()
         owners = self.reserve()
         generations = tuple((owner, self.pause(owner, pid)) for pid, owner in enumerate(owners, 8001))
@@ -109,7 +109,7 @@ class QemuBatchJournalTests(unittest.TestCase):
         return generations
 
     def test_dns_publication_binds_exact_retired_generations_and_full_unsigned_identity(self):
-        generations = self.finish_dns_run()
+        generations = self.finish_packet_run()
         journal = self.open(existing_only=True)
         old_database = self.path.read_bytes()
         self.assertIsNone(journal.dns_packet_publication(RUN))
@@ -126,7 +126,7 @@ class QemuBatchJournalTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), original)
 
     def test_dns_publication_rejects_missing_duplicate_or_replaced_generations_and_active_run(self):
-        generations = self.finish_dns_run()
+        generations = self.finish_packet_run()
         journal = self.open(existing_only=True)
         options = {"manifest_sha256": "f" * 64, "directory_device": 0, "directory_inode": 22}
         owner, generation = generations[0]
@@ -154,7 +154,7 @@ class QemuBatchJournalTests(unittest.TestCase):
             journal.dns_packet_publication(RUN)
 
     def test_dns_publication_rejects_noncanonical_rows_and_drift_of_original_generation(self):
-        generations = self.finish_dns_run()
+        generations = self.finish_packet_run()
         journal = self.open(existing_only=True)
         journal.record_dns_packet_publication(
             RUN, manifest_sha256="f" * 64, directory_device=0, directory_inode=22, generations=generations,
@@ -170,13 +170,78 @@ class QemuBatchJournalTests(unittest.TestCase):
             journal.dns_packet_publication(RUN)
 
     def test_dns_publication_refuses_an_unexpected_schema_without_migrating_it(self):
-        self.finish_dns_run()
+        self.finish_packet_run()
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("CREATE TABLE BATCH_DNS_PACKET_PUBLICATIONS (run_id TEXT)")
         original = self.path.read_bytes()
         with self.assertRaisesRegex(RecoveryRequired, "schema differs from enrollment"):
             self.open(existing_only=True).dns_packet_publication(RUN)
         self.assertEqual(self.path.read_bytes(), original)
+
+    def test_isolation_publication_binds_enrollment_separately_from_dns_without_mutating_reads(self):
+        generations = self.finish_packet_run()
+        journal = self.open(existing_only=True)
+        original = self.path.read_bytes()
+        self.assertIsNone(journal.isolation_packet_publication(RUN, enrollment_sha256=ENROLLMENT))
+        self.assertEqual(self.path.read_bytes(), original)
+
+        dns = {"manifest_sha256": "f" * 64, "directory_device": 0, "directory_inode": 22}
+        journal.record_dns_packet_publication(RUN, generations=generations, **dns)
+        self.assertIsNone(journal.isolation_packet_publication(RUN, enrollment_sha256=ENROLLMENT))
+        binding = {"manifest_sha256": "4" * 64, "directory_device": 2**64 - 1, "directory_inode": 2**63 + 11}
+        journal.record_isolation_packet_publication(
+            RUN, generations=generations[::-1], enrollment_sha256=ENROLLMENT, **binding,
+        )
+
+        reopened = self.open(existing_only=True)
+        persisted = self.path.read_bytes()
+        expected = (binding["manifest_sha256"], binding["directory_device"], binding["directory_inode"])
+        self.assertEqual(reopened.isolation_packet_publication(RUN, enrollment_sha256=ENROLLMENT), expected)
+        self.assertEqual(reopened.dns_packet_publication(RUN), ("f" * 64, 0, 22))
+        reopened.record_isolation_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT, **binding)
+        with self.assertRaisesRegex(RecoveryRequired, "original guest generations or enrollment"):
+            reopened.isolation_packet_publication(RUN, enrollment_sha256="7" * 64)
+        for changed in ({"enrollment_sha256": "7" * 64}, {"directory_inode": 5}, {"manifest_sha256": "6" * 64}):
+            with self.subTest(changed=changed), self.assertRaisesRegex(RecoveryRequired, "different isolation packet"):
+                reopened.record_isolation_packet_publication(
+                    RUN, generations=generations, **(binding | {"enrollment_sha256": ENROLLMENT} | changed),
+                )
+        self.assertEqual(self.path.read_bytes(), persisted)
+
+    def test_isolation_publication_requires_original_generation_and_valid_enrollment(self):
+        generations = self.finish_packet_run()
+        journal = self.open(existing_only=True)
+        options = {"manifest_sha256": "4" * 64, "directory_device": 0, "directory_inode": 22}
+        original = self.path.read_bytes()
+        owner, generation = generations[0]
+        bad = ((owner, replace(generation, start_ticks=43)), *generations[1:])
+        with self.assertRaisesRegex(RecoveryRequired, "guest generations differ"):
+            journal.record_isolation_packet_publication(RUN, generations=bad, enrollment_sha256=ENROLLMENT, **options)
+        with self.assertRaisesRegex(ValueError, "isolation enrollment digest"):
+            journal.record_isolation_packet_publication(RUN, generations=generations, enrollment_sha256="A" * 64, **options)
+        self.assertEqual(self.path.read_bytes(), original)
+        journal.record_isolation_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT, **options)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE batch_members SET start_ticks = '43' WHERE launch_id = ?", (owner.launch_id,))
+        with self.assertRaisesRegex(RecoveryRequired, "original guest generations or enrollment"):
+            journal.isolation_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
+
+    def test_isolation_publication_requires_no_active_run_and_no_paused_only_marker(self):
+        owners = self.retire_paused()
+        journal = self.open(existing_only=True)
+        generations = tuple((owner, self.read(owner).generation) for owner in owners)
+        options = {
+            "manifest_sha256": "4" * 64, "directory_device": 0, "directory_inode": 22,
+            "enrollment_sha256": ENROLLMENT, "generations": generations,
+        }
+        for phase, reason in (("active", "idle QEMU batch journal"), ("finished", "without a paused-only reservation")):
+            with self.subTest(phase=phase):
+                with self.assertRaisesRegex(RecoveryRequired, reason):
+                    journal.record_isolation_packet_publication(RUN, **options)
+                with self.assertRaisesRegex(RecoveryRequired, reason):
+                    journal.isolation_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
+            if phase == "active":
+                journal.finish(RUN)
 
     def test_paused_reservation_cannot_change_mode_and_sqlite_fences_an_older_resume_writer(self):
         owners = self.reserve(paused_only=True)

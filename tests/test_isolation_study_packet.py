@@ -4,21 +4,26 @@
 import base64
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+import errno
 import io
 import json
 import os
 from pathlib import Path, PurePosixPath
+from shutil import copytree
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 import unittest
+from unittest.mock import patch
 
-from chameleon import isolation_study_packet as packet
+from chameleon import isolation_study_packet as packet, udp_peer_probe_packet
 from chameleon.__main__ import main
 from chameleon.broker_isolation_fixture import isolation_fixture
 from chameleon.cgroup_workload_evidence import (
     CGROUP_WORKLOAD_ARTIFACT, ISOLATION_CGROUP_WORKLOAD_SCOPE, NativeCgroupWorkload, encode_cgroup_workload,
 )
 from chameleon.console_capture import LogIdentity
+from chameleon.controller import Budget
 from chameleon.evidence_manifest import EvidenceError
 from chameleon.isolation_probe import encode_isolation_probe_record
 from chameleon.isolation_probe_enrollment import compile_isolation_probe
@@ -250,6 +255,110 @@ class IsolationStudyPacketTests(unittest.TestCase):
                     report = packet.publish_isolation_study_packet(handle, groups, result)
                 self.assertEqual(report["version"], version)
                 self.assertEqual(packet.verify_isolation_study_packet(output / RUN), report)
+
+    def test_binds_the_exact_verified_manifest_before_writing_any_artifacts(self):
+        output = udp_peer_probe_packet._UdpProbePacketOutput([], 1, RUN, (0, 0))
+        with (
+            patch.object(output, "_recheck"),
+            patch.object(output, "_publication_identity", return_value=(7, 13)),
+            patch.object(output, "_publish_prepared") as write,
+        ):
+            def bind(digest, device, inode):
+                self.assertEqual((digest, device, inode), (packet.sha256(self.marker).hexdigest(), 7, 13))
+                write.assert_not_called()
+                raise EvidenceError("scripted binding refusal")
+
+            with self.assertRaisesRegex(EvidenceError, "scripted binding refusal"):
+                packet.publish_isolation_study_packet(output, self.groups, self.result, bind_publication=bind)
+        write.assert_not_called()
+
+    def _stage_publication(self, root, observations):
+        groups, result = observations()
+        root.mkdir(mode=0o700)
+        directory = root / RUN
+        pin = []
+
+        def bind(digest, device, inode):
+            self.assertEqual(tuple(directory.iterdir()), ())
+            info = directory.stat()
+            self.assertEqual((device, inode), (info.st_dev, info.st_ino))
+            pin.append((digest, device, inode))
+
+        with packet.open_isolation_study_output(root, owner_uid=os.geteuid(), run_id=RUN) as output, patch.object(
+            udp_peer_probe_packet, "_install_completion_marker", side_effect=OSError(errno.EIO, "scripted rename failure"),
+        ) as install:
+            with self.assertRaisesRegex(OSError, "scripted rename failure"):
+                packet.publish_isolation_study_packet(
+                    output, groups, result, bind_publication=bind, budget=Budget(RUN, monotonic() + 5),
+                )
+            install.assert_called_once()
+        self.assertEqual(len(pin), 1)
+        digest, device, inode = pin[0]
+        self.assertEqual(digest, packet.sha256((directory / "complete.pending").read_bytes()).hexdigest())
+        self.assertFalse((directory / "complete.json").exists())
+        return {"manifest_sha256": digest, "directory_device": device, "directory_inode": inode}
+
+    def _resume_publication(self, root, pin):
+        return packet.resume_isolation_study_packet(
+            root, owner_uid=os.geteuid(), run_id=RUN, budget=Budget(RUN, monotonic() + 5), **pin,
+        )
+
+    @unittest.skipUnless(sys.platform == "linux", "Native publication requires Linux")
+    def test_resumes_exact_staged_measured_and_unmeasured_packets_idempotently(self):
+        for version, observations in ((1, original_observations), (2, measured_observations)):
+            with self.subTest(version=version):
+                root = self.root / f"recover-{version}"
+                pin = self._stage_publication(root, observations)
+                directory = root / RUN
+                with self.assertRaises(EvidenceError):
+                    packet.verify_isolation_study_packet(directory)
+                staged = {path.name: path.read_bytes() for path in directory.iterdir()}
+                marker = (directory / "complete.pending").stat()
+                first = self._resume_publication(root, pin)
+                self.assertEqual(first["version"], version)
+                self.assertEqual(first, packet.verify_isolation_study_packet(directory))
+                staged["complete.json"] = staged.pop("complete.pending")
+                self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, staged)
+                complete = directory / "complete.json"
+                self.assertEqual(complete.stat().st_ino, marker.st_ino)
+                before_retry = complete.stat()
+                self.assertEqual(self._resume_publication(root, pin), first)
+                self.assertEqual((complete.stat().st_ino, complete.stat().st_mtime_ns),
+                                 (before_retry.st_ino, before_retry.st_mtime_ns))
+
+    @unittest.skipUnless(sys.platform == "linux", "Native publication requires Linux")
+    def test_resume_refuses_replacement_directory_partial_artifact_and_resealed_manifest(self):
+        root = self.root / "original-publication"
+        pin = self._stage_publication(root, measured_observations)
+        directory = root / RUN
+        pending = directory / "complete.pending"
+        original_manifest = pending.read_bytes()
+        foreign = self.root / "foreign-publication"
+        foreign.mkdir(mode=0o700)
+        copytree(directory, foreign / RUN)
+        with self.assertRaisesRegex(EvidenceError, "original private publication directory"):
+            self._resume_publication(foreign, pin)
+        self.assertEqual((foreign / RUN / pending.name).read_bytes(), original_manifest)
+
+        artifact = directory / "alpha.sender.console"
+        original = artifact.read_bytes()
+        artifact.write_bytes(original[:-1])
+        with self.assertRaisesRegex(EvidenceError, "artifact failed integrity verification"):
+            self._resume_publication(root, pin)
+        self.assertEqual(artifact.read_bytes(), original[:-1])
+        self.assertEqual(pending.read_bytes(), original_manifest)
+
+        changed = original + b"\na different console line\n"
+        artifact.write_bytes(changed)
+        revised = json.loads(original_manifest)
+        revised["artifacts"][artifact.name] = {"sha256": packet.sha256(changed).hexdigest(), "size_bytes": len(changed)}
+        changed_manifest = packet._json(revised)
+        pending.write_bytes(changed_manifest)
+        with self.assertRaisesRegex(EvidenceError, "journal's pinned SHA-256"):
+            self._resume_publication(root, pin)
+        self.assertEqual(artifact.read_bytes(), changed)
+        self.assertEqual(pending.read_bytes(), changed_manifest)
+        self.assertFalse((directory / "complete.json").exists())
 
 
 if __name__ == "__main__":

@@ -191,21 +191,28 @@ class NativeIsolationCliTests(unittest.TestCase):
     def _run(self, state, groups, **options):
         options["reserve_output"]()
         self.events.append("run retired")
-        return NativeIsolationStudyResult(options["budget"].run_id, (), (), 1, (), ())
+        result = NativeIsolationStudyResult(options["budget"].run_id, (), (), 1, (), ())
+        options["publish_retired"](result, self._bind_publication)
+        return result
 
-    def _publish(self, packet, groups, result, *, budget):
+    def _bind_publication(self, manifest_sha256, device, inode):
+        self.assertEqual((manifest_sha256, device, inode), ("a" * 64, 24, 32))
+        self.events.append("bound journal receipt")
+
+    def _publish(self, packet, groups, result, *, bind_publication, budget):
         self.assertEqual(budget.run_id, result.run_id)
         self.assertIs(budget.cancellation, self.cancellation)
         budget.check()
+        bind_publication("a" * 64, 24, 32)
         self.events.append("published")
         return {"run_id": result.run_id}
 
-    def test_qualification_publishes_only_after_retirement_and_namespace_close(self):
+    def test_qualification_publishes_after_retirement_under_the_original_lease(self):
         code, report = _command("qualify-isolation-study", *self.args, "--output", str(_OUTPUT), "--timeout", "9", "--cleanup-timeout", "11")
 
         self.assertEqual((code, report["ok"]), (0, True))
-        self.assertEqual(self.events, ["namespace pinned", "output reserved", "run retired", "namespace verified and closed",
-                                      "published", "output closed"])
+        self.assertEqual(self.events, ["namespace pinned", "output reserved", "run retired", "bound journal receipt", "published",
+                                      "namespace verified and closed", "output closed"])
         self.run.assert_called_once()
         self.assertEqual(self.run.call_args.args, (self.config.state, self.config.groups))
         options = self.run.call_args.kwargs
@@ -236,17 +243,50 @@ class NativeIsolationCliTests(unittest.TestCase):
         code, active = _command(*args)
         self.assertEqual((code, active["ok"], active["run_id"]), (1, False, _ACTIVE))
         self.output.assert_not_called()
+        self.events.clear()
 
         def cancel_after_retirement(*args, **options):
-            result = self._run(*args, **options)
             self.cancellation.set()
-            return result
+            return self._run(*args, **options)
 
         self.run.side_effect = cancel_after_retirement
         code, cancelled = _command(*args)
         self.assertEqual((code, cancelled["ok"], cancelled["error"]), (1, False, str(RunCancelled("cancellation requested"))))
         self.publish.assert_not_called()
-        self.assertEqual(self.events[-2:], ["namespace verified and closed", "output closed"])
+        self.assertEqual(self.events, ["namespace pinned", "output reserved", "run retired", "output closed"])
+
+    def test_resume_publication_checks_original_journal_without_opening_the_network_namespace(self):
+        from chameleon import qemu_isolation_cli as cli
+
+        enrollment, pin = "a" * 64, "b" * 64
+        with (
+            patch.object(cli, "isolation_paused_enrollment_sha256", return_value=enrollment) as digest,
+            patch.object(cli, "open_native_qemu_state") as open_state,
+            patch.object(cli, "resume_isolation_study_packet", return_value={"manifest_sha256": pin}) as resume,
+        ):
+            lease = open_state.return_value.__enter__.return_value
+            lease.journal.isolation_packet_publication.return_value = (pin, 24, 32)
+            args = "resume-isolation-study-publication", _ACTIVE, *self.args, "--output", str(_OUTPUT), "--timeout", "8"
+            code, report = _command(*args)
+            self.assertEqual((code, report), (0, {"ok": True, "manifest_sha256": pin}))
+            digest.assert_called_once_with(self.config.state, self.config.groups, self.config.policy, self.config.namespace)
+            open_state.assert_called_once_with(self.config.state, operator_authorized=True)
+            lease.journal.isolation_packet_publication.assert_called_once_with(_ACTIVE, enrollment_sha256=enrollment)
+            options = resume.call_args.kwargs
+            self.assertEqual(resume.call_args.args, (_OUTPUT.absolute(),))
+            self.assertEqual((options["owner_uid"], options["run_id"], options["manifest_sha256"],
+                              options["directory_device"], options["directory_inode"]), (_UID, _ACTIVE, pin, 24, 32))
+            self.assertIs(options["budget"].cancellation, self.cancellation)
+
+            lease.journal.isolation_packet_publication.return_value = None
+            resume.reset_mock()
+            code, report = _command(*args)
+            self.assertEqual((code, report["ok"]), (1, False))
+            self.assertIn("no durable publication receipt", report["error"])
+            resume.assert_not_called()
+        self.pin.assert_not_called()
+        self.run.assert_not_called()
+        self.recover.assert_not_called()
 
     def test_readiness_recovery_and_offline_verification_use_separate_entrypoints(self):
         code, readiness = _command("check-isolation-study", *self.args)

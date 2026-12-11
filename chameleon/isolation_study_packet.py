@@ -27,6 +27,7 @@ from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _SHA256, _fields, experiment_id
 from .isolation_probe_console import verify_isolation_probe_console
 from .isolation_probe_enrollment import ISOLATION_INSTANCES, ISOLATION_ROLES, compile_isolation_probe, isolation_controls
+from .native_packet_publication import _require_publication_budget, _resume_native_packet
 from .network_attribution import NetworkEnvironmentBindings
 from .network_ethernet import EthernetPort
 from .network_frames import ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES
@@ -416,15 +417,16 @@ def open_isolation_study_output(root: Path, *, owner_uid: int, run_id: str) -> A
 
 def publish_isolation_study_packet(
     output: _UdpProbePacketOutput, groups: tuple[NativeIsolationEnvironment, ...], result: NativeIsolationStudyResult,
-    *, budget: Budget | None = None,
+    *, bind_publication: Callable[[str, int, int], None] | None = None, budget: Budget | None = None,
 ) -> dict[str, object]:
     """Replay original observations and publish one packet after managed retirement."""
     if type(output) is not _UdpProbePacketOutput:
         raise EvidenceError("Isolation study requires an anchored native packet output")
+    if bind_publication is not None and not callable(bind_publication):
+        raise EvidenceError("Isolation study publication binding must be callable")
     run_id = output._claim_publication()
     if budget is not None:
-        if type(budget) is not Budget or budget.run_id != run_id:
-            raise EvidenceError("Isolation study publication requires the original budget scope")
+        _require_publication_budget(budget, run_id, label="Isolation study")
         budget.check()
     payloads, manifest = _prepare_packet(run_id, groups, result)
 
@@ -433,8 +435,33 @@ def publish_isolation_study_packet(
             raise EvidenceError("Isolation packet publication requires its exact artifact inventory")
 
     report = _verify_packet(run_id, manifest, lambda name, limit: payloads[name][:limit], require_inventory)
+    if budget is not None:
+        budget.check()
+    if bind_publication is not None:
+        device, inode = output._publication_identity()
+        if budget is not None:
+            budget.check()
+        bind_publication(sha256(manifest).hexdigest(), device, inode)
     output._publish_prepared(payloads, manifest, check_budget=budget.check if budget is not None else None)
     return report
+
+
+def resume_isolation_study_packet(
+    root: Path, *, owner_uid: int, run_id: str, manifest_sha256: str,
+    directory_device: int, directory_inode: int, budget: Budget,
+) -> dict[str, object]:
+    """Recover a complete original packet in the private directory pinned by the journal.
+
+    The caller holds the original deployment lease and excludes other writers.
+    """
+    def verify(manifest: bytes, read: Callable[[str, int], bytes], require_names: Callable[[set[str]], None]) -> dict[str, object]:
+        return _verify_packet(run_id, manifest, read, require_names)
+
+    return _resume_native_packet(
+        root, owner_uid=owner_uid, run_id=run_id, manifest_sha256=manifest_sha256, directory_device=directory_device,
+        directory_inode=directory_inode, budget=budget, label="Isolation study",
+        marker_limit=MAX_ISOLATION_STUDY_MARKER_BYTES, verify=verify,
+    )
 
 
 def _read_verified_isolation_study(

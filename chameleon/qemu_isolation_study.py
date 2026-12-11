@@ -247,9 +247,9 @@ def isolation_paused_enrollment_sha256(
     state: NativeQemuStateEnrollment, groups: tuple[NativeIsolationEnvironment, ...], policy: NativeQemuLaunchPolicy,
     namespace_identity: NetworkNamespaceIdentity,
 ) -> str:
-    """Bind a paused report to the exact reviewed isolation deployment."""
+    """Digest the exact reviewed isolation deployment used in durable receipts."""
     if type(namespace_identity) is not NetworkNamespaceIdentity:
-        raise ContainmentRejected("A native isolation paused report requires an enrolled namespace identity")
+        raise ContainmentRejected("A native isolation enrollment requires an enrolled namespace identity")
     require_native_isolation_layout(state, groups, policy)
     enrollments = tuple(
         (group.environment, tuple((entry.probe.role, entry.guest, entry.image, entry.console) for entry in group.guests))
@@ -304,12 +304,15 @@ def run_native_isolation_study(
     state: NativeQemuStateEnrollment, groups: tuple[NativeIsolationEnvironment, ...], *, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, budget: Budget, cleanup_seconds: float, operator_authorized: bool,
     reserve_output: Callable[[], None] | None = None, measure_workload_cgroup: bool = False,
+    publish_retired: Callable[[NativeIsolationStudyResult, Callable[[str, int, int], None]], None] | None = None,
 ) -> NativeIsolationStudyResult:
     """Resume the listeners first and return verified original observations after retirement."""
     if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
         raise ContainmentRejected("The native isolation study requires a bounded cleanup budget")
     if type(measure_workload_cgroup) is not bool:
         raise ContainmentRejected("Native isolation workload measurement requires an explicit Boolean selection")
+    if publish_retired is not None and not callable(publish_retired):
+        raise ContainmentRejected("The native isolation study publication callback must be callable")
     group: _CurrentCgroup | None = None
     before: dict[str, object] | None = None
 
@@ -419,10 +422,21 @@ def run_native_isolation_study(
                 guests=tuple(sorted(generations.values(), key=lambda generation: generation.pid)),
                 before=before, admitted=admitted, retired=retired, scope=ISOLATION_CGROUP_WORKLOAD_SCOPE,
             )
-        return NativeIsolationStudyResult(
+        result = NativeIsolationStudyResult(
             budget.run_id, exits, tuple(resume_ack_ns), listener_barrier_ns,
             tuple(by_instance[instance_id] for instance_id in ISOLATION_INSTANCES), tuple(stopped), workload,
         )
+        if publish_retired is not None:
+            enrollment_sha256 = isolation_paused_enrollment_sha256(state, groups, policy, namespace.identity)
+
+            def bind_publication(manifest_sha256: str, directory_device: int, directory_inode: int) -> None:
+                batch.record_isolation_packet_publication(
+                    result.run_id, result.exits, enrollment_sha256=enrollment_sha256, manifest_sha256=manifest_sha256,
+                    directory_device=directory_device, directory_inode=directory_inode,
+                )
+
+            publish_retired(result, bind_publication)
+        return result
 
 
 def recover_native_isolation_study(

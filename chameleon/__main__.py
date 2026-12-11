@@ -192,6 +192,14 @@ def main(argv: list[str] | None = None) -> int:
     show_paused_isolation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
     show_paused_isolation.add_argument("--lab", required=True, type=Path, help="Original protected isolation study enrollment JSON")
     show_paused_isolation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    resume_isolation_publication = network_actions.add_parser(
+        "resume-isolation-study-publication", help="Complete publication of a retired isolation study packet",
+    )
+    resume_isolation_publication.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    resume_isolation_publication.add_argument("--lab", required=True, type=Path, help="Original protected isolation study enrollment JSON")
+    resume_isolation_publication.add_argument("--output", required=True, type=Path, help="Original private evidence root directory")
+    resume_isolation_publication.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    resume_isolation_publication.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Publication deadline in seconds")
     verify_isolation_study = network_actions.add_parser("verify-isolation-study", help="Verify a completed native isolation study packet")
     verify_isolation_study.add_argument("packet", type=Path, help="Completed isolation study packet directory")
     verify_isolation_study.add_argument("--manifest-sha256", help="Previously recorded SHA-256 of the complete marker")
@@ -557,11 +565,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             elif args.action in (
                 "check-isolation-study", "qualify-isolation-study", "qualify-isolation-study-paused",
-                "show-isolation-study-paused", "recover-isolation-study",
+                "show-isolation-study-paused", "recover-isolation-study", "resume-isolation-study-publication",
             ):
                 from .qemu_isolation_cli import (
                     check_isolation_study_command, qualify_isolation_study_command, qualify_isolation_study_paused_command,
-                    recover_isolation_study_command, show_isolation_study_paused_command,
+                    recover_isolation_study_command, resume_isolation_study_publication_command, show_isolation_study_paused_command,
                 )
 
                 options = {"lab": args.lab, "operator_authorized": args.operator_authorized}
@@ -578,6 +586,10 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 elif args.action == "show-isolation-study-paused":
                     code, output = show_isolation_study_paused_command(run_id=args.run_id, **options)
+                elif args.action == "resume-isolation-study-publication":
+                    code, output = resume_isolation_study_publication_command(
+                        output=args.output, run_id=args.run_id, timeout=args.timeout, **options,
+                    )
                 else:
                     code, output = recover_isolation_study_command(run_id=args.run_id, cleanup_timeout=args.cleanup_timeout, **options)
                 print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)

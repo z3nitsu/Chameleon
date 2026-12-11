@@ -12,10 +12,12 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, monotonic_ns
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from chameleon import qemu_isolation_study as study, qemu_managed_batch, qemu_native_launcher
+from chameleon import qemu_isolation_cli as cli, qemu_isolation_study as study, qemu_managed_batch, qemu_native_launcher
+from chameleon import udp_peer_probe_packet
 from chameleon.broker_isolation import _exercise
 from chameleon.broker_isolation_fixture import bind_isolation_fixture, isolation_fixture
 from chameleon.cgroup_workload_evidence import CGROUP_WORKLOAD_ARTIFACT, encode_cgroup_workload
@@ -336,6 +338,43 @@ class NativeIsolationStudyTests(unittest.TestCase):
         self.assertCountEqual([(row["instance_id"], row["case"]) for row in report["controls"] if row["egress_machine"] is None],
                               [(instance, case) for instance in ("alpha", "beta")
                                for case in ("ungranted-peer", "other-environment", "outside-topology")])
+
+    def test_resumes_fully_staged_publication_after_rename_failure_without_provider_operations(self):
+        config = SimpleNamespace(state=self.state, groups=self.groups, policy=self.policy, namespace=self.namespace.identity)
+        lab = self.root / "lab.json"
+        with patch.object(cli, "load_native_isolation_config", return_value=config):
+            with (
+                patch.object(cli, "uuid4", return_value=SimpleNamespace(hex=RUN)),
+                patch.object(cli, "pin_network_namespace", return_value=nullcontext(self.namespace)),
+                patch.object(udp_peer_probe_packet, "_install_completion_marker", side_effect=OSError("marker interrupted")),
+            ):
+                code, failed = cli.qualify_isolation_study_command(
+                    lab=lab, output=self.packet_root, operator_authorized=True, timeout=12, cleanup_timeout=5,
+                )
+            self.assertEqual((code, failed["ok"], failed["attempt_id"], failed["publication_receipt_recorded"]), (1, False, RUN, True))
+            self.assert_retired()
+            directory = self.packet_root / RUN
+            self.assertFalse((directory / "complete.json").exists())
+            staged = (directory / "complete.pending").read_bytes()
+            manifest = sha256(staged).hexdigest()
+            enrollment = study.isolation_paused_enrollment_sha256(self.state, self.groups, self.policy, self.namespace.identity)
+            with open_native_qemu_state(self.state, operator_authorized=True) as lease:
+                info = directory.stat()
+                self.assertEqual(lease.journal.isolation_packet_publication(RUN, enrollment_sha256=enrollment),
+                                 (manifest, info.st_dev, info.st_ino))
+
+            self.provider.reset_mock()
+            with patch.object(cli, "pin_network_namespace", side_effect=AssertionError("Publication reopened network scope")):
+                for _ in range(2):
+                    code, report = cli.resume_isolation_study_publication_command(
+                        lab=lab, output=self.packet_root, run_id=RUN, operator_authorized=True, timeout=5,
+                    )
+                    self.assertEqual((code, report), (0, {"ok": True, **verify_isolation_study_packet(
+                        directory, expected_manifest_sha256=manifest,
+                    )}))
+            self.assertEqual(self.provider.mock_calls, [])
+            self.assertEqual((directory / "complete.json").read_bytes(), staged)
+            self.assertFalse((directory / "complete.pending").exists())
 
     def test_invalid_listener_startup_stops_every_original_guest_before_sender_resume(self):
         self.invalid_listener = self.listeners[-1].member

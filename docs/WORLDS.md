@@ -132,7 +132,14 @@ chameleon research serve "$BUNDLE_ROOT" --workspace --isolation-study-root "$EVI
 
 The workspace uses the same verifier for the selected run and its original bytes. Keep the evidence root and recorded digests under trusted custody. Use the packet alongside the original deployment checks when reporting qualification results. [Research workspace](RESEARCH.md#browser-workspace)
 
-If the original run requires retirement, use `chameleon network recover-isolation-study RUN_ID --lab "$LAB" --operator-authorized` in its enrolled namespace. A failed or interrupted run yields no completed qualification packet. The study still requires live qualification on the intended dedicated KVM deployment.
+If the original run requires retirement, use `chameleon network recover-isolation-study RUN_ID --lab "$LAB" --operator-authorized` in its enrolled namespace. After verified retirement the controller binds the packet manifest and output directory to the original guest generations and deployment in the journal. A failure with `publication_receipt_recorded` confirms that binding. Use its `attempt_id` to retry a fully staged packet in the original evidence root.
+
+```sh
+chameleon network resume-isolation-study-publication "$RUN_ID" \
+  --lab "$LAB" --output "$EVIDENCE_ROOT" --operator-authorized
+```
+
+The retry checks the original enrollment and private packet files before installing the completion marker. It also verifies a packet whose completion marker was already installed. Partial files or a replaced directory fail verification. The command uses the original journal lease and accesses the evidence directory for verification and marker completion. The study still requires live qualification on the intended dedicated KVM deployment.
 
 ### Scoped guest route probe
 
