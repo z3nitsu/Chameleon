@@ -201,17 +201,27 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
             self.provider.start_paused.side_effect = start
             batch = NativeQemuEthernetBatch(lease, self.provider, environments, namespace, {}, policy=policy,
                                              prepare_inputs=lambda budget: nullcontext(), recovery_only=False)
+            pending = None
+            serve_batch = batch.serve
+
+            def serve(*args, **kwargs):
+                nonlocal pending
+                self.assertIsNone(pending)
+                pending = fixture.submit(self.traffic)
+                return serve_batch(*args, **kwargs)
 
             def observe_exits(*, budget):
+                self.assertIsNotNone(pending)
                 pending.result(timeout=max(0, budget.deadline - monotonic()))
                 states = lease.journal.states(RUN)
                 self.assertTrue(all(entry.phase is BatchPhase.RUNNING and entry.pending is None for entry in states))
                 return tuple(NativeQemuExit(entry.owner, entry.generation) for entry in states)
 
-            with patch.object(batch, "_prepare_launch", return_value=nullcontext()), patch.object(
-                batch, "require_clean_exits", side_effect=observe_exits,
+            with (
+                patch.object(batch, "_prepare_launch", return_value=nullcontext()),
+                patch.object(batch, "serve", side_effect=serve),
+                patch.object(batch, "require_clean_exits", side_effect=observe_exits),
             ):
-                pending = fixture.submit(self.traffic)
                 try:
                     yield batch
                 finally:
@@ -224,6 +234,81 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
             self.state, self.groups if groups is None else groups, policy=self.policy, namespace=self.namespace,
             budget=Budget(RUN, monotonic() + 12), operator_authorized=True, cleanup_seconds=5, reserve_output=reserve_output,
         )
+
+    def qualify_paused(self):
+        return study.qualify_native_dns_frontend_study_paused(
+            self.state, self.groups, policy=self.policy, namespace=self.namespace,
+            budget=Budget(RUN, monotonic() + 5), operator_authorized=True, cleanup_seconds=5,
+        )
+
+    def test_paused_study_verifies_all_ports_and_retains_report_after_retirement(self):
+        def verify_paused(owner, generation, port, attachment, budget):
+            self.assertEqual(budget.run_id, RUN)
+            self.assertEqual(owner.member, next(client.member for client in self.clients if client.guest.port == port))
+            self.assertEqual(generation, self.candidates[owner.member].generation)
+            self.assertEqual(attachment, self.attachments[port])
+            self.assertCountEqual(self.files, self.members)
+            self.assertTrue(all(os.fstat(fd).st_size == 0 for fd in self.files.values()))
+            return True
+
+        self.provider.verify_paused.side_effect = verify_paused
+        with (
+            patch.object(self, "traffic") as traffic,
+            patch.object(qemu_managed_batch, "serve_paused_qemu_ethernet_batch") as broker,
+            patch.object(QemuFrameStream, "read_frame") as read,
+            patch.object(QemuFrameStream, "write_frame") as write,
+        ):
+            report, digest = self.qualify_paused()
+        for operation in (traffic, broker, read, write, self.provider.resume):
+            operation.assert_not_called()
+        mutations_and_proofs = [
+            entry[0] for entry in self.provider.mock_calls
+            if entry[0] in ("start_paused", "verify_paused", "stop_verified")
+        ]
+        self.assertEqual(mutations_and_proofs, ["start_paused"] * 4 + ["verify_paused"] * 4 + ["stop_verified"] * 4)
+        self.assertCountEqual((call.args[0].member for call in self.provider.verify_paused.call_args_list), self.members)
+        self.assertCountEqual((call.args[0].owner.member for call in self.provider.stop_verified.call_args_list), self.members)
+        self.assertEqual(report, {
+            "version": 1, "scope": "native-qemu-batch-paused-qualification", "run_id": RUN,
+            "deployment_sha256": DEPLOYMENT,
+            "instances": [{
+                "instance_id": group.environment.instance_id,
+                "environment_sha256": group.environment.plan.sha256,
+                "machine_ids": sorted(client.member.machine_id for client in group.clients),
+            } for group in self.groups],
+        })
+        self.assertEqual(digest, sha256(canonical_json(report)).hexdigest())
+        with open_native_qemu_state(self.state, operator_authorized=True) as lease:
+            self.assertIsNone(lease.journal.active_run_id())
+            self.assertEqual(lease.journal.paused_report(RUN), (report, digest))
+            states = lease.journal.states(RUN)
+            self.assertCountEqual((entry.owner.member for entry in states), self.members)
+            self.assertTrue(all(entry.phase is BatchPhase.RETIRED and entry.pending is None for entry in states))
+        for client in self.clients:
+            self.assertEqual(Path(client.console.path).read_bytes(), b"")
+
+    def test_paused_study_uncertain_retirement_stays_active_and_cannot_yield_report(self):
+        self.retirement_failure = True
+        self.provider.stop_verified.side_effect = [False, True, True, True]
+        with self.assertRaisesRegex(RecoveryRequired, "cleanup remains unresolved"):
+            self.qualify_paused()
+        self.provider.resume.assert_not_called()
+        self.assertEqual(self.provider.verify_paused.call_count, 4)
+        with open_native_qemu_state(self.state, operator_authorized=True, recover=True) as lease:
+            self.assertEqual(lease.journal.active_run_id(), RUN)
+            pending, = (entry.pending for entry in lease.journal.states(RUN) if entry.pending is not None)
+            self.assertIs(pending.operation, BatchOperation.STOP)
+            with self.assertRaisesRegex(RecoveryRequired, "original finished run"):
+                lease.journal.paused_report(RUN)
+
+        study.recover_native_dns_frontend_study(
+            self.state, self.groups, policy=self.policy, namespace=self.namespace,
+            budget=Budget(RUN, monotonic() + 5), operator_authorized=True,
+        )
+        self.provider.prove_retired.assert_called_once()
+        with open_native_qemu_state(self.state, operator_authorized=True, recover=True) as lease:
+            self.assertIsNone(lease.journal.active_run_id())
+            self.assertIsNone(lease.journal.paused_report(RUN))
 
     def test_managed_study_retains_distinct_dns_responses_in_two_overlapping_environments(self):
         packet_root = self.root / "packets"

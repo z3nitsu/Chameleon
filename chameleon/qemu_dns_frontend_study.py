@@ -211,6 +211,20 @@ def check_native_dns_frontend_study(
         batch.check_launch_ready(budget=budget)
 
 
+def qualify_native_dns_frontend_study_paused(
+    state: NativeQemuStateEnrollment, groups: tuple[NativeDnsFrontendEnvironment, ...], *, policy: NativeQemuLaunchPolicy,
+    namespace: PinnedNetworkNamespace, budget: Budget, cleanup_seconds: float, operator_authorized: bool,
+) -> tuple[dict[str, object], str]:
+    """Verify the enrolled DNS roster and retire it before any guest resumes."""
+    if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
+        raise ContainmentRejected("The native DNS study requires a bounded cleanup budget")
+    with _open_dns_study(
+        state, groups, policy=policy, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
+        max_frames_per_port=1,
+    ) as (batch, _):
+        return batch.qualify_paused(namespace, budget=budget, cleanup_seconds=cleanup_seconds, operator_authorized=True)
+
+
 def _verify_study_window(
     captures: tuple[EthernetServiceResult, ...], groups: tuple[NativeDnsFrontendEnvironment, ...],
     acknowledgements: tuple[tuple[BatchMember, int], ...], roster: tuple[BatchMember, ...],

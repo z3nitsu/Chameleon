@@ -94,11 +94,17 @@ The port object names `instance_id`, `attachment`, `guest_mac`, and `frontend_ma
     --operator-authorized > "$DNS_LAB"
 ) &&
 chameleon network check-dns-frontend-study --lab "$DNS_LAB" --operator-authorized &&
+chameleon network qualify-dns-frontend-study-paused --lab "$DNS_LAB" --operator-authorized
+```
+
+Use a new filename for `DNS_LAB`. The paused command verifies the complete enrolled DNS roster and its private channels under one lease. It retires every guest before any resume and returns the journaled `paused_observation` and `paused_report_sha256` after retirement. The `--timeout` flag sets the admission deadline and `--cleanup-timeout` sets the independent retirement deadline. This step exercises host-side admission only. Run the full fixture separately when authorized for guest execution.
+
+```sh
 chameleon network qualify-dns-frontend-study --lab "$DNS_LAB" \
   --output "$DNS_EVIDENCE_ROOT" --operator-authorized
 ```
 
-Use a new filename for `DNS_LAB` and an existing private 0700 directory for `DNS_EVIDENCE_ROOT`. After retirement, the qualification command writes one packet under the reported run ID. It preserves the original console files, binary broker rows, topology, ordered resumes, and exit receipts. The completion marker is installed last. The offline verifier checks every file and replays the entire study before returning the report or any selected bytes. The report's manifest digest pins raw inspection to the verified packet. [DNS packet format](../chameleon/dns_frontend_study_packet.py)
+Use an existing private 0700 directory for `DNS_EVIDENCE_ROOT`. After retirement, the full qualification writes one packet under the reported run ID. It preserves the original console files, binary broker rows, topology, ordered resumes, and exit receipts. The completion marker is installed last. The offline verifier checks every file and replays the entire study before returning the report or any selected bytes. The report's manifest digest pins raw inspection to the verified packet. [DNS packet format](../chameleon/dns_frontend_study_packet.py)
 
 ```sh
 chameleon network verify-dns-frontend-study "$DNS_EVIDENCE_ROOT/$RUN_ID"

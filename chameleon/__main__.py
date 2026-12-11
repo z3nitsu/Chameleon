@@ -112,9 +112,11 @@ def main(argv: list[str] | None = None) -> int:
     for action, description in (
         ("check", "Check native DNS study readiness without starting guests"),
         ("qualify", "Run the enrolled native DNS study and retain its packet"),
+        ("qualify-paused", "Check the whole enrolled DNS study while paused and retire it"),
         ("recover", "Retire the original native DNS study"),
     ):
-        operation = network_actions.add_parser(f"{action}-dns-frontend-study", help=description)
+        command = "qualify-dns-frontend-study-paused" if action == "qualify-paused" else f"{action}-dns-frontend-study"
+        operation = network_actions.add_parser(command, help=description)
         operation.add_argument("--lab", required=True, type=Path, help="Protected native DNS study enrollment JSON")
         operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
         if action != "recover":
@@ -379,9 +381,13 @@ def main(argv: list[str] | None = None) -> int:
                 except NativeDnsFrontendActiveRun as exc:
                     print(json.dumps({"ok": False, "run_id": exc.run_id, "error": str(exc)}), file=sys.stderr)
                     return 1
-            elif args.action in ("check-dns-frontend-study", "qualify-dns-frontend-study", "recover-dns-frontend-study"):
+            elif args.action in (
+                "check-dns-frontend-study", "qualify-dns-frontend-study", "qualify-dns-frontend-study-paused",
+                "recover-dns-frontend-study",
+            ):
                 from .qemu_dns_frontend_cli import (
-                    check_dns_frontend_study_command, qualify_dns_frontend_study_command, recover_dns_frontend_study_command,
+                    check_dns_frontend_study_command, qualify_dns_frontend_study_command,
+                    qualify_dns_frontend_study_paused_command, recover_dns_frontend_study_command,
                 )
 
                 options = {"lab": args.lab, "operator_authorized": args.operator_authorized}
@@ -390,6 +396,10 @@ def main(argv: list[str] | None = None) -> int:
                 elif args.action == "qualify-dns-frontend-study":
                     code, output = qualify_dns_frontend_study_command(
                         output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                    )
+                elif args.action == "qualify-dns-frontend-study-paused":
+                    code, output = qualify_dns_frontend_study_paused_command(
+                        timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
                     )
                 else:
                     code, output = recover_dns_frontend_study_command(run_id=args.run_id, cleanup_timeout=args.cleanup_timeout, **options)

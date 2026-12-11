@@ -14,7 +14,8 @@ from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
 from .qemu_dns_frontend_config import load_native_dns_frontend_config
 from .qemu_dns_frontend_study import (
-    NativeDnsFrontendActiveRun, check_native_dns_frontend_study, recover_native_dns_frontend_study, run_native_dns_frontend_study,
+    NativeDnsFrontendActiveRun, check_native_dns_frontend_study, qualify_native_dns_frontend_study_paused,
+    recover_native_dns_frontend_study, run_native_dns_frontend_study,
 )
 from .smoke_cli import _cancellation_signals
 from .worlds import MAX_TIMEOUT_SECONDS
@@ -22,6 +23,7 @@ from .worlds import MAX_TIMEOUT_SECONDS
 
 _CHECK_SCOPE = "managed-dns-frontend-study-readiness"
 _STUDY_SCOPE = "managed-dns-frontend-study"
+_PAUSED_SCOPE = "managed-dns-frontend-study-paused"
 _RECOVERY_SCOPE = "managed-dns-frontend-study-recovery"
 _OPERATION_ERRORS = (ContainmentRejected, RecoveryRequired, RunCancelled, ConsoleCaptureError, OSError, ValueError)
 
@@ -86,6 +88,30 @@ def qualify_dns_frontend_study_command(
     except _OPERATION_ERRORS as exc:
         return 1, {"scope": _STUDY_SCOPE, "ok": False, "attempt_id": run_id, "error": str(exc)}
     return 0, {"ok": True, **report}
+
+
+def qualify_dns_frontend_study_paused_command(
+    *, lab: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
+) -> tuple[int, dict[str, object]]:
+    """Check and retire the enrolled DNS roster while all guests remain paused."""
+    _require_operation(operator_authorized, timeout, cleanup_timeout)
+    config = load_native_dns_frontend_config(lab)
+    run_id = uuid4().hex
+    try:
+        with _cancellation_signals() as cancellation, pin_network_namespace(expected=config.namespace) as namespace:
+            report, digest = qualify_native_dns_frontend_study_paused(
+                config.state, config.groups, policy=config.policy, namespace=namespace,
+                budget=Budget(run_id, monotonic() + timeout, cancellation), cleanup_seconds=cleanup_timeout,
+                operator_authorized=True,
+            )
+    except NativeDnsFrontendActiveRun as exc:
+        return 1, {"scope": _PAUSED_SCOPE, "ok": False, "run_id": exc.run_id, "error": str(exc)}
+    except _OPERATION_ERRORS as exc:
+        return 1, {"scope": _PAUSED_SCOPE, "ok": False, "attempt_id": run_id, "error": str(exc)}
+    return 0, {
+        "scope": _PAUSED_SCOPE, "ok": True, "run_id": run_id,
+        "paused_observation": report, "paused_report_sha256": digest,
+    }
 
 
 def recover_dns_frontend_study_command(

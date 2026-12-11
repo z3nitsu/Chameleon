@@ -10,13 +10,14 @@ import os
 from pathlib import Path, PurePosixPath
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from chameleon import qemu_dns_frontend_cli as cli, qemu_dns_frontend_lab as lab
 from chameleon.__main__ import main
-from chameleon.controller import RecoveryRequired
+from chameleon.controller import Budget, RecoveryRequired, RunCancelled
 from chameleon.qemu_batch_journal import BatchMember
 from chameleon.qemu_dns_frontend_config import load_native_dns_frontend_config
 from chameleon.qemu_dns_frontend_study import NativeDnsFrontendActiveRun
@@ -29,6 +30,8 @@ from test_qemu_dns_frontend_config import dns_study_documents
 _ACTIVE = "8" * 32
 _LAB = Path("private-lab.json")
 _OUTPUT = Path("evidence")
+_PAUSED_ACTION = "qualify-dns-frontend-study-paused"
+_PAUSED_SCOPE = "managed-dns-frontend-study-paused"
 
 
 def _command(*args):
@@ -111,6 +114,61 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
             self.assertNotIn("run_id", report)
             self.assertEqual(order, ["reserved", "closed"])
             publish_call.assert_called_once()
+
+    def test_paused_qualification_uses_original_namespace_and_reserves_no_packet(self):
+        observation, digest = {"retired": True}, "a" * 64
+        cancellation = Event()
+        with (
+            patch.object(cli, "qualify_native_dns_frontend_study_paused", return_value=(observation, digest)) as qualify,
+            patch.object(cli, "open_dns_frontend_study_output") as output,
+            patch.object(cli, "publish_dns_frontend_study_packet") as publish,
+            patch.object(cli, "run_native_dns_frontend_study") as run,
+            patch.object(cli, "_cancellation_signals", return_value=nullcontext(cancellation)),
+            patch.object(cli, "monotonic", return_value=200.0),
+        ):
+            code, report = _command(_PAUSED_ACTION, "--lab", str(_LAB), "--operator-authorized",
+                                    "--timeout", "8", "--cleanup-timeout", "12")
+
+        run_id = qualify.call_args.kwargs["budget"].run_id
+        self.assertRegex(run_id, r"\A[0-9a-f]{32}\Z")
+        self.assertEqual((code, report), (0, {
+            "scope": _PAUSED_SCOPE, "ok": True, "run_id": run_id,
+            "paused_observation": observation, "paused_report_sha256": digest,
+        }))
+        self.load.assert_called_once_with(_LAB)
+        self.pin.assert_called_once_with(expected=self.config.namespace)
+        qualify.assert_called_once_with(
+            self.config.state, self.config.groups, policy=self.config.policy, namespace=self.namespace,
+            budget=Budget(run_id, 208.0, cancellation), cleanup_seconds=12, operator_authorized=True,
+        )
+        for operation in (output, publish, run):
+            operation.assert_not_called()
+
+    def test_paused_qualification_attributes_failures_to_existing_run_or_current_attempt(self):
+        args = (_PAUSED_ACTION, "--lab", str(_LAB), "--operator-authorized")
+        for error, id_field in (
+            (NativeDnsFrontendActiveRun(_ACTIVE), "run_id"),
+            (RecoveryRequired("retirement unverified"), "attempt_id"),
+            (RunCancelled("cancelled"), "attempt_id"),
+        ):
+            with self.subTest(error=type(error).__name__), patch.object(
+                cli, "qualify_native_dns_frontend_study_paused", side_effect=error,
+            ) as qualify:
+                code, report = _command(*args)
+                expected_id = _ACTIVE if id_field == "run_id" else qualify.call_args.kwargs["budget"].run_id
+                self.assertEqual((code, report), (1, {
+                    "scope": _PAUSED_SCOPE, "ok": False, "error": str(error), id_field: expected_id,
+                }))
+
+    def test_paused_qualification_refuses_invalid_authority_timeout_and_output_before_loading(self):
+        args = (_PAUSED_ACTION, "--lab", str(_LAB))
+        self.assertEqual(_command(*args)[0], 1)
+        self.assertEqual(_command(*args, "--operator-authorized", "--cleanup-timeout", "0")[0], 1)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
+            main(["network", *args, "--operator-authorized", "--output", str(_OUTPUT)])
+        self.assertEqual(failure.exception.code, 2)
+        self.load.assert_not_called()
+        self.pin.assert_not_called()
 
     def test_recovery_validates_the_id_and_operator_before_accessing_the_lab(self):
         args = ("recover-dns-frontend-study", "../other", "--lab", str(_LAB), "--operator-authorized")
