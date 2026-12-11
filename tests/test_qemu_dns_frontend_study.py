@@ -42,6 +42,7 @@ from chameleon.qemu_batch_journal import BatchGeneration, BatchOperation, BatchP
 from chameleon.qemu_dns_frontend_config import NativeDnsFrontendConfiguration
 from chameleon.qemu_dns_session import QemuDnsPortEnrollment
 from chameleon.qemu_ethernet_environment import _QemuEthernetEnvironment
+from chameleon.qemu_guard_identity import QemuGuardIdentity
 from chameleon.qemu_managed_batch import StartedBatchPort
 from chameleon.qemu_native_launcher import NativeQemuEthernetBatch, NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy
 from chameleon.qemu_native_state import create_native_qemu_state, open_native_qemu_state
@@ -195,9 +196,18 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
             def start(intent, budget):
                 self.assertEqual(intent.operation, BatchOperation.START_PAUSED)
                 self.assertEqual(lease.journal.active_run_id(), RUN)
+                started = self.candidates[intent.owner.member]
+                generation = started.generation
+                lease.journal.claim_start_dispatch(intent, native_guard_required=True)
+                lease.journal.record_native_guard(intent, identity=QemuGuardIdentity(
+                    pid=generation.pid, boot_id=intent.owner.boot_id, start_ticks=generation.start_ticks,
+                    process_device=17, process_inode=generation.pid + 1, pid_namespace_device=4, pid_namespace_inode=23,
+                    time_namespace_device=4, time_namespace_inode=24, proc_mount_device=17, proc_mount_inode=1,
+                    pidfd_device=27, pidfd_inode=generation.pid + 2,
+                ), argv_sha256=generation.argv_sha256)
                 with open_console(intent.owner, budget) as writer_fd:
                     self.files[intent.owner.member] = writer_fd
-                return self.candidates[intent.owner.member]
+                return started
 
             self.provider.start_paused.side_effect = start
             batch = NativeQemuEthernetBatch(lease, self.provider, environments, namespace, {}, policy=policy,

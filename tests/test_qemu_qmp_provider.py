@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Managed QMP provider integration over scripted metadata and private frames."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 import os
 import signal
 from socket import socket
+import sqlite3
 from struct import unpack_from
 from types import SimpleNamespace
 import unittest
@@ -120,9 +121,9 @@ class QmpEthernetProviderTests(unittest.TestCase):
             max_ports=len(self.managed.members), max_frames_per_port=3, operator_authorized=True,
         )
 
-    def _reserve_recovery(self):
+    def _reserve_recovery(self, *, native_guard_required=False):
         budget = self.managed._budget()
-        return budget, self.journal.reserve(budget.run_id, self.managed.boot)
+        return budget, self.journal.reserve(budget.run_id, self.managed.boot, native_guard_required=native_guard_required)
 
     def _guard_identity(self, owner):
         generation = self.managed.generations[owner.member]
@@ -189,6 +190,79 @@ class QmpEthernetProviderTests(unittest.TestCase):
         self.assertCountEqual(absence.call_args_list, [call(known_identity, budget), call(unknown_identity, budget)])
         self.assertTrue(all(state.phase is BatchPhase.RETIRED and state.pending is None for state in reopened.states(budget.run_id)))
         self.assertIsNone(reopened.active_run_id())
+        self._assert_no_recovery_effects()
+
+    def test_reopened_native_manager_retires_start_intent_persisted_before_dispatch(self):
+        budget, (owner, *_) = self._reserve_recovery(native_guard_required=True)
+        pending = self.journal.begin(owner, BatchOperation.START_PAUSED)
+        absence = self._mock_guard_absence()
+        reopened = self.managed._journal(existing_only=True)
+        original = self.managed._states(reopened)[owner.member]
+        self.assertEqual((original.phase, original.pending, original.generation), (BatchPhase.RESERVED, pending, None))
+        self.assertIsNone(reopened.native_guard_dispatch(owner))
+
+        with patch.object(self, "_launch", side_effect=AssertionError("Recovery dispatched a guest")) as launch:
+            with self._factory(reopened) as generic:
+                self.assertIs(generic.prove_retired(original, budget), False)
+                with self.assertRaises(RecoveryRequired):
+                    generic.start_paused(pending, budget)
+            self.assertEqual(self.managed._states(reopened)[owner.member], original)
+
+            with self._factory(reopened, native_guard_required=True) as native:
+                ManagedQemuEthernetBatch(
+                    reopened, native, self.managed.environments, native_guard_required=True,
+                ).stop(budget=budget)
+
+        verified = self.managed._journal(existing_only=True)
+        self.assertIsNone(verified.active_run_id())
+        self.assertTrue(all(state.phase is BatchPhase.RETIRED and state.pending is None
+                            for state in verified.states(budget.run_id)))
+        settled = self.managed._states(verified)[owner.member]
+        self.assertEqual((settled.owner, settled.generation), (owner, None))
+        with self.assertRaises(RecoveryRequired):
+            verified.claim_start_dispatch(pending, native_guard_required=True)
+        launch.assert_not_called()
+        absence.assert_not_called()
+        self._assert_no_recovery_effects()
+
+    def test_reopened_native_manager_does_not_treat_a_missing_claim_as_unused(self):
+        budget, (owner, *_) = self._reserve_recovery(native_guard_required=True)
+        pending = self.journal.begin(owner, BatchOperation.START_PAUSED)
+        absence = self._mock_guard_absence()
+        for sql, parameters in (
+            ("DELETE FROM batch_start_dispatch WHERE launch_id = ?", (owner.launch_id,)),
+            ("DROP TABLE batch_start_dispatch", ()),
+        ):
+            with self.subTest(sql=sql):
+                with closing(sqlite3.connect(self.managed.path)) as database, database:
+                    database.execute(sql, parameters)
+                reopened = self.managed._journal(existing_only=True)
+                with self._factory(reopened, native_guard_required=True) as native:
+                    with self.assertRaises(RecoveryRequired):
+                        ManagedQemuEthernetBatch(
+                            reopened, native, self.managed.environments, native_guard_required=True,
+                        ).stop(budget=budget)
+                self.assertEqual(reopened.active_run_id(), budget.run_id)
+                self.assertEqual(self.managed._states(reopened)[owner.member].pending, pending)
+
+        absence.assert_not_called()
+        self._assert_no_recovery_effects()
+
+    def test_native_recovery_cannot_infer_no_dispatch_for_an_unmarked_reservation(self):
+        budget, (owner, *_) = self._reserve_recovery()
+        pending = self.journal.begin(owner, BatchOperation.START_PAUSED)
+        absence = self._mock_guard_absence()
+        reopened = self.managed._journal(existing_only=True)
+        original = self.managed._states(reopened)[owner.member]
+        with self._factory(reopened, native_guard_required=True) as provider:
+            self.assertIs(provider.prove_retired(original, budget), False)
+            with self.assertRaises(RecoveryRequired):
+                ManagedQemuEthernetBatch(
+                    reopened, provider, self.managed.environments, native_guard_required=True,
+                ).stop(budget=budget)
+        self.assertEqual(self.managed._states(reopened)[owner.member].pending, pending)
+        self.assertEqual(reopened.active_run_id(), budget.run_id)
+        absence.assert_not_called()
         self._assert_no_recovery_effects()
 
     def test_unbound_legacy_claim_and_marker_only_start_do_not_call_absence_verifier(self):

@@ -73,6 +73,11 @@ _NATIVE_GUARD_SCHEMA = """CREATE TABLE IF NOT EXISTS batch_native_guard_dispatch
     argv_sha256 TEXT,
     CHECK ((identity IS NULL) = (argv_sha256 IS NULL))
 )"""
+_NATIVE_RESERVATIONS = "batch_native_launch_reservations"
+_NATIVE_RESERVATION_SQL = f"""CREATE TABLE {_NATIVE_RESERVATIONS} (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES batch_runs(run_id),
+    protocol INTEGER NOT NULL CHECK (protocol = 1)
+)"""
 _PAUSED_TABLE = "batch_paused_qualifications"
 _PAUSED_TRIGGER = "batch_paused_qualification_no_resume"
 _PAUSED_TABLE_SQL = f"""CREATE TABLE {_PAUSED_TABLE} (
@@ -362,6 +367,28 @@ class QemuBatchJournal:
             f"SELECT report_json IS NOT NULL AS has_report FROM {_PAUSED_TABLE} WHERE run_id = ?", (run_id,),
         ).fetchone()
 
+    @staticmethod
+    def _native_reservation_schema(db: sqlite3.Connection) -> bool:
+        entries = db.execute(
+            "SELECT type, sql FROM sqlite_schema WHERE name = ? LIMIT 2", (_NATIVE_RESERVATIONS,),
+        ).fetchall()
+        if not entries:
+            return False
+        if [tuple(entry) for entry in entries] != [("table", _NATIVE_RESERVATION_SQL)]:
+            raise RecoveryRequired("The native QEMU launch reservation schema differs from enrollment")
+        return True
+
+    @classmethod
+    def _native_reservation(cls, db: sqlite3.Connection, run_id: str) -> bool:
+        if not cls._native_reservation_schema(db):
+            return False
+        row = db.execute(f"SELECT protocol FROM {_NATIVE_RESERVATIONS} WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            return False
+        if type(row[0]) is not int or row[0] != 1:
+            raise RecoveryRequired("The native QEMU launch reservation protocol is invalid")
+        return True
+
     def _states(self, db: sqlite3.Connection, run_id: str) -> tuple[bool, tuple[BatchMemberState, ...]]:
         runs = db.execute("SELECT boot_id, finished FROM batch_runs WHERE run_id = ? LIMIT 2", (run_id,)).fetchall()
         if len(runs) != 1 or type(runs[0]["finished"]) is not int or runs[0]["finished"] not in (0, 1):
@@ -409,6 +436,7 @@ class QemuBatchJournal:
             if self._active_run(db) is not None:
                 raise RecoveryRequired("Retire the existing QEMU batch before preparing another launch")
             self._paused_schema(db)
+            self._native_reservation_schema(db)
             db.execute("SELECT run_id, boot_id, finished FROM batch_runs LIMIT 0")
             db.execute(
                 "SELECT run_id, instance_id, machine_id, domain_uuid, launch_id, phase, pending, pid, start_ticks, argv_sha256 "
@@ -421,19 +449,24 @@ class QemuBatchJournal:
             _, states = self._states(db, run_id)
             return states
 
-    def reserve(self, run_id: str, boot_id: str, *, paused_only: bool = False) -> tuple[BatchOwner, ...]:
+    def reserve(
+        self, run_id: str, boot_id: str, *, paused_only: bool = False, native_guard_required: bool = False,
+    ) -> tuple[BatchOwner, ...]:
         """Atomically assign launch identities to the entire roster before any effect."""
         _require_format(run_id, _HEX_ID, "run ID")
         _require_uuid(boot_id, "host boot ID")
-        if type(paused_only) is not bool:
-            raise ValueError("QEMU batch paused-only mode must be explicit")
+        if type(paused_only) is not bool or type(native_guard_required) is not bool:
+            raise ValueError("QEMU batch launch modes must be explicit")
         with self._database(write=True) as db:
             active = self._active_run(db)
             if active == run_id:
                 _, states = self._states(db, run_id)
                 if states[0].owner.boot_id != boot_id:
                     raise RecoveryRequired("QEMU batch is already bound to a different host boot")
-                if (self._paused_marker(db, run_id) is not None) is not paused_only:
+                if (
+                    (self._paused_marker(db, run_id) is not None) is not paused_only
+                    or self._native_reservation(db, run_id) is not native_guard_required
+                ):
                     raise RecoveryRequired("QEMU batch is already bound to a different launch mode")
                 return tuple(state.owner for state in states)
             if active is not None:
@@ -443,6 +476,10 @@ class QemuBatchJournal:
             has_paused_schema = self._paused_schema(db)
             owners = tuple(BatchOwner(run_id, boot_id, member, uuid4().hex) for member in self._members)
             db.execute("INSERT INTO batch_runs (run_id, boot_id) VALUES (?, ?)", (run_id, boot_id))
+            if native_guard_required:
+                if not self._native_reservation_schema(db):
+                    db.execute(_NATIVE_RESERVATION_SQL)
+                db.execute(f"INSERT INTO {_NATIVE_RESERVATIONS} (run_id, protocol) VALUES (?, 1)", (run_id,))
             if paused_only:
                 if not has_paused_schema:
                     db.execute(_PAUSED_TABLE_SQL)
@@ -508,8 +545,8 @@ class QemuBatchJournal:
     def claim_start_dispatch(self, intent: BatchIntent, *, native_guard_required: bool = False) -> None:
         """Consume the launch's durable dispatch claim before a provider effect.
 
-        Only fresh reservations receive claims. An unused or missing claim
-        provides no evidence about past provider calls or process absence.
+        The marked native launch mode requires the guard protocol. Older
+        reservations can still use the guarded dispatch and receipt path.
         """
         if type(intent) is not BatchIntent:
             raise ValueError("QEMU batch START dispatch requires a typed intent")
@@ -521,6 +558,8 @@ class QemuBatchJournal:
             state, _ = self._owner_state(db, intent.owner)
             if state.pending != intent:
                 raise RecoveryRequired("QEMU batch START dispatch differs from the durable pending intent")
+            if self._native_reservation(db, state.owner.run_id) and not native_guard_required:
+                raise RecoveryRequired("The native QEMU launch reservation requires a guarded dispatch")
             if db.execute(
                 "SELECT 1 FROM sqlite_schema WHERE name = 'batch_start_dispatch' AND type = 'table' LIMIT 1",
             ).fetchone() is None:
@@ -537,6 +576,26 @@ class QemuBatchJournal:
                     "INSERT INTO batch_native_guard_dispatch (launch_id, run_id, protocol) VALUES (?, ?, 1)",
                     (state.owner.launch_id, state.owner.run_id),
                 )
+
+    def retire_undispatched_native_start(self, intent: BatchIntent) -> bool:
+        """Retire a native START and fence its unused dispatch in one transaction."""
+        if type(intent) is not BatchIntent or intent.operation is not BatchOperation.START_PAUSED:
+            raise ValueError("Undispatched QEMU retirement requires an exact pending START intent")
+        with self._database(write=True) as db:
+            state, _ = self._owner_state(db, intent.owner)
+            if state.pending != intent:
+                raise RecoveryRequired("Undispatched retirement differs from the durable pending QEMU START")
+            if not self._native_reservation(db, state.owner.run_id):
+                return False
+            claim = db.execute(
+                "SELECT run_id, claimed FROM batch_start_dispatch WHERE launch_id = ?", (state.owner.launch_id,),
+            ).fetchone()
+            if claim is None or claim["run_id"] != state.owner.run_id or type(claim["claimed"]) is not int or claim["claimed"] != 0:
+                return False
+            if self._native_guard_dispatch(db, state) is not None:
+                raise RecoveryRequired("The unused native QEMU dispatch already has a guard marker")
+            self._store_state(db, replace(state, phase=BatchPhase.RETIRED, pending=None))
+            return True
 
     @staticmethod
     def _native_guard_dispatch(db: sqlite3.Connection, state: BatchMemberState) -> NativeGuardDispatch | None:
@@ -620,8 +679,8 @@ class QemuBatchJournal:
                 raise RecoveryRequired("QEMU batch acknowledgement differs from the durable pending intent")
             if generation is not None:
                 guard = self._native_guard_dispatch(db, state)
-                if guard is not None and (
-                    guard.identity is None or guard.argv_sha256 is None
+                if (guard is not None or self._native_reservation(db, state.owner.run_id)) and (
+                    guard is None or guard.identity is None or guard.argv_sha256 is None
                     or generation != BatchGeneration(guard.identity.pid, guard.identity.start_ticks, guard.argv_sha256)
                 ):
                     raise RecoveryRequired("QEMU batch start acknowledgement differs from its durable native guard receipt")

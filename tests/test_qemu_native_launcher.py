@@ -311,8 +311,18 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.assertEqual(state.pending, intent)
             order.append("start")
             item = candidates[intent.owner.member.domain_uuid]
+            generation = BatchGeneration(item.pid, item.start_ticks, EXECUTABLE.sha256)
+            with self.assertRaisesRegex(RecoveryRequired, "requires a guarded dispatch"):
+                self.journal.claim_start_dispatch(intent)
+            self.journal.claim_start_dispatch(intent, native_guard_required=True)
             with open_provider.call_args.kwargs["launch"](intent, budget):
-                return StartedBatchPort(item, BatchGeneration(item.pid, item.start_ticks, EXECUTABLE.sha256))
+                self.journal.record_native_guard(intent, identity=QemuGuardIdentity(
+                    pid=generation.pid, boot_id=NAMESPACE.boot_id, start_ticks=generation.start_ticks,
+                    process_device=17, process_inode=generation.pid + 1, pid_namespace_device=4, pid_namespace_inode=23,
+                    time_namespace_device=4, time_namespace_inode=24, proc_mount_device=17, proc_mount_inode=1,
+                    pidfd_device=27, pidfd_inode=generation.pid + 2,
+                ), argv_sha256=generation.argv_sha256)
+                return StartedBatchPort(item, generation)
 
         @contextmanager
         def pin_boot(policy, _budget):

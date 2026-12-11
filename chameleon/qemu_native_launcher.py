@@ -141,7 +141,7 @@ class NativeQemuEthernetBatch(ManagedQemuEthernetBatch):
         children: dict[str, dict[BatchOwner, _OwnedNativeQemuChild]], *, policy: NativeQemuLaunchPolicy,
         prepare_inputs: Callable[[Budget], AbstractContextManager[None]], recovery_only: bool,
     ) -> None:
-        super().__init__(lease.journal, provider, environments, recovery_only=recovery_only)
+        super().__init__(lease.journal, provider, environments, recovery_only=recovery_only, native_guard_required=True)
         self._lease = lease
         self._namespace = namespace
         self._launch_policy = policy

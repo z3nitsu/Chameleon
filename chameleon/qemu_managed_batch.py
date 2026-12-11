@@ -120,9 +120,10 @@ class ManagedQemuEthernetBatch:
     def __init__(
         self, journal: QemuBatchJournal, provider: QemuEthernetBatchProvider,
         environments: tuple[NetworkEnvironmentBindings, ...], *, recovery_only: bool = False,
+        native_guard_required: bool = False,
     ) -> None:
-        if type(recovery_only) is not bool:
-            raise ValueError("Managed Ethernet requires an explicit recovery mode")
+        if type(recovery_only) is not bool or type(native_guard_required) is not bool:
+            raise ValueError("Managed Ethernet requires explicit recovery and native guard modes")
         NetworkAttributor(environments)
         attachments = {}
         for environment in environments:
@@ -139,6 +140,7 @@ class ManagedQemuEthernetBatch:
         self._journal, self._provider = journal, provider
         self._environments, self._attachments = environments, attachments
         self._recovery_only = recovery_only
+        self._native_guard_required = native_guard_required
 
     def _prepare_launch(self, namespace: PinnedNetworkNamespace, budget: Budget) -> AbstractContextManager[None]:
         """Open provider-specific launch prerequisites before reserving a run."""
@@ -233,7 +235,9 @@ class ManagedQemuEthernetBatch:
         ports = {}
         with self._prepare_launch(namespace, budget), ExitStack() as brokers:
             budget.check()
-            owners = self._journal.reserve(budget.run_id, boot_id, paused_only=retire is not None)
+            owners = self._journal.reserve(
+                budget.run_id, boot_id, paused_only=retire is not None, native_guard_required=self._native_guard_required,
+            )
             complete = False
             try:
                 for owner in owners:
@@ -319,6 +323,12 @@ class ManagedQemuEthernetBatch:
                     if self._provider.stop_verified(intent, budget) is not True:
                         raise RecoveryRequired("An enrolled QEMU guest did not confirm retirement")
                     self._journal.acknowledge(intent)
+                elif (
+                    self._native_guard_required and state.owner.boot_id == boot_id
+                    and state.pending is not None and state.pending.operation is BatchOperation.START_PAUSED
+                    and self._journal.retire_undispatched_native_start(state.pending)
+                ):
+                    continue
                 elif self._provider.prove_retired(state, budget) is True:
                     self._journal.mark_retired(state)
                 else:
