@@ -17,9 +17,10 @@ from chameleon.config import MAX_CONFIG_BYTES, ConfigurationError
 from chameleon.console_capture import ConsoleCaptureError, LogIdentity
 from chameleon.link_topology import NetworkNamespaceIdentity
 from chameleon.qemu_batch_journal import BatchMember, QemuBatchJournal
+from chameleon.qemu_native_firmware import QemuNativeFirmwareError
 from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
 from chameleon.route_netlink import RouteNetlinkError
-from test_qemu_udp_probe_config import _document
+from test_qemu_udp_probe_config import _document, _firmware_document
 
 
 _ROLES = ("sender", "receiver")
@@ -29,6 +30,7 @@ _ACTIVE = "8" * 32
 class NativeUdpProbeLabTests(unittest.TestCase):
     def setUp(self):
         topology, self.manifest = _document()
+        self.manifest["policy"]["firmware"] = _firmware_document()
         self.roles = {}
         for index, role in enumerate(_ROLES, 1):
             self.manifest[role]["image"]["archive_bytes"] += index
@@ -67,11 +69,12 @@ class NativeUdpProbeLabTests(unittest.TestCase):
         for role, source in self.sources.items():
             source.require_empty.side_effect = lambda role=role: self.require_empty(role)
         self.executable = SimpleNamespace(recheck=Mock())
+        self.firmware = SimpleNamespace(recheck=Mock())
         self.boots = {
             role: SimpleNamespace(
                 receipt=SimpleNamespace(initrd=SimpleNamespace(file_bytes=self.manifest[role]["image"]["archive_bytes"])),
-                recheck=Mock(),
-            ) for role in _ROLES
+                kernel_fd=index + 30, recheck=Mock(),
+            ) for index, role in enumerate(_ROLES)
         }
         for module in (lab, config):
             self.enterContext(patch.object(module, "sys", SimpleNamespace(platform="linux")))
@@ -85,6 +88,10 @@ class NativeUdpProbeLabTests(unittest.TestCase):
         self.open_executable = self.enterContext(patch.object(
             launcher, "open_qemu_launch_executable", side_effect=lambda *_: self.owned("executable", self.executable),
         ))
+        self.open_firmware = self.enterContext(patch.object(
+            launcher, "open_native_qemu_firmware", side_effect=lambda *_: self.owned("firmware", self.firmware),
+        ))
+        self.enterContext(patch.object(launcher, "require_native_linux_boot_image"))
         self.open_boot = self.enterContext(patch.object(launcher, "open_qemu_boot_inputs", side_effect=self.boot_scope))
 
     def read_input(self, path, *, limit, label):
@@ -174,7 +181,17 @@ class NativeUdpProbeLabTests(unittest.TestCase):
         self.assertEqual(loaded.namespace, self.namespace.identity)
         self.assertEqual(loaded.state.members, tuple(sorted(self.members)))
         self.assertEqual((loaded.sender.console, loaded.receiver.console), tuple(self.roles.values()))
+        self.assertEqual(loaded.policy.firmware.to_dict(), self.manifest["policy"]["firmware"])
+        self.assertEqual(self.firmware.recheck.call_count, 2)
         self.assertIsNone(self.journal.active_run_id())
+
+    def test_missing_firmware_refuses_new_enrollment_before_opening_lab_resources(self):
+        self.recipe["policy"].pop("firmware")
+        self.enroll(expect_error="pinned firmware")
+        self.open_state.assert_not_called()
+        self.pin.assert_not_called()
+        self.observe_console.assert_not_called()
+        self.open_firmware.assert_not_called()
 
     def test_original_active_run_preempts_namespace_and_console_observation(self):
         self.journal.reserve(_ACTIVE, self.namespace.identity.boot_id)
@@ -200,8 +217,8 @@ class NativeUdpProbeLabTests(unittest.TestCase):
     def test_wrong_measured_initrd_extent_withholds_manifest_and_releases_all_pins(self):
         self.boots["receiver"].receipt.initrd.file_bytes -= 1
         self.enroll(expect_error="initrd extent differs from the reviewed image")
-        self.assertEqual(self.events[-5:], [
-            "close receiver boot", "close sender boot", "close executable", "close namespace", "close state",
+        self.assertEqual(self.events[-6:], [
+            "close receiver boot", "close sender boot", "close firmware", "close executable", "close namespace", "close state",
         ])
         self.open_console.assert_not_called()
         self.assertIsNone(self.journal.active_run_id())
@@ -214,5 +231,17 @@ class NativeUdpProbeLabTests(unittest.TestCase):
         self.assertIn("close sender console", self.events)
         self.assertIn("close receiver console", self.events)
         self.assertEqual(self.events[-2:], ["close namespace", "close state"])
+        self.loopback.assert_called_once_with()
+        self.assertIsNone(self.journal.active_run_id())
+
+    def test_late_firmware_change_withholds_the_manifest_and_releases_all_inputs(self):
+        self.firmware.recheck.side_effect = (None, QemuNativeFirmwareError("scripted firmware changed"))
+        self.enroll(expect_error="scripted firmware changed")
+        for source in self.sources.values():
+            source.require_empty.assert_called_once_with()
+        self.assertEqual(self.events[-8:], [
+            "close receiver console", "close sender console", "close receiver boot", "close sender boot",
+            "close firmware", "close executable", "close namespace", "close state",
+        ])
         self.loopback.assert_called_once_with()
         self.assertIsNone(self.journal.active_run_id())

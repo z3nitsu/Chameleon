@@ -15,9 +15,10 @@ from test_qemu_stream_launch import BACKEND, BACKEND_FD, GUEST_MAC, MONITOR_FD, 
 
 _OWNER = BatchOwner("a" * 32, "b0835684-ecdd-43fc-9ef3-d8a65dca06d7", BatchMember("lab", "guest", UUID), "b" * 32)
 _SERIAL = 33
+_FIRMWARE_DIRECTORY = "/var/lib/chameleon/firmware"
 _PROFILE = QemuStreamLaunchProfile(
     BINDING, "chameleon-" + _OWNER.launch_id, None, KERNEL, INITRD, UDP_PEER_PROBE_KERNEL_COMMAND_LINE,
-    GUEST_MAC, BACKEND_FD, PCI_SLOT, MONITOR_FD,
+    GUEST_MAC, BACKEND_FD, PCI_SLOT, MONITOR_FD, firmware_directory=_FIRMWARE_DIRECTORY,
 )
 
 
@@ -30,27 +31,46 @@ class DirectQemuLaunchTests(unittest.TestCase):
         self.assertIs(type(options), tuple)
         self.assertEqual(options[:4], ("/usr/bin/qemu-system-x86_64", "-S", "-nodefaults", "-no-user-config"))
         self.assertEqual(options[4::2], (
-            "-display", "-name", "-uuid", "-machine", "-accel", "-cpu", "-m", "-smp", "-sandbox", "-kernel",
+            "-display", "-name", "-uuid", "-machine", "-accel", "-cpu", "-m", "-smp", "-sandbox", "-L", "-bios", "-kernel",
             "-initrd", "-append", "-add-fd", "-chardev", "-device", "-chardev", "-mon", "-netdev", "-device",
         ))
-        self.assertEqual(options[5:29:2], (
+        self.assertEqual(options[5:33:2], (
             "none", "guest=chameleon-" + _OWNER.launch_id, _OWNER.member.domain_uuid,
             "pc-q35-11.0,usb=off,vmport=off,dump-guest-core=off,acpi=on", "kvm", "host", "size=1024M",
             "2,sockets=1,cores=2,threads=1", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
-            KERNEL, INITRD, UDP_PEER_PROBE_KERNEL_COMMAND_LINE,
+            _FIRMWARE_DIRECTORY, "bios-256k.bin", KERNEL, INITRD, UDP_PEER_PROBE_KERNEL_COMMAND_LINE,
         ))
-        self.assertEqual(options[29:38:2], (
+        self.assertEqual(options[33:42:2], (
             f"set=0,fd={_SERIAL},opaque=serial0-source", "file,id=charserial0,path=/dev/fdset/0,append=on",
             '{"driver":"isa-serial","id":"serial0","chardev":"charserial0"}',
             f"socket,id=charmonitor,fd={MONITOR_FD},server=off", "chardev=charmonitor,id=monitor,mode=control",
         ))
-        self.assertEqual((json.loads(options[-3]), json.loads(options[-1])), (BACKEND, NIC))
+        self.assertEqual((json.loads(options[-3]), json.loads(options[-1])), (BACKEND, NIC | {"romfile": ""}))
         raw = argv_bytes(options)
         launch = _PROFILE.inspect(raw)
         self.assertEqual((launch.domain_uuid, launch.argv_sha256, launch.backend_fd, launch.monitor_fd),
                          (UUID, sha256(raw).hexdigest(), BACKEND_FD, MONITOR_FD))
         self.assertIsNone(launch.active_id)
         self.assertNotIn(_PROFILE.binding.disk_path, options)
+
+    def test_refuses_changed_or_implicit_native_firmware(self):
+        argv = self._build()
+        data = argv.index("-L")
+        for changed in (
+            (*argv[:data], *argv[data + 2:]),
+            replace_value(argv, "-L", "/usr/share/qemu"),
+            replace_value(argv, "-bios", "bios.bin"),
+            (*argv, "-bios", "bios-256k.bin"),
+            (*argv[:-1], json.dumps(NIC)),
+            (*argv[:-1], json.dumps(NIC | {"romfile": "efi-virtio.rom"})),
+        ):
+            with self.subTest(argv=changed), self.assertRaises(QemuStreamLaunchError):
+                _PROFILE.inspect(argv_bytes(changed))
+        unpinned = replace(_PROFILE, firmware_directory=None)
+        with self.assertRaisesRegex(QemuStreamLaunchError, "enrolled firmware directory"):
+            self._build(profile=unpinned)
+        with self.assertRaisesRegex(QemuStreamLaunchError, "firmware arguments differ"):
+            unpinned.inspect(argv_bytes(argv))
 
     def test_diskless_direct_profile_rejects_implicit_acceleration_and_extra_devices(self):
         argv = self._build()

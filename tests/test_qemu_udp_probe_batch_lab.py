@@ -31,6 +31,7 @@ from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
 from test_blackout_probe_build import synthetic_elf
 from test_blackout_smoke_build import ENCODINGS, LIBC, LOADER, PYTHON, runtime_elf, sha256
 from test_qemu_udp_probe_batch_config import batch_document
+from test_qemu_udp_probe_config import _firmware_document
 from tools.build_udp_probe_batch import build_udp_probe_batch
 
 
@@ -41,6 +42,7 @@ _ACTIVE = "8" * 32
 class NativeUdpProbeBatchLabTests(unittest.TestCase):
     def setUp(self):
         topology, self.manifest = batch_document()
+        self.manifest["policy"]["firmware"] = _firmware_document()
         self.namespace = SimpleNamespace(
             identity=NetworkNamespaceIdentity(boot_id="3120dacf-85af-42a5-afc9-b1c01881d681", device=11, inode=12),
             recheck=Mock(),
@@ -75,6 +77,7 @@ class NativeUdpProbeBatchLabTests(unittest.TestCase):
         self.lease = SimpleNamespace(journal=self.journal, recheck=Mock())
         self.events = []
         self.executable = SimpleNamespace(recheck=Mock())
+        self.firmware = SimpleNamespace(recheck=Mock())
         self.boot = SimpleNamespace(recheck=Mock())
 
         for module in (batch_lab, batch_config):
@@ -131,11 +134,12 @@ class NativeUdpProbeBatchLabTests(unittest.TestCase):
     def inputs_scope(self, roster, policy, budget):
         budget.check()
         self.assertEqual(policy.uid, self.manifest["policy"]["uid"])
+        self.assertEqual(policy.firmware.to_dict(), self.manifest["policy"]["firmware"])
         self.assertEqual(set(roster), set(self.roles))
         for member, guest in roster.items():
             self.assertEqual(guest.initrd_bytes, self.roles[member]["image"]["archive_bytes"])
             self.assertEqual(guest.boot_artifacts.initrd.sha256, self.roles[member]["image"]["archive_sha256"])
-        return self.held("boot inputs", (self.executable, {"measured": self.boot}))
+        return self.held("boot inputs", (self.executable, self.firmware, {"measured": self.boot}))
 
     def require_all_open(self):
         for path in self.enrolled_consoles:
@@ -215,6 +219,7 @@ class NativeUdpProbeBatchLabTests(unittest.TestCase):
             source.require_empty.assert_called_once_with()
         self.assertEqual(self.loopback.call_count, 2)
         self.executable.recheck.assert_called_once_with()
+        self.firmware.recheck.assert_called_once_with()
         self.boot.recheck.assert_called_once_with()
         self.lease.recheck.assert_called_once_with()
         self.assertIsNone(self.journal.active_run_id())

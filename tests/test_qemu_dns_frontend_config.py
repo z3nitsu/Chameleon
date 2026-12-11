@@ -28,6 +28,7 @@ from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
 from chameleon.scoped_route_probe_receipt import ScopedDnsFrontendProbeReceipt
 from chameleon.udp_peer_probe_trace import udp_probe_port_document
 from test_boot_artifacts import UID, policy as boot_policy
+from test_qemu_udp_probe_config import _firmware_document
 
 
 _TOPOLOGY = "/private/dns-study/topology.json"
@@ -220,6 +221,7 @@ class NativeDnsFrontendConfigTests(unittest.TestCase):
 class NativeDnsFrontendLabTests(unittest.TestCase):
     def setUp(self):
         topology, self.manifest = dns_study_documents()
+        self.manifest["policy"]["firmware"] = _firmware_document()
         self.recipe = deepcopy(self.manifest)
         self.recipe.pop("namespace")
         self.rows = {}
@@ -245,6 +247,7 @@ class NativeDnsFrontendLabTests(unittest.TestCase):
         self.events = []
         self.opened = set()
         self.source = {path: SimpleNamespace(require_empty=Mock(side_effect=self.require_all_open)) for path in self.consoles}
+        self.firmware = SimpleNamespace(recheck=Mock())
 
         self.enterContext(patch.object(lab, "sys", SimpleNamespace(platform="linux")))
         self.read_recipe = self.enterContext(patch.object(lab, "_read_operator_file", side_effect=lambda path, **_: path.read_bytes()))
@@ -282,11 +285,12 @@ class NativeDnsFrontendLabTests(unittest.TestCase):
     def boot_scope(self, roster, policy, budget):
         self.assertEqual(tuple(roster), tuple(self.rows))
         self.assertEqual(policy.uid, UID)
+        self.assertEqual(policy.firmware.to_dict(), self.manifest["policy"]["firmware"])
         budget.check()
         for member, guest in roster.items():
             self.assertEqual((guest.initrd_bytes, guest.boot_artifacts.initrd.sha256),
                              (self.expected_images[member]["archive_bytes"], self.expected_images[member]["archive_sha256"]))
-        return self.held("boot inputs", (SimpleNamespace(recheck=Mock()), {}))
+        return self.held("boot inputs", (SimpleNamespace(recheck=Mock()), self.firmware, {}))
 
     def console_scope(self, console, *, owner_uid, max_bytes):
         self.assertEqual((owner_uid, max_bytes), (UID, 128 * 1024))
@@ -334,6 +338,7 @@ class NativeDnsFrontendLabTests(unittest.TestCase):
         self.assertEqual(self.observe.call_args_list, [call(path, owner_uid=UID) for path in self.consoles])
         self.assertEqual(self.loopback.call_count, 2)
         self.lease.recheck.assert_called_once_with()
+        self.firmware.recheck.assert_called_once_with()
         for source in self.source.values():
             source.require_empty.assert_called_once_with()
         self.assertEqual(self.events[-2:], [("close", "namespace"), ("close", "state")])

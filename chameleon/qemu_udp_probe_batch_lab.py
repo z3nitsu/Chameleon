@@ -79,7 +79,7 @@ def _enroll_batch(recipe: Path, budget: Budget, images: UdpProbeBatchImages | No
     entries = data["pairs"]
     if type(entries) is not list or not 2 <= len(entries) <= _MAX_ENVIRONMENTS:
         raise ConfigurationError(f"Native UDP probe batch recipe requires 2 to {_MAX_ENVIRONMENTS} pairs")
-    policy = _launch_policy(data["policy"])
+    policy = _launch_policy(data["policy"], require_firmware=True)
     plans: dict[Path, NetworkEnvironmentPlan] = {}
     drafts = []
     members = []

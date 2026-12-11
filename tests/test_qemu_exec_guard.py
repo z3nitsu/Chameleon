@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exercise the private exec guard with fake spawn and Linux calls."""
+"""Exercise the private exec guard and its descriptor handoff."""
 
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic
 from types import SimpleNamespace
@@ -19,6 +24,7 @@ _GID = 1002
 _EXEC = 12
 _INHERITED = (17, 18, 19, 20, 21)
 _RELEASE = 22
+_FIRMWARE = 23
 _LIMIT = 128 * 1024
 
 
@@ -39,7 +45,7 @@ class GuardedQemuSpawnTests(unittest.TestCase):
 
     def _spawn(self, argv=_ARGV, **overrides):
         params = dict(
-            executable_fd=_EXEC, inherited=_INHERITED, release_fd=_RELEASE,
+            executable_fd=_EXEC, inherited=_INHERITED, release_fd=_RELEASE, firmware_fd=_FIRMWARE,
             serial_limit_bytes=_LIMIT, source_uid=_UID, budget=self.budget,
         )
         return guard.spawn_guarded_qemu(argv, **(params | overrides))
@@ -55,8 +61,9 @@ class GuardedQemuSpawnTests(unittest.TestCase):
         self.assertIs(self._spawn(), child)
         self.popen.assert_called_once_with(
             ("python3", "-I", "-S", "-B", "-c", guard._EXEC_SHIM,
-             str(_PARENT), str(_UID), str(_GID), str(_EXEC), str(_LIMIT), str(_RELEASE), *_ARGV),
-            executable="/proc/self/exe", cwd="/", env={}, close_fds=True, pass_fds=(_EXEC, *_INHERITED, _RELEASE),
+             str(_PARENT), str(_UID), str(_GID), str(_EXEC), str(_LIMIT), str(_RELEASE), str(_FIRMWARE), *_ARGV),
+            executable="/proc/self/exe", cwd="/", env={}, close_fds=True,
+            pass_fds=(_EXEC, *_INHERITED, _RELEASE, _FIRMWARE),
             stdin=guard.subprocess.DEVNULL, stdout=guard.subprocess.DEVNULL, stderr=guard.subprocess.DEVNULL,
         )
 
@@ -65,6 +72,8 @@ class GuardedQemuSpawnTests(unittest.TestCase):
             {"source_uid": 0}, {"source_uid": _UID + 1}, {"inherited": (_EXEC, *_INHERITED[1:])},
             {"inherited": _INHERITED[:-1]}, {"executable_fd": 1}, {"executable_fd": True},
             {"release_fd": _EXEC}, {"release_fd": _INHERITED[0]}, {"release_fd": True}, {"release_fd": 2},
+            {"firmware_fd": _EXEC}, {"firmware_fd": _INHERITED[4]}, {"firmware_fd": _RELEASE},
+            {"firmware_fd": True}, {"firmware_fd": 2},
             {"serial_limit_bytes": guard.MAX_CONSOLE_BYTES + 1}, {"serial_limit_bytes": True},
             {"argv": ("/bin/other", *_ARGV[1:])}, {"argv": (_ARGV[0], *_ARGV[2:])},
             {"argv": (*_ARGV, "option\0value")}, {"argv": (*_ARGV, "x" * guard._MAX_ARGV)},
@@ -131,7 +140,7 @@ class ExecShimTests(unittest.TestCase):
         self.os = SimpleNamespace(
             getresuid=lambda: (_UID,) * 3, getresgid=lambda: (_GID,) * 3, getppid=Mock(return_value=_PARENT),
             set_inheritable=Mock(), get_inheritable=Mock(return_value=False), execve=Mock(side_effect=_ExecReplaced),
-            read=Mock(return_value=b"\x01"), close=Mock(), _exit=Mock(side_effect=_ChildExit),
+            read=Mock(return_value=b"\x01"), fchdir=Mock(), close=Mock(), _exit=Mock(side_effect=_ChildExit),
         )
         self.limits = {0: (-1, -1), 1: (16, -1)}
         self.resource = SimpleNamespace(
@@ -143,7 +152,7 @@ class ExecShimTests(unittest.TestCase):
             "os": self.os, "resource": self.resource, "signal": SimpleNamespace(SIGKILL=9),
             "ctypes": SimpleNamespace(CDLL=Mock(return_value=SimpleNamespace(prctl=self.prctl)), c_int=int, c_ulong=int),
             "sys": SimpleNamespace(argv=[
-                "-c", str(_PARENT), str(_UID), str(_GID), str(_EXEC), str(_LIMIT), str(_RELEASE), *_ARGV,
+                "-c", str(_PARENT), str(_UID), str(_GID), str(_EXEC), str(_LIMIT), str(_RELEASE), str(_FIRMWARE), *_ARGV,
             ]),
         }
 
@@ -152,11 +161,11 @@ class ExecShimTests(unittest.TestCase):
         with patch.dict(sys.modules, self.modules):
             exec(code, {})
 
-    def test_shim_applies_guards_and_closes_the_release_pipe_before_exec(self):
+    def test_shim_applies_guards_and_enters_firmware_directory_after_release(self):
         ordered = Mock()
         ordered.attach_mock(self.prctl, "prctl")
         ordered.attach_mock(self.resource.setrlimit, "setrlimit")
-        for name in ("set_inheritable", "getppid", "read", "close", "execve"):
+        for name in ("set_inheritable", "getppid", "read", "close", "fchdir", "execve"):
             ordered.attach_mock(getattr(self.os, name), name)
         with self.assertRaises(_ExecReplaced):
             self._run_shim()
@@ -164,7 +173,8 @@ class ExecShimTests(unittest.TestCase):
         self.assertEqual(ordered.mock_calls, [
             call.prctl(1, 9, 0, 0, 0), call.getppid(), call.prctl(38, 1, 0, 0, 0), call.prctl(39, 0, 0, 0, 0),
             call.setrlimit(0, (0, 0)), call.setrlimit(1, (_LIMIT, _LIMIT)), call.set_inheritable(_EXEC, False),
-            call.read(_RELEASE, 1), call.close(_RELEASE), call.getppid(), call.execve(_EXEC, list(_ARGV), {}),
+            call.read(_RELEASE, 1), call.close(_RELEASE), call.getppid(),
+            call.fchdir(_FIRMWARE), call.close(_FIRMWARE), call.execve(_EXEC, list(_ARGV), {}),
         ])
 
     def test_shim_refuses_closed_pipe_or_incorrect_release_byte(self):
@@ -176,6 +186,16 @@ class ExecShimTests(unittest.TestCase):
         self.assertEqual(self.os.read.call_args_list, [call(_RELEASE, 1)] * 2)
         self.assertEqual(self.os.close.call_args_list, [call(_RELEASE)] * 2)
         self.assertEqual(self.os._exit.call_args_list, [call(126)] * 2)
+        self.os.fchdir.assert_not_called()
+        self.os.execve.assert_not_called()
+
+    def test_shim_refuses_failed_directory_change(self):
+        self.os.fchdir.side_effect = NotADirectoryError("scripted invalid directory descriptor")
+        with self.assertRaises(_ChildExit):
+            self._run_shim()
+        self.os.fchdir.assert_called_once_with(_FIRMWARE)
+        self.assertEqual(self.os.close.call_args_list, [call(_RELEASE), call(_FIRMWARE)])
+        self.os._exit.assert_called_once_with(126)
         self.os.execve.assert_not_called()
 
     def test_shim_refuses_parent_change_while_awaiting_release(self):
@@ -212,6 +232,61 @@ class ExecShimTests(unittest.TestCase):
         self.os.read.assert_not_called()
         self.os._exit.assert_called_once_with(126)
         self.os.execve.assert_not_called()
+
+
+@unittest.skipUnless(
+    guard._native_abi() and os.execve in os.supports_fd and getattr(os, "geteuid", lambda: 0)() != 0,
+    "requires unprivileged x86-64 Linux with descriptor-based exec",
+)
+class NativeExecShimTests(unittest.TestCase):
+    def test_inert_child_uses_pinned_directory_and_does_not_inherit_its_descriptor(self):
+        import fcntl
+
+        probe = """
+import errno
+import os
+import sys
+
+fd, device, inode = map(int, sys.argv[1:])
+cwd = os.stat('.')
+assert (cwd.st_dev, cwd.st_ino) == (device, inode)
+try:
+    os.fstat(fd)
+except OSError as exc:
+    assert exc.errno == errno.EBADF
+else:
+    raise AssertionError('The firmware directory descriptor survived exec')
+"""
+        with ExitStack() as stack:
+            root = Path(stack.enter_context(TemporaryDirectory()))
+            firmware = root / "firmware"
+            firmware.mkdir()
+            original_fd = os.open(firmware, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            stack.callback(os.close, original_fd)
+            firmware_fd = fcntl.fcntl(original_fd, fcntl.F_DUPFD_CLOEXEC, 64)
+            stack.callback(os.close, firmware_fd)
+            pinned = os.fstat(firmware_fd)
+            firmware.rename(root / "original")
+            firmware.mkdir()
+            executable = os.open("/proc/self/exe", os.O_RDONLY | os.O_CLOEXEC)
+            stack.callback(os.close, executable)
+            release_fd, writer = os.pipe2(os.O_CLOEXEC)
+            stack.callback(os.close, release_fd)
+            stack.callback(os.close, writer)
+            self.assertEqual(os.write(writer, b"\x01"), 1)
+            child = subprocess.run(
+                (
+                    "python3", "-I", "-S", "-B", "-c", guard._EXEC_SHIM,
+                    str(os.getpid()), str(os.getuid()), str(os.getgid()), str(executable), str(_LIMIT),
+                    str(release_fd), str(firmware_fd),
+                    "python3", "-I", "-S", "-B", "-c", probe,
+                    str(firmware_fd), str(pinned.st_dev), str(pinned.st_ino),
+                ),
+                executable="/proc/self/exe", cwd="/", env={}, close_fds=True,
+                pass_fds=(executable, release_fd, firmware_fd), stdin=subprocess.DEVNULL,
+                capture_output=True, timeout=5, check=False,
+            )
+        self.assertEqual(child.returncode, 0, child.stderr.decode("utf-8", errors="replace"))
 
 
 if __name__ == "__main__":

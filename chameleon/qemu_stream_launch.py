@@ -23,6 +23,7 @@ _PCI_BUS = "pcie.0"
 _ROOT_PCI_ADDRESS = re.compile(r"(?:0x)?([0-9a-fA-F]{1,2})(?:\.(?:0x)?[0-7])?")
 _DEFAULT_NATIVE_QEMU_VERSION = (11, 0, 0)
 _NATIVE_QEMU_MACHINES = {_DEFAULT_NATIVE_QEMU_VERSION: "pc-q35-11.0", (10, 2, 1): "pc-q35-10.2"}
+NATIVE_QEMU_BIOS = "bios-256k.bin"
 _NATIVE_BOOT_COMMAND_LINES = (
     SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE, SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE,
 )
@@ -67,6 +68,13 @@ def _native_qemu_machine(version: object) -> str:
     return _NATIVE_QEMU_MACHINES[version]
 
 
+def _valid_boot_path(path: object) -> bool:
+    return (
+        type(path) is str and len(path) <= 4096 and _LOCAL_PATH.fullmatch(path) is not None
+        and all(part not in {".", ".."} for part in path.split("/"))
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class QemuStreamLaunchFacts:
     """Properties of the inspected argv, prior to any live provider checks."""
@@ -95,6 +103,7 @@ class QemuStreamLaunchProfile:
     pci_slot: int
     expected_monitor_fd: int | None = None
     native_qemu_version: tuple[int, int, int] | None = None
+    firmware_directory: str | None = None
 
     def inspect(self, argv: bytes) -> QemuStreamLaunchFacts:
         return inspect_qemu_stream_launch(
@@ -102,6 +111,7 @@ class QemuStreamLaunchProfile:
             kernel_path=self.kernel_path, initrd_path=self.initrd_path, kernel_cmdline=self.kernel_cmdline,
             expected_mac=self.expected_mac, expected_backend_fd=self.expected_backend_fd, pci_slot=self.pci_slot,
             expected_monitor_fd=self.expected_monitor_fd, native_qemu_version=self.native_qemu_version,
+            firmware_directory=self.firmware_directory,
         )
 
 
@@ -122,6 +132,7 @@ def _check_other_device(props: dict[str, object], pci_slot: int) -> None:
 
 def _project_baseline(
     argv: bytes, guest_mac: bytes, backend_fd: int, pci_slot: int, *, native_machine: str | None,
+    firmware_directory: str | None,
 ) -> tuple[bytes, int | None]:
     if type(argv) is not bytes:
         raise QemuStreamLaunchError("QEMU launch arguments must be saved bytes.")
@@ -149,9 +160,17 @@ def _project_baseline(
     nic_seen = False
     monitor_fd = None
     required_options = {"-S", "-machine", "-sandbox"}
+    firmware_options = {} if firmware_directory is None else {"-L": firmware_directory, "-bios": NATIVE_QEMU_BIOS}
+    if firmware_options:
+        nic["romfile"] = ""
     remaining = iter(words[1:])
     for option in remaining:
         required_options.discard(option)
+        if option in ("-L", "-bios"):
+            value = next(remaining, "")
+            if firmware_options.pop(option, None) != value:
+                raise QemuStreamLaunchError("QEMU firmware arguments differ from the enrolled native profile")
+            continue
         if option in _FLAGS:
             baseline.append(option)
             continue
@@ -186,6 +205,8 @@ def _project_baseline(
             monitor = _properties(value.split(",")[1:])
             monitor_fd = _integer(monitor.get("fd", ""), minimum=3)
         baseline.extend((option, value))
+    if firmware_options:
+        raise QemuStreamLaunchError("QEMU launch is missing its enrolled native firmware arguments")
     if required_options or not backend_seen or not nic_seen:
         raise QemuStreamLaunchError("QEMU launch is missing the reviewed startup flags, stream backend or NIC.")
     return "\0".join((*baseline, "")).encode("ascii"), monitor_fd
@@ -195,6 +216,7 @@ def inspect_qemu_stream_launch(
     *, argv: bytes, binding: LabBinding | NativeQemuBinding, domain_name: str, active_id: int | None, kernel_path: str,
     initrd_path: str, kernel_cmdline: str, expected_mac: bytes, expected_backend_fd: int, pci_slot: int,
     expected_monitor_fd: int | None = None, native_qemu_version: tuple[int, int, int] | None = None,
+    firmware_directory: str | None = None,
 ) -> QemuStreamLaunchFacts:
     """Inspect bounded saved argv against one enrolled Q35 stream launch.
 
@@ -204,6 +226,7 @@ def inspect_qemu_stream_launch(
     mode. Only that mode produces a monitor slot for reciprocal peer checks.
     An omitted native version selects QEMU 11.0.0 for diskless launches.
     A UUID-only native binding is scoped to the reviewed diskless images.
+    A firmware directory binds the native data search path and BIOS and disables the NIC ROM.
     """
     if (
         not _stream_binding_is_supported(binding, active_id) or type(domain_name) is not str or not _IDENTIFIER.fullmatch(domain_name)
@@ -217,11 +240,12 @@ def inspect_qemu_stream_launch(
         raise QemuStreamLaunchError("Native QEMU version enrollment requires a diskless launch")
     else:
         native_machine = None
-    if any(
-        type(path) is not str or len(path) > 4096 or not _LOCAL_PATH.fullmatch(path)
-        or any(part in {".", ".."} for part in path.split("/"))
-        for path in (kernel_path, initrd_path)
-    ) or kernel_path == initrd_path or (type(binding) is LabBinding and binding.disk_path in (kernel_path, initrd_path)):
+    if firmware_directory is not None and (native_machine is None or not _valid_boot_path(firmware_directory)):
+        raise QemuStreamLaunchError("QEMU firmware requires a canonical enrolled diskless data directory")
+    if (
+        not _valid_boot_path(kernel_path) or not _valid_boot_path(initrd_path) or kernel_path == initrd_path
+        or (type(binding) is LabBinding and binding.disk_path in (kernel_path, initrd_path))
+    ):
         raise QemuStreamLaunchError("QEMU stream launch requires distinct enrolled direct boot paths.")
     if type(kernel_cmdline) is not str or not 0 < len(kernel_cmdline) <= 4096 or not kernel_cmdline.isprintable():
         raise QemuStreamLaunchError("QEMU stream launch requires the enrolled direct boot command line.")
@@ -237,7 +261,10 @@ def inspect_qemu_stream_launch(
         raise QemuStreamLaunchError("QEMU stream launch requires the enrolled MAC, descriptor and root PCI slot.")
 
     try:
-        projected, monitor_fd = _project_baseline(argv, expected_mac, expected_backend_fd, pci_slot, native_machine=native_machine)
+        projected, monitor_fd = _project_baseline(
+            argv, expected_mac, expected_backend_fd, pci_slot, native_machine=native_machine,
+            firmware_directory=firmware_directory,
+        )
         _, serial_fd = _check_argv(
             projected, binding, domain_name, active_id, kernel_path, initrd_path, kernel_cmdline,
             connected_monitor_fd=expected_monitor_fd,

@@ -39,6 +39,9 @@ from .qemu_executable import PinnedQemuExecutable, QemuExecutableFacts, _recheck
 from .qemu_kvm import require_kvm_api
 from .qemu_launch_inputs import open_qemu_boot_inputs
 from .qemu_managed_batch import ManagedQemuEthernetBatch, QemuEthernetBatchProvider, StartedBatchPort
+from .qemu_native_firmware import (
+    NativeQemuFirmware, PinnedNativeQemuFirmware, open_native_qemu_firmware, require_native_linux_boot_image,
+)
 from .qemu_native_state import NativeQemuStateEnrollment, NativeQemuStateLease, open_native_qemu_state
 from .qemu_qmp_provider import QemuLaunchedGuest, open_qmp_ethernet_batch_provider
 from .qemu_runtime import _MAX_ARGV, _MAX_LABEL, _MAX_STAT, _MAX_STATUS, QemuProcessPolicy, QemuRuntimeError, _check_status, _start_ticks
@@ -100,6 +103,7 @@ class NativeQemuLaunchPolicy:
     max_vcpus: int
     max_memory_mib: int
     qemu_version: tuple[int, int, int] = _DEFAULT_NATIVE_QEMU_VERSION
+    firmware: NativeQemuFirmware | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -109,6 +113,7 @@ class NativeQemuLaunchPolicy:
             or not _integer(self.serial_limit_bytes, 1, MAX_CONSOLE_BYTES)
             or not _integer(self.max_vcpus, 1, MAX_MACHINES * _MAX_VCPUS)
             or not _integer(self.max_memory_mib, 128, MAX_MACHINES * (_MAX_MEMORY_KIB // 1024))
+            or (self.firmware is not None and type(self.firmware) is not NativeQemuFirmware)
         ):
             raise ContainmentRejected("Native QEMU launch policy requires an enrolled identity and bounded resources")
         try:
@@ -441,7 +446,7 @@ def _retire_owned_child(child: subprocess.Popen[bytes], pidfd: int) -> None:
 def _open_direct_qemu_guest(
     intent: BatchIntent, *, journal: QemuBatchJournal, guest: NativeQemuGuest, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, serial_fd: int, budget: Budget, executable: PinnedQemuExecutable,
-    boot: _PinnedBootArtifacts,
+    boot: _PinnedBootArtifacts, firmware: PinnedNativeQemuFirmware,
     retain_child: Callable[[_OwnedNativeQemuChild], None] | None = None,
 ) -> Iterator[QemuLaunchedGuest]:
     """Start one guest after the managed provider consumes the durable launch claim."""
@@ -471,6 +476,7 @@ def _open_direct_qemu_guest(
             kernel_cmdline=guest.kernel_cmdline, expected_mac=guest.port.guest_mac,
             expected_backend_fd=ethernet_child.fileno(), pci_slot=guest.pci_slot,
             expected_monitor_fd=monitor_child.fileno(), native_qemu_version=policy.qemu_version,
+            firmware_directory=firmware.directory,
         )
         argv = build_direct_qemu_argv(
             owner, profile, serial_fd=serial_fd, vcpus=guest.vcpus, memory_mib=guest.memory_mib,
@@ -488,9 +494,10 @@ def _open_direct_qemu_guest(
             journal.recheck_storage()
             executable.recheck()
             boot.recheck()
+            firmware.recheck()
             child = spawn_guarded_qemu(
                 argv, executable_fd=executable.fd, inherited=inherited, serial_limit_bytes=policy.serial_limit_bytes,
-                source_uid=policy.uid, budget=budget, release_fd=release_fd,
+                source_uid=policy.uid, budget=budget, release_fd=release_fd, firmware_fd=firmware.directory_fd,
             )
             reader.close()
             try:
@@ -531,12 +538,14 @@ def _open_direct_qemu_guest(
             journal.recheck_storage()
             executable.recheck()
             boot.recheck()
+            firmware.recheck()
             budget.check()
             if os.write(authorize_fd, b"\x01") != 1:
                 raise RecoveryRequired("The owned QEMU guard did not accept its launch authorization")
         generation = _await_confined_qemu(child, pidfd, process, expected, executable.facts, policy, namespace, budget)
         if generation != BatchGeneration(guard.pid, guard.start_ticks, expected_digest):
             raise ContainmentRejected("The direct QEMU process differs from the dispatched command")
+        firmware.recheck()
         namespace.recheck()
         candidate = QemuDnsPortCandidate(
             enrollment=QemuDnsPortEnrollment(guest.binding.domain_uuid, guest.port), broker=broker,
@@ -550,20 +559,25 @@ def _open_direct_qemu_guest(
 @contextmanager
 def _open_native_launch_inputs(
     roster: dict[BatchMember, NativeQemuGuest], policy: NativeQemuLaunchPolicy, budget: Budget,
-) -> Iterator[tuple[PinnedQemuExecutable, dict[BatchMember, _PinnedBootArtifacts]]]:
+) -> Iterator[tuple[PinnedQemuExecutable, PinnedNativeQemuFirmware, dict[BatchMember, _PinnedBootArtifacts]]]:
+    if policy.firmware is None:
+        raise ContainmentRejected("Native QEMU startup requires an enrolled firmware directory and digests")
     with ExitStack() as inputs:
         executable = inputs.enter_context(open_qemu_launch_executable(policy.executable_sha256, budget))
+        firmware = inputs.enter_context(open_native_qemu_firmware(policy.firmware, budget))
         boot_inputs = {}
         for member, guest in roster.items():
             boot = inputs.enter_context(open_qemu_boot_inputs(guest.boot_artifacts, budget))
             if guest.initrd_bytes is not None and boot.receipt.initrd.file_bytes != guest.initrd_bytes:
                 raise ContainmentRejected("The measured QEMU initrd extent differs from the reviewed image")
+            require_native_linux_boot_image(boot.kernel_fd, budget)
             boot_inputs[member] = boot
         executable.recheck()
+        firmware.recheck()
         for boot in boot_inputs.values():
             budget.check()
             boot.recheck()
-        yield executable, boot_inputs
+        yield executable, firmware, boot_inputs
 
 
 @contextmanager
@@ -589,6 +603,8 @@ def open_native_qemu_ethernet_batch(
         or any(type(guest) is not NativeQemuGuest for guest in guests)
     ):
         raise ContainmentRejected("Native QEMU requires authorized, bounded operator enrollment")
+    if not recover and policy.firmware is None:
+        raise ContainmentRejected("Native QEMU startup requires an enrolled firmware directory and digests")
     roster = {BatchMember(guest.port.instance_id, guest.port.attachment.machine_id, guest.binding.domain_uuid): guest for guest in guests}
     if len(roster) != len(guests) or roster.keys() != set(enrollment.members):
         raise ContainmentRejected("Native QEMU guest enrollment does not match the durable roster")
@@ -606,18 +622,18 @@ def open_native_qemu_ethernet_batch(
     with open_native_qemu_state(enrollment, recover=recover, operator_authorized=True) as lease:
         journal = lease.journal
         children: dict[str, dict[BatchOwner, _OwnedNativeQemuChild]] = {}
-        prepared: tuple[str, PinnedQemuExecutable, dict[BatchMember, _PinnedBootArtifacts]] | None = None
+        prepared: tuple[str, PinnedQemuExecutable, PinnedNativeQemuFirmware, dict[BatchMember, _PinnedBootArtifacts]] | None = None
 
         @contextmanager
         def prepare_inputs(budget: Budget) -> Iterator[None]:
             nonlocal prepared
             if prepared is not None:
                 raise RecoveryRequired("The native QEMU scope already holds prepared launch inputs")
-            with _open_native_launch_inputs(roster, policy, budget) as (executable, boot_inputs):
+            with _open_native_launch_inputs(roster, policy, budget) as (executable, firmware, boot_inputs):
                 namespace.recheck()
                 lease.recheck()
                 require_native_qemu_descriptor_capacity(namespace, guest_count=len(roster), budget=budget)
-                prepared = budget.run_id, executable, boot_inputs
+                prepared = budget.run_id, executable, firmware, boot_inputs
                 try:
                     yield
                 finally:
@@ -638,10 +654,10 @@ def open_native_qemu_ethernet_batch(
                 raise RecoveryRequired("The native QEMU launch has no prepared inputs for this run")
             lease.recheck()
             member = intent.owner.member
-            _, executable, boot_inputs = prepared
+            _, executable, firmware, boot_inputs = prepared
             with open_console(intent.owner, budget) as serial_fd, _open_direct_qemu_guest(
                 intent, journal=journal, guest=roster[member], policy=policy, namespace=namespace, serial_fd=serial_fd,
-                budget=budget, executable=executable, boot=boot_inputs[member],
+                budget=budget, executable=executable, boot=boot_inputs[member], firmware=firmware,
                 retain_child=retain_child,
             ) as child:
                 yield child

@@ -7,7 +7,7 @@ from .network_frames import valid_unicast_mac
 from .qemu_batch_journal import BatchOwner
 from .qemu_runtime import _MAX_NUMBER
 from .qemu_stream_launch import (
-    QemuStreamLaunchError, QemuStreamLaunchProfile, _DEFAULT_NATIVE_QEMU_VERSION, _DISABLED_FEATURES,
+    NATIVE_QEMU_BIOS, QemuStreamLaunchError, QemuStreamLaunchProfile, _DEFAULT_NATIVE_QEMU_VERSION, _DISABLED_FEATURES,
     _NATIVE_BOOT_COMMAND_LINES, _NETDEV_ID, _NIC_ID, _PCI_BUS, _native_qemu_machine, _stream_binding_is_supported,
 )
 from .virtualization import _MAX_MEMORY_KIB, _MAX_VCPUS, _QEMU_EMULATOR
@@ -36,6 +36,8 @@ def build_direct_qemu_argv(
         raise QemuStreamLaunchError("Direct QEMU launch profile differs from the durable owner")
     if type(profile.kernel_cmdline) is not str or profile.kernel_cmdline not in _NATIVE_BOOT_COMMAND_LINES:
         raise QemuStreamLaunchError("Direct QEMU launch requires a reviewed diskless guest boot command line")
+    if profile.firmware_directory is None:
+        raise QemuStreamLaunchError("Direct QEMU launch requires the enrolled firmware directory")
     version = _DEFAULT_NATIVE_QEMU_VERSION if profile.native_qemu_version is None else profile.native_qemu_version
     machine = _native_qemu_machine(version)
     if type(vcpus) is not int or not 1 <= vcpus <= _MAX_VCPUS:
@@ -55,7 +57,7 @@ def build_direct_qemu_argv(
     }
     nic = {
         "driver": "virtio-net-pci", "id": _NIC_ID, "netdev": _NETDEV_ID, "mac": profile.expected_mac.hex(":"),
-        "bus": _PCI_BUS, "addr": f"0x{profile.pci_slot:x}", "host_mtu": 1500,
+        "bus": _PCI_BUS, "addr": f"0x{profile.pci_slot:x}", "host_mtu": 1500, "romfile": "",
         **dict.fromkeys(_DISABLED_FEATURES, False),
     }
     serial = {"driver": "isa-serial", "id": "serial0", "chardev": "charserial0"}
@@ -71,6 +73,8 @@ def build_direct_qemu_argv(
         "-m", f"size={memory_mib}M",
         "-smp", f"{vcpus},sockets=1,cores={vcpus},threads=1",
         "-sandbox", _SANDBOX,
+        "-L", profile.firmware_directory,
+        "-bios", NATIVE_QEMU_BIOS,
         "-kernel", profile.kernel_path,
         "-initrd", profile.initrd_path,
         "-append", profile.kernel_cmdline,

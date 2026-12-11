@@ -25,6 +25,13 @@ from chameleon.udp_peer_probe_enrollment import SENDER_PORT, compile_udp_peer_pr
 from chameleon.udp_peer_probe_trace import udp_probe_port_document
 
 
+def _firmware_document():
+    return {
+        "directory": "/private/qemu-firmware", "owner_uid": 0,
+        "files": {"bios-256k.bin": "1" * 64, "linuxboot_dma.bin": "2" * 64, "kvmvapic.bin": "3" * 64},
+    }
+
+
 def _document():
     example = Path(__file__).resolve().parents[1] / "examples/networks/udp-peer.json"
     topology = json.loads(example.read_bytes())
@@ -114,6 +121,7 @@ class NativeUdpProbeConfigTests(unittest.TestCase):
         self.assertEqual(loaded.state.root, PurePosixPath("/private/udp/state"))
         self.assertEqual(loaded.state.deployment_sha256, self.lab["state"]["deployment_sha256"])
         self.assertEqual(loaded.policy.qemu_version, (10, 2, 1))
+        self.assertIsNone(loaded.policy.firmware)
         self.assertEqual(asdict(loaded.namespace), self.lab["namespace"])
         for role in ("sender", "receiver"):
             guest = getattr(loaded, role)
@@ -121,6 +129,20 @@ class NativeUdpProbeConfigTests(unittest.TestCase):
             self.assertEqual(guest.guest.kernel_cmdline, UDP_PEER_PROBE_KERNEL_COMMAND_LINE)
             self.assertEqual(guest.console.path, PurePosixPath(self.lab[role]["console"]["path"]))
             self.assertEqual(asdict(guest.image), self.lab[role]["image"])
+
+    def test_firmware_policy_round_trips_and_rejects_noncanonical_inputs(self):
+        firm = _firmware_document()
+        self.lab["policy"]["firmware"] = firm
+        self.assertEqual(self.load().policy.firmware.to_dict(), firm)
+        for invalid in (
+            None, {**firm, "directory": "/private//firmware"}, {**firm, "owner_uid": False},
+            {**firm, "files": {"bios-256k.bin": "1" * 64}},
+            {**firm, "files": {**firm["files"], "efi-virtio.rom": "4" * 64}},
+            {**firm, "files": {**firm["files"], "kvmvapic.bin": "F" * 64}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ConfigurationError):
+                self.lab["policy"]["firmware"] = invalid
+                self.load()
 
     def test_rejects_empty_wrong_and_duplicate_json_before_authority(self):
         with self.assertRaisesRegex(ConfigurationError, "Duplicate"):

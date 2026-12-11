@@ -29,7 +29,7 @@ try:
     import signal
     import sys
 
-    parent, uid, gid, executable, serial_limit, release_fd = map(int, sys.argv[1:7])
+    parent, uid, gid, executable, serial_limit, release_fd, firmware_fd = map(int, sys.argv[1:8])
     identity = (uid, uid, uid), (gid, gid, gid)
     if (os.getresuid(), os.getresgid()) != identity:
         os._exit(126)
@@ -60,7 +60,11 @@ try:
         os.close(release_fd)
     if token != b"\\x01" or os.getppid() != parent:
         os._exit(126)
-    os.execve(executable, sys.argv[7:], {})
+    try:
+        os.fchdir(firmware_fd)
+    finally:
+        os.close(firmware_fd)
+    os.execve(executable, sys.argv[8:], {})
     os._exit(126)
 except Exception:
     os._exit(126)
@@ -99,7 +103,7 @@ def require_qemu_guard_preflight(*, source_uid: int, serial_limit_bytes: int) ->
 
 def spawn_guarded_qemu(
     argv: tuple[str, ...], *, executable_fd: int, inherited: tuple[int, ...],
-    release_fd: int, serial_limit_bytes: int, source_uid: int, budget: Budget,
+    release_fd: int, firmware_fd: int, serial_limit_bytes: int, source_uid: int, budget: Budget,
 ) -> subprocess.Popen[bytes]:
     """Launch the caller's prevalidated QEMU argv as a directly owned child.
 
@@ -108,13 +112,15 @@ def spawn_guarded_qemu(
     end of a fresh private pipe and keeps sole ownership of its writer. After
     acquiring the child's pidfd and registering cleanup, the caller may send
     one byte (0x01) to allow QEMU to execute. Closing the writer without that
-    byte causes guard exit. The caller retains and reaps the returned child.
+    byte causes guard exit. The guard changes to the pinned firmware directory
+    and closes its descriptor before exec. The caller retains and reaps the
+    returned child.
     """
     gid = _checked_guard_gid(source_uid=source_uid, serial_limit_bytes=serial_limit_bytes)
     if type(inherited) is not tuple or len(inherited) != 5:
         raise QemuExecGuardError("Guarded QEMU launch requires exactly five inherited guest descriptors")
-    descriptors = (executable_fd, *inherited, release_fd)
-    if any(type(fd) is not int or not 3 <= fd <= _MAX_NUMBER for fd in descriptors) or len(set(descriptors)) != 7:
+    descriptors = (executable_fd, *inherited, release_fd, firmware_fd)
+    if any(type(fd) is not int or not 3 <= fd <= _MAX_NUMBER for fd in descriptors) or len(set(descriptors)) != 8:
         raise QemuExecGuardError("Guarded QEMU launch requires distinct inherited descriptors")
     if (
         type(argv) is not tuple or not 4 <= len(argv) <= _MAX_ARGV // 2
@@ -129,7 +135,8 @@ def spawn_guarded_qemu(
     parent = os.getpid()
     command = (
         "python3", "-I", "-S", "-B", "-c", _EXEC_SHIM,
-        str(parent), str(source_uid), str(gid), str(executable_fd), str(serial_limit_bytes), str(release_fd), *argv,
+        str(parent), str(source_uid), str(gid), str(executable_fd), str(serial_limit_bytes), str(release_fd),
+        str(firmware_fd), *argv,
     )
     budget.check()
     return subprocess.Popen(

@@ -31,6 +31,9 @@ from chameleon.qemu_executable import PinnedQemuExecutable
 from chameleon.qemu_guard_identity import QemuGuardIdentity, QemuGuardIdentityError
 from chameleon.qemu_kvm import QemuKvmError
 from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
+from chameleon.qemu_native_firmware import (
+    NATIVE_QEMU_FIRMWARE_FILES, NativeQemuFirmware, PinnedNativeQemuFirmware, QemuNativeFirmwareError,
+)
 from chameleon.qemu_native_launcher import (
     NativeQemuEthernetBatch, NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy, _OwnedNativeQemuChild,
     _open_direct_qemu_guest, open_native_qemu_ethernet_batch,
@@ -49,6 +52,7 @@ _EXECUTABLE_FD, _KERNEL_FD, _INITRD_FD, _SERIAL_FD = 31, 32, 33, 34
 _ETHERNET_PARENT, _ETHERNET_CHILD, _MONITOR_PARENT, _MONITOR_CHILD = 35, 36, 37, 38
 _PIDFD, _PROCESS_DIR, _PID = 39, 40, 60027
 _GATE_READER, _GATE_WRITER = 42, 43
+_FIRMWARE_FD = 44
 _START_TICKS = 2**54 + 17
 
 
@@ -80,7 +84,15 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.lease = SimpleNamespace(journal=self.journal, recheck=Mock())
         self.open_state = self.enterContext(patch("chameleon.qemu_native_launcher.open_native_qemu_state",
                                                   return_value=nullcontext(self.lease)))
-        self.policy = NativeQemuLaunchPolicy(EXECUTABLE.sha256, UID, "chameleon-qemu", 64 * 1024, 2, 1024)
+        firmware = NativeQemuFirmware(
+            "/var/lib/chameleon/firmware", UID, tuple((name, "a" * 64) for name in NATIVE_QEMU_FIRMWARE_FILES),
+        )
+        self.policy = NativeQemuLaunchPolicy(EXECUTABLE.sha256, UID, "chameleon-qemu", 64 * 1024, 2, 1024, firmware=firmware)
+        self.firmware = PinnedNativeQemuFirmware(_FIRMWARE_FD, firmware.directory, Mock())
+        self.open_firmware = self.enterContext(patch(
+            "chameleon.qemu_native_launcher.open_native_qemu_firmware", return_value=nullcontext(self.firmware),
+        ))
+        self.check_kernel = self.enterContext(patch("chameleon.qemu_native_launcher.require_native_linux_boot_image"))
         self.open_console = Mock(side_effect=AssertionError("Factory must not acquire a console before launch"))
         self.budget = Budget(RUN, monotonic() + 10)
         self.executable = PinnedQemuExecutable(_EXECUTABLE_FD, EXECUTABLE, Mock())
@@ -140,9 +152,34 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.guard_identity.assert_called_once_with(self.namespace, self.budget)
         self.kvm.assert_called_once_with(self.namespace, uid=UID, budget=self.budget)
         self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget)
+        self.open_firmware.assert_called_once_with(self.policy.firmware, self.budget)
         self.assertEqual(self.open_boot.call_count, len(self.guests))
+        self.assertEqual(self.check_kernel.call_args_list, [call(boot.kernel_fd, self.budget) for boot in self.boots])
         self.descriptor_capacity.assert_called_once_with(self.namespace, guest_count=len(self.guests), budget=self.budget)
         self.open_console.assert_not_called()
+
+    def test_missing_firmware_refuses_startup_before_opening_state(self):
+        with self.assertRaisesRegex(ContainmentRejected, "requires an enrolled firmware"), self.open_batch(
+            policy=replace(self.policy, firmware=None),
+        ):
+            self.fail("A legacy enrollment authorized a fresh launch")
+        self.open_state.assert_not_called()
+
+    def test_unverified_firmware_or_boot_header_keeps_the_deployment_idle(self):
+        for check in (self.open_firmware, self.check_kernel):
+            fault = QemuNativeFirmwareError("scripted rejected boot dependency")
+            check.side_effect = fault
+            try:
+                with self.subTest(check=check), self.open_batch() as managed:
+                    with self.assertRaises(QemuNativeFirmwareError) as caught:
+                        managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1,
+                                      operator_authorized=True)
+                    self.assertIs(caught.exception, fault)
+                    self.assertIsNone(managed.active_run_id())
+            finally:
+                check.side_effect = None
+        self.open_console.assert_not_called()
+        self.descriptor_capacity.assert_not_called()
 
     def test_idle_readiness_refuses_missing_member_schema_before_host_or_boot_checks(self):
         with closing(sqlite3.connect(self.journal_path)) as db, db:
@@ -299,10 +336,11 @@ class NativeQemuLauncherTests(unittest.TestCase):
             order.append("descriptor-capacity")
 
         @contextmanager
-        def direct_guest(intent, *, executable, boot, **_kwargs):
+        def direct_guest(intent, *, executable, boot, firmware, **_kwargs):
             guest = next(guest for guest in self.guests if guest.binding.domain_uuid == intent.owner.member.domain_uuid)
             self.assertIs(executable, self.executable)
             self.assertIs(boot, self.boot_policies[guest.boot_artifacts])
+            self.assertIs(firmware, self.firmware)
             yield
 
         def start(intent, budget):
@@ -488,7 +526,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
 
     def test_recovery_can_settle_existing_run_but_cannot_reserve_a_fresh_one(self):
         self.journal.reserve(RUN, NAMESPACE.boot_id)
-        with self.open_batch(recover=True) as managed:
+        with self.open_batch(recover=True, policy=replace(self.policy, firmware=None)) as managed:
             self.assertEqual(managed.active_run_id(), RUN)
             with self.assertRaisesRegex(RecoveryRequired, "recovery scope"):
                 managed.require_clean_exits(budget=self.budget)
@@ -501,6 +539,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.native_guard.assert_not_called()
         self.guard_identity.assert_not_called()
         self.open_console.assert_not_called()
+        self.open_firmware.assert_not_called()
 
     @contextmanager
     def running_children(self):
@@ -748,7 +787,8 @@ class NativeQemuLauncherTests(unittest.TestCase):
     def open_guest(self, *, native_guard_required=True):
         intent = self.start_intent(native_guard_required=native_guard_required)
         return _open_direct_qemu_guest(intent, journal=self.journal, guest=self.guests[0], policy=self.policy, namespace=self.namespace,
-                                       serial_fd=_SERIAL_FD, budget=self.budget, executable=self.executable, boot=self.boots[0])
+                                       serial_fd=_SERIAL_FD, budget=self.budget, executable=self.executable, boot=self.boots[0],
+                                       firmware=self.firmware)
 
     def assert_child_reaped_through_owned_pidfd(self):
         self.pidfd_open.assert_called_once_with(_PID, 0)
@@ -779,10 +819,12 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.assertEqual(argv[1:4], ("-S", "-nodefaults", "-no-user-config"))
         self.assertEqual((argv[argv.index("-kernel") + 1], argv[argv.index("-initrd") + 1]),
                          (f"/proc/self/fd/{_KERNEL_FD}", f"/proc/self/fd/{_INITRD_FD}"))
+        self.assertEqual(argv[argv.index("-L") + 1], self.firmware.directory)
         self.spawn.assert_called_once_with(argv, executable_fd=_EXECUTABLE_FD,
                                           inherited=(_KERNEL_FD, _INITRD_FD, _SERIAL_FD, _ETHERNET_CHILD, _MONITOR_CHILD),
-                                          release_fd=_GATE_READER,
+                                          release_fd=_GATE_READER, firmware_fd=_FIRMWARE_FD,
                                           serial_limit_bytes=self.policy.serial_limit_bytes, source_uid=UID, budget=self.budget)
+        self.assertEqual(self.firmware.recheck.call_count, 3)
         self.pipe2.assert_called_once_with(os.O_CLOEXEC)
         self.assertEqual(self.socketpair.call_args_list, [call(socket.AF_UNIX, socket.SOCK_STREAM)] * 2)
         self.assert_child_reaped_through_owned_pidfd()

@@ -90,7 +90,7 @@ def _enroll_dns_study(recipe: Path, budget: Budget, images: DnsFrontendStudyImag
     if type(data["version"]) is not int or data["version"] != 1:
         raise ConfigurationError("Only native DNS study recipe version 1 is supported")
     entries = _environment_rows(data["environments"], fields=_ENVIRONMENT_RECIPE_FIELDS)
-    policy = _launch_policy(data["policy"])
+    policy = _launch_policy(data["policy"], require_firmware=True)
     plans: dict[Path, NetworkEnvironmentPlan] = {}
     drafts = []
     members = []

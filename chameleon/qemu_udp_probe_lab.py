@@ -86,7 +86,7 @@ def _verify_udp_lab_files(
     lease: NativeQemuStateLease, budget: Budget,
 ) -> None:
     roster = {member: replace(role.guest, initrd_bytes=role.image.archive_bytes) for member, role in roles.items()}
-    with _open_native_launch_inputs(roster, policy, budget) as (executable, boot_inputs), ExitStack() as consoles:
+    with _open_native_launch_inputs(roster, policy, budget) as (executable, firmware, boot_inputs), ExitStack() as consoles:
         console_limit = min(policy.serial_limit_bytes, MAX_ROUTE_PROBE_CONSOLE_BYTES)
         sources = []
         for role in roles.values():
@@ -101,6 +101,7 @@ def _verify_udp_lab_files(
         for source in sources:
             budget.check()
             source.require_empty()
+        firmware.recheck()
         require_loopback_only()
         namespace.recheck()
         lease.recheck()
@@ -121,7 +122,7 @@ def _enroll(topology: Path, recipe: Path, budget: Budget) -> dict[str, object]:
     rows = {role: _fields(data[role], _ROLE_FIELDS, f"UDP probe {role} recipe") for role in _ROLES}
     members = {role: _recipe_member(row) for role, row in rows.items()}
     state = _state(data["state"], tuple(members.values()))
-    policy = _launch_policy(data["policy"])
+    policy = _launch_policy(data["policy"], require_firmware=True)
     if state.uid != policy.uid:
         raise ConfigurationError("The UDP probe state and launch policy require the same enrolled UID")
 
