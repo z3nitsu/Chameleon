@@ -263,6 +263,8 @@ def main(argv: list[str] | None = None) -> int:
     paired_prepare_provider = paired_actions.add_parser("prepare-provider", help="Observe an already prepared provider and its log mounts")
     paired_prepare_provider.add_argument("--recipe", required=True, type=Path, help="Protected reviewed provider and log-mount recipe")
     paired_prepare_provider.add_argument("--operator-authorized", action="store_true", help="Confirm authority for the local endpoint checks")
+    paired_assemble = paired_actions.add_parser("assemble-lab", help="Assemble and validate a paired lab from protected input files")
+    paired_assemble.add_argument("--recipe", required=True, type=Path, help="Protected lab assembly recipe and sidecar references")
     paired_render_link = paired_actions.add_parser("render-link", help="Render offline firewall or image policy JSON")
     paired_render_link.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
     paired_render_link.add_argument("--format", required=True, choices=("nftables", "image-policy"), help="JSON format to write to stdout")
@@ -844,6 +846,12 @@ def main(argv: list[str] | None = None) -> int:
                 output = prepare_paired_link(args.recipe, operator_authorized=args.operator_authorized)
             elif args.action == "prepare-provider":
                 output = prepare_paired_provider(args.recipe, operator_authorized=args.operator_authorized)
+            elif args.action == "assemble-lab":
+                from .evidence_manifest import canonical_json
+                from .paired_lab_assembly import assemble_paired_lab
+
+                print(canonical_json(assemble_paired_lab(args.recipe)).decode("ascii"))
+                return 0
             elif args.action == "render-link":
                 output = render_paired_link(args.enrollment, args.format)
             elif args.action == "render-baseline":

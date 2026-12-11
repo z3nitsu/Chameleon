@@ -325,7 +325,29 @@ Repeat for `analysis` and `simulator`. On the authorized dedicated daemon, defin
 
 #### Assemble the paired enrollment
 
-Save the prepared values in protected `LAB.json`. Use the same enrollment and its sidecar files for preflight, paused qualification, run, recovery and replay.
+Create a protected JSON recipe with the exact fields below. Use canonical absolute Linux paths for all referenced inputs and keep the recipe and sidecars in protected directories.
+
+| Recipe field | Input |
+| --- | --- |
+| `schema_version` | `1` for this recipe format. |
+| `lab_schema_version` | `1` for the modular daemon, `2` for the modular daemon with enrolled evidence storage, or `3` for the dedicated monolithic daemon. |
+| `lab_id`, `deployment_sha256` | The paired lab identifier and the operator's independently assigned, stable lowercase SHA-256 anchor for the deployment. |
+| `link_enrollment` | Path to the saved version 1 JSON from `prepare-link`. |
+| `logging_enrollment` | Path to the saved JSON from `prepare-provider`. |
+| `analysis`, `simulator` | Each object contains its explicit role `lab_id`, `baseline`, `qemu_uid`, `boot`, and `image_receipt`. The simulator also contains `boot_enrollment`, the path to the verified simulator boot record. |
+| `evidence_storage` | Inline protected storage policy. Include it for lab version `2`, choose whether to include it for version `3`, and omit it for version `1`. [Evidence storage](EVIDENCE.md#integrity-and-limits) |
+
+For each role, set `baseline` to the output path from `prepare-baseline` for that role. That file has exactly `baseline_xml`, `binding`, and `storage`. Set `qemu_uid` to the confined QEMU account's numeric UID and `image_receipt` to the role's verified image receipt path. Supply `boot` as an inline object with `directory`, `directory_owner_uid`, and `kernel` and `initrd` objects, each with `path`, `owner_uid`, and `sha256`. Use the role's enrolled serial tmpfs as its boot directory. [Boot pin checks](../chameleon/boot_artifacts.py)
+
+Choose a new output path for `LAB`. The command reads the protected inputs and uses the existing paired loader to validate the assembled lab and referenced sidecars. It writes the existing lab JSON schema to stdout. Run paired preflight against this enrollment to verify the live deployment. Keep the same lab and sidecars for paused qualification, run, recovery and replay. [Qualify and run the pair](#qualify-and-run-the-pair)
+
+```sh
+(umask 077; set -C; chameleon paired assemble-lab --recipe "$LAB_RECIPE" > "$LAB")
+```
+
+##### Manual enrollment schema
+
+To assemble a lab manually, save these fields in protected `LAB.json`.
 
 | Field | Input |
 | --- | --- |
@@ -334,7 +356,7 @@ Save the prepared values in protected `LAB.json`. Use the same enrollment and it
 | `topology`, `sysfs_view` | Copy these objects from `LINK_ENROLLMENT`. |
 | `analysis`, `simulator` | Each role includes `lab_id`, the `baseline_xml`, `binding` and `storage` from `prepare-baseline`, the confined `qemu_uid`, `boot`, and the absolute canonical `image_receipt` path. The simulator also includes `boot_enrollment` pointing to its verified simulator boot record. |
 | `logging` | Copy the full JSON output from `prepare-provider`. |
-| `evidence_storage` | The protected evidence storage policy when enrolled. Required in version `2` and optional in version `3`. [Evidence storage](EVIDENCE.md#integrity-and-limits) |
+| `evidence_storage` | The protected evidence storage policy when enrolled. Required in version `2` and optional in version `3`. Omit for version `1`. [Evidence storage](EVIDENCE.md#integrity-and-limits) |
 
 Each `boot` object supplies `directory`, `directory_owner_uid`, and `kernel` and `initrd` objects with exact `path`, `owner_uid` and `sha256` values. Use the enrolled serial tmpfs as the boot directory for that role and place the verified boot files there. Use the exact receipt from the paired image set. [Boot pin checks](../chameleon/boot_artifacts.py) · [Role enrollment fields](../chameleon/paired_lab_config.py)
 

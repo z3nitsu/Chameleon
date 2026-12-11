@@ -33,7 +33,7 @@ On an authorized Linux host with a dedicated lab binding, `python -m chameleon p
 
 On a separately qualified Linux lab, `python -m chameleon blackout run` runs the fixed Blackout smoke fixture after paused host admission, restores the blank snapshot, and publishes a verified evidence bundle. `blackout recover` reconciles pending controller state. [Blackout operation and recovery](docs/INSTALL.md#blackout)
 
-For a dedicated connected lab, `python -m chameleon paired preflight --lab /path/to/private-paired-lab.json` checks the provider, both idle VM baselines, the boot files, and the host link. Once the deployment is qualified, use `paired run`, `paired recover`, and `paired replay` for the reviewed network fixture. [Paired operations](docs/INSTALL.md#paired-connected-worlds)
+For a dedicated connected lab, use `python -m chameleon paired assemble-lab --recipe /path/to/private-recipe.json` to validate and combine the prepared enrollment inputs. Save the output privately and use it with `paired preflight --lab`, which checks the provider, both idle VM baselines, the boot files, and the host link. Once the deployment is qualified, use `paired run`, `paired recover`, and `paired replay` for the reviewed network fixture. [Assemble the paired enrollment](docs/INSTALL.md#assemble-the-paired-enrollment) · [Paired operations](docs/INSTALL.md#paired-connected-worlds)
 
 ## Project status
 

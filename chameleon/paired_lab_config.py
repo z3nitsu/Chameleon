@@ -214,7 +214,13 @@ def load_paired_lab(path: Path) -> PairedNetworkSmokeLab:
     _require_linux()
     if not isinstance(path, Path):
         raise ConfigurationError("Paired lab enrollment requires a configuration file path")
-    raw = _read_operator_file(path, limit=MAX_CONFIG_BYTES, label="paired operator configuration")
+    return _decode_paired_lab(_read_operator_file(path, limit=MAX_CONFIG_BYTES, label="paired operator configuration"))
+
+
+def _decode_paired_lab(raw: bytes) -> PairedNetworkSmokeLab:
+    """Validate saved or assembled enrollment bytes with the same protected sidecar reads."""
+    if not 0 < len(raw) <= MAX_CONFIG_BYTES:
+        raise ConfigurationError("The paired operator configuration must fit its bounded JSON file")
     stage = "operator configuration"
     try:
         decoded = decode_json_object(raw)
