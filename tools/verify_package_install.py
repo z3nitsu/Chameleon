@@ -23,7 +23,9 @@ from zlib import error as ZlibError
 
 from chameleon.worlds import load_world
 
-from .build_package import _MODULE, _ROOT, _WORKSPACE, _tracked_files, _unlinked
+from .build_package import (
+    PackageBuildError, _MODULE, _ROOT, _WORKSPACE, _file_identity, _file_snapshot, _read_input, _tracked_files, _unlinked,
+)
 
 
 _MAX_WHEEL_BYTES = 16 * 1024 * 1024
@@ -32,7 +34,6 @@ _MAX_MEMBER_BYTES = 4 * 1024 * 1024
 _MAX_MEMBERS = 512
 _MAX_CLI_BYTES = 8192
 _WORLD_PATH = "examples/blackout.v1.json"
-_WORKSPACE_FILES = {f"chameleon/_workspace/{name}" for name in _WORKSPACE}
 _REQUIRED_DIST_FILES = {"METADATA", "WHEEL", "entry_points.txt", "licenses/LICENSE", "RECORD"}
 _WINDOWS_DEVICE_NAMES = {"con", "prn", "aux", "nul"} | {f"{prefix}{n}" for prefix in ("com", "lpt") for n in range(10)}
 _MIT_NOTICE = (
@@ -44,14 +45,6 @@ _MIT_NOTICE = (
 
 class PackageVerificationError(ValueError):
     """The selected wheel did not pass the offline acceptance check."""
-
-
-def _file_identity(info: os.stat_result) -> tuple[int, ...]:
-    return info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size
-
-
-def _file_snapshot(info: os.stat_result) -> tuple[int, ...]:
-    return *_file_identity(info), info.st_mtime_ns, info.st_ctime_ns
 
 
 def _read_wheel(path: Path) -> bytes:
@@ -94,13 +87,13 @@ def _check_record(archive: ZipFile, record: str, actual: dict[str, tuple[str, st
 
 
 def _verify_archive(
-    raw: bytes, *, distribution: str, version: str, workspace: bool, license_bytes: bytes,
-    modules: dict[str, bytes],
+    raw: bytes, *, distribution: str, version: str, license_bytes: bytes, modules: dict[str, bytes],
+    workspace_assets: dict[str, bytes] | None,
 ) -> None:
     dist = f"{distribution.replace('-', '_')}-{version}.dist-info"
     required = {*modules, *(f"{dist}/{name}" for name in _REQUIRED_DIST_FILES)}
-    if workspace:
-        required.update(_WORKSPACE_FILES)
+    if workspace_assets is not None:
+        required.update(workspace_assets)
     record = f"{dist}/RECORD"
     with ZipFile(BytesIO(raw)) as archive:
         members = archive.infolist()
@@ -146,9 +139,9 @@ def _verify_archive(
             raise PackageVerificationError("The wheel console entry point differs from Chameleon")
         if archive.read(f"{dist}/licenses/LICENSE") != license_bytes:
             raise PackageVerificationError("The wheel's GPL license differs from the checkout")
-        if workspace:
-            if any(archive.getinfo(name).file_size == 0 for name in _WORKSPACE_FILES):
-                raise PackageVerificationError("The wheel contains an empty workspace asset")
+        if workspace_assets is not None:
+            if any(actual[name][0] != _record_digest(digest) for name, digest in workspace_assets.items()):
+                raise PackageVerificationError("Wheel workspace assets differ from the built checkout files")
             script = archive.read("chameleon/_workspace/workspace.js")
             if not all(notice in script for notice in _MIT_NOTICE):
                 raise PackageVerificationError("The workspace JavaScript lacks the runtime MIT license notice")
@@ -193,9 +186,19 @@ def _record_digest(digest: bytes) -> str:
 
 def _checkout_modules() -> dict[str, bytes]:
     return {
-        name: sha256((_ROOT / name).read_bytes()).digest()
+        name: sha256(_read_input(_ROOT / name)).digest()
         for name in _tracked_files(_ROOT) if _MODULE.fullmatch(name)
     }
+
+
+def _checkout_workspace_assets() -> dict[str, bytes]:
+    try:
+        return {
+            f"chameleon/_workspace/{name}": sha256(_read_input(_ROOT / "web" / "dist" / name, nonempty=True)).digest()
+            for name in _WORKSPACE
+        }
+    except PackageBuildError as exc:
+        raise PackageVerificationError("Build all three regular workspace assets in web/dist before verifying the wheel") from exc
 
 
 def verify_package_install(wheel: Path, *, workspace: bool = False) -> dict[str, object]:
@@ -207,8 +210,9 @@ def verify_package_install(wheel: Path, *, workspace: bool = False) -> dict[str,
         if wheel.name != name:
             raise PackageVerificationError("Select the current Chameleon py3-none-any wheel")
         raw = _read_wheel(wheel.absolute())
-        _verify_archive(raw, distribution=distribution, version=version, workspace=workspace,
-                        license_bytes=(_ROOT / "LICENSE").read_bytes(), modules=_checkout_modules())
+        workspace_assets = _checkout_workspace_assets() if workspace else None
+        _verify_archive(raw, distribution=distribution, version=version, workspace_assets=workspace_assets,
+                        license_bytes=_read_input(_ROOT / "LICENSE", nonempty=True), modules=_checkout_modules())
         world = load_world(_ROOT / _WORLD_PATH)
         temporary_parent = Path(gettempdir()).resolve(strict=True)
         if temporary_parent.is_relative_to(_ROOT):
@@ -234,11 +238,14 @@ def verify_package_install(wheel: Path, *, workspace: bool = False) -> dict[str,
         expected = {"ok": True, "world_sha256": world.sha256, "world": world.settings()}
         if json.dumps(verified, sort_keys=True) != json.dumps(expected, sort_keys=True):
             raise PackageVerificationError("Installed Chameleon returned a different Blackout configuration or digest")
-        return {
+        report: dict[str, object] = {
             "ok": True, "scope": "verified-local-wheel-install", "variant": "workspace" if workspace else "core",
             "distribution": distribution, "version": version, "wheel_sha256": sha256(raw).hexdigest(),
             "world_sha256": world.sha256,
         }
+        if workspace_assets is not None:
+            report["workspace_assets_sha256"] = {name: digest.hex() for name, digest in workspace_assets.items()}
+        return report
     except PackageVerificationError:
         raise
     except (BadZipFile, ConfigParserError, EOFError, OSError, RuntimeError, ValueError, ZlibError, csv.Error) as exc:
@@ -248,7 +255,7 @@ def verify_package_install(wheel: Path, *, workspace: bool = False) -> dict[str,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", type=Path, help="Operator-reviewed local wheel built with tools.build_package")
-    parser.add_argument("--workspace", action="store_true", help="Require the three bundled workspace assets and browser notice")
+    parser.add_argument("--workspace", action="store_true", help="Match the three built workspace assets in web/dist")
     args = parser.parse_args(argv)
     try:
         result = verify_package_install(args.wheel, workspace=args.workspace)

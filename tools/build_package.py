@@ -72,7 +72,15 @@ def _unlinked(info: os.stat_result) -> bool:
     return not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 
-def _copy_file(source: Path, destination: Path, *, nonempty: bool = False) -> None:
+def _file_identity(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size
+
+
+def _file_snapshot(info: os.stat_result) -> tuple[int, ...]:
+    return *_file_identity(info), info.st_mtime_ns, info.st_ctime_ns
+
+
+def _read_input(source: Path, *, nonempty: bool = False) -> bytes:
     try:
         declared = source.lstat()
         if (
@@ -80,14 +88,25 @@ def _copy_file(source: Path, destination: Path, *, nonempty: bool = False) -> No
             or source.resolve(strict=True) != source or not int(nonempty) <= declared.st_size <= _MAX_FILE_BYTES
         ):
             raise PackageBuildError("Package inputs must be bounded regular files at their original paths")
-        with source.open("rb") as stream:
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(source, flags), "rb") as stream:
             opened = os.fstat(stream.fileno())
-            if (opened.st_dev, opened.st_ino, opened.st_size) != (declared.st_dev, declared.st_ino, declared.st_size):
+            if _file_identity(opened) != _file_identity(declared):
                 raise PackageBuildError("A package input changed while opening")
             data = stream.read(_MAX_FILE_BYTES + 1)
-            finished = os.fstat(stream.fileno())
-            if len(data) != opened.st_size or (finished.st_size, finished.st_mtime_ns) != (opened.st_size, opened.st_mtime_ns):
+            if (
+                len(data) != opened.st_size or _file_snapshot(os.fstat(stream.fileno())) != _file_snapshot(opened)
+                or _file_snapshot(source.lstat()) != _file_snapshot(declared) or source.resolve(strict=True) != source
+            ):
                 raise PackageBuildError("A package input changed while reading")
+        return data
+    except (OSError, RuntimeError) as exc:
+        raise PackageBuildError(f"Could not read package input {source.name}") from exc
+
+
+def _copy_file(source: Path, destination: Path, *, nonempty: bool = False) -> None:
+    data = _read_input(source, nonempty=nonempty)
+    try:
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
         if os.name == "posix":

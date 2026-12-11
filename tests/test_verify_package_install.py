@@ -73,9 +73,13 @@ def _wheel(members, *, record=None, linked=None):
 
 
 class VerifyPackageInstallTests(unittest.TestCase):
-    def check_archive(self, raw, *, workspace=False):
+    def check_archive(self, raw, *, workspace=False, built_assets=None):
+        assets = None
+        if workspace:
+            members = _members(workspace=True) if built_assets is None else built_assets
+            assets = {name: sha256(value).digest() for name, value in members.items() if name.startswith("chameleon/_workspace/")}
         verify._verify_archive(raw, distribution="chameleon-research", version="0.1.0.dev0",
-                               workspace=workspace, license_bytes=_LICENSE, modules=_MODULES)
+                               workspace_assets=assets, license_bytes=_LICENSE, modules=_MODULES)
 
     def test_accepts_exact_core_or_workspace_asset_shape(self):
         self.check_archive(_wheel(_members()))
@@ -87,7 +91,33 @@ class VerifyPackageInstallTests(unittest.TestCase):
             self.check_archive(_wheel(_members()), workspace=True)
         assets["chameleon/_workspace/workspace.js"] = b"console.log(1)"
         with self.assertRaisesRegex(verify.PackageVerificationError, "MIT license"):
-            self.check_archive(_wheel(assets), workspace=True)
+            self.check_archive(_wheel(assets), workspace=True, built_assets=assets)
+
+    def test_rejects_resealed_workspace_assets_before_install(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        checkout = root / "checkout"
+        assets = checkout / "web" / "dist"
+        assets.mkdir(parents=True)
+        (checkout / "pyproject.toml").write_bytes((verify._ROOT / "pyproject.toml").read_bytes())
+        (checkout / "LICENSE").write_bytes(_LICENSE)
+        world = checkout / verify._WORLD_PATH
+        world.parent.mkdir()
+        world.write_bytes((verify._ROOT / verify._WORLD_PATH).read_bytes())
+        members = _members(workspace=True)
+        originals = {name: value for name, value in members.items() if name.startswith("chameleon/_workspace/")}
+        for name, value in originals.items():
+            (assets / Path(name).name).write_bytes(value)
+        wheel = root / _WHEEL
+        with (
+            patch.object(verify, "_ROOT", checkout), patch.object(verify, "_checkout_modules", return_value=_MODULES),
+            patch.object(verify, "_run_step", side_effect=AssertionError("Mismatched assets reached installation")) as run,
+        ):
+            for name, value in originals.items():
+                with self.subTest(asset=name):
+                    wheel.write_bytes(_wheel(members | {name: value + b"\n"}))
+                    with self.assertRaisesRegex(verify.PackageVerificationError, "differ from the built checkout"):
+                        verify.verify_package_install(wheel, workspace=True)
+            self.assertEqual(run.call_count, 0)
 
     def test_rejects_unsafe_members_even_with_matching_record(self):
         for name in ("../__init__.py", "chameleon/aux.py", "CHAMELEON/__main__.py",

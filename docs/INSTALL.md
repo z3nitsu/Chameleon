@@ -20,13 +20,13 @@ The wheel uses 1980-01-01 UTC as its default archive timestamp. Set `SOURCE_DATE
 
 ## Install and verify
 
-From the matching checkout, verify the reviewed local wheel before installing it for research. Select `--workspace` for the browser wheel and omit it for the core wheel.
+From the matching checkout, verify the reviewed local wheel before installing it for research. For a workspace wheel, run the browser build from the reviewed source so the verifier can match the three files in `web/dist`. Select `--workspace` for this variant and omit it for the core wheel.
 
 ```sh
 python -B -m tools.verify_package_install "$wheel" --workspace
 ```
 
-The verifier checks the archive inventory, `RECORD` hashes and sizes, tracked Python sources, package metadata, licenses, and the selected workspace assets. It installs the verified bytes offline in a fresh temporary virtual environment outside the checkout, checks for the console launcher, and uses the environment's isolated Python to validate the canonical Blackout configuration. It prints the wheel and world digests. The installed browser suite also runs the console launcher and exercises the workspace. [Browser verification](RESEARCH.md#browser-workspace)
+The verifier checks the archive inventory, `RECORD` hashes and sizes, tracked Python sources, package metadata, and licenses. For the workspace wheel it matches the exact HTML, CSS, and JavaScript bytes to the local build. It installs the verified bytes offline in a fresh temporary virtual environment outside the checkout, checks for the console launcher, and uses the environment's isolated Python to validate the canonical Blackout configuration. Its report includes the wheel and world SHA-256 digests and, for the workspace variant, the digest of each bundled asset. The installed browser suite also runs the console launcher and exercises the workspace. [Browser verification](RESEARCH.md#browser-workspace)
 
 Install the explicit wheel into a fresh virtual environment outside the source checkout. The example uses the absolute wheel and checkout paths saved above. [Offline wheel installation](https://pip.pypa.io/en/stable/topics/repeatable-installs/#using-a-wheelhouse-aka-installation-bundles)
 

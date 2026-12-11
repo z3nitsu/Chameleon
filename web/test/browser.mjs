@@ -357,6 +357,63 @@ function readIsolationDocument(text) {
     typeof value === 'number' && (key === 'window_start_ns' || key === 'window_end_ns') ? context.source : value);
 }
 
+function readExactStudyJson(text) {
+  return JSON.parse(text, (_key, value, context) =>
+    typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value) ? context.source : value);
+}
+
+async function checkManagedIsolationCli(studies, workloadPeak, options) {
+  const invoke = (args) => spawnSync(cliProgram, [...cliPrefix, 'network', ...args], {
+    ...options, encoding: 'utf8', timeout: 10000,
+  });
+  for (const study of [studies.unmeasured, studies.measured]) {
+    const directory = join(isolationStudyRoot, study.run_id);
+    const marker = await readFile(join(directory, 'complete.json'));
+    const manifestSha256 = createHash('sha256').update(marker).digest('hex');
+    assert.equal(manifestSha256, study.manifest_sha256);
+    const verified = invoke(['verify-isolation-study', directory, '--manifest-sha256', manifestSha256]);
+    assert.equal(verified.status, 0, verified.error?.message ?? verified.stderr);
+    assert.deepEqual(readExactStudyJson(verified.stdout), { ok: true, ...study });
+  }
+
+  const measured = studies.measured;
+  const directory = join(isolationStudyRoot, measured.run_id);
+  assert.equal(measured.workload_resources.lifetime_memory_peak_bytes, workloadPeak);
+  const stalePin = studies.unmeasured.manifest_sha256;
+  assert.notEqual(stalePin, measured.manifest_sha256);
+  for (const [operation, args] of [['verify-isolation-study', []], ['inspect-isolation-study', ['--kind', 'workload']]]) {
+    const refused = invoke([operation, directory, '--manifest-sha256', stalePin, ...args]);
+    assert.equal(refused.status, 1, refused.error?.message ?? refused.stderr);
+    assert.equal(refused.stdout, '');
+    const problem = JSON.parse(refused.stderr);
+    assert.equal(problem.ok, false);
+    assert.match(problem.error, /manifest SHA-256/);
+  }
+
+  const control = measured.controls.find(row => row.instance_id === 'beta' && row.case === 'other-environment');
+  const console = measured.consoles.find(row => row.instance_id === 'alpha' && row.role === 'witness');
+  for (const [kind, args, selectors, locator] of [
+    ['broker', ['--instance', 'beta', '--case', control.case], { instance_id: 'beta', case: control.case }, control.broker],
+    ['console', ['--instance', 'alpha', '--role', 'witness', '--phase', 'started'],
+      { instance_id: 'alpha', role: 'witness', phase: 'started' }, { artifact: console.artifact, ...console.started }],
+    ['workload', [], {}, { artifact: measured.workload_resources.artifact }],
+  ]) {
+    const original = await readFile(join(directory, locator.artifact));
+    const { offset = 0, length = original.length } = locator;
+    const bytes = original.subarray(offset, offset + length);
+    assert.equal(bytes.length, length);
+    const inspected = invoke([
+      'inspect-isolation-study', directory, '--manifest-sha256', measured.manifest_sha256, '--kind', kind, ...args,
+    ]);
+    assert.equal(inspected.status, 0, inspected.error?.message ?? inspected.stderr);
+    assert.deepEqual(JSON.parse(inspected.stdout), {
+      ok: true, run_id: measured.run_id, manifest_sha256: measured.manifest_sha256, kind,
+      artifact: locator.artifact, offset, length, encoding: 'base64', data: bytes.toString('base64'),
+      sha256: createHash('sha256').update(bytes).digest('hex'), ...selectors,
+    });
+  }
+}
+
 let server;
 let browser;
 try {
@@ -369,8 +426,9 @@ try {
   const {
     primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun, udp_packet: udpPacket,
     udp_batch: udpBatch, udp_workload_peak: workloadPeak, isolation_packet: syntheticIsolationPacket,
-    dns_study: dnsStudy, dns_clock: dnsClock, isolation_studies: isolationStudies,
+    dns_study: dnsStudy, dns_clock: dnsClock,
   } = JSON.parse(seeded.stdout);
+  const { isolation_studies: isolationStudies } = readExactStudyJson(seeded.stdout);
 
   let serverOptions = pythonOptions;
   if (installedCli !== undefined) {
@@ -396,6 +454,7 @@ try {
     assert.equal(dnsVerified.status, 0, dnsVerified.error?.message ?? dnsVerified.stderr);
     assert.deepEqual(JSON.parse(dnsVerified.stdout), { ok: true, ...dnsStudy });
   }
+  await checkManagedIsolationCli(isolationStudies, workloadPeak, serverOptions);
 
   let isolationBytes = Buffer.from(syntheticIsolationPacket, 'ascii');
   if (process.platform === 'linux') {
