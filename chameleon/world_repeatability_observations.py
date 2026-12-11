@@ -21,6 +21,7 @@ from .paired_network_smoke_evidence import (
     PAIRED_ENROLLMENT_ARTIFACT, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX,
     read_paired_network_smoke_provenance, verify_paired_network_smoke_readiness,
 )
+from .simulation import SIMULATOR_ADDRESS
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BYTES, Stream, decode_network_smoke_capture
 from .smoke_trace import TraceStatus
 from .smoke_wait import WaitOutcome, decode_smoke_wait
@@ -38,23 +39,26 @@ class WorldRepeatabilityObservationError(ValueError):
 
 def _protocol(
     observation: dict[str, object], *, expected_code: int | None, code_field: str, shaped: bool, fixture_complete: bool,
+    expected_dns_address: str | None = None,
 ) -> dict[str, object]:
     receipt = cast(dict[str, object] | None, observation["fixture_receipt"])
     independent = cast(dict[str, object], observation["independent"])
     source_status = independent["status"]
+    pairs = cast(list[dict[str, object]], independent["pairs"])
+    reply_matches = (
+        source_status == "matched" and len(pairs) == 1 and pairs[0]["code"] == expected_code
+        and (expected_dns_address is None or pairs[0].get("answers") == [expected_dns_address])
+    )
     status = "not-met"
     if fixture_complete and receipt is not None:
         if receipt["outcome"] == "observed":
-            if observation["status"] == "corroborated" and receipt[code_field] == expected_code:
+            if observation["status"] == "corroborated" and receipt[code_field] == expected_code and reply_matches:
                 status = "corroborated"
         elif expected_code is None:
             if receipt.get("error") in ("socket-error", "timeout") and source_status in ("not-selected", "no-linked-exchange"):
                 status = "expected-unavailable"
         elif shaped and receipt.get("error") == "timeout":
-            pairs = cast(list[dict[str, object]], independent["pairs"])
-            if source_status == "no-linked-exchange" or (
-                source_status == "matched" and len(pairs) == 1 and pairs[0]["code"] == expected_code
-            ):
+            if source_status == "no-linked-exchange" or reply_matches:
                 status = "recorded-timeout"
     return {**observation, "expected_code": expected_code, "corroboration_status": observation["status"], "status": status}
 
@@ -178,6 +182,7 @@ def assess_world_repeatability_run(
     network = cast(dict[str, object], settings["network"])
     dns_policy, http_policy = (cast(dict[str, object], network[kind]) for kind in ("dns", "http"))
     dns_code = {"address": 0, "nxdomain": 3}.get(cast(str, dns_policy.get("response")))
+    dns_address = SIMULATOR_ADDRESS if dns_policy.get("response") == "address" else None
     http_code = cast(int | None, http_policy.get("status_code"))
     shaped = bool(network.get("latency_ms") or network.get("packet_loss_percent"))
     protocols = {}
@@ -190,6 +195,7 @@ def assess_world_repeatability_run(
             raise WorldRepeatabilityObservationError("The supplied DNS scope does not match a selected DNS collector")
         protocols[kind] = _protocol(
             observation, expected_code=code, code_field=code_field, shaped=shaped, fixture_complete=fixture_complete,
+            expected_dns_address=dns_address if kind == "dns" else None,
         )
 
     issues = []

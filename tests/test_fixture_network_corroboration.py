@@ -42,10 +42,12 @@ def fixture_console(*, rcode=0, status=200):
     return result(output.getvalue())
 
 
-def exchange(*, transaction=123, rcode=0, request_flags=0, reply_question=QUESTION):
+def exchange(*, transaction=123, rcode=0, request_flags=0, reply_question=QUESTION, answers=None):
     request = _peer_frame(dns(transaction=transaction, flags=request_flags))
+    if answers is None:
+        answers = (A_RECORD,) if not rcode else ()
     response = _peer_frame(dns(transaction=transaction, flags=0x8400 | rcode, question=reply_question,
-                               answers=(A_RECORD,) if not rcode else ()), response=True)
+                               answers=answers), response=True)
     return request, response
 
 

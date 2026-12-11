@@ -54,7 +54,13 @@ class _Pair:
     response: Event
 
     def to_dict(self) -> dict[str, object]:
-        return {"code": self.code, "request": _reference(self.request), "response": _reference(self.response)}
+        report: dict[str, object] = {
+            "code": self.code, "request": _reference(self.request), "response": _reference(self.response),
+        }
+        payload = self.response.payload
+        if isinstance(payload, DnsResponse):
+            report["answers"] = None if payload.answers is None else list(payload.answers)
+        return report
 
 
 @dataclass(frozen=True, slots=True)

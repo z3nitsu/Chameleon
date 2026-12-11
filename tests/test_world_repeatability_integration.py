@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from hashlib import sha256
 from io import BytesIO, StringIO
+from ipaddress import IPv4Address
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,6 +17,7 @@ from chameleon.__main__ import main
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome, RunRecord, RunSpec
 from chameleon.evidence import EvidenceBundle, _raw_path
 from chameleon.evidence_manifest import canonical_json
+from chameleon.events import RawReference
 from chameleon.fixture_receipts import FixtureId
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
@@ -24,6 +26,7 @@ from chameleon.paired_http_console import encode_http_console_row
 from chameleon.paired_http_evidence import PairedHttpEvidence
 from chameleon.paired_network_smoke_evidence import PAIRED_ENROLLMENT_ARTIFACT, read_paired_network_smoke_provenance
 from chameleon.simulator_supervisor import SimulatorProviderPins
+from chameleon.simulation import SIMULATOR_ADDRESS
 from chameleon.world_repeatability_plan import decode_world_repeatability_plan
 from chameleon.worlds import WORLD_NAMES, validate_world
 from fixtures import blackout_smoke_supervisor as supervisor
@@ -34,6 +37,7 @@ from test_network_smoke_files_evidence import _transcript
 from test_network_smoke_store import BASELINE, DEPLOYMENT, SNAPSHOT, VM, result
 from test_paired_dns_capture_evidence import envelope
 from test_paired_dns_capture_store import _SCOPE
+from test_pcap import A_RECORD
 from test_simulator_boot import BOTH
 import test_paired_world_evidence as paired_world
 
@@ -45,6 +49,8 @@ _EXPECTED = {
     "slow-internet": (0, 200),
     "custom": (None, 503),
 }
+_WRONG_DNS_ADDRESS = "203.0.113.10"
+_WRONG_A_RECORD = A_RECORD[:-4] + IPv4Address(_WRONG_DNS_ADDRESS).packed
 
 
 def fixture_capture(dns_code, http_code, directory, *, dns_error="socket-error"):
@@ -82,7 +88,7 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
 
     def seal(
         self, name, index, *, baseline=BASELINE, crossed_dns=False, dns_timeout=False,
-        dns_timestamps=(123, 246), kernel_drops=0, interrupted=False, simulator_archive_sha256=None,
+        dns_timestamps=(123, 246), dns_answers=None, kernel_drops=0, interrupted=False, simulator_archive_sha256=None,
     ):
         world = self.worlds[name]
         root = self.roots[name]
@@ -116,7 +122,7 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
             prefix = paired_world._prefix(paired, qdisc=qdisc, capture_http=True)
             store.stage_simulator_readiness(run_id, prefix)
             if dns_code is not None:
-                frames = exchange(rcode=3 if crossed_dns else dns_code)
+                frames = exchange(rcode=3 if crossed_dns else dns_code, answers=dns_answers)
                 pcap = PacketCapturePcap()
                 for frame, timestamp in zip(frames[:len(dns_timestamps)], dns_timestamps, strict=True):
                     pcap.append(frame, seconds=100, nanoseconds=timestamp)
@@ -198,6 +204,55 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         self.assertEqual(ghost["protocols"]["dns"]["counts"]["not-met"], 1)
         self.assertEqual(ghost["protocols"]["http"]["counts"]["corroborated"], 1)
         self.assertEqual(ghost["dns_tap"]["timestamp_pairs"], 0)
+
+    def test_address_world_requires_exactly_one_enrolled_a_answer_from_retained_pcap(self):
+        name = "ghost-internet"
+        cases = (((), []), ((_WRONG_A_RECORD,), [_WRONG_DNS_ADDRESS]),
+                 ((A_RECORD, A_RECORD), [SIMULATOR_ADDRESS, SIMULATOR_ADDRESS]))
+        samples = [self.seal(name, index, dns_answers=answers) for index, (answers, _) in enumerate(cases, 8)]
+        self.bundles[name].extend(samples)
+
+        code, stdout, stderr = self.invoke(self.plan())
+        self.assertEqual((code, stderr), (1, ""))
+        report = json.loads(stdout)
+        self.assertIs(report["recorded_outcomes_met"], False)
+        worlds = {cohort["name"]: cohort for cohort in report["worlds"]}
+        ghost = worlds[name]
+        accepted, *refused = ghost["runs"]
+        self.assertEqual(accepted["dns"]["status"], "corroborated")
+        self.assertEqual(accepted["dns"]["independent"]["pairs"][0]["answers"], [SIMULATOR_ADDRESS])
+        self.assertEqual(ghost["dns_tap"]["timestamp_pairs"], 1)
+        for run, bundle, (answers, addresses) in zip(refused, samples, cases, strict=True):
+            with self.subTest(addresses=addresses):
+                self.assertEqual(run["dns"]["status"], "not-met")
+                self.assertEqual(run["dns"]["corroboration_status"], "corroborated")
+                self.assertIn("dns-observation-not-met", run["issues"])
+                pair, = run["dns"]["independent"]["pairs"]
+                self.assertEqual(pair["answers"], addresses)
+                locator = RawReference.from_mapping(pair["response"]["raw_ref"])
+                self.assertEqual(bundle.inspect(locator)[16:], exchange(answers=answers)[1])
+
+        broken, = worlds["broken-internet"]["runs"]
+        self.assertEqual(broken["dns"]["status"], "corroborated")
+        self.assertEqual(broken["dns"]["independent"]["pairs"][0]["answers"], [])
+
+    def test_shaped_timeout_with_linked_reply_requires_the_enrolled_a_answer(self):
+        name = "slow-internet"
+        self.bundles[name].extend((
+            self.seal(name, 8, dns_timeout=True),
+            self.seal(name, 9, dns_timeout=True, dns_answers=()),
+            self.seal(name, 10, dns_timeout=True, dns_answers=(_WRONG_A_RECORD,)),
+        ))
+        code, stdout, stderr = self.invoke(self.plan())
+        self.assertEqual((code, stderr), (1, ""))
+        report = json.loads(stdout)
+        cohort = next(item for item in report["worlds"] if item["name"] == name)
+        self.assertEqual([run["dns"]["status"] for run in cohort["runs"]],
+                         ["corroborated", "recorded-timeout", "not-met", "not-met"])
+        for run in cohort["runs"][1:]:
+            self.assertEqual(run["dns"]["fixture_receipt"]["error"], "timeout")
+            self.assertEqual(run["dns"]["independent"]["status"], "matched")
+            self.assertIsNotNone(run["dns"]["tap_observation"]["response"])
 
     def test_tap_aggregation_keeps_native_packet_time_separate_from_fixture_timeouts(self):
         slow = "slow-internet"
