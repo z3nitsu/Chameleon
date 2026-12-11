@@ -4,7 +4,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import unittest
 from unittest.mock import patch
 
@@ -89,6 +89,25 @@ class NativeQemuStateCliTests(unittest.TestCase):
         self.initializer.side_effect = RecoveryRequired("Native QEMU state is already enrolled")
         self.assert_error(self.invoke(), "already enrolled")
         self.initializer.assert_called_once()
+
+    def test_status_routes_original_inputs_and_keeps_report_channels_separate(self):
+        run_id = "a" * 32
+        args = ["network", "status-native-run", "--profile", "udp-probe", "--lab", "private-lab.json",
+                "--topology", "world.json", "--run", run_id, "--operator-authorized", "--rollback-interrupted-write"]
+        with patch("chameleon.native_run_status.native_run_status_command") as status:
+            for code, report in ((0, {"ok": True, "run_id": run_id}), (1, {"ok": False, "error": "lease unavailable"})):
+                with self.subTest(code=code), redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+                    status.return_value = code, report
+                    self.assertEqual(main(args), code)
+                    selected, other = (stderr, stdout) if code else (stdout, stderr)
+                    self.assertEqual(json.loads(selected.getvalue()), report)
+                    self.assertEqual(other.getvalue(), "")
+                status.assert_called_once_with(
+                    lab=Path("private-lab.json"), profile="udp-probe", topology=Path("world.json"), run_id=run_id,
+                    rollback_interrupted_write=True, operator_authorized=True,
+                )
+                status.reset_mock()
+        self.initializer.assert_not_called()
 
 
 if __name__ == "__main__":

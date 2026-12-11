@@ -55,6 +55,16 @@ def main(argv: list[str] | None = None) -> int:
         help="One enrolled machine and its domain UUID. Repeat for each member.",
     )
     init_native_state.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    native_run_status = network_actions.add_parser("status-native-run", help="Inspect an enrolled native QEMU run journal")
+    native_run_status.add_argument("--lab", required=True, type=Path, help="Original protected native deployment enrollment JSON")
+    native_run_status.add_argument(
+        "--profile", required=True, choices=("udp-probe", "udp-probe-batch", "dns-frontend-study", "isolation-study"),
+        help="Type of the enrolled native probe or study",
+    )
+    native_run_status.add_argument("--topology", type=Path, help="Original topology document for the single UDP probe")
+    native_run_status.add_argument("--run", dest="run_id", help="Select an exact retained run ID")
+    native_run_status.add_argument("--rollback-interrupted-write", action="store_true", help="Permit SQLite to roll back a verified interrupted journal write")
+    native_run_status.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
     verify_udp_probe = network_actions.add_parser("verify-udp-probe", help="Verify retained UDP probe captures offline")
     verify_udp_probe.add_argument("config", type=Path, help="Path to the probe's network environment JSON")
     verify_udp_probe.add_argument("--enrollment", required=True, type=Path, help="Independent adapter enrollment JSON")
@@ -457,6 +467,15 @@ def main(argv: list[str] | None = None) -> int:
                 from .qemu_transport_preflight import check_native_transport_primitives
 
                 code, output = check_native_transport_primitives(operator_authorized=args.operator_authorized, timeout=args.timeout)
+                print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)
+                return code
+            elif args.action == "status-native-run":
+                from .native_run_status import native_run_status_command
+
+                code, output = native_run_status_command(
+                    lab=args.lab, profile=args.profile, topology=args.topology, run_id=args.run_id,
+                    rollback_interrupted_write=args.rollback_interrupted_write, operator_authorized=args.operator_authorized,
+                )
                 print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)
                 return code
             elif args.action == "init-native-state":

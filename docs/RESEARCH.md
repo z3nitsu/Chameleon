@@ -43,6 +43,18 @@ The command reports the controller's latest recorded phase and its durable clean
 
 The lease field describes a point-in-time observation. Linux can report `observed` or `not-observed`, and unsupported or inconsistent observations are `unavailable`. Linux limits the visibility of `/proc/locks` by PID namespace. A successful read exits zero for every reported state. [Linux lock visibility](https://www.man7.org/linux/man-pages/man5/proc_locks.5.html) · [SQLite writer locking](https://www.sqlite.org/lockingv3.html)
 
+### Native QEMU run journals
+
+Use the original protected lab file to find a run ID when a native controller exits before printing it. Select `udp-probe`, `udp-probe-batch`, `dns-frontend-study`, or `isolation-study` as the profile. For `udp-probe`, also give `--topology` with its original topology document.
+
+```sh
+chameleon network status-native-run --profile udp-probe-batch --lab "$BATCH_LAB" --operator-authorized
+```
+
+The command reads the active reservation, or the latest retained reservation when the deployment is idle. Use `--run` for a specific historical run and check `active_run_id` for any current reservation. The member rows show the recorded phase and pending operation. A pending run can include members already recorded as retired. Use the reported run ID with the original enrollment for retirement or to verify a fully staged packet. [Native cleanup and recovery](WORLDS.md#verify-a-retained-native-paused-receipt)
+
+Status opens the protected journal under its original lease. If SQLite needs to roll back an interrupted write, add `--rollback-interrupted-write` to authorize recovery of the existing database before reading. `rollback_enabled` records the selected mode. The output describes the durable journal state. The separate retirement and publication commands verify current process state or packet contents.
+
 ## Loopback HTTP service
 
 ```sh

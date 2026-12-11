@@ -240,6 +240,17 @@ class BatchMemberState:
 
 
 @dataclass(frozen=True, slots=True)
+class BatchRunSnapshot:
+    """The selected reservation and active run as recorded in one read transaction."""
+
+    active_run_id: str | None
+    run_id: str | None
+    finished: bool
+    paused_only: bool | None
+    members: tuple[BatchMemberState, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class NativeGuardDispatch:
     """An exact guarded dispatch with an optional durable pre-exec receipt."""
 
@@ -543,6 +554,31 @@ class QemuBatchJournal:
             if run_id is not None:
                 self._states(db, run_id)
             return run_id
+
+    def run_snapshot(self, run_id: str | None = None) -> BatchRunSnapshot:
+        """Read the requested run, the active reservation or the latest retained reservation."""
+        if run_id is not None:
+            _require_format(run_id, _HEX_ID, "run ID")
+        with self._database() as db:
+            active = self._active_run(db)
+            selected = run_id if run_id is not None else active
+            if selected is None:
+                # Reservations are inserted once into this rowid table and never removed.
+                latest = db.execute("SELECT run_id FROM batch_runs ORDER BY rowid DESC LIMIT 1").fetchone()
+                if latest is None:
+                    return BatchRunSnapshot(None, None, False, None, ())
+                selected = latest[0]
+                try:
+                    _require_format(selected, _HEX_ID, "run ID")
+                except ValueError as exc:
+                    raise RecoveryRequired("The QEMU batch journal has an invalid retained run ID") from exc
+            finished, states = self._states(db, selected)
+            if finished == (selected == active):
+                raise RecoveryRequired("The QEMU batch journal has an inconsistent run status")
+            if active is not None and selected != active:
+                self._states(db, active)
+            paused_only = self._paused_marker(db, selected) is not None
+            return BatchRunSnapshot(active, selected, finished, paused_only, states)
 
     def require_idle_launch_storage(self) -> None:
         """Check the enrolled idle journal's core tables without making a reservation."""
