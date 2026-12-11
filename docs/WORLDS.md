@@ -206,6 +206,14 @@ From the intended loopback-only namespace, use the enrolled account to generate 
 
 ```sh
 chameleon network check-udp-probe-batch --lab "$BATCH_LAB" --operator-authorized
+chameleon network qualify-udp-probe-batch-paused --lab "$BATCH_LAB" --operator-authorized
+```
+
+`check-udp-probe-batch` verifies readiness without starting guests. The paused-only command starts the complete roster paused under one deployment lease, checks the enrolled processes and private channels together, and retires them without resuming any guest. Success returns `paused_observation` and `paused_report_sha256` after durable retirement. The command takes `--timeout` for admission and `--cleanup-timeout` for its independent cleanup budget. It uses the original journal without creating a packet or collecting frames. Native paused admission remains to be exercised on the intended deployment.
+
+Run the full fixture separately when authorized for guest execution.
+
+```sh
 chameleon network qualify-udp-probe-batch --lab "$BATCH_LAB" \
   --output "$BATCH_EVIDENCE_ROOT" --operator-authorized
 chameleon network verify-udp-probe-batch-packet "$BATCH_EVIDENCE_ROOT/$RUN_ID"
@@ -213,7 +221,7 @@ chameleon network verify-udp-probe-batch-packet "$BATCH_EVIDENCE_ROOT/$RUN_ID"
 
 The runner admits the full roster in one deployment lease. It resumes all receivers, waits for each receiver's exact socket-readiness record, and then resumes the senders. The broker starts traffic handling after the last resume acknowledgment. The retained packet includes the shared broker window, ordered resume acknowledgments, receiver barrier time, and the original per-instance evidence. Offline verification replays each pair and checks the recorded cross-pair roster, timing, and attribution. The research workspace shows the batch timing and opens the original broker records for each environment. [Browser inspection](RESEARCH.md#browser-workspace)
 
-Recover a pending batch under the same enrollment and original run ID.
+Recover a pending paused qualification or fixture batch under the same enrollment and original run ID.
 
 ```sh
 chameleon network recover-udp-probe-batch "$RUN_ID" --lab "$BATCH_LAB" --operator-authorized

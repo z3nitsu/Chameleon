@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
 from chameleon.network_environment import validate_network_environment
@@ -83,6 +83,12 @@ class ManagedQemuBatchTests(unittest.TestCase):
 
     def _stop(self):
         return self._managed(existing_only=True).stop(budget=self._budget())
+
+    def _qualify_paused(self, *, budget=None, authorized=True):
+        return self._managed().qualify_paused(
+            self.group.namespace, budget=self._budget() if budget is None else budget,
+            cleanup_seconds=5, operator_authorized=authorized,
+        )
 
     def _assert_no_traffic(self):
         for candidate in self.candidates.values():
@@ -182,6 +188,86 @@ class ManagedQemuBatchTests(unittest.TestCase):
         self.assertEqual(set(self.live.values()), {"retired"})
         self.assertIsNone(self._journal().active_run_id())
         self.assertTrue(all(state.pending is None for state in self._states().values()))
+
+    def test_paused_qualification_retains_exact_verified_roster_only_after_retirement(self):
+        with patch("chameleon.qemu_managed_batch.serve_paused_qemu_ethernet_batch") as serve:
+            report, digest = self._qualify_paused()
+        serve.assert_not_called()
+        self.assertEqual(report, {
+            "version": 1, "scope": "native-qemu-batch-paused-qualification", "run_id": _RUN,
+            "deployment_sha256": _DEPLOYMENT,
+            "instances": [
+                {
+                    "instance_id": environment.instance_id,
+                    "environment_sha256": environment.plan.sha256,
+                    "machine_ids": sorted(attachment.machine_id for attachment in environment.attachments),
+                }
+                for environment in sorted(self.environments, key=lambda value: value.instance_id)
+            ],
+        })
+        witness = self._journal(existing_only=True)
+        self.assertEqual(witness.paused_report(_RUN), (report, digest))
+        self.assertIsNone(witness.active_run_id())
+        self.assertTrue(all(state.phase is BatchPhase.RETIRED for state in witness.states(_RUN)))
+        self.assertEqual(self.provider.verify_paused.call_count, len(self.members))
+        self.assertEqual(
+            [kind for kind, _ in self.effects],
+            [BatchOperation.START_PAUSED] * len(self.members) + [BatchOperation.STOP] * len(self.members),
+        )
+        self.provider.resume.assert_not_called()
+        self._assert_no_traffic()
+        for candidate in self.candidates.values():
+            candidate.broker.close.assert_called_once_with()
+
+    def test_cancelled_paused_verification_uses_fresh_cleanup_without_retaining_report(self):
+        cancellation = Event()
+
+        def cancel_after_final_proof(*args):
+            verified = self._verify_paused(*args)
+            if self.provider.verify_paused.call_count == len(self.members):
+                cancellation.set()
+            return verified
+
+        self.provider.verify_paused.side_effect = cancel_after_final_proof
+        with self.assertRaises(RunCancelled):
+            self._qualify_paused(budget=replace(self._budget(), cancellation=cancellation))
+        for call in self.provider.stop_verified.call_args_list:
+            self.assertIsNone(call.args[1].cancellation)
+        self.assertCountEqual(self._effects(BatchOperation.STOP), self.members)
+        self.provider.resume.assert_not_called()
+        self._assert_no_traffic()
+        witness = self._journal(existing_only=True)
+        self.assertIsNone(witness.active_run_id())
+        self.assertIsNone(witness.paused_report(_RUN))
+
+    def test_paused_cleanup_lost_ack_stays_active_and_recovery_cannot_retain_report(self):
+        def lose_ack(intent, budget):
+            confirmed = self._stop_verified(intent, budget)
+            if self.provider.stop_verified.call_count == 1:
+                raise TimeoutError("Controlled lost stop acknowledgement")
+            return confirmed
+
+        self.provider.stop_verified.side_effect = lose_ack
+        with self.assertRaises(RecoveryRequired):
+            self._qualify_paused()
+        witness = self._journal(existing_only=True)
+        self.assertEqual(witness.active_run_id(), _RUN)
+        pending, = (state.pending for state in witness.states(_RUN) if state.pending is not None)
+        self.assertIs(pending.operation, BatchOperation.STOP)
+        self._stop()
+        self.assertIsNone(witness.active_run_id())
+        self.assertIsNone(witness.paused_report(_RUN))
+        self.provider.resume.assert_not_called()
+        self._assert_no_traffic()
+
+    def test_paused_qualification_does_not_adopt_or_cleanup_an_existing_run(self):
+        witness = self._journal()
+        witness.reserve(_RUN, self.boot)
+        with self.assertRaises(RecoveryRequired):
+            self._qualify_paused()
+        self.assertEqual(witness.active_run_id(), _RUN)
+        self.assertEqual(self.provider.mock_calls, [])
+        self._assert_no_traffic()
 
     def test_ambiguous_resume_blocks_later_resumes_and_fresh_stop_cleans_known_siblings(self):
         self.lost_at = BatchOperation.RESUME

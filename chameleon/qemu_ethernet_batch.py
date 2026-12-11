@@ -11,6 +11,7 @@ from .network_ethernet import EthernetPort
 from .qemu_ethernet_environment import _QemuEthernetEnvironment
 from .qemu_ethernet_service import EthernetServiceResult, serve_qemu_ethernet_environments
 from .qemu_stream_attachment import QemuStreamAttachment
+from .qemu_stream_network import QemuFrameStreamError
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +42,48 @@ class PausedQemuBatchControl(Protocol):
         ...
 
 
+def _paused_participants(
+    runtimes: tuple[_QemuEthernetEnvironment, ...],
+) -> tuple[tuple[EthernetPort, QemuStreamAttachment], ...]:
+    if (
+        type(runtimes) is not tuple or not 1 <= len(runtimes) <= MAX_MACHINES
+        or any(type(runtime) is not _QemuEthernetEnvironment for runtime in runtimes)
+        or len({runtime.instance_id for runtime in runtimes}) != len(runtimes)
+        or any(runtime._service_batch is not runtimes[0]._service_batch or runtime._service_batch_size != len(runtimes)
+               for runtime in runtimes)
+    ):
+        raise QemuFrameStreamError("Ethernet launch requires the complete admitted batch")
+    participants = tuple(
+        (port, attachment)
+        for runtime in runtimes
+        for port, attachment in zip(runtime.ports, runtime.attachments, strict=True)
+    )
+    if not 1 <= len(participants) <= MAX_MACHINES or len({port for port, _ in participants}) != len(participants):
+        raise ContainmentRejected("Ethernet paused checks require the exact enrolled ports")
+    return participants
+
+
+def _require_paused(
+    port: EthernetPort, attachment: QemuStreamAttachment, budget: Budget,
+    verify_paused: Callable[[EthernetPort, QemuStreamAttachment, Budget], bool],
+) -> None:
+    budget.check()
+    if verify_paused(port, attachment, budget) is not True:
+        raise ContainmentRejected("An enrolled Ethernet participant failed its paused generation or containment check")
+    budget.check()
+
+
+def verify_paused_qemu_ethernet_batch(
+    runtimes: tuple[_QemuEthernetEnvironment, ...], *,
+    verify_paused: Callable[[EthernetPort, QemuStreamAttachment, Budget], bool], budget: Budget,
+) -> tuple[EthernetPort, ...]:
+    """Observe the complete paused batch under the caller's held admission lease."""
+    participants = _paused_participants(runtimes)
+    for port, attachment in participants:
+        _require_paused(port, attachment, budget, verify_paused)
+    return tuple(port for port, _ in participants)
+
+
 def serve_paused_qemu_ethernet_batch(
     runtimes: tuple[_QemuEthernetEnvironment, ...], *, control: PausedQemuBatchControl, budget: Budget,
     max_ports: int, max_frames_per_port: int, startup: QemuBatchStartup | None = None,
@@ -59,18 +102,8 @@ def serve_paused_qemu_ethernet_batch(
     if startup is not None and type(startup) is not QemuBatchStartup:
         raise ContainmentRejected("Ethernet startup requires a typed startup plan")
 
-    def require_paused(port: EthernetPort, attachment: QemuStreamAttachment) -> None:
-        budget.check()
-        if control.verify_paused(port, attachment, budget) is not True:
-            raise ContainmentRejected("An enrolled Ethernet participant failed its paused generation or containment check")
-        budget.check()
-
     def resume_batch() -> None:
-        participants = tuple(
-            (port, attachment)
-            for runtime in runtimes
-            for port, attachment in zip(runtime.ports, runtime.attachments, strict=True)
-        )
+        participants = _paused_participants(runtimes)
         ordered = participants
         if startup is not None:
             attachments = dict(participants)
@@ -78,9 +111,9 @@ def serve_paused_qemu_ethernet_batch(
                 raise ContainmentRejected("Ethernet startup order differs from the complete admitted ports")
             ordered = tuple((port, attachments[port]) for port in startup.order)
         for port, attachment in participants:
-            require_paused(port, attachment)
+            _require_paused(port, attachment, budget, control.verify_paused)
         for port, attachment in ordered:
-            require_paused(port, attachment)
+            _require_paused(port, attachment, budget, control.verify_paused)
             try:
                 acknowledged = control.resume_journaled(port, attachment, budget)
             except RecoveryRequired:

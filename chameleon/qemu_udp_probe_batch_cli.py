@@ -11,7 +11,9 @@ from .controller import Budget, RecoveryRequired
 from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
 from .qemu_native_launcher import open_native_qemu_ethernet_batch
-from .qemu_udp_peer_batch import check_native_udp_peer_probe_batch, run_native_udp_peer_probe_batch
+from .qemu_udp_peer_batch import (
+    check_native_udp_peer_probe_batch, qualify_native_udp_peer_probe_batch_paused, run_native_udp_peer_probe_batch,
+)
 from .qemu_udp_peer_qualification import NativeUdpProbeActiveRun
 from .qemu_udp_probe_batch_config import load_native_udp_probe_batch_config
 from .qemu_udp_probe_cli import _OPERATION_ERRORS, _refuse_recovery_console, _require_operation
@@ -22,6 +24,7 @@ from .udp_peer_probe_packet import open_udp_probe_packet_output
 
 _PROBE_SCOPE = "managed-udp-peer-probe-batch"
 _CHECK_SCOPE = "managed-udp-peer-probe-batch-readiness"
+_PAUSED_SCOPE = "managed-udp-peer-probe-batch-paused-qualification"
 _RECOVERY_SCOPE = "managed-udp-peer-probe-batch-recovery"
 
 
@@ -82,6 +85,30 @@ def qualify_udp_probe_batch_command(
     except _OPERATION_ERRORS as exc:
         return 1, {"ok": False, "run_id": run_id, "scope": _PROBE_SCOPE, "error": str(exc)}
     return 0, {"ok": True, **report}
+
+
+def qualify_udp_probe_batch_paused_command(
+    *, lab: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
+) -> tuple[int, dict[str, object]]:
+    """Check and retire the complete batch with its guests still paused."""
+    _require_operation(operator_authorized, timeout, cleanup_timeout)
+    config = load_native_udp_probe_batch_config(lab)
+    run_id = uuid4().hex
+    try:
+        with _cancellation_signals() as cancellation, pin_network_namespace(expected=config.namespace) as namespace:
+            report, digest = qualify_native_udp_peer_probe_batch_paused(
+                config.state, config.pairs, policy=config.policy, namespace=namespace,
+                budget=Budget(run_id, monotonic() + timeout, cancellation), cleanup_seconds=cleanup_timeout,
+                operator_authorized=True,
+            )
+    except NativeUdpProbeActiveRun as exc:
+        return 1, {"ok": False, "run_id": exc.run_id, "scope": _PAUSED_SCOPE, "error": str(exc)}
+    except _OPERATION_ERRORS as exc:
+        return 1, {"ok": False, "run_id": run_id, "scope": _PAUSED_SCOPE, "error": str(exc)}
+    return 0, {
+        "ok": True, "scope": _PAUSED_SCOPE, "run_id": run_id,
+        "paused_observation": report, "paused_report_sha256": digest,
+    }
 
 
 def recover_udp_probe_batch_command(

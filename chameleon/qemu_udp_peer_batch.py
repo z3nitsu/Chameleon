@@ -174,6 +174,20 @@ def check_native_udp_peer_probe_batch(
         batch.check_launch_ready(budget=budget)
 
 
+def qualify_native_udp_peer_probe_batch_paused(
+    state: NativeQemuStateEnrollment, pairs: tuple[NativeUdpProbePair, ...], *, policy: NativeQemuLaunchPolicy,
+    namespace: PinnedNetworkNamespace, budget: Budget, cleanup_seconds: float, operator_authorized: bool,
+) -> tuple[dict[str, object], str]:
+    """Admit and retire the enrolled native guests without running the probes."""
+    if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
+        raise ContainmentRejected("Native UDP batch requires a bounded cleanup budget")
+    with _open_batch_inputs(
+        state, pairs, policy=policy, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
+        max_frames_per_port=128,
+    ) as (batch, _):
+        return batch.qualify_paused(namespace, budget=budget, cleanup_seconds=cleanup_seconds, operator_authorized=True)
+
+
 def _ready_receivers(
     pairs: tuple[NativeUdpProbePair, ...], sources: dict[BatchMember, _HeldConsole], budget: Budget, console_limit: int,
 ) -> dict[BatchMember, tuple[ActiveConsolePrefix, UdpPeerProbeStarted]]:

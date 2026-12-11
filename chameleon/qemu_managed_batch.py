@@ -1,27 +1,32 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Journaled start, admission, and retirement for provider-owned QEMU guests."""
 
-from contextlib import AbstractContextManager, ExitStack, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from math import inf
 from socket import socket
+from time import monotonic
 from typing import Protocol, cast
 
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .host_link_identity import PinnedNetworkNamespace
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings
 from .network_ethernet import EthernetPort
+from .paused_report import encode_paused_report
 from .qemu_batch_journal import (
-    BatchGeneration, BatchIntent, BatchMemberState, BatchOperation, BatchOwner, BatchPhase, QemuBatchJournal,
+    NATIVE_PAUSED_REPORT_SCOPE, BatchGeneration, BatchIntent, BatchMemberState, BatchOperation,
+    BatchOwner, BatchPhase, QemuBatchJournal,
     _require_uuid,
 )
 from .qemu_dns_environment import QemuDnsPortCandidate
 from .qemu_dns_session import QemuDnsPortEnrollment
-from .qemu_ethernet_batch import QemuBatchStartup, serve_paused_qemu_ethernet_batch
-from .qemu_ethernet_environment import open_enrolled_qemu_ethernet_environments
+from .qemu_ethernet_batch import QemuBatchStartup, serve_paused_qemu_ethernet_batch, verify_paused_qemu_ethernet_batch
+from .qemu_ethernet_environment import _QemuEthernetEnvironment, open_enrolled_qemu_ethernet_environments
 from .qemu_ethernet_service import EthernetServiceResult, require_ethernet_service_budget
 from .qemu_network_scope import require_qemu_network_scope
 from .qemu_stream_attachment import QemuStreamAttachment
+from .worlds import MAX_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +92,8 @@ class _ManagedPausedControl:
             and self._provider.verify_paused(owner, generation, port, attachment, budget) is True
         )
 
+
+class _ManagedResumeControl(_ManagedPausedControl):
     def resume_journaled(self, port: EthernetPort, attachment: QemuStreamAttachment, budget: Budget) -> bool:
         owner, generation = self._ports[port]
         intent = self._journal.begin(owner, BatchOperation.RESUME)
@@ -137,15 +144,18 @@ class ManagedQemuEthernetBatch:
         """Open provider-specific launch prerequisites before reserving a run."""
         return nullcontext()
 
+    def _require_launch_scope(self, namespace: PinnedNetworkNamespace, operator_authorized: bool) -> None:
+        if operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace:
+            raise ContainmentRejected("Managed Ethernet launch requires an authorized pinned network namespace")
+        if self._recovery_only:
+            raise RecoveryRequired("Open the enrolled native state for a new run after recovery")
+
     def serve(
         self, namespace: PinnedNetworkNamespace, *, budget: Budget, max_ports: int, max_frames_per_port: int,
         operator_authorized: bool, startup: QemuBatchStartup | None = None,
     ) -> tuple[EthernetServiceResult, ...]:
         """Start a fresh batch paused, admit its entire roster, then run the broker."""
-        if operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace:
-            raise ContainmentRejected("Managed Ethernet launch requires an authorized pinned network namespace")
-        if self._recovery_only:
-            raise RecoveryRequired("Open the enrolled native state for a new run after recovery")
+        self._require_launch_scope(namespace, operator_authorized)
         startup_ports: dict[tuple[str, str], EthernetPort] = {}
         if startup is not None:
             if type(startup) is not QemuBatchStartup:
@@ -159,6 +169,55 @@ class ManagedQemuEthernetBatch:
         require_ethernet_service_budget(
             budget, port_count=len(self._attachments), max_ports=max_ports, max_frames_per_port=max_frames_per_port,
         )
+        with self._admit_paused(namespace, budget, startup_ports=startup_ports) as (runtimes, ports):
+            return serve_paused_qemu_ethernet_batch(
+                runtimes, control=_ManagedResumeControl(self._journal, self._provider, ports), budget=budget,
+                max_ports=max_ports, max_frames_per_port=max_frames_per_port, startup=startup,
+            )
+
+    def qualify_paused(
+        self, namespace: PinnedNetworkNamespace, *, budget: Budget, cleanup_seconds: float, operator_authorized: bool,
+    ) -> tuple[dict[str, object], str]:
+        """Verify the paused roster and retain its report after verified retirement."""
+        self._require_launch_scope(namespace, operator_authorized)
+        if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
+            raise ValueError("Paused Ethernet qualification requires a bounded cleanup timeout")
+        require_ethernet_service_budget(
+            budget, port_count=len(self._attachments), max_ports=len(self._attachments), max_frames_per_port=1,
+        )
+
+        encoded: tuple[bytes, str] | None = None
+
+        def retire(observed: bool) -> None:
+            self._retire(
+                budget=Budget(budget.run_id, monotonic() + cleanup_seconds), paused_report=encoded if observed else None,
+            )
+
+        with self._admit_paused(namespace, budget, retire=retire) as (runtimes, ports):
+            control = _ManagedPausedControl(self._journal, self._provider, ports)
+            observed_ports = verify_paused_qemu_ethernet_batch(runtimes, verify_paused=control.verify_paused, budget=budget)
+            if set(observed_ports) != ports.keys():
+                raise ContainmentRejected("The paused Ethernet observation differs from the exact journaled roster")
+            report: dict[str, object] = {
+                "version": 1, "scope": NATIVE_PAUSED_REPORT_SCOPE, "run_id": budget.run_id,
+                "deployment_sha256": self._journal.deployment_sha256,
+                "instances": [
+                    {
+                        "instance_id": environment.instance_id,
+                        "environment_sha256": environment.plan.sha256,
+                        "machine_ids": sorted(attachment.machine_id for attachment in environment.attachments),
+                    }
+                    for environment in sorted(self._environments, key=lambda value: value.instance_id)
+                ],
+            }
+            encoded = encode_paused_report(report)
+        return report, encoded[1]
+
+    @contextmanager
+    def _admit_paused(
+        self, namespace: PinnedNetworkNamespace, budget: Budget, *,
+        startup_ports: dict[tuple[str, str], EthernetPort] | None = None, retire: Callable[[bool], None] | None = None,
+    ) -> Iterator[tuple[tuple[_QemuEthernetEnvironment, ...], dict[EthernetPort, tuple[BatchOwner, BatchGeneration]]]]:
         budget.check()
         if self._journal.active_run_id() is not None:
             raise RecoveryRequired("Retire the existing QEMU Ethernet batch before launching another")
@@ -170,40 +229,44 @@ class ManagedQemuEthernetBatch:
         ports = {}
         with self._prepare_launch(namespace, budget), ExitStack() as brokers:
             budget.check()
-            owners = self._journal.reserve(budget.run_id, boot_id)
-            for owner in owners:
-                budget.check()
-                namespace.recheck()
-                intent = self._journal.begin(owner, BatchOperation.START_PAUSED)
-                try:
-                    started = self._provider.start_paused(intent, budget)
-                    if type(started) is not StartedBatchPort or type(started.candidate) is not QemuDnsPortCandidate:
-                        raise ContainmentRejected("QEMU start returned a different private-port candidate")
-                    candidate = started.candidate
-                    if not isinstance(candidate.broker, socket):
-                        raise ContainmentRejected("QEMU start did not return an owned broker socket")
-                    brokers.callback(_close_unclaimed_socket, candidate.broker)
-                    self._record_start(intent, started, candidates, ports)
-                except RecoveryRequired:
-                    raise
-                except Exception as exc:
-                    raise RecoveryRequired("An enrolled QEMU guest has an unacknowledged paused start") from exc
-                if startup is not None:
-                    role = owner.member.instance_id, owner.member.machine_id
-                    if startup_ports[role] != candidate.enrollment.port:
-                        raise ContainmentRejected("Ethernet startup port differs from the acknowledged paused guest")
-            groups = tuple(
-                (environment, tuple(candidates[environment.instance_id, entry.machine_id] for entry in environment.attachments))
-                for environment in self._environments
-            )
-            control = _ManagedPausedControl(self._journal, self._provider, ports)
-            with open_enrolled_qemu_ethernet_environments(
-                groups, namespace=namespace, budget=budget, operator_authorized=True,
-            ) as runtimes:
-                return serve_paused_qemu_ethernet_batch(
-                    runtimes, control=control, budget=budget, max_ports=max_ports, max_frames_per_port=max_frames_per_port,
-                    startup=startup,
+            owners = self._journal.reserve(budget.run_id, boot_id, paused_only=retire is not None)
+            complete = False
+            try:
+                for owner in owners:
+                    budget.check()
+                    namespace.recheck()
+                    intent = self._journal.begin(owner, BatchOperation.START_PAUSED)
+                    try:
+                        started = self._provider.start_paused(intent, budget)
+                        if type(started) is not StartedBatchPort or type(started.candidate) is not QemuDnsPortCandidate:
+                            raise ContainmentRejected("QEMU start returned a different private-port candidate")
+                        candidate = started.candidate
+                        if not isinstance(candidate.broker, socket):
+                            raise ContainmentRejected("QEMU start did not return an owned broker socket")
+                        brokers.callback(_close_unclaimed_socket, candidate.broker)
+                        self._record_start(intent, started, candidates, ports)
+                    except RecoveryRequired:
+                        raise
+                    except Exception as exc:
+                        raise RecoveryRequired("An enrolled QEMU guest has an unacknowledged paused start") from exc
+                    if startup_ports:
+                        role = owner.member.instance_id, owner.member.machine_id
+                        if startup_ports[role] != candidate.enrollment.port:
+                            raise ContainmentRejected("Ethernet startup port differs from the acknowledged paused guest")
+                groups = tuple(
+                    (environment, tuple(candidates[environment.instance_id, entry.machine_id] for entry in environment.attachments))
+                    for environment in self._environments
                 )
+                with open_enrolled_qemu_ethernet_environments(
+                    groups, namespace=namespace, budget=budget, operator_authorized=True,
+                ) as runtimes:
+                    yield runtimes, ports
+                if retire is not None:
+                    budget.check()
+                complete = True
+            finally:
+                if retire is not None:
+                    retire(complete)
 
     def _record_start(
         self, intent: BatchIntent, started: StartedBatchPort,
@@ -226,12 +289,15 @@ class ManagedQemuEthernetBatch:
 
     def stop(self, *, budget: Budget) -> None:
         """Retire independently pinned guests and keep unresolved claims active."""
+        self._retire(budget=budget)
+
+    def _retire(self, *, budget: Budget, paused_report: tuple[bytes, str] | None = None) -> None:
         if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf:
             raise ValueError("QEMU Ethernet cleanup requires a finite budget")
         budget.check()
         active = self._journal.active_run_id()
         if active is None:
-            if any(state.phase is not BatchPhase.RETIRED for state in self._journal.states(budget.run_id)):
+            if paused_report is not None or any(state.phase is not BatchPhase.RETIRED for state in self._journal.states(budget.run_id)):
                 raise RecoveryRequired("QEMU Ethernet cleanup requires the original enrolled run")
             return
         if active != budget.run_id:
@@ -257,4 +323,4 @@ class ManagedQemuEthernetBatch:
                 failures.append(exc)
         if failures:
             raise RecoveryRequired("QEMU Ethernet batch cleanup remains unresolved") from failures[0]
-        self._journal.finish(active)
+        self._journal.finish(active, paused_report=paused_report)

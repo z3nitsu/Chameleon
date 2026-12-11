@@ -13,7 +13,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from chameleon.controller import RecoveryRequired
-from chameleon.qemu_batch_journal import BatchGeneration, BatchIntent, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal
+from chameleon.paused_report import MAX_PAUSED_REPORT_BYTES, decode_paused_report, encode_paused_report
+from chameleon.qemu_batch_journal import (
+    NATIVE_PAUSED_REPORT_SCOPE, BatchGeneration, BatchIntent, BatchMember, BatchOperation, BatchPhase, QemuBatchJournal,
+)
 from chameleon.qemu_guard_identity import QemuGuardIdentity
 
 
@@ -59,8 +62,8 @@ class QemuBatchJournalTests(unittest.TestCase):
     def open(self, *, members=ROSTER, digest=DEPLOYMENT, existing_only=False, **options):
         return QemuBatchJournal(self.path, deployment_sha256=digest, members=members, existing_only=existing_only, **options)
 
-    def reserve(self, *, run_id=RUN, boot=BOOT):
-        self.open().reserve(run_id, boot)
+    def reserve(self, *, run_id=RUN, boot=BOOT, paused_only=False):
+        self.open().reserve(run_id, boot, paused_only=paused_only)
         return tuple(state.owner for state in self.open().states(run_id))
 
     def read(self, owner):
@@ -73,6 +76,158 @@ class QemuBatchJournalTests(unittest.TestCase):
         generation = self.generation(owner, pid)
         self.open().acknowledge(self.open().begin(owner, START), generation=generation)
         return generation
+
+    def paused_report(self, **changes):
+        return {
+            "version": 1, "scope": NATIVE_PAUSED_REPORT_SCOPE, "run_id": RUN, "deployment_sha256": DEPLOYMENT,
+            "instances": [
+                {"instance_id": "left", "environment_sha256": "6" * 64, "machine_ids": ["analysis", "fixture"]},
+                {"instance_id": "right", "environment_sha256": "7" * 64, "machine_ids": ["analysis"]},
+            ],
+        } | changes
+
+    def retire_paused(self):
+        owners = self.reserve(paused_only=True)
+        for index, owner in enumerate(owners, 8001):
+            self.pause(owner, index)
+        for owner in reversed(owners):
+            self.open().acknowledge(self.open().begin(owner, STOP))
+        return owners
+
+    def test_paused_reservation_cannot_change_mode_and_sqlite_fences_an_older_resume_writer(self):
+        owners = self.reserve(paused_only=True)
+        self.assertEqual(self.reserve(paused_only=True), owners)
+        with self.assertRaisesRegex(RecoveryRequired, "different launch mode"):
+            self.reserve()
+        for index, owner in enumerate(owners, 8001):
+            self.pause(owner, index)
+        reopened = self.open(existing_only=True)
+        with self.assertRaisesRegex(RecoveryRequired, "forbids resume"):
+            reopened.begin(owners[0], RESUME)
+        before = reopened.states(RUN)
+        with closing(sqlite3.connect(self.path)) as old_writer, old_writer:
+            old_writer.execute("PRAGMA trusted_schema = OFF")
+            for statement in (
+                "UPDATE batch_members SET pending='resume' WHERE launch_id=?",
+                "UPDATE batch_members SET phase='running', pending=NULL WHERE launch_id=?",
+            ):
+                with self.subTest(statement=statement), self.assertRaisesRegex(sqlite3.IntegrityError, "forbids resume"):
+                    old_writer.execute(statement, (owners[0].launch_id,))
+        self.assertEqual(reopened.states(RUN), before)
+        for owner in owners:
+            reopened.acknowledge(reopened.begin(owner, STOP))
+        reopened.finish(RUN)
+        self.assertIsNone(reopened.paused_report(RUN))
+
+        normal = self.reserve(run_id=NEXT_RUN)
+        with self.assertRaisesRegex(RecoveryRequired, "different launch mode"):
+            self.reserve(run_id=NEXT_RUN, paused_only=True)
+        for index, owner in enumerate(normal, 8001):
+            self.pause(owner, index)
+        reopened.acknowledge(reopened.begin(normal[0], RESUME))
+        self.assertIs(self.read(normal[0]).phase, BatchPhase.RUNNING)
+
+    def test_report_binds_finished_run_deployment_and_qualified_roster_across_reopen(self):
+        owners = self.retire_paused()
+        journal = self.open(existing_only=True)
+        self.assertEqual(journal.deployment_sha256, DEPLOYMENT)
+        with self.assertRaisesRegex(RecoveryRequired, "finished run"):
+            journal.paused_report(RUN)
+        report = self.paused_report()
+        for wrong in (
+            report | {"version": True}, report | {"run_id": NEXT_RUN}, report | {"deployment_sha256": "f" * 64},
+            report | {"instances": list(reversed(report["instances"]))},
+            report | {"instances": [{"instance_id": "left", "machine_ids": ["fixture", "analysis"]}]},
+        ):
+            with self.subTest(wrong=wrong), self.assertRaises(RecoveryRequired):
+                journal.finish(RUN, paused_report=encode_paused_report(wrong))
+            self.assertEqual(journal.active_run_id(), RUN)
+        encoded = encode_paused_report(report)
+        journal.finish(RUN, paused_report=encoded)
+        reopened = self.open(existing_only=True)
+        self.assertIsNone(reopened.active_run_id())
+        self.assertEqual(reopened.paused_report(RUN), (report, encoded[1]))
+        self.assertEqual(tuple(state.owner for state in reopened.states(RUN)), owners)
+        reopened.finish(RUN, paused_report=encoded)
+        reopened.finish(RUN)
+        changed = report | {"instances": [report["instances"][0] | {"environment_sha256": "8" * 64}, report["instances"][1]]}
+        with self.assertRaisesRegex(RecoveryRequired, "finished QEMU run"):
+            reopened.finish(RUN, paused_report=encode_paused_report(changed))
+        self.assertEqual(reopened.paused_report(RUN), (report, encoded[1]))
+
+    def test_unacknowledged_or_recovery_only_run_cannot_gain_a_paused_report(self):
+        owners = self.reserve(paused_only=True)
+        journal = self.open(existing_only=True)
+        encoded = encode_paused_report(self.paused_report())
+        for index, owner in enumerate(owners[:-1], 8001):
+            self.pause(owner, index)
+        with self.assertRaisesRegex(RecoveryRequired, "every member is retired"):
+            journal.finish(RUN, paused_report=encoded)
+        for owner in owners[:-1]:
+            journal.acknowledge(journal.begin(owner, STOP))
+        journal.mark_retired(self.read(owners[-1]))
+        with self.assertRaisesRegex(RecoveryRequired, "original paused generation"):
+            journal.finish(RUN, paused_report=encoded)
+        journal.finish(RUN)
+        self.assertIsNone(journal.paused_report(RUN))
+
+    def test_report_and_finished_flag_roll_back_together_if_terminal_write_fails(self):
+        self.retire_paused()
+        journal = self.open(existing_only=True)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "CREATE TRIGGER deny_finished BEFORE UPDATE OF finished ON batch_runs "
+                "BEGIN SELECT RAISE(ABORT, 'injected terminal write failure'); END"
+            )
+        encoded = encode_paused_report(self.paused_report())
+        with self.assertRaises(RecoveryRequired):
+            journal.finish(RUN, paused_report=encoded)
+        self.assertEqual(journal.active_run_id(), RUN)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            self.assertEqual(db.execute(
+                "SELECT report_json, report_sha256 FROM batch_paused_qualifications WHERE run_id=?", (RUN,),
+            ).fetchone(), (None, None))
+            db.execute("DROP TRIGGER deny_finished")
+        journal.finish(RUN)
+        with self.assertRaisesRegex(RecoveryRequired, "finished QEMU run"):
+            journal.finish(RUN, paused_report=encoded)
+        self.assertIsNone(journal.paused_report(RUN))
+
+    def test_report_read_rejects_corrupt_digest_or_missing_durable_fence(self):
+        self.retire_paused()
+        report = self.paused_report()
+        self.open().finish(RUN, paused_report=encode_paused_report(report))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE batch_paused_qualifications SET report_sha256=? WHERE run_id=?", ("9" * 64, RUN))
+        journal = self.open(existing_only=True)
+        with self.assertRaisesRegex(RecoveryRequired, "report is invalid"):
+            journal.paused_report(RUN)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP TRIGGER batch_paused_qualification_no_resume")
+        with self.assertRaisesRegex(RecoveryRequired, "resume fence"):
+            journal.paused_report(RUN)
+
+    def test_report_read_and_exact_retry_bound_stored_fields_before_loading_them(self):
+        self.retire_paused()
+        encoded = encode_paused_report(self.paused_report())
+        journal = self.open(existing_only=True)
+        journal.finish(RUN, paused_report=encoded)
+        for payload, digest in (
+            (bytes(MAX_PAUSED_REPORT_BYTES + 1), encoded[1]),
+            (encoded[0], encoded[1] + "\0" + "x" * MAX_PAUSED_REPORT_BYTES),
+        ):
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute(
+                    "UPDATE batch_paused_qualifications SET report_json=?, report_sha256=? WHERE run_id=?",
+                    (payload, digest, RUN),
+                )
+            with patch("chameleon.qemu_batch_journal.decode_paused_report", wraps=decode_paused_report) as decode:
+                with self.assertRaisesRegex(RecoveryRequired, "stored QEMU paused qualification report is invalid"):
+                    journal.paused_report(RUN)
+                decode.assert_not_called()
+                with self.assertRaisesRegex(RecoveryRequired, "stored QEMU paused qualification report is invalid"):
+                    journal.finish(RUN, paused_report=encoded)
+                decode.assert_called_once_with(*encoded)
 
     def test_reservation_is_canonical_durable_and_bound_to_deployment_roster_and_boot(self):
         self.assertIsNone(self.open().active_run_id())

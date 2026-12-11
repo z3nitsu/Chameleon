@@ -21,6 +21,8 @@ _LAB = "private-batch.json"
 _RUN = "4" * 32
 _OTHER_RUN = "5" * 32
 _ARGS = ("--lab", _LAB, "--operator-authorized")
+_PAUSED_ACTION = "qualify-udp-probe-batch-paused"
+_PAUSED_SCOPE = "managed-udp-peer-probe-batch-paused-qualification"
 
 
 class NativeUdpProbeBatchCliTests(unittest.TestCase):
@@ -42,6 +44,7 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         self.open_packet = self.enterContext(patch(f"{_MODULE}.open_udp_probe_packet_output", side_effect=self.output_packet))
         self.publish = self.enterContext(patch(f"{_MODULE}.publish_udp_probe_batch_packet", side_effect=self.publish_packet))
         self.check = self.enterContext(patch(f"{_MODULE}.check_native_udp_peer_probe_batch"))
+        self.pause_batch = self.enterContext(patch(f"{_MODULE}.qualify_native_udp_peer_probe_batch_paused"))
         self.run_batch = self.enterContext(patch(f"{_MODULE}.run_native_udp_peer_probe_batch", side_effect=self.run_native))
         self.recover_batch = self.enterContext(patch(f"{_MODULE}.open_native_qemu_ethernet_batch", side_effect=self.recovery_scope))
         self.enterContext(patch(f"{_MODULE}._cancellation_signals", side_effect=self.cancellation_scope))
@@ -128,6 +131,41 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         ])
         self.publish.assert_called_once()
 
+    def test_paused_qualification_calls_only_the_scoped_workflow_without_output(self):
+        observation = {"run_id": _RUN, "retired": True}
+        digest = "7" * 64
+        self.pause_batch.return_value = observation, digest
+        code, report = self.command(_PAUSED_ACTION, *_ARGS, "--timeout", "70", "--cleanup-timeout", "21")
+        self.assertEqual((code, report), (0, {
+            "ok": True, "scope": _PAUSED_SCOPE, "run_id": _RUN,
+            "paused_observation": observation, "paused_report_sha256": digest,
+        }))
+        self.load.assert_called_once_with(Path(_LAB))
+        self.pause_batch.assert_called_once_with(
+            self.config.state, self.config.pairs, policy=self.config.policy, namespace=self.namespace,
+            budget=Budget(_RUN, 270.0, self.cancellation), cleanup_seconds=21, operator_authorized=True,
+        )
+        self.assertEqual(self.events, ["namespace pinned", "namespace checked"])
+        for operation in (self.check, self.run_batch, self.open_packet, self.publish, self.recover_batch):
+            operation.assert_not_called()
+
+    def test_paused_failure_reports_the_run_for_original_recovery_without_a_receipt(self):
+        for refusal, expected_run in ((NativeUdpProbeActiveRun(_OTHER_RUN), _OTHER_RUN),
+                                      (RecoveryRequired("batch needs retirement"), _RUN)):
+            with self.subTest(error=type(refusal).__name__):
+                self.pause_batch.side_effect = refusal
+                self.assertEqual(self.command(_PAUSED_ACTION, *_ARGS), (1, {
+                    "ok": False, "scope": _PAUSED_SCOPE, "run_id": expected_run, "error": str(refusal),
+                }))
+        self.open_packet.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_paused_qualification_refuses_packet_output_arguments(self):
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+            main(["network", _PAUSED_ACTION, *_ARGS, "--output", "retained"])
+        self.assertEqual(exc.exception.code, 2)
+        self.load.assert_not_called()
+
     def test_original_active_run_preempts_output_and_readiness_uses_no_new_id(self):
         self.run_batch.side_effect = NativeUdpProbeActiveRun(_OTHER_RUN)
         self.check.side_effect = NativeUdpProbeActiveRun(_OTHER_RUN)
@@ -178,6 +216,9 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         for action, args in (
             ("check-udp-probe-batch", ("--lab", _LAB)),
             ("check-udp-probe-batch", (*_ARGS, "--timeout", "0")),
+            (_PAUSED_ACTION, ("--lab", _LAB)),
+            (_PAUSED_ACTION, (*_ARGS, "--timeout", "0")),
+            (_PAUSED_ACTION, (*_ARGS, "--cleanup-timeout", "301")),
             ("qualify-udp-probe-batch", (*_ARGS, "--output", "retained", "--cleanup-timeout", "301")),
             ("recover-udp-probe-batch", ("bad-id", *_ARGS)),
         ):
@@ -186,6 +227,7 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
                 self.assertEqual((code, report["ok"]), (1, False))
         self.load.assert_not_called()
         self.pin.assert_not_called()
+        self.pause_batch.assert_not_called()
         self.open_packet.assert_not_called()
 
     def test_offline_packet_verification_only_reads_the_requested_packet(self):

@@ -84,9 +84,11 @@ def main(argv: list[str] | None = None) -> int:
     for action, description in (
         ("check", "Check native UDP batch readiness without starting guests"),
         ("qualify", "Run the enrolled native UDP batch and retain its packet"),
+        ("qualify-paused", "Check the whole enrolled UDP batch while paused and retire it"),
         ("recover", "Retire the original native UDP batch"),
     ):
-        operation = network_actions.add_parser(f"{action}-udp-probe-batch", help=description)
+        command = "qualify-udp-probe-batch-paused" if action == "qualify-paused" else f"{action}-udp-probe-batch"
+        operation = network_actions.add_parser(command, help=description)
         operation.add_argument("--lab", required=True, type=Path, help="Private native UDP batch enrollment JSON")
         operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
         if action != "recover":
@@ -414,9 +416,12 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)
                 return code
-            elif args.action in ("check-udp-probe-batch", "qualify-udp-probe-batch", "recover-udp-probe-batch"):
+            elif args.action in (
+                "check-udp-probe-batch", "qualify-udp-probe-batch", "qualify-udp-probe-batch-paused", "recover-udp-probe-batch",
+            ):
                 from .qemu_udp_probe_batch_cli import (
-                    check_udp_probe_batch_command, qualify_udp_probe_batch_command, recover_udp_probe_batch_command,
+                    check_udp_probe_batch_command, qualify_udp_probe_batch_command, qualify_udp_probe_batch_paused_command,
+                    recover_udp_probe_batch_command,
                 )
 
                 options = {"lab": args.lab, "operator_authorized": args.operator_authorized}
@@ -425,6 +430,10 @@ def main(argv: list[str] | None = None) -> int:
                 elif args.action == "qualify-udp-probe-batch":
                     code, output = qualify_udp_probe_batch_command(
                         output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                    )
+                elif args.action == "qualify-udp-probe-batch-paused":
+                    code, output = qualify_udp_probe_batch_paused_command(
+                        timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
                     )
                 else:
                     code, output = recover_udp_probe_batch_command(

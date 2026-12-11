@@ -411,6 +411,33 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         self.batch.stop.assert_not_called()
         self.assertEqual(self.events, ["lease acquired", "lease released"])
 
+    def test_paused_qualification_holds_the_complete_enrollment_without_serving_or_collecting(self):
+        result = {"run_id": RUN, "deployment_sha256": DEPLOYMENT}, "e" * 64
+        descriptors = {
+            self.member_by_port[role.guest.port]: self.handles[role.console].writer_fd
+            for pair in self.pairs for role in (pair.sender, pair.receiver)
+        }
+
+        def qualify(namespace, *, budget, cleanup_seconds, operator_authorized):
+            self.assertEqual((namespace, budget, cleanup_seconds, operator_authorized), (self.namespace, self.budget, 2, True))
+            self.assertEqual(self.events, ["lease acquired"])
+            self.assertEqual(self.console.call_count, len(self.exits))
+            for exit_receipt in self.exits:
+                with self.launch_console(exit_receipt.owner, budget) as fd:
+                    self.assertEqual(fd, descriptors[exit_receipt.owner.member])
+            return result
+
+        self.batch.qualify_paused.side_effect = qualify
+        output = probes.qualify_native_udp_peer_probe_batch_paused(
+            self.state, self.pairs, policy=self.policy, namespace=self.namespace, budget=self.budget, cleanup_seconds=2,
+            operator_authorized=True,
+        )
+        self.assertEqual(output, result)
+        self.assertEqual(self.events, ["lease acquired", "lease released"])
+        self.batch.serve.assert_not_called()
+        self.batch.require_clean_exits.assert_not_called()
+        self.batch.stop.assert_not_called()
+
     def test_failed_output_reservation_never_opens_consoles_or_starts_the_batch(self):
         reserve_output = Mock(side_effect=PermissionError("scripted unsafe output"))
         with self.assertRaisesRegex(PermissionError, "unsafe output"):
