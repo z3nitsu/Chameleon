@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING
 
 from . import boot_artifacts as boot
 from .config import MAX_CONFIG_BYTES, decode_json_object
-from .dns_frontend_probe_enrollment import compile_dns_frontend_probe
+from .dns_frontend_probe_enrollment import (
+    DnsFrontendProbeEnrollmentError, compile_dns_frontend_probe, require_shared_dns_study_service,
+)
 from .dns_frontend_probe_evidence import (
     MAX_DNS_FRONTEND_BROKER_BYTES, replay_dns_frontend_broker_trace, verify_dns_frontend_probe_capture,
 )
@@ -166,12 +168,9 @@ def _load_enrolled_ports(
     ):
         raise EvidenceError("A DNS study packet differs from its canonical topology or port inventory")
     ports = tuple(decode_udp_probe_port(row) for row in rows)
-    if (
-        any((port.instance_id, port.attachment.machine_id) != (member.instance_id, member.machine_id)
-            for port, member in zip(ports, group.members, strict=True))
-        or len({port.attachment.network_id for port in ports}) != 1
-    ):
-        raise EvidenceError("A DNS study packet requires each enrolled machine port on the shared segment")
+    if any((port.instance_id, port.attachment.machine_id) != (member.instance_id, member.machine_id)
+           for port, member in zip(ports, group.members, strict=True)):
+        raise EvidenceError("A DNS study packet requires each exact enrolled machine port")
     return NetworkEnvironmentBindings(group.instance_id, plan, tuple(port.attachment for port in ports)), ports
 
 
@@ -188,8 +187,11 @@ def _replay_packet(
         environments.append(environment)
         probes = tuple(compile_dns_frontend_probe(environment.plan, port.attachment.machine_id, port.guest_mac.hex(":"),
                                                   instance_id=group.instance_id) for port in ports)
-        if len({probe.frontend_address for probe in probes}) != 1 or {probe.response for probe in probes} != {"address", "nxdomain"}:
-            raise EvidenceError("A DNS study packet requires the shared frontend and both response profiles")
+        try:
+            dns_service_id = require_shared_dns_study_service(environment.plan, probes)
+        except DnsFrontendProbeEnrollmentError as exc:
+            raise EvidenceError(str(exc)) from exc
+        probes_by_machine = {probe.machine_id: probe for probe in probes}
         for probe in probes:
             slot = probe.local_address, probe.frontend_address, probe.source_port, probe.transaction_id
             if slot in wire_slots:
@@ -208,13 +210,16 @@ def _replay_packet(
             locators[group.instance_id, machine, "broker"] = group.broker, exchange.offset, exchange.length
             locators[group.instance_id, machine, "console"] = filename, console.result.offset, console.result.length
             exchanges.append({
-                "machine_id": machine, "response": exchange.response, "completed_ns": exchange.completed_ns,
+                "machine_id": machine, "network_id": exchange.port.attachment.network_id,
+                "frontend_address": probes_by_machine[machine].frontend_address,
+                "response": exchange.response, "completed_ns": exchange.completed_ns,
                 "broker": {"artifact": group.broker, "offset": exchange.offset, "length": exchange.length,
                            "ingress_sha256": exchange.ingress_sha256, "egress_sha256": exchange.egress_sha256},
                 "console": {"artifact": filename, **asdict(console.result), "sha256": console.route.console_sha256,
                             "routes": {"offset": console.route.offset, "length": console.route.length}},
             })
         reports.append({"instance_id": group.instance_id, "environment_sha256": environment.plan.sha256,
+                        "dns_service_id": dns_service_id,
                         "broker_artifact": group.broker, "broker_sha256": evidence.broker_sha256, "exchanges": exchanges})
     NetworkAttributor(tuple(environments))
     report = {

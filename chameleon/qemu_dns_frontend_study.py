@@ -7,7 +7,9 @@ from dataclasses import dataclass, field, replace
 from time import monotonic, monotonic_ns
 
 from .controller import Budget, ContainmentRejected, RecoveryRequired
-from .dns_frontend_probe_enrollment import DnsFrontendProbeEnrollment, compile_dns_frontend_probe
+from .dns_frontend_probe_enrollment import (
+    DnsFrontendProbeEnrollment, DnsFrontendProbeEnrollmentError, compile_dns_frontend_probe, require_shared_dns_study_service,
+)
 from .dns_frontend_probe_evidence import DnsFrontendProbeCaptureEvidence, verify_dns_frontend_probe_capture
 from .host_link_identity import PinnedNetworkNamespace
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings, _MAX_ENVIRONMENTS
@@ -51,7 +53,7 @@ class NativeDnsFrontendClient:
 
 @dataclass(frozen=True, slots=True)
 class NativeDnsFrontendEnvironment:
-    """One enrolled environment with a common DNS frontend and both response modes."""
+    """One enrolled environment with a common DNS service and both response modes."""
 
     environment: NetworkEnvironmentBindings
     clients: tuple[NativeDnsFrontendClient, ...]
@@ -70,10 +72,8 @@ class NativeDnsFrontendEnvironment:
             len(roster) != len(environment.attachments)
             or any(port.instance_id != environment.instance_id for port in roster)
             or {port.attachment for port in roster} != set(environment.attachments)
-            or len(environment.plan.settings()["machines"]) != len(roster)
-            or len({port.attachment.network_id for port in roster}) != 1
         ):
-            raise ContainmentRejected("A shared DNS study requires the full enrolled client inventory on one segment per environment")
+            raise ContainmentRejected("A shared DNS study requires the full enrolled client inventory")
         NetworkAttributor((environment,))
         probes = []
         for port, client in zip(roster, self.clients, strict=True):
@@ -87,9 +87,12 @@ class NativeDnsFrontendEnvironment:
             ):
                 raise ContainmentRejected("The DNS boot image differs from its exact enrolled client and route profile")
             probes.append(probe)
-        if {probe.response for probe in probes} != {"address", "nxdomain"} or len({probe.frontend_address for probe in probes}) != 1:
-            raise ContainmentRejected("A shared DNS study requires A and NXDOMAIN clients at the same enrolled frontend")
-        object.__setattr__(self, "probes", tuple(probes))
+        enrolled = tuple(probes)
+        try:
+            require_shared_dns_study_service(environment.plan, enrolled)
+        except DnsFrontendProbeEnrollmentError as exc:
+            raise ContainmentRejected(str(exc)) from exc
+        object.__setattr__(self, "probes", enrolled)
 
 
 @dataclass(frozen=True, slots=True)

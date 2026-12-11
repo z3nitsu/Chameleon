@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "name": "shared-dns-segments-study",
+  "networks": [
+    {"id": "staff", "subnet": "192.0.2.0/24"},
+    {"id": "applications", "subnet": "198.51.100.0/24"}
+  ],
+  "machines": [
+    {
+      "id": "address-client",
+      "network": "staff",
+      "address": "192.0.2.10",
+      "dns": "shared-dns",
+      "http": null,
+      "world": {
+        "version": 1,
+        "name": "custom",
+        "network": {
+          "external_access": false,
+          "dns": {"mode": "simulated", "response": "address"},
+          "http": {"enabled": false}
+        },
+        "experiment": {"restore_snapshot": true}
+      }
+    },
+    {
+      "id": "nxdomain-client",
+      "network": "applications",
+      "address": "198.51.100.11",
+      "dns": "shared-dns",
+      "http": null,
+      "world": {
+        "version": 1,
+        "name": "custom",
+        "network": {
+          "external_access": false,
+          "dns": {"mode": "simulated", "response": "nxdomain"},
+          "http": {"enabled": false}
+        },
+        "experiment": {"restore_snapshot": true}
+      }
+    }
+  ],
+  "services": [
+    {
+      "id": "shared-dns",
+      "kind": "dns",
+      "frontends": [
+        {"network": "staff", "address": "192.0.2.53"},
+        {"network": "applications", "address": "198.51.100.53"}
+      ]
+    }
+  ],
+  "allow": []
+}

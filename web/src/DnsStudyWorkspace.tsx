@@ -47,19 +47,23 @@ function StudyEnvironment({ client, packet, environment, reverify }: {
     <section className="dns-study-section" aria-labelledby="dns-study-clients">
       <h2 id="dns-study-clients">Client exchanges</h2>
       <dl className="dns-study-facts">
+        <dt>DNS service</dt><dd className="mono">{environment.dns_service_id}</dd>
         <dt>Environment SHA-256</dt><dd className="mono">{environment.environment_sha256}</dd>
         <dt>Broker file SHA-256</dt><dd className="mono">{environment.broker_sha256}</dd>
       </dl>
       <div className="panel dns-study-table">
         <table className="data-table" aria-labelledby="dns-study-clients">
           <thead><tr>
-            <th scope="col">Machine</th><th scope="col">DNS response</th><th scope="col">Broker completion</th>
+            <th scope="col">Machine</th><th scope="col">Segment</th><th scope="col">DNS frontend</th>
+            <th scope="col">DNS response</th><th scope="col">Broker completion</th>
             <th scope="col">Original evidence</th>
           </tr></thead>
           <tbody>
             {environment.exchanges.map(exchange => (
               <tr key={exchange.machine_id}>
                 <th scope="row" className="mono">{exchange.machine_id}</th>
+                <td className="mono">{exchange.network_id}</td>
+                <td className="mono">{exchange.frontend_address}</td>
                 <td>{exchange.response === 'address' ? 'A record' : 'NXDOMAIN'}</td>
                 <td className="mono">{exchange.completed_ns} ns</td>
                 <td><div className="dns-study-actions">

@@ -29,6 +29,8 @@ from test_boot_artifacts import UID, policy as boot_policy
 
 
 _TOPOLOGY = "/private/dns-study/topology.json"
+_EXAMPLES = Path(__file__).resolve().parents[1] / "examples/networks"
+_SEGMENTED_TOPOLOGY = _EXAMPLES / "shared-dns-segments.json"
 _CLIENTS = ("address-client", "nxdomain-client")
 _INSTANCES = ("north", "south")
 _NAMESPACE = NetworkNamespaceIdentity(boot_id="2c5246d2-1e01-46a2-a1f2-89033898385c", device=8, inode=25)
@@ -36,14 +38,20 @@ _ACTIVE = "8" * 32
 
 
 def dns_study_documents():
-    topology = read_json_object(Path(__file__).resolve().parents[1] / "examples/networks/shared-dns.json")
+    topology = read_json_object(_EXAMPLES / "shared-dns.json")
+    return topology, dns_study_document(topology)
+
+
+def dns_study_document(topology):
     plan = validate_network_environment(topology)
+    machines = {row["id"]: row for row in plan.settings()["machines"]}
     groups = []
     for group_index, instance in enumerate(_INSTANCES):
         clients = []
         for index, machine in enumerate(_CLIENTS, 1):
             number = group_index * 2 + index
-            attachment = NetworkAttachment(machine, "staff", "native", f"{instance}-staff", f"client-{number}", "generation-1")
+            network = machines[machine]["network"]
+            attachment = NetworkAttachment(machine, network, "native", f"{instance}-{network}", f"client-{number}", "generation-1")
             port = EthernetPort(instance, attachment, bytes((2, 0, 0, 0, 0, index)), bytes((2, 9, 0, 0, 0, index)))
             probe = compile_dns_frontend_probe(plan, machine, port.guest_mac.hex(":"), instance_id=instance)
             directory = f"/private/dns-study/{instance}/client-{number}"
@@ -61,7 +69,7 @@ def dns_study_documents():
                             "directory_identity": {"device": 7, "inode": 50 + number}},
             })
         groups.append({"topology": _TOPOLOGY, "topology_sha256": plan.sha256, "clients": clients})
-    return topology, {
+    return {
         "version": 1, "environments": groups, "namespace": asdict(_NAMESPACE),
         "state": {"root": "/private/dns-study/state", "uid": UID, "device": 7,
                   "directory_inode": 10, "journal_inode": 11, "deployment_sha256": "a" * 64},
@@ -103,6 +111,49 @@ class NativeDnsFrontendConfigTests(unittest.TestCase):
             call(self.lab_path, limit=config._MAX_STUDY_CONFIG_BYTES, label="native DNS study enrollment"),
             call(self.topology_path, limit=MAX_CONFIG_BYTES, label="DNS study topology"),
         ])
+
+    def test_loads_a_shared_service_with_one_frontend_per_enrolled_segment(self):
+        self.topology = read_json_object(_SEGMENTED_TOPOLOGY)
+        self.document = dns_study_document(self.topology)
+        loaded = self.load()
+        self.assertEqual(tuple(group.environment.instance_id for group in loaded.groups), _INSTANCES)
+        segments = set()
+        for group in loaded.groups:
+            instance = group.environment.instance_id
+            actual = {}
+            for client, probe in zip(group.clients, group.probes, strict=True):
+                port = client.guest.port
+                network = port.attachment.network_id
+                self.assertEqual(port.attachment.segment_id, f"{instance}-{network}")
+                segments.add(port.attachment.segment_id)
+                actual[client.member.machine_id] = (network, probe.frontend_address, probe.response)
+                self.assertEqual(client.image.dns_probe_sha256, probe.sha256)
+            self.assertEqual(actual, {
+                "address-client": ("staff", "192.0.2.53", "address"),
+                "nxdomain-client": ("applications", "198.51.100.53", "nxdomain"),
+            })
+        self.assertEqual(len(segments), 4)
+        self.assertEqual(self.read.call_count, 2)
+
+    def test_rejects_a_client_attachment_from_the_other_logical_segment(self):
+        self.topology = read_json_object(_SEGMENTED_TOPOLOGY)
+        self.document = dns_study_document(self.topology)
+        staff = self.document["environments"][0]["clients"][0]["port"]["attachment"]
+        staff.update(network_id="applications", segment_id="north-applications")
+        with self.assertRaisesRegex(ConfigurationError, "machine's planned network"):
+            self.load()
+
+    def test_rejects_two_logical_services_even_with_valid_local_frontends_and_images(self):
+        self.topology = read_json_object(_SEGMENTED_TOPOLOGY)
+        apps = next(machine for machine in self.topology["machines"] if machine["id"] == "nxdomain-client")
+        apps["dns"] = "other-dns"
+        shared, = self.topology["services"]
+        apps_frontend = next(row for row in shared["frontends"] if row["network"] == "applications")
+        shared["frontends"].remove(apps_frontend)
+        self.topology["services"].append({"id": "other-dns", "kind": "dns", "frontends": [apps_frontend]})
+        self.document = dns_study_document(self.topology)
+        with self.assertRaisesRegex(ConfigurationError, "same logical DNS service"):
+            self.load()
 
     def test_bounds_and_closed_fields_are_checked_before_any_topology_read(self):
         original = self.document

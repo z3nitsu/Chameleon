@@ -122,6 +122,8 @@ interface DnsStudyArtifactReference extends DnsStudyByteRange {
 
 export interface DnsStudyExchange {
   machine_id: string;
+  network_id: string;
+  frontend_address: string;
   response: 'address' | 'nxdomain';
   completed_ns: string;
   broker: DnsStudyArtifactReference & { ingress_sha256: string; egress_sha256: string };
@@ -130,6 +132,7 @@ export interface DnsStudyExchange {
 
 export interface DnsStudyEnvironment {
   instance_id: string;
+  dns_service_id: string;
   environment_sha256: string;
   broker_artifact: string;
   broker_sha256: string;
@@ -616,8 +619,18 @@ function isDnsRange(range: DnsStudyByteRange | undefined, limit: number): boolea
     && range.offset >= 0 && range.length > 0 && range.offset + range.length <= limit;
 }
 
+function isIpv4Address(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const octets = value.split('.');
+  return octets.length === 4 && octets.every(octet => {
+    const number = Number(octet);
+    return Number.isInteger(number) && number >= 0 && number <= 255 && String(number) === octet;
+  });
+}
+
 function isDnsExchange(exchange: DnsStudyExchange, environment: DnsStudyEnvironment): boolean {
-  return isLogicalId(exchange?.machine_id) && (exchange.response === 'address' || exchange.response === 'nxdomain')
+  return isLogicalId(exchange?.machine_id) && isLogicalId(exchange.network_id) && isIpv4Address(exchange.frontend_address)
+    && (exchange.response === 'address' || exchange.response === 'nxdomain')
     && isDnsClock(exchange.completed_ns)
     && isDnsRange(exchange.broker, DNS_MAX_BROKER_BYTES) && exchange.broker.artifact === environment.broker_artifact
     && isDigest(exchange.broker.ingress_sha256) && isDigest(exchange.broker.egress_sha256)
@@ -642,7 +655,8 @@ function isDnsStudy(packet: DnsStudyPacket): boolean {
   const instances = new Set<string>();
   const clients = new Map<string, DnsStudyExchange>();
   for (const environment of packet.environments) {
-    if (!isLogicalId(environment?.instance_id) || instances.has(environment.instance_id) || !isDigest(environment.environment_sha256)
+    if (!isLogicalId(environment?.instance_id) || !isLogicalId(environment.dns_service_id)
+      || instances.has(environment.instance_id) || !isDigest(environment.environment_sha256)
       || environment.broker_artifact !== `${environment.instance_id}.broker.bin` || !isDigest(environment.broker_sha256)
       || !Array.isArray(environment.exchanges) || environment.exchanges.length < 2
       || clients.size + environment.exchanges.length > DNS_MAX_CLIENTS) return false;

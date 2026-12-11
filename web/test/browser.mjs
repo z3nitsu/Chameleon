@@ -253,7 +253,7 @@ fixture_inputs.mkdir(mode=0o700)
 pins = iter(NativeUdpProbeConsole(PurePosixPath(f'/synthetic/dns/{i}/console'), LogIdentity(1, i), LogIdentity(1, 10 + i))
             for i in range(1, 5))
 with patch('test_qemu_dns_frontend_study.observe_empty_udp_probe_console', side_effect=lambda *args, **kwargs: next(pins)):
-    groups = _groups(fixture_inputs, 65534)
+    groups = _groups(fixture_inputs, 65534, example=Path('examples/networks/shared-dns-segments.json'))
 run_id = '6' * 32
 dns_clock = 9007199254740992
 observed_envs, exits, resumes = [], [], []
@@ -599,29 +599,27 @@ try {
   const dnsDirectory = join(dnsStudyRoot, dnsStudy.run_id);
   const [alpha, beta] = dnsStudy.environments;
   const dnsClient = 'address-client';
-  const openDnsArtifact = async (environment, kind) => {
+  const openDnsArtifact = async (environment, kind, machine = dnsClient) => {
     const path = `/api/v1/dns-studies/${dnsStudy.run_id}/artifacts/${kind}`;
     const response = page.waitForResponse(item => new URL(item.url()).pathname === path && item.request().method() === 'GET');
-    await page.getByRole('button', { name: `Inspect ${kind} for ${dnsClient}`, exact: true }).click();
+    await page.getByRole('button', { name: `Inspect ${kind} for ${machine}`, exact: true }).click();
     const received = await response;
     assert.deepEqual(Object.fromEntries(new URL(received.url()).searchParams), {
-      manifest_sha256: dnsStudy.manifest_sha256, instance_id: environment.instance_id, machine_id: dnsClient,
+      manifest_sha256: dnsStudy.manifest_sha256, instance_id: environment.instance_id, machine_id: machine,
     });
     return received;
   };
-  const inspectDnsArtifact = async (environment, kind) => {
-    const exchange = environment.exchanges.find(item => item.machine_id === dnsClient);
-    assert.equal(exchange.response, 'address');
-    assert.equal(environment.exchanges.find(item => item.machine_id === 'nxdomain-client').response, 'nxdomain');
+  const inspectDnsArtifact = async (environment, kind, machine = dnsClient) => {
+    const exchange = environment.exchanges.find(item => item.machine_id === machine);
     const { artifact, offset, length } = exchange[kind];
     const file = join(dnsDirectory, artifact);
     const bytes = await readFile(file);
     const data = bytes.subarray(offset, offset + length).toString('base64');
-    const response = await openDnsArtifact(environment, kind);
+    const response = await openDnsArtifact(environment, kind, machine);
     assert.equal(response.status(), 200);
     assert.deepEqual(await response.json(), {
       run_id: dnsStudy.run_id, manifest_sha256: dnsStudy.manifest_sha256, instance_id: environment.instance_id,
-      machine_id: dnsClient, artifact, offset, length, encoding: 'base64', data,
+      machine_id: machine, artifact, offset, length, encoding: 'base64', data,
     });
     await dnsRaw.filter({ hasText: data }).waitFor();
     assert.equal(await dnsRaw.textContent(), data);
@@ -631,11 +629,18 @@ try {
   const clients = page.getByRole('table', { name: 'Client exchanges', exact: true });
   const addressClient = clients.getByRole('row').filter({ has: page.getByRole('rowheader', { name: dnsClient }) });
   const nxdomainClient = clients.getByRole('row').filter({ has: page.getByRole('rowheader', { name: 'nxdomain-client' }) });
-  await addressClient.getByText('A record', { exact: true }).waitFor();
+  await page.getByText('shared-dns', { exact: true }).waitFor();
+  for (const value of ['staff', '192.0.2.53', 'A record']) {
+    await addressClient.getByRole('cell', { name: value, exact: true }).waitFor();
+  }
   await addressClient.getByText(`${dnsClock.first_query} ns`, { exact: true }).waitFor();
-  await nxdomainClient.getByText('NXDOMAIN', { exact: true }).waitFor();
+  for (const value of ['applications', '198.51.100.53', 'NXDOMAIN']) {
+    await nxdomainClient.getByRole('cell', { name: value, exact: true }).waitFor();
+  }
   const alphaBroker = await inspectDnsArtifact(alpha, 'broker');
   const alphaConsole = await inspectDnsArtifact(alpha, 'console');
+  await inspectDnsArtifact(alpha, 'broker', 'nxdomain-client');
+  await inspectDnsArtifact(alpha, 'console', 'nxdomain-client');
   await dnsInstance.selectOption(beta.instance_id);
   await dnsRaw.waitFor({ state: 'detached' });
   const betaBroker = await inspectDnsArtifact(beta, 'broker');
@@ -654,6 +659,8 @@ try {
   await dnsInstance.waitFor();
   assert.equal(await dnsInstance.inputValue(), beta.instance_id);
   await inspectDnsArtifact(beta, 'console');
+  await inspectDnsArtifact(beta, 'broker', 'nxdomain-client');
+  await inspectDnsArtifact(beta, 'console', 'nxdomain-client');
 
   await page.getByRole('button', { name: 'Evidence', exact: true }).click();
   await page.getByRole('button', { name: `Blackout run ${'a'.repeat(32)}`, exact: true }).click();

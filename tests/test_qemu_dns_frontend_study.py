@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, 
 from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
+from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -23,7 +24,7 @@ from chameleon.config import read_json_object
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
 from chameleon.dns_frontend_probe_console import encode_dns_frontend_result
 from chameleon.dns_frontend_probe_enrollment import compile_dns_frontend_probe
-from chameleon.dns_frontend_probe_evidence import DnsFrontendProbeEvidenceError
+from chameleon.dns_frontend_probe_evidence import DnsFrontendProbeEvidenceError, _read_broker_row
 from chameleon.dns_frontend_study_packet import (
     inspect_dns_frontend_study_artifact, open_dns_frontend_study_output,
     publish_dns_frontend_study_packet, verify_dns_frontend_study_packet,
@@ -32,7 +33,7 @@ from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
 from chameleon.host_link_identity import pin_network_namespace
 from chameleon.network_attribution import NetworkAttachment, NetworkEnvironmentBindings
-from chameleon.network_dns_port import DnsEthernetSession
+from chameleon.network_dns_port import DnsEthernetSession, respond_to_dns_frame
 from chameleon.network_environment import validate_network_environment
 from chameleon.network_ethernet import EthernetPort
 from chameleon.network_frames import UdpFrame, _encode_udp_frame, decode_network_frame, encode_arp_reply
@@ -58,17 +59,22 @@ from test_qemu_batch_journal import DEPLOYMENT, RUN
 from test_qemu_dns_environment import EXECUTABLE, candidate, receipt
 
 
-def _groups(root, uid):
-    example = Path(__file__).resolve().parents[1] / "examples/networks/shared-dns.json"
-    plan = validate_network_environment(read_json_object(example))
+_EXAMPLES = Path(__file__).resolve().parents[1] / "examples/networks"
+
+
+def _groups(root, uid, *, example: Path | None = None):
+    plan = validate_network_environment(read_json_object(example or _EXAMPLES / "shared-dns.json"))
+    machines = plan.settings()["machines"]
     groups = []
     for batch_index, instance in enumerate(("alpha", "beta")):
-        attachments = tuple(NetworkAttachment(machine, "staff", "native", f"{instance}-staff", machine, "version-1")
-                            for machine in ("address-client", "nxdomain-client"))
+        attachments = tuple(
+            NetworkAttachment(row["id"], row["network"], "native", f"{instance}-{row['network']}", row["id"], "version-1")
+            for row in machines
+        )
         environment = NetworkEnvironmentBindings(instance, plan, attachments)
         clients = []
         for index, attachment in enumerate(attachments, 1):
-            number = batch_index * 2 + index
+            number = batch_index * len(attachments) + index
             port = EthernetPort(instance, attachment, bytes((2, 0, 0, 0, 0, index)), bytes((2, 0, 0, 0, 1, index)))
             probe = compile_dns_frontend_probe(plan, attachment.machine_id, port.guest_mac.hex(":"), instance_id=instance)
             boot = boot_policy(f"/private/dns-study/{number}")
@@ -88,14 +94,15 @@ def _groups(root, uid):
     return tuple(groups)
 
 
-@unittest.skipUnless(sys.platform == "linux", "Requires Linux native state and anonymous Unix socketpairs")
-class NativeDnsFrontendIntegrationTests(unittest.TestCase):
+class _DnsFrontendFixture:
+    example = None
+
     def setUp(self):
         uid = os.geteuid()
         if uid == 0:
             self.skipTest("Native state and console qualification requires an unprivileged owner")
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
-        self.groups = _groups(self.root, uid)
+        self.groups = _groups(self.root, uid, example=self.example)
         self.clients = tuple(client for group in self.groups for client in group.clients)
         self.members = tuple(client.member for client in self.clients)
         self.state = create_native_qemu_state(self.root / "state", deployment_sha256=DEPLOYMENT, members=self.members,
@@ -110,8 +117,9 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
         self.provider.resume.return_value = True
         self.provider.stop_verified.return_value = True
         self.provider.prove_retired.return_value = True
+        group_by_instance = {group.environment.instance_id: group for group in self.groups}
         for index, client in enumerate(self.clients, 1):
-            group = self.groups[(index - 1) // 2]
+            group = group_by_instance[client.member.instance_id]
             port = client.guest.port
             broker, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
             self.owned.enter_context(broker)
@@ -167,6 +175,9 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
                 port = client.guest.port
                 reply = decode_network_frame(streams[port].read_frame(deadline=deadline))
                 self.assertIsInstance(reply, UdpFrame)
+                self.assertEqual((reply.source_address, reply.destination_address), (probe.frontend_address, probe.local_address))
+                self.assertEqual((reply.source_mac, reply.destination_mac), (port.frontend_mac, port.guest_mac))
+                self.assertEqual((reply.source_port, reply.destination_port), (DNS_PORT, probe.source_port))
                 self.assertEqual(reply.payload, probe.expected_reply)
                 routes = compile_scoped_guest_routes(group.environment.plan, probe.machine_id, port.guest_mac.hex(":"))
                 output = expected_scoped_route_readiness(routes)
@@ -251,6 +262,10 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
             self.state, self.groups, policy=self.policy, namespace=self.namespace,
             budget=Budget(RUN, monotonic() + 5), operator_authorized=True, cleanup_seconds=5,
         )
+
+
+@unittest.skipUnless(sys.platform == "linux", "Requires Linux native state and anonymous Unix socketpairs")
+class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
 
     def assert_paused_readback(self, *, code, expected):
         state = Path(self.state.root)
@@ -437,6 +452,7 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
         instance = evidence.instance_id
         self.assertEqual((published["instance_id"], published["environment_sha256"], published["broker_sha256"]),
                          (instance, evidence.environment_sha256, evidence.broker_sha256))
+        self.assertEqual(published["dns_service_id"], "shared-dns")
         self.assertEqual(published["broker_artifact"], f"{instance}.broker.bin")
         self.assertEqual((directory / published["broker_artifact"]).read_bytes(), evidence.broker_trace)
         published_by_machine = {exchange["machine_id"]: exchange for exchange in published["exchanges"]}
@@ -445,6 +461,7 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
         for exchange in evidence.exchanges:
             row = published_by_machine[exchange.machine_id]
             self.assertEqual((row["response"], row["completed_ns"]), (exchange.response, exchange.completed_ns))
+            self.assertEqual((row["network_id"], row["frontend_address"]), ("staff", "192.0.2.53"))
             console = consoles[exchange.port]
             self.assertEqual(row["console"]["routes"], {
                 "offset": exchange.console.route.offset, "length": exchange.console.route.length,
@@ -501,3 +518,101 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
         self.assertEqual((self.provider.start_paused.call_count, self.provider.resume.call_count), (4, 4))
         with open_native_qemu_state(self.state, operator_authorized=True, recover=True) as lease:
             self.assertIsNone(lease.journal.active_run_id())
+
+
+@unittest.skipUnless(sys.platform == "linux", "Requires Linux native state and anonymous Unix socketpairs")
+class NativeDnsFrontendSegmentIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
+    example = _EXAMPLES / "shared-dns-segments.json"
+
+    def test_shared_service_preserves_each_local_frontend_and_original_reply_across_overlapping_environments(self):
+        expected = {
+            "address-client": ("staff", "192.0.2.53", "address", 0, 1),
+            "nxdomain-client": ("applications", "198.51.100.53", "nxdomain", 3, 0),
+        }
+        wire_by_instance = {}
+        for group in self.groups:
+            instance = group.environment.instance_id
+            policy = NetworkPolicy((group.environment,))
+            wire_by_instance[instance] = {}
+            for client, probe in zip(group.clients, group.probes, strict=True):
+                port = client.guest.port
+                network, frontend, *_ = expected[probe.machine_id]
+                self.assertEqual((port.attachment.network_id, port.attachment.segment_id, probe.frontend_address),
+                                 (network, f"{instance}-{network}", frontend))
+                wire_by_instance[instance][probe.machine_id] = (
+                    probe.local_address, probe.frontend_address, port.guest_mac, port.frontend_mac,
+                )
+                other_frontend, = {row[1] for row in expected.values()} - {frontend}
+                wrong_segment = _encode_udp_frame(UdpFrame(
+                    port.guest_mac, port.frontend_mac, probe.local_address, other_frontend, probe.source_port, DNS_PORT, probe.query,
+                ))
+                self.assertIsNone(respond_to_dns_frame(policy, port, wrong_segment))
+        self.assertEqual(wire_by_instance["alpha"], wire_by_instance["beta"])
+        self.assertTrue(all(left.query != right.query for left, right in zip(self.groups[0].probes, self.groups[1].probes, strict=True)))
+
+        packet_root = self.root / "packets"
+        packet_root.mkdir(mode=0o700)
+        with open_dns_frontend_study_output(packet_root, owner_uid=self.policy.uid, run_id=RUN) as output:
+            result = self.qualify()
+            report = publish_dns_frontend_study_packet(output, self.groups, result)
+        directory = packet_root / RUN
+        self.assertEqual(verify_dns_frontend_study_packet(directory), report)
+        self.assertEqual((self.provider.resume.call_count, self.provider.stop_verified.call_count), (4, 4))
+        for group, published in zip(self.groups, report["environments"], strict=True):
+            instance = group.environment.instance_id
+            self.assertEqual((published["instance_id"], published["dns_service_id"]), (instance, "shared-dns"))
+            self.assertEqual({row["machine_id"] for row in published["exchanges"]}, set(expected))
+            probes = {probe.machine_id: probe for probe in group.probes}
+            for row in published["exchanges"]:
+                machine = row["machine_id"]
+                network, frontend, response, rcode, answers = expected[machine]
+                self.assertEqual((row["network_id"], row["frontend_address"], row["response"]), (network, frontend, response))
+                location = row["broker"]
+                start, length = location["offset"], location["length"]
+                raw = (directory / location["artifact"]).read_bytes()
+                inspected = inspect_dns_frontend_study_artifact(
+                    directory, instance_id=instance, machine_id=machine, kind="broker", manifest_sha256=report["manifest_sha256"],
+                )
+                original = b64decode(inspected["data"], validate=True)
+                self.assertEqual((inspected["offset"], inspected["length"], original), (start, length, raw[start:start + length]))
+                metadata, ingress, egress, end = _read_broker_row(original, 0)
+                self.assertEqual(end, length)
+                self.assertEqual(metadata["payload"], {
+                    "environment_id": instance, "ingress_machine": machine, "ingress_network": network,
+                    "disposition": "written", "delivery_kind": "dns", "egress_machine": machine, "egress_network": network,
+                })
+                self.assertEqual((sha256(ingress).hexdigest(), sha256(egress).hexdigest()),
+                                 (location["ingress_sha256"], location["egress_sha256"]))
+                query, reply = decode_network_frame(ingress), decode_network_frame(egress)
+                self.assertIsInstance(query, UdpFrame)
+                self.assertIsInstance(reply, UdpFrame)
+                probe = probes[machine]
+                self.assertEqual((query.destination_address, reply.source_address, reply.destination_address),
+                                 (frontend, frontend, probe.local_address))
+                self.assertEqual((query.payload, reply.payload), (probe.query, probe.expected_reply))
+                self.assertEqual((reply.payload[3] & 0x0f, int.from_bytes(reply.payload[6:8], "big")), (rcode, answers))
+                if answers:
+                    self.assertEqual(reply.payload[-4:], IPv4Address(frontend).packed)
+
+        self.assert_rehashed_other_segment_reply_is_refused(directory, report)
+
+    def assert_rehashed_other_segment_reply_is_refused(self, directory, report):
+        alpha = report["environments"][0]
+        staff = next(row for row in alpha["exchanges"] if row["network_id"] == "staff")
+        apps = next(row for row in alpha["exchanges"] if row["network_id"] == "applications")
+        broker = staff["broker"]
+        path = directory / broker["artifact"]
+        raw = path.read_bytes()
+        _, _, egress, end = _read_broker_row(raw, broker["offset"])
+        reply = decode_network_frame(egress)
+        self.assertIsInstance(reply, UdpFrame)
+        foreign_egress = _encode_udp_frame(replace(reply, source_address=apps["frontend_address"]))
+        self.assertEqual(len(foreign_egress), len(egress))
+        modified = raw[:end - len(egress)] + foreign_egress + raw[end:]
+        path.write_bytes(modified)
+        marker = directory / "complete.json"
+        manifest = json.loads(marker.read_bytes())
+        manifest["artifacts"][path.name]["sha256"] = sha256(modified).hexdigest()
+        marker.write_bytes(canonical_json(manifest) + b"\n")
+        with self.assertRaisesRegex(EvidenceError, "differs from its enrolled same-port reply"):
+            verify_dns_frontend_study_packet(directory)
