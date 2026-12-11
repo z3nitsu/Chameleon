@@ -382,14 +382,26 @@ def main(argv: list[str] | None = None) -> int:
     link.add_argument("console", type=Path, help="Original console from the bridge qualification guest")
     link.add_argument("--sha256", required=True, help="Previously recorded SHA-256 of the console bytes")
     link.add_argument("--ruleset-sha256", required=True, help="Previously recorded SHA-256 of the inspected ruleset")
+    prepare_repeatability = operations.add_parser(
+        "prepare-world-repeatability", help="Pin explicit sealed run cohorts in a portable repeatability plan",
+    )
+    prepare_repeatability.add_argument(
+        "--run", required=True, action="append", nargs=2, metavar=("WORLD", "RUN_ID"),
+        help="Select one experiment in a world cohort. Repeat for every run.",
+    )
+    prepare_repeatability.add_argument(
+        "--dns-scope", action="append", nargs=5, metavar=("RUN_ID", "BOOT_UUID", "DEVICE", "NAMESPACE_INODE", "IFINDEX"),
+        help="Independently recorded analysis TAP scope for a selected run with a legacy capture.",
+    )
     repeatability = operations.add_parser(
         "verify-world-repeatability", help="Check the recorded outcomes of a sealed network smoke study across worlds",
     )
     repeatability.add_argument("plan", type=Path, help="Versioned JSON plan pinning each world and sealed run")
-    repeatability.add_argument(
-        "--root", required=True, action="append", nargs=2, metavar=("WORLD", "DIRECTORY"),
-        help="Private evidence root for a reviewed world. Repeat once for each world.",
-    )
+    for operation in (prepare_repeatability, repeatability):
+        operation.add_argument(
+            "--root", required=True, action="append", nargs=2, metavar=("WORLD", "DIRECTORY"),
+            help="Private evidence root for a reviewed world. Repeat once for each world.",
+        )
 
     compare = commands.add_parser("compare", help="Compare cohorts of sealed evidence bundles")
     compare.add_argument("root", type=Path, help="Private evidence root for baseline runs and, by default, candidate runs")
@@ -856,6 +868,17 @@ def main(argv: list[str] | None = None) -> int:
                 output = {"ok": True, **verify_link_qualification_console(
                     args.console, sha256=args.sha256, ruleset_sha256=args.ruleset_sha256,
                 )}
+            elif args.action == "prepare-world-repeatability":
+                from .evidence_manifest import canonical_json
+
+                document = _prepare_world_repeatability(args.root, args.run, args.dns_scope)
+                encoded = canonical_json(document) + b"\n"
+                stream = getattr(sys.stdout, "buffer", None)
+                if stream is None:
+                    sys.stdout.write(encoded.decode("ascii"))
+                else:
+                    stream.write(encoded)
+                return 0
             elif args.action == "verify-world-repeatability":
                 output = _verify_world_repeatability(args.plan, args.root)
                 met = output["recorded_outcomes_met"] is True
@@ -1085,14 +1108,48 @@ def _verify_netem_calibration(console: Path, sha256: str) -> dict[str, object]:
         raise ConfigurationError(str(exc)) from exc
 
 
-def _verify_world_repeatability(plan_path: Path, world_roots: list[list[str]]) -> dict[str, object]:
-    from .world_repeatability import WorldRepeatabilityError, verify_world_repeatability
-    from .world_repeatability_plan import load_world_repeatability_plan
+def _repeatability_roots(world_roots: list[list[str]]) -> dict[str, Path]:
     from .worlds import WORLD_NAMES
 
     roots = {world: Path(directory) for world, directory in world_roots}
     if len(world_roots) != len(WORLD_NAMES) or roots.keys() != set(WORLD_NAMES):
         raise ConfigurationError("Specify exactly one --root for each reviewed world")
+    return roots
+
+
+def _prepare_world_repeatability(
+    world_roots: list[list[str]], run_selections: list[list[str]], dns_scopes: list[list[str]] | None,
+) -> dict[str, object]:
+    from .world_repeatability import WorldRepeatabilityError, prepare_world_repeatability
+    from .worlds import WORLD_NAMES
+
+    roots = _repeatability_roots(world_roots)
+    run_ids: dict[str, list[str]] = {name: [] for name in WORLD_NAMES}
+    for name, identifier in run_selections:
+        if name not in run_ids:
+            raise ConfigurationError("A repeatability run requires a reviewed world name")
+        run_ids[name].append(identifier)
+    scopes: dict[str, object] = {}
+    for identifier, boot_id, device, inode, ifindex in dns_scopes or ():
+        if identifier in scopes:
+            raise ConfigurationError("Specify each repeatability DNS scope at most once")
+        try:
+            scopes[identifier] = {
+                "boot_id": boot_id, "device": int(device), "inode": int(inode), "analysis_ifindex": int(ifindex),
+            }
+        except ValueError as exc:
+            raise ConfigurationError("DNS scope requires numeric namespace and interface identities") from exc
+    try:
+        return prepare_world_repeatability(roots, run_ids, dns_scopes=scopes).to_dict()
+    except WorldRepeatabilityError as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _verify_world_repeatability(plan_path: Path, world_roots: list[list[str]]) -> dict[str, object]:
+    from .world_repeatability import WorldRepeatabilityError, verify_world_repeatability
+    from .world_repeatability_plan import load_world_repeatability_plan
+
+    roots = _repeatability_roots(world_roots)
     try:
         return verify_world_repeatability(load_world_repeatability_plan(plan_path), roots)
     except WorldRepeatabilityError as exc:

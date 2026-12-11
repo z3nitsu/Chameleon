@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Check a manifest-pinned network smoke study across the reviewed worlds."""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -13,7 +13,10 @@ from .evidence_manifest import canonical_json
 from .fixture_profile_report import _cohort_identity
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .world_repeatability_observations import assess_world_repeatability_run
-from .world_repeatability_plan import RepeatabilityRun, RepeatabilityWorld, WorldRepeatabilityPlan, decode_world_repeatability_plan
+from .world_repeatability_plan import (
+    RepeatabilityRun, RepeatabilityWorld, WorldRepeatabilityPlan, _require_cohort_size, _run_identifier,
+    decode_world_repeatability_plan,
+)
 from .worlds import WORLD_NAMES, WorldPlan, validate_world
 
 
@@ -36,13 +39,16 @@ class _WorldEvidence:
     runs: tuple[tuple[RepeatabilityRun, EvidenceBundle], ...]
 
 
-def _open_world_evidence(selection: RepeatabilityWorld, root: Path) -> _WorldEvidence:
+def _open_run(root: Path, world: str, experiment_id: str) -> EvidenceBundle:
+    try:
+        return EvidenceBundle.open(root, experiment_id)
+    except EvidenceError as exc:
+        raise WorldRepeatabilityError(f"{world} run {experiment_id} could not be opened: {exc}") from exc
+
+
+def _world_evidence(selection: RepeatabilityWorld, bundles: Iterable[EvidenceBundle]) -> _WorldEvidence:
     runs = []
-    for pin in selection.runs:
-        try:
-            bundle = EvidenceBundle.open(root, pin.experiment_id)
-        except EvidenceError as exc:
-            raise WorldRepeatabilityError(f"{selection.name} run {pin.experiment_id} could not be opened: {exc}") from exc
+    for pin, bundle in zip(selection.runs, bundles, strict=True):
         manifest = bundle.manifest
         if manifest.sha256 != pin.manifest_sha256:
             raise WorldRepeatabilityError(f"{selection.name} run {pin.experiment_id} differs from its pinned manifest")
@@ -68,6 +74,59 @@ def _require_study_budget(worlds: tuple[_WorldEvidence, ...]) -> None:
         or sum(item.size_bytes for manifest in manifests for item in manifest.artifacts) > MAX_COMPARISON_RAW_BYTES
     ):
         raise WorldRepeatabilityError("The repeatability study exceeds the combined evidence verification budget")
+
+
+def _require_study_roots(roots: Mapping[str, Path]) -> None:
+    if roots.keys() != set(WORLD_NAMES) or any(not isinstance(root, Path) for root in roots.values()):
+        raise WorldRepeatabilityError("Supply one local evidence root for each reviewed world")
+
+
+def _study_timeout(cohorts: tuple[_WorldEvidence, ...]) -> int:
+    _require_study_budget(cohorts)
+    timeout = cohorts[0].world.timeout_seconds
+    if any(cohort.world.timeout_seconds != timeout for cohort in cohorts):
+        raise WorldRepeatabilityError("All worlds in a repeatability study require the same configured execution timeout")
+    return timeout
+
+
+def prepare_world_repeatability(
+    roots: Mapping[str, Path], run_ids: Mapping[str, Sequence[str]], *, dns_scopes: Mapping[str, object] | None = None,
+) -> WorldRepeatabilityPlan:
+    """Pin the opened manifests and check compatibility of the explicit cohorts."""
+    _require_study_roots(roots)
+    if run_ids.keys() != set(WORLD_NAMES):
+        raise WorldRepeatabilityError("Select experiment IDs for each reviewed world")
+    selected: set[str] = set()
+    for name in WORLD_NAMES:
+        identifiers = run_ids[name]
+        _require_cohort_size(name, len(identifiers), len(selected))
+        for value in identifiers:
+            identifier = _run_identifier(value)
+            if identifier in selected:
+                raise WorldRepeatabilityError("Repeatability runs must have globally distinct experiment IDs")
+            selected.add(identifier)
+
+    scopes = {} if dns_scopes is None else dns_scopes
+    if not scopes.keys() <= selected:
+        raise WorldRepeatabilityError("DNS scopes must name selected repeatability runs")
+    bundles = {
+        name: {identifier: _open_run(roots[name], name, identifier) for identifier in run_ids[name]}
+        for name in WORLD_NAMES
+    }
+    document = {
+        name: {"world_sha256": next(iter(roster.values())).manifest.run.to_dict()["world_sha256"], "runs": [
+            {"experiment_id": identifier, "manifest_sha256": bundle.manifest.sha256, "dns_scope": scopes.get(identifier)}
+            for identifier, bundle in roster.items()
+        ]}
+        for name, roster in bundles.items()
+    }
+    plan = decode_world_repeatability_plan({"version": 1, "worlds": document})
+    cohorts = tuple(
+        _world_evidence(cohort, (bundles[cohort.name][pin.experiment_id] for pin in cohort.runs))
+        for cohort in plan.worlds
+    )
+    _study_timeout(cohorts)
+    return plan
 
 
 def _dns_tap_summary(reports: list[dict[str, object]]) -> dict[str, object]:
@@ -154,8 +213,7 @@ def _review_world(cohort: _WorldEvidence) -> dict[str, object]:
 
 def verify_world_repeatability(plan: WorldRepeatabilityPlan, roots: Mapping[str, Path]) -> dict[str, object]:
     """Open each selected run, check cohort compatibility, and review recorded outcomes."""
-    if roots.keys() != set(WORLD_NAMES) or any(not isinstance(root, Path) for root in roots.values()):
-        raise WorldRepeatabilityError("Supply one local evidence root for each reviewed world")
+    _require_study_roots(roots)
     if type(plan) is not WorldRepeatabilityPlan:
         raise WorldRepeatabilityError("Supply a validated version 1 repeatability plan")
     try:
@@ -164,11 +222,11 @@ def verify_world_repeatability(plan: WorldRepeatabilityPlan, roots: Mapping[str,
         raise WorldRepeatabilityError("The repeatability plan has an invalid selection") from exc
     if checked != plan:
         raise WorldRepeatabilityError("The repeatability plan selection or digest differs from its canonical form")
-    cohorts = tuple(_open_world_evidence(selection, roots[selection.name]) for selection in plan.worlds)
-    _require_study_budget(cohorts)
-    timeout = cohorts[0].world.timeout_seconds
-    if any(cohort.world.timeout_seconds != timeout for cohort in cohorts):
-        raise WorldRepeatabilityError("All worlds in a repeatability study require the same configured execution timeout")
+    cohorts = tuple(
+        _world_evidence(selection, (_open_run(roots[selection.name], selection.name, pin.experiment_id) for pin in selection.runs))
+        for selection in plan.worlds
+    )
+    timeout = _study_timeout(cohorts)
     results = [_review_world(cohort) for cohort in cohorts]
     report = {
         "schema_version": 1,

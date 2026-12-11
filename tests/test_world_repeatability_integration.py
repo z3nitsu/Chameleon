@@ -39,6 +39,8 @@ from test_paired_dns_capture_evidence import envelope
 from test_paired_dns_capture_store import _SCOPE
 from test_pcap import A_RECORD
 from test_simulator_boot import BOTH
+import test_fixture_profile_report as profile_fixture
+import test_paired_network_smoke_store as startup_fixture
 import test_paired_world_evidence as paired_world
 
 
@@ -89,6 +91,7 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
     def seal(
         self, name, index, *, baseline=BASELINE, crossed_dns=False, dns_timeout=False,
         dns_timestamps=(123, 246), dns_answers=None, kernel_drops=0, interrupted=False, simulator_archive_sha256=None,
+        retain_dns_scope=False,
     ):
         world = self.worlds[name]
         root = self.roots[name]
@@ -120,7 +123,14 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         if paired is not None:
             qdisc = paired_world._SLOW_QDISC if name == "slow-internet" else paired_world.BASELINE
             prefix = paired_world._prefix(paired, qdisc=qdisc, capture_http=True)
-            store.stage_simulator_readiness(run_id, prefix)
+            admission = None
+            if retain_dns_scope and dns_scope is not None:
+                startup = startup_fixture.PairedNetworkSmokeStoreTests()
+                startup.world, startup.provenance, startup.prefix = world, paired, prefix
+                admission = replace(startup._host_admission(
+                    run_id=run_id, deployment_sha256=deployment, host_boot_id=dns_scope[0].boot_id,
+                ), capture_scope=dns_scope)
+            store.stage_simulator_readiness(run_id, prefix, host_admission=admission)
             if dns_code is not None:
                 frames = exchange(rcode=3 if crossed_dns else dns_code, answers=dns_answers)
                 pcap = PacketCapturePcap()
@@ -161,12 +171,132 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
 
     def invoke(self, plan):
         self.plan_path.write_text(json.dumps(plan), encoding="utf-8")
-        argv = ["evidence", "verify-world-repeatability", str(self.plan_path)]
-        for name in WORLD_NAMES:
-            argv.extend(("--root", name, str(self.roots[name])))
+        return self._verify_prepared(self.roots)
+
+    @staticmethod
+    def _root_args(roots):
+        return [arg for name, path in roots.items() for arg in ("--root", name, str(path))]
+
+    def _selection_args(self):
+        return [arg for name, bundles in self.bundles.items() for bundle in bundles
+                for arg in ("--run", name, bundle.manifest.run.experiment_id)]
+
+    def _verify_prepared(self, roots):
+        return self._cli("verify-world-repeatability", str(self.plan_path), *self._root_args(roots))
+
+    @staticmethod
+    def _cli(operation, *args):
         with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
-            code = main(argv)
+            code = main(["evidence", operation, *args])
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_cli_prepares_exact_portable_plan_for_sealed_scope_and_relocated_roots(self):
+        for index, name in enumerate(("ghost-internet", "broken-internet", "slow-internet"), 8):
+            self.bundles[name] = [self.seal(name, index, retain_dns_scope=True)]
+        expected = self.plan()
+        for cohort in expected["worlds"].values():
+            for row in cohort["runs"]:
+                row["dns_scope"] = None
+        roots = dict(reversed(tuple(self.roots.items())))
+        selections = self._selection_args()
+        shuffled = [arg for index in reversed(range(0, len(selections), 3)) for arg in selections[index:index + 3]]
+        with (
+            patch.object(EvidenceBundle, "verify", side_effect=AssertionError("Prepared a plan by assessing outcomes")),
+            patch.object(EvidenceBundle, "events", side_effect=AssertionError("Prepared a plan by reading event rows")),
+            patch.object(EvidenceBundle, "open_artifact", side_effect=AssertionError("Prepared a plan by reading artifacts")),
+            patch.object(EvidenceBundle, "inspect", side_effect=AssertionError("Prepared a plan by inspecting raw bytes")),
+        ):
+            code, stdout, stderr = self._cli("prepare-world-repeatability", *self._root_args(roots), *shuffled)
+        self.assertEqual((code, stderr), (0, ""))
+        exact = canonical_json(expected) + b"\n"
+        self.assertEqual(stdout.encode("utf-8"), exact)
+        self.plan_path.write_bytes(stdout.encode("utf-8"))
+
+        code, verified, stderr = self._verify_prepared(self.roots)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(json.loads(verified)["plan_sha256"], sha256(exact).hexdigest())
+        moved = self.root / "relocated"
+        moved.mkdir()
+        self.roots = {name: path.rename(moved / name) for name, path in self.roots.items()}
+        self.assertEqual(self._verify_prepared(self.roots), (code, verified, stderr))
+
+        # Supply another valid sealed bundle under the exact original run ID.
+        name = "ghost-internet"
+        original, = self.bundles[name]
+        run_id = original.manifest.run.experiment_id
+        root = self.roots[name]
+        fresh = self.root / "replacement"
+        fresh.mkdir()
+        self.roots[name] = fresh
+        replacement = self.seal(name, int(run_id, 16), crossed_dns=True, retain_dns_scope=True)
+        self.roots[name] = root
+        self.assertNotEqual(replacement.manifest.sha256, original.manifest.sha256)
+        (root / run_id).rename(moved / "original-ghost")
+        (fresh / run_id).rename(root / run_id)
+        code, stdout, stderr = self._verify_prepared(self.roots)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("pinned manifest", json.loads(stderr)["error"])
+
+        code, prepared, stderr = self._cli("prepare-world-repeatability", *self._root_args(self.roots), *shuffled)
+        self.assertEqual((code, stderr), (0, ""))
+        expected["worlds"][name]["runs"][0]["manifest_sha256"] = replacement.manifest.sha256
+        self.assertEqual(prepared.encode("utf-8"), canonical_json(expected) + b"\n")
+        self.plan_path.write_bytes(prepared.encode("utf-8"))
+        code, stdout, stderr = self._verify_prepared(self.roots)
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertIs(json.loads(stdout)["recorded_outcomes_met"], False)
+
+    def test_cli_prepares_legacy_explicit_scope_and_rejects_invalid_selection(self):
+        namespace, ifindex = _SCOPE
+
+        def scope_args(run_id):
+            return ("--dns-scope", run_id, namespace.boot_id, str(namespace.device), str(namespace.inode), str(ifindex))
+
+        selections = self._selection_args()
+        roots = self._root_args(self.roots)
+        legacy = [arg for name, bundles in self.bundles.items() if _EXPECTED[name][0] is not None
+                  for bundle in bundles for arg in scope_args(bundle.manifest.run.experiment_id)]
+        code, stdout, stderr = self._cli("prepare-world-repeatability", *roots, *selections, *legacy)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(stdout.encode("utf-8"), canonical_json(self.plan()) + b"\n")
+        self.plan_path.write_bytes(stdout.encode("utf-8"))
+        code, stdout, stderr = self._verify_prepared(self.roots)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIs(json.loads(stdout)["recorded_outcomes_met"], True)
+
+        for reason, options in (
+            ("missing world roster", [*roots, *selections[:-3]]),
+            ("duplicate run pin", [*roots, *selections, *selections[:3]]),
+            ("unselected scope", [*roots, *selections, *scope_args("f" * 32)]),
+            ("Blackout scope", [*roots, *selections, *scope_args(selections[2])]),
+        ):
+            with self.subTest(reason=reason):
+                code, stdout, stderr = self._cli("prepare-world-repeatability", *options)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIs(json.loads(stderr)["ok"], False)
+
+    def test_cli_preparation_rejects_wrong_fixture_mixed_baseline_and_unaligned_timeout(self):
+        original = self.bundles["blackout"][-1]
+        legacy = profile_fixture.FixtureProfileReportTests()
+        legacy.root = self.roots["blackout"]
+        self.bundles["blackout"][-1] = legacy.bundle(fixture_exit=1, run_id=f"{10:032x}")
+        code, stdout, stderr = self._cli("prepare-world-repeatability", *self._root_args(self.roots), *self._selection_args())
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("v2", json.loads(stderr)["error"])
+
+        self.bundles["blackout"][-1] = self.seal("blackout", 8, baseline="9" * 64)
+        code, stdout, stderr = self._cli("prepare-world-repeatability", *self._root_args(self.roots), *self._selection_args())
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("blackout", json.loads(stderr)["error"])
+
+        self.bundles["blackout"][-1] = original
+        changed = self.worlds["custom"].settings()
+        changed["experiment"]["timeout_seconds"] += 1
+        self.worlds["custom"] = validate_world(changed)
+        self.bundles["custom"] = [self.seal("custom", 9)]
+        code, stdout, stderr = self._cli("prepare-world-repeatability", *self._root_args(self.roots), *self._selection_args())
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("timeout", json.loads(stderr)["error"])
 
     def test_seven_v2_bundles_meet_recorded_outcomes_and_crossed_dns_is_a_reported_mismatch(self):
         self.assertEqual(sum(map(len, self.bundles.values())), 7)

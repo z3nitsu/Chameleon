@@ -67,12 +67,25 @@ def _dns_scope(value: object, name: str) -> tuple[NetworkNamespaceIdentity, int]
     return namespace, ifindex
 
 
-def _run(value: object, name: str) -> RepeatabilityRun:
-    run = _fields(value, "Repeatability run", {"experiment_id", "manifest_sha256", "dns_scope"})
-    identifier = run["experiment_id"]
+def _run_identifier(identifier: object) -> str:
     if type(identifier) is not str or _RUN_ID.fullmatch(identifier) is None:
         raise ConfigurationError("Repeatability run requires a canonical lowercase experiment ID")
-    return RepeatabilityRun(identifier, _digest(run["manifest_sha256"], "Manifest digest"), _dns_scope(run["dns_scope"], name))
+    return identifier
+
+
+def _require_cohort_size(name: str, count: int, preceding: int) -> None:
+    minimum = 3 if name == "blackout" else 1
+    if not minimum <= count <= _MAX_RUNS_PER_WORLD:
+        raise ConfigurationError(f"{name} requires {minimum} through {_MAX_RUNS_PER_WORLD} repeatability runs")
+    if preceding + count > _MAX_RUNS:
+        raise ConfigurationError(f"A repeatability plan permits at most {_MAX_RUNS} total runs")
+
+
+def _run(value: object, name: str) -> RepeatabilityRun:
+    run = _fields(value, "Repeatability run", {"experiment_id", "manifest_sha256", "dns_scope"})
+    return RepeatabilityRun(
+        _run_identifier(run["experiment_id"]), _digest(run["manifest_sha256"], "Manifest digest"), _dns_scope(run["dns_scope"], name),
+    )
 
 
 def _run_document(run: RepeatabilityRun) -> dict[str, object]:
@@ -103,11 +116,7 @@ def decode_world_repeatability_plan(value: object) -> WorldRepeatabilityPlan:
         cohort = _fields(cohorts[name], f"{name} cohort", {"world_sha256", "runs"})
         world_digest = _digest(cohort["world_sha256"], f"{name} world digest")
         records = cohort["runs"]
-        minimum = 3 if name == "blackout" else 1
-        if type(records) is not list or not minimum <= len(records) <= _MAX_RUNS_PER_WORLD:
-            raise ConfigurationError(f"{name} requires {minimum} through {_MAX_RUNS_PER_WORLD} repeatability runs")
-        if len(identifiers) + len(records) > _MAX_RUNS:
-            raise ConfigurationError(f"A repeatability plan permits at most {_MAX_RUNS} total runs")
+        _require_cohort_size(name, len(records) if type(records) is list else 0, len(identifiers))
         runs = tuple(sorted((_run(record, name) for record in records), key=lambda run: run.experiment_id))
         for run in runs:
             if run.experiment_id in identifiers:

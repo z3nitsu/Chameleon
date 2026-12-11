@@ -116,6 +116,28 @@ The study verifies every selected run before comparing guest observations. Each 
 
 Use the same reviewed `network-smoke` v2 fixture and configured execution timeout for all runs. Select at least three distinct Blackout runs and at least one run in each of Ghost Internet, Broken Internet, Slow Internet, and Custom. Runs within each world must share their effective world, lab and snapshot, collector versions, and required collection policy. Retain the manifest digests and any independent DNS scopes needed to verify earlier captures.
 
+Build the zero-NIC analysis image with `--fixture-version v2` and use `network-smoke run` for the Blackout baselines. Use `paired run` with `--capture-dns --capture-http` for the checked-in Ghost, Broken, and Slow worlds, and with `--capture-http` for the checked-in Custom world. [Operator procedures](INSTALL.md#live-linux-operations)
+
+Once each cohort has sealed evidence, prepare the portable plan from the returned run IDs. Preparation pins the opened manifests and checks cohort identity, fixture, timeout, and the study verification budget. Keep the resulting JSON with the evidence. The verifier uses the original roots or relocated copies of the pinned bundles.
+
+```sh
+chameleon evidence prepare-world-repeatability \
+  --root blackout "$BLACKOUT_EVIDENCE" \
+  --root ghost-internet "$GHOST_EVIDENCE" \
+  --root broken-internet "$BROKEN_EVIDENCE" \
+  --root slow-internet "$SLOW_EVIDENCE" \
+  --root custom "$CUSTOM_EVIDENCE" \
+  --run blackout "$BLACKOUT_RUN_1" \
+  --run blackout "$BLACKOUT_RUN_2" \
+  --run blackout "$BLACKOUT_RUN_3" \
+  --run ghost-internet "$GHOST_RUN" \
+  --run broken-internet "$BROKEN_RUN" \
+  --run slow-internet "$SLOW_RUN" \
+  --run custom "$CUSTOM_RUN" > "$PLAN"
+```
+
+For a legacy capture with independently recorded scope, supply `--dns-scope RUN_ID BOOT_UUID DEVICE NAMESPACE_INODE ANALYSIS_IFINDEX` during preparation. A scope omitted at preparation is read from the sealed paired admission when the verifier checks the run.
+
 The plan is a version 1 JSON object with `version` and `worlds`. The `worlds` object has exactly the keys `blackout`, `ghost-internet`, `broken-internet`, `slow-internet`, and `custom`. Each entry has `world_sha256` and a `runs` array. Each run has `experiment_id`, `manifest_sha256`, and `dns_scope`. Use `null` to read the scope from the sealed paired admission or for a run without DNS capture. For an independently retained DNS scope, use the enrolled `boot_id`, `device`, `inode`, and `analysis_ifindex` in the `dns_scope` object. The plan supports up to eight runs per world and sixteen across the study. The command reads the evidence roots separately, so the plan carries no local paths.
 
 ```sh
