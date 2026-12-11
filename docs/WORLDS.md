@@ -98,10 +98,20 @@ The isolation boot profile verifies the fixed role, its `/32` targets, and each 
 
 Use the dedicated unprivileged KVM account and an enrolled loopback-only host namespace. Initialize one native state journal with six `--member` entries, one for each of `sender`, `receiver`, and `witness` in both `alpha` and `beta`. Assign every role a distinct dedicated domain UUID. Keep each environment's adapter segments and port identities independent. [Native state initialization](#initialize-a-native-udp-deployment) · [Native host prerequisites](INSTALL.md#native-udp-peer-probe)
 
-The protected `LAB` JSON uses `version: 1`, `state`, `policy`, `namespace`, `images_manifest`, `images_manifest_sha256`, and `guests`. Use the returned state enrollment, the native launch policy with pinned firmware, and the current namespace identity. Set `images_manifest` to the canonical absolute path of the reviewed `complete.json` and supply its independently recorded SHA-256. Each of the six `guests` entries contains `port`, `domain_uuid`, `boot_artifacts`, `console`, `vcpus`, `memory_mib`, and `pci_slot`. Use the same port, boot file, and console record formats as the native UDP lab. Match each port's instance, role and two MAC addresses to the manifest. The installed initrd must keep its recorded filename, bytes and extent. Use six original empty private consoles. [Native lab record fields](#run-and-retain-a-managed-udp-probe) · [Isolation enrollment reader](../chameleon/qemu_isolation_config.py)
+The protected `RECIPE` JSON uses `version: 1`, `state`, `policy`, `images_manifest`, `images_manifest_sha256`, and `guests`. Use the returned state enrollment and the native launch policy with pinned firmware. Set `images_manifest` to the canonical absolute path of the reviewed `complete.json` and supply its independently recorded SHA-256. Each of the six `guests` entries contains `port`, `domain_uuid`, `boot_artifacts`, `console_path`, `vcpus`, `memory_mib`, and `pci_slot`. Use the same port and boot file formats as the native UDP lab. Match each port's instance, role, and two MAC addresses to the manifest. The installed initrd must keep its recorded filename, bytes, and extent. Its SHA-256 may come from the pinned manifest. Supply six existing empty private console files. [Native lab record fields](#run-and-retain-a-managed-udp-probe) · [Isolation enrollment](../chameleon/qemu_isolation_lab.py)
+
+In the operator's enrolled scope, observe the namespace, boot files, and console identities and write the checked `LAB` JSON to a new private path. Enrollment checks host launch prerequisites and the existing idle journal without starting guests or reserving a run.
 
 ```sh
+(umask 077; set -C; chameleon network enroll-isolation-study --recipe "$RECIPE" --operator-authorized > "$LAB")
 chameleon network check-isolation-study --lab "$LAB" --operator-authorized
+chameleon network qualify-isolation-study-paused --lab "$LAB" --operator-authorized
+chameleon network show-isolation-study-paused "$PAUSED_RUN_ID" --lab "$LAB" --operator-authorized
+```
+
+Take `PAUSED_RUN_ID` from the paused qualification report. This step checks the exact six paused guests and their private attachments, retires all six, and stores the admission report in the journal. Readback verifies the original enrollment, including the host boot, namespace, firmware, image receipts, and console identities. Keep the original `LAB` and report digest with the qualification evidence. The paused receipt covers host admission and retirement. Run the full study to observe guest traffic.
+
+```sh
 chameleon network qualify-isolation-study --lab "$LAB" --output "$EVIDENCE_ROOT" --operator-authorized
 chameleon network verify-isolation-study "$EVIDENCE_ROOT/$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
 ```
@@ -384,7 +394,7 @@ This run waits for the original execution deadline after the first receiver's re
 
 ### Verify a retained native paused receipt
 
-The DNS and UDP paused commands record the enrollment SHA-256 before any provider dispatch. They publish the version 2 report after the original roster retires and return `enrollment_verification: "exact-enrollment"`. Readback repeats this binding using the selected protected enrollment and the original journal. Version 1 receipts remain available with `enrollment_verification: "legacy-plan-only"`. That historical result covers the original deployment identifier, topology and roster and carries the original report digest. Readback describes the completed qualification. Use a new live paused run to establish the current deployment state.
+The native UDP batch, DNS, and isolation paused commands record the enrollment SHA-256 before any provider dispatch. They publish the version 2 report after the original roster retires and return `enrollment_verification: "exact-enrollment"`. Readback repeats this binding using the selected protected enrollment and the original journal. Earlier UDP batch and DNS version 1 receipts remain available with `enrollment_verification: "legacy-plan-only"`. That historical result covers the original deployment identifier, topology, and roster and carries the original report digest. Use a new live paused run to establish the current deployment state.
 
 Native paused qualifications and fixture runs bind the host boot and network namespace identity at reservation. Completion requires verified retirement and a fresh link inventory from that same namespace confirming it contains only loopback. If the final check fails, inspect the namespace and recover the original run after restoring its enrolled scope. The controller can repeat the final check without stopping guests already recorded as retired. The failed qualification yields no successful receipt or evidence packet. Older journals rely on the original protected namespace enrollment.
 

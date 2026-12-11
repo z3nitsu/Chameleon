@@ -4,6 +4,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
+from hashlib import sha256
 import os
 from pathlib import Path, PurePosixPath
 import socket
@@ -16,7 +17,8 @@ from unittest.mock import Mock, patch
 from chameleon import qemu_isolation_study as study, qemu_managed_batch, qemu_native_launcher
 from chameleon.broker_isolation import _exercise
 from chameleon.broker_isolation_fixture import bind_isolation_fixture, isolation_fixture
-from chameleon.controller import Budget
+from chameleon.controller import Budget, RecoveryRequired
+from chameleon.evidence_manifest import canonical_json
 from chameleon.host_link_identity import pin_network_namespace
 from chameleon.isolation_probe import encode_isolation_probe_record
 from chameleon.isolation_probe_console import IsolationProbeConsoleError, find_isolation_probe_started
@@ -24,6 +26,7 @@ from chameleon.isolation_probe_enrollment import compile_isolation_probe
 from chameleon.isolation_study_packet import (
     open_isolation_study_output, publish_isolation_study_packet, verify_isolation_study_packet,
 )
+from chameleon.native_paused_enrollment import native_paused_enrollment_sha256, verify_native_paused_enrollment
 from chameleon.network_dns_port import DnsEthernetSession
 from chameleon.network_peer_port import EthernetPeerRouter
 from chameleon.network_policy import NetworkPolicy
@@ -222,6 +225,12 @@ class NativeIsolationStudyTests(unittest.TestCase):
                                                 budget=Budget(RUN, monotonic() + 12), cleanup_seconds=5,
                                                 operator_authorized=True, reserve_output=reserve)
 
+    def qualify_paused(self):
+        return study.qualify_native_isolation_study_paused(
+            self.state, self.groups, policy=self.policy, namespace=self.namespace,
+            budget=Budget(RUN, monotonic() + 5), operator_authorized=True, cleanup_seconds=5,
+        )
+
     def assert_retired(self):
         with open_native_qemu_state(self.state, operator_authorized=True) as lease:
             self.assertIsNone(lease.journal.active_run_id())
@@ -273,6 +282,74 @@ class NativeIsolationStudyTests(unittest.TestCase):
         self.wait_exit.assert_not_called()
         self.assert_retired()
         self.assertFalse((self.packet_root / RUN / "complete.json").exists())
+
+    def test_paused_qualification_observes_six_exact_guests_without_starting_any_worker(self):
+        def verify_paused(owner, generation, port, attachment, budget):
+            states = self.journal.states(RUN)
+            self.assertEqual(len(states), 6)
+            self.assertTrue(all(state.phase is BatchPhase.PAUSED and state.pending is None for state in states))
+            self.assertTrue(all(os.fstat(writer).st_size == 0 for writer in self.writers.values()))
+            return self.verify_paused(owner, generation, port, attachment, budget)
+
+        self.provider.verify_paused.side_effect = verify_paused
+        with (
+            patch.object(qemu_managed_batch, "serve_paused_qemu_ethernet_batch") as service,
+            patch.object(QemuFrameStream, "read_frame") as read_frame,
+            patch.object(QemuFrameStream, "write_frame") as write_frame,
+        ):
+            report, digest = self.qualify_paused()
+        for operation in (service, read_frame, write_frame, self.provider.resume, self.wait_exit):
+            operation.assert_not_called()
+        calls = [entry[0] for entry in self.provider.mock_calls if entry[0] in ("start_paused", "verify_paused", "stop_verified")]
+        self.assertEqual(calls, ["start_paused"] * 6 + ["verify_paused"] * 6 + ["stop_verified"] * 6)
+        self.assertCountEqual((call.args[0].member for call in self.provider.verify_paused.call_args_list), self.state.members)
+        self.assert_retired()
+        self.assertTrue(all(Path(guest.console.path).read_bytes() == b"" for guest in self.guests))
+        self.assertEqual(tuple(self.packet_root.iterdir()), ())
+
+        groups = tuple((group.environment, tuple((guest.probe.role, guest.guest, guest.image, guest.console)
+                                                for guest in group.guests)) for group in self.groups)
+        expected = native_paused_enrollment_sha256("udp-isolation-study", self.state, policy=self.policy,
+                                                  namespace=self.namespace.identity, groups=groups)
+        self.assertEqual(report, {
+            "version": 2, "scope": "native-qemu-batch-paused-qualification", "run_id": RUN,
+            "deployment_sha256": DEPLOYMENT, "enrollment_sha256": expected,
+            "instances": [{"instance_id": group.environment.instance_id,
+                           "environment_sha256": group.environment.plan.sha256,
+                           "machine_ids": ["receiver", "sender", "witness"]} for group in self.groups],
+        })
+        self.assertEqual(digest, sha256(canonical_json(report)).hexdigest())
+        with open_native_qemu_state(self.state, operator_authorized=True) as lease:
+            retained, retained_digest = lease.journal.paused_report(RUN)
+        self.assertEqual((retained, retained_digest), (report, digest))
+        self.assertEqual(verify_native_paused_enrollment(retained, expected), "exact-enrollment")
+        changed_policy = replace(self.policy, executable_sha256="8" * 64)
+        for changed in (
+            study.isolation_paused_enrollment_sha256(self.state, self.groups, changed_policy, self.namespace.identity),
+            native_paused_enrollment_sha256("udp-peer-batch", self.state, policy=self.policy,
+                                            namespace=self.namespace.identity, groups=groups),
+        ):
+            self.assertNotEqual(changed, expected)
+            with self.assertRaisesRegex(RecoveryRequired, "exact enrolled native configuration"):
+                verify_native_paused_enrollment(retained, changed)
+
+    def test_paused_report_is_unavailable_when_one_stop_is_unacknowledged(self):
+        self.provider.stop_verified.side_effect = [False, True, True, True, True, True]
+        with self.assertRaisesRegex(RecoveryRequired, "cleanup remains unresolved"):
+            self.qualify_paused()
+        self.provider.resume.assert_not_called()
+        self.wait_exit.assert_not_called()
+        self.final_inventory.assert_not_called()
+        self.assertEqual(self.provider.verify_paused.call_count, 6)
+        self.assertEqual(self.provider.stop_verified.call_count, 6)
+        with open_native_qemu_state(self.state, operator_authorized=True, recover=True) as lease:
+            self.assertEqual(lease.journal.active_run_id(), RUN)
+            unresolved, = (entry for entry in lease.journal.states(RUN) if entry.phase is not BatchPhase.RETIRED)
+            self.assertIs(unresolved.phase, BatchPhase.PAUSED)
+            self.assertIs(unresolved.pending.operation, BatchOperation.STOP)
+            self.assertEqual(unresolved.generation, self.children[unresolved.owner].identity.generation)
+            with self.assertRaisesRegex(RecoveryRequired, "original finished run"):
+                lease.journal.paused_report(RUN)
 
 
 if __name__ == "__main__":

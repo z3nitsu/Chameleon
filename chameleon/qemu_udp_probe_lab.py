@@ -30,6 +30,7 @@ from .worlds import MAX_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from .qemu_dns_frontend_study import NativeDnsFrontendClient
+    from .qemu_isolation_study import NativeIsolationGuest
     from .scoped_route_probe_receipt import ScopedDnsFrontendProbeReceipt, ScopedRouteProbeReceipt
 
 
@@ -81,7 +82,7 @@ def _observed_role(row: dict[str, object], role: str, uid: int) -> dict[str, obj
 
 
 def _verify_udp_lab_files(
-    roles: "Mapping[BatchMember, NativeUdpProbeGuest | NativeDnsFrontendClient]", policy: NativeQemuLaunchPolicy,
+    roles: "Mapping[BatchMember, NativeUdpProbeGuest | NativeDnsFrontendClient | NativeIsolationGuest]", policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace,
     lease: NativeQemuStateLease, budget: Budget,
 ) -> None:

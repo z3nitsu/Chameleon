@@ -11,10 +11,13 @@ from .controller import Budget, RecoveryRequired
 from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
 from .isolation_study_packet import open_isolation_study_output, publish_isolation_study_packet
+from .native_paused_enrollment import verify_native_paused_enrollment
 from .qemu_isolation_config import load_native_isolation_config
 from .qemu_isolation_study import (
-    NativeIsolationActiveRun, check_native_isolation_study, recover_native_isolation_study, run_native_isolation_study,
+    NativeIsolationActiveRun, check_native_isolation_study, isolation_paused_enrollment_sha256,
+    qualify_native_isolation_study_paused, recover_native_isolation_study, run_native_isolation_study,
 )
+from .qemu_native_state import open_native_qemu_state
 from .qemu_udp_probe_cli import _OPERATION_ERRORS
 from .smoke_cli import _cancellation_signals
 from .worlds import MAX_TIMEOUT_SECONDS
@@ -22,6 +25,7 @@ from .worlds import MAX_TIMEOUT_SECONDS
 
 _CHECK_SCOPE = "managed-isolation-study-readiness"
 _STUDY_SCOPE = "managed-isolation-study"
+_PAUSED_SCOPE = "managed-isolation-study-paused"
 _RECOVERY_SCOPE = "managed-isolation-study-recovery"
 
 
@@ -87,6 +91,57 @@ def qualify_isolation_study_command(
     except _OPERATION_ERRORS as exc:
         return 1, {"scope": _STUDY_SCOPE, "ok": False, "attempt_id": run_id, "error": str(exc)}
     return 0, {"ok": True, **report}
+
+
+def qualify_isolation_study_paused_command(
+    *, lab: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
+) -> tuple[int, dict[str, object]]:
+    """Observe all six enrolled guests while paused and verify their retirement."""
+    _require_operation(operator_authorized, timeout, cleanup_timeout)
+    config = load_native_isolation_config(lab)
+    run_id = uuid4().hex
+    try:
+        with _cancellation_signals() as cancellation, pin_network_namespace(expected=config.namespace) as namespace:
+            observation, digest = qualify_native_isolation_study_paused(
+                config.state, config.groups, policy=config.policy, namespace=namespace,
+                budget=Budget(run_id, monotonic() + timeout, cancellation), cleanup_seconds=cleanup_timeout,
+                operator_authorized=True,
+            )
+    except NativeIsolationActiveRun as exc:
+        return 1, {"scope": _PAUSED_SCOPE, "ok": False, "run_id": exc.run_id, "error": str(exc)}
+    except _OPERATION_ERRORS as exc:
+        return 1, {"scope": _PAUSED_SCOPE, "ok": False, "attempt_id": run_id, "error": str(exc)}
+    return 0, {"scope": _PAUSED_SCOPE, "ok": True, "run_id": run_id, "enrollment_verification": "exact-enrollment",
+               "paused_observation": observation, "paused_report_sha256": digest}
+
+
+def show_isolation_study_paused_command(*, lab: Path, run_id: str, operator_authorized: bool) -> tuple[int, dict[str, object]]:
+    """Read a retired paused observation from the original journal and verify its enrollment."""
+    _require_operation(operator_authorized)
+    try:
+        run_id = experiment_id(run_id)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    config = load_native_isolation_config(lab)
+    summary = {"scope": _PAUSED_SCOPE, "run_id": run_id}
+    try:
+        with open_native_qemu_state(config.state, operator_authorized=True) as lease:
+            retained = lease.journal.paused_report(run_id)
+        if retained is None:
+            return 1, {**summary, "ok": False, "status": "no-paused-report"}
+        observation, digest = retained
+        environments = sorted((group.environment for group in config.groups), key=lambda environment: environment.instance_id)
+        expected_instances = [{"instance_id": environment.instance_id, "environment_sha256": environment.plan.sha256,
+                               "machine_ids": sorted(attachment.machine_id for attachment in environment.attachments)}
+                              for environment in environments]
+        if observation.get("version") != 2 or observation.get("instances") != expected_instances:
+            raise RecoveryRequired("The paused report must identify the exact isolation study enrollment and plans")
+        expected = isolation_paused_enrollment_sha256(config.state, config.groups, config.policy, config.namespace)
+        verification = verify_native_paused_enrollment(observation, expected)
+    except _OPERATION_ERRORS as exc:
+        return 1, {**summary, "ok": False, "error": str(exc)}
+    return 0, {**summary, "ok": True, "enrollment_verification": verification,
+               "paused_observation": observation, "paused_report_sha256": digest}
 
 
 def recover_isolation_study_command(

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the protected native isolation manifest and public command routing."""
 
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from hashlib import sha256
 from io import StringIO
@@ -255,9 +255,79 @@ class NativeIsolationCliTests(unittest.TestCase):
         self.pin.assert_not_called()
         self.load.assert_not_called()
 
+    def test_paused_qualification_has_its_own_deadline_and_never_reserves_a_run_packet(self):
+        receipt = {"version": 2, "enrollment_sha256": "a" * 64}
+        with patch("chameleon.qemu_isolation_cli.qualify_native_isolation_study_paused", return_value=(receipt, "b" * 64)) as qualify:
+            code, payload = _command("qualify-isolation-study-paused", *self.args, "--timeout", "12", "--cleanup-timeout", "14")
+
+        self.assertEqual((code, payload["paused_observation"], payload["paused_report_sha256"]), (0, receipt, "b" * 64))
+        self.assertEqual(payload["enrollment_verification"], "exact-enrollment")
+        self.assertEqual(self.events, ["namespace pinned", "namespace verified and closed"])
+        self.assertEqual(qualify.call_args.args, (self.config.state, self.config.groups))
+        options = qualify.call_args.kwargs
+        self.assertEqual((options["budget"].run_id, options["cleanup_seconds"], options["namespace"]),
+                         (payload["run_id"], 14, self.namespace))
+        self.assertIs(options["budget"].cancellation, self.cancellation)
+        self.run.assert_not_called()
+        self.output.assert_not_called()
+
+    def test_enrollment_returns_the_observed_lab_to_standard_output(self):
+        recipe = _LAB.with_name("recipe.json")
+        lab, _ = isolation_documents()
+        with patch("chameleon.qemu_isolation_lab.enroll_isolation_study_command", return_value=lab) as enroll:
+            code, observed = _command("enroll-isolation-study", "--recipe", str(recipe), "--operator-authorized", "--timeout", "22")
+
+        self.assertEqual((code, observed), (0, lab))
+        enroll.assert_called_once_with(recipe=recipe, operator_authorized=True, timeout=22)
+        self.load.assert_not_called()
+        self.pin.assert_not_called()
+
+    def test_enrollment_refuses_to_print_a_lab_larger_than_the_reader_accepts(self):
+        with patch("chameleon.qemu_isolation_lab.enroll_isolation_study_command", return_value={"path": "a" * MAX_CONFIG_BYTES}):
+            code, failure = _command("enroll-isolation-study", "--recipe", str(_LAB), "--operator-authorized")
+
+        self.assertEqual((code, failure["ok"]), (1, False))
+        self.assertIn("lab configuration byte limit", failure["error"])
+
+    def test_show_paused_uses_the_original_enrollment_and_protected_journal_only(self):
+        from chameleon.qemu_isolation_study import isolation_paused_enrollment_sha256
+
+        lab, marker = isolation_documents()
+        with patch.object(config, "_read_operator_file", return_value=marker):
+            selected = config._configuration(lab)
+        expected = isolation_paused_enrollment_sha256(selected.state, selected.groups, selected.policy, selected.namespace)
+        instances = [{"instance_id": fixture.binding.instance_id, "environment_sha256": fixture.binding.plan.sha256,
+                      "machine_ids": ["receiver", "sender", "witness"]} for fixture in isolation_fixture()]
+        observation = {"version": 2, "instances": instances, "enrollment_sha256": expected}
+        journal = SimpleNamespace(paused_report=lambda run_id: (observation, "b" * 64) if run_id == _ACTIVE else None)
+
+        with patch("chameleon.qemu_isolation_cli.open_native_qemu_state", return_value=nullcontext(SimpleNamespace(journal=journal))) as opened:
+            self.load.return_value = selected
+            code, payload = _command("show-isolation-study-paused", _ACTIVE, *self.args)
+            self.assertEqual((code, payload["enrollment_verification"], payload["paused_report_sha256"]),
+                             (0, "exact-enrollment", "b" * 64))
+            opened.assert_called_once_with(selected.state, operator_authorized=True)
+
+            self.load.return_value = replace(selected, namespace=replace(selected.namespace, inode=56))
+            code, changed = _command("show-isolation-study-paused", _ACTIVE, *self.args)
+            self.assertEqual(code, 1)
+            self.assertIn("exact enrolled native configuration", changed["error"])
+            self.assertNotIn("paused_observation", changed)
+
+            observation.update(version=1)
+            code, legacy = _command("show-isolation-study-paused", _ACTIVE, *self.args)
+            self.assertEqual(code, 1)
+            self.assertNotIn("paused_observation", legacy)
+            code, absent = _command("show-isolation-study-paused", "e" * 32, *self.args)
+            self.assertEqual((code, absent["status"]), (1, "no-paused-report"))
+        self.pin.assert_not_called()
+        self.run.assert_not_called()
+
     def test_requires_operator_authority_and_valid_budget_before_loading_lab(self):
         for args in (("check-isolation-study", "--lab", str(_LAB)),
                      ("qualify-isolation-study", *self.args, "--output", str(_OUTPUT), "--timeout", "0"),
+                     ("qualify-isolation-study-paused", *self.args, "--cleanup-timeout", "0"),
+                     ("show-isolation-study-paused", "../missing", *self.args),
                      ("recover-isolation-study", "../missing", *self.args)):
             with self.subTest(args=args):
                 code, report = _command(*args)

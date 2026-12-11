@@ -13,11 +13,13 @@ from .paused_report import _SHA256
 from .qemu_native_launcher import NativeQemuGuest, NativeQemuLaunchPolicy
 from .qemu_native_state import NativeQemuStateEnrollment
 from .qemu_udp_probe_consoles import NativeUdpProbeConsole
-from .scoped_route_probe_receipt import ScopedDnsFrontendProbeReceipt, ScopedRouteProbeReceipt
+from .scoped_route_probe_receipt import ScopedDnsFrontendProbeReceipt, ScopedIsolationProbeReceipt, ScopedRouteProbeReceipt
 from .udp_peer_probe_trace import udp_probe_port_document
 
 
-type _EnrolledRole = tuple[str, NativeQemuGuest, ScopedDnsFrontendProbeReceipt | ScopedRouteProbeReceipt, NativeUdpProbeConsole]
+type _EnrolledRole = tuple[
+    str, NativeQemuGuest, ScopedDnsFrontendProbeReceipt | ScopedIsolationProbeReceipt | ScopedRouteProbeReceipt, NativeUdpProbeConsole,
+]
 
 
 def _role_document(enrollment: _EnrolledRole) -> dict[str, object]:
@@ -37,7 +39,7 @@ def _role_document(enrollment: _EnrolledRole) -> dict[str, object]:
 
 
 def native_paused_enrollment_sha256(
-    profile: Literal["dns-frontend-study", "udp-peer-batch"], state: NativeQemuStateEnrollment, *,
+    profile: Literal["dns-frontend-study", "udp-peer-batch", "udp-isolation-study"], state: NativeQemuStateEnrollment, *,
     policy: NativeQemuLaunchPolicy, namespace: NetworkNamespaceIdentity,
     groups: tuple[tuple[NetworkEnvironmentBindings, tuple[_EnrolledRole, ...]], ...],
 ) -> str:

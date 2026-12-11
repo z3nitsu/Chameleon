@@ -164,12 +164,18 @@ def main(argv: list[str] | None = None) -> int:
     inspect_dns_study.add_argument("--instance", required=True, help="Enrolled environment instance ID")
     inspect_dns_study.add_argument("--machine", required=True, help="Enrolled machine ID")
     inspect_dns_study.add_argument("--kind", required=True, choices=("broker", "console"), help="Original broker row or guest receipt")
+    enroll_isolation = network_actions.add_parser("enroll-isolation-study", help="Observe and print the protected isolation lab enrollment")
+    enroll_isolation.add_argument("--recipe", required=True, type=Path, help="Protected isolation study recipe")
+    enroll_isolation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    enroll_isolation.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Enrollment deadline in seconds")
     for action, description in (
         ("check", "Check native isolation study readiness without starting guests"),
         ("qualify", "Run the fixed native isolation study and retain its packet"),
+        ("qualify-paused", "Check all enrolled isolation guests while paused and retire them"),
         ("recover", "Retire the original native isolation study"),
     ):
-        operation = network_actions.add_parser(f"{action}-isolation-study", help=description)
+        command = "qualify-isolation-study-paused" if action == "qualify-paused" else f"{action}-isolation-study"
+        operation = network_actions.add_parser(command, help=description)
         operation.add_argument("--lab", required=True, type=Path, help="Protected native isolation study enrollment JSON")
         operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
         if action != "recover":
@@ -180,6 +186,10 @@ def main(argv: list[str] | None = None) -> int:
             operation.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
         if action == "recover":
             operation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    show_paused_isolation = network_actions.add_parser("show-isolation-study-paused", help="Read a retired isolation admission report")
+    show_paused_isolation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    show_paused_isolation.add_argument("--lab", required=True, type=Path, help="Original protected isolation study enrollment JSON")
+    show_paused_isolation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
     verify_isolation_study = network_actions.add_parser("verify-isolation-study", help="Verify a completed native isolation study packet")
     verify_isolation_study.add_argument("packet", type=Path, help="Completed isolation study packet directory")
     verify_isolation_study.add_argument("--manifest-sha256", help="Previously recorded SHA-256 of the complete marker")
@@ -514,9 +524,26 @@ def main(argv: list[str] | None = None) -> int:
                 except (OSError, ValueError) as exc:
                     raise ConfigurationError(str(exc)) from exc
                 output = {"ok": True, **report}
-            elif args.action in ("check-isolation-study", "qualify-isolation-study", "recover-isolation-study"):
+            elif args.action == "enroll-isolation-study":
+                from .config import MAX_CONFIG_BYTES
+                from .evidence_manifest import canonical_json
+                from .qemu_isolation_lab import enroll_isolation_study_command
+
+                output = enroll_isolation_study_command(
+                    recipe=args.recipe, operator_authorized=args.operator_authorized, timeout=args.timeout,
+                )
+                encoded = canonical_json(output)
+                if len(encoded) + 1 > MAX_CONFIG_BYTES:
+                    raise ConfigurationError("The observed isolation enrollment exceeds the lab configuration byte limit")
+                print(encoded.decode("utf-8"))
+                return 0
+            elif args.action in (
+                "check-isolation-study", "qualify-isolation-study", "qualify-isolation-study-paused",
+                "show-isolation-study-paused", "recover-isolation-study",
+            ):
                 from .qemu_isolation_cli import (
-                    check_isolation_study_command, qualify_isolation_study_command, recover_isolation_study_command,
+                    check_isolation_study_command, qualify_isolation_study_command, qualify_isolation_study_paused_command,
+                    recover_isolation_study_command, show_isolation_study_paused_command,
                 )
 
                 options = {"lab": args.lab, "operator_authorized": args.operator_authorized}
@@ -526,6 +553,12 @@ def main(argv: list[str] | None = None) -> int:
                     code, output = qualify_isolation_study_command(
                         output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
                     )
+                elif args.action == "qualify-isolation-study-paused":
+                    code, output = qualify_isolation_study_paused_command(
+                        timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                    )
+                elif args.action == "show-isolation-study-paused":
+                    code, output = show_isolation_study_paused_command(run_id=args.run_id, **options)
                 else:
                     code, output = recover_isolation_study_command(run_id=args.run_id, cleanup_timeout=args.cleanup_timeout, **options)
                 print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)

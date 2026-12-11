@@ -17,6 +17,8 @@ from .isolation_probe_console import find_isolation_probe_started, verify_isolat
 from .isolation_probe_enrollment import (
     ISOLATION_INSTANCES, ISOLATION_ROLES, IsolationProbeEnrollment, IsolationProbeEnrollmentError, compile_isolation_probe,
 )
+from .link_topology import NetworkNamespaceIdentity
+from .native_paused_enrollment import native_paused_enrollment_sha256
 from .network_attribution import NetworkEnvironmentBindings
 from .network_ethernet import EthernetPort
 from .probe_profile import ISOLATION_PROBE_KERNEL_COMMAND_LINE
@@ -233,6 +235,40 @@ def check_native_isolation_study(
         state, groups, policy=policy, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
     ) as (batch, _, _):
         batch.check_launch_ready(budget=budget)
+
+
+def isolation_paused_enrollment_sha256(
+    state: NativeQemuStateEnrollment, groups: tuple[NativeIsolationEnvironment, ...], policy: NativeQemuLaunchPolicy,
+    namespace_identity: NetworkNamespaceIdentity,
+) -> str:
+    """Bind a paused report to the exact reviewed isolation deployment."""
+    if type(namespace_identity) is not NetworkNamespaceIdentity:
+        raise ContainmentRejected("A native isolation paused report requires an enrolled namespace identity")
+    require_native_isolation_layout(state, groups, policy)
+    enrollments = tuple(
+        (group.environment, tuple((entry.probe.role, entry.guest, entry.image, entry.console) for entry in group.guests))
+        for group in groups
+    )
+    return native_paused_enrollment_sha256(
+        "udp-isolation-study", state, policy=policy, namespace=namespace_identity, groups=enrollments,
+    )
+
+
+def qualify_native_isolation_study_paused(
+    state: NativeQemuStateEnrollment, groups: tuple[NativeIsolationEnvironment, ...], *, policy: NativeQemuLaunchPolicy,
+    namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, cleanup_seconds: float,
+) -> tuple[dict[str, object], str]:
+    """Admit the six enrolled guests and verify retirement while all stay paused."""
+    if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
+        raise ContainmentRejected("The native isolation study requires a bounded cleanup budget")
+    with _open_isolation_study(
+        state, groups, policy=policy, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
+    ) as (batch, _, _):
+        enrollment_sha256 = isolation_paused_enrollment_sha256(state, groups, policy, namespace.identity)
+        return batch.qualify_paused(
+            namespace, budget=budget, cleanup_seconds=cleanup_seconds, operator_authorized=True,
+            scope="udp-qualification-v1", enrollment_sha256=enrollment_sha256,
+        )
 
 
 def _ready_listeners(
