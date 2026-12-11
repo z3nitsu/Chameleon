@@ -13,7 +13,9 @@ from uuid import UUID
 
 from .connected_qemu_runtime import _require_caller_pid_namespace
 from .controller import Budget
-from .host_link_identity import _NS_GET_NSTYPE, _boot_id, _descend, _identity, _open_directory, _read_entry, _require_procfs
+from .host_link_identity import (
+    PinnedNetworkNamespace, _NS_GET_NSTYPE, _boot_id, _descend, _identity, _open_directory, _read_entry, _require_procfs,
+)
 from .link_topology import LinkTopologyError
 from .qemu_runtime import _MAX_NUMBER, _MAX_STAT, _start_ticks
 from .qemu_stream_attachment import _require_process_anchor
@@ -152,7 +154,7 @@ def _sample(
 def read_qemu_guard_identity(pid: int, pidfd: int, budget: Budget) -> QemuGuardIdentity:
     """Require two matching identity samples for the caller's held live pidfd.
 
-    The caller establishes ownership of the child and retains its pidfd.
+    The caller establishes ownership of the process and retains its pidfd.
     The returned facts are a snapshot for exact-context comparison, with no
     command line, execution, or exit claim. Proc mount identity is its root
     device and inode, so equivalent bind mounts may expose the same identity.
@@ -198,3 +200,29 @@ def read_qemu_guard_identity(pid: int, pidfd: int, budget: Budget) -> QemuGuardI
             raise QemuGuardIdentityError("Could not safely establish the live QEMU guard identity") from exc
     budget.check()
     return second
+
+
+def require_current_qemu_guard_identity(namespace: PinnedNetworkNamespace, budget: Budget) -> None:
+    """Exercise the guard's pidfs and proc checks on the controller before reservation."""
+    budget.check()
+    namespace.recheck()
+    pid = os.getpid()
+    try:
+        with ExitStack() as stack:
+            pidfd = os.pidfd_open(pid, 0)
+            stack.callback(os.close, pidfd)
+            if os.get_inheritable(pidfd):
+                raise QemuGuardIdentityError("The controller's pidfd must be close-on-exec")
+            observed = read_qemu_guard_identity(pid, pidfd, budget)
+            proc_mount = _identity(os.fstat(namespace._proc_fd))
+    except TimeoutError:
+        raise
+    except (AttributeError, OSError) as exc:
+        raise QemuGuardIdentityError("Could not open or check the controller's Linux pidfd") from exc
+    if (
+        observed.pid != pid or observed.boot_id != namespace.identity.boot_id
+        or (observed.proc_mount_device, observed.proc_mount_inode) != proc_mount
+    ):
+        raise QemuGuardIdentityError("The controller's guard identity differs from its pinned host scope")
+    namespace.recheck()
+    budget.check()

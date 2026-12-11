@@ -213,6 +213,49 @@ class PidfdInfoTests(unittest.TestCase):
                 self.assertEqual(cdll.return_value.fstatfs.call_args.args[0], DUP_FD)
 
 
+class ControllerGuardIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.budget = Budget("controller-guard", monotonic() + 5, Event())
+        self.namespace = SimpleNamespace(identity=SimpleNamespace(boot_id=BOOT), _proc_fd=PROC, recheck=Mock())
+        self.os = SimpleNamespace(
+            getpid=Mock(return_value=PID), pidfd_open=Mock(return_value=INPUT_FD), get_inheritable=Mock(return_value=False),
+            fstat=Mock(return_value=metadata(IDENTITY.proc_mount_device, IDENTITY.proc_mount_inode)), close=Mock(),
+        )
+        self.observe = Mock(return_value=IDENTITY)
+        self.enterContext(patch.multiple(guard, os=self.os, read_qemu_guard_identity=self.observe))
+
+    def test_controller_sample_closes_its_fd_and_checks_original_scope(self):
+        guard.require_current_qemu_guard_identity(self.namespace, self.budget)
+        self.os.pidfd_open.assert_called_once_with(PID, 0)
+        self.observe.assert_called_once_with(PID, INPUT_FD, self.budget)
+        self.os.fstat.assert_called_once_with(PROC)
+        self.os.close.assert_called_once_with(INPUT_FD)
+        self.assertEqual(self.namespace.recheck.call_count, 2)
+
+    def test_controller_checks_open_failures_and_flags_before_inspection(self):
+        self.os.pidfd_open.side_effect = PermissionError("scripted pidfd open refusal")
+        with self.assertRaisesRegex(guard.QemuGuardIdentityError, "controller's Linux pidfd"):
+            guard.require_current_qemu_guard_identity(self.namespace, self.budget)
+        self.os.close.assert_not_called()
+        self.os.pidfd_open.side_effect = None
+        self.os.get_inheritable.return_value = True
+        with self.assertRaisesRegex(guard.QemuGuardIdentityError, "close-on-exec"):
+            guard.require_current_qemu_guard_identity(self.namespace, self.budget)
+        self.observe.assert_not_called()
+        self.os.close.assert_called_once_with(INPUT_FD)
+
+    def test_controller_closes_its_fd_when_guard_inspection_or_scope_comparison_fails(self):
+        self.observe.side_effect = guard.QemuGuardIdentityError("scripted missing pidfs")
+        with self.assertRaisesRegex(guard.QemuGuardIdentityError, "missing pidfs"):
+            guard.require_current_qemu_guard_identity(self.namespace, self.budget)
+        self.os.close.assert_called_once_with(INPUT_FD)
+        self.observe.side_effect = None
+        self.os.fstat.return_value = metadata(3, 2)
+        with self.assertRaisesRegex(guard.QemuGuardIdentityError, "pinned host scope"):
+            guard.require_current_qemu_guard_identity(self.namespace, self.budget)
+        self.assertEqual(self.os.close.call_args_list, [call(INPUT_FD)] * 2)
+
+
 class NamespaceTests(unittest.TestCase):
     def test_namespace_link_type_and_remaining_target_are_both_checked(self):
         values = SimpleNamespace(

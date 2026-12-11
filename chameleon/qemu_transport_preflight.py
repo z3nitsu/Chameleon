@@ -21,7 +21,7 @@ from .connected_qemu_runtime import _require_caller_pid_namespace
 from .controller import Budget, ContainmentRejected, RunCancelled
 from .host_link_identity import PinnedNetworkNamespace, _descend, _identity, _open_directory, _read_entry, pin_network_namespace
 from .link_topology import LinkTopologyError
-from .qemu_guard_identity import QemuGuardIdentityError, read_qemu_guard_identity
+from .qemu_guard_identity import QemuGuardIdentityError, read_qemu_guard_identity, require_current_qemu_guard_identity
 from .qemu_guard_retirement import _require_recoverable_scope
 from .qemu_native_launcher import _WAIT_SAME_THREAD, _require_guest_namespace, _require_no_launch_capabilities
 from .qemu_runtime import _MAX_STATUS
@@ -297,6 +297,9 @@ def check_native_transport_primitives(*, operator_authorized: bool, timeout: int
         with _cancellation_signals() as cancellation, pin_network_namespace() as namespace:
             budget = Budget(uuid4().hex, deadline, cancellation)
             _require_scope(namespace, budget)
+            checks[stage] = True
+            stage = "controller_guard_identity"
+            require_current_qemu_guard_identity(namespace, budget)
             checks[stage] = True
             stage = "unix_diag_availability"
             with hold_unix_diag_capability(namespace) as capability:

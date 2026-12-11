@@ -59,6 +59,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.enterContext(patch.object(self.namespace, "recheck"))
         self.native_guard = self.enterContext(patch("chameleon.qemu_native_launcher._require_native_launch"))
         self.guard_preflight = self.enterContext(patch("chameleon.qemu_native_launcher.require_qemu_guard_preflight"))
+        self.guard_identity = self.enterContext(patch("chameleon.qemu_native_launcher.require_current_qemu_guard_identity"))
         self.kvm = self.enterContext(patch("chameleon.qemu_native_launcher.require_kvm_api"))
         self.descriptor_capacity = self.enterContext(patch("chameleon.qemu_native_launcher.require_native_qemu_descriptor_capacity"))
         original = environment("native-fixture")
@@ -136,6 +137,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         after = self.journal_path.stat()
         self.assertEqual((after.st_ino, after.st_size, after.st_mtime_ns), (before.st_ino, before.st_size, before.st_mtime_ns))
         self.assertEqual(list(self.journal_path.parent.iterdir()), [self.journal_path])
+        self.guard_identity.assert_called_once_with(self.namespace, self.budget)
         self.kvm.assert_called_once_with(self.namespace, uid=UID, budget=self.budget)
         self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget)
         self.assertEqual(self.open_boot.call_count, len(self.guests))
@@ -173,6 +175,48 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.guard_preflight.assert_called_once_with(source_uid=UID, serial_limit_bytes=self.policy.serial_limit_bytes)
         self.open_executable.assert_not_called()
         self.open_console.assert_not_called()
+
+    def test_unavailable_guard_identity_stops_all_startup_paths_before_reservation(self):
+        original = self.journal_path.read_bytes()
+        before = self.journal_path.stat()
+        fault = QemuGuardIdentityError("scripted pidfs identity unavailable")
+        self.guard_identity.side_effect = fault
+        provider = Mock()
+        provider.read_boot_id.return_value = NAMESPACE.boot_id
+        with (
+            patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(provider)),
+            patch.object(self.journal, "reserve", wraps=self.journal.reserve) as reserve,
+            self.open_batch() as managed,
+        ):
+            operations = (
+                ("readiness", lambda: managed.check_launch_ready(budget=self.budget)),
+                ("paused", lambda: managed.qualify_paused(
+                    self.namespace, budget=self.budget, cleanup_seconds=5, operator_authorized=True,
+                )),
+                ("full", lambda: managed.serve(
+                    self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True,
+                )),
+            )
+            for scope, invoke in operations:
+                with self.subTest(scope=scope):
+                    with self.assertRaises(QemuGuardIdentityError) as raised:
+                        invoke()
+                    self.assertIs(raised.exception, fault)
+                    self.assertIsNone(managed.active_run_id())
+                    with self.assertRaises(RecoveryRequired):
+                        self.journal.states(RUN)
+
+        self.assertEqual(self.guard_identity.call_args_list, [call(self.namespace, self.budget)] * len(operations))
+        reserve.assert_not_called()
+        provider.start_paused.assert_not_called()
+        self.kvm.assert_not_called()
+        self.open_executable.assert_not_called()
+        self.open_boot.assert_not_called()
+        self.open_console.assert_not_called()
+        self.assertEqual(self.journal_path.read_bytes(), original)
+        after = self.journal_path.stat()
+        self.assertEqual((after.st_ino, after.st_size, after.st_mtime_ns), (before.st_ino, before.st_size, before.st_mtime_ns))
+        self.assertEqual(list(self.journal_path.parent.iterdir()), [self.journal_path])
 
     def test_descriptor_capacity_checks_held_inputs_before_readiness_or_reservation(self):
         held = set()
@@ -240,6 +284,15 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.assertIsNone(self.journal.active_run_id())
             order.append("preflight")
 
+        def verify_guard_identity(namespace, budget):
+            self.assertEqual((namespace, budget), (self.namespace, self.budget))
+            self.assertIsNone(self.journal.active_run_id())
+            order.append("guard-identity")
+
+        def verify_kvm(namespace, *, uid, budget):
+            self.assertEqual((namespace, uid, budget), (self.namespace, UID, self.budget))
+            order.append("kvm")
+
         def check_capacity(namespace, *, guest_count, budget):
             self.assertEqual((namespace, guest_count, budget), (self.namespace, len(self.guests), self.budget))
             self.assertIsNone(self.journal.active_run_id())
@@ -271,6 +324,8 @@ class NativeQemuLauncherTests(unittest.TestCase):
                 order.append("boot-close")
 
         self.native_guard.side_effect = verify_prerequisites
+        self.guard_identity.side_effect = verify_guard_identity
+        self.kvm.side_effect = verify_kvm
         self.descriptor_capacity.side_effect = check_capacity
         provider.start_paused.side_effect = start
         self.open_boot.side_effect = pin_boot
@@ -294,7 +349,8 @@ class NativeQemuLauncherTests(unittest.TestCase):
                 self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True,
             ), result)
             self.assertEqual(order, [
-                "preflight", "boot-open", "boot-open", "descriptor-capacity", "start", "start", "boot-close", "boot-close",
+                "preflight", "guard-identity", "kvm", "boot-open", "boot-open", "descriptor-capacity",
+                "start", "start", "boot-close", "boot-close",
             ])
             self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget)
             self.assertTrue(all(state.phase is BatchPhase.PAUSED for state in self.journal.states(RUN)))
@@ -433,6 +489,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
                               max_frames_per_port=1, operator_authorized=True)
         self.open_state.assert_called_once_with(self.enrollment, recover=True, operator_authorized=True)
         self.native_guard.assert_not_called()
+        self.guard_identity.assert_not_called()
         self.open_console.assert_not_called()
 
     @contextmanager

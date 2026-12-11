@@ -22,6 +22,7 @@ class QemuTransportPreflightTests(unittest.TestCase):
     def setUp(self):
         self.namespace = Mock(_proc_fd=15, identity=SimpleNamespace(boot_id="boot"))
         self.scope = self.enterContext(patch.object(probe, "_require_scope"))
+        self.controller_guard = self.enterContext(patch.object(probe, "require_current_qemu_guard_identity"))
         self.platform = self.enterContext(patch.object(probe, "_require_platform", return_value=(1000, 1000)))
         self.enterContext(patch.object(probe, "pin_network_namespace", return_value=nullcontext(self.namespace)))
         self.capability = self.enterContext(patch.object(probe, "hold_unix_diag_capability"))
@@ -68,18 +69,37 @@ class QemuTransportPreflightTests(unittest.TestCase):
             with self.subTest(authorized=authorized, timeout=timeout), self.assertRaises(ConfigurationError):
                 probe.check_native_transport_primitives(operator_authorized=authorized, timeout=timeout)
         self.platform.assert_not_called()
+        self.controller_guard.assert_not_called()
         self.pair.assert_not_called()
 
     def test_scope_and_availability_must_pass_before_any_sockets_or_child(self):
         self.scope.side_effect = probe.ContainmentRejected("The caller scope differs")
         status, report = self.check()
         self.assertEqual((status, report["failed_stage"], report["checks"]), (1, "scope", {}))
+        self.controller_guard.assert_not_called()
         self.scope.side_effect = None
         self.capability.side_effect = UnixDiagCapabilityError("No already loaded handler")
         status, report = self.check()
-        self.assertEqual((status, report["failed_stage"], report["checks"]), (1, "unix_diag_availability", {"scope": True}))
+        self.assertEqual((status, report["failed_stage"], report["checks"]), (
+            1, "unix_diag_availability", {"scope": True, "controller_guard_identity": True},
+        ))
         self.pair.assert_not_called()
         self.hold.assert_not_called()
+
+    def test_controller_guard_refusal_prevents_transport_and_child_activity(self):
+        def refuse(namespace, budget):
+            self.scope.assert_called_once_with(namespace, budget)
+            self.assertIs(namespace, self.namespace)
+            self.capability.assert_not_called()
+            raise probe.QemuGuardIdentityError("The controller guard identity could not be established.")
+
+        self.controller_guard.side_effect = refuse
+        status, report = self.check()
+        self.assertEqual((status, report["failed_stage"], report["checks"]), (1, "controller_guard_identity", {"scope": True}))
+        self.assertEqual(report["error"], "The controller guard identity could not be established.")
+        self.pair.assert_not_called()
+        self.hold.assert_not_called()
+        self.guard_identity.assert_not_called()
 
     def test_diag_refusal_closes_endpoints_before_any_child(self):
         try:
@@ -99,9 +119,11 @@ class QemuTransportPreflightTests(unittest.TestCase):
         status, report = self.check()
         self.assertEqual((status, report), (0, {
             "ok": True, "scope": "native-transport-primitives", "live_containment_verified": False,
-            "checks": {"scope": True, "unix_diag_availability": "live-module", "reciprocal_sock_diag": True,
+            "checks": {"scope": True, "controller_guard_identity": True,
+                       "unix_diag_availability": "live-module", "reciprocal_sock_diag": True,
                        "owned_child": True, "pidfd_getfd": True, "kcmp_file": True},
         }))
+        self.controller_guard.assert_called_once_with(*self.scope.call_args_list[0].args)
         self.pair.assert_called_once_with(socket.AF_UNIX, socket.SOCK_STREAM)
         duplicate, compare = [item.args for item in self.compare.call_args_list]
         self.assertEqual((duplicate[0], tuple(value.value for value in duplicate[1:])), (probe._SYS_PIDFD_GETFD, (21, 17, 0)))

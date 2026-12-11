@@ -33,7 +33,7 @@ from .qemu_direct_launch import build_direct_qemu_argv
 from .qemu_dns_environment import QemuDnsPortCandidate
 from .qemu_dns_session import QemuDnsPortEnrollment
 from .qemu_exec_guard import require_qemu_guard_preflight, spawn_guarded_qemu
-from .qemu_guard_identity import read_qemu_guard_identity
+from .qemu_guard_identity import read_qemu_guard_identity, require_current_qemu_guard_identity
 from .qemu_guard_retirement import _require_initial_pid_namespace, _require_recoverable_scope
 from .qemu_executable import PinnedQemuExecutable, QemuExecutableFacts, _recheck_qemu_executable, open_qemu_launch_executable
 from .qemu_kvm import require_kvm_api
@@ -164,6 +164,7 @@ class NativeQemuEthernetBatch(ManagedQemuEthernetBatch):
             source_uid=self._launch_policy.uid, serial_limit_bytes=self._launch_policy.serial_limit_bytes,
         )
         _require_native_launch(self._namespace, self._launch_policy, budget)
+        require_current_qemu_guard_identity(self._namespace, budget)
         require_kvm_api(self._namespace, uid=self._launch_policy.uid, budget=budget)
         return self._prepare_inputs(budget)
 
