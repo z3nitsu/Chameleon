@@ -37,6 +37,13 @@ class DirectLogStorageError(PreflightError):
     """The Linux direct-log allocation limit could not be established."""
 
 
+def _require_storage_inputs(directory: str, owner_uid: int, capacity_bytes: int, inode_capacity: int) -> None:
+    if type(directory) is not str or not _canonical_path(directory) or not _valid_uid(owner_uid):
+        raise DirectLogStorageError("Storage enrollment requires a canonical private Linux directory and owner")
+    if any(type(value) is not int or not 1 <= value <= _MAX_CAPACITY for value in (capacity_bytes, inode_capacity)):
+        raise DirectLogStorageError("Storage enrollment requires positive mount and allocation limits")
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DirectLogStoragePolicy:
     """Trusted operator enrollment of one standalone writable tmpfs mount."""
@@ -51,18 +58,14 @@ class DirectLogStoragePolicy:
     inode_capacity: int
 
     def __post_init__(self) -> None:
-        if type(self.directory) is not str or not _canonical_path(self.directory) or not _valid_uid(self.directory_owner_uid):
-            raise DirectLogStorageError("Storage enrollment requires a canonical private Linux directory and owner")
+        _require_storage_inputs(self.directory, self.directory_owner_uid, self.capacity_bytes, self.inode_capacity)
         if type(self.host_boot_id) is not str or not _UUID.fullmatch(self.host_boot_id):
             raise DirectLogStorageError("Storage enrollment requires a canonical Linux boot UUID")
         for identity in (self.directory_identity, self.mount_namespace_identity):
             if type(identity) is not LogIdentity or not (0 < identity.device <= 2**64 - 1 and identity.inode <= 2**64 - 1):
                 raise DirectLogStorageError("Storage enrollment requires bounded directory and namespace identities")
-        for value, limit in (
-            (self.mount_id, _MAX_MOUNT_ID), (self.capacity_bytes, _MAX_CAPACITY), (self.inode_capacity, _MAX_CAPACITY),
-        ):
-            if type(value) is not int or not 1 <= value <= limit:
-                raise DirectLogStorageError("Storage enrollment requires positive mount and allocation limits")
+        if type(self.mount_id) is not int or not 1 <= self.mount_id <= _MAX_MOUNT_ID:
+            raise DirectLogStorageError("Storage enrollment requires positive mount and allocation limits")
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,17 +81,19 @@ class DirectLogStorageFacts:
     inode_capacity: int
 
 
-def _pin_mount_namespace(stack: ExitStack, ns_dir: int, expected: LogIdentity) -> int:
+def _pin_mount_namespace(stack: ExitStack, ns_dir: int, expected: LogIdentity | None) -> int:
     import fcntl
 
-    reference = f"mnt:[{expected.inode}]"
-    if os.readlink("mnt", dir_fd=ns_dir) != reference:
+    reference = os.readlink("mnt", dir_fd=ns_dir)
+    if expected is not None and reference != f"mnt:[{expected.inode}]":
         raise DirectLogStorageError("The calling thread's mount namespace differs from enrollment")
     # This fixed proc magic link intentionally opens the kernel namespace object.
     fd = os.open("mnt", os.O_RDONLY | os.O_CLOEXEC, dir_fd=ns_dir)
     stack.callback(os.close, fd)
+    device, inode = _identity(os.fstat(fd))
     if (
-        _identity(os.fstat(fd)) != (expected.device, expected.inode)
+        (expected is not None and (device, inode) != (expected.device, expected.inode))
+        or reference != f"mnt:[{inode}]"
         or fcntl.ioctl(fd, _NS_GET_NSTYPE) != _CLONE_NEWNS
         or os.readlink("mnt", dir_fd=ns_dir) != reference
     ):
@@ -162,10 +167,10 @@ def _require_allocation_limits(directory: int, policy: DirectLogStoragePolicy) -
         raise DirectLogStorageError("The live tmpfs does not enforce the enrolled byte and inode allocation limits")
 
 
-def inspect_direct_log_storage(policy: DirectLogStoragePolicy, budget: Budget) -> DirectLogStorageFacts:
-    """Bracket a dedicated tmpfs observation in the calling Linux thread."""
-    if type(policy) is not DirectLogStoragePolicy:
-        raise DirectLogStorageError("Direct-log storage inspection requires an exact operator enrollment")
+def _observe_storage(
+    directory_path: str, directory_owner_uid: int, capacity_bytes: int, inode_capacity: int, budget: Budget,
+    *, policy: DirectLogStoragePolicy | None = None,
+) -> DirectLogStoragePolicy:
     if (
         type(budget) is not Budget or type(budget.deadline) not in (int, float)
         or (type(budget.deadline) is float and not isfinite(budget.deadline))
@@ -175,7 +180,7 @@ def inspect_direct_log_storage(policy: DirectLogStoragePolicy, budget: Budget) -
     try:
         directory_flags, file_flags = _linux_flags()
         with ExitStack() as stack:
-            chain = _directory_chain(policy.directory, policy.directory_owner_uid, directory_flags, stack)
+            chain = _directory_chain(directory_path, directory_owner_uid, directory_flags, stack)
             directory = chain[-1].fd
             proc = _open_directory(stack, "/proc")
             _require_procfs(proc)
@@ -191,7 +196,15 @@ def inspect_direct_log_storage(policy: DirectLogStoragePolicy, budget: Budget) -
             for fd in (thread, fdinfo, ns_dir):
                 if _mount_id(fdinfo, fd, os.fstat(fd).st_ino) != proc_mount:
                     raise DirectLogStorageError("The calling thread's proc entries have a substituted mount")
-            _pin_mount_namespace(stack, ns_dir, policy.mount_namespace_identity)
+            namespace = _pin_mount_namespace(stack, ns_dir, policy.mount_namespace_identity if policy is not None else None)
+            if policy is None:
+                directory_identity = LogIdentity(*_identity(os.fstat(directory)))
+                policy = DirectLogStoragePolicy(
+                    directory=directory_path, directory_owner_uid=directory_owner_uid, directory_identity=directory_identity,
+                    host_boot_id=_boot_id(proc), mount_namespace_identity=LogIdentity(*_identity(os.fstat(namespace))),
+                    mount_id=_mount_id(fdinfo, directory, directory_identity.inode), capacity_bytes=capacity_bytes,
+                    inode_capacity=inode_capacity,
+                )
             expected_directory = policy.directory_identity
             for _ in range(2):
                 budget.check()
@@ -216,7 +229,25 @@ def inspect_direct_log_storage(policy: DirectLogStoragePolicy, budget: Budget) -
         raise
     except (OSError, ValueError) as exc:
         raise DirectLogStorageError("Could not establish the enrolled Linux direct-log storage cap") from exc
+    return policy
+
+
+def observe_direct_log_storage_policy(
+    directory: str, *, directory_owner_uid: int, capacity_bytes: int, inode_capacity: int, budget: Budget,
+) -> DirectLogStoragePolicy:
+    """Sample volatile identities for a prepared mount with independently specified caps."""
+    _require_storage_inputs(directory, directory_owner_uid, capacity_bytes, inode_capacity)
+    return _observe_storage(directory, directory_owner_uid, capacity_bytes, inode_capacity, budget)
+
+
+def inspect_direct_log_storage(policy: DirectLogStoragePolicy, budget: Budget) -> DirectLogStorageFacts:
+    """Bracket a dedicated tmpfs observation in the calling Linux thread."""
+    if type(policy) is not DirectLogStoragePolicy:
+        raise DirectLogStorageError("Direct-log storage inspection requires an exact operator enrollment")
+    _observe_storage(
+        policy.directory, policy.directory_owner_uid, policy.capacity_bytes, policy.inode_capacity, budget, policy=policy,
+    )
     return DirectLogStorageFacts(
-        policy.directory, expected_directory, policy.host_boot_id, policy.mount_namespace_identity,
+        policy.directory, policy.directory_identity, policy.host_boot_id, policy.mount_namespace_identity,
         policy.mount_id, policy.capacity_bytes, policy.inode_capacity,
     )

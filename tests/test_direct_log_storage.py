@@ -146,6 +146,12 @@ class MountNamespaceTests(unittest.TestCase):
             self.close.assert_not_called()
         self.close.assert_called_once_with(21)
 
+    def test_initial_namespace_pin_checks_magic_link_against_descriptor_identity(self):
+        self.readlink.return_value = "mnt:[4026531842]"
+        with ExitStack() as stack, self.assertRaisesRegex(storage.DirectLogStorageError, "could not be pinned"):
+            storage._pin_mount_namespace(stack, 1, None)
+        self.close.assert_called_once_with(21)
+
     def test_wrong_namespace_type_inode_and_symlink_drift_close_fd(self):
         self.ioctl.return_value = 0x40000000
         with ExitStack() as stack, self.assertRaisesRegex(storage.DirectLogStorageError, "could not be pinned"):
@@ -170,10 +176,11 @@ class DirectLogStorageTests(unittest.TestCase):
         self.enterContext(patch.object(storage, "_open_directory", side_effect=[11, 13, 14]))
         self.enterContext(patch.object(storage, "_require_procfs"))
         self.enterContext(patch.object(storage, "_descend", return_value=12))
-        self.ns = self.enterContext(patch.object(storage, "_pin_mount_namespace"))
+        self.ns = self.enterContext(patch.object(storage, "_pin_mount_namespace", return_value=15))
         self.boot = self.enterContext(patch.object(storage, "_boot_id", return_value=BOOT))
         self.metadata = {fd: SimpleNamespace(st_dev=8, st_ino=fd) for fd in (11, 12, 13, 14)}
         self.metadata[10] = SimpleNamespace(st_dev=42, st_ino=500)
+        self.metadata[15] = SimpleNamespace(st_dev=4, st_ino=4026531840)
         self.enterContext(patch.object(storage.os, "fstat", side_effect=self.metadata.__getitem__))
         self.enterContext(patch.object(storage.os, "stat", return_value=self.metadata[11]))
         self.enterContext(patch.object(storage.os, "getpid", return_value=201))
@@ -184,6 +191,51 @@ class DirectLogStorageTests(unittest.TestCase):
         self.capacity = self.enterContext(patch.object(storage.os, "fstatvfs", return_value=SimpleNamespace(**CAPACITY), create=True))
         for name, value in (("major", 0), ("minor", 42)):
             self.enterContext(patch.object(storage.os, name, return_value=value, create=True))
+
+    def observe(self, **overrides):
+        inputs = {
+            "directory": POLICY.directory, "directory_owner_uid": POLICY.directory_owner_uid,
+            "capacity_bytes": POLICY.capacity_bytes, "inode_capacity": POLICY.inode_capacity, "budget": budget(),
+        }
+        return storage.observe_direct_log_storage_policy(**(inputs | overrides))
+
+    def test_observes_identities_with_original_limits_and_rechecks(self):
+        stage = budget()
+        self.assertEqual(self.observe(budget=stage), POLICY)
+        self.assertEqual(self.directory.call_args.args[:3], (POLICY.directory, POLICY.directory_owner_uid, 1))
+        self.assertEqual(self.read.call_args_list, [call(12, 13, 3, 2, stage)] * 2)
+        self.assertEqual(self.capacity.call_args_list, [call(10)] * 2)
+        self.assertEqual(self.recheck.call_count, 2)
+        self.assertEqual(
+            [item.args[2] for item in self.ns.call_args_list],
+            [None, POLICY.mount_namespace_identity, POLICY.mount_namespace_identity],
+        )
+
+    def test_observation_requires_canonical_request_before_opening(self):
+        for invalid in (
+            {"directory": "/var/tmp/../boot"}, {"directory_owner_uid": True},
+            {"capacity_bytes": 0}, {"inode_capacity": 2**63},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(storage.DirectLogStorageError):
+                self.observe(**invalid)
+        self.native.assert_not_called()
+
+    def test_observation_refuses_unenforced_operator_caps(self):
+        with self.assertRaisesRegex(storage.DirectLogStorageError, "enrolled byte and inode"):
+            self.observe(capacity_bytes=POLICY.capacity_bytes - CAPACITY["f_frsize"])
+        self.capacity.assert_called_once_with(10)
+
+    def test_observation_refuses_a_mount_alias_appearing_between_samples(self):
+        self.read.side_effect = [ROOT + TMPFS, ROOT + TMPFS + b"32 1 0:42 / /other rw - tmpfs tmpfs rw\n"]
+        with self.assertRaisesRegex(storage.DirectLogStorageError, "visible mount alias"):
+            self.observe()
+        self.capacity.assert_called_once_with(10)
+
+    def test_observation_refuses_boot_drift_after_acquiring_identity(self):
+        self.boot.side_effect = [BOOT, "bbbbbbbb-0000-4000-8000-000000000001"]
+        with self.assertRaisesRegex(storage.DirectLogStorageError, "differs from storage enrollment"):
+            self.observe()
+        self.capacity.assert_called_once_with(10)
 
     def test_brackets_exact_mount_and_resource_limits(self):
         stage = budget()

@@ -54,7 +54,7 @@ For a workspace wheel, launch the authenticated loopback server with `chameleon-
 
 ## Live Linux operations
 
-From the existing unprivileged KVM account on x86-64 Linux, check the kernel interface before enrolling a lab.
+On your Intel or AMD x86-64 Linux KVM host, check the kernel interface from the existing unprivileged KVM account before enrolling a lab.
 
 ```sh
 chameleon network check-kvm
@@ -256,9 +256,47 @@ listen_tls = 0
 access_drivers = ["none"]
 ```
 
-From the dedicated deployment, supervise the root process `/usr/sbin/libvirtd --config /etc/libvirt/libvirtd.conf` with only `PATH=/usr/sbin:/usr/bin:/sbin:/bin` and `LC_ALL=C` in its initial environment. Enroll `/run/libvirt/libvirt-sock` in `logging.provider.daemon.socket_path`, with the inode and the daemon's process, executable, and raw argv pins. Add `daemon_config_sha256` for the exact bytes of `libvirtd.conf`. The existing `driver_config_sha256` still pins `qemu.conf` with the direct-file setting. Version 3 accepts the same optional evidence storage policy. Start a new enrollment with its own state and keep the original enrollment for any existing recovery or replay.
+From the dedicated deployment, supervise the root process `/usr/sbin/libvirtd --config /etc/libvirt/libvirtd.conf` with only `PATH=/usr/sbin:/usr/bin:/sbin:/bin` and `LC_ALL=C` in its initial environment. Prepare its logging enrollment with the command below. Version 3 accepts an optional evidence storage policy. Start a new enrollment with its own state and keep the original enrollment for any existing recovery or replay.
 
 Admission checks the read-write, read-only, and admin listeners and their peer credentials before using the explicit monolithic URI. Each listener is owned by `root:root` with mode `0600`. With ordinary Unix permissions, connecting to them requires effective root. The authorized controller also needs kernel permission to inspect the enrolled daemon and QEMU processes and descriptors. Its effective UID must own the enrolled boot and serial directory for each guest and the private state directory. Enroll the confined non-root QEMU UID separately. Use the ordinary paired preflight and paused qualification to verify the deployment's daemon, private link, QEMU processes, output writers, and cleanup. Live qualification of this provider profile remains pending. [Libvirt connection authentication](https://libvirt.org/auth.html) · [Libvirt access drivers](https://libvirt.org/acl.html)
+
+#### Prepare the direct-file provider
+
+Use the dedicated, already running daemon in the intended controller's mount namespace. Prepare three distinct, non-nested, private writable tmpfs mounts with enforced byte and inode limits. Each serial directory also holds its role's boot artifacts. Both serial directories use the same enrolled controller UID. Diagnostics have the fixed path `/var/log/libvirt/qemu` and owner UID `0`.
+
+Save the version 1 recipe as a protected, single-link JSON file owned by root or the operator, under a protected directory. Use the PID from the daemon supervisor and review the exact local serial paths, controller UID and actual enforced mount limits. Replace the example values below with the values for your deployment. Supply the independently reviewed lowercase SHA-256 digests of the exact file bytes.
+
+```json
+{
+  "schema_version": 1,
+  "daemon": {
+    "kind": "monolithic",
+    "pid": 1234,
+    "executable_sha256": "<libvirtd digest>",
+    "daemon_config_sha256": "<libvirtd.conf digest>"
+  },
+  "driver_config_sha256": "<qemu.conf digest>",
+  "qemu_sha256": "<qemu-system-x86_64 digest>",
+  "analysis_serial": {
+    "directory": "/var/lib/chameleon/analysis-serial", "directory_owner_uid": 0,
+    "capacity_bytes": 142606336, "inode_capacity": 128
+  },
+  "simulator_serial": {
+    "directory": "/var/lib/chameleon/simulator-serial", "directory_owner_uid": 0,
+    "capacity_bytes": 142606336, "inode_capacity": 128
+  },
+  "diagnostics": {"capacity_bytes": 8388608, "inode_capacity": 128}
+}
+```
+
+For a modular deployment, set `daemon.kind` to `modular`, pin `/usr/sbin/virtqemud` in `executable_sha256`, and replace `daemon_config_sha256` with `argv_sha256`, the reviewed digest of the original NUL-delimited argument bytes. Provider preparation uses `/run/libvirt/virtqemud-sock` for modular and `/run/libvirt/libvirt-sock` for monolithic. Both profiles pin `/etc/libvirt/qemu.conf` with the active `stdio_handler = "file"` setting and `/usr/bin/qemu-system-x86_64`. [Provider recipe](../chameleon/paired_provider_recipe.py) · [Config checks](../chameleon/direct_log_config.py)
+
+```sh
+(umask 077; set -C; chameleon paired prepare-provider --recipe "$PROVIDER_RECIPE" \
+  --operator-authorized > "$LOGGING")
+```
+
+The sampler verifies the selected daemon generation, executable and config pins, and all three mount identities and caps. It uses short connections to the fixed private local Unix listeners solely to check `SO_PEERCRED`. Copy the entire successful JSON output into `logging` in the paired lab enrollment. Full paired preflight and paused qualification verify the remaining provider, guest, and link requirements on your intended deployment. [Provider enrollment](../chameleon/paired_provider_enrollment.py) · [Qualify and run the pair](#qualify-and-run-the-pair)
 
 #### Prepare the powered-off baselines
 
@@ -295,12 +333,12 @@ Save the prepared values in protected `LAB.json`. Use the same enrollment and it
 | `lab_id`, `deployment_sha256` | The operator's lab identifier and an independently assigned stable 64-character lowercase SHA-256 anchor for the deployment. The controller derives its own enrollment digest from the complete typed inputs and reports it in preflight. |
 | `topology`, `sysfs_view` | Copy these objects from `LINK_ENROLLMENT`. |
 | `analysis`, `simulator` | Each role includes `lab_id`, the `baseline_xml`, `binding` and `storage` from `prepare-baseline`, the confined `qemu_uid`, `boot`, and the absolute canonical `image_receipt` path. The simulator also includes `boot_enrollment` pointing to its verified simulator boot record. |
-| `logging` | The dedicated provider and simulator serial storage described below. |
+| `logging` | Copy the full JSON output from `prepare-provider`. |
 | `evidence_storage` | The protected evidence storage policy when enrolled. Required in version `2` and optional in version `3`. [Evidence storage](EVIDENCE.md#integrity-and-limits) |
 
 Each `boot` object supplies `directory`, `directory_owner_uid`, and `kernel` and `initrd` objects with exact `path`, `owner_uid` and `sha256` values. Use the enrolled serial tmpfs as the boot directory for that role and place the verified boot files there. Use the exact receipt from the paired image set. [Boot pin checks](../chameleon/boot_artifacts.py) · [Role enrollment fields](../chameleon/paired_lab_config.py)
 
-Use three distinct writable, capped tmpfs mounts for analysis serial output, simulator serial output and provider diagnostics at `/var/log/libvirt/qemu`. In `logging`, `simulator_serial` is the simulator mount policy and `provider` contains `logs`, `daemon`, and `driver_config_sha256`. In `logs`, use `serial` and `diagnostics` for the other two mount policies and `qemu_sha256` for the reviewed installed executable. Each mount policy pins `directory`, `directory_owner_uid`, `directory_identity` with `device` and `inode`, `host_boot_id`, `mount_namespace_identity` with `device` and `inode`, `mount_id`, `capacity_bytes` and `inode_capacity`. Record the mounted filesystem's enforced caps in the shared controller and daemon namespace. The `daemon` object pins `pid`, `start_ticks`, `executable_sha256`, `argv_sha256` of the original NUL-delimited bytes, `socket_path`, and `socket_identity` with `device` and `inode`. Version `3` also requires `daemon_config_sha256`. [Exact logging schema](../chameleon/paired_lab_config.py) · [Direct log mounts](../chameleon/direct_log_storage.py)
+The prepared `logging` object contains `simulator_serial` and `provider`. It binds the daemon generation, socket, executable and config pins and records all three mounted filesystems' enforced caps in the shared controller and daemon namespace. [Exact logging schema](../chameleon/paired_lab_config.py) · [Direct log mounts](../chameleon/direct_log_storage.py)
 
 #### Qualify and run the pair
 

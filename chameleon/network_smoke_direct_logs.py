@@ -128,6 +128,12 @@ def inspect_network_smoke_direct_provider(
     if operator_authorized is not True or type(policy) is not NetworkSmokeDirectProviderPolicy:
         raise NetworkSmokeDirectLogsError("Direct provider observation requires its authorized enrollment")
     _require_boot_directory(policy.logs, boot)
+    return _inspect_enrolled_direct_provider(policy, budget, peer_serial_storage=peer_serial_storage)
+
+
+def _inspect_enrolled_direct_provider(
+    policy: NetworkSmokeDirectProviderPolicy, budget: Budget, *, peer_serial_storage: DirectLogStoragePolicy | None = None,
+) -> NetworkSmokeDirectProvider:
     daemon = policy.daemon
     monolithic = type(daemon) is MonolithicDirectLogProviderPolicy
 

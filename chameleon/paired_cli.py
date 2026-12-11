@@ -8,7 +8,7 @@ from pathlib import Path
 from time import monotonic
 from uuid import UUID, uuid4
 
-from .config import ConfigurationError, decode_json_object
+from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .connected_link_observation import inspect_connected_link_before_capture
 from .controller import Budget, CleanupStatus, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord
 from .controller_status import ControllerStatusError, inspect_paused_report
@@ -21,9 +21,11 @@ from .paired_admission import _require_host_scope
 from .paired_baseline_capture import bind_paired_baseline
 from .paired_baseline_template import render_paired_baseline
 from .paired_idle_preflight import inspect_idle_paired_lab
-from .paired_lab_config import load_paired_lab, load_paired_link, load_paired_link_recipe
+from .paired_lab_config import _require_linux, load_paired_lab, load_paired_link, load_paired_link_recipe
 from .paired_link_enrollment import observe_paired_link
 from .paired_network_smoke_session import PairedNetworkSmokeSession
+from .paired_provider_enrollment import observe_paired_provider
+from .paired_provider_recipe import parse_paired_provider_recipe
 from .paired_run_journal import _facts_sha256
 from .paused_report import encode_paused_report
 from .simulator_link import LinkEndpoint, LinkRole
@@ -129,6 +131,25 @@ def prepare_paired_link(recipe_path: Path, *, operator_authorized: bool = False)
         "topology": asdict(topology),
         "sysfs_view": {"mount_device": view.mount_device, "mount_inode": view.mount_inode, "mount_id": view.mount_id},
     }
+
+
+def prepare_paired_provider(recipe_path: Path, *, operator_authorized: bool = False) -> dict[str, object]:
+    """Produce the private paired logging object from reviewed provider inputs."""
+    if operator_authorized is not True:
+        raise ConfigurationError("Paired provider preparation requires explicit operator authorization")
+    _require_linux()
+    raw = _read_operator_file(recipe_path, limit=MAX_CONFIG_BYTES, label="paired provider recipe")
+    recipe = parse_paired_provider_recipe(decode_json_object(raw))
+    budget = Budget(uuid4().hex, monotonic() + 60)
+    try:
+        logging = observe_paired_provider(recipe, budget, operator_authorized=True)
+    except PreflightError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    except TimeoutError as exc:
+        raise ConfigurationError("The paired provider preparation deadline elapsed") from exc
+    except OSError as exc:
+        raise ConfigurationError("Could not complete the paired provider observation") from exc
+    return asdict(logging)
 
 
 def render_paired_link(enrollment_path: Path, output_format: str) -> dict[str, object]:

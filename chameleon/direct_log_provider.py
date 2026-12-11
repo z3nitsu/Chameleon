@@ -39,7 +39,8 @@ from .qemu_runtime import _MAX_ARGV, _MAX_STAT, _MAX_STATUS, _start_ticks
 from .virtualization import PreflightError, _DIGEST
 
 _VIRTQEMUD = "/usr/sbin/virtqemud"
-_SOCKET_PATHS = frozenset(("/run/libvirt/virtqemud-sock", "/run/libvirt/virtqemud-sock-ro"))
+_MODULAR_SOCKET = "/run/libvirt/virtqemud-sock"
+_SOCKET_PATHS = frozenset((_MODULAR_SOCKET, _MODULAR_SOCKET + "-ro"))
 _LIBVIRTD = "/usr/sbin/libvirtd"
 _MONOLITHIC_SOCKET = "/run/libvirt/libvirt-sock"
 _MONOLITHIC_COMPANIONS = (_MONOLITHIC_SOCKET + "-ro", "/run/libvirt/libvirt-admin-sock")
@@ -206,12 +207,16 @@ def _require_root(process: int, fdinfo: int, expected: LogIdentity, mount_id: in
         os.close(root)
 
 
-def _socket_at(parent: int, path: str, identity: LogIdentity) -> os.stat_result:
+def _root_owned_socket(parent: int, path: str) -> os.stat_result:
     info = _entry_stat(path, parent)
-    if (
-        not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
-        or _identity(info) != (identity.device, identity.inode)
-    ):
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1:
+        raise DirectLogProviderError("The dedicated provider socket path differs from its enrolled root-owned inode")
+    return info
+
+
+def _socket_at(parent: int, path: str, identity: LogIdentity) -> os.stat_result:
+    info = _root_owned_socket(parent, path)
+    if _identity(info) != (identity.device, identity.inode):
         raise DirectLogProviderError("The dedicated provider socket path differs from its enrolled root-owned inode")
     return info
 
@@ -224,6 +229,99 @@ def _private_monolithic_socket(parent: int, name: str) -> LogIdentity:
     ):
         raise DirectLogProviderError("Each monolithic provider socket must be a private root:root mode 0600 socket")
     return LogIdentity(*_identity(info))
+
+
+def observe_direct_log_daemon_policy(
+    *, provider_kind: str, pid: int, executable_sha256: str, budget: Budget,
+    argv_sha256: str | None = None, daemon_config_sha256: str | None = None,
+) -> DirectLogProviderPolicy:
+    """Collect generation and socket pins for an explicitly selected provider candidate.
+
+    Run the full provider inspector before accepting this policy. It independently
+    verifies executable and config bytes, listener ownership, and the storage view.
+    This collection does not connect to libvirt.
+    """
+    if type(provider_kind) is not str or provider_kind not in ("modular", "monolithic"):
+        raise DirectLogProviderError("Provider enrollment requires a reviewed daemon profile")
+    if type(pid) is not int or not 1 < pid < 2**31:
+        raise DirectLogProviderError("Provider enrollment requires an explicit bounded daemon PID")
+    if type(executable_sha256) is not str or _DIGEST.fullmatch(executable_sha256) is None:
+        raise DirectLogProviderError("Provider enrollment requires a reviewed executable digest")
+    if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -float("inf") < budget.deadline < float("inf"):
+        raise DirectLogProviderError("Provider enrollment requires a finite stage deadline")
+
+    monolithic = provider_kind == "monolithic"
+    if monolithic:
+        expected_argv = sha256(_MONOLITHIC_ARGV).hexdigest()
+        if argv_sha256 is not None and (type(argv_sha256) is not str or argv_sha256 != expected_argv):
+            raise DirectLogProviderError("The monolithic provider requires the exact reviewed daemon launch arguments")
+        if type(daemon_config_sha256) is not str or _DIGEST.fullmatch(daemon_config_sha256) is None:
+            raise DirectLogProviderError("The monolithic provider requires a reviewed daemon configuration digest")
+        argv_sha256 = expected_argv
+    elif daemon_config_sha256 is not None or type(argv_sha256) is not str or _DIGEST.fullmatch(argv_sha256) is None:
+        raise DirectLogProviderError("The modular provider requires only the reviewed daemon argv digest")
+
+    if not _native_abi():
+        raise DirectLogProviderError("Provider enrollment requires native x86-64 Linux")
+    budget.check()
+    path = PurePosixPath(_MONOLITHIC_SOCKET if monolithic else _MODULAR_SOCKET)
+    process_name = str(pid)
+    try:
+        with ExitStack() as stack:
+            proc = _open_directory(stack, "/proc")
+            _require_procfs(proc)
+            _require_caller_pid_namespace(proc)
+            proc_identity = _identity(os.fstat(proc))
+            boot_id = _boot_id(proc)
+            process = _open_directory(stack, process_name, parent=proc)
+            process_identity = _identity(os.fstat(process))
+            thread = _descend(stack, proc, str(os.getpid()), "task", str(get_native_id()))
+            fdinfo = _open_directory(stack, "fdinfo", parent=thread)
+            proc_mount = _mount_id(fdinfo, proc, proc_identity[1])
+            if any(_mount_id(fdinfo, fd, os.fstat(fd).st_ino) != proc_mount for fd in (process, thread, fdinfo)):
+                raise DirectLogProviderError("The candidate daemon proc paths cross the pinned proc mount")
+
+            start_ticks = _start_ticks(_read_entry(process, "stat", _MAX_STAT), pid)
+            flags, _ = _linux_flags()
+            chain = _directory_chain(str(path.parent), 0, flags, stack)
+            parent = chain[-1].fd
+            if monolithic:
+                socket_identity = _private_monolithic_socket(parent, path.name)
+            else:
+                socket_identity = LogIdentity(*_identity(_root_owned_socket(parent, path.name)))
+            fields = dict(
+                pid=pid, start_ticks=start_ticks, executable_sha256=executable_sha256, argv_sha256=argv_sha256,
+                socket_path=str(path), socket_identity=socket_identity,
+            )
+            if daemon_config_sha256 is None:
+                policy = DirectLogProviderPolicy(**fields)
+            else:
+                policy = MonolithicDirectLogProviderPolicy(**fields, daemon_config_sha256=daemon_config_sha256)
+
+            _require_generation(process, policy)
+            if os.readlink("exe", dir_fd=process) != policy.executable_path:
+                raise DirectLogProviderError("The candidate mapped executable is outside the reviewed libvirt path")
+            budget.check()
+            if monolithic:
+                if _private_monolithic_socket(parent, path.name) != socket_identity:
+                    raise DirectLogProviderError("The candidate monolithic socket changed during enrollment")
+            else:
+                _socket_at(parent, path.name, socket_identity)
+            _check_chain(chain)
+            _require_generation(process, policy)
+            _require_caller_pid_namespace(proc)
+            if (
+                _boot_id(proc) != boot_id or _identity(_entry_stat("/proc", None)) != proc_identity
+                or _identity(_entry_stat(process_name, proc)) != process_identity
+                or os.readlink("exe", dir_fd=process) != policy.executable_path
+            ):
+                raise DirectLogProviderError("The host boot, proc mount or candidate daemon changed during enrollment")
+            budget.check()
+    except (DirectLogProviderError, TimeoutError):
+        raise
+    except (AttributeError, OSError, ValueError) as exc:
+        raise DirectLogProviderError("Could not collect the candidate daemon generation and socket identity") from exc
+    return policy
 
 
 def _listener_inode(raw: bytes, path: str) -> int:

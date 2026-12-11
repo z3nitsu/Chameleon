@@ -260,6 +260,9 @@ def main(argv: list[str] | None = None) -> int:
     paired_prepare_link = paired_actions.add_parser("prepare-link", help="Sample enrollment identities in a prepared namespace")
     paired_prepare_link.add_argument("--recipe", required=True, type=Path, help="Protected recipe with the bridge and reviewed endpoints")
     paired_prepare_link.add_argument("--operator-authorized", action="store_true", help="Confirm authority for the dedicated namespace queries")
+    paired_prepare_provider = paired_actions.add_parser("prepare-provider", help="Observe an already prepared provider and its log mounts")
+    paired_prepare_provider.add_argument("--recipe", required=True, type=Path, help="Protected reviewed provider and log-mount recipe")
+    paired_prepare_provider.add_argument("--operator-authorized", action="store_true", help="Confirm authority for the local endpoint checks")
     paired_render_link = paired_actions.add_parser("render-link", help="Render offline firewall or image policy JSON")
     paired_render_link.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
     paired_render_link.add_argument("--format", required=True, choices=("nftables", "image-policy"), help="JSON format to write to stdout")
@@ -830,14 +833,17 @@ def main(argv: list[str] | None = None) -> int:
             return exit_code
         elif args.command == "paired":
             from .paired_cli import (
-                prepare_paired_link, prepare_paired_role_baseline, render_paired_link, render_paired_role_baseline,
-                run_paired_command, run_paired_link_check, run_paired_preflight, show_paired_paused_report,
+                prepare_paired_link, prepare_paired_provider, prepare_paired_role_baseline, render_paired_link,
+                render_paired_role_baseline, run_paired_command, run_paired_link_check, run_paired_preflight,
+                show_paired_paused_report,
             )
 
             if args.action == "preflight":
                 output = run_paired_preflight(args.lab)
             elif args.action == "prepare-link":
                 output = prepare_paired_link(args.recipe, operator_authorized=args.operator_authorized)
+            elif args.action == "prepare-provider":
+                output = prepare_paired_provider(args.recipe, operator_authorized=args.operator_authorized)
             elif args.action == "render-link":
                 output = render_paired_link(args.enrollment, args.format)
             elif args.action == "render-baseline":

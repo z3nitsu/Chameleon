@@ -52,6 +52,117 @@ def stage():
     return Budget("run", monotonic() + 10)
 
 
+class ProviderEnrollmentTests(unittest.TestCase):
+    def setUp(self):
+        self.opened = self.enterContext(patch.object(
+            provider, "_open_directory", side_effect=lambda _stack, path, **_: {"/proc": 11, "411": 12, "fdinfo": 14}[path],
+        ))
+        self.enterContext(patch.object(provider, "_native_abi", return_value=True))
+        self.enterContext(patch.object(provider, "_require_procfs"))
+        self.enterContext(patch.object(provider, "_require_caller_pid_namespace"))
+        self.enterContext(patch.object(provider, "_descend", return_value=13))
+        self.enterContext(patch.object(provider.os, "fstat", side_effect=lambda fd: SimpleNamespace(st_dev=9, st_ino=fd)))
+        self.mount_id = self.enterContext(patch.object(provider, "_mount_id", return_value=99))
+        self.boot = self.enterContext(patch.object(provider, "_boot_id", return_value=BOOT))
+        self.enterContext(patch.object(provider, "_linux_flags", return_value=(1, 2)))
+        self.chain = self.enterContext(patch.object(provider, "_directory_chain", return_value=[SimpleNamespace(fd=9)]))
+        self.enterContext(patch.object(provider, "_check_chain"))
+        self.proc_data = {"stat": PROC_STAT, "status": PROC_STATUS, "cmdline": ARGV}
+        self.read = self.enterContext(patch.object(provider, "_read_entry", side_effect=lambda _fd, name, _limit: self.proc_data[name]))
+        self.exe = self.enterContext(patch.object(provider.os, "readlink", return_value=POLICY.executable_path))
+        self.socket_stat = SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=0, st_gid=0, st_nlink=1, st_dev=8, st_ino=772)
+        self.entry = self.enterContext(patch.object(provider, "_entry_stat", side_effect=self._entry))
+        for name in ("_check_peer", "_measure_executable", "inspect_monolithic_daemon_config"):
+            self.enterContext(patch.object(provider, name, side_effect=AssertionError(f"Unexpected observation of {name}")))
+
+    def _entry(self, name, parent):
+        if (name, parent) == ("/proc", None):
+            return SimpleNamespace(st_dev=9, st_ino=11)
+        if (name, parent) == ("411", 11):
+            return SimpleNamespace(st_dev=9, st_ino=12)
+        if (name, parent) in (("virtqemud-sock", 9), ("libvirt-sock", 9)):
+            return self.socket_stat
+        self.fail(f"Unexpected path lookup {name!r} relative to {parent}")
+
+    def observe(self, **overrides):
+        return provider.observe_direct_log_daemon_policy(**({
+            "provider_kind": "modular", "pid": 411, "executable_sha256": POLICY.executable_sha256,
+            "argv_sha256": POLICY.argv_sha256, "budget": stage(),
+        } | overrides))
+
+    def test_collects_exact_modular_generation_and_fixed_write_endpoint(self):
+        launch = stage()
+        self.assertEqual(self.observe(budget=launch), POLICY)
+        self.assertEqual([(item.args[1], item.kwargs.get("parent")) for item in self.opened.call_args_list], [
+            ("/proc", None), ("411", 11), ("fdinfo", 13),
+        ])
+        self.assertEqual(self.chain.call_args.args[:3], ("/run/libvirt", 0, 1))
+        self.assertEqual(self.entry.call_args_list, [
+            call("virtqemud-sock", 9), call("virtqemud-sock", 9), call("/proc", None), call("411", 11),
+        ])
+        self.assertEqual([item.args[1] for item in self.read.call_args_list], ["stat", "stat", "status", "cmdline", "stat", "status", "cmdline"])
+
+    def test_derives_only_the_reviewed_monolithic_argv_and_preserves_config_pin(self):
+        self.proc_data |= {"status": MONOLITHIC_STATUS, "cmdline": MONOLITHIC_ARGV, "environ": MONOLITHIC_ENV}
+        self.exe.return_value = MONOLITHIC_POLICY.executable_path
+        observed = self.observe(
+            provider_kind="monolithic", argv_sha256=None, daemon_config_sha256=MONOLITHIC_POLICY.daemon_config_sha256,
+        )
+        self.assertEqual(observed, MONOLITHIC_POLICY)
+        self.assertEqual(self.entry.call_args_list[:2], [call("libvirt-sock", 9)] * 2)
+        self.assertEqual(sum(item.args[1] == "environ" for item in self.read.call_args_list), 2)
+
+    def test_rejects_unreviewed_requests_before_proc_io(self):
+        for overrides in (
+            {"provider_kind": "auto"}, {"provider_kind": ["modular"]}, {"pid": True}, {"pid": 1},
+            {"executable_sha256": "A" * 64}, {"argv_sha256": None}, {"daemon_config_sha256": "b" * 64},
+            {"provider_kind": "monolithic", "argv_sha256": None},
+            {"provider_kind": "monolithic", "daemon_config_sha256": "b" * 64},
+            {"budget": Budget("run", float("nan"))},
+        ):
+            with self.subTest(overrides=overrides), self.assertRaises(provider.DirectLogProviderError):
+                self.observe(**overrides)
+        cancelled = Event()
+        cancelled.set()
+        with self.assertRaises(RunCancelled):
+            self.observe(budget=Budget("run", monotonic() + 10, cancelled))
+        with self.assertRaises(TimeoutError):
+            self.observe(budget=Budget("run", monotonic() - 1))
+        self.opened.assert_not_called()
+
+    def test_refuses_different_mapped_executable_and_reviewed_argv(self):
+        self.proc_data["cmdline"] = ARGV + b"--foreign\0"
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "argv differs"):
+            self.observe()
+        self.proc_data["cmdline"] = ARGV
+        self.exe.return_value = "/usr/local/sbin/virtqemud"
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "mapped executable"):
+            self.observe()
+
+    def test_rejects_socket_replacement_and_unprotected_socket(self):
+        replaced = SimpleNamespace(**(vars(self.socket_stat) | {"st_ino": 773}))
+        self.entry.side_effect = [self.socket_stat, replaced]
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "socket path differs"):
+            self.observe()
+        self.entry.side_effect = None
+        self.entry.return_value = SimpleNamespace(**(vars(self.socket_stat) | {"st_mode": stat.S_IFLNK | 0o777}))
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "root-owned inode"):
+            self.observe()
+
+    def test_rejects_generation_and_boot_drift_and_substituted_proc_mount(self):
+        self.read.side_effect = [PROC_STAT, PROC_STAT, PROC_STATUS, ARGV, PROC_STAT.replace(b"567", b"568")]
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "generation differs"):
+            self.observe()
+        self.read.side_effect = lambda _fd, name, _limit: self.proc_data[name]
+        self.boot.side_effect = [BOOT, "bbbbbbbb-0000-4000-8000-000000000001"]
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "host boot.*changed"):
+            self.observe()
+        self.boot.side_effect = None
+        self.mount_id.side_effect = [99, 108]
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "cross the pinned proc mount"):
+            self.observe()
+
+
 class ProviderProfileTests(unittest.TestCase):
     def test_refuses_proxy_bare_and_noncanonical_socket_policies(self):
         for different in (
