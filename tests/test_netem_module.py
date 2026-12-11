@@ -3,7 +3,9 @@
 import unittest
 from struct import Struct
 
-from chameleon.netem_module import MAX_NETEM_MODULE_BYTES, NetemModuleError, validate_netem_module
+from chameleon.netem_module import (
+    MAX_NETEM_MODULE_BYTES, KernelModuleIdentity, NetemModuleError, read_kernel_module_identity, validate_netem_module,
+)
 
 
 HEADER = Struct("<16sHHIQQQIHHHHHH")
@@ -130,3 +132,35 @@ class NetemModuleTests(unittest.TestCase):
         for release in (b"", b"generic", b"../7.0.0", b"7.0.0/generic", b"7.0.0\tSMP", b"7.0.0  SMP", b"7" * 129):
             with self.subTest(release=release), self.assertRaises(NetemModuleError):
                 validate_netem_module(module(INFO.replace(VERMAGIC, release)))
+
+    def test_netem_only_policy_preserves_legacy_error_order(self) -> None:
+        valid_name_bad_release = INFO.replace(VERMAGIC, b"bad-release")
+        with self.assertRaisesRegex(NetemModuleError, "The netem module has an unsupported vermagic release"):
+            validate_netem_module(module(valid_name_bad_release))
+        with self.assertRaisesRegex(NetemModuleError, "The ELF module is not the dependency-free sch_netem profile"):
+            validate_netem_module(module(valid_name_bad_release.replace(b"sch_netem", b"bridge")))
+
+
+class KernelModuleIdentityTests(unittest.TestCase):
+    def test_reads_declared_identity_and_keeps_the_dependency_order(self) -> None:
+        bridge = INFO.replace(b"name=sch_netem", b"name=bridge").replace(b"depends=", b"depends=stp,llc")
+        self.assertEqual(read_kernel_module_identity(signed(module(bridge))),
+                         KernelModuleIdentity("bridge", "7.0.0-44-generic", ("stp", "llc")))
+        self.assertEqual(read_kernel_module_identity(module()), KernelModuleIdentity("sch_netem", "7.0.0-44-generic", ()))
+        with self.assertRaisesRegex(NetemModuleError, "dependency-free sch_netem"):
+            validate_netem_module(module(bridge))
+
+    def test_refuses_noncanonical_names_and_dependencies_without_normalizing_any(self) -> None:
+        for name in (b"", b"Tun", b"net-em", b"../bridge", b"tun ", b"a" * 65, b"tun\xff"):
+            with self.subTest(name=name), self.assertRaises(NetemModuleError):
+                read_kernel_module_identity(module(INFO.replace(b"name=sch_netem", b"name=" + name)))
+        for dependencies in (b"sch_netem", b"stp,sch_netem", b"llc,llc", b"llc,", b",llc", b"llc,,stp", b"llc, stp",
+                             b"module/path", b"module-1", b"A", b"b" * 65):
+            with self.subTest(dependencies=dependencies), self.assertRaises(NetemModuleError):
+                read_kernel_module_identity(module(INFO.replace(b"depends=", b"depends=" + dependencies)))
+
+    def test_refuses_incomplete_or_ambiguous_identity_fields(self) -> None:
+        for info in (INFO.replace(b"depends=\0", b""), INFO + b"depends=bridge\0", INFO + b"name=bridge\0",
+                     INFO + b"vermagic=7.1.0\0"):
+            with self.subTest(info=info), self.assertRaises(NetemModuleError):
+                read_kernel_module_identity(module(info))

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Read the reviewed netem module's identity from bounded offline ELF bytes."""
+"""Read Linux kernel module identity from bounded offline ELF bytes."""
 
 import re
 from dataclasses import dataclass
@@ -20,14 +20,23 @@ _SHF_ALLOC = 2
 _MODULE_SIGNATURE = Struct(">BBBBB3sI")
 _SIGNATURE_MARKER = b"~Module signature appended~\n"
 _PKCS7_TRAILER = (0, 0, 2, 0, 0, b"\0\0\0")
-_MODINFO_KEY = re.compile(rb"[a-z][a-z0-9_]{0,63}")
+_CANONICAL_NAME = re.compile(rb"[a-z][a-z0-9_]{0,63}")
 _MODINFO_VALUE = re.compile(rb"[\x20-\x7e]*")
 _VERMAGIC = re.compile(rb"([0-9][A-Za-z0-9._+-]{0,127})(?: [A-Za-z0-9._+-]{1,128})* ?")
 _REQUIRED_KEYS = {b"name", b"depends", b"vermagic"}
 
 
 class NetemModuleError(ValueError):
-    """The supplied bytes do not match the reviewed netem module profile."""
+    """The supplied bytes do not match the reviewed module identity profile."""
+
+
+@dataclass(frozen=True, slots=True)
+class KernelModuleIdentity:
+    """The declared module name, vermagic release and direct dependencies."""
+
+    name: str
+    release: str
+    dependencies: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,12 +142,7 @@ def _modinfo(payload: bytes, elf_end: int) -> bytes:
     return payload[info.start:info.end]
 
 
-def validate_netem_module(payload: bytes) -> str:
-    """Return the dependency-free sch_netem module's canonical vermagic release.
-
-    An appended PKCS#7 envelope may be present. The caller separately pins
-    the exact bytes and the running kernel enforces its module loading policy.
-    """
+def _identity_fields(payload: bytes) -> dict[bytes, bytes]:
     if type(payload) is not bytes or not _ELF64_HEADER.size <= len(payload) <= MAX_NETEM_MODULE_BYTES:
         raise NetemModuleError("Netem module bytes are missing or exceed their bound")
     info = _modinfo(payload, _elf_end(payload))
@@ -149,15 +153,54 @@ def validate_netem_module(payload: bytes) -> str:
         if not record:
             continue
         key, separator, value = record.partition(b"=")
-        if not separator or not _MODINFO_KEY.fullmatch(key) or not _MODINFO_VALUE.fullmatch(value):
+        if not separator or not _CANONICAL_NAME.fullmatch(key) or not _MODINFO_VALUE.fullmatch(value):
             raise NetemModuleError("The ELF .modinfo section contains a malformed record")
         if key in _REQUIRED_KEYS:
             if key in fields:
                 raise NetemModuleError("The ELF .modinfo section contains an ambiguous identity field")
             fields[key] = value
+    return fields
+
+
+def _module_release(vermagic: bytes, *, label: str = "kernel") -> str:
+    match = _VERMAGIC.fullmatch(vermagic)
+    if match is None:
+        raise NetemModuleError(f"The {label} module has an unsupported vermagic release")
+    return match[1].decode("ascii")
+
+
+def read_kernel_module_identity(payload: bytes) -> KernelModuleIdentity:
+    """Read exact declared identity fields from a reviewed native ELF layout.
+
+    The declared fields do not authenticate a module or establish that it will
+    load. Callers pin the original bytes and check the expected dependency set.
+    """
+    fields = _identity_fields(payload)
+    if fields.keys() != _REQUIRED_KEYS:
+        raise NetemModuleError("The ELF module lacks its required identity fields")
+    name = fields[b"name"]
+    if _CANONICAL_NAME.fullmatch(name) is None:
+        raise NetemModuleError("The ELF module name is not canonical")
+    raw_dependencies = fields[b"depends"]
+    dependencies = raw_dependencies.split(b",") if raw_dependencies else []
+    if (
+        name in dependencies or len(set(dependencies)) != len(dependencies)
+        or any(_CANONICAL_NAME.fullmatch(dependency) is None for dependency in dependencies)
+    ):
+        raise NetemModuleError("The ELF module dependencies are malformed, duplicated, or self-referential")
+    return KernelModuleIdentity(
+        name.decode("ascii"), _module_release(fields[b"vermagic"]),
+        tuple(dependency.decode("ascii") for dependency in dependencies),
+    )
+
+
+def validate_netem_module(payload: bytes) -> str:
+    """Return the dependency-free sch_netem module's canonical vermagic release.
+
+    An appended PKCS#7 envelope may be present. The caller separately pins
+    the exact bytes and the running kernel enforces its module loading policy.
+    """
+    fields = _identity_fields(payload)
     if fields.keys() != _REQUIRED_KEYS or fields[b"name"] != b"sch_netem" or fields[b"depends"] != b"":
         raise NetemModuleError("The ELF module is not the dependency-free sch_netem profile")
-    match = _VERMAGIC.fullmatch(fields[b"vermagic"])
-    if match is None:
-        raise NetemModuleError("The netem module has an unsupported vermagic release")
-    return match[1].decode("ascii")
+    return _module_release(fields[b"vermagic"], label="netem")
