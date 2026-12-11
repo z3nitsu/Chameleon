@@ -64,6 +64,7 @@ from test_broker_isolation import _packet as isolation_packet
 from test_controller import LAB_ID, LAB_BINDING_SHA256, SPEC, RecordingBackend, _fail
 from test_cgroup_workload_evidence import snapshot
 from test_dns_frontend_probe_evidence import _dns_frame
+from test_enterprise_demo import _offline_packet as enterprise_packet
 from test_evidence import coverage, metadata, observed, seal
 from test_fixture_profile_report import FixtureProfileReportTests
 from test_isolation_study_packet import listener_observations, measured_observations, original_observations
@@ -338,6 +339,7 @@ print(json.dumps({
     'udp_batch': batch_report,
     'udp_workload_peak': str(workload_peak),
     'isolation_packet': (canonical_json(isolation_packet()) + b'\\n').decode('ascii'),
+    'enterprise_packet': (canonical_json(enterprise_packet()) + b'\\n').decode('ascii'),
     'dns_study': dns_report,
     'isolation_studies': isolation_studies,
     'dns_clock': {'start': str(dns_clock), 'end': str(dns_clock + 60), 'first_resume': str(dns_clock + 1),
@@ -432,6 +434,7 @@ try {
   const {
     primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun, udp_packet: udpPacket,
     udp_batch: udpBatch, udp_workload_peak: workloadPeak, isolation_packet: syntheticIsolationPacket,
+    enterprise_packet: syntheticEnterprisePacket,
     dns_study: dnsStudy, dns_clock: dnsClock,
   } = JSON.parse(seeded.stdout);
   const { isolation_studies: isolationStudies } = readExactStudyJson(seeded.stdout);
@@ -483,6 +486,20 @@ try {
   assert.equal(isolationCliReport.ok, true);
   assert.equal(isolationCliReport.packet_sha256, isolationDigest);
 
+  let enterpriseBytes = Buffer.from(syntheticEnterprisePacket, 'ascii');
+  if (process.platform === 'linux') {
+    const generated = spawnSync(cliProgram, [...cliPrefix, 'network', 'demo-enterprise',
+      join(repository, 'examples', 'enterprise-network.v1.json'), '--instances', '3'], {
+      ...serverOptions, timeout: 15000,
+    });
+    assert.equal(generated.status, 0, generated.error?.message ?? generated.stderr?.toString('utf8'));
+    enterpriseBytes = generated.stdout;
+  }
+  const enterpriseDigest = createHash('sha256').update(enterpriseBytes).digest('hex');
+  const enterpriseDocument = readExactStudyJson(enterpriseBytes.toString('ascii'));
+  const enterpriseFile = join(temporary, 'enterprise.json');
+  await writeFile(enterpriseFile, enterpriseBytes);
+
   const serve = ['research', 'serve', primaryRoot, '--candidate-root', candidateRoot, '--controller-state', controllerState,
     '--udp-packet-root', udpPacketRoot, '--dns-study-root', dnsStudyRoot, '--isolation-study-root', isolationStudyRoot, '--workspace'];
   server = spawn(cliProgram, [...cliPrefix, ...serve], {
@@ -531,6 +548,11 @@ try {
   assert.equal(dnsDenied, 401);
   const isolationStudiesDenied = await page.evaluate(async () => (await fetch('/api/v1/isolation-studies')).status);
   assert.equal(isolationStudiesDenied, 401);
+  const enterprisePath = '/api/v1/network/enterprise-demo/verify';
+  const enterpriseDenied = await page.evaluate(async path => (await fetch(path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+  })).status, enterprisePath);
+  assert.equal(enterpriseDenied, 401);
   await page.getByLabel('Bearer token', { exact: true }).fill('invalid-smoke-test-token');
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
   await page.getByRole('alert').filter({ hasText: 'valid bearer credential' }).waitFor();
@@ -719,6 +741,124 @@ try {
     assert.equal(await isolation.getByRole('table').count(), 0);
   }
   assert.deepEqual(await readFile(isolationFile), isolationBytes);
+
+  await page.getByRole('button', { name: 'Enterprise demo', exact: true }).click();
+  const enterpriseInput = page.getByLabel('Enterprise packet', { exact: true });
+  const enterpriseButton = page.getByRole('button', { name: 'Verify enterprise packet', exact: true });
+  const enterpriseInstance = page.getByRole('combobox', { name: 'Environment instance', exact: true });
+  const verifyEnterprise = async () => {
+    const pending = page.waitForResponse(response => new URL(response.url()).pathname === enterprisePath
+      && response.request().method() === 'POST');
+    await enterpriseButton.click();
+    return pending;
+  };
+  await enterpriseInput.waitFor();
+  assert.equal(await enterpriseButton.isEnabled(), false);
+  await enterpriseInput.setInputFiles(enterpriseFile);
+  const enterpriseResponse = await verifyEnterprise();
+  assert.equal(enterpriseResponse.status(), 200, await enterpriseResponse.text());
+  assert.deepEqual(enterpriseResponse.request().postDataBuffer(), enterpriseBytes);
+  const enterpriseReport = await enterpriseResponse.json();
+  assert.equal(enterpriseReport.scope, 'local-enterprise-network-demo');
+  assert.equal(enterpriseReport.packet_sha256, enterpriseDigest);
+  assert.equal(enterpriseReport.instance_count, process.platform === 'linux' ? 3 : 2);
+  assert.equal(enterpriseReport.window_start_ns, String(enterpriseDocument.window_start_ns));
+  assert.equal(enterpriseReport.window_end_ns, String(enterpriseDocument.window_end_ns));
+  assert.deepEqual(enterpriseReport.instances.map(item => item.instance_id),
+    enterpriseDocument.instances.map(item => item.instance_id));
+  for (const [index, verified] of enterpriseReport.instances.entries()) {
+    assert.deepEqual(verified.clients, [
+      { machine_id: 'workstation-a', dns_response: 'address', http_status: 200 },
+      { machine_id: 'workstation-b', dns_response: 'nxdomain', http_status: 503 },
+    ]);
+    assert.equal(verified.peer_deliveries, 1);
+    assert.equal(verified.peer_denials, 1);
+    assert.deepEqual(verified.ports, enterpriseDocument.instances[index].ports.map(port => ({
+      ...port, exchanges: port.exchanges.map(row => ({ ...row, completed_ns: String(row.completed_ns) })),
+    })));
+  }
+  await enterpriseInstance.waitFor();
+  assert.equal(await enterpriseInstance.inputValue(), 'instance-01');
+  await page.getByText(enterpriseDigest, { exact: true }).waitFor();
+
+  const enterpriseInspectA = page.getByRole('button', { name: 'Inspect workstation-a', exact: true });
+  const enterpriseInspectB = page.getByRole('button', { name: 'Inspect workstation-b', exact: true });
+  const enterpriseOutcomes = page.getByRole('table', { name: 'Verified outcomes for instance-01', exact: true });
+  const firstWorkstation = enterpriseOutcomes.getByRole('row').filter({ has: enterpriseInspectA });
+  const secondWorkstation = enterpriseOutcomes.getByRole('row').filter({ has: enterpriseInspectB });
+  await firstWorkstation.getByRole('cell', { name: 'Address', exact: true }).waitFor();
+  await firstWorkstation.getByRole('cell', { name: '200', exact: true }).waitFor();
+  await firstWorkstation.getByRole('cell', { name: 'SYN forwarded', exact: true }).waitFor();
+  await secondWorkstation.getByRole('cell', { name: 'NXDOMAIN', exact: true }).waitFor();
+  await secondWorkstation.getByRole('cell', { name: '503', exact: true }).waitFor();
+  await secondWorkstation.getByRole('cell', { name: 'SYN denied', exact: true }).waitFor();
+  await enterpriseOutcomes.getByRole('cell', { name: 'SYN received', exact: true }).waitFor();
+
+  const enterpriseIngress = page.getByLabel('Original ingress frame', { exact: true });
+  const enterpriseEgress = page.getByLabel('Original egress frame', { exact: true });
+  const enterpriseReceived = page.getByRole('region', { name: 'Independently received frames', exact: true });
+  const inspectEnterpriseDns = async index => {
+    const workstation = enterpriseDocument.instances[index].ports[0];
+    await enterpriseInspectA.click();
+    await page.getByRole('button', { name: 'Inspect DNS query', exact: true }).click();
+    await enterpriseIngress.waitFor();
+    assert.equal(await enterpriseIngress.textContent(), workstation.exchanges[0].ingress);
+    assert.equal(await enterpriseEgress.textContent(), workstation.exchanges[0].egress);
+    for (const [index, label] of ['DNS reply', 'HTTP SYN-ACK', 'HTTP response'].entries()) {
+      assert.equal(await enterpriseReceived.getByLabel(label, { exact: true }).textContent(), workstation.received[index]);
+    }
+  };
+  await inspectEnterpriseDns(0);
+  const lastEnterprise = enterpriseDocument.instances.at(-1);
+  assert.notEqual(lastEnterprise.ports[0].exchanges[0].ingress, enterpriseDocument.instances[0].ports[0].exchanges[0].ingress);
+  await enterpriseInstance.selectOption(lastEnterprise.instance_id);
+  await enterpriseIngress.waitFor({ state: 'detached' });
+  await inspectEnterpriseDns(enterpriseDocument.instances.length - 1);
+  for (const width of [390, 1024]) {
+    await page.setViewportSize({ width, height: 850 });
+    const [contentWidth, viewportWidth] = await page.evaluate(() => [document.documentElement.scrollWidth, window.innerWidth]);
+    assert.ok(contentWidth <= viewportWidth, `Enterprise demo expanded the ${viewportWidth}px viewport to ${contentWidth}px.`);
+  }
+  await page.setViewportSize({ width: 1400, height: 950 });
+  await enterpriseInspectB.click();
+  await page.getByRole('button', { name: 'Inspect Application server SYN', exact: true }).click();
+  await page.getByText('No egress written', { exact: true }).waitFor();
+  assert.equal(await enterpriseIngress.textContent(), lastEnterprise.ports[1].exchanges[4].ingress);
+  assert.equal(await enterpriseEgress.count(), 0);
+  await page.getByRole('button', { name: 'Inspect application-server', exact: true }).click();
+  assert.equal(await enterpriseReceived.getByLabel('Received application server SYN', { exact: true }).textContent(),
+    lastEnterprise.ports[2].received[0]);
+
+  // A complete packet cannot borrow a received server frame from an overlapping environment.
+  const firstReceive = JSON.stringify(enterpriseDocument.instances[0].ports[2].received);
+  const otherReceive = JSON.stringify(lastEnterprise.ports[2].received);
+  const enterpriseText = enterpriseBytes.toString('ascii');
+  const wrongEnterprise = enterpriseText.replace(`"received":${firstReceive}`, `"received":${otherReceive}`);
+  assert.notEqual(wrongEnterprise, enterpriseText);
+  await enterpriseInput.setInputFiles({
+    name: 'changed-enterprise.json', mimeType: 'application/json', buffer: Buffer.from(wrongEnterprise, 'ascii'),
+  });
+  await enterpriseReceived.waitFor({ state: 'detached' });
+  assert.equal(await enterpriseInstance.count(), 0);
+  const rejectedEnterprise = await verifyEnterprise();
+  assert.equal(rejectedEnterprise.status(), 400);
+  await page.getByRole('alert').filter({ hasText: 'could not be verified' }).waitFor();
+  assert.equal(await enterpriseIngress.count(), 0);
+
+  await enterpriseInput.setInputFiles(enterpriseFile);
+  await page.route(url => url.pathname === enterprisePath, async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    const report = await response.json();
+    assert.equal(report.packet_sha256, enterpriseDigest);
+    report.instances[0].ports[0].exchanges[0].ingress = lastEnterprise.ports[0].exchanges[0].ingress;
+    await route.fulfill({ response, json: report });
+  }, { times: 1 });
+  assert.equal((await verifyEnterprise()).status(), 200);
+  await page.getByRole('alert').filter({ hasText: 'The verification response does not match the selected enterprise packet.' }).waitFor();
+  assert.equal(await enterpriseInstance.count(), 0);
+  assert.equal(await enterpriseIngress.count(), 0);
+  assert.deepEqual(await readFile(enterpriseFile), enterpriseBytes);
 
   await page.getByRole('button', { name: 'DNS studies', exact: true }).click();
   await page.getByRole('heading', { name: 'DNS study packets', exact: true }).waitFor();
@@ -1931,7 +2071,7 @@ try {
   assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/compare', '/api/v1/fixture-profiles']);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packets, local broker isolation, native isolation and DNS study packets, finding timelines, comparison reports and exports, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

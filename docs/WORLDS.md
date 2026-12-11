@@ -78,6 +78,8 @@ Both workstations use the same enrolled DNS and HTTP services. Workstation A rec
 
 The packet records the exact ingress and egress frames under each instance and machine ID, with separate endpoint reads. The command checks for extra output through clean EOF. The offline verifier checks the fixed transactions, service responses, directed rule, and byte attribution, and reports the packet's SHA-256. Supply that digest as `--packet-sha256` to pin later verification. Each run retains its original TCP sequence numbers and monotonic timestamps. Native VM delivery and containment use the managed qualification procedures below.
 
+Open the saved packet in the workspace's **Enterprise demo** view to compare the workstations and inspect the original frame hex for a selected exchange. [Research workspace](RESEARCH.md#browser-workspace)
+
 ### Local broker isolation study
 
 Run the fixed study as an ordinary user on Linux. It uses two environments, `alpha` and `beta`, over owned anonymous Unix socketpairs. The sender and receiver reuse their respective IP and MAC addresses across instances. Each instance also has a witness on the sender's segment with an address unique to that instance.

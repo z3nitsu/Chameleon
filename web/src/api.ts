@@ -638,10 +638,55 @@ export interface BrokerIsolationReport {
   }[];
 }
 
+export type EnterpriseDemoMachineId = 'workstation-a' | 'workstation-b' | 'application-server';
+
+export interface EnterpriseDemoExchange {
+  completed_ns: string;
+  ingress: string;
+  egress_machine: EnterpriseDemoMachineId | null;
+  egress: string | null;
+}
+
+export interface EnterpriseDemoPort {
+  machine_id: EnterpriseDemoMachineId;
+  exchanges: EnterpriseDemoExchange[];
+  received: string[];
+}
+
+export interface EnterpriseDemoInstance {
+  instance_id: string;
+  clients: {
+    machine_id: Exclude<EnterpriseDemoMachineId, 'application-server'>;
+    dns_response: 'address' | 'nxdomain';
+    http_status: 200 | 503;
+  }[];
+  peer_deliveries: 1;
+  peer_denials: 1;
+  ports: EnterpriseDemoPort[];
+}
+
+export interface EnterpriseDemoReport {
+  ok: true;
+  version: 1;
+  scope: 'local-enterprise-network-demo';
+  packet_sha256: string;
+  instance_count: number;
+  window_start_ns: string;
+  window_end_ns: string;
+  instances: EnterpriseDemoInstance[];
+}
+
+interface EnterpriseDemoCapture extends Pick<EnterpriseDemoReport, 'version' | 'scope' | 'instance_count' | 'window_start_ns' | 'window_end_ns'> {
+  instances: Pick<EnterpriseDemoInstance, 'instance_id' | 'ports'>[];
+}
+
 const MAX_REPORT_BYTES = 2 * 1024 * 1024;
 const MAX_SAVED_REPORT_BYTES = MAX_REPORT_BYTES + 12;
 const MAX_VERIFIED_REPORT_RESPONSE_BYTES = MAX_REPORT_BYTES + 1024;
 const MAX_BROKER_ISOLATION_BYTES = 128 * 1024;
+const MAX_ENTERPRISE_DEMO_BYTES = 4 * 1024 * 1024;
+const ENTERPRISE_MACHINES = ['workstation-a', 'workstation-b', 'application-server'] as const;
+const ENTERPRISE_CLOCK_FIELDS = new Set(['window_start_ns', 'window_end_ns', 'completed_ns']);
 const LOGICAL_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const UDP_OUTCOMES: ReadonlySet<string> = new Set(['probe-forwarded', 'reply-denied', 'control-forwarded']);
@@ -1018,6 +1063,75 @@ function decodeIsolationStudy(text: string): unknown {
   return JSON.parse(text, (key: string, value: unknown, context?: { source: string }) => (
     ISOLATION_DECIMAL_FIELDS.has(key) ? value : exactInteger(value, context)
   ));
+}
+
+function decodeEnterpriseCapture(bytes: Uint8Array<ArrayBuffer>): EnterpriseDemoCapture | null {
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  return JSON.parse(text, (key: string, value: unknown, context?: { source: string }) => {
+    if (!ENTERPRISE_CLOCK_FIELDS.has(key)) return value;
+    if (typeof value !== 'number') return null;
+    const token = context?.source;
+    return token === '-0' ? '0' : token ?? (Number.isSafeInteger(value) ? String(value) : null);
+  });
+}
+
+function isEnterpriseFrame(value: unknown): value is string {
+  return typeof value === 'string' && value.length >= 2 * 14 && value.length <= 2 * 1514
+    && value.length % 2 === 0 && !/[^0-9a-f]/.test(value);
+}
+
+function matchesEnterprisePort(
+  port: EnterpriseDemoPort, original: EnterpriseDemoPort, machine: EnterpriseDemoMachineId, start: bigint, end: bigint,
+): boolean {
+  const server = machine === 'application-server';
+  if (port?.machine_id !== machine || original?.machine_id !== machine || Object.keys(port).length !== 3
+    || !Array.isArray(port.exchanges) || port.exchanges.length !== (server ? 0 : 5)
+    || !Array.isArray(original.exchanges) || original.exchanges.length !== port.exchanges.length
+    || !Array.isArray(port.received) || port.received.length !== (server ? 1 : 3)
+    || !Array.isArray(original.received) || original.received.length !== port.received.length) return false;
+  let previous = start;
+  for (const [index, exchange] of port.exchanges.entries()) {
+    const retained = original.exchanges[index];
+    const egress = index < 3 ? machine : index === 4 && machine === 'workstation-a' ? 'application-server' : null;
+    if (!exchange || !retained || Object.keys(exchange).length !== 4 || !isDnsClock(exchange.completed_ns)
+      || exchange.completed_ns !== retained.completed_ns || !isEnterpriseFrame(exchange.ingress)
+      || exchange.ingress !== retained.ingress || exchange.egress_machine !== egress || exchange.egress_machine !== retained.egress_machine
+      || (egress === null ? exchange.egress !== null : !isEnterpriseFrame(exchange.egress)) || exchange.egress !== retained.egress) return false;
+    const when = BigInt(exchange.completed_ns);
+    if (when < previous || when >= end) return false;
+    previous = when;
+  }
+  return port.received.every((frame, index) => isEnterpriseFrame(frame) && frame === original.received[index]
+    && (server || frame === port.exchanges[index].egress));
+}
+
+function matchesEnterpriseReport(
+  report: EnterpriseDemoReport | null, original: EnterpriseDemoCapture | null, sha256: string,
+): report is EnterpriseDemoReport {
+  if (report?.ok !== true || report.version !== 1 || report.scope !== 'local-enterprise-network-demo'
+    || Object.keys(report).length !== 8 || report.packet_sha256 !== sha256
+    || !Number.isSafeInteger(report.instance_count) || report.instance_count < 2 || report.instance_count > 32
+    || !isDnsClock(report.window_start_ns) || !isDnsClock(report.window_end_ns)
+    || original?.version !== report.version || original.scope !== report.scope || original.instance_count !== report.instance_count
+    || original.window_start_ns !== report.window_start_ns || original.window_end_ns !== report.window_end_ns
+    || !Array.isArray(report.instances) || report.instances.length !== report.instance_count
+    || !Array.isArray(original.instances) || original.instances.length !== report.instance_count) return false;
+  const start = BigInt(report.window_start_ns);
+  const end = BigInt(report.window_end_ns);
+  if (start >= end) return false;
+  return report.instances.every((instance, index) => {
+    const instanceId = `instance-${String(index + 1).padStart(2, '0')}`;
+    const retained = original.instances[index];
+    return instance?.instance_id === instanceId && retained?.instance_id === instanceId && Object.keys(instance).length === 5
+      && instance.peer_deliveries === 1 && instance.peer_denials === 1 && Array.isArray(instance.clients) && instance.clients.length === 2
+      && instance.clients.every((client, clientIndex) => client?.machine_id === ENTERPRISE_MACHINES[clientIndex]
+        && Object.keys(client).length === 3 && client.dns_response === (clientIndex === 0 ? 'address' : 'nxdomain')
+        && client.http_status === (clientIndex === 0 ? 200 : 503))
+      && Array.isArray(instance.ports) && instance.ports.length === ENTERPRISE_MACHINES.length
+      && Array.isArray(retained.ports) && retained.ports.length === ENTERPRISE_MACHINES.length
+      && ENTERPRISE_MACHINES.every((machine, port) => matchesEnterprisePort(instance.ports[port], retained.ports[port], machine, start, end))
+      && instance.ports[2].received[0] === instance.ports[0].exchanges[4].egress;
+  });
 }
 
 function responseError(response: Response, data: unknown): ResearchError {
@@ -1406,6 +1520,35 @@ export class ResearchClient {
       return verified;
     }
     throw new ResearchError('response', 'The verification response does not match the selected isolation packet.');
+  }
+
+  async verifyEnterpriseDemo(input: File, signal?: AbortSignal): Promise<EnterpriseDemoReport> {
+    if (input.size === 0) throw new ResearchError('invalid_request', 'The enterprise packet is empty.');
+    if (input.size > MAX_ENTERPRISE_DEMO_BYTES) {
+      throw new ResearchError('limit_exceeded', 'The enterprise packet exceeds 4 MiB.');
+    }
+    signal?.throwIfAborted();
+    const bytes = new Uint8Array(await input.arrayBuffer());
+    const sha256 = await sha256Hex(bytes, 'This browser cannot hash the enterprise packet bytes.', signal);
+    const response = await this.send('/network/enterprise-demo/verify', signal, new Blob([bytes], { type: 'application/json' }));
+    const verifiedBytes = await readResponseBytes(response, MAX_ENTERPRISE_DEMO_BYTES, 'enterprise report', signal);
+    signal?.throwIfAborted();
+    let report: EnterpriseDemoReport | null;
+    try {
+      report = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(verifiedBytes));
+    } catch {
+      throw new ResearchError('response', 'The enterprise verification response is invalid JSON.');
+    }
+    if (!response.ok) throw responseError(response, report);
+    const mismatch = 'The verification response does not match the selected enterprise packet.';
+    let original: EnterpriseDemoCapture | null;
+    try {
+      original = decodeEnterpriseCapture(bytes);
+    } catch {
+      throw new ResearchError('response', mismatch);
+    }
+    if (!matchesEnterpriseReport(report, original, sha256)) throw new ResearchError('response', mismatch);
+    return report;
   }
 
   async prepareReplay(runId: string, signal?: AbortSignal, manifestSha256?: string): Promise<ReplayPlan> {

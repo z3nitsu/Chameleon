@@ -8,6 +8,7 @@ import type { RecordedWorldSelection, RunPage, RunSummary } from './api';
 import { CompareWorkspace } from './CompareWorkspace';
 import { ControllerWorkspace } from './ControllerWorkspace';
 import { DnsStudyWorkspace } from './DnsStudyWorkspace';
+import { EnterpriseDemoWorkspace } from './EnterpriseDemoWorkspace';
 import { IsolationStudyWorkspace } from './IsolationStudyWorkspace';
 import { RunWorkspace, type PinnedEvidenceSelection } from './RunWorkspace';
 import { TopologyWorkspace } from './TopologyWorkspace';
@@ -15,7 +16,7 @@ import { UdpProbeWorkspace } from './UdpProbeWorkspace';
 import { WorldWorkspace } from './WorldWorkspace';
 import './styles.css';
 
-type Screen = 'evidence' | 'compare' | 'udp-probes' | 'dns-studies' | 'isolation-studies' | 'worlds' | 'topology' | 'controller';
+type Screen = 'evidence' | 'compare' | 'udp-probes' | 'dns-studies' | 'isolation-studies' | 'enterprise-demo' | 'worlds' | 'topology' | 'controller';
 
 const screens: { id: Screen; label: string }[] = [
   { id: 'evidence', label: 'Evidence' },
@@ -23,6 +24,7 @@ const screens: { id: Screen; label: string }[] = [
   { id: 'udp-probes', label: 'UDP probes' },
   { id: 'dns-studies', label: 'DNS studies' },
   { id: 'isolation-studies', label: 'Isolation studies' },
+  { id: 'enterprise-demo', label: 'Enterprise demo' },
   { id: 'worlds', label: 'World editor' },
   { id: 'topology', label: 'Topology editor' },
   { id: 'controller', label: 'Controller' },
@@ -231,6 +233,7 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
           {screen === 'udp-probes' && <UdpProbeWorkspace client={client} />}
           {screen === 'dns-studies' && <DnsStudyWorkspace client={client} />}
           {screen === 'isolation-studies' && <IsolationStudyWorkspace client={client} />}
+          {screen === 'enterprise-demo' && <EnterpriseDemoWorkspace client={client} />}
           <div hidden={screen !== 'worlds'}><WorldWorkspace client={client} recordedWorld={recordedWorld} /></div>
           <div hidden={screen !== 'topology'}><TopologyWorkspace client={client} /></div>
           {screen === 'controller' && <ControllerWorkspace client={client} />}

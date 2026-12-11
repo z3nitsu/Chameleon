@@ -25,6 +25,7 @@ from time import monotonic
 from .broker_isolation import MAX_BROKER_ISOLATION_PACKET_BYTES
 from .comparison_verification import MAX_SAVED_REPORT_BYTES
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
+from .enterprise_demo_evidence import MAX_ENTERPRISE_DEMO_PACKET_BYTES
 from .evidence import _read_regular
 from .evidence_manifest import EvidenceError, canonical_json
 from .network_environment import validate_network_environment
@@ -56,6 +57,7 @@ _NETWORK_VALIDATE = b"/api/v1/network/validate"
 _NETWORK_INSPECT_FLOW = b"/api/v1/network/inspect-flow"
 _LOWERCASE_SHA256 = re.compile(r"[0-9a-f]{64}")
 _BROKER_ISOLATION_VERIFY = b"/api/v1/network/broker-isolation/verify"
+_ENTERPRISE_DEMO_VERIFY = b"/api/v1/network/enterprise-demo/verify"
 _REPORT_VERIFY = b"/api/v1/reports/verify"
 _REPLAY_VERIFY = b"/api/v1/replay/verify"
 _UDP_PROBES = re.compile(
@@ -371,6 +373,12 @@ class _ResearchHandler(BaseRequestHandler):
             _query(query)
             length = self._body_length(headers, maximum=MAX_BROKER_ISOLATION_PACKET_BYTES)
             return api.verify_broker_isolation(self._json_bytes(headers, prefix, length, deadline))
+
+        if path == _ENTERPRISE_DEMO_VERIFY:
+            _method(method, b"POST")
+            _query(query)
+            length = self._body_length(headers, maximum=MAX_ENTERPRISE_DEMO_PACKET_BYTES)
+            return api.verify_enterprise_demo(self._json_bytes(headers, prefix, length, deadline))
 
         if path == _REPORT_VERIFY:
             _method(method, b"POST")

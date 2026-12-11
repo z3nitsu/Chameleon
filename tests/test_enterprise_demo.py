@@ -121,6 +121,7 @@ class EnterpriseDemoTests(unittest.TestCase):
         self.assertEqual([item["instance_id"] for item in report["instances"]],
                          [f"instance-{number:02d}" for number in range(1, count + 1)])
         for instance in report["instances"]:
+            self.assertEqual(set(instance), {"instance_id", "clients", "peer_deliveries", "peer_denials"})
             self.assertEqual([(item["machine_id"], item["dns_response"], item["http_status"]) for item in instance["clients"]],
                              _CLIENTS)
             self.assertEqual((instance["peer_deliveries"], instance["peer_denials"]), (1, 1))

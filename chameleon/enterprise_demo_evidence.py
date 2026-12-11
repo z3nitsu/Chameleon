@@ -17,7 +17,7 @@ _PACKET_FIELDS = {"version", "scope", "topology", "instance_count", "window_star
 _INSTANCE_FIELDS = {"instance_id", "ports"}
 _PORT_FIELDS = {"machine_id", "exchanges", "received"}
 _EXCHANGE_FIELDS = {"completed_ns", "ingress", "egress_machine", "egress"}
-_MAX_PACKET_BYTES = 4 * 1024 * 1024
+MAX_ENTERPRISE_DEMO_PACKET_BYTES = 4 * 1024 * 1024
 
 
 def _stamp(value: object) -> int:
@@ -86,7 +86,7 @@ def _verify_client(
             "http_status": client.http_status}
 
 
-def verify_enterprise_demo(packet: dict[str, object]) -> dict[str, object]:
+def verify_enterprise_demo(packet: dict[str, object], *, include_frames: bool = False) -> dict[str, object]:
     """Replay the fixed service transactions and directed peer controls from raw bytes."""
     data = _fields(packet, "enterprise demo packet", _PACKET_FIELDS)
     if type(data["version"]) is not int or data["version"] != 1 or data["scope"] != ENTERPRISE_SCOPE:
@@ -117,24 +117,43 @@ def verify_enterprise_demo(packet: dict[str, object]) -> dict[str, object]:
         _, received = _port_capture(ports[2], server.attachment.machine_id, count=0, window=(start, end))
         if received != [peer_frame.hex()]:
             raise ConfigurationError("Enterprise demo application server received missing, extra, or cross-instance output")
-        summaries.append({"instance_id": group.environment.instance_id, "clients": clients, "peer_deliveries": 1,
-                          "peer_denials": 1})
+        summary: dict[str, object] = {"instance_id": group.environment.instance_id, "clients": clients,
+                                      "peer_deliveries": 1, "peer_denials": 1}
+        if include_frames:
+            summary["ports"] = [
+                {"machine_id": port["machine_id"], "exchanges": [exchange.copy() for exchange in port["exchanges"]],
+                 "received": port["received"].copy()}
+                for port in ports
+            ]
+        summaries.append(summary)
     return {"version": 1, "scope": ENTERPRISE_SCOPE, "instance_count": len(groups), "window_start_ns": start,
             "window_end_ns": end, "instances": summaries}
 
 
-def verify_enterprise_demo_packet(path: Path, *, expected_packet_sha256: str | None = None) -> dict[str, object]:
-    """Verify a bounded packet file against an optional pin for its exact bytes."""
-    if expected_packet_sha256 is not None and (
-        type(expected_packet_sha256) is not str or _SHA256.fullmatch(expected_packet_sha256) is None
-    ):
+def _require_packet_pin(digest: str | None) -> None:
+    if digest is not None and (type(digest) is not str or _SHA256.fullmatch(digest) is None):
         raise ConfigurationError("Enterprise demo packet pin must be a lowercase SHA-256 digest")
-    raw = _read_file(path, _MAX_PACKET_BYTES, "enterprise demo packet")
+
+
+def verify_enterprise_demo_bytes(
+    raw: bytes, *, expected_packet_sha256: str | None = None, include_frames: bool = False,
+) -> dict[str, object]:
+    """Verify a bounded packet and hash the original bytes before interpreting them."""
+    _require_packet_pin(expected_packet_sha256)
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_ENTERPRISE_DEMO_PACKET_BYTES:
+        raise ConfigurationError("The enterprise demo packet is empty or exceeds its byte bound")
     digest = sha256(raw).hexdigest()
     if expected_packet_sha256 is not None and digest != expected_packet_sha256:
         raise ConfigurationError("Enterprise demo packet differs from its recorded SHA-256")
     try:
-        report = verify_enterprise_demo(decode_json_object(raw))
+        report = verify_enterprise_demo(decode_json_object(raw), include_frames=include_frames)
     except EvidenceError as exc:
         raise ConfigurationError(str(exc)) from exc
     return {**report, "packet_sha256": digest}
+
+
+def verify_enterprise_demo_packet(path: Path, *, expected_packet_sha256: str | None = None) -> dict[str, object]:
+    """Verify a bounded packet file against an optional pin for its exact bytes."""
+    _require_packet_pin(expected_packet_sha256)
+    raw = _read_file(path, MAX_ENTERPRISE_DEMO_PACKET_BYTES, "enterprise demo packet")
+    return verify_enterprise_demo_bytes(raw, expected_packet_sha256=expected_packet_sha256)

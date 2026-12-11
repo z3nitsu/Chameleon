@@ -9,6 +9,7 @@ from base64 import b64decode
 from contextlib import redirect_stdout
 from dataclasses import asdict
 from errno import EACCES, EADDRNOTAVAIL, EAFNOSUPPORT, EPERM
+from hashlib import sha256
 from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
 from socketserver import TCPServer
@@ -17,10 +18,12 @@ from unittest.mock import Mock, call, patch
 
 import test_broker_isolation as isolation_fixture
 import test_controller as controller_fixture
+import test_enterprise_demo as enterprise_fixture
 import test_evidence as evidence_fixture
 from chameleon.__main__ import main
 from chameleon.config import MAX_CONFIG_BYTES
 from chameleon.controller import Controller
+from chameleon.enterprise_demo_evidence import MAX_ENTERPRISE_DEMO_PACKET_BYTES
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import canonical_json
 from chameleon.research_api import MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
@@ -41,6 +44,7 @@ CONTROLLER_STATUS = "/api/v1/controller/status"
 NETWORK_VALIDATE = "/api/v1/network/validate"
 NETWORK_INSPECT_FLOW = "/api/v1/network/inspect-flow"
 BROKER_ISOLATION_VERIFY = "/api/v1/network/broker-isolation/verify"
+ENTERPRISE_DEMO_VERIFY = "/api/v1/network/enterprise-demo/verify"
 UDP_PROBES = "/api/v1/udp-probes"
 UDP_MANIFEST = "a1" * 32
 DNS_STUDIES = "/api/v1/dns-studies"
@@ -644,6 +648,71 @@ class ResearchHTTPTests(unittest.TestCase):
                     f"Content-Length: {len(malformed)}\r\nContent-Type: application/json\r\n\r\n"
                 ).encode("ascii") + malformed
                 self.assert_error(self.raw(request), 400, "invalid_request")
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_enterprise_demo_verification_preserves_original_port_frames_and_wide_timestamps(self) -> None:
+        packet = enterprise_fixture._offline_packet()
+        clock = 2**53 + 1
+        for bound in ("window_start_ns", "window_end_ns"):
+            packet[bound] += clock
+        for instance in packet["instances"]:
+            for port in instance["ports"]:
+                for exchange in port["exchanges"]:
+                    exchange["completed_ns"] += clock
+
+        # Hash the submitted form, including its whitespace, rather than the canonical parsed packet.
+        raw = json.dumps(packet, indent=2).encode("ascii") + b"\n"
+        headers = self.headers("POST", ENTERPRISE_DEMO_VERIFY) + (
+            f"Content-Length: {len(raw)}\r\nContent-Type: application/json; charset=utf-8\r\n\r\n"
+        ).encode("ascii")
+        status, _, report = self.raw(headers + raw, chunk_size=1024)
+        self.assertEqual(status, 200)
+        self.assertIs(report["ok"], True)
+        self.assertEqual(report["packet_sha256"], sha256(raw).hexdigest())
+        self.assertEqual((report["version"], report["scope"], report["instance_count"]), (1, packet["scope"], 2))
+        self.assertEqual(report["window_start_ns"], str(packet["window_start_ns"]))
+        self.assertEqual(report["window_end_ns"], str(packet["window_end_ns"]))
+        for instance, verified in zip(packet["instances"], report["instances"], strict=True):
+            self.assertEqual(verified["instance_id"], instance["instance_id"])
+            self.assertEqual((verified["peer_deliveries"], verified["peer_denials"]), (1, 1))
+            self.assertEqual([tuple(client[field] for field in ("machine_id", "dns_response", "http_status"))
+                              for client in verified["clients"]], enterprise_fixture._CLIENTS)
+            expected_ports = [
+                {**port, "exchanges": [{**exchange, "completed_ns": str(exchange["completed_ns"])}
+                                       for exchange in port["exchanges"]]}
+                for port in instance["ports"]
+            ]
+            self.assertEqual(verified["ports"], expected_ports)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_enterprise_demo_verification_requires_authentication_and_closed_bounded_input(self) -> None:
+        route = ENTERPRISE_DEMO_VERIFY
+        self.assert_error(self.exchange("POST", route, body={}, authorize=False), 401, "unauthorized")
+        self.assert_error(self.exchange("POST", route, body={}, extra={"Origin": "http://foreign.invalid"}),
+                          403, "forbidden")
+        self.assert_error(self.exchange("GET", route), 405, "method_not_allowed")
+        self.assert_error(self.exchange("POST", route + "?source=primary", body={}), 400, "invalid_request")
+        self.assert_error(self.exchange("POST", route, body={}, extra={"Content-Type": "text/plain"}),
+                          415, "unsupported_media_type")
+        self.assertEqual(MAX_ENTERPRISE_DEMO_PACKET_BYTES, 4 * 1024 * 1024)
+        # A header-only oversize request would time out if the handler tried to read its body first.
+        beyond = self.headers("POST", route) + (
+            f"Content-Type: application/json\r\nContent-Length: {MAX_ENTERPRISE_DEMO_PACKET_BYTES + 1}\r\n\r\n"
+        ).encode("ascii")
+        self.assert_error(self.raw(beyond), 413, "limit_exceeded")
+
+        crossed = enterprise_fixture._offline_packet()
+        first, second = crossed["instances"]
+        second["ports"][2]["received"] = first["ports"][2]["received"]
+        malformed = (b'{"operator-private-value":0,"operator-private-value":1}', b"\xff", canonical_json(crossed))
+        for raw in malformed:
+            with self.subTest(length=len(raw)):
+                headers = self.headers("POST", route) + (
+                    f"Content-Length: {len(raw)}\r\nContent-Type: application/json\r\n\r\n"
+                ).encode("ascii")
+                result = self.raw(headers + raw)
+                self.assert_error(result, 400, "invalid_request")
+                self.assertEqual(result[2]["error"]["message"], "The enterprise demo packet could not be verified.")
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_default_http_port_uses_the_browser_canonical_authority(self) -> None:

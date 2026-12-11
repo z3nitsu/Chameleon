@@ -26,6 +26,7 @@ from .config import ConfigurationError, decode_json_object
 from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .controller_status import ControllerStatusError, _operator_path, inspect_controller_status
 from .dns_frontend_study_packet import _VerifiedStudy, _read_verified_study
+from .enterprise_demo_evidence import MAX_ENTERPRISE_DEMO_PACKET_BYTES, verify_enterprise_demo_bytes
 from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .events import Event, EventType, EventValidationError, RawReference
 from .evidence import EvidenceBundle, EvidenceError
@@ -886,6 +887,21 @@ class ResearchAPI:
             "window_start_ns": str(report["window_start_ns"]),
             "window_end_ns": str(report["window_end_ns"]),
         }
+
+    def verify_enterprise_demo(self, raw: bytes) -> dict[str, object]:
+        """Verify an uploaded local demonstration and expose the original port observations."""
+        if type(raw) is bytes and len(raw) > MAX_ENTERPRISE_DEMO_PACKET_BYTES:
+            raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Enterprise demo packet exceeds its byte limit.")
+        try:
+            report = verify_enterprise_demo_bytes(raw, include_frames=True)
+        except ConfigurationError:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "The enterprise demo packet could not be verified.") from None
+        for instance in cast(list[dict[str, object]], report["instances"]):
+            for port in cast(list[dict[str, object]], instance["ports"]):
+                for exchange in cast(list[dict[str, object]], port["exchanges"]):
+                    exchange["completed_ns"] = str(exchange["completed_ns"])
+        return {**report, "ok": True, "window_start_ns": str(report["window_start_ns"]),
+                "window_end_ns": str(report["window_end_ns"])}
 
     def prepare_replay(self, run_id: str, *, manifest_sha256: str | None = None) -> ReplayPlan:
         """Prepare recorded replay inputs for a later controller admission."""
