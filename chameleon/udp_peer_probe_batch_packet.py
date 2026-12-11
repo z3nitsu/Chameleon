@@ -239,6 +239,7 @@ def publish_udp_probe_batch_packet(
 class _VerifiedUdpProbeBatchPacket:
     report: dict[str, object]
     pairs: dict[str, tuple[UdpPeerProbeEvidence, bytes]]
+    workload: bytes | None
 
 
 def _read_batch_artifact(path: Path, name: str, maximum: int, value: object) -> bytes:
@@ -253,7 +254,7 @@ def _read_batch_artifact(path: Path, name: str, maximum: int, value: object) -> 
 
 
 def _read_verified_udp_probe_batch_packet(directory: Path) -> _VerifiedUdpProbeBatchPacket:
-    """Keep the report and original broker bytes after full batch verification."""
+    """Keep the report and original broker and workload bytes after full batch verification."""
     try:
         path = directory.absolute()
         run_id = experiment_id(path.name)
@@ -295,7 +296,8 @@ def _read_verified_udp_probe_batch_packet(directory: Path) -> _VerifiedUdpProbeB
             or _read_file(marker, _MAX_BATCH_MARKER_BYTES, "UDP batch packet complete marker") != manifest
         ):
             raise EvidenceError("The UDP batch packet changed during verification")
-        return _VerifiedUdpProbeBatchPacket(_batch_report(document, manifest, tuple(facts), workload=workload), verified_pairs)
+        report = _batch_report(document, manifest, tuple(facts), workload=workload)
+        return _VerifiedUdpProbeBatchPacket(report, verified_pairs, workload)
     except EvidenceError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:

@@ -145,6 +145,8 @@ The controller pins one cgroup and checks its process roster before output reser
 
 Measured packets use version 2 and include `workload-resources.json`. The verifier recomputes its reported values from the original kernel counter text and matches the guest generations to the batch's exit records. The `workload_resources` summary includes the cumulative CPU usage difference in microseconds across the observations, the lifetime memory peak before and after the workload, and whether the peak increased. Memory is reported in bytes and can include file cache and kernel charges. The final peak remains the cgroup's lifetime maximum, so an unchanged value cannot identify the maximum reached during the run. These totals cover the controller and its admitted direct-QEMU guests together. System libvirt and other provider services require their own verified measurements. [Linux cgroup CPU counters](https://docs.kernel.org/admin-guide/cgroup-v2.html#cpu-interface-files) · [Linux cgroup memory counters](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)
 
+Open the packet in the browser workspace's UDP probes view to follow the resource summary to the original kernel counter record. Both the API and the workspace pin the displayed manifest before inspection. [Browser workspace](RESEARCH.md#browser-workspace)
+
 ### Measure sealed evidence storage
 
 On Linux, use the previously recorded canonical manifest SHA-256 to measure one retained bundle in its private evidence root.

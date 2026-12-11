@@ -52,7 +52,7 @@ _RECEIPT_RAW = re.compile(rb"/api/v1/runs/([^/]+)/fixture-receipts/([^/]+)/raw")
 _NETWORK_VALIDATE = b"/api/v1/network/validate"
 _REPORT_VERIFY = b"/api/v1/reports/verify"
 _UDP_PROBES = re.compile(
-    rb"/api/v1/udp-probes(?:/([^/]+)(?:/exchanges/(probe-forwarded|reply-denied|control-forwarded))?)?",
+    rb"/api/v1/udp-probes(?:/([^/]+)(?:/(workload-resources|exchanges/(?:probe-forwarded|reply-denied|control-forwarded)))?)?",
 )
 _DNS_STUDIES = re.compile(rb"/api/v1/dns-studies(?:/([^/]+)(?:/artifacts/(broker|console))?)?")
 _WORKSPACE_FILES = {
@@ -445,19 +445,23 @@ class _ResearchHandler(BaseRequestHandler):
                 raise _invalid("The manifest SHA-256, environment instance, and machine ID are required.")
             return api.inspect_dns_frontend_study_artifact(run_id, kind.decode("ascii"), **values)
         if udp_probe is not None:
-            raw_run_id, outcome = udp_probe.groups()
+            raw_run_id, selected = udp_probe.groups()
             if raw_run_id is None:
                 values = _query(query, ("after_run_id", "limit"))
                 return api.list_udp_probe_packets(after_run_id=values.get("after_run_id"),
                                                   limit=_integer(values, "limit", MAX_RUN_PAGE))
             run_id = raw_run_id.decode("ascii")
-            if outcome is None:
+            if selected is None:
                 _query(query)
                 return api.udp_probe_packet(run_id)
-            values = _query(query, ("manifest_sha256", "instance_id"))
+            workload = selected == b"workload-resources"
+            fields = ("manifest_sha256",) if workload else ("manifest_sha256", "instance_id")
+            values = _query(query, fields)
             if re.fullmatch(r"[0-9a-f]{64}", values.get("manifest_sha256", "")) is None:
                 raise _invalid("An exact lowercase manifest SHA-256 digest is required.")
-            return api.inspect_udp_probe_exchange(run_id, outcome.decode("ascii"), **values)
+            if workload:
+                return api.inspect_udp_probe_workload_resources(run_id, manifest_sha256=values["manifest_sha256"])
+            return api.inspect_udp_probe_exchange(run_id, selected.removeprefix(b"exchanges/").decode("ascii"), **values)
         if world is not None:
             values = _query(query, ("source",))
             return api.recorded_world(world[1].decode("ascii"), source=values.get("source", "primary")).to_dict()

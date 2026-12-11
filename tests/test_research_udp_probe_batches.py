@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Research the original bytes of independently verified UDP packet batches."""
 
+from base64 import b64encode
+from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from chameleon.cgroup_workload_evidence import CGROUP_WORKLOAD_ARTIFACT
 from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.udp_peer_probe_batch_packet import (
     BATCH_UDP_PROBE_SCOPE, _read_verified_udp_probe_batch_packet, verify_udp_probe_batch_packet,
@@ -125,6 +128,39 @@ class ResearchUdpProbeBatchTests(unittest.TestCase):
         self.assert_problem(ResearchProblem.UNAVAILABLE, self.api.inspect_udp_probe_exchange,
                             _RUN, "probe-forwarded", manifest_sha256=self.digest, instance_id="alpha")
 
+    def test_workload_inspection_returns_the_original_bytes_of_one_verified_snapshot(self):
+        _, report = self.batch.make_packet(result=self.batch.measured_result())
+        digest = report["manifest_sha256"]
+        artifact = self.batch.directory / CGROUP_WORKLOAD_ARTIFACT
+        original = artifact.read_bytes()
+        checksum = sha256(original).hexdigest()
+        self.assertEqual(self.api.udp_probe_packet(_RUN)["workload_resources"]["artifact_sha256"], checksum)
+
+        def replace_after_read(directory):
+            verified = _read_verified_udp_probe_batch_packet(directory)
+            artifact.write_bytes(b"!" + original[1:])
+            return verified
+
+        with patch("chameleon.research_api._read_verified_udp_probe_batch_packet", side_effect=replace_after_read) as read:
+            selected = self.api.inspect_udp_probe_workload_resources(_RUN, manifest_sha256=digest)
+        read.assert_called_once_with(self.batch.directory)
+        self.assertEqual(selected, {
+            "run_id": _RUN, "manifest_sha256": digest, "artifact": CGROUP_WORKLOAD_ARTIFACT,
+            "artifact_sha256": checksum, "data": b64encode(original).decode("ascii"),
+        })
+        self.assert_problem(ResearchProblem.INCOMPATIBLE, self.api.inspect_udp_probe_workload_resources,
+                            _RUN, manifest_sha256=digest)
+
+    def test_workload_inspection_rejects_invalid_direct_pins_and_absent_data(self):
+        for malformed in (None, True, "A" * 64, "0" * 63):
+            with self.subTest(pin=malformed):
+                self.assert_problem(ResearchProblem.INVALID_REQUEST, self.api.inspect_udp_probe_workload_resources,
+                                    _RUN, manifest_sha256=malformed)
+        self.assert_problem(ResearchProblem.NOT_FOUND, self.api.inspect_udp_probe_workload_resources,
+                            _RUN, manifest_sha256=self.digest)
+        self.assert_problem(ResearchProblem.NOT_FOUND, self.api.inspect_udp_probe_workload_resources,
+                            _SINGLE_RUN, manifest_sha256=self.single_report["manifest_sha256"])
+
     def test_unknown_or_oversized_marker_never_selects_a_verifier(self):
         self.marker["scope"] = "unknown-scope"
         self.batch.install_marker(self.marker)
@@ -153,6 +189,57 @@ class ResearchUdpProbeBatchTests(unittest.TestCase):
             client.assert_error(client.exchange("GET", route + query), 400, "invalid_request")
         client.assert_error(client.exchange("GET", f"{route}&instance_id=foreign"), 404, "not_found")
         client.assert_error(client.exchange("GET", f"{detail}?instance_id=alpha"), 400, "invalid_request")
+
+    def test_http_workload_requires_authorization_a_closed_query_and_a_current_verified_packet(self):
+        client = http_fixture.ResearchHTTPTests()
+        self.addCleanup(client.doCleanups)
+        client.setUp()
+        client.server._api = self.api
+        route = f"/api/v1/udp-probes/{_RUN}/workload-resources"
+        single_route = f"/api/v1/udp-probes/{_SINGLE_RUN}/workload-resources"
+        client.assert_error(client.exchange("GET", f"{route}?manifest_sha256={self.digest}"), 404, "not_found")
+        client.assert_error(client.exchange("GET", f"{single_route}?manifest_sha256={self.single_report['manifest_sha256']}"),
+                            404, "not_found")
+
+        marker, report = self.batch.make_packet(result=self.batch.measured_result())
+        digest = report["manifest_sha256"]
+        pinned = f"{route}?manifest_sha256={digest}"
+        with patch.object(self.api, "inspect_udp_probe_workload_resources") as inspect:
+            client.assert_error(client.exchange("GET", pinned, authorize=False), 401, "unauthorized")
+            client.assert_error(client.exchange("POST", pinned, body={}), 405, "method_not_allowed")
+            for invalid in (route, f"{route}?manifest_sha256=1", f"{pinned}&manifest_sha256={digest}",
+                            f"{pinned}&path=workload-resources", f"{pinned}&instance_id=alpha"):
+                with self.subTest(query=invalid):
+                    client.assert_error(client.exchange("GET", invalid), 400, "invalid_request")
+            inspect.assert_not_called()
+
+        original = (self.batch.directory / CGROUP_WORKLOAD_ARTIFACT).read_bytes()
+        expected = {"run_id": _RUN, "manifest_sha256": digest, "artifact": CGROUP_WORKLOAD_ARTIFACT,
+                    "artifact_sha256": sha256(original).hexdigest(), "data": b64encode(original).decode("ascii")}
+        self.assertEqual(client.exchange("GET", pinned)[0::2], (200, expected))
+
+        replaced = json.loads(original)
+        retired = replaced["retired"]
+        peak = retired["lifetime_memory_peak_bytes"] + 1
+        retired["lifetime_memory_peak_bytes"] = peak
+        retired["raw"]["memory.peak"] = f"{peak}\n"
+        replacement = batch_fixture._json(replaced)
+        self.batch.rewrite(marker, CGROUP_WORKLOAD_ARTIFACT, replacement)
+        self.batch.install_marker(marker)
+        current_report = self.api.udp_probe_packet(_RUN)
+        current = current_report["manifest_sha256"]
+        self.assertEqual(current_report["workload_resources"]["lifetime_memory_peak_bytes"], peak)
+        self.assertNotEqual(current, digest)
+        client.assert_error(client.exchange("GET", pinned), 409, "incompatible")
+        current_url = f"{route}?manifest_sha256={current}"
+        self.assertEqual(client.exchange("GET", current_url)[0::2], (200, expected | {
+            "manifest_sha256": current, "artifact_sha256": sha256(replacement).hexdigest(),
+            "data": b64encode(replacement).decode("ascii"),
+        }))
+
+        unrelated = self.batch.directory / "beta.broker.jsonl"
+        unrelated.write_bytes(b"!" + unrelated.read_bytes()[1:])
+        client.assert_error(client.exchange("GET", current_url), 409, "incompatible")
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ from .controller_status import ControllerStatusError, _operator_path, inspect_co
 from .dns_frontend_study_packet import _VerifiedStudy, _read_verified_study
 from .events import Event, EventType, EventValidationError, RawReference
 from .evidence import EvidenceBundle, EvidenceError
-from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, artifact_id, experiment_id
+from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, _SHA256, artifact_id, experiment_id
 from .fixture_profile_report import FIXTURE_RECEIPT_KINDS, _fixture_profile_receipt, report_fixture_profiles
 from .network_attribution import _LOGICAL_ID
 from .normalization import NormalizationError
@@ -464,6 +464,27 @@ class ResearchAPI:
     def udp_probe_packet(self, run_id: str) -> dict[str, object]:
         """Verify one retained packet and return its recorded observations."""
         return self._read_udp_probe_packet(run_id).report
+
+    def inspect_udp_probe_workload_resources(self, run_id: str, *, manifest_sha256: str) -> dict[str, object]:
+        """Return original workload bytes from one fully verified UDP batch snapshot."""
+        if type(manifest_sha256) is not str or _SHA256.fullmatch(manifest_sha256) is None:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid UDP probe manifest digest.")
+        try:
+            packet = self._read_udp_probe_packet(run_id)
+        except ResearchAPIError as exc:
+            if exc.problem is not ResearchProblem.UNAVAILABLE:
+                raise
+            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "UDP probe packet failed verification.") from None
+        if packet.report["manifest_sha256"] != manifest_sha256:
+            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The UDP probe packet changed. Open it again before inspection.")
+        if not isinstance(packet, _VerifiedUdpProbeBatchPacket) or packet.workload is None:
+            raise ResearchAPIError(ResearchProblem.NOT_FOUND, "UDP probe workload resources were not retained.")
+        summary = cast(dict[str, object], packet.report["workload_resources"])
+        return {
+            "run_id": run_id, "manifest_sha256": manifest_sha256,
+            "artifact": summary["artifact"], "artifact_sha256": summary["artifact_sha256"],
+            "data": b64encode(packet.workload).decode("ascii"),
+        }
 
     def inspect_udp_probe_exchange(
         self, run_id: str, outcome: str, *, manifest_sha256: str, instance_id: str | None = None,

@@ -56,6 +56,7 @@ from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
 from chameleon.scoped_route_probe_console import expected_scoped_route_readiness
 from chameleon.worlds import load_world, validate_world
 from test_controller import LAB_ID, LAB_BINDING_SHA256, SPEC, RecordingBackend, _fail
+from test_cgroup_workload_evidence import snapshot
 from test_dns_frontend_probe_evidence import _dns_frame
 from test_evidence import coverage, metadata, observed, seal
 from test_fixture_profile_report import FixtureProfileReportTests
@@ -230,11 +231,14 @@ try:
 finally:
     udp.doCleanups()
 batch = UdpPeerProbeBatchPacketTests()
+workload_peak = 9007199254740993
 try:
     batch.setUp()
     batch.directory = Path(sys.argv[4]) / BATCH_RUN
     batch.directory.mkdir(mode=0o700)
-    _, batch_report = batch.make_packet()
+    measured = batch.measured_result()
+    workload = replace(measured.workload, retired=snapshot(101, 106, 1, peak=workload_peak, usage=183))
+    _, batch_report = batch.make_packet(result=replace(measured, workload=workload))
 finally:
     batch.doCleanups()
 
@@ -289,6 +293,7 @@ print(json.dumps({
     'controller_run': pending.run_id,
     'udp_packet': report,
     'udp_batch': batch_report,
+    'udp_workload_peak': str(workload_peak),
     'dns_study': dns_report,
     'dns_clock': {'start': str(dns_clock), 'end': str(dns_clock + 60), 'first_resume': str(dns_clock + 1),
                   'first_query': str(dns_clock + 41)},
@@ -318,7 +323,7 @@ try {
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
   const {
     primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun, udp_packet: udpPacket,
-    udp_batch: udpBatch, dns_study: dnsStudy, dns_clock: dnsClock,
+    udp_batch: udpBatch, udp_workload_peak: workloadPeak, dns_study: dnsStudy, dns_clock: dnsClock,
   } = JSON.parse(seeded.stdout);
 
   let serverOptions = pythonOptions;
@@ -404,6 +409,7 @@ try {
   await page.getByRole('combobox', { name: 'Packet run ID' }).selectOption(udpPacket.run_id);
   const udpDetailResponse = await udpDetail;
   assert.equal(udpDetailResponse.status(), 200, await udpDetailResponse.text());
+  assert.equal(await page.getByRole('heading', { name: 'Workload resources', exact: true }).count(), 0);
   const brokerPath = join(udpPacketRoot, udpPacket.run_id, 'broker.jsonl');
   const brokerBytes = await readFile(brokerPath);
   const denial = udpPacket.exchanges.find(item => item.outcome === 'reply-denied');
@@ -437,6 +443,35 @@ try {
   await page.getByText(`${udpBatch.receiver_barrier_ns} ns`, { exact: true }).waitFor();
   const resumes = page.getByRole('table', { name: 'Resume acknowledgments', exact: true });
   assert.equal(await resumes.getByRole('row').count(), udpBatch.resume_ack_ns.length + 1);
+  await page.getByRole('heading', { name: 'Workload resources', exact: true }).waitFor();
+  await page.getByText(`${workloadPeak} bytes`, { exact: true }).waitFor();
+  const workload = udpBatch.workload_resources;
+  const workloadPath = `/api/v1/udp-probes/${udpBatch.run_id}/workload-resources`;
+  const matchesWorkload = url => url.origin === session.origin && url.pathname === workloadPath;
+  const workloadBytes = await readFile(join(udpPacketRoot, udpBatch.run_id, workload.artifact));
+  const showWorkload = page.getByRole('button', { name: 'Open kernel counter record', exact: true });
+  const workloadRaw = page.getByLabel('Kernel counter record', { exact: true });
+  await page.route(matchesWorkload, async route => {
+    const original = await route.fetch();
+    const altered = await original.json();
+    const changed = Buffer.from(altered.data, 'base64');
+    changed[0] ^= 1;
+    await route.fulfill({ response: original, json: { ...altered, data: changed.toString('base64') } });
+  }, { times: 1 });
+  await showWorkload.click();
+  await page.getByRole('alert').filter({ hasText: 'The kernel counter record failed its SHA-256 check.' }).waitFor();
+  assert.equal(await workloadRaw.count(), 0);
+  await page.getByRole('button', { name: 'Verify packet again', exact: true }).click();
+  const workloadPending = page.waitForResponse(response => matchesWorkload(new URL(response.url())));
+  await showWorkload.click();
+  const workloadResponse = await workloadPending;
+  assert.equal(workloadResponse.status(), 200);
+  assert.equal(new URL(workloadResponse.url()).searchParams.get('manifest_sha256'), udpBatch.manifest_sha256);
+  const workloadRecord = await workloadResponse.json();
+  assert.equal(workloadRecord.artifact_sha256, workload.artifact_sha256);
+  assert.deepEqual(Buffer.from(workloadRecord.data, 'base64'), workloadBytes);
+  await workloadRaw.waitFor();
+  assert.equal(await workloadRaw.textContent(), workloadBytes.toString('utf8'));
   const instance = page.getByRole('combobox', { name: 'Environment instance' });
   const batchRaw = page.getByLabel('Broker JSONL bytes', { exact: true });
   const inspectBatchDenial = async pair => {

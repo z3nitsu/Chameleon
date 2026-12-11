@@ -135,6 +135,61 @@ function BatchPacketSummary({ packet }: { packet: UdpProbeBatchPacket }) {
   );
 }
 
+type KernelRecord = { status: 'loading' } | { status: 'ready'; text: string } | { status: 'error'; message: string };
+
+function WorkloadResources({ client, packet, reverify }: {
+  client: ResearchClient;
+  packet: UdpProbeBatchPacket;
+  reverify: () => void;
+}) {
+  const request = useRef<AbortController | null>(null);
+  const [record, setRecord] = useState<KernelRecord>();
+
+  useEffect(() => () => request.current?.abort(), []);
+
+  async function openRecord() {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setRecord({ status: 'loading' });
+    try {
+      const text = await client.inspectUdpProbeWorkload(packet, controller.signal);
+      if (!controller.signal.aborted) setRecord({ status: 'ready', text });
+    } catch (reason) {
+      if (!controller.signal.aborted) setRecord({ status: 'error', message: requestError(reason) });
+    } finally {
+      if (request.current === controller) request.current = null;
+    }
+  }
+
+  const workload = packet.workload_resources;
+  if (!workload) return null;
+  return (
+    <section className="inspector udp-probe-inspection" aria-labelledby="udp-probe-workload-heading"
+      aria-busy={record?.status === 'loading'}>
+      <header className="section-head"><h2 id="udp-probe-workload-heading">Workload resources</h2></header>
+      <p className="subtle">Linux cgroup v2 totals cover the controller and its admitted guests together.</p>
+      <dl className="udp-probe-facts">
+        <dt>Guest count</dt><dd className="mono">{workload.guest_count}</dd>
+        <dt>CPU usage delta</dt><dd className="mono">{workload.cpu_usage_delta_usec} µs</dd>
+        <dt>Lifetime memory peak before</dt><dd className="mono">{workload.memory_peak_before_bytes} bytes</dd>
+        <dt>Lifetime memory peak after</dt><dd className="mono">{workload.lifetime_memory_peak_bytes} bytes</dd>
+        <dt>Peak increased during observation</dt><dd>{workload.peak_increased_during_observation ? 'Yes' : 'No'}</dd>
+        <dt>Host-monotonic window</dt><dd className="mono">{workload.window_start_ns}–{workload.window_end_ns} ns</dd>
+        <dt>Cgroup scope SHA-256</dt><dd className="mono">{workload.scope_sha256}</dd>
+        <dt>Counter record SHA-256</dt><dd className="mono">{workload.artifact_sha256}</dd>
+      </dl>
+      {!record && <div><button type="button" className="button" onClick={() => void openRecord()}>Open kernel counter record</button></div>}
+      {record?.status === 'loading' && <p className="status" role="status">Verifying kernel counter record…</p>}
+      {record?.status === 'error' && <>
+        <p className="error" role="alert">{record.message}</p>
+        <div><button type="button" className="button" onClick={reverify}>Verify packet again</button></div>
+      </>}
+      {record?.status === 'ready' && <pre className="panel udp-probe-raw" aria-label="Kernel counter record" tabIndex={0}>{record.text}</pre>}
+    </section>
+  );
+}
+
 function PacketDetail({ client, runId }: { client: ResearchClient; runId: string }) {
   const [packet, setPacket] = useState<UdpProbePacket>();
   const [instance, setInstance] = useState('');
@@ -161,6 +216,7 @@ function PacketDetail({ client, runId }: { client: ResearchClient; runId: string
     return (
       <>
         <BatchPacketSummary packet={packet} />
+        <WorkloadResources key={packet.manifest_sha256} client={client} packet={packet} reverify={reverify} />
         <div className="toolbar">
           <label className="field udp-probe-select" htmlFor="udp-probe-instance">
             Environment instance

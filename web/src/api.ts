@@ -68,7 +68,22 @@ interface UdpProbeResumeAcknowledgment {
   monotonic_ns: RecordedInteger;
 }
 
+export interface UdpProbeWorkloadResources {
+  scope: 'native-udp-batch-cgroup-v2';
+  scope_sha256: string;
+  window_start_ns: RecordedInteger;
+  window_end_ns: RecordedInteger;
+  guest_count: number;
+  cpu_usage_delta_usec: RecordedInteger;
+  memory_peak_before_bytes: RecordedInteger;
+  lifetime_memory_peak_bytes: RecordedInteger;
+  peak_increased_during_observation: boolean;
+  artifact: 'workload-resources.json';
+  artifact_sha256: string;
+}
+
 export interface UdpProbeBatchPacket extends UdpProbePacketIdentity {
+  version: 1 | 2;
   scope: 'retained-native-udp-peer-probe-batch';
   boot_id: string;
   window_start_ns: RecordedInteger;
@@ -76,6 +91,7 @@ export interface UdpProbeBatchPacket extends UdpProbePacketIdentity {
   receiver_barrier_ns: RecordedInteger;
   resume_ack_ns: UdpProbeResumeAcknowledgment[];
   pairs: UdpProbeBatchEnvironment[];
+  workload_resources?: UdpProbeWorkloadResources;
 }
 
 export type UdpProbePacket = UdpProbeSinglePacket | UdpProbeBatchPacket;
@@ -477,6 +493,12 @@ const MAX_VERIFIED_REPORT_RESPONSE_BYTES = MAX_REPORT_BYTES + 1024;
 const LOGICAL_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const UDP_OUTCOMES: ReadonlySet<string> = new Set(['probe-forwarded', 'reply-denied', 'control-forwarded']);
+const UDP_WORKLOAD_ARTIFACT = 'workload-resources.json';
+const MAX_UDP_WORKLOAD_BYTES = 128 * 1024;
+const MAX_UDP_WORKLOAD_BASE64_BYTES = 4 * Math.ceil(MAX_UDP_WORKLOAD_BYTES / 3);
+const MAX_UDP_WORKLOAD_RESPONSE_BYTES = MAX_UDP_WORKLOAD_BASE64_BYTES + 1024;
+const MAX_UINT64 = 18_446_744_073_709_551_615n;
+const MAX_MONOTONIC_NS = 9_223_372_036_854_775_807n;
 const DNS_MAX_BROKER_BYTES = 1024 * 1024;
 const DNS_MAX_CONSOLE_BYTES = 128 * 1024;
 const DNS_MAX_ENVIRONMENTS = 32;
@@ -507,6 +529,30 @@ function isUdpEnvironment(environment: UdpProbeEnvironment): boolean {
     && new Set(environment.exchanges.map(exchange => exchange.outcome)).size === UDP_OUTCOMES.size;
 }
 
+function isWorkloadCounter(value: unknown, maximum: bigint): value is RecordedInteger {
+  return typeof value === 'number' ? Number.isSafeInteger(value) && value >= 0
+    : typeof value === 'string' && /^(?:0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value) <= maximum;
+}
+
+function isUdpWorkload(packet: UdpProbeBatchPacket): boolean {
+  const workload = packet.workload_resources;
+  if (packet.version === 1) return workload === undefined;
+  if (packet.version !== 2 || workload?.scope !== 'native-udp-batch-cgroup-v2' || !isDigest(workload.scope_sha256)
+      || workload.artifact !== UDP_WORKLOAD_ARTIFACT || !isDigest(workload.artifact_sha256)
+      || workload.guest_count !== packet.pairs.length * 2
+      || !isWorkloadCounter(workload.window_start_ns, MAX_MONOTONIC_NS)
+      || !isWorkloadCounter(workload.window_end_ns, MAX_MONOTONIC_NS)
+      || !isWorkloadCounter(workload.cpu_usage_delta_usec, MAX_UINT64)
+      || !isWorkloadCounter(workload.memory_peak_before_bytes, MAX_UINT64)
+      || !isWorkloadCounter(workload.lifetime_memory_peak_bytes, MAX_UINT64)) return false;
+  const start = BigInt(workload.window_start_ns);
+  const end = BigInt(workload.window_end_ns);
+  const before = BigInt(workload.memory_peak_before_bytes);
+  const after = BigInt(workload.lifetime_memory_peak_bytes);
+  return start < end && start <= BigInt(packet.window_start_ns) && BigInt(packet.window_end_ns) <= end
+    && before <= after && workload.peak_increased_during_observation === (before < after);
+}
+
 function isUdpBatch(packet: UdpProbeBatchPacket): boolean {
   return typeof packet.boot_id === 'string' && isUdpCounter(packet.receiver_barrier_ns)
     && isUdpCounter(packet.window_start_ns) && isUdpCounter(packet.window_end_ns)
@@ -517,7 +563,8 @@ function isUdpBatch(packet: UdpProbeBatchPacket): boolean {
     && new Set(packet.pairs.map(pair => pair.instance_id)).size === packet.pairs.length
     && Array.isArray(packet.resume_ack_ns) && packet.resume_ack_ns.length === 2 * packet.pairs.length
     && packet.resume_ack_ns.every(ack => ack && packet.pairs.some(pair => pair.instance_id === ack.instance_id)
-      && typeof ack.machine_id === 'string' && typeof ack.domain_uuid === 'string' && isUdpCounter(ack.monotonic_ns));
+      && typeof ack.machine_id === 'string' && typeof ack.domain_uuid === 'string' && isUdpCounter(ack.monotonic_ns))
+    && isUdpWorkload(packet);
 }
 
 function isRunId(value: unknown): value is string {
@@ -673,8 +720,8 @@ async function sha256Hex(bytes: Uint8Array<ArrayBuffer>, message: string, signal
   return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-async function readReportBytes(response: Response, signal?: AbortSignal, limit = MAX_REPORT_BYTES): Promise<Uint8Array<ArrayBuffer>> {
-  if (response.body === null) throw new ResearchError('response', 'The comparison report response was empty.');
+async function readResponseBytes(response: Response, limit: number, label: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+  if (response.body === null) throw new ResearchError('response', `The ${label} response was empty.`);
   const reader = response.body.getReader();
   const bytes = new Uint8Array(limit);
   let length = 0;
@@ -684,7 +731,7 @@ async function readReportBytes(response: Response, signal?: AbortSignal, limit =
       const chunk = await reader.read();
       if (chunk.done) return bytes.subarray(0, length);
       if (chunk.value.byteLength > bytes.byteLength - length) {
-        throw new ResearchError('limit_exceeded', 'The comparison report exceeds the response size limit.');
+        throw new ResearchError('limit_exceeded', `The ${label} exceeds the response size limit.`);
       }
       bytes.set(chunk.value, length);
       length += chunk.value.byteLength;
@@ -697,7 +744,7 @@ async function readReportBytes(response: Response, signal?: AbortSignal, limit =
   }
 }
 
-function decodeReportBytes(bytes: Uint8Array<ArrayBuffer>): unknown {
+function decodeJsonBytes(bytes: Uint8Array<ArrayBuffer>): unknown {
   return decode(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
 }
 
@@ -737,9 +784,9 @@ export class ResearchClient {
   private async requestReport<T>(path: string, signal: AbortSignal | undefined, body: unknown): Promise<ReportDocument<T>> {
     const response = await this.send(path, signal, JSON.stringify(body));
     if (!response.ok) throw responseError(response, decode(await response.text()));
-    const bytes = await readReportBytes(response, signal);
+    const bytes = await readResponseBytes(response, MAX_REPORT_BYTES, 'comparison report', signal);
     signal?.throwIfAborted();
-    const report = decodeReportBytes(bytes) as T;
+    const report = decodeJsonBytes(bytes) as T;
     return {
       report,
       file: new Blob([bytes], { type: 'application/json' }),
@@ -789,6 +836,40 @@ export class ResearchClient {
       throw new ResearchError('response', 'The raw exchange does not match the selected packet and byte range.');
     }
     return raw;
+  }
+
+  async inspectUdpProbeWorkload(packet: UdpProbeBatchPacket, signal?: AbortSignal): Promise<string> {
+    const workload = packet.workload_resources;
+    if (packet.version !== 2 || !workload) {
+      throw new ResearchError('invalid_request', 'This packet does not retain a kernel counter record.');
+    }
+    const response = await this.send(`/udp-probes/${encodeURIComponent(packet.run_id)}/workload-resources${
+      query({ manifest_sha256: packet.manifest_sha256 })}`, signal);
+    const envelope = await readResponseBytes(response, MAX_UDP_WORKLOAD_RESPONSE_BYTES, 'kernel counter record', signal);
+    const raw = decodeJsonBytes(envelope) as {
+      run_id?: unknown; manifest_sha256?: unknown; artifact?: unknown; artifact_sha256?: unknown; data?: unknown;
+    } | null;
+    if (!response.ok) throw responseError(response, raw);
+    if (raw?.run_id !== packet.run_id || raw.manifest_sha256 !== packet.manifest_sha256 || raw.artifact !== workload.artifact
+      || raw.artifact_sha256 !== workload.artifact_sha256 || Object.keys(raw).length !== 5
+      || typeof raw.data !== 'string' || raw.data.length > MAX_UDP_WORKLOAD_BASE64_BYTES) {
+      throw new ResearchError('response', 'The kernel counter record does not match the selected packet.');
+    }
+    let decoded: string;
+    try {
+      decoded = atob(raw.data);
+    } catch {
+      throw new ResearchError('response', 'The kernel counter record has invalid base64 bytes.');
+    }
+    if (!decoded.length || decoded.length > MAX_UDP_WORKLOAD_BYTES || btoa(decoded) !== raw.data) {
+      throw new ResearchError('response', 'The kernel counter record has invalid base64 bytes.');
+    }
+    const bytes = Uint8Array.from(decoded, character => character.charCodeAt(0));
+    const digest = await sha256Hex(bytes, 'This browser cannot hash the kernel counter record.', signal);
+    if (digest !== workload.artifact_sha256) {
+      throw new ResearchError('response', 'The kernel counter record failed its SHA-256 check.');
+    }
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   }
 
   async listDnsStudies(afterRunId?: string, signal?: AbortSignal): Promise<DnsStudyPage> {
@@ -880,9 +961,9 @@ export class ResearchClient {
     const file = new Blob([bytes], { type: 'application/json' });
     const response = await this.send(`/reports/verify${query({ candidate_source: candidateSource })}`, signal, file);
     if (!response.ok) throw responseError(response, decode(await response.text()));
-    const verifiedBytes = await readReportBytes(response, signal, MAX_VERIFIED_REPORT_RESPONSE_BYTES);
+    const verifiedBytes = await readResponseBytes(response, MAX_VERIFIED_REPORT_RESPONSE_BYTES, 'comparison report', signal);
     signal?.throwIfAborted();
-    const verified = decodeReportBytes(verifiedBytes) as {
+    const verified = decodeJsonBytes(verifiedBytes) as {
       kind?: unknown; report_sha256?: unknown; candidate_source?: unknown;
       report?: ComparisonReport | FixtureProfileReport;
     } | null;
