@@ -23,6 +23,7 @@ from chameleon.qemu_batch_journal import NATIVE_PAUSED_REPORT_SCOPE, BatchMember
 from chameleon.qemu_dns_frontend_config import _configuration, load_native_dns_frontend_config
 from chameleon.qemu_dns_frontend_study import NativeDnsFrontendActiveRun, dns_paused_enrollment_sha256
 from chameleon.qemu_executable import _native_abi
+from chameleon.qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES
 from chameleon.qemu_native_state import create_native_qemu_state
 from chameleon.route_netlink import RouteNetlinkError, require_loopback_only
 from test_qemu_dns_frontend_config import dns_study_documents
@@ -484,17 +485,19 @@ class NativeDnsFrontendEnrollmentIntegrationTests(unittest.TestCase):
             require_loopback_only()
         except RouteNetlinkError as exc:
             self.skipTest(f"Requires a disposable loopback-only namespace ({exc})")
-        executable = Path("/usr/bin/true")
+        executable = Path("/usr/bin/true").resolve()
         if not executable.is_file():
             self.skipTest("Requires an installed harmless ELF fixture")
 
-        root = Path(self.enterContext(TemporaryDirectory()))
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
         topology, recipe = dns_study_documents()
         recipe.pop("namespace")
         topology_path = root / "topology.json"
         self.write_private_json(topology_path, topology)
+        firmware = self.write_firmware_inputs(root, uid)
         recipe["policy"].update(
             uid=uid, executable_path=str(executable), executable_sha256=sha256(executable.read_bytes()).hexdigest(),
+            firmware=firmware,
         )
         members = []
         for environment in recipe["environments"]:
@@ -522,6 +525,7 @@ class NativeDnsFrontendEnrollmentIntegrationTests(unittest.TestCase):
         config = load_native_dns_frontend_config(lab_path)
         self.assertEqual(config.state, enrollment)
         self.assertEqual(config.policy.executable_path, str(executable))
+        self.assertEqual(config.policy.firmware.to_dict(), firmware)
         ns = os.stat("/proc/thread-self/ns/net")
         self.assertEqual((config.namespace.device, config.namespace.inode), (ns.st_dev, ns.st_ino))
         for group in config.groups:
@@ -537,6 +541,19 @@ class NativeDnsFrontendEnrollmentIntegrationTests(unittest.TestCase):
             json.dump(value, stream)
 
     @staticmethod
+    def write_firmware_inputs(root, uid):
+        directory = root / "firmware"
+        directory.mkdir(mode=0o700)
+        files = {}
+        for name in NATIVE_QEMU_FIRMWARE_FILES:
+            content = b"B" * (256 * 1024) if name == "bios-256k.bin" else name.encode("ascii")
+            path = directory / name
+            path.write_bytes(content)
+            path.chmod(0o444)
+            files[name] = sha256(content).hexdigest()
+        return {"directory": str(directory), "owner_uid": uid, "files": files}
+
+    @staticmethod
     def write_client_inputs(root, member, client, uid):
         directory = root / f"{member.instance_id}-{member.machine_id}"
         directory.mkdir(mode=0o700)
@@ -545,7 +562,13 @@ class NativeDnsFrontendEnrollmentIntegrationTests(unittest.TestCase):
         client.pop("console")
         client["console_path"] = str(console)
         client["boot_artifacts"] = {"directory": str(directory), "directory_owner_uid": uid}
-        for kind, content in (("kernel", b"kernel fixture"), ("initrd", member.domain_uuid.encode())):
+        # Only the reviewed x86-64 bzImage header is needed for this offline enrollment fixture.
+        kernel = bytearray(4096)
+        kernel[0x1f1] = 4
+        kernel[0x1fe:0x208] = b"\x55\xaa\xeb\x66HdrS\x0f\x02"
+        kernel[0x211] = 1
+        kernel[0x236] = 1
+        for kind, content in (("kernel", kernel), ("initrd", member.domain_uuid.encode("ascii"))):
             path = directory / kind
             path.write_bytes(content)
             path.chmod(0o444)
