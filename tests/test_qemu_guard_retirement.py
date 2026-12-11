@@ -53,15 +53,15 @@ class QemuGuardRetirementTests(unittest.TestCase):
 
     def test_launch_scope_requires_the_initial_pid_namespace_and_unmediated_status(self):
         with ExitStack() as stack:
-            self.assertEqual(retirement._require_recoverable_scope(stack, THREAD, STATUS), (PID_NS, TIME_NS))
+            self.assertEqual(retirement._require_recoverable_scope(stack, PROC, THREAD, STATUS), (PID_NS, TIME_NS))
             self.namespaces.return_value = ((11, 0xF0000000), TIME_NS)
             with self.assertRaisesRegex(QemuGuardIdentityError, "initial Linux PID namespace"):
-                retirement._require_recoverable_scope(stack, THREAD, STATUS)
+                retirement._require_recoverable_scope(stack, PROC, THREAD, STATUS)
             self.namespaces.return_value = (PID_NS, TIME_NS)
             for bad in (STATUS.replace(b"Seccomp:\t0", b"Seccomp:\t2"),
                         STATUS.replace(b"TracerPid:\t0", b"TracerPid:\t17")):
                 with self.subTest(status=bad), self.assertRaisesRegex(QemuGuardIdentityError, "untraced, seccomp-free"):
-                    retirement._require_recoverable_scope(stack, THREAD, bad)
+                    retirement._require_recoverable_scope(stack, PROC, THREAD, bad)
         self.os.pidfd_open.assert_not_called()
 
     def test_exact_scope_and_unmediated_thread_bracket_one_esrch(self):
@@ -75,7 +75,7 @@ class QemuGuardRetirementTests(unittest.TestCase):
         self.assertEqual(retirement._descend.call_args.args[1:], (PROC, "401", "task", "402"))
         self.assertEqual(self.caller_namespace.call_args_list, [call(PROC)] * 2)
         self.assertEqual(self.boot.call_args_list, [call(PROC)] * 2)
-        self.assertEqual([item.args[1] for item in self.namespaces.call_args_list], [THREAD, THREAD])
+        self.assertEqual([item.args[1:] for item in self.namespaces.call_args_list], [(PROC, THREAD), (PROC, THREAD)])
 
     def test_successfully_opened_pidfd_is_closed_before_further_observation(self):
         self.os.pidfd_open.side_effect = None

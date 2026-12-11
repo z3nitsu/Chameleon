@@ -331,7 +331,7 @@ def _require_native_launch(namespace: PinnedNetworkNamespace, policy: NativeQemu
         _require_apparmor(stack, thread, policy.apparmor_profile)
         status = _read_entry(thread, "status", _MAX_STATUS)
         _require_no_launch_capabilities(status)
-        _require_recoverable_scope(stack, thread, status)
+        _require_recoverable_scope(stack, proc, thread, status)
     # This is a read-only check of already available kernel support.
     with hold_unix_diag_capability(namespace) as capability:
         capability.recheck()

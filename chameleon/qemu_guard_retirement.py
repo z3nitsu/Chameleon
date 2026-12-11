@@ -38,10 +38,10 @@ def _require_unmediated_status(status: bytes) -> None:
 
 
 def _require_recoverable_scope(
-    stack: ExitStack, thread: int, status: bytes,
+    stack: ExitStack, proc: int, thread: int, status: bytes,
 ) -> tuple[tuple[int, int], tuple[int, int]]:
     _require_unmediated_status(status)
-    namespaces = _namespace_identities(stack, thread)
+    namespaces = _namespace_identities(stack, proc, thread)
     _require_initial_pid_namespace(namespaces[0][1])
     return namespaces
 
@@ -57,7 +57,7 @@ def _require_scope(stack: ExitStack, proc: int, thread: int, identity: QemuGuard
         _identity(os.fstat(proc)) != proc_identity
         or _identity(os.stat("/proc", follow_symlinks=False)) != proc_identity
         or _boot_id(proc) != identity.boot_id
-        or _require_recoverable_scope(stack, thread, _read_entry(thread, "status", _MAX_STATUS)) != expected
+        or _require_recoverable_scope(stack, proc, thread, _read_entry(thread, "status", _MAX_STATUS)) != expected
     ):
         raise QemuGuardIdentityError("Guard retirement is outside the recorded Linux boot, proc or namespace scope")
 

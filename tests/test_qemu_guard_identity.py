@@ -3,7 +3,6 @@
 
 from contextlib import ExitStack
 from dataclasses import FrozenInstanceError, replace
-import sys
 from threading import Event
 from time import monotonic
 from types import SimpleNamespace
@@ -11,12 +10,12 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from chameleon import qemu_guard_identity as guard
-from chameleon.controller import Budget, RunCancelled
+from chameleon.controller import Budget, ContainmentRejected, RunCancelled
 from chameleon.virtualization import PreflightError
 
 
 PID, INPUT_FD, DUP_FD = 351, 8, 17
-PROC, CALLER, FDINFO, PROCESS, NS_DIR = 20, 21, 22, 23, 24
+PROC, CALLER, FDINFO, PROCESS = 20, 21, 22, 23
 PID_NS, TIME_NS = (10, 200), (10, 201)
 PIDFS = (11, 2**40 + 1)
 BOOT = "bc102136-6324-4781-87ca-96ee49ffca82"
@@ -78,7 +77,7 @@ class GuardIdentityTests(unittest.TestCase):
         self.assertEqual(self.watcher.poll.call_args_list, [call(0), call(0)])
         self.assertEqual(self.caller_context.call_args_list, [call(PROC), call(PROC)])
         self.assertEqual(self.anchor.call_args_list, [call(PROC, PID, PROCESS, PROCESS)] * 2)
-        self.assertEqual([sample.args[1] for sample in self.namespaces.call_args_list], [CALLER, PROCESS] * 2)
+        self.assertEqual([sample.args[1:] for sample in self.namespaces.call_args_list], [(PROC, CALLER), (PROC, PROCESS)] * 2)
         self.assertEqual(self.read.call_args_list, [
             call(FDINFO, str(DUP_FD), guard._MAX_FDINFO),
             call(PROCESS, "stat", guard._MAX_STAT),
@@ -257,21 +256,22 @@ class ControllerGuardIdentityTests(unittest.TestCase):
 
 
 class NamespaceTests(unittest.TestCase):
-    def test_namespace_link_type_and_remaining_target_are_both_checked(self):
-        values = SimpleNamespace(
-            O_RDONLY=0, O_CLOEXEC=1, open=Mock(side_effect=[51, 52]),
-            close=Mock(), fstat=Mock(side_effect=[metadata(*PID_NS), metadata(*TIME_NS)]),
-            readlink=Mock(side_effect=["pid:[200]", "pid:[200]", "time:[201]", "time:[202]"]),
-        )
-        fcntl = SimpleNamespace(ioctl=Mock(side_effect=[0x20000000, 0x00000080]))
+    def test_guard_uses_original_proc_scope_for_both_namespace_types(self):
         with (
-            patch.dict(sys.modules, {"fcntl": fcntl}),
-            patch.multiple(guard, os=values, _open_directory=Mock(return_value=NS_DIR)),
-            ExitStack() as stack, self.assertRaises(guard.QemuGuardIdentityError),
+            patch.object(guard, "_open_proc_namespace", side_effect=((51, PID_NS), (52, TIME_NS))) as observe,
+            ExitStack() as stack,
         ):
-            guard._namespace_identities(stack, PROCESS)
-        self.assertEqual(fcntl.ioctl.call_args_list, [call(51, guard._NS_GET_NSTYPE), call(52, guard._NS_GET_NSTYPE)])
-        self.assertEqual(values.close.call_args_list, [call(52), call(51)])
+            self.assertEqual(guard._namespace_identities(stack, PROC, PROCESS), (PID_NS, TIME_NS))
+        self.assertEqual(observe.call_args_list, [call(PROC, PROCESS, "pid", stack), call(PROC, PROCESS, "time", stack)])
+
+    def test_owned_guest_requires_the_original_network_namespace_device_and_inode(self):
+        expected = SimpleNamespace(device=13, inode=97)
+        scope = SimpleNamespace(_proc_fd=PROC, identity=expected)
+        for changed in ((14, 97), (13, 98)):
+            with self.subTest(changed=changed), patch.object(guard, "_open_proc_namespace", return_value=(51, changed)) as observe:
+                with self.assertRaisesRegex(ContainmentRejected, "outside the enclosed host network namespace"):
+                    guard._require_guest_namespace(PROCESS, scope)
+                self.assertEqual(observe.call_args.args[:3], (PROC, PROCESS, "net"))
 
 
 if __name__ == "__main__":

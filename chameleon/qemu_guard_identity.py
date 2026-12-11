@@ -14,7 +14,8 @@ from uuid import UUID
 from .connected_qemu_runtime import _require_caller_pid_namespace
 from .controller import Budget, ContainmentRejected
 from .host_link_identity import (
-    PinnedNetworkNamespace, _NS_GET_NSTYPE, _boot_id, _descend, _identity, _open_directory, _read_entry, _require_procfs,
+    PinnedNetworkNamespace, _boot_id, _descend, _identity, _open_directory, _open_proc_namespace, _read_entry,
+    _require_procfs,
 )
 from .link_topology import LinkTopologyError
 from .qemu_runtime import _MAX_LABEL, _MAX_NUMBER, _MAX_STAT, _start_ticks
@@ -28,7 +29,6 @@ _MAX_U64 = 2**64 - 1
 _PID_FS_MAGIC = 0x50494446  # Linux UAPI PID_FS_MAGIC.
 _PIDFD_THREAD = 0o200  # Linux x86-64 PIDFD_THREAD is O_EXCL.
 _WAIT_SAME_THREAD = 0x20000000  # Linux __WNOTHREAD excludes other threads' children.
-_NAMESPACE_TYPES = (("pid", 0x20000000), ("time", 0x00000080))  # CLONE_NEWPID, CLONE_NEWTIME.
 
 
 class QemuGuardIdentityError(PreflightError):
@@ -57,17 +57,10 @@ def _require_no_launch_capabilities(status: bytes) -> None:
 
 
 def _require_guest_namespace(process: int, namespace: PinnedNetworkNamespace) -> None:
-    expected = namespace.identity
     with ExitStack() as handles:
-        entries = _open_directory(handles, "ns", parent=process)
-        # This magic link intentionally opens the child's Linux namespace.
-        descriptor = os.open("net", os.O_RDONLY | os.O_CLOEXEC, dir_fd=entries)
-        handles.callback(os.close, descriptor)
-        info = os.fstat(descriptor)
-        if (
-            (info.st_dev, info.st_ino) != (expected.device, expected.inode)
-            or os.readlink("net", dir_fd=entries) != f"net:[{expected.inode}]"
-        ):
+        _, actual = _open_proc_namespace(namespace._proc_fd, process, "net", handles)
+        expected = namespace.identity
+        if actual != (expected.device, expected.inode):
             raise ContainmentRejected("The owned QEMU process is outside the enclosed host network namespace")
 
 
@@ -150,29 +143,17 @@ def _require_pidfd_info(raw: bytes, pid: int, inode: int) -> None:
         raise QemuGuardIdentityError("The supplied descriptor does not identify a live process in the calling PID namespace")
 
 
-def _namespace_identities(stack: ExitStack, process: int) -> tuple[tuple[int, int], tuple[int, int]]:
-    import fcntl
-
-    entries = _open_directory(stack, "ns", parent=process)
-    identities = []
-    for name, kind in _NAMESPACE_TYPES:
-        before = os.readlink(name, dir_fd=entries)
-        # These fixed proc magic links intentionally cross into namespace fds.
-        descriptor = os.open(name, os.O_RDONLY | os.O_CLOEXEC, dir_fd=entries)
-        stack.callback(os.close, descriptor)
-        identity = _identity(os.fstat(descriptor))
-        expected = f"{name}:[{identity[1]}]"
-        if before != expected or fcntl.ioctl(descriptor, _NS_GET_NSTYPE) != kind or os.readlink(name, dir_fd=entries) != expected:
-            raise QemuGuardIdentityError("The fixed Linux PID or time namespace changed or has the wrong type")
-        identities.append(identity)
-    return identities[0], identities[1]
+def _namespace_identities(stack: ExitStack, proc: int, process: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    _, pid = _open_proc_namespace(proc, process, "pid", stack)
+    _, time = _open_proc_namespace(proc, process, "time", stack)
+    return pid, time
 
 
 def _sample(
     stack: ExitStack, proc: int, caller: int, process: int, pid: int, pidfs: tuple[int, int],
 ) -> QemuGuardIdentity:
-    namespace_ids = _namespace_identities(stack, caller)
-    if _namespace_identities(stack, process) != namespace_ids:
+    namespace_ids = _namespace_identities(stack, proc, caller)
+    if _namespace_identities(stack, proc, process) != namespace_ids:
         raise QemuGuardIdentityError("The guard is outside the caller's PID or time namespace")
     (pid_dev, pid_ino), (time_dev, time_ino) = namespace_ids
     # Linux presents stat start ticks relative to the reader's time namespace.

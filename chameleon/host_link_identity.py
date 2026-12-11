@@ -17,8 +17,13 @@ from .link_topology import LinkTopologyError, NetworkNamespaceIdentity
 from .route_netlink import LinkIdentity, inspect_link
 
 _PROC_SUPER_MAGIC = 0x9FA0
+_NSFS_MAGIC = 0x6E736673
 _NS_GET_NSTYPE = 0xB703  # Linux UAPI _IO(0xb7, 0x3).
 _CLONE_NEWNET = 0x40000000
+_NAMESPACE_TYPES = {"net": _CLONE_NEWNET, "pid": 0x20000000, "time": 0x00000080}
+_NAMESPACE_FDINFO = re.compile(
+    rb"pos:\t0\nflags:\t0([0-7]{1,11})\nmnt_id:\t([1-9][0-9]{0,9})\nino:\t([1-9][0-9]{0,19})\n"
+)
 _LINK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,14}")
 
 
@@ -106,29 +111,103 @@ def read_host_boot_id() -> str:
         return _boot_id(proc)
 
 
-def _open_namespace(proc: int, holder: ExitStack) -> int:
+class _LinuxStatFs(ctypes.Structure):
+    _fields_ = (
+        ("f_type", ctypes.c_long),
+        ("_unused", ctypes.c_long * 6),
+        ("f_fsid", ctypes.c_uint32 * 2),
+        ("_tail", ctypes.c_long * 24),
+    )
+
+
+def _namespace_device(fd: int) -> int:
+    if ctypes.sizeof(ctypes.c_long) != 8:
+        raise HostLinkIdentityError("Namespace inspection requires the native 64-bit Linux statfs ABI")
+    result = _LinuxStatFs()
+    try:
+        fstatfs = ctypes.CDLL(None, use_errno=True).fstatfs
+        fstatfs.argtypes = (ctypes.c_int, ctypes.POINTER(_LinuxStatFs))
+        fstatfs.restype = ctypes.c_int
+        status = fstatfs(fd, ctypes.byref(result))
+    except (AttributeError, OSError) as exc:
+        raise HostLinkIdentityError("Could not inspect the Linux namespace filesystem") from exc
+    if status != 0 or result.f_type != _NSFS_MAGIC:
+        raise HostLinkIdentityError("The fixed namespace descriptor must be on Linux nsfs")
+    # nsfs uses simple_statfs, which puts huge_encode_dev(s_dev) in f_fsid.
+    # This is the same unsigned device encoding returned in st_dev by stat.
+    device, high = result.f_fsid
+    if high != 0:
+        raise HostLinkIdentityError("The Linux namespace filesystem has an invalid device identity")
+    return device
+
+
+def _legacy_namespace_device(stack: ExitStack, descriptors: int, slot: str, name: str, inode: int) -> int:
+    import fcntl
+
+    # Older nsfs versions leave f_fsid zero. Open the object of the still-held
+    # slot and require its actual stat and namespace ioctl in that case only.
+    fd = os.open(slot, os.O_RDONLY | os.O_CLOEXEC, dir_fd=descriptors)
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    if info.st_dev == 0 or info.st_ino != inode or fcntl.ioctl(fd, _NS_GET_NSTYPE) != _NAMESPACE_TYPES[name]:
+        raise HostLinkIdentityError("The readable Linux namespace differs from the held descriptor")
+    return info.st_dev
+
+
+def _calling_proc_thread(proc: int, holder: ExitStack) -> int:
     # Resolve the known thread-self link to exact numeric proc directories.
     # A proc mount from a different PID namespace is not supported.
     pid, tid = str(os.getpid()), str(get_native_id())
     if os.readlink("thread-self", dir_fd=proc) != f"{pid}/task/{tid}":
         raise HostLinkIdentityError("The fixed proc thread reference differs from the calling Linux thread")
+    return _descend(holder, proc, pid, "task", tid)
 
-    import fcntl
 
+def _namespace_fd_identity(proc: int, fd: int, name: str) -> tuple[int, int]:
     with ExitStack() as stack:
-        ns_dir = _descend(stack, proc, pid, "task", tid, "ns")
-        before = os.readlink("net", dir_fd=ns_dir)
-        # This final proc magic link is the one intentional namespace crossing.
-        fd = os.open("net", os.O_RDONLY | os.O_CLOEXEC, dir_fd=ns_dir)
-        holder.callback(os.close, fd)
-        metadata = os.fstat(fd)
-        expected = f"net:[{metadata.st_ino}]"
+        caller = _calling_proc_thread(proc, stack)
+        fdinfo = _open_directory(stack, "fdinfo", parent=caller)
+        descriptors = _open_directory(stack, "fd", parent=caller)
+        slot = str(fd)
+        record = _read_entry(fdinfo, slot, 128)
+        match = _NAMESPACE_FDINFO.fullmatch(record)
         if (
-            fcntl.ioctl(fd, _NS_GET_NSTYPE) != _CLONE_NEWNET
-            or before != expected or os.readlink("net", dir_fd=ns_dir) != expected
+            match is None or int(match[1], 8) != (os.O_PATH | os.O_CLOEXEC)
+            or int(match[2]) > 2**31 - 1 or int(match[3]) > 2**64 - 1
         ):
-            raise HostLinkIdentityError("The calling thread's network namespace could not be pinned")
-        return fd
+            raise HostLinkIdentityError("The Linux namespace descriptor has invalid proc fdinfo")
+        inode = int(match[3])
+        if os.readlink(slot, dir_fd=descriptors) != f"{name}:[{inode}]":
+            raise HostLinkIdentityError("The held Linux namespace descriptor has the wrong type or inode")
+        device = _namespace_device(fd)
+        if device == 0:
+            device = _legacy_namespace_device(stack, descriptors, slot, name, inode)
+        if _read_entry(fdinfo, slot, 128) != record:
+            raise HostLinkIdentityError("The held Linux namespace descriptor changed")
+        return device, inode
+
+
+def _open_proc_namespace(proc: int, process: int, name: str, holder: ExitStack) -> tuple[int, tuple[int, int]]:
+    if name not in _NAMESPACE_TYPES:
+        raise HostLinkIdentityError("Unknown Linux namespace type")
+    with ExitStack() as stack:
+        entries = _open_directory(stack, "ns", parent=process)
+        before = os.readlink(name, dir_fd=entries)
+        # Follow only the fixed proc magic link. Keep the target pinned without
+        # needing a readable or ioctl-capable handle on the internal mount.
+        fd = os.open(name, os.O_PATH | os.O_CLOEXEC, dir_fd=entries)
+        holder.callback(os.close, fd)
+        identity = _namespace_fd_identity(proc, fd, name)
+        expected = f"{name}:[{identity[1]}]"
+        if before != expected or os.readlink(name, dir_fd=entries) != expected:
+            raise HostLinkIdentityError("The fixed Linux namespace changed or differs from the held descriptor")
+        return fd, identity
+
+
+def _open_namespace(proc: int, holder: ExitStack) -> tuple[int, tuple[int, int]]:
+    with ExitStack() as stack:
+        thread = _calling_proc_thread(proc, stack)
+        return _open_proc_namespace(proc, thread, "net", holder)
 
 
 class PinnedNetworkNamespace:
@@ -154,10 +233,10 @@ class PinnedNetworkNamespace:
             if _identity(os.stat("/proc", follow_symlinks=False)) != _identity(os.fstat(self._proc_fd)):
                 raise HostLinkIdentityError("The pinned Linux proc mount changed during inspection")
             with ExitStack() as stack:
-                current = _open_namespace(self._proc_fd, stack)
+                _, current = _open_namespace(self._proc_fd, stack)
                 expected = self.identity.device, self.identity.inode
                 if (
-                    _identity(os.fstat(current)) != expected or _identity(os.fstat(self._ns_fd)) != expected
+                    current != expected or _namespace_fd_identity(self._proc_fd, self._ns_fd, "net") != expected
                     or _boot_id(self._proc_fd) != self.identity.boot_id
                 ):
                     raise HostLinkIdentityError("The Linux boot or network namespace changed during inspection")
@@ -176,8 +255,7 @@ def pin_network_namespace(*, expected: NetworkNamespaceIdentity | None = None) -
         try:
             proc = _open_directory(stack, "/proc")
             _require_procfs(proc)
-            ns = _open_namespace(proc, stack)
-            device, inode = _identity(os.fstat(ns))
+            ns, (device, inode) = _open_namespace(proc, stack)
             identity = NetworkNamespaceIdentity(boot_id=_boot_id(proc), device=device, inode=inode)
         except (OSError, LinkTopologyError) as exc:
             raise HostLinkIdentityError("Could not pin the calling thread's Linux network namespace") from exc

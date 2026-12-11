@@ -123,7 +123,7 @@ def _require_scope(namespace: PinnedNetworkNamespace, budget: Budget) -> None:
         thread = _descend(stack, proc, str(os.getpid()), "task", str(get_native_id()))
         status = _read_entry(thread, "status", _MAX_STATUS)
         _require_no_launch_capabilities(status)
-        _require_recoverable_scope(stack, thread, status)
+        _require_recoverable_scope(stack, proc, thread, status)
     namespace.recheck()
     budget.check()
 

@@ -28,10 +28,11 @@ class TransportScopeTests(unittest.TestCase):
             patch.object(probe, "_descend", return_value=16),
             patch.object(probe, "_read_entry", return_value=b""),
             patch.object(probe, "_require_no_launch_capabilities"),
-            patch.object(probe, "_require_recoverable_scope"),
+            patch.object(probe, "_require_recoverable_scope") as recoverable,
         ):
             probe._require_scope(namespace, budget)
         inventory.assert_called_once_with(deadline=budget.deadline)
+        self.assertEqual(recoverable.call_args.args[1:], (15, 16, b""))
 
 
 class QemuTransportPreflightTests(unittest.TestCase):
