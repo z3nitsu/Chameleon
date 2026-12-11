@@ -11,7 +11,7 @@ import { RunTimelines, type TimelineFocus } from "./RunTimelines";
 interface CompareWorkspaceProps {
   client: ResearchClient;
   runs: RunSummary[];
-  onEvidence: (runId: string, eventId: string) => void;
+  onEvidence: (runId: string, eventId: string, manifestSha256: string) => void;
   onOpenWorld: (selection: RecordedWorldSelection) => void;
 }
 
@@ -19,7 +19,7 @@ type Finding = ComparisonReport["findings"][number];
 type Scope = ComparisonReport["scopes"][number];
 type ResultRun = ComparisonReport["baseline"]["runs"][number];
 type EventReference = Finding["baseline"]["runs"][number]["references"][number];
-type EvidenceHandler = CompareWorkspaceProps["onEvidence"];
+type EvidenceHandler = (runId: string, eventId: string) => void;
 type Role = "baseline" | "candidate";
 type ComparisonMode = "strict" | "fixture-profiles";
 
@@ -427,7 +427,7 @@ function matchesCohort(runs: readonly Pick<ResultRun, "experiment_id" | "manifes
 function ComparisonResults({ client, report, onEvidence, onExport }: {
   client: ResearchClient;
   report: ComparisonReport;
-  onEvidence: EvidenceHandler;
+  onEvidence: CompareWorkspaceProps["onEvidence"];
   onExport: () => void;
 }) {
   const [classification, setClassification] = useState("all");
@@ -444,6 +444,12 @@ function ComparisonResults({ client, report, onEvidence, onExport }: {
   const matched = scope?.matched_controller_window_us;
   const resourceValue = (value: number | string) =>
     typeof value === "string" || Number.isSafeInteger(value) ? value.toLocaleString() : "See raw evidence";
+
+  function openReportEvidence(runId: string, eventId: string) {
+    const run = report.baseline.runs.find((item) => item.experiment_id === runId) ??
+      report.candidate.runs.find((item) => item.experiment_id === runId);
+    if (run) onEvidence(runId, eventId, run.manifest_sha256);
+  }
 
   function selectFinding(finding: Finding, index: number) {
     setFindingIndex(index);
@@ -510,7 +516,7 @@ function ComparisonResults({ client, report, onEvidence, onExport }: {
               </div>
               <pre className="mono compare-normalized">{JSON.stringify(active.finding.normalized, null, 2)}</pre>
               <div className="compare-two-columns">
-                {ROLES.map((role) => <CohortFinding key={role} role={role} cohort={active.finding[role]} onEvidence={onEvidence} />)}
+                {ROLES.map((role) => <CohortFinding key={role} role={role} cohort={active.finding[role]} onEvidence={openReportEvidence} />)}
               </div>
             </div>
           </div>
@@ -543,7 +549,7 @@ function ComparisonResults({ client, report, onEvidence, onExport }: {
             <div className="compare-two-columns">
               {ROLES.map((role) => (
                 <div key={role}><h4>{ROLE_NAMES[role]}</h4>
-                  <RunCoverage scope={scope} cohortRuns={report[role].runs} onEvidence={onEvidence} />
+                  <RunCoverage scope={scope} cohortRuns={report[role].runs} onEvidence={openReportEvidence} />
                 </div>
               ))}
             </div>
@@ -569,8 +575,8 @@ function ComparisonResults({ client, report, onEvidence, onExport }: {
                   <td className="mono">{item.experiment_id}</td>
                   <td>{readable(item.metric)} <span className="subtle">· {item.collector_id} / {item.scope}</span></td>
                   <td>{item.observed_samples}</td>
-                  <td><EvidenceLink reference={item.minimum_reference} onEvidence={onEvidence} label={resourceValue(item.minimum_observed)} /></td>
-                  <td><EvidenceLink reference={item.maximum_reference} onEvidence={onEvidence} label={resourceValue(item.maximum_observed)} /></td>
+                  <td><EvidenceLink reference={item.minimum_reference} onEvidence={openReportEvidence} label={resourceValue(item.minimum_observed)} /></td>
+                  <td><EvidenceLink reference={item.maximum_reference} onEvidence={openReportEvidence} label={resourceValue(item.maximum_observed)} /></td>
                 </tr>
               ))}</tbody>
             </table>

@@ -447,26 +447,32 @@ class _ResearchHandler(BaseRequestHandler):
             values = _query(query, ("source",))
             return api.recorded_world(world[1].decode("ascii"), source=values.get("source", "primary")).to_dict()
         if window is not None:
-            values = _query(query, ("anchor_event_id", "limit", "source"))
+            values = _query(query, ("anchor_event_id", "limit", "source", "manifest_sha256"))
             if "anchor_event_id" not in values:
                 raise _invalid("An anchor event ID is required.")
             return api.event_window(
                 window[1].decode("ascii"), values["anchor_event_id"],
                 limit=_integer(values, "limit", MAX_EVENT_PAGE), source=values.get("source", "primary"),
+                manifest_sha256=values.get("manifest_sha256"),
             ).to_dict()
         if raw is not None:
-            values = _query(query, ("source",))
+            values = _query(query, ("source", "manifest_sha256"))
             run_id, event_id = (part.decode("ascii") for part in raw.groups())
-            return api.inspect(run_id, event_id, source=values.get("source", "primary")).to_dict()
+            return api.inspect(
+                run_id, event_id, source=values.get("source", "primary"), manifest_sha256=values.get("manifest_sha256"),
+            ).to_dict()
         if receipt is not None:
-            values = _query(query, ("source",))
+            values = _query(query, ("source", "manifest_sha256"))
             run_id, kind = (part.decode("ascii") for part in receipt.groups())
-            return api.inspect_fixture_receipt(run_id, kind, source=values.get("source", "primary")).to_dict()
-        values = _query(query, ("event_type", "collector_id", "after", "limit", "source"))
+            return api.inspect_fixture_receipt(
+                run_id, kind, source=values.get("source", "primary"), manifest_sha256=values.get("manifest_sha256"),
+            ).to_dict()
+        values = _query(query, ("event_type", "collector_id", "after", "limit", "source", "manifest_sha256"))
         assert events is not None  # Other recognized run resources returned above.
         return api.events(events[1].decode("ascii"), event_type=values.get("event_type"),
                           collector_id=values.get("collector_id"), after=_integer(values, "after", 0),
-                          limit=_integer(values, "limit", 32), source=values.get("source", "primary")).to_dict()
+                          limit=_integer(values, "limit", 32), source=values.get("source", "primary"),
+                          manifest_sha256=values.get("manifest_sha256")).to_dict()
 
     def _reply(
         self, status: HTTPStatus, body: bytes, *, head: bool, allow: bytes | None = None,

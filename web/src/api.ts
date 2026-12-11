@@ -456,6 +456,7 @@ export interface EventFilters {
   collector_id?: string;
   after?: number;
   limit?: number;
+  manifest_sha256?: string;
 }
 
 export interface ReportDocument<T> {
@@ -831,20 +832,23 @@ export class ResearchClient {
     return this.request(`/runs/${encodeURIComponent(runId)}/events${query({ ...filters })}`, signal);
   }
 
-  eventWindow(runId: string, eventId: string, limit: number, signal?: AbortSignal): Promise<EventWindow> {
-    return this.request(`/runs/${encodeURIComponent(runId)}/event-window${query({ anchor_event_id: eventId, limit })}`, signal);
+  eventWindow(runId: string, eventId: string, limit: number, signal?: AbortSignal, manifestSha256?: string): Promise<EventWindow> {
+    const parameters = query({ anchor_event_id: eventId, limit, manifest_sha256: manifestSha256 });
+    return this.request(`/runs/${encodeURIComponent(runId)}/event-window${parameters}`, signal);
   }
 
   recordedWorld(runId: string, source: EvidenceSource, signal?: AbortSignal): Promise<RecordedWorld> {
     return this.request(`/runs/${encodeURIComponent(runId)}/world${query({ source })}`, signal);
   }
 
-  inspect(runId: string, eventId: string, signal?: AbortSignal, source?: EvidenceSource): Promise<RawInspection> {
-    return this.request(`/runs/${encodeURIComponent(runId)}/events/${encodeURIComponent(eventId)}/raw${query({ source })}`, signal);
+  inspect(runId: string, eventId: string, signal?: AbortSignal, source?: EvidenceSource, manifestSha256?: string): Promise<RawInspection> {
+    const parameters = query({ source, manifest_sha256: manifestSha256 });
+    return this.request(`/runs/${encodeURIComponent(runId)}/events/${encodeURIComponent(eventId)}/raw${parameters}`, signal);
   }
 
-  inspectFixtureReceipt(runId: string, kind: FixtureReceiptKind, source: EvidenceSource, signal?: AbortSignal): Promise<RawInspection> {
-    return this.request(`/runs/${encodeURIComponent(runId)}/fixture-receipts/${kind}/raw${query({ source })}`, signal);
+  inspectFixtureReceipt(runId: string, kind: FixtureReceiptKind, source: EvidenceSource, signal?: AbortSignal, manifestSha256?: string): Promise<RawInspection> {
+    const parameters = query({ source, manifest_sha256: manifestSha256 });
+    return this.request(`/runs/${encodeURIComponent(runId)}/fixture-receipts/${kind}/raw${parameters}`, signal);
   }
 
   compare(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ReportDocument<ComparisonReport>> {

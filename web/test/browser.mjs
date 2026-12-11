@@ -91,7 +91,7 @@ for identifier, world_name, phase in (('a' * 32, 'blackout', 'execute'), ('b' * 
     scopes = [coverage()]
     if world_name == 'ghost-internet':
         observations = [
-            (4, 'parent-process', 'process-start', {'pid': 20, 'executable': '/fixture/parent'}),
+            (4, 'parent-process', 'process-start', {'pid': 20, 'parent_pid': 0, 'executable': '/fixture/parent'}),
             (5, 'child-process', 'process-start', {'pid': 21, 'executable': '/fixture/child', 'parent_pid': 20}),
             (6, 'created-file', 'file-create', {'path': '/fixture/result.txt', 'pid': 21}),
             (8, 'later-process', 'process-start', {'pid': 22, 'executable': '/fixture/later', 'parent_pid': 20}),
@@ -646,11 +646,80 @@ try {
   await firstEventReference.click();
   await inspector.getByText('source-log', { exact: true }).waitFor();
 
+  const findingRun = strictReport.candidate.runs[0];
+  const findingSources = [
+    ['process-start', 'child-process', '{"executable": "/fixture/child", "parent_pid": 20, "pid": 21}'],
+    ['file-create', 'created-file', '{"path": "/fixture/result.txt", "pid": 21}'],
+    ['http-response', 'simulator-response', '{"request_event_id": "simulator-request", "status_code": 200}'],
+  ];
+  const scopedLog = await readFile(join(primaryRoot, findingRun.experiment_id, 'artifact-scoped-log.raw'));
+  const findingDetail = comparison.locator('.compare-finding-detail');
+  for (const [kind, eventId, originalLine] of findingSources) {
+    await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+    const index = strictReport.findings.findIndex(finding => finding.event_type === kind && finding.candidate.runs.some(
+      run => run.experiment_id === findingRun.experiment_id && run.references.some(reference => reference.event_id === eventId),
+    ));
+    assert.ok(index >= 0, `Expected a comparison finding for ${eventId}.`);
+    await findings.getByRole('button').nth(index).click();
+    const reference = strictReport.findings[index].candidate.runs.find(run => run.experiment_id === findingRun.experiment_id)
+      .references.find(reference => reference.event_id === eventId);
+    const rawPath = `/api/v1/runs/${findingRun.experiment_id}/events/${eventId}/raw`;
+    const pending = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.origin === session.origin && url.pathname === rawPath && response.request().method() === 'GET';
+    });
+    await findingDetail.getByRole('button', { name: eventId, exact: true }).click();
+    const response = await pending;
+    assert.equal(response.status(), 200);
+    assert.equal(new URL(response.url()).searchParams.get('manifest_sha256'), findingRun.manifest_sha256);
+    assert.ok((await response.request().headerValue('authorization')) === `Bearer ${session.bearer_token}`,
+      'The raw inspection request did not carry the workspace credential.');
+    const raw = await response.json();
+    const { artifact_id: artifact, offset, length } = reference.raw_ref;
+    assert.equal(artifact, 'scoped-log');
+    const expected = scopedLog.subarray(offset, offset + length);
+    assert.deepEqual(expected, Buffer.from(`${originalLine}\n`, 'utf8'));
+    assert.equal(raw.experiment_id, findingRun.experiment_id);
+    assert.equal(raw.event_id, eventId);
+    assert.equal(raw.encoding, 'base64');
+    assert.deepEqual(raw.raw_ref, reference.raw_ref);
+    assert.deepEqual(Buffer.from(raw.data, 'base64'), expected);
+    await inspector.getByRole('button', { name: 'UTF-8', exact: true }).click();
+    await inspector.locator('pre.run-preview').filter({ hasText: originalLine }).waitFor();
+
+    const inspect = ['evidence', 'inspect', primaryRoot, findingRun.experiment_id, eventId];
+    const cli = spawnSync(installedCli ?? python, installedCli === undefined ? ['-B', '-m', 'chameleon', ...inspect] : inspect, {
+      ...serverOptions, encoding: 'utf8', timeout: 10000,
+    });
+    assert.equal(cli.status, 0, cli.error?.message ?? cli.stderr);
+    const original = JSON.parse(cli.stdout);
+    assert.equal(original.ok, true);
+    assert.equal(original.event.event_id, eventId);
+    assert.deepEqual(original.event.raw_ref, reference.raw_ref);
+    assert.deepEqual(Buffer.from(original.raw_base64, 'base64'), expected);
+  }
+  const staleManifest = `${findingRun.manifest_sha256[0] === '0' ? '1' : '0'}${findingRun.manifest_sha256.slice(1)}`;
+  const staleFinding = await page.evaluate(async ({ path, token, manifest }) => {
+    const url = new URL(path, window.location.origin);
+    url.searchParams.set('manifest_sha256', manifest);
+    const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    return { status: response.status, body: await response.json() };
+  }, {
+    path: `/api/v1/runs/${findingRun.experiment_id}/events/created-file/raw`,
+    token: session.bearer_token, manifest: staleManifest,
+  });
+  assert.equal(staleFinding.status, 409);
+  assert.equal(staleFinding.body.error.code, 'incompatible');
+  assert.equal(staleFinding.body.data, undefined);
+
   await nav.getByRole('button', { name: 'Compare', exact: true }).click();
   const timeline = comparison.getByRole('region', { name: 'Run timelines' });
   const exactTimeline = timeline.getByRole('table', { name: 'Exact timeline observations' });
   const focusTimeline = comparison.getByRole('button', { name: 'View finding timeline', exact: true });
   const runStart = timeline.getByRole('button', { name: 'Show run start', exact: true });
+  const strictPins = new Map([...strictReport.baseline.runs, ...strictReport.candidate.runs].map(
+    run => [run.experiment_id, run.manifest_sha256],
+  ));
   const lateAnchors = [
     { runId: 'a'.repeat(32), eventId: 'late-baseline-anchor', role: 'Baseline', timestamp: '9007199254741069' },
     { runId: 'b'.repeat(32), eventId: 'late-candidate-anchor', role: 'Candidate', timestamp: '9007199254742069' },
@@ -671,6 +740,7 @@ try {
   const responses = await Promise.all(windowsPending);
   for (const [index, anchor] of lateAnchors.entries()) {
     assert.equal(responses[index].status(), 200);
+    assert.equal(new URL(responses[index].url()).searchParams.get('manifest_sha256'), strictPins.get(anchor.runId));
     const wire = await responses[index].text();
     assert.match(wire, new RegExp(`"timestamp"\\s*:\\s*"?${anchor.timestamp}"?[,}]`));
     const window = JSON.parse(wire);
@@ -702,6 +772,7 @@ try {
     await anchorRow(anchor).getByRole('button', { name: anchor.eventId, exact: true }).click();
     const rawResponse = await rawPending;
     assert.equal(rawResponse.status(), 200);
+    assert.equal(new URL(rawResponse.url()).searchParams.get('manifest_sha256'), strictPins.get(anchor.runId));
     const raw = await rawResponse.json();
     assert.equal(raw.raw_ref.artifact_id, 'timeline-anchor-log');
     assert.equal(Buffer.from(raw.data, 'base64').toString('ascii'), `${anchor.eventId} original timeline bytes\n`);
@@ -716,7 +787,9 @@ try {
   await findings.getByRole('button').filter({ hasText: '"phase":"single-finding-focus"' }).click();
   const oneWindow = eventWindow(oneSide);
   await focusTimeline.click();
-  assert.equal((await oneWindow).status(), 200);
+  const oneResponse = await oneWindow;
+  assert.equal(oneResponse.status(), 200);
+  assert.equal(new URL(oneResponse.url()).searchParams.get('manifest_sha256'), strictPins.get(oneSide.runId));
   await anchorRow(oneSide).getByText('Anchor', { exact: true }).waitFor();
   await anchorRow(oneSide).getByText('0 ns', { exact: true }).waitFor();
   await timeline.getByText('Anchor unavailable', { exact: true }).waitFor();
@@ -750,6 +823,7 @@ try {
   await candidateProfile.check();
   await exportReport.waitFor({ state: 'hidden' });
   const profileBytes = await compareReport('/api/v1/fixture-profiles');
+  const profileReport = JSON.parse(profileBytes.toString('utf8'));
   await comparison.getByRole('heading', { name: 'Fixture profile results' }).waitFor();
   assert.match(await comparison.getByRole('row').filter({ hasText: /cccccccc/ }).innerText(), /unavailable/i);
   const candidateReceipt = comparison.getByRole('row').filter({ hasText: /dddddddd/ });
@@ -759,10 +833,11 @@ try {
     new URL(response.url()).searchParams.get('source') === 'candidate'
   ));
   await candidateReceipt.getByRole('button', { name: 'Inspect HTTP receipt', exact: true }).click();
-  assert.equal((await profileRaw).status(), 200);
+  const receiptResponse = await profileRaw;
+  assert.equal(receiptResponse.status(), 200);
+  assert.equal(new URL(receiptResponse.url()).searchParams.get('manifest_sha256'), profileReport.candidate.runs[0].manifest_sha256);
   await comparison.locator('pre').filter({ hasText: /"status_code"\s*:\s*503/ }).waitFor();
   await comparison.getByLabel(/^Raw byte display/).selectOption('hex');
-  const profileReport = JSON.parse(profileBytes.toString('utf8'));
   assert.equal(profileReport.scope, 'descriptive-fixture-profiles');
   await assertManifestFingerprint(profileReport.baseline.runs[0], 'c'.repeat(32), primaryRoot);
   await assertManifestFingerprint(profileReport.candidate.runs[0], 'd'.repeat(32), candidateRoot);

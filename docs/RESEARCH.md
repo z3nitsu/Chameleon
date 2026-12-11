@@ -5,12 +5,12 @@
 | Operation | Result and limits |
 | --- | --- |
 | `list_runs(after_run_id=None, limit=20)` | Lists direct run directories in ascending experiment ID order. It validates sealed manifests and initial metadata and reports unavailable runs without metadata. It scans at most 512 directory entries and returns up to 20 rows. |
-| `events(run_id, event_type=None, collector_id=None, after=0, limit=32)` | Returns up to 64 verified events in stored order, matching coverage records, collector versions, execution and cleanup outcomes, and an offset in the filtered stream for the next page. Use the same filters for subsequent pages. Interpret timestamps using each event's clock basis and domain. |
-| `event_window(run_id, anchor_event_id, limit=64)` | Returns a bounded window centered around a verified event, in stored order, on its exact collector and clock. The zero-based `start_index` and `matching_count` describe the window within that retained source. |
-| `inspect(run_id, event_id)` | Verifies the bundle and returns the raw artifact ID, byte offset, length, and Base64 encoding of the original span. The event determines the locator. |
+| `events(run_id, event_type=None, collector_id=None, after=0, limit=32, manifest_sha256=None)` | Returns up to 64 verified events in stored order, matching coverage records, collector versions, execution and cleanup outcomes, and an offset in the filtered stream for the next page. Use the same filters and manifest digest for subsequent pages. Interpret timestamps using each event's clock basis and domain. |
+| `event_window(run_id, anchor_event_id, limit=64, manifest_sha256=None)` | Returns a bounded window centered around a verified event, in stored order, on its exact collector and clock. The zero-based `start_index` and `matching_count` describe the window within that retained source. |
+| `inspect(run_id, event_id, manifest_sha256=None)` | Verifies the bundle and returns the raw artifact ID, byte offset, length, and Base64 encoding of the original span. The event determines the locator. |
 | `compare(baseline, candidate)` | Verifies and compares up to eight distinct run IDs per cohort, within the comparison engine's combined evidence limits. Comparison findings retain their raw evidence references. |
 | `fixture_profiles(baseline, candidate)` | Reads the baseline from the primary root and the candidate from the enrolled candidate root, or from the primary root when serving one. Returns the bounded descriptive report for the pinned `network-smoke` fixture. |
-| `inspect_fixture_receipt(run_id, kind, source="primary")` | Verifies the bundle and returns the exact retained DNS, HTTP, or terminal receipt bytes. The server derives the locator from the verified fixture stdout. |
+| `inspect_fixture_receipt(run_id, kind, source="primary", manifest_sha256=None)` | Verifies the bundle and returns the exact retained DNS, HTTP, or terminal receipt bytes. The server derives the locator from the verified fixture stdout. |
 | `list_udp_probe_packets(after_run_id=None, limit=20)` | Lists canonical packet run IDs with ordinary completion markers in the operator-selected `udp_packet_root`. It scans at most 512 entries and returns up to 20 IDs. |
 | `udp_probe_packet(run_id)` | Runs the offline packet verifier and returns its report, including the manifest SHA-256 and broker evidence locators. |
 | `inspect_udp_probe_exchange(run_id, outcome, manifest_sha256=...)` | Re-verifies the selected packet and returns the exact broker JSONL record and its byte range from that manifest. |
@@ -49,11 +49,11 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | --- | --- |
 | `GET /api/v1/runs` | Optional `after_run_id`, `limit`, and `source` query values |
 | `GET /api/v1/controller/status` | Empty query and body. Returns `configured` and, when enabled, the pending journal observation. |
-| `GET /api/v1/runs/{run_id}/events` | Optional `event_type`, `collector_id`, `after`, `limit`, and `source` query values |
-| `GET /api/v1/runs/{run_id}/event-window` | Required `anchor_event_id` and optional `limit` and `source` query values |
+| `GET /api/v1/runs/{run_id}/events` | Optional `event_type`, `collector_id`, `after`, `limit`, `source`, and `manifest_sha256` query values |
+| `GET /api/v1/runs/{run_id}/event-window` | Required `anchor_event_id` and optional `limit`, `source`, and `manifest_sha256` query values |
 | `GET /api/v1/runs/{run_id}/world` | Optional `source` query value. Returns `experiment_id`, `world`, and `world_sha256`. |
-| `GET /api/v1/runs/{run_id}/events/{event_id}/raw` | IDs from a verified event response and an optional `source` query value |
-| `GET /api/v1/runs/{run_id}/fixture-receipts/{kind}/raw` | Receipt kind `dns`, `http`, or `terminal` and an optional `source` query value |
+| `GET /api/v1/runs/{run_id}/events/{event_id}/raw` | IDs from a verified event response and optional `source` and `manifest_sha256` query values |
+| `GET /api/v1/runs/{run_id}/fixture-receipts/{kind}/raw` | Receipt kind `dns`, `http`, or `terminal` and optional `source` and `manifest_sha256` query values |
 | `GET /api/v1/udp-probes` | Optional `after_run_id` and `limit` query values. Returns `configured`, `run_ids`, and `next_after_run_id`. |
 | `GET /api/v1/udp-probes/{run_id}` | Empty query. Returns the verified retained single-pair or batch report, identified by its `scope`. |
 | `GET /api/v1/udp-probes/{run_id}/exchanges/{outcome}` | Required `manifest_sha256` from the report. Batch packets also require a reported `instance_id`. Outcome is `probe-forwarded`, `reply-denied`, or `control-forwarded`. |
@@ -67,6 +67,8 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `POST /api/v1/network/validate` | A v1 network topology object up to 64 KiB. Returns `environment` and `environment_sha256`, matching `chameleon network validate`. |
 
 The optional `source` query accepts `primary` or `candidate`. Choose the candidate root at service startup with `--candidate-root`. Service requests select these fixed sources by name. Strict comparison and replay preparation use the primary root. The service handles one connection at a time with bounded HTTP headers, body, response, and socket time. The topology validation route performs configuration validation in memory. Evidence verification follows the existing bundle and comparison budgets. Keep verified artifacts on trusted local storage because a filesystem read can outlast the socket deadline. Responses carry no-store and nosniff headers. [Controller replay](COMPARISON.md)
+
+Supply the comparison report's lowercase `manifest_sha256` when following its evidence references. The service checks the digest against the opened bundle before reading observations or raw bytes. A different digest returns HTTP 409, even if the run, event, and byte locator match the report.
 
 ## Browser workspace
 
@@ -92,7 +94,7 @@ Comparison timelines initially show relative offsets from the first usable event
 
 An anchored offset uses its own event's recorded timestamp as zero. The shared chart requires compatible collector IDs and versions, compatible clock bases and domains, and ordered usable timestamps. Individual windows remain inspectable when the shared chart is unavailable. Relative offsets describe observed timing within each run.
 
-Use **Export report JSON** on the active comparison or fixture profile result to download the original response bytes. The digest in the filename identifies that exact report. Each cohort entry carries the run's verified manifest SHA-256, and the report retains evidence locators and coverage limits. Use `chameleon verify-report` with the original evidence roots to reproduce the saved result. [Saved report verification](COMPARISON.md#verifying-a-saved-report)
+Use **Export report JSON** on the active comparison or fixture profile result to download the original response bytes. The digest in the filename identifies that exact report. Each cohort entry carries the run's verified manifest SHA-256, and the report retains evidence locators and coverage limits. The workspace uses the run's digest for timeline pages, finding windows, raw evidence, and fixture receipt inspection. Select a run from **Experiments** to browse the current bundle, open its recorded world, or prepare a replay. Use `chameleon verify-report` with the original evidence roots to reproduce the saved result. [Saved report verification](COMPARISON.md#verifying-a-saved-report)
 
 In Compare, select **Fixture profiles** to see the recorded `network-smoke` receipts across enrolled worlds. Start the workspace with `--candidate-root /path/to/other/private/evidence` to read the candidate cohort directly from another deployment. Open a receipt or trace reference to see its original byte range. The report describes the tested deployments and recorded observations. Network coverage and causal effects require independent evidence. [Fixture profile report](COMPARISON.md#fixture-profile-reports)
 

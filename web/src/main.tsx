@@ -120,7 +120,7 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
     const ranked = [...session.inventory.runs].sort(runOrder);
     return (ranked.find(run => run.availability === 'sealed') ?? ranked[0])?.experiment_id;
   });
-  const [focusEventId, setFocusEventId] = useState<string>();
+  const [evidenceFocus, setEvidenceFocus] = useState<{ eventId?: string; manifestSha256?: string }>({});
   const [evidenceRevision, setEvidenceRevision] = useState(0);
   const [screen, setScreen] = useState<Screen>('evidence');
   const [recordedWorld, setRecordedWorld] = useState<RecordedWorldSelection>();
@@ -137,9 +137,9 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
 
   useEffect(() => () => request.current?.abort(), []);
 
-  function showEvidence(runId: string, eventId?: string) {
+  function showEvidence(runId: string, eventId?: string, manifestSha256?: string) {
     setSelected(runId);
-    setFocusEventId(eventId);
+    setEvidenceFocus({ eventId, manifestSha256 });
     if (eventId !== undefined) setEvidenceRevision(revision => revision + 1);
     setScreen('evidence');
   }
@@ -216,7 +216,7 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
         <main className="workspace-main" id="workspace-main" tabIndex={-1}>
           <div hidden={screen !== 'evidence'}>
             <RunWorkspace key={`${selected ?? 'none'}/${evidenceRevision}`} client={client} run={run}
-              focusEventId={focusEventId} onOpenWorld={showRecordedWorld} />
+              focus={evidenceFocus} onOpenWorld={showRecordedWorld} />
           </div>
           <div hidden={screen !== 'compare'}>
             <CompareWorkspace client={client} runs={runs} onEvidence={showEvidence} onOpenWorld={showRecordedWorld} />

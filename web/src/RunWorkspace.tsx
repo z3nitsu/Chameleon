@@ -25,7 +25,7 @@ type View = keyof typeof views;
 export interface RunWorkspaceProps {
   client: ResearchClient;
   run: RunSummary | undefined;
-  focusEventId: string | undefined;
+  focus: { eventId?: string; manifestSha256?: string };
   onOpenWorld: (selection: RecordedWorldSelection) => void;
 }
 
@@ -265,7 +265,9 @@ function downloadPlan(plan: Replay, runId: string) {
   }
 }
 
-function RunSession({ client, run, focusEventId, onOpenWorld }: RunWorkspaceProps & { run: RunSummary }) {
+function RunSession({ client, run, focus, onOpenWorld }: RunWorkspaceProps & { run: RunSummary }) {
+  const { eventId: focusEventId, manifestSha256 } = focus;
+  const fromComparison = manifestSha256 !== undefined;
   const [view, setView] = useState<View>('Timeline');
   const [eventType, setEventType] = useState<EventKind | ''>('');
   const [collector, setCollector] = useState('');
@@ -291,15 +293,17 @@ function RunSession({ client, run, focusEventId, onOpenWorld }: RunWorkspaceProp
   }, [selectedId]);
 
   const fetchPage = useMemo<Request<Page> | null>(() => sealed ? async signal => {
-    const page = await client.events(runId, { event_type: eventType || undefined, collector_id: collector || undefined, after, limit: 32 }, signal);
+    const page = await client.events(runId, {
+      event_type: eventType || undefined, collector_id: collector || undefined, after, limit: 32, manifest_sha256: manifestSha256,
+    }, signal);
     if (page.experiment_id !== runId) throw new Error('The service returned observations for a different run.');
     return page;
-  } : null, [client, runId, sealed, eventType, collector, after, retry]);
+  } : null, [client, runId, sealed, eventType, collector, after, retry, manifestSha256]);
   const fetchRaw = useMemo<Request<Raw> | null>(() => sealed && selectedId ? async signal => {
-    const data = await client.inspect(runId, selectedId, signal);
+    const data = await client.inspect(runId, selectedId, signal, undefined, manifestSha256);
     if (data.experiment_id !== runId || data.event_id !== selectedId) throw new Error('The service returned a different raw evidence reference.');
     return data;
-  } : null, [client, runId, sealed, selectedId, rawRetry]);
+  } : null, [client, runId, sealed, selectedId, rawRetry, manifestSha256]);
   const fetchReplay = useMemo<Request<Replay> | null>(() => sealed && replayRequest?.client === client ? async signal => {
     const plan = await client.prepareReplay(runId, signal);
     if (plan.source_experiment_id !== runId) throw new Error('The service returned a replay plan for a different run.');
@@ -330,7 +334,7 @@ function RunSession({ client, run, focusEventId, onOpenWorld }: RunWorkspaceProp
   return <section className="panel run-workspace" aria-label="Run evidence">
     <header className="section-head run-heading">
       <div><h2 ref={heading} tabIndex={-1}>Run evidence</h2><p className="mono subtle">{runId}</p></div>
-      {(worldSha256 || canReplay) && <div className="toolbar">
+      {!fromComparison && (worldSha256 || canReplay) && <div className="toolbar">
         {worldSha256 && <button className="button" type="button" onClick={() => onOpenWorld({
           runId, worldSha256, source: 'primary',
         })}>Open recorded world</button>}
@@ -341,15 +345,21 @@ function RunSession({ client, run, focusEventId, onOpenWorld }: RunWorkspaceProp
     </header>
     {!sealed ? <p className="empty">The sealed manifest for this run is unavailable.</p> : <>
       <dl className="run-facts">
-        <div><dt>World</dt><dd>{run.world ?? 'Unavailable'}</dd></div>
-        <div><dt>Fixture</dt><dd>{run.fixture_id ?? 'Unavailable'}</dd></div>
-        <div><dt>Outcome</dt><dd>{outcome ?? 'Unavailable'}</dd></div>
-        <div><dt>{page ? 'Evidence coverage' : 'Declared evidence coverage'}</dt><dd>{evidence ?? 'Unavailable'}</dd></div>
-        <div><dt>Cleanup</dt><dd>{cleanup ?? 'Unavailable'}</dd></div>
-        {run.exit_code != null && <div><dt>Exit code</dt><dd className="mono">{run.exit_code}</dd></div>}
-        {run.started_at && <div><dt>Started UTC</dt><dd className="mono">{run.started_at}</dd></div>}
-        {run.ended_at && <div><dt>Ended UTC</dt><dd className="mono">{run.ended_at}</dd></div>}
-        {run.replay_of && <div><dt>Replay source</dt><dd className="mono">{run.replay_of}</dd></div>}
+        {fromComparison ? <div><dt>Report manifest SHA-256</dt><dd className="mono">{manifestSha256}</dd></div> : <>
+          <div><dt>World</dt><dd>{run.world ?? 'Unavailable'}</dd></div>
+          <div><dt>Fixture</dt><dd>{run.fixture_id ?? 'Unavailable'}</dd></div>
+        </>}
+        {(page || !fromComparison) && <>
+          <div><dt>Outcome</dt><dd>{outcome ?? 'Unavailable'}</dd></div>
+          <div><dt>{page ? 'Evidence coverage' : 'Declared evidence coverage'}</dt><dd>{evidence ?? 'Unavailable'}</dd></div>
+          <div><dt>Cleanup</dt><dd>{cleanup ?? 'Unavailable'}</dd></div>
+        </>}
+        {!fromComparison && <>
+          {run.exit_code != null && <div><dt>Exit code</dt><dd className="mono">{run.exit_code}</dd></div>}
+          {run.started_at && <div><dt>Started UTC</dt><dd className="mono">{run.started_at}</dd></div>}
+          {run.ended_at && <div><dt>Ended UTC</dt><dd className="mono">{run.ended_at}</dd></div>}
+          {run.replay_of && <div><dt>Replay source</dt><dd className="mono">{run.replay_of}</dd></div>}
+        </>}
       </dl>
       {replayResult.phase === 'error' && <p className="error" role="alert">{replayResult.message}</p>}
       {replayResult.phase === 'ready' && <div className="run-replay">
@@ -429,8 +439,8 @@ function RunSession({ client, run, focusEventId, onOpenWorld }: RunWorkspaceProp
   </section>;
 }
 
-export function RunWorkspace({ client, run, focusEventId, onOpenWorld }: RunWorkspaceProps) {
+export function RunWorkspace({ client, run, focus, onOpenWorld }: RunWorkspaceProps) {
   if (!run) return <section className="panel run-workspace" aria-label="Run evidence"><p className="empty">Select a run to inspect its evidence.</p></section>;
-  return <RunSession key={`${run.experiment_id}/${focusEventId ?? ''}`} client={client} run={run}
-    focusEventId={focusEventId} onOpenWorld={onOpenWorld} />;
+  return <RunSession key={`${run.experiment_id}/${focus.eventId ?? ''}/${focus.manifestSha256 ?? ''}`} client={client} run={run}
+    focus={focus} onOpenWorld={onOpenWorld} />;
 }

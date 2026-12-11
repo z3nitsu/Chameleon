@@ -23,6 +23,7 @@ const FIELD_LABELS: Record<string, string> = {
 
 interface RawTarget {
   run: string;
+  manifestSha256: string;
   source: EvidenceSource;
   cohort: Cohort;
   locator: RawReference;
@@ -88,7 +89,8 @@ function ReceiptCell({ run, cohort, kind, inspect }: {
   return <div className="compare-profile-observation">
     <span>{description}</span>
     <button type="button" className="compare-evidence-link" onClick={() => inspect({
-      run: run.experiment_id, source: COHORT_SOURCE[cohort], cohort, locator: receipt.raw_ref, label,
+      run: run.experiment_id, manifestSha256: run.manifest_sha256,
+      source: COHORT_SOURCE[cohort], cohort, locator: receipt.raw_ref, label,
       reference: { kind: "receipt", id: kind },
     })}>Inspect {label}</button>
   </div>;
@@ -102,7 +104,8 @@ function TraceCell({ run, cohort, inspect }: {
   const { references, recorded_exit_reference: exit } = run.trace;
   function reference(event: ResearchEvent, label: string) {
     return <button type="button" className="compare-evidence-link" onClick={() => inspect({
-      run: run.experiment_id, source: COHORT_SOURCE[cohort], cohort, locator: event.raw_ref, label,
+      run: run.experiment_id, manifestSha256: run.manifest_sha256,
+      source: COHORT_SOURCE[cohort], cohort, locator: event.raw_ref, label,
       reference: { kind: "event", id: event.event_id },
     })}>Inspect {label}</button>;
   }
@@ -170,8 +173,8 @@ export function FixtureProfileResults({ client, report, onOpenWorld, onExport }:
     try {
       const reference = target.reference;
       const result = reference.kind === "receipt"
-        ? await client.inspectFixtureReceipt(target.run, reference.id, target.source, controller.signal)
-        : await client.inspect(target.run, reference.id, controller.signal, target.source);
+        ? await client.inspectFixtureReceipt(target.run, reference.id, target.source, controller.signal, target.manifestSha256)
+        : await client.inspect(target.run, reference.id, controller.signal, target.source, target.manifestSha256);
       const bytes = preview(result, target);
       if (!controller.signal.aborted) setRaw({ status: "ready", target, ...bytes });
     } catch (error) {

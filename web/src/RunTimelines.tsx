@@ -7,20 +7,21 @@ import "./run-timelines.css";
 interface RunTimelinesProps {
   client: ResearchClient;
   report: ComparisonReport;
-  onEvidence: (runId: string, eventId: string) => void;
+  onEvidence: (runId: string, eventId: string, manifestSha256: string) => void;
   focus: TimelineFocus | null;
   onClearFocus: () => void;
   sectionRef: Ref<HTMLElement>;
 }
 
 type Role = "baseline" | "candidate";
+type TimelineRun = ComparisonReport[Role]["runs"][number];
 interface TimelineAnchor extends EventReference {
   collector_id: string;
   event_type: string;
 }
 export type TimelineFocus = Partial<Record<Role, TimelineAnchor>>;
 
-type Result = { client: ResearchClient; runId: string; reference?: TimelineAnchor; attempt: number } & (
+type Result = { client: ResearchClient; runId: string; manifestSha256: string; reference?: TimelineAnchor; attempt: number } & (
   | { status: "ready"; page: EventPage | EventWindow }
   | { status: "error"; message: string }
 );
@@ -51,17 +52,19 @@ const BUCKETS = 12;
 const MAX_MONOTONIC = 2n ** 63n - 1n;
 const UTC = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(?:Z|\+00:00)$/;
 
-function useTimelinePage(client: ResearchClient, runId: string | undefined, reference: TimelineAnchor | undefined) {
+function useTimelinePage(client: ResearchClient, run: TimelineRun | undefined, reference: TimelineAnchor | undefined) {
   const [result, setResult] = useState<Result | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const runId = run?.experiment_id;
+  const manifestSha256 = run?.manifest_sha256;
   const anchorId = reference?.event_id;
   useEffect(() => {
-    if (!runId) return;
+    if (!runId || !manifestSha256) return;
     const controller = new AbortController();
-    const identity = { client, runId, reference, attempt };
+    const identity = { client, runId, manifestSha256, reference, attempt };
     const request = anchorId === undefined
-      ? client.events(runId, { limit: PAGE_LIMIT }, controller.signal)
-      : client.eventWindow(runId, anchorId, PAGE_LIMIT, controller.signal);
+      ? client.events(runId, { limit: PAGE_LIMIT, manifest_sha256: manifestSha256 }, controller.signal)
+      : client.eventWindow(runId, anchorId, PAGE_LIMIT, controller.signal, manifestSha256);
     request.then((page) => {
       if (page.experiment_id !== runId || page.events.length > PAGE_LIMIT ||
           page.events.some((event) => event.experiment_id !== runId)) {
@@ -84,13 +87,13 @@ function useTimelinePage(client: ResearchClient, runId: string | undefined, refe
       });
     });
     return () => controller.abort();
-  }, [client, runId, anchorId, reference, attempt]);
-  const current = result?.client === client && result.runId === runId && result.reference === reference &&
-    result.attempt === attempt ? result : null;
+  }, [client, runId, manifestSha256, anchorId, reference, attempt]);
+  const current = result?.client === client && result.runId === runId && result.manifestSha256 === manifestSha256 &&
+    result.reference === reference && result.attempt === attempt ? result : null;
   return {
     page: current?.status === "ready" ? current.page : null,
     error: current?.status === "error" ? current.message : null,
-    loading: Boolean(runId && !current),
+    loading: Boolean(runId && manifestSha256 && !current),
     retry: () => setAttempt((value) => value + 1),
   };
 }
@@ -215,7 +218,7 @@ function TimelineTable({ rows, scale, activeBucket, onEvidence }: {
   rows: Record<Role, TimelineRow[]>;
   scale: TimelineScale | null;
   activeBucket: number | null;
-  onEvidence: RunTimelinesProps["onEvidence"];
+  onEvidence: (role: Role, event: ResearchEvent) => void;
 }) {
   return (
     <div className="run-timelines-table">
@@ -237,7 +240,7 @@ function TimelineTable({ rows, scale, activeBucket, onEvidence }: {
               <td>
                 <button type="button" className="run-timelines-evidence"
                   title={`${event.experiment_id} · ${event.raw_ref.artifact_id} · ${event.raw_ref.offset} + ${event.raw_ref.length} bytes`}
-                  onClick={() => onEvidence(event.experiment_id, event.event_id)}>
+                  onClick={() => onEvidence(role, event)}>
                   {event.event_id}
                 </button>
               </td>
@@ -306,11 +309,14 @@ export function RunTimelines({ client, report, onEvidence, focus, onClearFocus, 
   const [chosenSource, setChosenSource] = useState("");
   const [activeBucket, setActiveBucket] = useState<number | null>(null);
   useEffect(() => setActiveBucket(null), [focus]);
-  const runId = (role: Role) => focus ? focus[role]?.experiment_id : (
-    report[role].runs.find((run) => run.experiment_id === chosenRuns[role])?.experiment_id ?? report[role].runs[0]?.experiment_id
-  );
-  const baseline = useTimelinePage(client, runId("baseline"), focus?.baseline);
-  const candidate = useTimelinePage(client, runId("candidate"), focus?.candidate);
+  function selectedRun(role: Role) {
+    const id = focus ? focus[role]?.experiment_id : chosenRuns[role];
+    const selected = report[role].runs.find((run) => run.experiment_id === id);
+    return selected ?? (focus ? undefined : report[role].runs[0]);
+  }
+  const runs = { baseline: selectedRun("baseline"), candidate: selectedRun("candidate") };
+  const baseline = useTimelinePage(client, runs.baseline, focus?.baseline);
+  const candidate = useTimelinePage(client, runs.candidate, focus?.candidate);
   const pages = { baseline, candidate };
   const sources = useMemo(() => {
     if (!baseline.page || !candidate.page) return [];
@@ -335,6 +341,11 @@ export function RunTimelines({ client, report, onEvidence, focus, onClearFocus, 
   const unplaced = rows ? [...rows.baseline, ...rows.candidate].filter(({ offset }) => offset === null).length : 0;
   const loading = baseline.loading || candidate.loading;
 
+  function openTimelineEvidence(role: Role, event: ResearchEvent) {
+    const run = runs[role];
+    if (run?.experiment_id === event.experiment_id) onEvidence(event.experiment_id, event.event_id, run.manifest_sha256);
+  }
+
   return (
     <section id="comparison-run-timelines" ref={sectionRef} className="panel run-timelines" tabIndex={-1}
       aria-labelledby="run-timelines-heading" aria-busy={loading}>
@@ -358,7 +369,7 @@ export function RunTimelines({ client, report, onEvidence, focus, onClearFocus, 
                 {source && <p className="subtle">{source.collector.id} {source.collector.version} · {source.observed_at.basis} · {source.observed_at.clock_domain}</p>}
               </> : <label className="field">
                 {ROLE_NAMES[role]} timeline run
-                <select value={runId(role) ?? ""} onChange={(event) => {
+                <select value={runs[role]?.experiment_id ?? ""} onChange={(event) => {
                   const id = event.target.value;
                   setChosenRuns((previous) => ({ ...previous, [role]: id }));
                   setActiveBucket(null);
@@ -400,7 +411,7 @@ export function RunTimelines({ client, report, onEvidence, focus, onClearFocus, 
             : focus ? <p className="subtle">A shared graph requires two anchors with comparable source clocks and ordered timestamps.</p>
             : <p className="empty">A shared scale requires an exact timestamp in each lane.</p>}
           {unplaced > 0 && <p className="subtle">{unplaced} {unplaced === 1 ? "observation has" : "observations have"} no exact offset available.</p>}
-          <TimelineTable rows={rows} scale={scale} activeBucket={scale ? activeBucket : null} onEvidence={onEvidence} />
+          <TimelineTable rows={rows} scale={scale} activeBucket={scale ? activeBucket : null} onEvidence={openTimelineEvidence} />
         </>
       ) : !focus && baseline.page && candidate.page && (
         <p className="empty">No common collector ID, version, clock basis and domain in the loaded pages.</p>

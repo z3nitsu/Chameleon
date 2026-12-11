@@ -331,12 +331,20 @@ class _EvidenceRoot:
         self.check()
         return sorted(run_ids)
 
-    def open(self, run_id: str) -> EvidenceBundle:
+    def open(self, run_id: str, *, manifest_sha256: str | None = None) -> EvidenceBundle:
+        if manifest_sha256 is not None and (
+            type(manifest_sha256) is not str or len(manifest_sha256) != 64
+            or any(ch not in "0123456789abcdef" for ch in manifest_sha256)
+        ):
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid experiment manifest digest.")
         self.require_run(run_id)
         try:
-            return EvidenceBundle.open(self.path, run_id)
+            bundle = EvidenceBundle.open(self.path, run_id)
         except EvidenceError:
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Sealed experiment evidence is unavailable.") from None
+        if manifest_sha256 is not None and bundle.manifest.sha256 != manifest_sha256:
+            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The experiment manifest no longer matches the requested digest.")
+        return bundle
 
 
 def _packet_page(root: _EvidenceRoot | None, *, after_run_id: str | None, limit: int) -> dict[str, object]:
@@ -581,6 +589,7 @@ class ResearchAPI:
         after: int = 0,
         limit: int = 32,
         source: str = "primary",
+        manifest_sha256: str | None = None,
     ) -> EventPage:
         """Page observations in stored order using a count over the filtered stream."""
         run_id = _run_id(run_id)
@@ -595,7 +604,7 @@ class ResearchAPI:
         if collector_id is not None:
             collector_id = _evidence_id(collector_id, "collector ID")
         root = self._source(source)
-        bundle = root.open(run_id)
+        bundle = root.open(run_id, manifest_sha256=manifest_sha256)
         matched = [
             event for event in _verified_events(bundle)
             if (kind is None or kind is event.event_type)
@@ -622,13 +631,14 @@ class ResearchAPI:
 
     def event_window(
         self, run_id: str, anchor_event_id: str, *, limit: int = MAX_EVENT_PAGE, source: str = "primary",
+        manifest_sha256: str | None = None,
     ) -> EventWindow:
         """Return stored context for the anchor's exact collector and clock."""
         run_id = _run_id(run_id)
         anchor_event_id = _evidence_id(anchor_event_id, "anchor event ID")
         _bounded_integer(limit, 1, MAX_EVENT_PAGE, "Event window limit")
         root = self._source(source)
-        events = _verified_events(root.open(run_id))
+        events = _verified_events(root.open(run_id, manifest_sha256=manifest_sha256))
         root.check()
         anchor = next((event for event in events if event.event_id == anchor_event_id), None)
         if anchor is None:
@@ -658,24 +668,28 @@ class ResearchAPI:
         root.check()
         return RecordedWorld(run_id, world)
 
-    def inspect(self, run_id: str, event_id: str, *, source: str = "primary") -> RawInspection:
+    def inspect(
+        self, run_id: str, event_id: str, *, source: str = "primary", manifest_sha256: str | None = None,
+    ) -> RawInspection:
         """Return the original bytes selected by a verified event's recorded span."""
         run_id = _run_id(run_id)
         event_id = _evidence_id(event_id, "event ID")
         root = self._source(source)
-        bundle = root.open(run_id)
+        bundle = root.open(run_id, manifest_sha256=manifest_sha256)
         event = next((event for event in _verified_events(bundle) if event.event_id == event_id), None)
         if event is None:
             raise ResearchAPIError(ResearchProblem.NOT_FOUND, "Event was not found in this experiment.")
         return _inspect_reference(root, bundle, event_id, event.raw_ref)
 
-    def inspect_fixture_receipt(self, run_id: str, kind: str, *, source: str = "primary") -> RawInspection:
+    def inspect_fixture_receipt(
+        self, run_id: str, kind: str, *, source: str = "primary", manifest_sha256: str | None = None,
+    ) -> RawInspection:
         """Return the exact verified stdout span selected by a fixture receipt kind."""
         run_id = _run_id(run_id)
         if type(kind) is not str or kind not in FIXTURE_RECEIPT_KINDS:
             raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid fixture receipt kind.")
         root = self._source(source)
-        bundle = root.open(run_id)
+        bundle = root.open(run_id, manifest_sha256=manifest_sha256)
         _verified_events(bundle)
         try:
             receipt = _fixture_profile_receipt(bundle, kind)
