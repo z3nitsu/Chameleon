@@ -238,8 +238,9 @@ try:
     batch.setUp()
     batch.directory = Path(sys.argv[4]) / BATCH_RUN
     batch.directory.mkdir(mode=0o700)
-    measured = batch.measured_result()
-    workload = replace(measured.workload, retired=snapshot(101, 106, 1, peak=workload_peak, usage=183))
+    measured = batch.measured_result(exact_membership=True)
+    retired = snapshot(101, 106, 1, peak=workload_peak, usage=183, pids=frozenset({measured.workload.controller_pid}))
+    workload = replace(measured.workload, retired=retired)
     _, batch_report = batch.make_packet(result=replace(measured, workload=workload))
 finally:
     batch.doCleanups()
@@ -448,11 +449,19 @@ try {
   const resumes = page.getByRole('table', { name: 'Resume acknowledgments', exact: true });
   assert.equal(await resumes.getByRole('row').count(), udpBatch.resume_ack_ns.length + 1);
   await page.getByRole('heading', { name: 'Workload resources', exact: true }).waitFor();
+  await page.getByText('Exact PIDs checked at each sample', { exact: true }).waitFor();
   await page.getByText(`${workloadPeak} bytes`, { exact: true }).waitFor();
   const workload = udpBatch.workload_resources;
+  assert.equal(workload.membership_verification, 'exact-pid-set');
   const workloadPath = `/api/v1/udp-probes/${udpBatch.run_id}/workload-resources`;
   const matchesWorkload = url => url.origin === session.origin && url.pathname === workloadPath;
   const workloadBytes = await readFile(join(udpPacketRoot, udpBatch.run_id, workload.artifact));
+  const workloadArtifact = JSON.parse(workloadBytes.toString('utf8'));
+  assert.equal(workloadArtifact.schema_version, 2);
+  const admittedPids = [workloadArtifact.controller_pid, ...workloadArtifact.guests.map(guest => guest.pid)].sort((a, b) => a - b);
+  const membershipPids = text => text.trimEnd().split('\n').map(Number).sort((a, b) => a - b);
+  assert.deepEqual(membershipPids(workloadArtifact.admitted.membership.before), admittedPids);
+  assert.deepEqual(membershipPids(workloadArtifact.admitted.membership.after), admittedPids);
   const showWorkload = page.getByRole('button', { name: 'Open kernel counter record', exact: true });
   const workloadRaw = page.getByLabel('Kernel counter record', { exact: true });
   await page.route(matchesWorkload, async route => {

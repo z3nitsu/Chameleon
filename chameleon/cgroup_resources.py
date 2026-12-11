@@ -15,13 +15,14 @@ from time import monotonic, monotonic_ns
 from .boot_artifacts import _linux_flags
 from .cgroup_counters import (
     MAX_CGROUP_COUNTER_BYTES, MAX_CGROUP_MEMBERSHIP_BYTES, MAX_CGROUP_PROCESSES_BYTES, MAX_CGROUP_STATS_BYTES,
-    CgroupResourceError, parse_cgroup_counter, parse_cgroup_membership, parse_cgroup_processes, parse_cgroup_stats,
+    CgroupResourceError, _MAX_PID, parse_cgroup_counter, parse_cgroup_membership, parse_cgroup_processes, parse_cgroup_stats,
 )
 from .controller import Budget
 from .direct_log_storage import _read_mountinfo
 from .evidence_manifest import canonical_json
 from .host_link_identity import _boot_id, _descend, _identity, _open_directory, _require_procfs
 from .link_upper_state import _mount_id
+from .network_environment import MAX_MACHINES
 
 
 _MOUNT = "/sys/fs/cgroup"
@@ -159,20 +160,31 @@ class _CurrentCgroup:
         if parse_cgroup_membership(self.membership.read(budget)) != self.parts:
             raise CgroupResourceError("The observer's cgroup membership changed")
 
-    def _roster(self, budget: Budget) -> tuple[frozenset[int], dict[str, int], bytes]:
+    def _roster(self, budget: Budget) -> tuple[frozenset[int], dict[str, int], bytes, bytes]:
         if self.entries["cgroup.type"].read(budget) != b"domain\n":
             raise CgroupResourceError("Cgroup inspection requires an ordinary cgroup v2 domain")
-        processes = parse_cgroup_processes(self.entries["cgroup.procs"].read(budget))
+        process_text = self.entries["cgroup.procs"].read(budget)
+        processes = parse_cgroup_processes(process_text)
         if self.pid not in processes:
             raise CgroupResourceError("The observed cgroup does not contain the calling process")
         tree = self.entries["cgroup.stat"].read(budget)
-        return processes, parse_cgroup_stats(tree, _TREE_FIELDS), tree
+        return processes, parse_cgroup_stats(tree, _TREE_FIELDS), tree, process_text
 
-    def observe(self, budget: Budget, *, expected_pids: frozenset[int] | None = None) -> dict[str, object]:
-        """Read retained counters with a stable instantaneous roster and scope."""
+    def observe(
+        self, budget: Budget, *, expected_pids: frozenset[int] | None = None, retain_membership: bool = False,
+    ) -> dict[str, object]:
+        """Read counters with a stable roster, optionally retaining its two original reads."""
+        if type(retain_membership) is not bool:
+            raise CgroupResourceError("Cgroup membership retention requires an explicit Boolean selection")
+        if retain_membership and (
+            type(expected_pids) is not frozenset or not 1 <= len(expected_pids) <= MAX_MACHINES + 1
+            or any(type(pid) is not int or not 1 <= pid <= _MAX_PID for pid in expected_pids)
+            or self.pid not in expected_pids
+        ):
+            raise CgroupResourceError("Retaining cgroup membership requires a bounded exact workload roster")
         start = monotonic_ns()
         self._recheck(budget)
-        processes, tree, tree_raw = self._roster(budget)
+        processes, tree, tree_raw, process_text = self._roster(budget)
         if expected_pids is not None and processes != expected_pids:
             raise CgroupResourceError("The cgroup process roster differs from the expected workload")
         memory = self.entries["memory.current"].read(budget)
@@ -182,13 +194,13 @@ class _CurrentCgroup:
         if current_bytes > peak_bytes:
             raise CgroupResourceError("The kernel memory counters are inconsistent within the observation window")
         counters = parse_cgroup_stats(cpu, _CPU_FIELDS)
-        final_processes, final_tree, _ = self._roster(budget)
+        final_processes, final_tree, _, final_process_text = self._roster(budget)
         if final_processes != processes or any(tree[name] != final_tree[name] for name in _TREE_FIELDS):
             raise CgroupResourceError("The observed cgroup roster or descendants changed during the read")
         self._recheck(budget)
         end = max(monotonic_ns(), start + 1)
-        return {
-            "schema_version": 1, "scope": "current-cgroup-v2-counters", "scope_sha256": self.scope_sha256,
+        report: dict[str, object] = {
+            "schema_version": 2 if retain_membership else 1, "scope": "current-cgroup-v2-counters", "scope_sha256": self.scope_sha256,
             "window_start_ns": start, "window_end_ns": end, "process_count": len(processes),
             "descendants": tree["nr_descendants"], "dying_descendants": tree["nr_dying_descendants"],
             "memory_current_bytes": current_bytes, "lifetime_memory_peak_bytes": peak_bytes,
@@ -196,6 +208,9 @@ class _CurrentCgroup:
             "raw": {"memory.current": memory.decode("ascii"), "memory.peak": peak.decode("ascii"),
                     "cpu.stat": cpu.decode("ascii"), "cgroup.stat": tree_raw.decode("ascii")},
         }
+        if retain_membership:
+            report["membership"] = {"before": process_text.decode("ascii"), "after": final_process_text.decode("ascii")}
+        return report
 
 
 @contextmanager

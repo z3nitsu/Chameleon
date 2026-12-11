@@ -16,8 +16,10 @@ from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.qemu_batch_journal import BatchGeneration
 
 
-def snapshot(start: int, end: int, processes: int, *, peak: int, usage: int) -> dict[str, object]:
-    return {
+def snapshot(
+    start: int, end: int, processes: int, *, peak: int, usage: int, pids: frozenset[int] | None = None,
+) -> dict[str, object]:
+    observation = {
         "schema_version": 1, "scope": "current-cgroup-v2-counters", "scope_sha256": "d" * 64,
         "window_start_ns": start, "window_end_ns": end, "process_count": processes,
         "descendants": 0, "dying_descendants": 0,
@@ -29,6 +31,13 @@ def snapshot(start: int, end: int, processes: int, *, peak: int, usage: int) -> 
             "cgroup.stat": "nr_descendants 0\nnr_dying_descendants 0\n",
         },
     }
+    if pids is not None:
+        observation["schema_version"] = 2
+        observation["membership"] = {
+            "before": "".join(f"{pid}\n" for pid in sorted(pids)),
+            "after": "".join(f"{pid}\n" for pid in sorted(pids, reverse=True)),
+        }
+    return observation
 
 
 class CgroupWorkloadEvidenceTests(unittest.TestCase):
@@ -41,6 +50,14 @@ class CgroupWorkloadEvidenceTests(unittest.TestCase):
             retired=snapshot(6, 8, 1, peak=33, usage=14),
         )
         self.raw = encode_cgroup_workload(self.workload)
+        controller = frozenset({self.workload.controller_pid})
+        members = controller.union(guest.pid for guest in self.workload.guests)
+        self.exact_workload = replace(
+            self.workload,
+            before=snapshot(1, 2, 1, peak=18, usage=5, pids=controller),
+            admitted=snapshot(2, 3, 3, peak=28, usage=7, pids=members),
+            retired=snapshot(6, 8, 1, peak=33, usage=14, pids=controller),
+        )
 
     def verify(self, raw: bytes, **changes):
         arguments = {
@@ -52,14 +69,81 @@ class CgroupWorkloadEvidenceTests(unittest.TestCase):
     def test_sorts_generations_and_returns_original_counter_measurements(self):
         document = decode_json_object(self.raw)
         self.assertEqual([row["pid"] for row in document["guests"]], [7, 12])
+        self.assertEqual(document["schema_version"], 1)
+        for phase in ("before", "admitted", "retired"):
+            self.assertNotIn("membership", document[phase])
         self.assertEqual(self.raw, encode_cgroup_workload(replace(self.workload, guests=self.workload.guests[::-1])))
         self.assertEqual(self.verify(self.raw), {
             "scope": "native-udp-batch-cgroup-v2", "scope_sha256": "d" * 64,
+            "membership_verification": "count-only",
             "window_start_ns": 1, "window_end_ns": 8, "guest_count": 2,
             "cpu_usage_delta_usec": 9, "memory_peak_before_bytes": 18, "lifetime_memory_peak_bytes": 33,
             "peak_increased_during_observation": True,
             "artifact": CGROUP_WORKLOAD_ARTIFACT, "artifact_sha256": sha256(self.raw).hexdigest(),
         })
+
+    def test_exact_membership_preserves_both_original_read_orders_and_counter_summary(self):
+        raw = encode_cgroup_workload(self.exact_workload)
+        document = decode_json_object(raw)
+        self.assertEqual(document["schema_version"], 2)
+        for phase, membership in (
+            ("before", {"before": "6\n", "after": "6\n"}),
+            ("admitted", {"before": "6\n7\n12\n", "after": "12\n7\n6\n"}),
+            ("retired", {"before": "6\n", "after": "6\n"}),
+        ):
+            with self.subTest(phase=phase):
+                self.assertEqual(document[phase]["schema_version"], 2)
+                self.assertEqual(document[phase]["membership"], membership)
+        self.assertEqual(self.verify(raw), self.verify(self.raw) | {
+            "membership_verification": "exact-pid-set", "artifact_sha256": sha256(raw).hexdigest(),
+        })
+
+    def test_exact_membership_rejects_controller_or_guest_substitution_and_boundary_drift(self):
+        raw = encode_cgroup_workload(self.exact_workload)
+        for label, change in (
+            ("controller", lambda doc: doc.update(controller_pid=8)),
+            ("admitted", lambda doc: doc["admitted"]["membership"].update(before="6\n7\n13\n", after="13\n7\n6\n")),
+            ("drift", lambda doc: doc["admitted"]["membership"].update(after="12\n6\n13\n")),
+            ("before", lambda doc: doc["before"]["membership"].update(after="7\n")),
+            ("retired", lambda doc: doc["retired"]["membership"].update(before="12\n")),
+        ):
+            with self.subTest(label=label):
+                document = decode_json_object(raw)
+                change(document)
+                with self.assertRaisesRegex(EvidenceError, "expected phase roster"):
+                    self.verify(canonical_json(document) + b"\n")
+
+    def test_exact_membership_rejects_unframed_duplicate_and_nonascii_pid_reads(self):
+        raw = encode_cgroup_workload(self.exact_workload)
+        for after in ("12\n7\n6", "12\n7\n6\n6\n", "12\r\n7\r\n6\r\n", "12\n７\n6\n"):
+            with self.subTest(after=after), self.assertRaises(EvidenceError):
+                document = decode_json_object(raw)
+                document["admitted"]["membership"]["after"] = after
+                self.verify(canonical_json(document) + b"\n")
+
+    def test_mixed_snapshot_versions_cannot_be_encoded_or_resealed(self):
+        raw = encode_cgroup_workload(self.exact_workload)
+        for initial, substitute in ((self.workload, self.exact_workload), (self.exact_workload, self.workload)):
+            with self.subTest(version=initial.before["schema_version"]):
+                with self.assertRaises(EvidenceError):
+                    encode_cgroup_workload(replace(initial, retired=substitute.retired))
+                document = decode_json_object(self.raw if initial is self.workload else raw)
+                document["retired"] = substitute.retired
+                with self.assertRaises(EvidenceError):
+                    self.verify(canonical_json(document) + b"\n")
+
+    def test_exact_membership_does_not_override_chronology_or_raw_counter_limits(self):
+        raw = encode_cgroup_workload(self.exact_workload)
+        with self.assertRaisesRegex(EvidenceError, "bracket native broker"):
+            self.verify(raw, first_resume_ns=2)
+        for phase, fields in (
+            ("admitted", {"window_start_ns": 1}),
+            ("retired", snapshot(6, 8, 1, peak=25, usage=14, pids=frozenset({6}))),
+        ):
+            with self.subTest(phase=phase), self.assertRaisesRegex(EvidenceError, "overlap or cumulative counters"):
+                document = decode_json_object(raw)
+                document[phase].update(fields)
+                self.verify(canonical_json(document) + b"\n")
 
     def test_equal_lifetime_peaks_do_not_imply_zero_memory_usage(self):
         raw = encode_cgroup_workload(replace(

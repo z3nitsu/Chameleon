@@ -244,7 +244,7 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
                        cleanup_seconds=5, operator_authorized=True) | changes
         return probes.run_native_udp_peer_probe_batch(self.state, options.pop("pairs", self.pairs), **options)
 
-    def scripted_workload_cgroup(self, *, fail_at=None, boot_id=NAMESPACE.boot_id):
+    def scripted_workload_cgroup(self, *, fail_at=None, boot_id=NAMESPACE.boot_id, legacy_at=None, missing_at=None):
         group = Mock(boot_id=boot_id, pid=_CONTROLLER_PID, scope_sha256=_CGROUP_SCOPE)
         phase_names = iter(("before", "admitted", "retired"))
         counter = iter(range(100, 1_000, 10))
@@ -255,9 +255,10 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         self.enterContext(patch.object(probes, "monotonic_ns", side_effect=clock))
         self.enterContext(patch(f"{__name__}.monotonic_ns", side_effect=clock))
 
-        def observe(budget, *, expected_pids):
+        def observe(budget, *, expected_pids, retain_membership):
             phase = next(phase_names)
             self.events.append(f"cgroup {phase}")
+            self.assertIs(retain_membership, True)
             if phase == "admitted":
                 self.assertEqual((self.active, self.resumed), (RUN, []))
                 self.assertIs(budget, self.budget)
@@ -276,8 +277,9 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
             if phase == fail_at == "retired":
                 raise CgroupResourceError("scripted unavailable final counters")
             cpu = len(expected) + (10 if phase == "retired" else 0)
-            return {
-                "schema_version": 1, "scope": "current-cgroup-v2-counters", "scope_sha256": _CGROUP_SCOPE,
+            snapshot = {
+                "schema_version": 1 if phase == legacy_at else 2,
+                "scope": "current-cgroup-v2-counters", "scope_sha256": _CGROUP_SCOPE,
                 "window_start_ns": start, "window_end_ns": max(start + 1, monotonic_ns()), "process_count": len(expected),
                 "descendants": descendants, "dying_descendants": 0, "memory_current_bytes": 100,
                 "lifetime_memory_peak_bytes": 200, "cpu_usage_usec": cpu, "cpu_user_usec": cpu, "cpu_system_usec": 0,
@@ -285,6 +287,12 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
                         "cpu.stat": f"usage_usec {cpu}\nuser_usec {cpu}\nsystem_usec 0\n",
                         "cgroup.stat": f"nr_descendants {descendants}\nnr_dying_descendants 0\n"},
             }
+            if phase not in (legacy_at, missing_at):
+                snapshot["membership"] = {
+                    "before": "".join(f"{pid}\n" for pid in sorted(expected)),
+                    "after": "".join(f"{pid}\n" for pid in sorted(expected, reverse=True)),
+                }
+            return snapshot
 
         @contextmanager
         def open_group(*, budget):
@@ -426,12 +434,40 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         guests = tuple(entry.generation for entry in self.exits)
         self.assertEqual(workload.guests, guests)
         self.assertEqual(group.observe.call_count, 3)
+        self.assertTrue(all(row["schema_version"] == 2 for row in (workload.before, workload.admitted, workload.retired)))
+        self.assertEqual(workload.before["membership"], {"before": "500\n", "after": "500\n"})
+        self.assertEqual(workload.retired["membership"], workload.before["membership"])
+        self.assertNotEqual(workload.admitted["membership"]["before"], workload.admitted["membership"]["after"])
         self.assertEqual(self.events[-4:], ["retired", "cgroup retired", "lease released", "cgroup closed"])
         capture = result.pairs[0].broker_capture
-        verify_cgroup_workload(
+        summary = verify_cgroup_workload(
             encode_cgroup_workload(workload), run_id=RUN, boot_id=NAMESPACE.boot_id, guests=guests,
             broker_window=(capture.window_start_ns, capture.window_end_ns), first_resume_ns=result.resume_ack_ns[0][1],
         )
+        self.assertEqual(summary["membership_verification"], "exact-pid-set")
+
+    def test_selected_workload_rejects_legacy_snapshot_before_output_or_launch(self):
+        group = self.scripted_workload_cgroup(legacy_at="before")
+        reserve_output = Mock()
+        with self.assertRaisesRegex(ContainmentRejected, "requires retained cgroup membership"):
+            self.run_probe(measure_workload_cgroup=True, reserve_output=reserve_output)
+        group.observe.assert_called_once()
+        reserve_output.assert_not_called()
+        self.console.assert_not_called()
+        self.batch.serve.assert_not_called()
+        self.batch.stop.assert_not_called()
+        self.assertEqual(self.events[-2:], ["lease released", "cgroup closed"])
+
+    def test_selected_workload_rejects_missing_paused_membership_without_resuming(self):
+        group = self.scripted_workload_cgroup(missing_at="admitted")
+        with self.assertRaisesRegex(ContainmentRejected, "requires retained cgroup membership"):
+            self.run_probe(measure_workload_cgroup=True)
+        self.assertEqual(group.observe.call_count, 2)
+        self.assertEqual(self.resumed, [])
+        self.batch.require_clean_exits.assert_not_called()
+        self.batch.stop.assert_called_once()
+        self.assertIsNone(self.active)
+        self.assertEqual(self.events[-3:], ["retired", "lease released", "cgroup closed"])
 
     def test_workload_cgroup_precondition_refuses_before_output_or_launch(self):
         self.scripted_workload_cgroup(fail_at="before")

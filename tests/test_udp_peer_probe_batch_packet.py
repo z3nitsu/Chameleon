@@ -121,13 +121,15 @@ class UdpPeerProbeBatchPacketTests(unittest.TestCase):
     def prepare(self, *, pairs=None, result=None):
         return batch_packet._prepare_batch(RUN, self.pairs if pairs is None else pairs, self.result if result is None else result)
 
-    def measured_result(self):
+    def measured_result(self, *, exact_membership=False):
         guests = tuple(exit.generation for pair in self.result.pairs for exit in pair.exits)
+        controller = frozenset({1234}) if exact_membership else None
+        members = controller.union(guest.pid for guest in guests) if controller is not None else None
         workload = NativeCgroupWorkload(
             run_id=RUN, boot_id=BOOT, controller_pid=1234, guests=guests[::-1],
-            before=snapshot(2, 4, 1, peak=700, usage=100),
-            admitted=snapshot(12, 14, 5, peak=900, usage=124),
-            retired=snapshot(101, 106, 1, peak=1024, usage=183),
+            before=snapshot(2, 4, 1, peak=700, usage=100, pids=controller),
+            admitted=snapshot(12, 14, 5, peak=900, usage=124, pids=members),
+            retired=snapshot(101, 106, 1, peak=1024, usage=183, pids=controller),
         )
         return replace(self.result, workload=workload)
 
@@ -167,20 +169,37 @@ class UdpPeerProbeBatchPacketTests(unittest.TestCase):
             packet.verify_udp_probe_packet(self.directory)
 
     def test_measured_v2_packet_preserves_exact_workload_bytes_and_verified_summary(self):
-        result = self.measured_result()
-        marker, report = self.make_packet(result=result)
-        self.assertEqual((marker["version"], report["version"]), (2, 2))
-        raw = (self.directory / CGROUP_WORKLOAD_ARTIFACT).read_bytes()
-        self.assertEqual(raw, encode_cgroup_workload(result.workload))
-        digest = sha256(raw).hexdigest()
-        self.assertEqual(marker["artifacts"][CGROUP_WORKLOAD_ARTIFACT], {"sha256": digest, "size_bytes": len(raw)})
-        self.assertEqual(report["workload_resources"], {
-            "scope": "native-udp-batch-cgroup-v2", "scope_sha256": "d" * 64, "guest_count": 4,
-            "window_start_ns": 2, "window_end_ns": 106, "cpu_usage_delta_usec": 83,
-            "memory_peak_before_bytes": 700, "lifetime_memory_peak_bytes": 1024, "peak_increased_during_observation": True,
-            "artifact": CGROUP_WORKLOAD_ARTIFACT, "artifact_sha256": digest,
-        })
-        self.assertEqual(batch_packet.verify_udp_probe_batch_packet(self.directory), report)
+        for version, membership in ((1, "count-only"), (2, "exact-pid-set")):
+            with self.subTest(workload_version=version):
+                result = self.measured_result(exact_membership=version == 2)
+                marker, report = self.make_packet(result=result)
+                self.assertEqual((marker["version"], report["version"]), (2, 2))
+                raw = (self.directory / CGROUP_WORKLOAD_ARTIFACT).read_bytes()
+                self.assertEqual(raw, encode_cgroup_workload(result.workload))
+                self.assertEqual(decode_json_object(raw)["schema_version"], version)
+                digest = sha256(raw).hexdigest()
+                self.assertEqual(marker["artifacts"][CGROUP_WORKLOAD_ARTIFACT], {"sha256": digest, "size_bytes": len(raw)})
+                self.assertEqual(report["workload_resources"], {
+                    "scope": "native-udp-batch-cgroup-v2", "scope_sha256": "d" * 64, "guest_count": 4,
+                    "membership_verification": membership,
+                    "window_start_ns": 2, "window_end_ns": 106, "cpu_usage_delta_usec": 83,
+                    "memory_peak_before_bytes": 700, "lifetime_memory_peak_bytes": 1024,
+                    "peak_increased_during_observation": True,
+                    "artifact": CGROUP_WORKLOAD_ARTIFACT, "artifact_sha256": digest,
+                })
+                self.assertEqual(batch_packet.verify_udp_probe_batch_packet(self.directory), report)
+
+    def test_rehashed_same_count_workload_cannot_substitute_an_exited_guest_pid(self):
+        marker, _ = self.make_packet(result=self.measured_result(exact_membership=True))
+        workload = decode_json_object((self.directory / CGROUP_WORKLOAD_ARTIFACT).read_bytes())
+        member = workload["guests"][0]["pid"]
+        reads = workload["admitted"]["membership"]
+        for boundary, original in reads.items():
+            reads[boundary] = original.replace(f"{member}\n", "9999\n")
+        self.rewrite(marker, CGROUP_WORKLOAD_ARTIFACT, _json(workload))
+        self.install_marker(marker)
+        with self.assertRaisesRegex(EvidenceError, "expected phase roster"):
+            batch_packet.verify_udp_probe_batch_packet(self.directory)
 
     def test_rehashed_workload_must_match_raw_counters_exit_generations_and_resume_window(self):
         for target, modify, diagnostic in (

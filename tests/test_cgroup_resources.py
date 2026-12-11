@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Check cgroup v2 counter parsing and read the Linux test process's existing scope."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from os import getpid
@@ -11,7 +11,7 @@ import subprocess
 import sys
 from time import monotonic, monotonic_ns
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from chameleon.__main__ import main
 from chameleon.cgroup_counters import (
@@ -21,8 +21,9 @@ from chameleon.cgroup_counters import (
     parse_cgroup_processes,
     parse_cgroup_stats,
 )
-from chameleon.cgroup_resources import _require_mount, open_current_cgroup
+from chameleon.cgroup_resources import _CurrentCgroup, _require_mount, open_current_cgroup
 from chameleon.controller import Budget
+from chameleon.network_environment import MAX_MACHINES
 
 
 _CPU_FIELDS = ("usage_usec", "user_usec", "system_usec")
@@ -107,6 +108,67 @@ class CgroupCounterTests(unittest.TestCase):
                     _require_mount(observed, 17, 34)
 
 
+class CgroupMembershipSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.before, self.after = b"27\n19\n2\n", b"2\n27\n19\n"
+        self.pids = frozenset({2, 19, 27})
+        self.budget = Budget("cgroup-membership-test", monotonic() + 5)
+        self.entries = {
+            name: Mock(read=Mock(return_value=raw)) for name, raw in {
+                "cgroup.type": b"domain\n", "cgroup.stat": b"nr_descendants 0\nnr_dying_descendants 0\n",
+                "memory.current": b"12\n", "memory.peak": b"18\n",
+                "cpu.stat": b"usage_usec 5\nuser_usec 3\nsystem_usec 2\n",
+            }.items()
+        }
+        self.processes = Mock(side_effect=(self.before, self.after))
+        self.entries["cgroup.procs"] = Mock(read=self.processes)
+        self.group = _CurrentCgroup(
+            proc=0, proc_mount=0, task=0, fdinfo=0, namespace_dir=0, namespaces={}, pid=27, tid=27,
+            boot_id="12345678-abcd-4321-9876-567890abcdef", mount=0, membership=Mock(), parts=("fixture",),
+            chain=(), entries=self.entries, scope_sha256="d" * 64,
+        )
+        self.recheck = self.enterContext(patch.object(_CurrentCgroup, "_recheck"))
+
+    def test_retains_the_original_membership_bytes_even_when_kernel_order_changes(self):
+        report = self.group.observe(self.budget, expected_pids=self.pids, retain_membership=True)
+        self.assertEqual((report["schema_version"], report["scope"], report["process_count"]),
+                         (2, "current-cgroup-v2-counters", len(self.pids)))
+        self.assertEqual(report["membership"], {"before": self.before.decode("ascii"), "after": self.after.decode("ascii")})
+        self.assertNotIn("cgroup.procs", report["raw"])
+        self.assertEqual(self.processes.call_args_list, [call(self.budget), call(self.budget)])
+        self.assertEqual(self.recheck.call_args_list, [call(self.budget), call(self.budget)])
+
+    def test_refuses_a_different_pid_at_the_same_roster_size(self):
+        self.processes.side_effect = (self.before, b"2\n27\n29\n")
+        with self.assertRaisesRegex(CgroupResourceError, "roster or descendants changed"):
+            self.group.observe(self.budget, expected_pids=self.pids, retain_membership=True)
+        self.assertEqual(self.processes.call_args_list, [call(self.budget), call(self.budget)])
+
+    def test_retention_requires_an_exact_bounded_workload_before_any_read(self):
+        for roster in (
+            None, set(self.pids), frozenset(), frozenset({2}), frozenset({27, True}), frozenset({27, "19"}),
+            frozenset({27, 2**31}), frozenset(range(1, MAX_MACHINES + 3)),
+        ):
+            with self.subTest(roster=roster), self.assertRaisesRegex(CgroupResourceError, "exact workload roster"):
+                self.group.observe(self.budget, expected_pids=roster, retain_membership=True)
+        with self.assertRaisesRegex(CgroupResourceError, "explicit Boolean selection"):
+            self.group.observe(self.budget, expected_pids=self.pids, retain_membership=1)
+        self.processes.assert_not_called()
+        self.recheck.assert_not_called()
+
+    def test_standalone_cli_omits_original_membership_even_with_distinct_reads(self):
+        with patch("chameleon.cgroup_resources.open_current_cgroup", return_value=nullcontext(self.group)):
+            code, stdout, stderr = _run_cli()
+        self.assertEqual((code, stderr), (0, ""))
+        report = json.loads(stdout)
+        self.assertIs(report["ok"], True)
+        self.assertEqual((report["schema_version"], report["scope"], report["process_count"]),
+                         (1, "current-cgroup-v2-counters", len(self.pids)))
+        self.assertNotIn("membership", report)
+        self.assertEqual(set(report["raw"]), {"cpu.stat", "cgroup.stat", "memory.current", "memory.peak"})
+        self.assertEqual(self.processes.call_count, 2)
+
+
 def _read_bounded(path: Path, limit: int = 65_536) -> bytes:
     with path.open("rb") as stream:
         data = stream.read(limit + 1)
@@ -175,6 +237,7 @@ class CgroupResourceCliTests(unittest.TestCase):
         self.assertTrue(start <= report["window_start_ns"] <= report["window_end_ns"] <= end)
         self.assertEqual(report["process_count"], len(processes_before))
         self.assertEqual(set(report["raw"]), raw_names)
+        self.assertNotIn("membership", report)
 
         cpu = _kernel_stats(report["raw"]["cpu.stat"])
         cgroup = _kernel_stats(report["raw"]["cgroup.stat"])
@@ -190,6 +253,12 @@ class CgroupResourceCliTests(unittest.TestCase):
         with open_current_cgroup(budget=budget) as group:
             with self.assertRaisesRegex(CgroupResourceError, "roster differs"):
                 group.observe(budget, expected_pids=frozenset())
+            if len(processes_after) <= MAX_MACHINES + 1:
+                retained = group.observe(budget, expected_pids=processes_after, retain_membership=True)
+                self.assertEqual(retained["schema_version"], 2)
+                for boundary in ("before", "after"):
+                    observed = parse_cgroup_processes(retained["membership"][boundary].encode("ascii"))
+                    self.assertTrue(observed == processes_after, "The retained kernel roster differs from the independent read")
             first = group.observe(budget)
             child = (
                 "import sys; from pathlib import Path; "

@@ -169,9 +169,11 @@ function WorkloadResources({ client, packet, reverify }: {
     <section className="inspector udp-probe-inspection" aria-labelledby="udp-probe-workload-heading"
       aria-busy={record?.status === 'loading'}>
       <header className="section-head"><h2 id="udp-probe-workload-heading">Workload resources</h2></header>
-      <p className="subtle">Linux cgroup v2 totals cover the controller and its admitted guests together.</p>
+      <p className="subtle">These totals come from the enrolled Linux cgroup v2 leaf.</p>
       <dl className="udp-probe-facts">
         <dt>Guest count</dt><dd className="mono">{workload.guest_count}</dd>
+        <dt>Process membership</dt>
+        <dd>{workload.membership_verification === 'exact-pid-set' ? 'Exact PIDs checked at each sample' : 'Recorded counts only'}</dd>
         <dt>CPU usage delta</dt><dd className="mono">{workload.cpu_usage_delta_usec} µs</dd>
         <dt>Lifetime memory peak before</dt><dd className="mono">{workload.memory_peak_before_bytes} bytes</dd>
         <dt>Lifetime memory peak after</dt><dd className="mono">{workload.lifetime_memory_peak_bytes} bytes</dd>

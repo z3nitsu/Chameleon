@@ -8,8 +8,10 @@ from uuid import UUID
 from .cgroup_counters import (
     CgroupResourceError,
     MAX_CGROUP_COUNTER_BYTES,
+    MAX_CGROUP_PROCESSES_BYTES,
     MAX_CGROUP_STATS_BYTES,
     parse_cgroup_counter,
+    parse_cgroup_processes,
     parse_cgroup_stats,
 )
 from .config import ConfigurationError, decode_json_object
@@ -37,6 +39,7 @@ _OBSERVATION_FIELDS = {
     "descendants", "dying_descendants", "memory_current_bytes", "lifetime_memory_peak_bytes",
     "cpu_usage_usec", "cpu_user_usec", "cpu_system_usec", "raw",
 }
+_MEMBERSHIP_FIELDS = {"before", "after"}
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -81,10 +84,11 @@ def _ordered_guests(guests: tuple[BatchGeneration, ...]) -> tuple[BatchGeneratio
     return tuple(sorted(guests, key=lambda guest: guest.pid))
 
 
-def _require_controller(value: object, guests: tuple[BatchGeneration, ...]) -> None:
+def _require_controller(value: object, guests: tuple[BatchGeneration, ...]) -> int:
     pid = _unsigned(value, "cgroup workload controller PID", _MAX_PID)
     if not pid or any(guest.pid == pid for guest in guests):
         raise EvidenceError("The cgroup workload controller PID must be positive and distinct from the guest roster")
+    return pid
 
 
 def _check_guest_rows(value: object, guests: tuple[BatchGeneration, ...]) -> None:
@@ -110,14 +114,28 @@ def _time(value: object) -> int:
     return _unsigned(value, "cgroup monotonic timestamp", MAX_COUNTER)
 
 
-def _observation(value: object, expected_process_count: int) -> _Observation:
-    row = _fields(value, "cgroup observation", _OBSERVATION_FIELDS)
-    if type(row["schema_version"]) is not int or row["schema_version"] != 1 or row["scope"] != _SNAPSHOT_SCOPE:
+def _verify_membership(value: object, expected: frozenset[int]) -> None:
+    membership = _fields(value, "cgroup process membership", _MEMBERSHIP_FIELDS)
+    for boundary in ("before", "after"):
+        try:
+            pids = parse_cgroup_processes(_ascii_bytes(membership[boundary], MAX_CGROUP_PROCESSES_BYTES))
+        except CgroupResourceError as exc:
+            raise EvidenceError("Invalid retained cgroup process membership text") from exc
+        if pids != expected:
+            raise EvidenceError("The retained cgroup process membership differs from the expected phase roster")
+
+
+def _observation(value: object, expected_processes: frozenset[int], *, version: int) -> _Observation:
+    fields = _OBSERVATION_FIELDS if version == 1 else _OBSERVATION_FIELDS | {"membership"}
+    row = _fields(value, "cgroup observation", fields)
+    if type(row["schema_version"]) is not int or row["schema_version"] != version or row["scope"] != _SNAPSHOT_SCOPE:
         raise EvidenceError("Invalid cgroup counter observation version or scope")
     scope = _matching(row["scope_sha256"], "cgroup scope digest", _SHA256)
     start, end = _time(row["window_start_ns"]), _time(row["window_end_ns"])
     if start >= end:
         raise EvidenceError("The cgroup counter observation window is empty or reversed")
+    if version == 2:
+        _verify_membership(row["membership"], expected_processes)
 
     raw = _fields(row["raw"], "raw cgroup counters", _RAW_FIELDS)
     try:
@@ -131,7 +149,7 @@ def _observation(value: object, expected_process_count: int) -> _Observation:
         raise EvidenceError("The cgroup workload requires a leaf and consistent current and peak memory")
 
     expected = {
-        "process_count": expected_process_count,
+        "process_count": len(expected_processes),
         "descendants": tree["nr_descendants"], "dying_descendants": tree["nr_dying_descendants"],
         "memory_current_bytes": current, "lifetime_memory_peak_bytes": peak,
         "cpu_usage_usec": cpu["usage_usec"], "cpu_user_usec": cpu["user_usec"], "cpu_system_usec": cpu["system_usec"],
@@ -142,10 +160,14 @@ def _observation(value: object, expected_process_count: int) -> _Observation:
     return _Observation(scope, start, end, peak, (cpu["usage_usec"], cpu["user_usec"], cpu["system_usec"]))
 
 
-def _phases(document: dict[str, object], guest_count: int) -> tuple[_Observation, _Observation, _Observation]:
-    before = _observation(document["before"], 1)
-    admitted = _observation(document["admitted"], guest_count + 1)
-    retired = _observation(document["retired"], 1)
+def _phases(
+    document: dict[str, object], controller_pid: int, guests: tuple[BatchGeneration, ...], *, version: int,
+) -> tuple[_Observation, _Observation, _Observation]:
+    controller = frozenset({controller_pid})
+    workload = controller.union(guest.pid for guest in guests)
+    before = _observation(document["before"], controller, version=version)
+    admitted = _observation(document["admitted"], workload, version=version)
+    retired = _observation(document["retired"], controller, version=version)
     if before.scope_sha256 != admitted.scope_sha256 or before.scope_sha256 != retired.scope_sha256:
         raise EvidenceError("The workload cgroup scope changed between counter observations")
     for earlier, later in ((before, admitted), (admitted, retired)):
@@ -164,13 +186,16 @@ def encode_cgroup_workload(workload: NativeCgroupWorkload) -> bytes:
     run_id = experiment_id(workload.run_id)
     _require_boot_id(workload.boot_id)
     guests = _ordered_guests(workload.guests)
-    _require_controller(workload.controller_pid, guests)
+    controller_pid = _require_controller(workload.controller_pid, guests)
+    version = workload.before.get("schema_version") if type(workload.before) is dict else None
+    if type(version) is not int or version not in (1, 2):
+        raise EvidenceError("Invalid cgroup counter observation version")
     document = {
-        "schema_version": 1, "scope": _SCOPE, "run_id": run_id, "boot_id": workload.boot_id,
-        "controller_pid": workload.controller_pid, "guests": [asdict(guest) for guest in guests],
+        "schema_version": version, "scope": _SCOPE, "run_id": run_id, "boot_id": workload.boot_id,
+        "controller_pid": controller_pid, "guests": [asdict(guest) for guest in guests],
         "before": workload.before, "admitted": workload.admitted, "retired": workload.retired,
     }
-    _phases(document, len(guests))
+    _phases(document, controller_pid, guests, version=version)
     raw = canonical_json(document) + b"\n"
     if len(raw) > MAX_CGROUP_WORKLOAD_BYTES:
         raise EvidenceError("The cgroup workload artifact exceeds its byte limit")
@@ -196,14 +221,15 @@ def verify_cgroup_workload(
         document = _fields(decode_json_object(raw), "cgroup workload artifact", _DOCUMENT_FIELDS)
     except ConfigurationError as exc:
         raise EvidenceError("Invalid cgroup workload JSON") from exc
+    version = document["schema_version"]
     if (
-        type(document["schema_version"]) is not int or document["schema_version"] != 1 or document["scope"] != _SCOPE
+        type(version) is not int or version not in (1, 2) or document["scope"] != _SCOPE
         or document["run_id"] != expected_run or document["boot_id"] != boot_id
     ):
         raise EvidenceError("The cgroup workload differs from the native batch version, run, boot or scope")
-    _require_controller(document["controller_pid"], ordered)
+    controller_pid = _require_controller(document["controller_pid"], ordered)
     _check_guest_rows(document["guests"], ordered)
-    before, admitted, retired = _phases(document, len(ordered))
+    before, admitted, retired = _phases(document, controller_pid, ordered, version=version)
     if not before.end_ns <= broker_start <= admitted.start_ns < admitted.end_ns <= first_resume < broker_end <= retired.start_ns:
         raise EvidenceError("Cgroup workload observations do not bracket native broker admission and retirement")
     if canonical_json(document) + b"\n" != raw:
@@ -211,6 +237,7 @@ def verify_cgroup_workload(
 
     return {
         "scope": _SCOPE, "scope_sha256": before.scope_sha256,
+        "membership_verification": "exact-pid-set" if version == 2 else "count-only",
         "window_start_ns": before.start_ns, "window_end_ns": retired.end_ns, "guest_count": len(ordered),
         "cpu_usage_delta_usec": retired.cpu[0] - before.cpu[0], "memory_peak_before_bytes": before.peak_bytes,
         "lifetime_memory_peak_bytes": retired.peak_bytes,

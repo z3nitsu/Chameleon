@@ -74,6 +74,7 @@ export interface UdpProbeWorkloadResources {
   window_start_ns: RecordedInteger;
   window_end_ns: RecordedInteger;
   guest_count: number;
+  membership_verification: 'count-only' | 'exact-pid-set';
   cpu_usage_delta_usec: RecordedInteger;
   memory_peak_before_bytes: RecordedInteger;
   lifetime_memory_peak_bytes: RecordedInteger;
@@ -564,6 +565,7 @@ function isUdpWorkload(packet: UdpProbeBatchPacket): boolean {
   if (packet.version !== 2 || workload?.scope !== 'native-udp-batch-cgroup-v2' || !isDigest(workload.scope_sha256)
       || workload.artifact !== UDP_WORKLOAD_ARTIFACT || !isDigest(workload.artifact_sha256)
       || workload.guest_count !== packet.pairs.length * 2
+      || (workload.membership_verification !== 'count-only' && workload.membership_verification !== 'exact-pid-set')
       || !isWorkloadCounter(workload.window_start_ns, MAX_MONOTONIC_NS)
       || !isWorkloadCounter(workload.window_end_ns, MAX_MONOTONIC_NS)
       || !isWorkloadCounter(workload.cpu_usage_delta_usec, MAX_UINT64)

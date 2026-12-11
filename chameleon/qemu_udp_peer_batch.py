@@ -245,7 +245,9 @@ def _observe_workload_cgroup(
     budget.check()
     if group.boot_id != namespace.identity.boot_id:
         raise ContainmentRejected("The UDP workload cgroup belongs to a different host boot")
-    snapshot = group.observe(budget, expected_pids=expected_pids)
+    snapshot = group.observe(budget, expected_pids=expected_pids, retain_membership=True)
+    if snapshot.get("schema_version") != 2 or type(snapshot.get("membership")) is not dict:
+        raise ContainmentRejected("The UDP workload requires retained cgroup membership at each sample")
     if snapshot.get("scope_sha256") != group.scope_sha256:
         raise ContainmentRejected("The UDP workload cgroup scope changed")
     if snapshot.get("descendants") != 0 or snapshot.get("dying_descendants") != 0:
