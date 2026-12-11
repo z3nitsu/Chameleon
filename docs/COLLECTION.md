@@ -28,6 +28,17 @@ The decoder retains earlier validated frames when later framing fails and report
 
 The trace parser supports the fixed launch paths and arguments and the reviewed `activity.txt` scratch path. It requires successful calls for file effects, terminal wait markers for process exits, and matching fork and exec records for parent links. It leaves unsupported and ambiguous observations explicit. Event locators refer to the retained strace bytes, including the original fork and exec span for an attributed child. Wait receipts describe the supervisor's direct child, strace. Observed tracee exit and fixture self-report are recorded separately. [Fixture contract](../fixtures/README.md)
 
+### Verify retained Blackout observations
+
+Use the previously recorded sealed manifest SHA-256 to check a managed `blackout-smoke` bundle. The verifier replays the supported observations from the retained evidence and checks them against the stored events and coverage. Use the original bundle for this offline check. [Evidence bundles](EVIDENCE.md)
+
+```sh
+chameleon evidence verify-blackout-observations "$EVIDENCE_ROOT" "$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+The `retained-blackout-observations` report gives the recorded evidence status and exit code, counts for observed event types, coverage records, and each retained source's byte length and SHA-256. A verified report can contain partial or unavailable coverage and a `null` exit code. Retained positive observations stay visible in partial evidence. Missing event types or unavailable scopes leave absence indeterminate. The command checks recorded observations and leaves current deployment containment and live execution to separate qualification. [Blackout operations](INSTALL.md#blackout)
+
 ## Private Ethernet broker
 
 The host-side Ethernet supervisor returns a capture for each enrolled port in one admitted batch. Pass the original bindings and results to `chameleon.ethernet_broker_evidence.ingest_ethernet_broker_capture` with a pending writer that declares collector `ethernet-broker` version `1.0.0`. Include the returned coverage record when sealing the run. The caller owns workload lifecycle, VM shutdown verification, and the run outcome. [Broker evidence ingestion](../chameleon/ethernet_broker_evidence.py)

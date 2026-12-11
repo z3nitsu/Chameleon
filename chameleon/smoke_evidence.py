@@ -50,6 +50,9 @@ _MAX_RESERVATION_BYTES = 8192
 _MAX_CAPTURE_HEADER = 1024
 _CONSOLE_ID = "smoke-console"
 _RESOURCE_ID = QEMU_RESOURCE_COLLECTOR.id
+_CAPTURE_PREFIX_LIMITATION = "The retained console is a bounded prefix or has incomplete supervisor framing."
+_EXIT_UNVERIFIED_LIMITATION = "Trace, fixture stdout and supervisor wait did not establish an agreed fixture exit."
+_INTERRUPTED_LIMITATION = "Collection was interrupted or finalized during recovery."
 _STREAM_IDS = {Stream.STDOUT: "fixture-stdout", Stream.TRACE: "smoke-trace", Stream.WAIT: "smoke-wait"}
 SMOKE_COLLECTORS = (SMOKE_CONSOLE_COLLECTOR, FIXTURE_STDOUT_COLLECTOR, SMOKE_TRACE_COLLECTOR, SMOKE_WAIT_COLLECTOR)
 SMOKE_RESOURCE_COLLECTORS = (*SMOKE_COLLECTORS, QEMU_RESOURCE_COLLECTOR)
@@ -419,6 +422,45 @@ class _Assessment:
     resources: _StagedResources | None
 
 
+@dataclass(frozen=True, slots=True)
+class _SmokeConsoleObservation:
+    streams: dict[Stream, bytes]
+    trace: SmokeTraceReport | None
+    framed: bool
+    exit_code: int | None
+    invalid_wait: bool
+
+
+def _read_smoke_console(data: bytes, run_id: str) -> _SmokeConsoleObservation:
+    """Reconstruct the pinned supervisor streams and check their exit agreement."""
+    capture = decode_smoke_capture(data, artifact_id=_CONSOLE_ID)
+    framed = capture.problem is None
+    streams = {frame.stream: frame.data for frame in capture.frames if frame.data is not None}
+    trace, fixture, wait = None, None, None
+    invalid_wait = False
+    if Stream.TRACE in streams:
+        trace = normalize_smoke_trace(streams[Stream.TRACE], experiment_id=run_id, artifact_id=_STREAM_IDS[Stream.TRACE])
+    if Stream.STDOUT in streams:
+        fixture = decode_fixture_receipts(
+            streams[Stream.STDOUT], fixture_id=FixtureId.BLACKOUT, artifact_id=_STREAM_IDS[Stream.STDOUT],
+        )
+    if Stream.WAIT in streams:
+        try:
+            wait = decode_smoke_wait(streams[Stream.WAIT])
+        except SmokeWaitError:
+            invalid_wait = True
+    exit_code = None
+    if (
+        framed and trace is not None and trace.root_exit_code in (0, 1)
+        and fixture is not None and fixture.status is ReceiptStatus.COMPLETE
+        and wait is not None and wait.outcome is WaitOutcome.EXITED and wait.failure is None
+        and wait.stderr == b"" and wait.stderr_omission is None
+        and trace.root_exit_code == fixture.reported_exit_code == wait.returncode
+    ):
+        exit_code = trace.root_exit_code
+    return _SmokeConsoleObservation(streams, trace, framed, exit_code, invalid_wait)
+
+
 def _coverage(
     trace: SmokeTraceReport | None, credible: bool, limitations: list[str]
 ) -> tuple[tuple[CoverageRecord, ...], bool]:
@@ -453,45 +495,24 @@ def _assess(
 ) -> _Assessment:
     limitations = ["Coverage applies to supported strace records from the pinned guest, using the guest clock."]
     streams: dict[Stream, bytes] = {}
-    trace, fixture, wait = None, None, None
-    framed = False
+    trace, exit_code = None, None
     if staged is None:
         limitations.append("No console capture was committed for this experiment.")
     else:
         interrupted = interrupted or staged.interrupted
         result = staged.capture
-        capture = decode_smoke_capture(result.data, artifact_id=_CONSOLE_ID)
-        framed = capture.problem is None and result.end is CaptureEnd.EOF
-        if not framed:
-            limitations.append("The retained console is a bounded prefix or has incomplete supervisor framing.")
-        streams = {frame.stream: frame.data for frame in capture.frames if frame.data is not None}
-        if Stream.TRACE in streams:
-            trace = normalize_smoke_trace(
-                streams[Stream.TRACE], experiment_id=reservation.run_id, artifact_id=_STREAM_IDS[Stream.TRACE]
-            )
-        if Stream.STDOUT in streams:
-            fixture = decode_fixture_receipts(
-                streams[Stream.STDOUT], fixture_id=FixtureId.BLACKOUT, artifact_id=_STREAM_IDS[Stream.STDOUT]
-            )
-        if Stream.WAIT in streams:
-            try:
-                wait = decode_smoke_wait(streams[Stream.WAIT])
-            except SmokeWaitError:
-                limitations.append("The supervisor wait receipt failed its format checks.")
-
-    exit_code = None
-    if (
-        framed and trace is not None and trace.root_exit_code in (0, 1)
-        and fixture is not None and fixture.status is ReceiptStatus.COMPLETE
-        and wait is not None and wait.outcome is WaitOutcome.EXITED and wait.failure is None
-        and wait.stderr == b"" and wait.stderr_omission is None
-        and trace.root_exit_code == fixture.reported_exit_code == wait.returncode
-    ):
-        exit_code = trace.root_exit_code
+        console = _read_smoke_console(result.data, reservation.run_id)
+        streams, trace = console.streams, console.trace
+        if console.framed and result.end is CaptureEnd.EOF:
+            exit_code = console.exit_code
+        else:
+            limitations.append(_CAPTURE_PREFIX_LIMITATION)
+        if console.invalid_wait:
+            limitations.append("The supervisor wait receipt failed its format checks.")
     if exit_code is None:
-        limitations.append("Trace, fixture stdout and supervisor wait did not establish an agreed fixture exit.")
+        limitations.append(_EXIT_UNVERIFIED_LIMITATION)
     if interrupted:
-        limitations.append("Collection was interrupted or finalized during recovery.")
+        limitations.append(_INTERRUPTED_LIMITATION)
     credible = exit_code is not None and trace is not None and trace.status is TraceStatus.OBSERVED and not interrupted
     coverage, complete = _coverage(trace, credible, limitations)
     if reservation.resource_capture:

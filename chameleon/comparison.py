@@ -9,6 +9,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import cast
 
+from .blackout_observation_evidence import (
+    BlackoutObservationEvidenceError, claims_managed_blackout_observations, verify_blackout_observation_events,
+)
 from .controller import Outcome
 from .ethernet_broker_inventory import verify_ethernet_broker_inventory
 from .ethernet_broker_verify import verify_ethernet_broker_events
@@ -272,7 +275,12 @@ def _read_run(bundle: EvidenceBundle) -> _Run:
     except EvidenceError as exc:
         raise ComparisonError(f"Evidence verification failed for experiment {manifest.run.experiment_id}") from exc
     try:
-        verify_qemu_resource_events(bundle, events)
+        if claims_managed_blackout_observations(manifest.run):
+            verify_blackout_observation_events(bundle, events)
+        else:
+            verify_qemu_resource_events(bundle, events)
+    except BlackoutObservationEvidenceError as exc:
+        raise ComparisonError(f"Blackout observation verification failed for experiment {manifest.run.experiment_id}") from exc
     except ResourceQualificationError as exc:
         raise ComparisonError(f"QEMU resource verification failed for experiment {manifest.run.experiment_id}") from exc
     fixture = cast(dict[str, str], manifest.run.to_dict()["fixture"])

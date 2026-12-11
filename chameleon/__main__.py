@@ -226,6 +226,14 @@ def main(argv: list[str] | None = None) -> int:
         "--dns-scope", nargs=4, metavar=("BOOT_UUID", "DEVICE", "NAMESPACE_INODE", "ANALYSIS_IFINDEX"),
         help="Independent analysis TAP and namespace identities from the original paired enrollment",
     )
+    blackout_observations = operations.add_parser(
+        "verify-blackout-observations", help="Verify retained Blackout smoke observations against their original evidence",
+    )
+    blackout_observations.add_argument("root", type=Path, help="Private evidence root directory")
+    blackout_observations.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
+    blackout_observations.add_argument(
+        "--manifest-sha256", required=True, metavar="SHA256", help="Previously recorded digest of the sealed manifest",
+    )
     resources = operations.add_parser("verify-qemu-resources", help="Verify retained QEMU resource samples and their raw evidence")
     resources.add_argument("root", type=Path, help="Private evidence root directory")
     resources.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
@@ -527,6 +535,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "evidence":
             if args.action == "corroborate-network-smoke":
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
+            elif args.action == "verify-blackout-observations":
+                output = _verify_blackout_observations(args.root, args.experiment_id, args.manifest_sha256)
             elif args.action == "verify-qemu-resources":
                 output = _verify_qemu_resources(args.root, args.experiment_id, args.manifest_sha256)
             elif args.action == "verify-netem-calibration":
@@ -672,6 +682,17 @@ def _corroborate_network_smoke(
         bundle = EvidenceBundle.open(root, experiment_id)
         return {"ok": True, **corroborate_fixture_network(bundle, manifest_sha256=manifest_sha256, expected_dns_scope=expected_scope)}
     except (EvidenceError, FixtureNetworkCorroborationError) as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _verify_blackout_observations(root: Path, experiment_id: str, manifest_sha256: str) -> dict[str, object]:
+    from .blackout_observation_evidence import verify_blackout_observations
+    from .evidence import EvidenceBundle, EvidenceError
+
+    try:
+        bundle = EvidenceBundle.open(root, experiment_id)
+        return {"ok": True, **verify_blackout_observations(bundle, manifest_sha256=manifest_sha256)}
+    except EvidenceError as exc:
         raise ConfigurationError(str(exc)) from exc
 
 
