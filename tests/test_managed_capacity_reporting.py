@@ -128,29 +128,54 @@ class ManagedCapacityControllerTests(unittest.TestCase):
         fixture = blackout_fixture.SmokeBackendTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
+        spec = blackout_fixture.smoke_run_spec(fixture.world)
+        baseline = fixture.controller.run(spec)
+        self.assertFalse(baseline.publication_pending)
+        baseline_directory = fixture.evidence_root / baseline.run_id
+        baseline_files = publication_fixture._snapshot(baseline_directory)
+        baseline_events = EvidenceBundle.open(fixture.evidence_root, baseline.run_id).verify()
+        fixture.control.reset.reset_mock()
+
         actual_database = fixture.controller._database
-        attempts = []
+        published = []
+        failures = []
 
-        class FullOnAcknowledgement:
-            def __init__(self, db):
-                self.db = db
-
-            def execute(self, sql, parameters=()):
-                if sql.startswith("UPDATE runs SET evidence = ?, publication_pending = 0, pending = 0"):
-                    attempts.append(parameters[-1])
-                    raise _coded_sqlite_full()
-                return self.db.execute(sql, parameters)
+        def publish_then_enable_limit(record, budget):
+            result = fixture._after_cleanup(record, budget)
+            published.append(record.run_id)
+            return result
 
         @contextmanager
         def limited_database():
             with actual_database() as db:
-                yield FullOnAcknowledgement(db)
+                if published:
+                    pages, = db.execute("PRAGMA page_count").fetchone()
+                    free_pages, = db.execute("PRAGMA freelist_count").fetchone()
+                    self.assertEqual(free_pages, 0)
+                    self.assertEqual(db.execute(f"PRAGMA max_page_count = {pages}").fetchone()[0], pages)
+                    # Force the acknowledgement to need a new page on the same
+                    # connection. The trigger and the page limit are local to it.
+                    db.execute("""CREATE TEMP TRIGGER grow_journal_on_ack BEFORE UPDATE OF publication_pending ON main.runs
+                    WHEN OLD.publication_pending = 1 AND NEW.publication_pending = 0 BEGIN
+                        INSERT INTO events (run_id, phase, timestamp_utc, error)
+                        VALUES (NEW.run_id, 'publish', NEW.end_utc, zeroblob(65536));
+                    END""")
+                try:
+                    yield db
+                except sqlite3.Error as error:
+                    failures.append(error.sqlite_errorcode)
+                    raise
 
-        spec = blackout_fixture.smoke_run_spec(fixture.world)
-        with patch.object(fixture.controller, "_database", side_effect=limited_database):
+        with (
+            patch.object(fixture.publisher, "side_effect", new=publish_then_enable_limit),
+            patch.object(fixture.controller, "_database", side_effect=limited_database),
+        ):
             blocked = fixture.controller.run(spec)
-        self.assertEqual(attempts, [blocked.run_id])
+        self.assertEqual(published, [blocked.run_id])
+        self.assertEqual(failures, [sqlite3.SQLITE_FULL])
         self.assertIs(blocked.storage_capacity_failure, Phase.PUBLISH)
+        code, failure = smoke_cli._record_result(blocked, recover=False)
+        self.assertEqual((code, failure["diagnostic"]), (1, {"code": _DIAGNOSTIC_CODE, "phase": "publish"}))
         self.assertTrue(blocked.publication_pending)
         self.assertIs(blocked.cleanup, CleanupStatus.VERIFIED)
         stored = fixture.controller.get(blocked.run_id)
@@ -159,15 +184,27 @@ class ManagedCapacityControllerTests(unittest.TestCase):
         bundle_directory = fixture.evidence_root / blocked.run_id
         original_files = publication_fixture._snapshot(bundle_directory)
         original_events = EvidenceBundle.open(fixture.evidence_root, blocked.run_id).verify()
+        capture = fixture.evidence_root / ".blackout-smoke" / blocked.run_id / "console.stage"
+        retained_capture = capture.read_bytes()
         cleanup_history = tuple(fixture.control.mock_calls)
+        self.assertEqual(publication_fixture._snapshot(baseline_directory), baseline_files)
 
-        recovered = fixture.controller.recover()
+        reopened = Controller(
+            fixture.journal, fixture.control.lab.lab_id, fixture.backend,
+            lab_binding_sha256=fixture.control.lab.sha256, publisher=blackout_fixture.SmokeEvidenceStore(fixture.evidence_root),
+        )
+        recovered = reopened.recover(expected_spec=spec, expected_run_id=blocked.run_id)
         self.assertEqual(recovered.run_id, blocked.run_id)
+        self.assertEqual((recovered.end_utc, recovered.cleanup), (blocked.end_utc, CleanupStatus.VERIFIED))
+        self.assertFalse(recovered.pending)
         self.assertFalse(recovered.publication_pending)
         self.assertIsNone(recovered.storage_capacity_failure)
         self.assertEqual(tuple(fixture.control.mock_calls), cleanup_history)
         self.assertEqual(publication_fixture._snapshot(bundle_directory), original_files)
         self.assertEqual(EvidenceBundle.open(fixture.evidence_root, blocked.run_id).verify(), original_events)
+        self.assertEqual(capture.read_bytes(), retained_capture)
+        self.assertEqual(publication_fixture._snapshot(baseline_directory), baseline_files)
+        self.assertEqual(EvidenceBundle.open(fixture.evidence_root, baseline.run_id).verify(), baseline_events)
 
 
 class ManagedCapacityCliTests(unittest.TestCase):
