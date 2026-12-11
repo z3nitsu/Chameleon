@@ -11,6 +11,7 @@ from .controller import Budget, RecoveryRequired
 from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
 from .qemu_native_launcher import open_native_qemu_ethernet_batch
+from .qemu_native_state import open_native_qemu_state
 from .qemu_udp_peer_batch import (
     check_native_udp_peer_probe_batch, qualify_native_udp_peer_probe_batch_paused, run_native_udp_peer_probe_batch,
 )
@@ -112,6 +113,35 @@ def qualify_udp_probe_batch_paused_command(
         "ok": True, "scope": _PAUSED_SCOPE, "run_id": run_id,
         "paused_observation": report, "paused_report_sha256": digest,
     }
+
+
+def show_udp_probe_batch_paused_command(
+    *, lab: Path, run_id: str, operator_authorized: bool,
+) -> tuple[int, dict[str, object]]:
+    """Read an original finished UDP admission report under its protected state lease."""
+    _require_operation(operator_authorized)
+    try:
+        run_id = experiment_id(run_id)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    config = load_native_udp_probe_batch_config(lab)
+    summary = {"scope": _PAUSED_SCOPE, "run_id": run_id}
+    try:
+        with open_native_qemu_state(config.state, operator_authorized=True) as lease:
+            retained = lease.journal.paused_report(run_id)
+        if retained is None:
+            return 1, {**summary, "ok": False, "status": "no-paused-report"}
+        report, digest = retained
+        environments = sorted((pair.environment for pair in config.pairs), key=lambda environment: environment.instance_id)
+        expected = [{
+            "instance_id": environment.instance_id, "environment_sha256": environment.plan.sha256,
+            "machine_ids": sorted(attachment.machine_id for attachment in environment.attachments),
+        } for environment in environments]
+        if report["instances"] != expected:
+            raise RecoveryRequired("The paused report differs from the enrolled UDP environment plans")
+    except _OPERATION_ERRORS as exc:
+        return 1, {**summary, "ok": False, "error": str(exc)}
+    return 0, {**summary, "ok": True, "paused_observation": report, "paused_report_sha256": digest}
 
 
 def recover_udp_probe_batch_command(

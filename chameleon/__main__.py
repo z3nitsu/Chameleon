@@ -109,6 +109,12 @@ def main(argv: list[str] | None = None) -> int:
             )
         if action == "recover":
             operation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    show_paused_udp_batch = network_actions.add_parser(
+        "show-udp-probe-batch-paused", help="Read a retired UDP batch admission report",
+    )
+    show_paused_udp_batch.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    show_paused_udp_batch.add_argument("--lab", required=True, type=Path, help="Private native UDP batch enrollment JSON")
+    show_paused_udp_batch.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
     verify_udp_batch_packet = network_actions.add_parser(
         "verify-udp-probe-batch-packet", help="Verify a completed native UDP batch packet",
     )
@@ -476,10 +482,11 @@ def main(argv: list[str] | None = None) -> int:
                 return code
             elif args.action in (
                 "check-udp-probe-batch", "qualify-udp-probe-batch", "qualify-udp-probe-batch-paused", "recover-udp-probe-batch",
+                "show-udp-probe-batch-paused",
             ):
                 from .qemu_udp_probe_batch_cli import (
                     check_udp_probe_batch_command, qualify_udp_probe_batch_command, qualify_udp_probe_batch_paused_command,
-                    recover_udp_probe_batch_command,
+                    recover_udp_probe_batch_command, show_udp_probe_batch_paused_command,
                 )
 
                 options = {"lab": args.lab, "operator_authorized": args.operator_authorized}
@@ -494,6 +501,8 @@ def main(argv: list[str] | None = None) -> int:
                     code, output = qualify_udp_probe_batch_paused_command(
                         timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
                     )
+                elif args.action == "show-udp-probe-batch-paused":
+                    code, output = show_udp_probe_batch_paused_command(run_id=args.run_id, **options)
                 else:
                     code, output = recover_udp_probe_batch_command(
                         run_id=args.run_id, cleanup_timeout=args.cleanup_timeout, **options,

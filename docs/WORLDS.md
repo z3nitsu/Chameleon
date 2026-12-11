@@ -270,6 +270,12 @@ chameleon network qualify-udp-probe-batch-paused --lab "$BATCH_LAB" --operator-a
 
 `check-udp-probe-batch` verifies readiness without starting guests. The paused-only command starts the complete roster paused under one deployment lease, checks the enrolled processes and private channels together, and retires them without resuming any guest. Success returns `paused_observation` and `paused_report_sha256` after durable retirement. The command takes `--timeout` for admission and `--cleanup-timeout` for its independent cleanup budget. It uses the original journal without creating a packet or collecting frames. Native paused admission remains to be exercised on the intended deployment.
 
+```sh
+chameleon network show-udp-probe-batch-paused "$PAUSED_RUN_ID" --lab "$BATCH_LAB" --operator-authorized
+```
+
+Use the original run ID and protected enrollment to reopen the same receipt after retirement. The command checks the saved digest, deployment, instance IDs, topology digests, and machine roster from the local journal and enrollment. The receipt describes the original qualification. Retrieval needs only the enrolled account and protected files. A finished run with no retained paused receipt returns `no-paused-report` and exits 1.
+
 Run the full fixture separately when authorized for guest execution.
 
 ```sh

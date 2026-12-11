@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Native UDP batch command routing without host, console or VM operations."""
 
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
+import sys
+from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 import unittest
@@ -13,6 +16,11 @@ from unittest.mock import Mock, patch
 from chameleon.__main__ import main
 from chameleon.controller import Budget, RecoveryRequired, RunCancelled
 from chameleon.evidence_manifest import EvidenceError
+from chameleon.paused_report import encode_paused_report
+from chameleon.qemu_batch_journal import (
+    NATIVE_PAUSED_REPORT_SCOPE, BatchGeneration, BatchMember, BatchOperation, QemuBatchJournal,
+)
+from chameleon.qemu_native_state import create_native_qemu_state, open_native_qemu_state
 from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun
 
 
@@ -22,6 +30,7 @@ _RUN = "4" * 32
 _OTHER_RUN = "5" * 32
 _ARGS = ("--lab", _LAB, "--operator-authorized")
 _PAUSED_ACTION = "qualify-udp-probe-batch-paused"
+_SHOW_PAUSED_ACTION = "show-udp-probe-batch-paused"
 _PAUSED_SCOPE = "managed-udp-peer-probe-batch-paused-qualification"
 
 
@@ -173,6 +182,92 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         self.assertEqual(exc.exception.code, 2)
         self.load.assert_not_called()
 
+    def test_show_paused_reopens_only_exact_finished_report_in_local_sqlite(self):
+        environments = tuple(pair.environment for pair in self.config.pairs)
+        for environment in environments:
+            environment.attachments = (SimpleNamespace(machine_id="sender"), SimpleNamespace(machine_id="receiver"))
+        self.config.pairs = tuple(reversed(self.config.pairs))
+        roster = [(environment.instance_id, attachment.machine_id)
+                  for environment in environments for attachment in environment.attachments]
+        members = tuple(BatchMember(
+            instance, machine, f"4e0b8fe6-eb46-46d1-b42b-fb8e1ff2110{index}",
+        ) for index, (instance, machine) in enumerate(roster))
+        deployment = "d" * 64
+        boot = "a35cf345-23f7-4bf5-a902-98211777bb41"
+        native = (sys.platform == "linux" and hasattr(os, "getresuid") and os.getuid() > 0
+                  and os.getresuid() == (os.getuid(),) * 3)
+        parent = Path(self.enterContext(TemporaryDirectory(dir="/tmp" if native else None))).resolve(strict=True)
+        reader = nullcontext()
+        if native:
+            self.config.state = create_native_qemu_state(
+                PurePosixPath(parent / "state"), deployment_sha256=deployment, members=members, operator_authorized=True,
+            )
+            path = Path(self.config.state.root) / "batch.sqlite3"
+            open_state = open_native_qemu_state
+        else:
+            path = parent / "batch.sqlite3"
+            QemuBatchJournal(path, deployment_sha256=deployment, members=members)
+
+            def open_state(state, *, operator_authorized):
+                self.assertIs(state, self.config.state)
+                self.assertIs(operator_authorized, True)
+                return nullcontext(SimpleNamespace(journal=QemuBatchJournal(
+                    path, deployment_sha256=deployment, members=members, existing_only=True,
+                )))
+
+            reader = patch(f"{_MODULE}.open_native_qemu_state", side_effect=open_state)
+
+        def retire(journal, run_id):
+            owners = journal.reserve(run_id, boot, paused_only=True)
+            for pid, owner in enumerate(owners, 100):
+                start = journal.begin(owner, BatchOperation.START_PAUSED)
+                journal.acknowledge(start, generation=BatchGeneration(pid, 44, "b" * 64))
+            for owner in owners:
+                journal.acknowledge(journal.begin(owner, BatchOperation.STOP))
+
+        report = {
+            "version": 1, "scope": NATIVE_PAUSED_REPORT_SCOPE, "run_id": _RUN, "deployment_sha256": deployment,
+            "instances": [{"instance_id": environment.instance_id, "environment_sha256": environment.plan.sha256,
+                           "machine_ids": ["receiver", "sender"]} for environment in environments],
+        }
+        expected = {"ok": False, "scope": _PAUSED_SCOPE, "run_id": _RUN}
+        with open_state(self.config.state, operator_authorized=True) as lease:
+            retire(lease.journal, _RUN)
+        pending_bytes = path.read_bytes()
+        with reader:
+            code, pending = self.command(_SHOW_PAUSED_ACTION, _RUN, *_ARGS)
+            self.assertEqual((code, pending), (1, {**expected,
+                "error": "The QEMU paused qualification report requires the original finished run",
+            }))
+            self.assertEqual(path.read_bytes(), pending_bytes)
+
+            encoded = encode_paused_report(report)
+            with open_state(self.config.state, operator_authorized=True) as lease:
+                lease.journal.finish(_RUN, paused_report=encoded)
+                retire(lease.journal, _OTHER_RUN)
+                lease.journal.finish(_OTHER_RUN)
+            original = path.read_bytes()
+
+            if native:
+                with open_state(self.config.state, operator_authorized=True):
+                    self.assertEqual(self.command(_SHOW_PAUSED_ACTION, _RUN, *_ARGS), (1, {
+                        **expected, "error": "The native QEMU state directory already has a lease",
+                    }))
+            self.assertEqual(self.command(_SHOW_PAUSED_ACTION, _RUN, *_ARGS), (0, {
+                **expected, "ok": True, "paused_observation": report, "paused_report_sha256": encoded[1],
+            }))
+            self.assertEqual(self.command(_SHOW_PAUSED_ACTION, _OTHER_RUN, *_ARGS), (1, {
+                **expected, "run_id": _OTHER_RUN, "status": "no-paused-report",
+            }))
+            environments[0].plan.sha256 = "9" * 64
+            self.assertEqual(self.command(_SHOW_PAUSED_ACTION, _RUN, *_ARGS), (1, {
+                **expected, "error": "The paused report differs from the enrolled UDP environment plans",
+            }))
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(set(path.parent.iterdir()), {path})
+        for operation in (self.pin, self.check, self.recover_batch, self.pause_batch, self.run_batch, self.open_packet, self.publish):
+            operation.assert_not_called()
+
     def test_original_active_run_preempts_output_and_readiness_uses_no_new_id(self):
         self.run_batch.side_effect = NativeUdpProbeActiveRun(_OTHER_RUN)
         self.check.side_effect = NativeUdpProbeActiveRun(_OTHER_RUN)
@@ -226,6 +321,8 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
             (_PAUSED_ACTION, ("--lab", _LAB)),
             (_PAUSED_ACTION, (*_ARGS, "--timeout", "0")),
             (_PAUSED_ACTION, (*_ARGS, "--cleanup-timeout", "301")),
+            (_SHOW_PAUSED_ACTION, (_RUN, "--lab", _LAB)),
+            (_SHOW_PAUSED_ACTION, ("bad-id", *_ARGS)),
             ("qualify-udp-probe-batch", (*_ARGS, "--output", "retained", "--cleanup-timeout", "301")),
             ("recover-udp-probe-batch", ("bad-id", *_ARGS)),
         ):
