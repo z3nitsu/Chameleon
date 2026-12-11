@@ -484,6 +484,16 @@ The reviewed simulator image must protect the providers, interpreter, dynamic li
 
 The version 1 boot record stores the canonical connected world, a digest of the compiled provider files, and executable digests for exactly the enabled providers. It travels in the immutable boot inputs. The guest decodes the exact canonical bytes and recomputes the configuration digest. It stages that world under `/run/chameleon/simulator` using UID and GID 10000.
 
+From the reviewed checkout, generate the boot record using the independently reviewed SHA-256 pins of the exact provider binaries staged in the simulator runtime. Give a pin for each enabled service and omit the corresponding option when that service is disabled.
+
+```sh
+python -m tools.enroll_simulator_boot --world examples/ghost-internet.v1.json \
+  --dns-sha256 "$COREDNS_SHA256" --http-sha256 "$NGINX_SHA256" \
+  > "$SIMULATOR_BOOT"
+```
+
+Use a new private output file. Standard output contains the canonical bytes with no trailing newline. Pass the original file to an image builder with `--boot-enrollment`. [Enrollment command](../tools/enroll_simulator_boot.py)
+
 The guest runtime requires a separately opened write-only, nonblocking terminal for readiness. It checks the staged configuration and rechecks the providers before each write attempt. A three-second output deadline bounds frame publication, and the runtime continues checking liveness within the guest-local deadline. Provision the terminal in the trusted bootstrap with byte-preserving output and a single writer. The host still needs to confirm the complete frame in the enrolled log and enforce an independent VM shutdown deadline. [Linux serial console](https://docs.kernel.org/admin-guide/serial-console.html)
 
 The fixed Linux entry point is `python3.14 -I -S -B -m chameleon.simulator_entry`, started by the reviewed PID 1 after dropping privileges. It reads the bounded root-owned `/etc/chameleon/simulator-boot.v1.json` at mode 0444. The guest init supplies the enrolled network namespace on descriptor 3 and the dedicated terminal on descriptor 4. The entry point matches the namespace to its current kernel namespace, closes both descriptors on further execs, and uses a guest-monotonic deadline and cooperative shutdown. The simulator image must stage the package at a trusted import path and own the guest mount, network and shutdown setup. [Python isolated mode](https://docs.python.org/3.14/using/cmdline.html#cmdoption-I)
