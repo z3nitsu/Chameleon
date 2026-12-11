@@ -41,6 +41,7 @@ from chameleon.qemu_native_launcher import (
 from chameleon.qemu_native_state import NativeQemuStateEnrollment
 from chameleon.qemu_stream_launch import NativeQemuBinding, QemuStreamLaunchError
 from chameleon.qemu_stream_network import QemuFrameStreamError
+from chameleon.route_netlink import RouteNetlinkError
 from chameleon.unix_diag_capability import UnixDiagCapabilityError
 from test_boot_artifacts import UID, policy as boot_policy
 from test_qemu_batch_journal import DEPLOYMENT, RUN
@@ -62,6 +63,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.namespace = PinnedNetworkNamespace(_PROC_ROOT, 41, NAMESPACE)
         self.enterContext(patch.object(self.namespace, "recheck"))
         self.native_guard = self.enterContext(patch("chameleon.qemu_native_launcher._require_native_launch"))
+        self.loopback_inventory = self.enterContext(patch("chameleon.qemu_native_launcher.require_loopback_only"))
         self.guard_preflight = self.enterContext(patch("chameleon.qemu_native_launcher.require_qemu_guard_preflight"))
         self.guard_identity = self.enterContext(patch("chameleon.qemu_native_launcher.require_current_qemu_guard_identity"))
         self.kvm = self.enterContext(patch("chameleon.qemu_native_launcher.require_kvm_api"))
@@ -551,6 +553,77 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.guard_identity.assert_not_called()
         self.open_console.assert_not_called()
         self.open_firmware.assert_not_called()
+
+    def test_failed_post_retirement_inventory_keeps_run_active_until_recovery(self):
+        owners = self.journal.reserve(RUN, NAMESPACE.boot_id, paused_only=True, enrollment_sha256="e" * 64)
+        for pid, owner in enumerate(owners, 400):
+            intent = self.journal.begin(owner, BatchOperation.START_PAUSED)
+            self.journal.acknowledge(intent, generation=BatchGeneration(pid, 1, "a" * 64))
+        provider = Mock()
+        provider.read_boot_id.return_value = NAMESPACE.boot_id
+        provider.stop_verified.return_value = True
+        gate = Mock()
+        self.lease.recheck.side_effect = lambda: gate("lease")
+        self.namespace.recheck.side_effect = lambda: gate("namespace")
+
+        def observe(*, deadline):
+            self.assertEqual(deadline, self.budget.deadline)
+            self.assertEqual(self.journal.active_run_id(), RUN)
+            self.assertTrue(all(state.phase is BatchPhase.RETIRED and state.pending is None
+                                for state in self.journal.states(RUN)))
+            gate("inventory")
+            if self.loopback_inventory.call_count == 1:
+                raise RouteNetlinkError("scripted second network link")
+
+        self.loopback_inventory.side_effect = observe
+        with patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(provider)):
+            with self.open_batch() as managed:
+                with self.assertRaisesRegex(RecoveryRequired, "verified loopback-only network namespace"):
+                    managed.stop(budget=self.budget)
+                self.assertEqual(self.journal.active_run_id(), RUN)
+                with self.assertRaisesRegex(RecoveryRequired, "original finished run"):
+                    self.journal.paused_report(RUN)
+            self.assertEqual([item.args[0].owner for item in provider.stop_verified.call_args_list], list(reversed(owners)))
+            with self.open_batch(recover=True) as recovery:
+                gate.reset_mock()
+                recovery.stop(budget=self.budget)
+                self.assertEqual(gate.call_args_list, [
+                    call("lease"), call("namespace"), call("inventory"), call("namespace"), call("lease"),
+                ])
+                self.assertIsNone(self.journal.active_run_id())
+                self.assertIsNone(self.journal.paused_report(RUN))
+                recovery.stop(budget=self.budget)
+        self.assertEqual(provider.stop_verified.call_count, len(owners))
+        self.assertEqual(self.loopback_inventory.call_count, 2)
+        provider.resume.assert_not_called()
+
+    def test_unresolved_guest_retirement_skips_final_inventory(self):
+        owners = self.journal.reserve(RUN, NAMESPACE.boot_id)
+        for pid, owner in enumerate(owners, 400):
+            intent = self.journal.begin(owner, BatchOperation.START_PAUSED)
+            self.journal.acknowledge(intent, generation=BatchGeneration(pid, 1, "a" * 64))
+        provider = Mock()
+        provider.read_boot_id.return_value = NAMESPACE.boot_id
+        provider.stop_verified.side_effect = (False, True)
+        with (
+            patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(provider)),
+            self.open_batch() as managed,
+            self.assertRaisesRegex(RecoveryRequired, "cleanup remains unresolved"),
+        ):
+            managed.stop(budget=self.budget)
+        self.assertEqual(provider.stop_verified.call_count, len(owners))
+        self.loopback_inventory.assert_not_called()
+        self.assertEqual(self.journal.active_run_id(), RUN)
+
+    def test_already_retired_run_cannot_finish_from_a_different_host_boot(self):
+        self.journal.reserve(RUN, "a2f8835d-65cc-4782-a77e-05a452c19431")
+        for state in self.journal.states(RUN):
+            self.journal.mark_retired(state)
+        with self.open_batch(recover=True) as recovery:
+            with self.assertRaisesRegex(RecoveryRequired, "original host boot"):
+                recovery.stop(budget=self.budget)
+        self.loopback_inventory.assert_not_called()
+        self.assertEqual(self.journal.active_run_id(), RUN)
 
     @contextmanager
     def running_children(self):

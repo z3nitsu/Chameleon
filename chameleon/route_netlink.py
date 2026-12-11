@@ -9,6 +9,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from math import inf
 from struct import Struct
 from time import monotonic
 from typing import Literal
@@ -271,11 +272,20 @@ def _require_ifindex(ifindex: int) -> None:
 
 
 @contextmanager
-def _request(message_type: int, payload: bytes, *, dump: bool = False) -> Iterator[tuple[socket.socket, int, float]]:
+def _request(
+    message_type: int, payload: bytes, *, dump: bool = False, deadline: float | None = None,
+) -> Iterator[tuple[socket.socket, int, float]]:
     if sys.platform != "linux" or not hasattr(socket, "AF_NETLINK") or not hasattr(socket, "NETLINK_ROUTE"):
         raise RouteNetlinkError("A Linux NETLINK_ROUTE socket is required to read link facts.")
 
-    deadline = monotonic() + _TIMEOUT_SECONDS
+    now = monotonic()
+    query_deadline = now + _TIMEOUT_SECONDS
+    if deadline is not None:
+        if type(deadline) not in (int, float) or not -inf < deadline < inf:
+            raise RouteNetlinkError("The Linux link query requires a finite monotonic deadline.")
+        if deadline <= now:
+            raise RouteNetlinkError("The Linux link query timed out.")
+        query_deadline = min(query_deadline, deadline)
     try:
         with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE) as client:
             client.bind((0, 0))
@@ -289,10 +299,10 @@ def _request(message_type: int, payload: bytes, *, dump: bool = False) -> Iterat
             request = _NLMSG_HEADER.pack(
                 _NLMSG_HEADER.size + len(payload), message_type, flags, _SEQUENCE, port_id,
             ) + payload
-            client.settimeout(_remaining(deadline))
+            client.settimeout(_remaining(query_deadline))
             if client.sendto(request, (0, 0)) != len(request):
                 raise RouteNetlinkError("The complete Linux link query could not be sent.")
-            yield client, port_id, deadline
+            yield client, port_id, query_deadline
     except TimeoutError:
         raise RouteNetlinkError("The Linux link query timed out.") from None
     except OSError:
@@ -335,7 +345,9 @@ def _read_link(ifindex: int) -> bytes:
     return payload
 
 
-def _dump(request_type: int, payload: bytes, reply_type: int, *, require_filtered: bool = False) -> tuple[bytes, ...]:
+def _dump(
+    request_type: int, payload: bytes, reply_type: int, *, require_filtered: bool = False, deadline: float | None = None,
+) -> tuple[bytes, ...]:
     """Read one supported GET dump to completion for a trusted internal collector."""
     query = _DUMP_QUERIES.get(request_type) if type(request_type) is int else None
     if query is None or type(reply_type) is not int or reply_type != query[0]:
@@ -358,9 +370,9 @@ def _dump(request_type: int, payload: bytes, reply_type: int, *, require_filtere
 
     records: list[bytes] = []
     wire_bytes = 0
-    with _request(request_type, payload, dump=True) as (client, port_id, deadline):
+    with _request(request_type, payload, dump=True, deadline=deadline) as (client, port_id, query_deadline):
         for _ in range(_MAX_DUMP_DATAGRAMS):
-            datagram = _receive(client, deadline)
+            datagram = _receive(client, query_deadline)
             wire_bytes += len(datagram)
             if wire_bytes > _MAX_DUMP_BYTES:
                 raise RouteNetlinkError("Linux netlink dump exceeds its byte limit.")
@@ -381,7 +393,7 @@ def _dump(request_type: int, payload: bytes, reply_type: int, *, require_filtere
                 if message_type == _NLMSG_DONE:
                     if offset != len(datagram) or end - start != _I32.size or _I32.unpack_from(datagram, start)[0]:
                         raise RouteNetlinkError("Linux netlink dump did not complete successfully.")
-                    _remaining(deadline)
+                    _remaining(query_deadline)
                     return tuple(records)
                 if message_type != reply_type or end - start < minimum_size:
                     raise RouteNetlinkError("Linux netlink dump returned an invalid data message.")
@@ -425,13 +437,14 @@ def dump_bridge_members(bridge_ifindex: int) -> tuple[LinkIdentity, ...]:
     return tuple(identity for identity, _ in _bridge_members(bridge_ifindex))
 
 
-def require_loopback_only() -> None:
+def require_loopback_only(*, deadline: float | None = None) -> None:
     """Require a complete loopback-only inventory in the calling thread's network namespace.
 
     The caller brackets the namespace identity and excludes concurrent network
     changes. This samples the link inventory independently of link admin state.
+    A caller's absolute monotonic deadline may shorten the query's own limit.
     """
-    records = _dump(_RTM_GETLINK, _LINK_DUMP_REQUEST, _RTM_NEWLINK)
+    records = _dump(_RTM_GETLINK, _LINK_DUMP_REQUEST, _RTM_NEWLINK, deadline=deadline)
     if len(records) != 1:
         raise RouteNetlinkError("The Linux network namespace must contain exactly one loopback link.")
     payload, = records

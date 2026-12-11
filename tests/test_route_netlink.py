@@ -6,7 +6,7 @@ import unittest
 from errno import ENOBUFS
 from struct import Struct, pack
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from chameleon.route_netlink import (
     LinkIdentity,
@@ -356,6 +356,32 @@ class SyntheticLinkTests(unittest.TestCase):
         self.assertEqual(self.client.sendto.call_count, 2)
         self.client.sendto.assert_called_with(expected, (0, 0))
         self.client.setsockopt.assert_called_with(270, 12, 1)
+
+    def test_loopback_only_refuses_expired_or_invalid_deadlines_before_open(self) -> None:
+        with patch("chameleon.route_netlink.monotonic", return_value=10.0):
+            for invalid in (9.0, 10.0, True, "11.0", float("nan"), float("inf"), float("-inf")):
+                with self.subTest(deadline=invalid), self.assertRaises(RouteNetlinkError):
+                    require_loopback_only(deadline=invalid)
+        self.socket_factory.assert_not_called()
+
+    def test_loopback_only_uses_one_shorter_caller_deadline_for_send_and_receive(self) -> None:
+        zeros = attribute(43, attribute(2, b"\0"))
+        self.reply(loopback(zeros) + done())
+        with patch("chameleon.route_netlink.monotonic", side_effect=[10.0, 10.125, 10.25, 10.375, 10.4375]):
+            self.assertIsNone(require_loopback_only(deadline=10.5))
+        self.assertEqual(self.client.settimeout.call_args_list, [call(0.375), call(0.25)])
+
+    def test_loopback_only_refuses_completion_at_the_effective_deadline(self) -> None:
+        zeros = attribute(43, attribute(2, b"\0"))
+        for deadline, completion, timeout in ((10.5, 10.5, 0.25), (100.0, 11.0, 0.75)):
+            with self.subTest(deadline=deadline):
+                self.client.reset_mock()
+                self.reply(loopback(zeros) + done())
+                with patch("chameleon.route_netlink.monotonic", side_effect=[10.0, 10.125, 10.25, 10.375, completion]):
+                    with self.assertRaisesRegex(RouteNetlinkError, "timed out"):
+                        require_loopback_only(deadline=deadline)
+                self.client.settimeout.assert_called_with(timeout)
+                self.client.__exit__.assert_called_once()
 
     def test_loopback_only_rejects_extra_links_or_untrusted_identity(self) -> None:
         zeros = attribute(43, attribute(2, b"\0"))

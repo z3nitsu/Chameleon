@@ -53,6 +53,7 @@ from chameleon.qemu_native_state import create_native_qemu_state, open_native_qe
 from chameleon.qemu_stream_launch import NativeQemuBinding
 from chameleon.qemu_stream_network import QemuFrameStream
 from chameleon.qemu_udp_probe_consoles import observe_empty_udp_probe_console
+from chameleon.route_netlink import RouteNetlinkError
 from chameleon.scoped_route_probe_console import expected_scoped_route_readiness
 from chameleon.scoped_route_probe_receipt import ScopedDnsFrontendProbeReceipt
 from chameleon.simulation import DNS_PORT
@@ -141,6 +142,7 @@ class _DnsFrontendFixture:
         self.retirement_failure = False
         self.enterContext(patch.object(study, "open_native_qemu_ethernet_batch", side_effect=self.attach_provider))
         self.enterContext(patch.object(qemu_managed_batch, "open_enrolled_qemu_ethernet_environments", side_effect=self.open_groups))
+        self.final_inventory = self.enterContext(patch("chameleon.qemu_native_launcher.require_loopback_only"))
 
     @contextmanager
     def open_groups(self, inventory, **_options):
@@ -516,6 +518,36 @@ class NativeDnsFrontendIntegrationTests(_DnsFrontendFixture, unittest.TestCase):
         with self.assertRaisesRegex(DnsFrontendProbeEvidenceError, "complete result"):
             self.qualify()
         self.assertEqual(self.provider.stop_verified.call_count, 4)
+
+    def test_failed_retirement_inventory_withholds_publication_after_all_guests_stop(self):
+        self.retirement_failure = True
+        publish_retired = Mock()
+
+        def refuse_inventory(*, deadline):
+            self.assertGreater(deadline, monotonic())
+            self.assertCountEqual([call.args[0].owner.member for call in self.provider.stop_verified.call_args_list], self.members)
+            raise RouteNetlinkError("scripted unexpected link at retirement")
+
+        self.final_inventory.side_effect = refuse_inventory
+        with self.assertRaisesRegex(RecoveryRequired, "verified loopback-only"):
+            self.qualify(publish_retired=publish_retired)
+        publish_retired.assert_not_called()
+        self.final_inventory.assert_called_once()
+        with open_native_qemu_state(self.state, operator_authorized=True, recover=True) as lease:
+            self.assertEqual(lease.journal.active_run_id(), RUN)
+            self.assertTrue(all(state.phase is BatchPhase.RETIRED and state.pending is None for state in lease.journal.states(RUN)))
+
+        self.final_inventory.side_effect = None
+        study.recover_native_dns_frontend_study(
+            self.state, self.groups, policy=self.policy, namespace=self.namespace,
+            budget=Budget(RUN, monotonic() + 5), operator_authorized=True,
+        )
+        self.assertEqual(self.final_inventory.call_count, 2)
+        self.assertEqual(self.provider.stop_verified.call_count, len(self.members))
+        self.provider.prove_retired.assert_not_called()
+        with open_native_qemu_state(self.state, operator_authorized=True, recover=True) as lease:
+            self.assertIsNone(lease.journal.active_run_id())
+            self.assertIsNone(lease.journal.dns_packet_publication(RUN))
 
     def test_console_alias_blocks_provider_entry(self):
         left, right = self.groups

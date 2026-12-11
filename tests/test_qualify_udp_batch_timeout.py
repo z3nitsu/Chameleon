@@ -46,6 +46,7 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
         self.lease = SimpleNamespace(journal=self.journal, recheck=Mock())
         self.namespace = PinnedNetworkNamespace(24, 25, self.config.namespace)
         self.enterContext(patch.object(self.namespace, "recheck"))
+        self.loopback_inventory = self.enterContext(patch("chameleon.qemu_native_launcher.require_loopback_only"))
         self.provider = Mock()
         self.provider.read_boot_id.return_value = BOOT
         self.provider.stop_verified.return_value = True
@@ -188,6 +189,7 @@ class UdpBatchTimeoutQualificationTests(unittest.TestCase):
         budget = self.provider.stop_verified.call_args.args[1]
         self.assertEqual(budget, Budget(RUN, 111.0))
         self.assertTrue(all(call.args[1] is budget for call in self.provider.stop_verified.call_args_list))
+        self.loopback_inventory.assert_called_once_with(deadline=budget.deadline)
         self.provider.prove_retired.assert_not_called()
         self.assertEqual([call.args[0] for call in absent.call_args_list], [member.guard for member in self.cut.members])
         proof.assert_called_once_with(self.config.state, operator_authorized=True)

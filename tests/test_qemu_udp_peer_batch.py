@@ -29,10 +29,11 @@ from chameleon.network_ethernet import EthernetPort
 from chameleon.network_peer_port import EthernetPeerRouter
 from chameleon.network_policy import NetworkPolicy
 from chameleon.probe_profile import UDP_PEER_PROBE_KERNEL_COMMAND_LINE
-from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
+from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, BatchOwner, BatchPhase, QemuBatchJournal
 from chameleon.qemu_ethernet_batch import serve_paused_qemu_ethernet_batch
 from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange, _QemuEthernetEnvironment
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch
 from chameleon.qemu_native_firmware import parse_native_qemu_firmware
 from chameleon.qemu_native_launcher import NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy
 from chameleon.qemu_native_state import NativeQemuStateEnrollment
@@ -552,12 +553,41 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         self.batch.require_clean_exits.assert_not_called()
         self.assertEqual(self.events[-2:], ["retired", "lease released"])
 
-    def test_resume_and_capture_success_cannot_return_evidence_after_cleanup_failure(self):
-        self.batch.stop.side_effect = RecoveryRequired("scripted retirement unresolved")
-        with self.assertRaisesRegex(RecoveryRequired, "retirement unresolved"):
+    def test_successful_capture_does_not_return_evidence_after_failed_retirement_inventory(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        path = directory / "batch.sqlite3"
+        journal = QemuBatchJournal(path, deployment_sha256=DEPLOYMENT, members=self.state.members)
+        owners = {owner.member: owner for owner in journal.reserve(RUN, NAMESPACE.boot_id)}
+        self.exits = tuple(replace(entry, owner=owners[entry.owner.member]) for entry in self.exits)
+        for entry in self.exits:
+            journal.acknowledge(journal.begin(entry.owner, BatchOperation.START_PAUSED), generation=entry.generation)
+        for entry in self.exits:
+            journal.acknowledge(journal.begin(entry.owner, BatchOperation.RESUME))
+
+        provider = Mock()
+        provider.read_boot_id.return_value = NAMESPACE.boot_id
+        provider.stop_verified.return_value = True
+        managed = ManagedQemuEthernetBatch(journal, provider, tuple(pair.environment for pair in self.pairs))
+        self.batch.stop.side_effect = managed.stop
+
+        def refuse_inventory(budget):
+            self.assertEqual(budget.run_id, RUN)
+            self.assertIsNone(budget.cancellation)
+            self.assertCountEqual([call.args[0].owner for call in provider.stop_verified.call_args_list], owners.values())
+            self.assertEqual(journal.active_run_id(), RUN)
+            self.assertTrue(all(state.phase is BatchPhase.RETIRED and state.pending is None for state in journal.states(RUN)))
+            raise RecoveryRequired("scripted retirement inventory unavailable")
+
+        with (
+            patch.object(managed, "_verify_retired_environment", side_effect=refuse_inventory) as verify_retirement,
+            self.assertRaisesRegex(RecoveryRequired, "retirement inventory unavailable"),
+        ):
             self.run_probe()
         self.batch.require_clean_exits.assert_called_once()
-        self.assertEqual(self.active, RUN)
+        verify_retirement.assert_called_once()
+        reopened = QemuBatchJournal(path, deployment_sha256=DEPLOYMENT, members=self.state.members, existing_only=True)
+        self.assertEqual(reopened.active_run_id(), RUN)
+        self.assertTrue(all(state.phase is BatchPhase.RETIRED and state.pending is None for state in reopened.states(RUN)))
         self.assertEqual(self.events[-1], "lease released")
 
     def test_active_journal_preempts_output_console_and_serve(self):

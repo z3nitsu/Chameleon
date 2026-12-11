@@ -311,6 +311,9 @@ class ManagedQemuEthernetBatch:
         """Retire independently pinned guests and keep unresolved claims active."""
         self._retire(budget=budget)
 
+    def _verify_retired_environment(self, budget: Budget) -> None:
+        """Check provider-specific containment after all guest retirement is acknowledged."""
+
     def _retire(self, *, budget: Budget, paused_report: tuple[bytes, str] | None = None) -> None:
         if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf:
             raise ValueError("QEMU Ethernet cleanup requires a finite budget")
@@ -349,4 +352,5 @@ class ManagedQemuEthernetBatch:
                 failures.append(exc)
         if failures:
             raise RecoveryRequired("QEMU Ethernet batch cleanup remains unresolved") from failures[0]
+        self._verify_retired_environment(budget)
         self._journal.finish(active, paused_report=paused_report)

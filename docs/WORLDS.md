@@ -355,6 +355,8 @@ This run waits for the original execution deadline after the first receiver's re
 
 The DNS and UDP paused commands record the enrollment SHA-256 before any provider dispatch. They publish the version 2 report after the original roster retires and return `enrollment_verification: "exact-enrollment"`. Readback repeats this binding using the selected protected enrollment and the original journal. Version 1 receipts remain available with `enrollment_verification: "legacy-plan-only"`. That historical result covers the original deployment identifier, topology and roster and carries the original report digest. Readback describes the completed qualification. Use a new live paused run to establish the current deployment state.
 
+Native paused qualifications and fixture runs finish only after the original roster retires and a fresh link inventory confirms the enrolled namespace still contains only loopback. If that final check fails, inspect the namespace and recover the original run after restoring its enrolled scope. The controller can repeat the final check without stopping guests already recorded as retired. The failed qualification yields no successful receipt or evidence packet.
+
 ### Verify retained UDP probe captures
 
 Save the original topology and the adapter's exact sender and receiver port enrollment independently of the captures. The `udp_peer_probe_capture_enrollment` helper exports the version 1 JSON object from verified adapter bindings. Keep it with the lifecycle record and retain both stopped consoles and the canonical broker trace as separate files. Use private local files that will remain stable during verification. [Enrollment export](../chameleon/udp_peer_probe_files.py)

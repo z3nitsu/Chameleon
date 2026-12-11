@@ -178,6 +178,22 @@ class NativeQemuEthernetBatch(ManagedQemuEthernetBatch):
         with self._prepare_launch(self._namespace, budget):
             budget.check()
 
+    def _verify_retired_environment(self, budget: Budget) -> None:
+        budget.check()
+        if not self._active:
+            raise RecoveryRequired("Native QEMU retirement requires its original state lease")
+        try:
+            self._lease.recheck()
+            self._namespace.recheck()
+            if self._journal.states(budget.run_id)[0].owner.boot_id != self._namespace.identity.boot_id:
+                raise RecoveryRequired("Native QEMU retirement requires its original host boot")
+            require_loopback_only(deadline=budget.deadline)
+            self._namespace.recheck()
+            self._lease.recheck()
+        except (OSError, ValueError) as exc:
+            raise RecoveryRequired("Native QEMU retirement requires a verified loopback-only network namespace") from exc
+        budget.check()
+
     def active_run_id(self) -> str | None:
         """Read the current run under its original state lease."""
         if not self._active:
@@ -262,7 +278,7 @@ def _require_native_launch(namespace: PinnedNetworkNamespace, policy: NativeQemu
     if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
         raise ContainmentRejected("Direct QEMU launch requires the default Linux child exit disposition")
     namespace.recheck()
-    require_loopback_only()
+    require_loopback_only(deadline=budget.deadline)
     namespace.recheck()
     proc = namespace._proc_fd
     _require_caller_pid_namespace(proc)
@@ -366,7 +382,7 @@ def _await_confined_qemu(
             else:
                 namespace.recheck()
                 _require_guest_namespace(process, namespace)
-                require_loopback_only()
+                require_loopback_only(deadline=budget.deadline)
                 _require_guest_namespace(process, namespace)
                 namespace.recheck()
                 if (
