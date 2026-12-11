@@ -532,6 +532,17 @@ Under a uniquely registered domain lease, `SimulatorProbeLibvirtControl.qualify`
 
 The journal binds the run to the current host boot and pins its QEMU generation. The first accepted startup prefix is persisted with its digest and frame byte range before stop. On shutdown the retained console must still contain those exact prefix bytes. The independent cleanup budget covers stop, console capture, and blank snapshot restoration, including cancellation during startup. The qualification result describes local simulator readiness and verified cleanup. Paired guest execution and native qualification remain separate release gates. [Managed simulator probe](../chameleon/simulator_probe_control.py) · [Mutation journal](../chameleon/smoke_journal.py)
 
+### Verify a retained guest bridge qualification
+
+The [bridge qualification fixture](../tools/qualify_link_guest.py) exercises a fixed bridge and two TAPs inside a separately inspected zero-NIC guest. Retain the original output-only console and its SHA-256 alongside the independently recorded ruleset digest and provider shutdown observation.
+
+```sh
+chameleon evidence verify-link-qualification "$CONSOLE" \
+  --sha256 "$CONSOLE_SHA256" --ruleset-sha256 "$RULESET_SHA256"
+```
+
+The verifier checks the complete recorded sequence for initial loopback, ruleset identity, both traffic-control directions, eleven hook queries with five matched registrations, pass, and the poweroff request. The report gives the original byte range for each record. The report covers the guest fixture's observations. The provider's evidence establishes shutdown and restored state, and connected analysis guests require their own qualification. [Network scope](THREAT_MODEL.md#admission-and-negative-controls)
+
 ### Guest-local netem calibration
 
 The separate Linux calibration tool uses the fixed `chameleon.netem_qualification=1 ipv6.disable=1` boot parameters. Start from the reviewed disposable image and exact kernel and iproute2 builds. Independently verify that the VM has zero NICs before boot and that it has stopped before retaining its original output-only console. Guest PID 1 starts with loopback as its sole interface and creates two guest-owned TAPs for the fixed Ethernet probes. [Calibration guest](../tools/qualify_netem_guest.py)
