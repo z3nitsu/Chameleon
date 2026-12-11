@@ -72,6 +72,15 @@ class QemuStreamLaunchTests(unittest.TestCase):
         with self.assertRaisesRegex(QemuStreamLaunchError, "requires a diskless launch"):
             self.inspect(native_qemu_version=(10, 2, 1))
 
+    def test_active_libvirt_requires_legacy_argv0_and_refuses_native_path_enrollment(self):
+        executable = "/opt/chameleon/qemu/bin/qemu-system-x86_64"
+        raw = stream_argv(baseline=(executable, *CMDLINE[1:]))
+        with self.assertRaisesRegex(QemuStreamLaunchError, "unapproved argv0"):
+            self.inspect(raw)
+        for argv, expected in ((raw, executable), (stream_argv(), CMDLINE[0])):
+            with self.subTest(expected=expected), self.assertRaisesRegex(QemuStreamLaunchError, "diskless launch"):
+                self.inspect(argv, native_executable_path=expected)
+
     def test_requires_explicit_enrolled_connected_monitor_and_preserves_distinct_slots(self):
         server = "socket,id=charmonitor,fd=30,server=on,wait=off"
         index = CMDLINE.index(server)

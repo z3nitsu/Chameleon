@@ -128,12 +128,14 @@ def _state(value: object, members: tuple[BatchMember, ...]) -> NativeQemuStateEn
 
 def _launch_policy(value: object, *, require_firmware: bool = False) -> NativeQemuLaunchPolicy:
     fields = _POLICY_FIELDS
-    if isinstance(value, dict) and "firmware" in value:
-        fields = fields | {"firmware"}
+    if isinstance(value, dict):
+        fields = fields | (value.keys() & {"firmware", "executable_path"})
     data = _fields(value, fields, "native UDP probe launch policy")
     version = data["qemu_version"]
     if type(version) is not list or len(version) != 3:
         raise ConfigurationError("The UDP probe requires an exact three-part QEMU version array")
+    if "executable_path" in data and not _canonical_path(data["executable_path"]):
+        raise ConfigurationError("The QEMU executable path must be a canonical absolute Linux path")
     if require_firmware and "firmware" not in data:
         raise ConfigurationError("Native QEMU enrollment requires a pinned firmware policy")
     firmware = parse_native_qemu_firmware(data["firmware"]) if "firmware" in data else None

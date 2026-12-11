@@ -15,6 +15,7 @@ from .qemu_native_state import NativeQemuStateEnrollment
 from .qemu_udp_probe_consoles import NativeUdpProbeConsole
 from .scoped_route_probe_receipt import ScopedDnsFrontendProbeReceipt, ScopedIsolationProbeReceipt, ScopedRouteProbeReceipt
 from .udp_peer_probe_trace import udp_probe_port_document
+from .virtualization import _QEMU_EMULATOR
 
 
 type _EnrolledRole = tuple[
@@ -45,6 +46,9 @@ def native_paused_enrollment_sha256(
     groups: tuple[tuple[NetworkEnvironmentBindings, tuple[_EnrolledRole, ...]], ...],
 ) -> str:
     """Hash typed enrollment inputs after the caller has validated its study layout."""
+    launch_policy = asdict(policy) | {"firmware": policy.firmware.to_dict() if policy.firmware is not None else None}
+    if policy.executable_path == _QEMU_EMULATOR:
+        del launch_policy["executable_path"]
     document = {
         "version": 1,
         "scope": "native-qemu-paused-enrollment",
@@ -53,7 +57,7 @@ def native_paused_enrollment_sha256(
             "root": state.root.as_posix(),
             "members": [asdict(member) for member in sorted(state.members)],
         },
-        "policy": asdict(policy) | {"firmware": policy.firmware.to_dict() if policy.firmware is not None else None},
+        "policy": launch_policy,
         "namespace": asdict(namespace),
         "environments": [
             {

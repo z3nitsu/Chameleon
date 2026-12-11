@@ -2,6 +2,7 @@
 
 import stat
 import unittest
+from dataclasses import replace
 from hashlib import sha256
 from threading import Event
 from time import monotonic
@@ -16,6 +17,7 @@ from chameleon.host_link_identity import HostLinkIdentityError
 _PROCESS_DIR = 3
 _EXECUTABLE_FD = 8
 _EXECUTABLE_PATH = "/usr/bin/qemu-system-x86_64"
+_ALTERNATE_PATH = "/opt/reviewed/qemu/bin/qemu-system-x86_64"
 _BYTES = b"Enrolled executable fixture bytes"
 _DIGEST = sha256(_BYTES).hexdigest()
 
@@ -63,6 +65,18 @@ class QemuExecutableTests(unittest.TestCase):
             executable._recheck_qemu_executable(_PROCESS_DIR, facts, self.budget)
         self.os.open.assert_not_called()
         self.os.read.assert_not_called()
+
+    def test_live_recheck_matches_alternate_enrolled_path_and_rejects_path_drift(self):
+        facts = replace(self.inspect(), path=_ALTERNATE_PATH)
+        self.os.readlink.return_value = _ALTERNATE_PATH
+        executable._recheck_qemu_executable(_PROCESS_DIR, facts, self.budget)
+        for changed in (_EXECUTABLE_PATH, _ALTERNATE_PATH + " (deleted)"):
+            self.os.readlink.return_value = changed
+            with self.subTest(path=changed), self.assertRaisesRegex(executable.QemuExecutableError, "changed across"):
+                executable._recheck_qemu_executable(_PROCESS_DIR, facts, self.budget)
+        with self.assertRaisesRegex(executable.QemuExecutableError, "canonical enrolled path"):
+            executable._recheck_qemu_executable(_PROCESS_DIR, replace(facts, path="/opt/../qemu"), self.budget)
+        self.os.close.assert_called_once_with(_EXECUTABLE_FD)
 
     def test_refuses_unsupported_platform_or_invalid_input_before_procfs(self):
         for arguments in ({"process_dir": True}, {"digest": _DIGEST.upper()}, {"budget": Budget("a" * 32, float("inf"))}):

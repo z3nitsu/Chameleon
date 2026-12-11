@@ -13,7 +13,7 @@ from .console_capture import MAX_CONSOLE_BYTES
 from .controller import Budget
 from .qemu_executable import _native_abi
 from .qemu_runtime import _MAX_ARGV, _MAX_NUMBER
-from .virtualization import PreflightError, _QEMU_EMULATOR
+from .virtualization import PreflightError, _QEMU_EMULATOR, _is_canonical_executable_path
 
 
 class QemuExecGuardError(PreflightError):
@@ -105,7 +105,7 @@ def require_qemu_guard_preflight(*, source_uid: int, serial_limit_bytes: int) ->
 def spawn_guarded_qemu(
     argv: tuple[str, ...], *, executable_fd: int, inherited: tuple[int, ...],
     release_fd: int, firmware_fd: int, serial_limit_bytes: int, source_uid: int, budget: Budget,
-    claim_dispatch: Callable[[], None],
+    claim_dispatch: Callable[[], None], executable_path: str = _QEMU_EMULATOR,
 ) -> subprocess.Popen[bytes]:
     """Launch the caller's prevalidated QEMU argv as a directly owned child.
 
@@ -129,9 +129,10 @@ def spawn_guarded_qemu(
     if any(type(fd) is not int or not 3 <= fd <= _MAX_NUMBER for fd in descriptors) or len(set(descriptors)) != 8:
         raise QemuExecGuardError("Guarded QEMU launch requires distinct inherited descriptors")
     if (
-        type(argv) is not tuple or not 4 <= len(argv) <= _MAX_ARGV // 2
+        not _is_canonical_executable_path(executable_path)
+        or type(argv) is not tuple or not 4 <= len(argv) <= _MAX_ARGV // 2
         or any(type(arg) is not str or not arg or len(arg) > _MAX_ARGV or not arg.isascii() or not arg.isprintable() for arg in argv)
-        or argv[:4] != (_QEMU_EMULATOR, "-S", "-nodefaults", "-no-user-config")
+        or argv[:4] != (executable_path, "-S", "-nodefaults", "-no-user-config")
         or sum(len(arg) + 1 for arg in argv) > _MAX_ARGV
     ):
         raise QemuExecGuardError("Guarded QEMU launch requires the bounded, paused QEMU executable argv")

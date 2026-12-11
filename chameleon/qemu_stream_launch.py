@@ -15,7 +15,7 @@ from .qemu_runtime import (
     QemuRuntimeError, _FLAGS, _MAX_ARGV, _MAX_NUMBER, _VALUE_OPTIONS, _bound_bytes, _check_argv,
     _integer, _json_option, _properties,
 )
-from .virtualization import LabBinding, _IDENTIFIER, _UUID
+from .virtualization import LabBinding, _IDENTIFIER, _QEMU_EMULATOR, _UUID
 
 
 _NETDEV_ID = "hostnet0"
@@ -106,6 +106,11 @@ class QemuStreamLaunchProfile:
     expected_monitor_fd: int | None = None
     native_qemu_version: tuple[int, int, int] | None = None
     firmware_directory: str | None = None
+    native_executable_path: str | None = None
+
+    @property
+    def executable_path(self) -> str:
+        return _QEMU_EMULATOR if self.native_executable_path is None else self.native_executable_path
 
     def inspect(self, argv: bytes) -> QemuStreamLaunchFacts:
         return inspect_qemu_stream_launch(
@@ -113,7 +118,7 @@ class QemuStreamLaunchProfile:
             kernel_path=self.kernel_path, initrd_path=self.initrd_path, kernel_cmdline=self.kernel_cmdline,
             expected_mac=self.expected_mac, expected_backend_fd=self.expected_backend_fd, pci_slot=self.pci_slot,
             expected_monitor_fd=self.expected_monitor_fd, native_qemu_version=self.native_qemu_version,
-            firmware_directory=self.firmware_directory,
+            firmware_directory=self.firmware_directory, native_executable_path=self.native_executable_path,
         )
 
 
@@ -218,7 +223,7 @@ def inspect_qemu_stream_launch(
     *, argv: bytes, binding: LabBinding | NativeQemuBinding, domain_name: str, active_id: int | None, kernel_path: str,
     initrd_path: str, kernel_cmdline: str, expected_mac: bytes, expected_backend_fd: int, pci_slot: int,
     expected_monitor_fd: int | None = None, native_qemu_version: tuple[int, int, int] | None = None,
-    firmware_directory: str | None = None,
+    firmware_directory: str | None = None, native_executable_path: str | None = None,
 ) -> QemuStreamLaunchFacts:
     """Inspect bounded saved argv against one enrolled Q35 stream launch.
 
@@ -229,6 +234,7 @@ def inspect_qemu_stream_launch(
     An omitted native version selects QEMU 11.0.0 for diskless launches.
     A UUID-only native binding is scoped to the reviewed diskless images.
     A firmware directory binds the native data search path and BIOS and disables the NIC ROM.
+    A native executable path selects the exact diskless argv0 for the caller's independently pinned executable.
     """
     if (
         not _stream_binding_is_supported(binding, active_id) or type(domain_name) is not str or not _IDENTIFIER.fullmatch(domain_name)
@@ -269,7 +275,7 @@ def inspect_qemu_stream_launch(
         )
         _, serial_fd = _check_argv(
             projected, binding, domain_name, active_id, kernel_path, initrd_path, kernel_cmdline,
-            connected_monitor_fd=expected_monitor_fd,
+            connected_monitor_fd=expected_monitor_fd, native_executable_path=native_executable_path,
         )
     except QemuStreamLaunchError:
         raise

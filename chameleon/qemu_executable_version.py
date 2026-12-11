@@ -17,7 +17,7 @@ from .controller import Budget
 from .qemu_executable import PinnedQemuExecutable, QemuExecutableFacts, _native_abi
 from .qemu_runtime import _MAX_NUMBER
 from .qemu_stream_launch import QemuStreamLaunchError, _native_qemu_machine
-from .virtualization import PreflightError, _QEMU_EMULATOR
+from .virtualization import PreflightError, _is_canonical_executable_path
 
 
 _MAX_BYTES = 1024
@@ -38,7 +38,8 @@ try:
     import signal
     import sys
 
-    parent, uid, gid, executable, release = map(int, sys.argv[1:])
+    parent, uid, gid, executable, release = map(int, sys.argv[1:6])
+    executable_path = sys.argv[6]
     if os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3:
         os._exit(126)
     prctl = ctypes.CDLL(None, use_errno=True).prctl
@@ -57,7 +58,7 @@ try:
         os.close(release)
     if token != b"\\x01" or os.getppid() != parent or os.get_inheritable(executable):
         os._exit(126)
-    os.execve(executable, ("/usr/bin/qemu-system-x86_64", "--version"), {})
+    os.execve(executable, (executable_path, "--version"), {})
 except Exception:
     pass
 os._exit(126)
@@ -147,7 +148,8 @@ def _retire_probe(child: subprocess.Popen[bytes], owned_pidfd: int | None) -> No
         raise QemuExecutableVersionError("The owned QEMU version probe could not be reaped within the cleanup bound.") from exc
 
 
-def _probe(executable_fd: int, uid: int, gid: int, budget: Budget) -> bytes:
+def _probe(executable: PinnedQemuExecutable, uid: int, gid: int, budget: Budget) -> bytes:
+    executable_fd = executable.fd
     with ExitStack() as parent, ExitStack() as inherited, ExitStack() as gate:
         reader, writer = os.pipe2(os.O_CLOEXEC)
         inherited.callback(os.close, reader)
@@ -157,7 +159,7 @@ def _probe(executable_fd: int, uid: int, gid: int, budget: Budget) -> bytes:
         budget.check()
         child = subprocess.Popen(
             ("python3", "-I", "-S", "-B", "-c", _VERSION_SHIM, str(os.getpid()), str(uid), str(gid),
-             str(executable_fd), str(reader)),
+             str(executable_fd), str(reader), executable.facts.path),
             executable="/proc/self/exe", cwd="/", env={}, close_fds=True, pass_fds=(executable_fd, reader),
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
@@ -199,7 +201,8 @@ def require_qemu_executable_version(
     """Confirm the configured version under the caller's already verified launch scope."""
     if (
         type(executable) is not PinnedQemuExecutable or type(executable.facts) is not QemuExecutableFacts
-        or executable.facts.path != _QEMU_EMULATOR or type(executable.fd) is not int or not 3 <= executable.fd <= _MAX_NUMBER
+        or not _is_canonical_executable_path(executable.facts.path)
+        or type(executable.fd) is not int or not 3 <= executable.fd <= _MAX_NUMBER
         or type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf
     ):
         raise QemuExecutableVersionError("QEMU version verification requires a pinned executable and finite deadline.")
@@ -212,7 +215,7 @@ def require_qemu_executable_version(
     gid = _controller_gid(source_uid)
     executable.recheck()
     try:
-        raw = _probe(executable.fd, source_uid, gid, stage)
+        raw = _probe(executable, source_uid, gid, stage)
     except TimeoutError:
         raise
     except (OSError, subprocess.SubprocessError) as exc:

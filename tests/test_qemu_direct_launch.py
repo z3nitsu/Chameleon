@@ -55,6 +55,31 @@ class DirectQemuLaunchTests(unittest.TestCase):
         self.assertIsNone(launch.active_id)
         self.assertNotIn(_PROFILE.binding.disk_path, options)
 
+    def test_explicit_native_executable_changes_only_argv0_and_requires_exact_enrollment(self):
+        executable = "/opt/chameleon/qemu-11/bin/qemu-system-x86_64"
+        profile = replace(_PROFILE, binding=NativeQemuBinding(UUID), native_executable_path=executable)
+        original = self._build()
+        argv = self._build(profile=profile)
+        raw = argv_bytes(argv)
+        self.assertEqual((profile.executable_path, _PROFILE.executable_path), (executable, original[0]))
+        self.assertEqual(argv, (executable, *original[1:]))
+        self.assertEqual(profile.inspect(raw).argv_sha256, sha256(raw).hexdigest())
+        for enrollment, inspected in ((profile, argv_bytes(original)), (_PROFILE, raw)):
+            with self.subTest(executable=enrollment.executable_path), self.assertRaisesRegex(QemuStreamLaunchError, "argv0"):
+                enrollment.inspect(inspected)
+
+    def test_native_executable_must_be_a_canonical_absolute_linux_path(self):
+        class PathAlias(str):
+            pass
+
+        for executable in (
+            "", "qemu-system-x86_64", "/", "/usr//bin/qemu", "/usr/./qemu", "/usr/bin/../qemu", "/usr/bin/qemu/",
+            "/usr/bin/qemu\0other", "/usr/bin/qemu-é", "/usr/" + "q" * 256, b"/usr/bin/qemu", True,
+            PathAlias("/usr/bin/qemu"),
+        ):
+            with self.subTest(executable=executable), self.assertRaises(QemuStreamLaunchError):
+                self._build(profile=replace(_PROFILE, native_executable_path=executable))
+
     def test_refuses_changed_or_implicit_native_firmware(self):
         argv = self._build()
         data = argv.index("-L")

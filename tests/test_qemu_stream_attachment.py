@@ -175,6 +175,13 @@ class QemuStreamAttachmentTests(unittest.TestCase):
         self.syscall.assert_not_called()
         self.pair.assert_not_called()
 
+    def test_rejects_executable_facts_for_a_different_path_before_observation(self):
+        executable = replace(EXECUTABLE, path="/opt/reviewed-qemu/bin/qemu-system-x86_64")
+        with self.assertRaisesRegex(attachment.QemuStreamAttachmentError, "differs from the enrolled stream launch path"):
+            self.inspect(executable=executable)
+        self.require_procfs.assert_not_called()
+        self.pidfd.assert_not_called()
+
     def test_rejects_valid_argv_for_a_different_launch_enrollment_before_acquiring_pidfd(self):
         other_uuid = "12345678-1234-4234-8234-123456789abd"
         other_mac = bytes.fromhex("525400123457")

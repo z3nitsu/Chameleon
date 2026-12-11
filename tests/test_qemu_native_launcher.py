@@ -156,7 +156,9 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.assertEqual(list(self.journal_path.parent.iterdir()), [self.journal_path])
         self.guard_identity.assert_called_once_with(self.namespace, self.budget)
         self.kvm.assert_called_once_with(self.namespace, uid=UID, budget=self.budget)
-        self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget)
+        self.open_executable.assert_called_once_with(
+            self.policy.executable_sha256, self.budget, executable_path=self.policy.executable_path,
+        )
         self.executable_version.assert_called_once_with(
             self.executable, expected_version=self.policy.qemu_version, source_uid=UID, budget=self.budget,
         )
@@ -566,7 +568,9 @@ class NativeQemuLauncherTests(unittest.TestCase):
                 "preflight", "guard-identity", "kvm", "boot-open", "boot-open", "descriptor-capacity",
                 "executable-version", "transport-access", "reserve", "start", "start", "boot-close", "boot-close",
             ])
-            self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget)
+            self.open_executable.assert_called_once_with(
+                self.policy.executable_sha256, self.budget, executable_path=self.policy.executable_path,
+            )
             self.assertTrue(all(state.phase is BatchPhase.PAUSED for state in self.journal.states(RUN)))
             serve.assert_called_once()
             managed.stop(budget=self.budget)
@@ -605,7 +609,10 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.open_console.assert_not_called()
 
     def test_native_enrolled_10_2_1_binds_provider_qmp_profile_and_guard_argv(self):
-        self.policy = replace(self.policy, qemu_version=(10, 2, 1))
+        path = "/opt/reviewed-qemu/bin/qemu-system-x86_64"
+        self.policy = replace(self.policy, qemu_version=(10, 2, 1), executable_path=path)
+        self.executable = replace(self.executable, facts=replace(self.executable.facts, path=path))
+        self.open_executable.return_value = nullcontext(self.executable)
         native_binding = NativeQemuBinding(self.guests[0].binding.domain_uuid)
         self.guests = (replace(self.guests[0], binding=native_binding), *self.guests[1:])
         self.script_native_launch()
@@ -623,10 +630,18 @@ class NativeQemuLauncherTests(unittest.TestCase):
                     self.assertEqual(profile.binding, native_binding)
                     self.assertEqual(guest.started.candidate.enrollment.domain_uuid, native_binding.domain_uuid)
                     self.assertEqual(profile.native_qemu_version, (10, 2, 1))
+                    self.assertEqual(profile.executable_path, path)
+                    self.assertEqual(guest.started.candidate.executable.path, path)
+                    self.assertEqual(self.spawn.call_args.kwargs["executable_path"], path)
+                    self.assertTrue(self.expected_argv.startswith(path.encode("ascii") + b"\0"))
                     self.assertIn(b"\0pc-q35-10.2,usb=off,vmport=off,dump-guest-core=off,acpi=on\0", self.expected_argv)
                     self.assertEqual(profile.inspect(self.expected_argv).argv_sha256, guest.started.generation.argv_sha256)
                     with self.assertRaises(QemuStreamLaunchError):
                         replace(profile, native_qemu_version=(11, 0, 0)).inspect(self.expected_argv)
+                self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget, executable_path=path)
+                self.executable_version.assert_called_once_with(
+                    self.executable, expected_version=(10, 2, 1), source_uid=UID, budget=self.budget,
+                )
         self.assert_child_reaped_through_owned_pidfd()
 
     def test_native_policy_rejects_unenrolled_versions_without_opening_state(self):
@@ -1091,7 +1106,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
     def observe_child(self, child, pidfd, process, expected_argv, executable, policy, namespace, budget):
         self.trace.append("observe")
         self.assertEqual((child, pidfd, process, executable, policy, namespace, budget),
-                         (self.child, _PIDFD, _PROCESS_DIR, EXECUTABLE, self.policy, self.namespace, self.budget))
+                         (self.child, _PIDFD, _PROCESS_DIR, self.executable.facts, self.policy, self.namespace, self.budget))
         self.ethernet_child.close.assert_called_once_with()
         self.monitor_child.close.assert_called_once_with()
         self.release.assert_called_once_with(_GATE_WRITER, b"\x01")
@@ -1153,13 +1168,22 @@ class NativeQemuLauncherTests(unittest.TestCase):
                                           inherited=(_KERNEL_FD, _INITRD_FD, _SERIAL_FD, _ETHERNET_CHILD, _MONITOR_CHILD),
                                           release_fd=_GATE_READER, firmware_fd=_FIRMWARE_FD,
                                           serial_limit_bytes=self.policy.serial_limit_bytes, source_uid=UID, budget=self.budget,
-                                          claim_dispatch=ANY)
+                                          claim_dispatch=ANY, executable_path=self.policy.executable_path)
         self.assertEqual(self.firmware.recheck.call_count, 3)
         self.pipe2.assert_called_once_with(os.O_CLOEXEC)
         self.assertEqual(self.socketpair.call_args_list, [call(socket.AF_UNIX, socket.SOCK_STREAM)] * 2)
         self.assert_child_reaped_through_owned_pidfd()
         self.broker.close.assert_called_once_with()
         self.monitor.close.assert_called_once_with()
+
+    def test_guard_rejects_an_executable_opened_for_another_path_before_dispatch(self):
+        self.script_native_launch()
+        self.policy = replace(self.policy, executable_path="/opt/reviewed-qemu/bin/qemu-system-x86_64")
+        with self.assertRaisesRegex(ContainmentRejected, "differs from the enrolled path"), self.open_guest():
+            self.fail("An executable pinned to a different path reached launch")
+        self.socketpair.assert_not_called()
+        self.spawn.assert_not_called()
+        self.assertIsNone(self.journal.native_guard_dispatch(self.owner))
 
     def test_launch_fault_after_spawn_reaps_the_exact_child_and_closes_both_pairs(self):
         self.script_native_launch()

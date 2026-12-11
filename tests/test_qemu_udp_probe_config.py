@@ -121,6 +121,7 @@ class NativeUdpProbeConfigTests(unittest.TestCase):
         self.assertEqual(loaded.state.root, PurePosixPath("/private/udp/state"))
         self.assertEqual(loaded.state.deployment_sha256, self.lab["state"]["deployment_sha256"])
         self.assertEqual(loaded.policy.qemu_version, (10, 2, 1))
+        self.assertEqual(loaded.policy.executable_path, "/usr/bin/qemu-system-x86_64")
         self.assertIsNone(loaded.policy.firmware)
         self.assertEqual(asdict(loaded.namespace), self.lab["namespace"])
         for role in ("sender", "receiver"):
@@ -144,6 +145,18 @@ class NativeUdpProbeConfigTests(unittest.TestCase):
                 self.lab["policy"]["firmware"] = invalid
                 self.load()
 
+    def test_executable_path_allows_an_explicit_canonical_linux_path_with_firmware(self):
+        self.lab["policy"]["firmware"] = _firmware_document()
+        default = self.load().policy
+        self.lab["policy"]["executable_path"] = "/usr/bin/qemu-system-x86_64"
+        self.assertEqual(self.load().policy, default)
+        self.lab["policy"]["executable_path"] = "/usr/libexec/qemu-kvm"
+        self.assertEqual(self.load().policy.executable_path, "/usr/libexec/qemu-kvm")
+        for invalid in (None, 123, "", "/", "usr/bin/qemu", "/usr//bin/qemu", "/usr/../bin/qemu", "C:\\qemu.exe"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ConfigurationError, "executable path"):
+                self.lab["policy"]["executable_path"] = invalid
+                self.load()
+
     def test_rejects_empty_wrong_and_duplicate_json_before_authority(self):
         with self.assertRaisesRegex(ConfigurationError, "Duplicate"):
             self.load(enrollment_bytes=b'{"version":1,"version":2}')
@@ -161,6 +174,7 @@ class NativeUdpProbeConfigTests(unittest.TestCase):
             (("policy",), "qemu_version", "10.2.1"),
             (("policy",), "qemu_version", [10, 2, True]),
             (("policy",), "qemu_version", [10, 2, 2]),
+            (("policy",), "executable", "/usr/libexec/qemu-kvm"),
             (("sender",), "kernel_cmdline", "custom"),
             (("sender", "image"), "udp_probe_sha256", None),
             (("receiver", "console", "identity"), "inode", 2**64),

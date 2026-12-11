@@ -43,6 +43,20 @@ class NativePausedEnrollmentTests(unittest.TestCase):
         self.assertEqual(self._digest(self.raw, reverse=True), original)
         self.assertNotEqual(self._digest(self.raw, profile="dns-frontend-study"), original)
 
+    def test_executable_path_preserves_legacy_digest_and_binds_an_alternate(self):
+        legacy = "ebda7b95553a9ecfd2de7447e5cc88b6d6829f7c7ee595ef7f277657a5429230"
+        self.assertEqual(self._digest(self.raw), legacy)
+        self.raw["policy"]["executable_path"] = "/usr/bin/qemu-system-x86_64"
+        self.assertEqual(self._digest(self.raw), legacy)
+        self.raw["policy"]["executable_path"] = "/usr/libexec/qemu-kvm"
+        alternate = self._digest(self.raw)
+        self.assertNotEqual(alternate, legacy)
+        self.assertEqual(self._digest(self.raw, reverse=True), alternate)
+        report = {"version": 2, "enrollment_sha256": alternate}
+        self.assertEqual(verify_native_paused_enrollment(report, alternate), "exact-enrollment")
+        with self.assertRaises(RecoveryRequired):
+            verify_native_paused_enrollment(report, legacy)
+
     def test_changes_under_the_same_topology_and_roster_change_the_enrollment_digest(self):
         original = self._digest(self.raw)
         for fields, value in (

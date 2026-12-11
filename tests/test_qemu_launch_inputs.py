@@ -92,8 +92,8 @@ class LaunchInputsTests(unittest.TestCase):
         ):
             yield
 
-    def _open_executable(self, fs):
-        return executable.open_qemu_launch_executable(sha256(fs.original[_EXE]).hexdigest(), self.budget)
+    def _open_executable(self, fs, **path):
+        return executable.open_qemu_launch_executable(sha256(fs.original[_EXE]).hexdigest(), self.budget, **path)
 
     def test_executable_is_the_held_anchored_file_checked_before_and_after_hash(self):
         fs = _LaunchFilesystem()
@@ -108,6 +108,35 @@ class LaunchInputsTests(unittest.TestCase):
             self.assertEqual(fs.read(descriptor, facts.size_bytes), fs.original[_EXE])
             self.assertEqual(fs.closed, [])
         self.assertEqual(fs.closed, [_EXE, _PARENT, 30, 10])
+
+    def test_native_pin_walks_enrolled_alternate_path_and_rejects_entry_replacement(self):
+        fs = _LaunchFilesystem()
+        path = "/opt/reviewed/qemu-system-x86_64"
+        fs.paths.update({(10, "opt"): 30, (30, "reviewed"): _PARENT})
+        with self._files(fs), self._open_executable(fs, executable_path=path) as pin:
+            self.assertEqual(pin.facts.path, path)
+            self.assertEqual((pin.fd, pin.facts.inode), (_EXE, _EXE))
+            self.assertEqual(fs.opens, [(None, "/", 1), (10, "opt", 1), (30, "reviewed", 1), (_PARENT, _EXE_NAME, 2)])
+            pin.recheck()
+            fs.states[33] = state(33, uid=0, mode=stat.S_IFREG | 0o755, size=len(_elf()))
+            fs.paths[_PARENT, _EXE_NAME] = 33
+            with self.assertRaisesRegex(executable.QemuExecutableError, "changed during inspection"):
+                pin.recheck()
+        self.assertEqual(fs.closed, [_EXE, _PARENT, 30, 10])
+
+    def test_native_pin_refuses_noncanonical_path_before_opening_files(self):
+        class StringSubclass(str):
+            pass
+
+        fs = _LaunchFilesystem()
+        for path in (StringSubclass("/opt/qemu"), "opt/qemu", "//opt/qemu", "/opt/../qemu", "/opt/qemu/", b"/opt/qemu"):
+            with (
+                self.subTest(path=path), self._files(fs),
+                self.assertRaisesRegex(executable.QemuExecutableError, "canonical absolute"),
+                self._open_executable(fs, executable_path=path),
+            ):
+                self.fail("Invalid executable path was accepted")
+        self.assertEqual(fs.opens, [])
 
     def test_capability_presence_even_after_hash_and_denied_observation_refuse_launch(self):
         for sequence in ([b""], [OSError(ENODATA, "initial absence"), b"attr"], [PermissionError(EACCES, "denied")]):

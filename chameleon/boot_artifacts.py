@@ -13,26 +13,16 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import PurePosixPath
 
-from .virtualization import PreflightError
+from .virtualization import PreflightError, _canonical_path
 
 MAX_BOOT_ARTIFACT_BYTES = 64 * 1024 * 1024
 _CHUNK_BYTES = 64 * 1024
-_PATH = re.compile(r"(?:/[A-Za-z0-9._-]{1,255}){1,64}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _WRITABLE_BY_OTHER = stat.S_IWGRP | stat.S_IWOTH
 
 
 class BootArtifactError(PreflightError):
     """A boot artifact could not be verified under its enrollment policy."""
-
-
-def _canonical_path(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) <= 4096
-        and _PATH.fullmatch(value) is not None
-        and all(part not in (".", "..") for part in value.split("/"))
-    )
 
 
 def _valid_uid(value: object) -> bool:

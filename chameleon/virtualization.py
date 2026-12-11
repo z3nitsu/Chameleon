@@ -25,6 +25,7 @@ class PreflightError(ValueError):
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_CANONICAL_PATH = re.compile(r"(?:/[A-Za-z0-9._-]{1,255}){1,64}")
 _DISK_PATH = re.compile(r"(?:/[A-Za-z0-9._-]+)*/[A-Za-z0-9._-]+\.qcow2")
 _VIRSH = (
     "/usr/bin/virsh", "--connect", "qemu:///system", "--readonly",
@@ -36,6 +37,19 @@ _VIRSH_TIMEOUT = 10
 _QEMU_EMULATOR = "/usr/bin/qemu-system-x86_64"
 _MAX_MEMORY_KIB = 3 * 1024 * 1024
 _MAX_VCPUS = 2
+
+
+def _canonical_path(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= 4096
+        and _CANONICAL_PATH.fullmatch(value) is not None
+        and all(part not in (".", "..") for part in value.split("/"))
+    )
+
+
+def _is_canonical_executable_path(value: object) -> bool:
+    return type(value) is str and _canonical_path(value)
 
 
 @dataclass(frozen=True, slots=True)

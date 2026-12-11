@@ -86,7 +86,7 @@ class NativeUdpProbeLabTests(unittest.TestCase):
         self.observe_console = self.enterContext(patch.object(lab, "observe_empty_udp_probe_console", side_effect=self.observe))
         self.open_console = self.enterContext(patch.object(lab, "open_native_udp_probe_console", side_effect=self.console_scope))
         self.open_executable = self.enterContext(patch.object(
-            launcher, "open_qemu_launch_executable", side_effect=lambda *_: self.owned("executable", self.executable),
+            launcher, "open_qemu_launch_executable", side_effect=lambda *_, **__: self.owned("executable", self.executable),
         ))
         self.open_firmware = self.enterContext(patch.object(
             launcher, "open_native_qemu_firmware", side_effect=lambda *_: self.owned("firmware", self.firmware),

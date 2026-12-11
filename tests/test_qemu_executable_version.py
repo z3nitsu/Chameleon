@@ -12,12 +12,14 @@ from unittest.mock import Mock, call, patch
 from chameleon import qemu_executable_version as version
 from chameleon.controller import Budget, RunCancelled
 from chameleon.qemu_executable import PinnedQemuExecutable, QemuExecutableFacts
+from chameleon.virtualization import _QEMU_EMULATOR
 
 
 _UID, _GID = 1001, 1002
 _PARENT, _CHILD = 402, 403
 _EXECUTABLE_FD, _READER, _WRITER, _OUTPUT, _PIDFD = range(11, 16)
-_EXECUTABLE_FACTS = QemuExecutableFacts(version._QEMU_EMULATOR, "a" * 64, 1, 2, 8192, 0, 0, 0o755, 30, 40)
+_EXECUTABLE_FACTS = QemuExecutableFacts(_QEMU_EMULATOR, "a" * 64, 1, 2, 8192, 0, 0, 0o755, 30, 40)
+_ALTERNATE_PATH = "/opt/reviewed/qemu/bin/qemu-system-x86_64"
 _COPYRIGHT = b"Copyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers\n"
 _UBUNTU = b"QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu2)\n" + _COPYRIGHT
 _UPSTREAM = b"QEMU emulator version 11.0.0\n" + _COPYRIGHT
@@ -64,7 +66,7 @@ class QemuExecutableVersionTests(unittest.TestCase):
         self.assertIsNone(self.require())
         self.popen.assert_called_once_with(
             ("python3", "-I", "-S", "-B", "-c", version._VERSION_SHIM, str(_PARENT), str(_UID), str(_GID),
-             str(_EXECUTABLE_FD), str(_READER)),
+             str(_EXECUTABLE_FD), str(_READER), _QEMU_EMULATOR),
             executable="/proc/self/exe", cwd="/", env={}, close_fds=True, pass_fds=(_EXECUTABLE_FD, _READER),
             stdin=version.subprocess.DEVNULL, stdout=version.subprocess.PIPE, stderr=version.subprocess.DEVNULL,
         )
@@ -80,6 +82,18 @@ class QemuExecutableVersionTests(unittest.TestCase):
         self.assertLessEqual(self.child.wait.call_args.kwargs["timeout"], version._MAX_SECONDS)
         self.executable.recheck.assert_has_calls([call(), call()])
         self.signals.pidfd_send_signal.assert_not_called()
+
+    def test_alternate_enrolled_path_is_an_argv_value_and_not_a_spawn_target(self):
+        alternate = replace(self.executable, facts=replace(_EXECUTABLE_FACTS, path=_ALTERNATE_PATH))
+        for path in ("/opt//qemu", "relative-qemu", "/opt/qemu\0"):
+            with self.subTest(path=path), self.assertRaises(version.QemuExecutableVersionError):
+                self.require(executable=replace(alternate, facts=replace(alternate.facts, path=path)))
+        self.os.pipe2.assert_not_called()
+        self.popen.assert_not_called()
+        self.assertIsNone(self.require(executable=alternate))
+        self.assertEqual(self.popen.call_args.args[0][-3:], (str(_EXECUTABLE_FD), str(_READER), _ALTERNATE_PATH))
+        self.assertEqual(self.popen.call_args.kwargs["executable"], "/proc/self/exe")
+        self.assertEqual(self.popen.call_args.kwargs["pass_fds"], (_EXECUTABLE_FD, _READER))
 
     def test_mismatched_recognized_version_reports_only_the_contract_error(self):
         with self.assertRaisesRegex(version.QemuExecutableVersionError, "version differs") as caught:
@@ -156,7 +170,7 @@ class NativeVersionShimTests(unittest.TestCase):
         # fixed version path runs only the current trusted interpreter here.
         fd = os.open("/proc/self/exe", os.O_RDONLY | os.O_CLOEXEC)
         self.addCleanup(os.close, fd)
-        executable = PinnedQemuExecutable(fd, _EXECUTABLE_FACTS, Mock())
+        executable = PinnedQemuExecutable(fd, replace(_EXECUTABLE_FACTS, path=_ALTERNATE_PATH), Mock())
         with self.assertRaisesRegex(version.QemuExecutableVersionError, "unrecognized QEMU version banner"):
             version.require_qemu_executable_version(
                 executable, expected_version=(10, 2, 1), source_uid=os.geteuid(), budget=Budget("b" * 32, monotonic() + 5),

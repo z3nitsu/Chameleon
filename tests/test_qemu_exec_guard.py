@@ -18,6 +18,7 @@ from chameleon.controller import Budget, RunCancelled
 
 
 _ARGV = ("/usr/bin/qemu-system-x86_64", "-S", "-nodefaults", "-no-user-config", "-display", "none")
+_ALTERNATE_PATH = "/opt/reviewed/qemu/bin/qemu-system-x86_64"
 _PARENT = 431
 _UID = 1001
 _GID = 1002
@@ -68,6 +69,22 @@ class GuardedQemuSpawnTests(unittest.TestCase):
             pass_fds=(_EXEC, *_INHERITED, _RELEASE, _FIRMWARE),
             stdin=guard.subprocess.DEVNULL, stdout=guard.subprocess.DEVNULL, stderr=guard.subprocess.DEVNULL,
         )
+
+    def test_alternate_argv0_must_exactly_match_the_enrolled_path_before_dispatch(self):
+        alternate_argv = (_ALTERNATE_PATH, *_ARGV[1:])
+        for argv, path in (
+            (_ARGV, _ALTERNATE_PATH), (alternate_argv, _ARGV[0]), (("/opt/../qemu", *_ARGV[1:]), "/opt/../qemu"),
+        ):
+            with self.subTest(path=path), self.assertRaisesRegex(guard.QemuExecGuardError, "paused QEMU executable argv"):
+                self._spawn(argv, executable_path=path)
+        self.claim.assert_not_called()
+        self.popen.assert_not_called()
+
+        self.assertIs(self._spawn(alternate_argv, executable_path=_ALTERNATE_PATH), self.popen.return_value)
+        self.claim.assert_called_once_with()
+        self.assertEqual(self.popen.call_args.args[0][-len(alternate_argv):], alternate_argv)
+        self.assertEqual(self.popen.call_args.kwargs["executable"], "/proc/self/exe")
+        self.assertEqual(self.popen.call_args.kwargs["pass_fds"], (_EXEC, *_INHERITED, _RELEASE, _FIRMWARE))
 
     def test_refuses_wrong_credentials_argv_descriptor_or_limit_before_popen(self):
         for edits in (

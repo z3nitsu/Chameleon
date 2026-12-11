@@ -18,7 +18,7 @@ from struct import calcsize
 from .boot_artifacts import BootArtifactError, _check_chain, _directory_chain, _entry_stat, _linux_flags, _state
 from .controller import Budget
 from .host_link_identity import HostLinkIdentityError, _require_procfs
-from .virtualization import PreflightError, _QEMU_EMULATOR
+from .virtualization import PreflightError, _QEMU_EMULATOR, _is_canonical_executable_path
 
 
 _MAX_BYTES = 128 * 1024 * 1024
@@ -85,9 +85,9 @@ def _hash_executable(descriptor: int, size: int, budget: Budget) -> str:
     return digest.hexdigest()
 
 
-def _executable_facts(info: os.stat_result, digest: str) -> QemuExecutableFacts:
+def _executable_facts(info: os.stat_result, digest: str, *, path: str) -> QemuExecutableFacts:
     return QemuExecutableFacts(
-        path=_QEMU_EMULATOR, sha256=digest, device=info.st_dev, inode=info.st_ino,
+        path=path, sha256=digest, device=info.st_dev, inode=info.st_ino,
         size_bytes=info.st_size, uid=info.st_uid, gid=info.st_gid, mode=stat.S_IMODE(info.st_mode),
         modified_ns=info.st_mtime_ns, changed_ns=info.st_ctime_ns,
     )
@@ -116,7 +116,9 @@ def _require_no_file_capabilities(descriptor: int) -> None:
 
 
 @contextmanager
-def open_qemu_launch_executable(expected_sha256: str, budget: Budget) -> Iterator[PinnedQemuExecutable]:
+def open_qemu_launch_executable(
+    expected_sha256: str, budget: Budget, *, executable_path: str = _QEMU_EMULATOR,
+) -> Iterator[PinnedQemuExecutable]:
     """Hold the exact native executable FD for an enrolled descriptor-based launch.
 
     The caller protects the host's privileged writers, loader, and libraries
@@ -126,11 +128,13 @@ def open_qemu_launch_executable(expected_sha256: str, budget: Budget) -> Iterato
         raise QemuExecutableError("QEMU launch pinning requires native x86-64 Linux with descriptor inspection.")
     if type(expected_sha256) is not str or _SHA256.fullmatch(expected_sha256) is None:
         raise QemuExecutableError("QEMU launch pinning requires an enrolled lowercase SHA-256 digest.")
+    if not _is_canonical_executable_path(executable_path):
+        raise QemuExecutableError("QEMU launch pinning requires a canonical absolute executable path.")
     if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf:
         raise QemuExecutableError("QEMU launch pinning requires a finite deadline.")
     budget.check()
 
-    path = PurePosixPath(_QEMU_EMULATOR)
+    path = PurePosixPath(executable_path)
     with ExitStack() as owner:
         try:
             directory_flags, file_flags = _linux_flags()
@@ -174,19 +178,21 @@ def open_qemu_launch_executable(expected_sha256: str, budget: Budget) -> Iterato
         except (OSError, BootArtifactError) as exc:
             raise QemuExecutableError("Could not safely pin the enrolled QEMU executable.") from exc
         budget.check()
-        yield PinnedQemuExecutable(descriptor, _executable_facts(initial, digest), recheck)
+        yield PinnedQemuExecutable(descriptor, _executable_facts(initial, digest, path=executable_path), recheck)
 
 
 def _recheck_qemu_executable(process_dir: int, expected: QemuExecutableFacts, budget: Budget) -> None:
     """Match the hashed file's identity and metadata at the end of a larger observation."""
     budget.check()
+    if not _is_canonical_executable_path(expected.path):
+        raise QemuExecutableError("The mapped QEMU executable lacks a canonical enrolled path.")
     try:
         path = os.readlink("exe", dir_fd=process_dir)
         current = os.stat("exe", dir_fd=process_dir)
     except OSError as exc:
         raise QemuExecutableError("The mapped QEMU executable is no longer available.") from exc
     _check_file(current)
-    if path != expected.path or _executable_facts(current, expected.sha256) != expected:
+    if path != expected.path or _executable_facts(current, expected.sha256, path=expected.path) != expected:
         raise QemuExecutableError("The mapped QEMU executable changed across the observation.")
     budget.check()
 
@@ -243,4 +249,4 @@ def inspect_qemu_executable(process_dir: int, expected_sha256: str, budget: Budg
         raise QemuExecutableError("The enrolled QEMU main executable could not be read safely.") from None
 
     budget.check()
-    return _executable_facts(initial, digest)
+    return _executable_facts(initial, digest, path=_QEMU_EMULATOR)

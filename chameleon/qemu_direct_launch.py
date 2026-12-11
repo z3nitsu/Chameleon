@@ -10,7 +10,7 @@ from .qemu_stream_launch import (
     NATIVE_QEMU_BIOS, QemuStreamLaunchError, QemuStreamLaunchProfile, _DEFAULT_NATIVE_QEMU_VERSION, _DISABLED_FEATURES,
     _NATIVE_BOOT_COMMAND_LINES, _NETDEV_ID, _NIC_ID, _PCI_BUS, _native_qemu_machine, _stream_binding_is_supported,
 )
-from .virtualization import _MAX_MEMORY_KIB, _MAX_VCPUS, _QEMU_EMULATOR
+from .virtualization import _MAX_MEMORY_KIB, _MAX_VCPUS
 
 
 _SANDBOX = "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
@@ -62,7 +62,7 @@ def build_direct_qemu_argv(
     }
     serial = {"driver": "isa-serial", "id": "serial0", "chardev": "charserial0"}
     argv = (
-        _QEMU_EMULATOR,
+        profile.executable_path,
         "-S", "-nodefaults", "-no-user-config",
         "-display", "none",
         "-name", f"guest={name}",

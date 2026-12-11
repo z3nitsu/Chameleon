@@ -16,7 +16,7 @@ from .config import ConfigurationError, decode_json_object
 from .probe_profile import (
     NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE, PROBE_KERNEL_COMMAND_LINE, SIMULATOR_PROBE_KERNEL_COMMAND_LINE, _LOCAL_PATH,
 )
-from .virtualization import LabBinding, PreflightError, _IDENTIFIER, _QEMU_EMULATOR
+from .virtualization import LabBinding, PreflightError, _IDENTIFIER, _QEMU_EMULATOR, _is_canonical_executable_path
 
 if TYPE_CHECKING:
     from .qemu_stream_launch import NativeQemuBinding
@@ -109,7 +109,7 @@ def _properties(parts: list[str]) -> dict[str, str]:
     return result
 
 
-def _argv_options(raw: bytes) -> tuple[set[str], dict[str, list[str]]]:
+def _argv_options(raw: bytes, *, expected_argv0: str) -> tuple[set[str], dict[str, list[str]]]:
     _bound_bytes(raw, _MAX_ARGV)
     if not raw.endswith(b"\0"):
         raise QemuRuntimeError("QEMU argument vector is missing its terminal delimiter.")
@@ -117,7 +117,7 @@ def _argv_options(raw: bytes) -> tuple[set[str], dict[str, list[str]]]:
         argv = raw[:-1].decode("ascii").split("\0")
     except UnicodeDecodeError:
         raise QemuRuntimeError("QEMU argument vector contains unsupported bytes.") from None
-    if argv[0] != _QEMU_EMULATOR or any(not item or not item.isprintable() for item in argv):
+    if argv[0] != expected_argv0 or any(not item or not item.isprintable() for item in argv):
         raise QemuRuntimeError("QEMU argument vector has an unapproved argv0 or malformed argument.")
     flags: set[str] = set()
     options: dict[str, list[str]] = {}
@@ -277,10 +277,16 @@ def _check_launch_options(options: dict[str, list[str]], domain_name: str) -> No
 def _check_argv(
     raw: bytes, binding: LabBinding | NativeQemuBinding, domain_name: str, active_id: int | None,
     kernel_path: str, initrd_path: str, kernel_cmdline: str, *, connected_monitor_fd: int | None = None,
+    native_executable_path: str | None = None,
 ) -> tuple[int, int]:
     if active_id is not None and not isinstance(binding, LabBinding):
         raise QemuRuntimeError("An active libvirt QEMU process requires its enrolled lab binding.")
-    flags, options = _argv_options(raw)
+    expected_argv0 = _QEMU_EMULATOR
+    if native_executable_path is not None:
+        if active_id is not None or not _is_canonical_executable_path(native_executable_path):
+            raise QemuRuntimeError("A native QEMU executable path requires a canonical absolute path and a diskless launch.")
+        expected_argv0 = native_executable_path
+    flags, options = _argv_options(raw, expected_argv0=expected_argv0)
     if (
         {"-nodefaults", "-no-user-config"} - flags
         or options.get("-display") != ["none"]

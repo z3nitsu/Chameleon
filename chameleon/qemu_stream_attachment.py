@@ -159,6 +159,8 @@ def _inspect_pinned_qemu_socket(
     ):
         endpoint = "broker" if expected_monitor_fd is None else "monitor socket"
         raise QemuStreamAttachmentError(f"QEMU {purpose} attribution requires a bound launch, process, namespace and {endpoint}")
+    if executable.path != profile.executable_path:
+        raise QemuStreamAttachmentError(f"The pinned QEMU executable differs from the enrolled {purpose} launch path")
     if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf:
         raise QemuStreamAttachmentError(f"QEMU {purpose} attribution requires a finite stage deadline")
 

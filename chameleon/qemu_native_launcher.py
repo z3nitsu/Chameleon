@@ -59,7 +59,7 @@ from .qemu_transport_preflight import require_native_transport_access
 from .route_netlink import require_loopback_only
 from .tap_descriptor import _native_abi
 from .unix_diag_capability import hold_unix_diag_capability
-from .virtualization import LabBinding, _MAX_MEMORY_KIB, _MAX_VCPUS
+from .virtualization import LabBinding, _MAX_MEMORY_KIB, _MAX_VCPUS, _QEMU_EMULATOR, _is_canonical_executable_path
 
 
 _APPARMOR_NAME = re.compile(r"chameleon-[A-Za-z0-9._-]{1,83}")
@@ -110,6 +110,7 @@ class NativeQemuLaunchPolicy:
     max_memory_mib: int
     qemu_version: tuple[int, int, int] = _DEFAULT_NATIVE_QEMU_VERSION
     firmware: NativeQemuFirmware | None = None
+    executable_path: str = _QEMU_EMULATOR
 
     def __post_init__(self) -> None:
         if (
@@ -122,6 +123,8 @@ class NativeQemuLaunchPolicy:
             or (self.firmware is not None and type(self.firmware) is not NativeQemuFirmware)
         ):
             raise ContainmentRejected("Native QEMU launch policy requires an enrolled identity and bounded resources")
+        if not _is_canonical_executable_path(self.executable_path):
+            raise ContainmentRejected("Native QEMU launch policy requires a canonical absolute executable path")
         try:
             _native_qemu_machine(self.qemu_version)
         except QemuStreamLaunchError as exc:
@@ -487,6 +490,8 @@ def _open_direct_qemu_guest(
         != (guest.port.instance_id, guest.port.attachment.machine_id, guest.binding.domain_uuid)
     ):
         raise ContainmentRejected("The native QEMU launch differs from the original batch owner")
+    if executable.facts.path != policy.executable_path:
+        raise ContainmentRejected("The pinned QEMU executable differs from the enrolled path")
     _require_native_launch(namespace, policy, budget)
     serial_identity = _check_serial(serial_fd, policy.uid)
     kernel_fd, initrd_fd = boot.kernel_fd, boot.initrd_fd
@@ -503,7 +508,7 @@ def _open_direct_qemu_guest(
             kernel_cmdline=guest.kernel_cmdline, expected_mac=guest.port.guest_mac,
             expected_backend_fd=ethernet_child.fileno(), pci_slot=guest.pci_slot,
             expected_monitor_fd=monitor_child.fileno(), native_qemu_version=policy.qemu_version,
-            firmware_directory=firmware.directory,
+            firmware_directory=firmware.directory, native_executable_path=policy.executable_path,
         )
         argv = build_direct_qemu_argv(
             owner, profile, serial_fd=serial_fd, vcpus=guest.vcpus, memory_mib=guest.memory_mib,
@@ -531,7 +536,7 @@ def _open_direct_qemu_guest(
             child = spawn_guarded_qemu(
                 argv, executable_fd=executable.fd, inherited=inherited, serial_limit_bytes=policy.serial_limit_bytes,
                 source_uid=policy.uid, budget=budget, release_fd=release_fd, firmware_fd=firmware.directory_fd,
-                claim_dispatch=claim_dispatch,
+                claim_dispatch=claim_dispatch, executable_path=executable.facts.path,
             )
             reader.close()
             try:
@@ -611,7 +616,9 @@ def _open_native_launch_inputs(
     if policy.firmware is None:
         raise ContainmentRejected("Native QEMU startup requires an enrolled firmware directory and digests")
     with ExitStack() as inputs:
-        executable = inputs.enter_context(open_qemu_launch_executable(policy.executable_sha256, budget))
+        executable = inputs.enter_context(open_qemu_launch_executable(
+            policy.executable_sha256, budget, executable_path=policy.executable_path,
+        ))
         firmware = inputs.enter_context(open_native_qemu_firmware(policy.firmware, budget))
         boot_inputs = {}
         for member, guest in roster.items():

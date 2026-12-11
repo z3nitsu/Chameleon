@@ -364,7 +364,9 @@ class NativeDnsFrontendEnrollmentIntegrationTests(unittest.TestCase):
         recipe.pop("namespace")
         topology_path = root / "topology.json"
         self.write_private_json(topology_path, topology)
-        recipe["policy"].update(uid=uid, executable_sha256=sha256(executable.read_bytes()).hexdigest())
+        recipe["policy"].update(
+            uid=uid, executable_path=str(executable), executable_sha256=sha256(executable.read_bytes()).hexdigest(),
+        )
         members = []
         for environment in recipe["environments"]:
             environment.pop("topology_sha256")
@@ -384,13 +386,13 @@ class NativeDnsFrontendEnrollmentIntegrationTests(unittest.TestCase):
         before = journal.read_bytes()
         recipe_path = root / "recipe.json"
         self.write_private_json(recipe_path, recipe)
-        with patch("chameleon.qemu_executable._QEMU_EMULATOR", str(executable)):
-            code, manifest = _command("enroll-dns-frontend-study", "--recipe", str(recipe_path), "--operator-authorized")
+        code, manifest = _command("enroll-dns-frontend-study", "--recipe", str(recipe_path), "--operator-authorized")
         self.assertEqual(code, 0, manifest)
         lab_path = root / "lab.json"
         self.write_private_json(lab_path, manifest)
         config = load_native_dns_frontend_config(lab_path)
         self.assertEqual(config.state, enrollment)
+        self.assertEqual(config.policy.executable_path, str(executable))
         ns = os.stat("/proc/thread-self/ns/net")
         self.assertEqual((config.namespace.device, config.namespace.inode), (ns.st_dev, ns.st_ino))
         for group in config.groups:
