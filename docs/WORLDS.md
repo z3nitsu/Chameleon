@@ -294,6 +294,19 @@ Recover a pending paused qualification or fixture batch under the same enrollmen
 chameleon network recover-udp-probe-batch "$RUN_ID" --lab "$BATCH_LAB" --operator-authorized
 ```
 
+#### Qualify recovery after controller death
+
+Use a dedicated Linux lab enrollment and fresh, empty consoles for this separate fault run. Run the tool as the enrolled account from the original network namespace and AppArmor scope. The output root must already exist with private permissions.
+
+```sh
+python -m tools.qualify_udp_batch_recovery --lab "$BATCH_LAB" \
+  --output "$BATCH_EVIDENCE_ROOT" --authorize-process-death
+```
+
+The tool launches an owned controller worker. It pauses the worker immediately after the first receiver's QMP resume acknowledgment, with the journal's resume intent still pending and the broker workers gated. The supervisor terminates its own worker and independently reopens the protected journal. It verifies the original roster and cut digest, waits for the kernel to confirm absence of every enrolled process, and runs the ordinary recovery twice. Success requires both readbacks to agree on the fully retired original roster and the reserved packet directory to stay empty. The QMP reply establishes acknowledgment of the command. Guest behavior and full batch execution have their own qualification run.
+
+Keep the report with the private enrollment and run state. If the result reports `idle_verified: false`, inspect the exact run and use its original enrollment for recovery. An unresolved run remains quarantined. [Native confinement](NATIVE_CONFINEMENT.md#qualify-the-enrolled-host-separately)
+
 ### Verify retained UDP probe captures
 
 Save the original topology and the adapter's exact sender and receiver port enrollment independently of the captures. The `udp_peer_probe_capture_enrollment` helper exports the version 1 JSON object from verified adapter bindings. Keep it with the lifecycle record and retain both stopped consoles and the canonical broker trace as separate files. Use private local files that will remain stable during verification. [Enrollment export](../chameleon/udp_peer_probe_files.py)

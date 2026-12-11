@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Verify the interrupted native UDP lifecycle using real private SQLite state."""
+
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from chameleon.controller import RecoveryRequired
+from chameleon.qemu_batch_journal import BatchGeneration, BatchMember, BatchOperation, QemuBatchJournal
+from chameleon.qemu_guard_identity import QemuGuardIdentity
+from tools.udp_batch_recovery_journal import observe_resume_cut, verify_retired_resume_cut
+
+
+RUN = "b" * 32
+OTHER_RUN = "a" * 32
+BOOT = "a35cf345-23f7-4bf5-a902-98211777bb41"
+OTHER_BOOT = "0455bd96-dc07-4d30-8890-05925b28e307"
+DEPLOYMENT = "d" * 64
+MEMBERS = tuple(
+    BatchMember(instance, machine, f"4e0b8fe6-eb46-46d1-b42b-fb8e1ff2110{index}")
+    for index, (instance, machine) in enumerate((
+        ("beta", "sender"), ("beta", "receiver"), ("alpha", "sender"), ("alpha", "receiver"),
+    ))
+)
+FIRST = MEMBERS[-1]
+
+
+class UdpBatchRecoveryJournalTests(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(TemporaryDirectory())) / "batch.sqlite3"
+        self.journal = QemuBatchJournal(self.path, deployment_sha256=DEPLOYMENT, members=MEMBERS)
+
+    def reopen(self):
+        return QemuBatchJournal(self.path, deployment_sha256=DEPLOYMENT, members=MEMBERS, existing_only=True)
+
+    def pause(self, *, native=True, paused_only=False):
+        owners = self.journal.reserve(RUN, BOOT, native_guard_required=native, paused_only=paused_only)
+        for index, owner in enumerate(owners, 101):
+            generation = BatchGeneration(index, 2**64 - index, f"{index:064x}")
+            intent = self.journal.begin(owner, BatchOperation.START_PAUSED)
+            self.journal.claim_start_dispatch(intent, native_guard_required=native)
+            if native:
+                self.journal.record_native_guard(intent, identity=QemuGuardIdentity(
+                    pid=generation.pid, boot_id=BOOT, start_ticks=generation.start_ticks,
+                    process_device=17, process_inode=322 + index,
+                    pid_namespace_device=4, pid_namespace_inode=0xEFFFFFFC,
+                    time_namespace_device=4, time_namespace_inode=907,
+                    proc_mount_device=17, proc_mount_inode=1, pidfd_device=28, pidfd_inode=2**32 + index,
+                ), argv_sha256=generation.argv_sha256)
+            self.journal.acknowledge(intent, generation=generation)
+        return {owner.member: owner for owner in owners}
+
+    def observe(self, **options):
+        return observe_resume_cut(self.reopen(), **({"run_id": RUN, "boot_id": BOOT, "first_receiver": FIRST} | options))
+
+    def pending_resume(self):
+        owners = self.pause()
+        return owners, self.journal.begin(owners[FIRST], BatchOperation.RESUME)
+
+    def retire(self):
+        for state in self.journal.states(RUN):
+            if state.pending is not None:
+                self.journal.mark_retired(state)
+            else:
+                self.journal.acknowledge(self.journal.begin(state.owner, BatchOperation.STOP))
+
+    def test_exact_cut_survives_reopen_and_retirement_keeps_every_owner_and_generation(self):
+        _, intent = self.pending_resume()
+        cut = self.observe()
+        self.assertEqual((cut.run_id, cut.boot_id, cut.first_receiver, cut.deployment_sha256),
+                         (RUN, BOOT, FIRST, DEPLOYMENT))
+        self.assertEqual((cut.members[0].owner, cut.members[0].generation), (intent.owner, intent.generation))
+        self.assertEqual(tuple(entry.owner.member for entry in cut.members), tuple(sorted(MEMBERS)))
+        self.assertEqual((self.observe(), self.observe().sha256), (cut, cut.sha256))
+        first, *others = cut.members
+        different_guard = replace(first.guard, pidfd_inode=first.guard.pidfd_inode + 1)
+        changed = replace(cut, members=(replace(first, guard=different_guard), *others))
+        self.assertNotEqual(changed.sha256, cut.sha256)
+
+        self.retire()
+        with self.assertRaisesRegex(RecoveryRequired, "still has an active run"):
+            verify_retired_resume_cut(self.reopen(), cut)
+        self.journal.finish(RUN)
+        original = self.path.read_bytes()
+
+        for _ in range(2):
+            self.assertIsNone(verify_retired_resume_cut(self.reopen(), cut))
+        self.assertEqual(self.path.read_bytes(), original)
+        with self.assertRaisesRegex(RecoveryRequired, "exact active"):
+            self.observe()
+
+    def test_rejects_other_run_boot_or_first_receiver_and_additional_pending_stop(self):
+        owners, _ = self.pending_resume()
+        for overrides in ({"run_id": OTHER_RUN}, {"boot_id": OTHER_BOOT}, {"first_receiver": MEMBERS[1]}):
+            with self.subTest(overrides=overrides), self.assertRaises(RecoveryRequired):
+                self.observe(**overrides)
+        self.journal.begin(owners[MEMBERS[0]], BatchOperation.STOP)
+        with self.assertRaisesRegex(RecoveryRequired, "only the first receiver"):
+            self.observe()
+
+    def test_acknowledged_resume_is_outside_the_interrupted_cut(self):
+        _, intent = self.pending_resume()
+        self.journal.acknowledge(intent)
+        with self.assertRaisesRegex(RecoveryRequired, "first receiver|recorded paused"):
+            self.observe()
+
+    def test_missing_native_guard_refuses_even_with_valid_paused_roster_and_intent(self):
+        owners = self.pause(native=False)
+        self.journal.begin(owners[FIRST], BatchOperation.RESUME)
+        with self.assertRaisesRegex(RecoveryRequired, "complete original native guard"):
+            self.observe()
+
+    def test_paused_only_run_without_a_resume_is_ineligible(self):
+        owners = self.pause(paused_only=True)
+        with self.assertRaisesRegex(RecoveryRequired, "paused-only.*forbids resume|Paused-only.*forbids resume"):
+            self.journal.begin(owners[FIRST], BatchOperation.RESUME)
+        with self.assertRaisesRegex(RecoveryRequired, "only the first receiver"):
+            self.observe()
+
+    def test_retirement_rejects_changed_generation_or_competing_active_run(self):
+        self.pending_resume()
+        cut = self.observe()
+        self.retire()
+        self.journal.finish(RUN)
+        first, *others = cut.members
+        generation = replace(first.generation, argv_sha256="f" * 64)
+        changed = replace(cut, members=(replace(first, generation=generation), *others))
+        with self.assertRaisesRegex(RecoveryRequired, "original retired owners and generations"):
+            verify_retired_resume_cut(self.reopen(), changed)
+        self.journal.reserve(OTHER_RUN, BOOT, native_guard_required=True)
+        with self.assertRaisesRegex(RecoveryRequired, "still has an active run"):
+            verify_retired_resume_cut(self.reopen(), cut)
+
+
+if __name__ == "__main__":
+    unittest.main()
