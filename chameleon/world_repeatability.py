@@ -119,6 +119,11 @@ def _review_world(cohort: _WorldEvidence) -> dict[str, object]:
             raise WorldRepeatabilityError(f"{name} run {pin.experiment_id} could not be verified: {exc}") from exc
         reports.append(report)
 
+    paired_enrollments = {row["paired_enrollment_artifact_sha256"] for row in reports
+                          if row["paired_enrollment_artifact_sha256"] is not None}
+    if len(paired_enrollments) > 1:
+        raise WorldRepeatabilityError(f"{name} runs require matching sealed paired enrollment")
+
     protocols = {}
     issues = []
     for protocol in ("dns", "http"):

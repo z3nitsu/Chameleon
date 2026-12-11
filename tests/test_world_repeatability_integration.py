@@ -22,6 +22,7 @@ from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
 from chameleon.packet_capture_pcap import PacketCapturePcap
 from chameleon.paired_http_console import encode_http_console_row
 from chameleon.paired_http_evidence import PairedHttpEvidence
+from chameleon.paired_network_smoke_evidence import PAIRED_ENROLLMENT_ARTIFACT, read_paired_network_smoke_provenance
 from chameleon.simulator_supervisor import SimulatorProviderPins
 from chameleon.world_repeatability_plan import decode_world_repeatability_plan
 from chameleon.worlds import WORLD_NAMES, validate_world
@@ -81,7 +82,7 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
 
     def seal(
         self, name, index, *, baseline=BASELINE, crossed_dns=False, dns_timeout=False,
-        dns_timestamps=(123, 246), kernel_drops=0, interrupted=False,
+        dns_timestamps=(123, 246), kernel_drops=0, interrupted=False, simulator_archive_sha256=None,
     ):
         world = self.worlds[name]
         root = self.roots[name]
@@ -103,6 +104,8 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                     archive_sha256=sha256(b"synthetic paired v2 analysis image").hexdigest(),
                 ),
             )
+            if simulator_archive_sha256 is not None:
+                paired = replace(paired, simulator_image=replace(paired.simulator_image, archive_sha256=simulator_archive_sha256))
             vm, snapshot, baseline = paired.analysis.vm_uuid, paired.analysis.snapshot_name, paired.analysis.baseline_sha256
         store.reserve(
             run_id, spec=spec, world=world, lab_binding_sha256=deployment, vm_uuid=vm, snapshot_name=snapshot,
@@ -247,6 +250,46 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         code, stdout, stderr = self.invoke(self.plan())
         self.assertEqual((code, stdout), (1, ""))
         self.assertIs(json.loads(stderr)["ok"], False)
+
+    def test_repeatability_rejects_different_paired_images_within_one_claimed_deployment(self):
+        name = "ghost-internet"
+        original, = self.bundles[name]
+        coherent_alternative = self.seal(name, 8, simulator_archive_sha256=sha256(b"another synthetic initramfs").hexdigest())
+        same_enrollment = self.seal(name, 9)
+
+        original_enrollment = read_paired_network_smoke_provenance(original)
+        alternative = read_paired_network_smoke_provenance(coherent_alternative)
+        self.assertEqual(read_paired_network_smoke_provenance(same_enrollment), original_enrollment)
+        self.assertNotEqual(alternative.simulator_image.archive_sha256, original_enrollment.simulator_image.archive_sha256)
+        self.assertEqual(replace(alternative, simulator_image=original_enrollment.simulator_image), original_enrollment)
+        self.assertEqual(coherent_alternative.manifest.run.to_dict()["lab"], original.manifest.run.to_dict()["lab"])
+        coherent_alternative.verify()
+
+        # Each enrollment is valid on its own. Separate runs with the original enrollment also agree.
+        for runs in ([coherent_alternative], [original, same_enrollment]):
+            with self.subTest(runs=len(runs)):
+                self.bundles[name] = runs
+                code, stdout, stderr = self.invoke(self.plan())
+                self.assertEqual((code, stderr), (0, ""))
+                report = json.loads(stdout)
+                self.assertIs(report["recorded_outcomes_met"], True)
+                reports = {world["name"]: world["runs"] for world in report["worlds"]}
+                self.assertEqual(
+                    {item["experiment_id"]: item["paired_enrollment_artifact_sha256"] for item in reports[name]},
+                    {bundle.manifest.run.experiment_id: next(
+                        artifact.sha256 for artifact in bundle.manifest.artifacts
+                        if artifact.artifact_id == PAIRED_ENROLLMENT_ARTIFACT
+                    ) for bundle in runs},
+                )
+                self.assertTrue(all(row["paired_enrollment_artifact_sha256"] is None for row in reports["blackout"]))
+
+        self.bundles[name] = [original, coherent_alternative]
+        code, stdout, stderr = self.invoke(self.plan())
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout, "")
+        error = json.loads(stderr)
+        self.assertIs(error["ok"], False)
+        self.assertIn("runs require matching sealed paired enrollment", error["error"])
 
     def test_python_api_refuses_an_incomplete_or_rehashed_plan_before_opening_evidence(self):
         typed = decode_world_repeatability_plan(self.plan())

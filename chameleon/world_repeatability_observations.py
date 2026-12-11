@@ -114,17 +114,19 @@ def _complete_trace(bundle: EvidenceBundle) -> dict[str, object] | None:
     }
 
 
-def _paired_readiness(bundle: EvidenceBundle) -> dict[str, object] | None:
-    artifact_ids = {artifact.artifact_id for artifact in bundle.manifest.artifacts}
-    provenance = (
-        read_paired_network_smoke_provenance(bundle) if PAIRED_ENROLLMENT_ARTIFACT in artifact_ids else None
-    )
-    if not _STARTUP_ARTIFACTS.intersection(artifact_ids):
-        return None
-    if provenance is None:
-        raise WorldRepeatabilityObservationError("Retained paired simulator startup is missing its sealed enrollment")
+def _paired_observations(bundle: EvidenceBundle) -> tuple[str | None, dict[str, object] | None]:
+    artifacts = {item.artifact_id: item for item in bundle.manifest.artifacts}
+    enrollment = artifacts.get(PAIRED_ENROLLMENT_ARTIFACT)
+    has_startup = not _STARTUP_ARTIFACTS.isdisjoint(artifacts)
+    if enrollment is None:
+        if has_startup:
+            raise WorldRepeatabilityObservationError("Retained paired simulator startup is missing its sealed enrollment")
+        return None, None
+    provenance = read_paired_network_smoke_provenance(bundle)
+    if not has_startup:
+        return enrollment.sha256, None
     readiness = verify_paired_network_smoke_readiness(bundle, provenance)
-    return {
+    return enrollment.sha256, {
         "link": RawReference(PAIRED_STARTUP_ARTIFACT, readiness.link.offset, readiness.link.length).to_dict(),
         "service": RawReference(PAIRED_STARTUP_ARTIFACT, readiness.service.offset, readiness.service.length).to_dict(),
     }
@@ -163,7 +165,7 @@ def assess_world_repeatability_run(
     try:
         retained = corroborate_fixture_network(bundle, manifest_sha256=manifest_sha256, expected_dns_scope=dns_scope)
         wait = _complete_trace(bundle)
-        readiness = _paired_readiness(bundle) if connected else None
+        enrollment_sha256, readiness = _paired_observations(bundle) if connected else (None, None)
     except WorldRepeatabilityObservationError:
         raise
     except ValueError as exc:
@@ -216,4 +218,5 @@ def assess_world_repeatability_run(
     return {
         **retained, **protocols, "scope": "recorded-world-repeatability-run", "matches": not issues, "issues": issues,
         "expected_exit_code": expected_exit, "supervisor_wait": wait, "paired_readiness": readiness,
+        "paired_enrollment_artifact_sha256": enrollment_sha256,
     }
