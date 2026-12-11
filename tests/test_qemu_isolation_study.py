@@ -10,14 +10,16 @@ from pathlib import Path, PurePosixPath
 import socket
 import sys
 from tempfile import TemporaryDirectory
-from time import monotonic
+from threading import Event
+from time import monotonic, monotonic_ns
 import unittest
 from unittest.mock import Mock, patch
 
 from chameleon import qemu_isolation_study as study, qemu_managed_batch, qemu_native_launcher
 from chameleon.broker_isolation import _exercise
 from chameleon.broker_isolation_fixture import bind_isolation_fixture, isolation_fixture
-from chameleon.controller import Budget, RecoveryRequired
+from chameleon.cgroup_workload_evidence import CGROUP_WORKLOAD_ARTIFACT, encode_cgroup_workload
+from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
 from chameleon.evidence_manifest import canonical_json
 from chameleon.host_link_identity import pin_network_namespace
 from chameleon.isolation_probe import encode_isolation_probe_record
@@ -110,6 +112,7 @@ class NativeIsolationStudyTests(unittest.TestCase):
         self.enterContext(patch.object(qemu_managed_batch, "open_enrolled_qemu_ethernet_environments", side_effect=self.open_streams))
         self.wait_exit = self.enterContext(patch.object(qemu_native_launcher, "_wait_owned_clean_exit", side_effect=self.observe_exit))
         self.final_inventory = self.enterContext(patch.object(qemu_native_launcher, "require_loopback_only"))
+        self.cgroup_open = self.enterContext(patch.object(study, "open_current_cgroup", side_effect=AssertionError("Unexpected cgroup measurement")))
 
     @contextmanager
     def attach_provider(self, state, environments, *, guests, policy, namespace, open_console, operator_authorized):
@@ -220,10 +223,73 @@ class NativeIsolationStudyTests(unittest.TestCase):
         self.future.result(timeout=max(0, budget.deadline - monotonic()))
         self.assertEqual(child.identity, self.children[child.identity.owner].identity)
 
-    def run_study(self, reserve):
+    def run_study(self, reserve, *, budget=None, **options):
         return study.run_native_isolation_study(self.state, self.groups, policy=self.policy, namespace=self.namespace,
-                                                budget=Budget(RUN, monotonic() + 12), cleanup_seconds=5,
-                                                operator_authorized=True, reserve_output=reserve)
+                                                budget=budget or Budget(RUN, monotonic() + 12), cleanup_seconds=5,
+                                                operator_authorized=True, reserve_output=reserve, **options)
+
+    def script_cgroup(self, execution_budget, *, changed_final_scope=False):
+        observations = []
+        phases = iter(("before", "admitted", "retired"))
+        group = Mock(boot_id=self.namespace.identity.boot_id, pid=3001, scope_sha256="c" * 64)
+
+        def observe(budget, *, expected_pids, retain_membership):
+            phase = next(phases)
+            self.assertIs(retain_membership, True)
+            self.assertEqual(budget.run_id, RUN)
+            pids = {group.pid}
+            if phase == "before":
+                self.assertIs(budget, execution_budget)
+                self.assertIsNone(self.journal.active_run_id())
+                self.provider.start_paused.assert_not_called()
+                self.assertEqual(tuple(self.packet_root.iterdir()), ())
+            elif phase == "admitted":
+                self.assertIs(budget, execution_budget)
+                self.assertEqual(self.journal.active_run_id(), RUN)
+                self.assertEqual(self.provider.verify_paused.call_count, 6)
+                self.provider.resume.assert_not_called()
+                states = self.journal.states(RUN)
+                self.assertEqual(len(states), 6)
+                self.assertTrue(all(row.phase is BatchPhase.PAUSED and row.pending is None for row in states))
+                self.assertEqual({row.generation for row in states}, {child.identity.generation for child in self.children.values()})
+                pids.update(row.generation.pid for row in states)
+            else:
+                self.assertIsNot(budget, execution_budget)
+                self.assertIsNone(budget.cancellation)
+                self.assertEqual(self.provider.stop_verified.call_count, 6)
+                self.assertTrue(all(call.args[1] is budget for call in self.provider.stop_verified.call_args_list))
+                self.final_inventory.assert_called_once()
+                self.assertIsNone(self.journal.active_run_id())
+                self.assertTrue(all(row.phase is BatchPhase.RETIRED for row in self.journal.states(RUN)))
+            self.assertEqual(expected_pids, frozenset(pids))
+            start = monotonic_ns()
+            usage, peak = {"before": (11, 200), "admitted": (21, 400), "retired": (31, 800)}[phase]
+            raw = {"memory.current": "100\n", "memory.peak": f"{peak}\n",
+                   "cpu.stat": f"usage_usec {usage}\nuser_usec {usage - 1}\nsystem_usec 1\n",
+                   "cgroup.stat": "nr_descendants 0\nnr_dying_descendants 0\n"}
+            membership = {"before": "".join(f"{pid}\n" for pid in sorted(pids)),
+                          "after": "".join(f"{pid}\n" for pid in sorted(pids, reverse=True))}
+            scope = "d" * 64 if phase == "retired" and changed_final_scope else group.scope_sha256
+            observations.append(phase)
+            return {"schema_version": 2, "scope": "current-cgroup-v2-counters", "scope_sha256": scope,
+                    "window_start_ns": start, "window_end_ns": monotonic_ns(), "process_count": len(pids),
+                    "descendants": 0, "dying_descendants": 0, "memory_current_bytes": 100,
+                    "lifetime_memory_peak_bytes": peak, "cpu_usage_usec": usage, "cpu_user_usec": usage - 1,
+                    "cpu_system_usec": 1, "raw": raw, "membership": membership}
+
+        @contextmanager
+        def open_cgroup(*, budget):
+            self.assertIs(budget, execution_budget)
+            self.assertIsNone(self.journal.active_run_id())
+            observations.append("open")
+            try:
+                yield group
+            finally:
+                observations.append("close")
+
+        group.observe.side_effect = observe
+        self.cgroup_open.side_effect = open_cgroup
+        return observations
 
     def qualify_paused(self):
         return study.qualify_native_isolation_study_paused(
@@ -253,6 +319,8 @@ class NativeIsolationStudyTests(unittest.TestCase):
                 output = publication.enter_context(open_isolation_study_output(self.packet_root, owner_uid=self.policy.uid, run_id=RUN))
 
             result = self.run_study(reserve)
+            self.assertIsNone(result.workload)
+            self.cgroup_open.assert_not_called()
             self.assert_retired()
             self.assertEqual(self.wait_exit.call_count, 6)
             self.assertCountEqual(result.exits, (child.identity for child in self.children.values()))
@@ -281,6 +349,56 @@ class NativeIsolationStudyTests(unittest.TestCase):
         self.assertIsNone(self.future)
         self.wait_exit.assert_not_called()
         self.assert_retired()
+        self.assertFalse((self.packet_root / RUN / "complete.json").exists())
+
+    def test_measured_study_binds_exact_cgroup_phases_to_the_completed_packet(self):
+        budget = Budget(RUN, monotonic() + 12, Event())
+        observed = self.script_cgroup(budget)
+        with ExitStack() as publication:
+            output = None
+
+            def reserve():
+                nonlocal output
+                self.assertEqual(observed, ["open", "before"])
+                output = publication.enter_context(open_isolation_study_output(self.packet_root, owner_uid=self.policy.uid, run_id=RUN))
+
+            result = self.run_study(reserve, budget=budget, measure_workload_cgroup=True)
+            self.assert_retired()
+            self.assertEqual(observed, ["open", "before", "admitted", "retired", "close"])
+            workload = result.workload
+            self.assertIsNotNone(workload)
+            self.assertEqual(workload.guests, tuple(sorted((entry.generation for entry in result.exits), key=lambda entry: entry.pid)))
+            self.assertEqual([row["process_count"] for row in (workload.before, workload.admitted, workload.retired)], [1, 7, 1])
+            self.assertLessEqual(workload.before["window_end_ns"], result.captures[0].window_start_ns)
+            self.assertLessEqual(result.captures[0].window_start_ns, workload.admitted["window_start_ns"])
+            self.assertLessEqual(workload.admitted["window_end_ns"], result.resume_ack_ns[0][1])
+            self.assertLessEqual(result.captures[0].window_end_ns, workload.retired["window_start_ns"])
+            report = publish_isolation_study_packet(output, self.groups, result)
+
+        directory = self.packet_root / RUN
+        self.assertEqual(report, verify_isolation_study_packet(directory))
+        self.assertEqual(report["version"], 2)
+        summary = report["workload_resources"]
+        self.assertEqual((summary["scope"], summary["membership_verification"], summary["guest_count"]),
+                         ("native-udp-isolation-study-cgroup-v2", "exact-pid-set", 6))
+        self.assertEqual((summary["cpu_usage_delta_usec"], summary["memory_peak_before_bytes"], summary["lifetime_memory_peak_bytes"]),
+                         (20, 200, 800))
+        data = (directory / CGROUP_WORKLOAD_ARTIFACT).read_bytes()
+        self.assertEqual(data, encode_cgroup_workload(workload))
+        self.assertEqual(summary["artifact_sha256"], sha256(data).hexdigest())
+
+    def test_changed_final_cgroup_scope_withholds_publication_after_verified_retirement(self):
+        budget = Budget(RUN, monotonic() + 12, Event())
+        observed = self.script_cgroup(budget, changed_final_scope=True)
+        with ExitStack() as publication:
+            def reserve():
+                publication.enter_context(open_isolation_study_output(self.packet_root, owner_uid=self.policy.uid, run_id=RUN))
+
+            with self.assertRaisesRegex(ContainmentRejected, "cgroup scope changed"):
+                self.run_study(reserve, budget=budget, measure_workload_cgroup=True)
+        self.assert_retired()
+        self.assertEqual(observed, ["open", "before", "admitted", "retired", "close"])
+        self.assertEqual(self.wait_exit.call_count, 6)
         self.assertFalse((self.packet_root / RUN / "complete.json").exists())
 
     def test_paused_qualification_observes_six_exact_guests_without_starting_any_worker(self):

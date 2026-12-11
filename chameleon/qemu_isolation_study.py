@@ -8,6 +8,8 @@ from time import monotonic, monotonic_ns, sleep
 
 from .broker_isolation_capture import verify_isolation_broker_capture
 from .broker_isolation_fixture import bind_isolation_fixture, isolation_fixture
+from .cgroup_resources import _CurrentCgroup, observe_workload_cgroup as _observe_workload_cgroup, open_current_cgroup
+from .cgroup_workload_evidence import ISOLATION_CGROUP_WORKLOAD_SCOPE, NativeCgroupWorkload
 from .config import ConfigurationError
 from .console_capture import ActiveConsolePrefix
 from .controller import Budget, ContainmentRejected, RecoveryRequired
@@ -112,6 +114,7 @@ class NativeIsolationStudyResult:
     listener_barrier_ns: int
     captures: tuple[EthernetServiceResult, ...] = field(repr=False)
     consoles: tuple[tuple[EthernetPort, bytes], ...] = field(repr=False)
+    workload: NativeCgroupWorkload | None = None
 
 
 class NativeIsolationActiveRun(RecoveryRequired):
@@ -185,6 +188,7 @@ def _open_isolation_study(
     state: NativeQemuStateEnrollment, groups: tuple[NativeIsolationEnvironment, ...], *, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool,
     reserve_output: Callable[[], None] | None = None,
+    before_output: Callable[[ExitStack], None] | None = None,
 ) -> Iterator[tuple[NativeQemuEthernetBatch, tuple[NativeIsolationGuest, ...], dict[BatchMember, _HeldConsole]]]:
     if (
         operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace
@@ -214,6 +218,8 @@ def _open_isolation_study(
         active = batch.active_run_id()
         if active is not None:
             raise NativeIsolationActiveRun(active)
+        if before_output is not None:
+            before_output(consoles)
         if reserve_output is not None:
             budget.check()
             reserve_output()
@@ -297,15 +303,30 @@ def _ready_listeners(
 def run_native_isolation_study(
     state: NativeQemuStateEnrollment, groups: tuple[NativeIsolationEnvironment, ...], *, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, budget: Budget, cleanup_seconds: float, operator_authorized: bool,
-    reserve_output: Callable[[], None] | None = None,
+    reserve_output: Callable[[], None] | None = None, measure_workload_cgroup: bool = False,
 ) -> NativeIsolationStudyResult:
     """Resume the listeners first and return verified original observations after retirement."""
     if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
         raise ContainmentRejected("The native isolation study requires a bounded cleanup budget")
+    if type(measure_workload_cgroup) is not bool:
+        raise ContainmentRejected("Native isolation workload measurement requires an explicit Boolean selection")
+    group: _CurrentCgroup | None = None
+    before: dict[str, object] | None = None
+
+    def prepare_workload(handles: ExitStack) -> None:
+        nonlocal group, before
+        cgroup_handles = ExitStack()
+        # Close the captured cgroup without passing unrelated provider errors through it.
+        handles.callback(cgroup_handles.close)
+        group = cgroup_handles.enter_context(open_current_cgroup(budget=budget))
+        before = _observe_workload_cgroup(group, namespace, budget, frozenset({group.pid}))
+
     with _open_isolation_study(
         state, groups, policy=policy, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
-        reserve_output=reserve_output,
+        reserve_output=reserve_output, before_output=prepare_workload if measure_workload_cgroup else None,
     ) as (batch, guests, sources):
+        if measure_workload_cgroup and (group is None or before is None):
+            raise ContainmentRejected("The native isolation workload lacks its before cgroup observation")
         listeners = tuple(entry for entry in guests if entry.probe.role != "sender")
         senders = tuple(entry for entry in guests if entry.probe.role == "sender")
         order = (*listeners, *senders)
@@ -316,8 +337,10 @@ def run_native_isolation_study(
         ready: dict[BatchMember, ActiveConsolePrefix] = {}
         generations: dict[BatchMember, BatchGeneration] = {}
         listener_barrier_ns: int | None = None
+        admitted: dict[str, object] | None = None
 
         def before_resume(participants: _PausedParticipants, stage_budget: Budget) -> None:
+            nonlocal admitted
             stage_budget.check()
             if generations or len(participants) != len(ports) or {port for port, _ in participants} != owners_by_port.keys():
                 raise ContainmentRejected("The native isolation paused proof differs from its exact enrolled ports")
@@ -325,8 +348,13 @@ def run_native_isolation_study(
                 owners_by_port[port]: BatchGeneration(attachment.pid, attachment.start_ticks, attachment.argv_sha256)
                 for port, attachment in participants
             })
-            if len({generation.pid for generation in generations.values()}) != len(ports):
+            guest_pids = frozenset(generation.pid for generation in generations.values())
+            if len(guest_pids) != len(ports):
                 raise ContainmentRejected("The native isolation paused proof requires distinct enrolled processes")
+            if group is not None:
+                if group.pid in guest_pids:
+                    raise ContainmentRejected("The paused isolation workload requires distinct guest and controller PIDs")
+                admitted = _observe_workload_cgroup(group, namespace, stage_budget, guest_pids | {group.pid})
 
         def after_resume(port: EthernetPort, stage_budget: Budget) -> None:
             nonlocal ready, listener_barrier_ns
@@ -339,7 +367,7 @@ def run_native_isolation_study(
                 ready = _ready_listeners(listeners, sources, stage_budget, limit)
                 listener_barrier_ns = monotonic_ns()
 
-        retired = False
+        cleanup_budget: Budget | None = None
         try:
             captures = batch.serve(
                 namespace, budget=budget, max_ports=_PORT_COUNT, max_frames_per_port=_FRAME_LIMIT,
@@ -371,20 +399,30 @@ def run_native_isolation_study(
                 stopped.append((entry.guest.port, data))
             budget.check()
             by_instance = {capture.instance_id: capture for capture in captures}
-            result = NativeIsolationStudyResult(
-                budget.run_id, exits, tuple(resume_ack_ns), listener_barrier_ns,
-                tuple(by_instance[instance_id] for instance_id in ISOLATION_INSTANCES), tuple(stopped),
-            )
         finally:
             active = batch.active_run_id()
             if active is not None:
                 if active != budget.run_id:
                     raise RecoveryRequired("Native isolation cleanup requires its original run ID")
-                batch.stop(budget=Budget(budget.run_id, monotonic() + cleanup_seconds))
-                retired = batch.active_run_id() is None
-        if not retired:
+                cleanup_budget = Budget(budget.run_id, monotonic() + cleanup_seconds)
+                batch.stop(budget=cleanup_budget)
+        if cleanup_budget is None or batch.active_run_id() is not None:
             raise RecoveryRequired("Native isolation observations require verified retirement of the original batch")
-        return result
+
+        workload = None
+        if group is not None:
+            if before is None or admitted is None:
+                raise ContainmentRejected("The native isolation workload lacks its before or paused cgroup observation")
+            retired = _observe_workload_cgroup(group, namespace, cleanup_budget, frozenset({group.pid}))
+            workload = NativeCgroupWorkload(
+                run_id=budget.run_id, boot_id=group.boot_id, controller_pid=group.pid,
+                guests=tuple(sorted(generations.values(), key=lambda generation: generation.pid)),
+                before=before, admitted=admitted, retired=retired, scope=ISOLATION_CGROUP_WORKLOAD_SCOPE,
+            )
+        return NativeIsolationStudyResult(
+            budget.run_id, exits, tuple(resume_ack_ns), listener_barrier_ns,
+            tuple(by_instance[instance_id] for instance_id in ISOLATION_INSTANCES), tuple(stopped), workload,
+        )
 
 
 def recover_native_isolation_study(

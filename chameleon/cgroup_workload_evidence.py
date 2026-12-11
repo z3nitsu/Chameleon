@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Retain and verify cgroup counter observations for one native UDP batch."""
+"""Retain and verify cgroup counter observations for a native network workload."""
 
 from dataclasses import asdict, dataclass
 from hashlib import sha256
@@ -23,8 +23,10 @@ from .qemu_batch_journal import BatchGeneration
 
 CGROUP_WORKLOAD_ARTIFACT = "workload-resources.json"
 MAX_CGROUP_WORKLOAD_BYTES = 128 * 1024
+ISOLATION_CGROUP_WORKLOAD_SCOPE = "native-udp-isolation-study-cgroup-v2"
 
 _SCOPE = "native-udp-batch-cgroup-v2"
+_SUPPORTED_SCOPES = (_SCOPE, ISOLATION_CGROUP_WORKLOAD_SCOPE)
 _SNAPSHOT_SCOPE = "current-cgroup-v2-counters"
 _MAX_PID = 2**31 - 1
 _MAX_U64 = 2**64 - 1
@@ -51,6 +53,7 @@ class NativeCgroupWorkload:
     before: dict[str, object]
     admitted: dict[str, object]
     retired: dict[str, object]
+    scope: str = _SCOPE
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +186,8 @@ def encode_cgroup_workload(workload: NativeCgroupWorkload) -> bytes:
     """Encode reviewed counter snapshots as a bounded canonical artifact."""
     if type(workload) is not NativeCgroupWorkload:
         raise EvidenceError("Expected a typed native cgroup workload")
+    if type(workload.scope) is not str or workload.scope not in _SUPPORTED_SCOPES:
+        raise EvidenceError("The cgroup workload requires a reviewed scope")
     run_id = experiment_id(workload.run_id)
     _require_boot_id(workload.boot_id)
     guests = _ordered_guests(workload.guests)
@@ -190,8 +195,10 @@ def encode_cgroup_workload(workload: NativeCgroupWorkload) -> bytes:
     version = workload.before.get("schema_version") if type(workload.before) is dict else None
     if type(version) is not int or version not in (1, 2):
         raise EvidenceError("Invalid cgroup counter observation version")
+    if workload.scope == ISOLATION_CGROUP_WORKLOAD_SCOPE and version != 2:
+        raise EvidenceError("The isolation cgroup workload requires exact process membership")
     document = {
-        "schema_version": version, "scope": _SCOPE, "run_id": run_id, "boot_id": workload.boot_id,
+        "schema_version": version, "scope": workload.scope, "run_id": run_id, "boot_id": workload.boot_id,
         "controller_pid": controller_pid, "guests": [asdict(guest) for guest in guests],
         "before": workload.before, "admitted": workload.admitted, "retired": workload.retired,
     }
@@ -204,11 +211,13 @@ def encode_cgroup_workload(workload: NativeCgroupWorkload) -> bytes:
 
 def verify_cgroup_workload(
     raw: bytes, *, run_id: str, boot_id: str, guests: tuple[BatchGeneration, ...],
-    broker_window: tuple[int, int], first_resume_ns: int,
+    broker_window: tuple[int, int], first_resume_ns: int, expected_scope: str = _SCOPE,
 ) -> dict[str, object]:
     """Reconstruct retained counters and bind their phases to the verified batch observation."""
     if type(raw) is not bytes or not 0 < len(raw) <= MAX_CGROUP_WORKLOAD_BYTES:
         raise EvidenceError("The cgroup workload artifact is empty or exceeds its byte limit")
+    if type(expected_scope) is not str or expected_scope not in _SUPPORTED_SCOPES:
+        raise EvidenceError("The cgroup workload requires a reviewed expected scope")
     if type(broker_window) is not tuple or len(broker_window) != 2:
         raise EvidenceError("The cgroup workload requires the native batch broker window")
     broker_start, broker_end = map(_time, broker_window)
@@ -223,10 +232,12 @@ def verify_cgroup_workload(
         raise EvidenceError("Invalid cgroup workload JSON") from exc
     version = document["schema_version"]
     if (
-        type(version) is not int or version not in (1, 2) or document["scope"] != _SCOPE
+        type(version) is not int or version not in (1, 2) or document["scope"] != expected_scope
         or document["run_id"] != expected_run or document["boot_id"] != boot_id
     ):
         raise EvidenceError("The cgroup workload differs from the native batch version, run, boot or scope")
+    if expected_scope == ISOLATION_CGROUP_WORKLOAD_SCOPE and version != 2:
+        raise EvidenceError("The isolation cgroup workload requires exact process membership")
     controller_pid = _require_controller(document["controller_pid"], ordered)
     _check_guest_rows(document["guests"], ordered)
     before, admitted, retired = _phases(document, controller_pid, ordered, version=version)
@@ -236,7 +247,7 @@ def verify_cgroup_workload(
         raise EvidenceError("The cgroup workload artifact is not canonical JSON")
 
     return {
-        "scope": _SCOPE, "scope_sha256": before.scope_sha256,
+        "scope": expected_scope, "scope_sha256": before.scope_sha256,
         "membership_verification": "exact-pid-set" if version == 2 else "count-only",
         "window_start_ns": before.start_ns, "window_end_ns": retired.end_ns, "guest_count": len(ordered),
         "cpu_usage_delta_usec": retired.cpu[0] - before.cpu[0], "memory_peak_before_bytes": before.peak_bytes,

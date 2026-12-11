@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from time import monotonic, monotonic_ns, sleep
 from typing import cast
 
-from .cgroup_resources import _CurrentCgroup, open_current_cgroup
+from .cgroup_resources import _CurrentCgroup, observe_workload_cgroup as _observe_workload_cgroup, open_current_cgroup
 from .cgroup_workload_evidence import NativeCgroupWorkload
 from .console_capture import ActiveConsolePrefix
 from .controller import Budget, ContainmentRejected, RecoveryRequired
@@ -253,23 +253,6 @@ def _require_capture_window(
     ):
         raise ContainmentRejected("UDP batch observations do not preserve the shared receiver and traffic barriers")
     return by_instance
-
-
-def _observe_workload_cgroup(
-    group: _CurrentCgroup, namespace: PinnedNetworkNamespace, budget: Budget, expected_pids: frozenset[int],
-) -> dict[str, object]:
-    budget.check()
-    if group.boot_id != namespace.identity.boot_id:
-        raise ContainmentRejected("The UDP workload cgroup belongs to a different host boot")
-    snapshot = group.observe(budget, expected_pids=expected_pids, retain_membership=True)
-    if snapshot.get("schema_version") != 2 or type(snapshot.get("membership")) is not dict:
-        raise ContainmentRejected("The UDP workload requires retained cgroup membership at each sample")
-    if snapshot.get("scope_sha256") != group.scope_sha256:
-        raise ContainmentRejected("The UDP workload cgroup scope changed")
-    if snapshot.get("descendants") != 0 or snapshot.get("dying_descendants") != 0:
-        raise ContainmentRejected("The UDP workload cgroup must have no live or dying descendants")
-    budget.check()
-    return snapshot
 
 
 def run_native_udp_peer_probe_batch(

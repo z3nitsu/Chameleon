@@ -212,9 +212,23 @@ class NativeIsolationCliTests(unittest.TestCase):
         self.assertEqual((options["budget"].run_id, options["cleanup_seconds"], options["namespace"]),
                          (report["run_id"], 11, self.namespace))
         self.assertIs(options["budget"].cancellation, self.cancellation)
+        self.assertIs(options["measure_workload_cgroup"], False)
         self.assertGreater(options["budget"].deadline, monotonic())
         self.output.assert_called_once_with(_OUTPUT.absolute(), owner_uid=_UID, run_id=report["run_id"])
         self.assertEqual(self.publish.call_args.args[:2], (self.packet, self.config.groups))
+
+    def test_workload_measurement_requires_explicit_opt_in_and_reaches_the_runner(self):
+        from chameleon.qemu_isolation_cli import qualify_isolation_study_command
+
+        with self.assertRaisesRegex(ConfigurationError, "explicit Boolean"):
+            qualify_isolation_study_command(lab=_LAB, output=_OUTPUT, operator_authorized=True, timeout=9,
+                                            cleanup_timeout=11, measure_workload_cgroup=1)
+        self.load.assert_not_called()
+        self.run.assert_not_called()
+
+        code, report = _command("qualify-isolation-study", *self.args, "--output", str(_OUTPUT), "--measure-workload-cgroup")
+        self.assertEqual((code, report["ok"]), (0, True))
+        self.assertIs(self.run.call_args.kwargs["measure_workload_cgroup"], True)
 
     def test_original_active_run_and_late_cancellation_withhold_publication(self):
         self.run.side_effect = NativeIsolationActiveRun(_ACTIVE)

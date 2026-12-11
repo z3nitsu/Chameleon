@@ -15,12 +15,14 @@ from unittest.mock import patch
 
 from chameleon import native_packet_allocation
 from chameleon.__main__ import main
-from chameleon.cgroup_workload_evidence import CGROUP_WORKLOAD_ARTIFACT
+from chameleon.cgroup_workload_evidence import CGROUP_WORKLOAD_ARTIFACT, ISOLATION_CGROUP_WORKLOAD_SCOPE
 from chameleon.dns_frontend_study_packet import verify_dns_frontend_study_packet
 from chameleon.evidence_allocation import EvidenceAllocationError
 from chameleon.evidence_manifest import canonical_json
+from chameleon.isolation_study_packet import _prepare_packet as prepare_isolation_packet, verify_isolation_study_packet
 from chameleon.native_packet_allocation import measure_native_packet_allocation
 from chameleon.udp_peer_probe_batch_packet import verify_udp_probe_batch_packet
+from test_isolation_study_packet import measured_observations, original_observations
 from test_research_dns_studies import make_dns_study_packet
 import test_udp_peer_probe_batch_packet as batch_fixture
 import test_udp_peer_probe_packet as single_fixture
@@ -140,6 +142,36 @@ class NativePacketAllocationTests(unittest.TestCase):
                 allocation = measure_native_packet_allocation(packet, kind=name, manifest_sha256=verification["manifest_sha256"])
                 self.assert_stat_totals(packet, allocation, verification)
                 self.assertNotIn("recorded_workload", allocation)
+                self.assertEqual(_retained_state(packet), before)
+
+    def test_cli_counts_isolation_packet_storage_and_recovers_the_original_measured_workload(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve(strict=True)
+        for measured, fixture in ((False, original_observations), (True, measured_observations)):
+            with self.subTest(measured=measured):
+                groups, result = fixture()
+                payloads, marker = prepare_isolation_packet(result.run_id, groups, result)
+                packet = root / ("measured" if measured else "unmeasured") / result.run_id
+                packet.mkdir(parents=True)
+                for name, raw in {**payloads, _COMPLETE: marker}.items():
+                    (packet / name).write_bytes(raw)
+                digest = sha256(marker).hexdigest()
+                before = _retained_state(packet)
+                verification = verify_isolation_study_packet(packet, expected_manifest_sha256=digest)
+
+                code, stdout, stderr = _measure_cli(packet, "isolation-study", digest)
+
+                self.assertEqual((code, stderr), (0, ""))
+                allocation = json.loads(stdout)
+                self.assertIs(allocation["ok"], True)
+                self.assert_stat_totals(packet, allocation, verification)
+                if measured:
+                    workload = allocation["recorded_workload"]
+                    self.assertEqual(workload, verification["workload_resources"])
+                    self.assertEqual((workload["scope"], workload["guest_count"], workload["membership_verification"]),
+                                     (ISOLATION_CGROUP_WORKLOAD_SCOPE, 6, "exact-pid-set"))
+                    self.assertIn(CGROUP_WORKLOAD_ARTIFACT, {row["artifact"] for row in allocation["files"]})
+                else:
+                    self.assertNotIn("recorded_workload", allocation)
                 self.assertEqual(_retained_state(packet), before)
 
     def test_stale_pin_refuses_a_replayable_reseal_and_bad_semantics_fail_even_with_the_fresh_pin(self):

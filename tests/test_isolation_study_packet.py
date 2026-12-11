@@ -11,6 +11,9 @@ import unittest
 
 from chameleon import isolation_study_packet as packet
 from chameleon.broker_isolation_fixture import isolation_fixture
+from chameleon.cgroup_workload_evidence import (
+    CGROUP_WORKLOAD_ARTIFACT, ISOLATION_CGROUP_WORKLOAD_SCOPE, NativeCgroupWorkload, encode_cgroup_workload,
+)
 from chameleon.console_capture import LogIdentity
 from chameleon.evidence_manifest import EvidenceError
 from chameleon.isolation_probe import encode_isolation_probe_record
@@ -25,6 +28,7 @@ from chameleon.scoped_route_probe_console import expected_scoped_route_readiness
 from chameleon.scoped_route_probe_receipt import ScopedIsolationProbeReceipt
 from test_boot_artifacts import policy as boot_policy
 from test_broker_isolation_capture import _capture
+from test_cgroup_workload_evidence import snapshot
 from test_qemu_batch_journal import BOOT, RUN
 
 
@@ -67,6 +71,22 @@ def original_observations():
     return tuple(groups), result
 
 
+def measured_observations():
+    groups, result = original_observations()
+    controller_pid = 993
+    guests = tuple(exit.generation for exit in result.exits)
+    controller = frozenset({controller_pid})
+    roster = controller.union(guest.pid for guest in guests)
+    workload = NativeCgroupWorkload(
+        run_id=RUN, boot_id=BOOT, controller_pid=controller_pid, guests=guests,
+        before=snapshot(1, 9, 1, peak=18, usage=5, pids=controller),
+        admitted=snapshot(10, 11, 7, peak=28, usage=7, pids=roster),
+        retired=snapshot(100, 108, 1, peak=33, usage=14, pids=controller),
+        scope=ISOLATION_CGROUP_WORKLOAD_SCOPE,
+    )
+    return groups, replace(result, workload=workload)
+
+
 class IsolationStudyPacketTests(unittest.TestCase):
     def setUp(self):
         self.groups, self.result = original_observations()
@@ -87,7 +107,11 @@ class IsolationStudyPacketTests(unittest.TestCase):
         self.install_packet(payloads={**self.payloads, name: raw}, marker=packet._json(document))
 
     def test_verifier_replays_original_rows_and_points_to_exact_raw_bytes(self):
+        self.assertEqual(packet.sha256(self.marker).hexdigest(), "114e128181e890e73950c0200c75226c8eb2832b8eafc8a1ddad08931d02a6ca")
+        self.assertNotIn(CGROUP_WORKLOAD_ARTIFACT, self.payloads)
         report = packet.verify_isolation_study_packet(self.path, expected_manifest_sha256=packet.sha256(self.marker).hexdigest())
+        self.assertEqual(report["version"], 1)
+        self.assertNotIn("workload_resources", report)
         self.assertEqual((report["run_id"], report["boot_id"], report["listener_barrier_ns"]), (RUN, BOOT, 14))
         controls = report["controls"]
         self.assertEqual(len(controls), 14)
@@ -118,6 +142,51 @@ class IsolationStudyPacketTests(unittest.TestCase):
         with self.assertRaises(EvidenceError):
             packet.verify_isolation_study_packet(self.path)
 
+    def test_measured_packet_keeps_original_bytes_and_matches_the_retired_roster(self):
+        groups, result = measured_observations()
+        measured, marker = packet._prepare_packet(RUN, groups, result)
+        raw = encode_cgroup_workload(result.workload)
+        self.assertEqual(measured, {**self.payloads, CGROUP_WORKLOAD_ARTIFACT: raw})
+        self.install_packet(payloads=measured, marker=marker)
+
+        report = packet.verify_isolation_study_packet(self.path, expected_manifest_sha256=packet.sha256(marker).hexdigest())
+
+        self.assertEqual(report["version"], 2)
+        self.assertEqual((report["window_start_ns"], report["window_end_ns"]), (10, 100))
+        self.assertEqual(report["workload_resources"], {
+            "scope": ISOLATION_CGROUP_WORKLOAD_SCOPE, "scope_sha256": "d" * 64,
+            "membership_verification": "exact-pid-set", "window_start_ns": 1, "window_end_ns": 108, "guest_count": 6,
+            "cpu_usage_delta_usec": 9, "memory_peak_before_bytes": 18, "lifetime_memory_peak_bytes": 33,
+            "peak_increased_during_observation": True, "artifact": CGROUP_WORKLOAD_ARTIFACT,
+            "artifact_sha256": packet.sha256(raw).hexdigest(),
+        })
+        self.assertEqual((self.path / CGROUP_WORKLOAD_ARTIFACT).read_bytes(), raw)
+        (self.path / CGROUP_WORKLOAD_ARTIFACT).unlink()
+        with self.assertRaisesRegex(EvidenceError, "incomplete"):
+            packet.verify_isolation_study_packet(self.path)
+
+    def test_measured_packet_refuses_rehashed_foreign_membership_scope_or_timing(self):
+        groups, result = measured_observations()
+        self.payloads, self.marker = packet._prepare_packet(RUN, groups, result)
+        original = self.payloads[CGROUP_WORKLOAD_ARTIFACT]
+        for reason, change in (
+            ("expected phase roster", lambda doc: doc["admitted"]["membership"].update(
+                after=doc["admitted"]["membership"]["after"].replace("1001\n", "2001\n"),
+            )),
+            ("run, boot or scope", lambda doc: doc.update(scope="native-udp-batch-cgroup-v2")),
+            ("bracket native broker", lambda doc: doc["admitted"].update(window_end_ns=12)),
+        ):
+            document = json.loads(original)
+            change(document)
+            self.replace_artifact(CGROUP_WORKLOAD_ARTIFACT, packet._json(document))
+            with self.subTest(reason=reason), self.assertRaisesRegex(EvidenceError, reason):
+                packet.verify_isolation_study_packet(self.path)
+        downgraded = json.loads(self.marker)
+        downgraded["version"] = 1
+        self.install_packet(payloads=self.payloads, marker=packet._json(downgraded))
+        with self.assertRaisesRegex(EvidenceError, "artifact inventory"):
+            packet.verify_isolation_study_packet(self.path)
+
     def test_verifier_checks_original_resume_order_and_closure(self):
         document = json.loads(self.marker)
         document["listener_barrier_ns"] = 16
@@ -132,11 +201,15 @@ class IsolationStudyPacketTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "linux", "Native publication requires Linux")
     def test_publication_on_owned_storage_has_the_same_verified_report(self):
-        output = self.root / "output"
-        output.mkdir(mode=0o700)
-        with packet.open_isolation_study_output(output, owner_uid=os.geteuid(), run_id=RUN) as handle:
-            report = packet.publish_isolation_study_packet(handle, self.groups, self.result)
-        self.assertEqual(packet.verify_isolation_study_packet(output / RUN), report)
+        for version, observations in ((1, original_observations), (2, measured_observations)):
+            with self.subTest(version=version):
+                groups, result = observations()
+                output = self.root / f"output-{version}"
+                output.mkdir(mode=0o700)
+                with packet.open_isolation_study_output(output, owner_uid=os.geteuid(), run_id=RUN) as handle:
+                    report = packet.publish_isolation_study_packet(handle, groups, result)
+                self.assertEqual(report["version"], version)
+                self.assertEqual(packet.verify_isolation_study_packet(output / RUN), report)
 
 
 if __name__ == "__main__":

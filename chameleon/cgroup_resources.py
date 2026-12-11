@@ -17,10 +17,10 @@ from .cgroup_counters import (
     MAX_CGROUP_COUNTER_BYTES, MAX_CGROUP_MEMBERSHIP_BYTES, MAX_CGROUP_PROCESSES_BYTES, MAX_CGROUP_STATS_BYTES,
     CgroupResourceError, _MAX_PID, parse_cgroup_counter, parse_cgroup_membership, parse_cgroup_processes, parse_cgroup_stats,
 )
-from .controller import Budget
+from .controller import Budget, ContainmentRejected
 from .direct_log_storage import _read_mountinfo
 from .evidence_manifest import canonical_json
-from .host_link_identity import _boot_id, _descend, _identity, _open_directory, _require_procfs
+from .host_link_identity import PinnedNetworkNamespace, _boot_id, _descend, _identity, _open_directory, _require_procfs
 from .link_upper_state import _mount_id
 from .network_environment import MAX_MACHINES
 
@@ -265,6 +265,24 @@ def open_current_cgroup(*, budget: Budget) -> Iterator[_CurrentCgroup]:
         raise
     except (AttributeError, OSError, ValueError) as exc:
         raise CgroupResourceError("Could not verify the calling cgroup or read its bounded accounting files") from exc
+
+
+def observe_workload_cgroup(
+    group: _CurrentCgroup, namespace: PinnedNetworkNamespace, budget: Budget, expected_pids: frozenset[int],
+) -> dict[str, object]:
+    """Retain the exact process roster and counters of the pinned workload leaf."""
+    budget.check()
+    if group.boot_id != namespace.identity.boot_id:
+        raise ContainmentRejected("The UDP workload cgroup belongs to a different host boot")
+    snapshot = group.observe(budget, expected_pids=expected_pids, retain_membership=True)
+    if snapshot.get("schema_version") != 2 or type(snapshot.get("membership")) is not dict:
+        raise ContainmentRejected("The UDP workload requires retained cgroup membership at each sample")
+    if snapshot.get("scope_sha256") != group.scope_sha256:
+        raise ContainmentRejected("The UDP workload cgroup scope changed")
+    if snapshot.get("descendants") != 0 or snapshot.get("dying_descendants") != 0:
+        raise ContainmentRejected("The UDP workload cgroup must have no live or dying descendants")
+    budget.check()
+    return snapshot
 
 
 def observe_current_cgroup() -> dict[str, object]:

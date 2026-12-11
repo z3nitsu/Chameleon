@@ -143,13 +143,21 @@ chameleon network qualify-udp-probe-batch --lab "$BATCH_LAB" \
 chameleon network verify-udp-probe-batch-packet "$BATCH_EVIDENCE_ROOT/$RUN_ID"
 ```
 
+Use the same dedicated cgroup procedure for the six-guest isolation study. Start the controller inside the leaf. Use the run ID and manifest digest from the qualification output.
+
+```sh
+chameleon network qualify-isolation-study --lab "$LAB" --output "$EVIDENCE_ROOT" \
+  --measure-workload-cgroup --operator-authorized
+chameleon network verify-isolation-study "$EVIDENCE_ROOT/$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
+```
+
 The controller pins one cgroup and checks its process roster before output reservation, after the entire guest roster passes paused admission, and after verified retirement. It keeps the exact `cgroup.procs` text read immediately before and after each set of counters. The expected roster is the controller alone at the first and last samples, and the controller and exact admitted guests at the paused sample. A failed roster, descendant, counter, or timing check prevents publication of a successful measured packet. The operator keeps the leaf exclusive between observations.
 
 Measured packets use version 2 and include `workload-resources.json`. The verifier recomputes its reported values from the original kernel counter text and matches the guest generations to the batch's exit records. The `workload_resources` summary includes the cumulative CPU usage difference in microseconds across the observations, the lifetime memory peak before and after the workload, and whether the peak increased. Memory is reported in bytes and can include file cache and kernel charges. The final peak remains the cgroup's lifetime maximum, so an unchanged value cannot identify the maximum reached during the run. These totals cover the controller and its admitted direct-QEMU guests together. System libvirt and other provider services require their own verified measurements. [Linux cgroup CPU counters](https://docs.kernel.org/admin-guide/cgroup-v2.html#cpu-interface-files) · [Linux cgroup memory counters](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)
 
-The verifier compares both membership reads at each sample against the expected PIDs. The `membership_verification` field reports `exact-pid-set` for workload artifacts that retain these reads and `count-only` for earlier artifacts. Keep measured packets private because the raw workload artifact contains local process identifiers.
+The verifier compares both membership reads at each sample against the expected PIDs. The `membership_verification` field reports `exact-pid-set` for new workload artifacts and `count-only` for earlier UDP batch artifacts. Keep measured packets private because the raw workload artifact contains local process identifiers. The top-level host-monotonic window measures the broker stage. The window in `workload_resources` brackets launch through retirement, before publication. Subtract the start timestamp from the end timestamp in the chosen window to obtain its duration in nanoseconds.
 
-Open the packet in the browser workspace's UDP probes view to follow the resource summary to the original kernel counter record. Both the API and the workspace pin the displayed manifest before inspection. [Browser workspace](RESEARCH.md#browser-workspace)
+Open a UDP batch packet in the browser workspace's UDP probes view to follow the resource summary to the original kernel counter record. Both the API and the workspace pin the displayed manifest before inspection. [Browser workspace](RESEARCH.md#browser-workspace)
 
 ### Measure sealed evidence storage
 
@@ -172,6 +180,6 @@ chameleon network measure-packet-storage "$BATCH_EVIDENCE_ROOT/$RUN_ID" \
   --kind udp-batch --manifest-sha256 "$MANIFEST_SHA256"
 ```
 
-Select `udp-probe` for a native UDP pair or `dns-study` for a managed shared DNS packet. The command replays the selected packet using the same descriptors it uses to read the file sizes and allocation counters. It includes `complete.json`, all retained packet files, and the packet directory. Missing or extra files, links, different filesystem devices, unrecognized packet formats, and changes detected during measurement cause refusal.
+Select `udp-probe` for a native UDP pair, `dns-study` for a managed shared DNS packet, or `isolation-study` for a six-guest isolation packet. The command replays the selected packet using the same descriptors it uses to read the file sizes and allocation counters. It includes `complete.json`, all retained packet files, and the packet directory. Missing or extra files, links, different filesystem devices, unrecognized packet formats, and changes detected during measurement cause refusal.
 
-The JSON report lists logical and allocated bytes per file, total logical file bytes, and allocated bytes for the entire packet, including the directory. A measured UDP batch includes its replay-verified `recorded_workload` summary. `checked_at_utc` timestamps the current storage observation. The CPU and memory figures retain their original recorded study window. Use separate measurements for storage peaks, shared extent ownership, quota charges, and deployment resources outside this packet. [Native UDP workload](#measure-the-native-udp-workload) · [Resource budget](ROADMAP.md#resource-budgets)
+The JSON report lists logical and allocated bytes per file, total logical file bytes, and allocated bytes for the entire packet, including the directory. Measured UDP batches and isolation studies include their replay-verified `recorded_workload` summary. `checked_at_utc` timestamps the current storage observation. The CPU and memory figures retain their original recorded study window. Use separate measurements for storage peaks, shared extent ownership, quota charges, and deployment resources outside this packet. [Native UDP workload](#measure-the-native-udp-workload) · [Resource budget](ROADMAP.md#resource-budgets)

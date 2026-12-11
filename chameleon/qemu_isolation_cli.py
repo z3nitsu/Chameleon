@@ -60,9 +60,12 @@ def check_isolation_study_command(*, lab: Path, operator_authorized: bool, timeo
 
 def qualify_isolation_study_command(
     *, lab: Path, output: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
+    measure_workload_cgroup: bool = False,
 ) -> tuple[int, dict[str, object]]:
     """Run the fixed enrolled study and publish its original packet after retirement."""
     _require_operation(operator_authorized, timeout, cleanup_timeout)
+    if type(measure_workload_cgroup) is not bool:
+        raise ConfigurationError("Isolation workload measurement requires an explicit Boolean selection")
     config = load_native_isolation_config(lab)
     run_id = uuid4().hex
     try:
@@ -79,7 +82,7 @@ def qualify_isolation_study_command(
                 result = run_native_isolation_study(
                     config.state, config.groups, policy=config.policy, namespace=namespace,
                     budget=Budget(run_id, monotonic() + timeout, cancellation), cleanup_seconds=cleanup_timeout,
-                    operator_authorized=True, reserve_output=reserve_output,
+                    operator_authorized=True, reserve_output=reserve_output, measure_workload_cgroup=measure_workload_cgroup,
                 )
             if packet is None:
                 raise RecoveryRequired("The native isolation result lacks its reserved output packet")

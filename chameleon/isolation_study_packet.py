@@ -15,6 +15,10 @@ from typing import TYPE_CHECKING
 from . import boot_artifacts as boot
 from .broker_isolation_capture import verify_isolation_broker_capture
 from .broker_isolation_fixture import IsolationEnvironment, bind_isolation_fixture, isolation_fixture
+from .cgroup_workload_evidence import (
+    CGROUP_WORKLOAD_ARTIFACT, ISOLATION_CGROUP_WORKLOAD_SCOPE, MAX_CGROUP_WORKLOAD_BYTES,
+    encode_cgroup_workload, verify_cgroup_workload,
+)
 from .config import decode_json_object
 from .controller import Budget
 from .ethernet_broker_evidence import _collect_rows
@@ -42,9 +46,9 @@ if TYPE_CHECKING:
 
 
 ISOLATION_STUDY_SCOPE = "retained-native-udp-isolation-study"
+MAX_ISOLATION_STUDY_MARKER_BYTES = 16 * 1024
 _BROKER = "broker.jsonl"
 _ENROLLMENT = "enrollment.json"
-_MAX_MARKER_BYTES = 16 * 1024
 _MARKER_FIELDS = {"version", "scope", "run_id", "window_start_ns", "window_end_ns", "listener_barrier_ns",
                   "resume_ack_ns", "recorded_clean_exits", "artifacts"}
 _BROKER_FIELDS = {"completed_ns", "port_sequence", "payload", "ingress_frame", "egress_frame"}
@@ -171,7 +175,7 @@ def _read_enrollment(raw: bytes) -> tuple[tuple[IsolationEnvironment, ...], dict
 
 def _read_lifecycle(
     run_id: str, document: dict[str, object], ports: tuple[EthernetPort, ...], window: tuple[int, int],
-) -> tuple[str, int]:
+) -> tuple[str, tuple[BatchGeneration, ...], int, int]:
     entries = document["recorded_clean_exits"]
     acks = document["resume_ack_ns"]
     barrier = _timestamp(document["listener_barrier_ns"])
@@ -206,7 +210,7 @@ def _read_lifecycle(
         ):
             raise EvidenceError("Isolation resume acknowledgment differs from the listener-first barrier")
         previous = when
-    return next(iter(boots)), previous
+    return next(iter(boots)), tuple(exit.generation for exit in exits.values()), _timestamp(acks[0]["monotonic_ns"]), previous
 
 
 def _artifact_limits() -> dict[str, int]:
@@ -219,21 +223,23 @@ def _verify_packet(
     run_id: str, manifest: bytes, read: Callable[[str, int], bytes], require_names: Callable[[set[str]], None],
 ) -> dict[str, object]:
     experiment_id(run_id)
-    if type(manifest) is not bytes or not 0 < len(manifest) <= _MAX_MARKER_BYTES:
+    if type(manifest) is not bytes or not 0 < len(manifest) <= MAX_ISOLATION_STUDY_MARKER_BYTES:
         raise EvidenceError("Isolation packet completion marker has an invalid extent")
-    document = _read_canonical(manifest, "isolation packet completion marker", _MARKER_FIELDS)
+    document = _read_canonical(manifest, "isolation packet completion marker", _MARKER_FIELDS, versions=(1, 2))
     if document["scope"] != ISOLATION_STUDY_SCOPE or document["run_id"] != run_id:
         raise EvidenceError("Isolation packet differs from its reserved run or scope")
     start, end = _timestamp(document["window_start_ns"]), _timestamp(document["window_end_ns"])
     if start >= end:
         raise EvidenceError("Isolation packet has an invalid broker window")
     limits = _artifact_limits()
+    if document["version"] == 2:
+        limits[CGROUP_WORKLOAD_ARTIFACT] = MAX_CGROUP_WORKLOAD_BYTES
     inventory = _fields(document["artifacts"], "isolation packet artifact inventory", set(limits))
     require_names({*limits, _COMPLETE})
     payloads = {name: _read_batch_artifact(read, name, limit, inventory[name]) for name, limit in limits.items()}
     fixtures, images = _read_enrollment(payloads[_ENROLLMENT])
     ports = tuple(port for fixture in fixtures for port in fixture.ports)
-    boot_id, final_resume = _read_lifecycle(run_id, document, ports, (start, end))
+    boot_id, generations, first_resume, final_resume = _read_lifecycle(run_id, document, ports, (start, end))
     controls = _replay_broker(fixtures, payloads[_BROKER], (start, end), final_resume)
     consoles = []
     for fixture in fixtures:
@@ -254,6 +260,11 @@ def _verify_packet(
                              "routes": {"offset": observed.route.offset, "length": observed.route.length},
                              "started": asdict(observed.started), "success": asdict(observed.success)})
     report = {key: value for key, value in document.items() if key != "artifacts"}
+    if document["version"] == 2:
+        report["workload_resources"] = verify_cgroup_workload(
+            payloads[CGROUP_WORKLOAD_ARTIFACT], run_id=run_id, boot_id=boot_id, guests=generations,
+            broker_window=(start, end), first_resume_ns=first_resume, expected_scope=ISOLATION_CGROUP_WORKLOAD_SCOPE,
+        )
     return {**report, "manifest_sha256": sha256(manifest).hexdigest(), "boot_id": boot_id, "controls": controls, "consoles": consoles}
 
 
@@ -296,13 +307,15 @@ def _prepare_packet(
         _BROKER: _broker_bytes(fixtures, result.captures),
         **{_console_name(port): consoles[port] for port in ports},
     }
-    marker = _json({"version": 1, "scope": ISOLATION_STUDY_SCOPE, "run_id": run_id,
+    if result.workload is not None:
+        payloads[CGROUP_WORKLOAD_ARTIFACT] = encode_cgroup_workload(result.workload)
+    marker = _json({"version": 2 if result.workload is not None else 1, "scope": ISOLATION_STUDY_SCOPE, "run_id": run_id,
                     "window_start_ns": start, "window_end_ns": end, "listener_barrier_ns": result.listener_barrier_ns,
                     "resume_ack_ns": [{**asdict(member), "monotonic_ns": when} for member, when in result.resume_ack_ns],
                     "recorded_clean_exits": [asdict(exits[_port_key(port)]) for port in ports],
                     "artifacts": {name: {"size_bytes": len(raw), "sha256": sha256(raw).hexdigest()}
                                   for name, raw in payloads.items()}})
-    if len(marker) > _MAX_MARKER_BYTES:
+    if len(marker) > MAX_ISOLATION_STUDY_MARKER_BYTES:
         raise EvidenceError("Isolation packet completion marker exceeds its byte limit")
     return payloads, marker
 
@@ -356,13 +369,13 @@ def verify_isolation_study_packet(directory: Path, *, expected_manifest_sha256: 
                     raise EvidenceError("Isolation packet is incomplete")
 
         marker = path / _COMPLETE
-        manifest = _read_file(marker, _MAX_MARKER_BYTES, "isolation packet completion marker")
+        manifest = _read_file(marker, MAX_ISOLATION_STUDY_MARKER_BYTES, "isolation packet completion marker")
         if expected_manifest_sha256 is not None and sha256(manifest).hexdigest() != expected_manifest_sha256:
             raise EvidenceError("Isolation packet differs from its recorded manifest SHA-256")
         report = _verify_packet(run_id, manifest, lambda name, limit: _read_file(path / name, limit, name), require_names)
         if (
             boot._state(path.lstat(), exact=True) != boot._state(initial, exact=True) or path.resolve(strict=True) != path
-            or _read_file(marker, _MAX_MARKER_BYTES, "isolation packet completion marker") != manifest
+            or _read_file(marker, MAX_ISOLATION_STUDY_MARKER_BYTES, "isolation packet completion marker") != manifest
         ):
             raise EvidenceError("Isolation packet changed during verification")
         return report

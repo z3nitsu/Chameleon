@@ -118,6 +118,8 @@ chameleon network verify-isolation-study "$EVIDENCE_ROOT/$RUN_ID" --manifest-sha
 
 Use an existing private `0700` evidence root owned by the controller account. Read `RUN_ID` and `MANIFEST_SHA256` from the successful qualification report. The packet retains original broker frames, the stopped consoles, and the controller's recorded exit receipts and host monotonic timing. The verifier replays all 14 controls and reports the original broker row and console byte ranges. The three denied destinations per environment must appear on the enrolled ingress as valid UDP and produce no write. Each witness must also report receiving its permitted control. Use the run's independent host and lifecycle observations when assessing the deployment's containment. [Broker capture checks](../chameleon/broker_isolation_capture.py)
 
+Use `--measure-workload-cgroup` inside the dedicated cgroup to retain CPU, memory, and exact process membership for the controller and all six guests. Use `measure-packet-storage --kind isolation-study` with the recorded manifest digest to measure the retained packet on Linux. [Native workload measurement](COLLECTION.md#measure-the-native-udp-workload) · [Native packet storage](COLLECTION.md#measure-native-network-packet-storage)
+
 If the original run requires retirement, use `chameleon network recover-isolation-study RUN_ID --lab "$LAB" --operator-authorized` in its enrolled namespace. A failed or interrupted run yields no completed qualification packet. The study still requires live qualification on the intended dedicated KVM deployment.
 
 ### Scoped guest route probe

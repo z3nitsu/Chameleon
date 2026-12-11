@@ -184,6 +184,8 @@ def main(argv: list[str] | None = None) -> int:
             operation.add_argument("--cleanup-timeout", type=int, default=30, help="Independent cleanup budget in seconds")
         if action == "qualify":
             operation.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
+            operation.add_argument("--measure-workload-cgroup", action="store_true",
+                                   help="Retain cgroup v2 CPU, memory and membership for the isolation study")
         if action == "recover":
             operation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
     show_paused_isolation = network_actions.add_parser("show-isolation-study-paused", help="Read a retired isolation admission report")
@@ -195,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
     verify_isolation_study.add_argument("--manifest-sha256", help="Previously recorded SHA-256 of the complete marker")
     packet_storage = network_actions.add_parser("measure-packet-storage", help="Measure the current Linux allocation of a verified native packet")
     packet_storage.add_argument("packet", type=Path, help="Completed native network packet directory")
-    packet_storage.add_argument("--kind", required=True, choices=("udp-probe", "udp-batch", "dns-study"))
+    packet_storage.add_argument("--kind", required=True, choices=("udp-probe", "udp-batch", "dns-study", "isolation-study"))
     packet_storage.add_argument("--manifest-sha256", required=True, help="Previously recorded SHA-256 of the complete marker")
 
     preflight = commands.add_parser("preflight", help="Inspect one dedicated Blackout VM without changing it")
@@ -551,7 +553,8 @@ def main(argv: list[str] | None = None) -> int:
                     code, output = check_isolation_study_command(timeout=args.timeout, **options)
                 elif args.action == "qualify-isolation-study":
                     code, output = qualify_isolation_study_command(
-                        output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                        output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout,
+                        measure_workload_cgroup=args.measure_workload_cgroup, **options,
                     )
                 elif args.action == "qualify-isolation-study-paused":
                     code, output = qualify_isolation_study_paused_command(

@@ -6,6 +6,7 @@ import unittest
 
 from chameleon.cgroup_workload_evidence import (
     CGROUP_WORKLOAD_ARTIFACT,
+    ISOLATION_CGROUP_WORKLOAD_SCOPE,
     MAX_CGROUP_WORKLOAD_BYTES,
     NativeCgroupWorkload,
     encode_cgroup_workload,
@@ -97,6 +98,21 @@ class CgroupWorkloadEvidenceTests(unittest.TestCase):
         self.assertEqual(self.verify(raw), self.verify(self.raw) | {
             "membership_verification": "exact-pid-set", "artifact_sha256": sha256(raw).hexdigest(),
         })
+
+    def test_isolation_scope_requires_exact_membership_and_cannot_be_read_as_a_udp_batch(self):
+        raw = encode_cgroup_workload(replace(self.exact_workload, scope=ISOLATION_CGROUP_WORKLOAD_SCOPE))
+        report = self.verify(raw, expected_scope=ISOLATION_CGROUP_WORKLOAD_SCOPE)
+        self.assertEqual((report["scope"], report["membership_verification"]), (ISOLATION_CGROUP_WORKLOAD_SCOPE, "exact-pid-set"))
+        with self.assertRaisesRegex(EvidenceError, "run, boot or scope"):
+            self.verify(raw)
+        with self.assertRaisesRegex(EvidenceError, "run, boot or scope"):
+            self.verify(encode_cgroup_workload(self.exact_workload), expected_scope=ISOLATION_CGROUP_WORKLOAD_SCOPE)
+        with self.assertRaisesRegex(EvidenceError, "exact process membership"):
+            encode_cgroup_workload(replace(self.workload, scope=ISOLATION_CGROUP_WORKLOAD_SCOPE))
+        count_only = decode_json_object(self.raw)
+        count_only["scope"] = ISOLATION_CGROUP_WORKLOAD_SCOPE
+        with self.assertRaisesRegex(EvidenceError, "exact process membership"):
+            self.verify(canonical_json(count_only) + b"\n", expected_scope=ISOLATION_CGROUP_WORKLOAD_SCOPE)
 
     def test_exact_membership_rejects_controller_or_guest_substitution_and_boundary_drift(self):
         raw = encode_cgroup_workload(self.exact_workload)

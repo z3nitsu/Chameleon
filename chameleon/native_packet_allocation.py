@@ -12,6 +12,7 @@ import sys
 from .dns_frontend_study_packet import _MAX_MARKER_BYTES, _verify_dns_study_contents
 from .evidence_allocation import EvidenceAllocationError, _STAT_BLOCK_BYTES, _allocation_state, _identity, _observed_file
 from .evidence_manifest import EvidenceError, _SHA256, experiment_id
+from .isolation_study_packet import MAX_ISOLATION_STUDY_MARKER_BYTES, _verify_packet as _verify_isolation_packet
 from .udp_peer_probe_batch_packet import _MAX_BATCH_MARKER_BYTES, _verify_udp_batch_packet_contents
 from .udp_peer_probe_packet import _COMPLETE, _MAX_COMPLETE_BYTES, _verify_udp_packet_contents
 
@@ -20,6 +21,7 @@ _PACKET_READERS = {
     "udp-probe": (_MAX_COMPLETE_BYTES, _verify_udp_packet_contents),
     "udp-batch": (_MAX_BATCH_MARKER_BYTES, _verify_udp_batch_packet_contents),
     "dns-study": (_MAX_MARKER_BYTES, _verify_dns_study_contents),
+    "isolation-study": (MAX_ISOLATION_STUDY_MARKER_BYTES, _verify_isolation_packet),
 }
 
 
@@ -62,6 +64,7 @@ def _measure_packet(
     if sha256(manifest).hexdigest() != manifest_sha256:
         raise EvidenceAllocationError("The native packet completion marker does not match its recorded digest")
     verified = verify(path.name, manifest, read=read, require_names=require_names)
+    verification = verified if isinstance(verified, dict) else verified.report
 
     for name, previous in observed.items():
         info = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -82,14 +85,14 @@ def _measure_packet(
     directory_allocated = initial.st_blocks * _STAT_BLOCK_BYTES
     report: dict[str, object] = {
         "schema_version": 1, "scope": "native-network-packet-filesystem-allocation",
-        "packet_scope": verified.report["scope"], "run_id": path.name, "manifest_sha256": manifest_sha256,
+        "packet_scope": verification["scope"], "run_id": path.name, "manifest_sha256": manifest_sha256,
         "checked_at_utc": datetime.now(UTC).isoformat(), "stat_block_bytes": _STAT_BLOCK_BYTES,
         "files": files, "directory_allocated_bytes": directory_allocated,
         "total_logical_bytes": sum(info.st_size for info in observed.values()),
         "total_allocated_bytes": directory_allocated + _STAT_BLOCK_BYTES * sum(info.st_blocks for info in observed.values()),
     }
-    if "workload_resources" in verified.report:
-        report["recorded_workload"] = verified.report["workload_resources"]
+    if "workload_resources" in verification:
+        report["recorded_workload"] = verification["workload_resources"]
     return report
 
 
