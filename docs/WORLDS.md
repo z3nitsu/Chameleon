@@ -44,18 +44,21 @@ The Ethernet qualification worker answers ARP and unshaped UDP DNS for the enrol
 
 ### Local broker demonstration
 
-Run this Linux demonstration from the repository root using Python 3.12 or later. The same commands work with the installed `chameleon` executable. It uses two instances of the same reviewed UDP topology, sharing their logical addresses, MACs, ports, and directed rules. Each instance has a distinct traffic tag and uses its own anonymous Unix socketpairs. The demo needs no VM, listener, network interface, or privileged setup. [Fixture topology](../examples/networks/udp-peer.json)
+Run this Linux demonstration from the repository root using Python 3.12 or later. The same commands work with the installed `chameleon` executable. It runs 2–32 independent copies of the same reviewed two-machine UDP topology. The copies use the same logical addresses, MACs, ports, and directed rules. Each has its own traffic tag and two real anonymous Unix socketpairs. Run it as an ordinary user. [Fixture topology](../examples/networks/udp-peer.json)
 
 ```sh
 umask 077
 demo_dir=$(mktemp -d)
-python -m chameleon network demo-broker examples/networks/udp-peer.json > "$demo_dir/packet.json"
+python -m chameleon network demo-broker examples/networks/udp-peer.json \
+  --instances 3 > "$demo_dir/packet.json"
 python -m chameleon network verify-broker-demo "$demo_dir/packet.json"
 python -m chameleon network verify-broker-demo "$demo_dir/packet.json" \
-  --instance beta --outcome reply-denied
+  --instance instance-03 --outcome reply-denied
 ```
 
-Both senders submit their probe before either receiver is read. In each instance, the forward probe and reverse control reach their respective peer streams. The broker retains the reverse reply as a denied ingress. The driver reads to clean stream closure to check for extra deliveries, and the verifier replays both environments' policy before returning either raw row. The report includes the packet digest, per-instance trace digests, and byte offsets and lengths into the UTF-8 `broker_jsonl` strings. Repeating the demo with the same topology reproduces the raw traces, peer frames and dispositions. The measured monotonic timestamps vary between runs.
+The two-instance default retains the version 1 packet with `alpha` and `beta`. Passing `--instances 2` has the same behavior. A larger run writes a version 2 packet with the exact `instance_count` and adds `instance-03` through the requested count, up to `instance-32`. The same verification command accepts both packet versions.
+
+All senders submit their probe before the driver reads the receiver streams. In each instance, the forward probe and reverse control reach their respective peer streams. The broker retains the reverse reply as a denied ingress. The driver reads to clean stream closure to check for extra deliveries. Verification replays every instance's policy before returning any selected raw row. The report includes the packet digest, per-instance trace digests, and byte offsets and lengths into the UTF-8 `broker_jsonl` strings. Repeating the demo with the same topology and instance count reproduces the raw traces, peer frames, and dispositions. The measured monotonic timestamps vary between runs.
 
 The packet is scoped to these local broker and peer-stream observations. Its digest identifies the bytes supplied to the verifier and the report checks their consistency. Use the managed procedure below for guest execution, containment and cleanup evidence. [Concurrent native qualification](#qualify-concurrent-native-udp-environments)
 

@@ -33,9 +33,10 @@ def main(argv: list[str] | None = None) -> int:
     check_adapter.add_argument("--adapter", required=True, choices=("qemu-ethernet", "qemu-dns"))
     broker_demo = network_actions.add_parser("demo-broker", help="Run the concurrent UDP fixture on local Unix sockets")
     broker_demo.add_argument("config", metavar="TOPOLOGY", type=Path, help="Path to the reviewed UDP peer topology JSON")
+    broker_demo.add_argument("--instances", metavar="COUNT", type=int, default=2, help="Independent fixture instances (2 to 32, default 2)")
     verify_demo = network_actions.add_parser("verify-broker-demo", help="Verify or inspect a saved local broker demonstration")
     verify_demo.add_argument("packet", type=Path, help="Path to the saved demonstration JSON")
-    verify_demo.add_argument("--instance", help="Environment instance, alpha or beta")
+    verify_demo.add_argument("--instance", help="Environment ID, such as alpha, beta or instance-03")
     verify_demo.add_argument("--outcome", help="Exchange outcome from the verified report")
     network_actions.add_parser("check-unix-diag", help="Check Linux socket diagnostic prerequisites without opening a socket")
     check_transports = network_actions.add_parser(
@@ -299,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.action == "demo-broker":
                 from .broker_demo import run_broker_demo
 
-                output = run_broker_demo(args.config)
+                output = run_broker_demo(args.config, instances=args.instances)
             elif args.action == "verify-broker-demo":
                 from .broker_demo import verify_broker_demo_packet
 

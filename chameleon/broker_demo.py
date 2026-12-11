@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run and verify a fixed two-instance UDP demonstration on local socketpairs."""
+"""Run and verify concurrent UDP demonstrations on private local socketpairs."""
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -14,10 +14,10 @@ from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object, re
 from .controller import Budget, RunCancelled
 from .events import MAX_COUNTER
 from .evidence_manifest import _fields, canonical_json
-from .network_attribution import NetworkAttachment, NetworkEnvironmentBindings
-from .network_environment import NetworkEnvironmentPlan, validate_network_environment
+from .network_attribution import NetworkAttachment, NetworkEnvironmentBindings, _MAX_ENVIRONMENTS
+from .network_environment import MAX_MACHINES, NetworkEnvironmentPlan, validate_network_environment
 from .network_ethernet import EthernetPort
-from .network_frames import UdpFrame, _encode_udp_frame
+from .network_frames import MAX_ETHERNET_FRAME_BYTES, UdpFrame, _encode_udp_frame
 from .qemu_ethernet_service import EthernetServiceResult
 from .qemu_stream_network import QemuFrameStream
 from .smoke_cli import _cancellation_signals
@@ -33,9 +33,14 @@ from .udp_peer_probe_trace import MAX_UDP_PEER_TRACE_BYTES
 
 DEMO_INSTANCES = ("alpha", "beta")
 DEMO_OUTCOMES = ("probe-forwarded", "reply-denied", "control-forwarded")
+MAX_DEMO_INSTANCES = min(_MAX_ENVIRONMENTS, MAX_MACHINES // 2)
+_INSTANCE_IDS = (*DEMO_INSTANCES, *(f"instance-{index:02d}" for index in range(3, MAX_DEMO_INSTANCES + 1)))
 _SCOPE = "local-udp-broker-demo"
 _STAGE_SECONDS = 10
-_MAX_PACKET_BYTES = MAX_CONFIG_BYTES + 4 * MAX_UDP_PEER_TRACE_BYTES
+_MAX_V1_PACKET_BYTES = MAX_CONFIG_BYTES + 4 * MAX_UDP_PEER_TRACE_BYTES
+# JSON escapes the ASCII trace. Each pair also retains two hex-encoded received frames.
+_MAX_PAIR_BYTES = 2 * MAX_UDP_PEER_TRACE_BYTES + 4 * MAX_ETHERNET_FRAME_BYTES + 1024
+_MAX_PACKET_BYTES = MAX_CONFIG_BYTES + MAX_DEMO_INSTANCES * _MAX_PAIR_BYTES
 _PACKET_FIELDS = {"version", "scope", "topology", "window_start_ns", "window_end_ns", "pairs"}
 _PAIR_FIELDS = {"instance_id", "broker_jsonl", "completed_ns", "received"}
 _ROLES = ("sender", "receiver")
@@ -58,13 +63,20 @@ def _fixture_frame(port: EthernetPort, probe: UdpPeerProbeEnrollment, source: in
     ))
 
 
-def _demo_pairs(plan: NetworkEnvironmentPlan) -> tuple[_DemoPair, ...]:
+def _require_instance_count(value: object, *, minimum: int = 2) -> int:
+    if type(value) is not int or not minimum <= value <= MAX_DEMO_INSTANCES:
+        raise ConfigurationError(f"The local broker demonstration requires {minimum} through {MAX_DEMO_INSTANCES} instances")
+    return value
+
+
+def _demo_pairs(plan: NetworkEnvironmentPlan, *, instances: int = 2) -> tuple[_DemoPair, ...]:
+    instance_ids = _INSTANCE_IDS[:_require_instance_count(instances)]
     machines = cast(list[dict[str, object]], plan.settings()["machines"])
     networks = {machine["id"]: machine["network"] for machine in machines}
     if networks.keys() != set(_ROLES) or any(network is None for network in networks.values()):
         raise ConfigurationError("The local broker demo requires exactly two connected machines named sender and receiver")
     pairs = []
-    for instance in DEMO_INSTANCES:
+    for instance in instance_ids:
         attachments = tuple(NetworkAttachment(
             role, cast(str, networks[role]), "local-stream", f"{instance}-{role}", role, "demo-v1",
         ) for role in _ROLES)
@@ -119,21 +131,22 @@ def _pair_document(pair: _DemoPair, result: EthernetServiceResult, received: lis
     }
 
 
-def run_broker_demo(topology_path: Path) -> dict[str, object]:
-    """Execute both pairs over the same private broker stage and retain observed bytes."""
+def run_broker_demo(topology_path: Path, *, instances: int = 2) -> dict[str, object]:
+    """Execute the enrolled pairs over one private broker stage and retain observed bytes."""
+    _require_instance_count(instances)
     if sys.platform != "linux":
         raise ConfigurationError("The local broker demonstration requires Linux Unix sockets")
     from .local_ethernet import open_local_ethernet_environments, serve_local_ethernet_environments
 
     try:
         plan = validate_network_environment(read_json_object(topology_path))
-        pairs = _demo_pairs(plan)
+        pairs = _demo_pairs(plan, instances=instances)
         groups = tuple((pair.environment, (pair.sender, pair.receiver)) for pair in pairs)
         with _cancellation_signals() as cancellation, open_local_ethernet_environments(groups) as (runtimes, peers):
             budget = Budget(_SCOPE, monotonic() + _STAGE_SECONDS, cancellation)
             with ThreadPoolExecutor(max_workers=1) as worker:
                 service = worker.submit(
-                    serve_local_ethernet_environments, runtimes, budget=budget, max_ports=4, max_frames_per_port=8,
+                    serve_local_ethernet_environments, runtimes, budget=budget, max_ports=2 * instances, max_frames_per_port=8,
                 )
                 try:
                     received = _exercise_peers(pairs, peers, budget.deadline)
@@ -143,11 +156,13 @@ def run_broker_demo(topology_path: Path) -> dict[str, object]:
         window_start, window_end = results[0].window_start_ns, results[0].window_end_ns
         if any((result.window_start_ns, result.window_end_ns) != (window_start, window_end) for result in results):
             raise ConfigurationError("The demonstration requires one shared broker observation window")
-        packet = {
-            "version": 1, "scope": _SCOPE, "topology": plan.settings(),
+        packet: dict[str, object] = {
+            "version": 1 if instances == 2 else 2, "scope": _SCOPE, "topology": plan.settings(),
             "window_start_ns": window_start, "window_end_ns": window_end,
-            "pairs": [_pair_document(pair, result, frames) for pair, result, frames in zip(pairs, results, received, strict=True)],
         }
+        if instances > 2:
+            packet["instance_count"] = instances
+        packet["pairs"] = [_pair_document(pair, result, frames) for pair, result, frames in zip(pairs, results, received, strict=True)]
         _verify_packet(packet, instance_id=None, outcome=None)
         return packet
     except TimeoutError as exc:
@@ -157,9 +172,12 @@ def run_broker_demo(topology_path: Path) -> dict[str, object]:
 
 
 def _verify_packet(packet: dict[str, object], *, instance_id: str | None, outcome: str | None) -> dict[str, object]:
-    data = _fields(packet, "broker demonstration packet", _PACKET_FIELDS)
-    if type(data["version"]) is not int or data["version"] != 1 or data["scope"] != _SCOPE:
+    version = packet.get("version")
+    if type(version) is not int or version not in (1, 2) or packet.get("scope") != _SCOPE:
         raise ConfigurationError("The packet is outside the local broker demonstration format")
+    fields = _PACKET_FIELDS if version == 1 else _PACKET_FIELDS | {"instance_count"}
+    data = _fields(packet, "broker demonstration packet", fields)
+    instances = len(DEMO_INSTANCES) if version == 1 else _require_instance_count(data["instance_count"], minimum=3)
     plan = validate_network_environment(data["topology"])
     if canonical_json(data["topology"]) != plan.canonical_json:
         raise ConfigurationError("The demonstration topology differs from its canonical settings")
@@ -167,12 +185,12 @@ def _verify_packet(packet: dict[str, object], *, instance_id: str | None, outcom
     if type(start) is not int or type(end) is not int or not 0 <= start < end <= MAX_COUNTER:
         raise ConfigurationError("The demonstration records an invalid broker window")
     pairs = data["pairs"]
-    if type(pairs) is not list or len(pairs) != len(DEMO_INSTANCES):
-        raise ConfigurationError("The demonstration packet requires both original environment instances")
+    if type(pairs) is not list or len(pairs) != instances:
+        raise ConfigurationError("The demonstration packet requires its complete environment roster")
 
     summaries = []
     selected = None
-    for value, pair in zip(pairs, _demo_pairs(plan), strict=True):
+    for value, pair in zip(pairs, _demo_pairs(plan, instances=instances), strict=True):
         row = _fields(value, "broker demonstration environment", _PAIR_FIELDS)
         instance = pair.environment.instance_id
         if row["instance_id"] != instance:
@@ -204,23 +222,31 @@ def _verify_packet(packet: dict[str, object], *, instance_id: str | None, outcom
                         "text": raw[exchange.offset:exchange.offset + exchange.length].decode("ascii")}
 
     report: dict[str, object] = {
-        "ok": True, "version": 1, "scope": _SCOPE, "topology_sha256": plan.sha256,
-        "window_start_ns": start, "window_end_ns": end, "pairs": summaries,
+        "ok": True, "version": version, "scope": _SCOPE, "topology_sha256": plan.sha256,
+        "window_start_ns": start, "window_end_ns": end,
     }
+    if version == 2:
+        report["instance_count"] = instances
+    report["pairs"] = summaries
     if selected is not None:
         report["raw"] = selected
+    elif instance_id is not None:
+        raise ConfigurationError("The selected instance is absent from the demonstration packet")
     return report
 
 
 def verify_broker_demo_packet(path: Path, *, instance_id: str | None = None, outcome: str | None = None) -> dict[str, object]:
     """Verify the portable demonstration packet and optionally return one original row."""
     if (instance_id is None) != (outcome is None) or (instance_id is not None and (
-        instance_id not in DEMO_INSTANCES or outcome not in DEMO_OUTCOMES
+        instance_id not in _INSTANCE_IDS or outcome not in DEMO_OUTCOMES
     )):
         raise ConfigurationError("Select both a reviewed demonstration instance and exchange outcome")
     try:
         raw = _read_file(path, _MAX_PACKET_BYTES, "broker demonstration packet")
-        report = _verify_packet(decode_json_object(raw), instance_id=instance_id, outcome=outcome)
+        packet = decode_json_object(raw)
+        if packet.get("version") == 1 and len(raw) > _MAX_V1_PACKET_BYTES:
+            raise ConfigurationError("The version 1 demonstration packet exceeds its byte limit")
+        report = _verify_packet(packet, instance_id=instance_id, outcome=outcome)
         return {**report, "packet_sha256": sha256(raw).hexdigest()}
     except ValueError as exc:
         raise ConfigurationError(str(exc)) from exc
