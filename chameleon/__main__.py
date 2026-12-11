@@ -201,6 +201,16 @@ def main(argv: list[str] | None = None) -> int:
     pending = operations.add_parser("pending", help="Verify raw files indexed before a bundle was sealed")
     pending.add_argument("root", type=Path, help="Private evidence root directory")
     pending.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    corroborate = operations.add_parser(
+        "corroborate-network-smoke", help="Check reviewed fixture receipts against independently collected DNS and HTTP evidence",
+    )
+    corroborate.add_argument("root", type=Path, help="Private evidence root directory")
+    corroborate.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    corroborate.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    corroborate.add_argument(
+        "--dns-scope", nargs=4, metavar=("BOOT_UUID", "DEVICE", "NAMESPACE_INODE", "ANALYSIS_IFINDEX"),
+        help="Independent analysis TAP and namespace identities from the original paired enrollment",
+    )
 
     compare = commands.add_parser("compare", help="Compare cohorts of sealed evidence bundles")
     compare.add_argument("root", type=Path, help="Private evidence root for baseline runs and, by default, candidate runs")
@@ -462,7 +472,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(output, indent=2, sort_keys=True))
                 return exit_code
         elif args.command == "evidence":
-            output = _check_evidence(args.root, args.experiment_id, args.action, getattr(args, "event_id", None))
+            if args.action == "corroborate-network-smoke":
+                output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
+            else:
+                output = _check_evidence(args.root, args.experiment_id, args.action, getattr(args, "event_id", None))
         elif args.command == "compare":
             output = _compare(
                 args.root, args.baseline, args.candidate, candidate_root=args.candidate_root, fixture_profiles=args.fixture_profiles,
@@ -575,6 +588,28 @@ def _check_evidence(root: Path, experiment_id: str, action: str, event_id: str |
                 return {"ok": True, "event": event.to_dict(), "raw_base64": original}
         raise EvidenceError("Event was not found in the evidence bundle")
     except EvidenceError as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _corroborate_network_smoke(
+    root: Path, experiment_id: str, manifest_sha256: str, dns_scope: list[str] | None,
+) -> dict[str, object]:
+    from .evidence import EvidenceBundle, EvidenceError
+    from .fixture_network_corroboration import FixtureNetworkCorroborationError, corroborate_fixture_network
+    from .link_topology import LinkTopologyError, NetworkNamespaceIdentity
+
+    expected_scope = None
+    if dns_scope is not None:
+        boot_id, device, inode, ifindex = dns_scope
+        try:
+            namespace = NetworkNamespaceIdentity(boot_id=boot_id, device=int(device), inode=int(inode))
+            expected_scope = namespace, int(ifindex)
+        except (ValueError, LinkTopologyError) as exc:
+            raise ConfigurationError("DNS scope requires a valid boot UUID and numeric namespace and interface identities") from exc
+    try:
+        bundle = EvidenceBundle.open(root, experiment_id)
+        return {"ok": True, **corroborate_fixture_network(bundle, manifest_sha256=manifest_sha256, expected_dns_scope=expected_scope)}
+    except (EvidenceError, FixtureNetworkCorroborationError) as exc:
         raise ConfigurationError(str(exc)) from exc
 
 

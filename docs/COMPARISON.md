@@ -57,6 +57,18 @@ chameleon compare "$BLACKOUT_STATE/evidence" --fixture-profiles \
 
 Check for unavailable DNS and HTTP receipts in Blackout and DNS `NOERROR` and HTTP `200` receipts in Ghost Internet. Open the original receipt and trace byte ranges from the report, then compare the Ghost receipts with its independently collected DNS and HTTP observations. For Broken Internet, the expected receipts are DNS `NXDOMAIN` and HTTP `503`. For Slow Internet and Custom World, use the reviewed fixture's deadline and that deployment's enrolled policy to interpret availability. Record results and measured conditions for each cohort. These are experimental expectations, and the live cross-world case study still requires qualification. [Fixture expectations](../fixtures/README.md#network-smoke) · [Repeatability and containment gates](ROADMAP.md#release-gates)
 
+### Corroborate one network smoke run
+
+Record the per-run `manifest_sha256` from the fixture profile report when accepting the sealed bundle. For paired runs, retain the host boot ID, namespace device and inode, and analysis TAP ifindex independently with the deployment enrollment. Supply those identities from the original enrollment when verifying DNS capture. Use the same report command without `--dns-scope` for Blackout or runs without retained DNS capture.
+
+```sh
+chameleon evidence corroborate-network-smoke "$EVIDENCE_ROOT" "$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256" \
+  --dns-scope "$BOOT_UUID" "$NETNS_DEVICE" "$NETNS_INODE" "$ANALYSIS_IFINDEX"
+```
+
+For paired runs, collect the independent DNS PCAP and HTTP access log with `--capture-dns --capture-http` where those collectors apply. The corroboration report distinguishes matching observations, conflicting results, ambiguous sets of observations, and missing or unusable sources. Each matching observation retains its exact raw byte locator. A successful report command means the sealed bundle and selected manifest were readable and verified. Use the separate protocol results to assess the run. Assess coverage of unobserved traffic and external network isolation through their separate qualification controls. Keep the run, report, and independent scope together in private research storage. [Paired collectors](COLLECTION.md#paired-network-smoke-startup) · [Evidence contract](EVIDENCE.md)
+
 ## Verifying a saved report
 
 Verify a workspace export or a successful CLI comparison with per-run manifest digests. Supply the original baseline evidence directory and the candidate evidence directory if they differ.

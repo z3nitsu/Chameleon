@@ -1,0 +1,233 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Match sealed fixture receipts with independent retained DNS and HTTP bytes."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from io import BytesIO, StringIO
+import json
+import unittest
+from unittest.mock import patch
+
+from chameleon.__main__ import main
+from chameleon.controller import EvidenceStatus, Outcome
+from chameleon.evidence import EvidenceBundle, _raw_path
+from chameleon.events import RawReference
+from chameleon.fixture_network_corroboration import FixtureNetworkCorroborationError, corroborate_fixture_network
+from chameleon.paired_http_console import encode_http_console_limit, encode_http_console_row
+from fixtures import blackout_smoke_supervisor as supervisor
+from test_fixture_receipts import network
+from test_http_log import LINE
+from test_network_smoke_evidence import result, transcript
+from test_network_smoke_store import RUN
+from test_paired_dns_capture_evidence import capture, envelope, tcp_control
+from test_paired_dns_capture_store import _SCOPE, _peer_frame
+from test_pcap import A_RECORD, QUESTION, dns
+import test_fixture_profile_report as profile_fixture
+import test_paired_http_store as paired_fixture
+
+
+def fixture_console(*, rcode=0, status=200):
+    _, trace, _ = transcript(0)
+    stdout = (
+        network("dns_reply", outcome="observed", rcode=rcode)
+        + network("http_reply", outcome="observed", status_code=status)
+        + network("fixture_completed", exit_code=0)
+    )
+    recorded = supervisor._Capture(outcome="exited", returncode=0)
+    recorded.trace.append(trace)
+    recorded.stdout.append(stdout)
+    output = BytesIO()
+    supervisor._emit(output, recorded, prefix=supervisor._NETWORK_PREFIX)
+    return result(output.getvalue())
+
+
+def exchange(*, transaction=123, rcode=0, request_flags=0, reply_question=QUESTION):
+    request = _peer_frame(dns(transaction=transaction, flags=request_flags))
+    response = _peer_frame(dns(transaction=transaction, flags=0x8400 | rcode, question=reply_question,
+                               answers=(A_RECORD,) if not rcode else ()), response=True)
+    return request, response
+
+
+class FixtureNetworkCorroborationTests(unittest.TestCase):
+    def paired(
+        self, *, frames=(), http_lines=(), include_tcp=False, fixture=True, retain_dns=True, retain_http=True, http_limit=False,
+    ):
+        staged = paired_fixture.PairedHttpStoreTests()
+        self.addCleanup(staged.doCleanups)
+        staged.setUp()
+        staged._prepare(analysis=False, dns_scope=_SCOPE, include_tcp=include_tcp)
+        if fixture:
+            staged.store.stage_capture(RUN, fixture_console())
+        if retain_dns:
+            observation = envelope(capture(*frames), run_id=RUN, kernel_packets=len(frames) + 1, kernel_drops=1)
+            staged.store.stage_dns_capture(RUN, replace(observation, include_tcp=include_tcp))
+        if retain_http:
+            offset = 0
+            rows = []
+            for line in http_lines:
+                rows.append(encode_http_console_row(line, offset=offset))
+                offset += len(line)
+            if http_limit:
+                rows.append(encode_http_console_limit(offset=offset))
+            staged.store.stage_http_capture(RUN, staged._evidence(staged.prefix + b"".join(rows)))
+        if fixture:
+            return staged.store.publish(staged._terminal())
+        terminal = staged._terminal(outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.PARTIAL)
+        return staged.store.publish(terminal)
+
+    def corroborate(self, bundle, *, scope=_SCOPE):
+        return corroborate_fixture_network(bundle, manifest_sha256=bundle.manifest.sha256, expected_dns_scope=scope)
+
+    def assert_references(self, bundle, report, frames):
+        dns_pair, = report["dns"]["independent"]["pairs"]
+        for key, frame in zip(("request", "response"), frames, strict=True):
+            receipt = dns_pair[key]
+            self.assertEqual(bundle.inspect(RawReference.from_mapping(receipt["raw_ref"]))[16:], frame)
+            self.assertEqual(receipt["observed_at"]["clock_domain"], "host-pcap")
+        http_pair, = report["http"]["independent"]["pairs"]
+        self.assertEqual(http_pair["request"]["raw_ref"], http_pair["response"]["raw_ref"])
+        self.assertEqual(bundle.inspect(RawReference.from_mapping(http_pair["response"]["raw_ref"])), LINE)
+        for kind in ("dns", "http"):
+            raw = bundle.inspect(RawReference.from_mapping(report[kind]["fixture_receipt"]["raw_ref"]))
+            self.assertIn(f'"event": "{kind}_reply"'.encode(), raw)
+        original_exit = bundle.inspect(RawReference.from_mapping(report["trace_exit"]["raw_ref"]))
+        self.assertIn(b"+++ exited with 0 +++", original_exit)
+
+    def test_unique_reviewed_exchanges_match_original_bytes_in_both_packet_profiles(self):
+        frames = exchange()
+        for include_tcp in (False, True):
+            with self.subTest(include_tcp=include_tcp):
+                captured = (*frames, frames[0][:12] + tcp_control(0x02, 10, 0)[12:]) if include_tcp else frames
+                bundle = self.paired(frames=captured, http_lines=(LINE,), include_tcp=include_tcp, http_limit=True)
+                report = self.corroborate(bundle)
+                self.assertEqual((report["experiment_id"], report["manifest_sha256"]), (RUN, bundle.manifest.sha256))
+                self.assertEqual(report["recorded_exit_code"], 0)
+                self.assertEqual(report["evidence_status"], "complete")
+                for kind, code in (("dns", 0), ("http", 200)):
+                    self.assertEqual(report[kind]["status"], "corroborated")
+                    self.assertEqual(report[kind]["independent"]["pairs"][0]["code"], code)
+                version = report["dns"]["independent"]["pairs"][0]["request"]["collector"]["version"]
+                self.assertEqual(version, "2" if include_tcp else "1")
+                self.assertEqual(report["dns"]["independent"]["health"]["kernel_drops"], 1)
+                self.assertIsNone(report["dns"]["independent"]["health"]["capture_limit"])
+                self.assertEqual(report["http"]["independent"]["health"]["limit_reasons"], ["guest-export-limit"])
+                if include_tcp:
+                    self.assertIn({"code": "outside-scope", "count": 1}, report["dns"]["independent"]["issues"])
+                self.assert_references(bundle, report, frames)
+
+    def test_different_retained_codes_report_conflict_without_hiding_original_receipts(self):
+        http_unavailable = LINE.replace(b'"status":"200"', b'"status":"503"')
+        self.assertNotEqual(http_unavailable, LINE)
+        bundle = self.paired(frames=exchange(rcode=3), http_lines=(http_unavailable,))
+        report = self.corroborate(bundle)
+        self.assertEqual((report["dns"]["status"], report["http"]["status"]), ("mismatch", "mismatch"))
+        self.assertEqual(report["dns"]["fixture_receipt"]["rcode"], 0)
+        self.assertEqual(report["dns"]["independent"]["pairs"][0]["code"], 3)
+        self.assertEqual(report["http"]["fixture_receipt"]["status_code"], 200)
+        self.assertEqual(report["http"]["independent"]["pairs"][0]["code"], 503)
+
+    def test_repeated_plausible_exchanges_are_ambiguous_even_when_all_codes_agree(self):
+        bundle = self.paired(frames=(*exchange(), *exchange(transaction=124)), http_lines=(LINE, LINE))
+        report = self.corroborate(bundle)
+        for kind in ("dns", "http"):
+            self.assertEqual(report[kind]["status"], "ambiguous")
+            self.assertEqual(report[kind]["independent"]["matching_pairs"], 2)
+
+    def test_wrong_wire_profile_and_unretained_evidence_remain_distinct(self):
+        numeric_host = LINE.replace(b'"host":"fixture.test"', b'"host":"192.0.2.2"')
+        self.assertNotEqual(numeric_host, LINE)
+        bundle = self.paired(frames=exchange(request_flags=0x0100), http_lines=(numeric_host,))
+        report = self.corroborate(bundle)
+        self.assertEqual(report["dns"]["independent"]["status"], "no-linked-exchange")
+        self.assertEqual(report["http"]["independent"]["status"], "no-linked-exchange")
+        for kind in ("dns", "http"):
+            with self.subTest(kind=kind):
+                self.assertEqual(report[kind]["status"], "missing-independent")
+        bundle = self.paired(retain_dns=False, retain_http=False)
+        report = self.corroborate(bundle)
+        for kind in ("dns", "http"):
+            self.assertEqual(report[kind]["status"], "missing-independent")
+            self.assertEqual(report[kind]["independent"]["status"], "missing-artifacts")
+
+    def test_dns_reply_must_echo_the_fixed_question_bytes_and_duplicate_replies_are_ambiguous(self):
+        altered = exchange(reply_question=QUESTION.replace(b"fixture", b"Fixture"))
+        report = self.corroborate(self.paired(frames=altered))
+        self.assertEqual(report["dns"]["status"], "missing-independent")
+        self.assertEqual(report["dns"]["independent"]["status"], "no-linked-exchange")
+        request, response = exchange()
+        report = self.corroborate(self.paired(frames=(request, response, response)))
+        self.assertEqual(report["dns"]["status"], "ambiguous")
+        self.assertEqual(report["dns"]["independent"]["matching_pairs"], 1)
+
+    def test_dns_requires_independent_scope_and_invalid_http_remains_visible(self):
+        bundle = self.paired(frames=exchange(), http_lines=(b'{"malformed":true}\n',))
+        missing_scope = self.corroborate(bundle, scope=None)
+        self.assertEqual(missing_scope["dns"]["status"], "scope-required")
+        self.assertEqual(missing_scope["http"]["status"], "invalid")
+        wrong_scope = (_SCOPE[0], _SCOPE[1] + 1)
+        invalid = self.corroborate(bundle, scope=wrong_scope)
+        self.assertEqual(invalid["dns"]["status"], "invalid")
+        with self.assertRaisesRegex(FixtureNetworkCorroborationError, "independently enrolled"):
+            self.corroborate(bundle, scope=(_SCOPE[0], True))
+
+    def test_blackout_unavailable_and_absent_fixture_do_not_make_a_network_claim(self):
+        profiles = profile_fixture.FixtureProfileReportTests()
+        self.addCleanup(profiles.doCleanups)
+        profiles.setUp()
+        available = self.corroborate(profiles.bundle(fixture_exit=1), scope=None)
+        absent = self.corroborate(profiles.bundle(), scope=None)
+        self.assertEqual(available["recorded_exit_code"], 1)
+        self.assertIsNone(absent["trace_exit"])
+        for kind in ("dns", "http"):
+            self.assertEqual(available[kind]["status"], "unavailable")
+            self.assertEqual(available[kind]["independent"]["status"], "not-selected")
+            self.assertEqual(available[kind]["independent"]["matching_pairs"], 0)
+            self.assertEqual(absent[kind]["status"], "missing-fixture")
+        paired = self.corroborate(self.paired(frames=exchange(), http_lines=(LINE,), fixture=False))
+        for kind in ("dns", "http"):
+            self.assertEqual(paired[kind]["status"], "missing-fixture")
+            self.assertEqual(paired[kind]["independent"]["status"], "matched")
+
+    def test_manifest_pin_precedes_artifact_reads_and_trace_projection_is_reverified(self):
+        profiles = profile_fixture.FixtureProfileReportTests()
+        self.addCleanup(profiles.doCleanups)
+        profiles.setUp()
+        bundle = profiles.bundle(fixture_exit=1)
+        with patch.object(EvidenceBundle, "verify", side_effect=AssertionError("artifact read before pin")):
+            with self.assertRaisesRegex(FixtureNetworkCorroborationError, "selected manifest"):
+                corroborate_fixture_network(bundle, manifest_sha256="0" * 64)
+        forged = profiles.bundle(forged_trace_ref=True)
+        with self.assertRaises(FixtureNetworkCorroborationError):
+            self.corroborate(forged, scope=None)
+
+    def test_cli_checks_both_sources_and_refuses_wrong_manifest_or_changed_bytes(self):
+        bundle = self.paired(frames=exchange(), http_lines=(LINE,))
+        namespace, ifindex = _SCOPE
+
+        def invoke(digest):
+            with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+                code = main([
+                    "evidence", "corroborate-network-smoke", str(bundle._path.parent), RUN,
+                    "--manifest-sha256", digest, "--dns-scope", namespace.boot_id,
+                    str(namespace.device), str(namespace.inode), str(ifindex),
+                ])
+            return code, stdout.getvalue(), stderr.getvalue()
+
+        digest = bundle.manifest.sha256
+        code, stdout, stderr = invoke(digest)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(json.loads(stdout), {"ok": True, **self.corroborate(bundle)})
+        code, stdout, stderr = invoke("0" * 64)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("selected manifest", json.loads(stderr)["error"])
+
+        raw = _raw_path(bundle._path, "fixture-stdout")
+        original = raw.read_bytes()
+        raw.write_bytes(b"!" + original[1:])
+        code, stdout, stderr = invoke(digest)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIs(json.loads(stderr)["ok"], False)
+
+
+if __name__ == "__main__":
+    unittest.main()
