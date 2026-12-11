@@ -85,6 +85,17 @@ class NetemCalibrationTests(unittest.TestCase):
                 self.assertEqual(stages[1]["min_send_completion_to_receive_ns"], 149_999_999)
                 self.assertIsNone(stages[2]["max_send_completion_to_receive_ns"])
 
+    def test_slow_requires_the_measured_delay_even_with_correct_qdisc_and_counters(self):
+        source = _observations(slow_timeouts=0)
+        slow = next(stage for stage in source["stages"] if stage["name"] == "slow")
+        first = slow["samples"][0]
+        first["observed_ns"] = first["sent_after_ns"] + 145_000_000
+        report = verify_netem_calibration(canonical_json(source))
+        self.assertEqual(report["stages"][3]["min_send_completion_to_receive_ns"], 145_000_000)
+        first["observed_ns"] -= 1
+        with self.assertRaisesRegex(NetemCalibrationError, "required delay"):
+            verify_netem_calibration(canonical_json(source))
+
     def test_stats_are_exact_native_fields_and_reject_nonempty_or_offloaded_root(self):
         case = CALIBRATION_CASES[0]
         raw = _listing(case).encode("ascii")

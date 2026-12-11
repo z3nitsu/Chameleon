@@ -159,7 +159,7 @@ def _verify_stage(case: CalibrationCase, value: object, previous_observed: int) 
             raise NetemCalibrationError("Calibration frame was observed after its deadline")
         if case.plan is None and observed - sent_before >= _BASELINE_MAX_NS:
             raise NetemCalibrationError("Calibration unshaped control exceeded its latency bound")
-        if case.name == "delay" and elapsed < _DELAY_MIN_NS:
+        if case.plan is not None and case.plan.delay_ms and elapsed < _DELAY_MIN_NS:
             raise NetemCalibrationError("Calibration delay control did not exhibit its required delay")
         latencies.append(elapsed)
 
