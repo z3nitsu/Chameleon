@@ -30,7 +30,7 @@ from test_blackout_probe_build import archive_entries, synthetic_elf
 from test_blackout_smoke_build import ENCODINGS, LIBC, LOADER, PYTHON, runtime_elf, sha256
 from test_qemu_dns_frontend_config import _TOPOLOGY as _ENROLLED_TOPOLOGY, dns_study_document
 from test_scoped_route_probe import DNS_SIDECAR, SIDECAR
-from tools import build_dns_frontend_study as builder
+from tools import build_blackout_probe, build_dns_frontend_study as builder
 from tools.build_blackout_probe import ProbeBuildError
 
 
@@ -89,7 +89,11 @@ class DnsFrontendStudyBuildTests(unittest.TestCase):
 
     def test_builds_reproducible_images_and_hands_off_exact_pins_to_native_enrollment(self):
         first, repeated = self.root / "first", self.root / "repeated"
-        report = self.build(first)
+        with patch.object(build_blackout_probe, "_read_source", wraps=build_blackout_probe._read_source) as read:
+            report = self.build(first)
+        source_names = [call.args[0].name for call in read.call_args_list]
+        for name in ("network_smoke_init.sh", "dns_frontend_probe.py"):
+            self.assertEqual(source_names.count(name), 1, name)
         marker = (first / _MARKER).read_bytes()
         self.assertEqual(marker, canonical_json(report) + b"\n")
         self.assertEqual((first / _TOPOLOGY).read_bytes(), self.plan.canonical_json)

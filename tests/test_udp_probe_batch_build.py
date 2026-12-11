@@ -22,7 +22,7 @@ from chameleon.udp_peer_probe_enrollment import MAX_UDP_PEER_PROBE_BYTES, compil
 from test_blackout_probe_build import archive_entries, synthetic_elf
 from test_blackout_smoke_build import ENCODINGS, LIBC, LOADER, PYTHON, runtime_elf, sha256
 from test_qemu_udp_probe_batch_config import batch_document
-from tools import build_udp_probe_batch as builder
+from tools import build_blackout_probe, build_udp_probe_batch as builder
 
 
 _ROLES = ("sender", "receiver")
@@ -67,7 +67,11 @@ class UdpProbeBatchBuildTests(unittest.TestCase):
 
     def test_four_actual_images_match_native_roles_and_repeat_independently_of_input_order(self):
         first, repeated = self.root / "first", self.root / "repeated"
-        result = self.build(first)
+        with patch.object(build_blackout_probe, "_read_source", wraps=build_blackout_probe._read_source) as read:
+            result = self.build(first)
+        source_names = [call.args[0].name for call in read.call_args_list]
+        for name in ("network_smoke_init.sh", "udp_peer_probe.py"):
+            self.assertEqual(source_names.count(name), 1, name)
         command = (
             sys.executable, "-B", "-m", "tools.build_udp_probe_batch",
             "--busybox", str(self.busybox), "--busybox-sha256", self.busybox_digest,

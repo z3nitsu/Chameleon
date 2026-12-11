@@ -13,8 +13,8 @@ from chameleon.evidence_manifest import canonical_json
 from chameleon.isolation_probe_images import decode_isolation_probe_images
 from chameleon.scoped_route_probe_receipt import ScopedIsolationProbeReceipt
 
-from .build_blackout_probe import MAX_INIT_BYTES, ProbeBuildError, _read_source, _write_new
-from .build_scoped_route_probe import build_scoped_route_probe
+from .build_blackout_probe import ProbeBuildError, _read_source, _write_new
+from .build_scoped_route_probe import _ISOLATION_PROJECT_MODULES, _read_project_sources, build_scoped_route_probe
 from .scoped_image_set_output import create_image_set_output, publish_image_set_marker
 
 
@@ -30,8 +30,8 @@ def build_isolation_probe_images(
     try:
         if output.resolve().is_relative_to(runtime_root.resolve(strict=True)):
             raise IsolationProbeImagesBuildError("The isolation image set output must be outside the reviewed runtime directory")
-        init_path = Path(__file__).resolve().parents[1] / "fixtures" / "network_smoke_init.sh"
-        init_sha256 = sha256(_read_source(init_path, MAX_INIT_BYTES, "Isolation probe init")).hexdigest()
+        project_sources = _read_project_sources(_ISOLATION_PROJECT_MODULES)
+        init_sha256 = sha256(project_sources.init).hexdigest()
         directory = create_image_set_output(output)
         environments = []
         for fixture in isolation_fixture():
@@ -46,6 +46,7 @@ def build_isolation_probe_images(
                 image = build_scoped_route_probe(
                     busybox, busybox_sha256, runtime_root, runtime_manifest, runtime_manifest_sha256, path,
                     environment=plan, machine_id=role, guest_mac=port.guest_mac.hex(":"), isolation_instance_id=instance,
+                    _project_sources=project_sources,
                 )
                 archive = _read_source(path, MAX_BOOT_ARTIFACT_BYTES - 1, "Isolation probe image")
                 if type(image) is not ScopedIsolationProbeReceipt or (

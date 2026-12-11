@@ -22,7 +22,7 @@ from chameleon.probe_profile import ISOLATION_PROBE_KERNEL_COMMAND_LINE
 from chameleon.scoped_route_probe_receipt import ScopedIsolationProbeReceipt
 from test_blackout_probe_build import archive_entries, synthetic_elf
 from test_blackout_smoke_build import ENCODINGS, LIBC, LOADER, PYTHON, runtime_elf, sha256
-from tools import build_isolation_probe_images as builder
+from tools import build_isolation_probe_images as builder, build_scoped_route_probe as scoped
 from tools.build_scoped_route_probe import ScopedRouteProbeBuildError, build_scoped_route_probe
 
 
@@ -165,6 +165,37 @@ class IsolationProbeImagesTests(unittest.TestCase):
             rewritten = canonical_json(changed) + b"\n"
             with self.subTest(fields=tuple(patch_fields)), self.assertRaises(ConfigurationError):
                 decode_isolation_probe_images(rewritten, expected_sha256=sha256(rewritten))
+
+    def test_six_images_share_one_snapshot_even_if_project_files_change_after_first_archive(self):
+        baseline, output = self.root / "baseline", self.root / "snapshot"
+        builder.build_isolation_probe_images(*self.inputs, baseline)
+
+        project = self.root / "reviewed-project"
+        source_paths = ("fixtures/network_smoke_init.sh", *(f"chameleon/{module}" for module in scoped._ISOLATION_PROJECT_MODULES))
+        for name in source_paths:
+            path = project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((_REPOSITORY / name).read_bytes())
+        changed_paths = (project / "chameleon/isolation_probe.py", project / "fixtures/network_smoke_init.sh")
+        original = tuple(path.read_bytes() for path in changed_paths)
+        changed = tuple(raw + b"\n# later checkout contents\n" for raw in original)
+
+        def mutate_after_first_image(*args, **kwargs):
+            image = build_scoped_route_probe(*args, **kwargs)
+            if (kwargs["isolation_instance_id"], kwargs["machine_id"]) == ("alpha", "sender"):
+                for path, raw in zip(changed_paths, changed, strict=True):
+                    path.write_bytes(raw)
+            return image
+
+        with patch.object(scoped.network, "_ROOT", project), patch.object(
+            builder, "build_scoped_route_probe", side_effect=mutate_after_first_image,
+        ) as build:
+            builder.build_isolation_probe_images(*self.inputs, output)
+
+        self.assertEqual(build.call_count, 6)
+        self.assertEqual(tuple(path.read_bytes() for path in changed_paths), changed)
+        self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()},
+                         {path.name: path.read_bytes() for path in baseline.iterdir()})
 
     def test_builder_refuses_arbitrary_inputs_or_partial_publication(self):
         alpha, beta = isolation_fixture()

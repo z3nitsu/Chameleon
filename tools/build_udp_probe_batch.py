@@ -16,7 +16,7 @@ from chameleon.scoped_route_probe_receipt import ScopedRouteProbeReceipt
 from chameleon.udp_peer_probe_enrollment import compile_udp_peer_probe
 
 from .build_blackout_probe import ProbeBuildError, _read_source, _write_new
-from .build_scoped_route_probe import build_scoped_route_probe
+from .build_scoped_route_probe import _UDP_PROJECT_MODULES, _read_project_sources, build_scoped_route_probe
 from .scoped_image_set_output import create_image_set_output, publish_image_set_marker
 
 
@@ -52,6 +52,8 @@ def build_udp_probe_batch(
         }
         if output.resolve().is_relative_to(runtime_root.resolve(strict=True)):
             raise UdpProbeBatchBuildError("The batch output must be outside the reviewed runtime directory")
+        project_sources = _read_project_sources(_UDP_PROJECT_MODULES)
+        init_digest = sha256(project_sources.init).hexdigest()
         directory = create_image_set_output(output)
         _write_new(directory / "topology.json", environment.canonical_json)
         archive_digests: set[str] = set()
@@ -67,6 +69,7 @@ def build_udp_probe_batch(
                     busybox, busybox_sha256, runtime_root, runtime_manifest, runtime_manifest_sha256, path,
                     environment=environment, machine_id=machine, guest_mac=mac, udp_role=probe.role,
                     peer_machine_id=peer, peer_mac=peer_mac, udp_instance_id=instance,
+                    _project_sources=project_sources,
                 )
                 archive = _read_source(path, MAX_BOOT_ARTIFACT_BYTES - 1, "UDP batch image")
                 digest = sha256(archive).hexdigest()
@@ -74,7 +77,7 @@ def build_udp_probe_batch(
                     type(image) is not ScopedRouteProbeReceipt or image.machine_id != machine
                     or image.environment_sha256 != environment.sha256 or image.routes_sha256 != probe.routes_sha256
                     or image.udp_probe_sha256 != probe.sha256 or image.busybox_sha256 != busybox_sha256
-                    or image.runtime_manifest_sha256 != runtime_manifest_sha256
+                    or image.runtime_manifest_sha256 != runtime_manifest_sha256 or image.init_sha256 != init_digest
                     or (image.archive_sha256, image.archive_bytes) != (digest, len(archive)) or digest in archive_digests
                 ):
                     raise UdpProbeBatchBuildError("The UDP batch image differs from its exact role, reviewed inputs or receipt")

@@ -83,7 +83,7 @@ Open `isolation.json` under **Local broker isolation study** in the workspace's 
 
 ### Guest images for the UDP isolation study
 
-Build the six images offline from the same fixed `alpha` and `beta` plans. Supply the manifest-pinned BusyBox and Python 3.14 runtime with `usr/sbin/ip` and its libraries. The builder writes the canonical topologies, role images, and a completion manifest with each archive's SHA-256 and size. Keep the exact `complete.json` bytes and record their SHA-256 alongside the original runtime pins. The output directory must be new. [Image builder](../tools/build_isolation_probe_images.py)
+Build the six images offline from the same fixed `alpha` and `beta` plans. Supply the manifest-pinned BusyBox and Python 3.14 runtime with `usr/sbin/ip` and its libraries. The builder reads one shared copy of the guest init script and embedded project modules before writing the canonical topologies, role images, and completion manifest. Keep the exact `complete.json` bytes and record their SHA-256 alongside the original runtime pins. The output directory must be new. [Image builder](../tools/build_isolation_probe_images.py)
 
 ```sh
 python -m tools.build_isolation_probe_images \
@@ -169,7 +169,7 @@ python -m tools.build_dns_frontend_study \
   --runtime-manifest-sha256 "$RUNTIME_MANIFEST_SHA256" --output "$DNS_IMAGES"
 ```
 
-Use a fresh output directory under a protected parent with a trusted directory chain. The output contains `topology.json` in canonical form and one `dns-<instance>.<machine>.cpio.gz` archive per client. When all archives match their receipts, the builder writes `complete.json` and prints the same bytes to standard output. A failed build can leave partial files, so use only an image set with a verified completion manifest. Review the manifest and record its exact SHA-256, including the final line feed. [DNS image builder](../tools/build_dns_frontend_study.py)
+Use a fresh output directory under a protected parent with a trusted directory chain. The output contains `topology.json` in canonical form and one `dns-<instance>.<machine>.cpio.gz` archive per client. Each archive uses the same copy of the guest init script and embedded project modules. When all archives match their receipts, the builder writes `complete.json` and prints the same bytes to standard output. A failed build can leave partial files, so use only an image set with a verified completion manifest. Review the manifest and record its exact SHA-256, including the final line feed. [DNS image builder](../tools/build_dns_frontend_study.py)
 
 ### Run and retain a shared DNS study
 
@@ -311,7 +311,7 @@ chameleon network recover-udp-probe examples/networks/udp-peer.json "$RUN_ID" \
 
 #### Build the tagged images offline
 
-From a reviewed source checkout on Linux or Windows, use the exact scoped runtime inputs, including independently reviewed BusyBox and runtime manifest digests. Supply 2–32 unique instance IDs. The builder sorts the IDs and builds a sender and receiver archive for each one. Set `IMAGES` to an unused output path under an existing protected, operator-owned directory. [Scoped runtime inputs](#scoped-guest-route-probe)
+From a reviewed source checkout on Linux or Windows, use the exact scoped runtime inputs, including independently reviewed BusyBox and runtime manifest digests. Supply 2–32 unique instance IDs. The builder sorts the IDs and uses the same copy of the guest init script and embedded project modules to build a sender and receiver archive for each one. Set `IMAGES` to an unused output path under an existing protected, operator-owned directory. [Scoped runtime inputs](#scoped-guest-route-probe)
 
 ```sh
 python -m tools.build_udp_probe_batch --environment examples/networks/udp-peer.json \

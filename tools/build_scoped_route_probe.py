@@ -2,6 +2,7 @@
 """Build a deterministic route qualification image for one enrolled guest."""
 
 import argparse
+from dataclasses import dataclass
 import json
 from pathlib import Path, PurePosixPath
 
@@ -32,15 +33,33 @@ _PROJECT_MODULES = network._PROJECT_MODULES + (
     "guest_route_enrollment.py", "guest_scoped_network.py", "network_ipv4.py", "scoped_route_probe_console.py",
     "scoped_route_probe_init.py", "udp_peer_probe_enrollment.py",
 )
+_UDP_PROJECT_MODULES = (*_PROJECT_MODULES, "udp_peer_probe.py")
 _DNS_PROJECT_MODULES = (
-    "dns_frontend_probe.py", "dns_frontend_probe_console.py", "dns_frontend_probe_enrollment.py",
-    "network_service_wire.py", "udp_peer_probe.py",
+    *_PROJECT_MODULES, "dns_frontend_probe.py", "dns_frontend_probe_console.py",
+    "dns_frontend_probe_enrollment.py", "network_service_wire.py", "udp_peer_probe.py",
 )
-_ISOLATION_PROJECT_MODULES = ("isolation_probe_enrollment.py", "isolation_probe.py", "udp_peer_probe.py")
+_ISOLATION_PROJECT_MODULES = (*_PROJECT_MODULES, "isolation_probe_enrollment.py", "isolation_probe.py", "udp_peer_probe.py")
 
 
 class ScopedRouteProbeBuildError(probe.ProbeBuildError):
     """The scoped route probe inputs could not be assembled."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ScopedProjectSources:
+    init: bytes
+    modules: tuple[tuple[str, bytes], ...]
+
+
+def _read_project_sources(modules: tuple[str, ...]) -> _ScopedProjectSources:
+    init = probe._read_source(
+        network._ROOT / "fixtures" / "network_smoke_init.sh", probe.MAX_INIT_BYTES, "Scoped route init",
+    )
+    if not init.startswith(b"#!/bin/busybox sh\n") or not init.endswith(b"\n") or b"\r" in init or b"\0" in init:
+        raise ScopedRouteProbeBuildError("The scoped route init requires the reviewed BusyBox shebang and LF line endings")
+    return _ScopedProjectSources(init, tuple((module, probe._read_source(
+        network._ROOT / "chameleon" / module, network._MAX_MODULE_BYTES, "Reviewed scoped route source",
+    )) for module in modules))
 
 
 def _udp_enrollment(
@@ -88,7 +107,7 @@ def build_scoped_route_probe(
     output: Path, *, environment: NetworkEnvironmentPlan, machine_id: str, guest_mac: str,
     udp_role: str | None = None, peer_machine_id: str | None = None, peer_mac: str | None = None,
     tcp_peer_returns: bool = False, udp_instance_id: str | None = None, dns_instance_id: str | None = None,
-    isolation_instance_id: str | None = None,
+    isolation_instance_id: str | None = None, _project_sources: _ScopedProjectSources | None = None,
 ) -> ScopedRouteProbeReceipt | ScopedDnsFrontendProbeReceipt | ScopedIsolationProbeReceipt:
     """Compile one machine's route enrollment and write a new initramfs."""
     try:
@@ -114,6 +133,16 @@ def build_scoped_route_probe(
 
             dns_probe = compile_dns_frontend_probe(environment, machine_id, guest_mac, instance_id=dns_instance_id)
             require_dns_probe_routes(dns_probe, routes)
+        modules = _PROJECT_MODULES if udp_probe is None else _UDP_PROJECT_MODULES
+        if dns_probe is not None:
+            modules = _DNS_PROJECT_MODULES
+        elif isolation is not None:
+            modules = _ISOLATION_PROJECT_MODULES
+        if _project_sources is not None and (
+            type(_project_sources) is not _ScopedProjectSources
+            or tuple(name for name, _ in _project_sources.modules) != modules
+        ):
+            raise ScopedRouteProbeBuildError("A source snapshot must match the exact reviewed project modules for this profile")
         runtime._check_digest(busybox_sha256, "BusyBox")
         runtime._check_digest(runtime_manifest_sha256, "Scoped route runtime manifest")
         binary = probe._read_source(busybox, probe.MAX_BUSYBOX_BYTES, "BusyBox")
@@ -133,19 +162,9 @@ def build_scoped_route_probe(
             runtime_root, expected, max_bytes=runtime.MAX_RUNTIME_BYTES, max_file_bytes=runtime.MAX_RUNTIME_FILE_BYTES,
             executables=executables, dynamic_programs=_DYNAMIC_PROGRAMS,
         )
-        init = probe._read_source(
-            network._ROOT / "fixtures" / "network_smoke_init.sh", probe.MAX_INIT_BYTES, "Scoped route init",
-        )
-        if not init.startswith(b"#!/bin/busybox sh\n") or not init.endswith(b"\n") or b"\r" in init or b"\0" in init:
-            raise ScopedRouteProbeBuildError("The scoped route init requires the reviewed BusyBox shebang and LF line endings")
-        modules = _PROJECT_MODULES if udp_probe is None else (*_PROJECT_MODULES, "udp_peer_probe.py")
-        if dns_probe is not None:
-            modules = (*_PROJECT_MODULES, *_DNS_PROJECT_MODULES)
-        elif isolation is not None:
-            modules = (*_PROJECT_MODULES, *_ISOLATION_PROJECT_MODULES)
-        files.update({f"{network._PACKAGE}/{module}": probe._read_source(
-            network._ROOT / "chameleon" / module, network._MAX_MODULE_BYTES, "Reviewed scoped route source",
-        ) for module in modules})
+        sources = _read_project_sources(modules) if _project_sources is None else _project_sources
+        init = sources.init
+        files.update({f"{network._PACKAGE}/{module}": content for module, content in sources.modules})
         files.update({"bin/busybox": binary, "init": init, _ROUTE_PATH: routes.canonical_json})
         if udp_probe is not None:
             files[_UDP_PROBE_PATH] = udp_probe.canonical_json

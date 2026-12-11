@@ -18,8 +18,8 @@ from chameleon.network_environment import MAX_MACHINES, NetworkEnvironmentPlan, 
 from chameleon.probe_profile import SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE
 from chameleon.scoped_route_probe_receipt import ScopedDnsFrontendProbeReceipt
 
-from .build_blackout_probe import MAX_INIT_BYTES, ProbeBuildError, _read_source, _write_new
-from .build_scoped_route_probe import build_scoped_route_probe
+from .build_blackout_probe import ProbeBuildError, _read_source, _write_new
+from .build_scoped_route_probe import _DNS_PROJECT_MODULES, _read_project_sources, build_scoped_route_probe
 from .scoped_image_set_output import create_image_set_output, publish_image_set_marker
 
 
@@ -74,8 +74,8 @@ def build_dns_frontend_study(
 
         if output.resolve().is_relative_to(runtime_root.resolve(strict=True)):
             raise DnsFrontendStudyBuildError("The DNS image set output must be outside the reviewed runtime directory")
-        init_path = Path(__file__).resolve().parents[1] / "fixtures" / "network_smoke_init.sh"
-        init_digest = sha256(_read_source(init_path, MAX_INIT_BYTES, "Scoped DNS probe init")).hexdigest()
+        project_sources = _read_project_sources(_DNS_PROJECT_MODULES)
+        init_digest = sha256(project_sources.init).hexdigest()
         directory = create_image_set_output(output)
         _write_new(directory / "topology.json", environment.canonical_json)
         archive_digests: set[str] = set()
@@ -87,6 +87,7 @@ def build_dns_frontend_study(
                 image = build_scoped_route_probe(
                     busybox, busybox_sha256, runtime_root, runtime_manifest, runtime_manifest_sha256, path,
                     environment=environment, machine_id=machine, guest_mac=mac, dns_instance_id=instance,
+                    _project_sources=project_sources,
                 )
                 archive = _read_source(path, MAX_BOOT_ARTIFACT_BYTES - 1, "DNS study image")
                 digest = sha256(archive).hexdigest()
