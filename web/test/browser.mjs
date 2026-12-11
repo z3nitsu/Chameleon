@@ -701,11 +701,22 @@ try {
     const reference = strictReport.findings[index].candidate.runs.find(run => run.experiment_id === findingRun.experiment_id)
       .references.find(reference => reference.event_id === eventId);
     const rawPath = `/api/v1/runs/${findingRun.experiment_id}/events/${eventId}/raw`;
+    const contextPending = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.origin === session.origin && url.pathname === `/api/v1/runs/${findingRun.experiment_id}/event-window`
+        && url.searchParams.get('anchor_event_id') === eventId && url.searchParams.get('limit') === '1';
+    });
     const pending = page.waitForResponse(response => {
       const url = new URL(response.url());
       return url.origin === session.origin && url.pathname === rawPath && response.request().method() === 'GET';
     });
     await findingDetail.getByRole('button', { name: eventId, exact: true }).click();
+    const contextResponse = await contextPending;
+    assert.equal(contextResponse.status(), 200);
+    assert.equal(new URL(contextResponse.url()).searchParams.get('manifest_sha256'), findingRun.manifest_sha256);
+    const context = await contextResponse.json();
+    assert.equal(context.events[0].event_id, eventId);
+    assert.deepEqual(context.events[0].raw_ref, reference.raw_ref);
     const response = await pending;
     assert.equal(response.status(), 200);
     assert.equal(new URL(response.url()).searchParams.get('manifest_sha256'), findingRun.manifest_sha256);
@@ -777,10 +788,10 @@ try {
     { runId: 'a'.repeat(32), eventId: 'late-baseline-anchor', role: 'Baseline', timestamp: '9007199254741069' },
     { runId: 'b'.repeat(32), eventId: 'late-candidate-anchor', role: 'Candidate', timestamp: '9007199254742069' },
   ];
-  const matchesEventWindow = ({ runId, eventId }, url) => url.origin === session.origin &&
+  const matchesEventWindow = ({ runId, eventId }, url, limit = 64) => url.origin === session.origin &&
     url.pathname.endsWith(`/runs/${runId}/event-window`) &&
-    url.searchParams.get('anchor_event_id') === eventId && url.searchParams.get('limit') === '64';
-  const eventWindow = anchor => page.waitForResponse(response => matchesEventWindow(anchor, new URL(response.url())));
+    url.searchParams.get('anchor_event_id') === eventId && url.searchParams.get('limit') === String(limit);
+  const eventWindow = (anchor, limit) => page.waitForResponse(response => matchesEventWindow(anchor, new URL(response.url()), limit));
   const anchorRow = ({ eventId }) => exactTimeline.getByRole('row').filter({
     has: page.getByRole('button', { name: eventId, exact: true }),
   });
@@ -788,7 +799,7 @@ try {
   for (const anchor of lateAnchors) assert.equal(await anchorRow(anchor).count(), 0);
 
   await findings.getByRole('button').filter({ hasText: '"phase":"finding-focus"' }).click();
-  const windowsPending = lateAnchors.map(eventWindow);
+  const windowsPending = lateAnchors.map(anchor => eventWindow(anchor));
   await focusTimeline.click();
   const responses = await Promise.all(windowsPending);
   for (const [index, anchor] of lateAnchors.entries()) {
@@ -820,9 +831,13 @@ try {
   }
   await timeline.getByText('Relative source offsets', { exact: true }).waitFor();
   for (const anchor of lateAnchors) {
+    const selectedContext = eventWindow(anchor, 1);
     const rawPending = page.waitForResponse(response =>
       new URL(response.url()).pathname.endsWith(`/runs/${anchor.runId}/events/${anchor.eventId}/raw`));
     await anchorRow(anchor).getByRole('button', { name: anchor.eventId, exact: true }).click();
+    const contextResponse = await selectedContext;
+    assert.equal(contextResponse.status(), 200);
+    assert.equal(new URL(contextResponse.url()).searchParams.get('manifest_sha256'), strictPins.get(anchor.runId));
     const rawResponse = await rawPending;
     assert.equal(rawResponse.status(), 200);
     assert.equal(new URL(rawResponse.url()).searchParams.get('manifest_sha256'), strictPins.get(anchor.runId));
@@ -830,8 +845,39 @@ try {
     assert.equal(raw.raw_ref.artifact_id, 'timeline-anchor-log');
     assert.equal(Buffer.from(raw.data, 'base64').toString('ascii'), `${anchor.eventId} original timeline bytes\n`);
     await inspector.locator('pre.run-preview').filter({ hasText: `${anchor.eventId} original timeline bytes` }).waitFor();
+    await inspector.getByText('timeline-source · 1', { exact: true }).waitFor();
+    await inspector.getByText(`${anchor.timestamp} ns · monotonic · late-test-clock`, { exact: true }).waitFor();
+    await inspector.getByText('Normalized payload', { exact: true }).click();
+    await inspector.locator('pre').filter({ hasText: '"phase": "finding-focus"' }).waitFor();
     await nav.getByRole('button', { name: 'Compare', exact: true }).click();
   }
+
+  const candidateAnchor = lateAnchors[1];
+  const candidateAnchorButton = anchorRow(candidateAnchor).getByRole('button', { name: candidateAnchor.eventId, exact: true });
+  await page.route(url => url.pathname.endsWith(`/runs/${candidateAnchor.runId}/events/${candidateAnchor.eventId}/raw`), async route => {
+    const original = await route.fetch();
+    const altered = await original.json();
+    altered.raw_ref.offset += 1;
+    await route.fulfill({ response: original, json: altered });
+  }, { times: 1 });
+  await candidateAnchorButton.click();
+  await inspector.getByRole('alert').filter({ hasText: 'The service returned a different raw evidence reference.' }).waitFor();
+  assert.equal(await inspector.locator('pre.run-preview').count(), 0);
+  await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+
+  await page.route(url => matchesEventWindow(candidateAnchor, url, 1), async route => {
+    const stale = new URL(route.request().url());
+    const manifest = strictPins.get(candidateAnchor.runId);
+    stale.searchParams.set('manifest_sha256', `${manifest[0] === '0' ? '1' : '0'}${manifest.slice(1)}`);
+    const response = await route.fetch({ url: stale.href });
+    assert.equal(response.status(), 409);
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await candidateAnchorButton.click();
+  await inspector.getByRole('alert').filter({ hasText: 'The experiment manifest no longer matches the requested digest.' }).waitFor();
+  assert.equal(await inspector.locator('pre.run-preview').count(), 0);
+  await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+
   await runStart.click();
   await exactTimeline.getByRole('button', { name: 'first-event', exact: true }).first().waitFor();
   for (const anchor of lateAnchors) assert.equal(await anchorRow(anchor).count(), 0);
@@ -850,7 +896,6 @@ try {
   await runStart.click();
   await exactTimeline.getByRole('button', { name: 'first-event', exact: true }).first().waitFor();
 
-  const candidateAnchor = lateAnchors[1];
   await page.route(url => matchesEventWindow(candidateAnchor, url), async route => {
     const original = await route.fetch();
     const wire = await original.text();

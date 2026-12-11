@@ -6,12 +6,13 @@ import type {
 } from "./api";
 import "./compare-workspace.css";
 import { FixtureProfileResults } from "./FixtureProfileResults";
+import type { PinnedEvidenceSelection } from "./RunWorkspace";
 import { RunTimelines, type TimelineFocus } from "./RunTimelines";
 
 interface CompareWorkspaceProps {
   client: ResearchClient;
   runs: RunSummary[];
-  onEvidence: (runId: string, eventId: string, manifestSha256: string, source: EvidenceSource) => void;
+  onEvidence: (selection: PinnedEvidenceSelection) => void;
   onOpenWorld: (selection: RecordedWorldSelection) => void;
 }
 
@@ -19,7 +20,7 @@ type Finding = ComparisonReport["findings"][number];
 type Scope = ComparisonReport["scopes"][number];
 type ResultRun = ComparisonReport["baseline"]["runs"][number];
 type EventReference = Finding["baseline"]["runs"][number]["references"][number];
-type EvidenceHandler = (runId: string, eventId: string) => void;
+type EvidenceHandler = (reference: EventReference) => void;
 type Role = "baseline" | "candidate";
 type ComparisonMode = "strict" | "fixture-profiles";
 
@@ -246,7 +247,7 @@ function EvidenceLink({ reference, onEvidence, label }: {
   return (
     <button type="button" className="compare-evidence-link"
       title={`${reference.experiment_id} · ${reference.event_id} · ${reference.raw_ref.artifact_id}, offset ${reference.raw_ref.offset}, ${reference.raw_ref.length} bytes`}
-      onClick={() => onEvidence(reference.experiment_id, reference.event_id)}>
+      onClick={() => onEvidence(reference)}>
       {label ?? reference.event_id}
     </button>
   );
@@ -450,14 +451,15 @@ function ComparisonResults({ client, report, candidateSource, onEvidence, onExpo
   const resourceValue = (value: number | string) =>
     typeof value === "string" || Number.isSafeInteger(value) ? value.toLocaleString() : "See raw evidence";
 
-  function openReportEvidence(runId: string, eventId: string) {
+  function openReportEvidence(reference: EventReference) {
+    const { experiment_id: runId, event_id: eventId, raw_ref: rawRef } = reference;
     const baseline = report.baseline.runs.find((item) => item.experiment_id === runId);
     if (baseline) {
-      onEvidence(runId, eventId, baseline.manifest_sha256, "primary");
+      onEvidence({ runId, eventId, rawRef, manifestSha256: baseline.manifest_sha256, source: "primary" });
       return;
     }
     const candidate = report.candidate.runs.find((item) => item.experiment_id === runId);
-    if (candidate) onEvidence(runId, eventId, candidate.manifest_sha256, candidateSource);
+    if (candidate) onEvidence({ runId, eventId, rawRef, manifestSha256: candidate.manifest_sha256, source: candidateSource });
   }
 
   function selectFinding(finding: Finding, index: number) {

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { EvidenceSource, RecordedWorldSelection, ResearchClient, RunSummary } from './api';
+import type { EvidenceSource, RawReference, RecordedWorldSelection, ResearchClient, RunSummary } from './api';
 import './run-workspace.css';
 
 type Page = Awaited<ReturnType<ResearchClient['events']>>;
 type Observation = Page['events'][number];
 type Raw = Awaited<ReturnType<ResearchClient['inspect']>>;
+type InspectedEvidence = { raw: Raw; observation?: Observation };
 type Replay = Awaited<ReturnType<ResearchClient['prepareReplay']>>;
 type Filter = NonNullable<Parameters<ResearchClient['events']>[1]>;
 type EventKind = NonNullable<Filter['event_type']>;
@@ -25,6 +26,7 @@ type View = keyof typeof views;
 export interface PinnedEvidenceSelection {
   runId: string;
   eventId: string;
+  rawRef: RawReference;
   manifestSha256: string;
   source: EvidenceSource;
 }
@@ -217,6 +219,10 @@ function rawBytes(raw: Raw): Uint8Array {
   return Uint8Array.from(binary, char => char.charCodeAt(0));
 }
 
+function sameLocator(left: RawReference, right: RawReference): boolean {
+  return left.artifact_id === right.artifact_id && left.offset === right.offset && left.length === right.length;
+}
+
 function hexDump(bytes: Uint8Array, offset: number): string {
   const lines: string[] = [];
   for (let index = 0; index < bytes.length; index += 16) {
@@ -307,11 +313,25 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
     if (page.experiment_id !== runId) throw new Error('The service returned observations for a different run.');
     return page;
   } : null, [client, runId, canReadEvidence, eventType, collector, after, retry, manifestSha256, source]);
-  const fetchRaw = useMemo<Request<Raw> | null>(() => canReadEvidence && selectedId ? async signal => {
-    const data = await client.inspect(runId, selectedId, signal, source, manifestSha256);
-    if (data.experiment_id !== runId || data.event_id !== selectedId) throw new Error('The service returned a different raw evidence reference.');
-    return data;
-  } : null, [client, runId, canReadEvidence, selectedId, rawRetry, source, manifestSha256]);
+  const fetchRaw = useMemo<Request<InspectedEvidence> | null>(() => canReadEvidence && selectedId ? async signal => {
+    let observation: Observation | undefined;
+    if (pin) {
+      const context = await client.eventWindow(runId, selectedId, 1, signal, pin.manifestSha256, pin.source);
+      const anchor = context.events[0];
+      if (context.experiment_id !== runId || context.anchor_event_id !== selectedId || context.events.length !== 1 || !anchor ||
+          anchor.experiment_id !== runId || anchor.event_id !== selectedId ||
+          (selectedId === pin.eventId && !sameLocator(anchor.raw_ref, pin.rawRef))) {
+        throw new Error('The selected observation does not match its report reference.');
+      }
+      observation = anchor;
+    }
+    const raw = await client.inspect(runId, selectedId, signal, source, manifestSha256);
+    if (raw.experiment_id !== runId || raw.event_id !== selectedId ||
+        (observation && !sameLocator(raw.raw_ref, observation.raw_ref))) {
+      throw new Error('The service returned a different raw evidence reference.');
+    }
+    return { raw, observation };
+  } : null, [client, runId, canReadEvidence, selectedId, rawRetry, source, manifestSha256, pin]);
   const fetchReplay = useMemo<Request<Replay> | null>(() => !pin && canReadEvidence && replayRequest?.client === client ? async signal => {
     const plan = await client.prepareReplay(runId, signal);
     if (plan.source_experiment_id !== runId) throw new Error('The service returned a replay plan for a different run.');
@@ -332,12 +352,13 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const rows = page?.events.filter(event => (view === 'Timeline' || kinds.includes(event.event_type as EventKind)) && (!term ||
     `${event.event_id} ${event.event_type} ${event.collector.id} ${JSON.stringify(event.payload)}`.toLowerCase().includes(term))) ?? [];
   const next = page?.next_cursor;
-  const selectedEvent = page?.events.find(event => event.event_id === selectedId) ?? (selection.client === client ? selection.event : undefined);
+  const inspected = rawResult.phase === 'ready' ? rawResult.value : undefined;
+  const selectedEvent = pin ? inspected?.observation
+    : page?.events.find(event => event.event_id === selectedId) ?? (selection.client === client ? selection.event : undefined);
   const relatedEvent = selectedEvent ? payload(selectedEvent).request_event_id ?? payload(selectedEvent).attempt_event_id : undefined;
-  const rawRef = rawResult.phase === 'ready' ? rawResult.value.raw_ref : undefined;
+  const rawRef = inspected?.raw.raw_ref;
   const eventRef = selectedEvent?.raw_ref;
-  const conflictingLocator = rawRef && eventRef && (rawRef.artifact_id !== eventRef.artifact_id ||
-    rawRef.offset !== eventRef.offset || rawRef.length !== eventRef.length);
+  const conflictingLocator = rawRef && eventRef && !sameLocator(rawRef, eventRef);
 
   return <section className="panel run-workspace" aria-label="Run evidence">
     <header className="section-head run-heading">
@@ -431,7 +452,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
             </dl>
             <details><summary>Normalized payload</summary><pre className="run-preview run-preview-text" tabIndex={0}>{visibleText(JSON.stringify(selectedEvent.payload, null, 2))}</pre></details>
             {typeof relatedEvent === 'string' && <button className="button" type="button" onClick={() => setSelection({ client, id: relatedEvent })}>Inspect related event</button>}
-          </> : <p className="subtle">Normalized fields are available when this event is on the loaded page.</p>}
+          </> : !pin && <p className="subtle">Normalized fields are available when this event is on the loaded page.</p>}
           {rawResult.phase === 'loading' && <p className="empty" role="status">Verifying raw bytes…</p>}
           {rawResult.phase === 'error' && <div className="run-request-error"><p className="error" role="alert">{rawResult.message}</p>
             <button className="button" type="button" onClick={() => setRawRetry(count => count + 1)}>Retry raw bytes</button>
@@ -443,7 +464,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
               setRawRetry(count => count + 1);
             }}>Recheck evidence</button>
           </div>}
-          {rawResult.phase === 'ready' && !conflictingLocator && <RawPreview key={selectedId} raw={rawResult.value} />}
+          {inspected && !conflictingLocator && <RawPreview key={selectedId} raw={inspected.raw} />}
         </section>}
       </div>
     </>}

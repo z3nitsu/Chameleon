@@ -2,13 +2,14 @@
 import { useEffect, useMemo, useState } from "react";
 import type { Ref } from "react";
 import type { ComparisonReport, EventPage, EventReference, EventWindow, EvidenceSource, ObservationTime, ResearchClient, ResearchEvent } from "./api";
+import type { PinnedEvidenceSelection } from "./RunWorkspace";
 import "./run-timelines.css";
 
 interface RunTimelinesProps {
   client: ResearchClient;
   report: ComparisonReport;
   candidateSource: EvidenceSource;
-  onEvidence: (runId: string, eventId: string, manifestSha256: string, source: EvidenceSource) => void;
+  onEvidence: (selection: PinnedEvidenceSelection) => void;
   focus: TimelineFocus | null;
   onClearFocus: () => void;
   sectionRef: Ref<HTMLElement>;
@@ -362,7 +363,10 @@ export function RunTimelines({ client, report, candidateSource, onEvidence, focu
   function openTimelineEvidence(role: Role, event: ResearchEvent) {
     const run = runs[role];
     if (run?.experiment_id === event.experiment_id) {
-      onEvidence(event.experiment_id, event.event_id, run.manifest_sha256, role === "baseline" ? "primary" : candidateSource);
+      onEvidence({
+        runId: event.experiment_id, eventId: event.event_id, rawRef: event.raw_ref,
+        manifestSha256: run.manifest_sha256, source: role === "baseline" ? "primary" : candidateSource,
+      });
     }
   }
 

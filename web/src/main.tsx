@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ResearchClient } from './api';
-import type { EvidenceSource, RecordedWorldSelection, RunPage, RunSummary } from './api';
+import type { RecordedWorldSelection, RunPage, RunSummary } from './api';
 import { CompareWorkspace } from './CompareWorkspace';
 import { ControllerWorkspace } from './ControllerWorkspace';
 import { DnsStudyWorkspace } from './DnsStudyWorkspace';
@@ -143,8 +143,8 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
     setScreen('evidence');
   }
 
-  function showEvidence(runId: string, eventId: string, manifestSha256: string, source: EvidenceSource) {
-    setPinnedEvidence({ runId, eventId, manifestSha256, source });
+  function showEvidence(selection: PinnedEvidenceSelection) {
+    setPinnedEvidence(selection);
     setEvidenceRevision(revision => revision + 1);
     setScreen('evidence');
   }
