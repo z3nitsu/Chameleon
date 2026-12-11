@@ -77,7 +77,7 @@ python -m tools.build_blackout_smoke --fixture-profile quiet \
   --runtime-manifest-sha256 "$RUNTIME_MANIFEST_SHA256" --output "$QUIET_INITRD"
 ```
 
-Use a dedicated zero-NIC lab and its own private state root. In the protected Blackout enrollment, set `schema_version` to `3` and `fixture_id` to `blackout-quiet`. Pin the exact generated initrd in `boot.initrd` and retain its image receipt. The optional `evidence_storage` object has the same format as version 2. Use the standard Blackout run, recover, and replay commands with this enrollment. [Quiet evidence scope](COLLECTION.md#quiet-blackout-control)
+Enroll a separate zero-NIC domain with its own blank snapshot and private state root. Each domain's registry binds it to one deployment digest, which includes the fixture and boot image. In the protected Blackout enrollment, set `schema_version` to `3` and `fixture_id` to `blackout-quiet`. Pin the exact generated initrd in `boot.initrd` and retain its image receipt. The optional `evidence_storage` object has the same format as version 2. Use the standard Blackout run, recover, and replay commands with this enrollment. [Quiet evidence scope](COLLECTION.md#quiet-blackout-control)
 
 ### Zero-NIC network fixture
 
