@@ -4,7 +4,7 @@ from dataclasses import replace
 from hashlib import sha256
 import unittest
 
-from chameleon.paired_baseline_capture import bind_paired_baseline
+from chameleon.paired_baseline_capture import bind_paired_baseline, require_paired_baseline_domain
 from chameleon.virtualization import LabBinding, PreflightError, _MAX_XML_BYTES
 from test_simulator_link import ANALYSIS, ANALYSIS_BLANK, DEDICATED_PORT, SECOND_FREE_PORT
 from test_virtualization import DISK_PATH, DOMAIN_XML, SNAPSHOT_NAME, SNAPSHOT_XML
@@ -19,6 +19,16 @@ def _bind(*, endpoint=ANALYSIS, baseline=ANALYSIS_BLANK, snapshot=None):
 
 
 class PairedBaselineCaptureTests(unittest.TestCase):
+    def test_standalone_baseline_check_requires_exact_binding_and_safe_port(self):
+        binding = _bind()
+        self.assertEqual(require_paired_baseline_domain(ANALYSIS, binding, ANALYSIS_BLANK), "chameleon-analysis")
+        with self.assertRaisesRegex(PreflightError, "differs from the reviewed digest"):
+            require_paired_baseline_domain(ANALYSIS, binding, ANALYSIS_BLANK + b"\n")
+        unsafe = ANALYSIS_BLANK.replace(b"hotplug='off'", b"hotplug='on'")
+        repinned = replace(binding, domain_xml_sha256=sha256(unsafe).hexdigest())
+        with self.assertRaisesRegex(PreflightError, "explicitly disable hotplug"):
+            require_paired_baseline_domain(ANALYSIS, repinned, unsafe)
+
     def test_pins_exact_original_xml_bytes(self):
         baseline = ANALYSIS_BLANK.replace(b"\n", b"\r\n")
         snapshot = SNAPSHOT_XML.replace(DOMAIN_XML, baseline)

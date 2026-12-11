@@ -293,6 +293,18 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
     def session(self):
         return session.PairedNetworkSmokeSession(self.lab, self.root, operator_authorized=True)
 
+    def repin_hotplug_baseline(self, role):
+        selected = getattr(self.lab, role.value)
+        xml = selected.baseline_xml.replace(b"hotplug='off'", b"hotplug='on'", 1)
+        self.assertNotEqual(xml, selected.baseline_xml)
+        snapshot = fixture.a._ARGUMENTS["snapshot_xml"] if role is ANALYSIS else fixture.s.SNAPSHOT
+        self.assertIn(selected.baseline_xml, snapshot)
+        snapshot = snapshot.replace(selected.baseline_xml, xml, 1)
+        binding = replace(selected.binding, domain_xml_sha256=sha256(xml).hexdigest(),
+                          snapshot_xml_sha256=sha256(snapshot).hexdigest())
+        storage = replace(selected.storage, lab_binding_sha256=binding.sha256)
+        return replace(self.lab, **{role.value: replace(selected, binding=binding, storage=storage, baseline_xml=xml)})
+
     def measurement_lab(self):
         analysis = self.lab.analysis
         image = replace(analysis.image, fixture_sha256=NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256)
@@ -533,6 +545,50 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.bootstrap.assert_not_called()
         self.serial_directories.assert_not_called()
         self.assertEqual(self.mutations, [])
+
+    def test_fresh_run_and_paused_qualification_refuse_repinned_hotplug_before_state_access(self):
+        with patch.object(session.PairedNetworkSmokeSession, "_state_identity") as state:
+            for role in (ANALYSIS, SIMULATOR):
+                lab = self.repin_hotplug_baseline(role)
+                operator = session.PairedNetworkSmokeSession(lab, self.root, operator_authorized=True)
+                for start in (operator.run, operator.qualify_paused):
+                    with self.subTest(role=role, start=start.__name__), self.assertRaisesRegex(
+                        PreflightError, rf"paired {role.value} baseline.*PCIe root port must explicitly disable hotplug",
+                    ):
+                        start()
+        state.assert_not_called()
+        self.registration.assert_not_called()
+        self.bootstrap.assert_not_called()
+        self.serial_directories.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual((self.roles, self.mutations), ({}, []))
+
+    def test_valid_legacy_replay_source_cannot_bypass_pci_launch_gate_and_recovery_stays_readable(self):
+        self.lab = self.repin_hotplug_baseline(SIMULATOR)
+        with patch.object(session, "require_paired_baseline_domain"):
+            source = self.session().run()
+        self.assertEqual((source.outcome, source.cleanup), (Outcome.COMPLETED, CleanupStatus.VERIFIED))
+        digest = self.bundle().manifest.sha256
+        prior_mutations = tuple(self.mutations)
+        previous = {path.name: path.read_bytes() for path in self.root.iterdir() if path.is_file()}
+        self.registration.reset_mock()
+        self.bootstrap.reset_mock()
+        self.serial_directories.reset_mock()
+
+        with self.assertRaisesRegex(PreflightError, r"paired simulator baseline.*PCIe root port must explicitly disable hotplug"):
+            self.session().replay(self.run_id, manifest_sha256=digest)
+        self.registration.assert_not_called()
+        self.bootstrap.assert_not_called()
+        self.serial_directories.assert_not_called()
+        self.assertEqual(tuple(self.mutations), prior_mutations)
+        self.assertEqual({path.name: path.read_bytes() for path in self.root.iterdir() if path.is_file()}, previous)
+
+        self.assertIsNone(self.session().recover())
+        self.registration.assert_called_once()
+        self.assertTrue(self.registration.call_args.kwargs["existing_only"])
+        self.serial_directories.assert_not_called()
+        self.assertEqual(tuple(self.mutations), prior_mutations)
+        self.assertEqual(self.bundle().manifest.sha256, digest)
 
     def test_replay_checks_console_parent_before_state_bootstrap_and_recovery_can_skip_the_launch_gate(self):
         self.session().run()

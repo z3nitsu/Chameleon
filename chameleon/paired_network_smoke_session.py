@@ -20,6 +20,7 @@ from .network_smoke_evidence import network_smoke_collection_profile
 from .network_smoke_store import (
     NetworkSmokeEvidenceStore, read_paired_dns_capture_evidence, read_paired_resource_evidence, verify_paired_http_events,
 )
+from .paired_baseline_capture import require_paired_baseline_domain
 from .paired_domain_control import PairedDomainControl
 from .paired_network_smoke_backend import PairedNetworkSmokeBackend, PairedNetworkSmokeLab
 from .paired_network_smoke_evidence import (
@@ -41,6 +42,7 @@ from .smoke_cli import (
 )
 from .simulator_link import LinkRole
 from .smoke_journal import Mutation, SmokeJournal
+from .virtualization import PreflightError
 
 
 _PAIR_JOURNALS = frozenset((_CONTROLLER_DB, _ANALYSIS_DB, _SIMULATOR_DB, _PAIRED_RUN_DB))
@@ -148,6 +150,12 @@ class PairedNetworkSmokeSession:
         state, lab = self._state, self._lab
         account = os.geteuid()
         if allow_new or replay_of is not None:
+            link = lab.analysis.topology.link
+            for role, endpoint in ((lab.analysis, link.analysis), (lab.simulator, link.simulator)):
+                try:
+                    require_paired_baseline_domain(endpoint, role.binding, role.baseline_xml)
+                except PreflightError as exc:
+                    raise PreflightError(f"Invalid paired {role.role.value} baseline. {exc}") from exc
             lab.require_console_directories(account)
         identity = self._state_identity()
         storage = self._evidence_storage(identity)

@@ -6,8 +6,30 @@ from xml.etree import ElementTree as ET
 
 from .simulator_link import LinkEndpoint, _check_dedicated_bus
 from .virtualization import (
-    LabBinding, PreflightError, _IDENTIFIER, _MAX_XML_BYTES, _check_domain, _check_snapshot, _element, _parse_xml, _text,
+    LabBinding, PreflightError, _IDENTIFIER, _MAX_XML_BYTES, _check_domain, _check_snapshot, _element, _parse_pinned_xml,
+    _parse_xml, _text,
 )
+
+
+def require_paired_baseline_domain(endpoint: LinkEndpoint, binding: LabBinding, baseline_xml: bytes) -> str:
+    """Check the exact pinned inactive domain and return its validated name."""
+    if type(endpoint) is not LinkEndpoint or type(binding) is not LabBinding or binding.domain_uuid != endpoint.domain_uuid:
+        raise PreflightError("A paired baseline requires the exact reviewed endpoint and domain binding.")
+    if type(baseline_xml) is not bytes or not 0 < len(baseline_xml) <= _MAX_XML_BYTES:
+        raise PreflightError("The paired baseline requires bounded nonempty XML bytes.")
+    baseline = _parse_pinned_xml(baseline_xml, binding.domain_xml_sha256, "paired blank baseline domain")
+    name = _text(_element(baseline, "name"))
+    if not _IDENTIFIER.fullmatch(name):
+        raise PreflightError("The blank baseline domain has an unsupported name.")
+    _check_domain(baseline, binding, name)
+
+    devices = _element(baseline, "devices")
+    # The occupancy check skips the candidate interface in this temporary tree.
+    _check_dedicated_bus(devices, ET.SubElement(devices, "interface"), endpoint.pci_bus)
+    target = _element(devices, f"controller[@type='pci'][@index='{endpoint.pci_bus}']/target")
+    if target.get("hotplug") != "off":
+        raise PreflightError("The enrolled PCIe root port must explicitly disable hotplug.")
+    return name
 
 
 def bind_paired_baseline(
@@ -26,18 +48,7 @@ def bind_paired_baseline(
         domain_xml_sha256=sha256(baseline_xml).hexdigest(),
         snapshot_xml_sha256=sha256(snapshot_xml).hexdigest(),
     )
-    baseline = _parse_xml(baseline_xml, "paired blank baseline domain")
+    name = require_paired_baseline_domain(endpoint, binding, baseline_xml)
     snapshot = _parse_xml(snapshot_xml, "paired blank baseline snapshot")
-    name = _text(_element(baseline, "name"))
-    if not _IDENTIFIER.fullmatch(name):
-        raise PreflightError("The blank baseline domain has an unsupported name.")
-    _check_domain(baseline, binding, name)
     _check_snapshot(snapshot, binding, name)
-
-    devices = _element(baseline, "devices")
-    # The occupancy check skips the candidate interface in this temporary tree.
-    _check_dedicated_bus(devices, ET.SubElement(devices, "interface"), endpoint.pci_bus)
-    target = _element(devices, f"controller[@type='pci'][@index='{endpoint.pci_bus}']/target")
-    if target.get("hotplug") != "off":
-        raise PreflightError("The enrolled PCIe root port must explicitly disable hotplug.")
     return binding
