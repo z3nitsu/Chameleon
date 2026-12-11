@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import unittest
+from dataclasses import replace
 from threading import Event
 from unittest.mock import patch
 
@@ -11,7 +12,8 @@ from chameleon.comparison import compare_bundles
 from chameleon.controller import CleanupStatus, Controller, EvidenceStatus, Outcome
 from chameleon.evidence_manifest import CoverageStatus
 from chameleon.events import ClockBasis, EventType, RawReference
-from chameleon.network_smoke_store import PAIRED_RESOURCE_ARTIFACTS, read_paired_resource_evidence
+from chameleon.network_smoke_store import PAIRED_RESOURCE_ARTIFACTS, NetworkSmokeEvidenceStore, read_paired_resource_evidence
+from chameleon.paired_network_smoke_evidence import read_paired_host_admission
 from chameleon.paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from chameleon.qemu_resources import QemuResourceError
 from chameleon.replay import ReplayError
@@ -141,6 +143,33 @@ class PairedNetworkSmokeResourceTests(unittest.TestCase):
         self.assertEqual(self.samples, [(role, _POLL_TIMES[0]) for role in _ROLES])
         self.assertEqual(self.scenario.states, dict.fromkeys(_ROLES, "blank"))
         self.assert_resource_bundle(self.scenario.bundle())
+
+    def test_recovery_keeps_legacy_startup_bytes_and_resource_samples(self):
+        stage = NetworkSmokeEvidenceStore.stage_simulator_readiness
+
+        def stage_legacy(store, run_id, prefix, *, host_admission):
+            if store.staged_simulator_host_admission(run_id) is None:
+                self.assertIsNotNone(host_admission.role_identities)
+                host_admission = replace(host_admission, role_identities=None)
+            return stage(store, run_id, prefix, host_admission=host_admission)
+
+        with (
+            patch.object(NetworkSmokeEvidenceStore, "stage_simulator_readiness", new=stage_legacy),
+            patch.object(NetworkSmokeEvidenceStore, "_publish_bundle", side_effect=OSError("interrupted publication")),
+        ):
+            blocked = self.operator_session().run()
+        self.assertTrue(blocked.publication_pending)
+        startup = self.stage_path.with_name("simulator-startup.stage")
+        staged = startup.read_bytes(), self.stage_path.read_bytes()
+        mutations = tuple(self.scenario.mutations)
+
+        recovered = self.operator_session(resources=False).recover()
+        self.assertEqual((recovered.run_id, recovered.publication_pending), (blocked.run_id, False))
+        self.assertEqual((startup.read_bytes(), self.stage_path.read_bytes()), staged)
+        self.assertEqual(tuple(self.scenario.mutations), mutations)
+        bundle = self.scenario.bundle()
+        self.assertIsNone(read_paired_host_admission(bundle, self.scenario.lab.provenance).resource_generations)
+        self.assert_resource_bundle(bundle)
 
     def test_default_profile_does_not_inspect_qemu_resources(self):
         run = self.operator_session(resources=False).run()

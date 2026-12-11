@@ -5,20 +5,35 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from hashlib import sha256
+from typing import cast
 
+from .console_capture import LogIdentity
 from .evidence_manifest import EvidenceError
 from .link_topology import LinkTopologyError, NetworkNamespaceIdentity, _ifindex
 from .paired_run_journal import (
     PairedBeforeStart, PairedSimulatorReady, _check_readiness_ranges, _facts_sha256, _readiness_sha256,
 )
 from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
-from .smoke_journal import _digest
+from .smoke_journal import ProcessGeneration, SmokeRunIdentity, _digest
 
 _FIELDS = {
     "schema_version", "before_start", "analysis_identity_sha256", "simulator_identity_sha256",
     "observed_size_bytes", "readiness_sha256",
 }
 _CAPTURE_SCOPE_FIELDS = {"boot_id", "device", "inode", "analysis_ifindex"}
+_ROLE_FIELDS = {"output", "directory", "definition_sha256", "process"}
+
+
+def _decode_role_identity(value: object) -> SmokeRunIdentity:
+    if type(value) is not dict or value.keys() != _ROLE_FIELDS:
+        raise EvidenceError("Paired host admission has an invalid role identity")
+    try:
+        return SmokeRunIdentity(
+            output=LogIdentity(**value["output"]), directory=LogIdentity(**value["directory"]),
+            definition_sha256=value["definition_sha256"], process=ProcessGeneration(**value["process"]),
+        )
+    except (TypeError, ValueError) as exc:
+        raise EvidenceError("Paired host admission has an invalid role identity") from exc
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -31,6 +46,7 @@ class PairedHostAdmission:
     observed_size_bytes: int
     readiness_sha256: str
     capture_scope: tuple[NetworkNamespaceIdentity, int] | None = None
+    role_identities: tuple[SmokeRunIdentity, SmokeRunIdentity] | None = None
 
     def __post_init__(self) -> None:
         if type(self.before_start) is not PairedBeforeStart:
@@ -52,15 +68,39 @@ class PairedHostAdmission:
                 raise EvidenceError("Paired host admission has an invalid analysis TAP capture scope")
             if self.capture_scope[0].boot_id != self.before_start.host_boot_id:
                 raise EvidenceError("Paired capture scope differs from the original host boot")
+        if self.role_identities is not None:
+            if type(self.role_identities) is not tuple or len(self.role_identities) != 2:
+                raise EvidenceError("Paired host admission requires both original role identities")
+            digests = (self.analysis_identity_sha256, self.simulator_identity_sha256)
+            for identity, digest in zip(self.role_identities, digests, strict=True):
+                if (
+                    type(identity) is not SmokeRunIdentity or type(identity.process) is not ProcessGeneration
+                    or type(identity.output) is not LogIdentity or type(identity.directory) is not LogIdentity
+                    or identity.output.device != identity.directory.device or identity.output == identity.directory
+                    or type(identity.definition_sha256) is not str
+                ):
+                    raise EvidenceError("Paired host admission has an invalid role identity")
+                try:
+                    _digest(identity.definition_sha256)
+                except ValueError as exc:
+                    raise EvidenceError("Paired host admission has an invalid role definition digest") from exc
+                if _facts_sha256(identity) != digest:
+                    raise EvidenceError("Paired host admission role identity differs from its recorded digest")
+            analysis, simulator = self.role_identities
+            first = cast(ProcessGeneration, analysis.process)
+            second = cast(ProcessGeneration, simulator.process)
+            if first.pid == second.pid or first.active_id == second.active_id or analysis.output == simulator.output:
+                raise EvidenceError("Paired host admission requires distinct role process and output identities")
 
     @classmethod
     def from_journal(
         cls, before: PairedBeforeStart, ready: PairedSimulatorReady, *,
-        capture_scope: tuple[NetworkNamespaceIdentity, int] | None = None,
+        capture_scope: tuple[NetworkNamespaceIdentity, int] | None = None, retain_role_identities: bool = False,
     ) -> PairedHostAdmission:
         """Use capture scope from the original verified host topology when available."""
         if (
             type(before) is not PairedBeforeStart or type(ready) is not PairedSimulatorReady
+            or type(retain_role_identities) is not bool
             or ready.run_id != before.run_id or ready.before_start_sha256 != before.sha256
         ):
             raise EvidenceError("Paired readiness differs from the original before-start record")
@@ -68,7 +108,7 @@ class PairedHostAdmission:
             before_start=before, analysis_identity_sha256=_facts_sha256(ready.analysis),
             simulator_identity_sha256=_facts_sha256(ready.simulator),
             observed_size_bytes=ready.observed_size_bytes, readiness_sha256=ready.sha256,
-            capture_scope=capture_scope,
+            capture_scope=capture_scope, role_identities=(ready.analysis, ready.simulator) if retain_role_identities else None,
         )
         proof.verify_readiness(
             prefix_sha256=sha256(ready.prefix).hexdigest(), prefix_bytes=len(ready.prefix), frame_ranges=ready.frame_ranges,
@@ -87,6 +127,10 @@ class PairedHostAdmission:
         if self.capture_scope is not None:
             namespace, ifindex = self.capture_scope
             fields.update(schema_version=2, capture_scope={**asdict(namespace), "analysis_ifindex": ifindex})
+        if self.role_identities is not None:
+            analysis, simulator = self.role_identities
+            fields.setdefault("capture_scope", None)
+            fields.update(schema_version=3, role_identities={"analysis": asdict(analysis), "simulator": asdict(simulator)})
         return fields
 
     @classmethod
@@ -94,17 +138,15 @@ class PairedHostAdmission:
         if type(value) is not dict or type(value.get("schema_version")) is not int:
             raise EvidenceError("Paired host admission has an unsupported version or fields")
         version = value["schema_version"]
-        if (
-            version not in (1, 2) or value.keys() != (_FIELDS if version == 1 else _FIELDS | {"capture_scope"})
-            or type(value["before_start"]) is not dict
-        ):
+        additional = {1: set(), 2: {"capture_scope"}, 3: {"capture_scope", "role_identities"}}.get(version)
+        if additional is None or value.keys() != _FIELDS | additional or type(value["before_start"]) is not dict:
             raise EvidenceError("Paired host admission has an unsupported version or fields")
         try:
             before = PairedBeforeStart(**value["before_start"])
         except (TypeError, ValueError) as exc:
             raise EvidenceError("Paired host admission has an invalid before-start record") from exc
         capture_scope = None
-        if version == 2:
+        if version == 2 or (version == 3 and value["capture_scope"] is not None):
             scope = value["capture_scope"]
             if type(scope) is not dict or scope.keys() != _CAPTURE_SCOPE_FIELDS:
                 raise EvidenceError("Paired host admission has an invalid analysis TAP capture scope")
@@ -113,12 +155,26 @@ class PairedHostAdmission:
             except LinkTopologyError as exc:
                 raise EvidenceError("Paired host admission has an invalid capture namespace") from exc
             capture_scope = (namespace, scope["analysis_ifindex"])
+        role_identities = None
+        if version == 3:
+            roles = value["role_identities"]
+            if type(roles) is not dict or roles.keys() != {"analysis", "simulator"}:
+                raise EvidenceError("Paired host admission requires both original role identities")
+            role_identities = (_decode_role_identity(roles["analysis"]), _decode_role_identity(roles["simulator"]))
         return cls(
             before_start=before, analysis_identity_sha256=value["analysis_identity_sha256"],
             simulator_identity_sha256=value["simulator_identity_sha256"],
             observed_size_bytes=value["observed_size_bytes"], readiness_sha256=value["readiness_sha256"],
-            capture_scope=capture_scope,
+            capture_scope=capture_scope, role_identities=role_identities,
         )
+
+    @property
+    def resource_generations(self) -> tuple[tuple[int, int], tuple[int, int]] | None:
+        """Return the admitted analysis and simulator generations for resource sampling."""
+        if self.role_identities is None:
+            return None
+        analysis, simulator = (cast(ProcessGeneration, identity.process) for identity in self.role_identities)
+        return (analysis.pid, analysis.start_ticks), (simulator.pid, simulator.start_ticks)
 
     def verify_readiness(
         self, *, prefix_sha256: str, prefix_bytes: int, frame_ranges: tuple[int, int, int, int],

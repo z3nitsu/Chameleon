@@ -320,7 +320,7 @@ class PairedNetworkSmokeBackend:
         )
         self._evidence.stage_simulator_readiness(
             budget.run_id, recorded.prefix, host_admission=PairedHostAdmission.from_journal(
-                prepared.before_start, recorded, capture_scope=self._dns_scope,
+                prepared.before_start, recorded, capture_scope=self._dns_scope, retain_role_identities=self._capture_resources,
             ),
         )
         if self._capture_http:
@@ -497,12 +497,15 @@ class PairedNetworkSmokeBackend:
             if before_start is None:
                 raise ContainmentRejected("Paired readiness lacks a durable before-start observation")
             staged = self._evidence.staged_simulator_host_admission(budget.run_id)
-            # Recovery may have different collector options, and the live link is
-            # no longer in the original startup observation.
+            # Recovery may use different collector options. Keep the original
+            # admission format and scope when rechecking an already staged receipt.
             scope = None if staged is None else staged.capture_scope
+            retain_roles = self._capture_resources if staged is None else staged.role_identities is not None
             self._evidence.stage_simulator_readiness(
                 budget.run_id, ready.prefix,
-                host_admission=PairedHostAdmission.from_journal(before_start, ready, capture_scope=scope),
+                host_admission=PairedHostAdmission.from_journal(
+                    before_start, ready, capture_scope=scope, retain_role_identities=retain_roles,
+                ),
             )
         budget.check()
         return ready

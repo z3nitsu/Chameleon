@@ -12,7 +12,7 @@ from chameleon.comparison import ComparisonError, compare_bundles
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.events import Event, RawReference
 from chameleon.network_smoke_store import PAIRED_RESOURCE_ARTIFACTS
-from chameleon.paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS, PairedResourceCapture
+from chameleon.paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS, PairedResourceCapture, encode_paired_resources
 from chameleon.resource_qualification import ResourceQualificationError, verify_qemu_resources
 from test_network_smoke_evidence import result, transcript
 from test_network_smoke_store import DEPLOYMENT, RUN
@@ -35,13 +35,15 @@ class ResourceQualificationTests(unittest.TestCase):
             ((115_000_000, observation(pid=101, start=201, user=12, rss=188)),),
         )
 
-    def _seal(self, *, selected=True, capture=None, run_id=RUN, lab=None):
+    def _seal(self, *, selected=True, capture=None, run_id=RUN, lab=None, retain_role_identities=False):
         if lab is None:
             lab = self.lab
         store = lab.store
         with patch.object(paired_fixture, "RUN", run_id):
             store.reserve(run_id, **lab.reservation, capture_resources=selected)
-            store.stage_simulator_readiness(run_id, lab.prefix, host_admission=lab._host_admission())
+            store.stage_simulator_readiness(
+                run_id, lab.prefix, host_admission=lab._host_admission(retain_role_identities=retain_role_identities),
+            )
             if capture is not None:
                 store.stage_resources(run_id, capture)
                 store.verify_resource_generations(
@@ -92,12 +94,13 @@ class ResourceQualificationTests(unittest.TestCase):
         })
 
     def test_reconstructs_role_measurements_and_exact_raw_record_locators(self):
-        bundle = self._seal(capture=self.capture)
+        bundle = self._seal(capture=self.capture, retain_role_identities=True)
         report = self._verify(bundle)
         self.assertEqual(report["schema_version"], 1)
         self.assertEqual(report["scope"], "retained-qemu-resource-samples")
         self.assertEqual(report["experiment_id"], RUN)
         self.assertEqual(report["manifest_sha256"], bundle.manifest.sha256)
+        self.assertEqual(report["paired_generation_verification"], "admission-bound")
         self.assertEqual(report["retained_bytes"], {
             "raw_artifacts": sum(record.size_bytes for record in bundle.manifest.artifacts),
             "normalized_events": bundle.manifest.events.size_bytes,
@@ -130,9 +133,10 @@ class ResourceQualificationTests(unittest.TestCase):
 
     def test_samples_for_one_role_do_not_replace_unavailable_other_role(self):
         capture = replace(self.capture, simulator_samples=())
-        report = self._verify(self._seal(capture=capture))["resources"]
-        self.assertEqual(report["analysis"]["status"], "sampled")
-        self._assert_no_samples(report["simulator"], PAIRED_RESOURCE_COLLECTORS[1], "unavailable")
+        report = self._verify(self._seal(capture=capture))
+        self.assertEqual(report["paired_generation_verification"], "legacy-unbound")
+        self.assertEqual(report["resources"]["analysis"]["status"], "sampled")
+        self._assert_no_samples(report["resources"]["simulator"], PAIRED_RESOURCE_COLLECTORS[1], "unavailable")
 
     def test_unselected_paired_collectors_are_not_reported_as_unavailable(self):
         report = self._verify(self._seal(selected=False))["resources"]
@@ -194,6 +198,27 @@ class ResourceQualificationTests(unittest.TestCase):
         compare_bundles([original], [candidate])
         with self.assertRaises(ComparisonError):
             compare_bundles([rewritten], [candidate])
+
+    def test_rejects_resealed_resource_generations_swapped_against_original_admission(self):
+        original_capture = replace(self.capture, analysis_samples=self.capture.analysis_samples[:1])
+        original = self._seal(capture=original_capture, retain_role_identities=True)
+        analysis_time, _ = original_capture.analysis_samples[0]
+        simulator_time, _ = original_capture.simulator_samples[0]
+        swapped = replace(
+            original_capture, analysis_generation=original_capture.simulator_generation,
+            simulator_generation=original_capture.analysis_generation,
+            analysis_samples=((analysis_time, observation(pid=101, start=201, rss=900)),),
+            simulator_samples=((simulator_time, observation(pid=100, start=200, user=12, rss=188)),),
+        )
+        analysis_id, simulator_id = PAIRED_RESOURCE_ARTIFACTS
+        rewritten = self._reseal(original, artifacts={
+            analysis_id: encode_paired_resources(replace(swapped, simulator_samples=())),
+            simulator_id: encode_paired_resources(replace(swapped, analysis_samples=())),
+        })
+        self.assertEqual(rewritten.verify(), original.verify())
+        self.assertEqual(rewritten.manifest.coverage, original.manifest.coverage)
+        with self.assertRaisesRegex(ResourceQualificationError, "generations differ from the sealed host admission"):
+            self._verify(rewritten)
 
 
 if __name__ == "__main__":

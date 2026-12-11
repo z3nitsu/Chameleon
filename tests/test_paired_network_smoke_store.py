@@ -83,7 +83,7 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         record = self.terminal(outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE)
         return self.store.publish(record), ready
 
-    def _host_admission(self, **changes):
+    def _host_admission(self, *, retain_role_identities=False, **changes):
         before = PairedBeforeStart(**({
             "run_id": RUN, "deployment_sha256": DEPLOYMENT,
             "host_boot_id": "11111111-2222-4333-8444-555555555555", "world_sha256": self.world.sha256,
@@ -100,7 +100,7 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
             link_offset=parsed.link.offset, link_length=parsed.link.length,
             service_offset=parsed.service.offset, service_length=parsed.service.length,
         )
-        return PairedHostAdmission.from_journal(before, ready)
+        return PairedHostAdmission.from_journal(before, ready, retain_role_identities=retain_role_identities)
 
     def _reseal_startup(
         self, original, *, prefix, index, prefix_source=PAIRED_STARTUP_COLLECTOR.id, source_version="1", coverage=(),
@@ -249,6 +249,19 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         path.write_bytes(canonical_json(original | {"host_admission": foreign.to_dict()}) + b"\n" + self.prefix)
         with self.assertRaisesRegex(EvidenceError, "reserved analysis TAP"):
             self.store.staged_simulator_host_admission(RUN)
+
+    def test_role_identity_preimages_must_reproduce_the_durable_readiness_digests(self):
+        admission = self._host_admission(retain_role_identities=True)
+        wire = admission.to_dict()
+        self.assertEqual((wire["schema_version"], wire["capture_scope"]), (3, None))
+        self.assertEqual(PairedHostAdmission.from_mapping(wire), admission)
+        self.assertEqual(admission.resource_generations, ((100, 200), (101, 201)))
+
+        roles = wire["role_identities"]
+        analysis = roles["analysis"]
+        changed = analysis | {"process": analysis["process"] | {"start_ticks": 203}}
+        with self.assertRaisesRegex(EvidenceError, "role identity differs from its recorded digest"):
+            PairedHostAdmission.from_mapping(wire | {"role_identities": roles | {"analysis": changed}})
 
     def test_rejects_malformed_and_foreign_boot_capture_scopes(self):
         legacy = self._host_admission()

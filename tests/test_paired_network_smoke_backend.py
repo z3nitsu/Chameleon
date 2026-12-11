@@ -31,6 +31,7 @@ from chameleon.paired_host_admission import PairedHostAdmission
 from chameleon.paired_network_smoke_evidence import (
     PAIRED_STARTUP_ARTIFACT, read_paired_host_admission, read_paired_network_smoke_provenance,
 )
+from chameleon.paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from chameleon.paired_run_journal import PairedRunJournal
 from chameleon.paired_startup import PairedStartupObservation
 from chameleon.replay import ReplayError
@@ -298,7 +299,10 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertIsNotNone(before)
         self.assertIsNotNone(ready)
         observed = read_paired_host_admission(bundle, self.lab.provenance)
-        self.assertEqual(observed, PairedHostAdmission.from_journal(before, ready, capture_scope=capture_scope))
+        resources = any(item.id in dict(bundle.manifest.run.collectors) for item in PAIRED_RESOURCE_COLLECTORS)
+        self.assertEqual(observed, PairedHostAdmission.from_journal(
+            before, ready, capture_scope=capture_scope, retain_role_identities=resources,
+        ))
         self.assertEqual(observed.before_start, before)
         self.assertEqual(before.provider_sha256, sha256(canonical_json(asdict(self.fixture.provider))).hexdigest())
         self.assertEqual(before.link_sha256, sha256(canonical_json(asdict(self.fixture.before))).hexdigest())

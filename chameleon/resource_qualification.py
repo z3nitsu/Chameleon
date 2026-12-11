@@ -9,7 +9,7 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceError
 from .events import Collector, Event, EventType, ResourceSample
 from .fixture_receipts import FixtureId
-from .network_smoke_store import PAIRED_RESOURCE_ARTIFACTS, read_paired_resource_events
+from .network_smoke_store import PAIRED_RESOURCE_ARTIFACTS, _read_verified_paired_resources
 from .paired_network_smoke_evidence import read_paired_network_smoke_provenance
 from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from .qemu_resource_capture import (
@@ -27,7 +27,7 @@ class ResourceQualificationError(ValueError):
     """The manifest pin or selected resource evidence failed verification."""
 
 
-def _paired_samples(bundle: EvidenceBundle, events: tuple[Event, ...]) -> tuple[Event, ...] | None:
+def _paired_samples(bundle: EvidenceBundle, events: tuple[Event, ...]) -> tuple[tuple[Event, ...] | None, str | None]:
     manifest = bundle.manifest
     collectors = dict(manifest.run.collectors)
     if (
@@ -40,21 +40,26 @@ def _paired_samples(bundle: EvidenceBundle, events: tuple[Event, ...]) -> tuple[
     ):
         raise ResourceQualificationError("The paired bundle has a foreign QEMU resource scope")
     if _PAIRED_COLLECTOR_IDS.intersection(collectors):
-        return read_paired_resource_events(bundle, verified_events=events)
+        capture, samples, admission_bound = _read_verified_paired_resources(bundle, verified_events=events)
+        if capture is None:
+            return samples, None
+        verification = "admission-bound" if admission_bound else "legacy-unbound"
+        return samples, verification
     read_paired_network_smoke_provenance(bundle)
     if any(artifact.artifact_id in PAIRED_RESOURCE_ARTIFACTS for artifact in manifest.artifacts):
         raise ResourceQualificationError("The paired bundle retains unselected QEMU resource artifacts")
-    return None
+    return None, None
 
 
 def _read_samples(
     bundle: EvidenceBundle, events: tuple[Event, ...],
-) -> tuple[tuple[tuple[str, Collector], ...], tuple[Event, ...] | None]:
+) -> tuple[tuple[tuple[str, Collector], ...], tuple[Event, ...] | None, str | None]:
     try:
         if bundle.manifest.run.fixture_id in BLACKOUT_FIXTURE_DIGESTS:
-            return _BLACKOUT_ROLES, read_blackout_resource_events(bundle, verified_events=events)
+            return _BLACKOUT_ROLES, read_blackout_resource_events(bundle, verified_events=events), None
         if bundle.manifest.run.fixture_id == FixtureId.NETWORK:
-            return _PAIRED_ROLES, _paired_samples(bundle, events)
+            samples, generation_verification = _paired_samples(bundle, events)
+            return _PAIRED_ROLES, samples, generation_verification
     except (BlackoutResourceEvidenceError, EvidenceError) as exc:
         raise ResourceQualificationError(str(exc)) from exc
     raise ResourceQualificationError("The bundle does not use a reviewed managed QEMU resource profile")
@@ -145,7 +150,7 @@ def verify_qemu_resources(bundle: EvidenceBundle, *, manifest_sha256: str) -> di
         events = bundle.verify()
     except EvidenceError as exc:
         raise ResourceQualificationError(str(exc)) from exc
-    roles, samples = _read_samples(bundle, events)
+    roles, samples, generation_verification = _read_samples(bundle, events)
 
     resources = {
         role: _summarize(collector.id, None if samples is None else tuple(
@@ -153,7 +158,7 @@ def verify_qemu_resources(bundle: EvidenceBundle, *, manifest_sha256: str) -> di
         ))
         for role, collector in roles
     }
-    return {
+    report = {
         "schema_version": 1, "scope": "retained-qemu-resource-samples",
         "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest_sha256,
         "resources": resources,
@@ -162,3 +167,6 @@ def verify_qemu_resources(bundle: EvidenceBundle, *, manifest_sha256: str) -> di
             "normalized_events": manifest.events.size_bytes,
         },
     }
+    if generation_verification is not None:
+        report["paired_generation_verification"] = generation_verification
+    return report

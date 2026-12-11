@@ -408,10 +408,12 @@ def _resource_capture(
         return None
     if not reservation.capture_resources or reservation.paired is None or startup is None:
         raise NetworkSmokeStoreError("Staged QEMU resource evidence requires its paired reservation and startup prefix")
-    return _decode_resources(
+    capture = _decode_resources(
         _bounded_file(path, MAX_PAIRED_RESOURCE_BYTES),
         run_id=reservation.run_id, deployment_sha256=reservation.lab_binding_sha256,
     )
+    _verify_admitted_resource_generations(capture, startup.host_admission)
+    return capture
 
 
 def _decode_resources(raw: bytes, *, run_id: str, deployment_sha256: str) -> PairedResourceCapture:
@@ -419,6 +421,15 @@ def _decode_resources(raw: bytes, *, run_id: str, deployment_sha256: str) -> Pai
         return read_paired_resources(raw, run_id=run_id, deployment_sha256=deployment_sha256)
     except PairedResourceEvidenceError as exc:
         raise NetworkSmokeStoreError("Paired QEMU resource evidence is invalid") from exc
+
+
+def _verify_admitted_resource_generations(capture: PairedResourceCapture, admission: PairedHostAdmission | None) -> bool:
+    expected = None if admission is None else admission.resource_generations
+    if expected is None:
+        return False
+    if (capture.analysis_generation, capture.simulator_generation) != expected:
+        raise NetworkSmokeStoreError("Paired QEMU resource generations differ from the sealed host admission")
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -761,19 +772,20 @@ def verify_paired_http_events(bundle: EvidenceBundle, *, verified_events: tuple[
 
 def read_paired_resource_evidence(bundle: EvidenceBundle) -> PairedResourceCapture | None:
     """Verify selected resource collectors, per-role raw bytes and reconstructed observations."""
-    capture, _ = _read_verified_paired_resources(bundle)
+    capture, _, _ = _read_verified_paired_resources(bundle)
     return capture
 
 
 def read_paired_resource_events(bundle: EvidenceBundle, *, verified_events: tuple[Event, ...]) -> tuple[Event, ...]:
     """Return the samples rebuilt from the selected role artifacts."""
-    _, events = _read_verified_paired_resources(bundle, verified_events=verified_events)
+    _, events, _ = _read_verified_paired_resources(bundle, verified_events=verified_events)
     return events
 
 
 def _read_verified_paired_resources(
     bundle: EvidenceBundle, *, verified_events: tuple[Event, ...] | None = None,
-) -> tuple[PairedResourceCapture | None, tuple[Event, ...]]:
+) -> tuple[PairedResourceCapture | None, tuple[Event, ...], bool]:
+    """Rebuild paired samples and report whether the sealed admission binds their generations."""
     provenance = read_paired_network_smoke_provenance(bundle)
     manifest = bundle.manifest
     collectors = dict(manifest.run.collectors)
@@ -801,8 +813,10 @@ def _read_verified_paired_resources(
             raise NetworkSmokeStoreError("A sealed paired QEMU resource artifact differs from its declared role")
         captures.append(role)
     capture = captures[0] if captures else None
+    admission_bound = False
     if capture is not None:
-        verify_paired_network_smoke_readiness(bundle, provenance)
+        admission = read_paired_host_admission(bundle, provenance)
+        admission_bound = _verify_admitted_resource_generations(capture, admission)
     if len(captures) == 2:
         analysis, simulator = captures
         if (analysis.analysis_generation, analysis.simulator_generation) != (
@@ -821,7 +835,7 @@ def _read_verified_paired_resources(
         or tuple(item for item in manifest.coverage if item.collector_id in sources) != expected.coverage
     ):
         raise NetworkSmokeStoreError("The sealed paired QEMU resource observations or coverage differ from the retained samples")
-    return capture, expected.events
+    return capture, expected.events, admission_bound
 
 
 class NetworkSmokeEvidenceStore:
@@ -1004,6 +1018,7 @@ class NetworkSmokeEvidenceStore:
         except PairedResourceEvidenceError as exc:
             raise NetworkSmokeStoreError("Paired QEMU resource evidence is invalid") from exc
         verified = _decode_resources(raw, run_id=run_id, deployment_sha256=reservation.lab_binding_sha256)
+        _verify_admitted_resource_generations(verified, startup.host_admission)
         previous = _resource_capture(directory, reservation, startup)
         if previous == verified:
             try:
