@@ -10,6 +10,8 @@ from .console_capture import ActiveConsolePrefix
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .guest_route_enrollment import ScopedGuestRoutes, compile_scoped_guest_routes
 from .host_link_identity import PinnedNetworkNamespace
+from .link_topology import NetworkNamespaceIdentity
+from .native_paused_enrollment import native_paused_enrollment_sha256
 from .network_attribution import NetworkEnvironmentBindings
 from .network_ethernet import EthernetPort
 from .qemu_batch_journal import BatchMember, BatchOwner
@@ -183,11 +185,26 @@ def check_native_udp_peer_probe(
         batch.check_launch_ready(budget=budget)
 
 
+def udp_probe_publication_enrollment_sha256(
+    state: NativeQemuStateEnrollment, environment: NetworkEnvironmentBindings, *, sender: NativeUdpProbeGuest,
+    receiver: NativeUdpProbeGuest, policy: NativeQemuLaunchPolicy, namespace: NetworkNamespaceIdentity,
+) -> str:
+    """Digest the protected native deployment inputs for the original UDP pair."""
+    roles = (
+        ("sender", sender.guest, sender.image, sender.console),
+        ("receiver", receiver.guest, receiver.image, receiver.console),
+    )
+    return native_paused_enrollment_sha256(
+        "udp-peer-probe", state, policy=policy, namespace=namespace, groups=((environment, roles),),
+    )
+
+
 def run_native_udp_peer_probe(
     state: NativeQemuStateEnrollment, environment: NetworkEnvironmentBindings, *, sender: NativeUdpProbeGuest,
     receiver: NativeUdpProbeGuest, policy: NativeQemuLaunchPolicy, namespace: PinnedNetworkNamespace,
     budget: Budget, cleanup_seconds: float, operator_authorized: bool, max_frames_per_port: int = 128,
     reserve_output: Callable[[], None] | None = None,
+    publish_retired: Callable[[NativeUdpProbeResult, Callable[[str, int, int], None]], None] | None = None,
 ) -> NativeUdpProbeResult:
     """Run a new enrolled pair and return evidence after durable retirement.
 
@@ -197,9 +214,12 @@ def run_native_udp_peer_probe(
     A reserved run that cannot be retired remains in the deployment journal.
     The optional output callback runs under the lease while the journal is
     idle, before console admission and durable launch reservation.
+    The optional publication callback runs under that lease after retirement.
     """
     if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
         raise ContainmentRejected("Native UDP qualification requires a bounded cleanup budget")
+    if publish_retired is not None and not callable(publish_retired):
+        raise ContainmentRejected("The native UDP probe publication callback must be callable")
     with _open_native_udp_pair(
         state, environment, sender=sender, receiver=receiver, policy=policy, namespace=namespace, budget=budget,
         operator_authorized=operator_authorized, max_frames_per_port=max_frames_per_port, reserve_output=reserve_output,
@@ -225,6 +245,7 @@ def run_native_udp_peer_probe(
                         raise ContainmentRejected("The UDP receiver exhausted its console limit before binding")
                     sleep(min(0.025, max(0.0, stage_budget.deadline - monotonic())))
 
+        retired = False
         try:
             captures = batch.serve(
                 namespace, budget=budget, max_ports=2, max_frames_per_port=max_frames_per_port,
@@ -246,8 +267,27 @@ def run_native_udp_peer_probe(
                 tagged=receiver_probe.traffic_tag_sha256 is not None,
             )
             budget.check()
-            return NativeUdpProbeResult(budget.run_id, exits, started, prefix.data, receiver_bytes, sender_bytes,
-                                        capture, trace, evidence)
+            result = NativeUdpProbeResult(budget.run_id, exits, started, prefix.data, receiver_bytes, sender_bytes,
+                                          capture, trace, evidence)
         finally:
-            if batch.active_run_id() is not None:
+            active_run_id = batch.active_run_id()
+            if active_run_id is not None:
+                if active_run_id != budget.run_id:
+                    raise RecoveryRequired("Native UDP probe cleanup requires its original run ID")
                 batch.stop(budget=Budget(budget.run_id, monotonic() + cleanup_seconds))
+                retired = batch.active_run_id() is None
+        if not retired:
+            raise RecoveryRequired("Native UDP probe evidence requires verified retirement of its original run")
+        if publish_retired is not None:
+            enrollment_sha256 = udp_probe_publication_enrollment_sha256(
+                state, environment, sender=sender, receiver=receiver, policy=policy, namespace=namespace.identity,
+            )
+
+            def bind_publication(manifest_sha256: str, directory_device: int, directory_inode: int) -> None:
+                batch.record_udp_probe_packet_publication(
+                    result.run_id, result.exits, enrollment_sha256=enrollment_sha256, manifest_sha256=manifest_sha256,
+                    directory_device=directory_device, directory_inode=directory_inode,
+                )
+
+            publish_retired(result, bind_publication)
+        return result

@@ -11,11 +11,15 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from chameleon import udp_peer_probe_packet as packets
 from chameleon.config import decode_json_object
+from chameleon.controller import Budget, RunCancelled
 from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
 from chameleon.network_frames import TCP_SYN, decode_network_frame, encode_arp_reply
@@ -278,8 +282,31 @@ class UdpPeerProbePacketTests(unittest.TestCase):
         self.rewrite_artifact_with_new_manifest(directory, broker, document)
         self.assertEqual(packets.verify_udp_probe_packet(directory)["exchanges"], report["exchanges"])
 
-    def publish(self, output):
-        return output.publish(self.environment, sender=self.sender, receiver=self.receiver, result=self.result)
+    def publish(self, output, **options):
+        return output.publish(self.environment, sender=self.sender, receiver=self.receiver, result=self.result, **options)
+
+    def _resume(self, pin):
+        return packets.resume_udp_probe_packet(self.root, owner_uid=os.geteuid(), run_id=_RUN,
+                                               budget=Budget(_RUN, monotonic() + 5), **pin)
+
+    def test_publication_binds_verified_bytes_before_observing_cancellation_at_staging(self):
+        _, marker, _ = self.prepare()
+        output = packets._UdpProbePacketOutput([SimpleNamespace(fd=42)], 1000, _RUN, (0, 0))
+        cancellation = Event()
+        budget = Budget(_RUN, monotonic() + 5, cancellation)
+
+        def bind(digest, device, inode):
+            self.assertEqual((digest, device, inode), (sha256(marker).hexdigest(), 7, 11))
+            write.assert_not_called()
+            cancellation.set()
+
+        with (
+            patch.object(output, "_recheck"), patch.object(output, "_publication_identity", return_value=(7, 11)),
+            patch.object(output, "_require_names"), patch.object(packets, "_write_new") as write,
+        ):
+            with self.assertRaises(RunCancelled):
+                self.publish(output, bind_publication=bind, budget=budget)
+        write.assert_not_called()
 
     def test_completion_uses_fixed_no_replace_rename_and_preserves_errno(self):
         def fail_rename(*_arguments):
@@ -314,6 +341,47 @@ class UdpPeerProbePacketTests(unittest.TestCase):
         ):
             self.fail("The prior packet must remain immutable")
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux anchored directory operations")
+    def test_marker_fault_recovers_the_original_v1_packet_and_refuses_a_foreign_scope(self):
+        payloads, manifest, report = self.prepare()
+        directory = self.root / _RUN
+        pin = {}
+
+        def bind(digest, device, inode):
+            self.assertEqual(tuple(directory.iterdir()), ())
+            info = directory.stat()
+            self.assertEqual((digest, device, inode), (sha256(manifest).hexdigest(), info.st_dev, info.st_ino))
+            pin.update(manifest_sha256=digest, directory_device=device, directory_inode=inode)
+
+        with packets.open_udp_probe_packet_output(self.root, owner_uid=os.geteuid(), run_id=_RUN) as output, patch.object(
+            packets, "rename_noreplace", side_effect=OSError(errno.EIO, "scripted completion fault"),
+        ):
+            with self.assertRaisesRegex(OSError, "completion fault"):
+                self.publish(output, bind_publication=bind, budget=Budget(_RUN, monotonic() + 5))
+        pending = directory / "complete.pending"
+        complete = directory / "complete.json"
+        self.assertEqual(pending.read_bytes(), manifest)
+        self.assertFalse(complete.exists())
+        with self.assertRaises(EvidenceError):
+            packets.verify_udp_probe_packet(directory)
+
+        foreign = packets._json(decode_json_object(manifest) | {"scope": "retained-native-udp-peer-probe-batch"})
+        pending.write_bytes(foreign)
+        with self.assertRaisesRegex(EvidenceError, "reserved run or scope"):
+            self._resume(pin | {"manifest_sha256": sha256(foreign).hexdigest()})
+        self.assertEqual(pending.read_bytes(), foreign)
+        self.assertFalse(complete.exists())
+        pending.write_bytes(manifest)
+
+        original_inode = pending.stat().st_ino
+        self.assertEqual(self._resume(pin), report)
+        self.assertEqual(packets.verify_udp_probe_packet(directory), report)
+        installed = complete.stat()
+        self.assertEqual(installed.st_ino, original_inode)
+        self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, {**payloads, complete.name: manifest})
+        self.assertEqual(self._resume(pin), report)
+        self.assertEqual((complete.stat().st_ino, complete.stat().st_mtime_ns), (installed.st_ino, installed.st_mtime_ns))
+
     @unittest.skipUnless(sys.platform == "linux", "requires Linux atomic no-replace rename")
     def test_marker_collision_preserves_earlier_bytes_and_leaves_pending_packet(self):
         install = packets._install_completion_marker
@@ -338,6 +406,10 @@ class UdpPeerProbePacketTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "requires Linux anchored directory operations")
     def test_disk_failure_leaves_visible_partial_packet_without_reuse(self):
         write = packets._write_new
+        pin = {}
+
+        def bind(digest, device, inode):
+            pin.update(manifest_sha256=digest, directory_device=device, directory_inode=inode)
 
         def fail_marker(directory_fd, file_flags, name, raw, uid):
             if name == "complete.pending":
@@ -346,13 +418,16 @@ class UdpPeerProbePacketTests(unittest.TestCase):
 
         with packets.open_udp_probe_packet_output(self.root, owner_uid=os.geteuid(), run_id=_RUN) as output:
             with patch.object(packets, "_write_new", side_effect=fail_marker), self.assertRaises(OSError) as error:
-                self.publish(output)
+                self.publish(output, bind_publication=bind)
             self.assertEqual(error.exception.errno, errno.ENOSPC)
         directory = self.root / _RUN
         self.assertEqual((directory / "sender.raw").read_bytes(), self.result.sender_console)
         self.assertFalse((directory / "complete.json").exists())
         with self.assertRaisesRegex(EvidenceError, "incomplete"):
             packets.verify_udp_probe_packet(directory)
+        with self.assertRaisesRegex(EvidenceError, "exactly one staged or complete marker"):
+            self._resume(pin)
+        self.assertFalse((directory / "complete.json").exists())
 
 
 if __name__ == "__main__":

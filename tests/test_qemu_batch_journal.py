@@ -97,10 +97,12 @@ class QemuBatchJournalTests(unittest.TestCase):
             self.open().acknowledge(self.open().begin(owner, STOP))
         return owners
 
-    def finish_packet_run(self):
-        journal = self.open()
-        owners = self.reserve()
-        generations = tuple((owner, self.pause(owner, pid)) for pid, owner in enumerate(owners, 8001))
+    def finish_packet_run(self, *, members=ROSTER):
+        journal = self.open(members=members)
+        owners = journal.reserve(RUN, BOOT)
+        generations = tuple((owner, self.generation(owner, pid)) for pid, owner in enumerate(owners, 8001))
+        for owner, generation in generations:
+            journal.acknowledge(journal.begin(owner, START), generation=generation)
         for owner in owners:
             journal.acknowledge(journal.begin(owner, RESUME))
         for owner in reversed(owners):
@@ -238,6 +240,7 @@ class QemuBatchJournalTests(unittest.TestCase):
             for kind, record, observe in (
                 ("isolation", journal.record_isolation_packet_publication, journal.isolation_packet_publication),
                 ("UDP batch", journal.record_udp_batch_packet_publication, journal.udp_batch_packet_publication),
+                ("UDP probe", journal.record_udp_probe_packet_publication, journal.udp_probe_packet_publication),
             ):
                 with self.subTest(phase=phase, kind=kind):
                     with self.assertRaisesRegex(RecoveryRequired, reason):
@@ -303,6 +306,55 @@ class QemuBatchJournalTests(unittest.TestCase):
                         journal.udp_batch_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
         self.assertEqual(journal.dns_packet_publication(RUN), ("4" * 64, 0, 22))
         self.assertEqual(journal.isolation_packet_publication(RUN, enrollment_sha256=ENROLLMENT), ("4" * 64, 0, 22))
+
+    def test_single_udp_publication_is_idempotent_and_distinct_from_udp_batch(self):
+        members = (SERVICE, INGRESS)
+        generations = self.finish_packet_run(members=members)
+        journal = self.open(members=members, existing_only=True)
+        options = {"manifest_sha256": "4" * 64, "directory_device": 2**64 - 1, "directory_inode": 2**63 + 11}
+        journal.record_udp_batch_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT, **options)
+        old_database = self.path.read_bytes()
+        self.assertIsNone(journal.udp_probe_packet_publication(RUN, enrollment_sha256=ENROLLMENT))
+        self.assertEqual(self.path.read_bytes(), old_database)
+
+        journal.record_udp_probe_packet_publication(RUN, generations=generations[::-1], enrollment_sha256=ENROLLMENT, **options)
+        reopened = self.open(members=members, existing_only=True)
+        original = self.path.read_bytes()
+        expected = (options["manifest_sha256"], options["directory_device"], options["directory_inode"])
+        self.assertEqual(reopened.udp_probe_packet_publication(RUN, enrollment_sha256=ENROLLMENT), expected)
+        reopened.record_udp_probe_packet_publication(RUN, generations=generations, enrollment_sha256=ENROLLMENT, **options)
+        with self.assertRaisesRegex(RecoveryRequired, "original guest generations or enrollment"):
+            reopened.udp_probe_packet_publication(RUN, enrollment_sha256="7" * 64)
+        with self.assertRaisesRegex(ValueError, "UDP probe enrollment digest"):
+            reopened.udp_probe_packet_publication(RUN, enrollment_sha256="A" * 64)
+        with self.assertRaisesRegex(RecoveryRequired, "different UDP probe packet publication"):
+            reopened.record_udp_probe_packet_publication(
+                RUN, generations=generations, enrollment_sha256=ENROLLMENT, **(options | {"directory_inode": 32}),
+            )
+        self.assertEqual(self.path.read_bytes(), original)
+
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE batch_udp_probe_packet_publications SET generations_sha256 = ("
+                       "SELECT generations_sha256 FROM batch_udp_batch_packet_publications WHERE run_id = ?) WHERE run_id = ?",
+                       (RUN, RUN))
+        changed = self.path.read_bytes()
+        with self.assertRaisesRegex(RecoveryRequired, "original guest generations or enrollment"):
+            reopened.udp_probe_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
+        self.assertEqual(reopened.udp_batch_packet_publication(RUN, enrollment_sha256=ENROLLMENT), expected)
+        self.assertEqual(self.path.read_bytes(), changed)
+
+    def test_single_udp_publication_refuses_a_finished_three_guest_run(self):
+        generations = self.finish_packet_run()
+        journal = self.open(existing_only=True)
+        original = self.path.read_bytes()
+        with self.assertRaisesRegex(RecoveryRequired, "exactly two retired guests"):
+            journal.record_udp_probe_packet_publication(
+                RUN, generations=generations, enrollment_sha256=ENROLLMENT,
+                manifest_sha256="4" * 64, directory_device=0, directory_inode=22,
+            )
+        with self.assertRaisesRegex(RecoveryRequired, "exactly two retired guests"):
+            journal.udp_probe_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
+        self.assertEqual(self.path.read_bytes(), original)
 
     def test_paused_reservation_cannot_change_mode_and_sqlite_fences_an_older_resume_writer(self):
         owners = self.reserve(paused_only=True)

@@ -75,7 +75,10 @@ def main(argv: list[str] | None = None) -> int:
     check_udp_probe = network_actions.add_parser("check-udp-probe", help="Check native UDP probe readiness without starting guests")
     qualify_udp_probe = network_actions.add_parser("qualify-udp-probe", help="Run the enrolled native UDP peer fixture")
     recover_udp_probe = network_actions.add_parser("recover-udp-probe", help="Retire an enrolled native UDP probe run")
-    for operation in (check_udp_probe, qualify_udp_probe, recover_udp_probe):
+    resume_udp_probe_publication = network_actions.add_parser(
+        "resume-udp-probe-publication", help="Complete publication of a retired UDP probe packet",
+    )
+    for operation in (check_udp_probe, qualify_udp_probe, recover_udp_probe, resume_udp_probe_publication):
         operation.add_argument("config", type=Path, help="Path to the probe's network environment JSON")
         operation.add_argument("--lab", required=True, type=Path, help="Private native UDP deployment enrollment JSON")
         operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the enrolled deployment")
@@ -85,6 +88,9 @@ def main(argv: list[str] | None = None) -> int:
     qualify_udp_probe.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
     qualify_udp_probe.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Probe deadline in seconds")
     recover_udp_probe.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    resume_udp_probe_publication.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    resume_udp_probe_publication.add_argument("--output", required=True, type=Path, help="Original private evidence root directory")
+    resume_udp_probe_publication.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Publication deadline in seconds")
     verify_udp_packet = network_actions.add_parser("verify-udp-probe-packet", help="Verify a completed managed UDP probe packet")
     verify_udp_packet.add_argument("packet", type=Path, help="Completed probe packet directory")
     for action, description in (
@@ -625,8 +631,10 @@ def main(argv: list[str] | None = None) -> int:
                     )}
                 except EvidenceAllocationError as exc:
                     raise ConfigurationError(str(exc)) from exc
-            elif args.action in ("check-udp-probe", "qualify-udp-probe", "recover-udp-probe"):
-                from .qemu_udp_probe_cli import check_udp_probe_command, qualify_udp_probe_command, recover_udp_probe_command
+            elif args.action in ("check-udp-probe", "qualify-udp-probe", "recover-udp-probe", "resume-udp-probe-publication"):
+                from .qemu_udp_probe_cli import (
+                    check_udp_probe_command, qualify_udp_probe_command, recover_udp_probe_command, resume_udp_probe_publication_command,
+                )
 
                 options = {"lab": args.lab, "operator_authorized": args.operator_authorized}
                 if args.action == "check-udp-probe":
@@ -634,6 +642,10 @@ def main(argv: list[str] | None = None) -> int:
                 elif args.action == "qualify-udp-probe":
                     code, output = qualify_udp_probe_command(
                         args.config, output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                    )
+                elif args.action == "resume-udp-probe-publication":
+                    code, output = resume_udp_probe_publication_command(
+                        args.config, output=args.output, run_id=args.run_id, timeout=args.timeout, **options,
                     )
                 else:
                     code, output = recover_udp_probe_command(

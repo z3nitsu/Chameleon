@@ -39,7 +39,8 @@ def _role_document(enrollment: _EnrolledRole) -> dict[str, object]:
 
 
 def native_paused_enrollment_sha256(
-    profile: Literal["dns-frontend-study", "udp-peer-batch", "udp-isolation-study"], state: NativeQemuStateEnrollment, *,
+    profile: Literal["dns-frontend-study", "udp-peer-batch", "udp-isolation-study", "udp-peer-probe"],
+    state: NativeQemuStateEnrollment, *,
     policy: NativeQemuLaunchPolicy, namespace: NetworkNamespaceIdentity,
     groups: tuple[tuple[NetworkEnvironmentBindings, tuple[_EnrolledRole, ...]], ...],
 ) -> str:

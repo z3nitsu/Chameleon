@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from . import boot_artifacts as boot
 from .config import MAX_CONFIG_BYTES, decode_json_object
+from .controller import Budget
 from .ethernet_broker_evidence import _collect_rows
 from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _fields, canonical_json, experiment_id
@@ -347,12 +348,27 @@ class _UdpProbePacketOutput:
 
     def publish(
         self, environment: NetworkEnvironmentBindings, *, sender: EthernetPort, receiver: EthernetPort,
-        result: NativeUdpProbeResult,
+        result: NativeUdpProbeResult, bind_publication: Callable[[str, int, int], None] | None = None,
+        budget: Budget | None = None,
     ) -> dict[str, object]:
         """Write the original packet once and install a canonical completion marker."""
+        if bind_publication is not None and not callable(bind_publication):
+            raise EvidenceError("UDP probe publication binding must be callable")
         run_id = self._claim_publication()
+        if budget is not None:
+            from .native_packet_publication import _require_publication_budget
+
+            _require_publication_budget(budget, run_id, label="UDP probe")
+            budget.check()
         payloads, manifest, report = _prepare_packet(run_id, environment, sender, receiver, result)
-        self._publish_prepared(payloads, manifest)
+        if budget is not None:
+            budget.check()
+        if bind_publication is not None:
+            device, inode = self._publication_identity()
+            if budget is not None:
+                budget.check()
+            bind_publication(sha256(manifest).hexdigest(), device, inode)
+        self._publish_prepared(payloads, manifest, check_budget=budget.check if budget is not None else None)
         return report
 
     def _claim_publication(self) -> str:
@@ -529,3 +545,19 @@ def _read_verified_udp_probe_packet(directory: Path) -> _VerifiedUdpProbePacket:
 def verify_udp_probe_packet(directory: Path) -> dict[str, object]:
     """Verify a retained packet and replay its observed UDP evidence offline."""
     return _read_verified_udp_probe_packet(directory).report
+
+
+def resume_udp_probe_packet(
+    root: Path, *, owner_uid: int, run_id: str, manifest_sha256: str,
+    directory_device: int, directory_inode: int, budget: Budget,
+) -> dict[str, object]:
+    """Recover a fully staged single probe under its original publication pin."""
+    from .native_packet_publication import _resume_native_packet
+
+    def verify(manifest: bytes, read: Callable[[str, int], bytes], require_names: Callable[[set[str]], None]) -> dict[str, object]:
+        return _verify_udp_packet_contents(run_id, manifest, read=read, require_names=require_names).report
+
+    return _resume_native_packet(
+        root, owner_uid=owner_uid, run_id=run_id, manifest_sha256=manifest_sha256, directory_device=directory_device,
+        directory_inode=directory_inode, budget=budget, label="UDP probe", marker_limit=_MAX_COMPLETE_BYTES, verify=verify,
+    )

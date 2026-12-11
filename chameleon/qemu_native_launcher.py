@@ -287,6 +287,18 @@ class NativeQemuEthernetBatch(ManagedQemuEthernetBatch):
             generations=tuple((entry.owner, entry.generation) for entry in exits), enrollment_sha256=enrollment_sha256,
         )
 
+    def record_udp_probe_packet_publication(
+        self, run_id: str, exits: tuple[NativeQemuExit, ...], *, enrollment_sha256: str,
+        manifest_sha256: str, directory_device: int, directory_inode: int,
+    ) -> None:
+        """Bind the single UDP pair's packet to its two original clean exits under the native lease."""
+        if not self._active or self._recovery_only or len(exits) != 2 or set(exits) != self._clean_exits:
+            raise RecoveryRequired("UDP probe packet publication requires the original native clean exit observations")
+        self._lease.journal.record_udp_probe_packet_publication(
+            run_id, manifest_sha256=manifest_sha256, directory_device=directory_device, directory_inode=directory_inode,
+            generations=tuple((entry.owner, entry.generation) for entry in exits), enrollment_sha256=enrollment_sha256,
+        )
+
 
 def _require_apparmor(
     stack: ExitStack, task: int, profile: str,

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the native UDP command, recovery and packet publication boundary."""
 
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -20,6 +20,7 @@ _RUN = "4" * 32
 _OTHER_RUN = "5" * 32
 _ENVIRONMENT = "8" * 64
 _MODULE = "chameleon.qemu_udp_probe_cli"
+_RESUME_PUBLICATION = "resume-udp-probe-publication"
 
 
 class NativeUdpProbeCliTests(unittest.TestCase):
@@ -47,6 +48,7 @@ class NativeUdpProbeCliTests(unittest.TestCase):
         self.enterContext(patch(f"{_MODULE}._cancellation_signals", side_effect=self.cancel_scope))
         self.enterContext(patch(f"{_MODULE}.uuid4", return_value=SimpleNamespace(hex=_RUN)))
         self.enterContext(patch(f"{_MODULE}.monotonic", return_value=200.0))
+        self.enterContext(patch("chameleon.controller.monotonic", return_value=200.0))
 
     @contextmanager
     def cancel_scope(self):
@@ -81,13 +83,20 @@ class NativeUdpProbeCliTests(unittest.TestCase):
         self.assertIs(options["operator_authorized"], True)
         options["reserve_output"]()
         self.events.append("guest pair retired")
+        options["publish_retired"](self.result, self.bind_publication)
         return self.result
 
-    def publish(self, environment, *, sender, receiver, result):
+    def bind_publication(self, digest, device, inode):
+        self.assertEqual((digest, device, inode), ("a" * 64, 24, 32))
+        self.events.append("publication bound")
+
+    def publish(self, environment, *, sender, receiver, result, bind_publication, budget):
         self.assertIs(environment, self.config.environment)
         self.assertIs(sender, self.config.sender.guest.port)
         self.assertIs(receiver, self.config.receiver.guest.port)
         self.assertIs(result, self.result)
+        self.assertEqual(budget, Budget(_RUN, 270.0, self.cancellation))
+        bind_publication("a" * 64, 24, 32)
         self.events.append("packet published")
         return {"scope": "retained-udp-peer-probe", "run_id": _RUN}
 
@@ -139,12 +148,13 @@ class NativeUdpProbeCliTests(unittest.TestCase):
         self.assertNotIn("run_id", report)
         self.open_packet.assert_not_called()
 
-    def test_qualify_publishes_only_after_the_run_and_namespace_close(self):
+    def test_qualify_publishes_after_retirement_under_the_original_lease(self):
         code, report = self.qualify()
         self.assertEqual((code, report["ok"], report["run_id"]), (0, True, _RUN))
         self.load.assert_called_once_with(Path("topology.json"), Path("private.json"))
         self.assertEqual(self.events, [
-            "namespace pinned", "output reserved", "guest pair retired", "namespace checked", "packet published", "output closed",
+            "namespace pinned", "output reserved", "guest pair retired", "publication bound", "packet published",
+            "namespace checked", "output closed",
         ])
 
     def test_invalid_authority_timeout_and_output_never_reach_guest_start(self):
@@ -178,6 +188,70 @@ class NativeUdpProbeCliTests(unittest.TestCase):
                 code, report = self.qualify()
                 self.assertEqual((code, report["run_id"], report["error"]), (1, _RUN, str(error)))
         self.packet.publish.assert_not_called()
+
+    def test_late_cancellation_prevents_publication(self):
+        def cancel_before_publication(*args, **options):
+            self.cancellation.set()
+            return self.run_guest_pair(*args, **options)
+
+        self.native.side_effect = cancel_before_publication
+        code, report = self.qualify()
+        self.assertEqual((code, report["run_id"], report["error"]), (1, _RUN, "cancellation requested"))
+        self.assertNotIn("publication_receipt_recorded", report)
+        self.packet.publish.assert_not_called()
+        self.assertEqual(self.events[-3:], ["guest pair retired", "namespace checked", "output closed"])
+
+    def test_failed_marker_install_reports_the_original_durable_binding(self):
+        def fail_after_binding(*_args, **options):
+            options["bind_publication"]("a" * 64, 24, 32)
+            raise OSError("completion marker failed")
+
+        self.packet.publish.side_effect = fail_after_binding
+        code, report = self.qualify()
+        self.assertEqual((code, report["run_id"], report["publication_receipt_recorded"], report["error"]),
+                         (1, _RUN, True, "completion marker failed"))
+
+    def test_publication_resume_uses_only_the_original_state_and_evidence(self):
+        enrollment, pin = "b" * 64, "a" * 64
+        lease = Mock()
+        lease.journal.udp_probe_packet_publication.return_value = (pin, 24, 32)
+        with (
+            patch(f"{_MODULE}.udp_probe_publication_enrollment_sha256", return_value=enrollment) as digest,
+            patch(f"{_MODULE}.open_native_qemu_state", return_value=nullcontext(lease)) as open_state,
+            patch(f"{_MODULE}.resume_udp_probe_packet", return_value={"run_id": _RUN, "manifest_sha256": pin}) as resume,
+        ):
+            options = ("topology.json", _RUN, "--lab", "private.json", "--output", "private-output",
+                       "--timeout", "8", "--operator-authorized")
+            self.assertEqual(self.command(_RESUME_PUBLICATION, *options), (0, {"ok": True, "run_id": _RUN, "manifest_sha256": pin}))
+            digest.assert_called_once_with(
+                self.config.state, self.config.environment, sender=self.config.sender, receiver=self.config.receiver,
+                policy=self.config.policy, namespace=self.config.namespace,
+            )
+            self.load.assert_called_once_with(Path("topology.json"), Path("private.json"))
+            open_state.assert_called_once_with(self.config.state, operator_authorized=True)
+            lease.journal.udp_probe_packet_publication.assert_called_once_with(_RUN, enrollment_sha256=enrollment)
+            resume.assert_called_once_with(
+                Path("private-output").absolute(), owner_uid=self.config.policy.uid, run_id=_RUN, manifest_sha256=pin,
+                directory_device=24, directory_inode=32, budget=Budget(_RUN, 208.0, self.cancellation),
+            )
+            lease.journal.udp_probe_packet_publication.return_value = None
+            resume.reset_mock()
+            code, report = self.command(_RESUME_PUBLICATION, *options)
+            self.assertEqual((code, report["ok"], report["run_id"]), (1, False, _RUN))
+            self.assertIn("no durable publication receipt", report["error"])
+            resume.assert_not_called()
+        for operation in (self.pin, self.native, self.recover, self.open_packet):
+            operation.assert_not_called()
+
+    def test_publication_resume_requires_authority_and_canonical_run_id_before_loading(self):
+        common = ("--lab", "private.json", "--output", "private-output")
+        for args in ((_RUN, *common), ("invalid", *common, "--operator-authorized"),
+                     (_RUN, *common, "--operator-authorized", "--timeout", "0")):
+            with self.subTest(args=args):
+                code, report = self.command(_RESUME_PUBLICATION, "topology.json", *args)
+                self.assertEqual((code, report["ok"]), (1, False))
+        self.load.assert_not_called()
+        self.pin.assert_not_called()
 
     def test_recovery_refuses_a_foreign_run_and_opens_retirement_only_for_original(self):
         args = ("--lab", "private.json", "--operator-authorized")

@@ -314,6 +314,17 @@ chameleon network recover-udp-probe examples/networks/udp-peer.json "$RUN_ID" \
   --lab "$LAB_CONFIG" --operator-authorized
 ```
 
+#### Resume staged pair publication
+
+The controller records the manifest digest, directory identity, reviewed enrollment, and original guest generations under the state lease after verified retirement. Publication gets a fresh `--timeout` budget. If the qualification reports `publication_receipt_recorded` and the original directory has a complete staged packet, use its `run_id` with the original inputs while the lab is idle.
+
+```sh
+chameleon network resume-udp-probe-publication examples/networks/udp-peer.json "$RUN_ID" \
+  --lab "$LAB_CONFIG" --output "$EVIDENCE_ROOT" --operator-authorized
+```
+
+The retry reads the original journal and verifies the retained packet before finishing its marker. It also verifies a packet whose marker was already installed. Missing or changed staged artifacts fail verification.
+
 ### Qualify concurrent native UDP environments
 
 #### Build the tagged images offline

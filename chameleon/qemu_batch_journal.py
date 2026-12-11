@@ -113,11 +113,12 @@ _PAUSED_ENROLLMENT_SQL = f"""CREATE TABLE {_PAUSED_ENROLLMENTS} (
     protocol INTEGER NOT NULL CHECK (protocol = 1),
     enrollment_sha256 TEXT NOT NULL
 )"""
-_PacketKind = Literal["DNS", "isolation", "UDP batch"]
+_PacketKind = Literal["DNS", "isolation", "UDP batch", "UDP probe"]
 _PACKET_PUBLICATION_TABLES = {
     "DNS": "batch_dns_packet_publications",
     "isolation": "batch_isolation_packet_publications",
     "UDP batch": "batch_udp_batch_packet_publications",
+    "UDP probe": "batch_udp_probe_packet_publications",
 }
 _PACKET_PUBLICATION_SQL = """CREATE TABLE {table} (
     run_id TEXT PRIMARY KEY NOT NULL REFERENCES batch_runs(run_id),
@@ -968,6 +969,8 @@ class QemuBatchJournal:
             or self._paused_marker(db, run_id) is not None
         ):
             raise RecoveryRequired(f"{kind} packet publication requires the original finished run without a paused-only reservation")
+        if kind == "UDP probe" and len(states) != 2:
+            raise RecoveryRequired("UDP probe packet publication requires exactly two retired guests")
         return states
 
     @staticmethod
@@ -992,6 +995,8 @@ class QemuBatchJournal:
         digest = sha256()
         if kind == "UDP batch":
             digest.update(b"udp-batch-packet-publication-v1\x00")
+        elif kind == "UDP probe":
+            digest.update(b"udp-probe-packet-publication-v1\x00")
         digest.update(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii"))
         return digest.hexdigest()
 
@@ -1053,6 +1058,17 @@ class QemuBatchJournal:
             directory_inode=directory_inode, generations=generations, enrollment_sha256=enrollment_sha256,
         )
 
+    def record_udp_probe_packet_publication(
+        self, run_id: str, *, manifest_sha256: str, directory_device: int, directory_inode: int,
+        generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str,
+    ) -> None:
+        """Bind the exact single UDP probe packet, retired pair and reviewed enrollment under the held lease."""
+        _require_format(enrollment_sha256, _SHA256, "UDP probe enrollment digest")
+        self._record_packet_publication(
+            run_id, kind="UDP probe", manifest_sha256=manifest_sha256, directory_device=directory_device,
+            directory_inode=directory_inode, generations=generations, enrollment_sha256=enrollment_sha256,
+        )
+
     def _record_packet_publication(
         self, run_id: str, *, kind: _PacketKind, manifest_sha256: str, directory_device: int, directory_inode: int,
         generations: tuple[tuple[BatchOwner, BatchGeneration], ...], enrollment_sha256: str | None,
@@ -1103,6 +1119,11 @@ class QemuBatchJournal:
         """Read a retained UDP batch binding for the exact reviewed enrollment without changing state."""
         _require_format(enrollment_sha256, _SHA256, "UDP batch enrollment digest")
         return self._packet_publication(run_id, kind="UDP batch", enrollment_sha256=enrollment_sha256)
+
+    def udp_probe_packet_publication(self, run_id: str, *, enrollment_sha256: str) -> tuple[str, int, int] | None:
+        """Read a retained single UDP probe binding for the exact reviewed enrollment without changing state."""
+        _require_format(enrollment_sha256, _SHA256, "UDP probe enrollment digest")
+        return self._packet_publication(run_id, kind="UDP probe", enrollment_sha256=enrollment_sha256)
 
     def _packet_publication(
         self, run_id: str, *, kind: _PacketKind, enrollment_sha256: str | None,

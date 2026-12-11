@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run the fixed native UDP peer probe from operator enrollment."""
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack
 from pathlib import Path
 from time import monotonic
@@ -13,16 +14,21 @@ from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
 from .qemu_batch_journal import BatchOwner
 from .qemu_native_launcher import open_native_qemu_ethernet_batch
-from .qemu_udp_peer_qualification import NativeUdpProbeActiveRun, check_native_udp_peer_probe, run_native_udp_peer_probe
+from .qemu_native_state import open_native_qemu_state
+from .qemu_udp_peer_qualification import (
+    NativeUdpProbeActiveRun, NativeUdpProbeResult, check_native_udp_peer_probe, run_native_udp_peer_probe,
+    udp_probe_publication_enrollment_sha256,
+)
 from .qemu_udp_probe_config import load_native_udp_probe_config
 from .smoke_cli import _cancellation_signals
-from .udp_peer_probe_packet import open_udp_probe_packet_output
+from .udp_peer_probe_packet import open_udp_probe_packet_output, resume_udp_probe_packet
 from .worlds import MAX_TIMEOUT_SECONDS
 
 
 _PROBE_SCOPE = "managed-udp-peer-probe"
 _CHECK_SCOPE = "managed-udp-peer-probe-readiness"
 _RECOVERY_SCOPE = "managed-udp-peer-probe-recovery"
+_PUBLICATION_SCOPE = "managed-udp-peer-probe-publication"
 _OPERATION_ERRORS = (ContainmentRejected, RecoveryRequired, RunCancelled, ConsoleCaptureError, OSError, ValueError)
 
 
@@ -62,9 +68,11 @@ def qualify_udp_probe_command(
     _require_operation(operator_authorized, timeout, cleanup_timeout)
     config = load_native_udp_probe_config(topology, lab)
     run_id = uuid4().hex
+    publication_bound = False
     try:
         with _cancellation_signals() as cancellation, ExitStack() as evidence:
             packet = None
+            report = None
 
             def reserve_output() -> None:
                 nonlocal packet
@@ -72,21 +80,74 @@ def qualify_udp_probe_command(
                     output.absolute(), owner_uid=config.policy.uid, run_id=run_id,
                 ))
 
+            def publish_retired(
+                result: NativeUdpProbeResult, bind_publication: Callable[[str, int, int], None],
+            ) -> None:
+                nonlocal report
+                if packet is None:
+                    raise RecoveryRequired("The native UDP result lacks its reserved output packet")
+
+                def record_receipt(manifest_sha256: str, device: int, inode: int) -> None:
+                    nonlocal publication_bound
+                    bind_publication(manifest_sha256, device, inode)
+                    publication_bound = True
+
+                budget = Budget(run_id, monotonic() + timeout, cancellation)
+                budget.check()
+                report = packet.publish(
+                    config.environment, sender=config.sender.guest.port, receiver=config.receiver.guest.port, result=result,
+                    bind_publication=record_receipt, budget=budget,
+                )
+
             with pin_network_namespace(expected=config.namespace) as namespace:
-                result = run_native_udp_peer_probe(
+                run_native_udp_peer_probe(
                     config.state, config.environment, sender=config.sender, receiver=config.receiver,
                     policy=config.policy, namespace=namespace, budget=Budget(run_id, monotonic() + timeout, cancellation),
                     cleanup_seconds=cleanup_timeout, operator_authorized=True, reserve_output=reserve_output,
+                    publish_retired=publish_retired,
                 )
-            if packet is None:
-                raise RecoveryRequired("The native UDP result lacks its reserved output packet")
-            report = packet.publish(
-                config.environment, sender=config.sender.guest.port, receiver=config.receiver.guest.port, result=result,
-            )
+            if report is None:
+                raise RecoveryRequired("The retired UDP probe did not publish a report")
     except NativeUdpProbeActiveRun as exc:
         return 1, {"ok": False, "run_id": exc.run_id, "scope": _PROBE_SCOPE, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
-        return 1, {"ok": False, "run_id": run_id, "scope": _PROBE_SCOPE, "error": str(exc)}
+        failure = {"ok": False, "run_id": run_id, "scope": _PROBE_SCOPE, "error": str(exc)}
+        if publication_bound:
+            failure["publication_receipt_recorded"] = True
+        return 1, failure
+    return 0, {"ok": True, **report}
+
+
+def resume_udp_probe_publication_command(
+    topology: Path, *, lab: Path, output: Path, run_id: str, operator_authorized: bool, timeout: int,
+) -> tuple[int, dict[str, object]]:
+    """Complete the fully staged probe packet under the original state lease."""
+    _require_operation(operator_authorized, timeout)
+    try:
+        run_id = experiment_id(run_id)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    config = load_native_udp_probe_config(topology, lab)
+    try:
+        with _cancellation_signals() as cancellation:
+            budget = Budget(run_id, monotonic() + timeout, cancellation)
+            budget.check()
+            enrollment_sha256 = udp_probe_publication_enrollment_sha256(
+                config.state, config.environment, sender=config.sender, receiver=config.receiver,
+                policy=config.policy, namespace=config.namespace,
+            )
+            with open_native_qemu_state(config.state, operator_authorized=True) as lease:
+                receipt = lease.journal.udp_probe_packet_publication(run_id, enrollment_sha256=enrollment_sha256)
+                if receipt is None:
+                    raise RecoveryRequired("The original UDP probe has no durable publication receipt")
+                manifest_sha256, device, inode = receipt
+                lease.recheck()
+                report = resume_udp_probe_packet(
+                    output.absolute(), owner_uid=config.policy.uid, run_id=run_id, manifest_sha256=manifest_sha256,
+                    directory_device=device, directory_inode=inode, budget=budget,
+                )
+    except _OPERATION_ERRORS as exc:
+        return 1, {"ok": False, "run_id": run_id, "scope": _PUBLICATION_SCOPE, "error": str(exc)}
     return 0, {"ok": True, **report}
 
 
