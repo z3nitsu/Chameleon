@@ -444,7 +444,7 @@ Native readiness, paused qualification, and fixture execution check the enrolled
 
 In the native UDP, DNS, or isolation recipe, `policy.executable_path` is optional and defaults to `/usr/bin/qemu-system-x86_64`. For a different package layout, set it to the canonical absolute path of the reviewed executable. Use a regular root-owned x86-64 ELF file in a root-owned directory chain without symlinks or group or other write access. Pin its bytes in `policy.executable_sha256` and enroll the exact reviewed `policy.qemu_version`. Give the enforcing AppArmor profile permission to execute the selected path and load its reviewed libraries. [AppArmor confinement](NATIVE_CONFINEMENT.md#review-the-policy-and-its-inputs)
 
-The guarded version check and guest launch execute the pinned file descriptor. Paused admission matches the executable reported by procfs to the selected path and original file identity. After switching paths, use the updated enrollment for a fresh qualification. Keep the original enrollment for existing receipts and recovery. [Native executable checks](../chameleon/qemu_executable.py) · [Paused receipt verification](WORLDS.md#verify-a-retained-native-paused-receipt)
+The guarded QEMU build checks and guest launch use the pinned file descriptor. Paused admission matches the executable reported by procfs to the selected path and original file identity. After switching paths, use the updated enrollment for a fresh qualification. Keep the original enrollment for existing receipts and recovery. [Native build checks](NATIVE_CONFINEMENT.md#qualify-the-enrolled-host-separately) · [Paused receipt verification](WORLDS.md#verify-a-retained-native-paused-receipt)
 
 #### Enroll QEMU firmware
 

@@ -39,7 +39,7 @@ from .qemu_guard_identity import (
 )
 from .qemu_guard_retirement import _require_initial_pid_namespace, _require_recoverable_scope
 from .qemu_executable import PinnedQemuExecutable, QemuExecutableFacts, _recheck_qemu_executable, open_qemu_launch_executable
-from .qemu_executable_version import require_qemu_executable_version
+from .qemu_executable_version import require_qemu_executable_profile
 from .qemu_kvm import require_kvm_api
 from .qemu_launch_inputs import open_qemu_boot_inputs
 from .qemu_managed_batch import (
@@ -684,7 +684,7 @@ def open_native_qemu_ethernet_batch(
                 namespace.recheck()
                 lease.recheck()
                 require_native_qemu_descriptor_capacity(namespace, guest_count=len(roster), budget=budget)
-                require_qemu_executable_version(
+                require_qemu_executable_profile(
                     executable, expected_version=policy.qemu_version, source_uid=policy.uid, budget=budget,
                 )
                 require_native_transport_access(

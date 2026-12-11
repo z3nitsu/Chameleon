@@ -106,7 +106,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.boot_policies = dict(zip((guest.boot_artifacts for guest in self.guests), self.boots, strict=True))
         self.open_executable = self.enterContext(patch("chameleon.qemu_native_launcher.open_qemu_launch_executable",
                                                       return_value=nullcontext(self.executable)))
-        self.executable_version = self.enterContext(patch("chameleon.qemu_native_launcher.require_qemu_executable_version"))
+        self.executable_profile = self.enterContext(patch("chameleon.qemu_native_launcher.require_qemu_executable_profile"))
         self.transport_access = self.enterContext(patch("chameleon.qemu_native_launcher.require_native_transport_access"))
         self.open_boot = self.enterContext(patch("chameleon.qemu_native_launcher.open_qemu_boot_inputs",
                                                 side_effect=lambda policy, _budget: nullcontext(self.boot_policies[policy])))
@@ -159,7 +159,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.open_executable.assert_called_once_with(
             self.policy.executable_sha256, self.budget, executable_path=self.policy.executable_path,
         )
-        self.executable_version.assert_called_once_with(
+        self.executable_profile.assert_called_once_with(
             self.executable, expected_version=self.policy.qemu_version, source_uid=UID, budget=self.budget,
         )
         self.open_firmware.assert_called_once_with(self.policy.firmware, self.budget)
@@ -212,12 +212,12 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.open_executable.assert_not_called()
         self.open_boot.assert_not_called()
         self.open_console.assert_not_called()
-        self.executable_version.assert_not_called()
+        self.executable_profile.assert_not_called()
 
-    def test_version_mismatch_blocks_readiness_and_admission_without_reserving_a_run(self):
+    def test_missing_qemu_machine_blocks_readiness_and_admission_without_reserving_a_run(self):
         original = self.journal_path.read_bytes()
-        failure = QemuExecutableVersionError("The pinned QEMU executable version differs from the enrolled version.")
-        self.executable_version.side_effect = failure
+        failure = QemuExecutableVersionError("The pinned QEMU executable does not advertise the enrolled machine.")
+        self.executable_profile.side_effect = failure
         provider = Mock()
         provider.read_boot_id.return_value = NAMESPACE.boot_id
         with (
@@ -246,7 +246,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.open_console.assert_not_called()
         self.assertEqual(self.journal_path.read_bytes(), original)
         self.assertEqual(list(self.journal_path.parent.iterdir()), [self.journal_path])
-        self.assertEqual(self.executable_version.call_args_list, [call(
+        self.assertEqual(self.executable_profile.call_args_list, [call(
             self.executable, expected_version=self.policy.qemu_version, source_uid=UID, budget=self.budget,
         )] * 3)
         self.transport_access.assert_not_called()
@@ -479,11 +479,11 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.assertIsNone(self.journal.active_run_id())
             order.append("descriptor-capacity")
 
-        def verify_version(executable, *, expected_version, source_uid, budget):
+        def verify_profile(executable, *, expected_version, source_uid, budget):
             self.assertIs(executable, self.executable)
             self.assertEqual((expected_version, source_uid, budget), (self.policy.qemu_version, UID, self.budget))
             self.assertIsNone(self.journal.active_run_id())
-            order.append("executable-version")
+            order.append("executable-profile")
 
         def verify_transport(namespace, budget, *, source_uid, apparmor_profile):
             self.assertIs(namespace, self.namespace)
@@ -540,7 +540,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.guard_identity.side_effect = verify_guard_identity
         self.kvm.side_effect = verify_kvm
         self.descriptor_capacity.side_effect = check_capacity
-        self.executable_version.side_effect = verify_version
+        self.executable_profile.side_effect = verify_profile
         self.transport_access.side_effect = verify_transport
         provider.start_paused.side_effect = start
         self.open_boot.side_effect = pin_boot
@@ -566,7 +566,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
             ), result)
             self.assertEqual(order, [
                 "preflight", "guard-identity", "kvm", "boot-open", "boot-open", "descriptor-capacity",
-                "executable-version", "transport-access", "reserve", "start", "start", "boot-close", "boot-close",
+                "executable-profile", "transport-access", "reserve", "start", "start", "boot-close", "boot-close",
             ])
             self.open_executable.assert_called_once_with(
                 self.policy.executable_sha256, self.budget, executable_path=self.policy.executable_path,
@@ -639,7 +639,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
                     with self.assertRaises(QemuStreamLaunchError):
                         replace(profile, native_qemu_version=(11, 0, 0)).inspect(self.expected_argv)
                 self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget, executable_path=path)
-                self.executable_version.assert_called_once_with(
+                self.executable_profile.assert_called_once_with(
                     self.executable, expected_version=(10, 2, 1), source_uid=UID, budget=self.budget,
                 )
         self.assert_child_reaped_through_owned_pidfd()
@@ -708,8 +708,8 @@ class NativeQemuLauncherTests(unittest.TestCase):
 
     def test_recovery_can_settle_existing_run_but_cannot_reserve_a_fresh_one(self):
         self.journal.reserve(RUN, NAMESPACE.boot_id)
-        self.executable_version.side_effect = QemuExecutableVersionError(
-            "The pinned QEMU executable version differs from the enrolled version.",
+        self.executable_profile.side_effect = QemuExecutableVersionError(
+            "The pinned QEMU executable does not advertise the enrolled machine.",
         )
         self.transport_access.side_effect = ContainmentRejected("The reviewed transport is unavailable during recovery.")
         with self.open_batch(recover=True, policy=replace(self.policy, firmware=None)) as managed:
@@ -727,7 +727,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.open_console.assert_not_called()
         self.open_firmware.assert_not_called()
         self.open_executable.assert_not_called()
-        self.executable_version.assert_not_called()
+        self.executable_profile.assert_not_called()
         self.transport_access.assert_not_called()
         retired = self.journal.run_snapshot(RUN)
         self.assertTrue(retired.finished)
