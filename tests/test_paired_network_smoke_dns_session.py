@@ -159,6 +159,7 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
 
     def assert_dns_bundle(self):
         bundle = self.scenario.bundle()
+        self.scenario.assert_retained_host_admission(bundle, capture_scope=self.scope)
         self.assertEqual(read_paired_dns_capture_evidence(bundle, expected_scope=self.scope), self.dns_evidence)
         packets = [item for item in bundle.verify() if item.collector == PCAP_COLLECTOR]
         self.assertEqual([item.event_type for item in packets], [EventType.DNS_QUERY, EventType.DNS_RESPONSE])

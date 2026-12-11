@@ -10,6 +10,9 @@ from time import monotonic
 from unittest.mock import patch
 
 from chameleon import network_smoke_store as storage, smoke_evidence
+from chameleon.collection import ingest_dns_pcap
+from chameleon.comparison import ComparisonError, compare_bundles
+from chameleon.comparison_verification import ReportVerificationError, verify_comparison_report
 from chameleon.config import decode_json_object
 from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RunRecord, RunSpec
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
@@ -22,13 +25,16 @@ from chameleon.worlds import load_world
 from test_network_smoke_definition import BOOT as ANALYSIS_BOOT, PAIRED_IMAGE, PEER as ANALYSIS_PEER, inputs
 from test_network_smoke_evidence import result, transcript
 from test_network_smoke_store import DEPLOYMENT, EXAMPLES, RUN
-from test_paired_dns_capture_evidence import NAMESPACE, SOCKET, capture, envelope
+from test_paired_dns_capture_evidence import NAMESPACE, SOCKET, capture, envelope, tcp_control
+import test_paired_network_smoke_store as startup_fixture
 from test_pcap import A_RECORD, dns, frame
 from test_simulator_paired_console import link_frame, ready_frame
 from test_simulator_paired_definition import BOOT, BOOT_POLICY, IMAGE, PEER, bind
 
 
 _SCOPE = (NAMESPACE, SOCKET.ifindex)
+_CANDIDATE = "d" * 32
+_PROFILE_RUNS = ((False, RUN, _CANDIDATE), (True, "e" * 32, "f" * 32))
 
 
 def _peer_frame(payload, *, response=False):
@@ -62,14 +68,28 @@ class PairedDnsCaptureStoreTests(unittest.TestCase):
         self.reply = _peer_frame(dns(flags=0x8400, answers=(A_RECORD,)), response=True)
         self.evidence = envelope(capture(self.query, self.reply), run_id=RUN, kernel_packets=4, kernel_drops=1)
 
-    def reserve(self, **changes):
-        self.store.reserve(RUN, **(self.reservation | changes))
+    def reserve(self, *, run_id=RUN, **changes):
+        self.store.reserve(run_id, **(self.reservation | changes))
 
-    def prepare(self, *, analysis=True):
-        self.reserve()
-        self.store.stage_simulator_readiness(RUN, self.prefix)
+    def prepare(self, *, run_id=RUN, analysis=True, host_admission=None, **changes):
+        self.reserve(run_id=run_id, **changes)
+        self.store.stage_simulator_readiness(run_id, self.prefix, host_admission=host_admission)
         if analysis:
-            self.store.stage_capture(RUN, result(transcript(0)[0]))
+            self.store.stage_capture(run_id, result(transcript(0)[0]))
+
+    def _publish_packet_run(self, run_id, *, include_tcp=False, retain_capture=True, host_admission=None):
+        self.prepare(run_id=run_id, include_tcp=include_tcp, host_admission=host_admission)
+        if retain_capture:
+            frames = (self.query, self.reply)
+            if include_tcp:
+                frames = (
+                    self.query, self.query[:12] + tcp_control(0x02, 10)[12:],
+                    self.reply[:12] + tcp_control(0x12, 30, 11, reply=True)[12:],
+                    self.reply, self.query[:12] + tcp_control(0x10, 11, 31)[12:],
+                )
+            evidence = envelope(capture(*frames), run_id=run_id, include_tcp=include_tcp)
+            self.store.stage_dns_capture(run_id, evidence)
+        return self.store.publish(self.terminal(run_id=run_id))
 
     def terminal(self, **changes):
         return replace(RunRecord(
@@ -222,26 +242,168 @@ class PairedDnsCaptureStoreTests(unittest.TestCase):
         bundle = self.store.publish(self.terminal())
         with self.assertRaisesRegex(EvidenceError, "reserved namespace and interface scope"):
             storage.read_paired_dns_capture_evidence(bundle, expected_scope=(NAMESPACE, SOCKET.ifindex + 1))
-        root = Path(self.enterContext(TemporaryDirectory())).resolve()
-        manifest = bundle.manifest
-        writer = EvidenceWriter(root, manifest.run.to_dict())
-        for artifact in manifest.artifacts:
-            data = bundle.inspect(RawReference(artifact.artifact_id, 0, artifact.size_bytes))
-            writer.add_artifact(artifact.artifact_id, artifact.collector_id, BytesIO(data))
-        for event in bundle.verify():
-            data = event.to_dict()
-            if event.event_type is EventType.DNS_QUERY:
-                data["payload"]["name"] = "altered.test"
-            writer.add_event(data)
-        writer.seal(
-            ended_at=manifest.ended_at, outcome=manifest.outcome.value, exit_code=manifest.exit_code,
-            cleanup=manifest.cleanup.value, coverage=[item.to_dict() for item in manifest.coverage],
-            limitations=list(manifest.limitations),
-        )
-        changed = EvidenceBundle.open(root, RUN)
-        changed.verify()
+        changed = self._reseal(bundle, change="payload")
         with self.assertRaisesRegex(EvidenceError, "sealed DNS records or coverage differ"):
             storage.read_paired_dns_capture_evidence(changed, expected_scope=_SCOPE)
+
+    def _reseal(self, bundle, *, change=None, kind=EventType.DNS_QUERY, artifact_replacements=None):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        manifest = bundle.manifest
+        metadata = manifest.run.to_dict()
+        source = PCAP_COLLECTOR.id
+        alias = "alternate-packet-source" if change == "alias" else source
+        names = {artifact.artifact_id: f"alias-{artifact.artifact_id}" for artifact in manifest.artifacts
+                 if artifact.collector_id == source and change == "alias"}
+        if change == "alias":
+            for collector in metadata["collectors"]:
+                if collector["id"] == source:
+                    collector["id"] = alias
+        writer = EvidenceWriter(root, metadata)
+        for artifact in manifest.artifacts:
+            if artifact_replacements is not None and artifact.artifact_id in artifact_replacements:
+                data = artifact_replacements[artifact.artifact_id]
+            else:
+                with bundle.open_artifact(artifact.artifact_id) as stream:
+                    data = stream.read()
+            collector = alias if artifact.collector_id == source else artifact.collector_id
+            writer.add_artifact(names.get(artifact.artifact_id, artifact.artifact_id), collector, BytesIO(data))
+        for event in bundle.verify():
+            data = event.to_dict()
+            if event.collector.id == source:
+                data["collector"]["id"] = alias
+                data["raw_ref"]["artifact_id"] = names.get(event.raw_ref.artifact_id, event.raw_ref.artifact_id)
+                if event.event_type is kind:
+                    if change == "payload" and kind is EventType.DNS_QUERY:
+                        data["payload"]["name"] = "altered.test"
+                    if change == "payload" and kind is EventType.CONNECTION_ATTEMPT:
+                        data["payload"]["destination_port"] += 1
+                    if change == "locator":
+                        data["raw_ref"]["offset"] += 1
+                        data["raw_ref"]["length"] -= 1
+            writer.add_event(data)
+        coverage = []
+        for item in manifest.coverage:
+            if item.collector_id == source:
+                item = replace(item, collector_id=alias, artifact_id=names.get(item.artifact_id, item.artifact_id))
+                if item.event_type is kind:
+                    if change == "coverage":
+                        item = replace(item, status=CoverageStatus.COMPLETE)
+                    if change == "omit-coverage":
+                        continue
+            coverage.append(item.to_dict())
+        writer.seal(
+            ended_at=manifest.ended_at, outcome=manifest.outcome.value, exit_code=manifest.exit_code,
+            cleanup=manifest.cleanup.value, coverage=coverage, limitations=list(manifest.limitations),
+        )
+        changed = EvidenceBundle.open(root, manifest.run.experiment_id)
+        changed.verify()
+        return changed
+
+    def test_strict_comparison_replays_dns_and_combined_transport_events(self):
+        for include_tcp, baseline_id, candidate_id in _PROFILE_RUNS:
+            with self.subTest(include_tcp=include_tcp):
+                baseline = self._publish_packet_run(baseline_id, include_tcp=include_tcp)
+                candidate = self._publish_packet_run(candidate_id, include_tcp=include_tcp)
+                report = compare_bundles((baseline,), (candidate,)).to_dict()
+                findings = [item for item in report["findings"] if item["collector_id"] == PCAP_COLLECTOR.id]
+                expected = {"dns-query", "dns-response"}
+                if include_tcp:
+                    expected |= {"connection-attempt", "connection-outcome"}
+                self.assertEqual({item["event_type"] for item in findings}, expected)
+                self.assertTrue(all(item["classification"] == "observed-in-both" for item in findings))
+                self.assertTrue(any("Collection scope and clock labels are recorded declarations" in text
+                                    for text in report["limitations"]))
+
+                kind = EventType.CONNECTION_ATTEMPT if include_tcp else EventType.DNS_QUERY
+                for change in ("payload", "locator", "coverage"):
+                    with self.subTest(change=change), self.assertRaisesRegex(ComparisonError, "Evidence verification failed"):
+                        compare_bundles((baseline,), (self._reseal(candidate, change=change, kind=kind),))
+
+    def test_strict_comparison_keeps_only_exact_packet_no_capture_coverage(self):
+        for include_tcp, baseline_id, candidate_id in _PROFILE_RUNS:
+            with self.subTest(include_tcp=include_tcp):
+                baseline = self._publish_packet_run(baseline_id, include_tcp=include_tcp)
+                candidate = self._publish_packet_run(candidate_id, include_tcp=include_tcp, retain_capture=False)
+                self.assertEqual([item.status for item in self.dns_coverage(candidate)],
+                                 [CoverageStatus.UNAVAILABLE] * (4 if include_tcp else 2))
+                outcomes = compare_bundles((baseline,), (candidate,)).to_dict()["findings"]
+                findings = [item for item in outcomes if item["collector_id"] == PCAP_COLLECTOR.id]
+                self.assertEqual(len(findings), 4 if include_tcp else 2)
+                self.assertTrue(all(item["classification"] == "indeterminate" for item in findings))
+                with self.assertRaisesRegex(ComparisonError, "Evidence verification failed"):
+                    compare_bundles((baseline,), (self._reseal(candidate, change="omit-coverage"),))
+
+    def test_strict_comparison_refuses_aliased_paired_packet_collectors(self):
+        for include_tcp, baseline_id, candidate_id in _PROFILE_RUNS:
+            with self.subTest(include_tcp=include_tcp):
+                baseline, candidate = (
+                    self._reseal(self._publish_packet_run(run_id, include_tcp=include_tcp), change="alias")
+                    for run_id in (baseline_id, candidate_id)
+                )
+                with self.assertRaisesRegex(ComparisonError, "Evidence verification failed"):
+                    compare_bundles((baseline,), (candidate,))
+
+    def test_unpaired_generic_pcap_remains_comparable_without_a_paired_envelope(self):
+        metadata = self._publish_packet_run(RUN).manifest.run.to_dict()
+        metadata.update(collectors=[PCAP_COLLECTOR.to_dict()], required_coverage=[])
+        root = self.root / "generic"
+        root.mkdir()
+        bundles = []
+        for run_id in (RUN, _CANDIDATE):
+            writer = EvidenceWriter(root, metadata | {"experiment_id": run_id})
+            ingest_dns_pcap(writer, self.evidence.pcap, artifact_id="generic-pcap")
+            writer.seal(ended_at="2026-12-08T00:00:02Z", outcome="failed", exit_code=None, cleanup="verified",
+                        coverage=[], limitations=[])
+            bundles.append(EvidenceBundle.open(root, run_id))
+        report = compare_bundles(bundles[:1], bundles[1:]).to_dict()
+        self.assertEqual({item["event_type"] for item in report["findings"]}, {"dns-query", "dns-response"})
+        self.assertEqual({item["classification"] for item in report["findings"]}, {"observed-in-both"})
+
+    def test_saved_report_with_current_manifest_pin_rejects_a_resealed_packet_locator(self):
+        baseline = self._publish_packet_run(RUN)
+        candidate = self._publish_packet_run(_CANDIDATE)
+        report_path = self.root / "comparison.json"
+        report = compare_bundles((baseline,), (candidate,)).to_dict()
+        with patch("chameleon.comparison.verify_paired_packet_events"):
+            legacy = compare_bundles((baseline,), (candidate,)).to_dict()
+        self.assertEqual(canonical_json(report), canonical_json(legacy))
+        report_path.write_bytes(canonical_json(legacy) + b"\n")
+        self.assertEqual(verify_comparison_report(report_path, self.root).kind, "strict")
+
+        altered = self._reseal(candidate, change="locator")
+        report["candidate"]["runs"][0]["manifest_sha256"] = altered.manifest.sha256
+        report_path.write_bytes(canonical_json(report) + b"\n")
+        with self.assertRaisesRegex(ReportVerificationError, "Evidence required by the report failed verification"):
+            verify_comparison_report(report_path, self.root, candidate_root=altered._path.parent)
+
+    def test_strict_comparison_checks_recorded_tap_scope_and_legacy_host_boot_identity(self):
+        startup = startup_fixture.PairedNetworkSmokeStoreTests()
+        self.addCleanup(startup.doCleanups)
+        startup.setUp()
+        startup.prefix = self.prefix
+        for scoped, baseline_id, candidate_id in _PROFILE_RUNS:
+            with self.subTest(scoped=scoped):
+                bundles = []
+                for run_id in (baseline_id, candidate_id):
+                    admission = startup._host_admission(run_id=run_id, host_boot_id=NAMESPACE.boot_id)
+                    if scoped:
+                        admission = replace(admission, capture_scope=_SCOPE)
+                    bundles.append(self._publish_packet_run(run_id, host_admission=admission))
+                compare_bundles(bundles[:1], bundles[1:])
+
+                evidence = envelope(capture(self.query, self.reply), run_id=candidate_id)
+                wrong_namespace = NAMESPACE if scoped else replace(NAMESPACE, boot_id="a" * 8 + "-1234-4234-8234-123456789abc")
+                wrong_socket = replace(SOCKET, ifindex=SOCKET.ifindex + 1) if scoped else SOCKET
+                wrong = replace(
+                    evidence, before=replace(evidence.before, namespace=wrong_namespace, identity=wrong_socket),
+                    after=replace(evidence.after, namespace=wrong_namespace, identity=wrong_socket),
+                    closed=replace(evidence.closed, namespace=wrong_namespace),
+                )
+                altered = self._reseal(bundles[1], artifact_replacements={storage.DNS_METADATA_ARTIFACT: wrong.metadata_bytes})
+                with self.assertRaisesRegex(ComparisonError, "Evidence verification failed") as failure:
+                    compare_bundles(bundles[:1], (altered,))
+                expected = "namespace and interface scope" if scoped else "capture boot identity differs"
+                self.assertIn(expected, str(failure.exception.__cause__))
 
     def test_selected_scope_is_immutable_and_canonical_in_the_reservation(self):
         self.reserve()

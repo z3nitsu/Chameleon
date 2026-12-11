@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 
 from .evidence_manifest import EvidenceError
+from .link_topology import LinkTopologyError, NetworkNamespaceIdentity, _ifindex
 from .paired_run_journal import (
     PairedBeforeStart, PairedSimulatorReady, _check_readiness_ranges, _facts_sha256, _readiness_sha256,
 )
@@ -17,6 +18,7 @@ _FIELDS = {
     "schema_version", "before_start", "analysis_identity_sha256", "simulator_identity_sha256",
     "observed_size_bytes", "readiness_sha256",
 }
+_CAPTURE_SCOPE_FIELDS = {"boot_id", "device", "inode", "analysis_ifindex"}
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -28,6 +30,7 @@ class PairedHostAdmission:
     simulator_identity_sha256: str
     observed_size_bytes: int
     readiness_sha256: str
+    capture_scope: tuple[NetworkNamespaceIdentity, int] | None = None
 
     def __post_init__(self) -> None:
         if type(self.before_start) is not PairedBeforeStart:
@@ -41,9 +44,21 @@ class PairedHostAdmission:
             raise EvidenceError("Paired host admission requires exact role and readiness digests") from exc
         if self.analysis_identity_sha256 == self.simulator_identity_sha256:
             raise EvidenceError("Paired host admission requires distinct role identity digests")
+        if self.capture_scope is not None:
+            if (
+                type(self.capture_scope) is not tuple or len(self.capture_scope) != 2
+                or type(self.capture_scope[0]) is not NetworkNamespaceIdentity or not _ifindex(self.capture_scope[1])
+            ):
+                raise EvidenceError("Paired host admission has an invalid analysis TAP capture scope")
+            if self.capture_scope[0].boot_id != self.before_start.host_boot_id:
+                raise EvidenceError("Paired capture scope differs from the original host boot")
 
     @classmethod
-    def from_journal(cls, before: PairedBeforeStart, ready: PairedSimulatorReady) -> PairedHostAdmission:
+    def from_journal(
+        cls, before: PairedBeforeStart, ready: PairedSimulatorReady, *,
+        capture_scope: tuple[NetworkNamespaceIdentity, int] | None = None,
+    ) -> PairedHostAdmission:
+        """Use capture scope from the original verified host topology when available."""
         if (
             type(before) is not PairedBeforeStart or type(ready) is not PairedSimulatorReady
             or ready.run_id != before.run_id or ready.before_start_sha256 != before.sha256
@@ -53,6 +68,7 @@ class PairedHostAdmission:
             before_start=before, analysis_identity_sha256=_facts_sha256(ready.analysis),
             simulator_identity_sha256=_facts_sha256(ready.simulator),
             observed_size_bytes=ready.observed_size_bytes, readiness_sha256=ready.sha256,
+            capture_scope=capture_scope,
         )
         proof.verify_readiness(
             prefix_sha256=sha256(ready.prefix).hexdigest(), prefix_bytes=len(ready.prefix), frame_ranges=ready.frame_ranges,
@@ -60,7 +76,7 @@ class PairedHostAdmission:
         return proof
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        fields: dict[str, object] = {
             "schema_version": 1,
             "before_start": asdict(self.before_start),
             "analysis_identity_sha256": self.analysis_identity_sha256,
@@ -68,12 +84,18 @@ class PairedHostAdmission:
             "observed_size_bytes": self.observed_size_bytes,
             "readiness_sha256": self.readiness_sha256,
         }
+        if self.capture_scope is not None:
+            namespace, ifindex = self.capture_scope
+            fields.update(schema_version=2, capture_scope={**asdict(namespace), "analysis_ifindex": ifindex})
+        return fields
 
     @classmethod
     def from_mapping(cls, value: object) -> PairedHostAdmission:
+        if type(value) is not dict or type(value.get("schema_version")) is not int:
+            raise EvidenceError("Paired host admission has an unsupported version or fields")
+        version = value["schema_version"]
         if (
-            type(value) is not dict or value.keys() != _FIELDS
-            or type(value["schema_version"]) is not int or value["schema_version"] != 1
+            version not in (1, 2) or value.keys() != (_FIELDS if version == 1 else _FIELDS | {"capture_scope"})
             or type(value["before_start"]) is not dict
         ):
             raise EvidenceError("Paired host admission has an unsupported version or fields")
@@ -81,10 +103,21 @@ class PairedHostAdmission:
             before = PairedBeforeStart(**value["before_start"])
         except (TypeError, ValueError) as exc:
             raise EvidenceError("Paired host admission has an invalid before-start record") from exc
+        capture_scope = None
+        if version == 2:
+            scope = value["capture_scope"]
+            if type(scope) is not dict or scope.keys() != _CAPTURE_SCOPE_FIELDS:
+                raise EvidenceError("Paired host admission has an invalid analysis TAP capture scope")
+            try:
+                namespace = NetworkNamespaceIdentity(boot_id=scope["boot_id"], device=scope["device"], inode=scope["inode"])
+            except LinkTopologyError as exc:
+                raise EvidenceError("Paired host admission has an invalid capture namespace") from exc
+            capture_scope = (namespace, scope["analysis_ifindex"])
         return cls(
             before_start=before, analysis_identity_sha256=value["analysis_identity_sha256"],
             simulator_identity_sha256=value["simulator_identity_sha256"],
             observed_size_bytes=value["observed_size_bytes"], readiness_sha256=value["readiness_sha256"],
+            capture_scope=capture_scope,
         )
 
     def verify_readiness(

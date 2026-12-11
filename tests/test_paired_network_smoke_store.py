@@ -18,6 +18,7 @@ from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import MAX_EVENT_BYTES, EvidenceError, canonical_json
 from chameleon.events import EventType, RawReference
 from chameleon.fixture_receipts import FixtureId
+from chameleon.link_topology import NetworkNamespaceIdentity
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
 from chameleon.paired_host_admission import PairedHostAdmission
 from chameleon.paired_network_smoke_evidence import (
@@ -197,6 +198,50 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         self.assertEqual(_read_artifact(bundle, PAIRED_STARTUP_INDEX), index + b"\n")
         self.assertIsNone(read_paired_host_admission(bundle, self.provenance))
         self.assertEqual(verify_paired_network_smoke_readiness(bundle, self.provenance), ready)
+
+    def test_capture_scope_round_trips_and_staging_rejects_a_different_reserved_tap(self):
+        legacy = self._host_admission()
+        self.assertEqual(legacy.to_dict()["schema_version"], 1)
+        self.assertNotIn("capture_scope", legacy.to_dict())
+        namespace = NetworkNamespaceIdentity(boot_id=legacy.before_start.host_boot_id, device=4, inode=259)
+        scope = (namespace, 7)
+        self.reservation["dns_scope"] = scope
+        admission = replace(legacy, capture_scope=scope)
+        self.assertEqual(admission.to_dict()["capture_scope"], {
+            "boot_id": namespace.boot_id, "device": 4, "inode": 259, "analysis_ifindex": 7,
+        })
+        self.assertEqual(admission.to_dict()["schema_version"], 2)
+        self.store.reserve(RUN, **self.reservation)
+        self.assertIsNone(self.store.staged_simulator_host_admission(RUN))
+        with self.assertRaisesRegex(EvidenceError, "reserved analysis TAP"):
+            self.store.stage_simulator_readiness(RUN, self.prefix, host_admission=replace(admission, capture_scope=(namespace, 8)))
+        self.assertIsNone(self.store.staged_simulator_host_admission(RUN))
+
+        bundle, _ = self._seal_startup_only(self.prefix, host_admission=admission)
+        self.assertEqual(bundle.verify(), ())
+        self.assertEqual(read_paired_host_admission(bundle, self.provenance), admission)
+        self.assertEqual(self.store.staged_simulator_host_admission(RUN), admission)
+
+        path = self.stage / "simulator-startup.stage"
+        original = decode_json_object(_read_artifact(bundle, PAIRED_STARTUP_INDEX))
+        foreign = replace(admission, capture_scope=(namespace, 8))
+        path.write_bytes(canonical_json(original | {"host_admission": foreign.to_dict()}) + b"\n" + self.prefix)
+        with self.assertRaisesRegex(EvidenceError, "reserved analysis TAP"):
+            self.store.staged_simulator_host_admission(RUN)
+
+    def test_rejects_malformed_and_foreign_boot_capture_scopes(self):
+        legacy = self._host_admission()
+        scope = {"boot_id": legacy.before_start.host_boot_id, "device": 4, "inode": 259, "analysis_ifindex": 7}
+        self.assertEqual(PairedHostAdmission.from_mapping(legacy.to_dict()), legacy)
+        for invalid in (
+            None, {}, scope | {"extra": 1}, scope | {"device": True}, scope | {"inode": 2**64},
+            scope | {"analysis_ifindex": True}, scope | {"analysis_ifindex": 2**31},
+            scope | {"boot_id": "22222222-2222-4333-8444-555555555555"},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(EvidenceError):
+                PairedHostAdmission.from_mapping(legacy.to_dict() | {"schema_version": 2, "capture_scope": invalid})
+        with self.assertRaises(EvidenceError):
+            PairedHostAdmission.from_mapping(legacy.to_dict() | {"capture_scope": scope})
 
     def test_resealed_v2_rejects_internally_committed_foreign_provenance_pins(self):
         original, _ = self._seal_startup_only(self.prefix, host_admission=self._host_admission())

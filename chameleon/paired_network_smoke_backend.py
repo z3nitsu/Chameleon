@@ -247,6 +247,8 @@ class PairedNetworkSmokeBackend:
         self._startup = None
         provider = self._provider(budget)
         before = self._link(budget)
+        if self._dns_scope is not None and self._dns_scope != (before.topology.namespace, before.topology.analysis_ifindex):
+            raise ContainmentRejected("The enrolled capture scope differs from the verified pre-start analysis TAP")
         if self._analysis.verify_idle(budget) is not True or self._simulator.verify_idle(budget) is not True:
             raise ContainmentRejected("Pre-start observations require both restored domains to remain idle")
         if self._provider(budget) != provider:
@@ -313,7 +315,9 @@ class PairedNetworkSmokeBackend:
             budget.run_id, analysis_paused=paired.analysis, simulator_startup=started.simulator,
         )
         self._evidence.stage_simulator_readiness(
-            budget.run_id, recorded.prefix, host_admission=PairedHostAdmission.from_journal(prepared.before_start, recorded),
+            budget.run_id, recorded.prefix, host_admission=PairedHostAdmission.from_journal(
+                prepared.before_start, recorded, capture_scope=self._dns_scope,
+            ),
         )
         if self._capture_http:
             self._require_http_source(recorded.prefix)
@@ -475,8 +479,13 @@ class PairedNetworkSmokeBackend:
             before_start = self._journal.before_start(budget.run_id)
             if before_start is None:
                 raise ContainmentRejected("Paired readiness lacks a durable before-start observation")
+            staged = self._evidence.staged_simulator_host_admission(budget.run_id)
+            # Recovery may have different collector options, and the live link is
+            # no longer in the original startup observation.
+            scope = None if staged is None else staged.capture_scope
             self._evidence.stage_simulator_readiness(
-                budget.run_id, ready.prefix, host_admission=PairedHostAdmission.from_journal(before_start, ready),
+                budget.run_id, ready.prefix,
+                host_admission=PairedHostAdmission.from_journal(before_start, ready, capture_scope=scope),
             )
         budget.check()
         return ready

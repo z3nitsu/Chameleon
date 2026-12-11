@@ -273,7 +273,7 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual(bundle.inspect(RawReference(artifact.artifact_id, 0, artifact.size_bytes)), self.prefix)
         return bundle
 
-    def assert_retained_host_admission(self, bundle):
+    def assert_retained_host_admission(self, bundle, *, capture_scope=None):
         journal = PairedRunJournal(
             self.root / session._PAIRED_RUN_DB, deployment_sha256=self.lab.sha256,
             analysis=self.roles[ANALYSIS].journal, simulator=self.roles[SIMULATOR].journal,
@@ -284,7 +284,7 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertIsNotNone(before)
         self.assertIsNotNone(ready)
         observed = read_paired_host_admission(bundle, self.lab.provenance)
-        self.assertEqual(observed, PairedHostAdmission.from_journal(before, ready))
+        self.assertEqual(observed, PairedHostAdmission.from_journal(before, ready, capture_scope=capture_scope))
         self.assertEqual(observed.before_start, before)
         self.assertEqual(before.provider_sha256, sha256(canonical_json(asdict(self.fixture.provider))).hexdigest())
         self.assertEqual(before.link_sha256, sha256(canonical_json(asdict(self.fixture.before))).hexdigest())
@@ -463,3 +463,46 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         bundle = self.bundle()
         self.assert_retained_host_admission(bundle)
         self.assertEqual(bundle.verify(), ())
+
+    def test_recovery_preserves_original_analysis_tap_scope_without_capture_options(self):
+        tap = self.fixture.before.topology
+        expected_scope = (tap.namespace, tap.analysis_ifindex)
+        capturing = session.PairedNetworkSmokeSession(self.lab, self.root, operator_authorized=True, capture_dns=True)
+        with (
+            patch.object(backend, "open_paired_dns_capture", side_effect=OSError("scripted collector open failure")),
+            patch.object(NetworkSmokeEvidenceStore, "publish_terminal", side_effect=OSError("scripted publication cut")),
+        ):
+            record = capturing.run()
+        self.assertEqual((record.cleanup, record.evidence, record.publication_pending),
+                         (CleanupStatus.VERIFIED, EvidenceStatus.UNAVAILABLE, True))
+        self.assertNotIn((ANALYSIS, Mutation.RESUME), self.mutations)
+        startup = self.evidence / ".network-smoke" / self.run_id / "simulator-startup.stage"
+        original = startup.read_bytes()
+        mutations = list(self.mutations)
+
+        recovered = self.session().recover()
+
+        self.assertEqual((recovered.run_id, recovered.cleanup, recovered.publication_pending),
+                         (self.run_id, CleanupStatus.VERIFIED, False))
+        self.assertEqual(self.mutations, mutations)
+        self.assertEqual(startup.read_bytes(), original)
+        self.assert_retained_host_admission(self.bundle(), capture_scope=expected_scope)
+
+    def test_existing_scope_free_receipt_stays_unchanged_with_dns_selected(self):
+        capturing = session.PairedNetworkSmokeSession(self.lab, self.root, operator_authorized=True, capture_dns=True)
+        stage = NetworkSmokeEvidenceStore.stage_simulator_readiness
+
+        def stage_legacy_first(store, run_id, prefix, *, host_admission):
+            if store.staged_simulator_host_admission(run_id) is None:
+                self.assertIsNotNone(host_admission.capture_scope)
+                host_admission = replace(host_admission, capture_scope=None)
+            return stage(store, run_id, prefix, host_admission=host_admission)
+
+        with (
+            patch.object(backend, "open_paired_dns_capture", side_effect=OSError("scripted collector open failure")),
+            patch.object(NetworkSmokeEvidenceStore, "stage_simulator_readiness", new=stage_legacy_first),
+        ):
+            record = capturing.run()
+        self.assertEqual((record.cleanup, record.evidence, record.publication_pending),
+                         (CleanupStatus.VERIFIED, EvidenceStatus.UNAVAILABLE, False))
+        self.assert_retained_host_admission(self.bundle())
