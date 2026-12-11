@@ -25,32 +25,48 @@ const primaryRoot = join(temporary, 'primary');
 const candidateRoot = join(temporary, 'candidate');
 const controllerState = join(temporary, 'controller');
 const udpPacketRoot = join(temporary, 'udp-packets');
+const dnsStudyRoot = join(temporary, 'dns-studies');
 const evidenceSeed = `
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from dataclasses import replace
 import io
 import json
 import sys
+from unittest.mock import patch
 sys.path.insert(0, 'tests')
+from chameleon.console_capture import LogIdentity
 from chameleon.controller import CleanupStatus, Controller
+from chameleon.dns_frontend_probe_console import encode_dns_frontend_result
+from chameleon.dns_frontend_probe_evidence import verify_dns_frontend_probe_capture
+from chameleon.dns_frontend_study_packet import _prepare_study, verify_dns_frontend_study_packet
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.ethernet_broker_evidence import ETHERNET_BROKER_COLLECTOR, ingest_ethernet_broker_capture
+from chameleon.guest_route_enrollment import compile_scoped_guest_routes
+from chameleon.network_dns_port import respond_to_dns_frame
 from chameleon.network_environment import validate_network_environment
 from chameleon.network_ethernet_shaping import ImpairmentObservation
 from chameleon.network_peer_port import EthernetPeerRouter
+from chameleon.network_policy import NetworkPolicy
+from chameleon.qemu_batch_journal import BatchGeneration, BatchOwner
+from chameleon.qemu_dns_frontend_study import NativeDnsFrontendObservation, NativeDnsFrontendStudyResult
 from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from chameleon.qemu_native_launcher import NativeQemuExit
+from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
+from chameleon.scoped_route_probe_console import expected_scoped_route_readiness
 from chameleon.worlds import load_world, validate_world
 from test_controller import LAB_ID, LAB_BINDING_SHA256, SPEC, RecordingBackend, _fail
+from test_dns_frontend_probe_evidence import _dns_frame
 from test_evidence import coverage, metadata, observed, seal
 from test_fixture_profile_report import FixtureProfileReportTests
-from test_network_dns_port import udp_query
+from test_network_dns_port import arp_request, udp_query
 from test_network_environment import grant
 from test_network_peer_port import UDP_PORT, ports_for
 from test_network_policy import BROKEN, GHOST, machine_settings
 from test_qemu_dns_environment import with_machine_world
+from test_qemu_dns_frontend_study import _groups
 from test_qemu_ethernet_groups import group_environments
-from test_udp_peer_probe_batch_packet import RUN as BATCH_RUN, UdpPeerProbeBatchPacketTests
+from test_udp_peer_probe_batch_packet import BOOT, RUN as BATCH_RUN, UdpPeerProbeBatchPacketTests
 from test_udp_peer_probe_packet import UdpPeerProbePacketTests
 
 root = Path(sys.argv[1])
@@ -186,12 +202,61 @@ try:
     _, batch_report = batch.make_packet()
 finally:
     batch.doCleanups()
+
+# Use the native study's packet preparation and offline verifier with synthetic sources.
+# The placeholder console pins provide fixture identity without opening a native provider.
+dns_root = Path(sys.argv[5])
+fixture_inputs = dns_root.parent / 'dns-fixture-inputs'
+fixture_inputs.mkdir(mode=0o700)
+pins = iter(NativeUdpProbeConsole(PurePosixPath(f'/synthetic/dns/{i}/console'), LogIdentity(1, i), LogIdentity(1, 10 + i))
+            for i in range(1, 5))
+with patch('test_qemu_dns_frontend_study.observe_empty_udp_probe_console', side_effect=lambda *args, **kwargs: next(pins)):
+    groups = _groups(fixture_inputs, 65534)
+run_id = '6' * 32
+dns_clock = 9007199254740992
+observed_envs, exits, resumes = [], [], []
+for group in groups:
+    environment = group.environment
+    policy = NetworkPolicy((environment,))
+    scopes, consoles = [], []
+    for client, probe in zip(group.clients, group.probes, strict=True):
+        port = client.guest.port
+        routes = compile_scoped_guest_routes(environment.plan, probe.machine_id, port.guest_mac.hex(':'))
+        raw_console = expected_scoped_route_readiness(routes) + encode_dns_frontend_result(probe, probe.expected_reply)
+        consoles.append((port, raw_console))
+        arp = arp_request(source=probe.local_address, target=probe.frontend_address, source_mac=port.guest_mac,
+                          sender_mac=port.guest_mac)
+        exchanges = []
+        for ingress in (arp, _dns_frame(probe, port)):
+            reply = respond_to_dns_frame(policy, port, ingress)
+            exchanges.append(EthernetExchange(port, ingress, EthernetDelivery(port, port, reply.decision, reply.kind, reply.frame)))
+        ordinal = len(exits) + 1
+        scopes.append(EthernetPortCapture(port, tuple(exchanges), True, (dns_clock + 20 + ordinal, dns_clock + 40 + ordinal)))
+        exits.append(NativeQemuExit(BatchOwner(run_id, BOOT, client.member, f'{ordinal:032x}'),
+                                   BatchGeneration(2000 + ordinal, 4000 + ordinal, f'{ordinal:064x}')))
+        resumes.append((client.member, dns_clock + ordinal))
+    capture = EthernetServiceResult(environment.instance_id, 'ports-closed', None, tuple(scopes), False,
+                                   dns_clock, dns_clock + 60, environment.plan.sha256)
+    evidence = verify_dns_frontend_probe_capture(environment, ports=tuple(port for port, _ in consoles),
+                                                  consoles=dict(consoles), capture=capture)
+    observed_envs.append(NativeDnsFrontendObservation(tuple(consoles), capture, evidence))
+dns_result = NativeDnsFrontendStudyResult(run_id, tuple(observed_envs), tuple(exits), tuple(resumes))
+dns_files, dns_marker, dns_report = _prepare_study(run_id, groups, dns_result)
+dns_directory = dns_root / run_id
+dns_directory.mkdir(mode=0o700)
+for name, raw in dns_files.items():
+    (dns_directory / name).write_bytes(raw)
+(dns_directory / 'complete.json').write_bytes(dns_marker)
+assert verify_dns_frontend_study_packet(dns_directory) == dns_report
 print(json.dumps({
     'primary': {'canonical': recorded.canonical_json.decode('ascii'), 'sha256': recorded.sha256},
     'candidate': {'world': candidate_world['world'], 'sha256': candidate_world['world_sha256']},
     'controller_run': pending.run_id,
     'udp_packet': report,
     'udp_batch': batch_report,
+    'dns_study': dns_report,
+    'dns_clock': {'start': str(dns_clock), 'end': str(dns_clock + 60), 'first_resume': str(dns_clock + 1),
+                  'first_query': str(dns_clock + 41)},
 }))
 `;
 const recoverTestController = `
@@ -211,14 +276,14 @@ assert backend.calls == ['stop', 'finalize_interrupted', 'reset', 'verify_idle']
 let server;
 let browser;
 try {
-  await Promise.all([primaryRoot, controllerState, udpPacketRoot].map(path => mkdir(path, { mode: 0o700 })));
-  const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, primaryRoot, candidateRoot, controllerState, udpPacketRoot], {
+  await Promise.all([primaryRoot, controllerState, udpPacketRoot, dnsStudyRoot].map(path => mkdir(path, { mode: 0o700 })));
+  const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, primaryRoot, candidateRoot, controllerState, udpPacketRoot, dnsStudyRoot], {
     ...pythonOptions, encoding: 'utf8', timeout: 10000,
   });
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
   const {
     primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun, udp_packet: udpPacket,
-    udp_batch: udpBatch,
+    udp_batch: udpBatch, dns_study: dnsStudy, dns_clock: dnsClock,
   } = JSON.parse(seeded.stdout);
 
   let serverOptions = pythonOptions;
@@ -239,10 +304,15 @@ try {
       assert.equal(evidence.manifest.run.experiment_id, id);
       assert.ok(evidence.manifest.events.size_bytes > 0);
     }
+    const dnsVerified = spawnSync(installedCli, ['network', 'verify-dns-frontend-study', join(dnsStudyRoot, dnsStudy.run_id)], {
+      ...serverOptions, encoding: 'utf8', timeout: 10000,
+    });
+    assert.equal(dnsVerified.status, 0, dnsVerified.error?.message ?? dnsVerified.stderr);
+    assert.deepEqual(JSON.parse(dnsVerified.stdout), { ok: true, ...dnsStudy });
   }
 
   const serve = ['research', 'serve', primaryRoot, '--candidate-root', candidateRoot, '--controller-state', controllerState,
-    '--udp-packet-root', udpPacketRoot, '--workspace'];
+    '--udp-packet-root', udpPacketRoot, '--dns-study-root', dnsStudyRoot, '--workspace'];
   server = spawn(installedCli ?? python, installedCli === undefined ? ['-B', '-m', 'chameleon', ...serve] : serve, {
     ...serverOptions, stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -285,6 +355,8 @@ try {
   assert.equal(controllerDenied, 401);
   const packetDenied = await page.evaluate(async () => (await fetch('/api/v1/udp-probes')).status);
   assert.equal(packetDenied, 401);
+  const dnsDenied = await page.evaluate(async () => (await fetch('/api/v1/dns-studies')).status);
+  assert.equal(dnsDenied, 401);
   await page.getByLabel('Bearer token', { exact: true }).fill('invalid-smoke-test-token');
   await page.getByRole('button', { name: 'Connect', exact: true }).click();
   await page.getByRole('alert').filter({ hasText: 'valid bearer credential' }).waitFor();
@@ -293,7 +365,10 @@ try {
 
   await page.getByRole('button', { name: 'UDP probes', exact: true }).click();
   await page.getByRole('heading', { name: 'UDP probe packets', exact: true }).waitFor();
+  const udpDetail = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/udp-probes/${udpPacket.run_id}`);
   await page.getByRole('combobox', { name: 'Packet run ID' }).selectOption(udpPacket.run_id);
+  const udpDetailResponse = await udpDetail;
+  assert.equal(udpDetailResponse.status(), 200, await udpDetailResponse.text());
   const brokerPath = join(udpPacketRoot, udpPacket.run_id, 'broker.jsonl');
   const brokerBytes = await readFile(brokerPath);
   const denial = udpPacket.exchanges.find(item => item.outcome === 'reply-denied');
@@ -359,6 +434,76 @@ try {
   await instance.waitFor();
   assert.equal(await instance.inputValue(), second.instance_id);
   await inspectBatchDenial(second);
+
+  await page.getByRole('button', { name: 'DNS studies', exact: true }).click();
+  await page.getByRole('heading', { name: 'DNS study packets', exact: true }).waitFor();
+  const dnsRun = page.getByRole('combobox', { name: 'Packet run ID' });
+  await dnsRun.selectOption(dnsStudy.run_id);
+  await page.getByText(`${dnsClock.start}–${dnsClock.end} ns`, { exact: true }).waitFor();
+  await page.getByText('Resume acknowledgments', { exact: true }).click();
+  const dnsResumes = page.getByRole('table', { name: 'Recorded resume acknowledgments', exact: true });
+  assert.equal(await dnsResumes.getByRole('row').count(), dnsStudy.resume_ack_ns.length + 1);
+  await dnsResumes.getByText(`${dnsClock.first_resume} ns`, { exact: true }).waitFor();
+  const dnsInstance = page.getByRole('combobox', { name: 'Environment instance' });
+  const dnsRaw = page.getByLabel('Original bytes (base64)', { exact: true });
+  const dnsDirectory = join(dnsStudyRoot, dnsStudy.run_id);
+  const [alpha, beta] = dnsStudy.environments;
+  const dnsClient = 'address-client';
+  const openDnsArtifact = async (environment, kind) => {
+    const path = `/api/v1/dns-studies/${dnsStudy.run_id}/artifacts/${kind}`;
+    const response = page.waitForResponse(item => new URL(item.url()).pathname === path && item.request().method() === 'GET');
+    await page.getByRole('button', { name: `Inspect ${kind} for ${dnsClient}`, exact: true }).click();
+    const received = await response;
+    assert.deepEqual(Object.fromEntries(new URL(received.url()).searchParams), {
+      manifest_sha256: dnsStudy.manifest_sha256, instance_id: environment.instance_id, machine_id: dnsClient,
+    });
+    return received;
+  };
+  const inspectDnsArtifact = async (environment, kind) => {
+    const exchange = environment.exchanges.find(item => item.machine_id === dnsClient);
+    assert.equal(exchange.response, 'address');
+    assert.equal(environment.exchanges.find(item => item.machine_id === 'nxdomain-client').response, 'nxdomain');
+    const { artifact, offset, length } = exchange[kind];
+    const file = join(dnsDirectory, artifact);
+    const bytes = await readFile(file);
+    const data = bytes.subarray(offset, offset + length).toString('base64');
+    const response = await openDnsArtifact(environment, kind);
+    assert.equal(response.status(), 200);
+    assert.deepEqual(await response.json(), {
+      run_id: dnsStudy.run_id, manifest_sha256: dnsStudy.manifest_sha256, instance_id: environment.instance_id,
+      machine_id: dnsClient, artifact, offset, length, encoding: 'base64', data,
+    });
+    await dnsRaw.filter({ hasText: data }).waitFor();
+    assert.equal(await dnsRaw.textContent(), data);
+    return { file, bytes, data };
+  };
+  await dnsInstance.selectOption(alpha.instance_id);
+  const clients = page.getByRole('table', { name: 'Client exchanges', exact: true });
+  const addressClient = clients.getByRole('row').filter({ has: page.getByRole('rowheader', { name: dnsClient }) });
+  const nxdomainClient = clients.getByRole('row').filter({ has: page.getByRole('rowheader', { name: 'nxdomain-client' }) });
+  await addressClient.getByText('A record', { exact: true }).waitFor();
+  await addressClient.getByText(`${dnsClock.first_query} ns`, { exact: true }).waitFor();
+  await nxdomainClient.getByText('NXDOMAIN', { exact: true }).waitFor();
+  const alphaBroker = await inspectDnsArtifact(alpha, 'broker');
+  const alphaConsole = await inspectDnsArtifact(alpha, 'console');
+  await dnsInstance.selectOption(beta.instance_id);
+  await dnsRaw.waitFor({ state: 'detached' });
+  const betaBroker = await inspectDnsArtifact(beta, 'broker');
+  assert.notEqual(alphaBroker.data, betaBroker.data);
+  try {
+    const corruptConsole = Buffer.from(alphaConsole.bytes);
+    corruptConsole[0] ^= 1;
+    await writeFile(alphaConsole.file, corruptConsole);
+    assert.equal((await openDnsArtifact(beta, 'console')).status(), 503);
+    await page.getByRole('alert').filter({ hasText: 'failed verification' }).waitFor();
+    assert.equal(await dnsRaw.count(), 0);
+  } finally {
+    await writeFile(alphaConsole.file, alphaConsole.bytes);
+  }
+  await page.getByRole('button', { name: 'Verify packet again', exact: true }).click();
+  await dnsInstance.waitFor();
+  assert.equal(await dnsInstance.inputValue(), beta.instance_id);
+  await inspectDnsArtifact(beta, 'console');
 
   await page.getByRole('button', { name: 'Evidence', exact: true }).click();
   await page.getByRole('button', { name: `Blackout run ${'a'.repeat(32)}`, exact: true }).click();
@@ -904,7 +1049,7 @@ try {
   assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/fixture-profiles']);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker and UDP packet evidence, finding timelines, comparison reports and exports, replay preparation, recorded world export, topology validation and export, and read-only controller status.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packet and DNS study evidence, finding timelines, comparison reports and exports, replay preparation, recorded world export, topology validation and export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

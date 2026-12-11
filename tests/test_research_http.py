@@ -24,6 +24,7 @@ from chameleon.evidence import EvidenceWriter
 from chameleon.research_api import MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.research_http import MAX_BODY_BYTES, MAX_HEADER_BYTES, create_research_server
 from chameleon.worlds import load_world
+from test_research_dns_studies import DNS_INSTANCE, DNS_MACHINE, DNS_RUN, DNS_WINDOW_START, make_dns_study_packet
 
 FIRST = evidence_fixture.RUN_ID
 SECOND = "b" * 32
@@ -37,6 +38,7 @@ CONTROLLER_STATUS = "/api/v1/controller/status"
 NETWORK_VALIDATE = "/api/v1/network/validate"
 UDP_PROBES = "/api/v1/udp-probes"
 UDP_MANIFEST = "a1" * 32
+DNS_STUDIES = "/api/v1/dns-studies"
 
 
 def seal(root: Path, run_id: str, world_name: str = "blackout") -> None:
@@ -233,9 +235,13 @@ class ResearchHTTPTests(unittest.TestCase):
         enrolled_api, = factory.call_args.args
         self.assertIs(enrolled_api.controller_status()["configured"], True)
 
-    def test_research_cli_passes_only_the_optional_udp_packet_root_to_api(self) -> None:
-        packets = self.root / "packets"
-        for options, expected in (((), None), (("--udp-packet-root", str(packets)), packets)):
+    def test_research_cli_passes_independent_optional_packet_roots_to_api(self) -> None:
+        packets, studies = self.root / "packets", self.root / "studies"
+        for options, expected_udp, expected_dns in (
+            ((), None, None), (("--udp-packet-root", str(packets)), packets, None),
+            (("--dns-study-root", str(studies)), None, studies),
+            (("--udp-packet-root", str(packets), "--dns-study-root", str(studies)), packets, studies),
+        ):
             with (
                 self.subTest(options=options), patch("chameleon.research_api.ResearchAPI") as api,
                 patch("chameleon.research_http.create_research_server") as factory, redirect_stdout(io.StringIO()),
@@ -244,8 +250,62 @@ class ResearchHTTPTests(unittest.TestCase):
                 server.origin, server.bearer_token = self.server.origin, self.server.bearer_token
                 server.serve_forever.side_effect = KeyboardInterrupt
                 self.assertEqual(main(["research", "serve", str(self.root), *options]), 0)
-                api.assert_called_once_with(self.root, candidate_root=None, controller_state=None, udp_packet_root=expected)
+                api.assert_called_once_with(self.root, candidate_root=None, controller_state=None,
+                                            udp_packet_root=expected_udp, dns_study_root=expected_dns)
                 factory.assert_called_once_with(api.return_value, port=0, workspace=False)
+
+    def test_dns_study_routes_verify_and_read_original_packet_bytes(self) -> None:
+        detail = f"{DNS_STUDIES}/{DNS_RUN}"
+        self.assertEqual(self.exchange("GET", DNS_STUDIES)[0::2], (200, {
+            "configured": False, "run_ids": [], "next_after_run_id": None,
+        }))
+        self.assert_error(self.exchange("GET", detail), 404, "not_found")
+        studies = self.root / "studies"
+        studies.mkdir()
+        packet, verified = make_dns_study_packet(studies)
+        self.server._api = ResearchAPI(self.root, dns_study_root=studies)
+        digest = verified["manifest_sha256"]
+        self.assertEqual(self.exchange("GET", f"{DNS_STUDIES}?limit=1")[0::2], (200, {
+            "configured": True, "run_ids": [DNS_RUN], "next_after_run_id": None,
+        }))
+        self.assertEqual(self.exchange("GET", f"{DNS_STUDIES}?after_run_id={DNS_RUN}")[2]["run_ids"], [])
+        status, _, report = self.exchange("GET", detail)
+        self.assertEqual((status, report["manifest_sha256"], report["window_start_ns"]), (200, digest, str(DNS_WINDOW_START)))
+        selector = f"manifest_sha256={digest}&instance_id={DNS_INSTANCE}&machine_id={DNS_MACHINE}"
+        for kind in ("broker", "console"):
+            path = f"{detail}/artifacts/{kind}?{selector}"
+            with self.subTest(kind=kind):
+                status, _, receipt = self.exchange("GET", path)
+                self.assertEqual(status, 200)
+                self.assertEqual((receipt["run_id"], receipt["manifest_sha256"], receipt["encoding"]), (DNS_RUN, digest, "base64"))
+                raw = (packet / receipt["artifact"]).read_bytes()
+                offset = receipt["offset"]
+                self.assertEqual(b64decode(receipt["data"], validate=True), raw[offset:offset + receipt["length"]])
+        stale = selector.replace(digest, UDP_MANIFEST)
+        self.assert_error(self.exchange("GET", f"{detail}/artifacts/broker?{stale}"), 503, "unavailable")
+        (packet / receipt["artifact"]).write_bytes(b"tampered console")
+        self.assert_error(self.exchange("GET", detail), 503, "unavailable")
+        self.assert_error(self.exchange("GET", f"{detail}/artifacts/broker?{selector}"), 503, "unavailable")
+
+    def test_dns_studies_require_authorization_and_closed_query_fields(self) -> None:
+        detail = f"{DNS_STUDIES}/{DNS_RUN}"
+        artifact = f"{detail}/artifacts/console"
+        selector = f"manifest_sha256={UDP_MANIFEST}&instance_id={DNS_INSTANCE}&machine_id={DNS_MACHINE}"
+        pinned = f"{artifact}?{selector}"
+        for path in (DNS_STUDIES, detail, pinned):
+            self.assert_error(self.exchange("GET", path, authorize=False), 401, "unauthorized")
+            self.assert_error(self.exchange("GET", path, extra={"Origin": "http://foreign.invalid"}), 403, "forbidden")
+        for path in (
+            f"{DNS_STUDIES}?root=private", f"{DNS_STUDIES}?limit=01", f"{detail}?source=primary", artifact,
+            f"{artifact}?manifest_sha256={UDP_MANIFEST}&instance_id={DNS_INSTANCE}", f"{pinned}&path=other",
+            f"{pinned}&machine_id={DNS_MACHINE}", f"{artifact}?{selector.replace(UDP_MANIFEST, 'abc')}",
+            pinned.replace(DNS_MACHINE, "%2e%2e"), f"{DNS_STUDIES}/bad/artifacts/console?{selector}",
+        ):
+            with self.subTest(path=path):
+                self.assert_error(self.exchange("GET", path), 400, "invalid_request")
+        self.assert_error(self.exchange("GET", f"{detail}/artifacts/other"), 404, "not_found")
+        self.assert_error(self.exchange("GET", pinned, body={"bytes": "unexpected"}), 400, "invalid_request")
+        self.assert_error(self.exchange("POST", pinned, body={}), 405, "method_not_allowed")
 
     def test_udp_packet_inventory_is_disabled_by_default(self) -> None:
         self.assertEqual(self.exchange("GET", UDP_PROBES)[0::2], (200, {

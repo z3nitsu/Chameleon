@@ -22,6 +22,7 @@ from .comparison import (
 from .config import ConfigurationError, decode_json_object
 from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .controller_status import ControllerStatusError, _operator_path, inspect_controller_status
+from .dns_frontend_study_packet import _VerifiedStudy, _read_verified_study
 from .events import Event, EventType, EventValidationError, RawReference
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, artifact_id, experiment_id
@@ -334,6 +335,16 @@ class _EvidenceRoot:
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Sealed experiment evidence is unavailable.") from None
 
 
+def _packet_page(root: _EvidenceRoot | None, *, after_run_id: str | None, limit: int) -> dict[str, object]:
+    _bounded_integer(limit, 1, MAX_RUN_PAGE, "Packet page limit")
+    cursor = "" if after_run_id is None else _run_id(after_run_id)
+    ids = [] if root is None else root.scan_run_ids(cursor, completion_marker=_COMPLETE)
+    return {
+        "configured": root is not None, "run_ids": ids[:limit],
+        "next_after_run_id": ids[limit - 1] if len(ids) > limit else None,
+    }
+
+
 def _enroll_controller_state(path: Path) -> _EvidenceRoot:
     try:
         absolute = path.absolute()
@@ -377,12 +388,15 @@ class ResearchAPI:
 
     def __init__(
         self, root: Path, *, candidate_root: Path | None = None, controller_state: Path | None = None,
-        udp_packet_root: Path | None = None,
+        udp_packet_root: Path | None = None, dns_study_root: Path | None = None,
     ) -> None:
         self._primary = _EvidenceRoot(root)
         self._candidate = self._primary if candidate_root is None else _EvidenceRoot(candidate_root)
         self._controller_state = None if controller_state is None else _enroll_controller_state(controller_state)
         self._udp_packets = None if udp_packet_root is None else _EvidenceRoot(udp_packet_root)
+        self._dns_studies = None if dns_study_root is None else _EvidenceRoot(dns_study_root)
+        if self._dns_studies is not None and self._udp_packets is not None and self._dns_studies._identity == self._udp_packets._identity:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "DNS study and UDP probe packets require distinct evidence roots.")
 
     def controller_status(self) -> dict[str, object]:
         """Read only the current status of the operator-enrolled controller."""
@@ -407,14 +421,7 @@ class ResearchAPI:
 
     def list_udp_probe_packets(self, *, after_run_id: str | None = None, limit: int = MAX_RUN_PAGE) -> dict[str, object]:
         """Page candidate packet IDs; opening a packet verifies its full evidence."""
-        _bounded_integer(limit, 1, MAX_RUN_PAGE, "Packet page limit")
-        cursor = "" if after_run_id is None else _run_id(after_run_id)
-        root = self._udp_packets
-        ids = [] if root is None else root.scan_run_ids(cursor, completion_marker=_COMPLETE)
-        return {
-            "configured": root is not None, "run_ids": ids[:limit],
-            "next_after_run_id": ids[limit - 1] if len(ids) > limit else None,
-        }
+        return _packet_page(self._udp_packets, after_run_id=after_run_id, limit=limit)
 
     def _read_udp_probe_packet(self, run_id: str) -> _VerifiedUdpProbePacket | _VerifiedUdpProbeBatchPacket:
         run_id = _run_id(run_id)
@@ -482,6 +489,62 @@ class ResearchAPI:
         if instance_id is not None:
             document["instance_id"] = instance_id
         return document
+
+    def list_dns_frontend_studies(self, *, after_run_id: str | None = None, limit: int = MAX_RUN_PAGE) -> dict[str, object]:
+        """Page candidate study IDs from the dedicated packet root."""
+        return _packet_page(self._dns_studies, after_run_id=after_run_id, limit=limit)
+
+    def _read_dns_frontend_study(self, run_id: str) -> _VerifiedStudy:
+        run_id = _run_id(run_id)
+        root = self._dns_studies
+        if root is None:
+            raise ResearchAPIError(ResearchProblem.NOT_FOUND, "DNS study packet storage is not configured.")
+        root.require_run(run_id)
+        try:
+            study = _read_verified_study(root.path / run_id)
+        except EvidenceError:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "DNS study packet failed verification.") from None
+        root.check()
+        return study
+
+    def dns_frontend_study(self, run_id: str) -> dict[str, object]:
+        """Return verified observations with exact decimal strings for browser clocks."""
+        report = self._read_dns_frontend_study(run_id).report
+        environments = cast(list[dict[str, object]], report["environments"])
+        resumes = cast(list[dict[str, object]], report["resume_ack_ns"])
+        return {
+            **report,
+            "window_start_ns": str(report["window_start_ns"]), "window_end_ns": str(report["window_end_ns"]),
+            "resume_ack_ns": [{**row, "monotonic_ns": str(row["monotonic_ns"])} for row in resumes],
+            "environments": [
+                {**environment, "exchanges": [
+                    {**row, "completed_ns": str(row["completed_ns"])}
+                    for row in cast(list[dict[str, object]], environment["exchanges"])
+                ]}
+                for environment in environments
+            ],
+        }
+
+    def inspect_dns_frontend_study_artifact(
+        self, run_id: str, kind: str, *, manifest_sha256: str, instance_id: str, machine_id: str,
+    ) -> dict[str, object]:
+        """Return one broker row or console receipt from the verified packet snapshot."""
+        if type(kind) is not str or kind not in ("broker", "console"):
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid DNS study artifact kind.")
+        if any(type(item) is not str or not _LOGICAL_ID.fullmatch(item) for item in (instance_id, machine_id)):
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid DNS study environment or machine ID.")
+        if (
+            type(manifest_sha256) is not str or len(manifest_sha256) != 64
+            or any(ch not in "0123456789abcdef" for ch in manifest_sha256)
+        ):
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid DNS study manifest digest.")
+        study = self._read_dns_frontend_study(run_id)
+        if manifest_sha256 != study.report["manifest_sha256"]:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "The DNS study packet changed. Open it again before inspection.")
+        artifact = study.inspect_artifact(instance_id=instance_id, machine_id=machine_id, kind=kind)
+        if artifact is None:
+            raise ResearchAPIError(ResearchProblem.NOT_FOUND, "DNS study client artifact was not found.")
+        return artifact
 
     def list_runs(self, *, after_run_id: str | None = None, limit: int = MAX_RUN_PAGE, source: str = "primary") -> RunPage:
         """Page direct, canonical run directories by ascending experiment ID.

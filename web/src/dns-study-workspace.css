@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+.dns-study-workspace, .dns-study-section { display: grid; gap: 12px; min-width: 0; }
+.dns-study-workspace { gap: 16px; }
+.dns-study-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0; }
+.dns-study-facts dt { color: var(--muted); }
+.dns-study-facts dd { margin: 0; overflow-wrap: anywhere; }
+.dns-study-select { min-width: 0; }
+.dns-study-select select { max-width: 100%; }
+.dns-study-table { overflow-x: auto; }
+.dns-study-table tbody th { background: none; }
+.dns-study-resumes { max-height: 20rem; overflow: auto; margin-top: 8px; }
+.dns-study-resumes thead { position: sticky; top: 0; }
+.dns-study-actions { display: flex; gap: 8px; }
+.dns-study-bytes { max-height: 24rem; margin: 0; padding: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }

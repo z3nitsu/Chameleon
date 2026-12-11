@@ -91,6 +91,65 @@ export interface RawUdpProbeExchange {
   text: string;
 }
 
+export type DnsStudyPage = UdpProbePage;
+export type DnsStudyArtifactKind = 'broker' | 'console';
+
+interface DnsStudyByteRange {
+  offset: number;
+  length: number;
+}
+
+interface DnsStudyArtifactReference extends DnsStudyByteRange {
+  artifact: string;
+}
+
+export interface DnsStudyExchange {
+  machine_id: string;
+  response: 'address' | 'nxdomain';
+  completed_ns: string;
+  broker: DnsStudyArtifactReference & { ingress_sha256: string; egress_sha256: string };
+  console: DnsStudyArtifactReference & { sha256: string; routes: DnsStudyByteRange };
+}
+
+export interface DnsStudyEnvironment {
+  instance_id: string;
+  environment_sha256: string;
+  broker_artifact: string;
+  broker_sha256: string;
+  exchanges: DnsStudyExchange[];
+}
+
+interface DnsStudyMember {
+  instance_id: string;
+  machine_id: string;
+  domain_uuid: string;
+}
+
+export interface DnsStudyPacket {
+  version: 1;
+  scope: 'retained-native-dns-frontend-study';
+  run_id: string;
+  manifest_sha256: string;
+  boot_id: string;
+  window_start_ns: string;
+  window_end_ns: string;
+  resume_ack_ns: (DnsStudyMember & { monotonic_ns: string })[];
+  recorded_clean_exits: {
+    owner: { run_id: string; boot_id: string; member: DnsStudyMember; launch_id: string };
+    generation: { pid: number; start_ticks: RecordedInteger; argv_sha256: string };
+  }[];
+  environments: DnsStudyEnvironment[];
+}
+
+export interface RawDnsStudyArtifact extends DnsStudyArtifactReference {
+  run_id: string;
+  manifest_sha256: string;
+  instance_id: string;
+  machine_id: string;
+  encoding: 'base64';
+  data: string;
+}
+
 export type ControllerObservation = { configured: false } | {
   configured: true;
   status: 'in-progress' | 'pending' | 'recovery-required' | 'publication-pending' | 'finished' | 'no-pending-run';
@@ -409,6 +468,12 @@ const MAX_REPORT_BYTES = 2 * 1024 * 1024;
 const LOGICAL_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const UDP_OUTCOMES: ReadonlySet<string> = new Set(['probe-forwarded', 'reply-denied', 'control-forwarded']);
+const DNS_MAX_BROKER_BYTES = 1024 * 1024;
+const DNS_MAX_CONSOLE_BYTES = 128 * 1024;
+const DNS_MAX_ENVIRONMENTS = 32;
+const DNS_MAX_CLIENTS = 128;
+const DNS_MAX_CLOCK_NS = 9_223_372_036_854_775_807n;
+const DNS_CLOCK_FIELDS: ReadonlySet<string> = new Set(['window_start_ns', 'window_end_ns', 'monotonic_ns', 'completed_ns']);
 
 function isUdpCounter(value: unknown): value is RecordedInteger {
   return typeof value === 'number' ? Number.isSafeInteger(value) && value >= 0
@@ -446,6 +511,109 @@ function isUdpBatch(packet: UdpProbeBatchPacket): boolean {
       && typeof ack.machine_id === 'string' && typeof ack.domain_uuid === 'string' && isUdpCounter(ack.monotonic_ns));
 }
 
+function isRunId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
+}
+
+function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
+    && value !== '00000000-0000-0000-0000-000000000000';
+}
+
+function isDnsClock(value: unknown): value is string {
+  return typeof value === 'string' && /^(?:0|[1-9][0-9]{0,18})$/.test(value) && BigInt(value) <= DNS_MAX_CLOCK_NS;
+}
+
+function isPositiveUint64(value: unknown): boolean {
+  return typeof value === 'number' ? Number.isSafeInteger(value) && value > 0
+    : typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= 18_446_744_073_709_551_615n;
+}
+
+function isDnsRange(range: DnsStudyByteRange | undefined, limit: number): boolean {
+  return !!range && Number.isSafeInteger(range.offset) && Number.isSafeInteger(range.length)
+    && range.offset >= 0 && range.length > 0 && range.offset + range.length <= limit;
+}
+
+function isDnsExchange(exchange: DnsStudyExchange, environment: DnsStudyEnvironment): boolean {
+  return isLogicalId(exchange?.machine_id) && (exchange.response === 'address' || exchange.response === 'nxdomain')
+    && isDnsClock(exchange.completed_ns)
+    && isDnsRange(exchange.broker, DNS_MAX_BROKER_BYTES) && exchange.broker.artifact === environment.broker_artifact
+    && isDigest(exchange.broker.ingress_sha256) && isDigest(exchange.broker.egress_sha256)
+    && isDnsRange(exchange.console, DNS_MAX_CONSOLE_BYTES)
+    && exchange.console.artifact === `${environment.instance_id}.${exchange.machine_id}.console.raw`
+    && isDigest(exchange.console.sha256) && isDnsRange(exchange.console.routes, DNS_MAX_CONSOLE_BYTES)
+    && exchange.console.routes.offset + exchange.console.routes.length <= exchange.console.offset;
+}
+
+function dnsMemberKey(member: DnsStudyMember): string {
+  return `${member.instance_id}/${member.machine_id}`;
+}
+
+function isDnsStudy(packet: DnsStudyPacket): boolean {
+  if (packet.version !== 1 || packet.scope !== 'retained-native-dns-frontend-study' || !isUuid(packet.boot_id)
+    || !isDnsClock(packet.window_start_ns) || !isDnsClock(packet.window_end_ns)
+    || !Array.isArray(packet.environments) || packet.environments.length < 1 || packet.environments.length > DNS_MAX_ENVIRONMENTS) return false;
+
+  let previous = BigInt(packet.window_start_ns);
+  const end = BigInt(packet.window_end_ns);
+  if (previous >= end) return false;
+  const instances = new Set<string>();
+  const clients = new Map<string, DnsStudyExchange>();
+  for (const environment of packet.environments) {
+    if (!isLogicalId(environment?.instance_id) || instances.has(environment.instance_id) || !isDigest(environment.environment_sha256)
+      || environment.broker_artifact !== `${environment.instance_id}.broker.bin` || !isDigest(environment.broker_sha256)
+      || !Array.isArray(environment.exchanges) || environment.exchanges.length < 2
+      || clients.size + environment.exchanges.length > DNS_MAX_CLIENTS) return false;
+    instances.add(environment.instance_id);
+    const modes = new Set<DnsStudyExchange['response']>();
+    for (const exchange of environment.exchanges) {
+      if (!isDnsExchange(exchange, environment)) return false;
+      const key = `${environment.instance_id}/${exchange.machine_id}`;
+      if (clients.has(key)) return false;
+      clients.set(key, exchange);
+      modes.add(exchange.response);
+    }
+    if (modes.size !== 2) return false;
+  }
+
+  if (!Array.isArray(packet.resume_ack_ns) || packet.resume_ack_ns.length !== clients.size
+    || !Array.isArray(packet.recorded_clean_exits) || packet.recorded_clean_exits.length !== clients.size) return false;
+  const acknowledged = new Set<string>();
+  const domains = new Set<string>();
+  for (const [index, ack] of packet.resume_ack_ns.entries()) {
+    if (!isLogicalId(ack?.instance_id) || !isLogicalId(ack.machine_id) || !isUuid(ack.domain_uuid)
+      || domains.has(ack.domain_uuid) || !isDnsClock(ack.monotonic_ns)) return false;
+    const key = dnsMemberKey(ack);
+    const stamp = BigInt(ack.monotonic_ns);
+    const exit = packet.recorded_clean_exits[index];
+    const owner = exit?.owner;
+    const generation = exit?.generation;
+    if (!clients.has(key) || acknowledged.has(key) || stamp < previous || stamp >= end
+      || owner?.run_id !== packet.run_id || owner.boot_id !== packet.boot_id || !isRunId(owner.launch_id)
+      || owner.member?.instance_id !== ack.instance_id || owner.member.machine_id !== ack.machine_id
+      || owner.member.domain_uuid !== ack.domain_uuid || !generation || !isDigest(generation.argv_sha256)
+      || !Number.isSafeInteger(generation.pid) || generation.pid < 1 || generation.pid > 2_147_483_647
+      || !isPositiveUint64(generation.start_ticks)) return false;
+    acknowledged.add(key);
+    domains.add(ack.domain_uuid);
+    previous = stamp;
+  }
+  return [...clients.values()].every(exchange => {
+    const stamp = BigInt(exchange.completed_ns);
+    return stamp >= previous && stamp < end;
+  });
+}
+
+function isExactBase64(data: unknown, length: number): boolean {
+  if (typeof data !== 'string' || data.length !== 4 * Math.ceil(length / 3)) return false;
+  try {
+    const decoded = atob(data);
+    return decoded.length === length && btoa(decoded) === data;
+  } catch {
+    return false;
+  }
+}
+
 export class ResearchError extends Error {
   constructor(readonly code: string, message: string) {
     super(message);
@@ -453,16 +621,25 @@ export class ResearchError extends Error {
   }
 }
 
-function decode(text: string): unknown {
-  return JSON.parse(text, (_key: string, value: unknown, context?: { source: string }) => {
-    if (typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)) {
-      if (context === undefined) {
-        throw new ResearchError('precision', 'This browser cannot preserve an exact integer in the evidence.');
-      }
-      return context.source;
+function exactInteger(value: unknown, context?: { source: string }): unknown {
+  if (typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)) {
+    if (context === undefined) {
+      throw new ResearchError('precision', 'This browser cannot preserve an exact integer in the evidence.');
     }
-    return value;
-  });
+    return context.source;
+  }
+  return value;
+}
+
+function decode(text: string): unknown {
+  return JSON.parse(text, (_key: string, value: unknown, context?: { source: string }) => exactInteger(value, context));
+}
+
+function decodeDnsStudy(text: string): unknown {
+  // The DNS endpoint requires decimal strings for clocks. Preserve an invalid numeric wire type for validation.
+  return JSON.parse(text, (key: string, value: unknown, context?: { source: string }) => (
+    DNS_CLOCK_FIELDS.has(key) ? value : exactInteger(value, context)
+  ));
 }
 
 function responseError(response: Response, data: unknown): ResearchError {
@@ -537,9 +714,9 @@ export class ResearchClient {
     });
   }
 
-  private async request<T>(path: string, signal?: AbortSignal, body?: string): Promise<T> {
+  private async request<T>(path: string, signal?: AbortSignal, body?: string, parse = decode): Promise<T> {
     const response = await this.send(path, signal, body);
-    const data = decode(await response.text());
+    const data = parse(await response.text());
     if (!response.ok) throw responseError(response, data);
     return data as T;
   }
@@ -598,6 +775,50 @@ export class ResearchClient {
       || String(raw.offset) !== String(exchange.offset) || String(raw.length) !== String(exchange.length)
       || typeof raw.text !== 'string' || String(new TextEncoder().encode(raw.text).byteLength) !== String(exchange.length)) {
       throw new ResearchError('response', 'The raw exchange does not match the selected packet and byte range.');
+    }
+    return raw;
+  }
+
+  async listDnsStudies(afterRunId?: string, signal?: AbortSignal): Promise<DnsStudyPage> {
+    if (afterRunId !== undefined && !isRunId(afterRunId)) {
+      throw new ResearchError('invalid_request', 'Use a canonical DNS study cursor.');
+    }
+    const page = await this.request<DnsStudyPage>(`/dns-studies${query({ after_run_id: afterRunId, limit: 20 })}`, signal);
+    if (typeof page?.configured !== 'boolean' || !Array.isArray(page.run_ids) || page.run_ids.length > 20
+      || page.run_ids.some((id, index) => !isRunId(id) || id <= (index === 0 ? afterRunId ?? '' : page.run_ids[index - 1]))
+      || (page.next_after_run_id !== null && (!isRunId(page.next_after_run_id) || page.next_after_run_id !== page.run_ids.at(-1)))
+      || (!page.configured && (page.run_ids.length > 0 || page.next_after_run_id !== null))) {
+      throw new ResearchError('response', 'The DNS study inventory page is invalid.');
+    }
+    return page;
+  }
+
+  async dnsStudyPacket(runId: string, signal?: AbortSignal): Promise<DnsStudyPacket> {
+    if (!isRunId(runId)) throw new ResearchError('invalid_request', 'Use a canonical DNS study run ID.');
+    const packet = await this.request<DnsStudyPacket>(`/dns-studies/${encodeURIComponent(runId)}`, signal, undefined, decodeDnsStudy);
+    if (packet?.run_id !== runId || !isDigest(packet.manifest_sha256) || !isDnsStudy(packet)) {
+      throw new ResearchError('response', 'The DNS study response does not match the selected run and evidence layout.');
+    }
+    return packet;
+  }
+
+  async inspectDnsStudyArtifact(
+    packet: DnsStudyPacket, instanceId: string, machineId: string, kind: DnsStudyArtifactKind, signal?: AbortSignal,
+  ): Promise<RawDnsStudyArtifact> {
+    const exchange = packet.environments.find(environment => environment.instance_id === instanceId)
+      ?.exchanges.find(item => item.machine_id === machineId);
+    if (!exchange || (kind !== 'broker' && kind !== 'console')) {
+      throw new ResearchError('invalid_request', 'Select an exact DNS study environment, client, and artifact.');
+    }
+    const expected = exchange[kind];
+    const path = `/dns-studies/${encodeURIComponent(packet.run_id)}/artifacts/${kind}`;
+    const raw = await this.request<RawDnsStudyArtifact>(`${path}${query({
+      manifest_sha256: packet.manifest_sha256, instance_id: instanceId, machine_id: machineId,
+    })}`, signal);
+    if (raw?.run_id !== packet.run_id || raw.manifest_sha256 !== packet.manifest_sha256 || raw.instance_id !== instanceId
+      || raw.machine_id !== machineId || raw.artifact !== expected.artifact || raw.encoding !== 'base64'
+      || raw.offset !== expected.offset || raw.length !== expected.length || !isExactBase64(raw.data, expected.length)) {
+      throw new ResearchError('response', 'The raw DNS study response does not match the selected artifact and byte range.');
     }
     return raw;
   }

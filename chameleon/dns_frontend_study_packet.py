@@ -75,6 +75,18 @@ class _VerifiedStudy:
     artifacts: dict[str, bytes]
     locators: dict[tuple[str, str, str], tuple[str, int, int]]
 
+    def inspect_artifact(self, *, instance_id: str, machine_id: str, kind: str) -> dict[str, object] | None:
+        locator = self.locators.get((instance_id, machine_id, kind))
+        if locator is None:
+            return None
+        name, offset, length = locator
+        raw = self.artifacts[name][offset:offset + length]
+        return {
+            "run_id": self.report["run_id"], "manifest_sha256": self.report["manifest_sha256"],
+            "instance_id": instance_id, "machine_id": machine_id, "artifact": name,
+            "offset": offset, "length": length, "encoding": "base64", "data": b64encode(raw).decode("ascii"),
+        }
+
 
 def _environment_files(value: object) -> tuple[_EnvironmentFiles, ...]:
     if type(value) is not list or not 1 <= len(value) <= _MAX_ENVIRONMENTS:
@@ -359,11 +371,7 @@ def inspect_dns_frontend_study_artifact(
     study = _read_verified_study(directory)
     if manifest_sha256 != study.report["manifest_sha256"]:
         raise EvidenceError("The DNS study packet differs from the selected manifest")
-    locator = study.locators.get((instance_id, machine_id, kind))
-    if locator is None:
+    artifact = study.inspect_artifact(instance_id=instance_id, machine_id=machine_id, kind=kind)
+    if artifact is None:
         raise EvidenceError("The selected DNS study client artifact was not found")
-    name, offset, length = locator
-    raw = study.artifacts[name][offset:offset + length]
-    return {"run_id": study.report["run_id"], "manifest_sha256": manifest_sha256, "instance_id": instance_id,
-            "machine_id": machine_id, "artifact": name, "offset": offset, "length": length, "encoding": "base64",
-            "data": b64encode(raw).decode("ascii")}
+    return artifact

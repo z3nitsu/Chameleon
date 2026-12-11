@@ -14,6 +14,9 @@
 | `list_udp_probe_packets(after_run_id=None, limit=20)` | Lists canonical packet run IDs with ordinary completion markers in the operator-selected `udp_packet_root`. It scans at most 512 entries and returns up to 20 IDs. |
 | `udp_probe_packet(run_id)` | Runs the offline packet verifier and returns its report, including the manifest SHA-256 and broker evidence locators. |
 | `inspect_udp_probe_exchange(run_id, outcome, manifest_sha256=...)` | Re-verifies the selected packet and returns the exact broker JSONL record and its byte range from that manifest. |
+| `list_dns_frontend_studies(after_run_id=None, limit=20)` | Lists candidate run IDs within the dedicated `dns_study_root`, using the same bounded completion-marker inventory. |
+| `dns_frontend_study(run_id)` | Replays the complete retained DNS study and returns the verified report, including each client's response and original artifact ranges. |
+| `inspect_dns_frontend_study_artifact(run_id, kind, manifest_sha256=..., instance_id=..., machine_id=...)` | Replays the complete packet and returns the exact selected broker row or console receipt in base64 from the pinned manifest. |
 | `recorded_world(run_id, source="primary")` | Verifies the sealed bundle and returns the experiment ID, effective world, and world SHA-256. It accepts verified sealed runs with unsuccessful outcomes or unavailable collection coverage. |
 | `prepare_replay(run_id)` | Reads the verified source and returns its recorded lab, fixture, world, collector and coverage requirements. The [Blackout controller](COMPARISON.md) owns execution and admission. |
 
@@ -54,6 +57,9 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `GET /api/v1/udp-probes` | Optional `after_run_id` and `limit` query values. Returns `configured`, `run_ids`, and `next_after_run_id`. |
 | `GET /api/v1/udp-probes/{run_id}` | Empty query. Returns the verified retained single-pair or batch report, identified by its `scope`. |
 | `GET /api/v1/udp-probes/{run_id}/exchanges/{outcome}` | Required `manifest_sha256` from the report. Batch packets also require a reported `instance_id`. Outcome is `probe-forwarded`, `reply-denied`, or `control-forwarded`. |
+| `GET /api/v1/dns-studies` | Optional `after_run_id` and `limit`. Returns `configured`, `run_ids`, and `next_after_run_id`. |
+| `GET /api/v1/dns-studies/{run_id}` | Empty query. Returns the verified study report. Host-monotonic nanosecond values are decimal strings so browser clients can preserve each digit. |
+| `GET /api/v1/dns-studies/{run_id}/artifacts/{kind}` | Requires `manifest_sha256`, `instance_id`, and `machine_id` from the verified report. Kind is `broker` or `console`. |
 | `POST /api/v1/compare` | JSON object with `baseline` and `candidate` ID arrays |
 | `POST /api/v1/fixture-profiles` | JSON object with `baseline` and `candidate` ID arrays for a descriptive fixture profile report |
 | `POST /api/v1/replay/prepare` | JSON object with one `run_id` |
@@ -75,6 +81,8 @@ python -m chameleon research serve /path/to/private/evidence --workspace
 Open the `workspace` URL printed by the service and enter its `bearer_token`. The browser holds the credential in the current page session. The inventory reads sealed manifests. Event views, byte inspection, comparison, and replay preparation use verified bundles. The comparison can open an exact raw reference in the original run. The editor accepts versioned world JSON and exports the validated canonical bytes with the SHA-256 in the filename. The operator launches experiments and eligible replay plans through the controller CLI.
 
 Add `--udp-packet-root /path/to/private/udp-packets` to inspect retained network qualification packets in **UDP probes**. The same private root can hold single-pair and concurrent batch packets. Select a run to verify its packet. A batch shows the shared broker window, receiver barrier, and resume acknowledgments. Select an environment instance to see its two forwarded datagrams and denied reply. Each exchange opens the original text from `broker.jsonl` for a single pair or `<instance>.broker.jsonl` for a batch, with the stored byte offset and length. The request pins the displayed manifest and verifies every pair in a batch before returning the selected bytes. Reopen a changed packet to inspect it again. [Managed UDP evidence](WORLDS.md#run-and-retain-a-managed-udp-probe)
+
+Give `--dns-study-root /path/to/private/dns-packets` its own directory of retained DNS study packets. In **DNS studies**, select a run and environment to see which clients received an A record or NXDOMAIN and when the broker completed each exchange. The report includes the shared broker window, recorded resumes, and clean exit receipt count. **Broker** and **Console** open the exact selected bytes in base64, with their original file, offset, and length. The server replays every environment against the selected manifest before returning any bytes. [Managed DNS study](WORLDS.md#run-and-retain-a-shared-dns-study)
 
 To see experiment status before sealed evidence is available, add `--controller-state /path/to/private-state` when starting the research service. The **Controller** view reads the pending record, the last phase in the journal, and the sampled lease from that one operator-selected state directory. It refreshes every five seconds while visible and on **Refresh status**. Keep the state and its ancestors under trusted local operator control. Use the enrolled preflight to check actual VM state and the controller CLI to recover pending work. [Managed run status](#managed-run-status)
 

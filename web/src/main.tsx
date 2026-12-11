@@ -7,18 +7,20 @@ import { ResearchClient } from './api';
 import type { RecordedWorldSelection, RunPage, RunSummary } from './api';
 import { CompareWorkspace } from './CompareWorkspace';
 import { ControllerWorkspace } from './ControllerWorkspace';
+import { DnsStudyWorkspace } from './DnsStudyWorkspace';
 import { RunWorkspace } from './RunWorkspace';
 import { TopologyWorkspace } from './TopologyWorkspace';
 import { UdpProbeWorkspace } from './UdpProbeWorkspace';
 import { WorldWorkspace } from './WorldWorkspace';
 import './styles.css';
 
-type Screen = 'evidence' | 'compare' | 'udp-probes' | 'worlds' | 'topology' | 'controller';
+type Screen = 'evidence' | 'compare' | 'udp-probes' | 'dns-studies' | 'worlds' | 'topology' | 'controller';
 
 const screens: { id: Screen; label: string }[] = [
   { id: 'evidence', label: 'Evidence' },
   { id: 'compare', label: 'Compare' },
   { id: 'udp-probes', label: 'UDP probes' },
+  { id: 'dns-studies', label: 'DNS studies' },
   { id: 'worlds', label: 'World editor' },
   { id: 'topology', label: 'Topology editor' },
   { id: 'controller', label: 'Controller' },
@@ -220,6 +222,7 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
             <CompareWorkspace client={client} runs={runs} onEvidence={showEvidence} onOpenWorld={showRecordedWorld} />
           </div>
           {screen === 'udp-probes' && <UdpProbeWorkspace client={client} />}
+          {screen === 'dns-studies' && <DnsStudyWorkspace client={client} />}
           <div hidden={screen !== 'worlds'}><WorldWorkspace client={client} recordedWorld={recordedWorld} /></div>
           <div hidden={screen !== 'topology'}><TopologyWorkspace client={client} /></div>
           {screen === 'controller' && <ControllerWorkspace client={client} />}
