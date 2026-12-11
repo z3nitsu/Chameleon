@@ -2,14 +2,17 @@
 """Observe the already-registered native Linux KVM system API."""
 
 from contextlib import ExitStack
+from errno import errorcode
 from math import inf
 import os
 import stat
 from threading import get_native_id
+from time import monotonic
+from uuid import uuid4
 
 from .boot_artifacts import BootArtifactError, _check_chain, _directory_chain, _entry_stat, _linux_flags, _state
 from .controller import Budget
-from .host_link_identity import PinnedNetworkNamespace, _descend, _identity, _open_directory
+from .host_link_identity import PinnedNetworkNamespace, _descend, _identity, _open_directory, pin_network_namespace
 from .link_topology import LinkTopologyError
 from .link_upper_state import _mount_id, _require_sysfs
 from .qemu_executable import _native_abi
@@ -25,6 +28,27 @@ _KVM_API_VERSION = 12
 
 class QemuKvmError(PreflightError):
     """The enrolled caller could not verify the existing KVM system device."""
+
+
+def check_kvm_api() -> tuple[int, dict[str, object]]:
+    """Report system API access from the current account without preparing a lab."""
+    scope = {"scope": "kvm-system-api", "vm_creation_verified": False}
+    try:
+        if not _native_abi():
+            raise QemuKvmError("KVM API inspection requires native x86-64 Linux")
+        budget = Budget(uuid4().hex, monotonic() + 10)
+        with pin_network_namespace() as namespace:
+            require_kvm_api(namespace, uid=os.geteuid(), budget=budget)
+        budget.check()
+    except TimeoutError:
+        return 1, {**scope, "ok": False, "error": "The KVM API inspection deadline elapsed"}
+    except (QemuKvmError, LinkTopologyError, OSError) as exc:
+        message = "Could not inspect the existing KVM device or Linux scope" if isinstance(exc, OSError) else str(exc)
+        cause = exc if isinstance(exc, OSError) else exc.__cause__
+        if isinstance(cause, OSError) and cause.errno in errorcode:
+            message += f" ({errorcode[cause.errno]})"
+        return 1, {**scope, "ok": False, "error": message}
+    return 0, {**scope, "ok": True, "api_version": _KVM_API_VERSION}
 
 
 def _registered_kvm(stack: ExitStack, namespace: PinnedNetworkNamespace) -> tuple[int, tuple[tuple[int, int], ...]]:

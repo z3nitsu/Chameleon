@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Scripted and opt-in Linux KVM system API checks."""
 
+from contextlib import contextmanager, nullcontext
 import errno
 import os
 from pathlib import PurePosixPath
@@ -14,8 +15,8 @@ from unittest.mock import Mock, patch
 
 from chameleon import qemu_kvm as kvm
 from chameleon.controller import Budget, RunCancelled
-from chameleon.host_link_identity import PinnedNetworkNamespace, pin_network_namespace
-from chameleon.link_topology import NetworkNamespaceIdentity
+from chameleon.host_link_identity import PinnedNetworkNamespace
+from chameleon.link_topology import LinkTopologyError, NetworkNamespaceIdentity
 
 
 _UID = 800
@@ -31,8 +32,61 @@ _DEVICE_FLAGS = _READ_FLAGS | 0x100
                      "requires an authorized unprivileged Linux KVM test account")
 class NativeQemuKvmTests(unittest.TestCase):
     def test_real_registered_device_in_the_current_pinned_namespace(self):
-        with pin_network_namespace() as namespace:
-            kvm.require_kvm_api(namespace, uid=os.geteuid(), budget=Budget("b" * 32, monotonic() + 10))
+        self.assertEqual(kvm.check_kvm_api(), (0, {
+            "scope": "kvm-system-api", "ok": True, "api_version": 12, "vm_creation_verified": False,
+        }))
+
+
+class KvmApiReportTests(unittest.TestCase):
+    def setUp(self):
+        self.native_abi = self.enterContext(patch.object(kvm, "_native_abi", return_value=True))
+        self.enterContext(patch.object(kvm, "os", SimpleNamespace(geteuid=lambda: _UID)))
+        self.namespace = object()
+        self.pin = self.enterContext(patch.object(kvm, "pin_network_namespace", return_value=nullcontext(self.namespace)))
+        self.query = self.enterContext(patch.object(kvm, "require_kvm_api"))
+
+    def test_report_uses_current_account_and_original_scope(self):
+        self.assertEqual(kvm.check_kvm_api(), (0, {
+            "scope": "kvm-system-api", "ok": True, "api_version": 12, "vm_creation_verified": False,
+        }))
+        self.pin.assert_called_once_with()
+        self.query.assert_called_once()
+        self.assertEqual(self.query.call_args.args, (self.namespace,))
+        self.assertEqual(self.query.call_args.kwargs["uid"], _UID)
+        self.assertIsInstance(self.query.call_args.kwargs["budget"], Budget)
+
+    def test_unsupported_host_is_refused_before_any_inspection(self):
+        self.native_abi.return_value = False
+        code, report = kvm.check_kvm_api()
+        self.assertEqual((code, report["ok"], report["vm_creation_verified"]), (1, False, False))
+        self.assertIn("x86-64 Linux", report["error"])
+        self.assertNotIn("api_version", report)
+        self.pin.assert_not_called()
+        self.query.assert_not_called()
+
+    def test_existing_device_permission_denial_reports_errno_without_paths(self):
+        def deny(*_args, **_kwargs):
+            try:
+                raise PermissionError(errno.EACCES, "private detail", "/private/path")
+            except PermissionError as exc:
+                raise kvm.QemuKvmError("The KVM device could not be queried") from exc
+
+        self.query.side_effect = deny
+        code, report = kvm.check_kvm_api()
+        self.assertEqual((code, report["ok"], report["error"]), (1, False, "The KVM device could not be queried (EACCES)"))
+        self.assertNotIn("api_version", report)
+
+    def test_scope_drift_after_ioctl_prevents_a_success_report(self):
+        @contextmanager
+        def changing_namespace():
+            yield self.namespace
+            raise LinkTopologyError("Current Linux network namespace differs from enrollment")
+
+        self.pin.return_value = changing_namespace()
+        code, report = kvm.check_kvm_api()
+        self.assertEqual((code, report["ok"], report["vm_creation_verified"]), (1, False, False))
+        self.assertNotIn("api_version", report)
+        self.query.assert_called_once()
 
 
 def metadata(device, inode, mode, *, uid=0, links=1, device_number=0):

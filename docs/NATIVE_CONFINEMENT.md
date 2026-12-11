@@ -32,7 +32,7 @@ Use separate runs with the same parser config, kernel ABI, and no-load and no-ca
 
 ## Qualify the enrolled host separately
 
-To exercise the real KVM device check from a reviewed checkout, use the authorized unprivileged account and run `CHAMELEON_NATIVE_KVM_API_TEST=1 python3 -B -m unittest discover -s tests -p test_qemu_kvm.py -v`. The test checks the live sysfs registration and API version under a pinned namespace. It creates no VM. Use the remaining checks from the exact enrolled scope before native launch.
+Run `chameleon network check-kvm` from the unprivileged KVM account to check the existing sysfs registration, device access, and system API version. The report covers the current account and scope before any VM is created. The checkout also exercises this check with `CHAMELEON_NATIVE_KVM_API_TEST=1 python3 -B -m unittest discover -s tests -p test_qemu_kvm.py -v`. Use the remaining checks from the exact enrolled scope before native launch.
 
 After separate installation authorization, the lab operator loads the exact reviewed policy. Where the kernel exposes the enrolled profile's `raw_data` or `raw_sha256`, compare the currently loaded bytes or load digest with the reviewed artifact. If export is unavailable, record that limit with the operator's installation record. Exclude policy replacements during qualification and runs. [Linux policy export](https://github.com/torvalds/linux/blob/v7.0/security/apparmor/apparmorfs.c#L1738-L1761) · [Linux load hash](https://github.com/torvalds/linux/blob/v7.0/security/apparmor/policy_unpack.c#L1655-L1685)
 

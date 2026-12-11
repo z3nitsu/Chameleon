@@ -97,6 +97,46 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(json.loads(stdout.getvalue()),
                          {"ok": True, "scope": "read-only-linux-prerequisites", "handler": "built-in"})
 
+    def test_kvm_check_reports_the_system_api_on_stdout(self) -> None:
+        report = {"scope": "kvm-system-api", "ok": True, "api_version": 12, "vm_creation_verified": False}
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch("chameleon.qemu_kvm.check_kvm_api", return_value=(0, report)) as check,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = main(["network", "check-kvm"])
+        check.assert_called_once_with()
+        self.assertEqual((code, stderr.getvalue()), (0, ""))
+        self.assertEqual(json.loads(stdout.getvalue()), report)
+
+    def test_kvm_check_reports_a_refusal_on_stderr(self) -> None:
+        report = {"scope": "kvm-system-api", "ok": False, "error": "KVM system API verification was refused.",
+                  "vm_creation_verified": False}
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch("chameleon.qemu_kvm.check_kvm_api", return_value=(1, report)) as check,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = main(["network", "check-kvm"])
+        check.assert_called_once_with()
+        self.assertEqual((code, stdout.getvalue()), (1, ""))
+        self.assertEqual(json.loads(stderr.getvalue()), report)
+
+    def test_kvm_check_refuses_extra_arguments_before_calling_the_probe(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch("chameleon.qemu_kvm.check_kvm_api") as check,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            main(["network", "check-kvm", "--operator-authorized"])
+        check.assert_not_called()
+        self.assertEqual((caught.exception.code, stdout.getvalue()), (2, ""))
+        self.assertIn("unrecognized arguments: --operator-authorized", stderr.getvalue())
+
     def test_world_compile_reports_broken_profile_without_deployment(self) -> None:
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):

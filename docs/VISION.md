@@ -13,7 +13,7 @@ Chameleon helps researchers find how the same software behaves under different c
 
 ## First release
 
-The first release targets an Ubuntu 26.04 LTS host with KVM/QEMU, libvirt, 16 GB of RAM, and sequential Linux experiments. Its fixtures are small, deterministic programs that exercise process creation, filesystem operations, DNS and HTTP behaviors, and bounded timeout handling. They run from a reviewed guest image without a shared folder or host-to-guest command channel.
+The first release supports offline research on a portable Python installation and live experiments on independently qualified Linux KVM/QEMU deployments. The reference environment for live qualification is Ubuntu 26.04 LTS on x86-64. Each lab admits one experiment at a time, and supported studies can use multiple guests within an experiment. The reviewed Linux fixtures exercise process creation, filesystem operations, DNS and HTTP behaviors, and bounded timeout handling without a shared folder or host-to-guest command channel. [Supported environments](ENVIRONMENT.md)
 
 The release covers Blackout, Ghost Internet, Broken Internet, and Slow Internet, plus custom combinations of the controls supported by those worlds. Simulated services use reserved test names and synthetic content. World configurations require external access to be disabled.
 

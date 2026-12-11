@@ -41,6 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     network_actions.add_parser("demo-broker-isolation", help="Record fixed isolation controls on local Unix socketpairs")
     verify_isolation = network_actions.add_parser("verify-broker-isolation", help="Replay a saved local broker isolation packet")
     verify_isolation.add_argument("packet", type=Path, help="Path to the saved isolation packet JSON")
+    network_actions.add_parser("check-kvm", help="Check access to the Linux KVM system API without creating a VM")
     network_actions.add_parser("check-unix-diag", help="Check Linux socket diagnostic prerequisites without opening a socket")
     check_transports = network_actions.add_parser(
         "check-native-transports", help="Exercise native Linux transport permissions using owned local resources",
@@ -457,6 +458,12 @@ def main(argv: list[str] | None = None) -> int:
                 from .broker_isolation import verify_broker_isolation_packet
 
                 output = verify_broker_isolation_packet(args.packet)
+            elif args.action == "check-kvm":
+                from .qemu_kvm import check_kvm_api
+
+                code, output = check_kvm_api()
+                print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)
+                return code
             elif args.action == "check-unix-diag":
                 from .host_link_identity import pin_network_namespace
                 from .link_topology import LinkTopologyError

@@ -2,7 +2,7 @@
 
 This specification describes the v0.1 architecture. Automated coverage and remaining release gates are tracked in the project status. [Project status](STATUS.md)
 
-Chameleon runs reviewed, deterministic Linux fixtures under controlled network conditions and records the evidence needed to compare executions. A dedicated KVM/libvirt guest serves as the first execution backend. Milestone 1 starts with one fixture and the Blackout world. Networked worlds require a separately qualified simulator topology.
+Chameleon runs reviewed Linux fixtures under controlled network conditions and records the evidence needed to compare executions. The libvirt provider manages dedicated KVM guests with enrolled snapshots, and the native provider launches reviewed diskless QEMU guests on private streams. Offline research tools operate on sealed evidence independently of either execution provider. Live deployments qualify their own provider, topology, and cleanup. [Supported environments](ENVIRONMENT.md)
 
 ## Module contracts
 
@@ -79,7 +79,7 @@ The current world layer validates all five v1 profiles and compiles fixed CoreDN
 
 The reviewed Blackout image binds the fixture source digest to the pinned initramfs. A fixed guest supervisor runs strace and the fixture with fixed arguments and unprivileged guest credentials. Fixture installation, image construction, and refresh are separate operator workflows. The serial path exports bounded output with an enrolled log inode and the independently checked host log rotation policy. Fixture completion and observer coverage retain separate provenance. [Collection](COLLECTION.md) · [libvirt character device backends](https://www.libvirt.org/formatdomain.html#host-interface)
 
-On the stated 16 GB host, start measurement with one guest at 2 vCPUs and 3 GiB RAM, plus a 1 vCPU and 512 MiB simulator when required. Set a wall-clock timeout, host-controlled disk and capture caps, and a concurrency limit of one. Validate those budgets alongside representative host load before setting release defaults.
+Set an execution timeout, host-controlled disk and capture caps, and a limit of one active experiment per deployment. Size an experiment for its full enrolled guest roster and verify headroom under representative host load. The roadmap gives starting budgets for one analysis guest and an optional simulator. [Resource budgets](ROADMAP.md#resource-budgets)
 
 ## Evidence and provenance
 

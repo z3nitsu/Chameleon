@@ -2,16 +2,15 @@
 
 Chameleon is a differential software behaviour research project. Its goal is to run reviewed test programs in controlled, offline virtual worlds and compare what was observed across repeatable experiments. Reports will link observations to raw evidence and identify where telemetry was incomplete.
 
-The first target is a single Ubuntu 26.04 LTS host with KVM/QEMU and libvirt. The initial containment design uses a dedicated analysis VM with no virtual network interface. Guest execution, evidence collection, comparison, and the research interface are tracked in the [roadmap](docs/ROADMAP.md). Build and install a local development wheel for the CLI and optional browser workspace using the [installation guide](docs/INSTALL.md).
+Start on your own computer with the offline tools. To run live experiments on Linux KVM/QEMU, enroll a deployment with dedicated VM and network resources. Ubuntu 26.04 LTS on x86-64 is the reference environment for release qualification. [Installation](docs/INSTALL.md) · [Host requirements](docs/ENVIRONMENT.md) · [Release gates](docs/ROADMAP.md#release-gates)
 
-## Foundation CLI
+## Start without a VM
 
-Use Python 3.12 or newer from the repository root.
+Use Python 3.12 or newer with SQLite support. Run these commands from the reviewed source checkout, or install a local wheel for the CLI and optional browser workspace. [Wheel installation](docs/INSTALL.md#install-and-verify)
 
 ```sh
 python -m chameleon world validate examples/blackout.v1.json
 python -m chameleon world compile examples/broken-internet.v1.json
-python -m unittest discover -s tests -v
 ```
 
 World validation prints the effective configuration and its SHA-256. Compilation prints deterministic provider files and shaping parameters for the dedicated simulator. See the [world schema and presets](docs/WORLDS.md).
@@ -25,6 +24,10 @@ Use `python -m chameleon compare <root> --baseline <id> ... --candidate <id> ...
 Local clients can list runs, filter verified events, inspect exact evidence bytes, compare cohorts, and prepare replay inputs through the Python research API or the authenticated IPv4-loopback service started with `python -m chameleon research serve <root>`. [Research API](docs/RESEARCH.md)
 
 The browser workspace adds an experiment inventory, evidence timelines, side-by-side comparison, and editors for world profiles and multi-VM topologies. Build it from `web/`, then start the same service with `--workspace` and open the local workspace URL it reports. [Build and launch the workspace](docs/RESEARCH.md#browser-workspace)
+
+## Live experiments
+
+On Linux x86-64, use `python -m chameleon network check-kvm` from the existing unprivileged KVM account to check access to the kernel's KVM system API before preparing a lab. Choose the provider for the experiment and qualify your own deployment before running a guest. [Live Linux operations](docs/INSTALL.md#live-linux-operations)
 
 On an authorized Linux host with a dedicated lab binding, `python -m chameleon preflight <binding.json>` checks the inactive VM and snapshot with read-only libvirt access. A passing result covers static inspection only. Fixture execution requires live qualification. [Binding template](examples/lab-binding.example.json) · [Linux operations](docs/INSTALL.md#live-linux-operations)
 
