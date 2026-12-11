@@ -20,7 +20,7 @@ from .qemu_udp_peer_batch import (
 )
 from .qemu_udp_peer_qualification import NativeUdpProbeActiveRun
 from .qemu_udp_probe_batch_config import load_native_udp_probe_batch_config
-from .qemu_udp_probe_cli import _OPERATION_ERRORS, _refuse_recovery_console, _require_operation
+from .qemu_udp_probe_cli import _OPERATION_ERRORS, _qualification_failure, _refuse_recovery_console, _require_operation
 from .smoke_cli import _cancellation_signals
 from .udp_peer_probe_batch_packet import publish_udp_probe_batch_packet, resume_udp_probe_batch_packet
 from .udp_peer_probe_packet import open_udp_probe_packet_output
@@ -111,7 +111,7 @@ def qualify_udp_probe_batch_command(
     except NativeUdpProbeActiveRun as exc:
         return 1, {"ok": False, "run_id": exc.run_id, "scope": _PROBE_SCOPE, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
-        failure = {"ok": False, "run_id": run_id, "scope": _PROBE_SCOPE, "error": str(exc)}
+        failure = {"ok": False, "run_id": run_id, "scope": _PROBE_SCOPE, **_qualification_failure(exc)}
         if publication_bound:
             failure["publication_receipt_recorded"] = True
         return 1, failure
@@ -167,7 +167,7 @@ def qualify_udp_probe_batch_paused_command(
     except NativeUdpProbeActiveRun as exc:
         return 1, {"ok": False, "run_id": exc.run_id, "scope": _PAUSED_SCOPE, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
-        return 1, {"ok": False, "run_id": run_id, "scope": _PAUSED_SCOPE, "error": str(exc)}
+        return 1, {"ok": False, "run_id": run_id, "scope": _PAUSED_SCOPE, **_qualification_failure(exc)}
     return 0, {
         "ok": True, "scope": _PAUSED_SCOPE, "run_id": run_id,
         "paused_observation": report, "paused_report_sha256": digest, "enrollment_verification": "exact-enrollment",

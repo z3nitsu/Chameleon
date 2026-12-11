@@ -22,6 +22,7 @@ from .qemu_dns_frontend_study import (
     qualify_native_dns_frontend_study_paused, recover_native_dns_frontend_study, run_native_dns_frontend_study,
 )
 from .qemu_native_state import open_native_qemu_state
+from .qemu_udp_probe_cli import _qualification_failure
 from .smoke_cli import _cancellation_signals
 from .worlds import MAX_TIMEOUT_SECONDS
 
@@ -104,7 +105,7 @@ def qualify_dns_frontend_study_command(
     except NativeDnsFrontendActiveRun as exc:
         return 1, {"scope": _STUDY_SCOPE, "ok": False, "run_id": exc.run_id, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
-        return 1, {"scope": _STUDY_SCOPE, "ok": False, "attempt_id": run_id, "error": str(exc)}
+        return 1, {"scope": _STUDY_SCOPE, "ok": False, "attempt_id": run_id, **_qualification_failure(exc)}
     return 0, {"ok": True, **report}
 
 
@@ -154,7 +155,7 @@ def qualify_dns_frontend_study_paused_command(
     except NativeDnsFrontendActiveRun as exc:
         return 1, {"scope": _PAUSED_SCOPE, "ok": False, "run_id": exc.run_id, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
-        return 1, {"scope": _PAUSED_SCOPE, "ok": False, "attempt_id": run_id, "error": str(exc)}
+        return 1, {"scope": _PAUSED_SCOPE, "ok": False, "attempt_id": run_id, **_qualification_failure(exc)}
     return 0, {
         "scope": _PAUSED_SCOPE, "ok": True, "run_id": run_id,
         "enrollment_verification": "exact-enrollment", "paused_observation": report, "paused_report_sha256": digest,

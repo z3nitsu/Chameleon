@@ -22,6 +22,7 @@ from chameleon.paused_report import encode_paused_report
 from chameleon.qemu_batch_journal import (
     NATIVE_PAUSED_REPORT_SCOPE, BatchGeneration, BatchMember, BatchOperation, QemuBatchJournal,
 )
+from chameleon.qemu_managed_batch import QemuPausedStartFailure, QemuPausedStartStage
 from chameleon.qemu_native_state import create_native_qemu_state, open_native_qemu_state
 from chameleon.qemu_udp_peer_batch import udp_paused_enrollment_sha256
 from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun
@@ -240,6 +241,26 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
                 self.assertEqual(self.command(_PAUSED_ACTION, *_ARGS), (1, {
                     "ok": False, "scope": _PAUSED_SCOPE, "run_id": expected_run, "error": str(refusal),
                 }))
+        self.open_packet.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_paused_failure_reports_typed_stage_through_cleanup_without_private_details(self):
+        def interrupted_admission(*_args, **_kwargs):
+            try:
+                try:
+                    raise OSError("private process details /enrolled/private/file")
+                except OSError as exc:
+                    raise QemuPausedStartFailure(QemuPausedStartStage.QMP_ADMISSION) from exc
+            finally:
+                raise RecoveryRequired("QEMU Ethernet batch cleanup remains unresolved") from OSError(
+                    "private retirement details /enrolled/private/state",
+                )
+
+        self.pause_batch.side_effect = interrupted_admission
+        self.assertEqual(self.command(_PAUSED_ACTION, *_ARGS), (1, {
+            "ok": False, "scope": _PAUSED_SCOPE, "run_id": _RUN, "failed_stage": "qmp-admission",
+            "error": "QEMU Ethernet batch cleanup remains unresolved",
+        }))
         self.open_packet.assert_not_called()
         self.publish.assert_not_called()
 

@@ -30,13 +30,13 @@ from chameleon.qemu_exec_guard import QemuExecGuardError
 from chameleon.qemu_executable import PinnedQemuExecutable
 from chameleon.qemu_guard_identity import QemuGuardIdentity, QemuGuardIdentityError
 from chameleon.qemu_kvm import QemuKvmError
-from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
+from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, QemuPausedStartFailure, QemuPausedStartStage, StartedBatchPort
 from chameleon.qemu_native_firmware import (
     NATIVE_QEMU_FIRMWARE_FILES, NativeQemuFirmware, PinnedNativeQemuFirmware, QemuNativeFirmwareError,
 )
 from chameleon.qemu_native_launcher import (
     NativeQemuEthernetBatch, NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy, _OwnedNativeQemuChild,
-    _open_direct_qemu_guest, open_native_qemu_ethernet_batch,
+    _await_confined_qemu, _open_direct_qemu_guest, open_native_qemu_ethernet_batch,
 )
 from chameleon.qemu_native_state import NativeQemuStateEnrollment
 from chameleon.qemu_stream_launch import NativeQemuBinding, QemuStreamLaunchError
@@ -1029,8 +1029,9 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.open_console.return_value = nullcontext(_SERIAL_FD)
         failure = QemuNativeFirmwareError("scripted launch firmware drift")
         self.firmware.recheck.side_effect = (None, failure)
-        with self.open_batch() as managed, self.assertRaises(RecoveryRequired) as caught:
+        with self.open_batch() as managed, self.assertRaises(QemuPausedStartFailure) as caught:
             managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+        self.assertIs(caught.exception.stage, QemuPausedStartStage.LAUNCH_PREPARATION)
         self.assertIs(caught.exception.__cause__, failure)
         self.spawn.assert_not_called()
         self._recover_after_unfinished_start(claimed=False)
@@ -1046,11 +1047,41 @@ class NativeQemuLauncherTests(unittest.TestCase):
             raise failure
 
         self.spawn.side_effect = lost_spawn_result
-        with self.open_batch() as managed, self.assertRaises(RecoveryRequired) as caught:
+        with self.open_batch() as managed, self.assertRaises(QemuPausedStartFailure) as caught:
             managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+        self.assertIs(caught.exception.stage, QemuPausedStartStage.GUARD_STARTUP)
         self.assertIs(caught.exception.__cause__, failure)
         self.spawn.assert_called_once()
         self._recover_after_unfinished_start(claimed=True)
+
+    def test_early_process_exit_after_guard_release_reports_qemu_startup(self):
+        self.script_native_launch()
+        self.open_console.side_effect = None
+        self.open_console.return_value = nullcontext(_SERIAL_FD)
+        self.await_child.side_effect = _await_confined_qemu
+        self.child.poll.return_value = 1
+
+        def spawn_for_owner(*args, **kwargs):
+            self.owner, = (state.owner for state in self.journal.states(RUN) if state.pending is not None)
+            return self.spawn_child(*args, **kwargs)
+
+        self.spawn.side_effect = spawn_for_owner
+        with (
+            patch.object(select, "POLLIN", 1, create=True),
+            patch.object(select, "poll", create=True) as select_poll,
+            patch("chameleon.qemu_qmp_provider.open_journaled_qemu_control") as monitor,
+            self.open_batch() as managed,
+        ):
+            select_poll.return_value.poll.return_value = [(_PIDFD, select.POLLIN)]
+            with self.assertRaises(QemuPausedStartFailure) as caught:
+                managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+        self.assertIs(caught.exception.stage, QemuPausedStartStage.QEMU_STARTUP)
+        self.assertIn("exited during paused startup", str(caught.exception.__cause__))
+        self.assertEqual(self.journal.native_guard_dispatch(self.owner).identity, self.guard)
+        self.assertEqual(self.journal.active_run_id(), RUN)
+        self.release.assert_called_once_with(_GATE_WRITER, b"\x01")
+        self.signal_pidfd.assert_not_called()
+        monitor.assert_not_called()
 
     def _recover_after_unfinished_start(self, *, claimed):
         reopened = QemuBatchJournal(self.journal_path, deployment_sha256=DEPLOYMENT,

@@ -21,7 +21,7 @@ from .qemu_isolation_study import (
     qualify_native_isolation_study_paused, recover_native_isolation_study, run_native_isolation_study,
 )
 from .qemu_native_state import open_native_qemu_state
-from .qemu_udp_probe_cli import _OPERATION_ERRORS
+from .qemu_udp_probe_cli import _OPERATION_ERRORS, _qualification_failure
 from .smoke_cli import _cancellation_signals
 from .worlds import MAX_TIMEOUT_SECONDS
 
@@ -115,7 +115,7 @@ def qualify_isolation_study_command(
     except NativeIsolationActiveRun as exc:
         return 1, {"scope": _STUDY_SCOPE, "ok": False, "run_id": exc.run_id, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
-        failure = {"scope": _STUDY_SCOPE, "ok": False, "attempt_id": run_id, "error": str(exc)}
+        failure = {"scope": _STUDY_SCOPE, "ok": False, "attempt_id": run_id, **_qualification_failure(exc)}
         if publication_bound:
             failure["publication_receipt_recorded"] = True
         return 1, failure
@@ -169,7 +169,7 @@ def qualify_isolation_study_paused_command(
     except NativeIsolationActiveRun as exc:
         return 1, {"scope": _PAUSED_SCOPE, "ok": False, "run_id": exc.run_id, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
-        return 1, {"scope": _PAUSED_SCOPE, "ok": False, "attempt_id": run_id, "error": str(exc)}
+        return 1, {"scope": _PAUSED_SCOPE, "ok": False, "attempt_id": run_id, **_qualification_failure(exc)}
     return 0, {"scope": _PAUSED_SCOPE, "ok": True, "run_id": run_id, "enrollment_verification": "exact-enrollment",
                "paused_observation": observation, "paused_report_sha256": digest}
 

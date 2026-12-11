@@ -38,7 +38,9 @@ from .qemu_guard_retirement import _require_initial_pid_namespace, _require_reco
 from .qemu_executable import PinnedQemuExecutable, QemuExecutableFacts, _recheck_qemu_executable, open_qemu_launch_executable
 from .qemu_kvm import require_kvm_api
 from .qemu_launch_inputs import open_qemu_boot_inputs
-from .qemu_managed_batch import ManagedQemuEthernetBatch, QemuEthernetBatchProvider, StartedBatchPort
+from .qemu_managed_batch import (
+    ManagedQemuEthernetBatch, QemuEthernetBatchProvider, QemuPausedStartFailure, QemuPausedStartStage, StartedBatchPort,
+)
 from .qemu_native_firmware import (
     NativeQemuFirmware, PinnedNativeQemuFirmware, open_native_qemu_firmware, require_native_linux_boot_image,
 )
@@ -506,6 +508,7 @@ def _open_direct_qemu_guest(
     namespace: PinnedNetworkNamespace, serial_fd: int, budget: Budget, executable: PinnedQemuExecutable,
     boot: _PinnedBootArtifacts, firmware: PinnedNativeQemuFirmware,
     retain_child: Callable[[_OwnedNativeQemuChild], None] | None = None,
+    startup_stage: Callable[[QemuPausedStartStage], None] | None = None,
 ) -> Iterator[QemuLaunchedGuest]:
     """Prepare one guest, then consume its durable launch claim at guard spawn."""
     owner = intent.owner
@@ -554,6 +557,8 @@ def _open_direct_qemu_guest(
 
             def claim_dispatch() -> None:
                 journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=namespace.identity)
+                if startup_stage is not None:
+                    startup_stage(QemuPausedStartStage.GUARD_STARTUP)
 
             child = spawn_guarded_qemu(
                 argv, executable_fd=executable.fd, inherited=inherited, serial_limit_bytes=policy.serial_limit_bytes,
@@ -603,6 +608,8 @@ def _open_direct_qemu_guest(
             budget.check()
             if os.write(authorize_fd, b"\x01") != 1:
                 raise RecoveryRequired("The owned QEMU guard did not accept its launch authorization")
+            if startup_stage is not None:
+                startup_stage(QemuPausedStartStage.QEMU_STARTUP)
         generation = _await_confined_qemu(child, pidfd, process, expected, executable.facts, policy, namespace, budget)
         if generation != BatchGeneration(guard.pid, guard.start_ticks, expected_digest):
             raise ContainmentRejected("The direct QEMU process differs from the dispatched command")
@@ -713,14 +720,25 @@ def open_native_qemu_ethernet_batch(
                 raise RecoveryRequired("The native recovery lease permits retirement only")
             if prepared is None or prepared[0] != intent.owner.run_id or prepared[0] != budget.run_id:
                 raise RecoveryRequired("The native QEMU launch has no prepared inputs for this run")
-            lease.recheck()
-            member = intent.owner.member
-            _, executable, firmware, boot_inputs = prepared
-            with open_console(intent.owner, budget) as serial_fd, _open_direct_qemu_guest(
-                intent, journal=journal, guest=roster[member], policy=policy, namespace=namespace, serial_fd=serial_fd,
-                budget=budget, executable=executable, boot=boot_inputs[member], firmware=firmware,
-                retain_child=retain_child,
-            ) as child:
+            stage = QemuPausedStartStage.LAUNCH_PREPARATION
+
+            def update_stage(next_stage: QemuPausedStartStage) -> None:
+                nonlocal stage
+                stage = next_stage
+
+            with ExitStack() as handles:
+                try:
+                    lease.recheck()
+                    member = intent.owner.member
+                    _, executable, firmware, boot_inputs = prepared
+                    serial_fd = handles.enter_context(open_console(intent.owner, budget))
+                    child = handles.enter_context(_open_direct_qemu_guest(
+                        intent, journal=journal, guest=roster[member], policy=policy, namespace=namespace, serial_fd=serial_fd,
+                        budget=budget, executable=executable, boot=boot_inputs[member], firmware=firmware,
+                        retain_child=retain_child, startup_stage=update_stage,
+                    ))
+                except Exception as exc:
+                    raise QemuPausedStartFailure(stage) from exc
                 yield child
 
         with open_qmp_ethernet_batch_provider(

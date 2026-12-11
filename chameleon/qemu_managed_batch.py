@@ -4,6 +4,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
+from enum import StrEnum
 from math import inf
 from socket import socket
 from time import monotonic
@@ -28,6 +29,23 @@ from .qemu_ethernet_service import EthernetServiceResult, require_ethernet_servi
 from .qemu_network_scope import QemuNetworkScope, require_qemu_network_scope
 from .qemu_stream_attachment import QemuStreamAttachment
 from .worlds import MAX_TIMEOUT_SECONDS
+
+
+class QemuPausedStartStage(StrEnum):
+    """Bounded diagnostic labels for a failed native paused start."""
+
+    LAUNCH_PREPARATION = "launch-preparation"
+    GUARD_STARTUP = "guard-startup"
+    QEMU_STARTUP = "qemu-startup"
+    QMP_ADMISSION = "qmp-admission"
+
+
+class QemuPausedStartFailure(RecoveryRequired):
+    """Report where startup stopped without interpreting the recovery state."""
+
+    def __init__(self, stage: QemuPausedStartStage) -> None:
+        super().__init__("An enrolled QEMU guest has an unacknowledged paused start")
+        self.stage = stage
 
 
 @dataclass(frozen=True, slots=True)

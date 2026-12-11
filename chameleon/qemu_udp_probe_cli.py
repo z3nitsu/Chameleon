@@ -13,6 +13,7 @@ from .controller import Budget, ContainmentRejected, RecoveryRequired, RunCancel
 from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
 from .qemu_batch_journal import BatchOwner
+from .qemu_managed_batch import QemuPausedStartFailure, QemuPausedStartStage
 from .qemu_native_launcher import open_native_qemu_ethernet_batch
 from .qemu_native_state import open_native_qemu_state
 from .qemu_udp_peer_qualification import (
@@ -30,6 +31,30 @@ _CHECK_SCOPE = "managed-udp-peer-probe-readiness"
 _RECOVERY_SCOPE = "managed-udp-peer-probe-recovery"
 _PUBLICATION_SCOPE = "managed-udp-peer-probe-publication"
 _OPERATION_ERRORS = (ContainmentRejected, RecoveryRequired, RunCancelled, ConsoleCaptureError, OSError, ValueError)
+
+
+def _qualification_failure(error: Exception) -> dict[str, object]:
+    """Retain a paused startup stage when cleanup supplies the terminal error."""
+    report: dict[str, object] = {"error": str(error)}
+    pending: list[BaseException] = [error]
+    seen: set[int] = set()
+    for _ in range(16):
+        if not pending:
+            break
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if type(current) is QemuPausedStartFailure and type(current.stage) is QemuPausedStartStage:
+            report["failed_stage"] = current.stage.value
+            break
+        # A failure in a cleanup finally block can carry the startup error as
+        # context even when an explicit cause records the cleanup problem.
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+        if current.__cause__ is not None and current.__cause__ is not current.__context__:
+            pending.append(current.__cause__)
+    return report
 
 
 def _require_operation(operator_authorized: bool, *durations: int) -> None:
@@ -111,7 +136,7 @@ def qualify_udp_probe_command(
     except NativeUdpProbeActiveRun as exc:
         return 1, {"ok": False, "run_id": exc.run_id, "scope": _PROBE_SCOPE, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
-        failure = {"ok": False, "run_id": run_id, "scope": _PROBE_SCOPE, "error": str(exc)}
+        failure = {"ok": False, "run_id": run_id, "scope": _PROBE_SCOPE, **_qualification_failure(exc)}
         if publication_bound:
             failure["publication_receipt_recorded"] = True
         return 1, failure

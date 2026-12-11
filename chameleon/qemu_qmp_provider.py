@@ -13,7 +13,7 @@ from .qemu_batch_journal import BatchGeneration, BatchIntent, BatchMemberState, 
 from .qemu_control_binding import QemuGuestControl, _current_member, open_journaled_qemu_control
 from .qemu_dns_environment import QemuDnsPortCandidate
 from .qemu_guard_retirement import prove_qemu_guard_absent
-from .qemu_managed_batch import StartedBatchPort, _close_unclaimed_socket
+from .qemu_managed_batch import QemuPausedStartFailure, QemuPausedStartStage, StartedBatchPort, _close_unclaimed_socket
 from .qemu_stream_attachment import QemuStreamAttachment
 
 
@@ -93,11 +93,16 @@ class _QmpEthernetBatchProvider:
                     or started.generation != BatchGeneration(guard.identity.pid, guard.identity.start_ticks, guard.argv_sha256)
                 ):
                     raise RecoveryRequired("Native QEMU handoff requires the exact durable guard receipt")
-            control = guest_handles.enter_context(open_journaled_qemu_control(
-                self._journal, start_intent=intent, generation=started.generation, candidate=started.candidate,
-                monitor=guest.monitor, namespace=self._namespace, expected_version=self._version,
-                budget=budget, operator_authorized=True,
-            ))
+            try:
+                control = guest_handles.enter_context(open_journaled_qemu_control(
+                    self._journal, start_intent=intent, generation=started.generation, candidate=started.candidate,
+                    monitor=guest.monitor, namespace=self._namespace, expected_version=self._version,
+                    budget=budget, operator_authorized=True,
+                ))
+            except Exception as exc:
+                if self._defer_native_dispatch:
+                    raise QemuPausedStartFailure(QemuPausedStartStage.QMP_ADMISSION) from exc
+                raise
             unclaimed.pop_all()
             # Keep per-guest handles for service only after the private monitor is admitted.
             self._handles.push(guest_handles.pop_all())

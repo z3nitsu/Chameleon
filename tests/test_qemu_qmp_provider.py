@@ -16,7 +16,7 @@ from chameleon.controller import RecoveryRequired
 from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.qemu_batch_journal import BatchIntent, BatchOperation, BatchPhase
 from chameleon.qemu_guard_identity import QemuGuardIdentity
-from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, StartedBatchPort
+from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, QemuPausedStartFailure, QemuPausedStartStage, StartedBatchPort
 from chameleon.qemu_qmp_provider import QemuLaunchedGuest, open_qmp_ethernet_batch_provider
 import test_qemu_managed_batch as managed_fixture
 from test_network_dns_port import frame_with_length, udp_query
@@ -517,7 +517,7 @@ class QmpEthernetProviderTests(unittest.TestCase):
 
     def test_failed_native_monitor_admission_releases_only_its_launch_before_cleanup(self):
         first, failed, *_ = self.journal.members
-        rejected = RecoveryRequired("Scripted second monitor admission refused")
+        rejected = TimeoutError("Scripted second monitor admission deadline")
         launch = self._launch
         cleanup_budget = self.managed._budget()
         identities = {}
@@ -554,9 +554,10 @@ class QmpEthernetProviderTests(unittest.TestCase):
             self._factory(native_guard_required=True, defer_native_dispatch=True) as provider,
         ):
             manager = self._manager(provider)
-            with self.assertRaises(RecoveryRequired) as failure:
+            with self.assertRaises(QemuPausedStartFailure) as failure:
                 self._serve(manager)
-            self.assertIs(failure.exception, rejected)
+            self.assertIs(failure.exception.stage, QemuPausedStartStage.QMP_ADMISSION)
+            self.assertIs(failure.exception.__cause__, rejected)
             states = self.managed._states()
             self.assertEqual(self.released, [("launch", failed)])
             self.assertIs(states[first].phase, BatchPhase.PAUSED)
