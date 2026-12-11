@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check version-only launch and cleanup without running QEMU."""
+
+from dataclasses import replace
+import os
+from threading import Event
+from time import monotonic
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+
+from chameleon import qemu_executable_version as version
+from chameleon.controller import Budget, RunCancelled
+from chameleon.qemu_executable import PinnedQemuExecutable, QemuExecutableFacts
+
+
+_UID, _GID = 1001, 1002
+_PARENT, _CHILD = 402, 403
+_EXECUTABLE_FD, _READER, _WRITER, _OUTPUT, _PIDFD = range(11, 16)
+_EXECUTABLE_FACTS = QemuExecutableFacts(version._QEMU_EMULATOR, "a" * 64, 1, 2, 8192, 0, 0, 0o755, 30, 40)
+_COPYRIGHT = b"Copyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers\n"
+_UBUNTU = b"QEMU emulator version 10.2.1 (Debian 1:10.2.1+ds-1ubuntu2)\n" + _COPYRIGHT
+_UPSTREAM = b"QEMU emulator version 11.0.0\n" + _COPYRIGHT
+
+
+class QemuExecutableVersionTests(unittest.TestCase):
+    def setUp(self):
+        self.executable = PinnedQemuExecutable(_EXECUTABLE_FD, _EXECUTABLE_FACTS, Mock())
+        self.cancel = Event()
+        self.budget = Budget("a" * 32, monotonic() + 10, self.cancel)
+        self.child = Mock(pid=_CHILD, stdout=Mock(fileno=Mock(return_value=_OUTPUT)))
+        self.popen = self.enterContext(patch.object(version.subprocess, "Popen", return_value=self.child))
+        self.child.wait.return_value = 0
+        execve = Mock()
+        self.status = SimpleNamespace(si_pid=_CHILD, si_signo=17, si_code=1, si_status=0)
+        self.os = SimpleNamespace(
+            O_CLOEXEC=0o2000000, P_PIDFD=3, WEXITED=4, WNOHANG=1, WNOWAIT=0x01000000, CLD_EXITED=1,
+            execve=execve, supports_fd={execve}, getpid=Mock(return_value=_PARENT),
+            getresuid=Mock(return_value=(_UID,) * 3), getresgid=Mock(return_value=(_GID,) * 3),
+            pipe2=Mock(return_value=(_READER, _WRITER)), close=Mock(), set_blocking=Mock(),
+            pidfd_open=Mock(return_value=_PIDFD), get_inheritable=Mock(return_value=False),
+            waitid=Mock(side_effect=(None, self.status)), write=Mock(return_value=1), read=Mock(side_effect=(_UBUNTU, b"")),
+        )
+        self.signals = SimpleNamespace(SIGCHLD=17, SIGKILL=9, SIG_DFL=0, getsignal=Mock(return_value=0), pidfd_send_signal=Mock())
+        self.output = Mock(poll=Mock(side_effect=([(_OUTPUT, 1)], [(_OUTPUT, 16)])))
+        self.exit = Mock(poll=Mock(return_value=[(_PIDFD, 1)]))
+        self.pollers = SimpleNamespace(POLLIN=1, POLLHUP=16, poll=Mock(side_effect=(self.output, self.exit)))
+        self.enterContext(patch.object(version, "_native_abi", return_value=True))
+        self.enterContext(patch.object(version, "os", self.os))
+        self.enterContext(patch.object(version, "signal", self.signals))
+        self.enterContext(patch.object(version, "select", self.pollers))
+        self.trace = Mock()
+        for name in ("waitid", "close", "write", "read"):
+            self.trace.attach_mock(getattr(self.os, name), name)
+        self.trace.attach_mock(self.child.wait, "reap")
+
+    def require(self, *, expected_version=(10, 2, 1), source_uid=_UID, budget=None, executable=None):
+        return version.require_qemu_executable_version(
+            self.executable if executable is None else executable,
+            expected_version=expected_version, source_uid=source_uid, budget=self.budget if budget is None else budget,
+        )
+
+    def test_version_only_passes_only_exact_executable_and_gate_to_an_owned_child(self):
+        self.assertIsNone(self.require())
+        self.popen.assert_called_once_with(
+            ("python3", "-I", "-S", "-B", "-c", version._VERSION_SHIM, str(_PARENT), str(_UID), str(_GID),
+             str(_EXECUTABLE_FD), str(_READER)),
+            executable="/proc/self/exe", cwd="/", env={}, close_fds=True, pass_fds=(_EXECUTABLE_FD, _READER),
+            stdin=version.subprocess.DEVNULL, stdout=version.subprocess.PIPE, stderr=version.subprocess.DEVNULL,
+        )
+        self.os.pidfd_open.assert_called_once_with(_CHILD, 0)
+        self.assertEqual(self.os.waitid.call_args_list, [call(self.os.P_PIDFD, _PIDFD, 0x21000005)] * 2)
+        self.os.write.assert_called_once_with(_WRITER, b"\x01")
+        self.assertLess(self.trace.mock_calls.index(call.waitid(self.os.P_PIDFD, _PIDFD, 0x21000005)),
+                        self.trace.mock_calls.index(call.write(_WRITER, b"\x01")))
+        self.assertEqual(self.os.close.call_args_list, [call(_READER), call(_WRITER), call(_PIDFD)])
+        self.os.set_blocking.assert_called_once_with(_OUTPUT, False)
+        self.child.stdout.close.assert_called_once_with()
+        self.assertGreater(self.child.wait.call_args.kwargs["timeout"], 0)
+        self.assertLessEqual(self.child.wait.call_args.kwargs["timeout"], version._MAX_SECONDS)
+        self.executable.recheck.assert_has_calls([call(), call()])
+        self.signals.pidfd_send_signal.assert_not_called()
+
+    def test_mismatched_recognized_version_reports_only_the_contract_error(self):
+        with self.assertRaisesRegex(version.QemuExecutableVersionError, "version differs") as caught:
+            self.require(expected_version=(11, 0, 0))
+        self.assertNotIn("Debian", str(caught.exception))
+        self.signals.pidfd_send_signal.assert_not_called()
+        self.assertEqual(self.executable.recheck.call_count, 2)
+
+    def test_needs_one_complete_canonical_banner_with_no_trailing_records(self):
+        for data in (_UPSTREAM[:-1], _UPSTREAM + _UPSTREAM, _UPSTREAM.replace(b"11.0.0", b"11.0.00"), b"private\x00banner\n"):
+            with self.subTest(case=data), patch.object(version, "_probe", return_value=data):
+                with self.assertRaisesRegex(version.QemuExecutableVersionError, "unrecognized.*banner"):
+                    self.require(expected_version=(11, 0, 0))
+        with patch.object(version, "_probe", return_value=_UPSTREAM):
+            self.assertIsNone(self.require(expected_version=(11, 0, 0)))
+
+    def test_refuses_bad_authority_or_deadline_before_opening_gate(self):
+        for kwargs in ({"source_uid": 0}, {"expected_version": (10, 2, True)}, {"executable": replace(self.executable, fd=2)},
+                       {"budget": replace(self.budget, deadline=float("inf"))}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(version.QemuExecutableVersionError):
+                self.require(**kwargs)
+        self.cancel.set()
+        with self.assertRaises(RunCancelled):
+            self.require()
+        self.os.pipe2.assert_not_called()
+        self.popen.assert_not_called()
+
+    def test_missing_exact_pidfd_never_releases_or_signals_a_child(self):
+        self.os.waitid.side_effect = ChildProcessError("unknown child")
+        with self.assertRaises(version.QemuExecutableVersionError):
+            self.require()
+        self.os.write.assert_not_called()
+        self.os.read.assert_not_called()
+        self.signals.pidfd_send_signal.assert_not_called()
+        self.assertEqual(self.os.close.call_args_list, [call(_READER), call(_WRITER), call(_PIDFD)])
+        self.child.wait.assert_called_once_with(timeout=version._REAP_SECONDS)
+
+    def test_oversize_banner_stops_and_reaps_only_the_owned_pidfd(self):
+        self.os.read.side_effect = (b"x" * (version._MAX_BYTES + 1),)
+        with self.assertRaisesRegex(version.QemuExecutableVersionError, "exceeded its byte limit"):
+            self.require()
+        self.os.read.assert_called_once_with(_OUTPUT, version._MAX_BYTES + 1)
+        self.signals.pidfd_send_signal.assert_called_once_with(_PIDFD, self.signals.SIGKILL)
+        self.child.stdout.close.assert_called_once_with()
+        self.child.wait.assert_called_once_with(timeout=version._REAP_SECONDS)
+
+    def test_cancelled_read_does_not_wait_for_remaining_execution_budget(self):
+        def cancel_while_polling(_milliseconds):
+            self.cancel.set()
+            return []
+
+        self.output.poll.side_effect = cancel_while_polling
+        with self.assertRaises(RunCancelled):
+            self.require()
+        self.os.read.assert_not_called()
+        self.signals.pidfd_send_signal.assert_called_once_with(_PIDFD, self.signals.SIGKILL)
+        self.child.wait.assert_called_once_with(timeout=version._REAP_SECONDS)
+
+    def test_possibly_synthetic_subprocess_success_without_exact_kernel_zero_refuses(self):
+        self.os.waitid.side_effect = (None, None)
+        with self.assertRaisesRegex(version.QemuExecutableVersionError, "normal zero exit"):
+            self.require()
+        self.signals.pidfd_send_signal.assert_called_once_with(_PIDFD, self.signals.SIGKILL)
+        self.child.wait.assert_called_once_with(timeout=version._REAP_SECONDS)
+
+
+@unittest.skipUnless(
+    version._native_abi() and hasattr(os, "pidfd_open") and getattr(os, "geteuid", lambda: 0)() != 0,
+    "requires unprivileged Linux with pidfds",
+)
+class NativeVersionShimTests(unittest.TestCase):
+    def test_real_guard_reaps_inert_python_executable_and_refuses_its_non_qemu_banner(self):
+        # This descriptor is a stand-in for the already pinned QEMU ELF. The
+        # fixed version path runs only the current trusted interpreter here.
+        fd = os.open("/proc/self/exe", os.O_RDONLY | os.O_CLOEXEC)
+        self.addCleanup(os.close, fd)
+        executable = PinnedQemuExecutable(fd, _EXECUTABLE_FACTS, Mock())
+        with self.assertRaisesRegex(version.QemuExecutableVersionError, "unrecognized QEMU version banner"):
+            version.require_qemu_executable_version(
+                executable, expected_version=(10, 2, 1), source_uid=os.geteuid(), budget=Budget("b" * 32, monotonic() + 5),
+            )
+        self.assertEqual(executable.recheck.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

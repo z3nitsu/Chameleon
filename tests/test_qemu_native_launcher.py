@@ -28,6 +28,7 @@ from chameleon.qemu_descriptor_capacity import QemuDescriptorCapacityError
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.qemu_exec_guard import QemuExecGuardError
 from chameleon.qemu_executable import PinnedQemuExecutable
+from chameleon.qemu_executable_version import QemuExecutableVersionError
 from chameleon.qemu_guard_identity import QemuGuardIdentity, QemuGuardIdentityError
 from chameleon.qemu_kvm import QemuKvmError
 from chameleon.qemu_managed_batch import ManagedQemuEthernetBatch, QemuPausedStartFailure, QemuPausedStartStage, StartedBatchPort
@@ -105,6 +106,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.boot_policies = dict(zip((guest.boot_artifacts for guest in self.guests), self.boots, strict=True))
         self.open_executable = self.enterContext(patch("chameleon.qemu_native_launcher.open_qemu_launch_executable",
                                                       return_value=nullcontext(self.executable)))
+        self.executable_version = self.enterContext(patch("chameleon.qemu_native_launcher.require_qemu_executable_version"))
         self.open_boot = self.enterContext(patch("chameleon.qemu_native_launcher.open_qemu_boot_inputs",
                                                 side_effect=lambda policy, _budget: nullcontext(self.boot_policies[policy])))
 
@@ -154,6 +156,9 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.guard_identity.assert_called_once_with(self.namespace, self.budget)
         self.kvm.assert_called_once_with(self.namespace, uid=UID, budget=self.budget)
         self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget)
+        self.executable_version.assert_called_once_with(
+            self.executable, expected_version=self.policy.qemu_version, source_uid=UID, budget=self.budget,
+        )
         self.open_firmware.assert_called_once_with(self.policy.firmware, self.budget)
         self.assertEqual(self.open_boot.call_count, len(self.guests))
         self.assertEqual(self.check_kernel.call_args_list, [call(boot.kernel_fd, self.budget) for boot in self.boots])
@@ -204,6 +209,43 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.open_executable.assert_not_called()
         self.open_boot.assert_not_called()
         self.open_console.assert_not_called()
+        self.executable_version.assert_not_called()
+
+    def test_version_mismatch_blocks_readiness_and_admission_without_reserving_a_run(self):
+        original = self.journal_path.read_bytes()
+        failure = QemuExecutableVersionError("The pinned QEMU executable version differs from the enrolled version.")
+        self.executable_version.side_effect = failure
+        provider = Mock()
+        provider.read_boot_id.return_value = NAMESPACE.boot_id
+        with (
+            patch("chameleon.qemu_native_launcher.open_qmp_ethernet_batch_provider", return_value=nullcontext(provider)),
+            patch.object(self.journal, "reserve", wraps=self.journal.reserve) as reserve,
+            self.open_batch() as managed,
+        ):
+            operations = (
+                ("readiness", lambda: managed.check_launch_ready(budget=self.budget)),
+                ("paused", lambda: managed.qualify_paused(
+                    self.namespace, budget=self.budget, cleanup_seconds=5, operator_authorized=True,
+                    enrollment_sha256="e" * 64,
+                )),
+                ("full", lambda: managed.serve(
+                    self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True,
+                )),
+            )
+            for scope, check in operations:
+                with self.subTest(scope=scope):
+                    with self.assertRaises(QemuExecutableVersionError) as caught:
+                        check()
+                    self.assertIs(caught.exception, failure)
+                    self.assertIsNone(managed.active_run_id())
+        reserve.assert_not_called()
+        provider.start_paused.assert_not_called()
+        self.open_console.assert_not_called()
+        self.assertEqual(self.journal_path.read_bytes(), original)
+        self.assertEqual(list(self.journal_path.parent.iterdir()), [self.journal_path])
+        self.assertEqual(self.executable_version.call_args_list, [call(
+            self.executable, expected_version=self.policy.qemu_version, source_uid=UID, budget=self.budget,
+        )] * 3)
 
     def test_failed_guard_preflight_prevents_launch_before_reservation(self):
         self.guard_preflight.side_effect = QemuExecGuardError("scripted hard serial limit")
@@ -348,6 +390,12 @@ class NativeQemuLauncherTests(unittest.TestCase):
             self.assertIsNone(self.journal.active_run_id())
             order.append("descriptor-capacity")
 
+        def verify_version(executable, *, expected_version, source_uid, budget):
+            self.assertIs(executable, self.executable)
+            self.assertEqual((expected_version, source_uid, budget), (self.policy.qemu_version, UID, self.budget))
+            self.assertIsNone(self.journal.active_run_id())
+            order.append("executable-version")
+
         @contextmanager
         def direct_guest(intent, *, executable, boot, firmware, **_kwargs):
             guest = next(guest for guest in self.guests if guest.binding.domain_uuid == intent.owner.member.domain_uuid)
@@ -388,6 +436,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.guard_identity.side_effect = verify_guard_identity
         self.kvm.side_effect = verify_kvm
         self.descriptor_capacity.side_effect = check_capacity
+        self.executable_version.side_effect = verify_version
         provider.start_paused.side_effect = start
         self.open_boot.side_effect = pin_boot
         self.open_console.side_effect = None
@@ -411,7 +460,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
             ), result)
             self.assertEqual(order, [
                 "preflight", "guard-identity", "kvm", "boot-open", "boot-open", "descriptor-capacity",
-                "start", "start", "boot-close", "boot-close",
+                "executable-version", "start", "start", "boot-close", "boot-close",
             ])
             self.open_executable.assert_called_once_with(self.policy.executable_sha256, self.budget)
             self.assertTrue(all(state.phase is BatchPhase.PAUSED for state in self.journal.states(RUN)))
@@ -540,6 +589,9 @@ class NativeQemuLauncherTests(unittest.TestCase):
 
     def test_recovery_can_settle_existing_run_but_cannot_reserve_a_fresh_one(self):
         self.journal.reserve(RUN, NAMESPACE.boot_id)
+        self.executable_version.side_effect = QemuExecutableVersionError(
+            "The pinned QEMU executable version differs from the enrolled version.",
+        )
         with self.open_batch(recover=True, policy=replace(self.policy, firmware=None)) as managed:
             self.assertEqual(managed.active_run_id(), RUN)
             with self.assertRaisesRegex(RecoveryRequired, "recovery scope"):
@@ -554,6 +606,11 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.guard_identity.assert_not_called()
         self.open_console.assert_not_called()
         self.open_firmware.assert_not_called()
+        self.open_executable.assert_not_called()
+        self.executable_version.assert_not_called()
+        retired = self.journal.run_snapshot(RUN)
+        self.assertTrue(retired.finished)
+        self.assertTrue(all(state.phase is BatchPhase.RETIRED for state in retired.members))
 
     def test_managed_start_reserves_exact_namespace_before_dispatch(self):
         provider = Mock()
