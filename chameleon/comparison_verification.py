@@ -6,7 +6,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import stat
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from .comparison import MAX_REPORT_BYTES, MAX_RUNS_PER_COHORT, ComparisonError, ComparisonLimitError, compare_bundles
 from .config import ConfigurationError, decode_json_object
@@ -55,6 +55,7 @@ class ReportVerification:
 class _SavedComparison:
     verification: ReportVerification
     canonical: bytes
+    schema_version: int
 
 
 def _file_state(info: os.stat_result, *, exact: bool) -> tuple[int, ...]:
@@ -112,20 +113,22 @@ def _parse_saved_report(raw: bytes) -> _SavedComparison:
         raise ReportVerificationError("Saved report could not be represented as canonical JSON.") from None
     if len(saved) > MAX_REPORT_BYTES:
         raise ReportVerificationError("Saved report exceeds the comparison byte limit.", reason="limit")
-    return _SavedComparison(ReportVerification(sha256(raw).hexdigest(), kind, baseline, candidate), saved)
+    return _SavedComparison(
+        ReportVerification(sha256(raw).hexdigest(), kind, baseline, candidate), saved, cast(int, report["schema_version"]),
+    )
 
 
 def _report_kind(report: dict[str, object]) -> Literal["strict", "fixture-profiles"]:
     schema_version = report.get("schema_version")
-    if type(schema_version) is not int or schema_version != 1:
-        raise ReportVerificationError("Saved report must use comparison schema version 1.")
+    if type(schema_version) is not int or schema_version not in (1, 2):
+        raise ReportVerificationError("Saved report has an unsupported comparison schema version.")
     normalization = report.get("normalization_version")
     if (
         "scope" not in report and type(normalization) is type(NORMALIZATION_VERSION)
         and normalization == NORMALIZATION_VERSION
     ):
         return "strict"
-    if "normalization_version" not in report and report.get("scope") == "descriptive-fixture-profiles":
+    if schema_version == 1 and "normalization_version" not in report and report.get("scope") == "descriptive-fixture-profiles":
         return "fixture-profiles"
     raise ReportVerificationError("Saved report has an unsupported comparison kind or normalization version.")
 
@@ -182,7 +185,7 @@ def _recompute_saved_report(
         before = _open_pinned(primary, selection.baseline)
         after = _open_pinned(secondary, selection.candidate)
         if selection.kind == "strict":
-            expected = compare_bundles(before, after).to_dict()
+            expected = compare_bundles(before, after, report_schema_version=saved.schema_version).to_dict()
         else:
             expected = report_fixture_profiles(before, after)
         primary.check()

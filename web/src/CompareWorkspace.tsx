@@ -401,6 +401,54 @@ function RecordedTiming({ report }: { report: ComparisonReport }) {
   );
 }
 
+function BrokerMeasurements({ report, onEvidence }: { report: ComparisonReport; onEvidence: EvidenceHandler }) {
+  if (report.schema_version !== 2) return null;
+  const { broker_measurements: rows, omitted_broker_measurements: omitted } = report;
+  if (rows.length === 0 && omitted === 0) return null;
+  const baselineRunIds = new Set(report.baseline.runs.map((run) => run.experiment_id));
+  return (
+    <section className="panel">
+      <div className="section-head"><h3>Broker measurements</h3></div>
+      <p className="subtle compare-section-note">
+        Counts and wait ranges describe retained broker observations.
+        {omitted > 0 && ` ${omitted} ${omitted === 1 ? "measurement" : "measurements"} omitted by report limits.`}
+      </p>
+      {rows.length > 0 && <div className="compare-table-scroll">
+        <table className="data-table" aria-label="Broker measurements">
+          <thead><tr><th scope="col">Cohort</th><th scope="col">Run</th><th scope="col">Ingress</th>
+            <th scope="col">Configured shaping</th><th scope="col">Observed writes</th><th scope="col">Simulated losses</th>
+            <th scope="col">No output</th><th scope="col">Observed broker wait range</th></tr></thead>
+          <tbody>{rows.map((row) => (
+            <tr key={`${row.experiment_id}/${row.environment_id}/${row.ingress_machine}`}>
+              <td>{baselineRunIds.has(row.experiment_id) ? ROLE_NAMES.baseline : ROLE_NAMES.candidate}</td>
+              <th scope="row"><code className="mono">{row.experiment_id}</code></th>
+              <td>
+                <div>{row.environment_id} / {row.ingress_machine}</div>
+                <div className="subtle">{row.ingress_network} · Plan <code title={row.plan_sha256} className="mono">{row.plan_sha256.slice(0, 12)}</code></div>
+              </td>
+              <td>
+                <div>{row.configured_delay_ms} ms · {row.configured_loss_percent}% loss</div>
+                {row.configured_loss_seed !== null && <div className="subtle">Seed {row.configured_loss_seed}</div>}
+              </td>
+              <td>{row.observed_writes}</td>
+              <td>{row.simulated_loss_reference
+                ? <EvidenceLink reference={row.simulated_loss_reference} onEvidence={onEvidence}
+                    label={`Inspect simulated loss (${row.observed_simulated_losses})`} />
+                : row.observed_simulated_losses}</td>
+              <td>{row.observed_no_outputs}</td>
+              <td>{row.wait ? <>
+                <div><EvidenceLink reference={row.wait.min_reference} onEvidence={onEvidence} label={`Minimum ${row.wait.min_ns} ns`} />
+                  {" · "}<EvidenceLink reference={row.wait.max_reference} onEvidence={onEvidence} label={`Maximum ${row.wait.max_ns} ns`} /></div>
+                <div className="subtle">{row.wait.sample_count} {row.wait.sample_count === 1 ? "sample" : "samples"}</div>
+              </> : <span className="subtle">No recorded waits</span>}</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      </div>}
+    </section>
+  );
+}
+
 function findingTimeline(finding: Finding): TimelineFocus | null {
   const baseline = finding.baseline.runs.find((run) => run.references.length > 0)?.references[0];
   const candidate = finding.candidate.runs.find((run) => run.references.length > 0)?.references[0];
@@ -593,6 +641,7 @@ function ComparisonResults({ client, report, candidateSource, onEvidence, onExpo
             </table>
           </div>
         </section>}
+      <BrokerMeasurements report={report} onEvidence={openReportEvidence} />
     </>
   );
 }

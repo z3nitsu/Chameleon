@@ -591,8 +591,29 @@ interface CohortFinding {
   }[];
 }
 
-export interface ComparisonReport {
-  schema_version: number;
+export interface BrokerMeasurement {
+  experiment_id: string;
+  environment_id: string;
+  ingress_machine: string;
+  ingress_network: string;
+  plan_sha256: string;
+  configured_delay_ms: number;
+  configured_loss_percent: number;
+  configured_loss_seed: number | null;
+  observed_writes: number;
+  observed_simulated_losses: number;
+  observed_no_outputs: number;
+  simulated_loss_reference: EventReference | null;
+  wait: {
+    sample_count: number;
+    min_ns: RecordedInteger;
+    max_ns: RecordedInteger;
+    min_reference: EventReference;
+    max_reference: EventReference;
+  } | null;
+}
+
+interface ComparisonReportFields {
   normalization_version: number | string;
   comparison_identity: Record<string, unknown>;
   baseline: WorldValidation & { runs: ComparisonRun[] };
@@ -637,6 +658,11 @@ export interface ComparisonReport {
   omitted_scopes: number;
   omitted_resource_measurements: number;
 }
+
+export type ComparisonReport = ComparisonReportFields & (
+  | { schema_version: 1 }
+  | { schema_version: 2; broker_measurements: BrokerMeasurement[]; omitted_broker_measurements: number }
+);
 
 export interface EventFilters {
   event_type?: string;
@@ -726,6 +752,7 @@ interface EnterpriseDemoCapture extends Pick<EnterpriseDemoReport, 'version' | '
 const MAX_REPORT_BYTES = 2 * 1024 * 1024;
 const MAX_SAVED_REPORT_BYTES = MAX_REPORT_BYTES + 12;
 const MAX_VERIFIED_REPORT_RESPONSE_BYTES = MAX_REPORT_BYTES + 1024;
+const MAX_BROKER_MEASUREMENTS = 128;
 const MAX_BROKER_ISOLATION_BYTES = 128 * 1024;
 const MAX_ENTERPRISE_DEMO_BYTES = 4 * 1024 * 1024;
 const MAX_CORROBORATION_REPORT_BYTES = 64 * 1024;
@@ -942,6 +969,47 @@ function matchesCorroborationReport(report: FixtureNetworkCorroborationReport, r
     && isCorroborationProtocol(report.http, 'http') && Array.isArray(report.limitations)
     && report.limitations.length > 0 && report.limitations.length <= 16
     && report.limitations.every(line => typeof line === 'string' && line.length > 0 && line.length <= 512);
+}
+
+function isBrokerMeasurementReference(reference: EventReference, runId: string): boolean {
+  return reference?.experiment_id === runId && isLogicalId(reference.event_id)
+    && isCorroborationRange(reference.raw_ref) && reference.observed_at?.clock_domain === 'ethernet-broker'
+    && reference.observed_at.basis === 'monotonic' && isWorkloadCounter(reference.observed_at.timestamp, MAX_MONOTONIC_NS);
+}
+
+function isBrokerMeasurement(row: BrokerMeasurement, runIds: ReadonlySet<string>): boolean {
+  if (!row || !isRunId(row.experiment_id) || !runIds.has(row.experiment_id)
+    || !isLogicalId(row.environment_id) || !isLogicalId(row.ingress_machine) || !isLogicalId(row.ingress_network)
+    || !isDigest(row.plan_sha256)) return false;
+  const counts = [row.observed_writes, row.observed_simulated_losses, row.observed_no_outputs];
+  const delay = row.configured_delay_ms;
+  const loss = row.configured_loss_percent;
+  const seed = row.configured_loss_seed;
+  if (!counts.every(count => Number.isSafeInteger(count) && count >= 0)
+    || !Number.isSafeInteger(delay) || delay < 0 || delay > 2000
+    || !Number.isSafeInteger(loss) || loss < 0 || loss > 100
+    || (seed !== null && (!Number.isSafeInteger(seed) || seed < 1 || seed >= 2 ** 32))
+    || (row.simulated_loss_reference !== null && !isBrokerMeasurementReference(row.simulated_loss_reference, row.experiment_id))) {
+    return false;
+  }
+  const wait = row.wait;
+  return wait === null || (!!wait && Number.isSafeInteger(wait.sample_count) && wait.sample_count > 0
+    && wait.sample_count <= row.observed_writes
+    && isWorkloadCounter(wait.min_ns, MAX_MONOTONIC_NS) && isWorkloadCounter(wait.max_ns, MAX_MONOTONIC_NS)
+    && BigInt(wait.min_ns) <= BigInt(wait.max_ns)
+    && isBrokerMeasurementReference(wait.min_reference, row.experiment_id)
+    && isBrokerMeasurementReference(wait.max_reference, row.experiment_id));
+}
+
+function isComparisonReport(report: ComparisonReport | FixtureProfileReport | undefined): report is ComparisonReport {
+  if (!report || typeof report !== 'object' || !('normalization_version' in report)) return false;
+  if (report.schema_version === 1) return true;
+  if (report.schema_version !== 2 || !Array.isArray(report.broker_measurements)
+    || report.broker_measurements.length > MAX_BROKER_MEASUREMENTS
+    || !Number.isSafeInteger(report.omitted_broker_measurements) || report.omitted_broker_measurements < 0
+    || !Array.isArray(report.baseline?.runs) || !Array.isArray(report.candidate?.runs)) return false;
+  const runIds = new Set([...report.baseline.runs, ...report.candidate.runs].map(run => run?.experiment_id));
+  return report.broker_measurements.every(row => isBrokerMeasurement(row, runIds));
 }
 
 function isFlowDecision(result: TopologyFlowInspection, source: TopologyMachine, settings: NetworkTopology): boolean {
@@ -1599,8 +1667,10 @@ export class ResearchClient {
     return report;
   }
 
-  compare(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ReportDocument<ComparisonReport>> {
-    return this.requestReport('/compare', signal, { baseline, candidate });
+  async compare(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ReportDocument<ComparisonReport>> {
+    const result = await this.requestReport<ComparisonReport>('/compare', signal, { baseline, candidate });
+    if (!isComparisonReport(result.report)) throw new ResearchError('response', 'The response is not a supported strict comparison report.');
+    return result;
   }
 
   fixtureProfiles(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ReportDocument<FixtureProfileReport>> {
@@ -1626,11 +1696,11 @@ export class ResearchClient {
     const kind = verified?.kind;
     const source = candidateSource ?? (kind === 'fixture-profiles' ? 'candidate' : 'primary');
     const report = verified?.report;
-    if (verified?.report_sha256 === sha256 && verified.candidate_source === source && report?.schema_version === 1) {
-      if (kind === 'strict' && 'normalization_version' in report) {
+    if (verified?.report_sha256 === sha256 && verified.candidate_source === source) {
+      if (kind === 'strict' && isComparisonReport(report)) {
         return { kind, candidateSource: source, document: { report, file, sha256 } };
       }
-      if (kind === 'fixture-profiles' && 'scope' in report && report.scope === 'descriptive-fixture-profiles') {
+      if (kind === 'fixture-profiles' && report?.schema_version === 1 && 'scope' in report && report.scope === 'descriptive-fixture-profiles') {
         return { kind, candidateSource: source, document: { report, file, sha256 } };
       }
     }

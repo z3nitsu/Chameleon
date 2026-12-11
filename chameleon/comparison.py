@@ -7,11 +7,13 @@ import json
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from itertools import chain
 from typing import cast
 
 from .blackout_observation_evidence import (
     BlackoutObservationEvidenceError, claims_managed_blackout_observations, verify_blackout_observation_events,
 )
+from .broker_comparison_measurements import summarize_broker_measurements
 from .controller import Outcome
 from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .evidence import EvidenceBundle, EvidenceError
@@ -32,6 +34,7 @@ MAX_REPORT_BYTES = 2 * 1024 * 1024
 MAX_FINDINGS = 256
 MAX_SCOPE_REPORTS = 128
 MAX_RESOURCE_REPORTS = 128
+MAX_BROKER_REPORTS = 128
 MAX_EVENT_REFERENCES = 2
 MAX_RUN_LIMITATIONS = 4
 MAX_LIMITATION_CHARS = 256
@@ -179,6 +182,7 @@ class _Run:
     missing_optional: dict[Scope, int] = field(default_factory=dict)
     resources: dict[tuple[str, str, str], _ObservedMetric] = field(default_factory=dict)
     process_resource_samples: int = 0
+    broker_measurements: tuple[dict[str, object], ...] = ()
 
     @property
     def experiment_id(self) -> str:
@@ -267,11 +271,14 @@ def _check_compatibility(
     return identity, world_hashes[0], world_hashes[1]
 
 
-def _read_run(bundle: EvidenceBundle) -> _Run:
+def _read_run(bundle: EvidenceBundle, *, include_broker_measurements: bool = True) -> _Run:
     manifest = bundle.manifest
     try:
         events = bundle.verify()
-        verify_ethernet_broker_observations(bundle, events)
+        inventory = verify_ethernet_broker_observations(bundle, events)
+        broker_measurements = (
+            summarize_broker_measurements(events, inventory, event_reference=_event_ref) if include_broker_measurements else ()
+        )
         if claims_paired_dns_measurement(manifest.run):
             verify_paired_dns_measurement_evidence(bundle, events)
         else:
@@ -303,7 +310,8 @@ def _read_run(bundle: EvidenceBundle) -> _Run:
         observations = normalize_events(events, manifest.run.fixture_id, fixture_sha256=fixture["sha256"])
     except NormalizationError as exc:
         raise ComparisonError(f"Evidence normalization failed for experiment {manifest.run.experiment_id}") from exc
-    run = _Run(bundle, {(record.collector_id, record.event_type): record for record in manifest.coverage})
+    run = _Run(bundle, {(record.collector_id, record.event_type): record for record in manifest.coverage},
+               broker_measurements=broker_measurements)
     for observation in observations:
         event = observation.event
         scope = (event.collector.id, event.event_type)
@@ -516,12 +524,24 @@ def _retain(
     return visible, budget
 
 
-def compare_bundles(baseline: Sequence[EvidenceBundle], candidate: Sequence[EvidenceBundle]) -> ComparisonReport:
+def compare_bundles(
+    baseline: Sequence[EvidenceBundle], candidate: Sequence[EvidenceBundle], *, report_schema_version: int | None = None,
+) -> ComparisonReport:
     """Produce a reproducible description from sealed local evidence."""
+    if report_schema_version is not None and (type(report_schema_version) is not int or report_schema_version not in (1, 2)):
+        raise ComparisonError("Unsupported strict comparison schema version")
     identity, baseline_world, candidate_world = _check_compatibility(baseline, candidate)
-    before = sorted((_read_run(bundle) for bundle in baseline), key=lambda run: run.experiment_id)
-    after = sorted((_read_run(bundle) for bundle in candidate), key=lambda run: run.experiment_id)
+    include_broker_measurements = report_schema_version != 1
+    before = sorted((_read_run(bundle, include_broker_measurements=include_broker_measurements) for bundle in baseline),
+                    key=lambda run: run.experiment_id)
+    after = sorted((_read_run(bundle, include_broker_measurements=include_broker_measurements) for bundle in candidate),
+                   key=lambda run: run.experiment_id)
     runs = before + after
+    broker_measurement_count = sum(len(run.broker_measurements) for run in runs)
+    version = report_schema_version if report_schema_version is not None else (2 if broker_measurement_count else 1)
+    limitations = list(_REPORT_LIMITATIONS)
+    if version == 2:
+        limitations.append("Broker counts and waits describe retained observations. Delivery requires receiver evidence.")
     groups = {group for run in runs for group in run.groups}
     scopes = {scope for run in runs for scope in run.coverage.keys() | run.unmatchable.keys()}
     scopes.update(scope for scope, _ in groups)
@@ -529,7 +549,7 @@ def compare_bundles(baseline: Sequence[EvidenceBundle], candidate: Sequence[Evid
     scopes.update((collector, EventType.RESOURCE_SAMPLE) for run in runs for collector, _, _ in run.resources)
     matched = {scope: _matched_window(before, after, scope) for scope in scopes}
     report = {
-        "schema_version": 1,
+        "schema_version": version,
         "normalization_version": NORMALIZATION_VERSION,
         "comparison_identity": identity,
         "baseline": {
@@ -542,11 +562,13 @@ def compare_bundles(baseline: Sequence[EvidenceBundle], candidate: Sequence[Evid
             "world": after[0].bundle.manifest.run.to_dict()["world"],
             "runs": [_run_summary(run) for run in after],
         },
-        "limitations": list(_REPORT_LIMITATIONS),
+        "limitations": limitations,
         "findings": [],
         "scopes": [],
         "resource_measurements": [],
     }
+    if version == 2:
+        report["broker_measurements"] = []
     # Retain bounded deterministic prefixes. Reserve space for truncation counts.
     budget = MAX_REPORT_BYTES - len(canonical_json(report)) - 1024
     findings, budget = _retain(
@@ -555,7 +577,7 @@ def compare_bundles(baseline: Sequence[EvidenceBundle], candidate: Sequence[Evid
     coverage, budget = _retain(
         (_scope_report(runs, scope, matched[scope]) for scope in sorted(scopes)), MAX_SCOPE_REPORTS, budget
     )
-    resources, _ = _retain(_resource_reports(runs), MAX_RESOURCE_REPORTS, budget)
+    resources, budget = _retain(_resource_reports(runs), MAX_RESOURCE_REPORTS, budget)
     report.update(
         findings=findings,
         scopes=coverage,
@@ -564,6 +586,13 @@ def compare_bundles(baseline: Sequence[EvidenceBundle], candidate: Sequence[Evid
         omitted_scopes=len(scopes) - len(coverage),
         omitted_resource_measurements=sum(len(run.resources) for run in runs) - len(resources),
     )
+    if version == 2:
+        by_port = sorted(
+            chain.from_iterable(run.broker_measurements for run in runs),
+            key=lambda row: (cast(str, row["environment_id"]), cast(str, row["ingress_machine"]), cast(str, row["experiment_id"])),
+        )
+        broker, _ = _retain(by_port, MAX_BROKER_REPORTS, budget)
+        report.update(broker_measurements=broker, omitted_broker_measurements=broker_measurement_count - len(broker))
     encoded = canonical_json(report)
     if len(encoded) > MAX_REPORT_BYTES:
         raise ComparisonLimitError("Comparison summary exceeds the report budget")

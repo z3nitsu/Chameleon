@@ -28,6 +28,7 @@ class _Inventory:
     ports: dict[_PortKey, EthernetPort]
     counts: dict[_PortKey, int]
     policy: NetworkPolicy
+    plan_sha256: dict[str, str]
 
 
 def _fields(value: object, fields: set[str]) -> dict[str, object]:
@@ -60,17 +61,20 @@ def _read_inventory(raw: bytes) -> _Inventory:
     bindings = []
     ports: dict[_PortKey, EthernetPort] = {}
     counts: dict[_PortKey, int] = {}
+    plan_sha256: dict[str, str] = {}
     for item in environments:
         environment = _fields(item, {"instance_id", "plan_sha256", "plan", "reason", "streams_cleanup_failed",
                                      "trigger_machine", "ports"})
         plan = validate_network_environment(environment["plan"])
-        if plan.sha256 != environment["plan_sha256"] or plan.settings() != environment["plan"]:
+        digest = plan.sha256
+        if digest != environment["plan_sha256"] or plan.settings() != environment["plan"]:
             raise EvidenceError("Ethernet broker inventory plan digest or settings differ")
         instance = environment["instance_id"]
         reason = environment["reason"]
         raw_ports = environment["ports"]
         if (
-            type(instance) is not str or type(raw_ports) is not list or not 1 <= len(raw_ports) <= MAX_MACHINES
+            type(instance) is not str or instance in plan_sha256
+            or type(raw_ports) is not list or not 1 <= len(raw_ports) <= MAX_MACHINES
             or len(ports) + len(raw_ports) > MAX_MACHINES or type(environment["streams_cleanup_failed"]) is not bool
             or reason not in ("ports-closed", "deadline", "cancelled", "capture-limit", "io-failure")
         ):
@@ -100,7 +104,8 @@ def _read_inventory(raw: bytes) -> _Inventory:
         elif trigger is not None:
             raise EvidenceError("Ethernet broker inventory has an unexpected trigger port")
         bindings.append(NetworkEnvironmentBindings(instance, plan, tuple(attachments)))
-    return _Inventory((start, end), ports, counts, NetworkPolicy(tuple(bindings)))
+        plan_sha256[instance] = digest
+    return _Inventory((start, end), ports, counts, NetworkPolicy(tuple(bindings)), plan_sha256)
 
 
 def verify_ethernet_broker_inventory(bundle: EvidenceBundle, events: tuple[Event, ...]) -> _Inventory | None:
@@ -180,10 +185,11 @@ def verify_ethernet_broker_inventory(bundle: EvidenceBundle, events: tuple[Event
     return inventory
 
 
-def verify_ethernet_broker_observations(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
+def verify_ethernet_broker_observations(bundle: EvidenceBundle, events: tuple[Event, ...]) -> _Inventory | None:
     """Verify enrollment and correlate normalized observations with their raw rows."""
     inventory = verify_ethernet_broker_inventory(bundle, events)
     if inventory is None:
         verify_ethernet_broker_events(bundle, events)
     else:
         verify_ethernet_broker_events(bundle, events, enrolled_ports=inventory.ports, policy=inventory.policy)
+    return inventory

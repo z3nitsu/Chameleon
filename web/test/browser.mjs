@@ -221,6 +221,32 @@ broker_coverage = ingest_ethernet_broker_capture(broker_writer, (environment,), 
 seal(broker_writer, [broker_coverage.to_dict()], outcome='failed', exit_code=None)
 EvidenceBundle.open(root, broker_meta['experiment_id']).verify()
 
+# A compatible second run retains a shaped write from the same logical port.
+delay_settings = environment.plan.settings()
+delay_network = next(machine for machine in delay_settings['machines'] if machine['id'] == GHOST)['world']['network']
+delay_network['packet_loss_percent'] = 0
+delay_network.pop('loss_seed')
+delayed = replace(environment, plan=validate_network_environment(delay_settings))
+delay_router = EthernetPeerRouter(delayed, tuple(ports.values()), apply_shaping=True)
+delayed_route = delay_router.route(sent, affected)
+delay_ns = delay_network['latency_ms'] * 1_000_000
+delayed_write = EthernetExchange(sent, affected, EthernetDelivery(sent, received, delayed_route.decision,
+                                                                    delayed_route.kind, delayed_route.frame), ImpairmentObservation(
+    delayed_route.decision.shaping, 1, received, delayed_route.frame, 'written', delay_ns,
+))
+delayed_return_route = delay_router.route(received, return_packet)
+delayed_return = EthernetExchange(received, return_packet, EthernetDelivery(received, sent, delayed_return_route.decision,
+                                                                            delayed_return_route.kind, delayed_return_route.frame))
+delay_captures = (EthernetPortCapture(sent, (denied, delayed_write), True, (101, 102 + delay_ns)),
+                  EthernetPortCapture(received, (delayed_return,), True, (103,)))
+delayed_result = replace(broker_result, captures=delay_captures, window_end_ns=104 + delay_ns,
+                         environment_sha256=delayed.plan.sha256)
+delayed_world = validate_world(machine_settings(delayed, GHOST)['world'])
+delay_writer = EvidenceWriter(root, {**broker_meta, 'experiment_id': '1a' * 16,
+                                    'world': delayed_world.settings(), 'world_sha256': delayed_world.sha256})
+delay_coverage = ingest_ethernet_broker_capture(delay_writer, (delayed,), (delayed_result,))
+seal(delay_writer, [delay_coverage.to_dict()], outcome='failed', exit_code=None)
+
 builder = FixtureProfileReportTests()
 builder.root = root
 builder.next_run = int('c' * 32, 16)
@@ -2246,10 +2272,58 @@ try {
   assert.ok(Date.parse(await checkedAt.getAttribute('datetime')) > initialCheckedAt);
   assert.deepEqual(await controllerFiles(), afterRecovery);
 
+  await page.setViewportSize({ width: 1400, height: 950 });
+  await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+  await compareMode.selectOption('strict');
+  const lossRunId = 'f'.repeat(32);
+  const delayedRunId = '1a'.repeat(16);
+  const readRunWorld = async runId => JSON.parse(await readFile(join(primaryRoot, runId, 'manifest.json'), 'utf8')).run.world_sha256;
+  await baseline.getByRole('combobox').selectOption(await readRunWorld(lossRunId));
+  await candidate.getByRole('combobox').selectOption(await readRunWorld(delayedRunId));
+  await baseline.getByRole('checkbox', { name: /ffffffff/ }).check();
+  await candidate.getByRole('checkbox', { name: /1a1a1a1a/ }).check();
+  const brokerReportBytes = await compareReport('/api/v1/compare');
+  const brokerReport = JSON.parse(brokerReportBytes.toString('utf8'));
+  assert.equal(brokerReport.schema_version, 2);
+  assert.equal(brokerReport.omitted_broker_measurements, 0);
+  const lostRow = brokerReport.broker_measurements.find(row => row.experiment_id === lossRunId && row.observed_simulated_losses);
+  const waitedRow = brokerReport.broker_measurements.find(row => row.experiment_id === delayedRunId && row.wait);
+  assert.ok(lostRow && waitedRow);
+  assert.equal(lostRow.wait, null);
+  assert.equal(waitedRow.wait.min_ns, waitedRow.configured_delay_ms * 1_000_000);
+  assert.equal(waitedRow.wait.min_ns, waitedRow.wait.max_ns);
+  const brokerTable = comparison.getByRole('table', { name: 'Broker measurements', exact: true });
+  await brokerTable.waitFor();
+  const brokerExport = await assertReportExport(brokerReportBytes, 'chameleon-comparison');
+  for (const [action, ref, pin] of [
+    [/Inspect simulated loss/, lostRow.simulated_loss_reference, brokerReport.baseline.runs[0].manifest_sha256],
+    [/Minimum/, waitedRow.wait.min_reference, brokerReport.candidate.runs[0].manifest_sha256],
+  ]) {
+    const rawPending = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.origin === session.origin && url.pathname === `/api/v1/runs/${ref.experiment_id}/events/${ref.event_id}/raw`;
+    });
+    await brokerTable.getByRole('button', { name: action }).click();
+    const rawResponse = await rawPending;
+    assert.equal(rawResponse.status(), 200);
+    assert.equal(new URL(rawResponse.url()).searchParams.get('manifest_sha256'), pin);
+    const raw = await rawResponse.json();
+    assert.deepEqual(raw.raw_ref, ref.raw_ref);
+    assert.equal(Buffer.from(raw.data, 'base64').subarray(0, 4).toString('ascii'), 'CHE1');
+    await nav.getByRole('button', { name: 'Compare', exact: true }).click();
+    await brokerTable.waitFor();
+  }
+  const savedBroker = await readFile(brokerExport);
+  await verifiedSavedReport(await submitSavedReport('saved-broker.json', savedBroker), savedBroker, 'strict', 'primary');
+  await brokerTable.waitFor();
+  await page.setViewportSize({ width: 390, height: 850 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    'Broker measurements overflowed the mobile viewport.');
+
   assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
-  assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/compare', '/api/v1/fixture-profiles', '/api/v1/fixture-profiles']);
+  assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/compare', '/api/v1/fixture-profiles', '/api/v1/fixture-profiles', '/api/v1/compare']);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
   console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, fixture network corroboration, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);

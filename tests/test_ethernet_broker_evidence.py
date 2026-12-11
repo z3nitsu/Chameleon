@@ -6,13 +6,15 @@ import tempfile
 import unittest
 from base64 import b64decode
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 from dataclasses import replace
+from hashlib import sha256
 from io import BytesIO, StringIO
 from pathlib import Path
 from struct import Struct
 from threading import Event as CancelEvent
 from time import monotonic
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from chameleon.__main__ import main
 from chameleon.comparison import ComparisonError, compare_bundles
@@ -130,6 +132,33 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         result = EthernetServiceResult(environment.instance_id, "deadline", None, tuple(captures), False,
                                        _WINDOW_START, _WINDOW_END, environment.plan.sha256)
         return world, environment, result
+
+    def _delayed_capture(self, waits):
+        world, enrollment, result = self._capture(shaped=False)
+        topology = enrollment.plan.settings()
+        sender = next(machine for machine in topology["machines"] if machine["id"] == FINANCE)
+        settings = validate_world(sender["world"]).settings()
+        settings["name"] = "custom"
+        settings["network"]["latency_ms"] = 1
+        sender["world"] = validate_world(settings).settings()
+        enrollment = replace(enrollment, plan=validate_network_environment(topology))
+        source = next(capture for capture in result.captures if capture.port.attachment.machine_id == FINANCE)
+        original, = source.exchanges
+        router = EthernetPeerRouter(enrollment, tuple(cap.port for cap in result.captures), apply_shaping=True)
+        routed = router.route(source.port, original.ingress_frame)
+        self.assertIsNotNone(routed)
+        delivery = EthernetDelivery(source.port, routed.egress, routed.decision, routed.kind, routed.frame)
+        completed = _WINDOW_START
+        timestamps, exchanges = [], []
+        for attempt, wait in enumerate(waits, 1):
+            completed += wait + 100_000
+            timestamps.append(completed)
+            observation = ImpairmentObservation(routed.decision.shaping, attempt, routed.egress, routed.frame, "written", wait)
+            exchanges.append(EthernetExchange(source.port, original.ingress_frame, delivery, observation))
+        shaped = replace(source, exchanges=tuple(exchanges), completed_ns=tuple(timestamps))
+        result = replace(result, environment_sha256=enrollment.plan.sha256, window_end_ns=completed + 100_000,
+                         captures=tuple(shaped if cap is source else cap for cap in result.captures))
+        return world, enrollment, result
 
     def _frontend_capture(self):
         environment = self.primary
@@ -306,6 +335,80 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         self.assertEqual(ref["event_id"], loss.event_id)
         self.assertEqual(candidate.inspect(RawReference.from_mapping(ref["raw_ref"])), candidate.inspect(loss.raw_ref))
 
+    def test_broker_measurements_preserve_run_profiles_and_exact_loss_and_wait_references(self):
+        baseline_id, candidate_id = "1" * 32, "2" * 32
+        baseline = self._seal(baseline_id, *self._delayed_capture((1_400_000, 1_000_000, 1_800_000)))
+        candidate = self._seal(candidate_id, *self._capture(shaped=True))
+        report = compare_bundles([baseline], [candidate]).to_dict()
+        self.assertEqual((report["schema_version"], report["omitted_broker_measurements"]), (2, 0))
+        rows = report["broker_measurements"]
+        self.assertEqual([(row["environment_id"], row["ingress_machine"], row["experiment_id"]) for row in rows], [
+            ("primary", GHOST, baseline_id), ("primary", GHOST, candidate_id),
+            ("primary", FINANCE, baseline_id), ("primary", FINANCE, candidate_id),
+        ])
+        baseline_denied, candidate_loss, baseline_delay, candidate_write = rows
+
+        def reference(event):
+            record = event.to_dict()
+            return {key: record[key] for key in ("experiment_id", "event_id", "observed_at", "raw_ref")}
+
+        minimum, maximum = [event for event in baseline.verify()
+                            if getattr(event.payload, "wait_ns", None) in (1_000_000, 1_800_000)]
+        loss, = [event for event in candidate.verify() if getattr(event.payload, "disposition", None) == "simulated-loss"]
+        expected = [
+            (baseline, baseline_denied, "engineering", (0, 0, None), (0, 0, 1), None, None),
+            (candidate, candidate_loss, "engineering", (150, 100, 1), (0, 1, 1), reference(loss), None),
+            (baseline, baseline_delay, "finance", (1, 0, None), (3, 0, 0), None, {
+                "sample_count": 3, "min_ns": 1_000_000, "max_ns": 1_800_000,
+                "min_reference": reference(minimum), "max_reference": reference(maximum),
+            }),
+            (candidate, candidate_write, "finance", (0, 0, None), (1, 0, 0), None, None),
+        ]
+        for bundle, row, network, profile, counts, loss_ref, waits in expected:
+            with self.subTest(run_id=row["experiment_id"], machine=row["ingress_machine"]):
+                with bundle.open_artifact(INVENTORY_ID) as stream:
+                    inventory = json.load(stream)
+                self.assertEqual((row["ingress_network"], row["plan_sha256"]),
+                                 (network, inventory["environments"][0]["plan_sha256"]))
+                self.assertEqual((row["configured_delay_ms"], row["configured_loss_percent"], row["configured_loss_seed"]), profile)
+                self.assertEqual((row["observed_writes"], row["observed_simulated_losses"], row["observed_no_outputs"]), counts)
+                self.assertEqual((row["simulated_loss_reference"], row["wait"]), (loss_ref, waits))
+
+        saved = self.root / "report.json"
+
+        def verify_saved(body):
+            data = canonical_json(body) + b"\n"
+            saved.write_bytes(data)
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = main(["verify-report", str(saved), str(self.root)])
+            self.assertEqual(saved.read_bytes(), data)
+            return code, stdout.getvalue(), stderr.getvalue(), sha256(data).hexdigest()
+
+        legacy = compare_bundles([baseline], [candidate], report_schema_version=1).to_dict()
+        self.assertEqual(legacy["schema_version"], 1)
+        self.assertNotIn("broker_measurements", legacy)
+        self.assertNotIn("omitted_broker_measurements", legacy)
+        for body in (legacy, report):
+            with self.subTest(schema=body["schema_version"]):
+                code, output, error, digest = verify_saved(body)
+                self.assertEqual((code, error), (0, ""))
+                result = json.loads(output)
+                self.assertEqual((result["kind"], result["report_sha256"]), ("strict", digest))
+                self.assertEqual(result["baseline"], [{"experiment_id": baseline_id, "manifest_sha256": baseline.manifest.sha256}])
+                self.assertEqual(result["candidate"], [{"experiment_id": candidate_id, "manifest_sha256": candidate.manifest.sha256}])
+
+        forged = deepcopy(report)
+        forged["broker_measurements"][2]["wait"]["min_reference"] = reference(loss)
+        code, output, error, _ = verify_saved(forged)
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("differs from the recomputed comparison", json.loads(error)["error"])
+
+        with patch("chameleon.comparison.MAX_BROKER_REPORTS", 2):
+            limited = compare_bundles([baseline], [candidate]).to_dict()
+        self.assertEqual(limited["broker_measurements"], rows[:2])
+        self.assertEqual(limited["omitted_broker_measurements"], 2)
+
     def test_invalid_results_and_collector_version_leave_pending_bundle_unchanged(self):
         world, environment, result = self._capture(shaped=True)
         source = next(capture for capture in result.captures if capture.port.attachment.machine_id == GHOST)
@@ -363,11 +466,16 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         self.assertIs(unavailable.status, CoverageStatus.UNAVAILABLE)
         quiet_run = self._publish(quiet, unavailable.to_dict())
 
-        findings = [item for item in compare_bundles([quiet_run], [retained]).to_dict()["findings"]
-                    if item["event_type"] == "ethernet-exchange"]
+        report = compare_bundles([quiet_run], [retained]).to_dict()
+        findings = [item for item in report["findings"] if item["event_type"] == "ethernet-exchange"]
         self.assertEqual(len(findings), 4)
         self.assertEqual({item["normalized"]["environment_id"] for item in findings}, {first.instance_id, second.instance_id})
         self.assertTrue(all(item["classification"] == "indeterminate" for item in findings))
+        self.assertEqual([(row["environment_id"], row["ingress_machine"], row["experiment_id"])
+                          for row in report["broker_measurements"]], [
+            (environment.instance_id, machine, retained.manifest.run.experiment_id)
+            for environment in (first, second) for machine in (GHOST, FINANCE)
+        ])
 
     def test_comparison_rejects_resealed_inventory_count_mismatch(self):
         world, environment, result = self._capture(shaped=False)
@@ -541,34 +649,13 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         self.assertIn("window", json.loads(error)["error"])
 
     def test_shaped_write_wait_cannot_exceed_elapsed_broker_time(self):
-        world, enrollment, result = self._capture(shaped=False)
-        topology = enrollment.plan.settings()
-        sender = next(machine for machine in topology["machines"] if machine["id"] == FINANCE)
-        settings = validate_world(sender["world"]).settings()
-        settings["name"] = "custom"
-        settings["network"]["latency_ms"] = 1
-        sender["world"] = validate_world(settings).settings()
-        enrollment = replace(enrollment, plan=validate_network_environment(topology))
-        source = next(capture for capture in result.captures if capture.port.attachment.machine_id == FINANCE)
-        original, = source.exchanges
-        router = EthernetPeerRouter(enrollment, tuple(cap.port for cap in result.captures), apply_shaping=True)
-        routed = router.route(source.port, original.ingress_frame)
-        self.assertIsNotNone(routed)
-        wait = 1_000_000
-        completed = _WINDOW_START + wait + 100_000
-        shaped = EthernetExchange(
-            source.port, original.ingress_frame, EthernetDelivery(source.port, routed.egress, routed.decision, routed.kind, routed.frame),
-            ImpairmentObservation(routed.decision.shaping, 1, routed.egress, routed.frame, "written", wait),
-        )
-        capture = replace(result, environment_sha256=enrollment.plan.sha256, window_end_ns=completed + 100_000, captures=tuple(
-            replace(source, exchanges=(shaped,), completed_ns=(completed,)) if cap is source else cap for cap in result.captures
-        ))
+        world, enrollment, capture = self._delayed_capture((1_000_000,))
         original = self._seal("a4" * 16, world, enrollment, capture)
         status, _, error = self._cli_read(original)
         self.assertEqual((status, error), (0, ""))
         event = next(item for item in original.verify() if getattr(item.payload, "disposition", None) == "written")
         metadata, ingress, egress = _read_row(original.inspect(event.raw_ref))
-        excessive = {**metadata["payload"], "wait_ns": completed - _WINDOW_START + 1}
+        excessive = {**metadata["payload"], "wait_ns": event.observed_at.timestamp - capture.window_start_ns + 1}
         altered = self._reseal_exchange(original, world, "a5" * 16, event, {**metadata, "payload": excessive}, ingress, egress)
         code, output, error = self._cli_read(altered)
         self.assertEqual((code, output), (1, ""))
