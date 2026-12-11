@@ -7,13 +7,14 @@ from threading import Event
 
 from .config import ConfigurationError
 from .controller import Budget, Controller, RunRecord
+from .evidence import EvidenceBundle
 from .network_smoke_backend import NetworkSmokeBackend, network_smoke_replay_spec, network_smoke_run_spec
 from .network_smoke_control import (
     NetworkSmokeConsoleAttribution, NetworkSmokeConsoleContext, NetworkSmokeLab, NetworkSmokeLibvirtControl,
 )
 from .network_smoke_direct_logs import NetworkSmokeDirectProviderPolicy
 from .network_smoke_store import NetworkSmokeEvidenceStore
-from .replay import ReplayLab, prepare_replay
+from .replay import ReplayLab, prepare_bundle_replay
 from .smoke_cli import (
     _CONTROLLER_DB, _MUTATION_DB, _prepare_state, _private_path, _register_domain_state, _require_linux,
 )
@@ -100,7 +101,8 @@ class NetworkSmokeSession:
         evidence_root = self._state / "evidence"
         if evidence_root.resolve() != evidence_root:
             raise ConfigurationError("Zero-NIC replay requires the original unlinked evidence directory")
-        plan = prepare_replay(evidence_root, source_experiment_id, manifest_sha256=manifest_sha256)
+        source = EvidenceBundle.open(evidence_root, source_experiment_id)
+        plan = prepare_bundle_replay(source, manifest_sha256=manifest_sha256, require_network_smoke_analysis=True)
         binding = self._lab.binding
         lab = ReplayLab(self._lab.sha256, binding.domain_uuid, binding.snapshot_name, binding.snapshot_xml_sha256)
         spec = network_smoke_replay_spec(plan, lab, fixture_sha256=self._lab.image.fixture_sha256)

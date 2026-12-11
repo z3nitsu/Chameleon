@@ -132,6 +132,39 @@ class NetworkSmokeSessionTests(unittest.TestCase):
         self.prepare.assert_not_called()
         self.registration.assert_not_called()
 
+    def test_replay_rejects_resealed_wait_receipt_that_differs_from_framed_console(self):
+        run = self.session.run(self.world)
+        original = EvidenceBundle.open(self.root, run.run_id)
+        expected_events = original.verify()
+        directory = self.root / run.run_id
+        path = directory / "manifest.json"
+        manifest = decode_json_object(path.read_bytes())
+        wait_artifact = next(record for record in manifest["artifacts"] if record["artifact_id"] == "network-smoke-wait")
+        wait_path = directory / "artifact-network-smoke-wait.raw"
+        receipt = decode_json_object(wait_path.read_bytes())
+        self.assertEqual(receipt["returncode"], 1)
+        raw = canonical_json(receipt | {"returncode": 0}) + b"\n"
+        wait_path.write_bytes(raw)
+        wait_artifact.update(size_bytes=len(raw), sha256=sha256(raw).hexdigest())
+        path.write_bytes(canonical_json(manifest) + b"\n")
+        resealed = EvidenceBundle.open(self.root, run.run_id)
+        self.assertEqual(resealed.verify(), expected_events)
+        self.assertNotEqual(resealed.manifest.sha256, original.manifest.sha256)
+
+        self.prepare.reset_mock()
+        self.registration.reset_mock()
+        with (
+            patch.object(self.session, "_controller") as start,
+            patch.object(EvidenceBundle, "open", wraps=EvidenceBundle.open) as open_source,
+            self.assertRaisesRegex(ReplayError, "zero-NIC analysis") as failure,
+        ):
+            self.session.replay(run.run_id, manifest_sha256=resealed.manifest.sha256)
+        self.assertRegex(str(failure.exception.__cause__), "streams differ")
+        open_source.assert_called_once_with(self.root, run.run_id)
+        start.assert_not_called()
+        self.prepare.assert_not_called()
+        self.registration.assert_not_called()
+
     def test_recovery_rejects_a_different_world_before_mutation_or_publication(self):
         with patch.object(session.NetworkSmokeEvidenceStore, "publish_terminal", side_effect=OSError):
             run = self.session.run(self.world)

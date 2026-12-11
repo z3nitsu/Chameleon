@@ -13,7 +13,9 @@ from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .events import EventType
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import _SHA256
-from .network_smoke_analysis_evidence import verify_ordinary_paired_replay_analysis
+from .network_smoke_analysis_evidence import (
+    verify_completed_network_smoke_analysis, verify_ordinary_paired_replay_analysis,
+)
 from .paired_dns_measurement_evidence import claims_paired_dns_measurement, verify_paired_dns_measurement_evidence
 from .worlds import WorldPlan, validate_world
 
@@ -72,8 +74,10 @@ def prepare_replay(root: Path, source_experiment_id: str, *, manifest_sha256: st
     return prepare_bundle_replay(EvidenceBundle.open(root, source_experiment_id), manifest_sha256=manifest_sha256)
 
 
-def prepare_bundle_replay(bundle: EvidenceBundle, *, manifest_sha256: str | None = None) -> ReplayPlan:
-    """Freeze replay inputs from the bundle used for profile-specific checks."""
+def prepare_bundle_replay(
+    bundle: EvidenceBundle, *, manifest_sha256: str | None = None, require_network_smoke_analysis: bool = False,
+) -> ReplayPlan:
+    """Freeze replay inputs, with analysis readback when required by a managed caller."""
     manifest = bundle.manifest
     source_manifest = manifest.sha256
     if manifest_sha256 is not None:
@@ -102,6 +106,11 @@ def prepare_bundle_replay(bundle: EvidenceBundle, *, manifest_sha256: str | None
             verify_paired_dns_measurement_evidence(bundle, events)
         except EvidenceError as exc:
             raise ReplayError("Replay source paired DNS measurement evidence failed verification") from exc
+    elif require_network_smoke_analysis:
+        try:
+            verify_completed_network_smoke_analysis(bundle, events)
+        except EvidenceError as exc:
+            raise ReplayError("Replay source zero-NIC analysis evidence failed verification") from exc
     else:
         try:
             verify_ordinary_paired_replay_analysis(bundle, events)

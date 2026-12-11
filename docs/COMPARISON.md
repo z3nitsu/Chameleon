@@ -190,6 +190,8 @@ Set `SOURCE_MANIFEST_SHA256` to the plan's `source_manifest_sha256`. A supplied 
 
 For an enrolled zero-NIC network smoke source, use the same ID and manifest digest with `chameleon network-smoke replay`, its original `--lab` and `--state`, and `--operator-authorized`. [Zero-NIC operations](INSTALL.md#zero-nic-network-fixture)
 
+Before opening controller state, the zero-NIC replay command reconstructs the analysis from the original framed console. The derived stdout, trace, supervisor wait, exit status, normalized events, and coverage must match the selected sealed run.
+
 ### Execute a paired replay
 
 Use the original paired enrollment and state directory on the authorized lab. Pass the same optional collector flags used for the source run.
