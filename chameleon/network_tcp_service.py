@@ -37,6 +37,33 @@ class TcpServiceEthernetReply:
     frame: bytes
 
 
+def _service_decision(
+    policy: NetworkPolicy, port: EthernetPort, source: str, destination: str, number: int, *, apply_shaping: bool,
+) -> NetworkDecision | None:
+    decision = policy.decide(port.ingress(source, destination, protocol="tcp", destination_port=number))
+    if (
+        decision is None or not isinstance(decision.service, (DnsService, HttpService))
+        or (not apply_shaping and (decision.shaping.delay_ms or decision.shaping.packet_loss_percent))
+    ):
+        return None
+    return decision
+
+
+def respond_to_tcp_service_neighbor(
+    policy: NetworkPolicy, port: EthernetPort, request: ArpRequest, *, apply_shaping: bool,
+) -> TcpServiceEthernetReply | None:
+    """Select the stateless neighbor reply for an enrolled TCP service address."""
+    if request.source_mac != port.guest_mac or not port.accepts_arp_target(request):
+        return None
+    for number in (DNS_PORT, HTTP_PORT):
+        decision = _service_decision(
+            policy, port, request.source_address, request.target_address, number, apply_shaping=apply_shaping,
+        )
+        if decision is not None:
+            return TcpServiceEthernetReply(decision, "arp", encode_arp_reply(request, frontend_mac=port.frontend_mac))
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class _Connection:
     session: TcpServiceSession
@@ -64,25 +91,9 @@ class TcpServicePort:
         self._connections: dict[_FlowKey, _Connection] = {}
         self._active = Lock()
 
-    def _decision(self, source: str, destination: str, port: int) -> NetworkDecision | None:
-        decision = self._policy.decide(self._port.ingress(source, destination, protocol="tcp", destination_port=port))
-        if (
-            decision is None or not isinstance(decision.service, (DnsService, HttpService))
-            or (not self._apply_shaping and (decision.shaping.delay_ms or decision.shaping.packet_loss_percent))
-        ):
-            return None
-        return decision
-
     def arp_reply(self, request: ArpRequest) -> TcpServiceEthernetReply | None:
         """Select the stateless neighbor reply for an enrolled TCP service address."""
-        if request.source_mac != self._port.guest_mac or not self._port.accepts_arp_target(request):
-            return None
-        for number in (DNS_PORT, HTTP_PORT):
-            decision = self._decision(request.source_address, request.target_address, number)
-            if decision is not None:
-                reply = encode_arp_reply(request, frontend_mac=self._port.frontend_mac)
-                return TcpServiceEthernetReply(decision, "arp", reply)
-        return None
+        return respond_to_tcp_service_neighbor(self._policy, self._port, request, apply_shaping=self._apply_shaping)
 
     def forward(self, frame: bytes, *, deadline: float, write: _Writer) -> TcpServiceEthernetReply | None:
         """Process one frame, with planned loss reported by the opted-in writer."""
@@ -100,7 +111,10 @@ class TcpServicePort:
         segment = decode_tcp_frame(frame)
         if segment is None or (segment.source_mac, segment.destination_mac) != (self._port.guest_mac, self._port.frontend_mac):
             return None
-        decision = self._decision(segment.source_address, segment.destination_address, segment.destination_port)
+        decision = _service_decision(
+            self._policy, self._port, segment.source_address, segment.destination_address, segment.destination_port,
+            apply_shaping=self._apply_shaping,
+        )
         if decision is None:
             return None
         now = monotonic()

@@ -9,7 +9,7 @@ from .ethernet_broker_format import (
     CLOCK_DOMAIN, ETHERNET_BROKER_COLLECTOR, EXCHANGE_ID_PREFIX, FRAMES_PREFIX, INVENTORY_ID, MAX_INVENTORY_BYTES,
     ROW_HEADER, ROW_MAGIC,
 )
-from .ethernet_broker_verify import _verify_peer_delivery
+from .ethernet_broker_verify import _verify_broker_write
 from .events import MAX_COUNTER, SCHEMA_VERSION, ClockBasis, Event, EventType, ObservationTime, RawReference
 from .evidence import EvidenceWriter
 from .evidence_manifest import (
@@ -101,12 +101,9 @@ def _exchange_rows(
                 or delivery.decision.shaping != profile or shaped != (observation is not None)
             ):
                 raise EvidenceError("Ethernet delivery is outside its recorded enrollment")
-            if delivery.kind in ("udp", "tcp"):
-                if delivery.decision.destination != delivery.egress.attachment:
-                    raise EvidenceError("Ethernet peer delivery has a different authorized destination")
-                _verify_peer_delivery(port, delivery.egress, delivery.kind, exchange.ingress_frame, delivery.frame, policy)
-            elif delivery.egress != port:
-                raise EvidenceError("Ethernet frontend reply has a different return port")
+            if delivery.kind in ("udp", "tcp") and delivery.decision.destination != delivery.egress.attachment:
+                raise EvidenceError("Ethernet peer delivery has a different authorized destination")
+            _verify_broker_write(port, delivery.egress, delivery.kind, exchange.ingress_frame, delivery.frame, policy)
             target, frame = delivery.egress, delivery.frame
             payload.update(disposition="written", delivery_kind=delivery.kind)
         if observation is not None:

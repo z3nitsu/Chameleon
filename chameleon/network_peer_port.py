@@ -20,6 +20,20 @@ class PeerEthernetDelivery:
     frame: bytes
 
 
+def peer_neighbor_decision(
+    policy: NetworkPolicy, port: EthernetPort, request: ArpRequest, *, tcp_peers: bool,
+) -> NetworkDecision | None:
+    """Select an enrolled proxy neighbor before the transport port is known."""
+    if request.source_mac != port.guest_mac or not port.accepts_arp_target(request):
+        return None
+    packet = port.ingress(request.source_address, request.target_address, protocol="udp", destination_port=0)
+    decision = policy.decide_udp_peer_neighbor(packet)
+    if decision is None and tcp_peers:
+        packet = port.ingress(request.source_address, request.target_address, protocol="tcp", destination_port=0)
+        decision = policy.decide_tcp_peer_neighbor(packet)
+    return decision
+
+
 class EthernetPeerRouter:
     """A default-deny UDP router over the immutable port inventory of one environment."""
 
@@ -45,18 +59,12 @@ class EthernetPeerRouter:
         if type(ingress) is not EthernetPort or self._ports.get(ingress.attachment) != ingress:
             return None
         observed = decode_network_frame(frame)
-        if observed is None or observed.source_mac != ingress.guest_mac:
+        if observed is None:
             return None
         if isinstance(observed, ArpRequest):
-            if not ingress.accepts_arp_target(observed):
-                return None
-            packet = ingress.ingress(observed.source_address, observed.target_address, protocol="udp", destination_port=0)
-            decision = self._policy.decide_udp_peer_neighbor(packet)
-            if decision is None and self._tcp_peers:
-                tcp = ingress.ingress(observed.source_address, observed.target_address, protocol="tcp", destination_port=0)
-                decision = self._policy.decide_tcp_peer_neighbor(tcp)
+            decision = peer_neighbor_decision(self._policy, ingress, observed, tcp_peers=self._tcp_peers)
         else:
-            if observed.destination_mac != ingress.frontend_mac:
+            if (observed.source_mac, observed.destination_mac) != (ingress.guest_mac, ingress.frontend_mac):
                 return None
             packet = ingress.ingress(
                 observed.source_address, observed.destination_address, protocol="udp",

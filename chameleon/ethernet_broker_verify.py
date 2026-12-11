@@ -12,12 +12,15 @@ from .ethernet_broker_format import (
 from .events import ClockBasis, EthernetBrokerExchange, Event, EventType
 from .evidence import EvidenceBundle
 from .evidence_manifest import MAX_EVENT_BYTES, ArtifactRecord, EvidenceError, canonical_json
+from .network_dns_port import respond_to_dns_frame
 from .network_ethernet import EthernetPort
 from .network_frames import (
-    ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES, TCP_ACK, TCP_RST, TcpFrame, UdpFrame, decode_network_frame,
-    decode_tcp_frame, route_tcp_frame, route_udp_frame,
+    ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES, TCP_ACK, TCP_RST, ArpRequest, TcpFrame, UdpFrame,
+    decode_network_frame, decode_tcp_frame, encode_arp_reply, route_tcp_frame, route_udp_frame,
 )
+from .network_peer_port import peer_neighbor_decision
 from .network_policy import NetworkPolicy
+from .network_tcp_service import respond_to_tcp_service_neighbor
 
 
 _COLLECTOR_ID = ETHERNET_BROKER_COLLECTOR.id
@@ -129,6 +132,36 @@ def _verify_peer_delivery(
         raise EvidenceError("Ethernet broker peer egress differs from the exact routed frame")
 
 
+def _verify_arp_reply(ingress: EthernetPort, frame: bytes, reply: bytes, policy: NetworkPolicy) -> None:
+    request = decode_network_frame(frame)
+    if not isinstance(request, ArpRequest) or reply != encode_arp_reply(request, frontend_mac=ingress.frontend_mac):
+        raise EvidenceError("Ethernet broker ARP egress differs from the exact proxy reply")
+    # The inventory records the policy, while TCP peer and service runtime opt-ins are adapter details.
+    if (
+        peer_neighbor_decision(policy, ingress, request, tcp_peers=True) is None
+        and respond_to_dns_frame(policy, ingress, frame, apply_shaping=True) is None
+        and respond_to_tcp_service_neighbor(policy, ingress, request, apply_shaping=True) is None
+    ):
+        raise EvidenceError("Ethernet broker ARP reply lacks an enrolled peer or service target")
+
+
+def _verify_broker_write(
+    ingress: EthernetPort, egress: EthernetPort, kind: str | None, ingress_frame: bytes, egress_frame: bytes,
+    policy: NetworkPolicy,
+) -> None:
+    if kind in ("udp", "tcp"):
+        _verify_peer_delivery(ingress, egress, kind, ingress_frame, egress_frame, policy)
+        return
+    if kind not in ("arp", "dns", "tcp-service") or egress != ingress:
+        raise EvidenceError("Ethernet broker frontend reply has an invalid kind or a different return port")
+    if kind == "arp":
+        _verify_arp_reply(ingress, ingress_frame, egress_frame, policy)
+    elif kind == "dns":
+        reply = respond_to_dns_frame(policy, ingress, ingress_frame, apply_shaping=True)
+        if reply is None or reply.kind != "dns" or reply.frame != egress_frame:
+            raise EvidenceError("Ethernet broker DNS egress differs from the exact enrolled response")
+
+
 def _row_port(
     ports: dict[tuple[str, str], EthernetPort], instance: str, machine: str | None, network: str | None,
 ) -> EthernetPort:
@@ -136,7 +169,7 @@ def _row_port(
     if type(port) is not EthernetPort or (port.instance_id, port.attachment.machine_id, port.attachment.network_id) != (
         instance, machine, network,
     ):
-        raise EvidenceError("Ethernet broker peer row differs from the retained port inventory")
+        raise EvidenceError("Ethernet broker row differs from the retained port inventory")
     return port
 
 
@@ -144,7 +177,7 @@ def verify_ethernet_broker_events(
     bundle: EvidenceBundle, events: tuple[Event, ...], *,
     enrolled_ports: dict[tuple[str, str], EthernetPort] | None = None, policy: NetworkPolicy | None = None,
 ) -> None:
-    """Check raw row provenance and, where supplied, the policy and bytes of positive peer writes.
+    """Check raw row provenance, exact peer rewrites, and stateless frontend responses.
 
     Checks against retained enrollment establish static eligibility and exact rewrites. They do not
     establish TCP state, collection completeness, or delivery beyond the broker's recorded write.
@@ -152,7 +185,7 @@ def verify_ethernet_broker_events(
     if (enrolled_ports is not None or policy is not None) and (
         type(enrolled_ports) is not dict or type(policy) is not NetworkPolicy
     ):
-        raise EvidenceError("Ethernet broker peer verification requires both an enrolled inventory and policy")
+        raise EvidenceError("Ethernet broker write verification requires both an enrolled inventory and policy")
     version = dict(bundle.manifest.run.collectors).get(_COLLECTOR_ID)
     artifacts = _frame_artifacts(bundle)
     if version is not None and version != ETHERNET_BROKER_COLLECTOR.version:
@@ -198,14 +231,10 @@ def verify_ethernet_broker_events(
                 offset += len(raw)
                 payload = event.payload
                 assert isinstance(payload, EthernetBrokerExchange)
-                kind = payload.delivery_kind
-                if (
-                    enrolled_ports is not None and policy is not None
-                    and payload.disposition == "written" and kind in ("udp", "tcp")
-                ):
+                if enrolled_ports is not None and policy is not None and payload.disposition == "written":
                     ingress = _row_port(enrolled_ports, payload.environment_id, payload.ingress_machine, payload.ingress_network)
                     egress = _row_port(enrolled_ports, payload.environment_id, payload.egress_machine, payload.egress_network)
-                    _verify_peer_delivery(ingress, egress, kind, ingress_frame, egress_frame, policy)
+                    _verify_broker_write(ingress, egress, payload.delivery_kind, ingress_frame, egress_frame, policy)
             if stream.read(1) or offset != artifacts[name].size_bytes:
                 raise EvidenceError("Ethernet broker frame artifact contains unreferenced bytes")
         if digest.hexdigest() != artifacts[name].sha256:

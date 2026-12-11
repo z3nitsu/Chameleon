@@ -21,18 +21,22 @@ from chameleon.ethernet_broker_format import ETHERNET_BROKER_COLLECTOR, INVENTOR
 from chameleon.events import Collector, EventType, RawReference
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import CoverageStatus, EvidenceError, canonical_json
+from chameleon.network_dns_port import respond_to_dns_frame
 from chameleon.network_environment import validate_network_environment
 from chameleon.network_ethernet_shaping import EthernetEgressShaper, SimulatedPacketLoss
-from chameleon.network_frames import decode_network_frame
+from chameleon.network_frames import ArpRequest, UdpFrame, decode_network_frame, encode_arp_reply, encode_udp_reply
 from chameleon.network_peer_port import EthernetPeerRouter
+from chameleon.network_policy import NetworkPolicy
+from chameleon.network_service_wire import dns_reply
+from chameleon.network_tcp_service import TcpServicePort
 from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.worlds import load_world, validate_world
-from test_network_dns_port import checksum, udp_query
+from test_network_dns_port import arp_request, checksum, udp_query
 from test_network_environment import grant
 from test_network_peer_port import PAYLOAD, UDP_PORT, ports_for
-from test_network_policy import FINANCE, GHOST, machine_settings, policy_fixture
+from test_network_policy import BROKEN, DNS_FRONTEND, FINANCE, GHOST, HTTP_FRONTEND, SLOW, machine_settings, policy_fixture
 
 
 _EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -118,6 +122,43 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
             captures.append(EthernetPortCapture(port, exchanges, False, timestamps))
         result = EthernetServiceResult(environment.instance_id, "deadline", None, tuple(captures), False,
                                        _WINDOW_START, _WINDOW_END, environment.plan.sha256)
+        return world, environment, result
+
+    def _frontend_capture(self):
+        environment = self.primary
+        world = validate_world(machine_settings(environment, GHOST)["world"])
+        ports = ports_for(environment)
+        policy = NetworkPolicy((environment,))
+        router = EthernetPeerRouter(environment, tuple(ports.values()), tcp_peers=True)
+
+        def request(machine, build, **fields):
+            return build(source=machine_settings(environment, machine)["address"], **fields)
+
+        ghost, broken, finance = (ports[machine] for machine in (GHOST, BROKEN, FINANCE))
+        ghost_query = request(GHOST, udp_query, source_mac=ghost.guest_mac, dest_mac=ghost.frontend_mac)
+        broken_query = request(BROKEN, udp_query, source_mac=broken.guest_mac, dest_mac=broken.frontend_mac)
+        dns_arp = request(GHOST, arp_request, source_mac=ghost.guest_mac, sender_mac=ghost.guest_mac, target=DNS_FRONTEND)
+        http_arp = request(GHOST, arp_request, source_mac=ghost.guest_mac, sender_mac=ghost.guest_mac, target=HTTP_FRONTEND)
+        peer_arp = request(FINANCE, arp_request, source_mac=finance.guest_mac, sender_mac=finance.guest_mac,
+                           target=machine_settings(environment, SLOW)["address"])
+        http_neighbor = decode_network_frame(http_arp)
+        self.assertIsInstance(http_neighbor, ArpRequest)
+        observations = (
+            (ghost, dns_arp, respond_to_dns_frame(policy, ghost, dns_arp)),
+            (ghost, ghost_query, respond_to_dns_frame(policy, ghost, ghost_query)),
+            (ghost, http_arp, TcpServicePort(policy, ghost).arp_reply(http_neighbor)),
+            (broken, broken_query, respond_to_dns_frame(policy, broken, broken_query)),
+            (finance, peer_arp, router.route(finance, peer_arp)),
+        )
+        captures = {port: [] for port in ports.values()}
+        for index, (port, ingress, reply) in enumerate(observations, 1):
+            self.assertIsNotNone(reply)
+            delivery = EthernetDelivery(port, port, reply.decision, reply.kind, reply.frame)
+            captures[port].append((EthernetExchange(port, ingress, delivery), _WINDOW_START + index))
+        result = EthernetServiceResult(environment.instance_id, "deadline", None, tuple(
+            EthernetPortCapture(port, tuple(exchange for exchange, _ in observed), False,
+                                tuple(stamp for _, stamp in observed)) for port, observed in captures.items()
+        ), False, _WINDOW_START, _WINDOW_END, environment.plan.sha256)
         return world, environment, result
 
     def _writer(self, run_id, world, *, broker_version=ETHERNET_BROKER_COLLECTOR.version):
@@ -397,6 +438,82 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
                 self.assertIs(inspection.exception.problem, ResearchProblem.UNAVAILABLE)
                 with self.assertRaises(ComparisonError):
                     compare_bundles([original], [altered])
+
+    def test_frontend_replies_are_verified_against_original_requests_and_policy(self):
+        world, enrolled, capture = self._frontend_capture()
+        original = self._seal("01" * 16, world, enrolled, capture)
+        api = ResearchAPI(self.root)
+        run_id = original.manifest.run.experiment_id
+        pin = original.manifest.sha256
+        rows = api.events(run_id, event_type="ethernet-exchange", manifest_sha256=pin).events
+        self.assertEqual([(event.payload.ingress_machine, event.payload.delivery_kind) for event in rows], [
+            (GHOST, "arp"), (GHOST, "dns"), (GHOST, "arp"), (BROKEN, "dns"), (FINANCE, "arp"),
+        ])
+        self.assertEqual([event.payload.egress_machine for event in rows], [event.payload.ingress_machine for event in rows])
+        wire = [_read_row(b64decode(api.inspect(run_id, event.event_id, manifest_sha256=pin).data)) for event in rows]
+        captured = {exchange.ingress_frame: exchange.delivery for port in capture.captures for exchange in port.exchanges}
+        self.assertEqual([egress for _, ingress, egress in wire], [captured[ingress].frame for _, ingress, _ in wire])
+        dns_arp, ghost_dns, http_arp, broken_dns, _ = wire
+        request = decode_network_frame(ghost_dns[1])
+        ghost_answer = decode_network_frame(ghost_dns[2])
+        broken_answer = decode_network_frame(broken_dns[2])
+        self.assertIsInstance(request, UdpFrame)
+        self.assertIsInstance(ghost_answer, UdpFrame)
+        self.assertIsInstance(broken_answer, UdpFrame)
+        self.assertEqual((ghost_answer.source_address, broken_answer.source_address), (DNS_FRONTEND, DNS_FRONTEND))
+        self.assertEqual((ghost_answer.payload[3] & 0x0f, broken_answer.payload[3] & 0x0f), (0, 3))
+
+        nxdomain = dns_reply(request.payload, response="nxdomain", answer_address=None)
+        self.assertIsNotNone(nxdomain)
+        wrong_world = encode_udp_reply(request, nxdomain, frontend_mac=request.destination_mac)
+        self.assertEqual(decode_network_frame(wrong_world), replace(ghost_answer, payload=nxdomain))
+        ghost_port = captured[dns_arp[1]].ingress
+        ungranted_query = arp_request(source=machine_settings(enrolled, GHOST)["address"],
+                                      target=machine_settings(enrolled, BROKEN)["address"],
+                                      source_mac=ghost_port.guest_mac, sender_mac=ghost_port.guest_mac)
+        ungranted_target = decode_network_frame(ungranted_query)
+        self.assertIsInstance(ungranted_target, ArpRequest)
+        ungranted_reply = encode_arp_reply(ungranted_target, frontend_mac=ghost_port.frontend_mac)
+        cases = (
+            ("valid DNS from the wrong world", 1, ghost_dns[1], wrong_world, "exact enrolled response"),
+            ("valid ARP for a different frontend", 0, dns_arp[1], http_arp[2], "exact proxy reply"),
+            ("malformed Ethernet egress", 1, ghost_dns[1], bytes(len(ghost_dns[2])), "exact enrolled response"),
+            ("exact ARP reply for an ungranted machine", 0, ungranted_query, ungranted_reply, "lacks an enrolled peer or service target"),
+        )
+        for index, (case, selected, request_bytes, wrong_bytes, reason) in enumerate(cases, 2):
+            metadata, ingress, egress = wire[selected]
+            self.assertNotEqual(wrong_bytes, egress)
+            event = rows[selected]
+            with self.subTest(case=case, operation="ingest"):
+                owner = next(port for port in capture.captures if port.port.attachment.machine_id == event.payload.ingress_machine)
+                exchanges = tuple(
+                    replace(exchange, ingress_frame=request_bytes, delivery=replace(exchange.delivery, frame=wrong_bytes))
+                    if exchange.ingress_frame == ingress else exchange for exchange in owner.exchanges
+                )
+                forged = replace(capture, captures=tuple(
+                    replace(port, exchanges=exchanges) if port is owner else port for port in capture.captures
+                ))
+                pending_id = f"{index:032x}"
+                writer = self._writer(pending_id, world)
+                directory = self.root / pending_id
+                before = {path.name: path.read_bytes() for path in directory.iterdir()}
+                with self.assertRaisesRegex(EvidenceError, reason):
+                    ingest_ethernet_broker_capture(writer, (enrolled,), (forged,))
+                self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, before)
+
+            with self.subTest(case=case, operation="readback"):
+                invalid_id = f"{index:02x}" * 16
+                invalid = self._reseal_exchange(original, world, invalid_id, event, metadata, request_bytes, wrong_bytes)
+                status, stdout, stderr = self._cli_read(invalid, event_id=event.event_id)
+                self.assertEqual((status, stdout), (1, ""))
+                error = json.loads(stderr)
+                self.assertFalse(error["ok"])
+                self.assertIn(reason, error["error"])
+                with self.assertRaises(ResearchAPIError) as inspection:
+                    api.inspect(invalid_id, event.event_id, manifest_sha256=invalid.manifest.sha256)
+                self.assertIs(inspection.exception.problem, ResearchProblem.UNAVAILABLE)
+                with self.assertRaises(ComparisonError):
+                    compare_bundles([original], [invalid])
 
 
 if __name__ == "__main__":
