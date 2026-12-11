@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from contextlib import redirect_stderr, redirect_stdout
 import errno
+from io import StringIO
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -88,6 +91,29 @@ class PackageBuildTests(unittest.TestCase):
             self.assertEqual(result.read_bytes(), original)
         self.assertEqual(list(self.output.iterdir()), [result])
         self.assertFalse((self.source / "build").exists())
+
+    def test_cli_stdout_is_only_the_absolute_path_and_child_messages_go_to_stderr(self) -> None:
+        run = subprocess.run
+
+        def build_child(argv, **options):
+            destination = Path(argv[argv.index("--wheel-dir") + 1])
+            with ZipFile(destination / _WHEEL, "w") as wheel:
+                wheel.writestr("chameleon/__init__.py", b"built package")
+            return run((
+                sys.executable, "-I", "-B", "-c",
+                "import sys; print('wheel build progress'); print('wheel build warning', file=sys.stderr)",
+            ), **options)
+
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as diagnostics:
+            with (
+                redirect_stdout(StringIO()) as output,
+                redirect_stderr(diagnostics),
+                patch.object(package.subprocess, "run", side_effect=build_child),
+            ):
+                self.assertEqual(package.main(["--wheel-dir", str(self.output)]), 0)
+            diagnostics.seek(0)
+            self.assertCountEqual(diagnostics.read().splitlines(), ["wheel build progress", "wheel build warning"])
+        self.assertEqual(output.getvalue(), f"{self.output / _WHEEL}\n")
 
     def test_failure_cleans_partial_output_and_publish_error_never_creates_destination(self) -> None:
         def partial_build(_stage, artifacts):

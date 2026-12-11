@@ -7,28 +7,38 @@ Chameleon uses Python 3.12 or later with the standard-library `sqlite3` module. 
 Use the reviewed repository checkout with Git, pip, and setuptools 77.0.3 or newer already available in the build environment. Build the browser assets with Node.js 22 or later for a wheel that serves the workspace. [Setuptools packaging configuration](https://setuptools.pypa.io/en/latest/userguide/pyproject_config.html) · [Dependency inventory](DEPENDENCIES.md)
 
 ```sh
+checkout="$PWD"
 npm --prefix web ci --ignore-scripts
 npm --prefix web run build
 mkdir -p lab/wheels
-python -m tools.build_package --wheel-dir lab/wheels --workspace
+wheel=$(python -m tools.build_package --wheel-dir lab/wheels --workspace)
 ```
 
-The packaging tool copies tracked working files into an isolated staging directory and runs the Python wheel build offline. Omit `--workspace` for a core CLI wheel. Build each variant into its own output directory because they use the same wheel filename. On Windows, use a short destination path if the build tools reach a path-length limit. Keep the matching source, including the browser source and lockfile, with any distributed wheel. The wheel includes the first-party GPL license. The browser JavaScript retains its runtime dependency notices.
+The packaging tool copies tracked working files into an isolated staging directory and runs the Python wheel build offline. It prints one absolute wheel path to stdout and sends build progress and errors to stderr. For a core CLI wheel, skip the npm commands and omit `--workspace`. Build each variant into its own output directory because they use the same wheel filename. On Windows, use a short destination path if the build tools reach a path-length limit. Keep the matching source, including the browser source and lockfile, with any distributed wheel. The wheel includes the first-party GPL license. The browser JavaScript retains its runtime dependency notices.
 
 The wheel uses 1980-01-01 UTC as its default archive timestamp. Set `SOURCE_DATE_EPOCH` to the UTC timestamp chosen for a release when needed. For a byte-for-byte check, build twice with the same Python, pip, setuptools, platform, tracked file contents, and built workspace assets if selected. Compare the two wheel SHA-256 digests.
 
 ## Install and verify
 
-Install the explicit wheel into a fresh virtual environment. These commands can run outside the source checkout. Set `wheel` to the absolute path printed by the build tool. [Offline wheel installation](https://pip.pypa.io/en/stable/topics/repeatable-installs/#using-a-wheelhouse-aka-installation-bundles)
+Install the explicit wheel into a fresh virtual environment outside the source checkout. The example uses the absolute wheel and checkout paths saved above. [Offline wheel installation](https://pip.pypa.io/en/stable/topics/repeatable-installs/#using-a-wheelhouse-aka-installation-bundles)
 
 ```sh
+install_dir=$(mktemp -d)
+cd "$install_dir"
 python -m venv chameleon-venv
 chameleon-venv/bin/python -m pip install --no-index --no-deps "$wheel"
 chameleon-venv/bin/chameleon --help
-chameleon-venv/bin/chameleon world validate /path/to/blackout.v1.json
+chameleon-venv/bin/chameleon world validate "$checkout/examples/blackout.v1.json"
 ```
 
 On Windows use `chameleon-venv\Scripts\python.exe` and `chameleon-venv\Scripts\chameleon.exe`. World files and evidence roots are explicit inputs. Example configurations are available in the [source checkout](../examples/).
+
+On Linux, the installed executable can also generate and verify the fixed broker study from that directory. The study uses private Unix sockets and needs no separate topology file. [Local broker isolation study](WORLDS.md#local-broker-isolation-study)
+
+```sh
+chameleon-venv/bin/chameleon network demo-broker-isolation > isolation.json
+chameleon-venv/bin/chameleon network verify-broker-isolation isolation.json
+```
 
 For a workspace wheel, launch the authenticated loopback server with `chameleon research serve /path/to/private/evidence --workspace`. Open the reported workspace URL and enter the private bearer token. The installed workspace serves its bundled browser assets. [Research API and workspace](RESEARCH.md)
 

@@ -136,6 +136,7 @@ def _run_pip(project: Path, artifacts: Path) -> None:
     }
     # Setuptools adds its own files and stores their modes in the wheel.
     process_options = {"umask": 0o022} if os.name == "posix" else {}
+    # Reserve stdout for the final wheel path printed by main().
     try:
         subprocess.run(
             (
@@ -143,6 +144,7 @@ def _run_pip(project: Path, artifacts: Path) -> None:
                 "wheel", "--no-index", "--no-deps", "--no-build-isolation", "--wheel-dir", str(artifacts), ".",
             ),
             cwd=project, env=environment, stdin=subprocess.DEVNULL,
+            stdout=sys.stderr, stderr=sys.stderr,
             timeout=180, check=True, **process_options,
         )
     except (OSError, subprocess.SubprocessError) as exc:
