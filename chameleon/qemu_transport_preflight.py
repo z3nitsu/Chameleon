@@ -83,7 +83,7 @@ def _require_platform() -> tuple[int, int]:
 def _require_scope(namespace: PinnedNetworkNamespace, budget: Budget) -> None:
     budget.check()
     namespace.recheck()
-    require_loopback_only()
+    require_loopback_only(deadline=budget.deadline)
     proc = namespace._proc_fd
     _require_caller_pid_namespace(proc)
     with ExitStack() as stack:

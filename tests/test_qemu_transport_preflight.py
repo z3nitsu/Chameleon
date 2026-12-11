@@ -18,6 +18,22 @@ from chameleon.unix_diag_capability import UnixDiagCapabilityError
 from chameleon.unix_stream_peer import UnixStreamPeerError
 
 
+class TransportScopeTests(unittest.TestCase):
+    def test_loopback_inventory_uses_the_transport_deadline(self):
+        namespace = Mock(_proc_fd=15)
+        budget = Budget("1" * 32, monotonic() + 10)
+        with (
+            patch.object(probe, "require_loopback_only") as inventory,
+            patch.object(probe, "_require_caller_pid_namespace"),
+            patch.object(probe, "_descend", return_value=16),
+            patch.object(probe, "_read_entry", return_value=b""),
+            patch.object(probe, "_require_no_launch_capabilities"),
+            patch.object(probe, "_require_recoverable_scope"),
+        ):
+            probe._require_scope(namespace, budget)
+        inventory.assert_called_once_with(deadline=budget.deadline)
+
+
 class QemuTransportPreflightTests(unittest.TestCase):
     def setUp(self):
         self.namespace = Mock(_proc_fd=15, identity=SimpleNamespace(boot_id="boot"))
@@ -124,6 +140,7 @@ class QemuTransportPreflightTests(unittest.TestCase):
                        "owned_child": True, "pidfd_getfd": True, "kcmp_file": True},
         }))
         self.controller_guard.assert_called_once_with(*self.scope.call_args_list[0].args)
+        self.assertEqual(self.scope.call_args_list, [self.controller_guard.call_args] * 2)
         self.pair.assert_called_once_with(socket.AF_UNIX, socket.SOCK_STREAM)
         duplicate, compare = [item.args for item in self.compare.call_args_list]
         self.assertEqual((duplicate[0], tuple(value.value for value in duplicate[1:])), (probe._SYS_PIDFD_GETFD, (21, 17, 0)))
