@@ -241,6 +241,10 @@ def main(argv: list[str] | None = None) -> int:
     resources.add_argument("root", type=Path, help="Private evidence root directory")
     resources.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
     resources.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    allocation = operations.add_parser("measure-storage", help="Measure the current Linux allocation of a verified evidence bundle")
+    allocation.add_argument("root", type=Path, help="Private evidence root directory")
+    allocation.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
+    allocation.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
     calibration = operations.add_parser("verify-netem-calibration", help="Verify retained guest-local netem calibration evidence")
     calibration.add_argument("console", type=Path, metavar="CONSOLE", help="Original console from the stopped calibration guest")
     calibration.add_argument("--sha256", required=True, metavar="DIGEST", help="Previously recorded SHA-256 of the console bytes")
@@ -550,6 +554,15 @@ def main(argv: list[str] | None = None) -> int:
                 output = _verify_blackout_observations(args.root, args.experiment_id, args.manifest_sha256)
             elif args.action == "verify-qemu-resources":
                 output = _verify_qemu_resources(args.root, args.experiment_id, args.manifest_sha256)
+            elif args.action == "measure-storage":
+                from .evidence_allocation import EvidenceAllocationError, measure_evidence_allocation
+
+                try:
+                    output = {"ok": True, **measure_evidence_allocation(
+                        args.root, args.experiment_id, manifest_sha256=args.manifest_sha256,
+                    )}
+                except EvidenceAllocationError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "verify-netem-calibration":
                 output = _verify_netem_calibration(args.console, args.sha256)
             elif args.action == "verify-world-repeatability":

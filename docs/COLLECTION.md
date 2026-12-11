@@ -117,4 +117,16 @@ The report rechecks original resource records against their normalized events an
 
 `sample_interval_ns` is the elapsed host-monotonic time from the first sample to the last. `cpu_counter_delta_ns` is the increase in the observed cumulative CPU counter over that interval. Both are `null` when fewer than two samples exist. `peak_sampled_rss_bytes` is the largest retained RSS sample for the role. The first, last, and peak RSS samples include event IDs and raw byte locators. Use `chameleon evidence inspect` with the corresponding event ID to open its original bytes.
 
-`retained_bytes` reports the logical lengths of all sealed raw artifacts and the full normalized event stream. The release procedure separately measures host or cgroup peaks, controller costs, and physical storage use, including files outside the sealed bundle. [Resource budget](ROADMAP.md#resource-budgets)
+`retained_bytes` reports the logical lengths of all sealed raw artifacts and the full normalized event stream. Use the storage command below to measure the recognized sealed bundle on its current filesystem.
+
+### Measure sealed evidence storage
+
+On Linux, use the previously recorded canonical manifest SHA-256 to measure one retained bundle in its private evidence root.
+
+```sh
+chameleon evidence measure-storage "$EVIDENCE_ROOT" "$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+The read-only command verifies the direct sealed layout. It covers `manifest.json`, `run.json`, `events.jsonl`, every raw artifact listed in the manifest, and any matching artifact index ledgers present. It refuses unexpected entries, linked files, files on another device, changes detected during inspection, and a mismatched manifest pin. The report gives the logical file bytes and filesystem-reported allocation by component, plus the directory allocation and total. It gives the SHA-256 of the original `manifest.json` file separately from the canonical digest used for the pin.
+
+Allocation is a point-in-time measurement calculated from `st_blocks` in 512-byte units. Sparse files, compression, and shared extents can affect these figures. The sum describes what the filesystem reports for the selected inodes. Separate measurements are required for quota charges, peak storage, and the rest of the deployment, including spools, journals, VM disks, and provider logs. Host and cgroup peaks and controller costs also require the dedicated release workload measurements. [Linux inode metadata](https://man7.org/linux/man-pages/man7/inode.7.html#DESCRIPTION) · [Resource budget](ROADMAP.md#resource-budgets)

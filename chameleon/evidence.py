@@ -78,13 +78,26 @@ def _directory(root: Path, run_id: str, *, create: bool) -> Path:
 
 
 @contextmanager
-def _read_regular(path: Path, maximum: int) -> Iterator[BinaryIO]:
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+def _read_regular(path: Path, maximum: int, *, directory_fd: int | None = None) -> Iterator[BinaryIO]:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if directory_fd is not None and (
+        type(directory_fd) is not int
+        or directory_fd < 0
+        or len(path.parts) != 1
+        or path.name in {"", ".."}
+        or path.anchor
+        or not nofollow
+    ):
+        raise EvidenceError("Anchored evidence reads require a direct filename and no-follow support")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | nofollow
     try:
-        declared = path.lstat()
+        if directory_fd is None:
+            declared = path.lstat()
+        else:
+            declared = os.stat(path, dir_fd=directory_fd, follow_symlinks=False)
         if not stat.S_ISREG(declared.st_mode) or declared.st_nlink != 1 or declared.st_size > maximum:
             raise EvidenceError("Evidence file is linked, irregular, or oversized")
-        with os.fdopen(os.open(path, flags), "rb") as stream:
+        with os.fdopen(os.open(path, flags, dir_fd=directory_fd), "rb") as stream:
             opened = os.fstat(stream.fileno())
             if (
                 (opened.st_dev, opened.st_ino) != (declared.st_dev, declared.st_ino)
@@ -92,23 +105,29 @@ def _read_regular(path: Path, maximum: int) -> Iterator[BinaryIO]:
             ):
                 raise EvidenceError("Evidence file changed during inspection")
             yield stream
-    except OSError as exc:
+    except (OSError, NotImplementedError) as exc:
         raise EvidenceError("Could not read evidence file") from exc
+
+
+def _verify_file_content(stream: BinaryIO, record: ArtifactRecord) -> None:
+    """Check the full contents of an open evidence file and rewind on success."""
+    stream.seek(0)
+    checksum = sha256()
+    size = 0
+    while chunk := stream.read(min(_CHUNK_BYTES, record.size_bytes + 1 - size)):
+        size += len(chunk)
+        if size > record.size_bytes:
+            raise EvidenceError("Evidence file exceeds its recorded size")
+        checksum.update(chunk)
+    if size != record.size_bytes or checksum.hexdigest() != record.sha256:
+        raise EvidenceError("Evidence file failed integrity verification")
+    stream.seek(0)
 
 
 @contextmanager
 def _checked_file(path: Path, record: ArtifactRecord) -> Iterator[BinaryIO]:
     with _read_regular(path, record.size_bytes) as stream:
-        checksum = sha256()
-        size = 0
-        while chunk := stream.read(min(_CHUNK_BYTES, record.size_bytes + 1 - size)):
-            size += len(chunk)
-            if size > record.size_bytes:
-                raise EvidenceError("Evidence file exceeds its recorded size")
-            checksum.update(chunk)
-        if size != record.size_bytes or checksum.hexdigest() != record.sha256:
-            raise EvidenceError("Evidence file failed integrity verification")
-        stream.seek(0)
+        _verify_file_content(stream, record)
         yield stream
 
 
@@ -384,27 +403,31 @@ class EvidenceBundle:
         return cls(path, manifest)
 
     def events(self) -> tuple[Event, ...]:
+        with _checked_file(self._path / _EVENT_FILE, self.manifest.events) as stream:
+            return self._read_verified_events(stream)
+
+    def _read_verified_events(self, stream: BinaryIO) -> tuple[Event, ...]:
+        """Parse the event stream after verifying its digest on this descriptor."""
         index = _EventIndex(self.manifest.run, self._artifacts)
         coverage = {(record.collector_id, record.event_type.value): record for record in self.manifest.coverage}
         events: list[Event] = []
-        with _checked_file(self._path / _EVENT_FILE, self.manifest.events) as stream:
-            while line := stream.readline(MAX_EVENT_BYTES + 1):
-                if len(line) > MAX_EVENT_BYTES or not line.endswith(b"\n") or len(events) >= self.manifest.event_count:
-                    raise EvidenceError("Invalid normalized event framing or count")
-                try:
-                    event = Event.from_mapping(decode_json_object(line))
-                except ValueError as exc:
-                    raise EvidenceError("Invalid normalized event in bundle") from exc
-                index.check(event)
-                _check_coverage(event, coverage)
-                if (
-                    self.manifest.outcome is Outcome.COMPLETED
-                    and isinstance(event.payload, FixtureExit)
-                    and event.payload.exit_code != self.manifest.exit_code
-                ):
-                    raise EvidenceError("Fixture exit evidence contradicts the completed run outcome")
-                index.record(event)
-                events.append(event)
+        while line := stream.readline(MAX_EVENT_BYTES + 1):
+            if len(line) > MAX_EVENT_BYTES or not line.endswith(b"\n") or len(events) >= self.manifest.event_count:
+                raise EvidenceError("Invalid normalized event framing or count")
+            try:
+                event = Event.from_mapping(decode_json_object(line))
+            except ValueError as exc:
+                raise EvidenceError("Invalid normalized event in bundle") from exc
+            index.check(event)
+            _check_coverage(event, coverage)
+            if (
+                self.manifest.outcome is Outcome.COMPLETED
+                and isinstance(event.payload, FixtureExit)
+                and event.payload.exit_code != self.manifest.exit_code
+            ):
+                raise EvidenceError("Fixture exit evidence contradicts the completed run outcome")
+            index.record(event)
+            events.append(event)
         if len(events) != self.manifest.event_count:
             raise EvidenceError("Normalized event count does not match the manifest")
         return tuple(events)
@@ -512,6 +535,10 @@ def _read_metadata(path: Path, maximum: int = MAX_MANIFEST_BYTES) -> dict[str, o
         payload = stream.read(maximum + 1)
     if len(payload) > maximum:
         raise EvidenceError("Evidence metadata exceeds its size limit")
+    return _decode_metadata(payload)
+
+
+def _decode_metadata(payload: bytes) -> dict[str, object]:
     try:
         return decode_json_object(payload)
     except ConfigurationError as exc:
