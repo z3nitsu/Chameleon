@@ -16,6 +16,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from chameleon import scoped_route_probe_init as entry
+from chameleon.dns_frontend_probe_enrollment import (
+    MAX_DNS_FRONTEND_PROBE_BYTES, DnsFrontendProbeEnrollmentError, compile_dns_frontend_probe, decode_dns_frontend_probe,
+)
 from chameleon.guest_route_enrollment import GuestRouteEnrollmentError, compile_scoped_guest_routes, decode_scoped_guest_routes
 from chameleon.network_environment import validate_network_environment
 from chameleon.udp_peer_probe_enrollment import (
@@ -32,6 +35,7 @@ MACHINE = "dev-client"
 GUEST_PACKAGE = "usr/lib/python3.14/chameleon"
 SIDECAR = "etc/chameleon/scoped-guest-routes.v1.json"
 UDP_SIDECAR = "etc/chameleon/udp-peer-probe.v1.json"
+DNS_SIDECAR = "etc/chameleon/dns-frontend-probe.v1.json"
 IP = "usr/sbin/ip"
 PEER = "fin-client"
 PEER_MAC = "02:00:00:00:00:16"
@@ -47,6 +51,21 @@ def udp_environment():
     settings = scoped_environment().settings()
     settings["allow"].extend((grant(MACHINE, PEER, "udp", RECEIVER_PORT), grant(PEER, MACHINE, "udp", CONTROL_PORT)))
     return validate_network_environment(settings)
+
+
+def dns_environment():
+    return validate_network_environment({
+        "version": 1, "name": "dns-probe",
+        "networks": [{"id": "engineering", "subnet": "10.60.1.0/24"}],
+        "machines": [{
+            "id": MACHINE, "network": "engineering", "address": "10.60.1.10", "dns": "fixture-dns", "http": None,
+            "world": {"version": 1, "name": "custom", "network": {"external_access": False,
+                       "dns": {"mode": "simulated", "response": "address"}, "http": {"enabled": False}},
+                      "experiment": {"restore_snapshot": True}},
+        }],
+        "services": [{"id": "fixture-dns", "kind": "dns", "frontends": [{"network": "engineering", "address": "10.60.1.53"}]}],
+        "allow": [],
+    })
 
 
 class GuestRouteEnrollmentTests(unittest.TestCase):
@@ -132,6 +151,8 @@ class ScopedRouteProbeBuildTests(unittest.TestCase):
         self.assertNotIn(f"{GUEST_PACKAGE}/network_smoke_supervisor.py", entries)
         self.assertNotIn("etc/chameleon/analysis-peer.v1.json", entries)
         self.assertNotIn("etc/chameleon/udp-peer-probe.v1.json", entries)
+        self.assertNotIn(DNS_SIDECAR, entries)
+        self.assertNotIn("dns_probe_sha256", receipt.to_dict())
         self.assertNotIn(f"{GUEST_PACKAGE}/udp_peer_probe.py", entries)
         self.assertNotIn("fixture/network_smoke.py", entries)
         second = self.root / "repeat.cpio.gz"
@@ -249,15 +270,60 @@ class ScopedRouteProbeBuildTests(unittest.TestCase):
             self.build()
         self.assertFalse(self.output.exists())
 
-    def test_staged_guest_package_imports_and_decodes_with_archive_modules(self):
-        self.build()
-        entries = archive_entries(gzip.decompress(self.output.read_bytes()))
+    def test_dns_image_contains_the_exact_read_only_sidecar_and_guest_import_closure(self):
+        plan = dns_environment()
+        receipt = self.build(environment=plan, dns_instance_id="qualified-dns")
+        self.assertIs(type(receipt), builder.ScopedDnsFrontendProbeReceipt)
+        self.assertEqual(receipt.kernel_command_line, builder.SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE)
+        expected = compile_dns_frontend_probe(plan, MACHINE, MAC, instance_id="qualified-dns")
+        raw = self.output.read_bytes()
+        entries = archive_entries(gzip.decompress(raw))
+        self.assertEqual((receipt.archive_sha256, receipt.archive_bytes), (sha256(raw), len(raw)))
+        self.assertEqual(receipt.dns_probe_sha256, expected.sha256)
+        self.assertEqual(receipt.to_dict(), asdict(receipt))
+        self.assertNotIn("udp_probe_sha256", receipt.to_dict())
+        self.assertNotIn(UDP_SIDECAR, entries)
+        self.assertEqual(entries[DNS_SIDECAR][0][1:4], (stat.S_IFREG | 0o444, 0, 0))
+        self.assertEqual(decode_dns_frontend_probe(entries[DNS_SIDECAR][1]), expected)
+        self.assertEqual(decode_scoped_guest_routes(entries[SIDECAR][1]).destinations, ("10.60.1.53",))
+
+        guest = self._extract_package(entries)
+        sidecar = self.root / "dns.json"
+        sidecar.write_bytes(entries[DNS_SIDECAR][1])
+        script = (
+            "from pathlib import Path; import sys; sys.path.insert(0, sys.argv[1]); "
+            "from chameleon import dns_frontend_probe, scoped_route_probe_init; "
+            "from chameleon.dns_frontend_probe_enrollment import decode_dns_frontend_probe; "
+            "print(decode_dns_frontend_probe(Path(sys.argv[2]).read_bytes()).sha256)"
+        )
+        observed = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", script, str(guest), str(sidecar)],
+            cwd=guest, check=True, capture_output=True, timeout=10,
+        ).stdout
+        self.assertEqual(observed.strip(), expected.sha256.encode("ascii"))
+
+    def test_dns_rejects_udp_peer_and_tcp_return_options_before_writing(self):
+        for options in (
+            {"udp_role": "sender"}, {"udp_instance_id": "peer"}, {"peer_machine_id": PEER},
+            {"peer_mac": PEER_MAC}, {"tcp_peer_returns": True},
+        ):
+            with self.subTest(options=options), self.assertRaisesRegex(builder.ScopedRouteProbeBuildError, "cannot include"):
+                self.build(environment=dns_environment(), dns_instance_id="qualified-dns", **options)
+            self.assertFalse(self.output.exists())
+
+    def _extract_package(self, entries):
         guest = self.root / "guest-import"
         for name, (_, data) in entries.items():
             if name.startswith(f"{GUEST_PACKAGE}/") and name.endswith(".py"):
                 path = guest / "chameleon" / name.removeprefix(f"{GUEST_PACKAGE}/")
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(data)
+        return guest
+
+    def test_staged_guest_package_imports_and_decodes_with_archive_modules(self):
+        self.build()
+        entries = archive_entries(gzip.decompress(self.output.read_bytes()))
+        guest = self._extract_package(entries)
         route_path = self.root / "sidecar.json"
         route_path.write_bytes(entries[SIDECAR][1])
         script = (
@@ -299,7 +365,7 @@ class ScopedRouteProbeEntryTests(unittest.TestCase):
     def test_readiness_follows_verified_setup_and_the_guest_powers_off(self):
         self.assertEqual(entry.main(), 0)
         self.assertEqual(self.effects.mock_calls, [
-            call.reviewed(), call.console(), call.profile(allowed=frozenset({entry._ROUTE_MARKER, entry._UDP_MARKER})),
+            call.reviewed(), call.console(), call.profile(allowed=frozenset({entry._ROUTE_MARKER, entry._UDP_MARKER, entry._DNS_MARKER})),
             call.read(entry.SCOPED_ROUTE_FILE, entry.MAX_GUEST_ROUTE_BYTES, "The guest route record"),
             call.configure(self.routes, deadline=110.0, udp_probe=False), call.poweroff(),
         ])
@@ -347,6 +413,45 @@ class ScopedRouteProbeEntryTests(unittest.TestCase):
         self.effects.configure.assert_not_called()
         self.effects.run.assert_not_called()
         self.effects.poweroff.assert_called_once_with()
+
+    def test_dns_profile_launches_the_fixed_worker_after_route_readiness(self):
+        plan = dns_environment()
+        probe = compile_dns_frontend_probe(plan, MACHINE, MAC, instance_id="qualified-dns")
+        routes = compile_scoped_guest_routes(plan, MACHINE, MAC)
+        self.effects.profile.return_value = entry._DNS_MARKER
+        self.effects.read.side_effect = (routes.canonical_json, probe.canonical_json)
+        self.effects.run.side_effect = lambda *args, **kwargs: self.assertEqual(
+            self.console.getvalue(), entry.expected_scoped_route_readiness(routes),
+        )
+        self.assertEqual(entry.main(), 0)
+        self.assertEqual(self.effects.read.call_args_list, [
+            call(entry.SCOPED_ROUTE_FILE, entry.MAX_GUEST_ROUTE_BYTES, "The guest route record"),
+            call(entry.DNS_FRONTEND_PROBE_FILE, MAX_DNS_FRONTEND_PROBE_BYTES, "The DNS frontend probe record"),
+        ])
+        self.effects.configure.assert_called_once_with(routes, deadline=110.0, udp_probe=True, dns_probe=True)
+        self.effects.run.assert_called_once_with(
+            (entry._PYTHON, "-I", "-S", "-B", "-m", "chameleon.dns_frontend_probe"), input=probe.canonical_json,
+            cwd="/", env={}, user=65534, group=65534, extra_groups=(), umask=0o077, close_fds=True,
+            stderr=subprocess.DEVNULL, check=True, timeout=20,
+        )
+        self.effects.poweroff.assert_called_once_with()
+
+    def test_dns_sidecar_requires_its_exact_scope_and_route_binding(self):
+        for marker, foreign in ((entry._ROUTE_MARKER, entry.DNS_FRONTEND_PROBE_FILE),
+                                (entry._UDP_MARKER, entry.DNS_FRONTEND_PROBE_FILE),
+                                (entry._DNS_MARKER, entry.UDP_PEER_PROBE_FILE)):
+            with self.subTest(marker=marker), patch.object(entry.os.path, "lexists", side_effect=lambda path: path.endswith(foreign)):
+                self.effects.profile.return_value = marker
+                with self.assertRaisesRegex(ValueError, "cannot contain"):
+                    entry.main()
+        self.effects.profile.return_value = entry._DNS_MARKER
+        probe = compile_dns_frontend_probe(dns_environment(), MACHINE, MAC, instance_id="qualified-dns")
+        self.effects.read.side_effect = (self.routes.canonical_json, probe.canonical_json)
+        with self.assertRaises(DnsFrontendProbeEnrollmentError):
+            entry.main()
+        self.effects.configure.assert_not_called()
+        self.effects.run.assert_not_called()
+        self.assertEqual(self.effects.poweroff.call_count, 4)
 
     def test_rejects_unreviewed_invocation_before_reading_or_powering_off(self):
         self.effects.reviewed.return_value = False

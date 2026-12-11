@@ -114,6 +114,23 @@ class GuestScopedNetworkTests(unittest.TestCase):
                 self.configure()
         self.ip.assert_not_called()
 
+    def test_dns_route_setup_requires_the_exact_datagram_marker(self):
+        marker = b"chameleon.analysis=scoped-dns-v1"
+        self.cmdline.return_value = marker + b"\n"
+        self.script()
+        self.configure(udp_probe=True, dns_probe=True)
+        self.assertEqual(self.marker.call_args.args[1].marker, marker)
+        self.assertEqual(self.ip_commands(), [*QUERIES, *UPDATES, *QUERIES])
+
+        self.ip.reset_mock()
+        for options in ({"udp_probe": True}, {"dns_probe": True}, {}):
+            with self.subTest(options=options), self.assertRaises(scoped.ScopedGuestNetworkError):
+                self.configure(**options)
+        self.cmdline.return_value = b"chameleon.analysis=scoped-udp-v1\n"
+        with self.assertRaises(scoped.ScopedGuestNetworkError):
+            self.configure(udp_probe=True, dns_probe=True)
+        self.ip.assert_not_called()
+
     def test_refuses_expired_or_invalid_setup_deadline_before_observation(self):
         for deadline in (float("nan"), float("inf"), True):
             with self.subTest(deadline=deadline), self.assertRaises(scoped.ScopedGuestNetworkError):

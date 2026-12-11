@@ -18,8 +18,10 @@ from .udp_peer_probe_enrollment import MAX_UDP_PEER_PROBE_BYTES, decode_udp_peer
 
 SCOPED_ROUTE_FILE = "scoped-guest-routes.v1.json"
 UDP_PEER_PROBE_FILE = "udp-peer-probe.v1.json"
+DNS_FRONTEND_PROBE_FILE = "dns-frontend-probe.v1.json"
 _ROUTE_MARKER = b"chameleon.analysis=scoped-routes-v1"
 _UDP_MARKER = b"chameleon.analysis=scoped-udp-v1"
+_DNS_MARKER = b"chameleon.analysis=scoped-dns-v1"
 
 
 def _report_failure(stage: str, error: Exception) -> None:
@@ -34,7 +36,7 @@ def _report_failure(stage: str, error: Exception) -> None:
 
 
 def main() -> int:
-    """Verify scoped routes and execute the enrolled UDP fixture when selected."""
+    """Verify scoped routes and execute the exact enrolled optional fixture."""
     if not _reviewed_invocation():
         return 2
     console_verified = False
@@ -43,29 +45,45 @@ def main() -> int:
         _verify_console()
         console_verified = True
         stage = "boot-profile"
-        marker = _boot_profile(allowed=frozenset({_ROUTE_MARKER, _UDP_MARKER}))
+        marker = _boot_profile(allowed=frozenset({_ROUTE_MARKER, _UDP_MARKER, _DNS_MARKER}))
         stage = "route-enrollment"
         if os.path.lexists(f"{_PEER_DIRECTORY}/{_PEER_FILE}"):
             raise ValueError("The scoped route image cannot contain a paired peer record")
+        if marker != _UDP_MARKER and os.path.lexists(f"{_PEER_DIRECTORY}/{UDP_PEER_PROBE_FILE}"):
+            raise ValueError("This scoped route profile cannot contain a UDP peer probe")
+        if marker != _DNS_MARKER and os.path.lexists(f"{_PEER_DIRECTORY}/{DNS_FRONTEND_PROBE_FILE}"):
+            raise ValueError("This scoped route profile cannot contain a DNS frontend probe")
         raw = _read_sidecar(SCOPED_ROUTE_FILE, MAX_GUEST_ROUTE_BYTES, "The guest route record")
         routes = decode_scoped_guest_routes(raw)
-        probe = None
+        worker = None
         if marker == _UDP_MARKER:
             stage = "udp-enrollment"
             raw_probe = _read_sidecar(UDP_PEER_PROBE_FILE, MAX_UDP_PEER_PROBE_BYTES, "The UDP probe record")
             probe = decode_udp_peer_probe(raw_probe)
             require_probe_routes(probe, routes)
-        elif os.path.lexists(f"{_PEER_DIRECTORY}/{UDP_PEER_PROBE_FILE}"):
-            raise ValueError("The route-only image cannot contain a UDP peer probe")
+            worker = ("udp-worker", "chameleon.udp_peer_probe", probe.canonical_json)
+        elif marker == _DNS_MARKER:
+            from .dns_frontend_probe_enrollment import (
+                MAX_DNS_FRONTEND_PROBE_BYTES, decode_dns_frontend_probe, require_dns_probe_routes,
+            )
+
+            stage = "dns-enrollment"
+            raw_dns = _read_sidecar(DNS_FRONTEND_PROBE_FILE, MAX_DNS_FRONTEND_PROBE_BYTES, "The DNS frontend probe record")
+            dns = decode_dns_frontend_probe(raw_dns)
+            require_dns_probe_routes(dns, routes)
+            worker = ("dns-worker", "chameleon.dns_frontend_probe", dns.canonical_json)
         stage = "route-setup"
-        configure_scoped_guest_routes(routes, deadline=monotonic() + 10, udp_probe=probe is not None)
+        if marker == _DNS_MARKER:
+            configure_scoped_guest_routes(routes, deadline=monotonic() + 10, udp_probe=True, dns_probe=True)
+        else:
+            configure_scoped_guest_routes(routes, deadline=monotonic() + 10, udp_probe=worker is not None)
         stage = "route-readiness"
         sys.stdout.buffer.write(expected_scoped_route_readiness(routes))
         sys.stdout.buffer.flush()
-        if probe is not None:
-            stage = "udp-worker"
+        if worker is not None:
+            stage, module, worker_input = worker
             subprocess.run(
-                (_PYTHON, "-I", "-S", "-B", "-m", "chameleon.udp_peer_probe"), input=probe.canonical_json,
+                (_PYTHON, "-I", "-S", "-B", "-m", module), input=worker_input,
                 cwd="/", env={}, user=65534, group=65534, extra_groups=(), umask=0o077, close_fds=True,
                 stderr=subprocess.DEVNULL, check=True, timeout=20,
             )

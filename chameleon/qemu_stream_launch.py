@@ -6,7 +6,10 @@ from hashlib import sha256
 import re
 
 from .network_frames import valid_unicast_mac
-from .probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE, _LOCAL_PATH
+from .probe_profile import (
+    SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE, SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE,
+    _LOCAL_PATH,
+)
 from .qemu_runtime import (
     QemuRuntimeError, _FLAGS, _MAX_ARGV, _MAX_NUMBER, _VALUE_OPTIONS, _bound_bytes, _check_argv,
     _integer, _json_option, _properties,
@@ -20,7 +23,9 @@ _PCI_BUS = "pcie.0"
 _ROOT_PCI_ADDRESS = re.compile(r"(?:0x)?([0-9a-fA-F]{1,2})(?:\.(?:0x)?[0-7])?")
 _DEFAULT_NATIVE_QEMU_VERSION = (11, 0, 0)
 _NATIVE_QEMU_MACHINES = {_DEFAULT_NATIVE_QEMU_VERSION: "pc-q35-11.0", (10, 2, 1): "pc-q35-10.2"}
-_NATIVE_BOOT_COMMAND_LINES = (SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE)
+_NATIVE_BOOT_COMMAND_LINES = (
+    SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE, SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE,
+)
 # Both reviewed versions expose these virtio_net_properties in both
 # directions, including segmentation, receive metadata and tunnel GSO.
 _DISABLED_FEATURES = (

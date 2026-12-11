@@ -22,6 +22,7 @@ from .simulator_peer import (
 
 _SCOPED_MARKER = b"chameleon.analysis=scoped-routes-v1"
 _UDP_PROBE_MARKER = b"chameleon.analysis=scoped-udp-v1"
+_DNS_PROBE_MARKER = b"chameleon.analysis=scoped-dns-v1"
 _RULES4 = ("-j", "-4", "rule", "show")
 _QUERIES = frozenset((_ADDRESSES, _ROUTES4, _ROUTES6, _RULES4))
 _EXPECTED_RULES = (
@@ -77,7 +78,9 @@ def _require_routes(
         raise ScopedGuestNetworkError("The scoped guest is missing a required IPv4 route")
 
 
-def configure_scoped_guest_routes(enrollment: ScopedGuestRoutes, *, deadline: float, udp_probe: bool = False) -> None:
+def configure_scoped_guest_routes(
+    enrollment: ScopedGuestRoutes, *, deadline: float, udp_probe: bool = False, dns_probe: bool = False,
+) -> None:
     """Verify guest PID 1 and configure only the sidecar's IPv4 host routes.
 
     The caller supplies the immutable boot and ip tool and excludes competing
@@ -92,9 +95,11 @@ def configure_scoped_guest_routes(enrollment: ScopedGuestRoutes, *, deadline: fl
         _remaining(deadline)
         if type(enrollment) is not ScopedGuestRoutes or decode_scoped_guest_routes(enrollment.canonical_json) != enrollment:
             raise ScopedGuestNetworkError("Scoped guest route setup requires its canonical enrollment")
-        if type(udp_probe) is not bool:
+        if type(udp_probe) is not bool or type(dns_probe) is not bool or (dns_probe and not udp_probe):
             raise ScopedGuestNetworkError("The scoped guest requires an exact boot profile")
         marker = _UDP_PROBE_MARKER if udp_probe else _SCOPED_MARKER
+        if dns_probe:
+            marker = _DNS_PROBE_MARKER
         profile = _PeerProfile(marker, enrollment.address, 1024, prefix_length=32)
         routes = tuple(
             ("-4", "route", "add", f"{destination}/32", "dev", "eth0", "scope", "link", "proto", "static",

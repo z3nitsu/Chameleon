@@ -29,6 +29,7 @@ NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE = PROBE_KERNEL_COMMAND_LINE + " chame
 NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE = PROBE_KERNEL_COMMAND_LINE + " net.ifnames=0 chameleon.analysis=paired-v1"
 SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE = PROBE_KERNEL_COMMAND_LINE + " net.ifnames=0 chameleon.analysis=scoped-routes-v1"
 UDP_PEER_PROBE_KERNEL_COMMAND_LINE = PROBE_KERNEL_COMMAND_LINE + " net.ifnames=0 chameleon.analysis=scoped-udp-v1"
+SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE = PROBE_KERNEL_COMMAND_LINE + " net.ifnames=0 chameleon.analysis=scoped-dns-v1"
 _LOCAL_PATH = re.compile(r"(?:/[A-Za-z0-9._-]+)+")
 _PROBE_TEXT = {"": ("", True)}
 _SERIAL_RULES = {

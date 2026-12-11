@@ -3,16 +3,17 @@
 
 import argparse
 import json
-from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from chameleon.config import read_json_object
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
 from chameleon.network_environment import NetworkEnvironmentPlan, validate_network_environment
-from chameleon.probe_profile import SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE
-from chameleon.scoped_route_probe_init import SCOPED_ROUTE_FILE, UDP_PEER_PROBE_FILE
-from chameleon.scoped_route_probe_receipt import ScopedRouteProbeReceipt
+from chameleon.probe_profile import (
+    SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE, SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE,
+)
+from chameleon.scoped_route_probe_init import DNS_FRONTEND_PROBE_FILE, SCOPED_ROUTE_FILE, UDP_PEER_PROBE_FILE
+from chameleon.scoped_route_probe_receipt import ScopedDnsFrontendProbeReceipt, ScopedRouteProbeReceipt
 from chameleon.udp_peer_probe_enrollment import UdpPeerProbeEnrollment, compile_udp_peer_probe, require_probe_routes
 
 from . import build_blackout_probe as probe
@@ -22,12 +23,17 @@ from . import build_network_smoke as network
 
 _ROUTE_PATH = f"etc/chameleon/{SCOPED_ROUTE_FILE}"
 _UDP_PROBE_PATH = f"etc/chameleon/{UDP_PEER_PROBE_FILE}"
+_DNS_PROBE_PATH = f"etc/chameleon/{DNS_FRONTEND_PROBE_FILE}"
 _BASE_PROGRAMS = frozenset({"usr/bin/python3.14", "lib64/ld-linux-x86-64.so.2"})
 _DYNAMIC_PROGRAMS = frozenset({"usr/bin/python3.14", "usr/sbin/ip"})
 _REQUIRED = _BASE_PROGRAMS | {"usr/lib/python3.14/encodings/__init__.py"}
 _PROJECT_MODULES = network._PROJECT_MODULES + (
     "guest_route_enrollment.py", "guest_scoped_network.py", "network_ipv4.py", "scoped_route_probe_console.py",
     "scoped_route_probe_init.py", "udp_peer_probe_enrollment.py",
+)
+_DNS_PROJECT_MODULES = (
+    "dns_frontend_probe.py", "dns_frontend_probe_console.py", "dns_frontend_probe_enrollment.py",
+    "network_service_wire.py", "udp_peer_probe.py",
 )
 
 
@@ -62,16 +68,26 @@ def build_scoped_route_probe(
     busybox: Path, busybox_sha256: str, runtime_root: Path, runtime_manifest: Path, runtime_manifest_sha256: str,
     output: Path, *, environment: NetworkEnvironmentPlan, machine_id: str, guest_mac: str,
     udp_role: str | None = None, peer_machine_id: str | None = None, peer_mac: str | None = None,
-    tcp_peer_returns: bool = False, udp_instance_id: str | None = None,
-) -> ScopedRouteProbeReceipt:
+    tcp_peer_returns: bool = False, udp_instance_id: str | None = None, dns_instance_id: str | None = None,
+) -> ScopedRouteProbeReceipt | ScopedDnsFrontendProbeReceipt:
     """Compile one machine's route enrollment and write a new initramfs."""
     try:
+        if dns_instance_id is not None and (tcp_peer_returns or any(option is not None for option in (
+            udp_role, peer_machine_id, peer_mac, udp_instance_id,
+        ))):
+            raise ScopedRouteProbeBuildError("The DNS frontend probe cannot include UDP peer or TCP return options")
         routes = compile_scoped_guest_routes(environment, machine_id, guest_mac, tcp_peer_returns=tcp_peer_returns)
         udp_probe = _udp_enrollment(environment, machine_id, guest_mac, udp_role, peer_machine_id, peer_mac, udp_instance_id)
         if udp_probe is not None:
             if tcp_peer_returns:
                 raise ScopedRouteProbeBuildError("The UDP peer probe requires its original route scope")
             require_probe_routes(udp_probe, routes)
+        dns_probe = None
+        if dns_instance_id is not None:
+            from chameleon.dns_frontend_probe_enrollment import compile_dns_frontend_probe, require_dns_probe_routes
+
+            dns_probe = compile_dns_frontend_probe(environment, machine_id, guest_mac, instance_id=dns_instance_id)
+            require_dns_probe_routes(dns_probe, routes)
         runtime._check_digest(busybox_sha256, "BusyBox")
         runtime._check_digest(runtime_manifest_sha256, "Scoped route runtime manifest")
         binary = probe._read_source(busybox, probe.MAX_BUSYBOX_BYTES, "BusyBox")
@@ -97,26 +113,31 @@ def build_scoped_route_probe(
         if not init.startswith(b"#!/bin/busybox sh\n") or not init.endswith(b"\n") or b"\r" in init or b"\0" in init:
             raise ScopedRouteProbeBuildError("The scoped route init requires the reviewed BusyBox shebang and LF line endings")
         modules = _PROJECT_MODULES if udp_probe is None else (*_PROJECT_MODULES, "udp_peer_probe.py")
+        if dns_probe is not None:
+            modules = (*_PROJECT_MODULES, *_DNS_PROJECT_MODULES)
         files.update({f"{network._PACKAGE}/{module}": probe._read_source(
             network._ROOT / "chameleon" / module, network._MAX_MODULE_BYTES, "Reviewed scoped route source",
         ) for module in modules})
         files.update({"bin/busybox": binary, "init": init, _ROUTE_PATH: routes.canonical_json})
         if udp_probe is not None:
             files[_UDP_PROBE_PATH] = udp_probe.canonical_json
+        if dns_probe is not None:
+            files[_DNS_PROBE_PATH] = dns_probe.canonical_json
         directories.update({"dev", "proc", "sys", "tmp"})
         directories.update(str(parent) for name in files for parent in PurePosixPath(name).parents if parent.parts)
         archive = runtime._archive(
-            files, directories, runtime_executables=executables, read_only=frozenset({_ROUTE_PATH, _UDP_PROBE_PATH}),
+            files, directories, runtime_executables=executables, read_only=frozenset({_ROUTE_PATH, _UDP_PROBE_PATH, _DNS_PROBE_PATH}),
         )
         if len(archive) >= MAX_BOOT_ARTIFACT_BYTES:
             raise ScopedRouteProbeBuildError("The compressed route probe image exceeds the boot artifact byte limit")
         probe._write_new(output, archive)
-        cmdline = SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE if udp_probe is None else UDP_PEER_PROBE_KERNEL_COMMAND_LINE
-        return ScopedRouteProbeReceipt(
-            cmdline, routes.machine_id, routes.environment_sha256, routes.sha256,
-            busybox_sha256, runtime_manifest_sha256, runtime._sha256(init), runtime._sha256(archive), len(archive),
-            udp_probe.sha256 if udp_probe is not None else None,
-        )
+        receipt_fields = (routes.machine_id, routes.environment_sha256, routes.sha256, busybox_sha256,
+                          runtime_manifest_sha256, runtime._sha256(init), runtime._sha256(archive), len(archive))
+        if dns_probe is not None:
+            return ScopedDnsFrontendProbeReceipt(SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE, *receipt_fields, dns_probe.sha256)
+        if udp_probe is not None:
+            return ScopedRouteProbeReceipt(UDP_PEER_PROBE_KERNEL_COMMAND_LINE, *receipt_fields, udp_probe.sha256)
+        return ScopedRouteProbeReceipt(SCOPED_ROUTE_PROBE_KERNEL_COMMAND_LINE, *receipt_fields)
     except ScopedRouteProbeBuildError:
         raise
     except (ValueError, OSError) as exc:
@@ -137,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tcp-peer-returns", action="store_true", help="Include host routes to authorized TCP initiators")
     parser.add_argument("--udp-role", choices=("sender", "receiver"))
     parser.add_argument("--udp-instance-id", help="Bind the fixed UDP payloads to one enrolled environment instance")
+    parser.add_argument("--dns-instance-id", help="Build the fixed local DNS frontend probe for one enrolled instance")
     parser.add_argument("--peer-machine-id")
     parser.add_argument("--peer-mac")
     args = parser.parse_args(argv)
@@ -146,10 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         receipt = build_scoped_route_probe(**inputs)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
-    data = asdict(receipt)
-    if receipt.udp_probe_sha256 is None:
-        del data["udp_probe_sha256"]
-    print(json.dumps(data, sort_keys=True))
+    print(json.dumps(receipt.to_dict(), sort_keys=True))
     return 0
 
 
