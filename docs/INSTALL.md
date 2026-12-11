@@ -68,6 +68,13 @@ chameleon blackout recover --lab LAB.json --state STATE_DIRECTORY --world BLACKO
 
 Use the same enrollment, state directory, and Blackout world for recovery. It reconciles pending work and can retry publication after verified cleanup. New runs seal the controller lifecycle alongside the captured guest evidence. [Controller lifecycle](ARCHITECTURE.md#lifecycle-and-recovery) · [Retained lifecycle records](COLLECTION.md#controller-lifecycle-records)
 
+From a reviewed checkout, the enrolled operator can verify snapshot and disk refusal on the authorized powered-off guest. The opt-in test checks the original baseline before and after and submits only read-only libvirt queries. It changes the expected pins in memory.
+
+```sh
+CHAMELEON_NATIVE_BLACKOUT_PREFLIGHT_LAB="$LAB" \
+  python3 -B -m unittest discover -s tests -p test_libvirt_control.py -v
+```
+
 #### Enroll the quiet control
 
 Build the reviewed quiet initramfs from the same pinned BusyBox and Linux runtime inputs used for the Blackout smoke image.

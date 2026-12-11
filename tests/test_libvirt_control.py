@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import os
 import subprocess
+import sys
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from threading import Event
 from time import monotonic
 from unittest.mock import Mock, patch
 
 from chameleon.controller import Budget, RunCancelled
 from chameleon.libvirt_control import BoundLibvirtControl, LibvirtControlError, _run_virsh
+from chameleon.smoke_cli import load_smoke_lab
 from chameleon.storage import Qcow2Metadata, StorageError, StoragePolicy, StorageReceipt
 from chameleon.virtualization import LabBinding, PreflightError
 from test_virtualization import ACTIVE_XML, DOMAIN_INFO, DOMAIN_XML, PAUSED_INFO, PAUSED_REASON, SNAPSHOT_XML, binding_data
@@ -353,3 +357,47 @@ class LocalVirshRunnerTests(unittest.TestCase):
         process.kill.assert_called_once()
         process.wait.assert_called_once_with(timeout=0.1)
         process.stdout.close.assert_called_once()
+
+
+@unittest.skipUnless(
+    sys.platform == "linux" and os.environ.get("CHAMELEON_NATIVE_BLACKOUT_PREFLIGHT_LAB"),
+    "set CHAMELEON_NATIVE_BLACKOUT_PREFLIGHT_LAB for an authorized powered-off Linux Blackout enrollment",
+)
+class NativeBlackoutIdleControlTests(unittest.TestCase):
+    def test_original_idle_enrollment_rejects_wrong_xml_digests_and_disk_inode(self):
+        lab = load_smoke_lab(Path(os.environ["CHAMELEON_NATIVE_BLACKOUT_PREFLIGHT_LAB"]))
+        binding, storage_policy = lab.binding, lab.storage
+        domain = ("--domain", binding.domain_uuid)
+        read_only_requests = {
+            (*_READ, "dominfo", *domain),
+            (*_READ, "dumpxml", *domain, "--inactive"),
+            (*_READ, "snapshot-dumpxml", *domain, "--snapshotname", binding.snapshot_name),
+            (*_READ, "snapshot-current", *domain, "--name"),
+        }
+
+        def runner(argv, limit, budget):
+            self.assertTrue(argv in read_only_requests, "Live preflight attempted a request outside the enrolled read-only set")
+            return _run_virsh(argv, limit, budget)
+
+        budget = Budget("a" * 32, monotonic() + 30)
+        enrolled = BoundLibvirtControl(binding, storage_policy, runner=runner)
+        before = enrolled.inspect_idle(budget)
+        for field, error in (
+            ("snapshot_xml_sha256", "The snapshot XML differs from the reviewed digest."),
+            ("domain_xml_sha256", "The domain XML differs from the reviewed digest."),
+        ):
+            digest = getattr(binding, field)
+            wrong_digest = ("1" if digest[0] == "0" else "0") + digest[1:]
+            changed_binding = replace(binding, **{field: wrong_digest})
+            changed_policy = replace(storage_policy, lab_binding_sha256=changed_binding.sha256)
+            with self.subTest(field=field):
+                with self.assertRaises(PreflightError) as rejected:
+                    BoundLibvirtControl(changed_binding, changed_policy, runner=runner).inspect_idle(budget)
+                self.assertEqual(str(rejected.exception), error)
+
+        wrong_inode = 1 if storage_policy.inode != 1 else 2
+        with self.assertRaises(StorageError) as rejected:
+            BoundLibvirtControl(binding, replace(storage_policy, inode=wrong_inode), runner=runner).inspect_idle(budget)
+        self.assertEqual(str(rejected.exception), "Disk identity differs from the enrolled filesystem device, inode, or owner")
+        after = enrolled.inspect_idle(budget)
+        self.assertTrue(replace(after, checked_at_utc=before.checked_at_utc) == before, "The enrolled idle storage facts changed")
