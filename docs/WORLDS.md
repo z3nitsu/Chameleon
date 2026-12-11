@@ -62,6 +62,21 @@ All senders submit their probe before the driver reads the receiver streams. In 
 
 The packet is scoped to these local broker and peer-stream observations. Its digest identifies the bytes supplied to the verifier and the report checks their consistency. Use the managed procedure below for guest execution, containment and cleanup evidence. [Concurrent native qualification](#qualify-concurrent-native-udp-environments)
 
+### Local broker isolation study
+
+Run the fixed study as an ordinary user on Linux. It uses two environments, `alpha` and `beta`, over owned anonymous Unix socketpairs. The sender and receiver reuse their respective IP and MAC addresses across instances. Each instance also has a witness on the sender's segment with an address unique to that instance.
+
+```sh
+umask 077
+demo_dir=$(mktemp -d)
+python -m chameleon network demo-broker-isolation > "$demo_dir/isolation.json"
+python -m chameleon network verify-broker-isolation "$demo_dir/isolation.json"
+```
+
+Each sender sends an allowed datagram to its receiver before and after three denied attempts. The denied destinations are the ungranted local witness, the other instance's witness, and a TEST-NET address outside both plans. The receiver also sends allowed control datagrams to the sender and to the local witness. The study reads every output stream through clean EOF and checks that it carries only its expected frames.
+
+The `local-udp-broker-isolation` version 1 packet retains exact ingress frames, any completed writes, attributed ports, per-port completion times, and the bytes read independently from the peer streams. The verifier checks each port's fixed sequence and returns byte locators for the recorded cases. The TEST-NET address exists only in the fixture frame. These observations cover the local broker and its owned streams. Live guest delivery and containment on the native deployment require separate qualification. [Native qualification](#qualify-concurrent-native-udp-environments)
+
 ### Scoped guest route probe
 
 `python -m tools.build_scoped_route_probe` derives one guest's exact host routes from a version 1 environment. Supply the environment JSON with `--environment`, the connected machine ID with `--machine-id`, and its enrolled locally administered unicast MAC with `--guest-mac`. Pass the pinned BusyBox, private runtime root and manifest, their digests, and an unused output path. Run the tool with `--help` for the full options. [Probe builder](../tools/build_scoped_route_probe.py)

@@ -38,6 +38,9 @@ def main(argv: list[str] | None = None) -> int:
     verify_demo.add_argument("packet", type=Path, help="Path to the saved demonstration JSON")
     verify_demo.add_argument("--instance", help="Environment ID, such as alpha, beta or instance-03")
     verify_demo.add_argument("--outcome", help="Exchange outcome from the verified report")
+    network_actions.add_parser("demo-broker-isolation", help="Record fixed isolation controls on local Unix socketpairs")
+    verify_isolation = network_actions.add_parser("verify-broker-isolation", help="Replay a saved local broker isolation packet")
+    verify_isolation.add_argument("packet", type=Path, help="Path to the saved isolation packet JSON")
     network_actions.add_parser("check-unix-diag", help="Check Linux socket diagnostic prerequisites without opening a socket")
     check_transports = network_actions.add_parser(
         "check-native-transports", help="Exercise native Linux transport permissions using owned local resources",
@@ -322,6 +325,14 @@ def main(argv: list[str] | None = None) -> int:
                 from .broker_demo import verify_broker_demo_packet
 
                 output = verify_broker_demo_packet(args.packet, instance_id=args.instance, outcome=args.outcome)
+            elif args.action == "demo-broker-isolation":
+                from .broker_isolation import run_broker_isolation
+
+                output = run_broker_isolation()
+            elif args.action == "verify-broker-isolation":
+                from .broker_isolation import verify_broker_isolation_packet
+
+                output = verify_broker_isolation_packet(args.packet)
             elif args.action == "check-unix-diag":
                 from .host_link_identity import pin_network_namespace
                 from .link_topology import LinkTopologyError
@@ -579,7 +590,7 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigurationError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
-    if args.command == "compare" or (args.command == "network" and args.action == "demo-broker"):
+    if args.command == "compare" or (args.command == "network" and args.action in ("demo-broker", "demo-broker-isolation")):
         print(json.dumps(output, separators=(",", ":"), sort_keys=True))
     else:
         print(json.dumps(output, indent=2, sort_keys=True))
