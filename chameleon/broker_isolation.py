@@ -8,10 +8,10 @@ import socket
 import sys
 from time import monotonic
 
+from .broker_isolation_capture import verify_isolation_broker_capture
 from .broker_isolation_fixture import IsolationEnvironment, isolation_fixture
 from .config import ConfigurationError, decode_json_object
 from .controller import Budget, RunCancelled
-from .ethernet_broker_evidence import _collect_rows
 from .events import MAX_COUNTER
 from .evidence_manifest import _fields, canonical_json
 from .network_ethernet import EthernetPort
@@ -65,13 +65,9 @@ def _capture_document(
 ) -> dict[str, object]:
     port = capture.port
     cases = [case for case in fixture.cases if case.ingress == port]
-    if len(cases) != len(capture.exchanges):
-        raise ConfigurationError("The isolation broker did not consume the exact control sequence")
     lines = []
     for case, exchange, completed in zip(cases, capture.exchanges, capture.completed_ns, strict=True):
         reply = exchange.delivery
-        if exchange.impairment is not None or (reply is not None and reply.kind != "udp"):
-            raise ConfigurationError("An isolation control recorded an unexpected delivery kind or impairment")
         lines.append(canonical_json({
             "case": case.name, "completed_ns": completed, "ingress_frame": exchange.ingress_frame.hex(),
             "write": None if reply is None else {"machine_id": reply.egress.attachment.machine_id, "frame": reply.frame.hex()},
@@ -84,15 +80,14 @@ def _make_packet(
     fixtures: tuple[IsolationEnvironment, ...], results: tuple[EthernetServiceResult, ...],
     received: dict[EthernetPort, list[str]],
 ) -> dict[str, object]:
-    (start, end), _, _ = _collect_rows(tuple(fixture.binding for fixture in fixtures), results)
+    groups = tuple((fixture.binding, fixture.ports) for fixture in fixtures)
+    start, end = verify_isolation_broker_capture(groups, results)
     by_instance = {result.instance_id: result for result in results}
     environments = []
     for fixture in fixtures:
         binding = fixture.binding
         result = by_instance[binding.instance_id]
         captures = {capture.port: capture for capture in result.captures}
-        if result.reason != "ports-closed" or result.cleanup_failed or captures.keys() != set(fixture.ports):
-            raise ConfigurationError("The isolation broker did not finish with every enrolled port cleanly closed")
         environments.append({
             "instance_id": result.instance_id, "topology": binding.plan.settings(), "topology_sha256": result.environment_sha256,
             "ports": [_capture_document(fixture, captures[port], received[port]) for port in fixture.ports],

@@ -75,6 +75,8 @@ python -m chameleon network verify-broker-isolation "$demo_dir/isolation.json"
 
 Each sender sends an allowed datagram to its receiver before and after three denied attempts. The denied destinations are the ungranted local witness, the other instance's witness, and a TEST-NET address outside both plans. The receiver also sends allowed control datagrams to the sender and to the local witness. The study reads every output stream through clean EOF and checks that it carries only its expected frames.
 
+Before writing the packet, the broker capture verifier checks that each denied datagram reached the exact enrolled ingress as valid UDP, and that it produced no recorded write. It replays the original bytes to verify each positive write and requires a complete capture of every enrolled port. The verifier binds the fixed topology and cases to the adapter's current ports. [Capture verification](../chameleon/broker_isolation_capture.py)
+
 The `local-udp-broker-isolation` version 1 packet retains exact ingress frames, any completed writes, attributed ports, per-port completion times, and the bytes read independently from the peer streams. The verifier checks each port's fixed sequence and returns byte locators for the recorded cases. The TEST-NET address exists only in the fixture frame. These observations cover the local broker and its owned streams. Live guest delivery and containment on the native deployment require separate qualification. [Native qualification](#qualify-concurrent-native-udp-environments)
 
 Open `isolation.json` under **Local broker isolation study** in the workspace's **UDP probes** view to verify the same packet and inspect the original trace rows for either environment. [Browser workspace](RESEARCH.md#browser-workspace)

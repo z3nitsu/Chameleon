@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Build the fixed peer-isolation control for private broker channels."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from .network_attribution import NetworkAttachment, NetworkEnvironmentBindings
+from .config import ConfigurationError
+from .network_attribution import NetworkAttachment, NetworkAttributionError, NetworkAttributor, NetworkEnvironmentBindings
 from .network_environment import validate_network_environment
 from .network_ethernet import EthernetPort
-from .network_frames import UdpFrame, _encode_udp_frame
+from .network_frames import UdpFrame, _encode_udp_frame, decode_network_frame
 
 
 _SENDER_ADDRESS = "192.0.2.10"
@@ -102,4 +103,55 @@ def isolation_fixture() -> tuple[IsolationEnvironment, ...]:
     return (
         _environment("alpha", "192.0.2.11", "192.0.2.12"),
         _environment("beta", "192.0.2.12", "192.0.2.11"),
+    )
+
+
+def _rebind_environment(
+    fixture: IsolationEnvironment, binding: NetworkEnvironmentBindings, ports: dict[str, EthernetPort],
+) -> IsolationEnvironment:
+    cases = []
+    for case in fixture.cases:
+        ingress = ports[case.ingress.attachment.machine_id]
+        egress = None if case.egress is None else ports[case.egress.attachment.machine_id]
+        original = decode_network_frame(case.frame)
+        assert isinstance(original, UdpFrame)
+        frame = _encode_udp_frame(replace(original, source_mac=ingress.guest_mac, destination_mac=ingress.frontend_mac))
+        cases.append(IsolationCase(case.name, ingress, egress, frame))
+    return IsolationEnvironment(binding, tuple(ports[port.attachment.machine_id] for port in fixture.ports), tuple(cases))
+
+
+def bind_isolation_fixture(
+    groups: tuple[tuple[NetworkEnvironmentBindings, tuple[EthernetPort, ...]], ...],
+) -> tuple[IsolationEnvironment, ...]:
+    """Associate the fixed alpha/beta controls with the complete enrolled port inventory."""
+    fixtures = isolation_fixture()
+    templates = {fixture.binding.instance_id: fixture for fixture in fixtures}
+    if type(groups) is not tuple or len(groups) != len(fixtures):
+        raise ConfigurationError("The broker isolation fixture requires its two enrolled environments")
+    bindings: dict[str, NetworkEnvironmentBindings] = {}
+    enrolled: dict[str, dict[str, EthernetPort]] = {}
+    for group in groups:
+        if type(group) is not tuple or len(group) != 2 or type(group[0]) is not NetworkEnvironmentBindings:
+            raise ConfigurationError("The broker isolation fixture requires typed environment and port enrollments")
+        binding, ports = group
+        instance_id = binding.instance_id
+        fixture = templates.get(instance_id)
+        if fixture is None or instance_id in bindings or binding.plan != fixture.binding.plan:
+            raise ConfigurationError("The broker isolation environment differs from the fixed fixture plan")
+        if (
+            type(ports) is not tuple or len(ports) != len(fixture.ports)
+            or any(type(port) is not EthernetPort or port.instance_id != instance_id for port in ports)
+            or {port.attachment for port in ports} != set(binding.attachments)
+            or {port.attachment.machine_id for port in ports} != {port.attachment.machine_id for port in fixture.ports}
+        ):
+            raise ConfigurationError("The broker isolation fixture requires its exact enrolled port roster")
+        bindings[instance_id] = binding
+        enrolled[instance_id] = {port.attachment.machine_id: port for port in ports}
+    try:
+        NetworkAttributor(tuple(bindings.values()))
+    except NetworkAttributionError as exc:
+        raise ConfigurationError("The broker isolation fixture requires independent enrolled environment attachments") from exc
+    return tuple(
+        _rebind_environment(fixture, bindings[instance_id], enrolled[instance_id])
+        for instance_id, fixture in templates.items()
     )
