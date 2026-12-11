@@ -78,10 +78,14 @@ def run_simulator_qdisc_window(
     analysis = decode_qdisc_analysis_peer(analysis_enrollment, boot=boot, peer=peer)
     run_id = peer.sha256[:32]
     setup = Budget(run_id, setup_deadline, cancellation)
+    collect_attempts = neighbors is not None
     with (
         pin_network_namespace() as namespace,
         open_simulator_qdisc_sampler(netem, deadline=setup.deadline) as sampler,
-        open_simulator_dns_terminal(peer, analysis=analysis, namespace=namespace.identity, ifindex=netem.ifindex, budget=setup) as receiver,
+        open_simulator_dns_terminal(
+            peer, analysis=analysis, namespace=namespace.identity, ifindex=netem.ifindex, budget=setup,
+            collect_attempts=collect_attempts,
+        ) as receiver,
     ):
         if neighbors is not None:
             if (
@@ -95,6 +99,7 @@ def run_simulator_qdisc_window(
         first = sampler.sample(deadline=setup.deadline)
         emit(encode_paired_qdisc_sample(
             "before", boot=boot, peer=peer, observation=netem, sample=first, analysis=analysis,
+            ingress=() if collect_attempts else None,
         ), setup)
         work = Budget(run_id, monotonic() + boot.world.timeout_seconds + _STARTUP_ALLOWANCE_SECONDS, cancellation)
         worker = start_worker()
@@ -123,6 +128,7 @@ def run_simulator_qdisc_window(
         last = sampler.sample(deadline=final.deadline)
         emit(encode_paired_qdisc_sample(
             "after", boot=boot, peer=peer, observation=netem, sample=last, analysis=analysis, terminal=terminal,
+            ingress=receiver.attempts if collect_attempts else None,
         ), final)
     # Keep the generation observable while the controller finishes its handoff.
     _wait(max(_MIN_HOST_RETIREMENT_SECONDS, work.deadline - monotonic()), cancellation)

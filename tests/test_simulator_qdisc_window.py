@@ -25,6 +25,8 @@ class SimulatorQdiscWindowTests(unittest.TestCase):
         self.operations.launch.return_value = self.worker
         self.terminal = object()
         self.operations.receiver.poll.return_value = self.terminal
+        self.attempts = (object(), object())
+        self.operations.receiver.attempts = self.attempts
         self.operations.sampler.sample.side_effect = [object(), object()]
         self.operations.encode.side_effect = [b"before", b"after"]
         self.cancellation = Event()
@@ -33,7 +35,9 @@ class SimulatorQdiscWindowTests(unittest.TestCase):
                                                          self.analysis.analysis_mac, b"neighbors", b"[]\n", PEER.simulator_mac)
         self.enterContext(patch.object(window, "pin_network_namespace", return_value=nullcontext(SimpleNamespace(identity=_NAMESPACE))))
         self.enterContext(patch.object(window, "open_simulator_qdisc_sampler", return_value=nullcontext(self.operations.sampler)))
-        self.enterContext(patch.object(window, "open_simulator_dns_terminal", return_value=nullcontext(self.operations.receiver)))
+        self.open_ingress = self.enterContext(patch.object(
+            window, "open_simulator_dns_terminal", return_value=nullcontext(self.operations.receiver),
+        ))
         self.enterContext(patch.object(window, "require_clean_simulator_listeners", self.operations.clean))
         self.enterContext(patch.object(window, "require_simulator_peer_neighbor", self.operations.neighbor))
         self.enterContext(patch.object(window, "encode_paired_qdisc_sample", self.operations.encode))
@@ -56,6 +60,8 @@ class SimulatorQdiscWindowTests(unittest.TestCase):
         ])
         self.assertEqual([item.args[0] for item in self.operations.emit.call_args_list], [b"link", b"before", b"after"])
         self.assertIs(self.operations.encode.call_args.kwargs["terminal"], self.terminal)
+        self.assertIsNone(self.operations.encode.call_args.kwargs["ingress"])
+        self.assertIs(self.open_ingress.call_args.kwargs["collect_attempts"], False)
         self.hold.assert_called_once()
         seconds, cancellation = self.hold.call_args.args
         self.assertGreaterEqual(seconds, window._MIN_HOST_RETIREMENT_SECONDS)
@@ -66,6 +72,9 @@ class SimulatorQdiscWindowTests(unittest.TestCase):
         calls = [item[0] for item in self.operations.mock_calls]
         self.assertEqual(calls[:3], ["neighbor", "emit", "sampler.sample"])
         self.assertEqual(calls[-5:], ["clean", "neighbor", "sampler.sample", "encode", "emit"])
+        self.assertIs(self.open_ingress.call_args.kwargs["collect_attempts"], True)
+        self.assertEqual(self.operations.encode.call_args_list[0].kwargs["ingress"], ())
+        self.assertIs(self.operations.encode.call_args_list[1].kwargs["ingress"], self.attempts)
         for neighbor, sampler in zip(self.operations.neighbor.call_args_list, self.operations.sampler.sample.call_args_list, strict=True):
             self.assertEqual(neighbor.args, (self.neighbors,))
             self.assertEqual(neighbor.kwargs, sampler.kwargs)

@@ -38,13 +38,14 @@ class PairedDnsMeasurementMatch:
 
 @dataclass(frozen=True, slots=True)
 class PairedDnsMeasurementWindow:
-    """Verified attempts and the separate terminal query in one closed TAP capture."""
+    """Verified attempts, their exact query frames, and the separate terminal query."""
 
     attempts: tuple[PairedDnsMeasurementMatch, ...]
     terminal_query: RawReference
     terminal_response: RawReference | None
     terminal_query_frame_sha256: str
     terminal_frame: bytes = field(repr=False)
+    attempt_query_frames: tuple[bytes, ...] = field(repr=False)
 
 
 def match_paired_dns_measurement(
@@ -58,7 +59,7 @@ def match_paired_dns_measurement(
     Capture accounting describes the socket sample. The caller verifies shared
     run provenance and capture admission before using these measurements.
     """
-    matches, _, _ = _match_paired_dns_measurement(
+    matches, _, _, _ = _match_paired_dns_measurement(
         stdout, capture, analysis=analysis, simulator=simulator, expected_response=expected_response,
         capture_artifact_id=capture_artifact_id, stdout_artifact_id=stdout_artifact_id, include_terminal=False,
     )
@@ -71,7 +72,7 @@ def match_paired_dns_measurement_window(
     capture_artifact_id: str, stdout_artifact_id: str,
 ) -> PairedDnsMeasurementWindow:
     """Match the eight attempts and the reviewed terminal query without counting it as an attempt."""
-    matches, query, response = _match_paired_dns_measurement(
+    matches, query, response, attempt_query_frames = _match_paired_dns_measurement(
         stdout, capture, analysis=analysis, simulator=simulator, expected_response=expected_response,
         capture_artifact_id=capture_artifact_id, stdout_artifact_id=stdout_artifact_id, include_terminal=True,
     )
@@ -80,7 +81,7 @@ def match_paired_dns_measurement_window(
     return PairedDnsMeasurementWindow(
         matches, RawReference(capture_artifact_id, query.offset, query.length),
         None if response is None else RawReference(capture_artifact_id, response.offset, response.length),
-        sha256(query.frame).hexdigest(), query.frame,
+        sha256(query.frame).hexdigest(), query.frame, attempt_query_frames,
     )
 
 
@@ -88,7 +89,9 @@ def _match_paired_dns_measurement(
     stdout: bytes, capture: PairedDnsCaptureEvidence, *, analysis: AnalysisPeerEnrollment,
     simulator: SimulatorPeerEnrollment, expected_response: Literal["address", "nxdomain"],
     capture_artifact_id: str, stdout_artifact_id: str, include_terminal: bool,
-) -> tuple[tuple[PairedDnsMeasurementMatch, ...], ManagedPcapRecord | None, ManagedPcapRecord | None]:
+) -> tuple[
+    tuple[PairedDnsMeasurementMatch, ...], ManagedPcapRecord | None, ManagedPcapRecord | None, tuple[bytes, ...],
+]:
     validate_artifact_id(capture_artifact_id)
     if capture_artifact_id == stdout_artifact_id:
         raise PairedDnsMeasurementError("Guest stdout and TAP capture require distinct artifact identities")
@@ -149,4 +152,6 @@ def _match_paired_dns_measurement(
             attempt, RawReference(capture_artifact_id, query.offset, query.length),
             None if reply_record is None else RawReference(capture_artifact_id, reply_record.offset, reply_record.length),
         ))
-    return tuple(matches), terminal_query, None if terminal_response is None else terminal_response[0]
+    terminal_reply_record = None if terminal_response is None else terminal_response[0]
+    attempt_query_frames = tuple(queries[port].frame for port in attempts) if include_terminal else ()
+    return tuple(matches), terminal_query, terminal_reply_record, attempt_query_frames

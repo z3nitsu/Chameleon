@@ -349,11 +349,13 @@ def _require_startup_capture_scope(startup: _StagedSimulatorStartup, reservation
     if reservation.spec.fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256:
         provenance = reservation.paired
         try:
-            require_paired_qdisc_startup(
+            initial = require_paired_qdisc_startup(
                 startup.prefix, boot=provenance.simulator_boot, peer=provenance.simulator_peer, analysis=provenance.analysis_peer,
             )
         except PairedQdiscConsoleError as exc:
             raise NetworkSmokeStoreError("The enrolled DNS queue fixture requires an initial simulator counter sample") from exc
+        if initial.ingress is not None and provenance.simulator_image.dns_qdisc_permanent_neighbors is not True:
+            raise NetworkSmokeStoreError("Scheduled simulator DNS ingress requires the permanent-neighbor profile")
 
 
 def _startup(directory: Path, reservation: _Reservation) -> _StagedSimulatorStartup | None:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Observe the reviewed paired DNS terminal query at simulator ingress."""
+"""Observe reviewed paired DNS queries at simulator ingress."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import socket
 import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from ipaddress import IPv4Address
 from math import isfinite
@@ -22,7 +22,9 @@ from .host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from .link_topology import LinkTopologyError, NetworkNamespaceIdentity, _ifindex
 from .network_frames import ETHERNET_HEADER_BYTES, UdpFrame, _checksum, decode_network_frame
 from .network_smoke_enrollment import AnalysisPeerEnrollment
-from .paired_dns_measurement_protocol import TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID, build_query
+from .paired_dns_measurement_protocol import (
+    ATTEMPT_COUNT, TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID, attempt_identity, build_query,
+)
 from .route_netlink import LinkIdentity
 from .simulation import ANALYSIS_ADDRESS, DNS_PORT, SIMULATOR_ADDRESS
 from .simulator_peer_enrollment import SimulatorPeerEnrollment
@@ -72,6 +74,23 @@ class SimulatorDnsTerminalObservation:
             raise SimulatorDnsTerminalError("The terminal DNS observation differs from its frame or clock bounds")
 
 
+@dataclass(frozen=True, slots=True)
+class SimulatorDnsAttemptIngress:
+    """Original scheduled query frame and guest monotonic time at userspace readback."""
+
+    index: int
+    frame: bytes = field(repr=False)
+    observed_ns: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.index) is not int or not 0 <= self.index < ATTEMPT_COUNT
+            or type(self.frame) is not bytes or len(self.frame) != MAX_TERMINAL_FRAME_BYTES
+            or type(self.observed_ns) is not int or not 0 <= self.observed_ns <= _MAX_CLOCK_NS
+        ):
+            raise SimulatorDnsTerminalError("The scheduled DNS observation differs from its index, frame or clock bounds")
+
+
 def _expected_terminal(analysis: AnalysisPeerEnrollment, peer: SimulatorPeerEnrollment) -> UdpFrame:
     if (
         type(analysis) is not AnalysisPeerEnrollment or type(peer) is not SimulatorPeerEnrollment
@@ -84,11 +103,19 @@ def _expected_terminal(analysis: AnalysisPeerEnrollment, peer: SimulatorPeerEnro
     )
 
 
+def _expected_attempt(terminal: UdpFrame, index: int) -> UdpFrame:
+    try:
+        port, transaction = attempt_identity(index)
+    except ValueError as exc:
+        raise SimulatorDnsTerminalError("The DNS attempt is outside the reviewed schedule") from exc
+    return replace(terminal, source_port=port, payload=build_query(transaction))
+
+
 def _without_udp_checksum(frame: bytes) -> bytes:
     return frame[:_CHECKSUM_START] + b"\0\0" + frame[_CHECKSUM_END:]
 
 
-def _terminal_wire_form(frame: bytes, expected: UdpFrame) -> Literal["full", "partial"] | None:
+def _query_wire_form(frame: bytes, expected: UdpFrame) -> Literal["full", "partial"] | None:
     if type(frame) is not bytes or len(frame) != MAX_TERMINAL_FRAME_BYTES:
         return None
     if decode_network_frame(frame) == expected:
@@ -105,13 +132,23 @@ def _terminal_wire_form(frame: bytes, expected: UdpFrame) -> Literal["full", "pa
 
 def require_terminal_dns_query(frame: bytes, *, analysis: AnalysisPeerEnrollment, peer: SimulatorPeerEnrollment) -> None:
     """Verify the enrolled DNS query with its full or exact partial checksum."""
-    if _terminal_wire_form(frame, _expected_terminal(analysis, peer)) is None:
+    if _query_wire_form(frame, _expected_terminal(analysis, peer)) is None:
         raise SimulatorDnsTerminalError("The retained ingress frame differs from the reviewed terminal DNS query")
 
 
 def terminal_dns_frame_identity(frame: bytes, *, analysis: AnalysisPeerEnrollment, peer: SimulatorPeerEnrollment) -> str:
     """Hash the validated frame after zeroing just the UDP checksum field."""
     require_terminal_dns_query(frame, analysis=analysis, peer=peer)
+    return sha256(_without_udp_checksum(frame)).hexdigest()
+
+
+def scheduled_dns_frame_identity(
+    frame: bytes, *, index: int, analysis: AnalysisPeerEnrollment, peer: SimulatorPeerEnrollment,
+) -> str:
+    """Verify a scheduled query and hash its original bytes with only the UDP checksum zeroed."""
+    expected = _expected_attempt(_expected_terminal(analysis, peer), index)
+    if _query_wire_form(frame, expected) is None:
+        raise SimulatorDnsTerminalError("The retained ingress frame differs from the reviewed scheduled DNS query")
     return sha256(_without_udp_checksum(frame)).hexdigest()
 
 
@@ -158,7 +195,7 @@ def _ingress_checksum_form(metadata: list[tuple[int, int, bytes]]) -> Literal["f
 class _SimulatorDnsTerminal:
     def __init__(
         self, channel: socket.socket, pinned: PinnedNetworkNamespace, link: LinkIdentity, identity: tuple[int, int],
-        kernel: str, terminal: UdpFrame, run_id: str,
+        kernel: str, terminal: UdpFrame, run_id: str, *, collect_attempts: bool,
     ) -> None:
         self._channel = channel
         self._pinned = pinned
@@ -169,6 +206,17 @@ class _SimulatorDnsTerminal:
         self._run_id = run_id
         self._active = True
         self._other_frames = 0
+        self._scheduled = {}
+        if collect_attempts:
+            for index in range(ATTEMPT_COUNT):
+                query = _expected_attempt(terminal, index)
+                self._scheduled[query.source_port] = (index, query)
+        self._attempts: list[SimulatorDnsAttemptIngress] = []
+
+    @property
+    def attempts(self) -> tuple[SimulatorDnsAttemptIngress, ...]:
+        """Retain the positively observed scheduled queries in their receive order."""
+        return tuple(self._attempts)
 
     def _require_bound(self) -> None:
         self._pinned.recheck()
@@ -197,12 +245,24 @@ class _SimulatorDnsTerminal:
             observed_ns = monotonic_ns()
             expected_address = (_INTERFACE, _ETH_P_IP, _PACKET_HOST, _ARPHRD_ETHER, self._terminal.source_mac)
             form = _ingress_checksum_form(metadata)
-            if not flags and address == expected_address and form is not None and _terminal_wire_form(frame, self._terminal) == form:
-                if netem._require_paired_init() != self._kernel or netem._inspect_egress() != self._link:
-                    raise SimulatorDnsTerminalError("The paired simulator kernel or ingress link changed")
-                self._require_bound()
-                budget.check()
-                return SimulatorDnsTerminalObservation(frame, observed_ns)
+            if not flags and address == expected_address and form is not None:
+                attempt = None
+                if self._scheduled and len(frame) == MAX_TERMINAL_FRAME_BYTES:
+                    attempt = self._scheduled.get(int.from_bytes(frame[_UDP_START:_UDP_START + 2], "big"))
+                expected = self._terminal if attempt is None else attempt[1]
+                if _query_wire_form(frame, expected) == form:
+                    if netem._require_paired_init() != self._kernel or netem._inspect_egress() != self._link:
+                        raise SimulatorDnsTerminalError("The paired simulator kernel or ingress link changed")
+                    self._require_bound()
+                    budget.check()
+                    if attempt is None:
+                        return SimulatorDnsTerminalObservation(frame, observed_ns)
+                    index, _ = attempt
+                    if self._attempts and index <= self._attempts[-1].index:
+                        raise SimulatorDnsTerminalError("Scheduled DNS ingress indices must be unique and increasing")
+                    self._attempts.append(SimulatorDnsAttemptIngress(index, frame, observed_ns))
+                    reusable = True
+                    return None
             self._other_frames += 1
             if self._other_frames >= _MAX_OTHER_FRAMES:
                 raise SimulatorDnsTerminalError("The simulator terminal DNS background frame bound was reached")
@@ -221,9 +281,11 @@ class _SimulatorDnsTerminal:
 @contextmanager
 def open_simulator_dns_terminal(
     peer: SimulatorPeerEnrollment, *, analysis: AnalysisPeerEnrollment, namespace: NetworkNamespaceIdentity,
-    ifindex: int, budget: Budget,
+    ifindex: int, budget: Budget, collect_attempts: bool = False,
 ) -> Iterator[_SimulatorDnsTerminal]:
     """Open one scoped passive socket before the simulator service child starts."""
+    if type(collect_attempts) is not bool:
+        raise SimulatorDnsTerminalError("Scheduled DNS ingress selection requires a Boolean")
     terminal = _expected_terminal(analysis, peer)
     _require_budget(budget)
     if type(namespace) is not NetworkNamespaceIdentity or not _ifindex(ifindex):
@@ -252,7 +314,9 @@ def open_simulator_dns_terminal(
             raise
         except (OSError, LinkTopologyError, netem.SimulatorNetemError) as exc:
             raise SimulatorDnsTerminalError("Could not open the enrolled simulator terminal DNS ingress") from exc
-        observer = _SimulatorDnsTerminal(channel, pinned, link, identity, kernel, terminal, budget.run_id)
+        observer = _SimulatorDnsTerminal(
+            channel, pinned, link, identity, kernel, terminal, budget.run_id, collect_attempts=collect_attempts,
+        )
         try:
             yield observer
         finally:

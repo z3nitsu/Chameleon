@@ -17,7 +17,9 @@ from chameleon.controller import Budget, RunCancelled
 from chameleon.link_topology import NetworkNamespaceIdentity
 from chameleon.network_frames import UdpFrame, _checksum, _encode_udp_frame
 from chameleon.network_smoke_enrollment import AnalysisPeerEnrollment
-from chameleon.paired_dns_measurement_protocol import TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID, build_query
+from chameleon.paired_dns_measurement_protocol import (
+    ATTEMPT_COUNT, TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID, attempt_identity, build_query,
+)
 from chameleon.route_netlink import LinkIdentity
 from chameleon.simulation import ANALYSIS_ADDRESS, DNS_PORT, SIMULATOR_ADDRESS
 from chameleon.simulator_peer_enrollment import SimulatorPeerEnrollment
@@ -33,6 +35,15 @@ FRAME = _encode_udp_frame(SOURCE)
 # The folded IPv4 pseudo-header sum for 192.0.2.1 to 192.0.2.2, UDP, length 38.
 PARTIAL = FRAME[:40] + b"\x84\x3b" + FRAME[42:]
 NAMESPACE = NetworkNamespaceIdentity(boot_id="11111111-2222-4333-8444-555555555555", device=12, inode=80)
+
+
+def scheduled_query(index):
+    port, transaction = attempt_identity(index)
+    return replace(SOURCE, source_port=port, payload=build_query(transaction))
+
+
+def partial_form(frame):
+    return frame[:40] + b"\x84\x3b" + frame[42:]
 
 
 def metadata(frame, *, status=1, original=None, vlan=0):
@@ -77,6 +88,38 @@ class SimulatorDnsTerminalFrameTests(unittest.TestCase):
             with self.subTest(analysis=analysis), self.assertRaisesRegex(terminal.SimulatorDnsTerminalError, "both enrolled peers"):
                 terminal.require_terminal_dns_query(FRAME, analysis=analysis, peer=SIMULATOR)
 
+    def test_scheduled_identity_requires_exact_port_payload_and_peer_for_every_index(self):
+        for index in range(ATTEMPT_COUNT):
+            wire = _encode_udp_frame(scheduled_query(index))
+            expected = sha256(wire[:40] + b"\0\0" + wire[42:]).hexdigest()
+            for form in (wire, partial_form(wire)):
+                with self.subTest(index=index, form=form):
+                    self.assertNotEqual(wire[40:42], partial_form(wire)[40:42])
+                    self.assertEqual(terminal.scheduled_dns_frame_identity(
+                        form, index=index, analysis=ANALYSIS, peer=SIMULATOR,
+                    ), expected)
+                    with self.assertRaises(terminal.SimulatorDnsTerminalError):
+                        terminal.scheduled_dns_frame_identity(
+                            form, index=(index + 1) % ATTEMPT_COUNT, analysis=ANALYSIS, peer=SIMULATOR,
+                        )
+                    with self.assertRaises(terminal.SimulatorDnsTerminalError):
+                        terminal.require_terminal_dns_query(form, analysis=ANALYSIS, peer=SIMULATOR)
+
+        attempt = scheduled_query(0)
+        for wire in (
+            FRAME,
+            _encode_udp_frame(replace(attempt, payload=scheduled_query(1).payload)),
+            _encode_udp_frame(replace(attempt, source_port=scheduled_query(1).source_port)),
+            _encode_udp_frame(replace(attempt, source_mac=bytes.fromhex("020000000022"))),
+            _encode_udp_frame(replace(attempt, destination_address="192.0.2.3")),
+            _encode_udp_frame(attempt) + b"\0",
+        ):
+            with self.subTest(wire=wire), self.assertRaises(terminal.SimulatorDnsTerminalError):
+                terminal.scheduled_dns_frame_identity(wire, index=0, analysis=ANALYSIS, peer=SIMULATOR)
+        for index in (True, -1, ATTEMPT_COUNT, 0.0):
+            with self.subTest(index=index), self.assertRaisesRegex(terminal.SimulatorDnsTerminalError, "schedule"):
+                terminal.scheduled_dns_frame_identity(FRAME, index=index, analysis=ANALYSIS, peer=SIMULATOR)
+
     def test_socket_factory_starts_with_protocol_zero_and_cloexec(self):
         transport = SimpleNamespace(AF_PACKET=17, SOCK_RAW=3, SOCK_NONBLOCK=2048, SOCK_CLOEXEC=524288, socket=Mock())
         with patch.object(terminal, "socket", transport):
@@ -107,10 +150,77 @@ class SimulatorDnsTerminalObserverTests(unittest.TestCase):
         self.enterContext(patch.object(terminal.socket, "CMSG_SPACE", return_value=40, create=True))
         self.enterContext(patch.object(terminal, "monotonic_ns", return_value=123456))
 
-    def observer(self, *, ifindex=9):
+    def observer(self, *, ifindex=9, **kwargs):
         return terminal.open_simulator_dns_terminal(
-            SIMULATOR, analysis=ANALYSIS, namespace=NAMESPACE, ifindex=ifindex, budget=self.budget,
+            SIMULATOR, analysis=ANALYSIS, namespace=NAMESPACE, ifindex=ifindex, budget=self.budget, **kwargs,
         )
+
+    def test_scheduled_capture_retains_positive_ordered_frames_with_gaps_on_same_socket(self):
+        first = _encode_udp_frame(scheduled_query(2))
+        last = partial_form(_encode_udp_frame(scheduled_query(6)))
+        self.channel.recvmsg.side_effect = (
+            (first, metadata(first), 0, self.address), BlockingIOError(),
+            (last, metadata(last, status=1 << 3), 0, self.address), self.channel.recvmsg.return_value,
+        )
+        with self.observer(collect_attempts=True) as observer, patch.object(
+            terminal, "monotonic_ns", side_effect=(100, 110, 120),
+        ):
+            self.assertEqual(observer.attempts, ())
+            self.assertIsNone(observer.poll(budget=self.budget))
+            snapshot = observer.attempts
+            self.assertIsNone(observer.poll(budget=self.budget))
+            self.assertIsNone(observer.poll(budget=self.budget))
+            self.assertEqual(observer.poll(budget=self.budget), terminal.SimulatorDnsTerminalObservation(FRAME, 120))
+        self.assertEqual(snapshot, (terminal.SimulatorDnsAttemptIngress(2, first, 100),))
+        self.assertEqual(observer.attempts, (*snapshot, terminal.SimulatorDnsAttemptIngress(6, last, 110)))
+        self.open.assert_called_once_with()
+        self.assertEqual(self.channel.recvmsg.call_args_list, [call(72, 40)] * 4)
+
+    def test_default_ignores_scheduled_frames_and_opt_in_rejects_invalid_selection(self):
+        frame = _encode_udp_frame(scheduled_query(0))
+        self.channel.recvmsg.side_effect = (
+            (frame, metadata(frame), 0, self.address), self.channel.recvmsg.return_value,
+        )
+        with self.assertRaisesRegex(terminal.SimulatorDnsTerminalError, "Boolean"), self.observer(collect_attempts=1):
+            self.fail("Invalid attempt collection was opened")
+        self.open.assert_not_called()
+        with self.observer() as observer:
+            self.assertIsNone(observer.poll(budget=self.budget))
+            self.assertEqual(observer.attempts, ())
+            self.assertEqual(observer.poll(budget=self.budget).frame, FRAME)
+
+    def test_scheduled_capture_refuses_duplicate_or_reordered_indices_and_cannot_complete(self):
+        for next_index in (1, 0):
+            first = _encode_udp_frame(scheduled_query(1))
+            second = _encode_udp_frame(scheduled_query(next_index))
+            self.channel.recvmsg.side_effect = (
+                (first, metadata(first), 0, self.address), (second, metadata(second), 0, self.address),
+                self.channel.recvmsg.return_value,
+            )
+            with self.subTest(next_index=next_index), self.observer(collect_attempts=True) as observer:
+                self.assertIsNone(observer.poll(budget=self.budget))
+                with self.assertRaisesRegex(terminal.SimulatorDnsTerminalError, "unique and increasing"):
+                    observer.poll(budget=self.budget)
+                self.assertEqual(observer.attempts, (terminal.SimulatorDnsAttemptIngress(1, first, 123456),))
+                with self.assertRaisesRegex(terminal.SimulatorDnsTerminalError, "no longer active"):
+                    observer.poll(budget=self.budget)
+
+    def test_scheduled_capture_requires_same_enrolled_wire_and_auxiliary_profile(self):
+        attempt = scheduled_query(3)
+        frame = _encode_udp_frame(attempt)
+        wrong_query = _encode_udp_frame(replace(attempt, payload=scheduled_query(4).payload))
+        partial = partial_form(frame)
+        outgoing = self.address[:2] + (4,) + self.address[3:]
+        self.channel.recvmsg.side_effect = (
+            (wrong_query, metadata(wrong_query), 0, self.address), (partial, metadata(partial), 0, self.address),
+            (frame, metadata(frame), 0, outgoing), (frame, metadata(frame), 32, self.address),
+            self.channel.recvmsg.return_value,
+        )
+        with self.observer(collect_attempts=True) as observer:
+            for _ in range(4):
+                self.assertIsNone(observer.poll(budget=self.budget))
+            self.assertEqual(observer.poll(budget=self.budget).frame, FRAME)
+        self.assertEqual(observer.attempts, ())
 
     def test_scoped_socket_accepts_one_exact_frame_without_waiting_for_background(self):
         other = _encode_udp_frame(replace(SOURCE, source_port=TERMINAL_CLIENT_PORT - 1))

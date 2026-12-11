@@ -49,6 +49,8 @@ def _verify_console(
         )
     except PairedQdiscConsoleError as exc:
         raise PairedQdiscEvidenceError(f"Paired qdisc statistics could not be established: {exc}") from exc
+    if observed.after.ingress is not None and provenance.simulator_image.dns_qdisc_permanent_neighbors is not True:
+        raise PairedQdiscEvidenceError("Scheduled simulator DNS ingress requires the permanent-neighbor profile")
     if observed.after.offset < admitted_extent:
         raise PairedQdiscEvidenceError("The terminal qdisc record overlaps the simulator output observed at admission")
     index = canonical_json({

@@ -61,9 +61,9 @@ class PairedDnsMeasurementTests(unittest.TestCase):
             capture_artifact_id="paired-dns-pcap", stdout_artifact_id="fixture-stdout",
         )
 
-    def match_window(self, evidence):
+    def match_window(self, evidence, *, failure=False):
         return match_paired_dns_measurement_window(
-            self.stdout(), evidence, analysis=ANALYSIS, simulator=SIMULATOR, expected_response="address",
+            self.stdout(failure=failure), evidence, analysis=ANALYSIS, simulator=SIMULATOR, expected_response="address",
             capture_artifact_id="paired-dns-pcap", stdout_artifact_id="fixture-stdout",
         )
 
@@ -137,6 +137,11 @@ class PairedDnsMeasurementTests(unittest.TestCase):
         evidence = envelope(capture(*packets, terminal, later_attempt_reply, self.terminal_response))
         window = self.match_window(evidence)
         self.assertEqual(len(window.attempts), ATTEMPT_COUNT)
+        self.assertEqual(window.attempt_query_frames, tuple(self.queries))
+        for attempt, frame_bytes in zip(window.attempts, window.attempt_query_frames, strict=True):
+            ref = attempt.query
+            self.assertEqual(ref.artifact_id, "paired-dns-pcap")
+            self.assertEqual(evidence.pcap[ref.offset + 16:ref.offset + ref.length], frame_bytes)
         self.assertEqual(window.terminal_frame, terminal)
         self.assertEqual(window.terminal_query_frame_sha256, sha256(terminal).hexdigest())
         self.assertEqual(window.attempts[-1].receipt.outcome, "deadline")
@@ -151,6 +156,11 @@ class PairedDnsMeasurementTests(unittest.TestCase):
         self.assertIsNone(window.terminal_response)
         with self.assertRaisesRegex(PairedDnsMeasurementError, "scheduled DNS attempt"):
             self.match(evidence)
+
+    def test_window_refuses_failed_guest_transcript_with_complete_tap_queries(self):
+        evidence = envelope(capture(*self.frames(), self.terminal_query))
+        with self.assertRaisesRegex(PairedDnsMeasurementError, "complete guest"):
+            self.match_window(evidence, failure=True)
 
     def test_window_refuses_early_missing_duplicate_or_malformed_terminal(self):
         packets = self.frames()

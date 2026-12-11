@@ -15,7 +15,7 @@ from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import CoverageStatus
 from chameleon.events import ConnectionAttempt, ConnectionOutcome, DnsResponse, EventType, RawReference
 from chameleon.network_frames import UdpFrame, _encode_udp_frame
-from chameleon.network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256
+from chameleon.network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, SimulatorNeighborEnrollment
 from chameleon.network_smoke_store import (
     DNS_METADATA_ARTIFACT, DNS_PCAP_ARTIFACT, TRANSPORT_METADATA_ARTIFACT, TRANSPORT_PCAP_ARTIFACT,
     read_paired_dns_capture_evidence, read_paired_qdisc_evidence,
@@ -25,6 +25,7 @@ from chameleon.packet_socket_observation import PacketSocketAbsence, PacketSocke
 from chameleon.paired_dns_capture import PairedDnsCaptureError, PairedDnsCaptureResult
 from chameleon.paired_dns_capture_evidence import PAIRED_TRANSPORT_PCAP_COLLECTOR, PairedDnsCaptureEvidence
 from chameleon.paired_dns_filter import matches_paired_dns_frame
+from chameleon.paired_dns_measurement_evidence import verify_paired_dns_measurement
 from chameleon.paired_dns_measurement_protocol import (
     ATTEMPT_COUNT, ATTEMPT_WINDOW_NS, PROFILE, TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID, attempt_identity, build_query, encode_line,
 )
@@ -32,7 +33,7 @@ from chameleon.paired_qdisc_console import encode_paired_qdisc_sample
 from chameleon.pcap import PCAP_COLLECTOR
 from chameleon.replay import ReplayError
 from chameleon.simulation import ANALYSIS_ADDRESS, DNS_PORT, HTTP_PORT, SIMULATOR_ADDRESS
-from chameleon.simulator_dns_terminal import SimulatorDnsTerminalObservation
+from chameleon.simulator_dns_terminal import SimulatorDnsAttemptIngress, SimulatorDnsTerminalObservation
 from chameleon.simulator_paired_console import find_paired_simulator_readiness
 from chameleon.simulator_qdisc_sample import SimulatorQdiscSample
 from chameleon.smoke_journal import Mutation
@@ -173,10 +174,15 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
             self.scenario.lab, self.scenario.root, operator_authorized=True, capture_dns=True, capture_tcp=capture_tcp,
         )
 
-    def configure_qdisc(self, *, include_initial=True, preserved_output=True, natural_shutdown=False):
+    def configure_qdisc(self, *, include_initial=True, preserved_output=True, natural_shutdown=False, scheduled_ingress=False):
         a, s = self.scenario.lab.analysis, self.scenario.lab.simulator
         analysis_image = replace(a.image, fixture_sha256=NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256)
         simulator_image = replace(s.image, dns_qdisc_analysis_peer_sha256=a.peer_enrollment.sha256)
+        if scheduled_ingress:
+            peer = s.peer_enrollment
+            neighbor = SimulatorNeighborEnrollment(peer.simulator_mac, peer.link_policy_sha256)
+            analysis_image = replace(analysis_image, dns_qdisc_simulator_neighbor_sha256=neighbor.sha256)
+            simulator_image = replace(simulator_image, dns_qdisc_permanent_neighbors=True)
         self.scenario.lab = replace(
             self.scenario.lab, analysis=replace(a, image=analysis_image), simulator=replace(s, image=simulator_image),
         )
@@ -198,9 +204,12 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
             return raw
 
         rows = [{"profile": PROFILE, "origin_ns": 1_000}]
+        ingress = []
         for index in range(ATTEMPT_COUNT):
             port, transaction = attempt_identity(index)
-            query(port, transaction)
+            raw_query = query(port, transaction)
+            if scheduled_ingress:
+                ingress.append(SimulatorDnsAttemptIngress(index, raw_query, 1_020 + index))
             reply = dns(transaction=transaction, flags=0x8400, answers=(A_RECORD,))
             raw = _encode_udp_frame(UdpFrame(simulator_mac, analysis_mac, SIMULATOR_ADDRESS, ANALYSIS_ADDRESS,
                                              DNS_PORT, port, reply))
@@ -217,11 +226,13 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
         boot, peer = s.simulator_boot, s.peer_enrollment
         sample_options = {"boot": boot, "peer": peer, "analysis": a.peer_enrollment, "observation": _OBSERVATION}
         before = encode_paired_qdisc_sample(
-            "before", sample=SimulatorQdiscSample(_NAMESPACE, 1_000, 1_010, _listing(BASELINE)), **sample_options,
+            "before", sample=SimulatorQdiscSample(_NAMESPACE, 1_000, 1_010, _listing(BASELINE)),
+            ingress=() if scheduled_ingress else None, **sample_options,
         )
         after = encode_paired_qdisc_sample(
             "after", sample=SimulatorQdiscSample(_NAMESPACE, 1_100, 1_120, _listing(BASELINE, bytes_count=768, packets=8)),
-            terminal=SimulatorDnsTerminalObservation(terminal, 1_090), **sample_options,
+            terminal=SimulatorDnsTerminalObservation(terminal, 1_090),
+            ingress=tuple(ingress) if scheduled_ingress else None, **sample_options,
         )
         self.scenario.prefix = link_frame(boot=boot, peer=peer) + (before if include_initial else b"") + ready_frame(boot=boot)
         self.scenario.ready = find_paired_simulator_readiness(self.scenario.prefix, boot=boot, peer=peer)
@@ -304,15 +315,18 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
                          {CoverageStatus.UNAVAILABLE})
 
     def test_qdisc_record_observed_after_capture_close_and_reread_after_original_stop(self):
-        self.configure_qdisc()
+        self.configure_qdisc(scheduled_ingress=True)
         record = self.session().run()
         self.assertEqual((record.outcome, record.cleanup, record.evidence, record.exit_code, record.pending),
                          (Outcome.COMPLETED, CleanupStatus.VERIFIED, EvidenceStatus.COMPLETE, 0, False))
         self.assertEqual(self.timeline[-6:], [
             ("finish", "running"), ("close",), ("active-qdisc",), ("stop", ANALYSIS, False), ("stop", SIMULATOR, False), ("stopped-qdisc",),
         ])
-        evidence = read_paired_qdisc_evidence(self.scenario.bundle())
+        bundle = self.scenario.bundle()
+        evidence = read_paired_qdisc_evidence(bundle)
         self.assertEqual((evidence.console, evidence.observation.delta.packets), (self.simulator_console, 8))
+        report = verify_paired_dns_measurement(bundle, manifest_sha256=bundle.manifest.sha256)
+        self.assertEqual(report["queue_window"]["attempt_ingress"]["observed_count"], ATTEMPT_COUNT)
 
     def test_qdisc_missing_initial_sample_blocks_analysis_and_resets_both_roles(self):
         self.configure_qdisc(include_initial=False)

@@ -33,7 +33,7 @@ from chameleon.replay import ReplayError, prepare_bundle_replay
 from chameleon.replay_verification import verify_replay_bundles
 from chameleon.simulation import ANALYSIS_ADDRESS, DNS_PORT, SIMULATOR_ADDRESS, compile_simulation
 from chameleon.simulator_boot import enroll_simulator_boot
-from chameleon.simulator_dns_terminal import SimulatorDnsTerminalObservation
+from chameleon.simulator_dns_terminal import SimulatorDnsAttemptIngress, SimulatorDnsTerminalObservation
 from chameleon.simulator_qdisc_sample import SimulatorQdiscSample
 from chameleon.worlds import validate_world
 from fixtures import blackout_smoke_supervisor as supervisor
@@ -65,15 +65,20 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
         self.analysis_mac = bytes.fromhex(staged.provenance.analysis_peer.analysis_mac.replace(":", ""))
         self.simulator_mac = bytes.fromhex(staged.provenance.simulator_peer.simulator_mac.replace(":", ""))
 
+    def query_frame(self, port, transaction):
+        return _encode_udp_frame(UdpFrame(
+            self.analysis_mac, self.simulator_mac, ANALYSIS_ADDRESS, SIMULATOR_ADDRESS,
+            port, DNS_PORT, build_query(transaction),
+        ))
+
     def transcript(self, *, failed=False, queue=False, no_replies=False):
         rows = []
         packets = []
         count = 3 if failed else ATTEMPT_COUNT
         for index in range(count):
             port, transaction = attempt_identity(index)
-            query = frame(build_query(transaction), client_port=port)
             reply = dns(transaction=transaction, flags=0x8400, answers=(A_RECORD,))
-            packets.append(self.simulator_mac + self.analysis_mac + query[12:])
+            packets.append(self.query_frame(port, transaction))
             if not no_replies and index != 4:
                 received = frame(reply, client_port=port, response=True)
                 packets.append(self.analysis_mac + self.simulator_mac + received[12:])
@@ -119,7 +124,18 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
     def read(self, bundle):
         return verify_paired_dns_measurement(bundle, manifest_sha256=bundle.manifest.sha256)
 
-    def seal_queue(self, run_id=_BASELINE, *, change_ingress=False, permanent=True, full_loss=False, no_replies=False):
+    @staticmethod
+    def changed_ip_ttl(frame):
+        header = bytearray(frame[14:34])
+        header[8] -= 1
+        header[10:12] = b"\0\0"
+        header[10:12] = _checksum(bytes(header)).to_bytes(2, "big")
+        return frame[:14] + bytes(header) + frame[34:]
+
+    def seal_queue(
+        self, run_id=_BASELINE, *, change_ingress=False, permanent=True, full_loss=False, no_replies=False,
+        ingress_indices=None, changed_attempt=None,
+    ):
         staged = self.staged
         provenance = staged.provenance
         digest = NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256
@@ -152,23 +168,28 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
             ),
         )
         staged.reservation.update(spec=staged.spec, paired=staged.provenance, world=staged.world)
-        tap = _encode_udp_frame(UdpFrame(
-            self.analysis_mac, self.simulator_mac, ANALYSIS_ADDRESS, SIMULATOR_ADDRESS,
-            TERMINAL_CLIENT_PORT, DNS_PORT, build_query(TERMINAL_TRANSACTION_ID),
-        ))
+        tap = self.query_frame(TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID)
         ingress = tap[:40] + PARTIAL[40:42] + tap[42:]
         if change_ingress:
-            header = bytearray(ingress[14:34])
-            header[8] -= 1
-            header[10:12] = b"\0\0"
-            header[10:12] = _checksum(bytes(header)).to_bytes(2, "big")
-            ingress = ingress[:14] + bytes(header) + ingress[34:]
+            ingress = self.changed_ip_ttl(ingress)
+        observed = None
+        if ingress_indices is not None:
+            observations = []
+            for index in ingress_indices:
+                query = self.query_frame(*attempt_identity(index))
+                wire = query[:40] + PARTIAL[40:42] + query[42:]
+                if index == changed_attempt:
+                    wire = self.changed_ip_ttl(wire)
+                observations.append(SimulatorDnsAttemptIngress(index, wire, 120 + index))
+            observed = tuple(observations)
         first = SimulatorQdiscSample(_NAMESPACE, 100, 110, _listing(observation.raw_qdisc))
         counters = {"drops": 9} if full_loss and no_replies else {"bytes_count": 400, "packets": 4, "drops": 3}
         last = SimulatorQdiscSample(_NAMESPACE, 300, 310, _listing(observation.raw_qdisc, **counters))
         args = {"boot": boot, "peer": peer, "analysis": analysis, "observation": observation}
-        before = encode_paired_qdisc_sample("before", sample=first, **args)
-        after = encode_paired_qdisc_sample("after", sample=last, terminal=SimulatorDnsTerminalObservation(ingress, 200), **args)
+        before = encode_paired_qdisc_sample("before", sample=first, ingress=() if observed is not None else None, **args)
+        after = encode_paired_qdisc_sample(
+            "after", sample=last, terminal=SimulatorDnsTerminalObservation(ingress, 200), ingress=observed, **args,
+        )
         staged.prefix = link_frame(observation.raw_qdisc, boot=boot, peer=peer) + before + ready_frame(boot)
         staged.store.reserve(run_id, **staged.reservation, dns_scope=_SCOPE, capture_qdisc=True)
         admission = replace(
@@ -197,12 +218,42 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
         self.assertTrue(record.startswith(b"CHAMELEON_PAIRED_QDISC_V2 "))
 
     def test_full_loss_queue_report_requires_cutoffs_and_preserves_aggregate_drops(self):
-        report = self.read(self.seal_queue(full_loss=True, no_replies=True))
+        bundle = self.seal_queue(full_loss=True, no_replies=True, ingress_indices=tuple(range(ATTEMPT_COUNT)))
+        report = self.read(bundle)
         self.assertEqual(report["full_loss_control"], {
             "status": "expected-observations", "guest_cutoffs": 8, "tap_attempt_replies": 0,
-            "tap_terminal_reply": False, "aggregate_queue_drops": 9,
+            "tap_terminal_reply": False, "aggregate_queue_drops": 9, "simulator_queries_observed": 8,
         })
-        self.assertEqual(report["queue_window"]["delta"]["drops"], 9)
+        queue = report["queue_window"]
+        self.assertEqual(queue["delta"]["drops"], 9)
+        ingress = queue["attempt_ingress"]
+        record = bundle.inspect(RawReference.from_mapping(ingress["simulator_record"]))
+        self.assertTrue(record.startswith(b"CHAMELEON_PAIRED_QDISC_V3 "))
+        self.assertEqual([row["index"] for row in ingress["observations"]], list(range(ATTEMPT_COUNT)))
+        for item in ingress["observations"]:
+            original = bundle.inspect(RawReference.from_mapping(item["tap_query"]))
+            self.assertEqual(original[16:], self.query_frame(*attempt_identity(item["index"])))
+
+    def test_full_loss_report_counts_sparse_simulator_ingress_as_incomplete(self):
+        report = self.read(self.seal_queue(full_loss=True, no_replies=True, ingress_indices=(0, 2, 4, 7)))
+        self.assertEqual(report["full_loss_control"]["status"], "simulator-ingress-incomplete")
+        self.assertEqual(report["full_loss_control"]["simulator_queries_observed"], 4)
+        self.assertEqual([item["index"] for item in report["queue_window"]["attempt_ingress"]["observations"]], [0, 2, 4, 7])
+
+    def test_full_loss_report_marks_legacy_ingress_unavailable(self):
+        report = self.read(self.seal_queue(full_loss=True, no_replies=True))
+        self.assertEqual(report["full_loss_control"]["status"], "requires-simulator-ingress")
+        self.assertIsNone(report["full_loss_control"]["simulator_queries_observed"])
+        self.assertNotIn("attempt_ingress", report["queue_window"])
+
+    def test_scheduled_ingress_rejects_a_valid_frame_from_a_different_tap_path(self):
+        bundle = self.seal_queue(ingress_indices=(0, 5), changed_attempt=5)
+        with self.assertRaisesRegex(PairedDnsMeasurementEvidenceError, "DNS attempt 5 differs"):
+            self.read(bundle)
+
+    def test_initial_scheduled_ingress_profile_requires_the_reciprocal_neighbor_mode(self):
+        with self.assertRaisesRegex(NetworkSmokeStoreError, "Scheduled simulator DNS ingress requires the permanent-neighbor profile"):
+            self.seal_queue(permanent=False, ingress_indices=())
 
     def test_full_loss_report_with_dynamic_neighbors_preserves_the_legacy_observations(self):
         report = self.read(self.seal_queue(permanent=False, full_loss=True, no_replies=True))

@@ -38,7 +38,7 @@ from .paired_qdisc_console import PairedQdiscObservation
 from .paired_qdisc_evidence import PAIRED_QDISC_COLLECTOR
 from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from .pcap import PCAP_COLLECTOR
-from .simulator_dns_terminal import SimulatorDnsTerminalError, terminal_dns_frame_identity
+from .simulator_dns_terminal import SimulatorDnsTerminalError, scheduled_dns_frame_identity, terminal_dns_frame_identity
 from .simulator_paired_console import PairedSimulatorConsoleReadiness
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES
 
@@ -190,6 +190,14 @@ def _verify_queue_window(
         counters = retained.observation
         ingress = terminal_dns_frame_identity(counters.after.terminal.frame, analysis=analysis, peer=peer)
         tap = terminal_dns_frame_identity(packets.terminal_frame, analysis=analysis, peer=peer)
+        for observed in counters.after.ingress or ():
+            index = observed.index
+            simulator_query = scheduled_dns_frame_identity(observed.frame, index=index, analysis=analysis, peer=peer)
+            tap_query = scheduled_dns_frame_identity(packets.attempt_query_frames[index], index=index, analysis=analysis, peer=peer)
+            if simulator_query != tap_query:
+                raise PairedDnsMeasurementEvidenceError(
+                    f"DNS attempt {index} differs between the analysis TAP and simulator ingress"
+                )
     except PairedDnsMeasurementEvidenceError:
         raise
     except (EvidenceError, PairedDnsMeasurementError, SimulatorDnsTerminalError) as exc:
@@ -266,14 +274,20 @@ def _full_loss_control(window: _MeasuredQueueWindow, *, permanent: bool) -> dict
     replies = sum(attempt.response is not None for attempt in attempts)
     terminal_reply = window.packets.terminal_response is not None
     drops = window.counters.delta.drops
+    ingress = window.counters.after.ingress
+    delivered = None if ingress is None else len(ingress)
     status = "expected-observations"
     if not permanent:
         status = "requires-permanent-neighbors"
     elif cutoffs != len(attempts) or replies or terminal_reply or drops == 0:
         status = "unexpected-observations"
+    elif delivered is None:
+        status = "requires-simulator-ingress"
+    elif delivered != len(attempts):
+        status = "simulator-ingress-incomplete"
     return {
         "status": status, "guest_cutoffs": cutoffs, "tap_attempt_replies": replies,
-        "tap_terminal_reply": terminal_reply, "aggregate_queue_drops": drops,
+        "tap_terminal_reply": terminal_reply, "aggregate_queue_drops": drops, "simulator_queries_observed": delivered,
     }
 
 
@@ -281,7 +295,7 @@ def _queue_report(window: _MeasuredQueueWindow) -> dict[str, object]:
     before, after = window.counters.before, window.counters.after
     terminal = after.terminal
     assert terminal is not None
-    return {
+    report = {
         "scope": "simulator-egress-qdisc-aggregate",
         "before": {
             "guest_bracket_ns": [before.before_ns, before.after_ns], "record": before.raw_ref.to_dict(),
@@ -304,6 +318,18 @@ def _queue_report(window: _MeasuredQueueWindow) -> dict[str, object]:
             "The total includes other frames that used the same queue during the interval.",
         ],
     }
+    if after.ingress is not None:
+        report["attempt_ingress"] = {
+            "scheduled_count": len(window.packets.attempts), "observed_count": len(after.ingress),
+            "simulator_record": after.raw_ref.to_dict(),
+            "observations": [{
+                "index": observation.index,
+                "simulator_observed_ns": observation.observed_ns,
+                "simulator_frame_sha256": sha256(observation.frame).hexdigest(),
+                "tap_query": window.packets.attempts[observation.index].query.to_dict(),
+            } for observation in after.ingress],
+        }
+    return report
 
 
 def verify_paired_dns_measurement(bundle: EvidenceBundle, *, manifest_sha256: str) -> dict[str, object]:
