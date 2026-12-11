@@ -18,7 +18,7 @@ from chameleon.world_repeatability_observations import (
     WorldRepeatabilityObservationError, _protocol, assess_world_repeatability_run,
 )
 from fixtures import blackout_smoke_supervisor as supervisor
-from test_fixture_network_corroboration import exchange
+from test_fixture_network_corroboration import exchange, stage_paired_readiness
 from test_fixture_receipts import network
 from test_http_log import LINE
 from test_network_smoke_evidence import result
@@ -40,7 +40,7 @@ class WorldRepeatabilityObservationsTests(unittest.TestCase):
         return self.files.seal(digest, raw, run_id=run_id, interrupted=interrupted,
                                outcome=Outcome.COMPLETED if include_unlink else Outcome.CANCELLED)[0]
 
-    def paired(self, *, dns_code=0, http_code=200, timeout_dns=False):
+    def paired(self, *, dns_code=0, http_code=200, timeout_dns=False, retain_scope=False):
         staged = paired_fixture.PairedHttpStoreTests()
         self.addCleanup(staged.doCleanups)
         staged.setUp()
@@ -48,7 +48,7 @@ class WorldRepeatabilityObservationsTests(unittest.TestCase):
         staged.spec = replace(staged.spec, fixture_sha256=digest)
         staged.paired = replace(staged.paired, analysis_image=replace(staged.paired.analysis_image, fixture_sha256=digest))
         staged.reservation.update(spec=staged.spec, paired=staged.paired)
-        staged._prepare(analysis=False, dns_scope=_SCOPE)
+        stage_paired_readiness(staged, retain_scope=retain_scope)
         if timeout_dns:
             _, trace, _, _ = files_fixture._transcript(fixture_exit=1)
             stdout = (
@@ -139,6 +139,14 @@ class WorldRepeatabilityObservationsTests(unittest.TestCase):
         missing = self.assess(bundle, world=world)
         self.assertFalse(missing["matches"])
         self.assertEqual(missing["dns"]["independent"]["status"], "scope-required")
+        with self.assertRaisesRegex(WorldRepeatabilityObservationError, "DNS evidence.*scope"):
+            self.assess(bundle, world=world, scope=(_SCOPE[0], _SCOPE[1] + 1))
+
+    def test_connected_uses_sealed_admission_with_no_external_dns_scope(self):
+        bundle, world, _, _ = self.paired(retain_scope=True)
+        report = self.assess(bundle, world=world)
+        self.assertTrue(report["matches"])
+        self.assertEqual(report["dns"]["status"], "corroborated")
         with self.assertRaisesRegex(WorldRepeatabilityObservationError, "DNS evidence.*scope"):
             self.assess(bundle, world=world, scope=(_SCOPE[0], _SCOPE[1] + 1))
 

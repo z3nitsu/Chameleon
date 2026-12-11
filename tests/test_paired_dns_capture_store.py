@@ -400,6 +400,9 @@ class PairedDnsCaptureStoreTests(unittest.TestCase):
                     closed=replace(evidence.closed, namespace=wrong_namespace),
                 )
                 altered = self._reseal(bundles[1], artifact_replacements={storage.DNS_METADATA_ARTIFACT: wrong.metadata_bytes})
+                if scoped:
+                    with self.assertRaisesRegex(EvidenceError, "reserved namespace and interface scope"):
+                        storage.read_paired_dns_capture_evidence(altered)
                 with self.assertRaisesRegex(ComparisonError, "Evidence verification failed") as failure:
                     compare_bundles(bundles[:1], (altered,))
                 expected = "namespace and interface scope" if scoped else "capture boot identity differs"

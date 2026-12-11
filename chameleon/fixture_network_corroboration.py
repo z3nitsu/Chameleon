@@ -15,7 +15,7 @@ from .link_topology import NetworkNamespaceIdentity
 from .network_smoke_store import (
     DNS_METADATA_ARTIFACT, DNS_PCAP_ARTIFACT, PAIRED_HTTP_CONSOLE_ARTIFACT, PAIRED_HTTP_INDEX,
     PAIRED_HTTP_LOG_ARTIFACT, TRANSPORT_METADATA_ARTIFACT, TRANSPORT_PCAP_ARTIFACT,
-    read_paired_dns_capture_evidence, read_paired_http_evidence,
+    PairedDnsScopeRequired, read_paired_dns_capture_evidence, read_paired_http_evidence,
 )
 from .packet_capture_pcap import iter_managed_pcap
 from .paired_dns_capture_evidence import PAIRED_TRANSPORT_PCAP_COLLECTOR
@@ -105,11 +105,11 @@ def _matched_dns(
     unavailable = describe_dns_tap(None, None, match_status="unavailable")
     if artifact_status is not None:
         return _Independent(artifact_status), unavailable
-    if expected_scope is None:
-        return _Independent("scope-required"), unavailable
     try:
         evidence = read_paired_dns_capture_evidence(bundle, expected_scope=expected_scope, include_tcp=combined)
         result = evidence.normalize(artifact_id=capture_id)
+    except PairedDnsScopeRequired:
+        return _Independent("scope-required"), unavailable
     except ValueError:
         return _Independent("invalid"), unavailable
 

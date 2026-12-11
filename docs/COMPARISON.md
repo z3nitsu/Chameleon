@@ -70,7 +70,7 @@ Check for unavailable DNS and HTTP receipts in Blackout and DNS `NOERROR` and HT
 
 ### Corroborate one network smoke run
 
-Record the per-run `manifest_sha256` from the fixture profile report when accepting the sealed bundle. For paired runs, retain the host boot ID, namespace device and inode, and analysis TAP ifindex independently with the deployment enrollment. Supply those identities from the original enrollment when verifying DNS capture. Use the same report command without `--dns-scope` for Blackout or runs without retained DNS capture.
+Record the per-run `manifest_sha256` from the fixture profile report when accepting the sealed bundle. The verifier uses the analysis TAP scope from a verified sealed paired admission record when available. For earlier paired bundles that lack the sealed scope, supply the host boot ID, namespace device and inode, and analysis TAP ifindex from the original enrollment. If you supply a scope for a modern bundle, it must match the sealed scope. Omit `--dns-scope` for Blackout or runs without retained DNS capture.
 
 ```sh
 chameleon evidence corroborate-network-smoke "$EVIDENCE_ROOT" "$RUN_ID" \
@@ -86,9 +86,9 @@ The interval describes two software timestamps on the analysis TAP and includes 
 
 ### Verify recorded repeatability across worlds
 
-Use the same reviewed `network-smoke` v2 fixture and configured execution timeout for all runs. Select at least three distinct Blackout runs and at least one run in each of Ghost Internet, Broken Internet, Slow Internet, and Custom. Runs within each world must share their effective world, lab and snapshot, collector versions, and required collection policy. Retain the manifest digests and the independent DNS scopes from the original enrollments.
+Use the same reviewed `network-smoke` v2 fixture and configured execution timeout for all runs. Select at least three distinct Blackout runs and at least one run in each of Ghost Internet, Broken Internet, Slow Internet, and Custom. Runs within each world must share their effective world, lab and snapshot, collector versions, and required collection policy. Retain the manifest digests and any independent DNS scopes needed to verify earlier captures.
 
-The plan is a version 1 JSON object with `version` and `worlds`. The `worlds` object has exactly the keys `blackout`, `ghost-internet`, `broken-internet`, `slow-internet`, and `custom`. Each entry has `world_sha256` and a `runs` array. Each run has `experiment_id`, `manifest_sha256`, and `dns_scope`. Use `null` for a run without a DNS capture scope. For a retained DNS capture, use the enrolled `boot_id`, `device`, `inode`, and `analysis_ifindex` in the `dns_scope` object. The plan supports up to eight runs per world and sixteen across the study. The command reads the evidence roots separately, so the plan carries no local paths.
+The plan is a version 1 JSON object with `version` and `worlds`. The `worlds` object has exactly the keys `blackout`, `ghost-internet`, `broken-internet`, `slow-internet`, and `custom`. Each entry has `world_sha256` and a `runs` array. Each run has `experiment_id`, `manifest_sha256`, and `dns_scope`. Use `null` to read the scope from the sealed paired admission or for a run without DNS capture. For an independently retained DNS scope, use the enrolled `boot_id`, `device`, `inode`, and `analysis_ifindex` in the `dns_scope` object. The plan supports up to eight runs per world and sixteen across the study. The command reads the evidence roots separately, so the plan carries no local paths.
 
 ```sh
 chameleon evidence verify-world-repeatability "$PLAN" \

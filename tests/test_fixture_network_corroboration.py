@@ -25,6 +25,7 @@ from test_paired_dns_capture_store import _SCOPE, _peer_frame
 from test_pcap import A_RECORD, QUESTION, dns
 import test_fixture_profile_report as profile_fixture
 import test_paired_http_store as paired_fixture
+import test_paired_network_smoke_store as startup_fixture
 
 
 def fixture_console(*, rcode=0, status=200):
@@ -51,15 +52,27 @@ def exchange(*, transaction=123, rcode=0, request_flags=0, reply_question=QUESTI
     return request, response
 
 
+def stage_paired_readiness(staged, *, retain_scope, include_tcp=False):
+    staged._reserve(dns_scope=_SCOPE, include_tcp=include_tcp)
+    admission = None
+    if retain_scope:
+        startup = startup_fixture.PairedNetworkSmokeStoreTests()
+        staged.addCleanup(startup.doCleanups)
+        startup.setUp()
+        startup.prefix = staged.prefix
+        admission = replace(startup._host_admission(host_boot_id=_SCOPE[0].boot_id), capture_scope=_SCOPE)
+    staged.store.stage_simulator_readiness(RUN, staged.prefix, host_admission=admission)
+
+
 class FixtureNetworkCorroborationTests(unittest.TestCase):
     def paired(
         self, *, frames=(), http_lines=(), include_tcp=False, fixture=True, retain_dns=True, retain_http=True, http_limit=False,
-        pcap=None, kernel_drops=1, unretained=0,
+        pcap=None, kernel_drops=1, unretained=0, retain_scope=False,
     ):
         staged = paired_fixture.PairedHttpStoreTests()
         self.addCleanup(staged.doCleanups)
         staged.setUp()
-        staged._prepare(analysis=False, dns_scope=_SCOPE, include_tcp=include_tcp)
+        stage_paired_readiness(staged, retain_scope=retain_scope, include_tcp=include_tcp)
         if fixture:
             staged.store.stage_capture(RUN, fixture_console())
         if retain_dns:
@@ -232,6 +245,33 @@ class FixtureNetworkCorroborationTests(unittest.TestCase):
         with self.assertRaisesRegex(FixtureNetworkCorroborationError, "independently enrolled"):
             self.corroborate(bundle, scope=(_SCOPE[0], True))
 
+    def test_dns_uses_verified_sealed_scope_and_refuses_a_conflicting_external_pin(self):
+        frames = exchange()
+        bundle = self.paired(frames=frames, http_lines=(LINE,), retain_scope=True, kernel_drops=0)
+        report = self.corroborate(bundle, scope=None)
+        self.assertEqual(report, self.corroborate(bundle))
+        self.assertEqual(report["dns"]["status"], "corroborated")
+        self.assertEqual(report["dns"]["tap_observation"]["status"], "paired-timestamps")
+        self.assert_references(bundle, report, frames)
+
+        conflict = self.corroborate(bundle, scope=(_SCOPE[0], _SCOPE[1] + 1))["dns"]
+        self.assertEqual(conflict["independent"]["status"], "invalid")
+        self.assertEqual(conflict["independent"]["pairs"], [])
+        self.assertEqual(conflict["tap_observation"]["status"], "unavailable")
+
+    def test_durable_tap_scope_does_not_supply_missing_capture_or_complete_partial_capture(self):
+        absent = self.paired(retain_scope=True, retain_dns=False)
+        report = self.corroborate(absent, scope=None)["dns"]
+        self.assertEqual(report["independent"]["status"], "missing-artifacts")
+        self.assertEqual(report["tap_observation"]["status"], "unavailable")
+
+        query, _ = exchange()
+        partial = self.paired(frames=(query,), retain_scope=True)
+        report = self.corroborate(partial, scope=None)["dns"]
+        self.assertEqual(report["independent"]["status"], "no-linked-exchange")
+        self.assertEqual(report["tap_observation"]["status"], "capture-gaps")
+        self.assertIsNone(report["tap_observation"]["response"])
+
     def test_blackout_unavailable_and_absent_fixture_do_not_make_a_network_claim(self):
         profiles = profile_fixture.FixtureProfileReportTests()
         self.addCleanup(profiles.doCleanups)
@@ -263,22 +303,22 @@ class FixtureNetworkCorroborationTests(unittest.TestCase):
             self.corroborate(forged, scope=None)
 
     def test_cli_checks_both_sources_and_refuses_wrong_manifest_or_changed_bytes(self):
-        bundle = self.paired(frames=exchange(), http_lines=(LINE,))
+        bundle = self.paired(frames=exchange(), http_lines=(LINE,), retain_scope=True)
         namespace, ifindex = _SCOPE
 
-        def invoke(digest):
+        def invoke(digest, *, explicit_scope=False):
+            argv = ["evidence", "corroborate-network-smoke", str(bundle._path.parent), RUN, "--manifest-sha256", digest]
+            if explicit_scope:
+                argv.extend(("--dns-scope", namespace.boot_id, str(namespace.device), str(namespace.inode), str(ifindex)))
             with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
-                code = main([
-                    "evidence", "corroborate-network-smoke", str(bundle._path.parent), RUN,
-                    "--manifest-sha256", digest, "--dns-scope", namespace.boot_id,
-                    str(namespace.device), str(namespace.inode), str(ifindex),
-                ])
+                code = main(argv)
             return code, stdout.getvalue(), stderr.getvalue()
 
         digest = bundle.manifest.sha256
         code, stdout, stderr = invoke(digest)
         self.assertEqual((code, stderr), (0, ""))
         self.assertEqual(json.loads(stdout), {"ok": True, **self.corroborate(bundle)})
+        self.assertEqual(invoke(digest, explicit_scope=True), (code, stdout, stderr))
         code, stdout, stderr = invoke("0" * 64)
         self.assertEqual((code, stdout), (1, ""))
         self.assertIn("selected manifest", json.loads(stderr)["error"])

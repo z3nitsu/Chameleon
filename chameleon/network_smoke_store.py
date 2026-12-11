@@ -119,6 +119,10 @@ class NetworkSmokeStoreError(SmokeEvidenceError):
     """Network smoke evidence disagrees with its enrollment or terminal record."""
 
 
+class PairedDnsScopeRequired(NetworkSmokeStoreError):
+    """The sealed capture has no independently qualified analysis TAP scope."""
+
+
 def _checked_dns_scope(scope: tuple[NetworkNamespaceIdentity, int]) -> tuple[NetworkNamespaceIdentity, int]:
     if (
         type(scope) is not tuple or len(scope) != 2 or type(scope[0]) is not NetworkNamespaceIdentity
@@ -578,17 +582,19 @@ def _observation(assessment: _NetworkCaptureAssessment) -> SmokeEvidenceObservat
 
 
 def read_paired_dns_capture_evidence(
-    bundle: EvidenceBundle, *, expected_scope: tuple[NetworkNamespaceIdentity, int], include_tcp: bool = False,
+    bundle: EvidenceBundle, *, expected_scope: tuple[NetworkNamespaceIdentity, int] | None = None, include_tcp: bool = False,
 ) -> PairedDnsCaptureEvidence:
-    """Verify the sealed paired DNS envelope, normalized records and observation extents."""
+    """Verify the capture against an external scope or the sealed host admission."""
+    if expected_scope is not None:
+        expected_scope = _checked_dns_scope(expected_scope)
     return _read_verified_paired_packets(
-        bundle, expected_scope=_checked_dns_scope(expected_scope), include_tcp=include_tcp, verified_events=bundle.verify(),
+        bundle, expected_scope=expected_scope, include_tcp=include_tcp, verified_events=bundle.verify(),
     )
 
 
 def _read_verified_paired_packets(
     bundle: EvidenceBundle, *, expected_scope: tuple[NetworkNamespaceIdentity, int] | None, include_tcp: bool,
-    verified_events: tuple[Event, ...],
+    verified_events: tuple[Event, ...], allow_unqualified_scope: bool = False,
 ) -> PairedDnsCaptureEvidence:
     manifest = bundle.manifest
     collector = PAIRED_TRANSPORT_PCAP_COLLECTOR if include_tcp else PCAP_COLLECTOR
@@ -607,10 +613,13 @@ def _read_verified_paired_packets(
     retained_scope = admission.capture_scope if admission is not None else None
     if expected_scope is not None and retained_scope is not None and expected_scope != retained_scope:
         raise NetworkSmokeStoreError("The recorded capture scope differs from the independently supplied scope")
+    scope = expected_scope if expected_scope is not None else retained_scope
+    if scope is None and not allow_unqualified_scope:
+        raise PairedDnsScopeRequired("DNS capture requires an independent analysis TAP scope")
     evidence = _decode_dns(
         _retained_bytes(bundle, metadata_artifact, MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES),
         _retained_bytes(bundle, pcap_artifact, MAX_MANAGED_PCAP_BYTES), manifest.run.experiment_id,
-        expected_scope or retained_scope, provenance, include_tcp=include_tcp,
+        scope, provenance, include_tcp=include_tcp,
     )
     if admission is not None and evidence.before.namespace.boot_id != admission.before_start.host_boot_id:
         raise NetworkSmokeStoreError("The paired capture boot identity differs from the recorded host admission")
@@ -661,7 +670,9 @@ def verify_paired_packet_events(bundle: EvidenceBundle, *, verified_events: tupl
         return
     include_tcp = version == PAIRED_TRANSPORT_PCAP_COLLECTOR.version
     if retained:
-        _read_verified_paired_packets(bundle, expected_scope=None, include_tcp=include_tcp, verified_events=verified_events)
+        _read_verified_paired_packets(
+            bundle, expected_scope=None, include_tcp=include_tcp, verified_events=verified_events, allow_unqualified_scope=True,
+        )
         return
 
     read_paired_network_smoke_provenance(bundle)
