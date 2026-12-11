@@ -3,9 +3,10 @@
 
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 from dataclasses import replace
 from hashlib import sha256
+from io import StringIO
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -17,6 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from chameleon import qemu_dns_frontend_study as study, qemu_managed_batch
+from chameleon.__main__ import main
 from chameleon.config import read_json_object
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
 from chameleon.dns_frontend_probe_console import encode_dns_frontend_result
@@ -264,6 +266,19 @@ class NativeDnsFrontendIntegrationTests(unittest.TestCase):
                           self.provider.stop_verified.call_count), (4, 4, 4))
 
         alpha, beta = report["environments"]
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(main(["network", "verify-dns-frontend-study", str(directory)]), 0)
+        self.assertEqual(json.loads(stdout.getvalue()), {"ok": True, **report})
+        stdout = StringIO()
+        selected = beta["exchanges"][0]
+        with redirect_stdout(stdout):
+            self.assertEqual(main([
+                "network", "inspect-dns-frontend-study", str(directory), "--instance", "beta", "--machine", selected["machine_id"],
+                "--kind", "broker", "--manifest-sha256", report["manifest_sha256"],
+            ]), 0)
+        actual = json.loads(stdout.getvalue())
+        self.assertEqual((actual["offset"], actual["length"]), (selected["broker"]["offset"], selected["broker"]["length"]))
         with self.assertRaisesRegex(EvidenceError, "selected manifest"):
             inspect_dns_frontend_study_artifact(
                 directory, instance_id="beta", machine_id=beta["exchanges"][0]["machine_id"],

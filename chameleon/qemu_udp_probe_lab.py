@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Generate private native UDP enrollment from reviewed inputs and live file pins."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 import sys
 from time import monotonic
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
@@ -26,6 +26,9 @@ from .scoped_route_probe_console import MAX_ROUTE_PROBE_CONSOLE_BYTES
 from .smoke_cli import _cancellation_signals, _fields, _read_operator_file
 from .udp_peer_probe_trace import decode_udp_probe_port
 from .worlds import MAX_TIMEOUT_SECONDS
+
+if TYPE_CHECKING:
+    from .qemu_dns_frontend_study import NativeDnsFrontendClient
 
 
 _RECIPE_FIELDS = frozenset({"version", "state", "policy", "sender", "receiver"})
@@ -58,7 +61,8 @@ def _observed_role(row: dict[str, object], role: str, uid: int) -> dict[str, obj
 
 
 def _verify_udp_lab_files(
-    roles: dict[BatchMember, NativeUdpProbeGuest], policy: NativeQemuLaunchPolicy, namespace: PinnedNetworkNamespace,
+    roles: "Mapping[BatchMember, NativeUdpProbeGuest | NativeDnsFrontendClient]", policy: NativeQemuLaunchPolicy,
+    namespace: PinnedNetworkNamespace,
     lease: NativeQemuStateLease, budget: Budget,
 ) -> None:
     roster = {member: replace(role.guest, initrd_bytes=role.image.archive_bytes) for member, role in roles.items()}

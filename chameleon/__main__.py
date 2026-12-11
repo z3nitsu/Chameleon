@@ -97,6 +97,35 @@ def main(argv: list[str] | None = None) -> int:
     )
     verify_udp_batch_packet.add_argument("packet", type=Path, help="Completed batch packet directory")
 
+    enroll_dns_study = network_actions.add_parser("enroll-dns-frontend-study", help="Print the protected native DNS enrollment")
+    enroll_dns_study.add_argument("--recipe", required=True, type=Path, help="Protected native DNS study recipe")
+    enroll_dns_study.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+    enroll_dns_study.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Enrollment deadline in seconds")
+    for action, description in (
+        ("check", "Check native DNS study readiness without starting guests"),
+        ("qualify", "Run the enrolled native DNS study and retain its packet"),
+        ("recover", "Retire the original native DNS study"),
+    ):
+        operation = network_actions.add_parser(f"{action}-dns-frontend-study", help=description)
+        operation.add_argument("--lab", required=True, type=Path, help="Protected native DNS study enrollment JSON")
+        operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+        if action != "recover":
+            operation.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Operation deadline in seconds")
+        if action != "check":
+            operation.add_argument("--cleanup-timeout", type=int, default=30, help="Independent cleanup budget in seconds")
+        if action == "qualify":
+            operation.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
+        if action == "recover":
+            operation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    verify_dns_study = network_actions.add_parser("verify-dns-frontend-study", help="Verify a completed native DNS study packet")
+    verify_dns_study.add_argument("packet", type=Path, help="Completed DNS study packet directory")
+    inspect_dns_study = network_actions.add_parser("inspect-dns-frontend-study", help="Read original verified DNS study bytes")
+    inspect_dns_study.add_argument("packet", type=Path, help="Completed DNS study packet directory")
+    inspect_dns_study.add_argument("--manifest-sha256", required=True, help="Manifest digest from the verified report")
+    inspect_dns_study.add_argument("--instance", required=True, help="Enrolled environment instance ID")
+    inspect_dns_study.add_argument("--machine", required=True, help="Enrolled machine ID")
+    inspect_dns_study.add_argument("--kind", required=True, choices=("broker", "console"), help="Original broker row or guest receipt")
+
     preflight = commands.add_parser("preflight", help="Inspect one dedicated Blackout VM without changing it")
     preflight.add_argument("binding", type=Path, help="Path to the operator's JSON lab binding")
     preflight_mode = preflight.add_mutually_exclusive_group()
@@ -293,6 +322,46 @@ def main(argv: list[str] | None = None) -> int:
                 output = enroll_udp_probe_batch_command(
                     recipe=args.recipe, operator_authorized=args.operator_authorized, timeout=args.timeout,
                 )
+            elif args.action == "enroll-dns-frontend-study":
+                from .qemu_dns_frontend_lab import enroll_dns_frontend_study_command
+                from .qemu_dns_frontend_study import NativeDnsFrontendActiveRun
+
+                try:
+                    output = enroll_dns_frontend_study_command(
+                        recipe=args.recipe, operator_authorized=args.operator_authorized, timeout=args.timeout,
+                    )
+                except NativeDnsFrontendActiveRun as exc:
+                    print(json.dumps({"ok": False, "run_id": exc.run_id, "error": str(exc)}), file=sys.stderr)
+                    return 1
+            elif args.action in ("check-dns-frontend-study", "qualify-dns-frontend-study", "recover-dns-frontend-study"):
+                from .qemu_dns_frontend_cli import (
+                    check_dns_frontend_study_command, qualify_dns_frontend_study_command, recover_dns_frontend_study_command,
+                )
+
+                options = {"lab": args.lab, "operator_authorized": args.operator_authorized}
+                if args.action == "check-dns-frontend-study":
+                    code, output = check_dns_frontend_study_command(timeout=args.timeout, **options)
+                elif args.action == "qualify-dns-frontend-study":
+                    code, output = qualify_dns_frontend_study_command(
+                        output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                    )
+                else:
+                    code, output = recover_dns_frontend_study_command(run_id=args.run_id, cleanup_timeout=args.cleanup_timeout, **options)
+                print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)
+                return code
+            elif args.action in ("verify-dns-frontend-study", "inspect-dns-frontend-study"):
+                from .dns_frontend_study_packet import inspect_dns_frontend_study_artifact, verify_dns_frontend_study_packet
+
+                try:
+                    report = verify_dns_frontend_study_packet(args.packet) if args.action == "verify-dns-frontend-study" else (
+                        inspect_dns_frontend_study_artifact(
+                            args.packet, instance_id=args.instance, machine_id=args.machine, kind=args.kind,
+                            manifest_sha256=args.manifest_sha256,
+                        )
+                    )
+                except (OSError, ValueError) as exc:
+                    raise ConfigurationError(str(exc)) from exc
+                output = {"ok": True, **report}
             elif args.action in ("check-udp-probe", "qualify-udp-probe", "recover-udp-probe"):
                 from .qemu_udp_probe_cli import check_udp_probe_command, qualify_udp_probe_command, recover_udp_probe_command
 

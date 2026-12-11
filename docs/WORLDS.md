@@ -77,6 +77,35 @@ The DNS image carries its own boot marker and read-only sidecar. Its reviewed wo
 
 The native Python study accepts the full client roster and one or more independently enrolled environments. Each environment has a shared frontend and both response profiles. The controller opens the exact blank consoles, resumes the original roster under one lease, and releases the broker only after all resumes are acknowledged. It matches each stopped guest's response to the corresponding broker write on its enrolled port. The result contains the original consoles, broker trace, byte locators, and clean exit receipts. The controller returns the result after verified retirement. The separate check and recovery entry points use the same enrollment. Recovery uses the original run ID. [Native DNS study](../chameleon/qemu_dns_frontend_study.py)
 
+### Run and retain a shared DNS study
+
+Use the enrolled unprivileged account in its original loopback-only namespace. Initialize one native state directory with every client enrolled as a `--member`. The protected version 1 DNS recipe contains `version`, `state`, `policy`, and `environments`. Use the `state` object from initialization and the [native launch policy](INSTALL.md#native-udp-peer-probe). Each environment contains the canonical absolute `topology` path and a `clients` array. Each client supplies `domain_uuid`, `port`, `boot_artifacts`, the DNS builder's `image` receipt, an existing empty private `console_path`, `vcpus`, `memory_mib`, and `pci_slot`. Use the scoped DNS images from the preceding section. [Native state initialization](#initialize-a-native-udp-deployment)
+
+The port object names `instance_id`, `attachment`, `guest_mac`, and `frontend_mac`. Its attachment gives `machine_id`, `network_id`, `adapter_id`, `segment_id`, `port_id`, and `generation`. As in the native UDP enrollment, MAC addresses in this JSON are twelve lowercase hexadecimal digits. Give each independent environment its own adapter segment and instance ID, including environments that reuse an address plan. The boot pins give `directory`, `directory_owner_uid`, and a `kernel` and `initrd` with `path`, `owner_uid`, and `sha256`.
+
+```sh
+(
+  umask 077
+  set -C
+  chameleon network enroll-dns-frontend-study --recipe "$DNS_RECIPE" \
+    --operator-authorized > "$DNS_LAB"
+) &&
+chameleon network check-dns-frontend-study --lab "$DNS_LAB" --operator-authorized &&
+chameleon network qualify-dns-frontend-study --lab "$DNS_LAB" \
+  --output "$DNS_EVIDENCE_ROOT" --operator-authorized
+```
+
+Use a new filename for `DNS_LAB` and an existing private 0700 directory for `DNS_EVIDENCE_ROOT`. After retirement, the qualification command writes one packet under the reported run ID. It preserves the original console files, binary broker rows, topology, ordered resumes, and exit receipts. The completion marker is installed last. The offline verifier checks every file and replays the entire study before returning the report or any selected bytes. The report's manifest digest pins raw inspection to the verified packet. [DNS packet format](../chameleon/dns_frontend_study_packet.py)
+
+```sh
+chameleon network verify-dns-frontend-study "$DNS_EVIDENCE_ROOT/$RUN_ID"
+chameleon network inspect-dns-frontend-study "$DNS_EVIDENCE_ROOT/$RUN_ID" \
+  --instance "$INSTANCE" --machine "$MACHINE" --kind broker \
+  --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+Inspection returns the exact original broker row or console receipt in base64, along with its source file, offset and length. After a failed qualification, use the readiness check to identify any pending run. Recover it with `chameleon network recover-dns-frontend-study "$RUN_ID" --lab "$DNS_LAB" --operator-authorized`, using the durable run ID reported by the check. Recovery reconciles the original deployment and may leave an incomplete evidence directory for that run. Native guest delivery and containment still require lab qualification.
+
 ### UDP peer qualification fixture
 
 Build one scoped image per participant with `--udp-role sender` or `--udp-role receiver`, `--peer-machine-id`, and `--peer-mac`. The two machines must occupy different segments and have unshaped profiles. The plan must grant sender-to-receiver UDP port 40532 and receiver-to-sender UDP port 40533. Receiver-to-sender UDP port 40531 must be denied. Each image contains its own exact route and UDP probe enrollments under the `scoped-udp-v1` boot marker. [Two-guest example](../examples/networks/udp-peer.json) · [Probe enrollment](../chameleon/udp_peer_probe_enrollment.py)

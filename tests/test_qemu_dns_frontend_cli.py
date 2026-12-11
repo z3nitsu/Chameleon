@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Verify the DNS study CLI's authorization, lifecycle and output routing."""
+
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from dataclasses import asdict
+from hashlib import sha256
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from chameleon import qemu_dns_frontend_cli as cli, qemu_dns_frontend_lab as lab
+from chameleon.__main__ import main
+from chameleon.controller import RecoveryRequired
+from chameleon.qemu_batch_journal import BatchMember
+from chameleon.qemu_dns_frontend_config import load_native_dns_frontend_config
+from chameleon.qemu_dns_frontend_study import NativeDnsFrontendActiveRun
+from chameleon.qemu_executable import _native_abi
+from chameleon.qemu_native_state import create_native_qemu_state
+from chameleon.route_netlink import RouteNetlinkError, require_loopback_only
+from test_qemu_dns_frontend_config import dns_study_documents
+
+
+_ACTIVE = "8" * 32
+_LAB = Path("private-lab.json")
+_OUTPUT = Path("evidence")
+
+
+def _command(*args):
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        code = main(["network", *args])
+    return code, json.loads(stdout.getvalue() or stderr.getvalue())
+
+
+class NativeDnsFrontendCliTests(unittest.TestCase):
+    def setUp(self):
+        domain = SimpleNamespace(instance_id="alpha", plan=SimpleNamespace(sha256="1" * 64))
+        self.config = SimpleNamespace(state=object(), policy=SimpleNamespace(uid=108), namespace=object(),
+                                      groups=(SimpleNamespace(environment=domain),))
+        self.namespace = object()
+        self.load = self.enterContext(patch.object(cli, "load_native_dns_frontend_config", return_value=self.config))
+        self.pin = self.enterContext(patch.object(cli, "pin_network_namespace", side_effect=lambda **_: nullcontext(self.namespace)))
+
+    def test_enrollment_uses_exact_document_and_reports_original_active_run(self):
+        with patch.object(lab, "enroll_dns_frontend_study_command", return_value={"version": 1}) as enroll:
+            args = ("enroll-dns-frontend-study", "--recipe", "private-recipe.json", "--operator-authorized", "--timeout", "7")
+            self.assertEqual(_command(*args), (0, {"version": 1}))
+            enroll.assert_called_once_with(recipe=Path("private-recipe.json"), operator_authorized=True, timeout=7)
+            enroll.side_effect = NativeDnsFrontendActiveRun(_ACTIVE)
+            code, report = _command(*args)
+            self.assertEqual((code, report["ok"], report["run_id"]), (1, False, _ACTIVE))
+
+    def test_check_routes_the_original_namespace_and_discloses_readiness_scope(self):
+        with patch.object(cli, "check_native_dns_frontend_study") as check:
+            code, report = _command("check-dns-frontend-study", "--lab", str(_LAB), "--operator-authorized", "--timeout", "8")
+        self.assertEqual((code, report["ok"], report["live_containment_verified"]), (0, True, False))
+        self.load.assert_called_once_with(_LAB)
+        self.pin.assert_called_once_with(expected=self.config.namespace)
+        self.assertEqual(check.call_args.args, (self.config.state, self.config.groups))
+        self.assertIs(check.call_args.kwargs["namespace"], self.namespace)
+
+    def test_qualification_reserves_before_return_and_publishes_after_retirement(self):
+        order = []
+        packet, retained = object(), object()
+
+        @contextmanager
+        def output(*args, **kwargs):
+            self.assertEqual((args, kwargs["owner_uid"]), ((_OUTPUT.absolute(),), self.config.policy.uid))
+            order.append("reserved")
+            try:
+                yield packet
+            finally:
+                order.append("closed")
+
+        def run(*args, **kwargs):
+            self.assertEqual(args, (self.config.state, self.config.groups))
+            self.assertIs(kwargs["namespace"], self.namespace)
+            self.assertEqual(kwargs["cleanup_seconds"], 12)
+            kwargs["reserve_output"]()
+            order.append("retired")
+            return retained
+
+        def publish(handle, groups, result):
+            self.assertEqual((handle, groups, result), (packet, self.config.groups, retained))
+            order.append("published")
+            return {"scope": "retained-native-dns-frontend-study"}
+
+        args = ("qualify-dns-frontend-study", "--lab", str(_LAB), "--output", str(_OUTPUT),
+                "--operator-authorized", "--timeout", "8", "--cleanup-timeout", "12")
+        with patch.object(cli, "open_dns_frontend_study_output", side_effect=output), patch.object(
+            cli, "run_native_dns_frontend_study", side_effect=run,
+        ) as start, patch.object(cli, "publish_dns_frontend_study_packet", side_effect=publish) as publish_call:
+            self.assertEqual(_command(*args), (0, {"ok": True, "scope": "retained-native-dns-frontend-study"}))
+            self.assertEqual(order, ["reserved", "retired", "published", "closed"])
+
+            def fail_retirement(*args, **kwargs):
+                kwargs["reserve_output"]()
+                raise RecoveryRequired("retirement proof unavailable")
+
+            order.clear()
+            start.side_effect = fail_retirement
+            code, report = _command(*args)
+            self.assertEqual((code, report["ok"], report["error"]), (1, False, "retirement proof unavailable"))
+            self.assertEqual(report["attempt_id"], start.call_args.kwargs["budget"].run_id)
+            self.assertNotIn("run_id", report)
+            self.assertEqual(order, ["reserved", "closed"])
+            publish_call.assert_called_once()
+
+    def test_recovery_validates_the_id_and_operator_before_accessing_the_lab(self):
+        args = ("recover-dns-frontend-study", "../other", "--lab", str(_LAB), "--operator-authorized")
+        self.assertEqual(_command(*args)[0], 1)
+        self.assertEqual(_command("check-dns-frontend-study", "--lab", str(_LAB))[0], 1)
+        self.load.assert_not_called()
+        with patch.object(cli, "recover_native_dns_frontend_study") as recover:
+            code, report = _command("recover-dns-frontend-study", _ACTIVE, "--lab", str(_LAB), "--operator-authorized")
+        self.assertEqual((code, report["retired"], report["run_id"]), (0, True, _ACTIVE))
+        self.assertEqual(recover.call_args.kwargs["budget"].run_id, _ACTIVE)
+
+
+@unittest.skipUnless(sys.platform == "linux" and _native_abi(), "Requires native x86-64 Linux")
+class NativeDnsFrontendEnrollmentIntegrationTests(unittest.TestCase):
+    def test_cli_enrolls_real_private_state_console_and_boot_files_in_the_original_namespace(self):
+        uid = os.getuid()
+        if uid == 0 or os.getresuid() != (uid,) * 3:
+            self.skipTest("Requires a stable unprivileged user")
+        try:
+            require_loopback_only()
+        except RouteNetlinkError as exc:
+            self.skipTest(f"Requires a disposable loopback-only namespace ({exc})")
+        executable = Path("/usr/bin/true")
+        if not executable.is_file():
+            self.skipTest("Requires an installed harmless ELF fixture")
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        topology, recipe = dns_study_documents()
+        recipe.pop("namespace")
+        topology_path = root / "topology.json"
+        self.write_private_json(topology_path, topology)
+        recipe["policy"].update(uid=uid, executable_sha256=sha256(executable.read_bytes()).hexdigest())
+        members = []
+        for environment in recipe["environments"]:
+            environment.pop("topology_sha256")
+            environment["topology"] = str(topology_path)
+            for client in environment["clients"]:
+                port = client["port"]
+                member = BatchMember(port["instance_id"], port["attachment"]["machine_id"], client["domain_uuid"])
+                members.append(member)
+                self.write_client_inputs(root, member, client, uid)
+
+        enrollment = create_native_qemu_state(
+            PurePosixPath(root / "state"), deployment_sha256="b" * 64, members=tuple(members), operator_authorized=True,
+        )
+        recipe["state"] = {key: value for key, value in asdict(enrollment).items() if key != "members"}
+        recipe["state"]["root"] = enrollment.root.as_posix()
+        journal = Path(enrollment.root) / "batch.sqlite3"
+        before = journal.read_bytes()
+        recipe_path = root / "recipe.json"
+        self.write_private_json(recipe_path, recipe)
+        with patch("chameleon.qemu_executable._QEMU_EMULATOR", str(executable)):
+            code, manifest = _command("enroll-dns-frontend-study", "--recipe", str(recipe_path), "--operator-authorized")
+        self.assertEqual(code, 0, manifest)
+        lab_path = root / "lab.json"
+        self.write_private_json(lab_path, manifest)
+        config = load_native_dns_frontend_config(lab_path)
+        self.assertEqual(config.state, enrollment)
+        ns = os.stat("/proc/thread-self/ns/net")
+        self.assertEqual((config.namespace.device, config.namespace.inode), (ns.st_dev, ns.st_ino))
+        for group in config.groups:
+            for client in group.clients:
+                info = Path(client.console.path).stat()
+                self.assertEqual((client.console.identity.device, client.console.identity.inode), (info.st_dev, info.st_ino))
+                self.assertEqual(info.st_size, 0)
+        self.assertEqual(journal.read_bytes(), before)
+
+    @staticmethod
+    def write_private_json(path, value):
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as stream:
+            json.dump(value, stream)
+
+    @staticmethod
+    def write_client_inputs(root, member, client, uid):
+        directory = root / f"{member.instance_id}-{member.machine_id}"
+        directory.mkdir(mode=0o700)
+        console = directory / "serial"
+        console.touch(mode=0o600, exist_ok=False)
+        client.pop("console")
+        client["console_path"] = str(console)
+        client["boot_artifacts"] = {"directory": str(directory), "directory_owner_uid": uid}
+        for kind, content in (("kernel", b"kernel fixture"), ("initrd", member.domain_uuid.encode())):
+            path = directory / kind
+            path.write_bytes(content)
+            path.chmod(0o444)
+            digest = sha256(content).hexdigest()
+            client["boot_artifacts"][kind] = {"path": str(path), "owner_uid": uid, "sha256": digest}
+            if kind == "initrd":
+                client["image"].update(archive_sha256=digest, archive_bytes=len(content))
