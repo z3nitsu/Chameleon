@@ -216,11 +216,13 @@ To enroll from a reviewed image set, supply its protected `complete.json` as `DN
     --images "$DNS_IMAGE_MANIFEST" --images-sha256 "$DNS_IMAGE_MANIFEST_SHA256" \
     --operator-authorized > "$DNS_LAB"
 ) &&
-chameleon network check-dns-frontend-study --lab "$DNS_LAB" --operator-authorized &&
-chameleon network qualify-dns-frontend-study-paused --lab "$DNS_LAB" --operator-authorized
+(umask 077; set -C; chameleon network check-dns-frontend-study --lab "$DNS_LAB" --operator-authorized > "$DNS_READINESS") &&
+DNS_ENROLLMENT_SHA256=$(python -c 'import json, sys; print(json.load(sys.stdin)["enrollment_sha256"])' < "$DNS_READINESS") &&
+chameleon network qualify-dns-frontend-study-paused --lab "$DNS_LAB" \
+  --enrollment-sha256 "$DNS_ENROLLMENT_SHA256" --operator-authorized
 ```
 
-Use a new filename for `DNS_LAB`. The paused command verifies the complete enrolled DNS roster and its private channels under one lease. It retires every guest before any resume and returns the journaled `paused_observation` and `paused_report_sha256` after retirement. The `--timeout` flag sets the admission deadline and `--cleanup-timeout` sets the independent retirement deadline. This step exercises host-side admission only.
+Use new filenames for `DNS_LAB` and `DNS_READINESS`. The readiness digest binds the qualification to that exact enrollment. The paused command verifies the complete DNS roster and its private channels under one lease. It retires every guest before any resume and returns the journaled `paused_observation` and `paused_report_sha256` after retirement. The `--timeout` flag sets the admission deadline and `--cleanup-timeout` sets the independent retirement deadline. This step exercises host-side admission only.
 
 ```sh
 chameleon network show-dns-frontend-study-paused "$PAUSED_RUN_ID" --lab "$DNS_LAB" --operator-authorized
@@ -230,7 +232,7 @@ Use the paused qualification's run ID and the original protected enrollment to r
 
 ```sh
 chameleon network qualify-dns-frontend-study --lab "$DNS_LAB" \
-  --output "$DNS_EVIDENCE_ROOT" --operator-authorized
+  --enrollment-sha256 "$DNS_ENROLLMENT_SHA256" --output "$DNS_EVIDENCE_ROOT" --operator-authorized
 ```
 
 Use an existing private 0700 directory for `DNS_EVIDENCE_ROOT`. After retirement, the full qualification writes one packet under the reported run ID. It preserves the original console files, binary broker rows, topology, ordered resumes, and exit receipts. The completion marker is installed last. The offline verifier checks every file and replays the entire study before returning the report or any selected bytes. The report identifies the shared `dns_service_id` for each environment and the `network_id` and `frontend_address` for each exchange, including retained single-segment studies. Its manifest digest pins raw inspection to the verified packet. [DNS packet format](../chameleon/dns_frontend_study_packet.py)
