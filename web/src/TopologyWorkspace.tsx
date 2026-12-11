@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import enterprise from '../../examples/enterprise-network.v1.json';
 import { MAX_TOPOLOGY_BYTES } from './api';
 import type { NetworkTopology, ResearchClient, TopologyValidation } from './api';
+import { TopologyFlowInspector } from './TopologyFlowInspector';
 import { TopologyPanels } from './TopologyPanels';
 import './topology-workspace.css';
 
@@ -192,7 +193,12 @@ export function TopologyWorkspace({ client }: { client: ResearchClient }) {
       </label>
       <div className="topology-workspace__layout">
         <TopologyPanels key={revision} draft={draft} change={edit} editId={editId} />
-        <TopologyOverview topology={draft} />
+        <div className="topology-workspace__preview">
+          <TopologyOverview topology={draft} />
+          {verified && !busy && (
+            <TopologyFlowInspector key={verified.environment_sha256} client={client} validation={verified} />
+          )}
+        </div>
       </div>
     </section>
   );

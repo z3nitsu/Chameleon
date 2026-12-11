@@ -381,6 +381,28 @@ export interface TopologyValidation {
   file: Blob;
 }
 
+export interface TopologyFlow {
+  source: string;
+  destination_address: string;
+  protocol: 'tcp' | 'udp';
+  port: number;
+}
+
+type TopologyFlowDecision =
+  | { kind: 'denied'; reason: 'detached-source' | 'no-matching-policy' }
+  | { kind: 'peer'; destination: string; network_id: string }
+  | { kind: 'dns'; service: string; response: 'address' | 'nxdomain'; answer_address: string | null }
+  | { kind: 'http'; service: string; status_code: 200 | 503 };
+
+export interface TopologyFlowInspection {
+  scope: 'configured-network-policy';
+  environment_sha256: string;
+  flow: TopologyFlow;
+  source: { network_id: string | null; address: string | null };
+  decision: TopologyFlowDecision;
+  shaping: { delay_ms: number; packet_loss_percent: number; loss_seed: number | null } | null;
+}
+
 export const MAX_TOPOLOGY_BYTES = 64 * 1024;
 
 export interface RecordedWorld extends WorldValidation {
@@ -740,6 +762,35 @@ function isIpv4Address(value: unknown): boolean {
     const number = Number(octet);
     return Number.isInteger(number) && number >= 0 && number <= 255 && String(number) === octet;
   });
+}
+
+function isFlowDecision(result: TopologyFlowInspection, source: TopologyMachine, settings: NetworkTopology): boolean {
+  const decision = result.decision;
+  if (decision?.kind === 'denied') {
+    return result.shaping === null
+      && decision.reason === (source.network === null ? 'detached-source' : 'no-matching-policy');
+  }
+  const shaping = result.shaping;
+  if (source.network === null || !shaping
+    || !Number.isInteger(shaping.delay_ms) || shaping.delay_ms < 0 || shaping.delay_ms > 2000
+    || !Number.isInteger(shaping.packet_loss_percent) || shaping.packet_loss_percent < 0 || shaping.packet_loss_percent > 100
+    || (shaping.loss_seed !== null && (!Number.isInteger(shaping.loss_seed) || shaping.loss_seed < 1 || shaping.loss_seed > 0xffff_ffff))) {
+    return false;
+  }
+  switch (decision?.kind) {
+    case 'peer':
+      return settings.machines.some(machine => machine.id === decision.destination
+        && machine.network === decision.network_id && machine.address === result.flow.destination_address);
+    case 'dns':
+      return isLogicalId(decision.service) && decision.service === source.dns
+        && ((decision.response === 'address' && isIpv4Address(decision.answer_address))
+          || (decision.response === 'nxdomain' && decision.answer_address === null));
+    case 'http':
+      return isLogicalId(decision.service) && decision.service === source.http
+        && (decision.status_code === 200 || decision.status_code === 503);
+    default:
+      return false;
+  }
 }
 
 function isDnsExchange(exchange: DnsStudyExchange, environment: DnsStudyEnvironment): boolean {
@@ -1380,5 +1431,27 @@ export class ResearchClient {
       throw new ResearchError('response', 'The validated topology bytes do not match the reported digest.');
     }
     return { ...validation, file: new Blob([bytes], { type: 'application/json' }) };
+  }
+
+  async inspectTopologyFlow(
+    validation: TopologyValidation, flow: TopologyFlow, signal?: AbortSignal,
+  ): Promise<TopologyFlowInspection> {
+    const source = validation.environment.machines.find(machine => machine.id === flow.source);
+    if (!source || !isIpv4Address(flow.destination_address)
+      || !Number.isInteger(flow.port) || flow.port < 1 || flow.port > 65535
+      || (flow.protocol !== 'tcp' && flow.protocol !== 'udp')) {
+      throw new ResearchError('invalid_request', 'Choose a source machine, a canonical IPv4 address, TCP or UDP, and a port from 1 to 65535.');
+    }
+    const result = await this.request<TopologyFlowInspection>('/network/inspect-flow', signal, JSON.stringify({
+      environment: validation.environment, environment_sha256: validation.environment_sha256, flow,
+    }));
+    if (result?.scope !== 'configured-network-policy' || result.environment_sha256 !== validation.environment_sha256
+      || result.flow?.source !== flow.source || result.flow.destination_address !== flow.destination_address
+      || result.flow.protocol !== flow.protocol || result.flow.port !== flow.port
+      || result.source?.network_id !== source.network || result.source.address !== source.address
+      || !isFlowDecision(result, source, validation.environment)) {
+      throw new ResearchError('response', 'The flow policy response does not match the checked topology or query.');
+    }
+    return result;
   }
 }

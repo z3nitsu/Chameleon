@@ -28,12 +28,14 @@ from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .evidence import _read_regular
 from .evidence_manifest import EvidenceError, canonical_json
 from .network_environment import validate_network_environment
+from .network_flow_inspection import inspect_network_flow
 from .research_api import MAX_EVENT_PAGE, MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
 from .worlds import validate_world
 
 
 MAX_HEADER_BYTES = 8 * 1024
 MAX_BODY_BYTES = 4 * 1024
+MAX_NETWORK_FLOW_REQUEST_BYTES = MAX_CONFIG_BYTES + 512
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _MAX_HEADERS = 48
 _MAX_TARGET_BYTES = 1024
@@ -51,6 +53,8 @@ _RECORDED_WORLD = re.compile(rb"/api/v1/runs/([^/]+)/world")
 _RAW = re.compile(rb"/api/v1/runs/([^/]+)/events/([^/]+)/raw")
 _RECEIPT_RAW = re.compile(rb"/api/v1/runs/([^/]+)/fixture-receipts/([^/]+)/raw")
 _NETWORK_VALIDATE = b"/api/v1/network/validate"
+_NETWORK_INSPECT_FLOW = b"/api/v1/network/inspect-flow"
+_LOWERCASE_SHA256 = re.compile(r"[0-9a-f]{64}")
 _BROKER_ISOLATION_VERIFY = b"/api/v1/network/broker-isolation/verify"
 _REPORT_VERIFY = b"/api/v1/reports/verify"
 _REPLAY_VERIFY = b"/api/v1/replay/verify"
@@ -385,6 +389,24 @@ class _ResearchHandler(BaseRequestHandler):
             except ConfigurationError as exc:
                 raise _invalid(str(exc)) from None
             return {"environment": environment.settings(), "environment_sha256": environment.sha256}
+
+        if path == _NETWORK_INSPECT_FLOW:
+            _method(method, b"POST")
+            _query(query)
+            length = self._body_length(headers, maximum=MAX_NETWORK_FLOW_REQUEST_BYTES)
+            body = self._json_body(headers, prefix, length, deadline)
+            if body.keys() != {"environment", "environment_sha256", "flow"}:
+                raise _invalid("Flow inspection requires a topology, its SHA-256, and one flow.")
+            pin = body["environment_sha256"]
+            if type(pin) is not str or not _LOWERCASE_SHA256.fullmatch(pin):
+                raise _invalid("Flow inspection requires a lowercase topology SHA-256.")
+            try:
+                environment = validate_network_environment(body["environment"])
+                if environment.sha256 != pin:
+                    raise _HTTPProblem(HTTPStatus.CONFLICT, "incompatible", "The topology differs from its pinned SHA-256.")
+                return inspect_network_flow(environment, body["flow"])
+            except ConfigurationError as exc:
+                raise _invalid(str(exc)) from None
 
         length = self._body_length(headers)
 

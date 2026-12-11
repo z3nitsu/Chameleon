@@ -1653,6 +1653,28 @@ try {
     assert.equal((await topologyDigest.textContent())?.trim(), expected.environment_sha256);
     assert.equal(await exportTopology.isEnabled(), true);
   };
+  const flowPolicy = page.getByRole('region', { name: 'Flow policy', exact: true });
+  const checkFlowButton = flowPolicy.getByRole('button', { name: 'Check flow', exact: true });
+  const matchesFlowInspection = url => url.origin === session.origin && url.pathname === '/api/v1/network/inspect-flow';
+  const inspectFlow = async (topology, flow) => {
+    await flowPolicy.getByLabel('Flow source', { exact: true }).selectOption(flow.source);
+    await flowPolicy.getByLabel('Destination IPv4', { exact: true }).fill(flow.destination_address);
+    await flowPolicy.getByLabel('Flow protocol', { exact: true }).selectOption(flow.protocol);
+    await flowPolicy.getByLabel('Destination port', { exact: true }).fill(String(flow.port));
+    const pending = page.waitForResponse(response => matchesFlowInspection(new URL(response.url()))
+      && response.request().method() === 'POST');
+    await checkFlowButton.click();
+    const response = await pending;
+    assert.equal(response.status(), 200);
+    assert.deepEqual(response.request().postDataJSON(), { ...topology, flow });
+    assert.ok(await response.request().headerValue('authorization') === `Bearer ${session.bearer_token}`,
+      'Flow inspection request did not authenticate with the current session.');
+    const report = await response.json();
+    assert.equal(report.scope, 'configured-network-policy');
+    assert.equal(report.environment_sha256, topology.environment_sha256);
+    assert.deepEqual(report.flow, flow);
+    return report;
+  };
 
   const enterprise = validateTopologyFile(join(repository, 'examples', 'enterprise-network.v1.json'));
   await page.getByRole('button', { name: 'Load enterprise example', exact: true }).click();
@@ -1663,6 +1685,7 @@ try {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   assert.equal(await grantPort.inputValue(), '8443');
   assert.equal(await exportTopology.isDisabled(), true);
+  await flowPolicy.waitFor({ state: 'hidden' });
   await assertValidatedTopology(enterprise);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -1676,9 +1699,45 @@ try {
   await writeFile(exportedTopologyPath, topologyBytes, { flag: 'wx' });
   assert.deepEqual(validateTopologyFile(exportedTopologyPath), enterprise);
 
+  const enterpriseGrant = { source: 'workstation-a', destination_address: '10.40.20.10', protocol: 'tcp', port: 8443 };
+  const peerDecision = { kind: 'peer', destination: 'application-server', network_id: 'applications' };
+  const deniedFlow = { kind: 'denied', reason: 'no-matching-policy' };
+  const peerMatch = flowPolicy.getByText('Peer grant matches', { exact: true });
+  const deniedMatch = flowPolicy.getByText('Denied by policy', { exact: true });
+  const forward = await inspectFlow(enterprise, enterpriseGrant);
+  assert.deepEqual(forward.decision, peerDecision);
+  await peerMatch.waitFor();
+  const reverse = await inspectFlow(enterprise, {
+    ...enterpriseGrant, source: 'application-server', destination_address: '10.40.10.10',
+  });
+  assert.deepEqual(reverse.decision, deniedFlow);
+  await deniedMatch.waitFor();
+  await peerMatch.waitFor({ state: 'hidden' });
+
+  const http = await inspectFlow(enterprise, {
+    source: 'workstation-b', destination_address: '10.40.10.3', protocol: 'tcp', port: 8080,
+  });
+  assert.deepEqual(http.decision, { kind: 'http', service: 'offline-http', status_code: 503 });
+  await flowPolicy.getByText('Simulated HTTP', { exact: true }).waitFor();
+
+  const staffDns = { source: 'workstation-a', destination_address: '10.40.10.2', protocol: 'udp', port: 53 };
+  const simulatedDns = flowPolicy.getByText('Simulated DNS', { exact: true });
+  const dnsAddress = await inspectFlow(enterprise, staffDns);
+  assert.deepEqual(dnsAddress.decision, {
+    kind: 'dns', service: 'offline-dns', response: 'address', answer_address: '10.40.10.3',
+  });
+  await simulatedDns.waitFor();
+  await flowPolicy.getByText(/10\.40\.10\.3/).waitFor();
+  const dnsNx = await inspectFlow(enterprise, { ...staffDns, source: 'workstation-b' });
+  assert.equal(dnsNx.flow.destination_address, dnsAddress.flow.destination_address);
+  assert.deepEqual(dnsNx.decision, { kind: 'dns', service: 'offline-dns', response: 'nxdomain', answer_address: null });
+  await simulatedDns.waitFor();
+  await flowPolicy.getByText(/NXDOMAIN/i).waitFor();
+
   const renamed = 'application-api';
   const serverId = page.getByRole('group', { name: 'application-server', exact: true }).getByLabel('Machine ID', { exact: true });
   await serverId.fill(renamed);
+  await flowPolicy.waitFor({ state: 'hidden' });
   assert.equal(await exportTopology.isDisabled(), true);
   assert.equal(await validateTopologyButton.isDisabled(), true);
   await serverId.press('Tab');
@@ -1708,6 +1767,12 @@ try {
   const revisedTopology = validateTopologyFile(revisedTopologyPath);
   assert.notEqual(revisedTopology.environment_sha256, enterprise.environment_sha256);
   await assertValidatedTopology(revisedTopology);
+  await simulatedDns.waitFor({ state: 'hidden' });
+  assert.deepEqual((await inspectFlow(revisedTopology, enterpriseGrant)).decision, deniedFlow);
+  await deniedMatch.waitFor();
+  assert.deepEqual((await inspectFlow(revisedTopology, { ...enterpriseGrant, port: 8444 })).decision,
+    { ...peerDecision, destination: renamed });
+  await peerMatch.waitFor();
 
   const duplicateName = `{"name":"first-name",${JSON.stringify({ ...editedTopology, name: 'foreign-import' }).slice(1)}`;
   const malformedTopology = topologyResponse();
@@ -1725,6 +1790,21 @@ try {
   }));
   assert.equal(await topologyName.inputValue(), enterprise.environment.name);
   assert.equal(await grantPort.inputValue(), '8443');
+  await peerMatch.waitFor({ state: 'hidden' });
+  assert.deepEqual((await inspectFlow(enterprise, enterpriseGrant)).decision, peerDecision);
+  await peerMatch.waitFor();
+  await page.route(matchesFlowInspection, async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    const current = await response.json();
+    assert.equal(current.environment_sha256, enterprise.environment_sha256);
+    await route.fulfill({ response, json: { ...current, environment_sha256: revisedTopology.environment_sha256 } });
+  }, { times: 1 });
+  await flowPolicy.getByLabel('Destination port', { exact: true }).fill('8444');
+  await checkFlowButton.click();
+  await page.getByRole('alert').filter({ hasText: 'The flow policy response does not match the checked topology or query.' }).waitFor();
+  await peerMatch.waitFor({ state: 'hidden' });
+  await deniedMatch.waitFor({ state: 'hidden' });
 
   const controllerStatus = page.getByRole('region', { name: 'Controller status' });
   const statusResponse = () => page.waitForResponse(response => {

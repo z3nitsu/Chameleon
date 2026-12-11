@@ -24,7 +24,7 @@ from chameleon.controller import Controller
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import canonical_json
 from chameleon.research_api import MAX_RUN_PAGE, ResearchAPI, ResearchAPIError, ResearchProblem
-from chameleon.research_http import MAX_BODY_BYTES, MAX_HEADER_BYTES, create_research_server
+from chameleon.research_http import MAX_BODY_BYTES, MAX_HEADER_BYTES, MAX_NETWORK_FLOW_REQUEST_BYTES, create_research_server
 from chameleon.worlds import load_world
 from test_research_dns_studies import DNS_INSTANCE, DNS_MACHINE, DNS_RUN, DNS_WINDOW_START, make_dns_study_packet
 
@@ -39,6 +39,7 @@ REPLAY = "/api/v1/replay/prepare"
 VERIFY_REPLAY = "/api/v1/replay/verify"
 CONTROLLER_STATUS = "/api/v1/controller/status"
 NETWORK_VALIDATE = "/api/v1/network/validate"
+NETWORK_INSPECT_FLOW = "/api/v1/network/inspect-flow"
 BROKER_ISOLATION_VERIFY = "/api/v1/network/broker-isolation/verify"
 UDP_PROBES = "/api/v1/udp-probes"
 UDP_MANIFEST = "a1" * 32
@@ -518,6 +519,7 @@ class ResearchHTTPTests(unittest.TestCase):
 
     def test_network_validation_enforces_authentication_and_endpoint_body_bounds(self) -> None:
         for path, length in ((NETWORK_VALIDATE, MAX_CONFIG_BYTES + 1),
+                             (NETWORK_INSPECT_FLOW, MAX_NETWORK_FLOW_REQUEST_BYTES + 1),
                              ("/api/v1/world/validate", MAX_BODY_BYTES + 1),
                              ("/api/v1/unknown", MAX_BODY_BYTES + 1)):
             with self.subTest(path=path):
@@ -534,6 +536,42 @@ class ResearchHTTPTests(unittest.TestCase):
                               403, "forbidden")
         self.assert_error(self.exchange("POST", NETWORK_VALIDATE, body={}, extra={"Content-Type": "text/plain"}),
                           415, "unsupported_media_type")
+
+    def test_flow_inspection_checks_one_pinned_topology_without_writing_evidence(self) -> None:
+        example = evidence_fixture.REPOSITORY / "examples" / "enterprise-network.v1.json"
+        status, _, validated = self.exchange("POST", NETWORK_VALIDATE, body=json.loads(example.read_bytes()))
+        self.assertEqual(status, 200)
+        flow = {"source": "workstation-a", "destination_address": "10.40.20.10", "protocol": "tcp", "port": 8443}
+        request = validated | {"flow": flow}
+        self.assert_error(self.exchange("POST", NETWORK_INSPECT_FLOW, body=request, authorize=False), 401, "unauthorized")
+        self.assert_error(self.exchange("GET", NETWORK_INSPECT_FLOW), 405, "method_not_allowed")
+        self.assert_error(self.exchange("POST", NETWORK_INSPECT_FLOW + "?live=yes", body=request), 400, "invalid_request")
+
+        status, _, result = self.exchange("POST", NETWORK_INSPECT_FLOW, body=request)
+        self.assertEqual((status, result), (200, {
+            "scope": "configured-network-policy", "environment_sha256": validated["environment_sha256"], "flow": flow,
+            "source": {"network_id": "staff", "address": "10.40.10.10"},
+            "decision": {"kind": "peer", "destination": "application-server", "network_id": "applications"},
+            "shaping": {"delay_ms": 0, "packet_loss_percent": 0, "loss_seed": None},
+        }))
+        reversed_flow = flow | {"source": "application-server", "destination_address": "10.40.10.10"}
+        status, _, result = self.exchange("POST", NETWORK_INSPECT_FLOW, body=request | {"flow": reversed_flow})
+        self.assertEqual(status, 200)
+        self.assertEqual(result["flow"], reversed_flow)
+        self.assertEqual(result["decision"], {"kind": "denied", "reason": "no-matching-policy"})
+        self.assertIsNone(result["shaping"])
+        self.assertEqual(list(self.root.iterdir()), [])
+
+        changed = request | {"environment": validated["environment"] | {"name": "another-topology"}}
+        self.assert_error(self.exchange("POST", NETWORK_INSPECT_FLOW, body=changed), 409, "incompatible")
+        for invalid in (
+            request | {"environment_sha256": "A" * 64},
+            request | {"flow": flow | {"source": "missing"}},
+            request | {"flow": flow | {"port": True}},
+            request | {"flow": flow | {"destination_address": "::1"}},
+            request | {"extra": None},
+        ):
+            self.assert_error(self.exchange("POST", NETWORK_INSPECT_FLOW, body=invalid), 400, "invalid_request")
 
     def test_network_validation_rejects_unsafe_topology_and_invalid_json(self) -> None:
         example = evidence_fixture.REPOSITORY / "examples" / "enterprise-network.v1.json"
