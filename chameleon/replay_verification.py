@@ -70,6 +70,8 @@ def verify_replay_bundles(source: EvidenceBundle, replay: EvidenceBundle) -> dic
         raise ReplayError("The replay successor differs from the source collector versions")
     if original.required_coverage != successor.required_coverage:
         raise ReplayError("The replay successor differs from the source required coverage")
+    if original.network_environments != successor.network_environments:
+        raise ReplayError("The replay successor differs from the source broker network environments or plans")
 
     paired_enrollment_sha256 = None
     if _claims_paired_evidence(source) or _claims_paired_evidence(replay):
@@ -82,8 +84,8 @@ def verify_replay_bundles(source: EvidenceBundle, replay: EvidenceBundle) -> dic
         paired_enrollment_sha256 = original_pair.pair_enrollment_sha256
 
     inputs = original.to_dict()
-    return {
-        "schema_version": 1,
+    report: dict[str, object] = {
+        "schema_version": 2 if original.network_environments else 1,
         "scope": "verified-replay-lineage",
         "source": {
             "experiment_id": original.source_experiment_id,
@@ -102,3 +104,6 @@ def verify_replay_bundles(source: EvidenceBundle, replay: EvidenceBundle) -> dic
         "required_coverage": inputs["required_coverage"],
         "paired_enrollment_sha256": paired_enrollment_sha256,
     }
+    if original.network_environments:
+        report["network_environments"] = original.network_environment_references()
+    return report

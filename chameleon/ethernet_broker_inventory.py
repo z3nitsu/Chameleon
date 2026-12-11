@@ -13,7 +13,7 @@ from .events import MAX_COUNTER, ClockBasis, EthernetBrokerExchange, Event, Even
 from .evidence import EvidenceBundle, _check_coverage
 from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceError, canonical_json
 from .network_attribution import NetworkAttachment, NetworkEnvironmentBindings
-from .network_environment import MAX_MACHINES, validate_network_environment
+from .network_environment import MAX_MACHINES, NetworkEnvironmentPlan, validate_network_environment
 from .network_ethernet import MAX_FRAMES_PER_PORT, EthernetPort
 from .network_ethernet_shaping import _seeded_ethernet_drop
 from .network_policy import NetworkPolicy
@@ -29,6 +29,7 @@ class _Inventory:
     counts: dict[_PortKey, int]
     policy: NetworkPolicy
     plan_sha256: dict[str, str]
+    plans: dict[str, NetworkEnvironmentPlan]
 
 
 def _fields(value: object, fields: set[str]) -> dict[str, object]:
@@ -62,6 +63,7 @@ def _read_inventory(raw: bytes) -> _Inventory:
     ports: dict[_PortKey, EthernetPort] = {}
     counts: dict[_PortKey, int] = {}
     plan_sha256: dict[str, str] = {}
+    plans: dict[str, NetworkEnvironmentPlan] = {}
     for item in environments:
         environment = _fields(item, {"instance_id", "plan_sha256", "plan", "reason", "streams_cleanup_failed",
                                      "trigger_machine", "ports"})
@@ -73,7 +75,7 @@ def _read_inventory(raw: bytes) -> _Inventory:
         reason = environment["reason"]
         raw_ports = environment["ports"]
         if (
-            type(instance) is not str or instance in plan_sha256
+            type(instance) is not str or instance in plans
             or type(raw_ports) is not list or not 1 <= len(raw_ports) <= MAX_MACHINES
             or len(ports) + len(raw_ports) > MAX_MACHINES or type(environment["streams_cleanup_failed"]) is not bool
             or reason not in ("ports-closed", "deadline", "cancelled", "capture-limit", "io-failure")
@@ -105,7 +107,8 @@ def _read_inventory(raw: bytes) -> _Inventory:
             raise EvidenceError("Ethernet broker inventory has an unexpected trigger port")
         bindings.append(NetworkEnvironmentBindings(instance, plan, tuple(attachments)))
         plan_sha256[instance] = digest
-    return _Inventory((start, end), ports, counts, NetworkPolicy(tuple(bindings)), plan_sha256)
+        plans[instance] = plan
+    return _Inventory((start, end), ports, counts, NetworkPolicy(tuple(bindings)), plan_sha256, plans)
 
 
 def verify_ethernet_broker_inventory(bundle: EvidenceBundle, events: tuple[Event, ...]) -> _Inventory | None:

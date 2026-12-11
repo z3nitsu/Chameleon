@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { canonicalConfigJson } from './api';
 import type {
-  EvidenceSource, RawReference, RecordedWorldSelection, ReplayLineage, ReplayLineageSelection, ReplayPlan, ResearchClient, RunSummary,
+  EvidenceSource, RawReference, RecordedWorldSelection, ReplayLineage, ReplayLineageSelection, ReplayNetworkEnvironment,
+  ReplayNetworkPlan, ReplayPlan, ResearchClient, RunSummary,
 } from './api';
 import './run-workspace.css';
 
@@ -265,11 +267,11 @@ function RawPreview({ raw }: { raw: Raw }) {
   </>;
 }
 
-function downloadReplayJson(report: ReplayPlan | ReplayLineage, runId: string, kind: 'plan' | 'verification') {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2), '\n'], { type: 'application/json' }));
+function downloadJson(content: string, filename: string) {
+  const url = URL.createObjectURL(new Blob([content], { type: 'application/json' }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = `chameleon-${runId.replace(/[^a-z0-9-]/gi, '')}-replay-${kind}.json`;
+  link.download = filename;
   document.body.append(link);
   try {
     link.click();
@@ -277,6 +279,38 @@ function downloadReplayJson(report: ReplayPlan | ReplayLineage, runId: string, k
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 0);
   }
+}
+
+function downloadReplayJson(report: ReplayPlan | ReplayLineage, runId: string, kind: 'plan' | 'verification') {
+  downloadJson(`${JSON.stringify(report, null, 2)}\n`, `chameleon-${runId.replace(/[^a-z0-9-]/gi, '')}-replay-${kind}.json`);
+}
+
+function ReplayEnvironments({ environments, plans }: {
+  environments: ReplayNetworkEnvironment[];
+  plans?: ReplayNetworkPlan[];
+}) {
+  const memberships = new Map<string, string[]>();
+  for (const { instance_id, plan_sha256 } of environments) {
+    const instances = memberships.get(plan_sha256);
+    if (instances) instances.push(instance_id);
+    else memberships.set(plan_sha256, [instance_id]);
+  }
+  return <section aria-label="Recorded network environments">
+    <h4>Recorded network environments</h4>
+    <dl className="run-facts">
+      {Array.from(memberships, ([digest, instances]) => {
+        const plan = plans?.find(entry => entry.plan_sha256 === digest)?.plan;
+        return <div key={digest}>
+          <dt>Instances</dt>
+          {instances.map(instance => <dd key={instance} className="mono">{instance}</dd>)}
+          <dt>Topology SHA-256</dt><dd className="mono">{digest}</dd>
+          {plan && <dd><button type="button" className="button" onClick={() => downloadJson(
+            canonicalConfigJson(plan), `${plan.name}.v1.${digest}.json`,
+          )}>Export topology JSON</button></dd>}
+        </div>;
+      })}
+    </dl>
+  </section>;
 }
 
 function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps & { runId: string }) {
@@ -414,11 +448,16 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
         </>}
       </dl>
       {replayResult.phase === 'error' && <p className="error" role="alert">{replayResult.message}</p>}
-      {replayResult.phase === 'ready' && <div className="run-replay">
-        <div><h3>Replay plan prepared</h3><p className="subtle">Use the source manifest SHA-256 from the exported plan when running the replay.</p></div>
+      {replayResult.phase === 'ready' && <section className="run-replay" aria-labelledby="replay-plan-heading">
+        <div>
+          <h3 id="replay-plan-heading">Replay plan prepared</h3>
+          <p className="subtle">Use the source manifest SHA-256 from the exported plan when running the replay.</p>
+          {replayResult.value.schema_version === 2 && <ReplayEnvironments environments={replayResult.value.network_environments}
+            plans={replayResult.value.network_plans} />}
+        </div>
         <button className="button" type="button" onClick={() => downloadReplayJson(replayResult.value, runId, 'plan')}>Export plan</button>
         <details><summary>View plan JSON</summary><pre className="run-preview run-preview-text" tabIndex={0}>{JSON.stringify(replayResult.value, null, 2)}</pre></details>
-      </div>}
+      </section>}
       {lineageResult.phase === 'error' && <p className="error" role="alert">{lineageResult.message}</p>}
       {lineageResult.phase === 'ready' && <section className="run-replay" aria-labelledby="verified-replay-heading">
         <div>
@@ -428,6 +467,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
             <div><dt>Source exit code</dt><dd className="mono">{lineageResult.value.source.exit_code}</dd></div>
             <div><dt>Replay exit code</dt><dd className="mono">{lineageResult.value.replay.exit_code}</dd></div>
           </dl>
+          {lineageResult.value.schema_version === 2 && <ReplayEnvironments environments={lineageResult.value.network_environments} />}
         </div>
         <button className="button" type="button" onClick={() => downloadReplayJson(lineageResult.value, runId, 'verification')}>
           Export verification

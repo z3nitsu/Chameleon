@@ -424,8 +424,17 @@ export interface RecordedWorldSelection {
   source: EvidenceSource;
 }
 
-export interface ReplayPlan extends WorldValidation {
-  schema_version: number;
+export interface ReplayNetworkEnvironment {
+  instance_id: string;
+  plan_sha256: string;
+}
+
+export interface ReplayNetworkPlan {
+  plan_sha256: string;
+  plan: NetworkTopology;
+}
+
+interface ReplayPlanFields extends WorldValidation {
   scope: 'preparation-only';
   source_experiment_id: string;
   source_manifest_sha256: string;
@@ -434,6 +443,11 @@ export interface ReplayPlan extends WorldValidation {
   collectors: { id: string; version: string }[];
   required_coverage: { collector_id: string; event_type: string }[];
 }
+
+export type ReplayPlan = ReplayPlanFields & (
+  | { schema_version: 1 }
+  | { schema_version: 2; network_environments: ReplayNetworkEnvironment[]; network_plans: ReplayNetworkPlan[] }
+);
 
 export interface ReplayLineageSelection {
   runId: string;
@@ -449,8 +463,7 @@ interface ReplayLineageRun {
   exit_code: number;
 }
 
-export interface ReplayLineage {
-  schema_version: 1;
+interface ReplayLineageFields {
   scope: 'verified-replay-lineage';
   source: ReplayLineageRun;
   replay: ReplayLineageRun;
@@ -461,6 +474,11 @@ export interface ReplayLineage {
   required_coverage: ReplayPlan['required_coverage'];
   paired_enrollment_sha256: string | null;
 }
+
+export type ReplayLineage = ReplayLineageFields & (
+  | { schema_version: 1 }
+  | { schema_version: 2; network_environments: ReplayNetworkEnvironment[] }
+);
 
 export interface FixtureReceipt {
   source: 'fixture';
@@ -753,6 +771,7 @@ const MAX_REPORT_BYTES = 2 * 1024 * 1024;
 const MAX_SAVED_REPORT_BYTES = MAX_REPORT_BYTES + 12;
 const MAX_VERIFIED_REPORT_RESPONSE_BYTES = MAX_REPORT_BYTES + 1024;
 const MAX_BROKER_MEASUREMENTS = 128;
+const MAX_REPLAY_NETWORK_ENVIRONMENTS = 32;
 const MAX_BROKER_ISOLATION_BYTES = 128 * 1024;
 const MAX_ENTERPRISE_DEMO_BYTES = 4 * 1024 * 1024;
 const MAX_CORROBORATION_REPORT_BYTES = 64 * 1024;
@@ -1349,6 +1368,29 @@ async function sha256Hex(bytes: Uint8Array<ArrayBuffer>, message: string, signal
   return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+function isReplayNetworkRoster(environments: ReplayNetworkEnvironment[]): boolean {
+  return Array.isArray(environments) && environments.length > 0 && environments.length <= MAX_REPLAY_NETWORK_ENVIRONMENTS
+    && environments.every(item => item && Object.keys(item).length === 2 && isLogicalId(item.instance_id) && isDigest(item.plan_sha256))
+    && new Set(environments.map(item => item.instance_id)).size === environments.length;
+}
+
+async function matchesReplayNetworkPlans(report: Extract<ReplayPlan, { schema_version: 2 }>, signal?: AbortSignal): Promise<boolean> {
+  if (!isReplayNetworkRoster(report.network_environments) || !Array.isArray(report.network_plans)) return false;
+  const remaining = new Set(report.network_environments.map(environment => environment.plan_sha256));
+  if (remaining.size !== report.network_plans.length) return false;
+  const encoder = new TextEncoder();
+  for (const entry of report.network_plans) {
+    const plan = entry?.plan;
+    if (plan?.version !== 1 || Object.keys(entry).length !== 2 || Object.keys(plan).length !== 6
+      || !isLogicalId(plan.name) || !Array.isArray(plan.networks) || !Array.isArray(plan.machines)
+      || !Array.isArray(plan.services) || !Array.isArray(plan.allow) || !remaining.delete(entry.plan_sha256)) return false;
+    const bytes = encoder.encode(canonicalConfigJson(plan));
+    if (bytes.byteLength > MAX_TOPOLOGY_BYTES
+      || await sha256Hex(bytes, 'This browser cannot hash the recorded topology bytes.', signal) !== entry.plan_sha256) return false;
+  }
+  return remaining.size === 0;
+}
+
 async function readResponseBytes(response: Response, limit: number, label: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
   if (response.body === null) throw new ResearchError('response', `The ${label} response was empty.`);
   const reader = response.body.getReader();
@@ -1763,10 +1805,13 @@ export class ResearchClient {
 
   async prepareReplay(runId: string, signal?: AbortSignal, manifestSha256?: string): Promise<ReplayPlan> {
     const plan = await this.request<ReplayPlan>('/replay/prepare', signal, JSON.stringify({ run_id: runId, manifest_sha256: manifestSha256 }));
-    if (plan?.source_experiment_id !== runId || !isDigest(plan.source_manifest_sha256)
+    if (plan?.scope !== 'preparation-only' || plan.source_experiment_id !== runId || !isDigest(plan.source_manifest_sha256)
         || (manifestSha256 !== undefined && plan.source_manifest_sha256 !== manifestSha256)) {
       throw new ResearchError('response', 'The replay plan does not match the selected source evidence.');
     }
+    const validNetworks = plan.schema_version === 2 ? await matchesReplayNetworkPlans(plan, signal)
+      : plan.schema_version === 1 && !('network_environments' in plan) && !('network_plans' in plan);
+    if (!validNetworks) throw new ResearchError('response', 'The replay plan has invalid recorded network inputs.');
     return plan;
   }
 
@@ -1778,7 +1823,9 @@ export class ResearchClient {
     }
     const report = await this.request<ReplayLineage>('/replay/verify', signal,
       JSON.stringify({ run_id: runId, manifest_sha256: manifestSha256 }));
-    if (report?.schema_version !== 1 || report.scope !== 'verified-replay-lineage'
+    const validRoster = report?.schema_version === 2 ? isReplayNetworkRoster(report.network_environments)
+      : report?.schema_version === 1 && !('network_environments' in report);
+    if (!validRoster || 'network_plans' in report || report.scope !== 'verified-replay-lineage'
         || report.replay?.experiment_id !== runId || report.replay.manifest_sha256 !== manifestSha256
         || report.replay.exit_code !== exitCode || report.source?.experiment_id !== sourceRunId
         || report.source.manifest_sha256 !== sourceManifestSha256 || !isExitCode(report.source.exit_code)

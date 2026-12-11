@@ -26,6 +26,7 @@ from chameleon.network_attribution import NetworkAttachment, NetworkEnvironmentB
 from chameleon.network_environment import validate_network_environment
 from chameleon.network_ethernet import EthernetPort
 from chameleon.network_policy import NetworkImpairment
+from chameleon.replay import prepare_bundle_replay
 from chameleon.udp_peer_probe_enrollment import CONTROL_PORT, RECEIVER_PORT
 from chameleon.worlds import validate_world
 from test_network_dns_port import udp_query
@@ -247,6 +248,14 @@ class LocalEthernetShapingTests(unittest.TestCase):
         bundle = EvidenceBundle.open(root, run_id)
         events = bundle.verify()
         verify_ethernet_broker_observations(bundle, events)
+        plan = prepare_bundle_replay(bundle, manifest_sha256=bundle.manifest.sha256).to_dict()
+        shared_plan = environments[0].plan
+        self.assertTrue(all(environment.plan == shared_plan for environment in environments))
+        self.assertEqual(plan["schema_version"], 2)
+        self.assertEqual(plan["network_plans"], [{"plan_sha256": shared_plan.sha256, "plan": shared_plan.settings()}])
+        self.assertEqual(plan["network_environments"], [
+            {"instance_id": environment.instance_id, "plan_sha256": shared_plan.sha256} for environment in environments
+        ])
         payloads = tuple(event.to_dict()["payload"] for event in events if event.event_type is EventType.ETHERNET_EXCHANGE)
         for environment in environments:
             self.assertEqual(

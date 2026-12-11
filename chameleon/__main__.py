@@ -473,6 +473,11 @@ def main(argv: list[str] | None = None) -> int:
     prepare.add_argument("root", type=Path, help="Private evidence root directory")
     prepare.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
     prepare.add_argument("--manifest-sha256", help="Previously recorded source manifest SHA-256")
+    export_topology = replay_actions.add_parser("export-topology", help="Export the effective network topology of a verified replay source instance")
+    export_topology.add_argument("root", type=Path, help="Private evidence root directory")
+    export_topology.add_argument("experiment_id", help="Source UUID as 32 lowercase hex characters")
+    export_topology.add_argument("instance_id", help="Recorded broker environment instance ID")
+    export_topology.add_argument("--manifest-sha256", help="Previously recorded source manifest SHA-256")
     execute = replay_actions.add_parser("execute", help="Replay an eligible source in its enrolled Blackout lab")
     execute.add_argument("experiment_id", help="Sealed source UUID as 32 lowercase hex characters")
     execute.add_argument("--lab", required=True, type=Path, help="Private operator enrollment JSON")
@@ -1000,10 +1005,21 @@ def main(argv: list[str] | None = None) -> int:
                 raise ConfigurationError(str(exc)) from exc
         else:
             from .evidence import EvidenceError
-            from .replay import prepare_replay
+            from .replay import ReplayError, prepare_replay
 
             try:
-                output = {"ok": True, **prepare_replay(args.root, args.experiment_id, manifest_sha256=args.manifest_sha256).to_dict()}
+                plan = prepare_replay(args.root, args.experiment_id, manifest_sha256=args.manifest_sha256)
+                if args.action == "export-topology":
+                    topology = dict(plan.network_environments).get(args.instance_id)
+                    if topology is None:
+                        raise ReplayError("The replay source has no verified broker topology for the selected instance")
+                    stream = getattr(sys.stdout, "buffer", None)
+                    if stream is None:
+                        sys.stdout.write(topology.canonical_json.decode("ascii"))
+                    else:
+                        stream.write(topology.canonical_json)
+                    return 0
+                output = {"ok": True, **plan.to_dict()}
             except EvidenceError as exc:
                 raise ConfigurationError(str(exc)) from exc
     except ConfigurationError as exc:

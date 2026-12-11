@@ -247,6 +247,25 @@ delay_writer = EvidenceWriter(root, {**broker_meta, 'experiment_id': '1a' * 16,
 delay_coverage = ingest_ethernet_broker_capture(delay_writer, (delayed,), (delayed_result,))
 seal(delay_writer, [delay_coverage.to_dict()], outcome='failed', exit_code=None)
 
+# Complete synthetic lifecycle coverage lets these sealed broker runs exercise replay readback.
+broker_source = '2a' * 16
+broker_successor = '2b' * 16
+broker_manifest_pin = None
+for identifier, replay_of in ((broker_source, None), (broker_successor, broker_source)):
+    broker_replay_meta = metadata()
+    broker_replay_meta.update(experiment_id=identifier, world=broker_world.settings(), world_sha256=broker_world.sha256,
+                              replay_of=replay_of)
+    broker_replay_meta['collectors'].append(ETHERNET_BROKER_COLLECTOR.to_dict())
+    if replay_of is not None:
+        broker_replay_meta['replay_source_manifest_sha256'] = broker_manifest_pin
+    replay_writer = EvidenceWriter(root, broker_replay_meta)
+    replay_writer.add_artifact('source-log', 'test-source', io.BytesIO(b'start\\nexecute\\nfinish\\n'))
+    replay_writer.add_event({**observed(), 'experiment_id': identifier})
+    replay_coverage = ingest_ethernet_broker_capture(replay_writer, (environment,), (broker_result,))
+    seal(replay_writer, [coverage(), replay_coverage.to_dict()])
+    if replay_of is None:
+        broker_manifest_pin = EvidenceBundle.open(root, identifier).manifest.sha256
+
 builder = FixtureProfileReportTests()
 builder.root = root
 builder.next_run = int('c' * 32, 16)
@@ -2319,6 +2338,65 @@ try {
   await page.setViewportSize({ width: 390, height: 850 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     'Broker measurements overflowed the mobile viewport.');
+
+  const brokerSourceRun = '2a'.repeat(16);
+  const brokerSuccessorRun = '2b'.repeat(16);
+  const runButton = id => page.getByRole('button', { name: `Slow Internet run ${id}`, exact: true });
+  const replayRequestResponse = path => page.waitForResponse(response => new URL(response.url()).pathname === path &&
+    response.request().method() === 'POST');
+  await page.setViewportSize({ width: 1400, height: 950 });
+  await runButton(brokerSourceRun).click();
+  const sourcePin = createHash('sha256').update(await readFile(join(primaryRoot, brokerSourceRun, 'manifest.json'))).digest('hex');
+  await page.route(url => url.pathname === '/api/v1/replay/prepare', async route => {
+    const response = await route.fetch();
+    const plan = await response.json();
+    assert.equal(plan.schema_version, 2);
+    plan.network_plans[0].plan.name = 'substituted-topology';
+    await route.fulfill({ response, json: plan });
+  }, { times: 1 });
+  const invalidPlanPending = replayRequestResponse('/api/v1/replay/prepare');
+  await page.getByRole('button', { name: 'Prepare replay', exact: true }).click();
+  assert.equal((await invalidPlanPending).status(), 200);
+  await page.getByRole('alert').filter({ hasText: 'The replay plan has invalid recorded network inputs.' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Export topology JSON', exact: true }).count(), 0);
+
+  const planPending = replayRequestResponse('/api/v1/replay/prepare');
+  await page.getByRole('button', { name: 'Prepare replay', exact: true }).click();
+  const planResponse = await planPending;
+  assert.equal(planResponse.status(), 200);
+  assert.deepEqual(planResponse.request().postDataJSON(), { run_id: brokerSourceRun, manifest_sha256: sourcePin });
+  const brokerReplayPlan = await planResponse.json();
+  assert.equal(brokerReplayPlan.schema_version, 2);
+  assert.equal(brokerReplayPlan.network_plans.length, 1);
+  assert.equal(brokerReplayPlan.network_environments.length, 1);
+  const [recordedEnvironment] = brokerReplayPlan.network_environments;
+  const [recordedTopology] = brokerReplayPlan.network_plans;
+  assert.equal(recordedTopology.plan_sha256, recordedEnvironment.plan_sha256);
+  await page.getByRole('heading', { name: 'Recorded network environments', exact: true }).waitFor();
+  const topologyPending = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Export topology JSON', exact: true }).click();
+  const replayTopology = await topologyPending;
+  assert.equal(replayTopology.suggestedFilename(), `${recordedTopology.plan.name}.v1.${recordedEnvironment.plan_sha256}.json`);
+  const replayTopologyBytes = await readFile(await replayTopology.path());
+  assert.equal(createHash('sha256').update(replayTopologyBytes).digest('hex'), recordedEnvironment.plan_sha256);
+  const exportedTopology = spawnSync(cliProgram, [...cliPrefix, 'replay', 'export-topology', primaryRoot, brokerSourceRun,
+    recordedEnvironment.instance_id, '--manifest-sha256', sourcePin], { ...pythonOptions, timeout: 10000 });
+  assert.equal(exportedTopology.status, 0, exportedTopology.error?.message ?? exportedTopology.stderr.toString());
+  assert.deepEqual(exportedTopology.stdout, replayTopologyBytes);
+  await page.setViewportSize({ width: 390, height: 850 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    'Recorded replay network environments overflowed the mobile viewport.');
+
+  await runButton(brokerSuccessorRun).click();
+  const lineagePending = replayRequestResponse('/api/v1/replay/verify');
+  await page.getByRole('button', { name: 'Verify replay', exact: true }).click();
+  const brokerLineageResponse = await lineagePending;
+  assert.equal(brokerLineageResponse.status(), 200);
+  const brokerLineage = await brokerLineageResponse.json();
+  assert.equal(brokerLineage.schema_version, 2);
+  assert.deepEqual(brokerLineage.network_environments, brokerReplayPlan.network_environments);
+  await page.getByRole('region', { name: 'Replay lineage verified', exact: true })
+    .getByRole('heading', { name: 'Recorded network environments', exact: true }).waitFor();
 
   assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();

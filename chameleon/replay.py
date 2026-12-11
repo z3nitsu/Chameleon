@@ -13,6 +13,7 @@ from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .events import EventType
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import _SHA256
+from .network_environment import NetworkEnvironmentPlan
 from .network_smoke_analysis_evidence import (
     verify_completed_network_smoke_analysis, verify_ordinary_paired_replay_analysis,
 )
@@ -46,11 +47,12 @@ class ReplayPlan:
     lab: ReplayLab
     collectors: tuple[tuple[str, str], ...]
     required_coverage: tuple[tuple[str, EventType], ...]
+    network_environments: tuple[tuple[str, NetworkEnvironmentPlan], ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         """Return a portable description available for admission review."""
-        return {
-            "schema_version": 1,
+        document: dict[str, object] = {
+            "schema_version": 2 if self.network_environments else 1,
             "scope": "preparation-only",
             "source_experiment_id": self.source_experiment_id,
             "source_manifest_sha256": self.source_manifest_sha256,
@@ -63,6 +65,17 @@ class ReplayPlan:
                 {"collector_id": identifier, "event_type": kind.value} for identifier, kind in self.required_coverage
             ],
         }
+        if self.network_environments:
+            plans = {plan.sha256: plan for _, plan in self.network_environments}
+            document["network_environments"] = self.network_environment_references()
+            document["network_plans"] = [
+                {"plan_sha256": digest, "plan": plan.settings()} for digest, plan in sorted(plans.items())
+            ]
+        return document
+
+    def network_environment_references(self) -> list[dict[str, str]]:
+        """Return the instance-to-plan bindings without repeating the plan definitions."""
+        return [{"instance_id": instance, "plan_sha256": plan.sha256} for instance, plan in self.network_environments]
 
     def run_spec(self) -> RunSpec:
         """Return the fixture and world inputs used by the controller."""
@@ -95,7 +108,7 @@ def prepare_bundle_replay(
         raise ReplayError("Replay requires complete evidence, verified cleanup, and an observed fixture exit code")
     run = manifest.run
     events = bundle.verify()
-    verify_ethernet_broker_observations(bundle, events)
+    inventory = verify_ethernet_broker_observations(bundle, events)
     if claims_managed_blackout_observations(run):
         try:
             verify_blackout_observation_events(bundle, events)
@@ -134,4 +147,5 @@ def prepare_bundle_replay(
         ),
         collectors=run.collectors,
         required_coverage=run.required_coverage,
+        network_environments=tuple(sorted(inventory.plans.items())) if inventory is not None else (),
     )

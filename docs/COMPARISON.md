@@ -179,6 +179,15 @@ python -m chameleon replay prepare runs SOURCE_ID
 
 Replay preparation verifies a completed source with complete observations and verified cleanup. The plan preserves its fixture digest, effective world and timeout, baseline identity, required coverage, and collector versions. It identifies the source with `source_experiment_id` and `source_manifest_sha256`. To prepare from an independently recorded revision, pass its digest as `--manifest-sha256`.
 
+When the source retains a verified broker inventory, replay preparation also records each logical environment instance and its effective topology digest in `network_environments`. Version 2 plans include each distinct canonical topology once in `network_plans`, preserving its per-machine worlds, addresses, services, and directed permissions. Use the workspace's topology export or save a standalone topology for `chameleon network validate` and the topology editor.
+
+```sh
+chameleon replay export-topology "$EVIDENCE_ROOT" "$SOURCE_ID" "$INSTANCE_ID" \
+  --manifest-sha256 "$SOURCE_MANIFEST_SHA256" > recorded-topology.json
+```
+
+The file contains the exact canonical topology bytes. Its SHA-256 is the selected instance's `plan_sha256`. Use the normal provider enrollment and qualification workflow for a live deployment. [Network environment schema](WORLDS.md#network-environments)
+
 For reviewed paired network smoke runs, preparation also reconstructs the analysis evidence from the original framed console. The derived stdout, trace, supervisor wait, exit status, normalized events, and coverage must match the sealed records before the plan is issued.
 
 ## Executing a Blackout replay
@@ -215,6 +224,8 @@ chameleon replay verify "$EVIDENCE_ROOT" "$REPLAY_ID" \
 ```
 
 The read-only report checks both sealed bundles and their matching fixture, world, timeout, lab and baseline, collector versions, and required coverage. For paired runs it also reconstructs both analysis captures, checks the same typed pair enrollment, and reparses both original readiness receipts. It identifies each manifest and reports the two exit codes independently. Use a comparison report to analyze behavioral differences. [Comparison reports](#research-comparisons-and-replay)
+
+For sources with broker inventories, version 2 lineage verifies the exact effective topology for each recorded environment instance. A changed instance roster or a plan assigned to a different instance stops lineage verification. The report lists the matched instance and plan digests.
 
 Both bundles need complete evidence, verified cleanup, and a recorded exit code. Replay bundles without a recorded source digest cannot establish an exact revision through this check. Keep the original and replay bundles under trusted custody. Live replay admission and containment remain separate qualification steps.
 
