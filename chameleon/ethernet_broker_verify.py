@@ -12,7 +12,12 @@ from .ethernet_broker_format import (
 from .events import ClockBasis, EthernetBrokerExchange, Event, EventType
 from .evidence import EvidenceBundle
 from .evidence_manifest import MAX_EVENT_BYTES, ArtifactRecord, EvidenceError, canonical_json
-from .network_frames import ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES
+from .network_ethernet import EthernetPort
+from .network_frames import (
+    ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES, TCP_ACK, TCP_RST, TcpFrame, UdpFrame, decode_network_frame,
+    decode_tcp_frame, route_tcp_frame, route_udp_frame,
+)
+from .network_policy import NetworkPolicy
 
 
 _COLLECTOR_ID = ETHERNET_BROKER_COLLECTOR.id
@@ -50,7 +55,7 @@ def _read_exact(stream: BinaryIO, size: int) -> bytes:
     return raw
 
 
-def _read_row(stream: BinaryIO, event: Event, *, offset: int, port_sequence: int) -> bytes:
+def _read_row(stream: BinaryIO, event: Event, *, offset: int, port_sequence: int) -> tuple[bytes, bytes, bytes]:
     ref = event.raw_ref
     if ref.offset != offset or not ROW_HEADER.size < ref.length <= MAX_EVENT_BYTES:
         raise EvidenceError("Ethernet broker locator does not identify the next complete row")
@@ -77,14 +82,77 @@ def _read_row(stream: BinaryIO, event: Event, *, offset: int, port_sequence: int
     })
     if raw_metadata != metadata:
         raise EvidenceError("Ethernet broker row metadata does not match its sealed event and port sequence")
-    return header + raw_metadata + _read_exact(stream, ingress_size + egress_size)
+    frames = _read_exact(stream, ingress_size + egress_size)
+    return header + raw_metadata + frames, frames[:ingress_size], frames[ingress_size:]
 
 
-def verify_ethernet_broker_events(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
-    """Check the broker projection of the bundle's verified event tuple.
+def _verify_peer_delivery(
+    ingress: EthernetPort, egress: EthernetPort, kind: str, ingress_frame: bytes, egress_frame: bytes, policy: NetworkPolicy,
+) -> None:
+    """Check static peer eligibility and the exact Ethernet/IP rewrite, with no TCP flow replay."""
+    if (
+        type(ingress) is not EthernetPort or type(egress) is not EthernetPort or type(policy) is not NetworkPolicy
+        or ingress.instance_id != egress.instance_id or ingress.attachment == egress.attachment
+        or not policy.has_attachment(ingress.instance_id, ingress.attachment)
+        or not policy.has_attachment(egress.instance_id, egress.attachment)
+    ):
+        raise EvidenceError("Ethernet broker peer write requires distinct enrolled ports in one environment")
+    if kind == "udp":
+        segment = decode_network_frame(ingress_frame)
+        if not isinstance(segment, UdpFrame):
+            raise EvidenceError("Ethernet broker UDP ingress frame is invalid")
+        route = route_udp_frame
+    elif kind == "tcp":
+        segment = decode_tcp_frame(ingress_frame)
+        if segment is None:
+            raise EvidenceError("Ethernet broker TCP ingress frame is invalid")
+        route = route_tcp_frame
+    else:
+        raise EvidenceError("Ethernet broker peer write requires UDP or TCP")
+    if (segment.source_mac, segment.destination_mac) != (ingress.guest_mac, ingress.frontend_mac):
+        raise EvidenceError("Ethernet broker peer ingress MACs differ from the enrolled port")
 
-    This checks raw row provenance, separate from enrollment, policy or delivery verification.
+    packet = ingress.ingress(
+        segment.source_address, segment.destination_address, protocol=kind, destination_port=segment.destination_port,
+    )
+    decision = policy.decide(packet)
+    if (decision is None or decision.destination != egress.attachment) and isinstance(segment, TcpFrame):
+        if segment.flags & (TCP_ACK | TCP_RST):
+            initiation = egress.ingress(
+                segment.destination_address, segment.source_address, protocol="tcp", destination_port=segment.source_port,
+            )
+            decision = policy.decide_tcp_peer_reply(packet, initiation)
+    if decision is None or decision.destination != egress.attachment:
+        raise EvidenceError("Ethernet broker peer write lacks an enrolled directed grant for its original frame")
+    expected = route(ingress_frame, router_mac=egress.frontend_mac, guest_mac=egress.guest_mac)
+    if type(egress_frame) is not bytes or expected is None or expected != egress_frame:
+        raise EvidenceError("Ethernet broker peer egress differs from the exact routed frame")
+
+
+def _row_port(
+    ports: dict[tuple[str, str], EthernetPort], instance: str, machine: str | None, network: str | None,
+) -> EthernetPort:
+    port = ports.get((instance, machine)) if machine is not None else None
+    if type(port) is not EthernetPort or (port.instance_id, port.attachment.machine_id, port.attachment.network_id) != (
+        instance, machine, network,
+    ):
+        raise EvidenceError("Ethernet broker peer row differs from the retained port inventory")
+    return port
+
+
+def verify_ethernet_broker_events(
+    bundle: EvidenceBundle, events: tuple[Event, ...], *,
+    enrolled_ports: dict[tuple[str, str], EthernetPort] | None = None, policy: NetworkPolicy | None = None,
+) -> None:
+    """Check raw row provenance and, where supplied, the policy and bytes of positive peer writes.
+
+    Checks against retained enrollment establish static eligibility and exact rewrites. They do not
+    establish TCP state, collection completeness, or delivery beyond the broker's recorded write.
     """
+    if (enrolled_ports is not None or policy is not None) and (
+        type(enrolled_ports) is not dict or type(policy) is not NetworkPolicy
+    ):
+        raise EvidenceError("Ethernet broker peer verification requires both an enrolled inventory and policy")
     version = dict(bundle.manifest.run.collectors).get(_COLLECTOR_ID)
     artifacts = _frame_artifacts(bundle)
     if version is not None and version != ETHERNET_BROKER_COLLECTOR.version:
@@ -125,9 +193,19 @@ def verify_ethernet_broker_events(bundle: EvidenceBundle, events: tuple[Event, .
         digest = sha256()
         with bundle.open_artifact(name) as stream:
             for event, port_sequence in recorded:
-                raw = _read_row(stream, event, offset=offset, port_sequence=port_sequence)
+                raw, ingress_frame, egress_frame = _read_row(stream, event, offset=offset, port_sequence=port_sequence)
                 digest.update(raw)
                 offset += len(raw)
+                payload = event.payload
+                assert isinstance(payload, EthernetBrokerExchange)
+                kind = payload.delivery_kind
+                if (
+                    enrolled_ports is not None and policy is not None
+                    and payload.disposition == "written" and kind in ("udp", "tcp")
+                ):
+                    ingress = _row_port(enrolled_ports, payload.environment_id, payload.ingress_machine, payload.ingress_network)
+                    egress = _row_port(enrolled_ports, payload.environment_id, payload.egress_machine, payload.egress_network)
+                    _verify_peer_delivery(ingress, egress, kind, ingress_frame, egress_frame, policy)
             if stream.read(1) or offset != artifacts[name].size_bytes:
                 raise EvidenceError("Ethernet broker frame artifact contains unreferenced bytes")
         if digest.hexdigest() != artifacts[name].sha256:

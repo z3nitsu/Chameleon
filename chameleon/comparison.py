@@ -13,8 +13,7 @@ from .blackout_observation_evidence import (
     BlackoutObservationEvidenceError, claims_managed_blackout_observations, verify_blackout_observation_events,
 )
 from .controller import Outcome
-from .ethernet_broker_inventory import verify_ethernet_broker_inventory
-from .ethernet_broker_verify import verify_ethernet_broker_events
+from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceManifest, canonical_json
 from .events import ClockBasis, Event, EventType, ResourceSample
@@ -272,8 +271,7 @@ def _read_run(bundle: EvidenceBundle) -> _Run:
     manifest = bundle.manifest
     try:
         events = bundle.verify()
-        verify_ethernet_broker_events(bundle, events)
-        verify_ethernet_broker_inventory(bundle, events)
+        verify_ethernet_broker_observations(bundle, events)
         if claims_paired_dns_measurement(manifest.run):
             verify_paired_dns_measurement_evidence(bundle, events)
         else:

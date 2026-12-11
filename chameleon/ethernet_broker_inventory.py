@@ -2,16 +2,30 @@
 """Check the enrollment and coverage attached to sealed broker rows."""
 
 from collections import Counter
+from dataclasses import dataclass
 from hashlib import sha256
 
 from .config import decode_json_object
 from .ethernet_broker_format import CLOCK_DOMAIN, ETHERNET_BROKER_COLLECTOR, INVENTORY_ID, MAX_INVENTORY_BYTES
+from .ethernet_broker_verify import verify_ethernet_broker_events
 from .events import MAX_COUNTER, ClockBasis, EthernetBrokerExchange, Event, EventType, ObservationTime
 from .evidence import EvidenceBundle
 from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceError, canonical_json
-from .network_attribution import NetworkAttachment, NetworkAttributor, NetworkEnvironmentBindings
+from .network_attribution import NetworkAttachment, NetworkEnvironmentBindings
 from .network_environment import MAX_MACHINES, validate_network_environment
 from .network_ethernet import MAX_FRAMES_PER_PORT, EthernetPort
+from .network_policy import NetworkPolicy
+
+
+type _PortKey = tuple[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class _Inventory:
+    window: tuple[int, int]
+    ports: dict[_PortKey, EthernetPort]
+    counts: dict[_PortKey, int]
+    policy: NetworkPolicy
 
 
 def _fields(value: object, fields: set[str]) -> dict[str, object]:
@@ -29,9 +43,7 @@ def _mac(value: object) -> bytes:
     return address
 
 
-def _read_inventory(
-    raw: bytes,
-) -> tuple[tuple[int, int], dict[tuple[str, str], tuple[str, int]]]:
+def _read_inventory(raw: bytes) -> _Inventory:
     document = _fields(decode_json_object(raw), {"version", "clock_domain", "window_start_ns", "window_end_ns", "environments"})
     start, end = document["window_start_ns"], document["window_end_ns"]
     if (
@@ -44,7 +56,8 @@ def _read_inventory(
     if type(environments) is not list or not 1 <= len(environments) <= MAX_MACHINES:
         raise EvidenceError("Invalid Ethernet broker inventory environments")
     bindings = []
-    ports: dict[tuple[str, str], tuple[str, int]] = {}
+    ports: dict[_PortKey, EthernetPort] = {}
+    counts: dict[_PortKey, int] = {}
     for item in environments:
         environment = _fields(item, {"instance_id", "plan_sha256", "plan", "reason", "streams_cleanup_failed",
                                      "trigger_machine", "ports"})
@@ -75,7 +88,8 @@ def _read_inventory(
                 or (reason == "ports-closed" and not entry["eof"])
             ):
                 raise EvidenceError("Invalid Ethernet broker inventory port or extent")
-            ports[key] = attachment.network_id, count
+            ports[key] = port
+            counts[key] = count
             attachments.append(attachment)
         trigger = environment["trigger_machine"]
         if reason in ("capture-limit", "io-failure"):
@@ -84,11 +98,10 @@ def _read_inventory(
         elif trigger is not None:
             raise EvidenceError("Ethernet broker inventory has an unexpected trigger port")
         bindings.append(NetworkEnvironmentBindings(instance, plan, tuple(attachments)))
-    NetworkAttributor(tuple(bindings))
-    return (start, end), ports
+    return _Inventory((start, end), ports, counts, NetworkPolicy(tuple(bindings)))
 
 
-def verify_ethernet_broker_inventory(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
+def verify_ethernet_broker_inventory(bundle: EvidenceBundle, events: tuple[Event, ...]) -> _Inventory | None:
     """Check inventory/projection consistency without attesting live enrollment."""
     collector = ETHERNET_BROKER_COLLECTOR.id
     rows = [event for event in events if isinstance(event.payload, EthernetBrokerExchange)]
@@ -99,7 +112,7 @@ def verify_ethernet_broker_inventory(bundle: EvidenceBundle, events: tuple[Event
     if record is None:
         if rows or scope not in (None, unavailable):
             raise EvidenceError("Ethernet broker observations require their retained inventory")
-        return
+        return None
     if record.collector_id != collector or record.size_bytes > MAX_INVENTORY_BYTES:
         raise EvidenceError("Invalid Ethernet broker inventory artifact")
     with bundle.open_artifact(INVENTORY_ID) as stream:
@@ -107,29 +120,59 @@ def verify_ethernet_broker_inventory(bundle: EvidenceBundle, events: tuple[Event
     if len(raw) != record.size_bytes or sha256(raw).hexdigest() != record.sha256:
         raise EvidenceError("Ethernet broker inventory changed during verification")
     try:
-        window, ports = _read_inventory(raw)
+        inventory = _read_inventory(raw)
     except EvidenceError:
         raise
     except (ValueError, RecursionError) as exc:
         raise EvidenceError("Invalid Ethernet broker inventory") from exc
-    start, end = (ObservationTime(CLOCK_DOMAIN, ClockBasis.MONOTONIC, bound) for bound in window)
+    start, end = (ObservationTime(CLOCK_DOMAIN, ClockBasis.MONOTONIC, bound) for bound in inventory.window)
     expected = (
         CoverageRecord(collector, EventType.ETHERNET_EXCHANGE, CoverageStatus.PARTIAL, start, end, INVENTORY_ID)
         if rows else unavailable
     )
     if scope != expected:
         raise EvidenceError("Ethernet broker coverage differs from the inventory and observed rows")
-    counts: Counter[tuple[str, str]] = Counter()
+    counts: Counter[_PortKey] = Counter()
+    last_attempt: dict[_PortKey, int] = {}
     for event in rows:
         payload = event.payload
         assert isinstance(payload, EthernetBrokerExchange)
         key = (payload.environment_id, payload.ingress_machine)
-        if key not in ports or ports[key][0] != payload.ingress_network:
+        port = inventory.ports.get(key)
+        if port is None or port.attachment.network_id != payload.ingress_network:
             raise EvidenceError("Ethernet broker ingress row differs from the retained port inventory")
         if payload.egress_machine is not None:
-            egress = (payload.environment_id, payload.egress_machine)
-            if egress not in ports or ports[egress][0] != payload.egress_network:
+            egress = inventory.ports.get((payload.environment_id, payload.egress_machine))
+            if egress is None or egress.attachment.network_id != payload.egress_network:
                 raise EvidenceError("Ethernet broker egress row differs from the retained port inventory")
+            if payload.delivery_kind in ("arp", "dns", "tcp-service") and egress != port:
+                raise EvidenceError("Ethernet broker frontend delivery has a different return port")
+        profile = inventory.policy.impairment_at_attachment(port.instance_id, port.attachment)
+        if profile is None:
+            raise EvidenceError("Ethernet broker ingress lacks a retained impairment profile")
+        shaped = bool(profile.delay_ms or profile.packet_loss_percent)
+        attempt, wait_ns = payload.impairment_attempt, payload.wait_ns
+        if payload.disposition == "written" and (
+            shaped != (attempt is not None) or shaped != (wait_ns is not None)
+            or (wait_ns is not None and wait_ns < profile.delay_ms * 1_000_000)
+        ):
+            raise EvidenceError("Ethernet broker written impairment differs from the configured profile")
+        if payload.disposition == "simulated-loss" and (not profile.packet_loss_percent or attempt is None or wait_ns != 0):
+            raise EvidenceError("Simulated Ethernet loss contradicts its configured impairment")
+        if attempt is not None:
+            if attempt <= last_attempt.get(key, 0):
+                raise EvidenceError("Ethernet broker impairment attempts must increase per ingress port")
+            last_attempt[key] = attempt
         counts[key] += 1
-    if any(counts[key] != entry[1] for key, entry in ports.items()):
+    if any(counts[key] != expected for key, expected in inventory.counts.items()):
         raise EvidenceError("Ethernet broker per-port row counts differ from the inventory")
+    return inventory
+
+
+def verify_ethernet_broker_observations(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
+    """Verify enrollment and correlate normalized observations with their raw rows."""
+    inventory = verify_ethernet_broker_inventory(bundle, events)
+    if inventory is None:
+        verify_ethernet_broker_events(bundle, events)
+    else:
+        verify_ethernet_broker_events(bundle, events, enrolled_ports=inventory.ports, policy=inventory.policy)

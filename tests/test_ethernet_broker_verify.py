@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from dataclasses import replace
 from io import BytesIO
 import json
 from pathlib import Path
@@ -9,7 +10,14 @@ import unittest
 
 from chameleon.ethernet_broker_verify import verify_ethernet_broker_events
 from chameleon.evidence import EvidenceBundle, EvidenceError, EvidenceWriter
+from chameleon.network_environment import validate_network_environment
+from chameleon.network_frames import TCP_ACK, TCP_SYN, UdpFrame, _encode_udp_frame, route_tcp_frame, route_udp_frame
+from chameleon.network_policy import NetworkPolicy
 from test_evidence import RUN_ID, metadata, seal
+from test_network_environment import grant
+from test_network_peer_port import ports_for
+from test_network_policy import BROKEN, FINANCE, GHOST, machine_settings, policy_fixture
+from test_network_tcp_peer import tcp_peer_frame
 
 
 _COLLECTOR = {"id": "ethernet-broker", "version": "1.0.0"}
@@ -29,6 +37,8 @@ _LOST = _NO_OUTPUT | {
     "disposition": "simulated-loss", "impairment_attempt": 1, "wait_ns": 0,
     "egress_machine": "receiver", "egress_network": "outbound",
 }
+_PEER_PORT = 8443
+_CLIENT_PORT = 41001
 
 
 def _json(value):
@@ -63,6 +73,106 @@ class EthernetBrokerVerificationTests(unittest.TestCase):
             writer.add_event(event)
         seal(writer, [], outcome="interrupted", exit_code=None)
         return EvidenceBundle.open(root, RUN_ID), root / RUN_ID
+
+    def _peer_fixture(self):
+        _, environment, _ = policy_fixture()
+        topology = environment.plan.settings()
+        topology["allow"] = [grant(GHOST, FINANCE, kind, _PEER_PORT) for kind in ("udp", "tcp")]
+        environment = replace(environment, plan=validate_network_environment(topology))
+        hosts = ports_for(environment)
+        addresses = {machine: machine_settings(environment, machine)["address"] for machine in hosts}
+        enrollment = {(environment.instance_id, machine): port for machine, port in hosts.items()}
+        return NetworkPolicy((environment,)), enrollment, hosts, addresses
+
+    def _peer_bundle(self, kind, source, destination, raw, output):
+        payload = {
+            "environment_id": source.instance_id, "ingress_machine": source.attachment.machine_id,
+            "ingress_network": source.attachment.network_id, "disposition": "written", "delivery_kind": kind,
+            "egress_machine": destination.attachment.machine_id, "egress_network": destination.attachment.network_id,
+        }
+        row, event = _row(payload=payload, ingress=raw, egress=output)
+        return self._bundle({_ONE: row}, [event])[0]
+
+    def _tcp(self, source, target, addresses, *, reverse=False, **changes):
+        fields = {
+            "source": addresses[source.attachment.machine_id], "target": addresses[target.attachment.machine_id],
+            "source_mac": source.guest_mac, "destination_mac": source.frontend_mac,
+            "source_port": _PEER_PORT if reverse else _CLIENT_PORT,
+            "destination_port": _CLIENT_PORT if reverse else _PEER_PORT,
+            "sequence": 800 if reverse else 100, "acknowledgment": 101 if reverse else 0,
+            "flags": TCP_SYN | TCP_ACK if reverse else TCP_SYN,
+        }
+        return tcp_peer_frame(**(fields | changes))
+
+    def test_enrolled_udp_tcp_and_tcp_return_match_exact_routed_frames(self):
+        policy, enrollment, hosts, addresses = self._peer_fixture()
+        sender, receiver = hosts[GHOST], hosts[FINANCE]
+        udp = _encode_udp_frame(UdpFrame(sender.guest_mac, sender.frontend_mac, addresses[GHOST], addresses[FINANCE],
+                                        _CLIENT_PORT, _PEER_PORT, b"reviewed peer bytes"))
+        for kind, source, destination, raw, route in (
+            ("udp", sender, receiver, udp, route_udp_frame),
+            ("tcp", sender, receiver, self._tcp(sender, receiver, addresses), route_tcp_frame),
+            ("tcp", receiver, sender, self._tcp(receiver, sender, addresses, reverse=True), route_tcp_frame),
+        ):
+            with self.subTest(kind=kind, source=source.attachment.machine_id):
+                output = route(raw, router_mac=destination.frontend_mac, guest_mac=destination.guest_mac)
+                self.assertIsNotNone(output)
+                bundle = self._peer_bundle(kind, source, destination, raw, output)
+                verify_ethernet_broker_events(bundle, bundle.verify(), enrolled_ports=enrollment, policy=policy)
+
+    def test_resealed_peer_rewrites_and_original_port_macs_are_checked(self):
+        policy, enrollment, hosts, addresses = self._peer_fixture()
+        sender, receiver = hosts[GHOST], hosts[FINANCE]
+        udp = _encode_udp_frame(UdpFrame(sender.guest_mac, sender.frontend_mac, addresses[GHOST], addresses[FINANCE],
+                                        _CLIENT_PORT, _PEER_PORT, b"reviewed peer bytes"))
+        output = route_udp_frame(udp, router_mac=receiver.frontend_mac, guest_mac=receiver.guest_mac)
+        self.assertIsNotNone(output)
+        for original, routed, reason in (
+            (udp, receiver.frontend_mac + output[6:], "exact routed frame"),
+            (udp, output[:22] + bytes([output[22] ^ 1]) + output[23:], "exact routed frame"),
+            (udp[:6] + receiver.guest_mac + udp[12:], output, "ingress MACs"),
+            (receiver.guest_mac + udp[6:], output, "ingress MACs"),
+            (udp[:42] + b"X" + udp[43:], output, "UDP ingress frame is invalid"),
+        ):
+            with self.subTest(reason=reason):
+                bundle = self._peer_bundle("udp", sender, receiver, original, routed)
+                events = bundle.verify()
+                verify_ethernet_broker_events(bundle, events)
+                with self.assertRaisesRegex(EvidenceError, reason):
+                    verify_ethernet_broker_events(bundle, events, enrolled_ports=enrollment, policy=policy)
+
+    def test_resealed_routing_requires_direct_or_exact_tcp_return_grant(self):
+        policy, enrollment, hosts, addresses = self._peer_fixture()
+        sender, receiver, other = hosts[GHOST], hosts[FINANCE], hosts[BROKEN]
+        udp = UdpFrame(sender.guest_mac, sender.frontend_mac, addresses[GHOST], addresses[FINANCE],
+                       _CLIENT_PORT, _PEER_PORT, b"reviewed peer bytes")
+        ungranted_udp = UdpFrame(receiver.guest_mac, receiver.frontend_mac, addresses[FINANCE], addresses[GHOST],
+                                 _PEER_PORT, _CLIENT_PORT, b"reviewed peer bytes")
+        for kind, source, destination, raw, route in (
+            ("udp", receiver, sender, _encode_udp_frame(ungranted_udp), route_udp_frame),
+            ("udp", sender, receiver, _encode_udp_frame(replace(udp, source_address=addresses[BROKEN])), route_udp_frame),
+            ("udp", sender, other, _encode_udp_frame(udp), route_udp_frame),
+            ("tcp", receiver, sender, self._tcp(receiver, sender, addresses, reverse=True, source_port=_PEER_PORT + 1),
+             route_tcp_frame),
+            ("tcp", receiver, sender, self._tcp(receiver, sender, addresses, reverse=True, flags=TCP_SYN, acknowledgment=0),
+             route_tcp_frame),
+        ):
+            with self.subTest(kind=kind, source=source.attachment.machine_id, destination=destination.attachment.machine_id):
+                output = route(raw, router_mac=destination.frontend_mac, guest_mac=destination.guest_mac)
+                self.assertIsNotNone(output)
+                bundle = self._peer_bundle(kind, source, destination, raw, output)
+                with self.assertRaisesRegex(EvidenceError, "directed grant"):
+                    verify_ethernet_broker_events(bundle, bundle.verify(), enrolled_ports=enrollment, policy=policy)
+
+    def test_legacy_projection_and_loss_rows_do_not_require_peer_wire_claims(self):
+        policy, enrollment, _, _ = self._peer_fixture()
+        raw, event = _row(payload=_LOST, egress=_OUTPUT)
+        bundle, _ = self._bundle({_ONE: raw}, [event])
+        events = bundle.verify()
+        verify_ethernet_broker_events(bundle, events, enrolled_ports=enrollment, policy=policy)
+        for arguments in ({"enrolled_ports": enrollment}, {"policy": policy}):
+            with self.subTest(arguments=tuple(arguments)), self.assertRaisesRegex(EvidenceError, "requires both"):
+                verify_ethernet_broker_events(bundle, events, **arguments)
 
     def test_verified_stream_and_projection_allow_independent_port_clock_order(self):
         first, event1 = _row(payload=_WRITTEN, time=200, egress=_OUTPUT)

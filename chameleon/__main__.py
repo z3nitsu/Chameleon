@@ -976,6 +976,7 @@ def _check_lab(path: Path, *, paused: bool, storage_policy: Path | None) -> dict
 def _check_evidence(
     root: Path, experiment_id: str, action: str, event_id: str | None, *, manifest_sha256: str | None = None,
 ) -> dict[str, object]:
+    from .ethernet_broker_inventory import verify_ethernet_broker_observations
     from .evidence import EvidenceBundle, EvidenceError, inspect_pending
     from .evidence_manifest import _SHA256
 
@@ -988,13 +989,15 @@ def _check_evidence(
         if manifest_sha256 is not None and bundle.manifest.sha256 != manifest_sha256:
             raise EvidenceError("The experiment manifest no longer matches the requested SHA-256")
         if action == "verify":
-            bundle.verify()
+            verify_ethernet_broker_observations(bundle, bundle.verify())
             return {
                 "ok": True,
                 "evidence_status": bundle.manifest.evidence_status.value,
                 "manifest": bundle.manifest.to_dict(),
             }
-        for event in bundle.events():
+        events = bundle.events()
+        verify_ethernet_broker_observations(bundle, events)
+        for event in events:
             if event.event_id == event_id:
                 original = base64.b64encode(bundle.inspect(event.raw_ref)).decode("ascii")
                 report = {"ok": True, "event": event.to_dict(), "raw_base64": original}

@@ -26,6 +26,7 @@ from .config import ConfigurationError, decode_json_object
 from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .controller_status import ControllerStatusError, _operator_path, inspect_controller_status
 from .dns_frontend_study_packet import _VerifiedStudy, _read_verified_study
+from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .events import Event, EventType, EventValidationError, RawReference
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, _SHA256, artifact_id, experiment_id
@@ -257,6 +258,7 @@ def _evidence_id(value: str, label: str) -> str:
 def _verified_events(bundle: EvidenceBundle) -> tuple[Event, ...]:
     try:
         events = bundle.verify()
+        verify_ethernet_broker_observations(bundle, events)
         if claims_quiet_blackout_observations(bundle.manifest.run):
             verify_blackout_observation_events(bundle, events)
         return events

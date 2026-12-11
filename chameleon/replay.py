@@ -9,6 +9,7 @@ from .blackout_observation_evidence import (
     BlackoutObservationEvidenceError, claims_managed_blackout_observations, verify_blackout_observation_events,
 )
 from .controller import CleanupStatus, EvidenceStatus, Outcome, RunSpec
+from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .events import EventType
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import _SHA256
@@ -89,6 +90,7 @@ def prepare_bundle_replay(bundle: EvidenceBundle, *, manifest_sha256: str | None
         raise ReplayError("Replay requires complete evidence, verified cleanup, and an observed fixture exit code")
     run = manifest.run
     events = bundle.verify()
+    verify_ethernet_broker_observations(bundle, events)
     if claims_managed_blackout_observations(run):
         try:
             verify_blackout_observation_events(bundle, events)

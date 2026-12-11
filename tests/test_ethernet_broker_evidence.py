@@ -4,14 +4,17 @@
 import json
 import tempfile
 import unittest
+from base64 import b64decode
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from struct import Struct
 from threading import Event as CancelEvent
 from time import monotonic
 from unittest.mock import Mock
 
+from chameleon.__main__ import main
 from chameleon.comparison import ComparisonError, compare_bundles
 from chameleon.ethernet_broker_evidence import ingest_ethernet_broker_capture
 from chameleon.ethernet_broker_format import ETHERNET_BROKER_COLLECTOR, INVENTORY_ID
@@ -20,11 +23,13 @@ from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import CoverageStatus, EvidenceError, canonical_json
 from chameleon.network_environment import validate_network_environment
 from chameleon.network_ethernet_shaping import EthernetEgressShaper, SimulatedPacketLoss
+from chameleon.network_frames import decode_network_frame
 from chameleon.network_peer_port import EthernetPeerRouter
 from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
+from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.worlds import load_world, validate_world
-from test_network_dns_port import udp_query
+from test_network_dns_port import checksum, udp_query
 from test_network_environment import grant
 from test_network_peer_port import PAYLOAD, UDP_PORT, ports_for
 from test_network_policy import FINANCE, GHOST, machine_settings, policy_fixture
@@ -152,6 +157,52 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         }, broker_scope], limitations=["Synthetic broker-only observations in a private fixture environment."])
         return EvidenceBundle.open(self.root, writer.run_metadata.experiment_id)
 
+    def _reseal_exchange(self, source, world, run_id, event, metadata, ingress, egress):
+        writer = self._writer(run_id, world)
+        encoded = canonical_json(metadata)
+        raw = _ROW_HEADER.pack(b"CHE1", len(encoded), len(ingress), len(egress)) + encoded + ingress + egress
+        reference = event.raw_ref
+        for artifact in source.manifest.artifacts:
+            if artifact.collector_id != ETHERNET_BROKER_COLLECTOR.id:
+                continue
+            with source.open_artifact(artifact.artifact_id) as stream:
+                data = stream.read()
+            if artifact.artifact_id == reference.artifact_id:
+                end = reference.offset + reference.length
+                data = data[:reference.offset] + raw + data[end:]
+            writer.add_artifact(artifact.artifact_id, artifact.collector_id, BytesIO(data))
+
+        for original in source.events():
+            if original.event_type is not EventType.ETHERNET_EXCHANGE:
+                continue
+            row = {**original.to_dict(), "experiment_id": run_id}
+            if original.event_id == event.event_id:
+                row["payload"] = metadata["payload"]
+                row["raw_ref"]["length"] = len(raw)
+            elif original.raw_ref.artifact_id == reference.artifact_id and original.raw_ref.offset > reference.offset:
+                row["raw_ref"]["offset"] += len(raw) - reference.length
+            writer.add_event(row)
+
+        coverage, = [scope for scope in source.manifest.coverage if scope.event_type is EventType.ETHERNET_EXCHANGE]
+        result = self._publish(writer, coverage.to_dict())
+        altered = next(item for item in result.verify() if item.event_id == event.event_id)
+        self.assertEqual(_read_row(result.inspect(altered.raw_ref)), (metadata, ingress, egress))
+        self.assertEqual(altered.to_dict()["payload"], metadata["payload"])
+        return result
+
+    def _cli_read(self, bundle, *, event_id=None, replay=False):
+        run_id = bundle.manifest.run.experiment_id
+        command = ["replay", "prepare"] if replay else ["evidence", "verify" if event_id is None else "inspect"]
+        args = [*command, str(self.root), run_id]
+        if event_id is not None:
+            args.append(event_id)
+        if event_id is not None or replay:
+            args.extend(["--manifest-sha256", bundle.manifest.sha256])
+        stdout, stderr = StringIO(), StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            status = main(args)
+        return status, stdout.getvalue(), stderr.getvalue()
+
     def test_seals_original_frames_and_compares_broker_findings_without_claiming_absence(self):
         baseline = self._seal("1" * 32, *self._capture(shaped=False))
         world, environment, result = self._capture(shaped=True)
@@ -209,6 +260,9 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         foreign = ports_for(self.foreign)[FINANCE]
         altered_loss = replace(shaped, impairment=replace(shaped.impairment, egress=foreign))
         bad_wait = replace(shaped, impairment=replace(shaped.impairment, wait_ns=1))
+        writer_capture = next(capture for capture in result.captures if capture.port.attachment.machine_id == FINANCE)
+        written, = writer_capture.exchanges
+        bad_write = replace(written, delivery=replace(written.delivery, frame=written.ingress_frame))
 
         def altered_capture(**changes):
             return replace(result, captures=tuple(replace(source, **changes) if cap is source else cap for cap in result.captures))
@@ -219,6 +273,9 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
             ("out-of-window", altered_capture(completed_ns=(source.completed_ns[0], _WINDOW_END)), "1.0.0", "broker exchange"),
             ("invalid-wait", altered_capture(exchanges=(no_output, bad_wait)), "1.0.0", "loss contradicts"),
             ("wrong-version", result, "2.0.0", "does not enroll"),
+            ("changed-egress-bytes", replace(result, captures=tuple(
+                replace(cap, exchanges=(bad_write,)) if cap is writer_capture else cap for cap in result.captures
+            )), "1.0.0", "exact routed frame"),
         )
         for index, (case, invalid, version, expected_error) in enumerate(cases, 3):
             run_id = f"{index:032x}"
@@ -273,6 +330,73 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         with self.assertRaises(ComparisonError) as rejected:
             compare_bundles([baseline], [conflicting])
         self.assertIn("per-port row counts differ", str(rejected.exception.__cause__))
+
+    def test_public_readers_refuse_coherently_resealed_invalid_broker_observations(self):
+        world, environment, capture = self._capture(shaped=False)
+        original = self._seal("c" * 32, world, environment, capture)
+        run_id = original.manifest.run.experiment_id
+        written = next(event for event in original.verify() if getattr(event.payload, "disposition", None) == "written")
+        row = original.inspect(written.raw_ref)
+        metadata, ingress, egress = _read_row(row)
+
+        api = ResearchAPI(self.root)
+        self.assertIn(written, api.events(run_id, manifest_sha256=original.manifest.sha256).events)
+        self.assertEqual(b64decode(api.inspect(run_id, written.event_id, manifest_sha256=original.manifest.sha256).data), row)
+        reads = ({}, {"event_id": written.event_id}, {"replay": True})
+        for read in reads:
+            status, stdout, stderr = self._cli_read(original, **read)
+            self.assertEqual((status, stderr), (0, ""))
+            output = json.loads(stdout)
+            self.assertTrue(output["ok"])
+            if read.get("event_id") is not None:
+                self.assertEqual(b64decode(output["raw_base64"]), row)
+            if read.get("replay"):
+                self.assertEqual(output["source_manifest_sha256"], original.manifest.sha256)
+
+        # Give a correctly checksummed routed packet the wrong TTL without changing its normalized UDP identity.
+        header = bytearray(egress[14:34])
+        header[8] += 1
+        header[10:12] = b"\x00\x00"
+        header[10:12] = checksum(bytes(header)).to_bytes(2, "big")
+        changed_egress = egress[:14] + bytes(header) + egress[34:]
+        self.assertIsNotNone(decode_network_frame(changed_egress))
+        self.assertEqual(decode_network_frame(changed_egress), decode_network_frame(egress))
+
+        fake_loss = {**metadata["payload"], "disposition": "simulated-loss", "impairment_attempt": 1, "wait_ns": 0}
+        del fake_loss["delivery_kind"]
+
+        shaped_world, shaped_environment, shaped_capture = self._capture(shaped=True)
+        shaped = self._seal("f" * 32, shaped_world, shaped_environment, shaped_capture)
+        loss = next(event for event in shaped.verify() if getattr(event.payload, "disposition", None) == "simulated-loss")
+        shaped_metadata, shaped_ingress, shaped_egress = _read_row(shaped.inspect(loss.raw_ref))
+        too_early = {**shaped_metadata["payload"], "disposition": "written", "delivery_kind": "udp"}
+
+        cases = (
+            ("changed egress TTL", "exact routed frame",
+             (original, world, "d" * 32, written, metadata, ingress, changed_egress)),
+            ("simulated loss on an unshaped source", "loss contradicts its configured impairment",
+             (original, world, "e" * 32, written, {**metadata, "payload": fake_loss}, ingress, egress)),
+            ("insufficient recorded delay on a shaped source", "written impairment differs from the configured profile",
+             (shaped, shaped_world, "0" * 32, loss, {**shaped_metadata, "payload": too_early}, shaped_ingress, shaped_egress)),
+        )
+        for case, expected_error, inputs in cases:
+            with self.subTest(case=case):
+                altered = self._reseal_exchange(*inputs)
+                altered_id, event_id = altered.manifest.run.experiment_id, inputs[3].event_id
+                for read in ({}, {"event_id": event_id}, {"replay": True}):
+                    status, stdout, stderr = self._cli_read(altered, **read)
+                    self.assertEqual((status, stdout), (1, ""))
+                    error = json.loads(stderr)
+                    self.assertFalse(error["ok"])
+                    self.assertIn(expected_error, error["error"])
+                with self.assertRaises(ResearchAPIError) as listing:
+                    api.events(altered_id, manifest_sha256=altered.manifest.sha256)
+                self.assertIs(listing.exception.problem, ResearchProblem.UNAVAILABLE)
+                with self.assertRaises(ResearchAPIError) as inspection:
+                    api.inspect(altered_id, event_id, manifest_sha256=altered.manifest.sha256)
+                self.assertIs(inspection.exception.problem, ResearchProblem.UNAVAILABLE)
+                with self.assertRaises(ComparisonError):
+                    compare_bundles([original], [altered])
 
 
 if __name__ == "__main__":
