@@ -214,8 +214,9 @@ function bucketText(index: number, { min, max, steps }: TimelineScale) {
   return `${offsetLabel(start)} to ${end}`;
 }
 
-function TimelineTable({ rows, scale, activeBucket, onEvidence }: {
+function TimelineTable({ rows, showOffsets, scale, activeBucket, onEvidence }: {
   rows: Record<Role, TimelineRow[]>;
+  showOffsets: boolean;
   scale: TimelineScale | null;
   activeBucket: number | null;
   onEvidence: (role: Role, event: ResearchEvent) => void;
@@ -225,7 +226,7 @@ function TimelineTable({ rows, scale, activeBucket, onEvidence }: {
       <table className="data-table" aria-label="Exact timeline observations">
         <thead><tr>
           <th scope="col">Cohort</th><th scope="col">Event</th><th scope="col">Source time</th>
-          <th scope="col">Relative offset</th><th scope="col">Evidence</th>
+          {showOffsets && <th scope="col">Relative offset</th>}<th scope="col">Evidence</th>
         </tr></thead>
         <tbody>
           {ROLES.flatMap((role) => rows[role].filter(({ offset }) =>
@@ -235,8 +236,12 @@ function TimelineTable({ rows, scale, activeBucket, onEvidence }: {
               <td>{ROLE_NAMES[role]}</td>
               <td>{event.event_type.replaceAll("-", " ")} <span className="mono subtle">#{event.source_sequence}</span>
                 {anchor && <span className="run-timelines-anchor-label">Anchor</span>}</td>
-              <td className="mono">{sourceTime(event.observed_at)}</td>
-              <td className="mono">{offset === null ? "Unavailable" : offsetLabel(offset)}</td>
+              <td className="mono">{sourceTime(event.observed_at)}
+                {!showOffsets && <div className="subtle">
+                  {event.collector.id} {event.collector.version} · {event.observed_at.basis} · {event.observed_at.clock_domain}
+                </div>}
+              </td>
+              {showOffsets && <td className="mono">{offset === null ? "Unavailable" : offsetLabel(offset)}</td>}
               <td>
                 <button type="button" className="run-timelines-evidence"
                   title={`${event.experiment_id} · ${event.raw_ref.artifact_id} · ${event.raw_ref.offset} + ${event.raw_ref.length} bytes`}
@@ -328,18 +333,30 @@ export function RunTimelines({ client, report, onEvidence, focus, onClearFocus, 
     });
   }, [baseline.page, candidate.page]);
   const current = (focus ? undefined : sources.find((item) => item.key === chosenSource)) ?? sources[0];
-  const rows = focus ? {
-    baseline: relativeRows(baseline.page?.events ?? [], focus.baseline?.event_id),
-    candidate: relativeRows(candidate.page?.events ?? [], focus.candidate?.event_id),
-  } : current && {
-    baseline: relativeRows(current.baseline.events), candidate: relativeRows(current.candidate.events),
-  };
-  const hasRows = rows && ROLES.some((role) => rows[role].length > 0);
-  const ordered = rows && ROLES.every((role) => orderedOffsets(rows[role]));
-  const scale = rows && current && (!focus || ordered) && ROLES.every((role) => rows[role].some(({ offset }) => offset !== null))
-    ? makeScale([...rows.baseline, ...rows.candidate]) : null;
-  const unplaced = rows ? [...rows.baseline, ...rows.candidate].filter(({ offset }) => offset === null).length : 0;
+  function rowsFor(role: Role): TimelineRow[] {
+    const events = pages[role].page?.events ?? [];
+    if (focus) return relativeRows(events, focus[role]?.event_id);
+    if (current) return relativeRows(current[role].events);
+    return events.map((event) => ({ event, offset: null, anchor: false }));
+  }
+  const rows = { baseline: rowsFor("baseline"), candidate: rowsFor("candidate") };
+  const allRows = [...rows.baseline, ...rows.candidate];
+  const showOffsets = Boolean(focus || current);
+  const usable = ROLES.every((role) => rows[role].some(({ offset }) => offset !== null));
+  const ordered = ROLES.every((role) => orderedOffsets(rows[role]));
+  const scale = current && usable && ordered ? makeScale(allRows) : null;
+  const unplaced = showOffsets ? allRows.filter(({ offset }) => offset === null).length : 0;
   const loading = baseline.loading || candidate.loading;
+  let chartReason = "";
+  if (!current) {
+    chartReason = rows.baseline.length && rows.candidate.length
+      ? "No common collector ID, version, clock basis and domain in the loaded pages."
+      : "A shared chart requires stored events in both cohorts.";
+  } else if (!usable) {
+    chartReason = "A shared chart requires an exact timestamp in each lane.";
+  } else if (!ordered) {
+    chartReason = "Source timestamps go backward in stored order.";
+  }
 
   function openTimelineEvidence(role: Role, event: ResearchEvent) {
     const run = runs[role];
@@ -392,7 +409,7 @@ export function RunTimelines({ client, report, onEvidence, focus, onClearFocus, 
           );
         })}
       </div>
-      {rows && hasRows ? (
+      {allRows.length > 0 ? (
         <>
           {!focus && current && <label className="field run-timelines-source">
             Timeline source
@@ -408,13 +425,13 @@ export function RunTimelines({ client, report, onEvidence, focus, onClearFocus, 
             </select>
           </label>}
           {scale ? <RelativeChart rows={rows} scale={scale} activeBucket={activeBucket} onBucket={setActiveBucket} focused={focus !== null} />
-            : focus ? <p className="subtle">A shared graph requires two anchors with comparable source clocks and ordered timestamps.</p>
-            : <p className="empty">A shared scale requires an exact timestamp in each lane.</p>}
+            : !loading && <p className="subtle">{chartReason}</p>}
           {unplaced > 0 && <p className="subtle">{unplaced} {unplaced === 1 ? "observation has" : "observations have"} no exact offset available.</p>}
-          <TimelineTable rows={rows} scale={scale} activeBucket={scale ? activeBucket : null} onEvidence={openTimelineEvidence} />
+          <TimelineTable rows={rows} showOffsets={showOffsets} scale={scale} activeBucket={scale ? activeBucket : null}
+            onEvidence={openTimelineEvidence} />
         </>
-      ) : !focus && baseline.page && candidate.page && (
-        <p className="empty">No common collector ID, version, clock basis and domain in the loaded pages.</p>
+      ) : !loading && (baseline.page || candidate.page) && (
+        <p className="empty">No stored observations in the loaded pages.</p>
       )}
     </section>
   );

@@ -132,6 +132,27 @@ for identifier, world_name, phase in (('a' * 32, 'blackout', 'execute'), ('b' * 
         offset += len(line)
     seal(writer, scopes)
 
+independent = '9' * 32
+independent_world = load_world(Path('examples/ghost-internet.v1.json'))
+fields = metadata()
+fields.update(experiment_id=independent, world=independent_world.settings(), world_sha256=independent_world.sha256)
+fields['collectors'].append({'id': 'timeline-source', 'version': '1'})
+writer = EvidenceWriter(root, fields)
+clock = {'basis': 'monotonic', 'clock_domain': 'independent-candidate-clock'}
+clock_origin = 9007199254745001
+independent_events = [('independent-first', clock_origin), ('independent-second', clock_origin + 3)]
+lines = [f'{event_id} original clock bytes\\n'.encode('ascii') for event_id, _ in independent_events]
+writer.add_artifact('independent-clock-log', 'test-source', io.BytesIO(b''.join(lines)))
+offset = 0
+for sequence, ((event_id, stamp), line) in enumerate(zip(independent_events, lines, strict=True), 1):
+    writer.add_event({**observed(), 'experiment_id': independent, 'event_id': event_id,
+                      'source_sequence': sequence, 'payload': {'phase': event_id},
+                      'observed_at': {**clock, 'timestamp': stamp},
+                      'raw_ref': {'artifact_id': 'independent-clock-log', 'offset': offset, 'length': len(line)}})
+    offset += len(line)
+seal(writer, [{**coverage(), 'artifact_id': 'independent-clock-log',
+               'window_start': {**clock, 'timestamp': clock_origin}, 'window_end': {**clock, 'timestamp': clock_origin + 4}}])
+
 recorded = load_world(Path('examples/custom.v1.json')).settings()
 recorded['experiment']['timeout_seconds'] = 117
 recorded['network'].update(latency_ms=237, packet_loss_percent=17, loss_seed=258)
@@ -521,7 +542,7 @@ try {
   await page.getByRole('button', { name: 'Prepare replay', exact: true }).click();
   await page.getByRole('heading', { name: 'Replay plan prepared' }).waitFor();
 
-  await page.getByRole('button', { name: /^Ghost Internet run / }).click();
+  await page.getByRole('button', { name: `Ghost Internet run ${'b'.repeat(32)}`, exact: true }).click();
   const views = page.getByRole('navigation', { name: 'Evidence views' });
   await views.getByRole('button', { name: 'Processes' }).click();
   const processes = page.getByRole('table', { name: 'Processes observations' });
@@ -715,6 +736,22 @@ try {
   await nav.getByRole('button', { name: 'Compare', exact: true }).click();
   const timeline = comparison.getByRole('region', { name: 'Run timelines' });
   const exactTimeline = timeline.getByRole('table', { name: 'Exact timeline observations' });
+  const laneRows = role => exactTimeline.getByRole('row').filter({ has: page.getByText(role, { exact: true }) });
+  const laneEvent = (role, id) => laneRows(role).filter({ has: page.getByRole('button', { name: id, exact: true }) });
+  await timeline.getByText('Source timestamps go backward in stored order.', { exact: true }).waitFor();
+  for (const [id, timestamp, offset] of [
+    ['first-event', '2026-12-08T15:00:00.5Z', '0 ns'],
+    ['tail-event', '2026-12-08T15:00:00.9Z', '400 ms'],
+    ['parent-process', '2026-12-08T15:00:00.5Z', '0 ns'],
+  ]) {
+    const row = laneEvent('Candidate', id);
+    await row.getByText(timestamp, { exact: true }).waitFor();
+    await row.getByText(offset, { exact: true }).waitFor();
+  }
+  assert.deepEqual((await laneRows('Candidate').getByRole('button').allTextContents()).slice(0, 3),
+    ['first-event', 'tail-event', 'parent-process']);
+  assert.equal(await timeline.getByText('Relative source offsets', { exact: true }).count(), 0);
+
   const focusTimeline = comparison.getByRole('button', { name: 'View finding timeline', exact: true });
   const runStart = timeline.getByRole('button', { name: 'Show run start', exact: true });
   const strictPins = new Map([...strictReport.baseline.runs, ...strictReport.candidate.runs].map(
@@ -815,6 +852,34 @@ try {
   await anchorRow(candidateAnchor).getByText('0 ns', { exact: true }).waitFor();
   await runStart.click();
   await exactTimeline.getByRole('button', { name: 'first-event', exact: true }).first().waitFor();
+
+  const independentRunId = '9'.repeat(32);
+  await candidate.getByRole('checkbox', { name: /bbbbbbbb/ }).uncheck();
+  await candidate.getByRole('checkbox', { name: /99999999/ }).check();
+  const independentReport = JSON.parse((await compareReport('/api/v1/compare')).toString('utf8'));
+  const independentRun = independentReport.candidate.runs[0];
+  await assertManifestFingerprint(independentRun, independentRunId, primaryRoot);
+  await timeline.getByText('No common collector ID, version, clock basis and domain in the loaded pages.', { exact: true }).waitFor();
+  await laneEvent('Baseline', 'first-event').getByRole('cell', { name: /^2026-12-08T15:00:00\.5Z\b.*utc · test-clock$/ }).waitFor();
+  for (const [id, timestamp] of [['independent-first', '9007199254745001'], ['independent-second', '9007199254745004']]) {
+    const recordedTime = new RegExp(`^${timestamp} ns\\b.*monotonic · independent-candidate-clock$`);
+    await laneEvent('Candidate', id).getByRole('cell', { name: recordedTime }).waitFor();
+  }
+  assert.deepEqual(await laneRows('Candidate').getByRole('button').allTextContents(), ['independent-first', 'independent-second']);
+  assert.equal(await timeline.getByText('Relative source offsets', { exact: true }).count(), 0);
+  assert.equal(await exactTimeline.getByRole('columnheader', { name: 'Relative offset', exact: true }).count(), 0);
+  const independentRawPending = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === session.origin && url.pathname === `/api/v1/runs/${independentRunId}/events/independent-second/raw`;
+  });
+  await laneEvent('Candidate', 'independent-second').getByRole('button', { name: 'independent-second', exact: true }).click();
+  const independentRaw = await independentRawPending;
+  assert.equal(independentRaw.status(), 200);
+  assert.equal(new URL(independentRaw.url()).searchParams.get('manifest_sha256'), independentRun.manifest_sha256);
+  const independentBytes = await independentRaw.json();
+  assert.equal(independentBytes.raw_ref.artifact_id, 'independent-clock-log');
+  assert.equal(Buffer.from(independentBytes.data, 'base64').toString('ascii'), 'independent-second original clock bytes\n');
+  await nav.getByRole('button', { name: 'Compare', exact: true }).click();
 
   await compareMode.selectOption('fixture-profiles');
   await exportReport.waitFor({ state: 'hidden' });
@@ -1121,7 +1186,7 @@ try {
   assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
-  assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/fixture-profiles']);
+  assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/compare', '/api/v1/fixture-profiles']);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
   console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packet and DNS study evidence, finding timelines, comparison reports and exports, replay preparation, recorded world export, topology validation and export, and read-only controller status.`);
