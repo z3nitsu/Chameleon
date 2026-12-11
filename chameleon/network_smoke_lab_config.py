@@ -30,10 +30,11 @@ def load_network_smoke_lab(path: Path) -> NetworkSmokeLab:
     stage = "operator configuration"
     try:
         data = _fields(decode_json_object(raw), _LAB_FIELDS, "network-smoke operator configuration")
-        if type(data["schema_version"]) is not int or data["schema_version"] != 1:
-            raise ConfigurationError("Only network-smoke operator configuration schema version 1 is supported")
+        version = data["schema_version"]
+        if type(version) is not int or version not in (1, 2):
+            raise ConfigurationError("Only network-smoke operator configuration schema versions 1 and 2 are supported")
         stage = "direct logging"
-        log = enrollment._direct_log_provider(data["logging"])
+        log = enrollment._direct_log_provider(data["logging"], monolithic=version == 2)
         stage = "domain and boot enrollment"
         inputs = enrollment._role_inputs(data, "network smoke")
         _require_boot_directory(log.logs, inputs["boot"])

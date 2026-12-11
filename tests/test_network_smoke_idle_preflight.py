@@ -2,7 +2,7 @@
 """Exercise idle zero-NIC preflight using the real loader and scripted provider reads."""
 
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import partial
 import io
 import json
@@ -15,14 +15,15 @@ from types import SimpleNamespace
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, call, patch
 
-from chameleon import libvirt_control, network_smoke_cli as cli, network_smoke_idle_preflight as preflight
+from chameleon import libvirt_control, network_smoke_cli as cli, network_smoke_direct_logs as direct
+from chameleon import network_smoke_idle_preflight as preflight
 from chameleon.__main__ import main
 from chameleon.boot_artifacts import BootArtifactError, _open_boot_artifacts
 from chameleon.config import ConfigurationError
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget
 from chameleon.direct_log_config import DirectLogConfigFacts
-from chameleon.direct_log_provider import DirectLogProviderFacts
+from chameleon.direct_log_provider import DirectLogProviderFacts, MonolithicDirectLogProviderFacts
 from chameleon.network_smoke_direct_logs import NetworkSmokeDirectProvider
 from chameleon.smoke_definition import inspect_smoke_console_directory
 from chameleon.virtualization import PreflightError
@@ -125,6 +126,38 @@ class NetworkSmokeIdlePreflightTests(TestCase):
         self.assertEqual((calls[0], calls[-1]), (self.inventory, self.inventory))
         self.assertEqual(calls.count(self.inventory), 2)
         self.recheck_boot.assert_called_once_with()
+
+    def test_monolithic_preflight_observes_only_its_two_mounts_and_enrolled_domain(self):
+        self.config._json("lab.json", self.config._monolithic_document())
+        self.lab = self.config._load()
+        log = self.lab.log
+        config = self.provider.config
+        endpoint = MonolithicDirectLogProviderFacts(**({
+            field.name: getattr(self.provider.endpoint, field.name) for field in fields(DirectLogProviderFacts)
+        } | {"uri": laboratory._MONOLITHIC_URI}),
+            daemon_config=replace(config, config_sha256=log.daemon.daemon_config_sha256),
+            companion_sockets=((LogIdentity(20, 10), 42), (LogIdentity(20, 11), 43)),
+        )
+        self.read_provider.side_effect = direct.inspect_network_smoke_direct_provider
+        with (
+            patch.object(direct, "inspect_direct_log_config", return_value=config),
+            patch.object(direct, "inspect_direct_log_provider", return_value=endpoint) as observe,
+        ):
+            admitted = self.inspect()
+            self.assertEqual(admitted.deployment_sha256, self.lab.sha256)
+            self.assertEqual(admitted.provider.endpoint, endpoint)
+            self.assertIsNone(admitted.provider.endpoint.peer_serial_storage)
+            self.assertEqual(observe.call_args_list, [call(
+                log.daemon, serial_storage=log.logs.serial, diagnostics_storage=log.logs.diagnostics,
+                budget=self.budget, peer_serial_storage=None,
+            )] * 2)
+            queries = [args[0] for args, _ in self.runner.call_args_list]
+            self.assertTrue(all(argv[2:4] == (laboratory._MONOLITHIC_URI, "--readonly") for argv in queries))
+            self.assertEqual([argv[6:] for argv in queries].count(self.inventory), 2)
+
+            observe.side_effect = (endpoint, replace(endpoint, mount_namespace_identity=LogIdentity(8, 73)))
+            with self.assertRaisesRegex(PreflightError, "logging provider changed"):
+                self.inspect()
 
     def test_refuses_unauthorized_or_unowned_scope_before_opening_inputs(self):
         with self.assertRaisesRegex(PreflightError, "authorized zero-NIC"):

@@ -136,7 +136,7 @@ class DirectLogProviderFacts:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MonolithicDirectLogProviderFacts(DirectLogProviderFacts):
-    """Paired endpoint facts with ACL configuration and companion listeners."""
+    """Local endpoint facts with ACL configuration and companion listeners."""
 
     daemon_config: DirectLogConfigFacts
     companion_sockets: tuple[tuple[LogIdentity, int], tuple[LogIdentity, int]]
@@ -314,12 +314,10 @@ def inspect_direct_log_provider(
     policy: DirectLogProviderPolicy, *, serial_storage: DirectLogStoragePolicy, diagnostics_storage: DirectLogStoragePolicy,
     budget: Budget, peer_serial_storage: DirectLogStoragePolicy | None = None,
 ) -> DirectLogProviderFacts:
-    """Check the running provider and one exact endpoint before controller traffic."""
+    """Check the exact provider and supplied log mounts before controller traffic."""
     if not _native_abi() or type(policy) not in (DirectLogProviderPolicy, MonolithicDirectLogProviderPolicy):
         raise DirectLogProviderError("Provider verification requires native x86-64 Linux and an exact enrollment")
     monolithic = policy if type(policy) is MonolithicDirectLogProviderPolicy else None
-    if monolithic is not None and peer_serial_storage is None:
-        raise DirectLogProviderError("The monolithic direct provider requires an explicitly enrolled paired deployment")
     if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -float("inf") < budget.deadline < float("inf"):
         raise DirectLogProviderError("Provider verification requires a finite stage deadline")
     storage_policies = (serial_storage, diagnostics_storage)

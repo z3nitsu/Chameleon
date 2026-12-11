@@ -130,8 +130,6 @@ def inspect_network_smoke_direct_provider(
     _require_boot_directory(policy.logs, boot)
     daemon = policy.daemon
     monolithic = type(daemon) is MonolithicDirectLogProviderPolicy
-    if monolithic and peer_serial_storage is None:
-        raise NetworkSmokeDirectLogsError("The monolithic provider requires a paired lab and its second serial mount")
 
     def read_config() -> DirectLogConfigFacts:
         return inspect_direct_log_config(

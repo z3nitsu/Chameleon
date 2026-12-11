@@ -262,17 +262,20 @@ class ProviderObservationTests(unittest.TestCase):
         self.peer.assert_called_once()
 
     def test_monolithic_endpoint_binds_its_acl_configuration_and_all_daemon_listeners(self):
+        launch = stage()
         other_sockets = (LogIdentity(8, 773), LogIdentity(8, 774))
         self.table.return_value = MONOLITHIC_TABLE
         with (
             patch.object(provider, "inspect_monolithic_daemon_config", return_value=DAEMON_CONFIG) as config,
             patch.object(provider, "_private_monolithic_socket", side_effect=[MONOLITHIC_POLICY.socket_identity, *other_sockets] * 2),
         ):
-            got = self.observe(peer=PEER_SERIAL, policy=MONOLITHIC_POLICY)
+            got = self.observe(launch, peer=PEER_SERIAL, policy=MONOLITHIC_POLICY)
         self.assertIs(type(got), provider.MonolithicDirectLogProviderFacts)
         self.assertEqual(got.uri, "qemu+unix:///system?mode=legacy&socket=/run/libvirt/libvirt-sock")
         self.assertEqual((got.listener_inode, got.daemon_config), (1977, DAEMON_CONFIG))
         self.assertEqual(got.companion_sockets, ((other_sockets[0], 1978), (other_sockets[1], 1979)))
+        self.assertEqual(got.peer_serial_storage, measured_storage(PEER_SERIAL, launch))
+        self.assertEqual(self.storage.call_args_list, [call(cap, launch) for cap in (SERIAL, DIAGNOSTICS, PEER_SERIAL)] * 2)
         self.assertEqual(config.call_count, 2)
         self.assertEqual(config.call_args.kwargs["config_sha256"], MONOLITHIC_POLICY.daemon_config_sha256)
         self.assertEqual(
@@ -283,17 +286,39 @@ class ProviderObservationTests(unittest.TestCase):
             [observed.args[3] for observed in self.listener.call_args_list], [1977, 1978, 1979] * 2,
         )
 
-    def test_monolithic_endpoint_refuses_unpaired_or_missing_companion_before_peer_probe(self):
-        with self.assertRaisesRegex(provider.DirectLogProviderError, "paired deployment"):
-            self.observe(policy=MONOLITHIC_POLICY)
-        self.storage.assert_not_called()
+    def test_monolithic_endpoint_with_one_serial_keeps_all_private_listener_checks(self):
+        launch = stage()
+        self.table.return_value = MONOLITHIC_TABLE
+        other_sockets = (LogIdentity(8, 773), LogIdentity(8, 774))
+        with (
+            patch.object(provider, "inspect_monolithic_daemon_config", return_value=DAEMON_CONFIG) as config,
+            patch.object(
+                provider, "_private_monolithic_socket", side_effect=[MONOLITHIC_POLICY.socket_identity, *other_sockets] * 2,
+            ) as private_socket,
+        ):
+            got = self.observe(launch, policy=MONOLITHIC_POLICY)
+        self.assertIs(type(got), provider.MonolithicDirectLogProviderFacts)
+        self.assertIsNone(got.peer_serial_storage)
+        self.assertEqual(got.daemon_config, DAEMON_CONFIG)
+        self.assertEqual(got.companion_sockets, ((other_sockets[0], 1978), (other_sockets[1], 1979)))
+        self.assertEqual(self.storage.call_args_list, [call(SERIAL, launch), call(DIAGNOSTICS, launch)] * 2)
+        self.assertEqual(config.call_count, 2)
+        self.assertEqual(private_socket.call_args_list, [
+            call(9, "libvirt-sock"), call(9, "libvirt-sock-ro"), call(9, "libvirt-admin-sock"),
+        ] * 2)
+        self.assertEqual(
+            [observed.kwargs.get("socket_path") for observed in self.peer.call_args_list],
+            [None, *provider._MONOLITHIC_COMPANIONS],
+        )
+
+    def test_monolithic_endpoint_with_one_serial_refuses_missing_companion_before_peer_probe(self):
         self.table.return_value = MONOLITHIC_TABLE.replace(b"libvirt-sock-ro", b"unrelated-sock")
         with (
             patch.object(provider, "inspect_monolithic_daemon_config", return_value=DAEMON_CONFIG),
             patch.object(provider, "_private_monolithic_socket", return_value=MONOLITHIC_POLICY.socket_identity),
             self.assertRaisesRegex(provider.DirectLogProviderError, "no unique listener"),
         ):
-            self.observe(peer=PEER_SERIAL, policy=MONOLITHIC_POLICY)
+            self.observe(policy=MONOLITHIC_POLICY)
         self.peer.assert_not_called()
 
     def test_monolithic_endpoint_refuses_daemon_config_drift_after_peer_probe(self):

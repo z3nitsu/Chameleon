@@ -11,7 +11,8 @@ from xml.etree import ElementTree as ET
 
 from chameleon import libvirt_control, network_smoke_control as control, smoke_admission, smoke_control
 from chameleon.console_capture import LogIdentity
-from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
+from chameleon.controller import Budget, CleanupStatus, ContainmentRejected, EvidenceStatus, Outcome, RecoveryRequired
+from chameleon.evidence import EvidenceBundle
 from chameleon.network_smoke_definition import PreparedNetworkSmokeDefinition, build_network_smoke_definition
 from chameleon.smoke_capture import MAX_SMOKE_CONSOLE_BYTES
 from chameleon.smoke_journal import Mutation, SmokeJournal
@@ -115,6 +116,41 @@ class NetworkSmokeControlTests(unittest.TestCase):
             replace(self.lab, image=PAIRED_IMAGE)
         self.assertNotEqual(replace(self.lab, console_attribution_policy_sha256="7" * 64).sha256, self.lab.sha256)
         self.assertEqual(self.provider.writes, [])
+
+    def test_monolithic_lifecycle_routes_mutations_only_to_its_enrolled_uri(self):
+        import test_network_smoke_session as fixture
+        from test_direct_log_provider import MONOLITHIC_POLICY
+
+        scripted = fixture.NetworkSmokeSessionTests()
+        self.addCleanup(scripted.doCleanups)
+        scripted.setUp()
+        with patch.object(fixture, "DirectLogProviderPolicy", return_value=MONOLITHIC_POLICY):
+            scripted.use_dedicated_provider()
+        uri = "qemu+unix:///system?mode=legacy&socket=/run/libvirt/libvirt-sock"
+        recorded = scripted.session.run(scripted.world)
+        self.assertEqual((recorded.outcome, recorded.evidence, recorded.exit_code, recorded.cleanup, recorded.pending),
+                         (Outcome.COMPLETED, EvidenceStatus.COMPLETE, 1, CleanupStatus.VERIFIED, False))
+        bundle = EvidenceBundle.open(scripted.root, recorded.run_id)
+        self.assertEqual(bundle.manifest.run.to_dict()["lab"]["binding_sha256"], scripted.lab.sha256)
+        self.assertTrue(bundle.verify())
+        self.assertIsNone(scripted.endpoint.return_value.endpoint.peer_serial_storage)
+        self.assertTrue(all(argv[2] == uri for argv in scripted.transport))
+        self.assertEqual([argv[5] for argv in scripted.transport if "--readonly" not in argv],
+                         ["snapshot-revert", "start", "resume", "snapshot-revert"])
+        self.assertEqual(scripted.definition_endpoints, [uri, uri])
+        self.assertEqual(scripted.provider.journal.acknowledged_operations(recorded.run_id), (
+            Mutation.RESTORE, Mutation.DEFINE_NETWORK_SMOKE, Mutation.START_PAUSED, Mutation.RESUME,
+            Mutation.DEFINE_BLANK, Mutation.RESET,
+        ))
+        self.assertEqual(scripted.provider.reason, b"shut off (from snapshot)")
+        self.assertEqual(scripted.provider.inactive, DOMAIN_XML)
+
+        original_writes = list(scripted.provider.writes)
+        scripted.inventory += b"ffffffff-ffff-4fff-8fff-ffffffffffff\n"
+        refused = scripted.session.run(scripted.world)
+        self.assertEqual((refused.outcome, refused.pending), (Outcome.REJECTED, True))
+        self.assertEqual(scripted.provider.writes, original_writes)
+        self.assertEqual(scripted.provider.journal.acknowledged_operations(refused.run_id), ())
 
     def test_attributed_run_waits_for_matching_runtime_and_captures_only_its_shutdown_console(self):
         facts = self.resume()

@@ -9,10 +9,11 @@ from chameleon import network_smoke_direct_logs as direct
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget
 from chameleon.direct_log_config import DirectLogConfigFacts
-from chameleon.direct_log_provider import DirectLogProviderFacts, DirectLogProviderPolicy
+from chameleon.direct_log_provider import DirectLogProviderFacts, DirectLogProviderPolicy, MonolithicDirectLogProviderFacts
 from chameleon.direct_log_storage import DirectLogStorageFacts, DirectLogStoragePolicy
 from chameleon.qemu_console_attachment import NetworkSmokeDirectConsoleAttachment
 from chameleon.qemu_diagnostic_log import QemuDiagnosticLog
+from test_direct_log_provider import DAEMON_CONFIG, MONOLITHIC_POLICY
 from test_qemu_console_attachment import EXECUTABLE, HOST_BOOT
 from test_smoke_admission import BINDING, BOOT_POLICY, ENROLLED, QEMU, RUN
 
@@ -128,3 +129,30 @@ class NetworkSmokeDirectLogsTests(unittest.TestCase):
             read_config.side_effect = None
             with self.assertRaisesRegex(direct.NetworkSmokeDirectLogsError, "URI or launch configuration"):
                 direct.inspect_network_smoke_direct_provider(policy, BOOT_POLICY, self.budget, operator_authorized=True)
+
+    def test_monolithic_provider_preflight_observes_driver_with_one_serial_mount(self):
+        daemon = MONOLITHIC_POLICY
+        policy = direct.NetworkSmokeDirectProviderPolicy(self.policy, daemon, "c" * 64)
+        config = DirectLogConfigFacts(daemon.pid, daemon.start_ticks, HOST_BOOT, policy.driver_config_sha256,
+                                      LogIdentity(10, 70), 23, 0o644, 30, 31)
+        endpoint = MonolithicDirectLogProviderFacts(
+            policy.uri, daemon.pid, daemon.start_ticks, LogIdentity(2, 10), 88, _NAMESPACE, LogIdentity(2, 11),
+            daemon.socket_identity, 22, self.storage.serial, self.storage.diagnostics,
+            daemon_config=replace(DAEMON_CONFIG, host_boot_id=HOST_BOOT),
+            companion_sockets=((LogIdentity(8, 773), 23), (LogIdentity(8, 774), 24)),
+        )
+        with (
+            patch.object(direct, "inspect_direct_log_config", return_value=config) as read_config,
+            patch.object(direct, "inspect_direct_log_provider", return_value=endpoint) as read_daemon,
+        ):
+            result = direct.inspect_network_smoke_direct_provider(policy, BOOT_POLICY, self.budget, operator_authorized=True)
+        self.assertEqual(result, direct.NetworkSmokeDirectProvider(endpoint, config))
+        self.assertIsNone(result.endpoint.peer_serial_storage)
+        self.assertEqual(read_config.call_args_list, [call(
+            pid=daemon.pid, start_ticks=daemon.start_ticks, host_boot_id=HOST_BOOT, config_sha256=policy.driver_config_sha256,
+            budget=self.budget, operator_authorized=True,
+        )] * 2)
+        read_daemon.assert_called_once_with(
+            daemon, serial_storage=self.policy.serial, diagnostics_storage=self.policy.diagnostics,
+            budget=self.budget, peer_serial_storage=None,
+        )

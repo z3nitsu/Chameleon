@@ -62,8 +62,6 @@ class NetworkSmokeLab(_DirectBootLab[_LogPolicy]):
         ):
             raise PreflightError("The network smoke lab requires its reviewed zero-NIC image and initrd pin")
         if type(self.log) is NetworkSmokeDirectProviderPolicy:
-            if type(self.log.daemon) is MonolithicDirectLogProviderPolicy:
-                raise PreflightError("The monolithic provider is enrolled through the paired controller")
             if self.console_attribution_policy_sha256 is not None:
                 raise PreflightError("Direct logging uses its own enrolled native observation policy")
             if self.storage.filesystem_device in (
@@ -78,7 +76,12 @@ class NetworkSmokeLab(_DirectBootLab[_LogPolicy]):
 
     @property
     def sha256(self) -> str:
-        profile = "zero-nic-network-smoke-direct-v1" if type(self.log) is NetworkSmokeDirectProviderPolicy else "zero-nic-network-smoke-v1"
+        if type(self.log) is not NetworkSmokeDirectProviderPolicy:
+            profile = "zero-nic-network-smoke-v1"
+        elif type(self.log.daemon) is MonolithicDirectLogProviderPolicy:
+            profile = "zero-nic-network-smoke-direct-monolithic-v1"
+        else:
+            profile = "zero-nic-network-smoke-direct-v1"
         return sha256(canonical_json({
             "profile": profile, **self._policy_document(), "image": self.image.to_dict(),
             "console_attribution_policy_sha256": self.console_attribution_policy_sha256,

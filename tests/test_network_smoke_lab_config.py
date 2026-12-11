@@ -16,7 +16,7 @@ from unittest.mock import patch
 from chameleon import network_smoke_control as control, network_smoke_lab_config as config, smoke_cli
 from chameleon.config import MAX_CONFIG_BYTES, ConfigurationError
 from chameleon.console_capture import LogIdentity
-from chameleon.direct_log_provider import DirectLogProviderPolicy
+from chameleon.direct_log_provider import DirectLogProviderPolicy, MonolithicDirectLogProviderPolicy
 from chameleon.evidence_manifest import canonical_json
 from chameleon.network_smoke_direct_logs import NetworkSmokeDirectLogPolicy, NetworkSmokeDirectProviderPolicy
 from test_libvirt_control import POLICY
@@ -26,6 +26,10 @@ from test_network_smoke_direct_logs import capacity
 from test_qemu_console_attachment import EXECUTABLE
 from test_smoke_admission import BINDING, BOOT_POLICY, ENROLLED
 from test_virtualization import DOMAIN_XML
+
+
+_LEGACY_DEPLOYMENT_DIGEST = "c1bca9d8ed12cf9ffec77665b791ce32c6b7e9a22850121e16b4d26f2f4af121"
+_MONOLITHIC_URI = "qemu+unix:///system?mode=legacy&socket=/run/libvirt/libvirt-sock"
 
 
 class NetworkSmokeLabConfigTests(unittest.TestCase):
@@ -80,13 +84,68 @@ class NetworkSmokeLabConfigTests(unittest.TestCase):
                 stack.enter_context(patch.object(config.enrollment, "_read_operator_file", side_effect=self._read))
             return config.load_network_smoke_lab(Path(f"{self.prefix}/lab.json"))
 
+    def _monolithic_document(self):
+        document = deepcopy(self.document)
+        document["schema_version"] = 2
+        document["logging"]["daemon"].update(
+            socket_path="/run/libvirt/libvirt-sock",
+            argv_sha256=sha256(b"/usr/sbin/libvirtd\0--config\0/etc/libvirt/libvirtd.conf\0").hexdigest(),
+            daemon_config_sha256="7" * 64,
+        )
+        return document
+
     def test_returns_the_exact_direct_policy_and_reads_only_protected_inputs(self):
         loaded = self._load()
         self.assertEqual(loaded, self.lab)
-        self.assertEqual(loaded.sha256, self.lab.sha256)
+        self.assertEqual(loaded.sha256, _LEGACY_DEPLOYMENT_DIGEST)
         self.assertIsNone(loaded.console_attribution_policy_sha256)
         self.assertEqual([name for name, _, _ in self.reads], ["lab.json", "baseline.xml", "image.json"])
         self.assertEqual([limit for _, limit, _ in self.reads], [MAX_CONFIG_BYTES, 256 * 1024, 8192])
+
+    def test_monolithic_enrollment_binds_its_own_schema_and_leaves_one_blank_domain(self):
+        document = self._monolithic_document()
+        self._json("lab.json", document)
+        loaded = self._load()
+        self.assertIs(type(loaded.log.daemon), MonolithicDirectLogProviderPolicy)
+        self.assertEqual(asdict(loaded.log.daemon), document["logging"]["daemon"])
+        self.assertEqual(loaded.log.uri, _MONOLITHIC_URI)
+        self.assertEqual(replace(loaded, log=self.lab.log), self.lab)
+        self.assertEqual(loaded.log.logs, self.lab.log.logs)
+        self.assertEqual(loaded.sha256, sha256(canonical_json({
+            "profile": "zero-nic-network-smoke-direct-monolithic-v1", **loaded._policy_document(),
+            "image": loaded.image.to_dict(), "console_attribution_policy_sha256": None,
+        })).hexdigest())
+        self.assertNotEqual(loaded.sha256, _LEGACY_DEPLOYMENT_DIGEST)
+        self.assertEqual([name for name, _, _ in self.reads], ["lab.json", "baseline.xml", "image.json"])
+
+        document["logging"]["daemon"]["daemon_config_sha256"] = "8" * 64
+        self._json("lab.json", document)
+        changed = self._load()
+        self.assertNotEqual(changed.sha256, loaded.sha256)
+        self.assertNotEqual(changed.log_policy_sha256, loaded.log_policy_sha256)
+
+    def test_rejects_monolithic_daemon_extensions_and_pins_before_sidecars(self):
+        reviewed = self._monolithic_document()
+        invalid = [reviewed | {"schema_version": 1}, reviewed | {"schema_version": 3},
+                   self.document | {"schema_version": 2}]
+        for field, replacement in (
+            ("daemon_config_sha256", None), ("daemon_config_sha256", "F" * 64), ("argv_sha256", "3" * 64),
+            ("socket_path", "/run/libvirt/virtqemud-sock"), ("socket_path", "/run/libvirt/libvirt-sock-ro"),
+            ("kind", "monolithic"),
+        ):
+            document = deepcopy(reviewed)
+            daemon = document["logging"]["daemon"]
+            if replacement is None:
+                del daemon[field]
+            else:
+                daemon[field] = replacement
+            invalid.append(document)
+        invalid.append(reviewed | {"logging": reviewed["logging"] | {"simulator_serial": reviewed["logging"]["logs"]["serial"]}})
+        for index, document in enumerate(invalid):
+            with self.subTest(index=index), self.assertRaises(ConfigurationError):
+                self._json("lab.json", document)
+                self._load()
+        self.assertEqual([name for name, _, _ in self.reads], ["lab.json"] * len(invalid))
 
     def test_requires_linux_before_opening_an_input(self):
         with patch.object(config, "sys") as platform, patch.object(config.enrollment, "_read_operator_file") as reader:
