@@ -81,11 +81,12 @@ class BlackoutSmokeBuildTests(unittest.TestCase):
         self.manifest_path.write_bytes(raw)
         return sha256(raw)
 
-    def build(self, *, manifest_digest: str | None = None, output: Path | None = None):
+    def build(self, *, manifest_digest: str | None = None, output: Path | None = None, **options):
         if manifest_digest is None:
             manifest_digest = self.write_manifest()
         return smoke.build_blackout_smoke(
-            self.busybox, sha256(self.busybox_bytes), self.stage, self.manifest_path, manifest_digest, output or self.output
+            self.busybox, sha256(self.busybox_bytes), self.stage, self.manifest_path, manifest_digest,
+            output or self.output, **options,
         )
 
     def test_exact_archive_members_modes_and_provenance(self) -> None:
@@ -223,6 +224,17 @@ class BlackoutSmokeBuildTests(unittest.TestCase):
             self.build()
         self.assertEqual(self.output.read_bytes(), b"old archive")
 
+    def test_quiet_profile_refuses_invalid_selection_and_changed_source(self) -> None:
+        with self.assertRaisesRegex(smoke.SmokeBuildError, "profile must be smoke or quiet"):
+            self.build(fixture_profile="other")
+        replacement = self.root / "replacement.py"
+        replacement.write_bytes(b"# Different fixture bytes.\n")
+        with patch.object(smoke, "_QUIET_FIXTURE", replacement), self.assertRaisesRegex(
+            smoke.SmokeBuildError, "quiet fixture SHA-256 differs from the reviewed baseline",
+        ):
+            self.build(fixture_profile="quiet")
+        self.assertFalse(self.output.exists())
+
     def test_standalone_command_emits_private_build_receipt(self) -> None:
         digest = self.write_manifest()
         command = [
@@ -233,3 +245,21 @@ class BlackoutSmokeBuildTests(unittest.TestCase):
         ]
         completed = subprocess.run(command, cwd=self.root, capture_output=True, timeout=10, check=True)
         self.assertEqual(json.loads(completed.stdout)["archive_sha256"], sha256(self.output.read_bytes()))
+
+        quiet_output = self.root / "blackout-quiet.cpio.gz"
+        quiet_command = [*command[:-1], str(quiet_output), "--fixture-profile", "quiet"]
+        quiet = subprocess.run(quiet_command, cwd=self.root, capture_output=True, timeout=10, check=True)
+        receipt = json.loads(quiet.stdout)
+        data = quiet_output.read_bytes()
+        fixture_path = "fixture/blackout_quiet.py"
+        quiet_entries = archive_entries(gzip.decompress(data))
+        smoke_entries = archive_entries(gzip.decompress(self.output.read_bytes()))
+        self.assertEqual(set(quiet_entries), set(smoke_entries) - {"fixture/blackout_smoke.py"} | {fixture_path})
+        for path in set(quiet_entries) & set(smoke_entries):
+            self.assertEqual(quiet_entries[path][1], smoke_entries[path][1], path)
+        metadata, fixture = quiet_entries[fixture_path]
+        self.assertEqual(metadata[1:4], (stat.S_IFREG | 0o644, 0, 0))
+        self.assertEqual(fixture, (REPOSITORY / "fixtures" / "blackout_quiet.py").read_bytes())
+        self.assertEqual(receipt["fixture_sha256"], "b9f506d5e8bf37c81e88fd1afd482df27f989582dc532ab8530f65f0ead0932c")
+        self.assertEqual(receipt["fixture_sha256"], sha256(fixture))
+        self.assertEqual((receipt["archive_sha256"], receipt["archive_bytes"]), (sha256(data), len(data)))

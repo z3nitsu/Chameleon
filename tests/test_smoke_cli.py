@@ -20,6 +20,7 @@ from unittest.mock import ANY, Mock, patch
 
 from chameleon import smoke_cli
 from chameleon.__main__ import main
+from chameleon.blackout_profile import BLACKOUT_QUIET_FIXTURE_ID, BLACKOUT_QUIET_FIXTURE_SHA256, BLACKOUT_SMOKE_FIXTURE_ID
 from chameleon.config import ConfigurationError
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome, RecoveryRequired, RunRecord
@@ -120,6 +121,36 @@ class SmokeLabLoadingTests(unittest.TestCase):
         for invalid in (
             lab_data() | {"evidence_storage": directory}, lab_data() | {"schema_version": 2},
             v2 | {"evidence_storage": None}, v2 | {"evidence_storage": directory | {"capacity_bytes": True}},
+        ):
+            with self.subTest(data=invalid), self.assertRaises(ConfigurationError):
+                self.load(invalid)
+
+    def test_schema_three_enrolls_only_quiet_with_exact_boot_and_optional_evidence_storage(self) -> None:
+        original = lab_data()
+        quiet_data = original | {"schema_version": 3, "fixture_id": BLACKOUT_QUIET_FIXTURE_ID}
+        legacy = self.load(original)
+        quiet = self.load(quiet_data)
+        self.assertEqual(legacy.fixture_id, BLACKOUT_SMOKE_FIXTURE_ID)
+        self.assertEqual(quiet.fixture_id, BLACKOUT_QUIET_FIXTURE_ID)
+        self.assertEqual((quiet.binding, quiet.boot), (legacy.binding, legacy.boot))
+        self.assertNotEqual(quiet.sha256, legacy.sha256)
+        self.assertIsNone(quiet.evidence_storage)
+
+        external = self.load(quiet_data | {"evidence_storage": evidence_storage_data()})
+        self.assertEqual(external.fixture_id, BLACKOUT_QUIET_FIXTURE_ID)
+        self.assertEqual(external.evidence_storage.directory_identity, LogIdentity(9, 10))
+        self.assertNotEqual(external.sha256, quiet.sha256)
+        changed_boot = replace(quiet.boot, initrd=replace(quiet.boot.initrd, sha256="9" * 64))
+        self.assertNotEqual(replace(quiet, boot=changed_boot).sha256, quiet.sha256)
+
+        for invalid in (
+            original | {"schema_version": 3},
+            original | {"fixture_id": BLACKOUT_QUIET_FIXTURE_ID},
+            quiet_data | {"schema_version": 2, "evidence_storage": evidence_storage_data()},
+            quiet_data | {"fixture_id": BLACKOUT_SMOKE_FIXTURE_ID},
+            quiet_data | {"fixture_id": True},
+            quiet_data | {"evidence_storage": None},
+            quiet_data | {"extra": "value"},
         ):
             with self.subTest(data=invalid), self.assertRaises(ConfigurationError):
                 self.load(invalid)
@@ -230,7 +261,9 @@ class SmokeExternalEvidenceBindingTests(unittest.TestCase):
 
 class SmokeCommandTests(unittest.TestCase):
     def setUp(self) -> None:
-        deployment = SimpleNamespace(lab_id="reviewed-smoke", sha256="d" * 64, evidence_storage=None)
+        deployment = SimpleNamespace(
+            lab_id="reviewed-smoke", sha256="d" * 64, evidence_storage=None, fixture_id=BLACKOUT_SMOKE_FIXTURE_ID,
+        )
         self.state = Path("/private/state")
         self.enterContext(patch.object(smoke_cli.sys, "platform", "linux"))
         self.load_lab = self.enterContext(patch.object(smoke_cli, "load_smoke_lab", return_value=deployment))
@@ -391,6 +424,17 @@ class SmokeCommandTests(unittest.TestCase):
         self.controller.return_value.recover.assert_called_once_with(expected_spec=self.record.spec)
         self.controller.return_value.run.assert_not_called()
 
+    def test_quiet_run_and_recovery_require_the_enrolled_quiet_fixture(self) -> None:
+        self.load_lab.return_value.fixture_id = BLACKOUT_QUIET_FIXTURE_ID
+        quiet = smoke_run_spec(WORLD, fixture_id=BLACKOUT_QUIET_FIXTURE_ID)
+        self.assertEqual(quiet.fixture_sha256, BLACKOUT_QUIET_FIXTURE_SHA256)
+        self.controller.return_value.run.return_value = replace(self.record, spec=quiet)
+        self.controller.return_value.recover.return_value = replace(self.record, spec=quiet)
+        self.assertEqual(self.command("run")[0], 0)
+        self.assertEqual(self.controller.return_value.run.call_args.args, (quiet,))
+        self.assertEqual(self.command("recover")[0], 0)
+        self.controller.return_value.recover.assert_called_once_with(expected_spec=quiet)
+
     def test_programmatic_recovery_passes_the_expected_pending_run_identity(self) -> None:
         self.controller.return_value.recover.return_value = None
         code, result = smoke_cli.run_blackout_command(
@@ -447,7 +491,8 @@ class SmokeCommandTests(unittest.TestCase):
         ):
             self.backend.reset_mock()
             plan = SimpleNamespace(
-                world=WORLD, collectors=tuple(sorted((item.id, item.version) for item in collectors)),
+                world=WORLD, fixture_id=BLACKOUT_SMOKE_FIXTURE_ID,
+                collectors=tuple(sorted((item.id, item.version) for item in collectors)),
                 required_coverage=tuple(sorted(SMOKE_REQUIRED_COVERAGE)),
             )
             with (

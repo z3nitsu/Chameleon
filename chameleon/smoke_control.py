@@ -13,6 +13,7 @@ import sys
 from time import monotonic, sleep
 from typing import Protocol
 
+from .blackout_profile import BLACKOUT_QUIET_FIXTURE_ID, BLACKOUT_SMOKE_FIXTURE_ID
 from .boot_artifacts import BootArtifactsPolicy
 from .connected_qemu_runtime import ConnectedQemuRuntimeFacts
 from .console_capture import ConsoleCaptureResult, LogIdentity
@@ -68,18 +69,21 @@ class _DirectBootLab[LogPolicyT]:
 
 @dataclass(frozen=True, slots=True)
 class SmokeLab(_DirectBootLab[VirtlogdPolicy]):
-    """Operator-pinned deployment used for the fixed Blackout smoke profile."""
+    """Operator-pinned deployment for one reviewed Blackout fixture."""
 
     evidence_storage: EvidenceStoragePolicy | None = None
+    fixture_id: str = BLACKOUT_SMOKE_FIXTURE_ID
 
     def __post_init__(self) -> None:
         _DirectBootLab.__post_init__(self)
         if self.evidence_storage is not None and type(self.evidence_storage) is not EvidenceStoragePolicy:
             raise PreflightError("Blackout evidence storage requires the exact enrolled policy")
+        if type(self.fixture_id) is not str or self.fixture_id not in (BLACKOUT_SMOKE_FIXTURE_ID, BLACKOUT_QUIET_FIXTURE_ID):
+            raise PreflightError("The Blackout lab requires a reviewed fixture ID")
 
     @property
     def sha256(self) -> str:
-        payload = {"profile": "blackout-smoke-v1", **self._policy_document()}
+        payload = {"profile": f"{self.fixture_id}-v1", **self._policy_document()}
         if self.evidence_storage is not None:
             payload["evidence_storage"] = asdict(self.evidence_storage)
         return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()

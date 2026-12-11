@@ -39,6 +39,12 @@ chameleon evidence verify-blackout-observations "$EVIDENCE_ROOT" "$RUN_ID" \
 
 The `retained-blackout-observations` report gives the recorded evidence status and exit code, counts for observed event types, coverage records, and each retained source's byte length and SHA-256. A verified report can contain partial or unavailable coverage and a `null` exit code. Retained positive observations stay visible in partial evidence. Missing event types or unavailable scopes leave absence indeterminate. The command checks recorded observations and leaves current deployment containment and live execution to separate qualification. [Blackout operations](INSTALL.md#blackout)
 
+### Quiet Blackout control
+
+The `blackout-quiet` fixture prints one completion receipt. Its trace collector verifies a single reviewed process lifetime, the exact stdout pipe write, read-only opens, and normal exit. Complete coverage requires the original supervisor framing, matching receipt and exit evidence, and uninterrupted capture. An unexpected traced syscall, extra process, malformed trace, or incomplete capture keeps any verified positive observations and withholds file absence. [Enrolling the quiet control](INSTALL.md#enroll-the-quiet-control) · [Trace profile](../chameleon/blackout_profile.py)
+
+For a complete quiet run, `verify-blackout-observations` returns three `observed_absence` coverage records for file creation, modification, and deletion in the retained guest trace. Each record gives the guest-clock window and supporting trace artifact. Partial and unavailable quiet runs return an empty `observed_absence` list. The research timeline verifies quiet observations before showing their coverage. Strict cross-run comparison retains its controller-clock and fixture-identity requirements. [Comparison policy](COMPARISON.md)
+
 ### Controller lifecycle records
 
 New managed Blackout runs enroll `controller-lifecycle` version 1. After verified cleanup, the controller exports up to 256 records from SQLite through the finish that opened publication. Each retained JSON line records the original run ID, journal sequence, UTC timestamp, phase, and error identifier. A normalized `lifecycle` event links to that exact line. Journal sequence preserves record order through wall-clock adjustments.

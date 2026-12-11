@@ -21,6 +21,7 @@ SCHEMA_VERSION = 1
 
 class FixtureId(StrEnum):
     BLACKOUT = "blackout-smoke"
+    BLACKOUT_QUIET = "blackout-quiet"
     NETWORK = "network-smoke"
 
 
@@ -244,6 +245,8 @@ def _expected_next(prefix: list[FixtureReceipt], receipt: FixtureReceipt) -> boo
         return False
     if receipt.event is ReceiptEvent.INVALID_ARGUMENTS:
         return not prefix
+    if receipt.fixture_id is FixtureId.BLACKOUT_QUIET:
+        return not prefix and receipt.event is ReceiptEvent.PARENT_COMPLETED and receipt.exit_code == 0
     if receipt.fixture_id is FixtureId.NETWORK:
         return _network_next(prefix, receipt)
     return _blackout_next(prefix, receipt)

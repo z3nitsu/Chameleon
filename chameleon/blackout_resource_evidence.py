@@ -4,28 +4,26 @@
 from dataclasses import replace
 from typing import cast
 
+from .blackout_profile import BLACKOUT_FIXTURE_DIGESTS, BLACKOUT_QUIET_FIXTURE_ID
 from .controller_lifecycle_evidence import CONTROLLER_LIFECYCLE_COLLECTOR, MAX_CONTROLLER_LIFECYCLE_BYTES
 from .evidence import EvidenceBundle
 from .evidence_manifest import CoverageRecord, CoverageStatus
 from .events import Event, EventType
-from .fixture_receipts import FixtureId
 from .qemu_resource_capture import (
     MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR, QemuResourceCaptureError, normalize_qemu_resource_capture,
 )
 from .smoke_capture import Stream
 from .smoke_evidence import (
-    FIXTURE_SHA256, FIXTURE_STDOUT_COLLECTOR, SMOKE_COLLECTOR_PROFILES, SMOKE_CONSOLE_COLLECTOR, SMOKE_REQUIRED_COVERAGE,
-    SMOKE_TRACE_COLLECTOR, SMOKE_WAIT_COLLECTOR, _CONSOLE_ID, _STREAM_IDS,
+    FIXTURE_STDOUT_COLLECTOR, QUIET_TRACE_COLLECTOR, SMOKE_CONSOLE_COLLECTOR, SMOKE_TRACE_COLLECTOR, SMOKE_WAIT_COLLECTOR,
+    _CONSOLE_ID, _STREAM_IDS, smoke_collector_profiles, smoke_required_coverage,
 )
 
 
 _RESOURCE_ID = QEMU_RESOURCE_COLLECTOR.id
 _LIFECYCLE_ID = CONTROLLER_LIFECYCLE_COLLECTOR.id
-_REQUIRED = tuple(sorted(SMOKE_REQUIRED_COVERAGE))
 _ARTIFACT_COLLECTORS = {
     _CONSOLE_ID: SMOKE_CONSOLE_COLLECTOR.id,
     _STREAM_IDS[Stream.STDOUT]: FIXTURE_STDOUT_COLLECTOR.id,
-    _STREAM_IDS[Stream.TRACE]: SMOKE_TRACE_COLLECTOR.id,
     _STREAM_IDS[Stream.WAIT]: SMOKE_WAIT_COLLECTOR.id,
     _RESOURCE_ID: _RESOURCE_ID,
     _LIFECYCLE_ID: _LIFECYCLE_ID,
@@ -50,16 +48,22 @@ def read_blackout_resource_events(
     manifest = bundle.manifest
     run = manifest.run
     metadata = run.to_dict()
+    digest = BLACKOUT_FIXTURE_DIGESTS.get(run.fixture_id)
+    if digest is None or metadata["fixture"] != {"id": run.fixture_id, "sha256": digest}:
+        raise BlackoutResourceEvidenceError("The bundle lacks a reviewed fixture for Blackout")
+    profiles = smoke_collector_profiles(run.fixture_id)
+    required = tuple(sorted(smoke_required_coverage(run.fixture_id)))
     if (
-        metadata["fixture"] != {"id": FixtureId.BLACKOUT.value, "sha256": FIXTURE_SHA256}
-        or cast(dict[str, object], metadata["world"])["name"] != "blackout"
-        or run.collectors not in SMOKE_COLLECTOR_PROFILES or run.required_coverage != _REQUIRED
+        cast(dict[str, object], metadata["world"])["name"] != "blackout"
+        or run.collectors not in profiles or run.required_coverage != required
     ):
         raise BlackoutResourceEvidenceError("The bundle lacks the reviewed fixture, Blackout world or collector policy")
-    selected, lifecycle_selected = SMOKE_COLLECTOR_PROFILES[run.collectors]
+    selected, lifecycle_selected = profiles[run.collectors]
+    trace = QUIET_TRACE_COLLECTOR if run.fixture_id == BLACKOUT_QUIET_FIXTURE_ID else SMOKE_TRACE_COLLECTOR
+    owners = {**_ARTIFACT_COLLECTORS, _STREAM_IDS[Stream.TRACE]: trace.id}
     resource = None
     for artifact in manifest.artifacts:
-        if _ARTIFACT_COLLECTORS.get(artifact.artifact_id) != artifact.collector_id:
+        if owners.get(artifact.artifact_id) != artifact.collector_id:
             raise BlackoutResourceEvidenceError("The bundle contains an unexpected Blackout artifact or collector")
         if artifact.artifact_id == _RESOURCE_ID:
             if not selected or not 0 < artifact.size_bytes <= MAX_QEMU_RESOURCE_CAPTURE_BYTES:
@@ -91,7 +95,7 @@ def read_blackout_resource_events(
     elif selected:
         coverage = (CoverageRecord(_RESOURCE_ID, EventType.RESOURCE_SAMPLE, CoverageStatus.UNAVAILABLE, None, None, None),)
     recorded_coverage = tuple(
-        scope for scope in manifest.coverage if (scope.collector_id, scope.event_type) not in _REQUIRED
+        scope for scope in manifest.coverage if (scope.collector_id, scope.event_type) not in required
     )
     events = bundle.verify() if verified_events is None else verified_events
     recorded_events = tuple(event for event in events if event.collector.id == _RESOURCE_ID or event.event_type is EventType.RESOURCE_SAMPLE)

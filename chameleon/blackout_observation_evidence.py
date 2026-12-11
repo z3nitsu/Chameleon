@@ -4,22 +4,24 @@
 from collections import Counter
 import re
 
-from .blackout_resource_evidence import BlackoutResourceEvidenceError, _REQUIRED, read_blackout_resource_events
+from .blackout_profile import BLACKOUT_FIXTURE_DIGESTS, BLACKOUT_QUIET_FIXTURE_ID
+from .blackout_resource_evidence import BlackoutResourceEvidenceError, read_blackout_resource_events
+from .collection import QUIET_TRACE_COLLECTOR
 from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .controller_lifecycle_evidence import (
     CONTROLLER_LIFECYCLE_COLLECTOR, MAX_CONTROLLER_LIFECYCLE_BYTES, check_controller_lifecycle_finish,
     normalize_controller_lifecycle,
 )
 from .evidence import EvidenceBundle
-from .evidence_manifest import ArtifactRecord, EvidenceError, RunMetadata
-from .events import Event
-from .fixture_receipts import FixtureId, MAX_FIXTURE_STDOUT_BYTES
+from .evidence_manifest import ArtifactRecord, CoverageStatus, EvidenceError, RunMetadata
+from .events import Event, EventType
+from .fixture_receipts import MAX_FIXTURE_STDOUT_BYTES
 from .qemu_resource_capture import MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BYTES, Stream
 from .smoke_evidence import (
-    FIXTURE_SHA256, SMOKE_COLLECTOR_PROFILES, _CAPTURE_PREFIX_LIMITATION, _CONSOLE_ID, _EXIT_UNVERIFIED_LIMITATION,
-    _INTERRUPTED_LIMITATION, _LIFECYCLE_CAPTURE_LIMITATION, _LIFECYCLE_UNAVAILABLE_LIMITATION, _STREAM_IDS,
-    _coverage, _read_smoke_console,
+    _CAPTURE_PREFIX_LIMITATION, _CONSOLE_ID, _EXIT_UNVERIFIED_LIMITATION, _INTERRUPTED_LIMITATION,
+    _LIFECYCLE_CAPTURE_LIMITATION, _LIFECYCLE_UNAVAILABLE_LIMITATION, _QUIET_TRACE_LIMITATION, _STREAM_IDS,
+    _coverage, _read_smoke_console, smoke_collector_profiles, smoke_required_coverage,
 )
 from .smoke_trace import TraceStatus
 
@@ -39,11 +41,21 @@ class BlackoutObservationEvidenceError(EvidenceError):
     """The retained Blackout observations failed a provenance or consistency check."""
 
 
+def claims_quiet_blackout_observations(run: RunMetadata) -> bool:
+    """Reserve the quiet fixture and trace identities for profile verification."""
+    return run.fixture_id == BLACKOUT_QUIET_FIXTURE_ID or any(
+        identifier == QUIET_TRACE_COLLECTOR.id for identifier, _ in run.collectors
+    )
+
+
 def claims_managed_blackout_observations(run: RunMetadata) -> bool:
     """Select bundles that claim the reviewed fixture and managed collector roster."""
+    if claims_quiet_blackout_observations(run):
+        return True
+    digest = BLACKOUT_FIXTURE_DIGESTS.get(run.fixture_id)
     return (
-        run.to_dict()["fixture"] == {"id": FixtureId.BLACKOUT.value, "sha256": FIXTURE_SHA256}
-        and run.collectors in SMOKE_COLLECTOR_PROFILES
+        digest is not None and run.to_dict()["fixture"] == {"id": run.fixture_id, "sha256": digest}
+        and run.collectors in smoke_collector_profiles(run.fixture_id)
     )
 
 
@@ -66,11 +78,12 @@ def verify_blackout_observation_events(bundle: EvidenceBundle, events: tuple[Eve
     """Check a managed bundle whose sealed files and events the caller has verified."""
     artifacts = _sources(bundle)
     manifest = bundle.manifest
+    fixture_id = manifest.run.fixture_id
     try:
         resources = read_blackout_resource_events(bundle, verified_events=events)
         lifecycle = artifacts.get(CONTROLLER_LIFECYCLE_COLLECTOR.id)
         lifecycle_events: tuple[Event, ...] = ()
-        if SMOKE_COLLECTOR_PROFILES[manifest.run.collectors][1]:
+        if smoke_collector_profiles(fixture_id)[manifest.run.collectors][1]:
             if manifest.cleanup is not CleanupStatus.VERIFIED:
                 raise BlackoutObservationEvidenceError("Controller lifecycle publication requires recorded verified cleanup")
             limitation = _LIFECYCLE_CAPTURE_LIMITATION if lifecycle is not None else _LIFECYCLE_UNAVAILABLE_LIMITATION
@@ -84,7 +97,7 @@ def verify_blackout_observation_events(bundle: EvidenceBundle, events: tuple[Eve
                 check_controller_lifecycle_finish(lifecycle_events, ended_at=manifest.ended_at)
         console = artifacts.get(_CONSOLE_ID)
         observed = _read_smoke_console(
-            b"" if console is None else _read_source(bundle, console), manifest.run.experiment_id,
+            b"" if console is None else _read_source(bundle, console), manifest.run.experiment_id, fixture_id=fixture_id,
         )
         frames = {_STREAM_IDS[stream]: data for stream, data in observed.streams.items()}
         if set(_STREAM_IDS.values()).intersection(artifacts) != frames.keys() or any(
@@ -113,8 +126,11 @@ def verify_blackout_observation_events(bundle: EvidenceBundle, events: tuple[Eve
         raise BlackoutObservationEvidenceError("Blackout trace coverage contradicts the recorded collection or outcome")
 
     credible = complete and trace is not None and trace.status is TraceStatus.OBSERVED
-    expected_coverage, _ = _coverage(trace, credible, [])
-    recorded_coverage = tuple(scope for scope in manifest.coverage if (scope.collector_id, scope.event_type) in _REQUIRED)
+    if fixture_id == BLACKOUT_QUIET_FIXTURE_ID and _QUIET_TRACE_LIMITATION not in manifest.limitations:
+        raise BlackoutObservationEvidenceError("Quiet Blackout evidence requires its reviewed trace scope")
+    expected_coverage, _ = _coverage(trace, credible, [], fixture_id=fixture_id)
+    required = smoke_required_coverage(fixture_id)
+    recorded_coverage = tuple(scope for scope in manifest.coverage if (scope.collector_id, scope.event_type) in required)
     ordered_coverage = tuple(sorted(expected_coverage, key=lambda scope: (scope.collector_id, scope.event_type)))
     if recorded_coverage != ordered_coverage:
         raise BlackoutObservationEvidenceError("Blackout trace coverage differs from the retained observations")
@@ -133,7 +149,7 @@ def verify_blackout_observations(bundle: EvidenceBundle, *, manifest_sha256: str
     except EvidenceError as exc:
         raise BlackoutObservationEvidenceError(str(exc)) from exc
     verify_blackout_observation_events(bundle, events)
-    return {
+    report: dict[str, object] = {
         "schema_version": 1, "scope": "retained-blackout-observations",
         "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest_sha256,
         "evidence_status": manifest.evidence_status.value, "exit_code": manifest.exit_code,
@@ -141,3 +157,10 @@ def verify_blackout_observations(bundle: EvidenceBundle, *, manifest_sha256: str
         "coverage": [scope.to_dict() for scope in manifest.coverage],
         "sources": {name: {"sha256": record.sha256, "size_bytes": record.size_bytes} for name, record in artifacts.items()},
     }
+    if manifest.run.fixture_id == BLACKOUT_QUIET_FIXTURE_ID:
+        file_kinds = {EventType.FILE_CREATE, EventType.FILE_MODIFY, EventType.FILE_DELETE}
+        report["observed_absence"] = [
+            scope.to_dict() for scope in manifest.coverage
+            if scope.event_type in file_kinds and scope.status is CoverageStatus.COMPLETE
+        ]
+    return report

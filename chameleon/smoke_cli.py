@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Load a private operator enrollment for the fixed Blackout smoke controller."""
+"""Load private operator enrollments for the managed Blackout controller."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from threading import Event, current_thread, main_thread
 from typing import TYPE_CHECKING, Literal, cast
 
 from . import boot_artifacts
+from .blackout_profile import BLACKOUT_QUIET_FIXTURE_ID, BLACKOUT_SMOKE_FIXTURE_ID
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .console_capture import LogIdentity
 from .controller import STORAGE_CAPACITY_EXHAUSTED, LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec, TerminalLifecycleRow
@@ -138,13 +139,22 @@ def load_smoke_lab(path: Path) -> SmokeLab:
     _require_linux()
     raw = decode_json_object(_read_operator_file(path, limit=MAX_CONFIG_BYTES, label="Blackout operator configuration"))
     version = raw.get("schema_version")
-    if type(version) is not int or version not in (1, 2):
-        raise ConfigurationError("Only Blackout operator configuration schema versions 1 and 2 are supported")
-    data = _fields(
-        raw, _LAB_FIELDS if version == 1 else _LAB_FIELDS | {"evidence_storage"},
-        "Blackout operator configuration",
-    )
-    evidence_storage = EvidenceStoragePolicy.from_mapping(data["evidence_storage"]) if version == 2 else None
+    if type(version) is not int or version not in (1, 2, 3):
+        raise ConfigurationError("Only Blackout operator configuration schema versions 1, 2, and 3 are supported")
+    fields = _LAB_FIELDS
+    if version == 2:
+        fields |= {"evidence_storage"}
+    elif version == 3:
+        fields |= {"fixture_id"}
+        if "evidence_storage" in raw:
+            fields |= {"evidence_storage"}
+    data = _fields(raw, fields, "Blackout operator configuration")
+    fixture_id = BLACKOUT_SMOKE_FIXTURE_ID
+    if version == 3:
+        if data["fixture_id"] != BLACKOUT_QUIET_FIXTURE_ID:
+            raise ConfigurationError("Blackout operator configuration schema version 3 requires the blackout-quiet fixture")
+        fixture_id = BLACKOUT_QUIET_FIXTURE_ID
+    evidence_storage = EvidenceStoragePolicy.from_mapping(data["evidence_storage"]) if "evidence_storage" in data else None
     lab_id = data["lab_id"]
     if not isinstance(lab_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", lab_id):
         raise ConfigurationError("The lab ID must be a bounded provisioned identifier")
@@ -171,7 +181,8 @@ def load_smoke_lab(path: Path) -> SmokeLab:
             raise ConfigurationError("The baseline XML differs from the binding's enrolled digest")
         from .smoke_control import SmokeLab
 
-        return SmokeLab(lab_id, binding, storage, baseline, boot, qemu, log, evidence_storage=evidence_storage)
+        return SmokeLab(lab_id, binding, storage, baseline, boot, qemu, log,
+                        evidence_storage=evidence_storage, fixture_id=fixture_id)
     except PreflightError as exc:
         raise ConfigurationError(str(exc)) from exc
 
@@ -599,7 +610,7 @@ def run_blackout_command(
             ))
             if world.settings()["name"] != "blackout":
                 raise ConfigurationError("The fixed Blackout smoke requires a Blackout v1 world")
-            spec = smoke_run_spec(world)
+            spec = smoke_run_spec(world, fixture_id=lab.fixture_id)
 
         state_identity = None
         storage_binding = nullcontext()

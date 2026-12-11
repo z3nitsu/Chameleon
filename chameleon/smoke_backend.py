@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Controller backend for the fixed, reviewed Blackout smoke experiment."""
+"""Controller backend for the reviewed Blackout fixtures."""
 
 from time import monotonic_ns
 
+from .blackout_profile import BLACKOUT_FIXTURE_DIGESTS, BLACKOUT_SMOKE_FIXTURE_ID
 from .controller import Budget, ContainmentReceipt, ContainmentRejected, EvidenceStatus, RunSpec
-from .fixture_receipts import FixtureId
 from .qemu_resource_capture import (
     MAX_QEMU_RESOURCE_SAMPLES, QemuResourceCaptureError, encode_qemu_resource_capture,
 )
@@ -13,25 +13,25 @@ from .replay import ReplayError, ReplayLab, ReplayPlan
 from .smoke_admission import PausedSmokeFacts
 from .smoke_control import SmokeLab, SmokeLibvirtControl
 from .smoke_evidence import (
-    FIXTURE_SHA256, SMOKE_COLLECTOR_PROFILES, SMOKE_REQUIRED_COVERAGE,
-    SmokeEvidenceStore, SmokeResourceWriteError,
+    SmokeEvidenceStore, SmokeResourceWriteError, smoke_collector_profiles, smoke_required_coverage,
 )
 from .smoke_journal import ProcessGeneration
 from .worlds import WorldPlan, validate_world
 
 
 _RESOURCE_SAMPLE_INTERVAL_NS = 1_000_000_000
-_REPLAY_COVERAGE = tuple(sorted(SMOKE_REQUIRED_COVERAGE))
 
 
-def smoke_run_spec(world: WorldPlan) -> RunSpec:
+def smoke_run_spec(world: WorldPlan, *, fixture_id: str = BLACKOUT_SMOKE_FIXTURE_ID) -> RunSpec:
     """Authorize the reviewed fixture and a strictly validated Blackout world."""
     if not isinstance(world, WorldPlan):
-        raise ContainmentRejected("Blackout smoke requires a validated world")
+        raise ContainmentRejected("Blackout requires a validated world")
     effective = world.settings()
     if validate_world(effective) != world or effective["name"] != "blackout":
-        raise ContainmentRejected("Blackout smoke accepts the canonical zero-NIC world only")
-    return RunSpec(FixtureId.BLACKOUT, FIXTURE_SHA256, world.sha256, world.timeout_seconds)
+        raise ContainmentRejected("Blackout requires the canonical zero-NIC world")
+    if not isinstance(fixture_id, str) or fixture_id not in BLACKOUT_FIXTURE_DIGESTS:
+        raise ContainmentRejected("Blackout requires a reviewed fixture ID")
+    return RunSpec(fixture_id, BLACKOUT_FIXTURE_DIGESTS[fixture_id], world.sha256, world.timeout_seconds)
 
 
 def smoke_replay_spec(plan: ReplayPlan, lab: SmokeLab) -> RunSpec:
@@ -42,19 +42,22 @@ def smoke_replay_spec(plan: ReplayPlan, lab: SmokeLab) -> RunSpec:
     if plan.lab != expected_lab:
         raise ReplayError("The source experiment requires a different Blackout deployment or baseline")
     try:
-        approved = smoke_run_spec(plan.world)
+        approved = smoke_run_spec(plan.world, fixture_id=lab.fixture_id)
     except (ContainmentRejected, ValueError) as exc:
         raise ReplayError("The source world is unavailable in the enrolled Blackout backend") from exc
-    if plan.run_spec() != approved:
-        raise ReplayError("The source fixture differs from the reviewed Blackout smoke fixture")
+    if (plan.fixture_id, plan.fixture_sha256) != (approved.fixture_id, approved.fixture_sha256):
+        raise ReplayError("The source fixture differs from the reviewed fixture enrolled for Blackout")
     _replay_capture_policy(plan)
     return approved
 
 
 def _replay_capture_policy(plan: ReplayPlan) -> tuple[bool, bool]:
-    if plan.required_coverage != _REPLAY_COVERAGE or plan.collectors not in SMOKE_COLLECTOR_PROFILES:
+    if not isinstance(plan.fixture_id, str) or plan.fixture_id not in BLACKOUT_FIXTURE_DIGESTS:
+        raise ReplayError("The source fixture is unavailable in the enrolled Blackout backend")
+    profiles = smoke_collector_profiles(plan.fixture_id)
+    if plan.required_coverage != tuple(sorted(smoke_required_coverage(plan.fixture_id))) or plan.collectors not in profiles:
         raise ReplayError("The source collector versions or coverage policy differ from the current deployment")
-    return SMOKE_COLLECTOR_PROFILES[plan.collectors]
+    return profiles[plan.collectors]
 
 
 def smoke_replay_resources(plan: ReplayPlan) -> bool:
@@ -79,7 +82,7 @@ class SmokeBackend:
         self._control = control
         self._evidence = evidence
         self._world = world
-        self._spec = smoke_run_spec(world)
+        self._spec = smoke_run_spec(world, fixture_id=control.lab.fixture_id)
         self._replay_of = replay_of
         self._resource_capture = resource_capture
         self._lifecycle_capture = lifecycle_capture
@@ -168,7 +171,7 @@ class SmokeBackend:
             raise RuntimeError("The enrolled Blackout console is unavailable after shutdown")
         observation = self._evidence.stage_capture(budget.run_id, capture, interrupted=not graceful)
         if not graceful or observation.exit_code is None:
-            raise RuntimeError("Blackout smoke exit could not be confirmed after guest shutdown")
+            raise RuntimeError("Blackout fixture exit could not be confirmed after guest shutdown")
         return observation.exit_code
 
     def stop(self, spec: RunSpec, budget: Budget) -> None:

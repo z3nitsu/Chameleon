@@ -18,6 +18,10 @@ For a positive control after containment qualification, independently observe th
 
 The digest above describes the current source bytes. The image builder and supervisor check the fixture digest against this reviewed value. Retain both the stdout receipt stream and the independent trace for positive observations. [Evidence collection](../docs/COLLECTION.md)
 
+## Blackout quiet
+
+`blackout_quiet.py` is the reviewed quiet control. It prints one `parent_completed` receipt with exit code zero. The quiet image carries this fixture alone, with the same Blackout supervisor and init. The supervisor selects the enclosed fixture and checks its source digest before tracing it under the restricted guest identity. [Image build and enrollment](../docs/INSTALL.md#enroll-the-quiet-control) · [Quiet trace contract](../docs/COLLECTION.md#quiet-blackout-control)
+
 ## Network smoke
 
 | Field | Value |

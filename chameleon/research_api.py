@@ -12,6 +12,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
+from .blackout_observation_evidence import claims_quiet_blackout_observations, verify_blackout_observation_events
 from .comparison import (
     MAX_RUNS_PER_COHORT,
     ComparisonError,
@@ -242,7 +243,10 @@ def _evidence_id(value: str, label: str) -> str:
 
 def _verified_events(bundle: EvidenceBundle) -> tuple[Event, ...]:
     try:
-        return bundle.verify()
+        events = bundle.verify()
+        if claims_quiet_blackout_observations(bundle.manifest.run):
+            verify_blackout_observation_events(bundle, events)
+        return events
     except EvidenceError:
         raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Experiment evidence failed verification.") from None
 

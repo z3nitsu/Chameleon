@@ -3,6 +3,7 @@
 
 import re
 
+from .blackout_profile import BLACKOUT_FIXTURE_DIGESTS
 from .blackout_resource_evidence import BlackoutResourceEvidenceError, read_blackout_resource_events
 from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceError
@@ -14,7 +15,6 @@ from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from .qemu_resource_capture import (
     MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR, QemuResourceCaptureError, normalize_qemu_resource_capture,
 )
-from .smoke_evidence import FIXTURE_SHA256 as BLACKOUT_FIXTURE_SHA256
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -51,7 +51,7 @@ def _read_samples(
     bundle: EvidenceBundle, events: tuple[Event, ...],
 ) -> tuple[tuple[tuple[str, Collector], ...], tuple[Event, ...] | None]:
     try:
-        if bundle.manifest.run.fixture_id == FixtureId.BLACKOUT:
+        if bundle.manifest.run.fixture_id in BLACKOUT_FIXTURE_DIGESTS:
             return _BLACKOUT_ROLES, read_blackout_resource_events(bundle, verified_events=events)
         if bundle.manifest.run.fixture_id == FixtureId.NETWORK:
             return _PAIRED_ROLES, _paired_samples(bundle, events)
@@ -92,7 +92,8 @@ def verify_qemu_resource_events(bundle: EvidenceBundle, events: tuple[Event, ...
     if _PAIRED_COLLECTOR_IDS.intersection(collectors):
         _read_samples(bundle, events)
     elif QEMU_RESOURCE_COLLECTOR.id in collectors:
-        if run.to_dict()["fixture"] == {"id": FixtureId.BLACKOUT.value, "sha256": BLACKOUT_FIXTURE_SHA256}:
+        digest = BLACKOUT_FIXTURE_DIGESTS.get(run.fixture_id)
+        if digest is not None and run.to_dict()["fixture"] == {"id": run.fixture_id, "sha256": digest}:
             _read_samples(bundle, events)
         else:
             _verify_standalone_samples(bundle, events)

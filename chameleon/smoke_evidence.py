@@ -15,8 +15,13 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
+from .blackout_profile import (
+    BLACKOUT_FIXTURE_DIGESTS, BLACKOUT_QUIET_FIXTURE_ID, BLACKOUT_SMOKE_FIXTURE_ID, BLACKOUT_SMOKE_FIXTURE_SHA256,
+    QUIET_RECEIPT,
+)
 from .collection import (
     FIXTURE_STDOUT_COLLECTOR,
+    QUIET_TRACE_COLLECTOR,
     SMOKE_CONSOLE_COLLECTOR,
     SMOKE_TRACE_COLLECTOR,
     SMOKE_WAIT_COLLECTOR,
@@ -33,22 +38,23 @@ from .controller_lifecycle_evidence import (
     CONTROLLER_LIFECYCLE_COLLECTOR, check_controller_lifecycle_finish, encode_controller_lifecycle,
     normalize_controller_lifecycle,
 )
-from .events import Event, EventType, ObservationTime
+from .events import Collector, Event, EventType, ObservationTime
 from .evidence import EvidenceBundle, EvidenceWriter, _read_regular, _sync_directory
 from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceError, RunMetadata, canonical_json, experiment_id
-from .fixture_receipts import FixtureId, ReceiptStatus, decode_fixture_receipts
+from .fixture_receipts import ReceiptStatus, decode_fixture_receipts
 from .managed_evidence import PUBLICATION_DIRECTORY, publish_managed_bundle
 from .qemu_resource_capture import (
     MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR, QemuResourceCaptureError,
     normalize_qemu_resource_capture,
 )
+from .quiet_blackout_trace import normalize_quiet_trace
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, Stream, decode_smoke_capture
 from .smoke_trace import SmokeTraceReport, TraceStatus, normalize_smoke_trace
 from .smoke_wait import SmokeWaitError, WaitOutcome, decode_smoke_wait
 from .worlds import WorldPlan, validate_world
 
 
-FIXTURE_SHA256 = "cad5434f660e6a19f28fe762d29e24f6139c1ce52266b45499e9fda2811bd11d"
+FIXTURE_SHA256 = BLACKOUT_SMOKE_FIXTURE_SHA256
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _SNAPSHOT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _MAX_RESERVATION_BYTES = 8192
@@ -61,24 +67,55 @@ _EXIT_UNVERIFIED_LIMITATION = "Trace, fixture stdout and supervisor wait did not
 _INTERRUPTED_LIMITATION = "Collection was interrupted or finalized during recovery."
 _LIFECYCLE_CAPTURE_LIMITATION = "Controller lifecycle rows describe recorded phase entries and controller errors."
 _LIFECYCLE_UNAVAILABLE_LIMITATION = "The controller lifecycle export exceeded its capture bounds."
+_QUIET_TRACE_LIMITATION = "Quiet file coverage applies to reviewed mutation calls during the traced guest process lifetime."
 _STREAM_IDS = {Stream.STDOUT: "fixture-stdout", Stream.TRACE: "smoke-trace", Stream.WAIT: "smoke-wait"}
 SMOKE_COLLECTORS = (SMOKE_CONSOLE_COLLECTOR, FIXTURE_STDOUT_COLLECTOR, SMOKE_TRACE_COLLECTOR, SMOKE_WAIT_COLLECTOR)
 SMOKE_RESOURCE_COLLECTORS = (*SMOKE_COLLECTORS, QEMU_RESOURCE_COLLECTOR)
-# Keys select resource capture and controller lifecycle capture, respectively.
-_COLLECTOR_ROSTERS = {
-    (False, False): SMOKE_COLLECTORS,
-    (True, False): SMOKE_RESOURCE_COLLECTORS,
-    (False, True): (*SMOKE_COLLECTORS, CONTROLLER_LIFECYCLE_COLLECTOR),
-    (True, True): (*SMOKE_RESOURCE_COLLECTORS, CONTROLLER_LIFECYCLE_COLLECTOR),
-}
-SMOKE_COLLECTOR_PROFILES = {
-    tuple(sorted((collector.id, collector.version) for collector in roster)): policy
-    for policy, roster in _COLLECTOR_ROSTERS.items()
-}
-SMOKE_REQUIRED_COVERAGE = tuple((SMOKE_TRACE_COLLECTOR.id, kind) for kind in (
+_QUIET_COLLECTORS = (SMOKE_CONSOLE_COLLECTOR, FIXTURE_STDOUT_COLLECTOR, QUIET_TRACE_COLLECTOR, SMOKE_WAIT_COLLECTOR)
+_REQUIRED_KINDS = (
     EventType.PROCESS_START, EventType.PROCESS_EXIT,
     EventType.FILE_CREATE, EventType.FILE_MODIFY, EventType.FILE_DELETE,
-))
+)
+SMOKE_REQUIRED_COVERAGE = tuple((SMOKE_TRACE_COLLECTOR.id, kind) for kind in _REQUIRED_KINDS)
+_QUIET_REQUIRED_COVERAGE = tuple((QUIET_TRACE_COLLECTOR.id, kind) for kind in _REQUIRED_KINDS)
+
+
+def _collector_rosters(core: tuple[Collector, ...]) -> dict[tuple[bool, bool], tuple[Collector, ...]]:
+    # Keys select resource capture and controller lifecycle capture, respectively.
+    return {
+        (False, False): core,
+        (True, False): (*core, QEMU_RESOURCE_COLLECTOR),
+        (False, True): (*core, CONTROLLER_LIFECYCLE_COLLECTOR),
+        (True, True): (*core, QEMU_RESOURCE_COLLECTOR, CONTROLLER_LIFECYCLE_COLLECTOR),
+    }
+
+
+_FIXTURE_ROSTERS = {
+    BLACKOUT_SMOKE_FIXTURE_ID: _collector_rosters(SMOKE_COLLECTORS),
+    BLACKOUT_QUIET_FIXTURE_ID: _collector_rosters(_QUIET_COLLECTORS),
+}
+_COLLECTOR_PROFILES = {
+    fixture_id: {
+        tuple(sorted((collector.id, collector.version) for collector in roster)): policy
+        for policy, roster in rosters.items()
+    }
+    for fixture_id, rosters in _FIXTURE_ROSTERS.items()
+}
+SMOKE_COLLECTOR_PROFILES = _COLLECTOR_PROFILES[BLACKOUT_SMOKE_FIXTURE_ID]
+
+
+def smoke_collector_profiles(fixture_id: str) -> dict[tuple[tuple[str, str], ...], tuple[bool, bool]]:
+    """Return the exact supported collector rosters for the selected Blackout fixture."""
+    return _COLLECTOR_PROFILES[fixture_id]
+
+
+def smoke_required_coverage(fixture_id: str) -> tuple[tuple[str, EventType], ...]:
+    """Return the required process and file scopes for one reviewed fixture."""
+    if fixture_id == BLACKOUT_QUIET_FIXTURE_ID:
+        return _QUIET_REQUIRED_COVERAGE
+    if fixture_id == BLACKOUT_SMOKE_FIXTURE_ID:
+        return SMOKE_REQUIRED_COVERAGE
+    raise ValueError("Unsupported Blackout fixture")
 
 
 class SmokeEvidenceError(EvidenceError):
@@ -111,7 +148,7 @@ class _Reservation:
     lifecycle_capture: bool
 
     def initial(self) -> dict[str, object]:
-        collectors = _COLLECTOR_ROSTERS[self.resource_capture, self.lifecycle_capture]
+        collectors = _FIXTURE_ROSTERS[self.spec.fixture_id][self.resource_capture, self.lifecycle_capture]
         return {
             "experiment_id": self.run_id,
             "fixture": {"id": self.spec.fixture_id, "sha256": self.spec.fixture_sha256},
@@ -123,7 +160,8 @@ class _Reservation:
             },
             "collectors": [collector.to_dict() for collector in collectors],
             "required_coverage": [
-                {"collector_id": collector, "event_type": kind.value} for collector, kind in SMOKE_REQUIRED_COVERAGE
+                {"collector_id": collector, "event_type": kind.value}
+                for collector, kind in smoke_required_coverage(self.spec.fixture_id)
             ],
             "replay_of": self.replay_of,
         }
@@ -147,7 +185,7 @@ def _make_reservation(
     except (ValueError, RecursionError) as exc:
         raise SmokeEvidenceError("The smoke world plan is invalid") from exc
     if (
-        spec.fixture_id != FixtureId.BLACKOUT or spec.fixture_sha256 != FIXTURE_SHA256
+        spec.fixture_sha256 != BLACKOUT_FIXTURE_DIGESTS.get(spec.fixture_id)
         or resolved != world or world.settings()["name"] != "blackout"
         or spec.world_sha256 != world.sha256 or spec.timeout_seconds != world.timeout_seconds
     ):
@@ -178,7 +216,8 @@ def _decode_reservation(payload: bytes) -> _Reservation:
         fixture, lab = saved["fixture"], saved["lab"]
         spec = RunSpec(fixture["id"], fixture["sha256"], saved["world_sha256"], world.timeout_seconds)
         collectors = saved["collectors"]
-        profile = next((flags for flags, roster in _COLLECTOR_ROSTERS.items()
+        rosters = _FIXTURE_ROSTERS.get(spec.fixture_id, {})
+        profile = next((flags for flags, roster in rosters.items()
                         if collectors == [collector.to_dict() for collector in roster]), None)
         if profile is None:
             raise SmokeEvidenceError("Smoke reservation has an unsupported collector list")
@@ -460,18 +499,22 @@ class _SmokeConsoleObservation:
     invalid_wait: bool
 
 
-def _read_smoke_console(data: bytes, run_id: str) -> _SmokeConsoleObservation:
+def _read_smoke_console(
+    data: bytes, run_id: str, *, fixture_id: str = BLACKOUT_SMOKE_FIXTURE_ID,
+) -> _SmokeConsoleObservation:
     """Reconstruct the pinned supervisor streams and check their exit agreement."""
     capture = decode_smoke_capture(data, artifact_id=_CONSOLE_ID)
     framed = capture.problem is None
     streams = {frame.stream: frame.data for frame in capture.frames if frame.data is not None}
     trace, fixture, wait = None, None, None
     invalid_wait = False
+    quiet = fixture_id == BLACKOUT_QUIET_FIXTURE_ID
     if Stream.TRACE in streams:
-        trace = normalize_smoke_trace(streams[Stream.TRACE], experiment_id=run_id, artifact_id=_STREAM_IDS[Stream.TRACE])
+        normalize = normalize_quiet_trace if quiet else normalize_smoke_trace
+        trace = normalize(streams[Stream.TRACE], experiment_id=run_id, artifact_id=_STREAM_IDS[Stream.TRACE])
     if Stream.STDOUT in streams:
         fixture = decode_fixture_receipts(
-            streams[Stream.STDOUT], fixture_id=FixtureId.BLACKOUT, artifact_id=_STREAM_IDS[Stream.STDOUT],
+            streams[Stream.STDOUT], fixture_id=fixture_id, artifact_id=_STREAM_IDS[Stream.STDOUT],
         )
     if Stream.WAIT in streams:
         try:
@@ -482,6 +525,7 @@ def _read_smoke_console(data: bytes, run_id: str) -> _SmokeConsoleObservation:
     if (
         framed and trace is not None and trace.root_exit_code in (0, 1)
         and fixture is not None and fixture.status is ReceiptStatus.COMPLETE
+        and (not quiet or streams.get(Stream.STDOUT) == QUIET_RECEIPT)
         and wait is not None and wait.outcome is WaitOutcome.EXITED and wait.failure is None
         and wait.stderr == b"" and wait.stderr_omission is None
         and trace.root_exit_code == fixture.reported_exit_code == wait.returncode
@@ -491,14 +535,17 @@ def _read_smoke_console(data: bytes, run_id: str) -> _SmokeConsoleObservation:
 
 
 def _coverage(
-    trace: SmokeTraceReport | None, credible: bool, limitations: list[str]
+    trace: SmokeTraceReport | None, credible: bool, limitations: list[str], *, fixture_id: str = BLACKOUT_SMOKE_FIXTURE_ID,
 ) -> tuple[tuple[CoverageRecord, ...], bool]:
     events = trace.events if trace else ()
     kinds = {event.event_type for event in events}
     times = [datetime.fromisoformat(str(event.observed_at.timestamp)) for event in events]
     comparable = bool(times) and times == sorted(times) and times[-1] < datetime.max.replace(tzinfo=times[-1].tzinfo)
-    expected_kinds = tuple(kind for _, kind in SMOKE_REQUIRED_COVERAGE)
-    complete = credible and comparable and set(expected_kinds) <= kinds
+    required = smoke_required_coverage(fixture_id)
+    quiet = fixture_id == BLACKOUT_QUIET_FIXTURE_ID
+    expected = {EventType.PROCESS_START, EventType.PROCESS_EXIT} if quiet else set(_REQUIRED_KINDS)
+    sufficient = kinds == expected if quiet else expected <= kinds
+    complete = credible and comparable and sufficient
     if events and not comparable:
         limitations.append("Trace clock order cannot support a scoped observation window.")
     window_start, window_end = None, None
@@ -508,14 +555,15 @@ def _coverage(
         # Convert the final included microsecond to the exclusive bound of the same discrete trace interval.
         window_end = ObservationTime(last.clock_domain, last.basis, (times[-1] + timedelta(microseconds=1)).isoformat())
     observed_status = CoverageStatus.COMPLETE if complete else CoverageStatus.PARTIAL
+    covered = set(_REQUIRED_KINDS) if complete else kinds
     return tuple(
         CoverageRecord(
-            SMOKE_TRACE_COLLECTOR.id, kind,
-            observed_status if kind in kinds else CoverageStatus.UNAVAILABLE,
-            window_start if kind in kinds else None, window_end if kind in kinds else None,
-            _STREAM_IDS[Stream.TRACE] if kind in kinds else None,
+            collector_id, kind,
+            observed_status if kind in covered else CoverageStatus.UNAVAILABLE,
+            window_start if kind in covered else None, window_end if kind in covered else None,
+            _STREAM_IDS[Stream.TRACE] if kind in covered else None,
         )
-        for kind in expected_kinds if kind not in kinds or comparable
+        for collector_id, kind in required if kind not in covered or comparable
     ), complete
 
 
@@ -525,12 +573,15 @@ def _assess(
     limitations = ["Coverage applies to supported strace records from the pinned guest, using the guest clock."]
     streams: dict[Stream, bytes] = {}
     trace, exit_code = None, None
+    fixture_id = reservation.spec.fixture_id
+    if fixture_id == BLACKOUT_QUIET_FIXTURE_ID:
+        limitations.append(_QUIET_TRACE_LIMITATION)
     if staged is None:
         limitations.append("No console capture was committed for this experiment.")
     else:
         interrupted = interrupted or staged.interrupted
         result = staged.capture
-        console = _read_smoke_console(result.data, reservation.run_id)
+        console = _read_smoke_console(result.data, reservation.run_id, fixture_id=fixture_id)
         streams, trace = console.streams, console.trace
         if console.framed and result.end is CaptureEnd.EOF:
             exit_code = console.exit_code
@@ -543,7 +594,7 @@ def _assess(
     if interrupted:
         limitations.append(_INTERRUPTED_LIMITATION)
     credible = exit_code is not None and trace is not None and trace.status is TraceStatus.OBSERVED and not interrupted
-    coverage, complete = _coverage(trace, credible, limitations)
+    coverage, complete = _coverage(trace, credible, limitations, fixture_id=fixture_id)
     if reservation.resource_capture:
         limitations.append("Host QEMU resource evidence consists of discrete cumulative CPU and approximate RSS samples.")
         if resources is None:
@@ -854,7 +905,8 @@ class SmokeEvidenceStore:
         staged: _StagedCapture | None, record: RunRecord,
     ) -> None:
         manifest = bundle.manifest
-        collectors = {Stream.STDOUT: FIXTURE_STDOUT_COLLECTOR, Stream.TRACE: SMOKE_TRACE_COLLECTOR,
+        trace_collector = QUIET_TRACE_COLLECTOR if metadata.fixture_id == BLACKOUT_QUIET_FIXTURE_ID else SMOKE_TRACE_COLLECTOR
+        collectors = {Stream.STDOUT: FIXTURE_STDOUT_COLLECTOR, Stream.TRACE: trace_collector,
                       Stream.WAIT: SMOKE_WAIT_COLLECTOR}
         artifacts = {
             _STREAM_IDS[stream]: (collectors[stream].id, data) for stream, data in assessment.streams.items()

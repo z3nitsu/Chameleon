@@ -48,6 +48,19 @@ chameleon blackout recover --lab LAB.json --state STATE_DIRECTORY --world BLACKO
 
 Use the same enrollment, state directory, and Blackout world for recovery. It reconciles pending work and can retry publication after verified cleanup. New runs seal the controller lifecycle alongside the captured guest evidence. [Controller lifecycle](ARCHITECTURE.md#lifecycle-and-recovery) · [Retained lifecycle records](COLLECTION.md#controller-lifecycle-records)
 
+#### Enroll the quiet control
+
+Build the reviewed quiet initramfs from the same pinned BusyBox and Linux runtime inputs used for the Blackout smoke image.
+
+```sh
+python -m tools.build_blackout_smoke --fixture-profile quiet \
+  --busybox "$BUSYBOX" --busybox-sha256 "$BUSYBOX_SHA256" \
+  --runtime-root "$RUNTIME" --runtime-manifest "$RUNTIME_MANIFEST" \
+  --runtime-manifest-sha256 "$RUNTIME_MANIFEST_SHA256" --output "$QUIET_INITRD"
+```
+
+Use a dedicated zero-NIC lab and its own private state root. In the protected Blackout enrollment, set `schema_version` to `3` and `fixture_id` to `blackout-quiet`. Pin the exact generated initrd in `boot.initrd` and retain its image receipt. The optional `evidence_storage` object has the same format as version 2. Use the standard Blackout run, recover, and replay commands with this enrollment. [Quiet evidence scope](COLLECTION.md#quiet-blackout-control)
+
 ### Zero-NIC network fixture
 
 Use `chameleon network-smoke` when the same reviewed `network-smoke` fixture must run in both Blackout and paired worlds. Build its zero-NIC image without a peer enrollment. Use the same fixture version in the paired image. This command uses the dedicated direct-file libvirt provider and its measured serial and diagnostics mounts. [Fixture behavior](../fixtures/README.md#network-smoke) · [Comparison procedure](COMPARISON.md#compare-blackout-and-paired-fixture-runs)

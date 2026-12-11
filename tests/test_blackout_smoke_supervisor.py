@@ -37,6 +37,80 @@ class _SelectedReads:
 
 
 class TestBlackoutSmokeSupervisor(unittest.TestCase):
+    def test_blackout_supervisor_selects_the_sole_installed_fixture(self):
+        for quiet in (False, True):
+            with self.subTest(quiet=quiet):
+                fixture = "blackout_quiet.py" if quiet else "blackout_smoke.py"
+                expected = ("b9f506d5e8bf37c81e88fd1afd482df27f989582dc532ab8530f65f0ead0932c"
+                            if quiet else "cad5434f660e6a19f28fe762d29e24f6139c1ce52266b45499e9fda2811bd11d")
+                self.assertEqual(sha256(Path(supervisor.__file__).with_name(fixture).read_bytes()).hexdigest(), expected)
+                presence = (FileNotFoundError, object()) if quiet else (object(), FileNotFoundError)
+                console = BytesIO()
+                with (
+                    patch.object(supervisor, "_capture", return_value=supervisor._Capture(outcome="exited", returncode=0)) as capture,
+                    patch.object(supervisor.os, "lstat", side_effect=presence),
+                    patch.object(supervisor, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=console))),
+                ):
+                    self.assertEqual(supervisor.main(), 0)
+                capture.assert_called_once_with(f"/fixture/{fixture}", expected)
+                decoded = decode_smoke_capture(console.getvalue(), artifact_id="console")
+                self.assertIsNone(decoded.problem)
+                self.assertEqual(decode_smoke_wait(decoded.frames[-1].data).returncode, 0)
+
+    def test_blackout_supervisor_refuses_ambiguous_or_missing_fixture_paths(self):
+        for presence in ((object(), object()), (FileNotFoundError, FileNotFoundError)):
+            with self.subTest(presence=presence):
+                console = BytesIO()
+                with (
+                    patch.object(supervisor, "_capture") as capture,
+                    patch.object(supervisor.os, "lstat", side_effect=presence),
+                    patch.object(supervisor, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=console))),
+                ):
+                    self.assertEqual(supervisor.main(), 0)
+                capture.assert_not_called()
+                stdout, trace, wait = decode_smoke_capture(console.getvalue(), artifact_id="console").frames
+                self.assertEqual((stdout.omission, trace.omission), ("unavailable", "unavailable"))
+                self.assertEqual(decode_smoke_wait(wait.data).outcome, WaitOutcome.UNAVAILABLE)
+                self.assertEqual(json.loads(wait.data)["failure"]["stage"], "guest-layout")
+
+    def test_selected_quiet_fixture_must_match_its_reviewed_digest_before_launch(self):
+        console = BytesIO()
+        invocation = SimpleNamespace(
+            platform="linux", argv=["supervisor"], flags=SimpleNamespace(isolated=1, no_site=1, dont_write_bytecode=1),
+            stdout=SimpleNamespace(buffer=console),
+        )
+        with (
+            patch.object(supervisor, "sys", invocation),
+            patch.object(supervisor.os, "geteuid", return_value=0, create=True),
+            patch.object(supervisor.os, "lstat", side_effect=(FileNotFoundError, object())),
+            patch.object(supervisor, "_check_program") as check,
+            patch.object(Path, "open", return_value=BytesIO(b"unreviewed bytes")),
+            patch.object(supervisor, "_apply_guest_limits") as limits,
+            patch.object(supervisor.subprocess, "Popen") as launch,
+        ):
+            self.assertEqual(supervisor.main(), 0)
+        self.assertEqual(check.call_args.args[0].as_posix(), "/fixture/blackout_quiet.py")
+        limits.assert_not_called()
+        launch.assert_not_called()
+        wait = decode_smoke_capture(console.getvalue(), artifact_id="console").frames[-1]
+        self.assertEqual(decode_smoke_wait(wait.data).outcome, WaitOutcome.UNAVAILABLE)
+        self.assertEqual(json.loads(wait.data)["failure"]["stage"], "guest-layout")
+
+    def test_quiet_launch_uses_fixed_reviewed_syscalls_and_path(self):
+        sink = Path("/tmp/.chameleon-smoke-test/trace")
+        with patch.object(supervisor.subprocess, "Popen") as create:
+            supervisor._launch(sink, "/fixture/blackout_quiet.py")
+            with self.assertRaisesRegex(supervisor.SupervisionError, "reviewed launch roster"):
+                supervisor._launch(sink, "/fixture/unknown.py")
+        create.assert_called_once()
+        self.assertEqual(create.call_args.args[0], [
+            "/usr/bin/strace", "-f", "-ttt", "-y", "-s", "128", "-q", "--kill-on-exit", "-e",
+            "trace=execve,execveat,clone,clone3,fork,vfork,open,openat,openat2,creat,write,writev,pwrite64,pwritev,pwritev2,"
+            "unlink,unlinkat,rename,renameat,renameat2,truncate,ftruncate,link,linkat,symlink,symlinkat,mkdir,mkdirat,rmdir,exit,exit_group",
+            "-o", str(sink), "--", "/usr/bin/python3.14", "-I", "-S", "-B", "/fixture/blackout_quiet.py",
+        ])
+        self.assertEqual((create.call_args.kwargs["user"], create.call_args.kwargs["group"]), (65534, 65534))
+
     def test_network_supervisor_pins_the_same_fixture_and_preserves_exit_one(self):
         fixture = Path(supervisor.__file__).with_name("network_smoke.py")
         expected = "123c5139036b523dd4801eebf775ccafd42703a6519178bae40b5a9f4283091c"

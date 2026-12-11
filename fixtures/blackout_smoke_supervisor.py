@@ -22,6 +22,8 @@ PYTHON = "/usr/bin/python3.14"
 STRACE = "/usr/bin/strace"
 FIXTURE = "/fixture/blackout_smoke.py"
 FIXTURE_SHA256 = "cad5434f660e6a19f28fe762d29e24f6139c1ce52266b45499e9fda2811bd11d"
+_QUIET_FIXTURE = "/fixture/blackout_quiet.py"
+_QUIET_FIXTURE_SHA256 = "b9f506d5e8bf37c81e88fd1afd482df27f989582dc532ab8530f65f0ead0932c"
 SCRATCH = Path("/tmp")
 GUEST_UID = 65534
 GUEST_GID = 65534
@@ -40,6 +42,16 @@ _NETWORK_FILES_FIXTURE = "/fixture/network_smoke_files.py"
 _NETWORK_FILES_FIXTURE_SHA256 = "c60e310bb9ba417181d3cdfd2b7ff9a3c613046f7c84767d5a84ee588522f6ac"
 _NETWORK_PROTOCOL = "/usr/lib/python3.14/chameleon/network_smoke_protocol.py"
 _SYSCALLS = "execve,clone,clone3,fork,vfork,openat,write,unlink,unlinkat,exit,exit_group"
+_QUIET_SYSCALLS = (
+    "execve,execveat,clone,clone3,fork,vfork,open,openat,openat2,creat,write,writev,pwrite64,pwritev,pwritev2,"
+    "unlink,unlinkat,rename,renameat,renameat2,truncate,ftruncate,link,linkat,symlink,symlinkat,mkdir,mkdirat,rmdir,exit,exit_group"
+)
+_FIXTURE_SYSCALLS = {
+    FIXTURE: _SYSCALLS,
+    _QUIET_FIXTURE: _QUIET_SYSCALLS,
+    _NETWORK_FIXTURE: _SYSCALLS,
+    _NETWORK_FILES_FIXTURE: _SYSCALLS + ",close",
+}
 
 
 class SupervisionError(ValueError):
@@ -154,7 +166,9 @@ def _apply_guest_limits() -> None:
 
 
 def _launch(trace_path: Path, fixture_path: str = FIXTURE) -> subprocess.Popen:
-    syscalls = _SYSCALLS + ",close" if fixture_path == _NETWORK_FILES_FIXTURE else _SYSCALLS
+    syscalls = _FIXTURE_SYSCALLS.get(fixture_path)
+    if syscalls is None:
+        raise SupervisionError("Fixture path is outside the reviewed launch roster")
     return subprocess.Popen(
         [
             STRACE, "-f", "-ttt", "-y", "-s", "128", "-q", "--kill-on-exit",
@@ -306,8 +320,27 @@ def _emit(console: BinaryIO, capture: _Capture, *, prefix: bytes = _PREFIX) -> N
     console.flush()
 
 
+def _blackout_fixture() -> tuple[str, str]:
+    installed = []
+    for path, digest in ((FIXTURE, FIXTURE_SHA256), (_QUIET_FIXTURE, _QUIET_FIXTURE_SHA256)):
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            continue
+        installed.append((path, digest))
+    if len(installed) != 1:
+        raise SupervisionError("The guest requires exactly one reviewed Blackout fixture path")
+    return installed[0]
+
+
 def main() -> int:
-    _emit(sys.stdout.buffer, _capture())
+    try:
+        fixture, digest = _blackout_fixture()
+    except (SupervisionError, OSError) as error:
+        capture = _Capture.unavailable(_Failure.from_error("guest-layout", error))
+    else:
+        capture = _capture(fixture, digest)
+    _emit(sys.stdout.buffer, capture)
     return 0
 
 

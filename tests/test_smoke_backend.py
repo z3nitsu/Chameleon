@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from base64 import b64encode
 from dataclasses import replace
+from hashlib import sha256
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
+from chameleon.blackout_profile import (
+    BLACKOUT_QUIET_FIXTURE_ID, BLACKOUT_QUIET_FIXTURE_SHA256, BLACKOUT_SMOKE_FIXTURE_ID, QUIET_RECEIPT,
+)
 from chameleon.controller import CleanupStatus, ContainmentRejected, Controller, EvidenceStatus, Outcome, RunCancelled
 from chameleon.events import EventType
 from chameleon.evidence import EvidenceBundle
@@ -21,7 +27,7 @@ from chameleon.smoke_journal import ProcessGeneration
 from chameleon.worlds import load_world
 from test_qemu_resource_capture import observation as qemu_sample
 from test_smoke_admission import BINDING, BOOT, ENROLLED, LOGGER, QEMU
-from test_smoke_evidence import WORLD, capture, console
+from test_smoke_evidence import PREFIX, WORLD, capture, console
 
 
 PROCESS = ProcessGeneration(QEMU.active_id, QEMU.pid, QEMU.start_ticks)
@@ -36,7 +42,9 @@ class SmokeBackendTests(unittest.TestCase):
         self.evidence = SmokeEvidenceStore(evidence_root)
         self.world = load_world(WORLD)
         self.control = Mock()
-        self.control.lab = SimpleNamespace(lab_id="test-lab", sha256="7" * 64, binding=BINDING, evidence_storage=None)
+        self.control.lab = SimpleNamespace(
+            lab_id="test-lab", sha256="7" * 64, binding=BINDING, evidence_storage=None, fixture_id=BLACKOUT_SMOKE_FIXTURE_ID,
+        )
         self.control.verify_idle.return_value = True
         self.control.prepare_start.side_effect = lambda budget: PausedSmokeFacts(
             budget.run_id, BINDING.sha256, "9" * 64, QEMU, BOOT, LOGGER, ENROLLED.output_identity,
@@ -141,6 +149,60 @@ class SmokeBackendTests(unittest.TestCase):
         ):
             with self.subTest(reason=reason), self.assertRaisesRegex(ReplayError, reason):
                 smoke_replay_spec(candidate, self.control.lab)
+
+    def test_quiet_enrollment_dispatches_exact_fixture_and_preserves_replay_identity(self):
+        self.control.lab.fixture_id = BLACKOUT_QUIET_FIXTURE_ID
+        controller = Controller(
+            self.journal, self.control.lab.lab_id, SmokeBackend(self.control, self.evidence, self.world),
+            lab_binding_sha256=self.control.lab.sha256, publisher=SimpleNamespace(publish_terminal=self.publisher),
+        )
+        self.assertIs(controller.run(smoke_run_spec(self.world)).outcome, Outcome.REJECTED)
+        self.assertEqual(self.control.mock_calls, [])
+
+        rows = (
+            'execve("/usr/bin/python3.14", ["/usr/bin/python3.14", "-I", "-S", "-B", "/fixture/blackout_quiet.py"], '
+            '0xabc /* 1 var */) = 0',
+            f"write(1<pipe:[111]>, {json.dumps(QUIET_RECEIPT.decode('ascii'))}, {len(QUIET_RECEIPT)}) = {len(QUIET_RECEIPT)}",
+            "exit_group(0) = ?",
+            "+++ exited with 0 +++",
+        )
+        trace = b"".join(f"10 1796742000.{index:06} {row}\n".encode("ascii") for index, row in enumerate(rows))
+        wait = b'{"schema_version":1,"wrapper":"strace","outcome":"exited","returncode":0,"stderr_base64":"","stderr_omission":null}'
+        streams = {b"STDOUT": QUIET_RECEIPT, b"TRACE": trace, b"WAIT": wait}
+        raw = PREFIX + b"BEGIN\n" + b"".join(
+            PREFIX + name + b" " + sha256(payload).hexdigest().encode("ascii") + b" " + b64encode(payload) + b"\n"
+            for name, payload in streams.items()
+        ) + PREFIX + b"END\n"
+        self.control.capture.return_value = capture(raw)
+        spec = smoke_run_spec(self.world, fixture_id=BLACKOUT_QUIET_FIXTURE_ID)
+        self.assertEqual(spec.fixture_sha256, BLACKOUT_QUIET_FIXTURE_SHA256)
+        record = controller.run(spec)
+        self.assertEqual((record.outcome, record.exit_code, record.evidence), (Outcome.COMPLETED, 0, EvidenceStatus.COMPLETE))
+        bundle = EvidenceBundle.open(self.evidence_root, record.run_id)
+        self.assertEqual([event.event_type for event in bundle.verify()], [EventType.PROCESS_START, EventType.PROCESS_EXIT])
+        self.assertEqual(bundle.manifest.run.fixture_id, BLACKOUT_QUIET_FIXTURE_ID)
+
+        plan = prepare_replay(self.evidence_root, record.run_id)
+        self.assertEqual(smoke_replay_spec(plan, self.control.lab), spec)
+        self.assertFalse(smoke_replay_resources(plan))
+        other_fixture = SimpleNamespace(**(vars(self.control.lab) | {"fixture_id": BLACKOUT_SMOKE_FIXTURE_ID}))
+        with self.assertRaisesRegex(ReplayError, "source fixture"):
+            smoke_replay_spec(plan, other_fixture)
+        with self.assertRaisesRegex(ReplayError, "deployment or baseline"):
+            smoke_replay_spec(replace(plan, lab=replace(plan.lab, binding_sha256="0" * 64)), self.control.lab)
+
+        self.control.reset.reset_mock()
+        replay_backend = SmokeBackend(self.control, self.evidence, plan.world, replay_of=record.run_id)
+        replay_controller = Controller(
+            self.journal, self.control.lab.lab_id, replay_backend,
+            lab_binding_sha256=self.control.lab.sha256, publisher=SimpleNamespace(publish_terminal=self.publisher),
+        )
+        replay = replay_controller.run(smoke_replay_spec(plan, self.control.lab))
+        self.assertIs(replay.outcome, Outcome.COMPLETED)
+        self.assertNotEqual(replay.run_id, record.run_id)
+        replay_bundle = EvidenceBundle.open(self.evidence_root, replay.run_id)
+        self.assertEqual(replay_bundle.manifest.run.fixture_id, BLACKOUT_QUIET_FIXTURE_ID)
+        self.assertEqual(replay_bundle.manifest.run.to_dict()["replay_of"], record.run_id)
 
     def test_managed_host_samples_record_finish_time_and_are_published_after_cleanup(self):
         first = qemu_sample(pid=PROCESS.pid, start=PROCESS.start_ticks)

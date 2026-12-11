@@ -15,6 +15,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
 if __package__:
     from . import build_blackout_probe as probe
@@ -27,10 +28,13 @@ MAX_RUNTIME_FILES = 4096
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_SUPERVISOR_BYTES = 64 * 1024
 FIXTURE_SHA256 = "cad5434f660e6a19f28fe762d29e24f6139c1ce52266b45499e9fda2811bd11d"
+QUIET_FIXTURE_SHA256 = "b9f506d5e8bf37c81e88fd1afd482df27f989582dc532ab8530f65f0ead0932c"
 
 _FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 _INIT = _FIXTURES / "blackout_smoke_init.sh"
 _FIXTURE = _FIXTURES / "blackout_smoke.py"
+_QUIET_FIXTURE = _FIXTURES / "blackout_quiet.py"
+_FIXTURE_PROFILES = ("smoke", "quiet")
 _SUPERVISOR = _FIXTURES / "blackout_smoke_supervisor.py"
 _PYTHON = "usr/bin/python3.14"
 _STRACE = "usr/bin/strace"
@@ -314,9 +318,15 @@ def _archive(
 
 def build_blackout_smoke(
     busybox: Path, busybox_sha256: str, runtime_root: Path, runtime_manifest: Path, runtime_manifest_sha256: str,
-    output: Path,
+    output: Path, *, fixture_profile: Literal["smoke", "quiet"] = "smoke",
 ) -> SmokeBuildReceipt:
     """Build from reviewed private inputs and create exactly one exclusive output file."""
+    if fixture_profile not in _FIXTURE_PROFILES:
+        raise SmokeBuildError("Blackout fixture profile must be smoke or quiet")
+    if fixture_profile == "quiet":
+        source, fixture_sha256, member = _QUIET_FIXTURE, QUIET_FIXTURE_SHA256, "fixture/blackout_quiet.py"
+    else:
+        source, fixture_sha256, member = _FIXTURE, FIXTURE_SHA256, "fixture/blackout_smoke.py"
     _check_digest(busybox_sha256, "BusyBox")
     _check_digest(runtime_manifest_sha256, "Runtime manifest")
     binary = probe._read_source(busybox, probe.MAX_BUSYBOX_BYTES, "BusyBox")
@@ -330,16 +340,17 @@ def build_blackout_smoke(
     init = probe._read_source(_INIT, probe.MAX_INIT_BYTES, "Smoke init")
     if not init.startswith(b"#!/bin/busybox sh\n") or not init.endswith(b"\n") or b"\r" in init or b"\0" in init:
         raise SmokeBuildError("Smoke init requires the checked-in BusyBox shebang and LF line endings")
-    fixture = probe._read_source(_FIXTURE, probe.MAX_INIT_BYTES, "Blackout smoke fixture")
-    if _sha256(fixture) != FIXTURE_SHA256:
-        raise SmokeBuildError("Blackout smoke fixture SHA-256 differs from the reviewed baseline")
+    fixture_label = f"Blackout {fixture_profile} fixture"
+    fixture = probe._read_source(source, probe.MAX_INIT_BYTES, fixture_label)
+    if _sha256(fixture) != fixture_sha256:
+        raise SmokeBuildError(f"{fixture_label} SHA-256 differs from the reviewed baseline")
     supervisor = probe._read_source(_SUPERVISOR, MAX_SUPERVISOR_BYTES, "Blackout smoke supervisor")
     files, directories, runtime_bytes = _collect_runtime(
         runtime_root, expected, max_bytes=MAX_RUNTIME_BYTES, max_file_bytes=MAX_RUNTIME_FILE_BYTES,
     )
     files.update({
         "bin/busybox": binary,
-        "fixture/blackout_smoke.py": fixture,
+        member: fixture,
         "fixture/blackout_smoke_supervisor.py": supervisor,
         "init": init,
     })
@@ -347,7 +358,7 @@ def build_blackout_smoke(
     archive = _archive(files, directories)
     probe._write_new(output, archive)
     return SmokeBuildReceipt(
-        busybox_sha256, FIXTURE_SHA256, _sha256(supervisor), _sha256(init), runtime_manifest_sha256,
+        busybox_sha256, fixture_sha256, _sha256(supervisor), _sha256(init), runtime_manifest_sha256,
         len(expected), runtime_bytes, _sha256(archive), len(archive),
     )
 
@@ -359,12 +370,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runtime-root", required=True, type=Path)
     parser.add_argument("--runtime-manifest", required=True, type=Path)
     parser.add_argument("--runtime-manifest-sha256", required=True)
+    parser.add_argument("--fixture-profile", choices=_FIXTURE_PROFILES, default="smoke")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
         receipt = build_blackout_smoke(
             args.busybox, args.busybox_sha256, args.runtime_root, args.runtime_manifest, args.runtime_manifest_sha256,
-            args.output,
+            args.output, fixture_profile=args.fixture_profile,
         )
     except probe.ProbeBuildError as exc:
         parser.exit(1, f"{exc}\n")

@@ -11,6 +11,7 @@ from .fixture_receipts import FixtureId, FixtureReceiptReport, decode_fixture_re
 from .http_log import HTTP_LOG_COLLECTOR, MAX_HTTP_LOG_BYTES, HttpLogResult, normalize_http_log
 from .pcap import PCAP_COLLECTOR, PcapResult, normalize_pcap
 from .qemu_resource_capture import QEMU_RESOURCE_COLLECTOR, normalize_qemu_resource_capture
+from .quiet_blackout_trace import normalize_quiet_trace
 from .smoke_capture import (
     MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BYTES, SmokeCapture, SmokeCaptureProblem, decode_smoke_capture,
 )
@@ -20,6 +21,7 @@ from .smoke_wait import SmokeWait, decode_smoke_wait
 FIXTURE_STDOUT_COLLECTOR = Collector("fixture-stdout", "1")
 SMOKE_CONSOLE_COLLECTOR = Collector("blackout-smoke-console", "1")
 SMOKE_TRACE_COLLECTOR = Collector(COLLECTOR_ID, COLLECTOR_VERSION)
+QUIET_TRACE_COLLECTOR = Collector("blackout-quiet-strace", "1")
 SMOKE_WAIT_COLLECTOR = Collector("blackout-smoke-wait", "1")
 
 
@@ -30,7 +32,7 @@ def _check_collector(writer: EvidenceWriter, collector: Collector) -> None:
 
 def _check_blackout_smoke(writer: EvidenceWriter, collector: Collector) -> None:
     _check_collector(writer, collector)
-    if writer.run_metadata.fixture_id != FixtureId.BLACKOUT:
+    if writer.run_metadata.fixture_id not in (FixtureId.BLACKOUT, FixtureId.BLACKOUT_QUIET):
         raise EvidenceError("Capture requires the reviewed Blackout smoke fixture")
 
 
@@ -60,14 +62,17 @@ def ingest_blackout_smoke_trace(
     writer: EvidenceWriter, raw: bytes, *, artifact_id: str, source_sequence_start: int = 1
 ) -> SmokeTraceReport:
     """Retain the guest strace stream and append its attributable positive records."""
-    _check_blackout_smoke(writer, SMOKE_TRACE_COLLECTOR)
+    quiet = writer.run_metadata.fixture_id == FixtureId.BLACKOUT_QUIET
+    collector = QUIET_TRACE_COLLECTOR if quiet else SMOKE_TRACE_COLLECTOR
+    _check_blackout_smoke(writer, collector)
     if len(raw) > MAX_TRACE_BYTES:
         raise EvidenceError("Blackout smoke trace exceeds its supported byte limit")
-    report = normalize_smoke_trace(
+    normalize = normalize_quiet_trace if quiet else normalize_smoke_trace
+    report = normalize(
         raw, experiment_id=writer.run_metadata.experiment_id,
         artifact_id=artifact_id, source_sequence_start=source_sequence_start,
     )
-    writer.add_artifact(artifact_id, SMOKE_TRACE_COLLECTOR.id, BytesIO(raw))
+    writer.add_artifact(artifact_id, collector.id, BytesIO(raw))
     for event in report.events:
         writer.add_event(event.to_dict())
     return report

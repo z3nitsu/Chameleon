@@ -20,6 +20,7 @@ import sys
 from time import monotonic
 
 from chameleon.blackout_observation_evidence import verify_blackout_observation_events
+from chameleon.blackout_profile import BLACKOUT_SMOKE_FIXTURE_ID
 from chameleon.config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RecoveryRequired, RunCancelled, RunSpec
@@ -288,6 +289,8 @@ def qualify(lab_path: Path, state: Path, world_path: Path, *, operator_authorize
     state = _private_path(state, "qualification state")
     world_path = _private_path(world_path, "qualification world")
     lab = load_smoke_lab(lab_path)
+    if lab.fixture_id != BLACKOUT_SMOKE_FIXTURE_ID:
+        raise QualificationError("This process-death qualification requires the reviewed Blackout smoke fixture")
     world = validate_world(decode_json_object(_read_operator_file(world_path, limit=MAX_CONFIG_BYTES, label="qualification world")))
     spec = smoke_run_spec(world)
     state_identity = verify_idle_journals(state, lab=lab)

@@ -227,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Independent analysis TAP and namespace identities from the original paired enrollment",
     )
     blackout_observations = operations.add_parser(
-        "verify-blackout-observations", help="Verify retained Blackout smoke observations against their original evidence",
+        "verify-blackout-observations", help="Verify retained Blackout observations against their original evidence",
     )
     blackout_observations.add_argument("root", type=Path, help="Private evidence root directory")
     blackout_observations.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
