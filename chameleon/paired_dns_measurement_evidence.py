@@ -18,7 +18,7 @@ from .network_smoke_evidence import (
 from .network_smoke_store import DNS_PCAP_ARTIFACT, _read_verified_paired_packets, _retained_bytes
 from .network_smoke_trace import COLLECTOR_ID, MEASUREMENT_COLLECTOR_VERSION
 from .paired_dns_capture_evidence import PairedDnsCaptureEvidence
-from .paired_dns_measurement import PairedDnsMeasurementError, match_paired_dns_measurement
+from .paired_dns_measurement import PairedDnsMeasurementError, PairedDnsMeasurementMatch, match_paired_dns_measurement
 from .paired_network_smoke_evidence import (
     PAIRED_STARTUP_ARTIFACT, PairedNetworkSmokeProvenance, read_paired_network_smoke_provenance,
     verify_paired_network_smoke_readiness,
@@ -110,8 +110,9 @@ def verify_paired_dns_measurement_evidence(bundle: EvidenceBundle, events: tuple
     return _MeasuredRun(stdout, provenance, readiness, capture, cast(Literal["address", "nxdomain"], response))
 
 
-def verify_paired_dns_measurement(bundle: EvidenceBundle, *, manifest_sha256: str) -> dict[str, object]:
-    """Report guest cutoff outcomes and original peer records from one pinned run."""
+def _match_measurement_bundle(
+    bundle: EvidenceBundle, *, manifest_sha256: str,
+) -> tuple[_MeasuredRun, tuple[PairedDnsMeasurementMatch, ...]]:
     if type(bundle) is not EvidenceBundle or type(manifest_sha256) is not str or not _SHA256.fullmatch(manifest_sha256):
         raise PairedDnsMeasurementEvidenceError("Supply a sealed bundle and a lowercase SHA-256 pin for its manifest")
     manifest = bundle.manifest
@@ -126,12 +127,18 @@ def verify_paired_dns_measurement(bundle: EvidenceBundle, *, manifest_sha256: st
         )
     except PairedDnsMeasurementError as exc:
         raise PairedDnsMeasurementEvidenceError(str(exc)) from exc
+    return measured, matches
 
+
+def _measurement_report(
+    bundle: EvidenceBundle, measured: _MeasuredRun, matches: tuple[PairedDnsMeasurementMatch, ...],
+) -> dict[str, object]:
     outcomes = Counter(match.receipt.outcome for match in matches)
     link = measured.readiness.link
+    manifest = bundle.manifest
     return {
         "schema_version": 1, "scope": "retained-paired-dns-measurement",
-        "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest_sha256,
+        "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest.sha256,
         "world_sha256": measured.provenance.simulator_boot.world.sha256,
         "expected_dns_response": measured.expected_response,
         "simulator_link": RawReference(PAIRED_STARTUP_ARTIFACT, link.offset, link.length).to_dict(),
@@ -152,3 +159,9 @@ def verify_paired_dns_measurement(bundle: EvidenceBundle, *, manifest_sha256: st
             "The packet counts describe the bound capture socket. Device-specific loss and a causal shaping effect require separate controls.",
         ],
     }
+
+
+def verify_paired_dns_measurement(bundle: EvidenceBundle, *, manifest_sha256: str) -> dict[str, object]:
+    """Report guest cutoff outcomes and original peer records from one pinned run."""
+    measured, matches = _match_measurement_bundle(bundle, manifest_sha256=manifest_sha256)
+    return _measurement_report(bundle, measured, matches)

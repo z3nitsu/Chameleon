@@ -97,6 +97,17 @@ The verifier rechecks the original supervisor frames, exact analysis exit and pr
 
 The report links each guest receipt to its original TAP records and separates datagrams observed before the cutoff, elapsed receive cutoffs, and late datagrams. Guest elapsed bounds include endpoint processing and scheduling. Use separate controls to establish device-specific loss or a shaping effect. Replay and strict comparison verify the same retained analysis and capture scope. Replay can reproduce the reviewed inputs even when the recorded measurements were inconclusive. [Collection scope](COLLECTION.md#paired-network-smoke-startup)
 
+### Compare paired DNS measurement cohorts
+
+Select unshaped reference runs and shaped runs with the same effective services, timeout, and remaining world settings. Each cohort uses one exact paired enrollment and collector configuration. The version 1 plan has `reference` and `shaped` objects. Each pins a `world_sha256` and a list of one to eight `runs` with distinct `experiment_id` and `manifest_sha256` pairs. The evidence roots are supplied separately, so the same plan can be reopened after moving the bundles.
+
+```sh
+chameleon evidence compare-paired-dns-measurements "$PLAN" \
+  --reference-root "$REFERENCE_EVIDENCE" --shaped-root "$SHAPED_EVIDENCE"
+```
+
+The study verifies every selected run before comparing guest observations. Each timing summary pools the datagrams observed before the cutoff within that cohort. The difference between cohort medians is an interval derived from the send brackets, and is unavailable when either cohort has no timely datagrams. The report gives exact attempt and cutoff counts, the original evidence ranges, and the software pins that matched, differed, or were unavailable. Save the report with the plan and sealed evidence. A comparison across deployments describes the selected runs under their recorded conditions. [Paired measurement evidence](COLLECTION.md#paired-network-smoke-startup)
+
 ### Verify recorded repeatability across worlds
 
 Use the same reviewed `network-smoke` v2 fixture and configured execution timeout for all runs. Select at least three distinct Blackout runs and at least one run in each of Ghost Internet, Broken Internet, Slow Internet, and Custom. Runs within each world must share their effective world, lab and snapshot, collector versions, and required collection policy. Retain the manifest digests and any independent DNS scopes needed to verify earlier captures.

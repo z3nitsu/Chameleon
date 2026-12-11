@@ -341,6 +341,12 @@ def main(argv: list[str] | None = None) -> int:
     measurement.add_argument("root", type=Path, help="Private evidence root directory")
     measurement.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
     measurement.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    measurement_study = operations.add_parser(
+        "compare-paired-dns-measurements", help="Compare pinned reference and shaped DNS measurement runs",
+    )
+    measurement_study.add_argument("plan", type=Path, help="Versioned JSON plan pinning both worlds and their sealed runs")
+    measurement_study.add_argument("--reference-root", required=True, type=Path, help="Private evidence root for the unshaped runs")
+    measurement_study.add_argument("--shaped-root", required=True, type=Path, help="Private evidence root for the shaped runs")
     blackout_observations = operations.add_parser(
         "verify-blackout-observations", help="Verify retained Blackout observations against their original evidence",
     )
@@ -799,6 +805,8 @@ def main(argv: list[str] | None = None) -> int:
                 output = {"ok": True, "manifest_sha256": args.manifest_sha256, **receipt.to_dict()}
             elif args.action == "verify-paired-dns-measurement":
                 output = _verify_paired_dns_measurement(args.root, args.experiment_id, args.manifest_sha256)
+            elif args.action == "compare-paired-dns-measurements":
+                output = _compare_paired_dns_measurements(args.plan, args.reference_root, args.shaped_root)
             elif args.action == "verify-blackout-observations":
                 output = _verify_blackout_observations(args.root, args.experiment_id, args.manifest_sha256)
             elif args.action == "verify-qemu-resources":
@@ -1005,6 +1013,17 @@ def _verify_paired_dns_measurement(root: Path, experiment_id: str, manifest_sha2
         bundle = EvidenceBundle.open(root, experiment_id)
         return {"ok": True, **verify_paired_dns_measurement(bundle, manifest_sha256=manifest_sha256)}
     except EvidenceError as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _compare_paired_dns_measurements(plan_path: Path, reference_root: Path, shaped_root: Path) -> dict[str, object]:
+    from .paired_dns_study import PairedDnsStudyError, compare_paired_dns_study
+    from .paired_dns_study_plan import load_paired_dns_study_plan
+
+    plan = load_paired_dns_study_plan(plan_path)
+    try:
+        return {"ok": True, **compare_paired_dns_study(plan, reference_root=reference_root, shaped_root=shaped_root)}
+    except PairedDnsStudyError as exc:
         raise ConfigurationError(str(exc)) from exc
 
 
