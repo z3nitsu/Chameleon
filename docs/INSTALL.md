@@ -110,7 +110,7 @@ Run the read-only preflight from the enrolled controller account. Keep the provi
 chameleon network-smoke preflight --lab "$LAB" --operator-authorized
 ```
 
-Preflight checks the dedicated provider and sole visible domain, the powered-off baseline and current snapshot, the enrolled disk, and the boot image and serial directory. It reports the deployment, fixture, and initrd digests under `idle-zero-nic-network-smoke-preflight`. The controller makes separate live observations while the guest is paused under its registered lease. [Supported hosts and qualification](ENVIRONMENT.md#check-your-own-deployment)
+Preflight checks the dedicated provider and sole visible domain, the powered-off baseline and current snapshot, the enrolled disk, the boot image and serial directory, and the installed QEMU executable against `logging.logs.qemu_sha256`. It reports the deployment, fixture, and initrd digests under `idle-zero-nic-network-smoke-preflight`. The controller also checks the installed file at startup and verifies the paused process's mapped executable before resume. [Supported hosts and qualification](ENVIRONMENT.md#check-your-own-deployment)
 
 ```sh
 chameleon network-smoke run --lab "$LAB" --state "$STATE" \
@@ -201,7 +201,7 @@ Admission checks the read-write, read-only, and admin listeners and their peer c
 
 #### Qualify and run the pair
 
-`chameleon paired preflight --lab LAB.json` inspects the provider, host link, boot files, and idle domains from the protected connected enrollment. It also validates both proposed launch definitions against the enrolled snapshots without submitting them to libvirt. The managed commands use the same enrollment and an existing private paired state directory. Collector flags are optional and replay must match the source collection policy. [Paired architecture](ARCHITECTURE.md#managed-paired-connected-worlds) · [Paired enrollment loader](../chameleon/paired_lab_config.py)
+`chameleon paired preflight --lab LAB.json` inspects the provider, host link, boot files, installed QEMU executable, and idle domains from the protected connected enrollment. It validates both proposed launch definitions against the enrolled snapshots in memory. The managed commands use the same enrollment and an existing private paired state directory. Before either guest resumes, admission matches both paused QEMU executables to the files verified before their respective starts. Collector flags are optional and replay must match the source collection policy. [Paired architecture](ARCHITECTURE.md#managed-paired-connected-worlds) · [Paired enrollment loader](../chameleon/paired_lab_config.py)
 
 The controller account must own both enrolled boot and serial directories and have effective write and search access. Keep both directories protected from group and other listing and writes, and grant the enrolled QEMU processes the traversal and file access their profiles require. Preflight checks the original directory identities and permissions before checking the provider. Fresh runs, paused qualification, and replay repeat the directory checks before initializing controller state.
 

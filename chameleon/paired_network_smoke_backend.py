@@ -323,6 +323,8 @@ class PairedNetworkSmokeBackend:
             budget.run_id, prepared.link, prepared.analysis, prepared.simulator,
         ):
             raise ContainmentRejected("A paired process changed after its role-specific paused start")
+        self._analysis._require_started_qemu(observed.logs.analysis_serial.executable)
+        self._simulator._require_started_qemu(observed.logs.simulator_serial.executable)
         return observed
 
     def qualify_paused(self, spec: RunSpec, budget: Budget) -> dict[str, object]:

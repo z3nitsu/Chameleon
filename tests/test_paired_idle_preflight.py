@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the read-only paired preflight with scripted native measurements."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from chameleon import libvirt_control, paired_idle_preflight as preflight, paire
 from chameleon.link_topology import LinkTopologyError
 from chameleon.paired_domain_control import PairedAnalysisLab, PairedSimulatorLab
 from chameleon.paired_network_smoke_backend import PairedNetworkSmokeLab
+from chameleon.qemu_executable import QemuExecutableError
 from chameleon.smoke_definition import SmokeDefinitionError
 from chameleon.virtualization import PreflightError
 from test_libvirt_control import POLICY as DISK_POLICY, STORAGE
@@ -71,8 +73,24 @@ class PairedIdlePreflightTests(TestCase):
         self.link = self.enterContext(patch.object(preflight, "inspect_connected_link_before_capture", return_value=pair.before))
         self.disks = self.enterContext(patch.object(libvirt_control, "inspect_storage", side_effect=lambda binding, _: self.storage[binding]))
         self.files = self.enterContext(patch.object(preflight, "inspect_boot_artifacts", side_effect=self.boot.__getitem__))
-        for name in ("runner", "provider", "link", "disks", "files", "serial_directories"):
+        self.recheck_executable = Mock()
+        self.close_executable = Mock()
+        self.read_executable = self.enterContext(patch.object(
+            preflight, "open_libvirt_qemu_executable", side_effect=self.open_executable,
+        ))
+        for name in (
+            "runner", "provider", "link", "disks", "files", "serial_directories", "read_executable", "recheck_executable", "close_executable",
+        ):
             self.effects.attach_mock(getattr(self, name), name)
+
+    @contextmanager
+    def open_executable(self, digest, budget):
+        self.assertEqual(digest, self.lab.analysis.log.provider.logs.qemu_sha256)
+        self.assertIs(budget, self.budget)
+        try:
+            yield SimpleNamespace(recheck=self.recheck_executable)
+        finally:
+            self.close_executable()
 
     @staticmethod
     def disk_policy(enrolled, inode):
@@ -140,6 +158,24 @@ class PairedIdlePreflightTests(TestCase):
         self.assertGreater(providers[1], link)
         self.assertEqual(order[:link].count("disks"), 2)
         self.assertEqual(order[link:].count("disks"), 2)
+        self.assertLess(order.index("read_executable"), providers[0])
+        self.assertEqual(order[-2:], ["recheck_executable", "close_executable"])
+        self.read_executable.assert_called_once_with(lab.analysis.log.provider.logs.qemu_sha256, self.budget)
+
+    def test_refuses_executable_digest_mismatch_before_provider_observation(self):
+        self.read_executable.side_effect = QemuExecutableError("The enrolled QEMU executable digest differs from its enrollment.")
+        with self.assertRaisesRegex(QemuExecutableError, "executable digest differs"):
+            self.inspect()
+        self.provider.assert_not_called()
+        self.runner.assert_not_called()
+        self.link.assert_not_called()
+
+    def test_refuses_executable_path_drift_after_the_final_provider_observation(self):
+        self.recheck_executable.side_effect = QemuExecutableError("The enrolled QEMU executable changed during inspection.")
+        with self.assertRaisesRegex(QemuExecutableError, "executable changed"):
+            self.inspect()
+        self.assertEqual(self.provider.call_count, 2)
+        self.assertEqual([item[0] for item in self.effects.mock_calls][-2:], ["recheck_executable", "close_executable"])
 
     def test_wall_clock_of_disk_receipt_can_change_between_samples(self):
         reads = iter(("2026-12-08T15:00:00+00:00",) * 2 + ("2026-12-08T15:00:01+00:00",) * 2)

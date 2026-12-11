@@ -195,7 +195,7 @@ class PairedDomainControl(_DirectBootLibvirtControl[PairedAnalysisLab | PairedSi
             return runner((*argv[:2], endpoint, *argv[3:]), limit, budget)
 
         super().__init__(lab, journal, deployment_sha256=lab.sha256, runner=run_bound,
-                         define=partial(_define_xml, connection_uri=endpoint))
+                         define=partial(_define_xml, connection_uri=endpoint), qemu_sha256=lab.log.provider.logs.qemu_sha256)
         self._definition_operation = (
             Mutation.DEFINE_NETWORK_SMOKE if lab.role is LinkRole.ANALYSIS else Mutation.DEFINE_SIMULATOR_PROBE
         )
@@ -240,12 +240,16 @@ class PairedDomainControl(_DirectBootLibvirtControl[PairedAnalysisLab | PairedSi
         if sorted(self._read(("list", "--all", "--uuid"), budget).split()) != expected:
             raise ContainmentRejected("The paired provider inventory differs from the two enrolled domains")
 
-    def _begin_mutation(self, operation: Mutation, budget: Budget) -> MutationIntent:
+    def _begin_mutation(
+        self, operation: Mutation, budget: Budget, *, recheck: Callable[[], None] | None = None,
+    ) -> MutationIntent:
         self._require_current_boot(budget)
         self._verify_provider(budget)
         budget.check()
         if self._require_mutation(self.lab.role, budget.run_id, operation) is not None:
             raise ContainmentRejected("The paired coordinator did not acknowledge its mutation gate")
+        if recheck is not None:
+            recheck()
         budget.check()
         return self._journal.begin(budget.run_id, operation)
 
@@ -357,6 +361,7 @@ class PairedDomainControl(_DirectBootLibvirtControl[PairedAnalysisLab | PairedSi
             storage.directory_identity, enrolled.output_identity, storage.mount_id, storage.directory_identity.device,
         ):
             raise ContainmentRejected("The paired serial writer differs from the enrolled cap or paused process")
+        self._require_started_qemu(serial.executable)
         sink = provider.endpoint.diagnostics_storage
         diagnostics = inspect_qemu_diagnostic_log(
             serial.runtime, serial.executable, host_boot_id=sink.host_boot_id, directory_path=sink.directory,

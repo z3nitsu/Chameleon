@@ -165,7 +165,10 @@ class NetworkSmokeLibvirtControl(_DirectBootLibvirtControl[NetworkSmokeLab, _Pro
             observe_console = self._observe_direct_console
         elif not callable(observe_console):
             raise ContainmentRejected("Network smoke requires the authorized deployment and its qualified console observer")
-        super().__init__(lab, journal, deployment_sha256=lab.sha256, runner=runner, define=_define_xml if define is None else define)
+        super().__init__(
+            lab, journal, deployment_sha256=lab.sha256, runner=runner, define=_define_xml if define is None else define,
+            qemu_sha256=lab.log.logs.qemu_sha256 if type(lab.log) is NetworkSmokeDirectProviderPolicy else None,
+        )
         self._observe_console = observe_console
         self._admitted: PausedNetworkSmokeFacts | None = None
 
@@ -383,6 +386,7 @@ class NetworkSmokeLibvirtControl(_DirectBootLibvirtControl[NetworkSmokeLab, _Pro
             directory=context.directory_identity, budget=budget, operator_authorized=True,
         )
         serial = observed.serial
+        self._require_started_qemu(serial.executable)
         if (serial.run_id, serial.host_boot_id, serial.binding_sha256, serial.runtime) != (
             context.run_id, context.host_boot_id, context.binding_sha256, context.qemu,
         ):

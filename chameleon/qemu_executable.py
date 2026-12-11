@@ -8,7 +8,7 @@ import re
 import stat
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from math import inf
@@ -115,16 +115,32 @@ def _require_no_file_capabilities(descriptor: int) -> None:
     raise QemuExecutableError("The enrolled QEMU executable has a file capability attribute.")
 
 
-@contextmanager
 def open_qemu_launch_executable(
     expected_sha256: str, budget: Budget, *, executable_path: str = _QEMU_EMULATOR,
-) -> Iterator[PinnedQemuExecutable]:
+) -> AbstractContextManager[PinnedQemuExecutable]:
     """Hold the exact native executable FD for an enrolled descriptor-based launch.
 
     The caller protects the host's privileged writers, loader, and libraries
     throughout launch. This verifies only the opened main executable.
     """
-    if not _native_abi() or not hasattr(os, "getxattr") or not hasattr(os, "pread"):
+    return _open_qemu_executable(expected_sha256, budget, executable_path=executable_path, native_launch=True)
+
+
+def open_libvirt_qemu_executable(expected_sha256: str, budget: Budget) -> AbstractContextManager[PinnedQemuExecutable]:
+    """Hold the installed libvirt emulator for path and mapped-file checks.
+
+    Libvirt still opens the file by pathname. The caller excludes competing
+    privileged writers and checks that the paused guest mapped the pinned file.
+    This pin grants no authority for native descriptor execution.
+    """
+    return _open_qemu_executable(expected_sha256, budget, executable_path=_QEMU_EMULATOR, native_launch=False)
+
+
+@contextmanager
+def _open_qemu_executable(
+    expected_sha256: str, budget: Budget, *, executable_path: str, native_launch: bool,
+) -> Iterator[PinnedQemuExecutable]:
+    if not _native_abi() or (native_launch and (not hasattr(os, "getxattr") or not hasattr(os, "pread"))):
         raise QemuExecutableError("QEMU launch pinning requires native x86-64 Linux with descriptor inspection.")
     if type(expected_sha256) is not str or _SHA256.fullmatch(expected_sha256) is None:
         raise QemuExecutableError("QEMU launch pinning requires an enrolled lowercase SHA-256 digest.")
@@ -144,20 +160,22 @@ def open_qemu_launch_executable(
             directory = chain[-1]
             initial = _entry_stat(path.name, directory.fd)
             _check_file(initial)
-            if initial.st_dev != directory.initial.st_dev:
+            if native_launch and initial.st_dev != directory.initial.st_dev:
                 raise QemuExecutableError("QEMU executable differs from the protected directory filesystem.")
             descriptor = os.open(path.name, file_flags, dir_fd=directory.fd)
             owner.callback(os.close, descriptor)
             expected = _state(initial, exact=True)
             if os.get_inheritable(descriptor) or _state(os.fstat(descriptor), exact=True) != expected:
                 raise QemuExecutableError("The enrolled QEMU executable could not be pinned when opened.")
-            _require_no_file_capabilities(descriptor)
-            _require_native_elf(descriptor)
+            if native_launch:
+                _require_no_file_capabilities(descriptor)
+                _require_native_elf(descriptor)
             digest = _hash_executable(descriptor, initial.st_size, budget)
 
             def recheck(*, exact_private: bool = False) -> None:
                 try:
-                    _require_no_file_capabilities(descriptor)
+                    if native_launch:
+                        _require_no_file_capabilities(descriptor)
                     if (
                         os.get_inheritable(descriptor)
                         or _state(os.fstat(descriptor), exact=True) != expected

@@ -1,17 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import os
 import stat
+import subprocess
 import unittest
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 from threading import Event
 from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-from chameleon import qemu_executable as executable
+from chameleon import boot_artifacts as boot, qemu_executable as executable
 from chameleon.controller import Budget, RunCancelled
 from chameleon.host_link_identity import HostLinkIdentityError
+from test_boot_artifacts import state
+from test_qemu_launch_inputs import _EXE, _EXE_NAME, _PARENT, _LaunchFilesystem
 
 
 _PROCESS_DIR = 3
@@ -170,6 +176,96 @@ class QemuExecutableTests(unittest.TestCase):
             self.inspect(budget=Budget(self.budget.run_id, self.budget.deadline, cancellation))
         self.os.read.assert_called_once_with(_EXECUTABLE_FD, len(_BYTES))
         self.assertEqual(self.os.close.call_args_list, [call(_EXECUTABLE_FD)] * 2)
+
+
+class LibvirtQemuExecutableTests(unittest.TestCase):
+    @contextmanager
+    def open_installed(self, filesystem, digest=_DIGEST):
+        budget = Budget("a" * 32, monotonic() + 5)
+        with (
+            patch.object(boot, "os", filesystem), patch.object(executable, "os", filesystem),
+            patch.object(executable, "_linux_flags", return_value=(1, 2)),
+            patch.object(executable, "_native_abi", return_value=True),
+            executable.open_libvirt_qemu_executable(digest, budget) as pinned,
+        ):
+            yield pinned
+
+    def test_holds_fixed_path_and_rejects_replacement_without_native_exec_checks(self):
+        filesystem = _LaunchFilesystem(_BYTES)
+        with self.open_installed(filesystem) as pinned:
+            self.assertEqual(pinned.facts, executable.QemuExecutableFacts(
+                _EXECUTABLE_PATH, _DIGEST, filesystem.states[_EXE].st_dev, _EXE, len(_BYTES), 0, 0, 0o755,
+                filesystem.states[_EXE].st_mtime_ns, filesystem.states[_EXE].st_ctime_ns,
+            ))
+            self.assertEqual(filesystem.opens, [(None, "/", 1), (10, "usr", 1), (30, "bin", 1), (_PARENT, _EXE_NAME, 2)])
+            self.assertEqual(filesystem.capability_reads, [])
+            pinned.recheck()
+            self.assertEqual(filesystem.closed, [])
+            filesystem.states[33] = state(33, uid=0, mode=stat.S_IFREG | 0o755, size=len(_BYTES))
+            filesystem.contents[33] = _BYTES
+            filesystem.paths[_PARENT, _EXE_NAME] = 33
+            with self.assertRaisesRegex(executable.QemuExecutableError, "changed during inspection"):
+                pinned.recheck()
+            self.assertEqual(filesystem.capability_reads, [])
+        self.assertEqual(filesystem.closed, [_EXE, _PARENT, 30, 10])
+
+    def test_refuses_wrong_digest_and_rechecks_root_owned_ancestor(self):
+        filesystem = _LaunchFilesystem(_BYTES)
+        with self.assertRaisesRegex(executable.QemuExecutableError, "digest differs"), self.open_installed(filesystem, "0" * 64):
+            self.fail("A wrong digest exposed a libvirt file pin")
+        self.assertEqual(filesystem.closed, [_EXE, _PARENT, 30, 10])
+
+        filesystem = _LaunchFilesystem(_BYTES)
+        with self.open_installed(filesystem) as pinned:
+            ancestor = filesystem.states[30]
+            filesystem.states[30] = SimpleNamespace(**(vars(ancestor) | {"st_mode": ancestor.st_mode | stat.S_IWGRP}))
+            with self.assertRaisesRegex(executable.QemuExecutableError, "Could not recheck"):
+                pinned.recheck()
+        self.assertEqual(filesystem.closed, [_EXE, _PARENT, 30, 10])
+
+
+@unittest.skipUnless(executable._native_abi(), "Requires native x86-64 Linux")
+class NativeLibvirtQemuExecutableTests(unittest.TestCase):
+    def test_installed_file_matches_the_mapped_inode_of_an_owned_inert_child(self):
+        path = Path("/usr/bin/cat")
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            self.skipTest("No installed inert cat at the fixed test path")
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or not 0 < info.st_size <= 1024 * 1024:
+            self.skipTest("The inert cat is not a bounded root-owned regular file")
+        with path.open("rb") as source:
+            raw = source.read(info.st_size + 1)
+        self.assertEqual(len(raw), info.st_size)
+        budget = Budget("a" * 32, monotonic() + 10)
+        with (
+            patch.object(executable, "_QEMU_EMULATOR", path.as_posix()),
+            executable.open_libvirt_qemu_executable(sha256(raw).hexdigest(), budget) as pinned,
+        ):
+            self.assertFalse(os.get_inheritable(pinned.fd))
+            self.assertTrue(os.path.samestat(info, os.fstat(pinned.fd)))
+            with subprocess.Popen(
+                [path.as_posix()], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env={"LC_ALL": "C"}, close_fds=True,
+            ) as child:
+                self.assertIsNotNone(child.stdin)
+                try:
+                    process = os.open(f"/proc/{child.pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    try:
+                        observed = executable.inspect_qemu_executable(process, pinned.facts.sha256, budget)
+                        self.assertEqual(observed, pinned.facts)
+                        executable._recheck_qemu_executable(process, observed, budget)
+                    finally:
+                        os.close(process)
+                    pinned.recheck()
+                finally:
+                    child.stdin.close()
+                    try:
+                        self.assertEqual(child.wait(timeout=5), 0)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=5)
+                        raise
 
 
 if __name__ == "__main__":

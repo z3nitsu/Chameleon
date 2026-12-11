@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -22,6 +23,7 @@ from chameleon.network_smoke_direct_logs import (
 )
 from chameleon.qemu_console_attachment import NetworkSmokeDirectConsoleAttachment
 from chameleon.qemu_diagnostic_log import QemuDiagnosticLog
+from chameleon.qemu_executable import PinnedQemuExecutable, QemuExecutableError
 from chameleon.replay import ReplayError
 from chameleon.smoke_journal import Mutation
 from chameleon.worlds import load_world, validate_world
@@ -213,6 +215,11 @@ class NetworkSmokeSessionTests(unittest.TestCase):
                                  23, 0o644, 30, 31),
         )
         self.endpoint = self.enterContext(patch.object(control, "inspect_network_smoke_direct_provider", return_value=receipt))
+        self.recheck_qemu = Mock()
+        self.pin_qemu = self.enterContext(patch.object(
+            smoke_control, "open_libvirt_qemu_executable",
+            side_effect=lambda *_args: nullcontext(PinnedQemuExecutable(7, EXECUTABLE, self.recheck_qemu)),
+        ))
         self.transport = []
         self.definition_endpoints = []
         self.inventory = BINDING.domain_uuid.encode("ascii") + b"\n"
@@ -264,6 +271,40 @@ class NetworkSmokeSessionTests(unittest.TestCase):
         self.assertEqual((record.outcome, record.pending), (Outcome.REJECTED, True))
         self.assertEqual(self.provider.writes, [])
         self.attribution.assert_not_called()
+
+    def test_direct_provider_refuses_bad_executable_before_definition(self):
+        self.use_dedicated_provider()
+        self.pin_qemu.side_effect = QemuExecutableError("The installed digest differs from the enrolled digest")
+        record = self.session.run(self.world)
+        self.assertEqual((record.outcome, record.cleanup, record.pending), (Outcome.REJECTED, CleanupStatus.VERIFIED, False))
+        self.assertEqual(self.provider.journal.acknowledged_operations(record.run_id), (Mutation.RESTORE, Mutation.RESET))
+        self.assertEqual(self.definition_endpoints, [])
+        self.pin_qemu.assert_called_once()
+        self.attribution.assert_not_called()
+
+    def test_direct_provider_refuses_executable_drift_before_start_intent(self):
+        self.use_dedicated_provider()
+        self.recheck_qemu.side_effect = (None, QemuExecutableError("The installed executable changed"))
+        record = self.session.run(self.world)
+        self.assertEqual((record.outcome, record.cleanup, record.pending), (Outcome.REJECTED, CleanupStatus.VERIFIED, False))
+        self.assertEqual(self.provider.journal.acknowledged_operations(record.run_id), (
+            Mutation.RESTORE, Mutation.DEFINE_NETWORK_SMOKE, Mutation.DEFINE_BLANK, Mutation.RESET,
+        ))
+        self.assertEqual(self.recheck_qemu.call_count, 2)
+        self.attribution.assert_not_called()
+
+    def test_direct_provider_retires_acknowledged_pause_with_different_mapped_inode(self):
+        self.use_dedicated_provider()
+        installed = replace(EXECUTABLE, inode=EXECUTABLE.inode + 1)
+        self.pin_qemu.side_effect = lambda *_args: nullcontext(PinnedQemuExecutable(7, installed, self.recheck_qemu))
+        record = self.session.run(self.world)
+        self.assertEqual((record.outcome, record.cleanup, record.pending), (Outcome.REJECTED, CleanupStatus.VERIFIED, False))
+        self.assertEqual(self.provider.journal.acknowledged_operations(record.run_id), (
+            Mutation.RESTORE, Mutation.DEFINE_NETWORK_SMOKE, Mutation.START_PAUSED,
+            Mutation.STOP, Mutation.DEFINE_BLANK, Mutation.RESET,
+        ))
+        self.assertEqual(self.pin_qemu.call_count, 1)
+        self.attribution.assert_called_once()
 
     def test_direct_provider_refuses_journal_filesystem_on_either_log_mount(self):
         policy = self.use_dedicated_provider()

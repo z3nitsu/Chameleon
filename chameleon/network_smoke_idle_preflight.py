@@ -14,6 +14,7 @@ from .network_smoke_definition import build_network_smoke_definition
 from .network_smoke_direct_logs import (
     NetworkSmokeDirectProvider, NetworkSmokeDirectProviderPolicy, inspect_network_smoke_direct_provider,
 )
+from .qemu_executable import open_libvirt_qemu_executable
 from .smoke_definition import inspect_smoke_console_directory
 from .storage import StorageReceipt
 from .virtualization import PreflightError, _MAX_INFO_BYTES, _MAX_XML_BYTES
@@ -71,7 +72,10 @@ def inspect_idle_network_smoke_lab(
         return observed
 
     inspect_smoke_console_directory(lab.boot, serial)
-    with _open_boot_artifacts(lab.boot, None, check_budget=budget.check) as pinned:
+    with (
+        _open_boot_artifacts(lab.boot, None, check_budget=budget.check) as pinned,
+        open_libvirt_qemu_executable(log.logs.qemu_sha256, budget) as executable,
+    ):
         boot = pinned.receipt
         if (
             LogIdentity(boot.directory_filesystem_device, boot.directory_inode) != serial
@@ -96,5 +100,6 @@ def inspect_idle_network_smoke_lab(
             raise PreflightError("The direct logging provider changed during idle network smoke preflight")
         inspect_smoke_console_directory(lab.boot, serial)
         pinned.recheck()
+        executable.recheck()
         budget.check()
     return NetworkSmokeIdlePreflight(lab.sha256, lab.image.fixture_sha256, provider, storage, boot)

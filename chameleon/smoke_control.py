@@ -3,6 +3,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from functools import partial
 from hashlib import sha256
@@ -22,6 +23,7 @@ from .evidence_storage import EvidenceStoragePolicy
 from .host_link_identity import HostLinkIdentityError, read_host_boot_id
 from .libvirt_control import BoundLibvirtControl, CommandRunner, _READ_VIRSH, _VIRSH, _run_virsh
 from .probe_profile import validate_probe_from_baseline
+from .qemu_executable import PinnedQemuExecutable, QemuExecutableError, QemuExecutableFacts, open_libvirt_qemu_executable
 from .qemu_runtime import QemuProcessPolicy, QemuRuntimeFacts, inspect_qemu_runtime
 from .smoke_admission import PausedSmokeAdmission, PausedSmokeFacts, SmokeEnrollment, _PausedProbeFacts, _ProbeEnrollment
 from .smoke_definition import (
@@ -132,6 +134,7 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
         deployment_sha256: str,
         runner: CommandRunner = _run_virsh,
         define: Callable[[bytes, Budget], bytes] = _define_xml,
+        qemu_sha256: str | None = None,
     ) -> None:
         if journal.deployment_sha256 != deployment_sha256:
             raise ValueError("The mutation journal does not match the direct-boot lab policy")
@@ -139,6 +142,8 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
         self._journal = journal
         self._runner = runner
         self._define = define
+        self._qemu_sha256 = qemu_sha256
+        self._started_qemu: QemuExecutableFacts | None = None
         self._prepared: tuple[EnrollmentT, FactsT] | None = None
 
     def _read(self, args: tuple[str, ...], budget: Budget, limit: int = _MAX_INFO_BYTES) -> bytes:
@@ -155,12 +160,19 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
     def _before_mutation(self, budget: Budget) -> None:
         budget.check()
 
-    def _begin_mutation(self, operation: Mutation, budget: Budget) -> MutationIntent:
+    def _begin_mutation(
+        self, operation: Mutation, budget: Budget, *, recheck: Callable[[], None] | None = None,
+    ) -> MutationIntent:
         self._before_mutation(budget)
+        if recheck is not None:
+            recheck()
+            budget.check()
         return self._journal.begin(budget.run_id, operation)
 
-    def _change(self, operation: Mutation, budget: Budget, call: Callable[[], bytes]) -> bytes:
-        intent = self._begin_mutation(operation, budget)
+    def _change(
+        self, operation: Mutation, budget: Budget, call: Callable[[], bytes], *, recheck: Callable[[], None] | None = None,
+    ) -> bytes:
+        intent = self._begin_mutation(operation, budget, recheck=recheck)
         result = call()
         self._journal.acknowledge(intent)
         budget.check()
@@ -203,6 +215,7 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
 
     def restore(self, budget: Budget) -> None:
         self._prepared = None
+        self._started_qemu = None
         self._journal.require_settled()
         self._restore_baseline(Mutation.RESTORE, budget)
 
@@ -244,9 +257,23 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
 
     def prepare_start(self, budget: Budget) -> FactsT:
         self._prepared = None
+        self._started_qemu = None
         self._journal.require_settled()
         if not self._journal.acknowledged(budget.run_id, Mutation.RESTORE):
             raise ContainmentRejected("Paused start requires the same run's restored baseline")
+        digest = self._qemu_sha256
+        try:
+            pin = nullcontext() if digest is None else open_libvirt_qemu_executable(digest, budget)
+            with pin as executable:
+                return self._prepare_start(budget, executable)
+        except QemuExecutableError as exc:
+            raise ContainmentRejected("The installed QEMU executable failed startup verification") from exc
+        finally:
+            if self._prepared is None:
+                self._started_qemu = None
+
+    def _prepare_start(self, budget: Budget, executable: PinnedQemuExecutable | None) -> FactsT:
+        recheck = None if executable is None else executable.recheck
         blank = self._baseline()
         before = blank._offline_storage(budget)
         snapshot = self._snapshot(budget)
@@ -255,7 +282,7 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
         directory = LogIdentity(prepared.boot.directory_filesystem_device, prepared.boot.directory_inode)
         self._journal.enroll(budget.run_id, output=prepared.output_identity, directory=directory)
         self._same_storage(before, blank._offline_storage(budget))
-        self._change(self._definition_operation, budget, lambda: self._define(prepared.submitted_xml, budget))
+        self._change(self._definition_operation, budget, lambda: self._define(prepared.submitted_xml, budget), recheck=recheck)
         reason, _, active = self._status(budget)
         if active is not None or not reason.startswith(b"shut off ("):
             raise ContainmentRejected("The direct-boot definition did not preserve cold startup")
@@ -264,13 +291,25 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
         self._journal.pin_definition(budget.run_id, digest)
         self._same_storage(before, blank._inspect_storage(self.lab.binding, self.lab.storage))
         enrolled = self._enroll(budget, prepared, digest, logger)
-        self._change(Mutation.START_PAUSED, budget, lambda: self._runner(
-            (*_VIRSH, "start", "--domain", self.lab.binding.domain_uuid, "--paused"), _MAX_INFO_BYTES, budget,
-        ))
+        self._change(
+            Mutation.START_PAUSED, budget, lambda: self._runner(
+                (*_VIRSH, "start", "--domain", self.lab.binding.domain_uuid, "--paused"), _MAX_INFO_BYTES, budget,
+            ), recheck=recheck,
+        )
+        if executable is not None:
+            executable.recheck()
+            self._started_qemu = executable.facts
         facts = self._admission(enrolled, budget)
+        if executable is not None:
+            executable.recheck()
+            budget.check()
         self._journal.pin_process(budget.run_id, _generation(facts.qemu))
         self._prepared = enrolled, facts
         return facts
+
+    def _require_started_qemu(self, actual: QemuExecutableFacts) -> None:
+        if self._started_qemu is None or actual != self._started_qemu:
+            raise ContainmentRejected("The mapped QEMU executable differs from the installed file verified before startup")
 
     @staticmethod
     def _same_storage(before: StorageReceipt, after: StorageReceipt) -> None:
@@ -370,6 +409,7 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
 
     def stop(self, budget: Budget) -> None:
         self._prepared = None
+        self._started_qemu = None
         self._journal.require_settled()
         try:
             reason, name, active = self._status(budget)

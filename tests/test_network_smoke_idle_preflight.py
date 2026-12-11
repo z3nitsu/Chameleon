@@ -25,6 +25,7 @@ from chameleon.controller import Budget
 from chameleon.direct_log_config import DirectLogConfigFacts
 from chameleon.direct_log_provider import DirectLogProviderFacts, MonolithicDirectLogProviderFacts
 from chameleon.network_smoke_direct_logs import NetworkSmokeDirectProvider
+from chameleon.qemu_executable import QemuExecutableError
 from chameleon.smoke_definition import inspect_smoke_console_directory
 from chameleon.virtualization import PreflightError
 from test_boot_artifacts import INITRD, KERNEL, policy as boot_policy
@@ -82,6 +83,12 @@ class NetworkSmokeIdlePreflightTests(TestCase):
         self.enterContext(patch.object(preflight, "os", SimpleNamespace(geteuid=self.euid)))
         self.recheck_boot = Mock()
         self.read_boot = self.enterContext(patch.object(preflight, "_open_boot_artifacts", side_effect=self.open_boot))
+        self.recheck_executable = Mock()
+        self.close_executable = Mock()
+        self.executable_held = False
+        self.read_executable = self.enterContext(patch.object(
+            preflight, "open_libvirt_qemu_executable", side_effect=self.open_executable,
+        ))
         for target in (
             "chameleon.network_smoke_cli.NetworkSmokeSession", "chameleon.smoke_cli._register_domain_state",
             "chameleon.smoke_definition._reserve_smoke_console", "sqlite3.connect", "subprocess.Popen",
@@ -95,7 +102,19 @@ class NetworkSmokeIdlePreflightTests(TestCase):
         check_budget()
         yield SimpleNamespace(receipt=self.boot, recheck=self.recheck_boot)
 
+    @contextmanager
+    def open_executable(self, digest, budget):
+        self.assertEqual(digest, self.lab.log.logs.qemu_sha256)
+        budget.check()
+        self.executable_held = True
+        try:
+            yield SimpleNamespace(recheck=self.recheck_executable)
+        finally:
+            self.executable_held = False
+            self.close_executable()
+
     def query(self, argv, limit, budget):
+        self.assertTrue(self.executable_held)
         self.assertEqual(argv[:6], (
             "/usr/bin/virsh", "--connect", self.lab.log.uri, "--readonly", "--no-pkttyagent", "--quiet",
         ))
@@ -126,6 +145,9 @@ class NetworkSmokeIdlePreflightTests(TestCase):
         self.assertEqual((calls[0], calls[-1]), (self.inventory, self.inventory))
         self.assertEqual(calls.count(self.inventory), 2)
         self.recheck_boot.assert_called_once_with()
+        self.read_executable.assert_called_once_with(self.lab.log.logs.qemu_sha256, self.budget)
+        self.recheck_executable.assert_called_once_with()
+        self.close_executable.assert_called_once_with()
 
     def test_monolithic_preflight_observes_only_its_two_mounts_and_enrolled_domain(self):
         self.config._json("lab.json", self.config._monolithic_document())
@@ -168,8 +190,29 @@ class NetworkSmokeIdlePreflightTests(TestCase):
             self.inspect()
         self.read_console_directory.assert_not_called()
         self.read_boot.assert_not_called()
+        self.read_executable.assert_not_called()
         self.read_provider.assert_not_called()
         self.runner.assert_not_called()
+
+    def test_refuses_executable_digest_mismatch_before_provider_observation(self):
+        self.read_executable.side_effect = QemuExecutableError("The enrolled QEMU executable digest differs from its enrollment.")
+        with self.assertRaisesRegex(QemuExecutableError, "executable digest differs"):
+            self.inspect()
+        self.read_provider.assert_not_called()
+        self.runner.assert_not_called()
+        self.read_disk.assert_not_called()
+
+    def test_refuses_executable_path_drift_after_the_final_provider_observation(self):
+        def verify_held_pin():
+            self.assertTrue(self.executable_held)
+            self.assertEqual(self.read_provider.call_count, 2)
+            self.assertEqual(self.runner.call_args.args[0][6:], self.inventory)
+            raise QemuExecutableError("The enrolled QEMU executable changed during inspection.")
+
+        self.recheck_executable.side_effect = verify_held_pin
+        with self.assertRaisesRegex(QemuExecutableError, "executable changed"):
+            self.inspect()
+        self.close_executable.assert_called_once_with()
 
     def test_refuses_wrong_original_boot_extent_or_serial_identity_before_provider(self):
         original = self.boot

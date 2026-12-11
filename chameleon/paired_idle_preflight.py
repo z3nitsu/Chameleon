@@ -15,6 +15,7 @@ from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .paired_admission import _read_only_provider, _require_host_scope, _require_visible_pair
 from .paired_direct_logs import inspect_paired_direct_provider
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
+from .qemu_executable import open_libvirt_qemu_executable
 from .simulator_paired_definition import build_paired_simulator_definition
 from .storage import StorageReceipt
 from .virtualization import LabBinding, PreflightError, _MAX_XML_BYTES
@@ -66,47 +67,49 @@ def inspect_idle_paired_lab(
         _require_visible_pair(read_provider, analysis.topology, budget)
         return observed
 
-    provider = observe_provider()
-    a_control = BoundLibvirtControl(analysis.binding, analysis.storage, runner=read_provider)
-    s_control = BoundLibvirtControl(simulator.binding, simulator.storage, runner=read_provider)
-    analysis_storage, simulator_storage = a_control.inspect_idle(budget), s_control.inspect_idle(budget)
-
     def snapshot_xml(binding: LabBinding) -> bytes:
         return read_provider((
             *_READ_VIRSH, "snapshot-dumpxml", "--domain", binding.domain_uuid, "--snapshotname", binding.snapshot_name,
         ), _MAX_XML_BYTES, budget)
 
-    build_network_smoke_definition(
-        analysis.binding, baseline_xml=analysis.baseline_xml, snapshot_xml=snapshot_xml(analysis.binding),
-        boot_policy=analysis.boot, run_id=budget.run_id, image=analysis.image,
-        link_policy=analysis.topology.link, peer_enrollment=analysis.peer_enrollment,
-    )
-    build_paired_simulator_definition(
-        simulator.binding, baseline_xml=simulator.baseline_xml, snapshot_xml=snapshot_xml(simulator.binding),
-        boot_policy=simulator.boot, run_id=budget.run_id, image=simulator.image, link_policy=simulator.topology.link,
-        peer_enrollment=simulator.peer_enrollment, simulator_boot=simulator.simulator_boot,
-    )
+    with open_libvirt_qemu_executable(log.provider.logs.qemu_sha256, budget) as executable:
+        provider = observe_provider()
+        a_control = BoundLibvirtControl(analysis.binding, analysis.storage, runner=read_provider)
+        s_control = BoundLibvirtControl(simulator.binding, simulator.storage, runner=read_provider)
+        analysis_storage, simulator_storage = a_control.inspect_idle(budget), s_control.inspect_idle(budget)
 
-    boots = []
-    for role, serial in ((analysis, log.provider.logs.serial), (simulator, log.simulator_serial)):
+        build_network_smoke_definition(
+            analysis.binding, baseline_xml=analysis.baseline_xml, snapshot_xml=snapshot_xml(analysis.binding),
+            boot_policy=analysis.boot, run_id=budget.run_id, image=analysis.image,
+            link_policy=analysis.topology.link, peer_enrollment=analysis.peer_enrollment,
+        )
+        build_paired_simulator_definition(
+            simulator.binding, baseline_xml=simulator.baseline_xml, snapshot_xml=snapshot_xml(simulator.binding),
+            boot_policy=simulator.boot, run_id=budget.run_id, image=simulator.image, link_policy=simulator.topology.link,
+            peer_enrollment=simulator.peer_enrollment, simulator_boot=simulator.simulator_boot,
+        )
+
+        boots = []
+        for role, serial in ((analysis, log.provider.logs.serial), (simulator, log.simulator_serial)):
+            budget.check()
+            boot = inspect_boot_artifacts(role.boot)
+            if (
+                LogIdentity(boot.directory_filesystem_device, boot.directory_inode) != serial.directory_identity
+                or (boot.initrd.sha256, boot.initrd.file_bytes) != (role.image.archive_sha256, role.image.archive_bytes)
+            ):
+                raise PreflightError("The paired boot files differ from the enrolled image or serial mount")
+            boots.append(boot)
+
+        link = inspect_connected_link_before_capture(analysis.topology, lab.view, budget, operator_authorized=True)
+        _require_host_scope(link, analysis.topology, lab.view, budget)
+        for control, earlier in ((a_control, analysis_storage), (s_control, simulator_storage)):
+            latest = control.inspect_idle(budget)
+            if replace(latest, checked_at_utc=earlier.checked_at_utc) != earlier:
+                raise PreflightError("A paired disk changed during idle preflight")
+        if observe_provider() != provider:
+            raise PreflightError("The paired provider changed during idle preflight")
+        executable.recheck()
         budget.check()
-        boot = inspect_boot_artifacts(role.boot)
-        if (
-            LogIdentity(boot.directory_filesystem_device, boot.directory_inode) != serial.directory_identity
-            or (boot.initrd.sha256, boot.initrd.file_bytes) != (role.image.archive_sha256, role.image.archive_bytes)
-        ):
-            raise PreflightError("The paired boot files differ from the enrolled image or serial mount")
-        boots.append(boot)
-
-    link = inspect_connected_link_before_capture(analysis.topology, lab.view, budget, operator_authorized=True)
-    _require_host_scope(link, analysis.topology, lab.view, budget)
-    for control, earlier in ((a_control, analysis_storage), (s_control, simulator_storage)):
-        latest = control.inspect_idle(budget)
-        if replace(latest, checked_at_utc=earlier.checked_at_utc) != earlier:
-            raise PreflightError("A paired disk changed during idle preflight")
-    if observe_provider() != provider:
-        raise PreflightError("The paired provider changed during idle preflight")
-    budget.check()
     analysis_boot, simulator_boot = boots
     return PairedIdlePreflight(
         enrollment.deployment_sha256, provider, link, analysis_storage, simulator_storage, analysis_boot, simulator_boot,

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import fields, replace
 from hashlib import sha256
 from pathlib import Path
@@ -18,6 +18,7 @@ from chameleon.direct_log_provider import DirectLogProviderFacts, DirectLogProvi
 from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.network_smoke_direct_logs import NetworkSmokeDirectLogPolicy, NetworkSmokeDirectProvider, NetworkSmokeDirectProviderPolicy
 from chameleon.qemu_console_attachment import DirectConsoleAttachment, PairedNetworkSmokeDirectConsoleAttachment
+from chameleon.qemu_executable import PinnedQemuExecutable, QemuExecutableError
 from chameleon.simulator_link import LinkRole
 from chameleon.smoke_definition import _PreparedProbeDefinition
 from chameleon.smoke_journal import Mutation, SmokeJournal
@@ -56,6 +57,9 @@ class PairedDomainControlTests(unittest.TestCase):
     def configure(self, role=LinkRole.ANALYSIS):
         self.role = role
         self.writes, self.gates, self.queries = [], [], []
+        self.serial_executable = EXECUTABLE
+        self.executable_held = False
+        self.recheck_executable = Mock(side_effect=lambda: self.assertTrue(self.executable_held))
         self.denied = self.lost_reply = self.cancel_after = None
         self.reason = b"shut off (shutdown)"
         topology = a._TOPOLOGY
@@ -113,12 +117,21 @@ class PairedDomainControlTests(unittest.TestCase):
         self.read_console = self.enterContext(patch.object(control, "_recover_probe_console", return_value=self.capture))
         self.active_runtime = self.enterContext(patch.object(control, self.runtime_target, return_value=self.runtime))
         self.enterContext(patch.object(libvirt_control, "inspect_storage", return_value=self.storage))
-        self.tap = self.enterContext(patch.object(source_observer, native_tap, return_value=attachment))
+
+        def observe_tap(*args, **kwargs):
+            if self.journal.identity(self.budget.run_id).process is None:
+                self.assertTrue(self.executable_held)
+            return attachment
+
+        self.tap = self.enterContext(patch.object(source_observer, native_tap, side_effect=observe_tap))
         self.enterContext(patch.object(source_observer, "inspect_paused_boot_artifacts", return_value=self.prepared_boot))
         self.enterContext(patch.object(source_observer, "verify_empty_console"))
         self.enterContext(patch.object(control, "inspect_network_smoke_paired_direct_console", side_effect=self.serial))
         self.enterContext(patch.object(control, "inspect_paired_direct_console", side_effect=self.serial))
         self.enterContext(patch.object(control, "inspect_qemu_diagnostic_log", side_effect=self.diagnostics))
+        self.pin_executable = self.enterContext(patch(
+            "chameleon.smoke_control.open_libvirt_qemu_executable", side_effect=self.hold_executable,
+        ))
         self.driver = self.reopen()
 
     @staticmethod
@@ -128,6 +141,17 @@ class PairedDomainControlTests(unittest.TestCase):
     def reopen(self):
         return control.PairedDomainControl(self.lab, self.journal, operator_authorized=True,
                                           require_mutation=self.gate, runner=self.run_provider)
+
+    @contextmanager
+    def hold_executable(self, digest, budget):
+        self.assertEqual(digest, self.lab.log.provider.logs.qemu_sha256)
+        self.assertEqual(budget.run_id, self.budget.run_id)
+        self.assertFalse(self.executable_held)
+        self.executable_held = True
+        try:
+            yield PinnedQemuExecutable(47, EXECUTABLE, self.recheck_executable)
+        finally:
+            self.executable_held = False
 
     def gate(self, role, run_id, operation):
         self.assertEqual((role, run_id, self.journal.pending()), (self.role, self.budget.run_id, None))
@@ -193,12 +217,13 @@ class PairedDomainControlTests(unittest.TestCase):
         }[command]
         if operation is Mutation.START_PAUSED:
             self.assertEqual(argv[6:], ("--domain", self.lab.binding.domain_uuid, "--paused"))
+            self.assertTrue(self.executable_held)
         else:
             self.assertEqual(argv[6:], (self.lab.binding.domain_uuid,))
         return self.mutate(operation, budget, lambda: setattr(self, "reason", reason))
 
     def serial(self, projection, binding, *, output, directory, **_options):
-        common = (self.budget.run_id, HOST_BOOT, binding.sha256, self.runtime, EXECUTABLE, directory, output, (4, 5))
+        common = (self.budget.run_id, HOST_BOOT, binding.sha256, self.runtime, self.serial_executable, directory, output, (4, 5))
         if self.role is LinkRole.ANALYSIS:
             return PairedNetworkSmokeDirectConsoleAttachment(
                 *common, 31, projection.active_id, projection.domain_xml_sha256, self.lab.topology.link.sha256,
@@ -317,6 +342,52 @@ class PairedDomainControlTests(unittest.TestCase):
         self.denied = None
         self.reopen().stop(self.budget)
         self.reopen().reset(self.budget)
+
+    def test_executable_drift_refuses_start_before_intent_and_allows_reset(self):
+        for role in LinkRole:
+            with self.subTest(role=role):
+                self.configure(role)
+
+                def check():
+                    self.assertTrue(self.executable_held)
+                    if self.gates[-1] is Mutation.START_PAUSED:
+                        self.assertIsNone(self.journal.pending())
+                        self.assertEqual(self.writes, [Mutation.RESTORE, self.definition_operation])
+                        raise QemuExecutableError("The enrolled QEMU executable changed before launch")
+
+                self.recheck_executable.side_effect = check
+                with self.assertRaisesRegex((ContainmentRejected, PreflightError), "executable"):
+                    self.prepare()
+                self.assertIs(self.gates[-1], Mutation.START_PAUSED)
+                self.assertFalse(self.executable_held)
+                self.assertIsNone(self.journal.pending())
+                self.assertEqual(self.journal.acknowledged_operations(self.budget.run_id),
+                                 (Mutation.RESTORE, self.definition_operation))
+                self.pin_executable.side_effect = AssertionError("Cleanup reopened the drifted QEMU executable")
+                cleanup = self.reopen()
+                cleanup.stop(self.budget)
+                cleanup.reset(self.budget)
+                self.assertTrue(cleanup.verify_idle(self.budget))
+                self.assertEqual(self.writes, [Mutation.RESTORE, self.definition_operation, Mutation.DEFINE_BLANK, Mutation.RESET])
+
+    def test_resume_rejects_same_digest_on_another_executable_inode_and_can_retire(self):
+        self.configure(LinkRole.SIMULATOR)
+        paused = self.prepare()
+        self.assertFalse(self.executable_held)
+        self.serial_executable = replace(EXECUTABLE, inode=EXECUTABLE.inode + 1)
+        authorize = Mock(side_effect=AssertionError("The coordinator accepted a different mapped executable"))
+        with self.assertRaisesRegex(ContainmentRejected, "executable"):
+            self.driver.resume(self.budget, paused, authorize=authorize)
+        authorize.assert_not_called()
+        self.assertIsNone(self.journal.pending())
+        self.assertNotIn(Mutation.RESUME, self.gates)
+
+        self.pin_executable.side_effect = AssertionError("Cleanup inspected the executable as a prerequisite")
+        cleanup = self.reopen()
+        cleanup.stop(self.budget)
+        cleanup.reset(self.budget)
+        self.assertTrue(cleanup.verify_idle(self.budget))
+        self.assertEqual(self.writes[-3:], [Mutation.STOP, Mutation.DEFINE_BLANK, Mutation.RESET])
 
     def test_resume_rejects_foreign_authorization_and_consumes_pause(self):
         self.configure()

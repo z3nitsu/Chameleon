@@ -58,6 +58,7 @@ class _ScriptedRole:
         self.scenario, self.lab, self.journal = scenario, lab, journal
         self.require_mutation = require_mutation
         self.admitted = None
+        self.executable = None
 
     @property
     def role(self):
@@ -98,7 +99,13 @@ class _ScriptedRole:
         self.journal.pin_definition(budget.run_id, enrolled.inactive_sha256)
         self._mutate(budget, Mutation.START_PAUSED, "paused")
         self.journal.pin_process(budget.run_id, ProcessGeneration(paused.active.active_id, paused.qemu.pid, paused.qemu.start_ticks))
+        self.executable = scenario.writers[self.role][0].executable
         return paused
+
+    def _require_started_qemu(self, executable):
+        self.scenario.executable_checks.append(self.role)
+        if self.executable is None or executable != self.executable:
+            raise ContainmentRejected("The scripted mapped QEMU executable differs from the verified file")
 
     def resume(self, budget, paused, *, authorize):
         scenario = self.scenario
@@ -173,6 +180,7 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.lab = backend.PairedNetworkSmokeLab(lab_id="paired-smoke", analysis=analysis, simulator=simulator, view=fixture._VIEW)
         self.states = {ANALYSIS: "blank", SIMULATOR: "blank"}
         self.roles, self.mutations, self.captures, self.capture_checks, self.startup_checks = {}, [], [], [], []
+        self.executable_checks = []
         self.lost = None
         self.cancel_analysis_before_intent = False
         self.cancel_analysis_after_ack = False
@@ -429,6 +437,7 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
             },
         })
         self.assert_still_paused_without_capture(evidence)
+        self.assertEqual(self.executable_checks, [ANALYSIS, SIMULATOR])
 
     def test_qualification_refuses_a_changed_paused_generation_without_resuming(self):
         controller_backend, _, evidence, budget = self.prepare_paused_qualification()
@@ -443,6 +452,35 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
             with self.assertRaisesRegex(ContainmentRejected, "changed after its role-specific paused start"):
                 controller_backend.qualify_paused(self.lab.run_spec, budget)
         self.assert_still_paused_without_capture(evidence)
+
+    def test_qualification_refuses_same_digest_on_a_different_simulator_inode_and_still_resets_both_roles(self):
+        controller_backend, _, evidence, budget = self.prepare_paused_qualification()
+        simulator = self.logs.simulator_serial
+        copied = replace(simulator.executable, inode=simulator.executable.inode + 1)
+        self.logs = replace(self.logs, simulator_serial=replace(simulator, executable=copied))
+        spec = self.lab.run_spec
+        with self.assertRaisesRegex(ContainmentRejected, "mapped QEMU executable"):
+            controller_backend.qualify_paused(spec, budget)
+        self.assert_still_paused_without_capture(evidence)
+        self.assertEqual(self.executable_checks, [ANALYSIS, SIMULATOR])
+
+        cleanup = Budget(budget.run_id, monotonic() + 10)
+        controller_backend.stop(spec, cleanup)
+        controller_backend.reset(spec, cleanup)
+        self.assertTrue(controller_backend.verify_idle(cleanup))
+        self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        self.assertEqual(self.executable_checks, [ANALYSIS, SIMULATOR])
+
+    def test_normal_run_refuses_changed_analysis_executable_before_simulator_resume(self):
+        analysis = self.logs.analysis_serial
+        copied = replace(analysis.executable, inode=analysis.executable.inode + 1)
+        self.logs = replace(self.logs, analysis_serial=replace(analysis, executable=copied))
+        record = self.session().run()
+        self.assertEqual((record.outcome, record.cleanup, record.pending), (Outcome.REJECTED, CleanupStatus.VERIFIED, False))
+        self.assertFalse(any(operation is Mutation.RESUME for _, operation in self.mutations))
+        self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        self.assertEqual(self.executable_checks, [ANALYSIS])
+        self.assertEqual((self.startup_checks, self.captures), ([], []))
 
     def test_success_resumes_simulator_then_analysis_and_resets_both_roles(self):
         result = self.session().run()
