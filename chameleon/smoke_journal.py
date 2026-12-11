@@ -19,6 +19,7 @@ from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 
 _DIGEST = re.compile("[0-9a-f]{64}")
 _RUN_ID = re.compile("[0-9a-f]{32}")
+_UNSIGNED_TEXT = re.compile(r"0|[1-9][0-9]{0,19}")
 _MAX_ACKNOWLEDGED_OPERATIONS = 32
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS deployment (
@@ -216,6 +217,34 @@ def _require_simulator_ready_phase(db: sqlite3.Connection, run_id: str) -> None:
         ProcessGeneration(row["active_id"], row["pid"], int(row["start_ticks"]))
     except (TypeError, ValueError) as exc:
         raise RecoveryRequired("The durable simulator run generation is invalid") from exc
+
+
+def _read_retained_run_identity(db: sqlite3.Connection, run_id: str, *, directory: LogIdentity) -> SmokeRunIdentity:
+    """Validate the complete role identity without opening the original console or process."""
+    rows = db.execute(
+        "SELECT run_id, output_device, output_inode, directory_device, directory_inode, "
+        "definition_sha256, active_id, pid, start_ticks FROM enrollments WHERE run_id = ? LIMIT 2",
+        (run_id,),
+    ).fetchall()
+    if len(rows) != 1 or rows[0][0] != run_id:
+        raise RecoveryRequired("The paused run lacks its original unique role identity")
+    _, output_device, output_inode, directory_device, directory_inode, definition, active_id, pid, ticks = rows[0]
+    fields = (output_device, output_inode, directory_device, directory_inode, ticks)
+    if any(type(value) is not str or _UNSIGNED_TEXT.fullmatch(value) is None for value in fields):
+        raise RecoveryRequired("The paused run contains a malformed role identity")
+    numbers = tuple(int(value) for value in fields)
+    if any(value >= 2**64 for value in numbers):
+        raise RecoveryRequired("The paused run contains an out-of-range role identity")
+    try:
+        output = LogIdentity(*numbers[:2])
+        saved_directory = LogIdentity(*numbers[2:4])
+        process = ProcessGeneration(active_id, pid, numbers[4])
+        digest = _digest(definition)
+    except (TypeError, ValueError) as exc:
+        raise RecoveryRequired("The paused run contains an incomplete role identity") from exc
+    if saved_directory != directory or output.device != directory.device or output == directory:
+        raise RecoveryRequired("The paused run console differs from the enrolled role directory")
+    return SmokeRunIdentity(output, saved_directory, digest, process)
 
 
 class SmokeJournal:

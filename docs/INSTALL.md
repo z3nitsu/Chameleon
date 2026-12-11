@@ -400,6 +400,15 @@ chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
 
 Verification checks the exact retained digest and matches the selected enrollment to the historical controller run identity, world and fixture, and both role domain UUIDs. It uses protected local reads and returns the `paused-verified` report with `enrollment_verified: true` on success. Use `show-paused` to retrieve the historical journal report directly. Use a fresh live qualification to establish the current deployment's paused observations and cleanup. [Paused qualification scope](THREAT_MODEL.md#managed-paired-connected-worlds)
 
+To corroborate the qualification across journals, add `--corroborate-journals`. Use the original complete protected state directory or a trusted, consistent backup containing `controller.sqlite3`, `paired-runs.sqlite3`, `paired-analysis-mutations.sqlite3`, and `paired-simulator-mutations.sqlite3`.
+
+```sh
+chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
+  --report-sha256 "$REPORT_SHA256" --corroborate-journals
+```
+
+This read-only check matches the pre-start record to the pinned report. The role journals supply the recorded host boot, distinct guest generations and console identities, and paused-only mutation histories with acknowledged resets. A resume or readiness record invalidates corroboration. Stop and blank-definition acknowledgments are optional when the original controller observed those steps were already satisfied. The `journal_corroboration` summary records acknowledged operations and each role's identity SHA-256. [Paired journal scope](THREAT_MODEL.md#managed-paired-connected-worlds)
+
 ##### Run, recover, and replay
 
 ```sh

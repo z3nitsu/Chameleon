@@ -121,31 +121,35 @@ def _read_header_in_child(database: Path, initial: os.stat_result) -> bytes:
     return result.stdout
 
 
-def _read_header(database: Path, initial: os.stat_result) -> bytes:
+def _read_header(database: Path, initial: os.stat_result, *, max_file_bytes: int) -> bytes:
     if os.name == "posix":
         # A raw descriptor closed in this process can release its existing
         # POSIX SQLite locks on the same inode, including another thread's lock.
         return _read_header_in_child(database, initial)
-    with _read_regular(database, _JOURNAL_LIMIT) as stream:
+    with _read_regular(database, max_file_bytes) as stream:
         if _identity(os.fstat(stream.fileno())) != _identity(initial):
             raise ControllerStatusError("Controller journal changed during inspection.")
         return stream.read(100)
 
 
 @contextmanager
-def _controller_database(state: Path) -> Iterator[Path]:
+def _controller_database(
+    state: Path, *, name: str = _CONTROLLER_DB, max_file_bytes: int | None = _JOURNAL_LIMIT,
+) -> Iterator[Path]:
+    """Pin one known private journal path while its read-only inspection is active."""
     directory = state.lstat()
     if not stat.S_ISDIR(directory.st_mode) or not _operator_path(directory) or state.resolve(strict=True) != state:
         raise ControllerStatusError("Controller state must be an existing protected directory.")
-    database = state / _CONTROLLER_DB
+    database = state / name
     initial = database.lstat()
     if (
         not _operator_path(initial) or not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1
-        or initial.st_dev != directory.st_dev or not 100 <= initial.st_size <= _JOURNAL_LIMIT
+        or initial.st_dev != directory.st_dev or initial.st_size < 100
+        or (max_file_bytes is not None and initial.st_size > max_file_bytes)
     ):
         raise ControllerStatusError("Controller journal must be a protected local file.")
     _no_sidecars(database)
-    header = _read_header(database, initial)
+    header = _read_header(database, initial, max_file_bytes=initial.st_size if max_file_bytes is None else max_file_bytes)
     if len(header) != 100 or not header.startswith(_SQLITE_HEADER) or header[18:20] != b"\x01\x01":
         raise ControllerStatusError("Controller status requires a rollback-journal SQLite database.")
     if _identity(database.lstat()) != _identity(initial):
@@ -154,7 +158,8 @@ def _controller_database(state: Path) -> Iterator[Path]:
     yield database
     final = database.lstat()
     if (
-        not _operator_path(final) or _identity(final) != _identity(initial) or final.st_size > _JOURNAL_LIMIT
+        not _operator_path(final) or _identity(final) != _identity(initial)
+        or (max_file_bytes is not None and final.st_size > max_file_bytes)
         or _identity(state.lstat()) != _identity(directory) or state.resolve(strict=True) != state
     ):
         raise ControllerStatusError("Controller state or journal changed during inspection.")

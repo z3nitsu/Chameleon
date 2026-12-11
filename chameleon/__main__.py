@@ -297,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     paired_verify_paused.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
     paired_verify_paused.add_argument("--run", required=True, help="Run UUID as 32 lowercase hex characters")
     paired_verify_paused.add_argument("--report-sha256", required=True, help="Independently retained paused report SHA-256")
+    paired_verify_paused.add_argument("--corroborate-journals", action="store_true", help="Cross-check the complete paired lifecycle journals")
     for action, description in (
         ("run", "Run the reviewed paired network fixture"),
         ("recover", "Recover the paired lab's pending controller record"),
@@ -879,7 +880,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(output, indent=2, sort_keys=True))
                 return exit_code
             elif args.action == "verify-paused":
-                output = verify_paired_paused_report(args.lab, args.state, run_id=args.run, report_sha256=args.report_sha256)
+                output = verify_paired_paused_report(
+                    args.lab, args.state, run_id=args.run, report_sha256=args.report_sha256,
+                    corroborate_journals=args.corroborate_journals,
+                )
             else:
                 manifest_sha256 = getattr(args, "manifest_sha256", None)
                 pin = {} if manifest_sha256 is None else {"source_manifest_sha256": manifest_sha256}

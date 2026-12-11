@@ -19,7 +19,7 @@ from pathlib import Path
 from .connected_link_observation import ConnectedLinkPreCaptureFacts
 from .console_capture import ActiveConsolePrefix, LogIdentity
 from .controller import RecoveryRequired
-from .evidence_manifest import canonical_json
+from .evidence_manifest import _utc, canonical_json
 from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .network_smoke_paired_observation import PairedNetworkSmokeEnrollment, PausedPairedNetworkSmokeFacts
 from .simulator_boot import SimulatorBootEnrollment
@@ -28,11 +28,14 @@ from .simulator_link import LinkRole
 from .simulator_paired_console import PairedSimulatorConsoleReadiness, SimulatorPairedConsoleError, find_paired_simulator_readiness
 from .simulator_paired_observation import PairedSimulatorEnrollment, PairedSimulatorStartupPoll, PausedPairedSimulatorFacts
 from .simulator_peer_enrollment import SimulatorPeerEnrollment
-from .smoke_journal import Mutation, ProcessGeneration, SmokeJournal, SmokeRunIdentity, _digest, _host_boot_id, _run
+from .smoke_journal import (
+    Mutation, ProcessGeneration, SmokeJournal, SmokeRunIdentity, _digest, _host_boot_id, _read_retained_run_identity, _run,
+)
 
 _ANALYSIS_PAUSED = (Mutation.RESTORE, Mutation.DEFINE_NETWORK_SMOKE, Mutation.START_PAUSED)
 _SIMULATOR_PAUSED = (Mutation.RESTORE, Mutation.DEFINE_SIMULATOR_PROBE, Mutation.START_PAUSED)
 _SIMULATOR_RUNNING = (*_SIMULATOR_PAUSED, Mutation.RESUME)
+_PAUSED_CLEANUP_PREFIXES = ((), (Mutation.STOP,), (Mutation.DEFINE_BLANK,), (Mutation.STOP, Mutation.DEFINE_BLANK))
 
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS paired_deployment (
@@ -161,6 +164,98 @@ class PairedBeforeStart:
             host_policy_sha256=_host_policy_sha256(link),
             link_policy_sha256=peer.link_policy_sha256, simulator_boot_sha256=boot.sha256, simulator_peer_sha256=peer.sha256,
         )
+
+
+def _read_before_start(db: sqlite3.Connection, run_id: str, deployment_sha256: str) -> PairedBeforeStart | None:
+    cursor = db.execute("SELECT * FROM paired_before_start WHERE run_id = ? LIMIT 2", (run_id,))
+    rows = cursor.fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise RecoveryRequired("The paired run has duplicate before-start records")
+    columns = (column[0] for column in cursor.description)
+    values = dict(zip(columns, rows[0], strict=True))
+    digest = values.pop("observation_sha256", None)
+    try:
+        before = PairedBeforeStart(**values)
+    except (TypeError, ValueError) as exc:
+        raise RecoveryRequired("The durable paired before-start record is invalid") from exc
+    if before.run_id != run_id or before.deployment_sha256 != deployment_sha256 or before.sha256 != digest:
+        raise RecoveryRequired("The durable paired before-start record differs from its enrolled digest")
+    return before
+
+
+def read_paused_before_start(
+    db: sqlite3.Connection, run_id: str, *, deployment_sha256: str, analysis_sha256: str, simulator_sha256: str,
+) -> PairedBeforeStart:
+    """Read the exact paused run's before-start record in the caller's read snapshot."""
+    run_id = _run(run_id)
+    expected = (1, _digest(deployment_sha256), _digest(analysis_sha256), _digest(simulator_sha256))
+    try:
+        deployments = db.execute(
+            "SELECT singleton, deployment_sha256, analysis_sha256, simulator_sha256 FROM paired_deployment LIMIT 2",
+        ).fetchall()
+        if len(deployments) != 1 or type(deployments[0][0]) is not int or tuple(deployments[0]) != expected:
+            raise RecoveryRequired("The paused run journal differs from the enrolled deployment and role journals")
+        before = _read_before_start(db, run_id, deployment_sha256)
+        if before is None:
+            raise RecoveryRequired("The paused run lacks its original before-start record")
+        if db.execute("SELECT 1 FROM paired_simulator_ready WHERE run_id = ? LIMIT 1", (run_id,)).fetchone() is not None:
+            raise RecoveryRequired("The paused run unexpectedly contains paired simulator readiness")
+    except sqlite3.Error as exc:
+        raise RecoveryRequired("Could not verify the paused before-start journal") from exc
+    return before
+
+
+def read_paused_role_journal(
+    db: sqlite3.Connection, run_id: str, *, role: LinkRole, deployment_sha256: str, host_boot_id: str,
+    directory: LogIdentity,
+) -> tuple[SmokeRunIdentity, tuple[Mutation, ...]]:
+    """Read one settled historical pause/reset sequence and the original role generation."""
+    if type(role) is not LinkRole or type(directory) is not LogIdentity:
+        raise ValueError("Paused role inspection requires an exact role and console directory")
+    run_id, host_boot_id = _run(run_id), _host_boot_id(host_boot_id)
+    expected = (1, _digest(deployment_sha256))
+    try:
+        deployments = db.execute("SELECT singleton, sha256 FROM deployment LIMIT 2").fetchall()
+        if len(deployments) != 1 or type(deployments[0][0]) is not int or tuple(deployments[0]) != expected:
+            raise RecoveryRequired("The paused role journal differs from its enrolled deployment")
+        boots = db.execute("SELECT run_id, boot_id FROM simulator_host_boots WHERE run_id = ? LIMIT 2", (run_id,)).fetchall()
+        if len(boots) != 1 or tuple(boots[0]) != (run_id, host_boot_id):
+            raise RecoveryRequired("The paused role journal differs from the original host boot")
+
+        # At most six selected-run mutations are possible. Read one extra to
+        # reject excess history, including mutations that have no acknowledgement.
+        rows = db.execute(
+            "SELECT run_id, sequence, operation, started_utc, acknowledged_utc "
+            "FROM mutations WHERE run_id = ? ORDER BY sequence LIMIT 7",
+            (run_id,),
+        ).fetchall()
+        previous = 0
+        operations = []
+        for selected, sequence, operation, started, acknowledged in rows:
+            if selected != run_id or type(sequence) is not int or sequence <= previous or acknowledged is None:
+                raise RecoveryRequired("The paused role contains an invalid or unacknowledged mutation")
+            try:
+                operations.append(Mutation(operation))
+                _utc(started)
+                _utc(acknowledged)
+            except ValueError as exc:
+                raise RecoveryRequired("The paused role contains an invalid mutation record") from exc
+            previous = sequence
+        history = tuple(operations)
+        prefix = _ANALYSIS_PAUSED if role is LinkRole.ANALYSIS else _SIMULATOR_PAUSED
+        if (
+            history[:len(prefix)] != prefix or history[len(prefix):-1] not in _PAUSED_CLEANUP_PREFIXES
+            or history[-1:] != (Mutation.RESET,)
+        ):
+            raise RecoveryRequired("The paused role lacks its exact paused start and acknowledged reset sequence")
+        if db.execute("SELECT 1 FROM simulator_ready_records WHERE run_id = ? LIMIT 1", (run_id,)).fetchone() is not None:
+            raise RecoveryRequired("The paused role unexpectedly contains simulator readiness")
+        identity = _read_retained_run_identity(db, run_id, directory=directory)
+    except sqlite3.Error as exc:
+        raise RecoveryRequired("Could not verify the paused role journal") from exc
+    return identity, history
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -307,18 +402,7 @@ class PairedRunJournal:
         return analysis, simulator
 
     def _before_start(self, db: sqlite3.Connection, run_id: str) -> PairedBeforeStart | None:
-        row = db.execute("SELECT * FROM paired_before_start WHERE run_id = ?", (run_id,)).fetchone()
-        if row is None:
-            return None
-        values = dict(row)
-        digest = values.pop("observation_sha256")
-        try:
-            before = PairedBeforeStart(**values)
-        except (TypeError, ValueError) as exc:
-            raise RecoveryRequired("The durable paired before-start record is invalid") from exc
-        if before.deployment_sha256 != self.deployment_sha256 or before.sha256 != digest:
-            raise RecoveryRequired("The durable paired before-start record differs from its enrolled digest")
-        return before
+        return _read_before_start(db, run_id, self.deployment_sha256)
 
     def before_start(self, run_id: str) -> PairedBeforeStart | None:
         with self._database() as db:

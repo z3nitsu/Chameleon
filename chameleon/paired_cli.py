@@ -25,6 +25,7 @@ from .paired_idle_preflight import inspect_idle_paired_lab
 from .paired_lab_config import _require_linux, load_paired_lab, load_paired_link, load_paired_link_recipe
 from .paired_link_enrollment import observe_paired_link
 from .paired_network_smoke_session import PairedNetworkSmokeSession
+from .paired_paused_journals import corroborate_paused_journals
 from .paired_provider_enrollment import observe_paired_provider
 from .paired_provider_recipe import parse_paired_provider_recipe
 from .paired_run_journal import _facts_sha256
@@ -102,11 +103,13 @@ def show_paired_paused_report(state: Path, *, run_id: str | None = None) -> tupl
 
 
 def verify_paired_paused_report(
-    lab_path: Path, state: Path, *, run_id: str, report_sha256: str,
+    lab_path: Path, state: Path, *, run_id: str, report_sha256: str, corroborate_journals: bool = False,
 ) -> dict[str, object]:
     """Match a historical paused qualification to the selected lab and independent observation pin."""
     if type(run_id) is not str:
         raise ConfigurationError("Paired paused verification requires an explicit run ID")
+    if type(corroborate_journals) is not bool:
+        raise ConfigurationError("Paired journal corroboration requires an explicit boolean selection")
     if type(report_sha256) is not str or not _DIGEST.fullmatch(report_sha256):
         raise ConfigurationError("Paired paused verification requires a lowercase report SHA-256 digest")
     retained = _retained_paired_pause(state, run_id)
@@ -127,6 +130,10 @@ def verify_paired_paused_report(
 
     _, result = _paired_pause_result(retained)
     result["enrollment_verified"] = True
+    if corroborate_journals:
+        result["journal_corroboration"] = corroborate_paused_journals(state, lab, retained)
+        if _retained_paired_pause(state, run_id) != retained:
+            raise ConfigurationError("The retained controller record changed across paired journal corroboration")
     return result
 
 
