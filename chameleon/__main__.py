@@ -41,6 +41,13 @@ def main(argv: list[str] | None = None) -> int:
     network_actions.add_parser("demo-broker-isolation", help="Record fixed isolation controls on local Unix socketpairs")
     verify_isolation = network_actions.add_parser("verify-broker-isolation", help="Replay a saved local broker isolation packet")
     verify_isolation.add_argument("packet", type=Path, help="Path to the saved isolation packet JSON")
+    enterprise_demo = network_actions.add_parser("demo-enterprise", help="Exercise shared services and peer policy on private Unix sockets")
+    enterprise_demo.add_argument("config", metavar="TOPOLOGY", type=Path, help="Path to the reviewed enterprise topology JSON")
+    enterprise_demo.add_argument("--instances", metavar="COUNT", type=int, default=2,
+                                 help="Independent enterprise instances (2 to 32, default 2)")
+    verify_enterprise = network_actions.add_parser("verify-enterprise-demo", help="Verify a saved enterprise demonstration packet")
+    verify_enterprise.add_argument("packet", type=Path, help="Path to the saved enterprise packet JSON")
+    verify_enterprise.add_argument("--packet-sha256", help="Previously recorded SHA-256 of the packet bytes")
     network_actions.add_parser("check-kvm", help="Check access to the Linux KVM system API without creating a VM")
     network_actions.add_parser("check-unix-diag", help="Check Linux socket diagnostic prerequisites without opening a socket")
     check_transports = network_actions.add_parser(
@@ -474,6 +481,14 @@ def main(argv: list[str] | None = None) -> int:
                 from .broker_isolation import verify_broker_isolation_packet
 
                 output = verify_broker_isolation_packet(args.packet)
+            elif args.action == "demo-enterprise":
+                from .enterprise_demo import run_enterprise_demo
+
+                output = run_enterprise_demo(args.config, instances=args.instances)
+            elif args.action == "verify-enterprise-demo":
+                from .enterprise_demo_evidence import verify_enterprise_demo_packet
+
+                output = verify_enterprise_demo_packet(args.packet, expected_packet_sha256=args.packet_sha256)
             elif args.action == "check-kvm":
                 from .qemu_kvm import check_kvm_api
 
@@ -893,7 +908,9 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigurationError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
-    if args.command == "compare" or (args.command == "network" and args.action in ("demo-broker", "demo-broker-isolation")):
+    if args.command == "compare" or (
+        args.command == "network" and args.action in ("demo-broker", "demo-broker-isolation", "demo-enterprise")
+    ):
         print(json.dumps(output, separators=(",", ":"), sort_keys=True))
     else:
         print(json.dumps(output, indent=2, sort_keys=True))

@@ -27,12 +27,12 @@ type _LocalGroups = tuple[tuple[NetworkEnvironmentBindings, tuple[EthernetPort, 
 
 @contextmanager
 def open_local_ethernet_environments(
-    groups: _LocalGroups,
+    groups: _LocalGroups, *, complete: bool = False,
 ) -> Iterator[tuple[tuple[_LocalEthernetEnvironment, ...], _LocalPeers]]:
     """Give the broker and fixture separate ends of the full admitted port set."""
     if sys.platform != "linux":
         raise QemuFrameStreamError("Local Ethernet demonstration streams require Linux")
-    if type(groups) is not tuple or not 1 <= len(groups) <= _MAX_ENVIRONMENTS:
+    if type(groups) is not tuple or not 1 <= len(groups) <= _MAX_ENVIRONMENTS or type(complete) is not bool:
         raise QemuFrameStreamError("The local Ethernet adapter requires a bounded environment batch")
     for group in groups:
         if type(group) is not tuple or len(group) != 2:
@@ -66,6 +66,7 @@ def open_local_ethernet_environments(
                 peers[port] = fixture, peer
             runtime = _LocalEthernetEnvironment(
                 environment, tuple(sessions), service_batch=admission, service_batch_size=len(groups),
+                tcp_peers=complete, tcp_services=complete, shaping=complete,
             )
             owned.callback(runtime._revoke)
             runtimes.append(runtime)

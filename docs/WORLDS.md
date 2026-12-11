@@ -62,6 +62,22 @@ All senders submit their probe before the driver reads the receiver streams. In 
 
 The packet is scoped to these local broker and peer-stream observations. Its digest identifies the bytes supplied to the verifier and the report checks their consistency. Use the managed procedure below for guest execution, containment and cleanup evidence. [Concurrent native qualification](#qualify-concurrent-native-udp-environments)
 
+### Local enterprise network demonstration
+
+Run the enterprise example on Linux as an ordinary user. It starts 2 to 32 independent instances over private Unix socketpairs, with the same IP and MAC addresses in each instance. Each instance has two workstations on a staff network and an application server on a separate network. [Enterprise topology](../examples/enterprise-network.v1.json)
+
+```sh
+umask 077
+demo_dir=$(mktemp -d)
+python -m chameleon network demo-enterprise examples/enterprise-network.v1.json \
+  --instances 3 > "$demo_dir/enterprise.json"
+python -m chameleon network verify-enterprise-demo "$demo_dir/enterprise.json"
+```
+
+Both workstations use the same enrolled DNS and HTTP services. Workstation A receives an address and HTTP 200. Workstation B receives NXDOMAIN and HTTP 503. The broker routes A's TCP SYN to the application server in the same instance and consumes B's ungranted SYN without a write. The application server's shaping profile is configured in the example. Its role in this demonstration is to receive the permitted SYN.
+
+The packet records the exact ingress and egress frames under each instance and machine ID, with separate endpoint reads. The command checks for extra output through clean EOF. The offline verifier checks the fixed transactions, service responses, directed rule, and byte attribution, and reports the packet's SHA-256. Supply that digest as `--packet-sha256` to pin later verification. Each run retains its original TCP sequence numbers and monotonic timestamps. Native VM delivery and containment use the managed qualification procedures below.
+
 ### Local broker isolation study
 
 Run the fixed study as an ordinary user on Linux. It uses two environments, `alpha` and `beta`, over owned anonymous Unix socketpairs. The sender and receiver reuse their respective IP and MAC addresses across instances. Each instance also has a witness on the sender's segment with an address unique to that instance.

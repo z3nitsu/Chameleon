@@ -15,7 +15,7 @@ python -m chameleon world compile examples/broken-internet.v1.json
 
 World validation prints the effective configuration and its SHA-256. Compilation prints deterministic provider files and shaping parameters for the dedicated simulator. See the [world schema and presets](docs/WORLDS.md).
 
-On Linux, run the [local broker demonstration](docs/WORLDS.md#local-broker-demonstration) to observe two concurrent UDP environments over private Unix sockets and verify their original frame evidence without a VM.
+On Linux, run the local broker demos over private Unix sockets. The enterprise demo exercises shared DNS and HTTP services, independent workstation profiles, and a directed cross-segment rule across concurrent copies of the same network. [Enterprise demo](docs/WORLDS.md#local-enterprise-network-demonstration) · [UDP demo](docs/WORLDS.md#local-broker-demonstration)
 
 For a sealed local evidence bundle, `python -m chameleon evidence verify <root> <experiment_id>` verifies integrity and prints the manifest. Use `python -m chameleon evidence inspect <root> <experiment_id> <event_id>` to inspect an event and read its original bytes in base64. See the [bundle and coverage format](docs/EVIDENCE.md).
 

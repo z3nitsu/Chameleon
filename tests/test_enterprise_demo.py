@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check retained enterprise broker observations without a native VM."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+from hashlib import sha256
+from io import StringIO
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+from chameleon.__main__ import main
+from chameleon.config import read_json_object
+from chameleon.enterprise_demo_fixture import compile_enterprise_demo
+from chameleon.evidence_manifest import canonical_json
+from chameleon.network_environment import validate_network_environment
+from chameleon.network_frames import (
+    TCP_ACK, TCP_FIN, TCP_PSH, TCP_SYN, UdpFrame, _encode_udp_frame, decode_network_frame, decode_tcp_frame,
+    encode_tcp_reply, encode_udp_reply, route_tcp_frame,
+)
+from chameleon.network_service_wire import dns_reply, http_reply
+
+
+_ROOT = Path(__file__).resolve().parents[1]
+_TOPOLOGY = _ROOT / "examples" / "enterprise-network.v1.json"
+_SCOPE = "local-enterprise-network-demo"
+_CLIENTS = [("workstation-a", "address", 200), ("workstation-b", "nxdomain", 503)]
+_SERVER = "application-server"
+
+
+def _packet_bytes(document):
+    return canonical_json(document) + b"\n"
+
+
+def _rows(exchanges):
+    return [
+        {"completed_ns": 11 + index, "ingress": ingress.hex(), "egress_machine": destination,
+         "egress": None if reply is None else reply.hex()}
+        for index, (ingress, destination, reply) in enumerate(exchanges)
+    ]
+
+
+def _client_capture(group, client, *, server_isn, peer_allowed):
+    machine = client.port.attachment.machine_id
+    frontend_mac = client.port.frontend_mac
+    dns_query = client.dns_query()
+    dns = decode_network_frame(dns_query)
+    assert isinstance(dns, UdpFrame)
+    response = dns_reply(dns.payload, response="address" if peer_allowed else "nxdomain",
+                         answer_address=client.http_frontend if peer_allowed else None)
+    assert response is not None
+    dns_frame = encode_udp_reply(dns, response, frontend_mac=frontend_mac)
+
+    http_open = client.http_syn()
+    syn = decode_tcp_frame(http_open)
+    assert syn is not None
+    syn_ack = encode_tcp_reply(syn, frontend_mac=frontend_mac, sequence=server_isn,
+                               acknowledgment=syn.sequence + 1, flags=TCP_SYN | TCP_ACK)
+    http_get = client.http_request(server_isn)
+    request = decode_tcp_frame(http_get)
+    assert request is not None
+    body = http_reply(request.payload, status_code=200 if peer_allowed else 503, frontend_address=client.http_frontend)
+    assert body is not None
+    http_frame = encode_tcp_reply(request, frontend_mac=frontend_mac, sequence=server_isn + 1,
+                                  acknowledgment=request.sequence + len(request.payload) + 1,
+                                  flags=TCP_PSH | TCP_ACK | TCP_FIN, payload=body)
+    http_ack = client.http_final_ack(server_isn, len(body))
+
+    peer_syn = client.peer_syn(group.server_address)
+    delivery = None
+    if peer_allowed:
+        delivery = route_tcp_frame(peer_syn, router_mac=group.server.frontend_mac, guest_mac=group.server.guest_mac)
+        assert delivery is not None
+    return {"machine_id": machine, "received": [frame.hex() for frame in (dns_frame, syn_ack, http_frame)],
+            "exchanges": _rows(((dns_query, machine, dns_frame), (http_open, machine, syn_ack),
+                               (http_get, machine, http_frame), (http_ack, None, None),
+                               (peer_syn, _SERVER if peer_allowed else None, delivery)))}, delivery
+
+
+def _offline_packet():
+    plan = validate_network_environment(read_json_object(_TOPOLOGY))
+    instances = []
+    for index, group in enumerate(compile_enterprise_demo(plan, instances=2)):
+        first, second = group.clients
+        allowed, delivery = _client_capture(group, first, server_isn=0x70000000 + index * 2, peer_allowed=True)
+        denied, _ = _client_capture(group, second, server_isn=0x70000001 + index * 2, peer_allowed=False)
+        assert delivery is not None
+        instances.append({"instance_id": group.environment.instance_id, "ports": [
+            allowed, denied, {"machine_id": _SERVER, "exchanges": [], "received": [delivery.hex()]},
+        ]})
+    return {"version": 1, "scope": _SCOPE, "topology": plan.settings(), "instance_count": len(instances),
+            "window_start_ns": 10, "window_end_ns": 40, "instances": instances}
+
+
+class EnterpriseDemoTests(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.packet = directory / "enterprise.json"
+
+    def verify(self, raw, *, expected_digest=None, ok=True):
+        self.packet.write_bytes(raw)
+        args = ["network", "verify-enterprise-demo", str(self.packet)]
+        if expected_digest is not None:
+            args.extend(("--packet-sha256", expected_digest))
+        stdout, stderr = StringIO(), StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = main(args)
+        if ok:
+            self.assertEqual((code, stderr.getvalue()), (0, ""), stderr.getvalue())
+            return json.loads(stdout.getvalue())
+        self.assertEqual((code, stdout.getvalue()), (1, ""))
+        self.assertIs(json.loads(stderr.getvalue())["ok"], False)
+        return None
+
+    def assert_verified_report(self, report, raw, count):
+        self.assertEqual((report["scope"], report["packet_sha256"], report["instance_count"]),
+                         (_SCOPE, sha256(raw).hexdigest(), count))
+        self.assertEqual([item["instance_id"] for item in report["instances"]],
+                         [f"instance-{number:02d}" for number in range(1, count + 1)])
+        for instance in report["instances"]:
+            self.assertEqual([(item["machine_id"], item["dns_response"], item["http_status"]) for item in instance["clients"]],
+                             _CLIENTS)
+            self.assertEqual((instance["peer_deliveries"], instance["peer_denials"]), (1, 1))
+
+    def test_portable_cli_verifies_exact_input_and_checks_stale_pin(self):
+        document = _offline_packet()
+        raw = _packet_bytes(document)
+        digest = sha256(raw).hexdigest()
+        report = self.verify(raw, expected_digest=digest)
+        self.assert_verified_report(report, raw, 2)
+        reformatted = json.dumps(document, indent=2).encode("ascii") + b"\n"
+        self.assert_verified_report(self.verify(reformatted), reformatted, 2)
+        self.verify(reformatted, expected_digest=digest, ok=False)
+        self.verify(raw, expected_digest="0" * 64, ok=False)
+
+    def test_refuses_crossed_streams_extra_receive_and_substituted_protocol(self):
+        original = _offline_packet()
+
+        def replace_protocol(document):
+            row = document["instances"][0]["ports"][1]["exchanges"][-1]
+            denied = decode_tcp_frame(bytes.fromhex(row["ingress"]))
+            assert denied is not None
+            row["ingress"] = _encode_udp_frame(UdpFrame(
+                denied.source_mac, denied.destination_mac, denied.source_address, denied.destination_address,
+                denied.source_port, denied.destination_port, b"fixed alternate transport",
+            )).hex()
+
+        def cross_instances(document):
+            document["instances"][0]["ports"] = deepcopy(document["instances"][1]["ports"])
+
+        def extra_receive(document):
+            received = document["instances"][0]["ports"][0]["received"]
+            received.append(received[0])
+
+        def noncanonical_hex(document):
+            row = document["instances"][0]["ports"][0]["exchanges"][0]
+            row["ingress"] = row["ingress"].upper()
+
+        for change in (cross_instances, extra_receive, replace_protocol, noncanonical_hex):
+            with self.subTest(change=change.__name__):
+                document = deepcopy(original)
+                change(document)
+                raw = _packet_bytes(document)
+                self.verify(raw, expected_digest=sha256(raw).hexdigest(), ok=False)
+
+    def test_rejects_duplicate_json_fields_in_pinned_bytes(self):
+        raw = _packet_bytes(_offline_packet()).replace(b'"version":1', b'"version":1,"version":1', 1)
+        self.verify(raw, expected_digest=sha256(raw).hexdigest(), ok=False)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires owned Linux Unix sockets")
+    def test_linux_cli_observes_three_independent_enterprise_instances(self):
+        run = subprocess.run([sys.executable, "-B", "-m", "chameleon", "network", "demo-enterprise",
+                              str(_TOPOLOGY), "--instances", "3"], cwd=_ROOT, capture_output=True, timeout=25)
+        self.assertEqual((run.returncode, run.stderr), (0, b""), run.stderr.decode())
+        raw = run.stdout
+        document = json.loads(raw)
+        self.assertEqual((document["version"], document["scope"], document["instance_count"]), (1, _SCOPE, 3))
+        self.assert_verified_report(self.verify(raw, expected_digest=sha256(raw).hexdigest()), raw, 3)
+        for instance in document["instances"]:
+            a, b, server = instance["ports"]
+            self.assertEqual((a["machine_id"], b["machine_id"], server["machine_id"]),
+                             ("workstation-a", "workstation-b", _SERVER))
+            self.assertEqual(server["exchanges"], [])
+            forwarded, denied = a["exchanges"][-1], b["exchanges"][-1]
+            self.assertEqual((forwarded["egress_machine"], server["received"]), (_SERVER, [forwarded["egress"]]))
+            self.assertEqual((denied["egress_machine"], denied["egress"]), (None, None))
+            for workstation in (a, b):
+                self.assertEqual(workstation["received"], [row["egress"] for row in workstation["exchanges"]
+                                                          if row["egress_machine"] == workstation["machine_id"]])
+        observed = [instance["ports"][2]["received"][0] for instance in document["instances"]]
+        self.assertEqual(len(set(observed)), 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
