@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the descriptive report against sealed synthetic fixture bundles."""
 
+import base64
+from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, StringIO
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from chameleon.__main__ import main
 from chameleon.comparison import MAX_RUNS_PER_COHORT, ComparisonError, ComparisonLimitError, compare_bundles
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import EvidenceError
@@ -29,10 +34,11 @@ class FixtureProfileReportTests(unittest.TestCase):
     def bundle(
         self, *, world="blackout", timeout=60, fixture_exit=None, stdout=None, stdout_collector="fixture-stdout",
         paired=False, changes=None, add_foreign_trace=False, forged_trace_ref=False,
-        interrupted_trace=False, interrupted_exit_code=None,
+        interrupted_trace=False, interrupted_exit_code=None, run_id=None,
     ) -> EvidenceBundle:
-        run_id = f"{self.next_run:032x}"
-        self.next_run += 1
+        if run_id is None:
+            run_id = f"{self.next_run:032x}"
+            self.next_run += 1
         initial = metadata(run_id, world)
         if timeout != 60:
             plan = validate_world(initial["world"] | {"experiment": {"timeout_seconds": timeout, "restore_snapshot": True}})
@@ -123,6 +129,50 @@ class FixtureProfileReportTests(unittest.TestCase):
         self.assertEqual(report["candidate"]["runs"][0]["fixture_receipts"]["http"]["status_code"], 503)
         with self.assertRaisesRegex(ComparisonError, "incompatible lab"):
             compare_bundles([before], [after])
+
+    def test_cli_inspects_exact_fixture_receipts_only_from_the_report_manifest(self):
+        baseline = self.bundle(fixture_exit=1)
+        original = self.bundle(world="ghost-internet", fixture_exit=0, paired=True)
+        descriptor, = report_fixture_profiles([baseline], [original])["candidate"]["runs"]
+        run_id = descriptor["experiment_id"]
+        pin = descriptor["manifest_sha256"]
+        for kind, raw_line in zip(("dns", "http", "terminal"), transcript(0)[2].splitlines(keepends=True), strict=True):
+            with self.subTest(kind=kind):
+                stdout, stderr = StringIO(), StringIO()
+                args = ["evidence", "inspect-fixture-receipt", str(self.root), run_id, kind, "--manifest-sha256", pin]
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    self.assertEqual(main(args), 0, stderr.getvalue())
+                self.assertEqual(stderr.getvalue(), "")
+                self.assertEqual(json.loads(stdout.getvalue()), {
+                    "ok": True, "experiment_id": run_id, "manifest_sha256": pin, "event_id": kind,
+                    "raw_ref": descriptor["fixture_receipts"][kind]["raw_ref"],
+                    "encoding": "base64", "data": base64.b64encode(raw_line).decode("ascii"),
+                })
+
+        (self.root / run_id).rename(self.root / "original-bundle")
+        replacement = self.bundle(world="ghost-internet", fixture_exit=1, paired=True, run_id=run_id)
+        replacement.verify()
+        self.assertNotEqual(replacement.manifest.sha256, pin)
+        with replacement.open_artifact("fixture-stdout") as raw:
+            self.assertEqual(raw.read(), transcript(1)[2])
+
+        stdout, stderr = StringIO(), StringIO()
+        args = ["evidence", "inspect-fixture-receipt", str(self.root), run_id, "dns", "--manifest-sha256", pin]
+        with (
+            patch.object(EvidenceBundle, "verify", side_effect=AssertionError("Read evidence before checking the manifest")),
+            redirect_stdout(stdout), redirect_stderr(stderr),
+        ):
+            self.assertEqual(main(args), 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("manifest no longer matches", json.loads(stderr.getvalue())["error"])
+
+    def test_cli_fixture_receipt_requires_manifest_pin(self):
+        stdout, stderr = StringIO(), StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(SystemExit) as rejected:
+            main(["evidence", "inspect-fixture-receipt", str(self.root), "a" * 32, "dns"])
+        self.assertEqual(rejected.exception.code, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("--manifest-sha256", stderr.getvalue())
 
     def test_partial_receipts_keep_source_and_distinguish_missing_kinds(self):
         missing = self.bundle()

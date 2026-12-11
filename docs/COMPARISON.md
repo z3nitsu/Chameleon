@@ -38,7 +38,12 @@ In the browser workspace, choose **Fixture profiles** on the Compare screen. Sta
 
 The report shows fixture-origin DNS, HTTP and terminal receipts, positive process observations re-decoded from the retained trace, and any exit status recorded by the controller. Network smoke v2 reports also include reviewed filesystem observations. Each receipt and trace observation links to the run, raw artifact, byte offset and length. Counts distinguish a missing stdout artifact, a missing receipt in retained stdout, and an explicit `unavailable` outcome with the fixture's reported error. The report also shows stream decoding issues that can prevent later receipts from being read.
 
-Use `chameleon evidence inspect` with a trace event ID to read its original bytes. For a fixture receipt, pass its `raw_ref` through `RawReference.from_mapping` and read it with `EvidenceBundle.inspect`.
+Take the experiment ID and `manifest_sha256` from the report's run entry and use that run's evidence root. To inspect an event, supply the event ID from its trace reference. For a fixture receipt, select `dns`, `http`, or `terminal`. Both commands return the original bytes in base64 and reject a bundle that differs from the selected manifest.
+
+```sh
+chameleon evidence inspect "$EVIDENCE_ROOT" "$RUN_ID" "$EVENT_ID" --manifest-sha256 "$MANIFEST_SHA256"
+chameleon evidence inspect-fixture-receipt "$EVIDENCE_ROOT" "$RUN_ID" dns --manifest-sha256 "$MANIFEST_SHA256"
+```
 
 This descriptive report establishes neither protocol coverage nor observed absence, and recorded differences do not establish a causal effect of the world. The strict comparison without `--fixture-profiles` keeps its existing compatibility and coverage rules. Live paired execution and source observations for this cross-profile report remain pending qualification. [Evidence contract](EVIDENCE.md) · [Verification status](STATUS.md)
 

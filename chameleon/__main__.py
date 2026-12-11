@@ -283,6 +283,12 @@ def main(argv: list[str] | None = None) -> int:
     inspect.add_argument("root", type=Path, help="Private evidence root directory")
     inspect.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
     inspect.add_argument("event_id", help="Normalized event identifier")
+    inspect.add_argument("--manifest-sha256", help="Previously recorded digest of the sealed manifest")
+    inspect_receipt = operations.add_parser("inspect-fixture-receipt", help="Read original bytes for a reviewed fixture receipt")
+    inspect_receipt.add_argument("root", type=Path, help="Private evidence root directory")
+    inspect_receipt.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    inspect_receipt.add_argument("kind", choices=("dns", "http", "terminal"), help="Fixture receipt kind")
+    inspect_receipt.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
     pending = operations.add_parser("pending", help="Verify raw files indexed before a bundle was sealed")
     pending.add_argument("root", type=Path, help="Private evidence root directory")
     pending.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
@@ -709,6 +715,16 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "evidence":
             if args.action == "corroborate-network-smoke":
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
+            elif args.action == "inspect-fixture-receipt":
+                from .research_api import ResearchAPI, ResearchAPIError
+
+                try:
+                    receipt = ResearchAPI(args.root).inspect_fixture_receipt(
+                        args.experiment_id, args.kind, manifest_sha256=args.manifest_sha256,
+                    )
+                except ResearchAPIError as exc:
+                    raise ConfigurationError(str(exc)) from exc
+                output = {"ok": True, "manifest_sha256": args.manifest_sha256, **receipt.to_dict()}
             elif args.action == "verify-blackout-observations":
                 output = _verify_blackout_observations(args.root, args.experiment_id, args.manifest_sha256)
             elif args.action == "verify-qemu-resources":
@@ -737,7 +753,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": met, **output}, indent=2, sort_keys=True))
                 return 0 if met else 1
             else:
-                output = _check_evidence(args.root, args.experiment_id, args.action, getattr(args, "event_id", None))
+                output = _check_evidence(
+                    args.root, args.experiment_id, args.action, getattr(args, "event_id", None),
+                    manifest_sha256=getattr(args, "manifest_sha256", None),
+                )
         elif args.command == "compare":
             output = _compare(
                 args.root, args.baseline, args.candidate, candidate_root=args.candidate_root, fixture_profiles=args.fixture_profiles,
@@ -843,13 +862,20 @@ def _check_lab(path: Path, *, paused: bool, storage_policy: Path | None) -> dict
     return output
 
 
-def _check_evidence(root: Path, experiment_id: str, action: str, event_id: str | None) -> dict[str, object]:
+def _check_evidence(
+    root: Path, experiment_id: str, action: str, event_id: str | None, *, manifest_sha256: str | None = None,
+) -> dict[str, object]:
     from .evidence import EvidenceBundle, EvidenceError, inspect_pending
+    from .evidence_manifest import _SHA256
 
     try:
         if action == "pending":
             return {"ok": True, "pending": inspect_pending(root, experiment_id).to_dict()}
+        if manifest_sha256 is not None and not _SHA256.fullmatch(manifest_sha256):
+            raise EvidenceError("Invalid experiment manifest SHA-256")
         bundle = EvidenceBundle.open(root, experiment_id)
+        if manifest_sha256 is not None and bundle.manifest.sha256 != manifest_sha256:
+            raise EvidenceError("The experiment manifest no longer matches the requested SHA-256")
         if action == "verify":
             bundle.verify()
             return {
@@ -860,7 +886,10 @@ def _check_evidence(root: Path, experiment_id: str, action: str, event_id: str |
         for event in bundle.events():
             if event.event_id == event_id:
                 original = base64.b64encode(bundle.inspect(event.raw_ref)).decode("ascii")
-                return {"ok": True, "event": event.to_dict(), "raw_base64": original}
+                report = {"ok": True, "event": event.to_dict(), "raw_base64": original}
+                if manifest_sha256 is not None:
+                    report["manifest_sha256"] = manifest_sha256
+                return report
         raise EvidenceError("Event was not found in the evidence bundle")
     except EvidenceError as exc:
         raise ConfigurationError(str(exc)) from exc

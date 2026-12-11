@@ -9,9 +9,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from chameleon.__main__ import main
 from chameleon.evidence import EvidenceBundle, EvidenceError, EvidenceWriter, inspect_pending
 from chameleon.events import Event
 from chameleon.worlds import load_world
@@ -321,8 +323,11 @@ os._exit(23)
 
     def test_cli_verifies_and_inspects_a_real_bundle(self) -> None:
         self._write_event()
-        seal(self.writer, [coverage()])
-        for operation, suffix in (("verify", []), ("inspect", ["first-event"])):
+        manifest = seal(self.writer, [coverage()])
+        for operation, suffix in (
+            ("verify", []), ("inspect", ["first-event"]),
+            ("inspect", ["first-event", "--manifest-sha256", manifest.sha256]),
+        ):
             with self.subTest(operation=operation):
                 response = subprocess.run(
                     [sys.executable, "-B", "-m", "chameleon", "evidence", operation, str(self.root), RUN_ID, *suffix],
@@ -333,4 +338,42 @@ os._exit(23)
                     self.assertEqual(report["manifest"]["events"]["count"], 1)
                     self.assertEqual(report["evidence_status"], "complete")
                 else:
-                    self.assertEqual(base64.b64decode(report["raw_base64"]), b"execute\n")
+                    expected = {"ok": True, "event": observed(), "raw_base64": base64.b64encode(b"execute\n").decode("ascii")}
+                    if "--manifest-sha256" in suffix:
+                        expected["manifest_sha256"] = manifest.sha256
+                    self.assertEqual(report, expected)
+
+    def test_cli_inspect_refuses_resealed_same_id_before_reading_events_or_artifacts(self) -> None:
+        self._write_event()
+        original = seal(self.writer, [coverage()])
+        self.run_path.rename(self.root / "original-bundle")
+        writer = EvidenceWriter(self.root, metadata())
+        writer.add_artifact("source-log", "test-source", io.BytesIO(ARTIFACT.replace(b"execute", b"discard")))
+        writer.add_event(observed())
+        replacement = seal(writer, [coverage()])
+        self.assertNotEqual(replacement.sha256, original.sha256)
+        bundle = EvidenceBundle.open(self.root, RUN_ID)
+        event, = bundle.verify()
+        self.assertEqual(bundle.inspect(event.raw_ref), b"discard\n")
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        args = ["evidence", "inspect", str(self.root), RUN_ID, "first-event", "--manifest-sha256", original.sha256]
+        with (
+            patch.object(EvidenceBundle, "events", side_effect=AssertionError("Read events before checking the manifest")),
+            patch.object(EvidenceBundle, "inspect", side_effect=AssertionError("Read raw bytes before checking the manifest")),
+            redirect_stdout(stdout), redirect_stderr(stderr),
+        ):
+            self.assertEqual(main(args), 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("manifest no longer matches", json.loads(stderr.getvalue())["error"])
+
+    def test_cli_inspect_refuses_malformed_manifest_pin_before_opening_bundle(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        args = ["evidence", "inspect", str(self.root), RUN_ID, "first-event", "--manifest-sha256", "A" * 64]
+        with (
+            patch.object(EvidenceBundle, "open", side_effect=AssertionError("Opened a bundle before validating the pin")),
+            redirect_stdout(stdout), redirect_stderr(stderr),
+        ):
+            self.assertEqual(main(args), 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(json.loads(stderr.getvalue()), {"ok": False, "error": "Invalid experiment manifest SHA-256"})
