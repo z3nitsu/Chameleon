@@ -11,11 +11,14 @@ import unittest
 from unittest.mock import patch
 
 from chameleon import network_smoke_store as storage, smoke_evidence
+from chameleon.collection import ingest_http_log
+from chameleon.comparison import ComparisonError, compare_bundles
+from chameleon.comparison_verification import ReportVerificationError, verify_comparison_report
 from chameleon.config import decode_json_object
 from chameleon.console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
 from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RunRecord, RunSpec
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
-from chameleon.evidence_manifest import MAX_EVENT_BYTES, CoverageStatus, EvidenceError
+from chameleon.evidence_manifest import MAX_EVENT_BYTES, CoverageRecord, CoverageStatus, EvidenceError, canonical_json
 from chameleon.events import EventType, RawReference
 from chameleon.fixture_receipts import FixtureId
 from chameleon.http_log import HTTP_LOG_COLLECTOR
@@ -28,6 +31,8 @@ from chameleon.paired_http_evidence import (
 from chameleon.paired_network_smoke_evidence import PairedNetworkSmokeProvenance, PairedNetworkSmokeRole
 from chameleon.pcap import PCAP_COLLECTOR
 from chameleon.replay import prepare_bundle_replay
+from chameleon.simulator_boot import enroll_simulator_boot
+from chameleon.worlds import validate_world
 from test_http_log import LINE
 from test_network_smoke_definition import BOOT as ANALYSIS_BOOT, PAIRED_IMAGE, PEER as ANALYSIS_PEER, inputs
 from test_network_smoke_evidence import result, transcript
@@ -35,6 +40,9 @@ from test_network_smoke_store import DEPLOYMENT, RUN
 from test_paired_dns_capture_evidence import NAMESPACE, SOCKET, capture, envelope
 from test_simulator_paired_console import link_frame, ready_frame
 from test_simulator_paired_definition import BOOT, BOOT_POLICY, IMAGE, PEER, bind
+
+
+_CANDIDATE = "d" * 32
 
 
 def _read_artifact(bundle, artifact):
@@ -67,14 +75,21 @@ class PairedHttpStoreTests(unittest.TestCase):
         self.prefix = b"boot chatter\n" + link_frame() + encode_http_console_source(BOOT) + ready_frame()
         self.evidence = self._evidence(self.prefix + encode_http_console_row(LINE, offset=0))
 
-    def _reserve(self, **changes):
-        self.store.reserve(RUN, **(self.reservation | changes))
+    def _reserve(self, *, run_id=RUN, **changes):
+        self.store.reserve(run_id, **(self.reservation | changes))
 
-    def _prepare(self, *, analysis=True, **changes):
-        self._reserve(**changes)
-        self.store.stage_simulator_readiness(RUN, self.prefix)
+    def _prepare(self, *, run_id=RUN, analysis=True, **changes):
+        self._reserve(run_id=run_id, **changes)
+        self.store.stage_simulator_readiness(run_id, self.prefix)
         if analysis:
-            self.store.stage_capture(RUN, result(transcript(0)[0]))
+            self.store.stage_capture(run_id, result(transcript(0)[0]))
+
+    def _publish_http_run(self, run_id, *, retain_capture=True):
+        self._prepare(run_id=run_id)
+        if retain_capture:
+            evidence = self._evidence(self.prefix + encode_http_console_row(LINE, offset=0), run_id=run_id)
+            self.store.stage_http_capture(run_id, evidence)
+        return self.store.publish(self._terminal(run_id=run_id))
 
     def _evidence(self, console, *, run_id=RUN, prefix=None):
         return PairedHttpEvidence.from_capture(
@@ -233,23 +248,42 @@ class PairedHttpStoreTests(unittest.TestCase):
         self.assertEqual(storage.read_paired_http_evidence(bundle), self.evidence)
         self.assertEqual([item.status for item in self._http_coverage(bundle)], [CoverageStatus.PARTIAL] * 2)
 
-    def _reseal(self, original, *, omitted_artifact=None, change_raw=False, change_event=False, change_coverage=False):
+    def _reseal(
+        self, original, *, omitted_artifact=None, change_raw=False, change_event=False, change_coverage=False,
+        change_locator=False, omit_http_response_coverage=False, alias_http=False, add_unavailable_http=False,
+    ):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         manifest = original.manifest
-        writer = EvidenceWriter(root, manifest.run.to_dict())
+        metadata = manifest.run.to_dict()
+        artifact_aliases = {}
+        if alias_http:
+            for collector in metadata["collectors"]:
+                if collector["id"] == HTTP_LOG_COLLECTOR.id:
+                    collector["id"] = "another-http-source"
+            artifact_aliases = {name: f"alternate-{name}" for name in self._http_artifacts(original)}
+        if add_unavailable_http:
+            metadata["collectors"].append(HTTP_LOG_COLLECTOR.to_dict())
+        writer = EvidenceWriter(root, metadata)
         for record in manifest.artifacts:
             if record.artifact_id == omitted_artifact:
                 continue
             data = _read_artifact(original, record)
             if change_raw and record.artifact_id == PAIRED_HTTP_LOG_ARTIFACT:
                 data = data.replace(b"200", b"503")
-            writer.add_artifact(record.artifact_id, record.collector_id, BytesIO(data))
+            collector = "another-http-source" if alias_http and record.collector_id == HTTP_LOG_COLLECTOR.id else record.collector_id
+            writer.add_artifact(artifact_aliases.get(record.artifact_id, record.artifact_id), collector, BytesIO(data))
         for event in original.verify():
             if event.raw_ref.artifact_id == omitted_artifact:
                 continue
             data = event.to_dict()
             if change_event and event.event_type is EventType.HTTP_RESPONSE:
                 data["payload"]["status_code"] = 503
+            if change_locator and event.event_type is EventType.HTTP_RESPONSE:
+                data["raw_ref"]["offset"] += 1
+                data["raw_ref"]["length"] -= 1
+            if alias_http and event.collector == HTTP_LOG_COLLECTOR:
+                data["collector"]["id"] = "another-http-source"
+                data["raw_ref"]["artifact_id"] = artifact_aliases[event.raw_ref.artifact_id]
             writer.add_event(data)
         coverage = []
         for item in manifest.coverage:
@@ -257,12 +291,22 @@ class PairedHttpStoreTests(unittest.TestCase):
                 continue
             if change_coverage and item.collector_id == HTTP_LOG_COLLECTOR.id:
                 item = replace(item, status=CoverageStatus.COMPLETE)
+            if (omit_http_response_coverage and item.collector_id == HTTP_LOG_COLLECTOR.id
+                    and item.event_type is EventType.HTTP_RESPONSE):
+                continue
+            if alias_http and item.collector_id == HTTP_LOG_COLLECTOR.id:
+                item = replace(item, collector_id="another-http-source", artifact_id=artifact_aliases.get(item.artifact_id))
             coverage.append(item.to_dict())
+        if add_unavailable_http:
+            coverage.extend(
+                CoverageRecord(HTTP_LOG_COLLECTOR.id, kind, CoverageStatus.UNAVAILABLE, None, None, None).to_dict()
+                for kind in (EventType.HTTP_REQUEST, EventType.HTTP_RESPONSE)
+            )
         writer.seal(
             ended_at=manifest.ended_at, outcome=manifest.outcome.value, exit_code=manifest.exit_code,
             cleanup=manifest.cleanup.value, coverage=coverage, limitations=list(manifest.limitations),
         )
-        altered = EvidenceBundle.open(root, RUN)
+        altered = EvidenceBundle.open(root, manifest.run.experiment_id)
         altered.verify()
         return altered
 
@@ -280,3 +324,92 @@ class PairedHttpStoreTests(unittest.TestCase):
                 altered = self._reseal(bundle, **changes)
                 with self.assertRaisesRegex(EvidenceError, message):
                     storage.read_paired_http_evidence(altered)
+
+    def test_strict_comparison_replays_retained_http_events_and_their_coverage(self):
+        baseline = self._publish_http_run(RUN)
+        candidate = self._publish_http_run(_CANDIDATE)
+        report = compare_bundles((baseline,), (candidate,)).to_dict()
+        http = [finding for finding in report["findings"] if finding["collector_id"] == HTTP_LOG_COLLECTOR.id]
+        self.assertEqual({finding["event_type"] for finding in http}, {"http-request", "http-response"})
+        self.assertTrue(all(finding["classification"] == "observed-in-both" for finding in http))
+
+        for change in ("change_event", "change_locator", "change_coverage"):
+            with self.subTest(change=change):
+                altered = self._reseal(candidate, **{change: True})
+                with self.assertRaisesRegex(ComparisonError, "Evidence verification failed") as failure:
+                    compare_bundles((baseline,), (altered,))
+                self.assertIsInstance(failure.exception.__cause__, storage.NetworkSmokeStoreError)
+
+    def test_strict_comparison_keeps_unavailable_http_when_capture_was_not_retained(self):
+        baseline = self._publish_http_run(RUN)
+        candidate = self._publish_http_run(_CANDIDATE, retain_capture=False)
+        report = compare_bundles((baseline,), (candidate,)).to_dict()
+        http = [finding for finding in report["findings"] if finding["collector_id"] == HTTP_LOG_COLLECTOR.id]
+        self.assertEqual(len(http), 2)
+        self.assertTrue(all(finding["classification"] == "indeterminate" for finding in http))
+        altered = self._reseal(candidate, omit_http_response_coverage=True)
+        with self.assertRaisesRegex(ComparisonError, "Evidence verification failed"):
+            compare_bundles((baseline,), (altered,))
+
+    def test_strict_comparison_refuses_paired_http_aliased_as_a_generic_collector(self):
+        for run_ids, retained in (((RUN, _CANDIDATE), True), (("e" * 32, "f" * 32), False)):
+            with self.subTest(retained=retained):
+                baseline, candidate = (
+                    self._reseal(self._publish_http_run(run_id, retain_capture=retained), alias_http=True)
+                    for run_id in run_ids
+                )
+                with self.assertRaises(ComparisonError) as failure:
+                    compare_bundles((baseline,), (candidate,))
+                self.assertIn("require the reviewed HTTP collector", str(failure.exception.__cause__))
+
+    def test_strict_comparison_refuses_unavailable_http_claim_for_a_disabled_world(self):
+        settings = BOOT.world.settings()
+        settings["name"] = "custom"
+        settings["network"]["http"] = {"enabled": False}
+        world = validate_world(settings)
+        boot = enroll_simulator_boot(world, replace(BOOT.pins, http_sha256=None))
+        peer = replace(self.paired.simulator_peer, boot_enrollment_sha256=boot.sha256)
+        paired = replace(self.paired, simulator_boot=boot, simulator_peer=peer, simulator_image=replace(
+            self.paired.simulator_image, enrollment_sha256=boot.sha256, peer_enrollment_sha256=peer.sha256,
+        ))
+        spec = replace(self.spec, world_sha256=world.sha256)
+        bundles = []
+        for run_id in (RUN, _CANDIDATE):
+            self._reserve(run_id=run_id, paired=paired, spec=spec, world=world, capture_http=False)
+            bundle = self.store.publish(self._terminal(
+                run_id=run_id, spec=spec, outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE,
+            ))
+            bundles.append(self._reseal(bundle, add_unavailable_http=True))
+        with self.assertRaises(ComparisonError) as failure:
+            compare_bundles(bundles[:1], bundles[1:])
+        self.assertIn("requires HTTP enabled in the enrolled simulator world", str(failure.exception.__cause__))
+
+    def test_strict_comparison_accepts_unpaired_http_log_with_the_same_raw_artifact_name(self):
+        metadata = self._publish_http_run(RUN).manifest.run.to_dict()
+        metadata.update(collectors=[HTTP_LOG_COLLECTOR.to_dict()], required_coverage=[])
+        root = self.root / "generic"
+        root.mkdir()
+        bundles = []
+        for run_id in (RUN, _CANDIDATE):
+            writer = EvidenceWriter(root, metadata | {"experiment_id": run_id})
+            ingest_http_log(writer, LINE, artifact_id=PAIRED_HTTP_LOG_ARTIFACT)
+            writer.seal(ended_at="2026-12-08T00:00:02Z", outcome="failed", exit_code=None, cleanup="verified",
+                        coverage=[], limitations=[])
+            bundles.append(EvidenceBundle.open(root, run_id))
+        report = compare_bundles(bundles[:1], bundles[1:]).to_dict()
+        self.assertEqual({finding["classification"] for finding in report["findings"]}, {"observed-in-both"})
+
+    def test_saved_report_with_current_pins_cannot_reopen_a_resealed_false_http_observation(self):
+        baseline = self._publish_http_run(RUN)
+        candidate = self._publish_http_run(_CANDIDATE)
+        report_path = self.root / "comparison.json"
+        valid = compare_bundles((baseline,), (candidate,)).to_dict()
+        report_path.write_bytes(canonical_json(valid) + b"\n")
+        self.assertEqual(verify_comparison_report(report_path, self.root).kind, "strict")
+
+        altered = self._reseal(candidate, change_locator=True)
+        with patch("chameleon.comparison.verify_paired_http_events"):
+            altered_report = compare_bundles((baseline,), (altered,)).to_dict()
+        report_path.write_bytes(canonical_json(altered_report) + b"\n")
+        with self.assertRaisesRegex(ReportVerificationError, "Evidence required by the report failed verification"):
+            verify_comparison_report(report_path, self.root, candidate_root=altered._path.parent)

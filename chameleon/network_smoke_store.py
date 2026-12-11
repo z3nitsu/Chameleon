@@ -107,6 +107,7 @@ TRANSPORT_METADATA_ARTIFACT = "paired-transport-metadata"
 _DNS_TYPES = (EventType.DNS_QUERY, EventType.DNS_RESPONSE)
 _TCP_TYPES = (EventType.CONNECTION_ATTEMPT, EventType.CONNECTION_OUTCOME)
 _HTTP_TYPES = (EventType.HTTP_REQUEST, EventType.HTTP_RESPONSE)
+_HTTP_ARTIFACTS = {PAIRED_HTTP_CONSOLE_ARTIFACT, PAIRED_HTTP_LOG_ARTIFACT, PAIRED_HTTP_INDEX}
 
 
 class NetworkSmokeStoreError(SmokeEvidenceError):
@@ -601,6 +602,12 @@ def _retained_bytes(bundle: EvidenceBundle, artifact: str, maximum: int) -> byte
 
 def read_paired_http_evidence(bundle: EvidenceBundle) -> PairedHttpEvidence:
     """Verify HTTP rows and the exact console bytes from which they were exported."""
+    return _read_verified_paired_http(bundle, verified_events=None)
+
+
+def _read_verified_paired_http(
+    bundle: EvidenceBundle, *, verified_events: tuple[Event, ...] | None,
+) -> PairedHttpEvidence:
     provenance = read_paired_network_smoke_provenance(bundle)
     verify_paired_network_smoke_readiness(bundle, provenance)
     manifest = bundle.manifest
@@ -610,7 +617,7 @@ def read_paired_http_evidence(bundle: EvidenceBundle) -> PairedHttpEvidence:
     ):
         raise NetworkSmokeStoreError("The bundle lacks the reviewed optional simulator HTTP collector")
     artifacts = {record.artifact_id for record in manifest.artifacts if record.collector_id == source}
-    if artifacts != {PAIRED_HTTP_CONSOLE_ARTIFACT, PAIRED_HTTP_LOG_ARTIFACT, PAIRED_HTTP_INDEX}:
+    if artifacts != _HTTP_ARTIFACTS:
         raise NetworkSmokeStoreError("The bundle lacks the three reviewed simulator HTTP artifacts")
     try:
         evidence = PairedHttpEvidence.decode(
@@ -623,13 +630,51 @@ def read_paired_http_evidence(bundle: EvidenceBundle) -> PairedHttpEvidence:
         expected = evidence.normalize().events
     except PairedHttpEvidenceError as exc:
         raise NetworkSmokeStoreError("The sealed HTTP access evidence is invalid") from exc
+    observed = bundle.verify() if verified_events is None else verified_events
     if (
-        tuple(event for event in bundle.verify() if event.collector.id == source) != expected
+        tuple(event for event in observed if event.collector.id == source) != expected
         or tuple(item for item in manifest.coverage if item.collector_id == source)
         != _positive_coverage(expected, _HTTP_TYPES, collector_id=source, artifact_id=PAIRED_HTTP_LOG_ARTIFACT)
     ):
         raise NetworkSmokeStoreError("The sealed HTTP observations or coverage differ from the original access rows")
     return evidence
+
+
+def verify_paired_http_events(bundle: EvidenceBundle, *, verified_events: tuple[Event, ...]) -> None:
+    """Verify claimed paired HTTP observations, including the no-capture state."""
+    manifest = bundle.manifest
+    collectors = dict(manifest.run.collectors)
+    names = {record.artifact_id for record in manifest.artifacts}
+    source = HTTP_LOG_COLLECTOR.id
+    paired = (
+        PAIRED_ENROLLMENT_COLLECTOR.id in collectors or PAIRED_STARTUP_COLLECTOR.id in collectors
+        or bool(names & {PAIRED_ENROLLMENT_ARTIFACT, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX})
+    )
+    if paired and (
+        any(event.event_type in _HTTP_TYPES and event.collector.id != source for event in verified_events)
+        or any(item.event_type in _HTTP_TYPES and item.collector_id != source for item in manifest.coverage)
+    ):
+        raise NetworkSmokeStoreError("Paired HTTP observations and coverage require the reviewed HTTP collector")
+    claims = bool(names & {PAIRED_HTTP_CONSOLE_ARTIFACT, PAIRED_HTTP_INDEX}) or (
+        paired and PAIRED_HTTP_LOG_ARTIFACT in names
+    )
+    if not claims and not (paired and source in collectors):
+        return
+    if claims or any(record.collector_id == source for record in manifest.artifacts):
+        _read_verified_paired_http(bundle, verified_events=verified_events)
+        return
+
+    provenance = read_paired_network_smoke_provenance(bundle)
+    if provenance.simulator_boot.world.settings()["network"]["http"]["enabled"] is not True:
+        raise NetworkSmokeStoreError("Paired HTTP collection requires HTTP enabled in the enrolled simulator world")
+    if (
+        collectors[source] != HTTP_LOG_COLLECTOR.version
+        or any(collector == source for collector, _ in manifest.run.required_coverage)
+        or any(event.collector.id == source for event in verified_events)
+        or tuple(item for item in manifest.coverage if item.collector_id == source)
+        != _positive_coverage((), _HTTP_TYPES, collector_id=source, artifact_id=PAIRED_HTTP_LOG_ARTIFACT)
+    ):
+        raise NetworkSmokeStoreError("The sealed HTTP coverage must be unavailable without a retained paired capture")
 
 
 def read_paired_resource_evidence(bundle: EvidenceBundle) -> PairedResourceCapture | None:

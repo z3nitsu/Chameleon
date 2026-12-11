@@ -17,9 +17,10 @@ from .ethernet_broker_inventory import verify_ethernet_broker_inventory
 from .ethernet_broker_verify import verify_ethernet_broker_events
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceManifest, canonical_json
+from .events import ClockBasis, Event, EventType, ResourceSample
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .network_smoke_evidence import NetworkSmokeTraceLimitError, network_smoke_collection_profile, verify_network_smoke_trace
-from .events import ClockBasis, Event, EventType, ResourceSample
+from .network_smoke_store import verify_paired_http_events
 from .normalization import NORMALIZATION_VERSION, NormalizationError, normalize_events
 from .resource_qualification import ResourceQualificationError, verify_qemu_resource_events
 
@@ -272,6 +273,7 @@ def _read_run(bundle: EvidenceBundle) -> _Run:
         events = bundle.verify()
         verify_ethernet_broker_events(bundle, events)
         verify_ethernet_broker_inventory(bundle, events)
+        verify_paired_http_events(bundle, verified_events=events)
     except EvidenceError as exc:
         raise ComparisonError(f"Evidence verification failed for experiment {manifest.run.experiment_id}") from exc
     try:
