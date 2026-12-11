@@ -3,16 +3,21 @@
 import io
 import json
 import signal
+import sqlite3
+import sys
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch, sentinel
 
 import test_connected_link_observation as scripted_link
+import test_paired_lab_config as scripted_enrollment
 import test_paired_network_smoke_backend as scripted_pair
-from chameleon import paired_cli
+from chameleon import paired_cli, paired_lab_config
 from chameleon.__main__ import main
 from chameleon.config import ConfigurationError
 from chameleon.controller import CleanupStatus, ContainmentRejected, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec
@@ -20,6 +25,7 @@ from chameleon.controller_status import RetainedPausedReport
 from chameleon.events import EventType
 from chameleon.fixture_receipts import FixtureId
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
+from chameleon.paused_report import encode_paused_report
 from chameleon.simulator_link import LinkRole
 from chameleon.smoke_journal import Mutation
 
@@ -326,13 +332,108 @@ class PairedControllerCliIntegrationTests(unittest.TestCase):
             })
         self.assertRegex(report["paused_report_sha256"], r"^[0-9a-f]{64}$")
 
-    def invoke(self, operation, state, *flags, expected_code=0):
+    def test_verify_paused_binds_original_retained_run_and_report_to_separately_read_lab(self):
+        path_type = type(Path())
+        original_lstat = path_type.lstat
+        scenario = scripted_pair.PairedNetworkSmokeBackendTests()
+        self.addCleanup(scenario.doCleanups)
+        scenario.setUp()
+        with patch.object(paired_cli, "load_paired_lab", return_value=scenario.lab):
+            source = self.invoke("qualify-paused", scenario.root, "--operator-authorized")
+        digest = source["paused_report_sha256"]
+        run_id = source["record"]["run_id"]
+        mutations = tuple(scenario.mutations)
+        database = scenario.root / "controller.sqlite3"
+        enrollment = scripted_enrollment.PairedLabConfigTests()
+        enrollment.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        enrollment.reads = []
+        enrollment._populate(lab=scenario.lab, native=sys.platform == "linux")
+        lab = Path(f"{enrollment.prefix}/pair.json")
+
+        def rewrite(statement, *values):
+            with closing(sqlite3.connect(database)) as db, db:
+                self.assertEqual(db.execute(statement, values).rowcount, 1)
+
+        def verify(*, run=run_id, pin=digest, state=scenario.root):
+            return self.invoke_result("verify-paused", state, "--run", run, "--report-sha256", pin, lab=lab)
+
+        def assert_refused(message, *, run=run_id, pin=digest):
+            before = database.read_bytes()
+            code, output, error = verify(run=run, pin=pin)
+            self.assertEqual((code, output), (1, ""))
+            problem = json.loads(error)
+            self.assertIs(problem["ok"], False)
+            self.assertIn(message, problem["error"])
+            self.assertEqual(database.read_bytes(), before)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(path_type, "lstat", original_lstat))
+            stack.enter_context(patch.object(
+                paired_cli, "PairedNetworkSmokeSession", side_effect=AssertionError("unexpected provider setup"),
+            ))
+            if sys.platform != "linux":
+                stack.enter_context(patch.object(paired_lab_config, "_require_linux"))
+                stack.enter_context(patch.object(paired_lab_config, "_read_operator_file", side_effect=enrollment._read))
+
+            before = database.read_bytes()
+            code, output, error = verify()
+            self.assertEqual((code, error), (0, ""))
+            self.assertEqual(json.loads(output), {**source, "enrollment_verified": True})
+            self.assertEqual(self.invoke("show-paused", scenario.root, "--run", run_id), source)
+            self.assertEqual(database.read_bytes(), before)
+
+            backup = Path(self.enterContext(TemporaryDirectory())).resolve()
+            restored = backup / database.name
+            restored.write_bytes(before)
+            restored.chmod(0o600)
+            self.assertEqual(verify(state=backup), (0, output, ""))
+            self.assertEqual(list(backup.iterdir()), [restored])
+            self.assertEqual(restored.read_bytes(), before)
+
+            assert_refused("requires a lowercase report SHA-256 digest", pin="D" * 64)
+            assert_refused("differs from the expected digest", pin="d" * 64)
+            assert_refused("Invalid recorded run ID", run="invalid-run")
+            assert_refused("No successful paired paused qualification was retained for the selected run", run=SOURCE_ID)
+
+            enrollment._json("pair.json", enrollment.document | {"deployment_sha256": "d" * 64})
+            assert_refused("differs from the selected paired lab enrollment")
+            enrollment._json("pair.json", enrollment.document)
+
+            rewrite("UPDATE lab SET lab_id = ? WHERE singleton = 1", "other-pair")
+            assert_refused("differs from the selected paired lab enrollment")
+            rewrite("UPDATE lab SET lab_id = ? WHERE singleton = 1", scenario.lab.lab_id)
+            rewrite("UPDATE runs SET timeout_seconds = timeout_seconds + 1 WHERE run_id = ?", run_id)
+            assert_refused("differs from the selected paired lab enrollment")
+            rewrite("UPDATE runs SET timeout_seconds = timeout_seconds - 1 WHERE run_id = ?", run_id)
+
+            observation = deepcopy(source["paused_observation"])
+            roles = observation["roles"]
+            roles["analysis"], roles["simulator"] = roles["simulator"], roles["analysis"]
+            changed, changed_digest = encode_paused_report(observation)
+            rewrite("UPDATE paused_reports SET report_json = ?, report_sha256 = ? WHERE run_id = ?",
+                    changed, changed_digest, run_id)
+            historical = self.invoke("show-paused", scenario.root, "--run", run_id)
+            self.assertEqual(historical["paused_observation"], observation)
+            self.assertEqual(historical["paused_report_sha256"], changed_digest)
+            assert_refused("role UUIDs differ", pin=changed_digest)
+
+            changed, changed_digest = encode_paused_report(observation | {"unreviewed": True})
+            rewrite("UPDATE paused_reports SET report_json = ?, report_sha256 = ? WHERE run_id = ?",
+                    changed, changed_digest, run_id)
+            assert_refused("not a valid paired paused qualification", pin=changed_digest)
+        self.assertEqual(tuple(scenario.mutations), mutations)
+
+    def invoke_result(self, operation, state, *flags, lab=LAB):
         output, errors = io.StringIO(), io.StringIO()
-        lab = [] if operation == "show-paused" else ["--lab", str(LAB)]
+        enrollment = [] if operation == "show-paused" else ["--lab", str(lab)]
         with redirect_stdout(output), redirect_stderr(errors):
-            code = main(["paired", operation, *lab, "--state", str(state), *flags])
-        self.assertEqual((code, errors.getvalue()), (expected_code, ""))
-        return json.loads(output.getvalue())
+            code = main(["paired", operation, *enrollment, "--state", str(state), *flags])
+        return code, output.getvalue(), errors.getvalue()
+
+    def invoke(self, operation, state, *flags, expected_code=0):
+        code, output, errors = self.invoke_result(operation, state, *flags)
+        self.assertEqual((code, errors), (expected_code, ""))
+        return json.loads(output)
 
 
 if __name__ == "__main__":

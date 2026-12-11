@@ -6,12 +6,13 @@ import sqlite3
 from dataclasses import asdict
 from pathlib import Path
 from time import monotonic
+from typing import cast
 from uuid import UUID, uuid4
 
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .connected_link_observation import inspect_connected_link_before_capture
 from .controller import Budget, CleanupStatus, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord
-from .controller_status import ControllerStatusError, inspect_paused_report
+from .controller_status import ControllerStatusError, RetainedPausedReport, inspect_paused_report
 from .evidence_manifest import experiment_id, validate_replay_source_manifest
 from .link_firewall import LinkFirewallError, render_link_firewall
 from .link_hook_inventory import LinkHookInventoryError
@@ -76,19 +77,57 @@ def _paired_paused_report(record: RunRecord, observation: object) -> bool:
     return len(domains) == 2
 
 
-def show_paired_paused_report(state: Path, *, run_id: str | None = None) -> tuple[int, dict[str, object]]:
-    """Read a completed qualification from the existing private state."""
+def _retained_paired_pause(state: Path, run_id: str | None) -> RetainedPausedReport | None:
     try:
         retained = inspect_paused_report(state, run_id=run_id)
     except ControllerStatusError as exc:
         raise ConfigurationError(str(exc)) from exc
-    if retained is None:
-        return 1, {"ok": False, "status": "no-paused-report", "record": None}
-    if not _paired_paused_report(retained.record, retained.observation):
+    if retained is not None and not _paired_paused_report(retained.record, retained.observation):
         raise ConfigurationError("The retained observation is not a valid paired paused qualification")
+    return retained
+
+
+def _paired_pause_result(retained: RetainedPausedReport) -> tuple[int, dict[str, object]]:
     code, result = _managed_record_result(retained.record, ok=True, status="paused-verified")
     result.update(paused_observation=retained.observation, paused_report_sha256=retained.sha256)
     return code, result
+
+
+def show_paired_paused_report(state: Path, *, run_id: str | None = None) -> tuple[int, dict[str, object]]:
+    """Read a completed qualification from the existing private state."""
+    retained = _retained_paired_pause(state, run_id)
+    if retained is None:
+        return 1, {"ok": False, "status": "no-paused-report", "record": None}
+    return _paired_pause_result(retained)
+
+
+def verify_paired_paused_report(
+    lab_path: Path, state: Path, *, run_id: str, report_sha256: str,
+) -> dict[str, object]:
+    """Match a historical paused qualification to the selected lab and independent observation pin."""
+    if type(run_id) is not str:
+        raise ConfigurationError("Paired paused verification requires an explicit run ID")
+    if type(report_sha256) is not str or not _DIGEST.fullmatch(report_sha256):
+        raise ConfigurationError("Paired paused verification requires a lowercase report SHA-256 digest")
+    retained = _retained_paired_pause(state, run_id)
+    if retained is None:
+        raise ConfigurationError("No successful paired paused qualification was retained for the selected run")
+    if retained.sha256 != report_sha256:
+        raise ConfigurationError("The retained paused qualification report SHA-256 differs from the expected digest")
+
+    lab = load_paired_lab(lab_path)
+    record = retained.record
+    if (lab.lab_id, lab.sha256, lab.run_spec) != (record.lab_id, record.lab_binding_sha256, record.spec):
+        raise ConfigurationError("The retained paused qualification differs from the selected paired lab enrollment")
+    roles = cast(dict[str, dict[str, object]], retained.observation["roles"])
+    if (roles["analysis"]["domain_uuid"], roles["simulator"]["domain_uuid"]) != (
+        lab.analysis.binding.domain_uuid, lab.simulator.binding.domain_uuid,
+    ):
+        raise ConfigurationError("The retained paused qualification role UUIDs differ from the selected paired lab enrollment")
+
+    _, result = _paired_pause_result(retained)
+    result["enrollment_verified"] = True
+    return result
 
 
 def run_paired_preflight(lab_path: Path) -> dict[str, object]:

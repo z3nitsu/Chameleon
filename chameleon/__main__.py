@@ -292,6 +292,11 @@ def main(argv: list[str] | None = None) -> int:
     paired_paused_report = paired_actions.add_parser("show-paused", help="Read a retained successful paused qualification")
     paired_paused_report.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
     paired_paused_report.add_argument("--run", help="Run UUID as 32 lowercase hex characters (default: latest retained)")
+    paired_verify_paused = paired_actions.add_parser("verify-paused", help="Verify a retained qualification against the original lab and report digest")
+    paired_verify_paused.add_argument("--lab", required=True, type=Path, help="Protected original paired operator enrollment JSON")
+    paired_verify_paused.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
+    paired_verify_paused.add_argument("--run", required=True, help="Run UUID as 32 lowercase hex characters")
+    paired_verify_paused.add_argument("--report-sha256", required=True, help="Independently retained paused report SHA-256")
     for action, description in (
         ("run", "Run the reviewed paired network fixture"),
         ("recover", "Recover the paired lab's pending controller record"),
@@ -837,7 +842,7 @@ def main(argv: list[str] | None = None) -> int:
             from .paired_cli import (
                 prepare_paired_link, prepare_paired_provider, prepare_paired_role_baseline, render_paired_link,
                 render_paired_role_baseline, run_paired_command, run_paired_link_check, run_paired_preflight,
-                show_paired_paused_report,
+                show_paired_paused_report, verify_paired_paused_report,
             )
 
             if args.action == "preflight":
@@ -873,6 +878,8 @@ def main(argv: list[str] | None = None) -> int:
                 exit_code, output = show_paired_paused_report(args.state, run_id=args.run)
                 print(json.dumps(output, indent=2, sort_keys=True))
                 return exit_code
+            elif args.action == "verify-paused":
+                output = verify_paired_paused_report(args.lab, args.state, run_id=args.run, report_sha256=args.report_sha256)
             else:
                 manifest_sha256 = getattr(args, "manifest_sha256", None)
                 pin = {} if manifest_sha256 is None else {"source_manifest_sha256": manifest_sha256}
