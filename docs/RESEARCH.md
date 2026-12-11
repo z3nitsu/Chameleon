@@ -1,6 +1,6 @@
 # Local research API
 
-`chameleon.research_api.ResearchAPI` is the Python read interface for a private evidence root, for example the `evidence` directory under an operator's enrolled controller state. The operator can supply a second local `Path` as `candidate_root` for fixture profile reports. A caller supplies experiment and event IDs to look up records. All operations work offline.
+`chameleon.research_api.ResearchAPI` is the Python read interface for a private evidence root, for example the `evidence` directory under an operator's enrolled controller state. The operator can supply a second local `Path` as `candidate_root` for fixture profiles and saved comparisons. A caller supplies experiment and event IDs to look up records. All operations work offline.
 
 | Operation | Result and limits |
 | --- | --- |
@@ -10,6 +10,7 @@
 | `inspect(run_id, event_id, manifest_sha256=None)` | Verifies the bundle and returns the raw artifact ID, byte offset, length, and Base64 encoding of the original span. The event determines the locator. |
 | `compare(baseline, candidate)` | Verifies and compares up to eight distinct run IDs per cohort, within the comparison engine's combined evidence limits. Comparison findings retain their raw evidence references. |
 | `fixture_profiles(baseline, candidate)` | Reads the baseline from the primary root and the candidate from the enrolled candidate root, or from the primary root when serving one. Returns the bounded descriptive report for the pinned `network-smoke` fixture. |
+| `verify_saved_report(raw, candidate_source=None)` | Recomputes a saved strict comparison or fixture profile report using the report's manifest digests. Returns `kind`, the SHA-256 of the original file bytes, the selected `candidate_source`, and the recomputed `report`. |
 | `inspect_fixture_receipt(run_id, kind, source="primary", manifest_sha256=None)` | Verifies the bundle and returns the exact retained DNS, HTTP, or terminal receipt bytes. The server derives the locator from the verified fixture stdout. |
 | `list_udp_probe_packets(after_run_id=None, limit=20)` | Lists canonical packet run IDs with ordinary completion markers in the operator-selected `udp_packet_root`. It scans at most 512 entries and returns up to 20 IDs. |
 | `udp_probe_packet(run_id)` | Runs the offline packet verifier and returns its report, including the manifest SHA-256 and broker evidence locators. |
@@ -62,6 +63,7 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `GET /api/v1/dns-studies/{run_id}/artifacts/{kind}` | Requires `manifest_sha256`, `instance_id`, and `machine_id` from the verified report. Kind is `broker` or `console`. |
 | `POST /api/v1/compare` | JSON object with `baseline` and `candidate` ID arrays |
 | `POST /api/v1/fixture-profiles` | JSON object with `baseline` and `candidate` ID arrays for a descriptive fixture profile report |
+| `POST /api/v1/reports/verify` | Original saved report bytes as `application/json`, up to 2 MiB plus 12 bytes for the CLI envelope. Optional `candidate_source` is `primary` or `candidate`. |
 | `POST /api/v1/replay/prepare` | JSON object with one `run_id` |
 | `POST /api/v1/world/validate` | A v1 world object. Returns canonical settings and their SHA-256. |
 | `POST /api/v1/network/validate` | A v1 network topology object up to 64 KiB. Returns `environment` and `environment_sha256`, matching `chameleon network validate`. |
@@ -69,6 +71,8 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 The optional `source` query accepts `primary` or `candidate`. Choose the candidate root at service startup with `--candidate-root`. Service requests select these fixed sources by name. Strict comparison and replay preparation use the primary root. The service handles one connection at a time with bounded HTTP headers, body, response, and socket time. The topology validation route performs configuration validation in memory. Evidence verification follows the existing bundle and comparison budgets. Keep verified artifacts on trusted local storage because a filesystem read can outlast the socket deadline. Responses carry no-store and nosniff headers. [Controller replay](COMPARISON.md)
 
 Supply the comparison report's lowercase `manifest_sha256` when following its evidence references. The service checks the digest against the opened bundle before reading observations or raw bytes. A different digest returns HTTP 409, even if the run, event, and byte locator match the report.
+
+Saved report verification always opens the baseline in the primary root. The default candidate source is `primary` for strict comparisons and `candidate` for fixture profiles. Set `candidate_source` explicitly when the report used a different candidate root. The service verifies the report in memory and returns HTTP 409 if the pinned evidence is unavailable or the report differs from the recomputed result.
 
 ## Browser workspace
 
@@ -94,7 +98,9 @@ Comparison timelines load the first 64 stored events per selected run. A shared 
 
 An anchored offset uses its own event's recorded timestamp as zero. Both chart views require a common collector ID, version, clock basis and domain, with usable timestamps in nondecreasing stored order in each lane. When a source clock regresses, the table keeps the original event order and exact timestamps. When the run-start pages share no source, the table shows both pages with each observation's source and original timestamp. Relative offsets describe observed timing within each run.
 
-Use **Export report JSON** on the active comparison or fixture profile result to download the original response bytes. The digest in the filename identifies that exact report. Each cohort entry carries the run's verified manifest SHA-256, and the report retains evidence locators and coverage limits. The workspace uses the run's digest for timeline pages, finding windows, raw evidence, and fixture receipt inspection. Select a run from **Experiments** to browse the current bundle, open its recorded world, or prepare a replay. Use `chameleon verify-report` with the original evidence roots to reproduce the saved result. [Saved report verification](COMPARISON.md#verifying-a-saved-report)
+Use **Export report JSON** on an active comparison or fixture profile result to download its exact bytes. To reopen a workspace export or successful CLI comparison, choose the **Saved report** file in Compare and click **Open saved report**. If the report used a separate candidate root, enroll that root when starting the service and select **Candidate evidence root**. For a fixture profile report produced from one root on a service with two roots, select **Primary evidence root**. The workspace displays the recomputed result after verification and re-exports the original file bytes under their digest.
+
+The workspace uses each run's source and manifest digest for timeline pages, finding windows, raw evidence, and fixture receipt inspection. Comparison links also work for runs outside the loaded experiment list. Select a run from **Experiments** to browse the current bundle, open its recorded world, or prepare a replay. Use `chameleon verify-report` with the original evidence roots to reproduce the saved result on the command line. [Saved report verification](COMPARISON.md#verifying-a-saved-report)
 
 In Compare, select **Fixture profiles** to see the recorded `network-smoke` receipts across enrolled worlds. Start the workspace with `--candidate-root /path/to/other/private/evidence` to read the candidate cohort directly from another deployment. Open a receipt or trace reference to see its original byte range. The report describes the tested deployments and recorded observations. Network coverage and causal effects require independent evidence. [Fixture profile report](COMPARISON.md#fixture-profile-reports)
 

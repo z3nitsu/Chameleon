@@ -457,6 +457,7 @@ export interface EventFilters {
   after?: number;
   limit?: number;
   manifest_sha256?: string;
+  source?: EvidenceSource;
 }
 
 export interface ReportDocument<T> {
@@ -465,7 +466,14 @@ export interface ReportDocument<T> {
   readonly sha256: string;
 }
 
+export type VerifiedSavedReport = { candidateSource: EvidenceSource } & (
+  | { kind: 'strict'; document: ReportDocument<ComparisonReport> }
+  | { kind: 'fixture-profiles'; document: ReportDocument<FixtureProfileReport> }
+);
+
 const MAX_REPORT_BYTES = 2 * 1024 * 1024;
+const MAX_SAVED_REPORT_BYTES = MAX_REPORT_BYTES + 12;
+const MAX_VERIFIED_REPORT_RESPONSE_BYTES = MAX_REPORT_BYTES + 1024;
 const LOGICAL_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const UDP_OUTCOMES: ReadonlySet<string> = new Set(['probe-forwarded', 'reply-denied', 'control-forwarded']);
@@ -665,10 +673,10 @@ async function sha256Hex(bytes: Uint8Array<ArrayBuffer>, message: string, signal
   return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-async function readReportBytes(response: Response, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+async function readReportBytes(response: Response, signal?: AbortSignal, limit = MAX_REPORT_BYTES): Promise<Uint8Array<ArrayBuffer>> {
   if (response.body === null) throw new ResearchError('response', 'The comparison report response was empty.');
   const reader = response.body.getReader();
-  const bytes = new Uint8Array(MAX_REPORT_BYTES);
+  const bytes = new Uint8Array(limit);
   let length = 0;
   try {
     for (;;) {
@@ -689,6 +697,10 @@ async function readReportBytes(response: Response, signal?: AbortSignal): Promis
   }
 }
 
+function decodeReportBytes(bytes: Uint8Array<ArrayBuffer>): unknown {
+  return decode(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+}
+
 function query(values: Record<string, string | number | undefined>): string {
   const result = new URLSearchParams();
   for (const [key, value] of Object.entries(values)) {
@@ -700,7 +712,7 @@ function query(values: Record<string, string | number | undefined>): string {
 export class ResearchClient {
   constructor(private readonly token: string) {}
 
-  private send(path: string, signal?: AbortSignal, body?: string): Promise<Response> {
+  private send(path: string, signal?: AbortSignal, body?: string | Blob): Promise<Response> {
     return fetch(`/api/v1${path}`, {
       method: body === undefined ? 'GET' : 'POST',
       headers: body === undefined
@@ -727,8 +739,7 @@ export class ResearchClient {
     if (!response.ok) throw responseError(response, decode(await response.text()));
     const bytes = await readReportBytes(response, signal);
     signal?.throwIfAborted();
-    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    const report = decode(text) as T;
+    const report = decodeReportBytes(bytes) as T;
     return {
       report,
       file: new Blob([bytes], { type: 'application/json' }),
@@ -832,8 +843,8 @@ export class ResearchClient {
     return this.request(`/runs/${encodeURIComponent(runId)}/events${query({ ...filters })}`, signal);
   }
 
-  eventWindow(runId: string, eventId: string, limit: number, signal?: AbortSignal, manifestSha256?: string): Promise<EventWindow> {
-    const parameters = query({ anchor_event_id: eventId, limit, manifest_sha256: manifestSha256 });
+  eventWindow(runId: string, eventId: string, limit: number, signal?: AbortSignal, manifestSha256?: string, source?: EvidenceSource): Promise<EventWindow> {
+    const parameters = query({ anchor_event_id: eventId, limit, manifest_sha256: manifestSha256, source });
     return this.request(`/runs/${encodeURIComponent(runId)}/event-window${parameters}`, signal);
   }
 
@@ -857,6 +868,36 @@ export class ResearchClient {
 
   fixtureProfiles(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ReportDocument<FixtureProfileReport>> {
     return this.requestReport('/fixture-profiles', signal, { baseline, candidate });
+  }
+
+  async verifySavedReport(input: File, candidateSource?: EvidenceSource, signal?: AbortSignal): Promise<VerifiedSavedReport> {
+    if (input.size === 0) throw new ResearchError('invalid_request', 'The saved report is empty.');
+    if (input.size > MAX_SAVED_REPORT_BYTES) {
+      throw new ResearchError('limit_exceeded', 'The saved report exceeds the comparison byte limit.');
+    }
+    const bytes = new Uint8Array(await input.arrayBuffer());
+    const sha256 = await sha256Hex(bytes, 'This browser cannot hash the saved report bytes.', signal);
+    const file = new Blob([bytes], { type: 'application/json' });
+    const response = await this.send(`/reports/verify${query({ candidate_source: candidateSource })}`, signal, file);
+    if (!response.ok) throw responseError(response, decode(await response.text()));
+    const verifiedBytes = await readReportBytes(response, signal, MAX_VERIFIED_REPORT_RESPONSE_BYTES);
+    signal?.throwIfAborted();
+    const verified = decodeReportBytes(verifiedBytes) as {
+      kind?: unknown; report_sha256?: unknown; candidate_source?: unknown;
+      report?: ComparisonReport | FixtureProfileReport;
+    } | null;
+    const kind = verified?.kind;
+    const source = candidateSource ?? (kind === 'fixture-profiles' ? 'candidate' : 'primary');
+    const report = verified?.report;
+    if (verified?.report_sha256 === sha256 && verified.candidate_source === source && report?.schema_version === 1) {
+      if (kind === 'strict' && 'normalization_version' in report) {
+        return { kind, candidateSource: source, document: { report, file, sha256 } };
+      }
+      if (kind === 'fixture-profiles' && 'scope' in report && report.scope === 'descriptive-fixture-profiles') {
+        return { kind, candidateSource: source, document: { report, file, sha256 } };
+      }
+    }
+    throw new ResearchError('response', 'The verification response does not match the selected report and evidence source.');
   }
 
   prepareReplay(runId: string, signal?: AbortSignal): Promise<ReplayPlan> {

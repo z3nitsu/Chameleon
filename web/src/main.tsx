@@ -4,11 +4,11 @@ import { createRoot } from 'react-dom/client';
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ResearchClient } from './api';
-import type { RecordedWorldSelection, RunPage, RunSummary } from './api';
+import type { EvidenceSource, RecordedWorldSelection, RunPage, RunSummary } from './api';
 import { CompareWorkspace } from './CompareWorkspace';
 import { ControllerWorkspace } from './ControllerWorkspace';
 import { DnsStudyWorkspace } from './DnsStudyWorkspace';
-import { RunWorkspace } from './RunWorkspace';
+import { RunWorkspace, type PinnedEvidenceSelection } from './RunWorkspace';
 import { TopologyWorkspace } from './TopologyWorkspace';
 import { UdpProbeWorkspace } from './UdpProbeWorkspace';
 import { WorldWorkspace } from './WorldWorkspace';
@@ -120,7 +120,7 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
     const ranked = [...session.inventory.runs].sort(runOrder);
     return (ranked.find(run => run.availability === 'sealed') ?? ranked[0])?.experiment_id;
   });
-  const [evidenceFocus, setEvidenceFocus] = useState<{ eventId?: string; manifestSha256?: string }>({});
+  const [pinnedEvidence, setPinnedEvidence] = useState<PinnedEvidenceSelection>();
   const [evidenceRevision, setEvidenceRevision] = useState(0);
   const [screen, setScreen] = useState<Screen>('evidence');
   const [recordedWorld, setRecordedWorld] = useState<RecordedWorldSelection>();
@@ -137,10 +137,15 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
 
   useEffect(() => () => request.current?.abort(), []);
 
-  function showEvidence(runId: string, eventId?: string, manifestSha256?: string) {
+  function browseRun(runId: string) {
     setSelected(runId);
-    setEvidenceFocus({ eventId, manifestSha256 });
-    if (eventId !== undefined) setEvidenceRevision(revision => revision + 1);
+    setPinnedEvidence(undefined);
+    setScreen('evidence');
+  }
+
+  function showEvidence(runId: string, eventId: string, manifestSha256: string, source: EvidenceSource) {
+    setPinnedEvidence({ runId, eventId, manifestSha256, source });
+    setEvidenceRevision(revision => revision + 1);
     setScreen('evidence');
   }
 
@@ -192,8 +197,8 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
           <ul className="run-list">
             {listed.map(item => (
               <li key={item.experiment_id}>
-                <button type="button" className="run-row" onClick={() => showEvidence(item.experiment_id)}
-                  aria-current={item.experiment_id === selected && screen === 'evidence' ? 'true' : undefined}
+                <button type="button" className="run-row" onClick={() => browseRun(item.experiment_id)}
+                  aria-current={!pinnedEvidence && item.experiment_id === selected && screen === 'evidence' ? 'true' : undefined}
                   aria-label={`${worldLabel(item.world)} run ${item.experiment_id}`}>
                   <span className="run-row-title"><strong>{worldLabel(item.world)}</strong>
                     <span className="mono run-id" title={item.experiment_id}>{item.experiment_id.slice(0, 8)}</span>
@@ -216,7 +221,7 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
         <main className="workspace-main" id="workspace-main" tabIndex={-1}>
           <div hidden={screen !== 'evidence'}>
             <RunWorkspace key={`${selected ?? 'none'}/${evidenceRevision}`} client={client} run={run}
-              focus={evidenceFocus} onOpenWorld={showRecordedWorld} />
+              pin={pinnedEvidence} onOpenWorld={showRecordedWorld} />
           </div>
           <div hidden={screen !== 'compare'}>
             <CompareWorkspace client={client} runs={runs} onEvidence={showEvidence} onOpenWorld={showRecordedWorld} />

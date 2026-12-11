@@ -22,6 +22,7 @@ from pathlib import Path
 from socketserver import BaseRequestHandler, TCPServer
 from time import monotonic
 
+from .comparison_verification import MAX_SAVED_REPORT_BYTES
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .evidence import _read_regular
 from .evidence_manifest import EvidenceError, canonical_json
@@ -49,6 +50,7 @@ _RECORDED_WORLD = re.compile(rb"/api/v1/runs/([^/]+)/world")
 _RAW = re.compile(rb"/api/v1/runs/([^/]+)/events/([^/]+)/raw")
 _RECEIPT_RAW = re.compile(rb"/api/v1/runs/([^/]+)/fixture-receipts/([^/]+)/raw")
 _NETWORK_VALIDATE = b"/api/v1/network/validate"
+_REPORT_VERIFY = b"/api/v1/reports/verify"
 _UDP_PROBES = re.compile(
     rb"/api/v1/udp-probes(?:/([^/]+)(?:/exchanges/(probe-forwarded|reply-denied|control-forwarded))?)?",
 )
@@ -325,9 +327,9 @@ class _ResearchHandler(BaseRequestHandler):
             raise _HTTPProblem(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "limit_exceeded", "Request body is too large.")
         return length
 
-    def _json_body(
+    def _json_bytes(
         self, headers: dict[bytes, bytes], prefix: bytes, length: int, deadline: float,
-    ) -> dict[str, object]:
+    ) -> bytes:
         media_type = headers.get(b"content-type", b"").lower()
         if media_type not in (b"application/json", b"application/json; charset=utf-8"):
             raise _HTTPProblem(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type",
@@ -340,8 +342,14 @@ class _ResearchHandler(BaseRequestHandler):
             if not chunk:
                 raise _invalid("Incomplete JSON request body.")
             body.extend(chunk)
+        return bytes(body)
+
+    def _json_body(
+        self, headers: dict[bytes, bytes], prefix: bytes, length: int, deadline: float,
+    ) -> dict[str, object]:
+        raw = self._json_bytes(headers, prefix, length, deadline)
         try:
-            return decode_json_object(bytes(body))
+            return decode_json_object(raw)
         except ConfigurationError:
             raise _invalid("Request body must be one strict UTF-8 JSON object.") from None
 
@@ -349,6 +357,14 @@ class _ResearchHandler(BaseRequestHandler):
         self, method: bytes, target: bytes, headers: dict[bytes, bytes], prefix: bytes, deadline: float,
     ) -> dict[str, object]:
         path, _, query = target.partition(b"?")
+        api = self.server._api
+        if path == _REPORT_VERIFY:
+            _method(method, b"POST")
+            values = _query(query, ("candidate_source",))
+            length = self._body_length(headers, maximum=MAX_SAVED_REPORT_BYTES)
+            raw = self._json_bytes(headers, prefix, length, deadline)
+            return api.verify_saved_report(raw, candidate_source=values.get("candidate_source"))
+
         if path == _NETWORK_VALIDATE:
             _method(method, b"POST")
             _query(query)
@@ -361,7 +377,6 @@ class _ResearchHandler(BaseRequestHandler):
             return {"environment": environment.settings(), "environment_sha256": environment.sha256}
 
         length = self._body_length(headers)
-        api = self.server._api
 
         if path in (b"/api/v1/compare", b"/api/v1/fixture-profiles", b"/api/v1/replay/prepare", b"/api/v1/world/validate"):
             _method(method, b"POST")

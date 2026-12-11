@@ -124,6 +124,9 @@
   margin-block-start: 12px;
 }
 
+.compare-open-report { margin-block-start: 16px; }
+.compare-open-report .field { min-width: 0; max-width: 100%; }
+
 .compare-submit p,
 .compare-observations p,
 .compare-section-note {

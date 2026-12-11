@@ -8,7 +8,6 @@ import type {
 const COHORTS = ["baseline", "candidate"] as const;
 type Cohort = typeof COHORTS[number];
 const COHORT_LABEL = { baseline: "Baseline", candidate: "Candidate" };
-const COHORT_SOURCE: Record<Cohort, EvidenceSource> = { baseline: "primary", candidate: "candidate" };
 const WORLD_NAME: Record<WorldConfig["name"], string> = {
   blackout: "Blackout", "ghost-internet": "Ghost Internet", "broken-internet": "Broken Internet",
   "slow-internet": "Slow Internet", custom: "Custom",
@@ -65,9 +64,10 @@ function valueLines(identity: FixtureProfileIdentity, field: string, fallback: u
   }
 }
 
-function ReceiptCell({ run, cohort, kind, inspect }: {
+function ReceiptCell({ run, cohort, source, kind, inspect }: {
   run: FixtureProfileRun;
   cohort: Cohort;
+  source: EvidenceSource;
   kind: FixtureReceiptKind;
   inspect: (target: RawTarget) => void;
 }) {
@@ -90,22 +90,23 @@ function ReceiptCell({ run, cohort, kind, inspect }: {
     <span>{description}</span>
     <button type="button" className="compare-evidence-link" onClick={() => inspect({
       run: run.experiment_id, manifestSha256: run.manifest_sha256,
-      source: COHORT_SOURCE[cohort], cohort, locator: receipt.raw_ref, label,
+      source, cohort, locator: receipt.raw_ref, label,
       reference: { kind: "receipt", id: kind },
     })}>Inspect {label}</button>
   </div>;
 }
 
-function TraceCell({ run, cohort, inspect }: {
+function TraceCell({ run, cohort, source, inspect }: {
   run: FixtureProfileRun;
   cohort: Cohort;
+  source: EvidenceSource;
   inspect: (target: RawTarget) => void;
 }) {
   const { references, recorded_exit_reference: exit } = run.trace;
   function reference(event: ResearchEvent, label: string) {
     return <button type="button" className="compare-evidence-link" onClick={() => inspect({
       run: run.experiment_id, manifestSha256: run.manifest_sha256,
-      source: COHORT_SOURCE[cohort], cohort, locator: event.raw_ref, label,
+      source, cohort, locator: event.raw_ref, label,
       reference: { kind: "event", id: event.event_id },
     })}>Inspect {label}</button>;
   }
@@ -147,9 +148,10 @@ function hexDump(bytes: Uint8Array, offset: number) {
   return rows.join("\n");
 }
 
-export function FixtureProfileResults({ client, report, onOpenWorld, onExport }: {
+export function FixtureProfileResults({ client, report, candidateSource, onOpenWorld, onExport }: {
   client: ResearchClient;
   report: FixtureProfileReport;
+  candidateSource: EvidenceSource;
   onOpenWorld: (selection: RecordedWorldSelection) => void;
   onExport: () => void;
 }) {
@@ -157,6 +159,7 @@ export function FixtureProfileResults({ client, report, onOpenWorld, onExport }:
   const [format, setFormat] = useState<"text" | "hex">("text");
   const pending = useRef<AbortController | null>(null);
   const inspector = useRef<HTMLElement>(null);
+  const sources: Record<Cohort, EvidenceSource> = { baseline: "primary", candidate: candidateSource };
 
   useEffect(() => () => pending.current?.abort(), [client, report]);
   const currentTarget = raw?.target;
@@ -215,11 +218,11 @@ export function FixtureProfileResults({ client, report, onOpenWorld, onExport }:
               Receipt issues · {[...new Set(run.fixture_receipts.issues.map((issue) => readable(issue.code)))].join(", ")}
             </span>}
             <button className="compare-evidence-link" type="button" onClick={() => onOpenWorld({
-              runId: run.experiment_id, worldSha256: report[cohort].identity.world_sha256, source: COHORT_SOURCE[cohort],
+              runId: run.experiment_id, worldSha256: report[cohort].identity.world_sha256, source: sources[cohort],
             })}>Open recorded world</button>
           </th>
-          {RECEIPTS.map((kind) => <td key={kind}><ReceiptCell run={run} cohort={cohort} kind={kind} inspect={inspect} /></td>)}
-          <td><TraceCell run={run} cohort={cohort} inspect={inspect} /></td>
+          {RECEIPTS.map((kind) => <td key={kind}><ReceiptCell run={run} cohort={cohort} source={sources[cohort]} kind={kind} inspect={inspect} /></td>)}
+          <td><TraceCell run={run} cohort={cohort} source={sources[cohort]} inspect={inspect} /></td>
         </tr>))}</tbody>
       </table>
     </div>

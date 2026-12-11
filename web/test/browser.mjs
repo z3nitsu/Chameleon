@@ -203,6 +203,20 @@ builder.root.mkdir(mode=0o700)
 builder.next_run = int('d' * 32, 16)
 candidate = builder.bundle(world='broken-internet', fixture_exit=0, paired=True, timeout=73)
 candidate_world = candidate.manifest.run.to_dict()
+
+# Keep a strict-compatible run outside the workspace's primary inventory.
+archived_id = '7' * 32
+archived_world = load_world(Path('examples/ghost-internet.v1.json'))
+fields = {**metadata(), 'experiment_id': archived_id, 'world': archived_world.settings(), 'world_sha256': archived_world.sha256}
+fields['collectors'].append({'id': 'timeline-source', 'version': '1'})
+archived = EvidenceWriter(builder.root, fields)
+archived_prefix, archived_line = b'header\\n', b'original bytes from the archived strict candidate\\n'
+archived.add_artifact('archived-log', 'test-source', io.BytesIO(archived_prefix + archived_line))
+archived.add_event({**observed(), 'experiment_id': archived_id, 'event_id': 'archived-evidence',
+                    'payload': {'phase': 'archived-evidence'},
+                    'raw_ref': {'artifact_id': 'archived-log', 'offset': len(archived_prefix), 'length': len(archived_line)}})
+seal(archived, [{**coverage(), 'artifact_id': 'archived-log'}])
+
 backend = RecordingBackend()
 backend.hooks['stop'] = _fail
 controller = Controller(Path(sys.argv[3]) / 'controller.sqlite3', LAB_ID, backend, lab_binding_sha256=LAB_BINDING_SHA256)
@@ -617,11 +631,13 @@ try {
     const pending = page.waitForEvent('download');
     await exportReport.click();
     const download = await pending;
-    const actual = await readFile(await download.path());
+    const downloaded = await download.path();
+    const actual = await readFile(downloaded);
     assert.ok(actual.equals(bytes), 'Downloaded report bytes differ from the verified POST response.');
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     assert.equal(download.suggestedFilename(), `${stem}.${sha256}.json`);
     assert.equal(reportPosts.length, count);
+    return downloaded;
   }
   async function assertManifestFingerprint(run, id, root) {
     assert.equal(run.experiment_id, id);
@@ -656,7 +672,7 @@ try {
   assert.ok(shownInBoth > 0 && shownInBoth < strictReport.findings.length);
   await classification.selectOption('observed-in-both');
   assert.equal(await findings.getByRole('button').count(), shownInBoth);
-  await assertReportExport(strictBytes, 'chameleon-comparison');
+  const savedStrict = await assertReportExport(strictBytes, 'chameleon-comparison');
   await classification.selectOption('all');
   const firstEventReference = comparison.getByRole('button', { name: 'first-event', exact: true }).first();
   await firstEventReference.click();
@@ -908,7 +924,7 @@ try {
   await assertManifestFingerprint(profileReport.candidate.runs[0], 'd'.repeat(32), candidateRoot);
   assert.ok(profileReport.differences.some(difference => difference.field === 'timeout_seconds'));
   assert.ok(profileReport.limitations.length > 0);
-  await assertReportExport(profileBytes, 'chameleon-fixture-profiles');
+  const savedProfiles = await assertReportExport(profileBytes, 'chameleon-fixture-profiles');
 
   await page.setViewportSize({ width: 390, height: 850 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
@@ -942,6 +958,96 @@ try {
   await exportReport.waitFor({ state: 'hidden' });
   await candidateProfile.check();
   await exportReport.waitFor({ state: 'hidden' });
+
+  const savedReportInput = comparison.getByLabel('Saved report', { exact: true });
+  const savedReportSource = comparison.getByLabel('Candidate evidence source', { exact: true });
+  const openSavedReport = comparison.getByRole('button', { name: 'Open saved report', exact: true });
+  const savedVerified = comparison.getByText('Saved report verified.', { exact: true });
+  async function submitSavedReport(name, bytes, source = '') {
+    await savedReportSource.selectOption(source);
+    await savedReportInput.setInputFiles({ name, mimeType: 'application/json', buffer: bytes });
+    const pending = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.origin === session.origin && url.pathname === '/api/v1/reports/verify' && response.request().method() === 'POST';
+    });
+    await openSavedReport.click();
+    const response = await pending;
+    assert.deepEqual(response.request().postDataBuffer(), bytes);
+    assert.ok(await response.request().headerValue('authorization') === `Bearer ${session.bearer_token}`,
+      'Saved report verification did not use the current workspace credential.');
+    assert.equal(new URL(response.url()).searchParams.get('candidate_source'), source || null);
+    return response;
+  }
+  async function verifiedSavedReport(response, original, kind, source) {
+    assert.equal(response.status(), 200);
+    const body = await response.json();
+    assert.equal(body.kind, kind);
+    assert.equal(body.report_sha256, createHash('sha256').update(original).digest('hex'));
+    assert.equal(body.candidate_source, source);
+    const expected = JSON.parse(original.toString('utf8'));
+    if (expected.ok === true) delete expected.ok;
+    assert.deepEqual(body.report, expected);
+    await savedVerified.waitFor();
+    return body.report;
+  }
+
+  const readStrict = await readFile(savedStrict);
+  await verifiedSavedReport(await submitSavedReport('saved-strict.json', readStrict), readStrict, 'strict', 'primary');
+  await comparison.getByRole('heading', { name: 'Findings', exact: true }).waitFor();
+  await assertReportExport(readStrict, 'chameleon-comparison');
+  const changedStrict = Buffer.from(strictWire.replace(
+    /("maximum_observed"\s*:\s*)9223372036854775807(?=\s*[,}])/, (_, field) => `${field}9223372036854775806`,
+  ), 'utf8');
+  assert.ok(!changedStrict.equals(readStrict));
+  const rejectedReport = await submitSavedReport('changed-strict.json', changedStrict);
+  assert.equal(rejectedReport.status(), 409);
+  assert.equal((await rejectedReport.json()).error.code, 'incompatible');
+  await comparison.getByRole('alert').filter({ hasText: /saved report/i }).waitFor();
+  await exportReport.waitFor({ state: 'hidden' });
+  assert.equal(await savedVerified.count(), 0);
+  assert.equal(await comparison.getByRole('heading', { name: 'Findings', exact: true }).count(), 0);
+
+  const readProfiles = await readFile(savedProfiles);
+  await verifiedSavedReport(await submitSavedReport('saved-profiles.json', readProfiles), readProfiles, 'fixture-profiles', 'candidate');
+  await comparison.getByRole('heading', { name: 'Fixture profile results', exact: true }).waitFor();
+  await assertReportExport(readProfiles, 'chameleon-fixture-profiles');
+
+  const archivedRunId = '7'.repeat(32);
+  assert.equal(await page.getByRole('complementary', { name: 'Experiment inventory' }).getByRole('button', {
+    name: new RegExp(archivedRunId),
+  }).count(), 0);
+  const archiveArgs = ['compare', primaryRoot, '--candidate-root', candidateRoot,
+    '--baseline', 'a'.repeat(32), '--candidate', archivedRunId];
+  const archivedComparison = spawnSync(installedCli ?? python, installedCli === undefined
+    ? ['-B', '-m', 'chameleon', ...archiveArgs] : archiveArgs, { ...serverOptions, timeout: 10000 });
+  assert.equal(archivedComparison.status, 0, archivedComparison.error?.message ?? archivedComparison.stderr.toString('utf8'));
+  const archivedBytes = archivedComparison.stdout;
+  const archivedReport = await verifiedSavedReport(await submitSavedReport('archived-strict.json', archivedBytes, 'candidate'),
+    archivedBytes, 'strict', 'candidate');
+  await assertReportExport(archivedBytes, 'chameleon-comparison');
+  const archivedCandidate = archivedReport.candidate.runs[0];
+  await assertManifestFingerprint(archivedCandidate, archivedRunId, candidateRoot);
+  const archivedEventId = 'archived-evidence';
+  const archivedFinding = archivedReport.findings.findIndex(finding => finding.candidate.runs.some(
+    run => run.experiment_id === archivedRunId && run.references.some(reference => reference.event_id === archivedEventId),
+  ));
+  assert.ok(archivedFinding >= 0);
+  await findings.getByRole('button').nth(archivedFinding).click();
+  const archiveRawPending = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === session.origin && url.pathname === `/api/v1/runs/${archivedRunId}/events/${archivedEventId}/raw`;
+  });
+  await findingDetail.getByRole('button', { name: archivedEventId, exact: true }).click();
+  const archiveRaw = await archiveRawPending;
+  assert.equal(archiveRaw.status(), 200);
+  const archiveUrl = new URL(archiveRaw.url());
+  assert.equal(archiveUrl.searchParams.get('source'), 'candidate');
+  assert.equal(archiveUrl.searchParams.get('manifest_sha256'), archivedCandidate.manifest_sha256);
+  const archivedRaw = await archiveRaw.json();
+  const archivedLine = Buffer.from('original bytes from the archived strict candidate\n', 'ascii');
+  assert.deepEqual(archivedRaw.raw_ref, { artifact_id: 'archived-log', offset: 7, length: archivedLine.length });
+  assert.deepEqual(Buffer.from(archivedRaw.data, 'base64'), archivedLine);
+  await inspector.locator('pre.run-preview').filter({ hasText: 'original bytes from the archived strict candidate' }).waitFor();
 
   const recordedRunId = 'e'.repeat(32);
   const recordedRun = page.getByRole('button', { name: `Custom run ${recordedRunId}`, exact: true });

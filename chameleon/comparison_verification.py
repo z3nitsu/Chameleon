@@ -6,7 +6,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import stat
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from .comparison import MAX_REPORT_BYTES, MAX_RUNS_PER_COHORT, ComparisonError, ComparisonLimitError, compare_bundles
 from .config import ConfigurationError, decode_json_object
@@ -15,13 +15,18 @@ from .evidence import EvidenceBundle, _read_regular
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json, experiment_id
 from .fixture_profile_report import report_fixture_profiles
 from .normalization import NORMALIZATION_VERSION, NormalizationError
-from .research_api import ResearchAPIError, _EvidenceRoot
+if TYPE_CHECKING:
+    from .research_api import _EvidenceRoot
 
-_MAX_SAVED_BYTES = MAX_REPORT_BYTES + len(b',"ok":true\r\n')
+MAX_SAVED_REPORT_BYTES = MAX_REPORT_BYTES + len(b',"ok":true\r\n')
 
 
 class ReportVerificationError(ValueError):
     """A saved report or the evidence needed to reproduce it failed verification."""
+
+    def __init__(self, message: str, *, reason: Literal["format", "limit", "evidence"] = "format") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +51,12 @@ class ReportVerification:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _SavedComparison:
+    verification: ReportVerification
+    canonical: bytes
+
+
 def _file_state(info: os.stat_result, *, exact: bool) -> tuple[int, ...]:
     identity = (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), info.st_nlink, info.st_size)
     if exact:
@@ -54,18 +65,18 @@ def _file_state(info: os.stat_result, *, exact: bool) -> tuple[int, ...]:
     return identity
 
 
-def _read_report(path: Path) -> tuple[bytes, dict[str, object]]:
+def _read_report(path: Path) -> bytes:
     try:
         initial = path.lstat()
         if getattr(initial, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ReportVerificationError("Saved report must be a bounded regular, unlinked file.")
-        if initial.st_size > _MAX_SAVED_BYTES:
-            raise ReportVerificationError("Saved report exceeds the comparison byte limit.")
-        with _read_regular(path, _MAX_SAVED_BYTES) as stream:
+        if initial.st_size > MAX_SAVED_REPORT_BYTES:
+            raise ReportVerificationError("Saved report exceeds the comparison byte limit.", reason="limit")
+        with _read_regular(path, MAX_SAVED_REPORT_BYTES) as stream:
             opened = os.fstat(stream.fileno())
             if _file_state(opened, exact=False) != _file_state(initial, exact=False):
                 raise ReportVerificationError("Saved report changed while opening.")
-            raw = stream.read(_MAX_SAVED_BYTES + 1)
+            raw = stream.read(MAX_SAVED_REPORT_BYTES + 1)
             # Windows path and descriptor timestamps need separate brackets.
             if (
                 len(raw) != initial.st_size
@@ -77,13 +88,31 @@ def _read_report(path: Path) -> tuple[bytes, dict[str, object]]:
         raise
     except (OSError, ValueError):
         raise ReportVerificationError("Saved report must be a bounded regular, unlinked file.") from None
+    return raw
+
+
+def _parse_saved_report(raw: bytes) -> _SavedComparison:
+    if type(raw) is not bytes:
+        raise ReportVerificationError("Saved report must be a strict UTF-8 JSON object.")
+    if len(raw) > MAX_SAVED_REPORT_BYTES:
+        raise ReportVerificationError("Saved report exceeds the comparison byte limit.", reason="limit")
     try:
         report = decode_json_object(raw)
     except ConfigurationError:
         raise ReportVerificationError("Saved report must be a strict UTF-8 JSON object.") from None
     if "ok" in report and report.pop("ok") is not True:
         raise ReportVerificationError("Saved CLI report must have a successful envelope.")
-    return raw, report
+    kind = _report_kind(report)
+    baseline, candidate = _cohort(report, "baseline"), _cohort(report, "candidate")
+    if {run.experiment_id for run in baseline}.intersection(run.experiment_id for run in candidate):
+        raise ReportVerificationError("Saved report requires distinct experiment IDs across both cohorts.")
+    try:
+        saved = canonical_json(report)
+    except (ValueError, RecursionError):
+        raise ReportVerificationError("Saved report could not be represented as canonical JSON.") from None
+    if len(saved) > MAX_REPORT_BYTES:
+        raise ReportVerificationError("Saved report exceeds the comparison byte limit.", reason="limit")
+    return _SavedComparison(ReportVerification(sha256(raw).hexdigest(), kind, baseline, candidate), saved)
 
 
 def _report_kind(report: dict[str, object]) -> Literal["strict", "fixture-profiles"]:
@@ -105,7 +134,10 @@ def _cohort(report: dict[str, object], label: Literal["baseline", "candidate"]) 
     group = report.get(label)
     runs = group.get("runs") if isinstance(group, dict) else None
     if not isinstance(runs, list) or not 1 <= len(runs) <= MAX_RUNS_PER_COHORT:
-        raise ReportVerificationError(f"Saved report {label} must contain between one and {MAX_RUNS_PER_COHORT} runs.")
+        raise ReportVerificationError(
+            f"Saved report {label} must contain between one and {MAX_RUNS_PER_COHORT} runs.",
+            reason="limit" if isinstance(runs, list) and len(runs) > MAX_RUNS_PER_COHORT else "format",
+        )
     pins: list[ReportRunPin] = []
     for run in runs:
         if not isinstance(run, dict):
@@ -123,51 +155,62 @@ def _cohort(report: dict[str, object], label: Literal["baseline", "candidate"]) 
     return tuple(pins)
 
 
-def _open_pinned(root: _EvidenceRoot, runs: tuple[ReportRunPin, ...]) -> tuple[EvidenceBundle, ...]:
+def _open_pinned(root: "_EvidenceRoot", runs: tuple[ReportRunPin, ...]) -> tuple[EvidenceBundle, ...]:
+    from .research_api import ResearchAPIError, ResearchProblem
+
     bundles = []
     for pin in runs:
-        bundle = root.open(pin.experiment_id)
-        if bundle.manifest.sha256 != pin.manifest_sha256:
-            raise ReportVerificationError(f"Sealed manifest SHA-256 changed for experiment {pin.experiment_id}.")
+        try:
+            bundle = root.open(pin.experiment_id, manifest_sha256=pin.manifest_sha256)
+        except ResearchAPIError as exc:
+            if exc.problem is ResearchProblem.INCOMPATIBLE:
+                raise ReportVerificationError(
+                    f"Sealed manifest SHA-256 changed for experiment {pin.experiment_id}.", reason="evidence",
+                ) from None
+            raise
         bundles.append(bundle)
     return tuple(bundles)
 
 
-def verify_comparison_report(path: Path, root: Path, *, candidate_root: Path | None = None) -> ReportVerification:
-    """Confirm the pinned manifests and recompute a supported saved comparison."""
-    raw, report = _read_report(path)
-    kind = _report_kind(report)
-    baseline, candidate = _cohort(report, "baseline"), _cohort(report, "candidate")
-    if {run.experiment_id for run in baseline}.intersection(run.experiment_id for run in candidate):
-        raise ReportVerificationError("Saved report requires distinct experiment IDs across both cohorts.")
-    try:
-        saved = canonical_json(report)
-    except (ValueError, RecursionError):
-        raise ReportVerificationError("Saved report could not be represented as canonical JSON.") from None
-    if len(saved) > MAX_REPORT_BYTES:
-        raise ReportVerificationError("Saved report exceeds the comparison byte limit.")
+def _recompute_saved_report(
+    saved: _SavedComparison, primary: "_EvidenceRoot", secondary: "_EvidenceRoot",
+) -> dict[str, object]:
+    from .research_api import ResearchAPIError
 
+    selection = saved.verification
     try:
-        primary = _EvidenceRoot(root)
-        secondary = primary if candidate_root is None else _EvidenceRoot(candidate_root)
-        before = _open_pinned(primary, baseline)
-        after = _open_pinned(secondary, candidate)
-        if kind == "strict":
+        before = _open_pinned(primary, selection.baseline)
+        after = _open_pinned(secondary, selection.candidate)
+        if selection.kind == "strict":
             expected = compare_bundles(before, after).to_dict()
         else:
             expected = report_fixture_profiles(before, after)
         primary.check()
         secondary.check()
     except ResearchAPIError as exc:
-        raise ReportVerificationError(str(exc)) from None
+        raise ReportVerificationError(str(exc), reason="evidence") from None
     except ComparisonLimitError:
-        raise ReportVerificationError("Recomputing the report exceeds the comparison limits.") from None
+        raise ReportVerificationError("Recomputing the report exceeds the comparison limits.", reason="limit") from None
     except (EvidenceError, EventValidationError):
-        raise ReportVerificationError("Evidence required by the report failed verification.") from None
+        raise ReportVerificationError("Evidence required by the report failed verification.", reason="evidence") from None
     except ComparisonError as exc:
         if isinstance(exc.__cause__, (EvidenceError, EventValidationError, NormalizationError)):
-            raise ReportVerificationError("Evidence required by the report failed verification.") from None
-        raise ReportVerificationError("The supplied evidence is incompatible with the saved comparison.") from None
-    if saved != canonical_json(expected):
-        raise ReportVerificationError("Saved report differs from the recomputed comparison.")
-    return ReportVerification(sha256(raw).hexdigest(), kind, baseline, candidate)
+            raise ReportVerificationError("Evidence required by the report failed verification.", reason="evidence") from None
+        raise ReportVerificationError("The supplied evidence is incompatible with the saved comparison.", reason="evidence") from None
+    if saved.canonical != canonical_json(expected):
+        raise ReportVerificationError("Saved report differs from the recomputed comparison.", reason="evidence")
+    return expected
+
+
+def verify_comparison_report(path: Path, root: Path, *, candidate_root: Path | None = None) -> ReportVerification:
+    """Confirm the pinned manifests and recompute a supported saved comparison."""
+    from .research_api import ResearchAPIError, _EvidenceRoot
+
+    saved = _parse_saved_report(_read_report(path))
+    try:
+        primary = _EvidenceRoot(root)
+        secondary = primary if candidate_root is None else _EvidenceRoot(candidate_root)
+    except ResearchAPIError as exc:
+        raise ReportVerificationError(str(exc), reason="evidence") from None
+    _recompute_saved_report(saved, primary, secondary)
+    return saved.verification

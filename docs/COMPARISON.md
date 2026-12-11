@@ -106,6 +106,8 @@ chameleon verify-report report.json /path/to/baseline/evidence --candidate-root 
 
 The command reads the cohort IDs and manifest digests from the saved report, then opens those runs under the supplied local roots. It verifies their manifests and retained evidence, recomputes the selected comparison, and checks every report field against the recomputed result. JSON formatting can vary. The verification output includes the SHA-256 of the actual saved file, the comparison kind, and the verified run identities. A missing, changed, or incompatible report or bundle produces an error and exit status 1.
 
+The workspace's **Open saved report** action performs the same verification with the evidence roots enrolled at service startup. Choose the original candidate source when it differs from the report kind's default. A verified report can be explored down to the original raw bytes or exported again byte for byte. [Research workspace](RESEARCH.md#browser-workspace)
+
 ## Preparing a replay
 
 ```sh

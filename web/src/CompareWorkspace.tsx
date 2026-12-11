@@ -11,7 +11,7 @@ import { RunTimelines, type TimelineFocus } from "./RunTimelines";
 interface CompareWorkspaceProps {
   client: ResearchClient;
   runs: RunSummary[];
-  onEvidence: (runId: string, eventId: string, manifestSha256: string) => void;
+  onEvidence: (runId: string, eventId: string, manifestSha256: string, source: EvidenceSource) => void;
   onOpenWorld: (selection: RecordedWorldSelection) => void;
 }
 
@@ -34,11 +34,15 @@ interface Draft {
   ids: string[];
 }
 
-type RequestState = { mode: ComparisonMode } & (
-  | { client: ResearchClient; status: "loading" }
-  | { client: ResearchClient; status: "error"; message: string }
-  | { client: ResearchClient; status: "strict-ready"; document: ReportDocument<ComparisonReport> }
-  | { client: ResearchClient; status: "profiles-ready"; document: ReportDocument<FixtureProfileReport> }
+type ReadyReport = { candidateSource: EvidenceSource; reopened?: boolean } & (
+  | { status: "strict-ready"; document: ReportDocument<ComparisonReport> }
+  | { status: "profiles-ready"; document: ReportDocument<FixtureProfileReport> }
+);
+
+type RequestState = { client: ResearchClient; mode: ComparisonMode } & (
+  | { status: "loading"; action: "compare" | "open" }
+  | { status: "error"; message: string }
+  | ReadyReport
 );
 
 interface ProfileInventory {
@@ -424,9 +428,10 @@ function matchesCohort(runs: readonly Pick<ResultRun, "experiment_id" | "manifes
   ));
 }
 
-function ComparisonResults({ client, report, onEvidence, onExport }: {
+function ComparisonResults({ client, report, candidateSource, onEvidence, onExport }: {
   client: ResearchClient;
   report: ComparisonReport;
+  candidateSource: EvidenceSource;
   onEvidence: CompareWorkspaceProps["onEvidence"];
   onExport: () => void;
 }) {
@@ -446,9 +451,13 @@ function ComparisonResults({ client, report, onEvidence, onExport }: {
     typeof value === "string" || Number.isSafeInteger(value) ? value.toLocaleString() : "See raw evidence";
 
   function openReportEvidence(runId: string, eventId: string) {
-    const run = report.baseline.runs.find((item) => item.experiment_id === runId) ??
-      report.candidate.runs.find((item) => item.experiment_id === runId);
-    if (run) onEvidence(runId, eventId, run.manifest_sha256);
+    const baseline = report.baseline.runs.find((item) => item.experiment_id === runId);
+    if (baseline) {
+      onEvidence(runId, eventId, baseline.manifest_sha256, "primary");
+      return;
+    }
+    const candidate = report.candidate.runs.find((item) => item.experiment_id === runId);
+    if (candidate) onEvidence(runId, eventId, candidate.manifest_sha256, candidateSource);
   }
 
   function selectFinding(finding: Finding, index: number) {
@@ -556,7 +565,7 @@ function ComparisonResults({ client, report, onEvidence, onExport }: {
           </>
         ) : <p className="empty">No retained coverage scopes.</p>}
       </section>
-      <RunTimelines client={client} report={report} onEvidence={onEvidence} focus={timelineFocus}
+      <RunTimelines client={client} report={report} candidateSource={candidateSource} onEvidence={onEvidence} focus={timelineFocus}
         sectionRef={timelineSection} onClearFocus={() => showTimeline(null)} />
       <RecordedTiming report={report} />
       {(report.resource_measurements.length > 0 || report.omitted_resource_measurements > 0) &&
@@ -592,6 +601,8 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
     { strict: EMPTY_COHORTS, "fixture-profiles": EMPTY_COHORTS },
   );
   const [requestState, setRequestState] = useState<RequestState | null>(null);
+  const [savedFile, setSavedFile] = useState<File>();
+  const [savedCandidateSource, setSavedCandidateSource] = useState<EvidenceSource>();
   const pending = useRef<AbortController | null>(null);
   const profiles = mode === "fixture-profiles";
   const baselineInventory = useProfileInventory(client, "primary", profiles);
@@ -630,20 +641,24 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
     clearRequest();
   }
 
+  function startRequest(action: "compare" | "open") {
+    const controller = new AbortController();
+    pending.current = controller;
+    setRequestState({ client, mode, status: "loading", action });
+    return controller;
+  }
+
   async function compare(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!canCompare || loading) return;
+    if (!canCompare || pending.current) return;
     const baseline = selections.baseline.map((run) => run.experiment_id);
     const candidate = selections.candidate.map((run) => run.experiment_id);
     if (new Set([...baseline, ...candidate]).size !== baseline.length + candidate.length) return;
-    pending.current?.abort();
-    const controller = new AbortController();
-    pending.current = controller;
-    setRequestState({ client, mode, status: "loading" });
+    const controller = startRequest("compare");
     try {
       const settled: RequestState = profiles
-        ? { client, mode, status: "profiles-ready", document: await client.fixtureProfiles(baseline, candidate, controller.signal) }
-        : { client, mode, status: "strict-ready", document: await client.compare(baseline, candidate, controller.signal) };
+        ? { client, mode, status: "profiles-ready", candidateSource: "candidate", document: await client.fixtureProfiles(baseline, candidate, controller.signal) }
+        : { client, mode, status: "strict-ready", candidateSource: "primary", document: await client.compare(baseline, candidate, controller.signal) };
       const report = settled.document.report;
       if (!matchesCohort(report.baseline.runs, baseline) || !matchesCohort(report.candidate.runs, candidate)) {
         throw new Error("The comparison report does not match the selected cohorts.");
@@ -652,6 +667,28 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
     } catch (error) {
       if (!controller.signal.aborted) setRequestState({
         client, mode, status: "error", message: error instanceof Error ? error.message : "Comparison is unavailable.",
+      });
+    } finally {
+      if (pending.current === controller) pending.current = null;
+    }
+  }
+
+  async function openSavedReport(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!savedFile || pending.current) return;
+    const controller = startRequest("open");
+    try {
+      const restored = await client.verifySavedReport(savedFile, savedCandidateSource, controller.signal);
+      if (controller.signal.aborted) return;
+      const { candidateSource, kind } = restored;
+      const selection = { client, mode: kind, candidateSource, reopened: true };
+      setMode(kind);
+      setRequestState(kind === "strict"
+        ? { ...selection, status: "strict-ready", document: restored.document }
+        : { ...selection, status: "profiles-ready", document: restored.document });
+    } catch (error) {
+      if (!controller.signal.aborted) setRequestState({
+        client, mode, status: "error", message: error instanceof Error ? error.message : "The saved report could not be verified.",
       });
     } finally {
       if (pending.current === controller) pending.current = null;
@@ -685,7 +722,7 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
             </div>
             <div className="toolbar compare-submit">
               <button className="button primary" type="submit" disabled={!canCompare || loading}>
-                {loading ? "Verifying evidence…" : "Compare"}
+                {current?.status === "loading" && current.action === "compare" ? "Verifying evidence…" : "Compare"}
               </button>
               {fixtureConflict
                 ? <p className="error" role="status">Choose runs from the same fixture.</p>
@@ -693,14 +730,40 @@ export function CompareWorkspace({ client, runs, onEvidence, onOpenWorld }: Comp
                   ? "Choose distinct network-smoke runs with one world, deployment, and collector policy per cohort."
                   : "Use distinct runs and one effective world per cohort."}</p>}
             </div>
-            {current?.status === "error" && <p className="error" role="alert">{current.message}</p>}
           </form>
         ) : <p className="empty">No sealed runs are available for comparison.</p>}
+        <form className="toolbar compare-open-report" aria-label="Reopen a comparison" onSubmit={openSavedReport}
+          aria-busy={current?.status === "loading" && current.action === "open"}>
+          <label className="field">Saved report
+            <input type="file" accept=".json,application/json" disabled={loading}
+              onChange={(event) => {
+                setSavedFile(event.currentTarget.files?.[0]);
+                clearRequest();
+              }} />
+          </label>
+          <div className="field">
+            <label htmlFor="saved-candidate-source">Candidate evidence source</label>
+            <select id="saved-candidate-source" value={savedCandidateSource ?? ""} disabled={loading} onChange={(event) => {
+              const source = event.currentTarget.value;
+              setSavedCandidateSource(source === "primary" || source === "candidate" ? source : undefined);
+              clearRequest();
+            }}>
+              <option value="">Use report default</option>
+              <option value="primary">Primary evidence root</option>
+              <option value="candidate">Candidate evidence root</option>
+            </select>
+          </div>
+          <button className="button" type="submit" disabled={!savedFile || loading}>Open saved report</button>
+        </form>
+        {current?.status === "loading" && current.action === "open" && <p role="status">Verifying saved report…</p>}
+        {current?.status === "error" && <p className="error" role="alert">{current.message}</p>}
+        {(current?.status === "strict-ready" || current?.status === "profiles-ready") && current.reopened &&
+          <p role="status">Saved report verified.</p>}
       </section>
       {current?.status === "strict-ready" && <ComparisonResults client={client} report={current.document.report}
-        onEvidence={onEvidence} onExport={() => downloadReport(current.document, "comparison")} />}
+        candidateSource={current.candidateSource} onEvidence={onEvidence} onExport={() => downloadReport(current.document, "comparison")} />}
       {current?.status === "profiles-ready" && <FixtureProfileResults client={client} report={current.document.report}
-        onOpenWorld={onOpenWorld} onExport={() => downloadReport(current.document, "fixture-profiles")} />}
+        candidateSource={current.candidateSource} onOpenWorld={onOpenWorld} onExport={() => downloadReport(current.document, "fixture-profiles")} />}
     </div>
   );
 }

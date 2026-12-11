@@ -20,6 +20,7 @@ from .comparison import (
     ComparisonReport,
     compare_bundles,
 )
+from .comparison_verification import ReportVerificationError, _parse_saved_report, _recompute_saved_report
 from .config import ConfigurationError, decode_json_object
 from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .controller_status import ControllerStatusError, _operator_path, inspect_controller_status
@@ -743,6 +744,30 @@ class ResearchAPI:
         self._primary.check()
         self._candidate.check()
         return report
+
+    def verify_saved_report(self, raw: bytes, *, candidate_source: str | None = None) -> dict[str, object]:
+        """Reopen a saved comparison against only the service's enrolled evidence roots."""
+        if candidate_source is not None:
+            self._source(candidate_source)
+        try:
+            saved = _parse_saved_report(raw)
+            selection = saved.verification
+            if candidate_source is None:
+                candidate_source = "primary" if selection.kind == "strict" else "candidate"
+            report = _recompute_saved_report(saved, self._primary, self._source(candidate_source))
+        except ReportVerificationError as exc:
+            problem = {
+                "format": ResearchProblem.INVALID_REQUEST,
+                "limit": ResearchProblem.LIMIT_EXCEEDED,
+                "evidence": ResearchProblem.INCOMPATIBLE,
+            }[exc.reason]
+            raise ResearchAPIError(problem, str(exc)) from None
+        return {
+            "kind": selection.kind,
+            "report_sha256": selection.report_sha256,
+            "candidate_source": candidate_source,
+            "report": report,
+        }
 
     def prepare_replay(self, run_id: str) -> ReplayPlan:
         """Prepare recorded replay inputs for a later controller admission."""

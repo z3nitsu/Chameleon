@@ -1,27 +1,32 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from contextlib import redirect_stderr, redirect_stdout
+from errno import EACCES, EADDRNOTAVAIL, EAFNOSUPPORT, EPERM
 from hashlib import sha256
-from http.client import HTTPResponse
+from http.client import HTTPConnection, HTTPResponse
 import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Thread
 import unittest
 
 from chameleon.__main__ import main
+from chameleon.comparison_verification import MAX_SAVED_REPORT_BYTES
 from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import canonical_json
 from chameleon.events import MAX_COUNTER
 from chameleon.research_api import ResearchAPI
+from chameleon.research_http import MAX_BODY_BYTES, create_research_server
 import test_comparison as strict_fixture
 import test_fixture_profile_report as profile_fixture
 import test_research_http as http_fixture
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+VERIFY_ROUTE = "/api/v1/reports/verify"
 
 
 class SavedComparisonVerificationTests(unittest.TestCase):
@@ -82,6 +87,26 @@ class SavedComparisonVerificationTests(unittest.TestCase):
         self.assertEqual((code, errors), (0, ""))
         self.assertIs(json.loads(output)["ok"], True)
         return output.encode("utf-8")
+
+    def _verification_server(self, *, separate=True):
+        fixture = http_fixture.ResearchHTTPTests()
+        fixture.root = self.directory
+        fixture.api = ResearchAPI(self.primary, candidate_root=self.candidate if separate else None)
+        fixture.server = fixture._server_without_socket()
+        fixture.host = f"127.0.0.1:{fixture.server.port}"
+        fixture.authorization = f"Bearer {fixture.server.bearer_token}"
+        return fixture
+
+    @staticmethod
+    def _upload(fixture, raw, *, target=VERIFY_ROUTE, authorized=True, headers=None):
+        fields = {
+            "Host": fixture.host, "Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(raw)),
+        }
+        if authorized:
+            fields["Authorization"] = fixture.authorization
+        fields.update(headers or {})
+        request = f"POST {target} HTTP/1.1\r\n" + "".join(f"{key}: {value}\r\n" for key, value in fields.items())
+        return fixture.raw(request.encode("ascii") + b"\r\n" + raw, close_input=True, chunk_size=509)
 
     @staticmethod
     def _main(args):
@@ -229,3 +254,99 @@ class SavedComparisonVerificationTests(unittest.TestCase):
             with self.subTest(label=label):
                 self._assert_rejected(data)
         self._assert_rejected(None, report_path=self.primary)
+
+    def test_http_reopens_original_workspace_and_cli_bytes_without_persisting_them(self):
+        cohorts = self._strict_cohorts()
+        browser_report = self._api_report(cohorts)
+        cli_report = self._cli_report(cohorts).rstrip(b"\r\n") + b"\r\n"
+        self.assertGreater(len(browser_report), MAX_BODY_BYTES)
+        fixture = self._verification_server()
+        before = {path: path.read_bytes() for path in self.directory.rglob("*") if path.is_file()}
+        for raw in (browser_report, cli_report):
+            with self.subTest(report_sha256=sha256(raw).hexdigest()):
+                status, _, result = self._upload(fixture, raw)
+                self.assertEqual(status, 200)
+                self.assertEqual(result, {
+                    "kind": "strict", "report_sha256": sha256(raw).hexdigest(), "candidate_source": "primary",
+                    "report": json.loads(browser_report),
+                })
+                self.assertEqual(result["report"]["resource_measurements"][0]["maximum_observed"], MAX_COUNTER)
+        self.assertEqual({path: path.read_bytes() for path in self.directory.rglob("*") if path.is_file()}, before)
+        fixture.assert_error(self._upload(fixture, browser_report, target="/api/v1/compare"), 413, "limit_exceeded")
+
+    def test_http_pins_canonical_source_routing_for_strict_and_profile_reports(self):
+        cohorts = self._strict_cohorts()
+        strict = self._api_report(cohorts)
+        candidate_id, = cohorts["candidate"]
+        (self.primary / candidate_id).rename(self.candidate / candidate_id)
+        fixture = self._verification_server()
+        fixture.assert_error(self._upload(fixture, strict), 409, "incompatible")
+        status, _, verified = self._upload(fixture, strict, target=VERIFY_ROUTE + "?candidate_source=candidate")
+        self.assertEqual((status, verified["candidate_source"], verified["report"]), (200, "candidate", json.loads(strict)))
+
+        profiles = self._api_report(self._profile_cohorts(), profiles=True)
+        status, _, verified = self._upload(fixture, profiles)
+        self.assertEqual((status, verified["kind"], verified["candidate_source"], verified["report"]), (
+            200, "fixture-profiles", "candidate", json.loads(profiles),
+        ))
+        fixture.assert_error(self._upload(fixture, profiles, target=VERIFY_ROUTE + "?candidate_source=primary"), 409, "incompatible")
+        self.assertEqual(fixture.api.verify_saved_report(strict, candidate_source="candidate"), {
+            "kind": "strict", "report_sha256": sha256(strict).hexdigest(), "candidate_source": "candidate",
+            "report": json.loads(strict),
+        })
+
+        candidate_id = verified["report"]["candidate"]["runs"][0]["experiment_id"]
+        (self.candidate / candidate_id).rename(self.primary / candidate_id)
+        alias = self._verification_server(separate=False)
+        status, _, verified = self._upload(alias, profiles)
+        self.assertEqual((status, verified["candidate_source"], verified["report"]), (200, "candidate", json.loads(profiles)))
+
+    def test_http_rejects_invalid_stale_and_unframed_saved_reports(self):
+        valid = self._api_report(self._strict_cohorts())
+        fixture = self._verification_server()
+        for raw, options, status, code in (
+            (valid, {"authorized": False}, 401, "unauthorized"),
+            (valid, {"target": VERIFY_ROUTE + "?candidate_root=elsewhere"}, 400, "invalid_request"),
+            (valid, {"target": VERIFY_ROUTE + "?candidate_source=outside"}, 400, "invalid_request"),
+            (valid, {"target": VERIFY_ROUTE + "?candidate_source=primary&candidate_source=candidate"}, 400, "invalid_request"),
+            (b"\xff", {}, 400, "invalid_request"),
+            (b'{"schema_version":1,' + valid[1:], {}, 400, "invalid_request"),
+            (valid[:5], {"headers": {"Content-Length": "6"}}, 400, "invalid_request"),
+            (valid, {"headers": {"Content-Encoding": "gzip"}}, 415, "unsupported_media_type"),
+            (valid, {"headers": {"Transfer-Encoding": "chunked"}}, 400, "invalid_request"),
+            (b"", {"headers": {"Content-Length": str(MAX_SAVED_REPORT_BYTES + 1)}}, 413, "limit_exceeded"),
+        ):
+            with self.subTest(options=options, status=status):
+                fixture.assert_error(self._upload(fixture, raw, **options), status, code)
+        changed = json.loads(valid)
+        changed["findings"][0]["normalized"]["path"] = "/changed"
+        fixture.assert_error(self._upload(fixture, canonical_json(changed)), 409, "incompatible")
+        stale = json.loads(valid)
+        stale["candidate"]["runs"][0]["manifest_sha256"] = "0" * 64
+        fixture.assert_error(self._upload(fixture, canonical_json(stale)), 409, "incompatible")
+
+    def test_saved_report_upload_over_owned_loopback(self):
+        original = self._api_report(self._strict_cohorts())
+        try:
+            server = create_research_server(ResearchAPI(self.primary))
+        except OSError as exc:
+            if exc.errno in (EACCES, EPERM, EADDRNOTAVAIL, EAFNOSUPPORT) or getattr(exc, "winerror", None) == 10013:
+                self.skipTest("Owned loopback sockets are unavailable")
+            raise
+        with server:
+            worker = Thread(target=server.handle_request, daemon=True)
+            worker.start()
+            connection = HTTPConnection("127.0.0.1", server.port, timeout=3)
+            try:
+                connection.request("POST", VERIFY_ROUTE, original, {
+                    "Authorization": f"Bearer {server.bearer_token}", "Content-Type": "application/json",
+                })
+                with connection.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    verified = json.loads(response.read())
+            finally:
+                connection.close()
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(verified["report_sha256"], sha256(original).hexdigest())
+        self.assertEqual(verified["report"], json.loads(original))
