@@ -1,0 +1,313 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Qualify native transport primitives on an anonymous pair and an inert child."""
+
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+import ctypes
+from errno import EACCES, EINVAL, ENOSYS, EOPNOTSUPP, EPERM, errorcode
+from math import ceil
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+from threading import get_native_id
+from time import monotonic
+from uuid import uuid4
+
+from .config import ConfigurationError
+from .connected_qemu_runtime import _require_caller_pid_namespace
+from .controller import Budget, ContainmentRejected, RunCancelled
+from .host_link_identity import PinnedNetworkNamespace, _descend, _identity, _open_directory, _read_entry, pin_network_namespace
+from .link_topology import LinkTopologyError
+from .qemu_guard_identity import QemuGuardIdentityError, read_qemu_guard_identity
+from .qemu_guard_retirement import _require_recoverable_scope
+from .qemu_native_launcher import _WAIT_SAME_THREAD, _require_guest_namespace, _require_no_launch_capabilities
+from .qemu_runtime import _MAX_STATUS
+from .qemu_stream_attachment import _adopt_sample, _require_process_anchor, _socket_inode
+from .route_netlink import require_loopback_only
+from .smoke_cli import _cancellation_signals
+from .tap_descriptor import _KCMP_FILE, _SYS_KCMP, _SYS_PIDFD_GETFD, _native_abi
+from .unix_diag_capability import hold_unix_diag_capability
+from .unix_stream_peer import _observe_stream, inspect_unix_stream_pair
+
+
+_SCOPE = "native-transport-primitives"
+_MAX_SECONDS = 60
+_REAP_SECONDS = 1.0
+_READY = b"R"
+_CHILD = """\
+import os
+import resource
+import stat
+import sys
+
+try:
+    parent, uid, gid, stream = map(int, sys.argv[1:])
+    if os.getppid() != parent or os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3:
+        os._exit(126)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if not stat.S_ISSOCK(os.fstat(stream).st_mode) or os.write(1, b"R") != 1:
+        os._exit(126)
+    os.close(1)
+    os._exit(0 if os.read(0, 1) == b"" else 126)
+except Exception:
+    os._exit(126)
+"""
+
+
+class _TransportProbeError(ValueError):
+    """A reviewed transport observation was refused or inconclusive."""
+
+
+class _ChildCleanupError(_TransportProbeError):
+    pass
+
+
+def _require_platform() -> tuple[int, int]:
+    if (
+        not _native_abi() or sys.implementation.name != "cpython"
+        or not all(hasattr(os, name) for name in ("pidfd_open", "waitid", "P_PIDFD", "pipe2"))
+        or not hasattr(signal, "pidfd_send_signal") or not hasattr(select, "poll")
+    ):
+        raise _TransportProbeError("The transport check requires native x86-64 Linux CPython with pidfds.")
+    uid, gid = os.geteuid(), os.getegid()
+    if uid == 0 or os.getresuid() != (uid,) * 3 or os.getresgid() != (gid,) * 3:
+        raise _TransportProbeError("The transport check requires stable unprivileged user and group credentials.")
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise _TransportProbeError("The transport check requires the default child exit disposition.")
+    return uid, gid
+
+
+def _require_scope(namespace: PinnedNetworkNamespace, budget: Budget) -> None:
+    budget.check()
+    namespace.recheck()
+    require_loopback_only()
+    proc = namespace._proc_fd
+    _require_caller_pid_namespace(proc)
+    with ExitStack() as stack:
+        thread = _descend(stack, proc, str(os.getpid()), "task", str(get_native_id()))
+        status = _read_entry(thread, "status", _MAX_STATUS)
+        _require_no_launch_capabilities(status)
+        _require_recoverable_scope(stack, thread, status)
+    namespace.recheck()
+    budget.check()
+
+
+def _wait_child_ready(descriptor: int, budget: Budget) -> None:
+    waiter = select.poll()
+    waiter.register(descriptor, select.POLLIN)
+    while True:
+        budget.check()
+        remaining_ms = ceil((budget.deadline - monotonic()) * 1000)
+        events = waiter.poll(max(0, min(50, remaining_ms)))
+        if events:
+            fd, flags = events[0]
+            if (
+                len(events) != 1 or fd != descriptor or flags & ~(select.POLLIN | select.POLLHUP)
+                or not flags & select.POLLIN or os.read(descriptor, 2) != _READY
+            ):
+                raise _TransportProbeError("The owned transport child did not acknowledge its fixed startup.")
+            budget.check()
+            return
+
+
+def _reap_child(child: subprocess.Popen[bytes], owned_pidfd: int | None) -> int:
+    try:
+        try:
+            return child.wait(timeout=_REAP_SECONDS)
+        except subprocess.TimeoutExpired:
+            if owned_pidfd is None:
+                raise
+            try:
+                signal.pidfd_send_signal(owned_pidfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            return child.wait(timeout=_REAP_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise _ChildCleanupError("The owned transport child could not be reaped within its cleanup bound.") from exc
+
+
+@contextmanager
+def _hold_child(peer: socket.socket, uid: int, gid: int, budget: Budget) -> Iterator[tuple[int, int]]:
+    """Own one inert process. Closing the exclusively owned writer releases it."""
+    slot = peer.fileno()
+    if slot < 3:
+        raise _TransportProbeError("The owned socket overlaps the child's dedicated standard descriptors.")
+    with ExitStack() as parent, ExitStack() as inherited, ExitStack() as release:
+        hold_reader, hold_writer = os.pipe2(os.O_CLOEXEC)
+        inherited.callback(os.close, hold_reader)
+        release.callback(os.close, hold_writer)
+        ready_reader, ready_writer = os.pipe2(os.O_CLOEXEC)
+        parent.callback(os.close, ready_reader)
+        inherited.callback(os.close, ready_writer)
+        budget.check()
+        child = subprocess.Popen(
+            ("python3", "-I", "-S", "-B", "-c", _CHILD, str(os.getpid()), str(uid), str(gid), str(slot)),
+            executable="/proc/self/exe", cwd="/", env={}, close_fds=True, pass_fds=(slot,),
+            stdin=hold_reader, stdout=ready_writer, stderr=subprocess.DEVNULL,
+        )
+        owned_pidfd = None
+        try:
+            inherited.close()
+            pidfd = os.pidfd_open(child.pid, 0)
+            parent.callback(os.close, pidfd)
+            if os.get_inheritable(pidfd) or os.waitid(
+                os.P_PIDFD, pidfd, os.WEXITED | os.WNOHANG | os.WNOWAIT | _WAIT_SAME_THREAD,
+            ) is not None:
+                raise _TransportProbeError("The fixed transport child could not be held live by its creating thread.")
+            owned_pidfd = pidfd
+            _wait_child_ready(ready_reader, budget)
+            yield child.pid, pidfd
+        finally:
+            release.close()
+            exit_code = _reap_child(child, owned_pidfd)
+        if exit_code != 0:
+            raise _ChildCleanupError("The fixed transport child did not exit cleanly.")
+
+
+def _syscall():
+    call = ctypes.CDLL(None, use_errno=True).syscall
+    call.argtypes = (ctypes.c_long,)
+    call.restype = ctypes.c_long
+    return call
+
+
+def _syscall_error(operation: str) -> _TransportProbeError:
+    number = ctypes.get_errno()
+    if number in (EACCES, EPERM):
+        reason = "was denied"
+    elif number in (ENOSYS, EOPNOTSUPP, EINVAL):
+        reason = "is unavailable"
+    else:
+        reason = "failed"
+    return _TransportProbeError(f"{operation} {reason} ({errorcode.get(number, 'unknown errno')}).")
+
+
+def _observe_owned_pair(
+    namespace: PinnedNetworkNamespace, uid: int, gid: int, budget: Budget, checks: dict[str, object],
+) -> None:
+    stage = "reciprocal_sock_diag"
+    try:
+        with ExitStack() as endpoints:
+            budget.check()
+            broker, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            endpoints.enter_context(broker)
+            endpoints.enter_context(peer)
+            inspect_unix_stream_pair(broker, peer, namespace=namespace, budget=budget, operator_authorized=True)
+            checks[stage] = True
+            stage = "owned_child"
+            with _hold_child(peer, uid, gid, budget) as (pid, pidfd), ExitStack() as held:
+                namespace.recheck()
+                proc = namespace._proc_fd
+                process = _open_directory(held, str(pid), parent=proc)
+                descriptors = _open_directory(held, "fd", parent=process)
+                _require_guest_namespace(process, namespace)
+                guard = read_qemu_guard_identity(pid, pidfd, budget)
+                slot = peer.fileno()
+                inode = _socket_inode(descriptors, slot)
+                if (
+                    guard.boot_id != namespace.identity.boot_id
+                    or (guard.process_device, guard.process_inode) != _identity(os.fstat(process))
+                    or (guard.proc_mount_device, guard.proc_mount_inode) != _identity(os.fstat(proc))
+                    or inode != os.fstat(slot).st_ino
+                ):
+                    raise _TransportProbeError("The owned child or its sole inherited socket changed identity.")
+                checks[stage] = True
+                stage = "pidfd_getfd"
+                budget.check()
+                invoke = _syscall()
+                duplicate = invoke(_SYS_PIDFD_GETFD, ctypes.c_int(pidfd), ctypes.c_int(slot), ctypes.c_uint(0))
+                if duplicate < 0:
+                    raise _syscall_error("pidfd_getfd for the owned inert child")
+                sample = _adopt_sample(held, duplicate, inode)
+                if _observe_stream(sample) != _observe_stream(peer):
+                    raise _TransportProbeError("The sampled socket differs from the owned private peer.")
+                checks[stage] = True
+                stage = "kcmp_file"
+                budget.check()
+                watcher = select.poll()
+                watcher.register(pidfd, select.POLLIN)
+                if watcher.poll(0):
+                    raise _TransportProbeError("The owned child exited before comparing its socket description.")
+                comparison = invoke(
+                    _SYS_KCMP, ctypes.c_int(pid), ctypes.c_int(get_native_id()), ctypes.c_int(_KCMP_FILE),
+                    ctypes.c_ulong(slot), ctypes.c_ulong(duplicate),
+                )
+                if comparison < 0:
+                    raise _syscall_error("KCMP_FILE for the owned inert child")
+                if comparison != 0 or watcher.poll(0):
+                    raise _TransportProbeError("KCMP_FILE did not confirm the same private socket description.")
+                _require_process_anchor(proc, pid, process, process)
+                _require_guest_namespace(process, namespace)
+                if (
+                    _socket_inode(descriptors, slot) != inode
+                    or read_qemu_guard_identity(pid, pidfd, budget) != guard
+                ):
+                    raise _TransportProbeError("The owned child or its socket changed during transport inspection.")
+                namespace.recheck()
+                budget.check()
+                checks[stage] = True
+    except (RunCancelled, ContainmentRejected, TimeoutError, OSError, ValueError, LinkTopologyError) as exc:
+        if isinstance(exc, _ChildCleanupError):
+            stage = "cleanup"
+        raise _FailedStage(stage, exc) from exc
+
+
+class _FailedStage(Exception):
+    def __init__(self, stage: str, error: Exception) -> None:
+        self.stage = stage
+        self.error = error
+
+
+def _diagnostic(stage: str, error: Exception) -> str:
+    if isinstance(error, RunCancelled):
+        return "Transport qualification was cancelled."
+    if isinstance(error, TimeoutError):
+        return "The transport qualification deadline elapsed."
+    if isinstance(error, (_TransportProbeError, QemuGuardIdentityError, ContainmentRejected, LinkTopologyError)):
+        if isinstance(error.__cause__, OSError) and error.__cause__.errno in (EACCES, EPERM):
+            return f"{error} Linux denied the requested operation ({errorcode[error.__cause__.errno]})."
+        return str(error)
+    if isinstance(error, OSError):
+        return f"Linux refused or could not complete {stage} ({errorcode.get(error.errno, 'unknown errno')})."
+    return f"Could not verify {stage} in the current Linux scope."
+
+
+def check_native_transport_primitives(*, operator_authorized: bool, timeout: int) -> tuple[int, dict[str, object]]:
+    """Measure exact transport access in the current, isolated operator scope.
+
+    The caller excludes concurrent namespace, mount, kernel module and child
+    reaper changes. The child executes only a fixed Python handshake and reads
+    a private pipe. No VM, filesystem output or deployment state is opened.
+    An observed permission applies to this child and current security context.
+    """
+    if operator_authorized is not True:
+        raise ConfigurationError("Native transport qualification requires explicit operator authorization")
+    if type(timeout) is not int or not 1 <= timeout <= _MAX_SECONDS:
+        raise ConfigurationError(f"Native transport qualification timeout must be between 1 and {_MAX_SECONDS} seconds")
+
+    checks: dict[str, object] = {}
+    report = {"scope": _SCOPE, "live_containment_verified": False, "checks": checks}
+    stage = "scope"
+    deadline = monotonic() + timeout
+    try:
+        uid, gid = _require_platform()
+        with _cancellation_signals() as cancellation, pin_network_namespace() as namespace:
+            budget = Budget(uuid4().hex, deadline, cancellation)
+            _require_scope(namespace, budget)
+            checks[stage] = True
+            stage = "unix_diag_availability"
+            with hold_unix_diag_capability(namespace) as capability:
+                capability.recheck()
+                checks[stage] = capability.source
+                _observe_owned_pair(namespace, uid, gid, budget, checks)
+            stage = "scope"
+            _require_scope(namespace, budget)
+    except _FailedStage as exc:
+        return 1, {**report, "ok": False, "failed_stage": exc.stage, "error": _diagnostic(exc.stage, exc.error)}
+    except (RunCancelled, ContainmentRejected, TimeoutError, OSError, ValueError, LinkTopologyError) as exc:
+        checks.pop(stage, None)
+        return 1, {**report, "ok": False, "failed_stage": stage, "error": _diagnostic(stage, exc)}
+    return 0, {**report, "ok": True}

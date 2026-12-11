@@ -125,6 +125,8 @@ The evidence sink accepts trusted in-process broker results and checks the captu
 
 Socket diagnostics require evidence that the kernel already exposes the transport in the pinned namespace. The handler check uses either the already-live module or a built-in configuration with autoload already unavailable. The bracket rechecks the same evidence under an operator lease that excludes competing module, mount, and helper changes. This avoids a probe causing host-side module activation. [Linux socket diagnostics](../chameleon/unix_diag_capability.py)
 
+The optional transport diagnostic exercises the same Unix socket and descriptor checks on an anonymous pair and a single inert child owned by the controller. It accepts no process ID, socket path, or file descriptor from the operator, and it reaps its child before returning. Its result covers that sample in the caller's current scope. The live provider still independently verifies the enrolled QEMU process and both of its private sockets. [Native host checks](INSTALL.md#native-udp-peer-probe)
+
 The HTTP relay uses the existing output-only console. The host pins the simulator writer at admission and requires the same run's stopped console before reading the export. Guest log and serial bounds limit retained bytes and work. The verifier checks row framing, digest and order against the exact prior startup prefix. The simulator supplies these server-side records. Their source and exact bytes support attribution within the enrolled deployment, while coverage remains partial. [HTTP collection](COLLECTION.md#paired-simulator-http-access-rows)
 
 ## Residual risks and release gates

@@ -38,6 +38,11 @@ def main(argv: list[str] | None = None) -> int:
     verify_demo.add_argument("--instance", help="Environment instance, alpha or beta")
     verify_demo.add_argument("--outcome", help="Exchange outcome from the verified report")
     network_actions.add_parser("check-unix-diag", help="Check Linux socket diagnostic prerequisites without opening a socket")
+    check_transports = network_actions.add_parser(
+        "check-native-transports", help="Exercise native Linux transport permissions using owned local resources",
+    )
+    check_transports.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the current lab scope")
+    check_transports.add_argument("--timeout", type=int, default=10, help="Operation deadline in seconds")
     init_native_state = network_actions.add_parser("init-native-state", help="Initialize one private native QEMU batch journal")
     init_native_state.add_argument("root", help="New absolute Linux state directory beneath an existing trusted parent")
     init_native_state.add_argument("--deployment-sha256", required=True, help="Enrolled deployment SHA-256")
@@ -279,6 +284,12 @@ def main(argv: list[str] | None = None) -> int:
                         output = {"ok": True, "scope": "read-only-linux-prerequisites", "handler": capability.source}
                 except LinkTopologyError as exc:
                     raise ConfigurationError(str(exc)) from exc
+            elif args.action == "check-native-transports":
+                from .qemu_transport_preflight import check_native_transport_primitives
+
+                code, output = check_native_transport_primitives(operator_authorized=args.operator_authorized, timeout=args.timeout)
+                print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)
+                return code
             elif args.action == "init-native-state":
                 from .boot_artifacts import _canonical_path
                 from .controller import RecoveryRequired
