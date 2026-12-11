@@ -16,7 +16,11 @@ from typing import NoReturn
 from .boot_artifacts import _check_chain, _directory_chain, _entry_stat, _linux_flags, _state
 from .host_link_identity import _descend, _open_directory, _read_entry, _require_procfs
 from .link_upper_state import _require_sysfs
-from .network_smoke_enrollment import MAX_ANALYSIS_PEER_BYTES, AnalysisPeerEnrollment, decode_analysis_peer
+from .network_smoke_enrollment import (
+    DNS_QDISC_SIMULATOR_NEIGHBOR_FILE, MAX_ANALYSIS_PEER_BYTES, MAX_SIMULATOR_NEIGHBOR_BYTES,
+    AnalysisPeerEnrollment, SimulatorNeighborEnrollment,
+    decode_analysis_peer, decode_simulator_neighbor,
+)
 from .simulator_peer import configure_analysis_peer
 
 
@@ -49,6 +53,16 @@ def _boot_profile(*, allowed: frozenset[bytes] = frozenset({_ZERO_NIC, _PAIRED})
 
 def _read_peer() -> AnalysisPeerEnrollment:
     return decode_analysis_peer(_read_sidecar(_PEER_FILE, MAX_ANALYSIS_PEER_BYTES, "The analysis peer record"))
+
+
+def _read_simulator_neighbor() -> SimulatorNeighborEnrollment | None:
+    try:
+        raw = _read_sidecar(
+            DNS_QDISC_SIMULATOR_NEIGHBOR_FILE, MAX_SIMULATOR_NEIGHBOR_BYTES, "The enrolled simulator neighbor",
+        )
+    except FileNotFoundError:
+        return None
+    return decode_simulator_neighbor(raw)
 
 
 def _read_sidecar(name: str, maximum: int, label: str) -> bytes:
@@ -104,10 +118,17 @@ def _prepare_network(profile: bytes) -> None:
     if names != expected:
         raise ValueError("The analysis guest interface inventory differs from its boot profile")
     if profile == _ZERO_NIC:
-        if os.path.lexists(f"{_PEER_DIRECTORY}/{_PEER_FILE}"):
+        if any(os.path.lexists(f"{_PEER_DIRECTORY}/{name}") for name in (_PEER_FILE, DNS_QDISC_SIMULATOR_NEIGHBOR_FILE)):
             raise ValueError("The zero-NIC image cannot contain a paired peer record")
+        return
+    analysis = _read_peer()
+    neighbor = _read_simulator_neighbor()
+    if neighbor is None:
+        configure_analysis_peer(analysis.analysis_mac, deadline=monotonic() + 10)
     else:
-        configure_analysis_peer(_read_peer().analysis_mac, deadline=monotonic() + 10)
+        if neighbor.link_policy_sha256 != analysis.link_policy_sha256 or neighbor.simulator_mac == analysis.analysis_mac:
+            raise ValueError("The permanent simulator neighbor differs from the enrolled analysis link")
+        configure_analysis_peer(analysis.analysis_mac, peer_mac=neighbor.simulator_mac, deadline=monotonic() + 10)
 
 
 def _run_fixture() -> int:

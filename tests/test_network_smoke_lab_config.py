@@ -49,7 +49,7 @@ class NetworkSmokeLabConfigTests(unittest.TestCase):
         }
         self.reads = []
         self._write("baseline.xml", DOMAIN_XML)
-        self._json("image.json", asdict(IMAGE))
+        self._json("image.json", IMAGE.to_dict())
         self._json("lab.json", self.document)
 
     def _write(self, name, raw):
@@ -110,16 +110,16 @@ class NetworkSmokeLabConfigTests(unittest.TestCase):
                 self._load()
 
         self._json("lab.json", self.document)
-        self._write("image.json", _json_with_duplicate(asdict(IMAGE), b'"mode":"zero-nic"'))
+        self._write("image.json", _json_with_duplicate(IMAGE.to_dict(), b'"mode":"zero-nic"'))
         with self.assertRaisesRegex(ConfigurationError, "image receipt"):
             self._load()
 
     def test_rejects_paired_image_stale_initrd_and_noncanonical_references(self):
         for image in (replace(PAIRED_IMAGE, archive_sha256=IMAGE.archive_sha256), replace(IMAGE, archive_sha256="4" * 64)):
             with self.subTest(mode=image.mode), self.assertRaisesRegex(ConfigurationError, "zero-NIC image and initrd pin"):
-                self._json("image.json", asdict(image))
+                self._json("image.json", image.to_dict())
                 self._load()
-        self._json("image.json", asdict(IMAGE))
+        self._json("image.json", IMAGE.to_dict())
         for key, path in (("image_receipt", "image.json"), ("baseline_xml", f"{self.prefix}/../baseline.xml"),
                           ("image_receipt", f"{self.prefix}//image.json")):
             with self.subTest(key=key, path=path), self.assertRaisesRegex(ConfigurationError, "absolute canonical Linux path"):

@@ -32,6 +32,7 @@ ENROLLMENT = "etc/chameleon/simulator-boot.v1.json"
 PEER = "etc/chameleon/simulator-peer.v1.json"
 NETEM = "etc/chameleon/sch_netem.ko"
 DNS_QDISC_ANALYSIS_PEER = "etc/chameleon/dns-qdisc-analysis-peer.v1.json"
+DNS_QDISC_PERMANENT_NEIGHBORS = "etc/chameleon/dns-qdisc-permanent-neighbors.v1"
 IPADDRESS = "usr/lib/python3.14/ipaddress.py"
 PROJECT = "usr/lib/python3.14/chameleon/"
 COREDNS = "usr/bin/coredns"
@@ -229,7 +230,9 @@ class SimulatorImageBuildTests(unittest.TestCase):
         normal = self.build(peer_enrollment=peer_path)
         legacy_archive = archive_entries(gzip.decompress(self.output.read_bytes()))
         self.assertNotIn(DNS_QDISC_ANALYSIS_PEER, legacy_archive)
+        self.assertNotIn(DNS_QDISC_PERMANENT_NEIGHBORS, legacy_archive)
         self.assertNotIn("dns_qdisc_analysis_peer_sha256", normal.to_dict())
+        self.assertNotIn("dns_qdisc_permanent_neighbors", normal.to_dict())
         self.assertEqual({name.removeprefix(PROJECT) for name in legacy_archive if name.startswith(PROJECT)}, guest_modules())
 
         output = self.root / "dns-qdisc.cpio.gz"
@@ -247,7 +250,13 @@ class SimulatorImageBuildTests(unittest.TestCase):
         entries = archive_entries(gzip.decompress(archive))
         sidecar_meta, sidecar = entries[DNS_QDISC_ANALYSIS_PEER]
         self.assertEqual((sidecar_meta[1], sidecar_meta[2:6], sidecar), (stat.S_IFREG | 0o444, (0, 0, 1, 0), analysis.canonical_json))
+        marker_meta, marker = entries[DNS_QDISC_PERMANENT_NEIGHBORS]
+        self.assertEqual((marker_meta[1], marker_meta[2:6], marker), (
+            stat.S_IFREG | 0o444, (0, 0, 1, 0), b"CHAMELEON_DNS_QDISC_PERMANENT_NEIGHBORS_V1\n",
+        ))
         self.assertEqual(receipt.dns_qdisc_analysis_peer_sha256, analysis.sha256)
+        self.assertIs(receipt.dns_qdisc_permanent_neighbors, True)
+        self.assertNotIn("dns_qdisc_permanent_neighbors", replace(receipt, dns_qdisc_permanent_neighbors=None).to_dict())
         self.assertEqual(receipt.archive_sha256, sha256(archive))
         self.assertEqual(receipt.common_archive_members_v1_sha256, common_archive_digest(entries))
         actual = {name.removeprefix(PROJECT) for name in entries if name.startswith(PROJECT)}
@@ -258,7 +267,10 @@ class SimulatorImageBuildTests(unittest.TestCase):
         repeat = self.build(peer_enrollment=peer_path, dns_qdisc_analysis_peer=analysis_path, output=self.root / "repeat.cpio.gz")
         self.assertEqual(repeat, receipt)
         self.assertEqual((self.root / "repeat.cpio.gz").read_bytes(), archive)
-        for alterations in ({"peer_enrollment_sha256": None}, {"dns_qdisc_analysis_peer_sha256": analysis.sha256.upper()}):
+        for alterations in (
+            {"peer_enrollment_sha256": None}, {"dns_qdisc_analysis_peer_sha256": analysis.sha256.upper()},
+            {"dns_qdisc_analysis_peer_sha256": None}, {"dns_qdisc_permanent_neighbors": False}, {"dns_qdisc_permanent_neighbors": 1},
+        ):
             with self.subTest(alterations=alterations), self.assertRaises(SimulatorBootError):
                 replace(receipt, **alterations)
 

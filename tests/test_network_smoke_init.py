@@ -9,7 +9,10 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from chameleon import network_smoke_init as init
-from chameleon.network_smoke_enrollment import MAX_ANALYSIS_PEER_BYTES, decode_analysis_peer, enroll_analysis_peer
+from chameleon.network_smoke_enrollment import (
+    DNS_QDISC_SIMULATOR_NEIGHBOR_FILE, MAX_ANALYSIS_PEER_BYTES, SimulatorNeighborEnrollment,
+    decode_analysis_peer, enroll_analysis_peer,
+)
 from chameleon.simulator_peer import SimulatorPeerError
 from test_simulator_link import POLICY
 
@@ -143,6 +146,7 @@ class AnalysisNetworkPreparationTests(unittest.TestCase):
         self.sysfs = self.enterContext(patch.object(init, "_require_sysfs"))
         self.descend = self.enterContext(patch.object(init, "_descend", return_value=71))
         self.peer = self.enterContext(patch.object(init, "_read_peer", return_value=PEER))
+        self.neighbor = self.enterContext(patch.object(init, "_read_simulator_neighbor", return_value=None))
         self.configure = self.enterContext(patch.object(init, "configure_analysis_peer"))
         self.enterContext(patch.object(init, "monotonic", return_value=102.5))
 
@@ -155,7 +159,9 @@ class AnalysisNetworkPreparationTests(unittest.TestCase):
         self.assertEqual(self.root.call_args.args[1], "/sys")
         self.sysfs.assert_called_once_with(70)
         self.assertEqual(self.descend.call_args.args[1:], (70, "class", "net"))
-        self.os.path.lexists.assert_called_once_with(f"{PEER_DIR}/{SIDE_CAR}")
+        self.assertEqual(self.os.path.lexists.call_args_list, [
+            call(f"{PEER_DIR}/{SIDE_CAR}"), call(f"{PEER_DIR}/{DNS_QDISC_SIMULATOR_NEIGHBOR_FILE}"),
+        ])
         self.os.path.lexists.return_value = True
         with self.assertRaisesRegex(ValueError, "cannot contain a paired peer"):
             init._prepare_network(ZERO_NIC)
@@ -165,6 +171,22 @@ class AnalysisNetworkPreparationTests(unittest.TestCase):
             init._prepare_network(ZERO_NIC)
         self.os.path.lexists.assert_not_called()
         self.peer.assert_not_called()
+        self.neighbor.assert_not_called()
+        self.configure.assert_not_called()
+
+    def test_permanent_simulator_neighbor_is_bound_to_the_exact_analysis_link(self):
+        self.names = ["eth0", "lo"]
+        self.neighbor.return_value = SimulatorNeighborEnrollment(POLICY.simulator.mac_address, POLICY.sha256)
+        init._prepare_network(PAIRED)
+        self.configure.assert_called_once_with(PEER.analysis_mac, peer_mac=POLICY.simulator.mac_address, deadline=112.5)
+        self.configure.reset_mock()
+        for neighbor in (
+            SimulatorNeighborEnrollment(POLICY.simulator.mac_address, "1" * 64),
+            SimulatorNeighborEnrollment(PEER.analysis_mac, POLICY.sha256),
+        ):
+            with self.subTest(neighbor=neighbor), self.assertRaisesRegex(ValueError, "enrolled analysis link"):
+                self.neighbor.return_value = neighbor
+                init._prepare_network(PAIRED)
         self.configure.assert_not_called()
 
     def test_paired_uses_only_enrolled_mac_and_refuses_extra_interfaces_or_bad_readback(self):

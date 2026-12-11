@@ -58,13 +58,19 @@ class SimulatorPairedConsoleTests(unittest.TestCase):
         from chameleon import simulator_init
 
         observed = SimulatorNetemObservation(7, "7.0.0-18-generic", "7.0.0", None, "pfifo_fast", "0:", None, BASELINE)
+
+        def read_record(name, _maximum):
+            if name == simulator_init._PEER_ENROLLMENT:
+                return PEER.canonical_json
+            raise FileNotFoundError(name)
+
         with (
             patch.object(simulator_init, "_read_enrollment", return_value=BOOT.canonical_json),
-            patch.object(simulator_init, "_read_boot_record", return_value=PEER.canonical_json),
+            patch.object(simulator_init, "_read_boot_record", side_effect=read_record),
             patch.object(simulator_init, "configure_simulator_peer"),
             patch.object(simulator_init, "configure_simulator_netem", return_value=observed),
         ):
-            _, _, _, emitted = simulator_init._configure_paired_boot(20.0)
+            emitted = simulator_init._configure_paired_boot(20.0).link_frame
         self.assertEqual(emitted, link_frame())
         result = read(emitted + ready_frame())
         self.assertEqual(result.link.raw_qdisc, observed.raw_qdisc)

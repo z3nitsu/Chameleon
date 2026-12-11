@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from contextlib import ExitStack
 from io import BytesIO
 from itertools import count
 import socket
@@ -8,6 +9,7 @@ from types import ModuleType
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
+from chameleon import paired_dns_measurement_receipts as receipts
 from fixtures import paired_dns_measurement as legacy, paired_dns_qdisc_measurement as fixture
 from test_paired_dns_measurement_fixture import _bound_client
 
@@ -139,3 +141,54 @@ class PairedDnsQdiscFixtureTests(unittest.TestCase):
             receiver.setblocking(False)
             with self.assertRaises(BlockingIOError):
                 receiver.recvfrom(512)
+
+    def test_real_workload_sends_all_eight_cutoff_queries_before_the_terminal_query(self):
+        address = "127.0.0.1"
+        output = BytesIO()
+        with ExitStack() as sockets:
+            receiver = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            receiver.bind((address, 0))
+            receiver.settimeout(1.0)
+            receiver_port = receiver.getsockname()[1]
+            clients = []
+            sources = []
+            for _ in range(legacy.ATTEMPT_COUNT + 1):
+                channel = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                channel.bind((address, 0))
+                source = channel.getsockname()
+                # Keep the port reserved throughout. The fixture's expected bind must match it.
+                client = MagicMock(wraps=channel)
+                client.bind.side_effect = lambda requested, source=source: self.assertEqual(requested, source)
+                client.__enter__.return_value = client
+                client.__exit__.side_effect = channel.__exit__
+                clients.append(client)
+                sources.append(source)
+            schedule = tuple((source[1], legacy.attempt_identity(index)[1]) for index, source in enumerate(sources[:-1]))
+
+            # The listener stays bound and queues the nine sends without replying.
+            with (
+                patch.dict(sys.modules, {_WORKLOAD_MODULE: legacy}),
+                patch.multiple(legacy, ANALYSIS_ADDRESS=address, SIMULATOR_ADDRESS=address, DNS_PORT=receiver_port),
+                patch.object(legacy, "attempt_identity", side_effect=schedule.__getitem__),
+                patch.multiple(fixture, ANALYSIS_ADDRESS=address, SIMULATOR_ADDRESS=address, DNS_PORT=receiver_port,
+                               TERMINAL_CLIENT_PORT=sources[-1][1]),
+                patch.object(socket, "socket", side_effect=clients) as opened,
+            ):
+                self.assertEqual(fixture.main([], output=output), 0)
+            self.assertEqual(opened.call_count, len(sources))
+            transactions = [txid for _, txid in schedule] + [fixture.TERMINAL_TRANSACTION_ID]
+            received = [receiver.recvfrom(512) for _ in sources]
+            self.assertEqual(received, [(fixture.build_query(txid), source) for txid, source in zip(transactions, sources, strict=True)])
+            receiver.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                receiver.recvfrom(512)
+
+        # Validate canonical original rows against the test's actual ephemeral source ports.
+        with patch.object(receipts, "attempt_identity", side_effect=schedule.__getitem__):
+            decoded = receipts.decode_paired_dns_measurement_receipts(output.getvalue())
+        self.assertEqual((decoded.terminal.attempts, decoded.reported_exit_code, decoded.terminal.error), (8, 0, None))
+        for index, (attempt, (port, txid)) in enumerate(zip(decoded.attempts, schedule, strict=True)):
+            self.assertEqual((attempt.index, attempt.client_port, attempt.transaction_id), (index, port, txid))
+            self.assertEqual((attempt.outcome, attempt.reply), ("deadline", None))
+            self.assertEqual(attempt.receive_cutoff_ns - attempt.send_started_ns, legacy.ATTEMPT_WINDOW_NS)
+            self.assertGreaterEqual(attempt.observed_ns, attempt.receive_cutoff_ns)

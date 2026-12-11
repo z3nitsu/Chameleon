@@ -16,7 +16,7 @@ from unittest.mock import patch
 from chameleon import paired_lab_config as config, paired_state, smoke_cli
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
-from chameleon.network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256
+from chameleon.network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, SimulatorNeighborEnrollment
 from chameleon.simulator_boot import enroll_simulator_boot
 from chameleon.simulator_peer_enrollment import enroll_simulator_peer
 from chameleon.worlds import load_world
@@ -49,7 +49,7 @@ class PairedLabConfigTests(unittest.TestCase):
         roles = {}
         for name, role in (("analysis", a), ("simulator", s)):
             self._write(f"{name}.xml", role.baseline_xml)
-            self._json(f"{name}-image.json", asdict(role.image) if name == "analysis" else role.image.to_dict())
+            self._json(f"{name}-image.json", role.image.to_dict())
             roles[name] = {
                 "lab_id": role.lab_id, "binding": asdict(role.binding), "storage": asdict(role.storage),
                 "baseline_xml": f"{self.prefix}/{name}.xml", "boot": asdict(role.boot), "qemu_uid": role.qemu.uid,
@@ -141,9 +141,33 @@ class PairedLabConfigTests(unittest.TestCase):
         self._json("simulator-image.json", s.image.to_dict())
         with self.assertRaisesRegex(ConfigurationError, "same analysis peer"):
             self._load()
-        self._json("analysis-image.json", asdict(a.image))
+        self._json("analysis-image.json", a.image.to_dict())
         self._json("simulator-image.json", simulator.image.to_dict())
         with self.assertRaisesRegex(ConfigurationError, "same analysis peer"):
+            self._load()
+
+    def test_dns_qdisc_permanent_neighbors_require_both_pins_and_the_exact_simulator(self):
+        a, s = self.lab.analysis, self.lab.simulator
+        peer = s.peer_enrollment
+        neighbor = SimulatorNeighborEnrollment(peer.simulator_mac, peer.link_policy_sha256)
+        analysis_image = replace(
+            a.image, fixture_sha256=NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, dns_qdisc_simulator_neighbor_sha256=neighbor.sha256,
+        )
+        simulator_image = replace(
+            s.image, dns_qdisc_analysis_peer_sha256=a.peer_enrollment.sha256, dns_qdisc_permanent_neighbors=True,
+        )
+        lab = replace(self.lab, analysis=replace(a, image=analysis_image), simulator=replace(s, image=simulator_image))
+        self._populate(lab)
+        loaded = self._load()
+        self.assertEqual(loaded, lab)
+        self.assertEqual(loaded.provenance.to_dict()["analysis_image"]["dns_qdisc_simulator_neighbor_sha256"], neighbor.sha256)
+        for digest in (None, "f" * 64):
+            with self.subTest(digest=digest), self.assertRaisesRegex(ConfigurationError, "matching permanent neighbor enrollment"):
+                self._json("analysis-image.json", replace(analysis_image, dns_qdisc_simulator_neighbor_sha256=digest).to_dict())
+                self._load()
+        self._json("analysis-image.json", analysis_image.to_dict())
+        self._json("simulator-image.json", replace(simulator_image, dns_qdisc_permanent_neighbors=None).to_dict())
+        with self.assertRaisesRegex(ConfigurationError, "matching permanent neighbor enrollment"):
             self._load()
 
     def test_version_two_binds_independent_evidence_storage_without_opening_it(self):
@@ -213,7 +237,7 @@ class PairedLabConfigTests(unittest.TestCase):
                 with self.assertRaises(ConfigurationError):
                     self._load()
         self._json("pair.json", self.document)
-        altered = asdict(self.lab.analysis.image) | {"fixture_sha256": "8" * 64}
+        altered = self.lab.analysis.image.to_dict() | {"fixture_sha256": "8" * 64}
         self._json("analysis-image.json", altered)
         with self.assertRaises(ConfigurationError):
             self._load()

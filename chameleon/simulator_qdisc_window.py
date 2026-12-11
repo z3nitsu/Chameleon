@@ -8,13 +8,14 @@ from time import monotonic, sleep
 
 from .controller import Budget
 from .host_link_identity import pin_network_namespace
-from .network_smoke_enrollment import decode_analysis_peer
+from .network_smoke_enrollment import AnalysisPeerEnrollment, decode_analysis_peer
 from .paired_qdisc_console import encode_paired_qdisc_sample
 from .simulator_boot import SimulatorBootEnrollment
 from .simulator_dns_terminal import open_simulator_dns_terminal
 from .simulator_guest import _STARTUP_ALLOWANCE_SECONDS
 from .simulator_listeners import require_clean_simulator_listeners
 from .simulator_netem import SimulatorNetemObservation
+from .simulator_peer import SimulatorPeerNeighborObservation, require_simulator_peer_neighbor
 from .simulator_peer_enrollment import SimulatorPeerEnrollment
 from .simulator_qdisc_sample import open_simulator_qdisc_sampler
 
@@ -27,6 +28,19 @@ _MIN_HOST_RETIREMENT_SECONDS = 15.0
 
 class SimulatorQdiscWindowError(RuntimeError):
     """The simulator could not complete the bounded DNS queue observation."""
+
+
+def decode_qdisc_analysis_peer(
+    raw: bytes, *, boot: SimulatorBootEnrollment, peer: SimulatorPeerEnrollment,
+) -> AnalysisPeerEnrollment:
+    """Validate the immutable analysis sidecar before paired network setup."""
+    analysis = decode_analysis_peer(raw)
+    if (
+        boot.pins.dns_sha256 is None or peer.boot_enrollment_sha256 != boot.sha256
+        or analysis.link_policy_sha256 != peer.link_policy_sha256 or analysis.analysis_mac == peer.simulator_mac
+    ):
+        raise SimulatorQdiscWindowError("The simulator DNS queue profile requires the exact distinct analysis peer")
+    return analysis
 
 
 def _wait(seconds: float, cancellation: Event) -> None:
@@ -58,9 +72,10 @@ def run_simulator_qdisc_window(
     *, boot: SimulatorBootEnrollment, peer: SimulatorPeerEnrollment, analysis_enrollment: bytes,
     netem: SimulatorNetemObservation, link_frame: bytes, setup_deadline: float, cancellation: Event,
     start_worker: Callable[[], Popen], emit: Callable[[bytes, Budget], None],
+    neighbors: SimulatorPeerNeighborObservation | None = None,
 ) -> None:
     """Observe terminal ingress, retire service writers, and emit original counters."""
-    analysis = decode_analysis_peer(analysis_enrollment)
+    analysis = decode_qdisc_analysis_peer(analysis_enrollment, boot=boot, peer=peer)
     run_id = peer.sha256[:32]
     setup = Budget(run_id, setup_deadline, cancellation)
     with (
@@ -68,6 +83,14 @@ def run_simulator_qdisc_window(
         open_simulator_qdisc_sampler(netem, deadline=setup.deadline) as sampler,
         open_simulator_dns_terminal(peer, analysis=analysis, namespace=namespace.identity, ifindex=netem.ifindex, budget=setup) as receiver,
     ):
+        if neighbors is not None:
+            if (
+                type(neighbors) is not SimulatorPeerNeighborObservation or neighbors.namespace != namespace.identity
+                or neighbors.ifindex != netem.ifindex or neighbors.local_mac != peer.simulator_mac
+                or neighbors.peer_mac != analysis.analysis_mac
+            ):
+                raise SimulatorQdiscWindowError("The permanent neighbor does not match the admitted DNS queue link")
+            require_simulator_peer_neighbor(neighbors, deadline=setup.deadline)
         emit(link_frame, setup)
         first = sampler.sample(deadline=setup.deadline)
         emit(encode_paired_qdisc_sample(
@@ -95,6 +118,8 @@ def run_simulator_qdisc_window(
             _wait(netem.plan.delay_ms / 1000, cancellation)
         work.check()
         final = Budget(run_id, min(work.deadline, monotonic() + _FINAL_OUTPUT_SECONDS), cancellation)
+        if neighbors is not None:
+            require_simulator_peer_neighbor(neighbors, deadline=final.deadline)
         last = sampler.sample(deadline=final.deadline)
         emit(encode_paired_qdisc_sample(
             "after", boot=boot, peer=peer, observation=netem, sample=last, analysis=analysis, terminal=terminal,

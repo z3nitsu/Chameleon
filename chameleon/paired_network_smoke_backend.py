@@ -11,7 +11,7 @@ from .config import ConfigurationError
 from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
 from .console_capture import ActiveConsolePrefix, CaptureEnd, ConsoleCaptureResult
 from .controller import Budget, ContainmentReceipt, ContainmentRejected, EvidenceStatus, RunRecord, RunSpec, _require_lab_id
-from .evidence_manifest import canonical_json
+from .evidence_manifest import EvidenceError, canonical_json
 from .evidence_storage import EvidenceStoragePolicy
 from .fixture_receipts import FixtureId
 from .host_link_identity import pin_network_namespace
@@ -33,7 +33,7 @@ from .paired_http_evidence import PairedHttpEvidence, PairedHttpEvidenceError, r
 from .paired_domain_control import (
     PairedAnalysisLab, PairedDomainControl, PairedResumeAuthorization, PairedResumeRequest, PairedSimulatorLab,
 )
-from .paired_network_smoke_evidence import PairedNetworkSmokeProvenance, PairedNetworkSmokeRole
+from .paired_network_smoke_evidence import PairedNetworkSmokeProvenance, PairedNetworkSmokeRole, require_paired_dns_neighbor_mode
 from .paired_qdisc_console import (
     PairedQdiscConsoleError, PairedQdiscObservation, require_paired_qdisc_startup, verify_paired_qdisc_console,
 )
@@ -98,6 +98,10 @@ class PairedNetworkSmokeLab:
         expected_qdisc_peer = a.peer_enrollment.sha256 if self.capture_qdisc else None
         if s.image.dns_qdisc_analysis_peer_sha256 != expected_qdisc_peer:
             raise ConfigurationError("The paired DNS qdisc fixture and simulator image require exactly the same analysis peer")
+        try:
+            require_paired_dns_neighbor_mode(a.image, s.image, s.peer_enrollment)
+        except EvidenceError as exc:
+            raise ConfigurationError(str(exc)) from exc
         _ = self.run_spec
 
     def require_console_directories(self, controller_uid: int) -> None:

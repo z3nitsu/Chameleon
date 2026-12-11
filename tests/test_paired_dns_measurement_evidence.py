@@ -18,18 +18,24 @@ from chameleon.controller import EvidenceStatus, Outcome
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.events import EventType, RawReference
 from chameleon.network_frames import UdpFrame, _checksum, _encode_udp_frame
-from chameleon.network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
+from chameleon.network_smoke_enrollment import (
+    NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, SimulatorNeighborEnrollment,
+)
 from chameleon.network_smoke_store import NetworkSmokeStoreError
 from chameleon.paired_dns_measurement_evidence import PairedDnsMeasurementEvidenceError, verify_paired_dns_measurement
 from chameleon.paired_dns_measurement_protocol import (
     ATTEMPT_COUNT, ATTEMPT_WINDOW_NS, PROFILE, TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID, attempt_identity, build_query, encode_line,
 )
+from chameleon.paired_dns_study import PairedDnsStudyError, compare_paired_dns_study
+from chameleon.paired_dns_study_plan import decode_paired_dns_study_plan
 from chameleon.paired_qdisc_console import encode_paired_qdisc_sample
 from chameleon.replay import ReplayError, prepare_bundle_replay
 from chameleon.replay_verification import verify_replay_bundles
-from chameleon.simulation import ANALYSIS_ADDRESS, DNS_PORT, SIMULATOR_ADDRESS
+from chameleon.simulation import ANALYSIS_ADDRESS, DNS_PORT, SIMULATOR_ADDRESS, compile_simulation
+from chameleon.simulator_boot import enroll_simulator_boot
 from chameleon.simulator_dns_terminal import SimulatorDnsTerminalObservation
 from chameleon.simulator_qdisc_sample import SimulatorQdiscSample
+from chameleon.worlds import validate_world
 from fixtures import blackout_smoke_supervisor as supervisor
 from test_network_smoke_evidence import result
 from test_paired_dns_capture_evidence import NAMESPACE, SOCKET, capture, envelope
@@ -37,6 +43,8 @@ import test_paired_network_smoke_store as paired_fixture
 from test_paired_qdisc_console import _NAMESPACE, _OBSERVATION, _listing
 from test_pcap import A_RECORD, dns, frame
 from test_simulator_dns_terminal import PARTIAL
+from test_simulator_netem import listing, shaped
+from test_simulator_paired_console import link_frame, ready_frame
 
 
 _BASELINE = "1" * 32
@@ -57,7 +65,7 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
         self.analysis_mac = bytes.fromhex(staged.provenance.analysis_peer.analysis_mac.replace(":", ""))
         self.simulator_mac = bytes.fromhex(staged.provenance.simulator_peer.simulator_mac.replace(":", ""))
 
-    def transcript(self, *, failed=False, queue=False):
+    def transcript(self, *, failed=False, queue=False, no_replies=False):
         rows = []
         packets = []
         count = 3 if failed else ATTEMPT_COUNT
@@ -66,12 +74,12 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
             query = frame(build_query(transaction), client_port=port)
             reply = dns(transaction=transaction, flags=0x8400, answers=(A_RECORD,))
             packets.append(self.simulator_mac + self.analysis_mac + query[12:])
-            if index != 4:
+            if not no_replies and index != 4:
                 received = frame(reply, client_port=port, response=True)
                 packets.append(self.analysis_mac + self.simulator_mac + received[12:])
             start = index * 700_000_000
             cutoff = start + ATTEMPT_WINDOW_NS
-            outcome = {1: "deadline", 2: "late", 4: "deadline"}.get(index, "datagram")
+            outcome = "deadline" if no_replies else {1: "deadline", 2: "late", 4: "deadline"}.get(index, "datagram")
             time = {"deadline": cutoff, "late": cutoff + 50, "datagram": start + 300}[outcome]
             rows.append([index, port, transaction, start, start + 100, cutoff, start + 200, time, outcome,
                          None if outcome == "deadline" else b64encode(reply).decode("ascii")])
@@ -111,17 +119,39 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
     def read(self, bundle):
         return verify_paired_dns_measurement(bundle, manifest_sha256=bundle.manifest.sha256)
 
-    def seal_queue(self, *, change_ingress=False):
+    def seal_queue(self, run_id=_BASELINE, *, change_ingress=False, permanent=True, full_loss=False, no_replies=False):
         staged = self.staged
         provenance = staged.provenance
         digest = NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256
-        staged.spec = replace(staged.spec, fixture_sha256=digest)
-        staged.provenance = replace(
-            provenance, analysis_image=replace(provenance.analysis_image, fixture_sha256=digest),
-            simulator_image=replace(provenance.simulator_image, dns_qdisc_analysis_peer_sha256=provenance.analysis_peer.sha256),
-        )
         boot, peer, analysis = provenance.simulator_boot, provenance.simulator_peer, provenance.analysis_peer
-        staged.reservation.update(spec=staged.spec, paired=staged.provenance)
+        observation = _OBSERVATION
+        if full_loss:
+            settings = boot.world.settings()
+            settings["name"] = "custom"
+            settings["network"].update(packet_loss_percent=100, loss_seed=7)
+            world = validate_world(settings)
+            boot = enroll_simulator_boot(world, boot.pins)
+            peer = replace(peer, boot_enrollment_sha256=boot.sha256)
+            observation = replace(
+                observation, plan=compile_simulation(world).netem, qdisc_kind="netem", qdisc_handle="1:",
+                observed_seed=7, raw_qdisc=listing(shaped(delay=0, loss=100)),
+            )
+        neighbor = SimulatorNeighborEnrollment(peer.simulator_mac, peer.link_policy_sha256)
+        staged.world = boot.world
+        staged.spec = replace(staged.spec, fixture_sha256=digest, world_sha256=boot.world.sha256)
+        staged.provenance = replace(
+            provenance, simulator_boot=boot, simulator_peer=peer,
+            analysis_image=replace(
+                provenance.analysis_image, fixture_sha256=digest,
+                dns_qdisc_simulator_neighbor_sha256=neighbor.sha256 if permanent else None,
+            ),
+            simulator_image=replace(
+                provenance.simulator_image, dns_qdisc_analysis_peer_sha256=analysis.sha256,
+                dns_qdisc_permanent_neighbors=True if permanent else None,
+                enrollment_sha256=boot.sha256, peer_enrollment_sha256=peer.sha256,
+            ),
+        )
+        staged.reservation.update(spec=staged.spec, paired=staged.provenance, world=staged.world)
         tap = _encode_udp_frame(UdpFrame(
             self.analysis_mac, self.simulator_mac, ANALYSIS_ADDRESS, SIMULATOR_ADDRESS,
             TERMINAL_CLIENT_PORT, DNS_PORT, build_query(TERMINAL_TRANSACTION_ID),
@@ -133,36 +163,71 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
             header[10:12] = b"\0\0"
             header[10:12] = _checksum(bytes(header)).to_bytes(2, "big")
             ingress = ingress[:14] + bytes(header) + ingress[34:]
-        first = SimulatorQdiscSample(_NAMESPACE, 100, 110, _listing(_OBSERVATION.raw_qdisc))
-        last = SimulatorQdiscSample(_NAMESPACE, 300, 310, _listing(_OBSERVATION.raw_qdisc, bytes_count=400, packets=4, drops=3))
-        args = {"boot": boot, "peer": peer, "analysis": analysis, "observation": _OBSERVATION}
+        first = SimulatorQdiscSample(_NAMESPACE, 100, 110, _listing(observation.raw_qdisc))
+        counters = {"drops": 9} if full_loss and no_replies else {"bytes_count": 400, "packets": 4, "drops": 3}
+        last = SimulatorQdiscSample(_NAMESPACE, 300, 310, _listing(observation.raw_qdisc, **counters))
+        args = {"boot": boot, "peer": peer, "analysis": analysis, "observation": observation}
         before = encode_paired_qdisc_sample("before", sample=first, **args)
         after = encode_paired_qdisc_sample("after", sample=last, terminal=SimulatorDnsTerminalObservation(ingress, 200), **args)
-        staged.prefix = staged.prefix.replace(staged.service, before + staged.service)
-        staged.store.reserve(_BASELINE, **staged.reservation, dns_scope=_SCOPE, capture_qdisc=True)
+        staged.prefix = link_frame(observation.raw_qdisc, boot=boot, peer=peer) + before + ready_frame(boot)
+        staged.store.reserve(run_id, **staged.reservation, dns_scope=_SCOPE, capture_qdisc=True)
         admission = replace(
-            staged._host_admission(run_id=_BASELINE, host_boot_id=NAMESPACE.boot_id, retain_role_identities=True),
+            staged._host_admission(run_id=run_id, host_boot_id=NAMESPACE.boot_id, retain_role_identities=True),
             capture_scope=_SCOPE,
         )
-        staged.store.stage_simulator_readiness(_BASELINE, staged.prefix, host_admission=admission)
-        captured, packets = self.transcript(queue=True)
-        staged.store.stage_capture(_BASELINE, captured)
-        staged.store.stage_dns_capture(_BASELINE, envelope(capture(*packets, tap), run_id=_BASELINE, kernel_packets=len(packets) + 1))
+        staged.store.stage_simulator_readiness(run_id, staged.prefix, host_admission=admission)
+        captured, packets = self.transcript(queue=True, no_replies=no_replies)
+        staged.store.stage_capture(run_id, captured)
+        staged.store.stage_dns_capture(run_id, envelope(capture(*packets, tap), run_id=run_id, kernel_packets=len(packets) + 1))
         console = staged.prefix + b"\n" + after
-        staged.store.stage_qdisc_capture(_BASELINE, ConsoleCaptureResult(
+        staged.store.stage_qdisc_capture(run_id, ConsoleCaptureResult(
             console, CaptureEnd.EOF, len(console), admission.role_identities[1].output,
         ))
-        return staged.store.publish(staged.terminal(run_id=_BASELINE))
+        return staged.store.publish(staged.terminal(run_id=run_id))
 
     def test_terminal_wire_links_the_sealed_queue_brackets(self):
         bundle = self.seal_queue()
         report = self.read(bundle)
         window = report["queue_window"]
         self.assertEqual(report["attempt_count"], 8)
+        self.assertEqual(window["neighbor_mode"], "permanent")
         self.assertEqual(window["delta"], {"bytes_count": 400, "packets": 4, "drops": 3})
         self.assertNotEqual(window["terminal_query"]["tap_frame_sha256"], window["terminal_query"]["simulator_frame_sha256"])
         record = bundle.inspect(RawReference.from_mapping(window["after"]["record"]))
         self.assertTrue(record.startswith(b"CHAMELEON_PAIRED_QDISC_V2 "))
+
+    def test_full_loss_queue_report_requires_cutoffs_and_preserves_aggregate_drops(self):
+        report = self.read(self.seal_queue(full_loss=True, no_replies=True))
+        self.assertEqual(report["full_loss_control"], {
+            "status": "expected-observations", "guest_cutoffs": 8, "tap_attempt_replies": 0,
+            "tap_terminal_reply": False, "aggregate_queue_drops": 9,
+        })
+        self.assertEqual(report["queue_window"]["delta"]["drops"], 9)
+
+    def test_full_loss_report_with_dynamic_neighbors_preserves_the_legacy_observations(self):
+        report = self.read(self.seal_queue(permanent=False, full_loss=True, no_replies=True))
+        self.assertEqual(report["queue_window"]["neighbor_mode"], "dynamic")
+        self.assertEqual(report["full_loss_control"]["status"], "requires-permanent-neighbors")
+
+    def test_full_loss_report_surfaces_a_retained_reply_as_unexpected(self):
+        report = self.read(self.seal_queue(full_loss=True))
+        self.assertEqual(report["full_loss_control"]["status"], "unexpected-observations")
+        self.assertEqual(report["full_loss_control"]["tap_attempt_replies"], 7)
+
+    def test_queue_study_does_not_treat_a_neighbor_mode_change_as_shaping(self):
+        reference = self.seal_queue()
+        shaped = self.__class__()
+        self.addCleanup(shaped.doCleanups)
+        shaped.setUp()
+        candidate = shaped.seal_queue(_CANDIDATE, permanent=False, full_loss=True, no_replies=True)
+        plan = decode_paired_dns_study_plan({"version": 1, **{
+            label: {
+                "world_sha256": run.manifest.run.to_dict()["world_sha256"],
+                "runs": [{"experiment_id": run.manifest.run.experiment_id, "manifest_sha256": run.manifest.sha256}],
+            } for label, run in (("reference", reference), ("shaped", candidate))
+        }})
+        with self.assertRaisesRegex(PairedDnsStudyError, "same DNS neighbor mode"):
+            compare_paired_dns_study(plan, reference_root=self.staged.root, shaped_root=shaped.staged.root)
 
     def test_terminal_wire_refuses_a_resealed_ip_header_change(self):
         bundle = self.seal_queue(change_ingress=True)

@@ -97,9 +97,11 @@ The verifier rechecks the original supervisor frames, exact analysis exit and pr
 
 The report links each guest receipt to its original TAP records and separates datagrams observed before the cutoff, elapsed receive cutoffs, and late datagrams. Guest elapsed bounds include endpoint processing and scheduling. Use separate controls to establish device-specific loss or a shaping effect. Replay and strict comparison verify the same retained analysis and capture scope. Replay can reproduce the reviewed inputs even when the recorded measurements were inconclusive. [Collection scope](COLLECTION.md#paired-network-smoke-startup)
 
+For a queue run configured with 100% simulator egress loss, the report checks the enrolled neighbor mode, all eight guest receive cutoffs, whether the TAP recorded any DNS replies, and a positive aggregate queue drop count. This reports the collected observations for the full-loss control. Attributing a particular dropped reply requires evidence that it was offered to the queue.
+
 ### Compare paired DNS measurement cohorts
 
-Select unshaped reference runs and shaped runs with the same effective services, timeout, and remaining world settings. Each cohort uses one exact paired enrollment and collector configuration. The version 1 plan has `reference` and `shaped` objects. Each pins a `world_sha256` and a list of one to eight `runs` with distinct `experiment_id` and `manifest_sha256` pairs. The evidence roots are supplied separately, so the same plan can be reopened after moving the bundles.
+Select unshaped reference runs and shaped runs with the same effective services, timeout, DNS neighbor mode, and remaining world settings. Each cohort uses one exact paired enrollment and collector configuration. The version 1 plan has `reference` and `shaped` objects. Each pins a `world_sha256` and a list of one to eight `runs` with distinct `experiment_id` and `manifest_sha256` pairs. The evidence roots are supplied separately, so the same plan can be reopened after moving the bundles.
 
 ```sh
 chameleon evidence compare-paired-dns-measurements "$PLAN" \

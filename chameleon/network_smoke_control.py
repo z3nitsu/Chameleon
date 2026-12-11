@@ -77,7 +77,7 @@ class NetworkSmokeLab(_DirectBootLab[_LogPolicy]):
     def sha256(self) -> str:
         profile = "zero-nic-network-smoke-direct-v1" if type(self.log) is NetworkSmokeDirectProviderPolicy else "zero-nic-network-smoke-v1"
         return sha256(canonical_json({
-            "profile": profile, **self._policy_document(), "image": asdict(self.image),
+            "profile": profile, **self._policy_document(), "image": self.image.to_dict(),
             "console_attribution_policy_sha256": self.console_attribution_policy_sha256,
         })).hexdigest()
 

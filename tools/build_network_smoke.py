@@ -5,17 +5,17 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from chameleon.network_smoke_enrollment import (
-    MAX_ANALYSIS_PEER_BYTES, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FILES_FIXTURE_SHA256,
+    DNS_QDISC_SIMULATOR_NEIGHBOR_FILE, MAX_ANALYSIS_PEER_BYTES, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FILES_FIXTURE_SHA256,
     NETWORK_SMOKE_FIXTURE_SHA256 as FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, NetworkSmokeBuildReceipt,
-    decode_analysis_peer,
+    SimulatorNeighborEnrollment, decode_analysis_peer,
 )
 from chameleon.probe_profile import NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE, NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE
+from chameleon.simulator_peer_enrollment import MAX_SIMULATOR_PEER_BYTES, decode_simulator_peer
 
 from . import build_blackout_probe as probe
 from . import build_blackout_smoke as runtime
@@ -39,6 +39,7 @@ _FIXTURE_VERSIONS = tuple(_FIXTURE_SOURCES)
 _NETWORK_PROTOCOL = f"{_PACKAGE}/network_smoke_protocol.py"
 _SUPERVISOR = f"{_PACKAGE}/network_smoke_supervisor.py"
 _PEER_FILE = "etc/chameleon/analysis-peer.v1.json"
+_DNS_NEIGHBOR_FILE = f"etc/chameleon/{DNS_QDISC_SIMULATOR_NEIGHBOR_FILE}"
 _PAIRED_PROGRAMS = frozenset({"usr/sbin/ip"})
 _KERNEL_COMMAND_LINES = {
     "zero-nic": NETWORK_SMOKE_ZERO_NIC_KERNEL_COMMAND_LINE,
@@ -76,6 +77,7 @@ def build_network_smoke(
     busybox: Path, busybox_sha256: str, runtime_root: Path, runtime_manifest: Path, runtime_manifest_sha256: str,
     output: Path, *, peer_enrollment: Path | None = None,
     fixture_version: Literal["v1", "v2", "dns-measurement", "dns-qdisc"] = "v1",
+    dns_qdisc_simulator_peer: Path | None = None,
 ) -> NetworkSmokeBuildReceipt:
     """Assemble one reviewed fixture version in a new zero-NIC or paired image."""
     try:
@@ -84,6 +86,8 @@ def build_network_smoke(
         measurement = fixture_version in ("dns-measurement", "dns-qdisc")
         if measurement and peer_enrollment is None:
             raise NetworkSmokeBuildError("The DNS measurement image requires a paired analysis peer enrollment")
+        if (fixture_version == "dns-qdisc") != (dns_qdisc_simulator_peer is not None):
+            raise NetworkSmokeBuildError("The dns-qdisc fixture requires --dns-qdisc-simulator-peer and other fixtures forbid it")
         runtime._check_digest(busybox_sha256, "BusyBox")
         runtime._check_digest(runtime_manifest_sha256, "Network smoke runtime manifest")
         binary = probe._read_source(busybox, probe.MAX_BUSYBOX_BYTES, "BusyBox")
@@ -93,13 +97,22 @@ def build_network_smoke(
 
         peer_raw = None
         peer_sha256 = None
+        neighbor = None
         mode: Literal["zero-nic", "paired"] = "zero-nic"
         extra_programs = frozenset()
         if peer_enrollment is not None:
             peer_raw = probe._read_source(peer_enrollment, MAX_ANALYSIS_PEER_BYTES, "Analysis peer enrollment")
-            peer_sha256 = decode_analysis_peer(peer_raw).sha256
+            analysis = decode_analysis_peer(peer_raw)
+            peer_sha256 = analysis.sha256
             mode = "paired"
             extra_programs = _PAIRED_PROGRAMS
+            if dns_qdisc_simulator_peer is not None:
+                simulator = decode_simulator_peer(probe._read_source(
+                    dns_qdisc_simulator_peer, MAX_SIMULATOR_PEER_BYTES, "DNS qdisc simulator peer enrollment",
+                ))
+                if simulator.link_policy_sha256 != analysis.link_policy_sha256 or simulator.simulator_mac == analysis.analysis_mac:
+                    raise NetworkSmokeBuildError("The DNS qdisc peers require the same reviewed link and distinct guest MAC addresses")
+                neighbor = SimulatorNeighborEnrollment(simulator.simulator_mac, simulator.link_policy_sha256)
 
         manifest = probe._read_source(runtime_manifest, runtime.MAX_MANIFEST_BYTES, "Network smoke runtime manifest")
         if runtime._sha256(manifest) != runtime_manifest_sha256:
@@ -153,6 +166,9 @@ def build_network_smoke(
         files.update({"bin/busybox": binary, "init": init, _SUPERVISOR: supervisor})
         if peer_raw is not None:
             files[_PEER_FILE] = peer_raw
+        if neighbor is not None:
+            files[_DNS_NEIGHBOR_FILE] = neighbor.canonical_json
+            read_only |= {_DNS_NEIGHBOR_FILE}
         directories.update({"dev", "proc", "sys", "tmp"})
         directories.update(parent.as_posix() for name in files for parent in PurePosixPath(name).parents if parent.parts)
         archive = runtime._archive(files, directories, runtime_executables=executables, read_only=read_only)
@@ -163,6 +179,7 @@ def build_network_smoke(
             mode, _KERNEL_COMMAND_LINES[mode], busybox_sha256, fixture_sha256,
             runtime._sha256(init), runtime._sha256(supervisor),
             runtime_manifest_sha256, len(expected), runtime_bytes, runtime._sha256(archive), len(archive), peer_sha256,
+            dns_qdisc_simulator_neighbor_sha256=None if neighbor is None else neighbor.sha256,
         )
     except NetworkSmokeBuildError:
         raise
@@ -179,13 +196,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runtime-manifest-sha256", required=True)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--peer-enrollment", type=Path)
+    parser.add_argument("--dns-qdisc-simulator-peer", type=Path)
     parser.add_argument("--fixture-version", choices=_FIXTURE_VERSIONS, default="v1")
     args = parser.parse_args(argv)
     try:
         receipt = build_network_smoke(**vars(args))
     except NetworkSmokeBuildError as exc:
         parser.exit(1, f"{exc}\n")
-    print(json.dumps(asdict(receipt), sort_keys=True))
+    print(json.dumps(receipt.to_dict(), sort_keys=True))
     return 0
 
 

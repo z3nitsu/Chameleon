@@ -89,14 +89,15 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         return self.store.publish(record), ready
 
     def _host_admission(self, *, retain_role_identities=False, observed_size_bytes=None, **changes):
+        boot, peer = self.provenance.simulator_boot, self.provenance.simulator_peer
         before = PairedBeforeStart(**({
             "run_id": RUN, "deployment_sha256": DEPLOYMENT,
             "host_boot_id": "11111111-2222-4333-8444-555555555555", "world_sha256": self.world.sha256,
             "provider_sha256": "a" * 64, "link_sha256": "b" * 64, "host_policy_sha256": "c" * 64,
-            "link_policy_sha256": PEER.link_policy_sha256, "simulator_boot_sha256": BOOT.sha256,
-            "simulator_peer_sha256": PEER.sha256,
+            "link_policy_sha256": peer.link_policy_sha256, "simulator_boot_sha256": boot.sha256,
+            "simulator_peer_sha256": peer.sha256,
         } | changes))
-        parsed = find_paired_simulator_readiness(self.prefix, boot=BOOT, peer=PEER)
+        parsed = find_paired_simulator_readiness(self.prefix, boot=boot, peer=peer)
         analysis = SmokeRunIdentity(LogIdentity(8, 1), LogIdentity(8, 2), "a" * 64, ProcessGeneration(7, 100, 200))
         simulator = SmokeRunIdentity(LogIdentity(9, 1), LogIdentity(9, 2), "b" * 64, ProcessGeneration(8, 101, 201))
         ready = PairedSimulatorReady(

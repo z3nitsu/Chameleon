@@ -166,6 +166,10 @@ def compare_paired_dns_study(plan: PairedDnsStudyPlan, *, reference_root: Path, 
     _require_shaping_pair(reference_world, shaped_world)
     reference = _verify_cohort("reference", checked.reference, before)
     shaped = _verify_cohort("shaped", checked.shaped, after)
+    reference_neighbors = reference.provenance.simulator_image.dns_qdisc_permanent_neighbors
+    shaped_neighbors = shaped.provenance.simulator_image.dns_qdisc_permanent_neighbors
+    if reference_neighbors != shaped_neighbors:
+        raise PairedDnsStudyError("The reference and shaped cohorts require the same DNS neighbor mode")
     report = {
         "schema_version": 1, "scope": "retained-paired-dns-measurement-study",
         "plan_sha256": checked.sha256, "plan": checked.to_dict(),

@@ -13,7 +13,7 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import MAX_EVENT_BYTES, EvidenceError, canonical_json
 from .events import Collector, RawReference
 from .network_smoke_enrollment import (
-    AnalysisPeerEnrollment, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NetworkSmokeBuildReceipt,
+    AnalysisPeerEnrollment, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NetworkSmokeBuildReceipt, SimulatorNeighborEnrollment,
     decode_analysis_peer, decode_network_smoke_image_receipt,
 )
 from .paired_host_admission import PairedHostAdmission
@@ -39,6 +39,17 @@ MAX_STAGED_STARTUP_BYTES = MAX_SIMULATOR_STARTUP_BYTES + _MAX_INDEX_BYTES
 
 def _is_digest(value: object) -> bool:
     return type(value) is str and _DIGEST.fullmatch(value) is not None
+
+
+def require_paired_dns_neighbor_mode(
+    analysis: NetworkSmokeBuildReceipt, simulator: SimulatorImageReceipt, peer: SimulatorPeerEnrollment,
+) -> None:
+    """Tie the analysis neighbor to the simulator that verifies the reciprocal entry."""
+    expected = None
+    if simulator.dns_qdisc_permanent_neighbors is True:
+        expected = SimulatorNeighborEnrollment(peer.simulator_mac, peer.link_policy_sha256).sha256
+    if analysis.dns_qdisc_simulator_neighbor_sha256 != expected:
+        raise EvidenceError("Paired DNS queue images require matching permanent neighbor enrollment for the exact simulator peer")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -120,6 +131,7 @@ class PairedNetworkSmokeProvenance:
         queue_fixture = self.analysis_image.fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256
         if (queue_peer is not None) != queue_fixture or (queue_fixture and queue_peer != self.analysis_peer.sha256):
             raise EvidenceError("Paired queue evidence requires matching analysis and simulator image profiles")
+        require_paired_dns_neighbor_mode(self.analysis_image, self.simulator_image, self.simulator_peer)
         if self.simulator_image.runtime_files > 2**31 - 1 or self.simulator_image.runtime_bytes > 2**63 - 1:
             raise EvidenceError("Paired evidence requires a bounded simulator runtime image")
 
@@ -130,7 +142,7 @@ class PairedNetworkSmokeProvenance:
             "pair_enrollment_sha256": self.pair_enrollment_sha256,
             "analysis": asdict(self.analysis),
             "simulator": asdict(self.simulator),
-            "analysis_image": asdict(self.analysis_image),
+            "analysis_image": self.analysis_image.to_dict(),
             "analysis_peer": decode_json_object(self.analysis_peer.canonical_json),
             "simulator_image": self.simulator_image.to_dict(),
             "simulator_boot": decode_json_object(self.simulator_boot.canonical_json),

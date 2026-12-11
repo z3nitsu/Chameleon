@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Configure the enrolled IPv4 address inside either admitted paired guest."""
+"""Configure the enrolled IPv4 address and optional neighbor inside a paired guest."""
 
 from __future__ import annotations
 
@@ -16,8 +16,10 @@ from math import isfinite
 from time import monotonic
 
 from .config import ConfigurationError, _finite_float, _invalid_constant, _unique_object
-from .host_link_identity import _descend, _identity, _open_directory, _read_entry, pin_network_namespace
-from .link_topology import LinkTopologyError
+from .host_link_identity import (
+    PinnedNetworkNamespace, _descend, _identity, _open_directory, _read_entry, pin_network_namespace,
+)
+from .link_topology import LinkTopologyError, NetworkNamespaceIdentity
 from .link_upper_state import _require_sysfs
 from .simulation import ANALYSIS_ADDRESS, DNS_PORT, SIMULATOR_ADDRESS
 from .simulator_link import _MAC_ADDRESS
@@ -30,6 +32,8 @@ _INTERFACES = {"lo", "eth0"}
 _ADDRESSES = ("-j", "address", "show")
 _ROUTES4 = ("-j", "-4", "route", "show", "table", "all")
 _ROUTES6 = ("-j", "-6", "route", "show", "table", "all")
+_NEIGHBORS4 = ("-j", "-4", "neigh", "show", "nud", "all")
+_PROXY_NEIGHBORS4 = ("-j", "-4", "neigh", "show", "proxy")
 _LINK_UPDATES = (
     ("link", "set", "dev", "lo", "up"),
     ("link", "set", "dev", "eth0", "up"),
@@ -61,7 +65,23 @@ class _PeerProfile:
 _SIMULATOR = _PeerProfile(b"chameleon.simulator=paired-v1", SIMULATOR_ADDRESS, DNS_PORT)
 _ANALYSIS = _PeerProfile(b"chameleon.analysis=paired-v1", ANALYSIS_ADDRESS, 1024)
 _ROLE_KEYS = {b"chameleon.analysis", b"chameleon.simulator"}
-_OPERATIONS = frozenset((_ADDRESSES, _ROUTES4, _ROUTES6, *_LINK_UPDATES, _SIMULATOR.address_update, _ANALYSIS.address_update))
+_OPERATIONS = frozenset((
+    _ADDRESSES, _ROUTES4, _ROUTES6, _NEIGHBORS4, _PROXY_NEIGHBORS4,
+    *_LINK_UPDATES, _SIMULATOR.address_update, _ANALYSIS.address_update,
+))
+
+
+@dataclass(frozen=True, slots=True)
+class SimulatorPeerNeighborObservation:
+    """The original IPv4 neighbor inventories from a verified paired guest."""
+
+    namespace: NetworkNamespaceIdentity
+    ifindex: int
+    peer_address: str
+    peer_mac: str
+    raw_neighbors: bytes
+    raw_proxy_neighbors: bytes
+    local_mac: str
 
 
 class SimulatorPeerError(LinkTopologyError):
@@ -151,6 +171,35 @@ def _decode_ip_rows(raw: bytes) -> list[dict[str, object]]:
     if type(rows) is not list or any(type(row) is not dict for row in rows):
         raise SimulatorPeerError("The guest network observation must be an array of records")
     return rows
+
+
+def _require_neighbors(
+    pinned: PinnedNetworkNamespace, deadline: float, expected: list[dict[str, object]],
+) -> tuple[bytes, bytes]:
+    _remaining(deadline)
+    pinned.recheck()
+    raw_neighbors = _run_ip(_NEIGHBORS4, deadline)
+    if _decode_ip_rows(raw_neighbors) != expected:
+        raise SimulatorPeerError("The paired guest IPv4 neighbor inventory differs from enrollment")
+    _remaining(deadline)
+    pinned.recheck()
+    raw_proxy_neighbors = _run_ip(_PROXY_NEIGHBORS4, deadline)
+    if _decode_ip_rows(raw_proxy_neighbors):
+        raise SimulatorPeerError("The paired guest has an unexpected IPv4 proxy neighbor")
+    pinned.recheck()
+    _remaining(deadline)
+    return raw_neighbors, raw_proxy_neighbors
+
+
+def _observe_peer_neighbor(
+    pinned: PinnedNetworkNamespace, deadline: float, *, ifindex: int, local_mac: str, peer_address: str, peer_mac: str,
+) -> SimulatorPeerNeighborObservation:
+    raw_neighbors, raw_proxy_neighbors = _require_neighbors(pinned, deadline, [
+        {"dst": peer_address, "dev": "eth0", "lladdr": peer_mac, "state": ["PERMANENT"]},
+    ])
+    return SimulatorPeerNeighborObservation(
+        pinned.identity, ifindex, peer_address, peer_mac, raw_neighbors, raw_proxy_neighbors, local_mac,
+    )
 
 
 def _require_addr(row: object, name: str, local: str, prefix: int, scope: str) -> None:
@@ -291,17 +340,77 @@ def _require_driver(sysfs: int, inventory: dict[str, int]) -> None:
             raise SimulatorPeerError("The paired simulator sysfs mount changed")
 
 
-def configure_simulator_peer(mac_address: str, *, deadline: float) -> None:
+def _is_enrolled_mac(value: object) -> bool:
+    return type(value) is str and _MAC_ADDRESS.fullmatch(value) is not None and int(value[:2], 16) & 3 == 2
+
+
+def _require_guest_context(deadline: float) -> None:
+    if sys.platform != "linux" or os.getpid() != 1 or os.geteuid() != 0:
+        raise SimulatorPeerError("Paired simulator setup requires Linux root PID 1")
+    try:
+        finite = type(deadline) in (int, float) and isfinite(deadline)
+    except OverflowError:
+        finite = False
+    if not finite:
+        raise SimulatorPeerError("The paired simulator requires a finite setup deadline")
+    _remaining(deadline)
+
+
+def configure_simulator_peer(
+    mac_address: str, *, deadline: float, peer_mac: str | None = None,
+) -> SimulatorPeerNeighborObservation | None:
     """Activate lo and the fixed IPv4 address inside the paired simulator guest."""
-    _configure_peer(mac_address, deadline, _SIMULATOR)
+    return _configure_peer(mac_address, deadline, _SIMULATOR, ANALYSIS_ADDRESS, peer_mac)
 
 
-def configure_analysis_peer(mac_address: str, *, deadline: float) -> None:
+def configure_analysis_peer(
+    mac_address: str, *, deadline: float, peer_mac: str | None = None,
+) -> SimulatorPeerNeighborObservation | None:
     """Activate lo and the fixed IPv4 address inside the paired analysis guest."""
-    _configure_peer(mac_address, deadline, _ANALYSIS)
+    return _configure_peer(mac_address, deadline, _ANALYSIS, SIMULATOR_ADDRESS, peer_mac)
 
 
-def _configure_peer(mac_address: str, deadline: float, profile: _PeerProfile) -> None:
+def require_simulator_peer_neighbor(
+    previous: SimulatorPeerNeighborObservation, *, deadline: float,
+) -> SimulatorPeerNeighborObservation:
+    """Refresh the simulator's exact permanent neighbor in its original guest scope."""
+    _require_guest_context(deadline)
+    if (
+        type(previous) is not SimulatorPeerNeighborObservation
+        or type(previous.namespace) is not NetworkNamespaceIdentity
+        or type(previous.ifindex) is not int or not 1 < previous.ifindex < 2**31
+        or previous.peer_address != ANALYSIS_ADDRESS
+        or not _is_enrolled_mac(previous.local_mac) or not _is_enrolled_mac(previous.peer_mac)
+        or previous.local_mac == previous.peer_mac
+    ):
+        raise SimulatorPeerError("The simulator permanent neighbor requires its original guest observation")
+    try:
+        with pin_network_namespace(expected=previous.namespace) as pinned, ExitStack() as stack:
+            _require_marker(pinned._proc_fd, _SIMULATOR)
+            sysfs = _open_directory(stack, "/sys")
+            _require_sysfs(sysfs)
+            inventory, _ = _interfaces(previous.local_mac, deadline, _SIMULATOR, configured=True)
+            if inventory["eth0"] != previous.ifindex:
+                raise SimulatorPeerError("The paired simulator interface changed identity before neighbor readback")
+            _require_routes(deadline, _SIMULATOR, loopback_up=True, configured=True)
+            observation = _observe_peer_neighbor(
+                pinned, deadline, ifindex=previous.ifindex, local_mac=previous.local_mac,
+                peer_address=ANALYSIS_ADDRESS, peer_mac=previous.peer_mac,
+            )
+            _require_driver(sysfs, inventory)
+            _require_controls(pinned._proc_fd, _SIMULATOR)
+            pinned.recheck()
+            _remaining(deadline)
+            return observation
+    except (SimulatorPeerError, TimeoutError):
+        raise
+    except (OSError, LinkTopologyError, ConfigurationError, subprocess.SubprocessError) as exc:
+        raise SimulatorPeerError("Could not verify the original paired simulator neighbor") from exc
+
+
+def _configure_peer(
+    mac_address: str, deadline: float, profile: _PeerProfile, peer_address: str, peer_mac: str | None,
+) -> SimulatorPeerNeighborObservation | None:
     """Verify the selected paired boot and configure its fixed IPv4 address.
 
     Call from trusted PID 1 after verifying the paired boot marker and immutable
@@ -309,13 +418,11 @@ def _configure_peer(mac_address: str, deadline: float, profile: _PeerProfile) ->
     guest on failure, including after any partial setup. This function does not
     attest host isolation, peer delivery, or independent guest packet hooks.
     """
-    if sys.platform != "linux" or os.getpid() != 1 or os.geteuid() != 0:
-        raise SimulatorPeerError("Paired simulator setup requires Linux root PID 1")
-    if type(mac_address) is not str or not _MAC_ADDRESS.fullmatch(mac_address) or int(mac_address[:2], 16) & 3 != 2:
+    _require_guest_context(deadline)
+    if not _is_enrolled_mac(mac_address):
         raise SimulatorPeerError("The paired simulator requires its canonical enrolled unicast MAC")
-    if type(deadline) not in (int, float) or not isfinite(deadline):
-        raise SimulatorPeerError("The paired simulator requires a finite setup deadline")
-    _remaining(deadline)
+    if peer_mac is not None and (not _is_enrolled_mac(peer_mac) or peer_mac == mac_address):
+        raise SimulatorPeerError("The paired guest requires a distinct canonical enrolled peer MAC")
     try:
         with pin_network_namespace() as pinned, ExitStack() as stack:
             _require_marker(pinned._proc_fd, profile)
@@ -325,20 +432,35 @@ def _configure_peer(mac_address: str, deadline: float, profile: _PeerProfile) ->
             before, loopback_up = _interfaces(mac_address, deadline, profile, configured=False)
             _require_routes(deadline, profile, loopback_up=loopback_up, configured=False)
             _require_driver(sysfs, before)
+            if peer_mac is not None:
+                _require_neighbors(pinned, deadline, [])
             for argv in (*_LINK_UPDATES, profile.address_update):
                 _remaining(deadline)
                 pinned.recheck()
                 if _run_ip(argv, deadline):
                     raise SimulatorPeerError("The fixed simulator network change returned unexpected output")
+            if peer_mac is not None:
+                _remaining(deadline)
+                pinned.recheck()
+                argv = ("-4", "neigh", "add", peer_address, "lladdr", peer_mac, "nud", "permanent", "dev", "eth0")
+                if _execute_ip(argv, deadline):
+                    raise SimulatorPeerError("The fixed paired guest neighbor change returned unexpected output")
 
             after, _ = _interfaces(mac_address, deadline, profile, configured=True)
             if after != before:
                 raise SimulatorPeerError("A paired simulator interface changed identity during setup")
             _require_routes(deadline, profile, loopback_up=True, configured=True)
+            observation = None
+            if peer_mac is not None:
+                observation = _observe_peer_neighbor(
+                    pinned, deadline, ifindex=after["eth0"], local_mac=mac_address,
+                    peer_address=peer_address, peer_mac=peer_mac,
+                )
             _require_driver(sysfs, after)
             _require_controls(pinned._proc_fd, profile)
             pinned.recheck()
             _remaining(deadline)
+            return observation
     except (SimulatorPeerError, TimeoutError):
         raise
     except (OSError, LinkTopologyError, ConfigurationError, subprocess.SubprocessError) as exc:

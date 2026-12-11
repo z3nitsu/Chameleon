@@ -251,8 +251,30 @@ def _measurement_report(
         ],
     }
     if measured.window is not None:
-        report.update(schema_version=2, scope="retained-paired-dns-qdisc-measurement", queue_window=_queue_report(measured.window))
+        permanent = measured.provenance.simulator_image.dns_qdisc_permanent_neighbors is True
+        queue = _queue_report(measured.window)
+        queue["neighbor_mode"] = "permanent" if permanent else "dynamic"
+        report.update(schema_version=2, scope="retained-paired-dns-qdisc-measurement", queue_window=queue)
+        if measured.provenance.simulator_boot.world.settings()["network"].get("packet_loss_percent") == 100:
+            report["full_loss_control"] = _full_loss_control(measured.window, permanent=permanent)
     return report
+
+
+def _full_loss_control(window: _MeasuredQueueWindow, *, permanent: bool) -> dict[str, object]:
+    attempts = window.packets.attempts
+    cutoffs = sum(attempt.receipt.outcome == "deadline" for attempt in attempts)
+    replies = sum(attempt.response is not None for attempt in attempts)
+    terminal_reply = window.packets.terminal_response is not None
+    drops = window.counters.delta.drops
+    status = "expected-observations"
+    if not permanent:
+        status = "requires-permanent-neighbors"
+    elif cutoffs != len(attempts) or replies or terminal_reply or drops == 0:
+        status = "unexpected-observations"
+    return {
+        "status": status, "guest_cutoffs": cutoffs, "tap_attempt_replies": replies,
+        "tap_terminal_reply": terminal_reply, "aggregate_queue_drops": drops,
+    }
 
 
 def _queue_report(window: _MeasuredQueueWindow) -> dict[str, object]:

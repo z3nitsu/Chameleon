@@ -8,14 +8,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from chameleon.network_smoke_enrollment import (
-    NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256,
-    AnalysisPeerEnrollment, decode_network_smoke_image_receipt,
+    DNS_QDISC_SIMULATOR_NEIGHBOR_FILE, MAX_SIMULATOR_NEIGHBOR_BYTES, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256,
+    NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, AnalysisPeerEnrollment,
+    SimulatorNeighborEnrollment, decode_network_smoke_image_receipt, decode_simulator_neighbor,
 )
 from chameleon.probe_profile import NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE
+from chameleon.simulator_peer_enrollment import SimulatorPeerEnrollment
 from test_blackout_probe_build import archive_entries, synthetic_elf
 from test_blackout_smoke_build import ENCODINGS, LIBC, LOADER, PYTHON, STRACE, runtime_elf, sha256
 from tools import build_network_smoke as smoke
@@ -32,6 +35,7 @@ MEASUREMENT_MODULES = ("network_service_wire.py", "paired_dns_measurement_protoc
 PROTOCOL = f"{GUEST_PACKAGE}/network_smoke_protocol.py"
 SUPERVISOR = f"{GUEST_PACKAGE}/network_smoke_supervisor.py"
 PEER = "etc/chameleon/analysis-peer.v1.json"
+DNS_NEIGHBOR = f"etc/chameleon/{DNS_QDISC_SIMULATOR_NEIGHBOR_FILE}"
 IP = "usr/sbin/ip"
 INTERPRETER = b"/" + LOADER.encode("ascii") + b"\0"
 
@@ -48,6 +52,9 @@ class NetworkSmokeBuildTests(unittest.TestCase):
         self.peer_path = self.root / "peer.json"
         self.peer = AnalysisPeerEnrollment("02:00:00:00:00:02", "a" * 64)
         self.peer_path.write_bytes(self.peer.canonical_json)
+        self.simulator_peer = SimulatorPeerEnrollment("02:00:00:00:00:03", self.peer.link_policy_sha256, "b" * 64)
+        self.simulator_peer_path = self.root / "simulator-peer.json"
+        self.simulator_peer_path.write_bytes(self.simulator_peer.canonical_json)
         self.contents: dict[str, bytes] = {}
         for name, data in {
             PYTHON: runtime_elf(INTERPRETER), STRACE: runtime_elf(INTERPRETER), LOADER: runtime_elf(),
@@ -69,12 +76,13 @@ class NetworkSmokeBuildTests(unittest.TestCase):
         self.manifest.write_bytes(data)
         return sha256(data)
 
-    def build(self, *, paired: bool = False, output: Path | None = None, digest: str | None = None, fixture_version: str = "v1"):
+    def build(self, *, paired: bool = False, output: Path | None = None, digest: str | None = None, fixture_version: str = "v1",
+              dns_qdisc_simulator_peer: Path | None = None):
         manifest_digest = self.write_manifest() if digest is None else digest
         return smoke.build_network_smoke(
             self.busybox, sha256(self.busybox_bytes), self.stage, self.manifest, manifest_digest,
             self.output if output is None else output, peer_enrollment=self.peer_path if paired else None,
-            fixture_version=fixture_version,
+            fixture_version=fixture_version, dns_qdisc_simulator_peer=dns_qdisc_simulator_peer,
         )
 
     def test_zero_nic_archive_has_fixed_inputs_and_complete_project_import_closure(self) -> None:
@@ -84,6 +92,7 @@ class NetworkSmokeBuildTests(unittest.TestCase):
         self.assertEqual(receipt.mode, "zero-nic")
         self.assertTrue(receipt.kernel_command_line.endswith(" rdinit=/init chameleon.analysis=zero-nic-v1"))
         self.assertIsNone(receipt.peer_enrollment_sha256)
+        self.assertNotIn("dns_qdisc_simulator_neighbor_sha256", receipt.to_dict())
         self.assertNotIn(PEER, entries)
         self.assertNotIn(IP, entries)
         self.assertNotIn(FILES_FIXTURE, entries)
@@ -242,8 +251,9 @@ class NetworkSmokeBuildTests(unittest.TestCase):
             with self.subTest(version=version):
                 with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "requires a paired analysis peer"):
                     self.build(fixture_version=version)
+                simulator_peer = self.simulator_peer_path if version == "dns-qdisc" else None
                 with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "required ipaddress standard-library file"):
-                    self.build(paired=True, fixture_version=version)
+                    self.build(paired=True, fixture_version=version, dns_qdisc_simulator_peer=simulator_peer)
         self.assertFalse(self.output.exists())
 
     def test_measurement_build_pins_one_read_only_fixture_and_its_imports(self) -> None:
@@ -255,6 +265,7 @@ class NetworkSmokeBuildTests(unittest.TestCase):
         self.assertEqual({name for name in entries if name.startswith("fixture/")}, {MEASUREMENT_FIXTURE})
         self.assertNotIn(PROTOCOL, entries)
         self.assertNotIn(DNS_GUEST_WORKLOAD, entries)
+        self.assertNotIn(DNS_NEIGHBOR, entries)
         self.assertEqual(receipt.mode, "paired")
         self.assertEqual(receipt.kernel_command_line, NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE)
         self.assertEqual(receipt.peer_enrollment_sha256, self.peer.sha256)
@@ -281,7 +292,7 @@ class NetworkSmokeBuildTests(unittest.TestCase):
     def test_qdisc_wrapper_archives_the_original_workload_as_a_read_only_import(self) -> None:
         self.stage_file(IP, runtime_elf(INTERPRETER))
         self.stage_file("usr/lib/python3.14/ipaddress.py", b"# Inert stdlib fixture.\n")
-        receipt = self.build(paired=True, fixture_version="dns-qdisc")
+        receipt = self.build(paired=True, fixture_version="dns-qdisc", dns_qdisc_simulator_peer=self.simulator_peer_path)
         original = self.output.read_bytes()
         entries = archive_entries(gzip.decompress(original))
         self.assertEqual({name for name in entries if name.startswith("fixture/")}, {DNS_QDISC_FIXTURE})
@@ -297,16 +308,54 @@ class NetworkSmokeBuildTests(unittest.TestCase):
             self.assertEqual(sha256(archived), digest)
         for module in MEASUREMENT_MODULES:
             self.assertEqual(entries[f"{GUEST_PACKAGE}/{module}"][1], (REPOSITORY / "chameleon" / module).read_bytes())
+        neighbor_header, neighbor_raw = entries[DNS_NEIGHBOR]
+        self.assertEqual(neighbor_header[1:4], (stat.S_IFREG | 0o444, 0, 0))
+        self.assertEqual(neighbor_raw, ('{"link_policy_sha256":"' + "a" * 64 +
+                                        '","simulator_mac":"02:00:00:00:00:03","version":1}').encode("ascii"))
+        self.assertEqual(receipt.dns_qdisc_simulator_neighbor_sha256, sha256(neighbor_raw))
         self.assertEqual(receipt.archive_sha256, sha256(original))
+        other_peer = replace(self.simulator_peer, boot_enrollment_sha256="c" * 64)
+        other_peer_path = self.root / "other-simulator-peer.json"
+        other_peer_path.write_bytes(other_peer.canonical_json)
+        self.assertNotEqual(self.simulator_peer.canonical_json, other_peer.canonical_json)
         repeat = self.root / "qdisc-repeat.cpio.gz"
         result = subprocess.run([
             sys.executable, "-B", "-m", "tools.build_network_smoke", "--busybox", str(self.busybox),
             "--busybox-sha256", sha256(self.busybox_bytes), "--runtime-root", str(self.stage),
             "--runtime-manifest", str(self.manifest), "--runtime-manifest-sha256", sha256(self.manifest.read_bytes()),
             "--output", str(repeat), "--peer-enrollment", str(self.peer_path), "--fixture-version", "dns-qdisc",
+            "--dns-qdisc-simulator-peer", str(other_peer_path),
         ], cwd=REPOSITORY, capture_output=True, timeout=10, check=True)
         self.assertEqual(decode_network_smoke_image_receipt(result.stdout), receipt)
         self.assertEqual(repeat.read_bytes(), original)
+
+        self.simulator_peer_path.write_bytes(replace(self.simulator_peer, simulator_mac="02:00:00:00:00:04").canonical_json)
+        changed = self.build(paired=True, fixture_version="dns-qdisc", dns_qdisc_simulator_peer=self.simulator_peer_path,
+                             output=self.root / "changed-neighbor.cpio.gz")
+        self.assertNotEqual(changed.archive_sha256, receipt.archive_sha256)
+        self.assertNotEqual(changed.dns_qdisc_simulator_neighbor_sha256, receipt.dns_qdisc_simulator_neighbor_sha256)
+
+        old = replace(receipt, dns_qdisc_simulator_neighbor_sha256=None)
+        legacy = old.to_dict()
+        self.assertNotIn("dns_qdisc_simulator_neighbor_sha256", legacy)
+        self.assertEqual(decode_network_smoke_image_receipt(json.dumps(legacy).encode("ascii")), old)
+        for bad in (None, "A" * 64, True, "short"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                decode_network_smoke_image_receipt(json.dumps(legacy | {"dns_qdisc_simulator_neighbor_sha256": bad}).encode("ascii"))
+
+    def test_qdisc_neighbor_is_required_only_for_its_paired_image_and_matches_the_selected_link(self) -> None:
+        with self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "requires --dns-qdisc-simulator-peer"):
+            self.build(paired=True, fixture_version="dns-qdisc")
+        for version in ("v1", "v2", "dns-measurement"):
+            with self.subTest(version=version), self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "other fixtures forbid"):
+                self.build(paired=True, fixture_version=version, dns_qdisc_simulator_peer=self.simulator_peer_path)
+
+        for wrong in (replace(self.simulator_peer, link_policy_sha256="c" * 64),
+                      replace(self.simulator_peer, simulator_mac=self.peer.analysis_mac)):
+            self.simulator_peer_path.write_bytes(wrong.canonical_json)
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "same reviewed link and distinct guest MAC"):
+                self.build(paired=True, fixture_version="dns-qdisc", dns_qdisc_simulator_peer=self.simulator_peer_path)
+        self.assertFalse(self.output.exists())
 
     def test_measurement_refuses_changed_script_before_publishing(self) -> None:
         self.stage_file(IP, runtime_elf(INTERPRETER))
@@ -324,7 +373,8 @@ class NetworkSmokeBuildTests(unittest.TestCase):
                 self.subTest(version=version, source=source), patch.object(smoke.probe, "_read_source", side_effect=substituted),
                 self.assertRaisesRegex(smoke.NetworkSmokeBuildError, "SHA-256 differs"),
             ):
-                self.build(paired=True, fixture_version=version)
+                simulator_peer = self.simulator_peer_path if version == "dns-qdisc" else None
+                self.build(paired=True, fixture_version=version, dns_qdisc_simulator_peer=simulator_peer)
             self.assertFalse(self.output.exists())
 
     def test_paired_cli_emits_exact_archive_receipt(self) -> None:
@@ -344,6 +394,9 @@ class NetworkSmokeBuildTests(unittest.TestCase):
         self.assertEqual(loaded.archive_sha256, receipt["archive_sha256"])
         self.assertEqual(receipt["peer_enrollment_sha256"], self.peer.sha256)
         self.assertEqual(receipt["archive_sha256"], sha256(self.output.read_bytes()))
+        self.assertNotIn("dns_qdisc_simulator_neighbor_sha256", receipt)
+        with self.assertRaisesRegex(ValueError, "requires a paired DNS qdisc image"):
+            replace(loaded, dns_qdisc_simulator_neighbor_sha256="a" * 64)
         for changed in (
             receipt | {"archive_bytes": True},
             receipt | {"peer_enrollment_sha256": None},
@@ -371,6 +424,25 @@ class NetworkSmokeBuildTests(unittest.TestCase):
         repeated = self.root / "paired-v2-repeat.cpio.gz"
         self.assertEqual(self.build(paired=True, output=repeated, fixture_version="v2"), v2)
         self.assertEqual(repeated.read_bytes(), output.read_bytes())
+
+
+class SimulatorNeighborEnrollmentTests(unittest.TestCase):
+    def test_sidecar_requires_exact_fields_and_canonical_bytes(self) -> None:
+        neighbor = SimulatorNeighborEnrollment("02:00:00:00:00:0a", "a" * 64)
+        raw = neighbor.canonical_json
+        self.assertEqual(decode_simulator_neighbor(raw), neighbor)
+        self.assertEqual(neighbor.sha256, sha256(raw))
+        for changed in (
+            raw + b"\n", raw.replace(b'"version":1', b'"version": 1'),
+            raw.replace(b'"version":1', b'"version":true'), raw.replace(b'"version":1', b'"version":1,"version":1'),
+            raw.replace(b'"version":1', b'"version":1,"boot_enrollment_sha256":"' + b"b" * 64 + b'"'),
+            raw.replace(b"02:00:00:00:00:0a", b"02:00:00:00:00:0A"),
+            raw.replace(b"02:00:00:00:00:0a", b"03:00:00:00:00:0a"),
+            raw.replace(b"02:00:00:00:00:0a", b"00:00:00:00:00:0a"), raw.replace(b"a" * 64, b"A" * 64),
+            b" " * (MAX_SIMULATOR_NEIGHBOR_BYTES + 1), bytearray(raw),
+        ):
+            with self.subTest(changed=changed[:120]), self.assertRaises(ValueError):
+                decode_simulator_neighbor(changed)
 
 
 if __name__ == "__main__":

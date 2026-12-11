@@ -14,7 +14,10 @@ from chameleon.evidence_manifest import canonical_json
 from chameleon.netem_module import MAX_NETEM_MODULE_BYTES, validate_netem_module
 from chameleon.network_smoke_enrollment import MAX_ANALYSIS_PEER_BYTES, decode_analysis_peer
 from chameleon.simulation import compile_simulation
-from chameleon.simulator_boot import DNS_QDISC_ANALYSIS_PEER_FILE, MAX_SIMULATOR_BOOT_BYTES, SimulatorImageReceipt, decode_simulator_boot
+from chameleon.simulator_boot import (
+    DNS_QDISC_ANALYSIS_PEER_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_MARKER,
+    MAX_SIMULATOR_BOOT_BYTES, SimulatorImageReceipt, decode_simulator_boot,
+)
 from chameleon.simulator_peer_enrollment import MAX_SIMULATOR_PEER_BYTES, decode_simulator_peer
 
 from . import build_blackout_probe as probe
@@ -31,6 +34,7 @@ _BOOT_FILE = "etc/chameleon/simulator-boot.v1.json"
 _PEER_FILE = "etc/chameleon/simulator-peer.v1.json"
 _NETEM_FILE = "etc/chameleon/sch_netem.ko"
 _DNS_QDISC_ANALYSIS_PEER = f"etc/chameleon/{DNS_QDISC_ANALYSIS_PEER_FILE}"
+_DNS_QDISC_PERMANENT_NEIGHBORS = f"etc/chameleon/{DNS_QDISC_PERMANENT_NEIGHBORS_FILE}"
 _IPADDRESS = str(_STDLIB / "ipaddress.py")
 _WORLD_MEMBERS = frozenset({_BOOT_FILE, _PEER_FILE, _NETEM_FILE})
 _PROGRAMS = frozenset({"usr/bin/python3.14", "lib64/ld-linux-x86-64.so.2"})
@@ -166,6 +170,7 @@ def build_simulator_image(
         project_modules = _PROJECT_MODULES
         if dns_qdisc_raw is not None:
             files[_DNS_QDISC_ANALYSIS_PEER] = dns_qdisc_raw
+            files[_DNS_QDISC_PERMANENT_NEIGHBORS] = DNS_QDISC_PERMANENT_NEIGHBORS_MARKER
             project_modules += _DNS_QDISC_PROJECT_MODULES
         files.update({str(_PACKAGE / module): probe._read_source(
             _ROOT / "chameleon" / module, _MAX_MODULE_BYTES, "Reviewed simulator source",
@@ -179,7 +184,7 @@ def build_simulator_image(
         directories.update(str(parent) for file in files for parent in PurePosixPath(file).parents if parent.parts)
         entries = tuple(runtime._archive_entries(
             files, directories, runtime_executables=frozenset(executables),
-            read_only=_WORLD_MEMBERS | {_DNS_QDISC_ANALYSIS_PEER},
+            read_only=_WORLD_MEMBERS | {_DNS_QDISC_ANALYSIS_PEER, _DNS_QDISC_PERMANENT_NEIGHBORS},
         ))
         image = runtime._encode_archive(entries)
         if len(image) >= MAX_BOOT_ARTIFACT_BYTES:
@@ -189,6 +194,7 @@ def build_simulator_image(
             len(expected), total, runtime._sha256(image), len(image), peer_sha256, netem_module_sha256,
             common_archive_members_v1_sha256=_common_archive_members_digest(entries),
             dns_qdisc_analysis_peer_sha256=dns_qdisc_sha256,
+            dns_qdisc_permanent_neighbors=True if dns_qdisc_sha256 is not None else None,
         )
         probe._write_new(output, image)
         return receipt

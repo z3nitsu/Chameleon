@@ -12,6 +12,7 @@ import sys
 from base64 import b64encode
 from collections.abc import Callable
 from contextlib import ExitStack
+from dataclasses import dataclass
 from hashlib import sha256
 from threading import Event
 from time import monotonic
@@ -22,13 +23,16 @@ from .evidence_manifest import canonical_json
 from .host_link_identity import _open_directory, _read_entry, _require_procfs
 from .netem_module import MAX_NETEM_MODULE_BYTES, validate_netem_module
 from .simulation import compile_simulation
-from .simulator_boot import DNS_QDISC_ANALYSIS_PEER_FILE, SimulatorBootEnrollment, decode_simulator_boot
+from .simulator_boot import (
+    DNS_QDISC_ANALYSIS_PEER_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_MARKER,
+    SimulatorBootEnrollment, decode_simulator_boot,
+)
 from .simulator_entry import _read_boot_record, _read_enrollment
 from .simulator_guest import (
     SIMULATOR_GID, SIMULATOR_UID, _console_writer, _STARTUP_ALLOWANCE_SECONDS, _write_console_frame,
 )
 from .simulator_netem import SimulatorNetemObservation, configure_simulator_netem
-from .simulator_peer import configure_simulator_peer
+from .simulator_peer import SimulatorPeerNeighborObservation, configure_simulator_peer
 from .simulator_peer_enrollment import (
     MAX_SIMULATOR_LINK_RECORD_BYTES, MAX_SIMULATOR_PEER_BYTES, SIMULATOR_LINK_RECORD_PREFIX, SimulatorPeerEnrollment,
     decode_simulator_peer,
@@ -52,6 +56,16 @@ class SimulatorInitError(RuntimeError):
     """The guest init could not establish the reviewed worker handoff."""
 
 
+@dataclass(frozen=True, slots=True)
+class _PairedBoot:
+    boot: SimulatorBootEnrollment
+    peer: SimulatorPeerEnrollment
+    netem: SimulatorNetemObservation
+    link_frame: bytes
+    analysis_enrollment: bytes | None
+    neighbors: SimulatorPeerNeighborObservation | None
+
+
 def _boot_profile() -> bytes:
     with ExitStack() as anchors:
         proc = _open_directory(anchors, "/proc")
@@ -70,12 +84,44 @@ def _boot_profile() -> bytes:
     raise SimulatorInitError("Simulator init requires the reviewed boot marker and interface inventory")
 
 
-def _configure_paired_boot(deadline: float) -> tuple[SimulatorBootEnrollment, SimulatorPeerEnrollment, SimulatorNetemObservation, bytes]:
+def _has_permanent_neighbors_marker() -> bool:
+    try:
+        raw = _read_boot_record(DNS_QDISC_PERMANENT_NEIGHBORS_FILE, len(DNS_QDISC_PERMANENT_NEIGHBORS_MARKER))
+    except FileNotFoundError:
+        return False
+    if raw != DNS_QDISC_PERMANENT_NEIGHBORS_MARKER:
+        raise SimulatorInitError("The simulator permanent-neighbor marker is invalid")
+    return True
+
+
+def _configure_paired_boot(deadline: float) -> _PairedBoot:
     boot = decode_simulator_boot(_read_enrollment())
     peer = decode_simulator_peer(_read_boot_record(_PEER_ENROLLMENT, MAX_SIMULATOR_PEER_BYTES))
     if peer.boot_enrollment_sha256 != boot.sha256:
         raise SimulatorInitError("Simulator peer enrollment differs from the main boot record")
-    configure_simulator_peer(peer.simulator_mac, deadline=deadline)
+    permanent = _has_permanent_neighbors_marker()
+    try:
+        analysis_enrollment = _read_boot_record(DNS_QDISC_ANALYSIS_PEER_FILE, MAX_SIMULATOR_PEER_BYTES)
+    except FileNotFoundError:
+        analysis_enrollment = None
+    if permanent and analysis_enrollment is None:
+        raise SimulatorInitError("Simulator permanent neighbors require the immutable DNS qdisc analysis peer")
+
+    peer_mac = None
+    if analysis_enrollment is not None:
+        from .simulator_qdisc_window import decode_qdisc_analysis_peer
+
+        analysis = decode_qdisc_analysis_peer(analysis_enrollment, boot=boot, peer=peer)
+        if permanent:
+            peer_mac = analysis.analysis_mac
+
+    if peer_mac is None:
+        configure_simulator_peer(peer.simulator_mac, deadline=deadline)
+        neighbors = None
+    else:
+        neighbors = configure_simulator_peer(peer.simulator_mac, peer_mac=peer_mac, deadline=deadline)
+        if type(neighbors) is not SimulatorPeerNeighborObservation:
+            raise SimulatorInitError("Simulator permanent neighbors lack their exact setup readback")
     plan = compile_simulation(boot.world).netem
     if plan is not None:
         _load_netem_module(deadline)
@@ -95,7 +141,7 @@ def _configure_paired_boot(deadline: float) -> tuple[SimulatorBootEnrollment, Si
     frame = SIMULATOR_LINK_RECORD_PREFIX + canonical_json(record) + b"\n"
     if len(frame) > MAX_SIMULATOR_LINK_RECORD_BYTES:
         raise SimulatorInitError("The paired simulator link record exceeds its byte limit")
-    return boot, peer, netem, frame
+    return _PairedBoot(boot, peer, netem, frame, analysis_enrollment, neighbors)
 
 
 def _load_netem_module(deadline: float) -> None:
@@ -225,6 +271,8 @@ def main() -> int:
             cancellation.set()
 
     try:
+        if profile == _BOOT_MARKER and _has_permanent_neighbors_marker():
+            raise SimulatorInitError("Simulator permanent neighbors require paired boot")
         for signum in (signal.SIGINT, signal.SIGTERM):
             signal.signal(signum, request_stop)
         with ExitStack() as owners:
@@ -233,24 +281,23 @@ def main() -> int:
             console = _open_console(owners)
             if profile == _PAIRED_BOOT_MARKER:
                 deadline = monotonic() + _PAIRED_SETUP_SECONDS
-                boot, peer, netem, frame = _configure_paired_boot(deadline)
+                paired = _configure_paired_boot(deadline)
                 if cancellation.is_set():
                     return 1
-                try:
-                    analysis_enrollment = _read_boot_record(DNS_QDISC_ANALYSIS_PEER_FILE, MAX_SIMULATOR_PEER_BYTES)
-                except FileNotFoundError:
-                    analysis_enrollment = None
-                if analysis_enrollment is not None:
+                if paired.analysis_enrollment is not None:
                     from .simulator_qdisc_window import run_simulator_qdisc_window
 
                     def emit(raw: bytes, budget: Budget) -> None:
                         _write_console_frame(console, _console_writer(console), raw, budget)
 
                     run_simulator_qdisc_window(
-                        boot=boot, peer=peer, analysis_enrollment=analysis_enrollment, netem=netem, link_frame=frame,
-                        setup_deadline=deadline, cancellation=cancellation, start_worker=lambda: _start_worker(namespace, console), emit=emit,
+                        boot=paired.boot, peer=paired.peer, analysis_enrollment=paired.analysis_enrollment,
+                        netem=paired.netem, link_frame=paired.link_frame, setup_deadline=deadline,
+                        cancellation=cancellation, start_worker=lambda: _start_worker(namespace, console), emit=emit,
+                        neighbors=paired.neighbors,
                     )
                     return 0
+                frame = paired.link_frame
                 _write_console_frame(
                     console, _console_writer(console), frame, Budget(sha256(frame).hexdigest()[:32], deadline),
                 )

@@ -3,11 +3,13 @@
 import json
 import unittest
 from contextlib import nullcontext
+from dataclasses import replace
 from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from chameleon import simulator_peer as peer
+from chameleon.link_topology import LinkTopologyError, NetworkNamespaceIdentity
 
 
 MAC = "02:00:00:00:00:02"
@@ -15,6 +17,8 @@ ANALYSIS_MAC = "02:00:00:00:00:01"
 ADDRESS = ("-j", "address", "show")
 ROUTES4 = ("-j", "-4", "route", "show", "table", "all")
 ROUTES6 = ("-j", "-6", "route", "show", "table", "all")
+NEIGHBORS4 = ("-j", "-4", "neigh", "show", "nud", "all")
+PROXY_NEIGHBORS4 = ("-j", "-4", "neigh", "show", "proxy")
 LO_UP = ("link", "set", "dev", "lo", "up")
 ETH_UP = ("link", "set", "dev", "eth0", "up")
 PEER_ADDRESS = ("-4", "address", "add", "192.0.2.2/30", "dev", "eth0")
@@ -68,7 +72,8 @@ class SimulatorPeerSetupTests(unittest.TestCase):
         self.deadline = monotonic() + 1
         self.system = SimpleNamespace(platform="linux")
         self.process = SimpleNamespace(getpid=Mock(return_value=1), geteuid=Mock(return_value=0))
-        self.pinned = SimpleNamespace(_proc_fd=6, recheck=Mock())
+        namespace = NetworkNamespaceIdentity(boot_id="c08bb5f1-676d-4796-b2f0-36f0e6ab5658", device=4, inode=41)
+        self.pinned = SimpleNamespace(_proc_fd=6, identity=namespace, recheck=Mock())
         self.enterContext(patch.object(peer, "sys", self.system))
         self.enterContext(patch.object(peer, "os", self.process))
         self.pin = self.enterContext(patch.object(peer, "pin_network_namespace", return_value=nullcontext(self.pinned)))
@@ -78,6 +83,7 @@ class SimulatorPeerSetupTests(unittest.TestCase):
         self.controls = self.enterContext(patch.object(peer, "_require_controls"))
         self.driver = self.enterContext(patch.object(peer, "_require_driver"))
         self.ip = self.enterContext(patch.object(peer, "_run_ip"))
+        self.neighbor_add = self.enterContext(patch.object(peer, "_execute_ip", return_value=b""))
 
     def script(self, *, before=None, after=None, ipv4_before=None, ipv4_after=None, ipv6_before=None):
         self.ip.side_effect = (
@@ -89,6 +95,140 @@ class SimulatorPeerSetupTests(unittest.TestCase):
 
     def verify(self, mac: str = MAC) -> None:
         peer.configure_simulator_peer(mac, deadline=self.deadline)
+
+    def script_neighbors(
+        self, *, local_mac=MAC, local_ip="192.0.2.2", before=b"[]\n", proxy_before=b"[]\n",
+        after=b"[]\n", proxy_after=b"[]\n",
+    ):
+        self.ip.side_effect = (
+            reply(interfaces(mac=local_mac)), b"[]\n", b"[]\n", before, proxy_before, b"", b"", b"",
+            reply(interfaces(linked=True, mac=local_mac, local_ip=local_ip)), b"[]\n",
+            reply(routes(linked=True, local_ip=local_ip)), after, proxy_after,
+        )
+
+    def test_permanent_neighbor_has_exact_opposite_role_and_preserves_raw_output(self) -> None:
+        for configure, local_mac, local_ip, alternate_mac, alternate_ip, address_update in (
+            (peer.configure_simulator_peer, MAC, "192.0.2.2", ANALYSIS_MAC, "192.0.2.1", PEER_ADDRESS),
+            (peer.configure_analysis_peer, ANALYSIS_MAC, "192.0.2.1", MAC, "192.0.2.2", ANALYSIS_ADDRESS),
+        ):
+            with self.subTest(local_ip=local_ip):
+                self.ip.reset_mock()
+                self.neighbor_add.reset_mock()
+                original_neighbor = reply([
+                    {"dst": alternate_ip, "dev": "eth0", "lladdr": alternate_mac, "state": ["PERMANENT"]},
+                ]) + b"\n"
+                original_proxy = b"[\n]\n"
+                self.script_neighbors(
+                    local_mac=local_mac, local_ip=local_ip, after=original_neighbor, proxy_after=original_proxy,
+                )
+                commands = Mock()
+                commands.attach_mock(self.ip, "fixed")
+                commands.attach_mock(self.neighbor_add, "add")
+                observation = configure(local_mac, deadline=self.deadline, peer_mac=alternate_mac)
+                self.assertEqual(commands.mock_calls, [
+                    *[call.fixed(argv, self.deadline) for argv in (
+                        ADDRESS, ROUTES6, ROUTES4, NEIGHBORS4, PROXY_NEIGHBORS4, LO_UP, ETH_UP, address_update,
+                    )],
+                    call.add(("-4", "neigh", "add", alternate_ip, "lladdr", alternate_mac,
+                              "nud", "permanent", "dev", "eth0"), self.deadline),
+                    *[call.fixed(argv, self.deadline) for argv in (ADDRESS, ROUTES6, ROUTES4, NEIGHBORS4, PROXY_NEIGHBORS4)],
+                ])
+                self.assertEqual(observation, peer.SimulatorPeerNeighborObservation(
+                    self.pinned.identity, 2, alternate_ip, alternate_mac, original_neighbor, original_proxy, local_mac,
+                ))
+
+    def test_permanent_neighbor_rejects_invalid_peer_mac_or_preexisting_entries_before_writes(self) -> None:
+        for bad_mac in (MAC, b"02:00:00:00:00:01", "02:00:00:00:00:0A", "03:00:00:00:00:01",
+                        "00:00:00:00:00:01", "02:00:00:00:00:01\n"):
+            with self.subTest(bad_mac=bad_mac), self.assertRaisesRegex(peer.SimulatorPeerError, "peer MAC"):
+                peer.configure_simulator_peer(MAC, deadline=self.deadline, peer_mac=bad_mac)
+        self.pin.assert_not_called()
+        self.ip.assert_not_called()
+        for neighbor, proxy in (
+            (reply([{"dst": "192.0.2.1", "dev": "eth0", "lladdr": ANALYSIS_MAC, "state": ["PERMANENT"]}]), b"[]"),
+            (b"[]", reply([{"dst": "192.0.2.1", "dev": "eth0", "proxy": True}])),
+            (b'[{"dst":"192.0.2.1","dst":"192.0.2.2"}]', b"[]"),
+        ):
+            with self.subTest(neighbor=neighbor, proxy=proxy):
+                self.ip.reset_mock()
+                self.script_neighbors(before=neighbor, proxy_before=proxy)
+                with self.assertRaises(peer.SimulatorPeerError):
+                    peer.configure_simulator_peer(MAC, deadline=self.deadline, peer_mac=ANALYSIS_MAC)
+                self.assertNotIn(call(LO_UP, self.deadline), self.ip.call_args_list)
+        self.neighbor_add.assert_not_called()
+
+    def test_permanent_neighbor_requires_exact_readback_and_empty_proxy_inventory(self) -> None:
+        enrolled = {"dst": "192.0.2.1", "dev": "eth0", "lladdr": ANALYSIS_MAC, "state": ["PERMANENT"]}
+        for rows, proxies in (
+            ([], []), ([enrolled, enrolled], []), ([enrolled | {"dev": "lo"}], []),
+            ([enrolled | {"dst": "192.0.2.3"}], []), ([enrolled | {"lladdr": MAC}], []),
+            ([enrolled | {"state": ["REACHABLE"]}], []), ([enrolled | {"router": True}], []),
+            ([enrolled], [{"dst": "192.0.2.1", "dev": "eth0", "proxy": True}]),
+        ):
+            with self.subTest(rows=rows, proxies=proxies), self.assertRaisesRegex(peer.SimulatorPeerError, "neighbor"):
+                self.script_neighbors(after=reply(rows), proxy_after=reply(proxies))
+                peer.configure_simulator_peer(MAC, deadline=self.deadline, peer_mac=ANALYSIS_MAC)
+
+    def test_permanent_neighbor_preflight_time_or_scope_failure_prevents_writes(self) -> None:
+        for drift in (False, True):
+            with self.subTest(namespace_drift=drift), patch.object(peer, "monotonic") as clock:
+                clock.return_value = self.deadline - 0.1
+                self.ip.reset_mock()
+                output = iter((reply(interfaces()), b"[]", b"[]", b"[]"))
+
+                def read(argv, deadline):
+                    data = next(output)
+                    if argv == NEIGHBORS4 and not drift:
+                        clock.return_value = deadline
+                    return data
+
+                def recheck():
+                    if drift and self.ip.call_args == call(NEIGHBORS4, self.deadline):
+                        raise LinkTopologyError("changed namespace")
+
+                self.ip.side_effect = read
+                self.pinned.recheck.side_effect = recheck
+                error = peer.SimulatorPeerError if drift else TimeoutError
+                with self.assertRaises(error):
+                    peer.configure_simulator_peer(MAC, deadline=self.deadline, peer_mac=ANALYSIS_MAC)
+                self.assertEqual(self.ip.call_args, call(NEIGHBORS4, self.deadline))
+        self.neighbor_add.assert_not_called()
+
+    def test_simulator_neighbor_refresh_matches_original_scope_and_reads_only(self) -> None:
+        original = reply([{"dst": "192.0.2.1", "dev": "eth0", "lladdr": ANALYSIS_MAC, "state": ["PERMANENT"]}])
+        self.script_neighbors(after=original)
+        previous = peer.configure_simulator_peer(MAC, deadline=self.deadline, peer_mac=ANALYSIS_MAC)
+        self.ip.reset_mock()
+        self.neighbor_add.reset_mock()
+        self.pin.reset_mock()
+        self.ip.side_effect = (reply(interfaces(linked=True)), b"[]", reply(routes(linked=True)), original + b"\n", b"[]")
+        refreshed = peer.require_simulator_peer_neighbor(previous, deadline=self.deadline)
+        self.assertEqual(refreshed, replace(previous, raw_neighbors=original + b"\n", raw_proxy_neighbors=b"[]"))
+        self.pin.assert_called_once_with(expected=previous.namespace)
+        self.assertEqual(self.ip.call_args_list, [call(argv, self.deadline) for argv in (
+            ADDRESS, ROUTES6, ROUTES4, NEIGHBORS4, PROXY_NEIGHBORS4,
+        )])
+        self.neighbor_add.assert_not_called()
+
+    def test_simulator_neighbor_refresh_refuses_changed_link_scope_and_inventory(self) -> None:
+        original = reply([{"dst": "192.0.2.1", "dev": "eth0", "lladdr": ANALYSIS_MAC, "state": ["PERMANENT"]}])
+        self.script_neighbors(after=original)
+        previous = peer.configure_simulator_peer(MAC, deadline=self.deadline, peer_mac=ANALYSIS_MAC)
+        self.ip.reset_mock()
+        self.pin.side_effect = LinkTopologyError("Current Linux network namespace differs from enrollment")
+        with self.assertRaisesRegex(peer.SimulatorPeerError, "original paired simulator neighbor"):
+            peer.require_simulator_peer_neighbor(previous, deadline=self.deadline)
+        self.ip.assert_not_called()
+        self.pin.side_effect = None
+
+        changed_link = interfaces(linked=True)
+        changed_link[-1]["ifindex"] = 3
+        self.ip.side_effect = (reply(changed_link),)
+        with self.assertRaisesRegex(peer.SimulatorPeerError, "changed identity"):
+            peer.require_simulator_peer_neighbor(previous, deadline=self.deadline)
+        self.ip.side_effect = (reply(interfaces(linked=True)), b"[]", reply(routes(linked=True)), b"[]")
+        with self.assertRaisesRegex(peer.SimulatorPeerError, "neighbor inventory"):
+            peer.require_simulator_peer_neighbor(previous, deadline=self.deadline)
 
     def test_runs_only_fixed_queries_then_up_and_address_for_the_verified_links(self) -> None:
         self.script()

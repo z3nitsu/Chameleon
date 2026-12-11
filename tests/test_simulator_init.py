@@ -10,9 +10,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch, sentinel
 
-from chameleon import simulator_init as init
+from chameleon import simulator_init as init, simulator_qdisc_window as window
+from chameleon.link_topology import NetworkNamespaceIdentity
+from chameleon.network_smoke_enrollment import AnalysisPeerEnrollment
 from chameleon.simulation import compile_simulation
 from chameleon.simulator_boot import enroll_simulator_boot
+from chameleon.simulator_peer import SimulatorPeerNeighborObservation
 from chameleon.simulator_peer_enrollment import SimulatorPeerEnrollment
 from chameleon.simulator_supervisor import SimulatorProviderPins
 from chameleon.worlds import load_world
@@ -76,7 +79,8 @@ class SimulatorPairedSetupTests(unittest.TestCase):
         self.boot = enroll_simulator_boot(world, SimulatorProviderPins("a" * 64, "b" * 64))
         self.peer = SimulatorPeerEnrollment("02:00:00:00:00:02", "c" * 64, self.boot.sha256)
         self.enterContext(patch.object(init, "_read_enrollment", return_value=self.boot.canonical_json))
-        self.read_peer = self.enterContext(patch.object(init, "_read_boot_record", return_value=self.peer.canonical_json))
+        self.records = {init._PEER_ENROLLMENT: self.peer.canonical_json}
+        self.enterContext(patch.object(init, "_read_boot_record", side_effect=self.read_boot_record))
         self.configure = self.enterContext(patch.object(init, "configure_simulator_peer"))
         self.load_module = self.enterContext(patch.object(init, "_load_netem_module"))
         self.qdisc = b'[{"kind":"netem","handle":"1:","root":true}]\n'
@@ -86,10 +90,19 @@ class SimulatorPairedSetupTests(unittest.TestCase):
             ),
         ))
 
+    def read_boot_record(self, name, maximum):
+        if name not in self.records:
+            raise FileNotFoundError(name)
+        raw = self.records[name]
+        self.assertLessEqual(len(raw), maximum)
+        return raw
+
     def test_links_the_verified_qdisc_readback_to_both_enrollments(self):
-        boot, peer, netem, frame = init._configure_paired_boot(12.5)
-        self.assertEqual((boot, peer, netem), (self.boot, self.peer, self.netem.return_value))
-        marker, payload = frame.split(b" ", 1)
+        paired = init._configure_paired_boot(12.5)
+        self.assertEqual((paired.boot, paired.peer, paired.netem), (self.boot, self.peer, self.netem.return_value))
+        self.assertIsNone(paired.analysis_enrollment)
+        self.assertIsNone(paired.neighbors)
+        marker, payload = paired.link_frame.split(b" ", 1)
         self.assertEqual(marker, b"CHAMELEON_SIMULATOR_LINK_V1")
         record = json.loads(payload)
         self.assertEqual(record["peer_enrollment_sha256"], self.peer.sha256)
@@ -102,9 +115,46 @@ class SimulatorPairedSetupTests(unittest.TestCase):
         self.netem.assert_called_once_with(compile_simulation(self.boot.world).netem, deadline=12.5)
 
     def test_refuses_a_mismatched_peer_before_configuring_the_link(self):
-        self.read_peer.return_value = SimulatorPeerEnrollment(self.peer.simulator_mac, "c" * 64, "d" * 64).canonical_json
+        self.records[init._PEER_ENROLLMENT] = SimulatorPeerEnrollment(self.peer.simulator_mac, "c" * 64, "d" * 64).canonical_json
         with self.assertRaisesRegex(init.SimulatorInitError, "differs from the main boot"):
             init._configure_paired_boot(12.5)
+        self.configure.assert_not_called()
+        self.load_module.assert_not_called()
+        self.netem.assert_not_called()
+
+    def test_permanent_neighbor_boot_uses_exact_analysis_mac_and_keeps_readback(self):
+        analysis = AnalysisPeerEnrollment("02:00:00:00:00:01", self.peer.link_policy_sha256)
+        self.records[init.DNS_QDISC_ANALYSIS_PEER_FILE] = analysis.canonical_json
+        legacy = init._configure_paired_boot(12.5)
+        self.configure.assert_called_once_with(self.peer.simulator_mac, deadline=12.5)
+        self.assertEqual(legacy.analysis_enrollment, analysis.canonical_json)
+        self.assertIsNone(legacy.neighbors)
+
+        self.records[init.DNS_QDISC_PERMANENT_NEIGHBORS_FILE] = init.DNS_QDISC_PERMANENT_NEIGHBORS_MARKER
+        namespace = NetworkNamespaceIdentity(boot_id="11111111-2222-4333-8444-555555555555", device=7, inode=31)
+        neighbors = SimulatorPeerNeighborObservation(namespace, 2, "192.0.2.1", analysis.analysis_mac,
+                                                     b"neighbor", b"[]\n", self.peer.simulator_mac)
+        self.configure.reset_mock(return_value=True)
+        self.configure.return_value = neighbors
+        modern = init._configure_paired_boot(12.5)
+        self.configure.assert_called_once_with(self.peer.simulator_mac, peer_mac=analysis.analysis_mac, deadline=12.5)
+        self.assertEqual(modern.analysis_enrollment, analysis.canonical_json)
+        self.assertIs(modern.neighbors, neighbors)
+
+    def test_invalid_marker_or_analysis_sidecar_never_configures_network(self):
+        marker = init.DNS_QDISC_PERMANENT_NEIGHBORS_MARKER
+        failed_cases = (
+            (b"wrong", None, init.SimulatorInitError),
+            (marker, None, init.SimulatorInitError),
+            (marker, AnalysisPeerEnrollment(self.peer.simulator_mac, self.peer.link_policy_sha256), window.SimulatorQdiscWindowError),
+            (marker, AnalysisPeerEnrollment("02:00:00:00:00:01", "d" * 64), window.SimulatorQdiscWindowError),
+        )
+        for raw_marker, analysis, error in failed_cases:
+            with self.subTest(marker=raw_marker, analysis=analysis), self.assertRaises(error):
+                self.records[init.DNS_QDISC_PERMANENT_NEIGHBORS_FILE] = raw_marker
+                if analysis is not None:
+                    self.records[init.DNS_QDISC_ANALYSIS_PEER_FILE] = analysis.canonical_json
+                init._configure_paired_boot(12.5)
         self.configure.assert_not_called()
         self.load_module.assert_not_called()
         self.netem.assert_not_called()
@@ -363,6 +413,34 @@ class SimulatorInitMainTests(unittest.TestCase):
             call.write(4, b"\nCHAMELEON_SIMULATOR_INIT_V1 WORKER_EXIT 7\n"),
             call.close(4), call.close(3), call.poweroff(),
         ])
+
+    def test_paired_main_hands_original_neighbor_and_boot_bytes_to_qdisc_window(self):
+        self.events.guard.return_value = init._PAIRED_BOOT_MARKER
+        paired = init._PairedBoot(sentinel.boot, sentinel.peer, sentinel.netem, b"link", b"analysis peer", sentinel.neighbors)
+
+        def run(**options):
+            self.assertIs(options["boot"], paired.boot)
+            self.assertIs(options["peer"], paired.peer)
+            self.assertIs(options["neighbors"], paired.neighbors)
+            self.assertIs(options["analysis_enrollment"], paired.analysis_enrollment)
+            self.assertIs(options["start_worker"](), self.worker)
+
+        with patch.object(init, "_configure_paired_boot", return_value=paired), patch.object(window, "run_simulator_qdisc_window", side_effect=run):
+            self.assertEqual(init.main(), 0)
+        self.events.launch.assert_called_once_with(3, 4)
+        self.events.wait.assert_not_called()
+        self.events.poweroff.assert_called_once_with()
+
+    def test_permanent_neighbor_marker_is_forbidden_in_probe_profile(self):
+        self.events.guard.return_value = init._BOOT_MARKER
+        with (
+            patch.object(init, "_read_boot_record", return_value=init.DNS_QDISC_PERMANENT_NEIGHBORS_MARKER),
+            self.assertRaisesRegex(init.SimulatorInitError, "require paired boot"),
+        ):
+            init.main()
+        self.events.open.assert_not_called()
+        self.events.launch.assert_not_called()
+        self.events.poweroff.assert_called_once_with()
 
     def test_launch_failure_still_closes_handoff_and_requests_poweroff(self):
         self.events.launch.side_effect = OSError("launch failed")

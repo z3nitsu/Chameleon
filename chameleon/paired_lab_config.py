@@ -139,12 +139,17 @@ def _role_inputs(data: dict[str, object], role: str) -> _RoleInputs:
 def _simulator_image(value: object) -> SimulatorImageReceipt:
     raw = _read_reference(value, limit=_MAX_IMAGE_RECEIPT_BYTES, label="simulator image receipt")
     data = decode_json_object(raw)
-    optional = {"netem_module_sha256", "common_archive_members_v1_sha256", "dns_qdisc_analysis_peer_sha256"}
+    optional = {
+        "netem_module_sha256", "common_archive_members_v1_sha256", "dns_qdisc_analysis_peer_sha256",
+        "dns_qdisc_permanent_neighbors",
+    }
     fields = _SIMULATOR_IMAGE_FIELDS | (data.keys() & optional)
     if "common_archive_members_v1_sha256" in data and data["common_archive_members_v1_sha256"] is None:
         raise ConfigurationError("The simulator common archive member digest must be omitted when unavailable")
     if "dns_qdisc_analysis_peer_sha256" in data and data["dns_qdisc_analysis_peer_sha256"] is None:
         raise ConfigurationError("The simulator DNS qdisc analysis peer digest must be omitted when unavailable")
+    if "dns_qdisc_permanent_neighbors" in data and data["dns_qdisc_permanent_neighbors"] is not True:
+        raise ConfigurationError("The simulator permanent neighbor mode must be true or omitted")
     return SimulatorImageReceipt(**_fields(data, fields, "simulator image receipt"))
 
 
