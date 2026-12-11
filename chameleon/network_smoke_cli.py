@@ -3,26 +3,57 @@
 
 from pathlib import Path
 import sqlite3
+from time import monotonic
+from uuid import uuid4
 
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
-from .controller import CleanupStatus, ContainmentRejected, EvidenceStatus, LabBusy, Outcome, RecoveryRequired
+from .controller import Budget, CleanupStatus, ContainmentRejected, EvidenceStatus, LabBusy, Outcome, RecoveryRequired
 from .evidence_manifest import experiment_id, validate_replay_source_manifest
+from .network_smoke_idle_preflight import inspect_idle_network_smoke_lab
 from .network_smoke_lab_config import load_network_smoke_lab
 from .network_smoke_session import NetworkSmokeSession
 from .smoke_cli import _MAX_ERROR_CHARS, _cancellation_signals, _managed_record_result, _read_operator_file, _storage_capacity_result
 from .storage_capacity import is_storage_capacity_error
+from .virtualization import PreflightError
 from .worlds import validate_world
 
 
+def _run_idle_preflight(lab_path: Path) -> tuple[int, dict[str, object]]:
+    lab = load_network_smoke_lab(lab_path)
+    budget = Budget(uuid4().hex, monotonic() + 60)
+    try:
+        observed = inspect_idle_network_smoke_lab(lab, budget, operator_authorized=True)
+    except PreflightError as exc:
+        raise ConfigurationError(str(exc)[:_MAX_ERROR_CHARS]) from exc
+    except TimeoutError as exc:
+        raise ConfigurationError("The idle network smoke preflight deadline elapsed") from exc
+    except OSError as exc:
+        raise ConfigurationError("Could not complete the idle network smoke preflight") from exc
+    return 0, {
+        "ok": True,
+        "scope": "idle-zero-nic-network-smoke-preflight",
+        "deployment_sha256": observed.deployment_sha256,
+        "fixture_sha256": observed.fixture_sha256,
+        "initrd_sha256": observed.boot.initrd.sha256,
+        "live_containment_verified": False,
+    }
+
+
 def run_network_smoke_command(
-    action: str, *, lab_path: Path, state_path: Path, operator_authorized: bool,
+    action: str, *, lab_path: Path, state_path: Path | None = None, operator_authorized: bool,
     world_path: Path | None = None, source_experiment_id: str | None = None, source_manifest_sha256: str | None = None,
 ) -> tuple[int, dict[str, object]]:
-    """Run, reconcile, or replay a fixed fixture through its enrolled controller."""
+    """Inspect the idle deployment or use its controller for a fixed fixture."""
     if operator_authorized is not True:
         raise ConfigurationError("Zero-NIC network smoke requires explicit operator authorization")
+    if action == "preflight":
+        if any(value is not None for value in (state_path, world_path, source_experiment_id, source_manifest_sha256)):
+            raise ConfigurationError("Idle network smoke preflight accepts only the authorized lab enrollment")
+        return _run_idle_preflight(lab_path)
     if action not in ("run", "recover", "replay"):
         raise ConfigurationError("Unsupported zero-NIC network smoke action")
+    if state_path is None:
+        raise ConfigurationError("Managed network smoke requires its private state directory")
     replaying = action == "replay"
     if replaying != (source_experiment_id is not None) or replaying != (world_path is None):
         raise ConfigurationError("Supply a Blackout world for run or recovery, or a sealed source for replay")

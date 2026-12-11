@@ -102,6 +102,14 @@ Use `chameleon network-smoke` when the same reviewed `network-smoke` fixture mus
 
 Set `schema_version` to `1` in the protected zero-NIC lab JSON. The remaining fields are `lab_id`, `binding`, `storage`, `baseline_xml`, `boot`, `qemu_uid`, `image_receipt`, and `logging`. The `baseline_xml` and `image_receipt` values are absolute canonical paths to the protected baseline definition and builder receipt. The `binding`, `storage`, and `boot` objects enroll the same domain, snapshot, and direct boot files. The `logging` object uses the same `logs`, `daemon`, and `driver_config_sha256` fields as the paired enrollment's `logging.provider`. [Zero-NIC enrollment loader](../chameleon/network_smoke_lab_config.py)
 
+Run the read-only preflight from the enrolled controller account. Keep the provider, domain, state of the blank snapshot, and boot paths stable for the check.
+
+```sh
+chameleon network-smoke preflight --lab "$LAB" --operator-authorized
+```
+
+Preflight checks the dedicated provider and sole visible domain, the powered-off baseline and current snapshot, the enrolled disk, and the boot image and serial directory. It reports the deployment, fixture, and initrd digests under `idle-zero-nic-network-smoke-preflight`. The controller makes separate live observations while the guest is paused under its registered lease. [Supported hosts and qualification](ENVIRONMENT.md#check-your-own-deployment)
+
 ```sh
 chameleon network-smoke run --lab "$LAB" --state "$STATE" \
   --world examples/blackout.v1.json --operator-authorized
