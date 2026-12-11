@@ -290,15 +290,23 @@ def encode_udp_reply(request: UdpFrame, payload: bytes, *, frontend_mac: bytes) 
         raise ValueError("UDP reply requires the original request and matching frontend")
     if type(payload) is not bytes or len(payload) > _MAX_UDP_BODY_BYTES:
         raise ValueError("UDP reply payload exceeds the Ethernet frame bound")
-    frontend = _packed_ipv4(request.destination_address)
-    peer = _packed_ipv4(request.source_address)
+    return _encode_udp_frame(UdpFrame(
+        frontend_mac, request.source_mac, request.destination_address, request.source_address,
+        request.destination_port, request.source_port, payload,
+    ))
+
+
+def _encode_udp_frame(frame: UdpFrame) -> bytes:
+    """Serialize a validated frame tuple in the broker's reviewed wire profile."""
+    source, destination = _packed_ipv4(frame.source_address), _packed_ipv4(frame.destination_address)
+    payload = frame.payload
     udp_bytes = _UDP.size + len(payload)
-    udp = _UDP.pack(request.destination_port, request.source_port, udp_bytes, 0) + payload
-    pseudo = _IPV4_PSEUDO.pack(frontend, peer, 0, _UDP_PROTOCOL, udp_bytes)
+    udp = _UDP.pack(frame.source_port, frame.destination_port, udp_bytes, 0) + payload
+    pseudo = _IPV4_PSEUDO.pack(source, destination, 0, _UDP_PROTOCOL, udp_bytes)
     udp_checksum = _checksum(pseudo + udp) or 0xFFFF
     udp = udp[:6] + udp_checksum.to_bytes(2, "big") + udp[_UDP.size:]
-    ip = _ipv4_reply_header(frontend, peer, _UDP_PROTOCOL, udp_bytes)
-    ethernet = _ETHERNET.pack(request.source_mac, frontend_mac, _IPV4_TYPE)
+    ip = _ipv4_reply_header(source, destination, _UDP_PROTOCOL, udp_bytes)
+    ethernet = _ETHERNET.pack(frame.destination_mac, frame.source_mac, _IPV4_TYPE)
     return (ethernet + ip + udp).ljust(_MIN_ETHERNET_FRAME_BYTES, b"\0")
 
 

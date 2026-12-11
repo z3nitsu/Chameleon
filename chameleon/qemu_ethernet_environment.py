@@ -55,22 +55,21 @@ class _PortWorker:
     active: LockType = field(default_factory=Lock)
 
 
-class _QemuEthernetEnvironment:
-    """Frame exchanges on the private ports of an admitted environment."""
+class _EthernetEnvironment:
+    """Frame exchanges over the adapter's admitted streams."""
 
     def __init__(
-        self, environment: NetworkEnvironmentBindings, admitted: tuple[tuple[DnsEthernetSession, QemuStreamAttachment], ...],
+        self, environment: NetworkEnvironmentBindings, sessions: tuple[DnsEthernetSession, ...],
         *, service_batch: object | None = None, service_batch_size: int = 1,
         tcp_peers: bool = False, tcp_services: bool = False, shaping: bool = False,
     ) -> None:
         self._instance_id = environment.instance_id
         self._environment_sha256 = environment.plan.sha256
-        self._ports = tuple(session.port for session, _ in admitted)
-        self._attachments = tuple(attachment for _, attachment in admitted)
+        self._ports = tuple(session.port for session in sessions)
         self._router = EthernetPeerRouter(environment, self._ports, tcp_peers=tcp_peers, apply_shaping=shaping)
         self._policy = NetworkPolicy((environment,))
         self._workers: dict[EthernetPort, _PortWorker] = {}
-        for session, _ in admitted:
+        for session in sessions:
             port = session.port
             shaper = None
             if shaping:
@@ -99,10 +98,6 @@ class _QemuEthernetEnvironment:
     @property
     def ports(self) -> tuple[EthernetPort, ...]:
         return self._ports
-
-    @property
-    def attachments(self) -> tuple[QemuStreamAttachment, ...]:
-        return self._attachments
 
     def close(self) -> None:
         """Retire this environment's frame channels."""
@@ -216,6 +211,25 @@ class _QemuEthernetEnvironment:
             return EthernetExchange(ingress, frame, delivery, impairment)
         finally:
             worker.active.release()
+
+
+class _QemuEthernetEnvironment(_EthernetEnvironment):
+    """Retain the verified provider attachment for every native stream."""
+
+    def __init__(
+        self, environment: NetworkEnvironmentBindings, admitted: tuple[tuple[DnsEthernetSession, QemuStreamAttachment], ...],
+        *, service_batch: object | None = None, service_batch_size: int = 1,
+        tcp_peers: bool = False, tcp_services: bool = False, shaping: bool = False,
+    ) -> None:
+        super().__init__(
+            environment, tuple(session for session, _ in admitted), service_batch=service_batch,
+            service_batch_size=service_batch_size, tcp_peers=tcp_peers, tcp_services=tcp_services, shaping=shaping,
+        )
+        self._attachments = tuple(attachment for _, attachment in admitted)
+
+    @property
+    def attachments(self) -> tuple[QemuStreamAttachment, ...]:
+        return self._attachments
 
 
 @contextmanager

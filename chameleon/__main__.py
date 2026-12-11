@@ -31,6 +31,12 @@ def main(argv: list[str] | None = None) -> int:
     check_adapter = network_actions.add_parser("check-adapter", help="Check whether an adapter implements the topology")
     check_adapter.add_argument("config", type=Path, help="Path to a versioned JSON network environment")
     check_adapter.add_argument("--adapter", required=True, choices=("qemu-ethernet", "qemu-dns"))
+    broker_demo = network_actions.add_parser("demo-broker", help="Run the concurrent UDP fixture on local Unix sockets")
+    broker_demo.add_argument("config", metavar="TOPOLOGY", type=Path, help="Path to the reviewed UDP peer topology JSON")
+    verify_demo = network_actions.add_parser("verify-broker-demo", help="Verify or inspect a saved local broker demonstration")
+    verify_demo.add_argument("packet", type=Path, help="Path to the saved demonstration JSON")
+    verify_demo.add_argument("--instance", help="Environment instance, alpha or beta")
+    verify_demo.add_argument("--outcome", help="Exchange outcome from the verified report")
     network_actions.add_parser("check-unix-diag", help="Check Linux socket diagnostic prerequisites without opening a socket")
     init_native_state = network_actions.add_parser("init-native-state", help="Initialize one private native QEMU batch journal")
     init_native_state.add_argument("root", help="New absolute Linux state directory beneath an existing trusted parent")
@@ -225,7 +231,15 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 output = {"ok": True, "world_sha256": plan.sha256, "world": plan.settings()}
         elif args.command == "network":
-            if args.action == "check-unix-diag":
+            if args.action == "demo-broker":
+                from .broker_demo import run_broker_demo
+
+                output = run_broker_demo(args.config)
+            elif args.action == "verify-broker-demo":
+                from .broker_demo import verify_broker_demo_packet
+
+                output = verify_broker_demo_packet(args.packet, instance_id=args.instance, outcome=args.outcome)
+            elif args.action == "check-unix-diag":
                 from .host_link_identity import pin_network_namespace
                 from .link_topology import LinkTopologyError
                 from .unix_diag_capability import hold_unix_diag_capability
@@ -399,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigurationError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
-    if args.command == "compare":
+    if args.command == "compare" or (args.command == "network" and args.action == "demo-broker"):
         print(json.dumps(output, separators=(",", ":"), sort_keys=True))
     else:
         print(json.dumps(output, indent=2, sort_keys=True))

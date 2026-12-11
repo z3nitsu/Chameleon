@@ -40,6 +40,23 @@ The simulator's ingress policy resolves a shared service using the enrolled sour
 
 The Ethernet qualification worker answers ARP and unshaped UDP DNS for the enrolled frontend on a private QEMU-format stream. Native guest attachment and provider verification are a separate qualification step. [QEMU DNS session](../chameleon/qemu_dns_session.py)
 
+### Local broker demonstration
+
+Run this Linux demonstration from the repository root using Python 3.12 or later. The same commands work with the installed `chameleon` executable. It uses two instances of the same reviewed UDP topology, sharing their logical addresses, MACs, ports, and directed rules. Each instance has a distinct traffic tag and uses its own anonymous Unix socketpairs. The demo needs no VM, listener, network interface, or privileged setup. [Fixture topology](../examples/networks/udp-peer.json)
+
+```sh
+umask 077
+demo_dir=$(mktemp -d)
+python -m chameleon network demo-broker examples/networks/udp-peer.json > "$demo_dir/packet.json"
+python -m chameleon network verify-broker-demo "$demo_dir/packet.json"
+python -m chameleon network verify-broker-demo "$demo_dir/packet.json" \
+  --instance beta --outcome reply-denied
+```
+
+Both senders submit their probe before either receiver is read. In each instance, the forward probe and reverse control reach their respective peer streams. The broker retains the reverse reply as a denied ingress. The driver reads to clean stream closure to check for extra deliveries, and the verifier replays both environments' policy before returning either raw row. The report includes the packet digest, per-instance trace digests, and byte offsets and lengths into the UTF-8 `broker_jsonl` strings. Repeating the demo with the same topology reproduces the raw traces, peer frames and dispositions. The measured monotonic timestamps vary between runs.
+
+The packet is scoped to these local broker and peer-stream observations. Its digest identifies the bytes supplied to the verifier and the report checks their consistency. Use the managed procedure below for guest execution, containment and cleanup evidence. [Concurrent native qualification](#qualify-concurrent-native-udp-environments)
+
 ### Scoped guest route probe
 
 `python -m tools.build_scoped_route_probe` derives one guest's exact host routes from a version 1 environment. Supply the environment JSON with `--environment`, the connected machine ID with `--machine-id`, and its enrolled locally administered unicast MAC with `--guest-mac`. Pass the pinned BusyBox, private runtime root and manifest, their digests, and an unused output path. Run the tool with `--help` for the full options. [Probe builder](../tools/build_scoped_route_probe.py)

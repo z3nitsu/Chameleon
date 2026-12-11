@@ -13,7 +13,7 @@ from typing import Literal
 from .controller import Budget
 from .network_environment import MAX_MACHINES
 from .network_ethernet import MAX_FRAMES_PER_PORT, EthernetPort
-from .qemu_ethernet_environment import EthernetExchange, _QemuEthernetEnvironment
+from .qemu_ethernet_environment import EthernetExchange, _EthernetEnvironment, _QemuEthernetEnvironment
 from .qemu_stream_network import QemuFrameStreamError
 from .worlds import MAX_TIMEOUT_SECONDS
 
@@ -48,7 +48,7 @@ class EthernetServiceResult:
 
 
 class _ServiceEnvironment:
-    def __init__(self, runtime: _QemuEthernetEnvironment) -> None:
+    def __init__(self, runtime: _EthernetEnvironment) -> None:
         self.runtime = runtime
         self.retired = Event()
         self.reason: _StopReason | None = None
@@ -156,16 +156,27 @@ def serve_qemu_ethernet_environments(
     before opening the start gate. Its caller is responsible for bounded work.
     The caller holds the admission contexts and verifies VM shutdown separately.
     """
+    return _serve_ethernet_batch(
+        runtimes, runtime_type=_QemuEthernetEnvironment, budget=budget, max_ports=max_ports,
+        max_frames_per_port=max_frames_per_port, before_traffic=before_traffic,
+    )
+
+
+def _serve_ethernet_batch(
+    runtimes: tuple[_EthernetEnvironment, ...], *, runtime_type: type[_EthernetEnvironment], budget: Budget,
+    max_ports: int, max_frames_per_port: int, before_traffic: Callable[[], None] | None = None,
+    require_complete: bool = False,
+) -> tuple[EthernetServiceResult, ...]:
     if before_traffic is not None and not callable(before_traffic):
         raise QemuFrameStreamError("Ethernet service requires a callable before-traffic hook")
     if (
         type(runtimes) is not tuple or not 1 <= len(runtimes) <= MAX_MACHINES
-        or any(type(runtime) is not _QemuEthernetEnvironment for runtime in runtimes)
+        or any(type(runtime) is not runtime_type for runtime in runtimes)
         or len({runtime.instance_id for runtime in runtimes}) != len(runtimes)
         or any(runtime._service_batch is not runtimes[0]._service_batch for runtime in runtimes)
     ):
         raise QemuFrameStreamError("Ethernet service requires distinct environments from one admission batch")
-    if before_traffic is not None and any(runtime._service_batch_size != len(runtimes) for runtime in runtimes):
+    if (require_complete or before_traffic is not None) and any(runtime._service_batch_size != len(runtimes) for runtime in runtimes):
         raise QemuFrameStreamError("Ethernet launch requires the complete admitted batch")
     port_count = sum(len(runtime.ports) for runtime in runtimes)
     require_ethernet_service_budget(

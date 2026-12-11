@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run and verify a fixed two-instance UDP demonstration on local socketpairs."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+from pathlib import Path
+import socket
+import sys
+from time import monotonic
+from typing import cast
+
+from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object, read_json_object
+from .controller import Budget, RunCancelled
+from .events import MAX_COUNTER
+from .evidence_manifest import _fields, canonical_json
+from .network_attribution import NetworkAttachment, NetworkEnvironmentBindings
+from .network_environment import NetworkEnvironmentPlan, validate_network_environment
+from .network_ethernet import EthernetPort
+from .network_frames import UdpFrame, _encode_udp_frame
+from .qemu_ethernet_service import EthernetServiceResult
+from .qemu_stream_network import QemuFrameStream
+from .smoke_cli import _cancellation_signals
+from .udp_peer_probe_capture import project_udp_peer_probe_trace
+from .udp_peer_probe_enrollment import (
+    CONTROL_PAYLOAD, CONTROL_PORT, DENIED_PAYLOAD, PROBE_PAYLOAD, RECEIVER_PORT, SENDER_PORT,
+    UdpPeerProbeEnrollment, compile_udp_peer_probe, enrolled_udp_payload,
+)
+from .udp_peer_probe_evidence import verify_udp_peer_broker_trace
+from .udp_peer_probe_files import _read_file
+from .udp_peer_probe_trace import MAX_UDP_PEER_TRACE_BYTES
+
+
+DEMO_INSTANCES = ("alpha", "beta")
+DEMO_OUTCOMES = ("probe-forwarded", "reply-denied", "control-forwarded")
+_SCOPE = "local-udp-broker-demo"
+_STAGE_SECONDS = 10
+_MAX_PACKET_BYTES = MAX_CONFIG_BYTES + 4 * MAX_UDP_PEER_TRACE_BYTES
+_PACKET_FIELDS = {"version", "scope", "topology", "window_start_ns", "window_end_ns", "pairs"}
+_PAIR_FIELDS = {"instance_id", "broker_jsonl", "completed_ns", "received"}
+_ROLES = ("sender", "receiver")
+
+
+@dataclass(frozen=True, slots=True)
+class _DemoPair:
+    environment: NetworkEnvironmentBindings
+    sender: EthernetPort
+    receiver: EthernetPort
+    forward: bytes
+    denied: bytes
+    control: bytes
+
+
+def _fixture_frame(port: EthernetPort, probe: UdpPeerProbeEnrollment, source: int, destination: int, payload: bytes) -> bytes:
+    return _encode_udp_frame(UdpFrame(
+        port.guest_mac, port.frontend_mac, probe.local_address, probe.peer_address,
+        source, destination, enrolled_udp_payload(payload, probe),
+    ))
+
+
+def _demo_pairs(plan: NetworkEnvironmentPlan) -> tuple[_DemoPair, ...]:
+    machines = cast(list[dict[str, object]], plan.settings()["machines"])
+    networks = {machine["id"]: machine["network"] for machine in machines}
+    if networks.keys() != set(_ROLES) or any(network is None for network in networks.values()):
+        raise ConfigurationError("The local broker demo requires exactly two connected machines named sender and receiver")
+    pairs = []
+    for instance in DEMO_INSTANCES:
+        attachments = tuple(NetworkAttachment(
+            role, cast(str, networks[role]), "local-stream", f"{instance}-{role}", role, "demo-v1",
+        ) for role in _ROLES)
+        sender, receiver = (EthernetPort(
+            instance, attachment, bytes((2, 0, 0, 0, 0, index)), bytes((2, 0, 0, 0, 1, index)),
+        ) for index, attachment in enumerate(attachments, 1))
+        send_probe, receive_probe = compile_udp_peer_probe(
+            plan, sender="sender", receiver="receiver", sender_mac=sender.guest_mac.hex(":"),
+            receiver_mac=receiver.guest_mac.hex(":"), instance_id=instance,
+        )
+        pairs.append(_DemoPair(
+            NetworkEnvironmentBindings(instance, plan, attachments), sender, receiver,
+            _fixture_frame(sender, send_probe, SENDER_PORT, RECEIVER_PORT, PROBE_PAYLOAD),
+            _fixture_frame(receiver, receive_probe, RECEIVER_PORT, SENDER_PORT, DENIED_PAYLOAD),
+            _fixture_frame(receiver, receive_probe, RECEIVER_PORT, CONTROL_PORT, CONTROL_PAYLOAD),
+        ))
+    return tuple(pairs)
+
+
+def _received(stream: QemuFrameStream, deadline: float) -> str:
+    frame = stream.read_frame(deadline=deadline)
+    if frame is None:
+        raise ConfigurationError("A demonstration peer closed without its expected UDP frame")
+    return frame.hex()
+
+
+def _exercise_peers(
+    pairs: tuple[_DemoPair, ...], peers: dict[EthernetPort, tuple[QemuFrameStream, socket.socket]], deadline: float,
+) -> tuple[list[str], ...]:
+    for pair in pairs:
+        peers[pair.sender][0].write_frame(pair.forward, deadline=deadline)
+    forwarded = [_received(peers[pair.receiver][0], deadline) for pair in pairs]
+    for pair in pairs:
+        receiver = peers[pair.receiver][0]
+        receiver.write_frame(pair.denied, deadline=deadline)
+        receiver.write_frame(pair.control, deadline=deadline)
+    controls = [_received(peers[pair.sender][0], deadline) for pair in pairs]
+    for _, channel in peers.values():
+        channel.shutdown(socket.SHUT_WR)
+    for stream, _ in peers.values():
+        if stream.read_frame(deadline=deadline) is not None:
+            raise ConfigurationError("A demonstration peer received an unexpected extra frame")
+    return tuple([forward, control] for forward, control in zip(forwarded, controls, strict=True))
+
+
+def _pair_document(pair: _DemoPair, result: EthernetServiceResult, received: list[str]) -> dict[str, object]:
+    trace = project_udp_peer_probe_trace(result, environment=pair.environment, sender=pair.sender, receiver=pair.receiver)
+    completions = {capture.port: capture.completed_ns for capture in result.captures}
+    return {
+        "instance_id": pair.environment.instance_id, "broker_jsonl": trace.decode("ascii"),
+        "completed_ns": [*completions[pair.sender], *completions[pair.receiver]], "received": received,
+    }
+
+
+def run_broker_demo(topology_path: Path) -> dict[str, object]:
+    """Execute both pairs over the same private broker stage and retain observed bytes."""
+    if sys.platform != "linux":
+        raise ConfigurationError("The local broker demonstration requires Linux Unix sockets")
+    from .local_ethernet import open_local_ethernet_environments, serve_local_ethernet_environments
+
+    try:
+        plan = validate_network_environment(read_json_object(topology_path))
+        pairs = _demo_pairs(plan)
+        groups = tuple((pair.environment, (pair.sender, pair.receiver)) for pair in pairs)
+        with _cancellation_signals() as cancellation, open_local_ethernet_environments(groups) as (runtimes, peers):
+            budget = Budget(_SCOPE, monotonic() + _STAGE_SECONDS, cancellation)
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                service = worker.submit(
+                    serve_local_ethernet_environments, runtimes, budget=budget, max_ports=4, max_frames_per_port=8,
+                )
+                try:
+                    received = _exercise_peers(pairs, peers, budget.deadline)
+                    results = service.result(timeout=max(0, budget.deadline - monotonic()))
+                finally:
+                    cancellation.set()
+        window_start, window_end = results[0].window_start_ns, results[0].window_end_ns
+        if any((result.window_start_ns, result.window_end_ns) != (window_start, window_end) for result in results):
+            raise ConfigurationError("The demonstration requires one shared broker observation window")
+        packet = {
+            "version": 1, "scope": _SCOPE, "topology": plan.settings(),
+            "window_start_ns": window_start, "window_end_ns": window_end,
+            "pairs": [_pair_document(pair, result, frames) for pair, result, frames in zip(pairs, results, received, strict=True)],
+        }
+        _verify_packet(packet, instance_id=None, outcome=None)
+        return packet
+    except TimeoutError as exc:
+        raise ConfigurationError("The local broker demonstration reached its stage deadline") from exc
+    except (OSError, RunCancelled, ValueError) as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _verify_packet(packet: dict[str, object], *, instance_id: str | None, outcome: str | None) -> dict[str, object]:
+    data = _fields(packet, "broker demonstration packet", _PACKET_FIELDS)
+    if type(data["version"]) is not int or data["version"] != 1 or data["scope"] != _SCOPE:
+        raise ConfigurationError("The packet is outside the local broker demonstration format")
+    plan = validate_network_environment(data["topology"])
+    if canonical_json(data["topology"]) != plan.canonical_json:
+        raise ConfigurationError("The demonstration topology differs from its canonical settings")
+    start, end = data["window_start_ns"], data["window_end_ns"]
+    if type(start) is not int or type(end) is not int or not 0 <= start < end <= MAX_COUNTER:
+        raise ConfigurationError("The demonstration records an invalid broker window")
+    pairs = data["pairs"]
+    if type(pairs) is not list or len(pairs) != len(DEMO_INSTANCES):
+        raise ConfigurationError("The demonstration packet requires both original environment instances")
+
+    summaries = []
+    selected = None
+    for value, pair in zip(pairs, _demo_pairs(plan), strict=True):
+        row = _fields(value, "broker demonstration environment", _PAIR_FIELDS)
+        instance = pair.environment.instance_id
+        if row["instance_id"] != instance:
+            raise ConfigurationError("The demonstration packet has a foreign or reordered environment instance")
+        times, trace = row["completed_ns"], row["broker_jsonl"]
+        if (
+            type(times) is not list or len(times) != len(DEMO_OUTCOMES)
+            or any(type(time) is not int or not start <= time < end for time in times) or times[1] > times[2]
+        ):
+            raise ConfigurationError("The demonstration completion times are outside the broker window or ingress order")
+        if type(trace) is not str or not trace.isascii() or len(trace) > MAX_UDP_PEER_TRACE_BYTES:
+            raise ConfigurationError("The demonstration requires a bounded ASCII broker trace")
+        raw = trace.encode("ascii")
+        summary = verify_udp_peer_broker_trace(
+            pair.environment, sender=pair.sender, receiver=pair.receiver, broker_trace=raw, tagged=True,
+        )
+        if tuple(record.ingress_frame for record in summary.records) != (pair.forward, pair.denied, pair.control):
+            raise ConfigurationError("The recorded ingress frames differ from the fixed demonstration exchange")
+        if row["received"] != [record.egress_frame.hex() for record in summary.records if record.egress_frame is not None]:
+            raise ConfigurationError("The recorded peer frames differ from the verified broker writes")
+        exchanges = [asdict(exchange) for exchange in summary.exchanges]
+        summaries.append({
+            "instance_id": instance, "broker_sha256": summary.broker_sha256,
+            "traffic_tag_sha256": summary.traffic_tag_sha256, "exchanges": exchanges,
+        })
+        if instance == instance_id:
+            exchange = next(exchange for exchange in summary.exchanges if exchange.outcome == outcome)
+            selected = {"instance_id": instance, "broker_sha256": summary.broker_sha256, **asdict(exchange),
+                        "text": raw[exchange.offset:exchange.offset + exchange.length].decode("ascii")}
+
+    report: dict[str, object] = {
+        "ok": True, "version": 1, "scope": _SCOPE, "topology_sha256": plan.sha256,
+        "window_start_ns": start, "window_end_ns": end, "pairs": summaries,
+    }
+    if selected is not None:
+        report["raw"] = selected
+    return report
+
+
+def verify_broker_demo_packet(path: Path, *, instance_id: str | None = None, outcome: str | None = None) -> dict[str, object]:
+    """Verify the portable demonstration packet and optionally return one original row."""
+    if (instance_id is None) != (outcome is None) or (instance_id is not None and (
+        instance_id not in DEMO_INSTANCES or outcome not in DEMO_OUTCOMES
+    )):
+        raise ConfigurationError("Select both a reviewed demonstration instance and exchange outcome")
+    try:
+        raw = _read_file(path, _MAX_PACKET_BYTES, "broker demonstration packet")
+        report = _verify_packet(decode_json_object(raw), instance_id=instance_id, outcome=outcome)
+        return {**report, "packet_sha256": sha256(raw).hexdigest()}
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
