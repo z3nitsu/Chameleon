@@ -60,6 +60,17 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
             code, report = _command(*args)
             self.assertEqual((code, report["ok"], report["run_id"]), (1, False, _ACTIVE))
 
+    def test_enrollment_requires_paired_image_options_and_forwards_the_pin(self):
+        with patch.object(lab, "enroll_dns_frontend_study_command", return_value={"version": 1}) as enroll:
+            args = ("enroll-dns-frontend-study", "--recipe", "recipe.json", "--operator-authorized", "--timeout", "7")
+            code, report = _command(*args, "--images", "complete.json")
+            self.assertEqual(code, 1)
+            self.assertIn("Supply --images and --images-sha256 together", report["error"])
+            enroll.assert_not_called()
+            self.assertEqual(_command(*args, "--images", "complete.json", "--images-sha256", "a" * 64), (0, {"version": 1}))
+            enroll.assert_called_once_with(recipe=Path("recipe.json"), operator_authorized=True, timeout=7,
+                                           images=Path("complete.json"), images_sha256="a" * 64)
+
     def test_check_routes_the_original_namespace_and_discloses_readiness_scope(self):
         with patch.object(cli, "check_native_dns_frontend_study") as check:
             code, report = _command("check-dns-frontend-study", "--lab", str(_LAB), "--operator-authorized", "--timeout", "8")

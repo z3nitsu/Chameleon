@@ -13,6 +13,7 @@ from uuid import uuid4
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .console_capture import ConsoleCaptureError
 from .controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
+from .evidence_manifest import canonical_json
 from .host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from .qemu_batch_journal import BatchMember
 from .qemu_native_launcher import NativeQemuLaunchPolicy, _open_native_launch_inputs
@@ -23,12 +24,13 @@ from .qemu_udp_probe_config import _GUEST_FIELDS, _configuration, _launch_policy
 from .qemu_udp_probe_consoles import observe_empty_udp_probe_console, open_native_udp_probe_console
 from .route_netlink import require_loopback_only
 from .scoped_route_probe_console import MAX_ROUTE_PROBE_CONSOLE_BYTES
-from .smoke_cli import _cancellation_signals, _fields, _read_operator_file
+from .smoke_cli import _BOOT_FIELDS, _PIN_FIELDS, _cancellation_signals, _fields, _read_operator_file
 from .udp_peer_probe_trace import decode_udp_probe_port
 from .worlds import MAX_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from .qemu_dns_frontend_study import NativeDnsFrontendClient
+    from .scoped_route_probe_receipt import ScopedDnsFrontendProbeReceipt, ScopedRouteProbeReceipt
 
 
 _RECIPE_FIELDS = frozenset({"version", "state", "policy", "sender", "receiver"})
@@ -49,6 +51,24 @@ def _idle_udp_enrollment(state: NativeQemuStateEnrollment) -> Iterator[NativeQem
 def _recipe_member(row: dict[str, object]) -> BatchMember:
     port = decode_udp_probe_port(row["port"])
     return BatchMember(port.instance_id, port.attachment.machine_id, cast(str, row["domain_uuid"]))
+
+
+def _bind_recipe_image(
+    row: dict[str, object], image: "ScopedRouteProbeReceipt | ScopedDnsFrontendProbeReceipt", *, label: str,
+) -> dict[str, object]:
+    receipt = image.to_dict()
+    if "image" in row and canonical_json(row["image"]) != canonical_json(receipt):
+        raise ConfigurationError(f"The {label} recipe image differs from the pinned receipt")
+    boot = _fields(row["boot_artifacts"], _BOOT_FIELDS, f"{label} boot artifacts")
+    initrd = boot["initrd"]
+    fields = _PIN_FIELDS if isinstance(initrd, dict) and "sha256" in initrd else _PIN_FIELDS - {"sha256"}
+    pin = _fields(initrd, fields, f"{label} initrd pin")
+    if "sha256" in pin and pin["sha256"] != image.archive_sha256:
+        raise ConfigurationError(f"The {label} recipe initrd digest differs from the pinned receipt")
+    return {
+        **row, "image": receipt,
+        "boot_artifacts": {**boot, "initrd": {**pin, "sha256": image.archive_sha256}},
+    }
 
 
 def _observed_role(row: dict[str, object], role: str, uid: int) -> dict[str, object]:

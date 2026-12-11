@@ -122,6 +122,8 @@ def main(argv: list[str] | None = None) -> int:
 
     enroll_dns_study = network_actions.add_parser("enroll-dns-frontend-study", help="Print the protected native DNS enrollment")
     enroll_dns_study.add_argument("--recipe", required=True, type=Path, help="Protected native DNS study recipe")
+    enroll_dns_study.add_argument("--images", type=Path, metavar="COMPLETE_JSON", help="Protected build manifest (requires --images-sha256)")
+    enroll_dns_study.add_argument("--images-sha256", metavar="SHA256", help="SHA-256 of the reviewed build manifest (requires --images)")
     enroll_dns_study.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
     enroll_dns_study.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Enrollment deadline in seconds")
     for action, description in (
@@ -417,9 +419,12 @@ def main(argv: list[str] | None = None) -> int:
                 from .qemu_dns_frontend_lab import enroll_dns_frontend_study_command
                 from .qemu_dns_frontend_study import NativeDnsFrontendActiveRun
 
+                if (args.images is None) != (args.images_sha256 is None):
+                    raise ConfigurationError("Supply --images and --images-sha256 together.")
+                image_options = {} if args.images is None else {"images": args.images, "images_sha256": args.images_sha256}
                 try:
                     output = enroll_dns_frontend_study_command(
-                        recipe=args.recipe, operator_authorized=args.operator_authorized, timeout=args.timeout,
+                        recipe=args.recipe, operator_authorized=args.operator_authorized, timeout=args.timeout, **image_options,
                     )
                 except NativeDnsFrontendActiveRun as exc:
                     print(json.dumps({"ok": False, "run_id": exc.run_id, "error": str(exc)}), file=sys.stderr)

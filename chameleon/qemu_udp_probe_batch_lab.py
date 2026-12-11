@@ -10,16 +10,18 @@ from uuid import uuid4
 from .config import ConfigurationError, decode_json_object
 from .console_capture import ConsoleCaptureError
 from .controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
-from .evidence_manifest import _SHA256, canonical_json
+from .evidence_manifest import _SHA256
 from .host_link_identity import pin_network_namespace
 from .network_attribution import _MAX_ENVIRONMENTS
 from .network_environment import NetworkEnvironmentPlan
 from .qemu_udp_peer_batch import _member
 from .qemu_udp_probe_batch_config import _MAX_BATCH_CONFIG_BYTES, _batch_configuration, _batch_topology
 from .qemu_udp_probe_config import _launch_policy, _state
-from .qemu_udp_probe_lab import _ROLE_FIELDS, _ROLES, _idle_udp_enrollment, _observed_role, _recipe_member, _verify_udp_lab_files
+from .qemu_udp_probe_lab import (
+    _ROLE_FIELDS, _ROLES, _bind_recipe_image, _idle_udp_enrollment, _observed_role, _recipe_member, _verify_udp_lab_files,
+)
 from .route_netlink import require_loopback_only
-from .smoke_cli import _BOOT_FIELDS, _PIN_FIELDS, _cancellation_signals, _fields, _read_operator_file
+from .smoke_cli import _cancellation_signals, _fields, _read_operator_file
 from .udp_peer_probe_enrollment import compile_udp_peer_probe
 from .udp_peer_probe_trace import decode_udp_probe_port
 from .udp_probe_batch_images import MAX_UDP_BATCH_IMAGES_BYTES, UdpProbeBatchImages, decode_udp_probe_batch_images
@@ -63,19 +65,7 @@ def _bind_pair_images(
             or image.routes_sha256 != probe.routes_sha256 or image.udp_probe_sha256 != probe.sha256
         ):
             raise ConfigurationError(f"The UDP probe {role} machine, MAC or tagged image differs from the pinned receipt")
-        receipt = image.to_dict()
-        if "image" in row and canonical_json(row["image"]) != canonical_json(receipt):
-            raise ConfigurationError(f"The UDP probe {role} recipe image differs from the pinned receipt")
-        boot = _fields(row["boot_artifacts"], _BOOT_FIELDS, "UDP probe boot artifacts")
-        initrd = boot["initrd"]
-        fields = _PIN_FIELDS if isinstance(initrd, dict) and "sha256" in initrd else _PIN_FIELDS - {"sha256"}
-        boot_pin = _fields(initrd, fields, "UDP probe initrd pin")
-        if "sha256" in boot_pin and boot_pin["sha256"] != image.archive_sha256:
-            raise ConfigurationError(f"The UDP probe {role} recipe initrd digest differs from the pinned receipt")
-        bound[role] = {
-            **row, "image": receipt,
-            "boot_artifacts": {**boot, "initrd": {**boot_pin, "sha256": image.archive_sha256}},
-        }
+        bound[role] = _bind_recipe_image(row, image, label=f"UDP probe {role}")
     return instance, bound
 
 

@@ -99,17 +99,37 @@ The DNS image carries its own boot marker and read-only sidecar. Its reviewed wo
 
 The native Python study accepts the full client roster and one or more independently enrolled environments. Every client in an environment selects the same logical DNS service, and the roster covers both response profiles. The controller opens the exact blank consoles, resumes the original roster under one lease, and releases the broker only after all resumes are acknowledged. It matches each stopped guest's response to the corresponding broker write on its enrolled port. The result contains the original consoles, broker trace, byte locators, and clean exit receipts. The controller returns the result after verified retirement. The separate check and recovery entry points use the same enrollment. Recovery uses the original run ID. [Native DNS study](../chameleon/qemu_dns_frontend_study.py)
 
+### Build a DNS study image set
+
+Build the whole roster offline when independent environments use a common topology and machine-to-MAC mapping. Give each environment its own instance ID. Repeat `--client` for every machine in the topology. The builder supports up to 32 instances and up to 128 clients across the whole study.
+
+```sh
+python -m tools.build_dns_frontend_study \
+  --environment examples/networks/shared-dns-segments.json \
+  --instance north --instance south \
+  --client address-client=02:00:00:00:00:01 \
+  --client nxdomain-client=02:00:00:00:00:02 \
+  --busybox "$BUSYBOX" --busybox-sha256 "$BUSYBOX_SHA256" \
+  --runtime-root "$RUNTIME_ROOT" --runtime-manifest "$RUNTIME_MANIFEST" \
+  --runtime-manifest-sha256 "$RUNTIME_MANIFEST_SHA256" --output "$DNS_IMAGES"
+```
+
+Use a fresh output directory under a protected parent with a trusted directory chain. The output contains `topology.json` in canonical form and one `dns-<instance>.<machine>.cpio.gz` archive per client. When all archives match their receipts, the builder writes `complete.json` and prints the same bytes to standard output. A failed build can leave partial files, so use only an image set with a verified completion manifest. Review the manifest and record its exact SHA-256, including the final line feed. [DNS image builder](../tools/build_dns_frontend_study.py)
+
 ### Run and retain a shared DNS study
 
 Use the enrolled unprivileged account in its original loopback-only namespace. Initialize one native state directory with every client enrolled as a `--member`. The protected version 1 DNS recipe contains `version`, `state`, `policy`, and `environments`. Use the `state` object from initialization and the [native launch policy](INSTALL.md#native-udp-peer-probe). Each environment contains the canonical absolute `topology` path and a `clients` array. Each client supplies `domain_uuid`, `port`, `boot_artifacts`, the DNS builder's `image` receipt, an existing empty private `console_path`, `vcpus`, `memory_mib`, and `pci_slot`. Use the scoped DNS images from the preceding section. [Native state initialization](#initialize-a-native-udp-deployment)
 
 The port object names `instance_id`, `attachment`, `guest_mac`, and `frontend_mac`. Its attachment gives `machine_id`, `network_id`, `adapter_id`, `segment_id`, `port_id`, and `generation`. As in the native UDP enrollment, MAC addresses in this JSON are twelve lowercase hexadecimal digits. Pin each participating logical network to a distinct adapter segment. Allocate a separate instance ID and separate adapter segments for each independent environment, including environments that reuse an address plan. The boot pins give `directory`, `directory_owner_uid`, and a `kernel` and `initrd` with `path`, `owner_uid`, and `sha256`.
 
+To enroll from a reviewed image set, supply its protected `complete.json` as `DNS_IMAGE_MANIFEST` and its separately recorded digest as `DNS_IMAGE_MANIFEST_SHA256`. With both options, the recipe may omit `image` and `boot_artifacts.initrd.sha256` for each client. If supplied, those fields must agree with the pinned manifest. Enrollment checks the full roster, topology, guest MACs, route digests, and instance-specific local DNS probes before opening the state lease. The recipe supplies the installed initrd path and owner, kernel pins, and the other deployment inputs. Enrollment verifies the installed initrd's exact byte count and SHA-256. For individual receipts, supply the two recipe fields directly and omit both image manifest options. [Image manifest verifier](../chameleon/dns_frontend_study_images.py)
+
 ```sh
 (
   umask 077
   set -C
   chameleon network enroll-dns-frontend-study --recipe "$DNS_RECIPE" \
+    --images "$DNS_IMAGE_MANIFEST" --images-sha256 "$DNS_IMAGE_MANIFEST_SHA256" \
     --operator-authorized > "$DNS_LAB"
 ) &&
 chameleon network check-dns-frontend-study --lab "$DNS_LAB" --operator-authorized &&
@@ -237,7 +257,7 @@ python -m tools.build_udp_probe_batch --environment examples/networks/udp-peer.j
   --runtime-manifest-sha256 "$RUNTIME_MANIFEST_SHA256" --output "$IMAGES"
 ```
 
-The output contains the exact canonical `topology.json` and `udp-<instance>-<role>.cpio.gz` archives. The builder writes `complete.json` after all images succeed and prints the same canonical manifest to standard output. The manifest lists relative archive names and the existing scoped image receipts, including each archive's SHA-256 and byte count. POSIX builds set archive mode `0444`. The builder refuses an existing output directory. A failed build can leave a directory with partial candidates. Use a completed output from a successful build and retain its manifest with the archives. [Batch image builder](../tools/build_udp_probe_batch.py)
+The output contains the exact canonical `topology.json` and `udp-<instance>-<role>.cpio.gz` archives. The builder writes `complete.json` after all images succeed and prints the same canonical manifest to standard output. The manifest lists relative archive names and the existing scoped image receipts, including each archive's SHA-256 and byte count. POSIX builds set archive mode `0444`. Use a fresh output directory under a protected parent with a trusted directory chain. A failed build can leave a directory with partial candidates. Use a completed output from a successful build and retain its manifest with the archives. [Batch image builder](../tools/build_udp_probe_batch.py)
 
 For the existing version 1 batch recipe, use the retained topology at its canonical absolute Linux path. During transfer or installation, verify each destination archive against the receipt's `archive_sha256` and `archive_bytes`. Enroll the installed kernel and initrd as distinct single-link `0444` files directly under the same protected boot directory, using their canonical absolute paths and actual owners. Verify the kernel against its independently reviewed pin. At early boot the guest requires the enrolled Ethernet interface as `eth0` with the `virtio_net` driver already bound. Review the guest kernel for that support independently of the image build. [Boot artifact checks](../chameleon/boot_artifacts.py) · [Guest init](../fixtures/network_smoke_init.sh) · [Guest interface checks](../chameleon/simulator_peer.py)
 

@@ -4,6 +4,7 @@
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
+from hashlib import sha256
 import json
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -15,6 +16,7 @@ from chameleon import qemu_dns_frontend_config as config, qemu_dns_frontend_lab 
 from chameleon.config import MAX_CONFIG_BYTES, ConfigurationError, read_json_object
 from chameleon.console_capture import ConsoleCaptureError, LogIdentity
 from chameleon.dns_frontend_probe_enrollment import compile_dns_frontend_probe
+from chameleon.evidence_manifest import canonical_json
 from chameleon.link_topology import NetworkNamespaceIdentity
 from chameleon.network_attribution import NetworkAttachment
 from chameleon.network_environment import MAX_MACHINES, validate_network_environment
@@ -232,6 +234,7 @@ class NativeDnsFrontendLabTests(unittest.TestCase):
                 console = NativeUdpProbeConsole(PurePosixPath(raw["path"]), LogIdentity(**raw["identity"]),
                                                 LogIdentity(**raw["directory_identity"]))
                 self.consoles[console.path] = console
+        self.expected_images = {member: row["image"].copy() for member, row in self.rows.items()}
 
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.recipe_path = self.directory / "recipe.json"
@@ -282,7 +285,7 @@ class NativeDnsFrontendLabTests(unittest.TestCase):
         budget.check()
         for member, guest in roster.items():
             self.assertEqual((guest.initrd_bytes, guest.boot_artifacts.initrd.sha256),
-                             (self.rows[member]["image"]["archive_bytes"], self.rows[member]["image"]["archive_sha256"]))
+                             (self.expected_images[member]["archive_bytes"], self.expected_images[member]["archive_sha256"]))
         return self.held("boot inputs", (SimpleNamespace(recheck=Mock()), {}))
 
     def console_scope(self, console, *, owner_uid, max_bytes):
@@ -300,6 +303,29 @@ class NativeDnsFrontendLabTests(unittest.TestCase):
             return lab.enroll_dns_frontend_study_command(**kwargs)
         finally:
             self.assertEqual({path.name: path.read_bytes() for path in self.directory.iterdir()}, before)
+
+    def image_manifest(self):
+        return {
+            "version": 1, "scope": "dns-frontend-study-images", "topology": "topology.json",
+            "topology_sha256": self.manifest["environments"][0]["topology_sha256"],
+            "environments": [
+                {
+                    "instance_id": group["clients"][0]["port"]["instance_id"],
+                    "clients": [
+                        {"initrd": f"dns-{row['port']['instance_id']}.{row['image']['machine_id']}.cpio.gz",
+                         "guest_mac": row["port"]["guest_mac"], "image": row["image"].copy()}
+                        for row in group["clients"]
+                    ],
+                }
+                for group in self.manifest["environments"]
+            ],
+        }
+
+    def save_image_manifest(self, document):
+        path = self.directory / "images.json"
+        payload = canonical_json(document) + b"\n"
+        path.write_bytes(payload)
+        return {"images": path, "images_sha256": sha256(payload).hexdigest()}
 
     def test_enrolls_observed_clients_once_under_lease_and_verifies_loaded_manifest(self):
         result = self.enroll()
@@ -321,6 +347,46 @@ class NativeDnsFrontendLabTests(unittest.TestCase):
             loaded = config.load_native_dns_frontend_config(path)
         self.assertEqual(loaded.state.members, tuple(sorted(self.rows)))
         self.assertEqual(loaded.namespace, _NAMESPACE)
+
+    def test_pinned_manifest_supplies_missing_receipts_and_digests_without_changing_the_lab(self):
+        options = self.save_image_manifest(self.image_manifest())
+        for row in self.rows.values():
+            row.pop("image")
+            row["boot_artifacts"]["initrd"].pop("sha256")
+        self.assertEqual(self.enroll(**options), self.manifest)
+        self.assertEqual([call.args[0] for call in self.read_recipe.call_args_list], [options["images"], self.recipe_path])
+        self.pin_boot.assert_called_once()
+
+    def test_pinned_manifest_refuses_digest_and_roster_mismatches_before_state(self):
+        options = self.save_image_manifest(self.image_manifest())
+        with self.assertRaisesRegex(ConfigurationError, "recorded SHA-256"):
+            self.enroll(**(options | {"images_sha256": "0" * 64}))
+        self.recipe["environments"].pop()
+        with self.assertRaisesRegex(ConfigurationError, "does not cover the exact pinned image roster"):
+            self.enroll(**options)
+        self.state.assert_not_called()
+        self.observe.assert_not_called()
+
+    def test_newly_pinned_manifest_cannot_swap_instance_receipts_with_matching_archive_digests(self):
+        images = self.image_manifest()
+        north, south = (item["clients"][0] for item in images["environments"])
+        north["image"], south["image"] = south["image"], north["image"]
+        for group, image in zip(self.recipe["environments"], (north, south), strict=True):
+            row = group["clients"][0]
+            row["image"] = image["image"]
+            row["boot_artifacts"]["initrd"]["sha256"] = image["image"]["archive_sha256"]
+        with self.assertRaisesRegex(ConfigurationError, "local frontend probe differs from the pinned receipt"):
+            self.enroll(**self.save_image_manifest(images))
+        self.state.assert_not_called()
+        self.namespace_open.assert_not_called()
+
+    def test_recipe_cannot_override_a_pinned_archive_digest(self):
+        options = self.save_image_manifest(self.image_manifest())
+        row = next(iter(self.rows.values()))
+        row["boot_artifacts"]["initrd"]["sha256"] = "f" * 64
+        with self.assertRaisesRegex(ConfigurationError, "initrd digest differs from the pinned receipt"):
+            self.enroll(**options)
+        self.state.assert_not_called()
 
     def test_original_active_run_refuses_before_namespace_and_console_observations(self):
         self.journal.reserve(_ACTIVE, _NAMESPACE.boot_id)

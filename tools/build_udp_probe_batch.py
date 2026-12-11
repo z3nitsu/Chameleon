@@ -5,7 +5,6 @@ import argparse
 from hashlib import sha256
 import os
 from pathlib import Path
-import stat
 import sys
 
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
@@ -18,38 +17,11 @@ from chameleon.udp_peer_probe_enrollment import compile_udp_peer_probe
 
 from .build_blackout_probe import ProbeBuildError, _read_source, _write_new
 from .build_scoped_route_probe import build_scoped_route_probe
+from .scoped_image_set_output import create_image_set_output, publish_image_set_marker
 
 
 class UdpProbeBatchBuildError(ProbeBuildError):
     """The batch inputs or completed image set could not be verified."""
-
-
-def _create_output(path: Path) -> Path:
-    output = path.absolute()
-    parent = output.parent
-    info = parent.lstat()
-    if (
-        not stat.S_ISDIR(info.st_mode) or parent.resolve(strict=True) != parent
-        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        or (os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o022))
-    ):
-        raise UdpProbeBatchBuildError("The batch output requires an existing protected parent directory")
-    try:
-        output.mkdir(mode=0o700)
-    except FileExistsError as exc:
-        raise UdpProbeBatchBuildError("The batch output must be a new directory") from exc
-    return output
-
-
-def _publish_marker(output: Path, manifest: bytes) -> None:
-    pending = output / ".complete.tmp"
-    marker = output / "complete.json"
-    _write_new(pending, manifest)
-    if os.name == "nt":
-        pending.rename(marker)
-    else:
-        os.link(pending, marker, follow_symlinks=False)
-        pending.unlink()
 
 
 def build_udp_probe_batch(
@@ -80,7 +52,7 @@ def build_udp_probe_batch(
         }
         if output.resolve().is_relative_to(runtime_root.resolve(strict=True)):
             raise UdpProbeBatchBuildError("The batch output must be outside the reviewed runtime directory")
-        directory = _create_output(output)
+        directory = create_image_set_output(output)
         _write_new(directory / "topology.json", environment.canonical_json)
         archive_digests: set[str] = set()
         pairs = []
@@ -113,7 +85,7 @@ def build_udp_probe_batch(
             pairs.append(pair)
         manifest = {"version": 1, "scope": "udp-peer-batch-images", "topology": "topology.json",
                     "topology_sha256": environment.sha256, "pairs": pairs}
-        _publish_marker(directory, canonical_json(manifest) + b"\n")
+        publish_image_set_marker(directory, canonical_json(manifest) + b"\n")
         return manifest
     except UdpProbeBatchBuildError:
         raise
