@@ -260,6 +260,48 @@ From the dedicated deployment, supervise the root process `/usr/sbin/libvirtd --
 
 Admission checks the read-write, read-only, and admin listeners and their peer credentials before using the explicit monolithic URI. Each listener is owned by `root:root` with mode `0600`. With ordinary Unix permissions, connecting to them requires effective root. The authorized controller also needs kernel permission to inspect the enrolled daemon and QEMU processes and descriptors. Its effective UID must own the enrolled boot and serial directory for each guest and the private state directory. Enroll the confined non-root QEMU UID separately. Use the ordinary paired preflight and paused qualification to verify the deployment's daemon, private link, QEMU processes, output writers, and cleanup. Live qualification of this provider profile remains pending. [Libvirt connection authentication](https://libvirt.org/auth.html) · [Libvirt access drivers](https://libvirt.org/acl.html)
 
+#### Prepare the powered-off baselines
+
+Reserve a new domain name and private QCOW2 path for each role on the dedicated provider. `render-baseline` uses the selected role UUID and PCI bus from the prepared link. Its template declares one boot disk and two PCIe root ports. The future TAP NIC gets its own free bus at index `1` or `2`. For another reviewed PCI layout, supply the original protected XML to `prepare-baseline`. Use the exact versioned Q35 machine available in the reviewed QEMU package. [Blank domain profile](../chameleon/virtualization.py) · [Dedicated PCI bus](../chameleon/simulator_link.py)
+
+```sh
+(umask 077; set -C; chameleon paired render-baseline --enrollment "$LINK_ENROLLMENT" \
+  --role "$ROLE" --name "$DOMAIN_NAME" --disk "$DISK" --machine "$MACHINE" \
+  --memory-mib "$MEMORY_MIB" --vcpus "$VCPUS" > "$TEMPLATE")
+```
+
+Repeat for `analysis` and `simulator`. On the authorized dedicated daemon, define each new domain against its own newly provisioned blank QCOW2 file. Keep both domains powered off. For each, create a powered-off internal snapshot of the blank storage and make it current. Review the inactive domain and snapshot that libvirt returns. Use those exact bytes for the enrollment because libvirt can add defaults and normalize the template. Use the explicit enrolled `PAIRED_URI` for the dedicated daemon.
+
+```sh
+(umask 077; set -C; virsh --readonly --connect "$PAIRED_URI" dumpxml \
+  --domain "$DOMAIN_UUID" --inactive > "$BASELINE_XML")
+(umask 077; set -C; virsh --readonly --connect "$PAIRED_URI" snapshot-dumpxml \
+  --domain "$DOMAIN_UUID" --snapshotname "$SNAPSHOT" > "$SNAPSHOT_XML")
+(umask 077; set -C; chameleon paired prepare-baseline --enrollment "$LINK_ENROLLMENT" \
+  --role "$ROLE" --disk "$DISK" --baseline-xml "$BASELINE_XML" --snapshot-xml "$SNAPSHOT_XML" \
+  --snapshot-name "$SNAPSHOT" --owner-uid "$DISK_OWNER_UID" \
+  --max-file-bytes "$MAX_DISK_BYTES" --max-virtual-bytes "$MAX_VIRTUAL_BYTES" > "$BASELINE_FIELDS")
+```
+
+`prepare-baseline` derives the `binding` and `storage` fields for the selected role from the saved XML and read-only QCOW2 metadata. The size limits and expected owner come from the operator. Keep the prepared disk and its directory protected. The subsequent paired preflight independently reads the provider's current idle state, current snapshot, and boot files. [Storage checks](../chameleon/storage.py) · [Paired idle preflight](../chameleon/paired_idle_preflight.py)
+
+#### Assemble the paired enrollment
+
+Save the prepared values in protected `LAB.json`. Use the same enrollment and its sidecar files for preflight, paused qualification, run, recovery and replay.
+
+| Field | Input |
+| --- | --- |
+| `schema_version` | `3` for the dedicated monolithic daemon. Use `1` for a modular daemon or `2` for a modular daemon with enrolled evidence storage. |
+| `lab_id`, `deployment_sha256` | The operator's lab identifier and an independently assigned stable 64-character lowercase SHA-256 anchor for the deployment. The controller derives its own enrollment digest from the complete typed inputs and reports it in preflight. |
+| `topology`, `sysfs_view` | Copy these objects from `LINK_ENROLLMENT`. |
+| `analysis`, `simulator` | Each role includes `lab_id`, the `baseline_xml`, `binding` and `storage` from `prepare-baseline`, the confined `qemu_uid`, `boot`, and the absolute canonical `image_receipt` path. The simulator also includes `boot_enrollment` pointing to its verified simulator boot record. |
+| `logging` | The dedicated provider and simulator serial storage described below. |
+| `evidence_storage` | The protected evidence storage policy when enrolled. Required in version `2` and optional in version `3`. [Evidence storage](EVIDENCE.md#integrity-and-limits) |
+
+Each `boot` object supplies `directory`, `directory_owner_uid`, and `kernel` and `initrd` objects with exact `path`, `owner_uid` and `sha256` values. Use the enrolled serial tmpfs as the boot directory for that role and place the verified boot files there. Use the exact receipt from the paired image set. [Boot pin checks](../chameleon/boot_artifacts.py) · [Role enrollment fields](../chameleon/paired_lab_config.py)
+
+Use three distinct writable, capped tmpfs mounts for analysis serial output, simulator serial output and provider diagnostics at `/var/log/libvirt/qemu`. In `logging`, `simulator_serial` is the simulator mount policy and `provider` contains `logs`, `daemon`, and `driver_config_sha256`. In `logs`, use `serial` and `diagnostics` for the other two mount policies and `qemu_sha256` for the reviewed installed executable. Each mount policy pins `directory`, `directory_owner_uid`, `directory_identity` with `device` and `inode`, `host_boot_id`, `mount_namespace_identity` with `device` and `inode`, `mount_id`, `capacity_bytes` and `inode_capacity`. Record the mounted filesystem's enforced caps in the shared controller and daemon namespace. The `daemon` object pins `pid`, `start_ticks`, `executable_sha256`, `argv_sha256` of the original NUL-delimited bytes, `socket_path`, and `socket_identity` with `device` and `inode`. Version `3` also requires `daemon_config_sha256`. [Exact logging schema](../chameleon/paired_lab_config.py) · [Direct log mounts](../chameleon/direct_log_storage.py)
+
 #### Qualify and run the pair
 
 `chameleon paired preflight --lab LAB.json` inspects the provider, host link, boot files, installed QEMU executable, and idle domains from the protected connected enrollment. It validates both proposed launch definitions against the enrolled snapshots in memory. The managed commands use the same enrollment and an existing private paired state directory. Before either guest resumes, admission matches both paused QEMU executables to the files verified before their respective starts. Collector flags are optional and replay must match the source collection policy. [Paired architecture](ARCHITECTURE.md#managed-paired-connected-worlds) · [Paired enrollment loader](../chameleon/paired_lab_config.py)

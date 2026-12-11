@@ -10,14 +10,17 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from chameleon.storage import StorageError, StoragePolicy, inspect_qcow2, inspect_storage
+from chameleon.storage import StorageError, StoragePolicy, inspect_qcow2, inspect_storage, observe_storage_policy
 from chameleon.virtualization import LabBinding
 
 CLUSTER = 4096
 VIRTUAL = 64 * 1024
 BASELINE = "test-baseline"
 QEMU_IMG = shutil.which("qemu-img") if sys.platform == "linux" else None
+_BINDING = LabBinding("3fac41cb-a1ed-4524-a04a-ad7e09c842a4", BASELINE, "/lab/disk.qcow2", "0" * 64, "1" * 64)
 
 
 def snapshot(name: str, *, snapshot_id: str = "1", vm_state: int = 0) -> bytes:
@@ -104,6 +107,77 @@ class Qcow2MetadataTests(unittest.TestCase):
             inspect_storage(binding, StoragePolicy.from_mapping(document))
         with self.assertRaisesRegex(StorageError, "integer identity"):
             StoragePolicy.from_mapping({**document, "owner_uid": True})
+
+
+class StoragePolicyObservationTests(unittest.TestCase):
+    def test_rejects_untyped_binding_and_invalid_limits_before_opening(self) -> None:
+        limits = {"owner_uid": 0, "max_file_bytes": CLUSTER * 8, "max_virtual_bytes": VIRTUAL}
+        with patch("chameleon.storage._open_disk") as open_disk:
+            with self.assertRaisesRegex(StorageError, "exact lab binding"):
+                observe_storage_policy(object(), **limits)
+            for invalid in ({"owner_uid": True}, {"owner_uid": -1}, {"max_file_bytes": 0}, {"max_virtual_bytes": 1 << 63}):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(StorageError, "Invalid storage"):
+                    observe_storage_policy(_BINDING, **(limits | invalid))
+            open_disk.assert_not_called()
+
+    def test_captures_original_identity_and_applies_expected_metadata_limits(self) -> None:
+        original = bytes(image(snapshot(BASELINE)))
+        with tempfile.TemporaryDirectory() as temporary:
+            disk = Path(temporary) / "disk.qcow2"
+            disk.write_bytes(original)
+            disk.chmod(0o444)
+            info = disk.stat()
+            limits = {"owner_uid": info.st_uid, "max_file_bytes": CLUSTER * 8, "max_virtual_bytes": VIRTUAL}
+
+            def open_fixture(_path, _owner):
+                return os.open(disk, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+
+            with (
+                patch("chameleon.storage.sys", SimpleNamespace(platform="linux")),
+                patch("chameleon.storage._open_disk", side_effect=open_fixture) as open_disk,
+            ):
+                policy = observe_storage_policy(_BINDING, **limits)
+                self.assertEqual(open_disk.call_count, 2)
+                self.assertEqual(policy, StoragePolicy(_BINDING.sha256, info.st_dev, info.st_ino, **limits))
+                with self.assertRaisesRegex(StorageError, "Disk identity differs"):
+                    observe_storage_policy(_BINDING, **(limits | {"owner_uid": info.st_uid + 1}))
+                with self.assertRaisesRegex(StorageError, "oversized"):
+                    observe_storage_policy(_BINDING, **(limits | {"max_file_bytes": len(original) - 1}))
+                with self.assertRaisesRegex(StorageError, "virtual size"):
+                    observe_storage_policy(_BINDING, **(limits | {"max_virtual_bytes": VIRTUAL - 512}))
+                with self.assertRaisesRegex(StorageError, "exactly one matching offline snapshot"):
+                    observe_storage_policy(replace(_BINDING, snapshot_name="different"), **limits)
+            self.assertEqual(disk.read_bytes(), original)
+            self.assertEqual(disk.stat().st_mtime_ns, info.st_mtime_ns)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires the Linux descriptor-relative disk opener")
+    def test_guarded_reopen_refuses_a_replaced_parent_with_original_descriptor_held(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            original = root / "original"
+            replacement = root / "replacement"
+            original.mkdir(mode=0o700)
+            replacement.mkdir(mode=0o700)
+            disk = original / "disk.qcow2"
+            disk.write_bytes(image(snapshot(BASELINE)))
+            (replacement / disk.name).write_bytes(image(snapshot(BASELINE, snapshot_id="2")))
+            limits = {"owner_uid": disk.stat().st_uid, "max_file_bytes": CLUSTER * 8, "max_virtual_bytes": VIRTUAL}
+            binding = replace(_BINDING, disk_path=str(disk))
+            policy = observe_storage_policy(binding, **limits)
+            self.assertEqual(policy.inode, disk.stat().st_ino)
+            self.assertEqual(inspect_storage(binding, policy).qcow2.snapshot_id, "1")
+
+            def replace_parent_after_inspection(stream, **settings):
+                result = inspect_qcow2(stream, **settings)
+                original.rename(root / "retained")
+                replacement.rename(original)
+                return result
+
+            with (
+                patch("chameleon.storage.inspect_qcow2", side_effect=replace_parent_after_inspection),
+                self.assertRaisesRegex(StorageError, "path or identity changed"),
+            ):
+                observe_storage_policy(binding, **limits)
 
 
 @unittest.skipUnless(QEMU_IMG, "requires Linux and installed qemu-img")

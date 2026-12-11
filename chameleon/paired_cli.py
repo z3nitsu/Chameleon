@@ -18,15 +18,19 @@ from .link_hook_inventory import LinkHookInventoryError
 from .link_qdisc_inventory import LinkQdiscInventoryError
 from .link_qdisc_reader import LinkQdiscReaderError
 from .paired_admission import _require_host_scope
+from .paired_baseline_capture import bind_paired_baseline
+from .paired_baseline_template import render_paired_baseline
 from .paired_idle_preflight import inspect_idle_paired_lab
 from .paired_lab_config import load_paired_lab, load_paired_link, load_paired_link_recipe
 from .paired_link_enrollment import observe_paired_link
 from .paired_network_smoke_session import PairedNetworkSmokeSession
 from .paired_run_journal import _facts_sha256
 from .paused_report import encode_paused_report
-from .smoke_cli import _MAX_ERROR_CHARS, _cancellation_signals, _managed_record_result, _storage_capacity_result
+from .simulator_link import LinkEndpoint, LinkRole
+from .smoke_cli import _MAX_ERROR_CHARS, _cancellation_signals, _managed_record_result, _read_operator_file, _storage_capacity_result
+from .storage import observe_storage_policy
 from .storage_capacity import is_storage_capacity_error
-from .virtualization import PreflightError
+from .virtualization import PreflightError, _MAX_XML_BYTES
 
 
 _PAUSED_DIGEST_FIELDS = {
@@ -135,6 +139,48 @@ def render_paired_link(enrollment_path: Path, output_format: str) -> dict[str, o
     if output_format == "image-policy":
         return asdict(topology.link)
     raise ConfigurationError("Unsupported paired link output format")
+
+
+def _baseline_endpoint(enrollment_path: Path, role: str) -> LinkEndpoint:
+    try:
+        selected = LinkRole(role)
+    except ValueError as exc:
+        raise ConfigurationError("A paired baseline requires the analysis or simulator role") from exc
+    topology, _ = load_paired_link(enrollment_path)
+    return topology.link.analysis if selected is LinkRole.ANALYSIS else topology.link.simulator
+
+
+def render_paired_role_baseline(
+    enrollment_path: Path, role: str, *, name: str, disk_path: str, machine: str, memory_mib: int, vcpus: int,
+) -> bytes:
+    """Render an inactive domain template for the selected link endpoint."""
+    endpoint = _baseline_endpoint(enrollment_path, role)
+    try:
+        return render_paired_baseline(
+            endpoint, name=name, disk_path=disk_path, machine=machine, memory_mib=memory_mib, vcpus=vcpus,
+        )
+    except PreflightError as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def prepare_paired_role_baseline(
+    enrollment_path: Path, role: str, *, baseline_path: Path, snapshot_path: Path, disk_path: str, snapshot_name: str,
+    owner_uid: int, max_file_bytes: int, max_virtual_bytes: int,
+) -> dict[str, object]:
+    """Derive exact role pins from protected saved XML and an offline QCOW2."""
+    endpoint = _baseline_endpoint(enrollment_path, role)
+    baseline_xml = _read_operator_file(baseline_path, limit=_MAX_XML_BYTES, label="paired inactive baseline XML")
+    snapshot_xml = _read_operator_file(snapshot_path, limit=_MAX_XML_BYTES, label="paired snapshot XML")
+    try:
+        binding = bind_paired_baseline(
+            endpoint, disk_path=disk_path, snapshot_name=snapshot_name, baseline_xml=baseline_xml, snapshot_xml=snapshot_xml,
+        )
+        storage = observe_storage_policy(
+            binding, owner_uid=owner_uid, max_file_bytes=max_file_bytes, max_virtual_bytes=max_virtual_bytes,
+        )
+    except PreflightError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    return {"baseline_xml": str(baseline_path.absolute()), "binding": asdict(binding), "storage": asdict(storage)}
 
 
 def run_paired_link_check(enrollment_path: Path, *, operator_authorized: bool = False) -> dict[str, object]:

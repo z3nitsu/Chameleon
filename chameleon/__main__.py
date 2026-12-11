@@ -263,6 +263,22 @@ def main(argv: list[str] | None = None) -> int:
     paired_render_link = paired_actions.add_parser("render-link", help="Render offline firewall or image policy JSON")
     paired_render_link.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
     paired_render_link.add_argument("--format", required=True, choices=("nftables", "image-policy"), help="JSON format to write to stdout")
+    paired_render_baseline = paired_actions.add_parser("render-baseline", help="Render a blank domain template for one paired role")
+    paired_prepare_baseline = paired_actions.add_parser("prepare-baseline", help="Derive role pins from saved XML and an offline disk")
+    for baseline in (paired_render_baseline, paired_prepare_baseline):
+        baseline.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
+        baseline.add_argument("--role", required=True, choices=("analysis", "simulator"))
+        baseline.add_argument("--disk", required=True, help="Absolute canonical QCOW2 path for this role")
+    paired_render_baseline.add_argument("--name", required=True, help="Name of the dedicated libvirt domain")
+    paired_render_baseline.add_argument("--machine", required=True, help="Exact versioned QEMU Q35 machine type")
+    paired_render_baseline.add_argument("--memory-mib", required=True, type=int)
+    paired_render_baseline.add_argument("--vcpus", type=int, default=1)
+    paired_prepare_baseline.add_argument("--baseline-xml", required=True, type=Path, help="Protected original inactive domain XML")
+    paired_prepare_baseline.add_argument("--snapshot-xml", required=True, type=Path, help="Protected original snapshot XML")
+    paired_prepare_baseline.add_argument("--snapshot-name", required=True, help="Reviewed powered-off internal snapshot name")
+    paired_prepare_baseline.add_argument("--owner-uid", required=True, type=int, help="Expected owner of the enrolled disk")
+    paired_prepare_baseline.add_argument("--max-file-bytes", required=True, type=int)
+    paired_prepare_baseline.add_argument("--max-virtual-bytes", required=True, type=int)
     paired_link = paired_actions.add_parser("check-link", help="Inspect the enrolled host network without libvirt")
     paired_link.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
     paired_link.add_argument("--operator-authorized", action="store_true", help="Confirm authority for the dedicated namespace queries")
@@ -814,8 +830,8 @@ def main(argv: list[str] | None = None) -> int:
             return exit_code
         elif args.command == "paired":
             from .paired_cli import (
-                prepare_paired_link, render_paired_link, run_paired_command, run_paired_link_check,
-                run_paired_preflight, show_paired_paused_report,
+                prepare_paired_link, prepare_paired_role_baseline, render_paired_link, render_paired_role_baseline,
+                run_paired_command, run_paired_link_check, run_paired_preflight, show_paired_paused_report,
             )
 
             if args.action == "preflight":
@@ -824,6 +840,19 @@ def main(argv: list[str] | None = None) -> int:
                 output = prepare_paired_link(args.recipe, operator_authorized=args.operator_authorized)
             elif args.action == "render-link":
                 output = render_paired_link(args.enrollment, args.format)
+            elif args.action == "render-baseline":
+                xml = render_paired_role_baseline(
+                    args.enrollment, args.role, name=args.name, disk_path=args.disk, machine=args.machine,
+                    memory_mib=args.memory_mib, vcpus=args.vcpus,
+                )
+                sys.stdout.write(xml.decode("utf-8"))
+                return 0
+            elif args.action == "prepare-baseline":
+                output = prepare_paired_role_baseline(
+                    args.enrollment, args.role, baseline_path=args.baseline_xml, snapshot_path=args.snapshot_xml,
+                    disk_path=args.disk, snapshot_name=args.snapshot_name, owner_uid=args.owner_uid,
+                    max_file_bytes=args.max_file_bytes, max_virtual_bytes=args.max_virtual_bytes,
+                )
             elif args.action == "check-link":
                 output = run_paired_link_check(args.enrollment, operator_authorized=args.operator_authorized)
             elif args.action == "show-paused":

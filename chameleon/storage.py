@@ -29,6 +29,16 @@ class StorageError(PreflightError):
     """The inspected file does not establish the required offline storage facts."""
 
 
+def _require_storage_limits(owner_uid: int, max_file_bytes: int, max_virtual_bytes: int) -> None:
+    ranges = (
+        (owner_uid, 0, (1 << 32) - 2),
+        (max_file_bytes, _HEADER.size, _MAX_INTEGER),
+        (max_virtual_bytes, 512, _MAX_INTEGER),
+    )
+    if any(type(value) is not int or not low <= value <= high for value, low, high in ranges):
+        raise StorageError("Invalid storage identity or size limit")
+
+
 @dataclass(frozen=True, slots=True)
 class StoragePolicy:
     """Identity and size limits enrolled separately by the lab operator."""
@@ -43,15 +53,12 @@ class StoragePolicy:
     def __post_init__(self) -> None:
         if not isinstance(self.lab_binding_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", self.lab_binding_sha256):
             raise StorageError("Storage policy needs the exact lab binding digest")
-        ranges = (
-            (self.filesystem_device, 0, (1 << 64) - 1),
-            (self.inode, 1, (1 << 64) - 1),
-            (self.owner_uid, 0, (1 << 32) - 2),
-            (self.max_file_bytes, _HEADER.size, _MAX_INTEGER),
-            (self.max_virtual_bytes, 512, _MAX_INTEGER),
-        )
-        if any(type(value) is not int or not low <= value <= high for value, low, high in ranges):
+        if (
+            type(self.filesystem_device) is not int or not 0 <= self.filesystem_device < 1 << 64
+            or type(self.inode) is not int or not 1 <= self.inode < 1 << 64
+        ):
             raise StorageError("Invalid storage identity or size limit")
+        _require_storage_limits(self.owner_uid, self.max_file_bytes, self.max_virtual_bytes)
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, object]) -> StoragePolicy:
@@ -204,6 +211,51 @@ def _disk_facts(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
 
 
+def _inspect_disk_metadata(
+    stream: BinaryIO, info: os.stat_result, binding: LabBinding, policy: StoragePolicy,
+) -> Qcow2Metadata:
+    if (info.st_dev, info.st_ino, info.st_uid) != (policy.filesystem_device, policy.inode, policy.owner_uid):
+        raise StorageError("Disk identity differs from the enrolled filesystem device, inode, or owner")
+    if (
+        not stat.S_ISREG(info.st_mode) or info.st_mode & _WRITABLE_BY_OTHER or info.st_nlink != 1
+        or info.st_size > policy.max_file_bytes
+    ):
+        raise StorageError("Bound disk is linked, writable by other accounts, irregular, or oversized")
+    image = inspect_qcow2(
+        stream, file_size=info.st_size, snapshot_name=binding.snapshot_name, max_virtual_bytes=policy.max_virtual_bytes,
+    )
+    if _disk_facts(os.fstat(stream.fileno())) != _disk_facts(info):
+        raise StorageError("The bound disk changed during storage inspection")
+    return image
+
+
+def observe_storage_policy(
+    binding: LabBinding, *, owner_uid: int, max_file_bytes: int, max_virtual_bytes: int,
+) -> StoragePolicy:
+    """Observe the protected offline disk identity for an exact reviewed lab binding."""
+    if type(binding) is not LabBinding:
+        raise StorageError("Storage observation requires an exact lab binding")
+    _require_storage_limits(owner_uid, max_file_bytes, max_virtual_bytes)
+    if sys.platform != "linux":
+        raise StorageError("Storage preflight requires the Linux lab host")
+    path = PurePosixPath(binding.disk_path)
+    try:
+        with os.fdopen(_open_disk(path, owner_uid), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            policy = StoragePolicy(binding.sha256, info.st_dev, info.st_ino, owner_uid, max_file_bytes, max_virtual_bytes)
+            _inspect_disk_metadata(stream, info, binding, policy)
+            expected = _disk_facts(info)
+            current = _open_disk(path, owner_uid)
+            try:
+                if any(_disk_facts(os.fstat(fd)) != expected for fd in (current, stream.fileno())):
+                    raise StorageError("The bound disk path or identity changed during storage observation")
+            finally:
+                os.close(current)
+    except OSError as exc:
+        raise StorageError("The enrolled disk could not be safely opened or read") from exc
+    return policy
+
+
 def inspect_storage(binding: LabBinding, policy: StoragePolicy) -> StorageReceipt:
     """Inspect the exact enrolled file through a read-only Linux descriptor."""
     if binding.sha256 != policy.lab_binding_sha256:
@@ -213,18 +265,7 @@ def inspect_storage(binding: LabBinding, policy: StoragePolicy) -> StorageReceip
     try:
         with os.fdopen(_open_disk(PurePosixPath(binding.disk_path), policy.owner_uid), "rb") as stream:
             info = os.fstat(stream.fileno())
-            if (info.st_dev, info.st_ino, info.st_uid) != (policy.filesystem_device, policy.inode, policy.owner_uid):
-                raise StorageError("Disk identity differs from the enrolled filesystem device, inode, or owner")
-            if (
-                not stat.S_ISREG(info.st_mode) or info.st_mode & _WRITABLE_BY_OTHER or info.st_nlink != 1
-                or info.st_size > policy.max_file_bytes
-            ):
-                raise StorageError("Bound disk is linked, writable by other accounts, irregular, or oversized")
-            image = inspect_qcow2(
-                stream, file_size=info.st_size, snapshot_name=binding.snapshot_name, max_virtual_bytes=policy.max_virtual_bytes
-            )
-            if _disk_facts(os.fstat(stream.fileno())) != _disk_facts(info):
-                raise StorageError("The bound disk changed during storage inspection")
+            image = _inspect_disk_metadata(stream, info, binding, policy)
     except OSError as exc:
         raise StorageError("The enrolled disk could not be safely opened or read") from exc
     return StorageReceipt(
