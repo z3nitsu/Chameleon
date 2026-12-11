@@ -5,6 +5,7 @@ from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
+import errno
 from hashlib import sha256
 from io import StringIO
 from ipaddress import IPv4Address
@@ -14,20 +15,21 @@ from pathlib import Path, PurePosixPath
 import socket
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
 
-from chameleon import qemu_dns_frontend_study as study, qemu_managed_batch
+from chameleon import qemu_dns_frontend_study as study, qemu_managed_batch, udp_peer_probe_packet
 from chameleon.__main__ import main
 from chameleon.config import read_json_object
-from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired
+from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
 from chameleon.dns_frontend_probe_console import encode_dns_frontend_result
 from chameleon.dns_frontend_probe_enrollment import compile_dns_frontend_probe
 from chameleon.dns_frontend_probe_evidence import DnsFrontendProbeEvidenceError, _read_broker_row
 from chameleon.dns_frontend_study_packet import (
     inspect_dns_frontend_study_artifact, open_dns_frontend_study_output,
-    publish_dns_frontend_study_packet, verify_dns_frontend_study_packet,
+    publish_dns_frontend_study_packet, resume_dns_frontend_study_packet, verify_dns_frontend_study_packet,
 )
 from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
@@ -237,7 +239,9 @@ class _DnsFrontendFixture:
                 pending.result(timeout=max(0, budget.deadline - monotonic()))
                 states = lease.journal.states(RUN)
                 self.assertTrue(all(entry.phase is BatchPhase.RUNNING and entry.pending is None for entry in states))
-                return tuple(NativeQemuExit(entry.owner, entry.generation) for entry in states)
+                receipts = tuple(NativeQemuExit(entry.owner, entry.generation) for entry in states)
+                batch._clean_exits.update(receipts)
+                return receipts
 
             with (
                 patch.object(batch, "_prepare_launch", return_value=nullcontext()),
@@ -251,10 +255,11 @@ class _DnsFrontendFixture:
                         peer.close()
                     self.assertEqual(lease.journal.active_run_id(), RUN if self.retirement_failure else None)
 
-    def qualify(self, groups=None, *, reserve_output=None):
+    def qualify(self, groups=None, *, reserve_output=None, publish_retired=None):
         return study.run_native_dns_frontend_study(
             self.state, self.groups if groups is None else groups, policy=self.policy, namespace=self.namespace,
-            budget=Budget(RUN, monotonic() + 12), operator_authorized=True, cleanup_seconds=5, reserve_output=reserve_output,
+            budget=Budget(RUN, monotonic() + 12), operator_authorized=True, cleanup_seconds=5,
+            reserve_output=reserve_output, publish_retired=publish_retired,
         )
 
     def qualify_paused(self):
@@ -616,3 +621,184 @@ class NativeDnsFrontendSegmentIntegrationTests(_DnsFrontendFixture, unittest.Tes
         marker.write_bytes(canonical_json(manifest) + b"\n")
         with self.assertRaisesRegex(EvidenceError, "differs from its enrolled same-port reply"):
             verify_dns_frontend_study_packet(directory)
+
+    def test_recovers_only_the_bound_complete_pending_packet_after_the_marker_rename_fails(self):
+        packet_root = self.root / "recovery-packets"
+        packet_root.mkdir(mode=0o700)
+        directory = packet_root / RUN
+        pending, complete = directory / "complete.pending", directory / "complete.json"
+        bindings = []
+        original_traces = {}
+        with ExitStack() as scope:
+            output = None
+
+            def reserve():
+                nonlocal output
+                output = scope.enter_context(open_dns_frontend_study_output(packet_root, owner_uid=self.policy.uid, run_id=RUN))
+
+            def publish_retired(result, bind):
+                self.assertIsNotNone(output)
+                self.assertEqual(len(result.exits), 4)
+                self.assertEqual(self.provider.stop_verified.call_count, 4)
+                original_traces.update({f"{item.evidence.instance_id}.broker.bin": item.evidence.broker_trace
+                                        for item in result.environments})
+
+                def bind_publication(digest, device, inode):
+                    self.assertEqual(tuple(directory.iterdir()), ())
+                    self.assertEqual((device, inode), (directory.stat().st_dev, directory.stat().st_ino))
+                    with self.assertRaisesRegex(RecoveryRequired, "already has a lease"):
+                        with open_native_qemu_state(self.state, operator_authorized=True):
+                            self.fail("Publication released its original lease")
+                    bind(digest, device, inode)
+                    bindings.append((digest, device, inode))
+
+                publish_dns_frontend_study_packet(output, self.groups, result, bind_publication=bind_publication)
+
+            with patch.object(udp_peer_probe_packet, "rename_noreplace",
+                              side_effect=OSError(errno.ENOSPC, "injected marker cutoff")) as rename:
+                with self.assertRaises(OSError) as interrupted:
+                    self.qualify(reserve_output=reserve, publish_retired=publish_retired)
+                self.assertEqual(interrupted.exception.errno, errno.ENOSPC)
+                rename.assert_called_once()
+                self.assertEqual(rename.call_args.args[1:], (pending.name, complete.name))
+
+        self.assertEqual(len(bindings), 1)
+        self.assertFalse(complete.exists())
+        self.assertTrue(pending.is_file())
+        with self.assertRaises(EvidenceError):
+            verify_dns_frontend_study_packet(directory)
+        original_marker = pending.read_bytes()
+        digest, device, inode = bindings[0]
+        self.assertEqual(sha256(original_marker).hexdigest(), digest)
+        with open_native_qemu_state(self.state, operator_authorized=True) as lease:
+            self.assertIsNone(lease.journal.active_run_id())
+            self.assertTrue(all(entry.phase is BatchPhase.RETIRED for entry in lease.journal.states(RUN)))
+            self.assertEqual(lease.journal.dns_packet_publication(RUN), (digest, device, inode))
+        retained = {path.name: path.read_bytes() for path in directory.iterdir()}
+        self.assertEqual({name: retained[name] for name in original_traces}, original_traces)
+        self.assertEqual(set(original_traces), {"alpha.broker.bin", "beta.broker.bin"})
+        marker_stat = pending.stat()
+
+        def retry(root=packet_root):
+            with open_native_qemu_state(self.state, operator_authorized=True) as lease:
+                self.assertEqual(lease.journal.dns_packet_publication(RUN), (digest, device, inode))
+                return resume_dns_frontend_study_packet(
+                    root, owner_uid=self.policy.uid, run_id=RUN, manifest_sha256=digest,
+                    directory_device=device, directory_inode=inode, budget=Budget(RUN, monotonic() + 5),
+                )
+
+        foreign_root = self.root / "foreign-packets"
+        foreign_root.mkdir(mode=0o700)
+        foreign = foreign_root / RUN
+        foreign.mkdir(mode=0o700)
+        for name, raw in retained.items():
+            copied = foreign / name
+            copied.write_bytes(raw)
+            copied.chmod(0o600)
+        self.assertNotEqual(foreign.stat().st_ino, inode)
+        with self.assertRaisesRegex(EvidenceError, "differs from the original private publication directory"):
+            retry(foreign_root)
+        self.assertFalse((foreign / complete.name).exists())
+        self.assertEqual((foreign / pending.name).read_bytes(), original_marker)
+
+        console_name = "alpha.address-client.console.raw"
+        console = directory / console_name
+        original_console = retained[console_name]
+        console.write_bytes(original_console[:-1])
+        with self.assertRaisesRegex(EvidenceError, "artifact failed integrity verification"):
+            retry()
+        self.assertFalse(complete.exists())
+        self.assertEqual(pending.read_bytes(), original_marker)
+        self.assertEqual(console.read_bytes(), original_console[:-1])
+
+        replacement = original_console + b"Unrelated retained console line\n"
+        forged = json.loads(original_marker)
+        forged["artifacts"][console_name] = {"size_bytes": len(replacement), "sha256": sha256(replacement).hexdigest()}
+        forged_marker = canonical_json(forged) + b"\n"
+        (foreign / console_name).write_bytes(replacement)
+        (foreign / pending.name).write_bytes(forged_marker)
+        (foreign / pending.name).rename(foreign / complete.name)
+        self.assertEqual(verify_dns_frontend_study_packet(foreign)["manifest_sha256"], sha256(forged_marker).hexdigest())
+        console.write_bytes(replacement)
+        pending.write_bytes(forged_marker)
+        with self.assertRaisesRegex(EvidenceError, "differs from the journal's pinned SHA-256"):
+            retry()
+        self.assertFalse(complete.exists())
+        self.assertEqual(pending.read_bytes(), forged_marker)
+        self.assertEqual(console.read_bytes(), replacement)
+
+        console.write_bytes(original_console)
+        pending.write_bytes(original_marker)
+
+        fsync = os.fsync
+
+        def fail_directory_sync(fd, *, after_rename):
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) == (device, inode) and complete.exists() is after_rename:
+                raise OSError(errno.EIO, "injected directory sync interruption")
+            fsync(fd)
+
+        with patch.object(os, "fsync", side_effect=lambda fd: fail_directory_sync(fd, after_rename=False)):
+            with self.assertRaisesRegex(EvidenceError, "Could not recover"):
+                retry()
+        self.assertFalse(complete.exists())
+        self.assertEqual(pending.stat().st_ino, marker_stat.st_ino)
+
+        with patch.object(os, "fsync", side_effect=lambda fd: fail_directory_sync(fd, after_rename=True)):
+            with self.assertRaisesRegex(EvidenceError, "Could not recover"):
+                retry()
+        self.assertFalse(pending.exists())
+        self.assertEqual(complete.stat().st_ino, marker_stat.st_ino)
+
+        report = retry()
+        self.assertEqual(report, verify_dns_frontend_study_packet(directory))
+        self.assertEqual((report["run_id"], report["manifest_sha256"]), (RUN, digest))
+        self.assertFalse(pending.exists())
+        self.assertEqual(complete.stat().st_ino, marker_stat.st_ino)
+        expected = {name: raw for name, raw in retained.items() if name != pending.name} | {complete.name: original_marker}
+        self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, expected)
+        finished = complete.stat()
+        self.assertEqual(retry(), report)
+        self.assertEqual((complete.stat().st_ino, complete.stat().st_mtime_ns), (finished.st_ino, finished.st_mtime_ns))
+        self.assertEqual((self.provider.start_paused.call_count, self.provider.resume.call_count,
+                          self.provider.stop_verified.call_count), (4, 4, 4))
+
+    def test_cancellation_before_initial_marker_install_leaves_a_recoverable_packet(self):
+        packet_root = self.root / "cancelled-publication"
+        packet_root.mkdir(mode=0o700)
+        cancellation = Event()
+        with ExitStack() as scope:
+            output = None
+
+            def reserve():
+                nonlocal output
+                output = scope.enter_context(open_dns_frontend_study_output(packet_root, owner_uid=self.policy.uid, run_id=RUN))
+
+            def publish_retired(result, bind):
+                require_names = output._require_names
+
+                def inspect_names(names):
+                    require_names(names)
+                    if "complete.pending" in names:
+                        cancellation.set()
+
+                with patch.object(output, "_require_names", side_effect=inspect_names):
+                    publish_dns_frontend_study_packet(
+                        output, self.groups, result, bind_publication=bind,
+                        budget=Budget(RUN, monotonic() + 5, cancellation),
+                    )
+
+            with self.assertRaises(RunCancelled):
+                self.qualify(reserve_output=reserve, publish_retired=publish_retired)
+
+        directory = packet_root / RUN
+        self.assertTrue((directory / "complete.pending").is_file())
+        self.assertFalse((directory / "complete.json").exists())
+        with open_native_qemu_state(self.state, operator_authorized=True) as lease:
+            self.assertIsNone(lease.journal.active_run_id())
+            digest, device, inode = lease.journal.dns_packet_publication(RUN)
+            report = resume_dns_frontend_study_packet(
+                packet_root, owner_uid=self.policy.uid, run_id=RUN, manifest_sha256=digest,
+                directory_device=device, directory_inode=inode, budget=Budget(RUN, monotonic() + 5),
+            )
+        self.assertEqual(report, verify_dns_frontend_study_packet(directory))

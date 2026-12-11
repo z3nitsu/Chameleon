@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
@@ -362,7 +362,15 @@ class _UdpProbePacketOutput:
         self._attempted = True
         return self._run_id
 
-    def _publish_prepared(self, payloads: dict[str, bytes], manifest: bytes) -> None:
+    def _publication_identity(self) -> tuple[int, int]:
+        self._recheck()
+        self._require_names(set())
+        info = os.fstat(self._chain[-1].fd)
+        return info.st_dev, info.st_ino
+
+    def _publish_prepared(
+        self, payloads: dict[str, bytes], manifest: bytes, *, check_budget: Callable[[], None] | None = None,
+    ) -> None:
         self._recheck()
         if not self._attempted or any(
             name in (_COMPLETE, _PENDING) or re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)+", name) is None
@@ -372,14 +380,23 @@ class _UdpProbePacketOutput:
         directory = self._chain[-1].fd
         file_flags = self._flags[1]
         self._require_names(set())
-        written = {name: _write_new(directory, file_flags, name, raw, self._uid) for name, raw in payloads.items()}
+        written = {}
+        for name, raw in payloads.items():
+            if check_budget is not None:
+                check_budget()
+            written[name] = _write_new(directory, file_flags, name, raw, self._uid)
         os.fsync(directory)
+        if check_budget is not None:
+            check_budget()
         marker = _write_new(directory, file_flags, _PENDING, manifest, self._uid)
+        os.fsync(directory)
         self._recheck()
         self._require_names({*written, _PENDING})
         for name, expected in {**written, _PENDING: marker}.items():
             if boot._state(boot._entry_stat(name, directory), exact=True) != boot._state(expected, exact=True):
                 raise EvidenceError("The UDP packet changed before installing its completion marker")
+        if check_budget is not None:
+            check_budget()
         _install_completion_marker(directory)
         os.fsync(directory)
         self._recheck()

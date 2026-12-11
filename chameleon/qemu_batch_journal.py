@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -21,6 +22,8 @@ from .qemu_guard_identity import QemuGuardIdentity
 _HEX_ID = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _DECIMAL_TICKS = re.compile(r"[1-9][0-9]{0,19}")
+_DECIMAL_U64 = re.compile(r"(?:0|[1-9][0-9]{0,19})")
+_MAX_U64 = 2**64 - 1
 _MAX_RECORD_BYTES = 64 * 1024
 NATIVE_PAUSED_REPORT_SCOPE = "native-qemu-batch-paused-qualification"
 
@@ -93,6 +96,16 @@ WHEN (NEW.pending = 'resume' OR NEW.phase = 'running')
 BEGIN
     SELECT RAISE(ABORT, 'Paused-only QEMU batch forbids resume');
 END"""
+_DNS_PUBLICATIONS = "batch_dns_packet_publications"
+_DNS_PUBLICATION_INDEX = f"sqlite_autoindex_{_DNS_PUBLICATIONS}_1"
+_DNS_PUBLICATION_SQL = f"""CREATE TABLE {_DNS_PUBLICATIONS} (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES batch_runs(run_id),
+    protocol INTEGER NOT NULL CHECK (protocol = 1),
+    manifest_sha256 TEXT NOT NULL,
+    directory_device TEXT NOT NULL,
+    directory_inode TEXT NOT NULL,
+    generations_sha256 TEXT NOT NULL
+)"""
 
 
 def _require_format(value: str, pattern: re.Pattern[str], label: str) -> None:
@@ -765,6 +778,123 @@ class QemuBatchJournal:
                 return None
             payload, digest = self._stored_paused_report(db, run_id)
             return self._verify_paused_report(run_id, payload, digest), digest
+
+    @staticmethod
+    def _dns_publication_schema(db: sqlite3.Connection) -> bool:
+        entries = db.execute(
+            "SELECT type, name, sql FROM sqlite_schema WHERE name = ? COLLATE NOCASE OR tbl_name = ? COLLATE NOCASE LIMIT 3",
+            (_DNS_PUBLICATIONS, _DNS_PUBLICATIONS),
+        ).fetchall()
+        if not entries:
+            return False
+        if {tuple(entry) for entry in entries} != {
+            ("table", _DNS_PUBLICATIONS, _DNS_PUBLICATION_SQL), ("index", _DNS_PUBLICATION_INDEX, None),
+        }:
+            raise RecoveryRequired("The DNS packet publication journal schema differs from enrollment")
+        return True
+
+    def _require_dns_publication_run(self, db: sqlite3.Connection, run_id: str) -> tuple[BatchMemberState, ...]:
+        if self._active_run(db) is not None:
+            raise RecoveryRequired("DNS packet publication requires an idle QEMU batch journal")
+        finished, states = self._states(db, run_id)
+        if (
+            not finished or any(state.phase is not BatchPhase.RETIRED or state.pending is not None for state in states)
+            or self._paused_marker(db, run_id) is not None
+        ):
+            raise RecoveryRequired("DNS packet publication requires the original finished run without a paused-only reservation")
+        return states
+
+    @staticmethod
+    def _dns_publication_generations(states: tuple[BatchMemberState, ...]) -> tuple[tuple[BatchOwner, BatchGeneration], ...]:
+        generations = []
+        pids = set()
+        for state in states:
+            if state.generation is None or state.generation.pid in pids:
+                raise RecoveryRequired("DNS packet publication requires distinct original guest generations")
+            pids.add(state.generation.pid)
+            generations.append((state.owner, state.generation))
+        return tuple(generations)
+
+    @staticmethod
+    def _dns_publication_generation_digest(generations: tuple[tuple[BatchOwner, BatchGeneration], ...]) -> str:
+        value = [(asdict(owner), asdict(generation)) for owner, generation in generations]
+        return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+    @staticmethod
+    def _stored_dns_publication(db: sqlite3.Connection, run_id: str) -> tuple[str, int, int, str] | None:
+        row = db.execute(
+            "SELECT protocol, "
+            "CASE WHEN length(CAST(manifest_sha256 AS BLOB)) = 64 THEN manifest_sha256 END, "
+            "CASE WHEN length(CAST(directory_device AS BLOB)) BETWEEN 1 AND 20 THEN directory_device END, "
+            "CASE WHEN length(CAST(directory_inode AS BLOB)) BETWEEN 1 AND 20 THEN directory_inode END, "
+            "CASE WHEN length(CAST(generations_sha256 AS BLOB)) = 64 THEN generations_sha256 END "
+            f"FROM {_DNS_PUBLICATIONS} WHERE run_id = ?", (run_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        protocol, manifest, device, inode, generations = row
+        if (
+            type(protocol) is not int or protocol != 1
+            or any(type(digest) is not str or _SHA256.fullmatch(digest) is None for digest in (manifest, generations))
+            or any(type(value) is not str or _DECIMAL_U64.fullmatch(value) is None for value in (device, inode))
+        ):
+            raise RecoveryRequired("The stored DNS packet publication receipt is invalid")
+        device, inode = int(device), int(inode)
+        if not 0 <= device <= _MAX_U64 or not 0 < inode <= _MAX_U64:
+            raise RecoveryRequired("The stored DNS packet publication directory identity is invalid")
+        return manifest, device, inode, generations
+
+    def record_dns_packet_publication(
+        self, run_id: str, *, manifest_sha256: str, directory_device: int, directory_inode: int,
+        generations: tuple[tuple[BatchOwner, BatchGeneration], ...],
+    ) -> None:
+        """Bind one exact DNS packet to its finished run under the original deployment lease."""
+        _require_format(run_id, _HEX_ID, "run ID")
+        _require_format(manifest_sha256, _SHA256, "DNS packet manifest SHA-256")
+        if (
+            type(directory_device) is not int or not 0 <= directory_device <= _MAX_U64
+            or type(directory_inode) is not int or not 0 < directory_inode <= _MAX_U64
+        ):
+            raise ValueError("DNS packet publication requires a bounded directory identity")
+        if (
+            type(generations) is not tuple or len(generations) != len(self._members)
+            or any(type(entry) is not tuple or len(entry) != 2
+                   or type(entry[0]) is not BatchOwner or type(entry[1]) is not BatchGeneration for entry in generations)
+        ):
+            raise ValueError("DNS packet publication requires the exact typed guest generation roster")
+        with self._database(write=True) as db:
+            expected = self._dns_publication_generations(self._require_dns_publication_run(db, run_id))
+            if set(generations) != set(expected):
+                raise RecoveryRequired("The DNS packet guest generations differ from the original finished run")
+            roster_digest = self._dns_publication_generation_digest(expected)
+            if not self._dns_publication_schema(db):
+                db.execute(_DNS_PUBLICATION_SQL)
+            stored = self._stored_dns_publication(db, run_id)
+            if stored is not None:
+                if stored != (manifest_sha256, directory_device, directory_inode, roster_digest):
+                    raise RecoveryRequired("A different DNS packet publication is already bound to this run")
+                return
+            db.execute(
+                f"INSERT INTO {_DNS_PUBLICATIONS} (run_id, protocol, manifest_sha256, directory_device, directory_inode, "
+                "generations_sha256) VALUES (?, 1, ?, ?, ?, ?)",
+                (run_id, manifest_sha256, str(directory_device), str(directory_inode), roster_digest),
+            )
+
+    def dns_packet_publication(self, run_id: str) -> tuple[str, int, int] | None:
+        """Read one retained DNS packet binding without migrating legacy state."""
+        _require_format(run_id, _HEX_ID, "run ID")
+        with self._database() as db:
+            states = self._require_dns_publication_run(db, run_id)
+            if not self._dns_publication_schema(db):
+                return None
+            stored = self._stored_dns_publication(db, run_id)
+            if stored is None:
+                return None
+            manifest, device, inode, roster_digest = stored
+            expected = self._dns_publication_generations(states)
+            if roster_digest != self._dns_publication_generation_digest(expected):
+                raise RecoveryRequired("The stored DNS packet publication differs from its original guest generations")
+            return manifest, device, inode
 
     def finish(self, run_id: str, *, paused_report: tuple[bytes, str] | None = None) -> None:
         """Release the active run and any paused report after exact roster retirement."""

@@ -4,16 +4,20 @@
 from __future__ import annotations
 
 from base64 import b64encode
-from contextlib import AbstractContextManager
-from dataclasses import asdict, dataclass
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
+from math import inf
 import os
 from pathlib import Path
 import stat
+from threading import Event
 from typing import TYPE_CHECKING
 
 from . import boot_artifacts as boot
 from .config import MAX_CONFIG_BYTES, decode_json_object
+from .controller import Budget, RunCancelled
 from .dns_frontend_probe_enrollment import (
     DnsFrontendProbeEnrollmentError, compile_dns_frontend_probe, require_shared_dns_study_service,
 )
@@ -30,7 +34,8 @@ from .qemu_native_launcher import NativeQemuExit
 from .scoped_route_probe_console import MAX_ROUTE_PROBE_CONSOLE_BYTES
 from .udp_peer_probe_files import _read_file
 from .udp_peer_probe_packet import (
-    _COMPLETE, _SHA256, _UdpProbePacketOutput, _json, _known_names, _read_canonical, open_udp_probe_packet_output,
+    _COMPLETE, _PENDING, _SHA256, _UdpProbePacketOutput, _install_completion_marker, _json, _known_names, _read_canonical,
+    open_udp_probe_packet_output,
 )
 from .udp_peer_probe_trace import decode_udp_probe_port, udp_probe_port_document
 
@@ -41,6 +46,7 @@ if TYPE_CHECKING:
 DNS_FRONTEND_STUDY_SCOPE = "retained-native-dns-frontend-study"
 _MAX_MARKER_BYTES = 256 * 1024
 _MAX_PORT_INVENTORY_BYTES = MAX_MACHINES * 1024
+_MAX_U64 = 2**64 - 1
 _MARKER = {"version", "scope", "run_id", "environments", "window_start_ns", "window_end_ns", "resume_ack_ns",
            "recorded_clean_exits", "artifacts"}
 _MEMBER = {"instance_id", "machine_id", "domain_uuid"}
@@ -304,13 +310,208 @@ def open_dns_frontend_study_output(root: Path, *, owner_uid: int, run_id: str) -
 
 def publish_dns_frontend_study_packet(
     output: _UdpProbePacketOutput, groups: tuple[NativeDnsFrontendEnvironment, ...], result: NativeDnsFrontendStudyResult,
+    *, bind_publication: Callable[[str, int, int], None] | None = None, budget: Budget | None = None,
 ) -> dict[str, object]:
     """Commit the complete native study after the controller returns from retirement."""
     if type(output) is not _UdpProbePacketOutput:
         raise EvidenceError("The DNS study requires an anchored native packet output")
-    payloads, manifest, report = _prepare_study(output._claim_publication(), groups, result)
-    output._publish_prepared(payloads, manifest)
+    if bind_publication is not None and not callable(bind_publication):
+        raise EvidenceError("The DNS study publication binding must be callable")
+    run_id = output._claim_publication()
+    if budget is not None:
+        _require_publication_budget(budget, run_id)
+        budget.check()
+    payloads, manifest, report = _prepare_study(run_id, groups, result)
+    if budget is not None:
+        budget.check()
+    if bind_publication is not None:
+        device, inode = output._publication_identity()
+        if budget is not None:
+            budget.check()
+        bind_publication(sha256(manifest).hexdigest(), device, inode)
+    output._publish_prepared(payloads, manifest, check_budget=budget.check if budget is not None else None)
     return report
+
+
+def _study_inventory(
+    manifest: bytes, run_id: str,
+) -> tuple[dict[str, object], tuple[_EnvironmentFiles, ...], dict[str, tuple[int, str]]]:
+    document = _read_canonical(manifest, "DNS study completion marker", _MARKER)
+    if document["scope"] != DNS_FRONTEND_STUDY_SCOPE or document["run_id"] != run_id:
+        raise EvidenceError("The DNS study packet marker differs from its reserved run or scope")
+    groups = _environment_files(document["environments"])
+    limits = _artifact_limits(groups)
+    records = _fields(document["artifacts"], "DNS study artifact inventory", set(limits))
+    inventory = {}
+    for name, limit in limits.items():
+        record = _fields(records[name], "DNS study artifact digest", {"size_bytes", "sha256"})
+        size, digest = record["size_bytes"], record["sha256"]
+        if type(size) is not int or not 0 < size <= limit or type(digest) is not str or not _SHA256.fullmatch(digest):
+            raise EvidenceError("A DNS study artifact has an invalid size or digest")
+        inventory[name] = size, digest
+    return document, groups, inventory
+
+
+def _resume_output(
+    root: Path, owner_uid: int, run_id: str, identity: tuple[int, int], stack: ExitStack,
+) -> _UdpProbePacketOutput:
+    flags = boot._linux_flags()
+    if os.geteuid() != owner_uid:
+        raise EvidenceError("DNS study publication recovery requires the enrolled output owner")
+    chain = boot._directory_chain(root.as_posix(), owner_uid, flags[0], stack)
+    parent = chain[-1]
+    if stat.S_IMODE(parent.initial.st_mode) != 0o700:
+        raise EvidenceError("DNS study output root must have private 0700 permissions")
+    initial = boot._entry_stat(run_id, parent.fd)
+    if (
+        not stat.S_ISDIR(initial.st_mode) or stat.S_IMODE(initial.st_mode) != 0o700 or initial.st_uid != owner_uid
+        or initial.st_dev != parent.initial.st_dev or (initial.st_dev, initial.st_ino) != identity
+    ):
+        raise EvidenceError("The DNS study directory differs from the original private publication directory")
+    directory = os.open(run_id, flags[0], dir_fd=parent.fd)
+    stack.callback(os.close, directory)
+    if boot._state(os.fstat(directory), exact=True) != boot._state(initial, exact=True):
+        raise EvidenceError("The original DNS study publication directory changed while opening")
+    chain[-1] = replace(parent, private=False)
+    chain.append(boot._Directory(run_id, parent.fd, directory, initial, False))
+    output = _UdpProbePacketOutput(chain, owner_uid, run_id, flags)
+    output._recheck()
+    return output
+
+
+def _resume_marker(directory: int) -> str:
+    names = []
+    for name in (_PENDING, _COMPLETE):
+        try:
+            boot._entry_stat(name, directory)
+        except FileNotFoundError:
+            continue
+        names.append(name)
+    if len(names) != 1:
+        raise EvidenceError("The original DNS study directory requires exactly one staged or complete marker")
+    return names[0]
+
+
+def _read_private_study_file(
+    output: _UdpProbePacketOutput, name: str, limit: int, budget: Budget | None, *, sync: bool = False,
+) -> tuple[bytes, os.stat_result]:
+    if budget is not None:
+        budget.check()
+    directory = output._chain[-1]
+    before = boot._entry_stat(name, directory.fd)
+    if (
+        not stat.S_ISREG(before.st_mode) or stat.S_IMODE(before.st_mode) != 0o600 or before.st_uid != output._uid
+        or before.st_nlink != 1 or before.st_dev != directory.initial.st_dev or not 0 < before.st_size <= limit
+    ):
+        raise EvidenceError("A retained DNS study publication file is outside its private file policy")
+    descriptor = os.open(name, output._flags[1], dir_fd=directory.fd)
+    try:
+        expected = boot._state(before, exact=True)
+        if boot._state(os.fstat(descriptor), exact=True) != expected:
+            raise EvidenceError("A retained DNS study publication file changed while opening")
+        data = bytearray()
+        while len(data) <= before.st_size:
+            if budget is not None:
+                budget.check()
+            chunk = os.read(descriptor, min(64 * 1024, before.st_size + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+        if sync:
+            os.fsync(descriptor)
+        if (
+            len(data) != before.st_size or boot._state(os.fstat(descriptor), exact=True) != expected
+            or boot._state(boot._entry_stat(name, directory.fd), exact=True) != expected
+        ):
+            raise EvidenceError("A retained DNS study publication file changed during reading")
+        return bytes(data), before
+    finally:
+        os.close(descriptor)
+
+
+def _require_publication_files(
+    output: _UdpProbePacketOutput, files: dict[str, os.stat_result], budget: Budget | None,
+) -> None:
+    output._recheck()
+    output._require_names(set(files))
+    for name, expected in files.items():
+        if budget is not None:
+            budget.check()
+        observed = boot._entry_stat(name, output._chain[-1].fd)
+        if boot._state(observed, exact=True) != boot._state(expected, exact=True):
+            raise EvidenceError("A retained DNS study publication file changed during verification")
+
+
+def _require_publication_budget(budget: Budget, run_id: str) -> None:
+    if (
+        type(budget) is not Budget or budget.run_id != run_id
+        or type(budget.deadline) not in (int, float) or not -inf < budget.deadline < inf
+        or (budget.cancellation is not None and type(budget.cancellation) is not Event)
+    ):
+        raise EvidenceError("DNS study publication requires a finite same-run budget")
+
+
+def resume_dns_frontend_study_packet(
+    root: Path, *, owner_uid: int, run_id: str, manifest_sha256: str,
+    directory_device: int, directory_inode: int, budget: Budget,
+) -> dict[str, object]:
+    """Complete only the original, fully staged packet pinned by the journal.
+
+    The caller holds the original deployment lease and excludes other writers.
+    A complete marker is accepted idempotently after the same verification.
+    """
+    experiment_id(run_id)
+    if (
+        not isinstance(root, Path) or not boot._canonical_path(root.as_posix()) or not boot._valid_uid(owner_uid)
+        or type(manifest_sha256) is not str or _SHA256.fullmatch(manifest_sha256) is None
+        or type(directory_device) is not int or not 0 <= directory_device <= _MAX_U64
+        or type(directory_inode) is not int or not 0 < directory_inode <= _MAX_U64
+    ):
+        raise EvidenceError("DNS study publication recovery requires an exact pin")
+    _require_publication_budget(budget, run_id)
+    try:
+        budget.check()
+        with ExitStack() as stack:
+            output = _resume_output(root, owner_uid, run_id, (directory_device, directory_inode), stack)
+            directory = output._chain[-1].fd
+            name = _resume_marker(directory)
+            manifest, marker = _read_private_study_file(output, name, _MAX_MARKER_BYTES, budget, sync=True)
+            if sha256(manifest).hexdigest() != manifest_sha256:
+                raise EvidenceError("The DNS study publication marker differs from the journal's pinned SHA-256")
+            document, groups, inventory = _study_inventory(manifest, run_id)
+            output._require_names(set(inventory) | {name})
+            payloads, files = {}, {name: marker}
+            for artifact, (size, digest) in inventory.items():
+                raw, files[artifact] = _read_private_study_file(output, artifact, size, budget)
+                if len(raw) != size or sha256(raw).hexdigest() != digest:
+                    raise EvidenceError("A DNS study artifact failed integrity verification")
+                payloads[artifact] = raw
+            budget.check()
+            report = _replay_packet(document, manifest, groups, payloads).report
+            if name == _PENDING:
+                budget.check()
+                os.fsync(directory)
+            _require_publication_files(output, files, budget)
+            if name == _PENDING:
+                budget.check()
+                _install_completion_marker(directory)
+                del files[_PENDING]
+            os.fsync(directory)
+            verification_budget = budget if name == _COMPLETE else None
+            final, installed = _read_private_study_file(output, _COMPLETE, _MAX_MARKER_BYTES, verification_budget)
+            if (
+                final != manifest or boot._identity(installed) != boot._identity(marker)
+                or installed.st_mtime_ns != marker.st_mtime_ns
+                or (name == _COMPLETE and installed.st_ctime_ns != marker.st_ctime_ns)
+            ):
+                raise EvidenceError("The DNS study completion marker changed during publication recovery")
+            files[_COMPLETE] = installed
+            _require_publication_files(output, files, verification_budget)
+            return report
+    except (EvidenceError, RunCancelled, TimeoutError):
+        raise
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise EvidenceError("Could not recover the original DNS study packet publication") from exc
 
 
 def _read_verified_study(directory: Path) -> _VerifiedStudy:
@@ -325,22 +526,13 @@ def _read_verified_study(directory: Path) -> _VerifiedStudy:
             raise EvidenceError("The DNS study packet must be an ordinary directory")
         marker = path / _COMPLETE
         manifest = _read_file(marker, _MAX_MARKER_BYTES, "DNS study completion marker")
-        document = _read_canonical(manifest, "DNS study completion marker", _MARKER)
-        if document["scope"] != DNS_FRONTEND_STUDY_SCOPE or document["run_id"] != run_id:
-            raise EvidenceError("The DNS study packet marker differs from its reserved run or scope")
-        groups = _environment_files(document["environments"])
-        limits = _artifact_limits(groups)
-        records = _fields(document["artifacts"], "DNS study artifact inventory", set(limits))
-        allowed = {*limits, _COMPLETE}
+        document, groups, inventory = _study_inventory(manifest, run_id)
+        allowed = {*inventory, _COMPLETE}
         with os.scandir(path) as entries:
             if _known_names(entries, allowed) != allowed:
                 raise EvidenceError("The DNS study packet is incomplete")
         payloads = {}
-        for name, limit in limits.items():
-            record = _fields(records[name], "DNS study artifact digest", {"size_bytes", "sha256"})
-            size, digest = record["size_bytes"], record["sha256"]
-            if type(size) is not int or not 0 < size <= limit or type(digest) is not str or not _SHA256.fullmatch(digest):
-                raise EvidenceError("A DNS study artifact has an invalid size or digest")
+        for name, (size, digest) in inventory.items():
             raw = _read_file(path / name, size, name)
             if len(raw) != size or sha256(raw).hexdigest() != digest:
                 raise EvidenceError("A DNS study artifact failed integrity verification")

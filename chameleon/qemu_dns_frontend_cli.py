@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Operator entry points for the managed shared DNS frontend study."""
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 from time import monotonic
@@ -9,12 +10,14 @@ from uuid import uuid4
 from .config import ConfigurationError
 from .console_capture import ConsoleCaptureError
 from .controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
-from .dns_frontend_study_packet import open_dns_frontend_study_output, publish_dns_frontend_study_packet
+from .dns_frontend_study_packet import (
+    open_dns_frontend_study_output, publish_dns_frontend_study_packet, resume_dns_frontend_study_packet,
+)
 from .evidence_manifest import experiment_id
 from .host_link_identity import pin_network_namespace
 from .qemu_dns_frontend_config import load_native_dns_frontend_config
 from .qemu_dns_frontend_study import (
-    NativeDnsFrontendActiveRun, check_native_dns_frontend_study, qualify_native_dns_frontend_study_paused,
+    NativeDnsFrontendActiveRun, NativeDnsFrontendStudyResult, check_native_dns_frontend_study, qualify_native_dns_frontend_study_paused,
     recover_native_dns_frontend_study, run_native_dns_frontend_study,
 )
 from .qemu_native_state import open_native_qemu_state
@@ -26,6 +29,7 @@ _CHECK_SCOPE = "managed-dns-frontend-study-readiness"
 _STUDY_SCOPE = "managed-dns-frontend-study"
 _PAUSED_SCOPE = "managed-dns-frontend-study-paused"
 _RECOVERY_SCOPE = "managed-dns-frontend-study-recovery"
+_PUBLICATION_SCOPE = "managed-dns-frontend-study-publication"
 _OPERATION_ERRORS = (ContainmentRejected, RecoveryRequired, RunCancelled, ConsoleCaptureError, OSError, ValueError)
 
 
@@ -68,6 +72,7 @@ def qualify_dns_frontend_study_command(
     try:
         with _cancellation_signals() as cancellation, ExitStack() as evidence:
             packet = None
+            report = None
 
             def reserve_output() -> None:
                 nonlocal packet
@@ -75,19 +80,59 @@ def qualify_dns_frontend_study_command(
                     output.absolute(), owner_uid=config.policy.uid, run_id=run_id,
                 ))
 
+            def publish_retired(
+                result: NativeDnsFrontendStudyResult, bind_publication: Callable[[str, int, int], None],
+            ) -> None:
+                nonlocal report
+                if packet is None:
+                    raise RecoveryRequired("The DNS study result lacks its reserved output packet")
+                report = publish_dns_frontend_study_packet(
+                    packet, config.groups, result, bind_publication=bind_publication,
+                    budget=Budget(run_id, monotonic() + timeout, cancellation),
+                )
+
             with pin_network_namespace(expected=config.namespace) as namespace:
-                result = run_native_dns_frontend_study(
+                run_native_dns_frontend_study(
                     config.state, config.groups, policy=config.policy, namespace=namespace,
                     budget=Budget(run_id, monotonic() + timeout, cancellation), operator_authorized=True,
                     cleanup_seconds=cleanup_timeout, reserve_output=reserve_output,
+                    publish_retired=publish_retired,
                 )
-            if packet is None:
-                raise RecoveryRequired("The DNS study result lacks its reserved output packet")
-            report = publish_dns_frontend_study_packet(packet, config.groups, result)
+            if report is None:
+                raise RecoveryRequired("The retired DNS study did not publish a report")
     except NativeDnsFrontendActiveRun as exc:
         return 1, {"scope": _STUDY_SCOPE, "ok": False, "run_id": exc.run_id, "error": str(exc)}
     except _OPERATION_ERRORS as exc:
         return 1, {"scope": _STUDY_SCOPE, "ok": False, "attempt_id": run_id, "error": str(exc)}
+    return 0, {"ok": True, **report}
+
+
+def resume_dns_frontend_study_publication_command(
+    *, lab: Path, output: Path, run_id: str, operator_authorized: bool, timeout: int,
+) -> tuple[int, dict[str, object]]:
+    """Complete an interrupted evidence publication using its durable original pin."""
+    _require_operation(operator_authorized, timeout)
+    try:
+        run_id = experiment_id(run_id)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    config = load_native_dns_frontend_config(lab)
+    try:
+        with _cancellation_signals() as cancellation:
+            budget = Budget(run_id, monotonic() + timeout, cancellation)
+            budget.check()
+            with open_native_qemu_state(config.state, operator_authorized=True) as lease:
+                receipt = lease.journal.dns_packet_publication(run_id)
+                if receipt is None:
+                    raise RecoveryRequired("The original DNS study has no durable publication receipt")
+                manifest_sha256, device, inode = receipt
+                lease.recheck()
+                report = resume_dns_frontend_study_packet(
+                    output.absolute(), owner_uid=config.policy.uid, run_id=run_id, manifest_sha256=manifest_sha256,
+                    directory_device=device, directory_inode=inode, budget=budget,
+                )
+    except _OPERATION_ERRORS as exc:
+        return 1, {"scope": _PUBLICATION_SCOPE, "ok": False, "run_id": run_id, "error": str(exc)}
     return 0, {"ok": True, **report}
 
 

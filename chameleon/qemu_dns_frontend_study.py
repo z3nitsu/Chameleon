@@ -251,10 +251,13 @@ def run_native_dns_frontend_study(
     state: NativeQemuStateEnrollment, groups: tuple[NativeDnsFrontendEnvironment, ...], *, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, cleanup_seconds: float,
     max_frames_per_port: int = 32, reserve_output: Callable[[], None] | None = None,
+    publish_retired: Callable[[NativeDnsFrontendStudyResult, Callable[[str, int, int], None]], None] | None = None,
 ) -> NativeDnsFrontendStudyResult:
     """Run the enrolled shared frontend workload and verify each client's original observations."""
     if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
         raise ContainmentRejected("A native DNS study requires a bounded cleanup budget")
+    if publish_retired is not None and not callable(publish_retired):
+        raise ContainmentRejected("The native DNS study publication callback must be callable")
     with _open_dns_study(
         state, groups, policy=policy, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
         max_frames_per_port=max_frames_per_port, reserve_output=reserve_output,
@@ -294,13 +297,23 @@ def run_native_dns_frontend_study(
                 )
                 observations.append(NativeDnsFrontendObservation(consoles, capture, evidence))
             budget.check()
-            return NativeDnsFrontendStudyResult(budget.run_id, tuple(observations), exits, resume_ack_ns)
+            result = NativeDnsFrontendStudyResult(budget.run_id, tuple(observations), exits, resume_ack_ns)
         finally:
             active = batch.active_run_id()
             if active is not None:
                 if active != budget.run_id:
                     raise RecoveryRequired("Native DNS study cleanup requires its original run ID")
                 batch.stop(budget=Budget(budget.run_id, monotonic() + cleanup_seconds))
+
+        if publish_retired is not None:
+            def bind_publication(manifest_sha256: str, directory_device: int, directory_inode: int) -> None:
+                batch.record_dns_packet_publication(
+                    result.run_id, result.exits, manifest_sha256=manifest_sha256,
+                    directory_device=directory_device, directory_inode=directory_inode,
+                )
+
+            publish_retired(result, bind_publication)
+        return result
 
 
 def recover_native_dns_frontend_study(

@@ -158,7 +158,18 @@ chameleon network inspect-dns-frontend-study "$DNS_EVIDENCE_ROOT/$RUN_ID" \
   --manifest-sha256 "$MANIFEST_SHA256"
 ```
 
-Inspection returns the exact original broker row or console receipt in base64, along with its source file, offset and length. After a failed qualification, use the readiness check to identify any pending run. Recover it with `chameleon network recover-dns-frontend-study "$RUN_ID" --lab "$DNS_LAB" --operator-authorized`, using the durable run ID reported by the check. Recovery reconciles the original deployment and may leave an incomplete evidence directory for that run. Native guest delivery and containment still require lab qualification.
+Inspection returns the exact original broker row or console receipt in base64, along with its source file, offset and length. After a failed qualification, use the readiness check to identify any pending run. Retire it with `chameleon network recover-dns-frontend-study "$RUN_ID" --lab "$DNS_LAB" --operator-authorized`, using the durable run ID reported by the check. Native guest delivery and containment still require lab qualification.
+
+### Resume DNS study evidence publication
+
+After verified retirement, the controller records the manifest digest and reserved directory identity in the original journal. Publication has a fresh deadline of `--timeout` seconds. If publication stops after all artifacts and `complete.pending` reach disk, use the reported `attempt_id` as `RUN_ID` with the original enrollment and output root. Run this while the enrolled deployment is idle.
+
+```sh
+chameleon network resume-dns-frontend-study-publication "$RUN_ID" \
+  --lab "$DNS_LAB" --output "$DNS_EVIDENCE_ROOT" --operator-authorized
+```
+
+The command verifies the original retired generations, private directory, manifest, and complete evidence replay before atomically installing `complete.json`. It can also verify an already published packet if the prior command lost its acknowledgment. It opens only the original state and evidence files. Preserve incomplete evidence for diagnosis if the staging marker is missing, any required file is partial, or the journal has no original publication receipt. [Publication verifier](../chameleon/dns_frontend_study_packet.py)
 
 ### UDP peer qualification fixture
 

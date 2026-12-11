@@ -84,6 +84,10 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
         order = []
         packet, retained = object(), object()
 
+        def bind(*pin):
+            self.assertEqual(pin, ("a" * 64, 7, 12))
+            order.append("bound")
+
         @contextmanager
         def output(*args, **kwargs):
             self.assertEqual((args, kwargs["owner_uid"]), ((_OUTPUT.absolute(),), self.config.policy.uid))
@@ -99,10 +103,13 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
             self.assertEqual(kwargs["cleanup_seconds"], 12)
             kwargs["reserve_output"]()
             order.append("retired")
+            kwargs["publish_retired"](retained, bind)
             return retained
 
-        def publish(handle, groups, result):
+        def publish(handle, groups, result, *, bind_publication, budget):
             self.assertEqual((handle, groups, result), (packet, self.config.groups, retained))
+            self.assertRegex(budget.run_id, r"\A[0-9a-f]{32}\Z")
+            bind_publication("a" * 64, 7, 12)
             order.append("published")
             return {"scope": "retained-native-dns-frontend-study"}
 
@@ -112,7 +119,7 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
             cli, "run_native_dns_frontend_study", side_effect=run,
         ) as start, patch.object(cli, "publish_dns_frontend_study_packet", side_effect=publish) as publish_call:
             self.assertEqual(_command(*args), (0, {"ok": True, "scope": "retained-native-dns-frontend-study"}))
-            self.assertEqual(order, ["reserved", "retired", "published", "closed"])
+            self.assertEqual(order, ["reserved", "retired", "bound", "published", "closed"])
 
             def fail_retirement(*args, **kwargs):
                 kwargs["reserve_output"]()
@@ -126,6 +133,58 @@ class NativeDnsFrontendCliTests(unittest.TestCase):
             self.assertNotIn("run_id", report)
             self.assertEqual(order, ["reserved", "closed"])
             publish_call.assert_called_once()
+
+    def test_resume_publication_holds_original_state_without_opening_namespace(self):
+        digest = "b" * 64
+        read = Mock(return_value=(digest, 7, 123))
+        lease = SimpleNamespace(journal=SimpleNamespace(dns_packet_publication=read), recheck=Mock())
+        retained = {"scope": "retained-native-dns-frontend-study", "run_id": _ACTIVE, "manifest_sha256": digest}
+
+        @contextmanager
+        def state_scope(*args, **kwargs):
+            self.assertEqual(args, (self.config.state,))
+            self.assertEqual(kwargs, {"operator_authorized": True})
+            try:
+                yield lease
+            finally:
+                resume.assert_called_once()
+
+        with (
+            patch.object(cli, "open_native_qemu_state", side_effect=state_scope),
+            patch.object(cli, "resume_dns_frontend_study_packet", return_value=retained) as resume,
+            patch.object(cli, "run_native_dns_frontend_study") as run,
+            patch.object(cli, "monotonic", return_value=200.0),
+            patch("chameleon.controller.monotonic", return_value=200.0),
+        ):
+            code, report = _command("resume-dns-frontend-study-publication", _ACTIVE, "--lab", str(_LAB),
+                                    "--output", str(_OUTPUT), "--operator-authorized", "--timeout", "8")
+        self.assertEqual((code, report), (0, {"ok": True, **retained}))
+        read.assert_called_once_with(_ACTIVE)
+        lease.recheck.assert_called_once_with()
+        self.assertEqual(resume.call_args.args, (_OUTPUT.absolute(),))
+        self.assertEqual(resume.call_args.kwargs, {
+            "owner_uid": self.config.policy.uid, "run_id": _ACTIVE, "manifest_sha256": digest,
+            "directory_device": 7, "directory_inode": 123,
+            "budget": Budget(_ACTIVE, 208.0, resume.call_args.kwargs["budget"].cancellation),
+        })
+        self.pin.assert_not_called()
+        run.assert_not_called()
+
+    def test_resume_publication_refuses_unbound_or_unapproved_packet(self):
+        args = ("resume-dns-frontend-study-publication", _ACTIVE, "--lab", str(_LAB), "--output", str(_OUTPUT))
+        self.assertEqual(_command(*args)[0], 1)
+        self.assertEqual(_command(args[0], "../other", *args[2:], "--operator-authorized")[0], 1)
+        self.load.assert_not_called()
+        lease = SimpleNamespace(journal=SimpleNamespace(dns_packet_publication=Mock(return_value=None)))
+        with (
+            patch.object(cli, "open_native_qemu_state", return_value=nullcontext(lease)),
+            patch.object(cli, "resume_dns_frontend_study_packet") as resume,
+        ):
+            code, report = _command(*args, "--operator-authorized")
+        self.assertEqual((code, report["ok"], report["run_id"]), (1, False, _ACTIVE))
+        self.assertIn("no durable publication receipt", report["error"])
+        self.pin.assert_not_called()
+        resume.assert_not_called()
 
     def test_paused_qualification_uses_original_namespace_and_reserves_no_packet(self):
         observation, digest = {"retired": True}, "a" * 64

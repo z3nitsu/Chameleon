@@ -94,6 +94,87 @@ class QemuBatchJournalTests(unittest.TestCase):
             self.open().acknowledge(self.open().begin(owner, STOP))
         return owners
 
+    def finish_dns_run(self):
+        journal = self.open()
+        owners = self.reserve()
+        generations = tuple((owner, self.pause(owner, pid)) for pid, owner in enumerate(owners, 8001))
+        for owner in owners:
+            journal.acknowledge(journal.begin(owner, RESUME))
+        for owner in reversed(owners):
+            journal.acknowledge(journal.begin(owner, STOP))
+        journal.finish(RUN)
+        return generations
+
+    def test_dns_publication_binds_exact_retired_generations_and_full_unsigned_identity(self):
+        generations = self.finish_dns_run()
+        journal = self.open(existing_only=True)
+        old_database = self.path.read_bytes()
+        self.assertIsNone(journal.dns_packet_publication(RUN))
+        self.assertEqual(self.path.read_bytes(), old_database)
+        binding = {"manifest_sha256": "f" * 64, "directory_device": 2**64 - 1, "directory_inode": 2**63 + 11}
+        journal.record_dns_packet_publication(RUN, generations=generations[::-1], **binding)
+
+        reopened = self.open(existing_only=True)
+        original = self.path.read_bytes()
+        self.assertEqual(reopened.dns_packet_publication(RUN), tuple(binding.values()))
+        self.assertIsNone(reopened.record_dns_packet_publication(RUN, generations=generations, **binding))
+        with self.assertRaisesRegex(RecoveryRequired, "different DNS packet publication"):
+            reopened.record_dns_packet_publication(RUN, generations=generations, **(binding | {"directory_inode": 5}))
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_dns_publication_rejects_missing_duplicate_or_replaced_generations_and_active_run(self):
+        generations = self.finish_dns_run()
+        journal = self.open(existing_only=True)
+        options = {"manifest_sha256": "f" * 64, "directory_device": 0, "directory_inode": 22}
+        owner, generation = generations[0]
+        for bad in (generations[:-1], (generations[1], *generations[1:]),
+                    ((owner, replace(generation, start_ticks=43)), *generations[1:])):
+            with self.subTest(bad=bad), self.assertRaises((ValueError, RecoveryRequired)):
+                journal.record_dns_packet_publication(RUN, generations=bad, **options)
+        self.assertIsNone(journal.dns_packet_publication(RUN))
+        journal.reserve(NEXT_RUN, BOOT)
+        with self.assertRaisesRegex(RecoveryRequired, "idle QEMU batch journal"):
+            journal.record_dns_packet_publication(RUN, generations=generations, **options)
+        with self.assertRaisesRegex(RecoveryRequired, "idle QEMU batch journal"):
+            journal.dns_packet_publication(RUN)
+
+    def test_dns_publication_refuses_a_finished_paused_only_run(self):
+        owners = self.retire_paused()
+        journal = self.open(existing_only=True)
+        journal.finish(RUN)
+        generations = tuple((owner, self.read(owner).generation) for owner in owners)
+        with self.assertRaisesRegex(RecoveryRequired, "without a paused-only reservation"):
+            journal.record_dns_packet_publication(
+                RUN, manifest_sha256="f" * 64, directory_device=0, directory_inode=22, generations=generations,
+            )
+        with self.assertRaisesRegex(RecoveryRequired, "without a paused-only reservation"):
+            journal.dns_packet_publication(RUN)
+
+    def test_dns_publication_rejects_noncanonical_rows_and_drift_of_original_generation(self):
+        generations = self.finish_dns_run()
+        journal = self.open(existing_only=True)
+        journal.record_dns_packet_publication(
+            RUN, manifest_sha256="f" * 64, directory_device=0, directory_inode=22, generations=generations,
+        )
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE batch_dns_packet_publications SET directory_inode = '022' WHERE run_id = ?", (RUN,))
+        with self.assertRaisesRegex(RecoveryRequired, "receipt is invalid"):
+            journal.dns_packet_publication(RUN)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE batch_dns_packet_publications SET directory_inode = '22' WHERE run_id = ?", (RUN,))
+            db.execute("UPDATE batch_members SET start_ticks = '1' WHERE launch_id = ?", (generations[0][0].launch_id,))
+        with self.assertRaisesRegex(RecoveryRequired, "differs from its original guest generations"):
+            journal.dns_packet_publication(RUN)
+
+    def test_dns_publication_refuses_an_unexpected_schema_without_migrating_it(self):
+        self.finish_dns_run()
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("CREATE TABLE BATCH_DNS_PACKET_PUBLICATIONS (run_id TEXT)")
+        original = self.path.read_bytes()
+        with self.assertRaisesRegex(RecoveryRequired, "schema differs from enrollment"):
+            self.open(existing_only=True).dns_packet_publication(RUN)
+        self.assertEqual(self.path.read_bytes(), original)
+
     def test_paused_reservation_cannot_change_mode_and_sqlite_fences_an_older_resume_writer(self):
         owners = self.reserve(paused_only=True)
         self.assertEqual(self.reserve(paused_only=True), owners)
