@@ -8,7 +8,7 @@ from typing import TypedDict, cast
 from .boot_artifacts import BootArtifactsPolicy, _canonical_path
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .console_capture import LogIdentity
-from .direct_log_provider import DirectLogProviderPolicy
+from .direct_log_provider import DirectLogProviderPolicy, MonolithicDirectLogProviderPolicy
 from .direct_log_storage import DirectLogStoragePolicy
 from .evidence_storage import EvidenceStoragePolicy
 from .link_topology import LinkTopologyPolicy, NetworkNamespaceIdentity
@@ -117,28 +117,31 @@ def _log_mount(value: object, label: str) -> DirectLogStoragePolicy:
     }))
 
 
-def _direct_log_provider(value: object) -> NetworkSmokeDirectProviderPolicy:
+def _direct_log_provider(value: object, *, monolithic: bool = False) -> NetworkSmokeDirectProviderPolicy:
     provider = _fields(value, frozenset({"logs", "daemon", "driver_config_sha256"}), "direct log provider")
     logs = _fields(provider["logs"], frozenset({"serial", "diagnostics", "qemu_sha256"}), "direct log storage")
     daemon_fields = frozenset({"pid", "start_ticks", "executable_sha256", "argv_sha256", "socket_path", "socket_identity"})
+    if monolithic:
+        daemon_fields |= {"daemon_config_sha256"}
     daemon = _fields(provider["daemon"], daemon_fields, "provider daemon")
+    daemon_type = MonolithicDirectLogProviderPolicy if monolithic else DirectLogProviderPolicy
     return NetworkSmokeDirectProviderPolicy(
         logs=NetworkSmokeDirectLogPolicy(
             serial=_log_mount(logs["serial"], "analysis serial mount"),
             diagnostics=_log_mount(logs["diagnostics"], "provider diagnostics mount"),
             qemu_sha256=cast(str, logs["qemu_sha256"]),
         ),
-        daemon=DirectLogProviderPolicy(**(daemon | {
+        daemon=daemon_type(**(daemon | {
             "socket_identity": _log_identity(daemon["socket_identity"], "provider socket identity"),
         })),
         driver_config_sha256=cast(str, provider["driver_config_sha256"]),
     )
 
 
-def _logging(value: object) -> PairedDirectLogPolicy:
+def _logging(value: object, *, monolithic: bool = False) -> PairedDirectLogPolicy:
     data = _fields(value, frozenset({"provider", "simulator_serial"}), "paired direct logging")
     return PairedDirectLogPolicy(
-        provider=_direct_log_provider(data["provider"]),
+        provider=_direct_log_provider(data["provider"], monolithic=monolithic),
         simulator_serial=_log_mount(data["simulator_serial"], "simulator serial mount"),
     )
 
@@ -188,14 +191,15 @@ def load_paired_lab(path: Path) -> PairedNetworkSmokeLab:
     try:
         decoded = decode_json_object(raw)
         version = decoded.get("schema_version")
-        if type(version) is not int or version not in (1, 2):
-            raise ConfigurationError("Only paired operator configuration schema versions 1 and 2 are supported")
-        data = _fields(decoded, _LAB_FIELDS | {"evidence_storage"} if version == 2 else _LAB_FIELDS, "paired operator configuration")
-        evidence_storage = EvidenceStoragePolicy.from_mapping(data["evidence_storage"]) if version == 2 else None
+        if type(version) is not int or version not in (1, 2, 3):
+            raise ConfigurationError("Only paired operator configuration schema versions 1, 2 and 3 are supported")
+        has_storage = version == 2 or (version == 3 and "evidence_storage" in decoded)
+        data = _fields(decoded, _LAB_FIELDS | {"evidence_storage"} if has_storage else _LAB_FIELDS, "paired operator configuration")
+        evidence_storage = EvidenceStoragePolicy.from_mapping(data["evidence_storage"]) if has_storage else None
         stage = "topology and sysfs view"
         topology, view = _link_inputs(data["topology"], data["sysfs_view"])
         stage = "direct logging"
-        log = _logging(data["logging"])
+        log = _logging(data["logging"], monolithic=version == 3)
         stage = "role enrollment"
         analysis = _fields(data["analysis"], _ROLE_FIELDS, "analysis role")
         simulator = _fields(data["simulator"], _ROLE_FIELDS | {"boot_enrollment"}, "simulator role")

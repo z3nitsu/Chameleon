@@ -14,6 +14,17 @@ from chameleon.controller import Budget, RunCancelled
 
 
 _RAW = b'# reviewed dedicated driver\n\n\tstdio_handler\t = "file" \n'
+_MONOLITHIC_RAW = (
+    b'# reviewed dedicated libvirt daemon\n'
+    b'auth_unix_rw = "none"\n'
+    b'auth_unix_ro = "none"\n'
+    b'unix_sock_rw_perms = "0600"\n'
+    b'unix_sock_ro_perms = "0600"\n'
+    b'unix_sock_admin_perms = "0600"\n'
+    b'listen_tcp = 0\n'
+    b'listen_tls = 0\n'
+    b'access_drivers = [ "none" ]\n'
+)
 _BOOT_ID = "756ba9c9-07e6-4b3f-a29a-cd85c332ff36"
 _PROC = 11
 _PROCESS = 12
@@ -46,6 +57,35 @@ class DirectLogConfigSyntaxTests(unittest.TestCase):
         ):
             with self.subTest(raw=raw), self.assertRaises(config.DirectLogConfigError):
                 config._require_direct_file(raw)
+
+    def test_monolithic_accepts_exact_values_in_any_order_with_comments(self):
+        settings = _MONOLITHIC_RAW.splitlines()[1:]
+        compact = b"\n".join(line.replace(b" ", b"") for line in reversed(settings))
+        inline = b"\n".join(b"\t" + line + b"\t # reviewed" for line in settings)
+        for raw in (_MONOLITHIC_RAW, compact, inline):
+            with self.subTest(raw=raw):
+                config._require_monolithic_daemon(raw)
+
+    def test_monolithic_requires_every_setting_exactly_once(self):
+        for line in _MONOLITHIC_RAW.splitlines()[1:]:
+            for raw in (_MONOLITHIC_RAW.replace(line + b"\n", b""), _MONOLITHIC_RAW + line + b"\n"):
+                with self.subTest(line=line), self.assertRaises(config.DirectLogConfigError):
+                    config._require_monolithic_daemon(raw)
+
+    def test_monolithic_rejects_unknown_settings_values_and_control_bytes(self):
+        for raw in (
+            _RAW, _MONOLITHIC_RAW + b'unix_sock_dir = "/run/libvirt"\n',
+            _MONOLITHIC_RAW.replace(b'"0600"', b'"0660"', 1),
+            _MONOLITHIC_RAW.replace(b'"none"', b'"polkit"', 1),
+            _MONOLITHIC_RAW.replace(b'listen_tcp = 0', b'listen_tcp = 1'),
+            _MONOLITHIC_RAW.replace(b'listen_tls = 0', b'listen_tls = 00'),
+            _MONOLITHIC_RAW.replace(b'[ "none" ]', b'[ "none", "polkit" ]'),
+            _MONOLITHIC_RAW.replace(b'[ "none" ]', b'[ "none" ];'),
+            _MONOLITHIC_RAW + b'# ignored\x00 text\n', _MONOLITHIC_RAW + b'# ignored\x7f text\n',
+            _MONOLITHIC_RAW.replace(b"\n", b"\r\n"),
+        ):
+            with self.subTest(raw=raw), self.assertRaises(config.DirectLogConfigError):
+                config._require_monolithic_daemon(raw)
 
 
 class DirectLogConfigObservationTests(unittest.TestCase):
@@ -91,6 +131,18 @@ class DirectLogConfigObservationTests(unittest.TestCase):
         return config.inspect_direct_log_config(**({
             "pid": _PID, "start_ticks": _TICKS, "host_boot_id": _BOOT_ID,
             "config_sha256": sha256(_RAW).hexdigest(), "budget": self.budget, "operator_authorized": True,
+        } | changes))
+
+    def use_monolithic_config(self, raw=_MONOLITHIC_RAW, **metadata):
+        current = _file_stat(st_size=len(raw), **metadata)
+        self.entry.return_value = self.local_os.fstat.return_value = current
+        self.local_os.read.side_effect = [raw, b""]
+        return current
+
+    def observe_monolithic(self, raw=_MONOLITHIC_RAW, **changes):
+        return config.inspect_monolithic_daemon_config(**({
+            "pid": _PID, "start_ticks": _TICKS, "host_boot_id": _BOOT_ID,
+            "config_sha256": sha256(raw).hexdigest(), "budget": self.budget, "operator_authorized": True,
         } | changes))
 
     def test_pins_file_bytes_metadata_and_process_clock(self):
@@ -174,6 +226,37 @@ class DirectLogConfigObservationTests(unittest.TestCase):
         with self.assertRaises(RunCancelled):
             self.observe()
         self.local_os.close.assert_called_once_with(_FILE)
+
+    def test_monolithic_observes_exact_daemon_file_under_original_process_brackets(self):
+        self.use_monolithic_config()
+        self.assertEqual(config.MONOLITHIC_DAEMON_CONFIG_PATH, "/etc/libvirt/libvirtd.conf")
+        self.assertEqual(self.observe_monolithic(), config.DirectLogConfigFacts(
+            _PID, _TICKS, _BOOT_ID, sha256(_MONOLITHIC_RAW).hexdigest(), LogIdentity(101, 102),
+            len(_MONOLITHIC_RAW), 0o640, _EARLIEST_START - 2, _EARLIEST_START - 1,
+        ))
+        self.parent.assert_called_once_with("/etc/libvirt", 0, 17, unittest.mock.ANY)
+        self.entry.assert_has_calls([call("libvirtd.conf", _PARENT), call("libvirtd.conf", _PARENT)])
+        self.local_os.open.assert_called_once_with("libvirtd.conf", 18, dir_fd=_PARENT)
+        self.start.assert_has_calls([call(_BOOT_SECONDS, _TICKS), call(_BOOT_SECONDS, _TICKS)])
+        self.local_os.close.assert_called_once_with(_FILE)
+
+    def test_monolithic_refuses_matching_digest_of_unknown_config(self):
+        raw = _MONOLITHIC_RAW + b'unix_sock_dir = "/run/libvirt"\n'
+        self.use_monolithic_config(raw)
+        with self.assertRaisesRegex(config.DirectLogConfigError, "unreviewed assignment"):
+            self.observe_monolithic(raw)
+        self.local_os.close.assert_called_once_with(_FILE)
+
+    def test_monolithic_enforces_file_age_and_rechecks_original_metadata(self):
+        self.use_monolithic_config(st_mtime_ns=_EARLIEST_START)
+        with self.assertRaisesRegex(config.DirectLogConfigError, "must predate"):
+            self.observe_monolithic()
+        self.pinned_proc.side_effect = [_PROC, _PROCESS]
+        initial = self.use_monolithic_config()
+        self.entry.side_effect = [initial, _file_stat(st_size=len(_MONOLITHIC_RAW), st_ino=103)]
+        with self.assertRaisesRegex(config.DirectLogConfigError, "metadata changed"):
+            self.observe_monolithic()
+        self.assertEqual(self.local_os.close.call_args_list, [call(_FILE), call(_FILE)])
 
 
 if __name__ == "__main__":

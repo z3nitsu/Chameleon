@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from chameleon import paired_lab_config as config, paired_state, smoke_cli
+from chameleon import network_smoke_lab_config, paired_lab_config as config, paired_state, smoke_cli
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, SimulatorNeighborEnrollment
@@ -22,6 +22,12 @@ from chameleon.simulator_peer_enrollment import enroll_simulator_peer
 from chameleon.worlds import load_world
 from test_network_smoke_store import EXAMPLES
 import test_paired_idle_preflight as idle_fixture
+
+
+EVIDENCE_VOLUME = {
+    "directory": "/private/paired-evidence", "directory_identity": {"device": 1234, "inode": 56},
+    "capacity_bytes": 2**30, "inode_capacity": 1000,
+}
 
 
 class PairedLabConfigTests(unittest.TestCase):
@@ -194,17 +200,96 @@ class PairedLabConfigTests(unittest.TestCase):
             self._load()
 
     def test_version_two_binds_independent_evidence_storage_without_opening_it(self):
-        volume = {
-            "directory": "/private/paired-evidence", "directory_identity": {"device": 1234, "inode": 56},
-            "capacity_bytes": 2**30, "inode_capacity": 1000,
-        }
-        self._json("pair.json", self.document | {"schema_version": 2, "evidence_storage": volume})
+        self._json("pair.json", self.document | {"schema_version": 2, "evidence_storage": EVIDENCE_VOLUME})
         loaded = self._load()
-        self.assertEqual(loaded.evidence_storage, config.EvidenceStoragePolicy.from_mapping(volume))
+        self.assertEqual(loaded.evidence_storage, config.EvidenceStoragePolicy.from_mapping(EVIDENCE_VOLUME))
         self.assertEqual((loaded.analysis, loaded.simulator), (self.lab.analysis, self.lab.simulator))
         self.assertNotEqual(loaded.sha256, self.lab.sha256)
         self.assertNotEqual(loaded.enrollment.sha256, self.lab.enrollment.sha256)
-        self.assertNotIn(volume["directory"].encode(), loaded.provenance.encoded())
+        self.assertNotIn(EVIDENCE_VOLUME["directory"].encode(), loaded.provenance.encoded())
+
+    def _monolithic_document(self):
+        document = deepcopy(self.document)
+        document["schema_version"] = 3
+        daemon = document["logging"]["provider"]["daemon"]
+        daemon.update(
+            socket_path="/run/libvirt/libvirt-sock",
+            argv_sha256=sha256(b"/usr/sbin/libvirtd\0--config\0/etc/libvirt/libvirtd.conf\0").hexdigest(),
+            daemon_config_sha256="7" * 64,
+        )
+        return document
+
+    def test_monolithic_lab_binds_daemon_config_to_both_roles_and_durable_provenance(self):
+        from chameleon.direct_log_provider import MonolithicDirectLogProviderPolicy
+
+        document = self._monolithic_document()
+        self._json("pair.json", document)
+        loaded = self._load()
+        daemon = loaded.analysis.log.provider.daemon
+        self.assertIs(type(daemon), MonolithicDirectLogProviderPolicy)
+        self.assertEqual(asdict(daemon), document["logging"]["provider"]["daemon"])
+        self.assertEqual(loaded.simulator.log.provider.daemon, daemon)
+        self.assertEqual(loaded.analysis.log.provider.uri, "qemu+unix:///system?mode=legacy&socket=/run/libvirt/libvirt-sock")
+        self.assertIsNone(loaded.evidence_storage)
+        self.assertNotEqual(loaded.sha256, self.lab.sha256)
+
+        document["logging"]["provider"]["daemon"]["daemon_config_sha256"] = "8" * 64
+        self._json("pair.json", document)
+        changed = self._load()
+        self.assertNotEqual(changed.analysis.sha256, loaded.analysis.sha256)
+        self.assertNotEqual(changed.simulator.sha256, loaded.simulator.sha256)
+        self.assertNotEqual(changed.sha256, loaded.sha256)
+        self.assertNotEqual(changed.enrollment.sha256, loaded.enrollment.sha256)
+        self.assertNotEqual(changed.provenance.encoded(), loaded.provenance.encoded())
+        self.assertEqual(changed.provenance.deployment_sha256, changed.sha256)
+        self.assertEqual(changed.provenance.pair_enrollment_sha256, changed.enrollment.sha256)
+
+        self._json("pair.json", document | {"evidence_storage": EVIDENCE_VOLUME})
+        with_evidence = self._load()
+        self.assertEqual(with_evidence.evidence_storage, config.EvidenceStoragePolicy.from_mapping(EVIDENCE_VOLUME))
+        self.assertEqual(with_evidence.analysis.log.provider.daemon, changed.analysis.log.provider.daemon)
+        self.assertNotEqual(with_evidence.enrollment.sha256, changed.enrollment.sha256)
+
+    def test_rejects_mismatched_monolithic_profile_before_reading_role_sidecars(self):
+        reviewed = self._monolithic_document()
+        for field, replacement in (
+            ("daemon_config_sha256", None),
+            ("daemon_config_sha256", "F" * 64),
+            ("socket_path", "/run/libvirt/libvirt-sock-ro"),
+            ("socket_path", "/run/libvirt/virtqemud-sock"),
+            ("argv_sha256", "1" * 64),
+            ("kind", "monolithic"),
+        ):
+            document = deepcopy(reviewed)
+            daemon = document["logging"]["provider"]["daemon"]
+            if replacement is None:
+                del daemon[field]
+            else:
+                daemon[field] = replacement
+            with self.subTest(field=field, replacement=replacement), self.assertRaises(ConfigurationError):
+                self._json("pair.json", document)
+                self._load()
+        self.assertEqual([Path(location).name for location, _, _ in self.reads], ["pair.json"] * 6)
+
+        for mismatch in (
+            reviewed | {"schema_version": 1},
+            reviewed | {"schema_version": 2, "evidence_storage": EVIDENCE_VOLUME},
+            self.document | {"schema_version": 3},
+        ):
+            with self.subTest(version=mismatch["schema_version"]), self.assertRaises(ConfigurationError):
+                self._json("pair.json", mismatch)
+                self._load()
+
+    def test_zero_nic_network_smoke_keeps_modular_only_logging_profile(self):
+        reviewed = self._monolithic_document()
+        zero_nic = reviewed["analysis"] | {"schema_version": 1, "logging": reviewed["logging"]["provider"]}
+        with (
+            patch.object(network_smoke_lab_config, "_require_linux"),
+            patch.object(config, "_read_operator_file", return_value=canonical_json(zero_nic)) as read,
+            self.assertRaisesRegex(ConfigurationError, "network-smoke direct logging"),
+        ):
+            network_smoke_lab_config.load_network_smoke_lab(self.root / "zero-nic.json")
+        read.assert_called_once()
 
     def test_loads_a_differently_enrolled_connected_world_with_its_own_receipt(self):
         world = load_world(EXAMPLES / "broken-internet.v1.json")

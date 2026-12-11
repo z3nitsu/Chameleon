@@ -168,6 +168,27 @@ chameleon paired check-link --enrollment LINK_ENROLLMENT.json --operator-authori
 
 The command uses the same topology, firewall, hook, qdisc, TCX and packet socket checks as paired admission. It requires authority for all kernel queries, including possible module activation. A successful `paired-host-link` report contains the link policy and observation digests and covers the host link at inspection time. Provider and TAP ownership, live containment, and cleanup still require qualification through the paired controller. [Host link checks](../chameleon/connected_link_observation.py)
 
+#### Dedicated monolithic provider
+
+Schema version 3 enrolls a dedicated `libvirtd`. Versions 1 and 2 enroll the modular daemon. Use a separate host or an outer VM with its own libvirt state. Before launching the daemon, exclude other provider workloads, QEMU and daemon lifecycle hooks, and network or storage autostart. The monolithic process loads multiple libvirt drivers at startup. Ubuntu's packaged service pulls in the socket activation units, and its default network package can provision an autostarting network. Keep those services and activation sockets outside the dedicated deployment. [Libvirt driver initialization](https://github.com/libvirt/libvirt/blob/v12.0.0/src/remote/remote_daemon.c#L123-L183) · [Packaged service behavior](https://github.com/libvirt/libvirt/blob/v12.0.0/src/remote/libvirtd.service.in)
+
+The protected `/etc/libvirt/libvirtd.conf` must contain these active settings. Local filesystem permissions authorize the controller, and the explicit access driver gives it an unfiltered QEMU roster.
+
+```ini
+auth_unix_rw = "none"
+auth_unix_ro = "none"
+unix_sock_rw_perms = "0600"
+unix_sock_ro_perms = "0600"
+unix_sock_admin_perms = "0600"
+listen_tcp = 0
+listen_tls = 0
+access_drivers = ["none"]
+```
+
+From the dedicated deployment, supervise the root process `/usr/sbin/libvirtd --config /etc/libvirt/libvirtd.conf` with only `PATH=/usr/sbin:/usr/bin:/sbin:/bin` and `LC_ALL=C` in its initial environment. Enroll `/run/libvirt/libvirt-sock` in `logging.provider.daemon.socket_path`, with the inode and the daemon's process, executable, and raw argv pins. Add `daemon_config_sha256` for the exact bytes of `libvirtd.conf`. The existing `driver_config_sha256` still pins `qemu.conf` with the direct-file setting. Version 3 accepts the same optional evidence storage policy. Start a new enrollment with its own state and keep the original enrollment for any existing recovery or replay.
+
+Admission checks all three local listeners and their peer credentials before using the explicit monolithic URI. Use the ordinary paired preflight and paused qualification to verify the deployment's daemon, private link, QEMU processes, output writers, and cleanup. Live qualification of this provider profile remains pending. [Libvirt connection authentication](https://libvirt.org/auth.html) · [Libvirt access drivers](https://libvirt.org/acl.html)
+
 #### Qualify and run the pair
 
 `chameleon paired preflight --lab LAB.json` inspects the provider, host link, boot files, and idle domains from the protected connected enrollment. It also validates both proposed launch definitions against the enrolled snapshots without submitting them to libvirt. The managed commands use the same enrollment and an existing private paired state directory. Collector flags are optional and replay must match the source collection policy. [Paired architecture](ARCHITECTURE.md#managed-paired-connected-worlds) · [Paired enrollment loader](../chameleon/paired_lab_config.py)

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import fields, replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,7 +14,7 @@ from chameleon import libvirt_control, network_smoke_paired_observation, paired_
 from chameleon.console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
 from chameleon.direct_log_config import DirectLogConfigFacts
-from chameleon.direct_log_provider import DirectLogProviderFacts, DirectLogProviderPolicy
+from chameleon.direct_log_provider import DirectLogProviderFacts, DirectLogProviderPolicy, MonolithicDirectLogProviderFacts
 from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.network_smoke_direct_logs import NetworkSmokeDirectLogPolicy, NetworkSmokeDirectProvider, NetworkSmokeDirectProviderPolicy
 from chameleon.qemu_console_attachment import DirectConsoleAttachment, PairedNetworkSmokeDirectConsoleAttachment
@@ -22,6 +22,7 @@ from chameleon.simulator_link import LinkRole
 from chameleon.smoke_definition import _PreparedProbeDefinition
 from chameleon.smoke_journal import Mutation, SmokeJournal
 from chameleon.virtualization import PreflightError
+from test_direct_log_provider import MONOLITHIC_POLICY
 from test_libvirt_control import POLICY as DISK_POLICY, STORAGE
 from test_network_smoke_direct_logs import capacity, facts
 import test_network_smoke_paired_observation as a
@@ -235,6 +236,30 @@ class PairedDomainControlTests(unittest.TestCase):
                 self.assertEqual(self.writes, [Mutation.RESTORE, self.definition_operation, Mutation.START_PAUSED,
                                               Mutation.RESUME, Mutation.STOP, Mutation.DEFINE_BLANK, Mutation.RESET])
                 self.assertEqual(self.writes, self.gates)
+
+    def test_monolithic_paused_lifecycle_uses_the_explicit_uri_for_reads_and_writes(self):
+        self.policy = replace(self.policy, provider=replace(self.policy.provider, daemon=MONOLITHIC_POLICY))
+        endpoint_fields = {field.name: getattr(self.provider.endpoint, field.name) for field in fields(DirectLogProviderFacts)}
+        endpoint_fields.update(uri=self.policy.provider.uri, pid=MONOLITHIC_POLICY.pid, start_ticks=MONOLITHIC_POLICY.start_ticks,
+                               socket_identity=MONOLITHIC_POLICY.socket_identity)
+        self.provider = replace(self.provider, endpoint=MonolithicDirectLogProviderFacts(
+            **endpoint_fields,
+            daemon_config=replace(
+                self.provider.config, pid=MONOLITHIC_POLICY.pid, start_ticks=MONOLITHIC_POLICY.start_ticks,
+                config_sha256=MONOLITHIC_POLICY.daemon_config_sha256,
+            ),
+            companion_sockets=((LogIdentity(21, 23), 41), (LogIdentity(21, 24), 42)),
+        ))
+        self.configure()
+        self.assertEqual(self.policy.provider.uri, "qemu+unix:///system?mode=legacy&socket=/run/libvirt/libvirt-sock")
+        self.assertTrue(self.driver.verify_idle(self.budget))
+        self.prepare()
+        self.driver.stop(self.budget)
+        self.driver.reset(self.budget)
+        self.assertIn("list", self.queries)
+        self.assertEqual(self.writes, [Mutation.RESTORE, self.definition_operation, Mutation.START_PAUSED,
+                                      Mutation.STOP, Mutation.DEFINE_BLANK, Mutation.RESET])
+        self.assertEqual(self.writes, self.gates)
 
     def test_shutdown_wait_brackets_the_running_generation_and_verifies_graceful_off(self):
         self.configure()

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Attribute a dedicated, already-running virtqemud's explicit local endpoint.
+"""Attribute a dedicated, already-running libvirt daemon's local endpoint.
 
 The operator enrolls a socket created by this daemon and excludes concurrent
 privileged provider, socket, mount and FD changes during admission and use.
@@ -30,6 +30,7 @@ from .boot_artifacts import _check_chain, _directory_chain, _entry_stat, _linux_
 from .connected_qemu_runtime import _require_caller_pid_namespace
 from .console_capture import LogIdentity
 from .controller import Budget
+from .direct_log_config import DirectLogConfigFacts, MONOLITHIC_DAEMON_CONFIG_PATH, inspect_monolithic_daemon_config
 from .direct_log_storage import DirectLogStorageFacts, DirectLogStoragePolicy, _pin_mount_namespace, inspect_direct_log_storage
 from .host_link_identity import _boot_id, _descend, _identity, _open_directory, _read_entry, _require_procfs
 from .link_upper_state import _mount_id
@@ -39,6 +40,11 @@ from .virtualization import PreflightError, _DIGEST
 
 _VIRTQEMUD = "/usr/sbin/virtqemud"
 _SOCKET_PATHS = frozenset(("/run/libvirt/virtqemud-sock", "/run/libvirt/virtqemud-sock-ro"))
+_LIBVIRTD = "/usr/sbin/libvirtd"
+_MONOLITHIC_SOCKET = "/run/libvirt/libvirt-sock"
+_MONOLITHIC_COMPANIONS = (_MONOLITHIC_SOCKET + "-ro", "/run/libvirt/libvirt-admin-sock")
+_MONOLITHIC_ARGV = b"\0".join((os.fsencode(_LIBVIRTD), b"--config", os.fsencode(MONOLITHIC_DAEMON_CONFIG_PATH), b""))
+_MONOLITHIC_ENV = frozenset((b"PATH=/usr/sbin:/usr/bin:/sbin:/bin", b"LC_ALL=C"))
 _DIAGNOSTIC_DIRECTORY = "/var/log/libvirt/qemu"
 _MAX_UNIX_TABLE = 512 * 1024
 _MAX_OPEN_FDS = 2048
@@ -50,7 +56,7 @@ _DECIMAL = re.compile(rb"[1-9][0-9]{0,19}")
 
 
 class DirectLogProviderError(PreflightError):
-    """The dedicated virtqemud generation, storage view or endpoint was not established."""
+    """The dedicated daemon generation, storage view or endpoint was not established."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -64,14 +70,50 @@ class DirectLogProviderPolicy:
     socket_path: str
     socket_identity: LogIdentity
 
+    @property
+    def executable_path(self) -> str:
+        return _VIRTQEMUD
+
+    @property
+    def uri(self) -> str:
+        return f"qemu+unix:///system?mode=direct&socket={self.socket_path}"
+
+    def _allows_socket(self) -> bool:
+        return self.socket_path in _SOCKET_PATHS
+
     def __post_init__(self) -> None:
         if type(self.pid) is not int or not 1 < self.pid < 2**31 or type(self.start_ticks) is not int or not 0 < self.start_ticks < 2**64:
             raise DirectLogProviderError("Provider enrollment requires a bounded daemon process generation")
         for digest in (self.executable_sha256, self.argv_sha256):
             if type(digest) is not str or _DIGEST.fullmatch(digest) is None:
                 raise DirectLogProviderError("Provider enrollment requires canonical executable and argv digests")
-        if type(self.socket_path) is not str or self.socket_path not in _SOCKET_PATHS or type(self.socket_identity) is not LogIdentity:
-            raise DirectLogProviderError("Provider enrollment requires an explicit modular virtqemud socket and inode")
+        if type(self.socket_path) is not str or not self._allows_socket() or type(self.socket_identity) is not LogIdentity:
+            raise DirectLogProviderError("Provider enrollment requires its explicit local socket and inode")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MonolithicDirectLogProviderPolicy(DirectLogProviderPolicy):
+    """Explicit enrollment of a dedicated libvirtd launch and daemon configuration."""
+
+    daemon_config_sha256: str
+
+    @property
+    def executable_path(self) -> str:
+        return _LIBVIRTD
+
+    @property
+    def uri(self) -> str:
+        return f"qemu+unix:///system?mode=legacy&socket={self.socket_path}"
+
+    def _allows_socket(self) -> bool:
+        return self.socket_path == _MONOLITHIC_SOCKET
+
+    def __post_init__(self) -> None:
+        DirectLogProviderPolicy.__post_init__(self)
+        if type(self.daemon_config_sha256) is not str or _DIGEST.fullmatch(self.daemon_config_sha256) is None:
+            raise DirectLogProviderError("The monolithic provider requires a canonical daemon configuration digest")
+        if self.argv_sha256 != sha256(_MONOLITHIC_ARGV).hexdigest():
+            raise DirectLogProviderError("The monolithic provider requires the exact reviewed daemon launch arguments")
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,38 +134,61 @@ class DirectLogProviderFacts:
     peer_serial_storage: DirectLogStorageFacts | None = None
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MonolithicDirectLogProviderFacts(DirectLogProviderFacts):
+    """Paired endpoint facts with ACL configuration and companion listeners."""
+
+    daemon_config: DirectLogConfigFacts
+    companion_sockets: tuple[tuple[LogIdentity, int], tuple[LogIdentity, int]]
+
+
 def _require_generation(process: int, policy: DirectLogProviderPolicy) -> None:
     if _start_ticks(_read_entry(process, "stat", _MAX_STAT), policy.pid) != policy.start_ticks:
         raise DirectLogProviderError("The active provider process generation differs from enrollment")
     status = _read_entry(process, "status", _MAX_STATUS).split(b"\n")
     pid = str(policy.pid).encode("ascii")
-    for field, expected in ((b"Tgid:", [pid]), (b"NSpid:", [pid]), (b"Uid:", [b"0"] * 4)):
+    expected_fields = ((b"Tgid:", [pid]), (b"NSpid:", [pid]), (b"Uid:", [b"0"] * 4))
+    monolithic = type(policy) is MonolithicDirectLogProviderPolicy
+    if monolithic:
+        expected_fields += ((b"Gid:", [b"0"] * 4),)
+    for field, expected in expected_fields:
         values = [line[len(field):].split() for line in status if line.startswith(field)]
         if values != [expected]:
             raise DirectLogProviderError("The active provider is not the enrolled root daemon leader")
     argv = _read_entry(process, "cmdline", _MAX_ARGV)
-    if not argv.startswith(_VIRTQEMUD.encode("ascii") + b"\0") or not argv.endswith(b"\0") or sha256(argv).hexdigest() != policy.argv_sha256:
+    if (
+        not argv.startswith(os.fsencode(policy.executable_path) + b"\0")
+        or not argv.endswith(b"\0") or sha256(argv).hexdigest() != policy.argv_sha256
+        or (monolithic and argv != _MONOLITHIC_ARGV)
+    ):
         raise DirectLogProviderError("The active provider argv differs from enrollment")
+    if monolithic:
+        environment = _read_entry(process, "environ", 256).split(b"\0")
+        if len(environment) != 3 or environment[-1] or set(environment[:-1]) != _MONOLITHIC_ENV:
+            raise DirectLogProviderError("The monolithic provider lacks the reviewed clean launch environment")
 
 
-def _executable_at(process: int, expected: os.stat_result) -> None:
-    if os.readlink("exe", dir_fd=process) != _VIRTQEMUD or _state(os.stat("exe", dir_fd=process), exact=True) != _state(expected, exact=True):
-        raise DirectLogProviderError("The mapped virtqemud executable differs from the enrolled file")
+def _executable_at(process: int, expected: os.stat_result, executable_path: str = _VIRTQEMUD) -> None:
+    if (
+        os.readlink("exe", dir_fd=process) != executable_path
+        or _state(os.stat("exe", dir_fd=process), exact=True) != _state(expected, exact=True)
+    ):
+        raise DirectLogProviderError("The mapped libvirt executable differs from the enrolled file")
 
 
 def _measure_executable(stack: ExitStack, process: int, policy: DirectLogProviderPolicy, budget: Budget) -> os.stat_result:
-    if os.readlink("exe", dir_fd=process) != _VIRTQEMUD:
-        raise DirectLogProviderError("The mapped executable is outside the reviewed virtqemud path")
+    if os.readlink("exe", dir_fd=process) != policy.executable_path:
+        raise DirectLogProviderError("The mapped executable is outside the reviewed libvirt path")
     exe = os.open("exe", os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY, dir_fd=process)
     stack.callback(os.close, exe)
     measured = os.fstat(exe)
     _check_file(measured)
-    _executable_at(process, measured)
+    _executable_at(process, measured, policy.executable_path)
     if _hash_executable(exe, measured.st_size, budget) != policy.executable_sha256:
-        raise DirectLogProviderError("The mapped virtqemud digest differs from enrollment")
+        raise DirectLogProviderError("The mapped libvirt executable digest differs from enrollment")
     if _state(os.fstat(exe), exact=True) != _state(measured, exact=True):
-        raise DirectLogProviderError("The mapped virtqemud file changed while being hashed")
-    _executable_at(process, measured)
+        raise DirectLogProviderError("The mapped libvirt executable changed while being hashed")
+    _executable_at(process, measured, policy.executable_path)
     return measured
 
 
@@ -149,6 +214,16 @@ def _socket_at(parent: int, path: str, identity: LogIdentity) -> os.stat_result:
     ):
         raise DirectLogProviderError("The dedicated provider socket path differs from its enrolled root-owned inode")
     return info
+
+
+def _private_monolithic_socket(parent: int, name: str) -> LogIdentity:
+    info = _entry_stat(name, parent)
+    if (
+        not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+        or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+    ):
+        raise DirectLogProviderError("Each monolithic provider socket must be a private root:root mode 0600 socket")
+    return LogIdentity(*_identity(info))
 
 
 def _listener_inode(raw: bytes, path: str) -> int:
@@ -188,7 +263,9 @@ def _find_listener_fd(directory: int, inode: int, budget: Budget) -> int:
     raise DirectLogProviderError("The active daemon does not hold the dedicated listening socket")
 
 
-def _require_owned_listener(process: int, policy: DirectLogProviderPolicy, slot: int, inode: int, budget: Budget) -> None:
+def _require_owned_listener(
+    process: int, policy: DirectLogProviderPolicy, slot: int, inode: int, budget: Budget, *, socket_path: str | None = None,
+) -> None:
     with ExitStack() as stack:
         pidfd = os.pidfd_open(policy.pid, 0)
         stack.callback(os.close, pidfd)
@@ -210,23 +287,26 @@ def _require_owned_listener(process: int, policy: DirectLogProviderPolicy, slot:
             if (
                 os.get_inheritable(duplicate) or not stat.S_ISSOCK(info.st_mode) or info.st_ino != inode
                 or listener.family != socket.AF_UNIX or listener.type != socket.SOCK_STREAM
-                or listener.getsockname() != policy.socket_path or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
+                or listener.getsockname() != (policy.socket_path if socket_path is None else socket_path)
+                or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
             ):
                 raise DirectLogProviderError("The daemon FD is not the exact named UNIX stream listener")
         budget.check()
 
 
-def _check_peer(policy: DirectLogProviderPolicy, budget: Budget) -> None:
+def _check_peer(policy: DirectLogProviderPolicy, budget: Budget, *, socket_path: str | None = None) -> None:
     budget.check()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
         remaining = budget.deadline - monotonic()
         if remaining <= 0:
             raise TimeoutError("Provider endpoint probe deadline elapsed")
         probe.settimeout(min(_MAX_PROBE_SECONDS, remaining))
-        probe.connect(policy.socket_path)
+        probe.connect(policy.socket_path if socket_path is None else socket_path)
         credentials = probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _UCRED.size)
         if len(credentials) != _UCRED.size or _UCRED.unpack(credentials)[:2] != (policy.pid, 0):
             raise DirectLogProviderError("The dedicated provider socket did not authenticate the enrolled root daemon")
+        if type(policy) is MonolithicDirectLogProviderPolicy and _UCRED.unpack(credentials)[2] != 0:
+            raise DirectLogProviderError("The monolithic provider socket did not authenticate the enrolled root group")
     budget.check()
 
 
@@ -235,8 +315,11 @@ def inspect_direct_log_provider(
     budget: Budget, peer_serial_storage: DirectLogStoragePolicy | None = None,
 ) -> DirectLogProviderFacts:
     """Check the running provider and one exact endpoint before controller traffic."""
-    if not _native_abi() or type(policy) is not DirectLogProviderPolicy:
+    if not _native_abi() or type(policy) not in (DirectLogProviderPolicy, MonolithicDirectLogProviderPolicy):
         raise DirectLogProviderError("Provider verification requires native x86-64 Linux and an exact enrollment")
+    monolithic = policy if type(policy) is MonolithicDirectLogProviderPolicy else None
+    if monolithic is not None and peer_serial_storage is None:
+        raise DirectLogProviderError("The monolithic direct provider requires an explicitly enrolled paired deployment")
     if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not -float("inf") < budget.deadline < float("inf"):
         raise DirectLogProviderError("Provider verification requires a finite stage deadline")
     storage_policies = (serial_storage, diagnostics_storage)
@@ -298,35 +381,63 @@ def inspect_direct_log_provider(
                 _pin_mount_namespace(holder, provider_ns, namespace)
                 _require_root(process, fdinfo, root, root_mount)
 
-            def require_listener() -> int:
+            def require_listener() -> tuple[int, tuple[tuple[LogIdentity, int], ...]]:
                 with ExitStack() as sample:
                     require_current_daemon(sample)
                     _check_chain(chain)
                     _socket_at(socket_parent, path.name, policy.socket_identity)
-                    current = _listener_inode(_read_entry(daemon_net, "unix", _MAX_UNIX_TABLE), policy.socket_path)
+                    if monolithic is not None and _private_monolithic_socket(socket_parent, path.name) != policy.socket_identity:
+                        raise DirectLogProviderError("The monolithic read-write socket changed during inspection")
+                    table = _read_entry(daemon_net, "unix", _MAX_UNIX_TABLE)
+                    current = _listener_inode(table, policy.socket_path)
                     slot = _find_listener_fd(daemon_fd, current, budget)
                     _require_owned_listener(process, policy, slot, current, budget)
-                    return current
+                    companions = []
+                    if monolithic is not None:
+                        for sibling in _MONOLITHIC_COMPANIONS:
+                            identity = _private_monolithic_socket(socket_parent, PurePosixPath(sibling).name)
+                            inode = _listener_inode(table, sibling)
+                            slot = _find_listener_fd(daemon_fd, inode, budget)
+                            _require_owned_listener(process, policy, slot, inode, budget, socket_path=sibling)
+                            companions.append((identity, inode))
+                    return current, tuple(companions)
 
             with ExitStack() as sample:
                 require_current_daemon(sample)
                 executable = _measure_executable(stack, process, policy, budget)
-            listener_inode = require_listener()
+            daemon_config = None
+            if monolithic is not None:
+                config_inputs = {
+                    "pid": policy.pid, "start_ticks": policy.start_ticks, "host_boot_id": serial_storage.host_boot_id,
+                    "config_sha256": monolithic.daemon_config_sha256, "budget": budget, "operator_authorized": True,
+                }
+                daemon_config = inspect_monolithic_daemon_config(**config_inputs)
+            listener_inode, companions = require_listener()
             _check_peer(policy, budget)
-            if require_listener() != listener_inode:
+            if monolithic is not None:
+                for sibling in _MONOLITHIC_COMPANIONS:
+                    _check_peer(policy, budget, socket_path=sibling)
+                if inspect_monolithic_daemon_config(**config_inputs) != daemon_config:
+                    raise DirectLogProviderError("The monolithic daemon configuration changed across endpoint verification")
+            if require_listener() != (listener_inode, companions):
                 raise DirectLogProviderError("The dedicated listener changed across endpoint verification")
             if tuple(inspect_direct_log_storage(item, budget) for item in storage_policies) != storage:
                 raise DirectLogProviderError("The enrolled log storage caps changed across endpoint verification")
             with ExitStack() as sample:
                 require_current_daemon(sample)
-            _executable_at(process, executable)
+            _executable_at(process, executable, policy.executable_path)
             budget.check()
     except (DirectLogProviderError, TimeoutError):
         raise
     except (AttributeError, OSError, ValueError) as exc:
         raise DirectLogProviderError("Could not establish the enrolled direct-log provider and its exact endpoint") from exc
 
-    return DirectLogProviderFacts(
-        f"qemu+unix:///system?mode=direct&socket={policy.socket_path}", policy.pid, policy.start_ticks, root, root_mount,
+    facts = (
+        policy.uri, policy.pid, policy.start_ticks, root, root_mount,
         namespace, LogIdentity(*_identity(executable)), policy.socket_identity, listener_inode, *storage,
     )
+    if monolithic is not None:
+        if daemon_config is None or len(companions) != 2 or len({listener_inode, *(item[1] for item in companions)}) != 3:
+            raise DirectLogProviderError("The monolithic provider did not establish three distinct local listeners")
+        return MonolithicDirectLogProviderFacts(*facts, daemon_config=daemon_config, companion_sockets=(companions[0], companions[1]))
+    return DirectLogProviderFacts(*facts)

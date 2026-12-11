@@ -9,7 +9,10 @@ from .boot_artifacts import BootArtifactsPolicy, MAX_BOOT_ARTIFACT_BYTES
 from .console_capture import LogIdentity
 from .controller import Budget
 from .direct_log_config import DirectLogConfigFacts, inspect_direct_log_config
-from .direct_log_provider import DirectLogProviderFacts, DirectLogProviderPolicy, inspect_direct_log_provider
+from .direct_log_provider import (
+    DirectLogProviderFacts, DirectLogProviderPolicy, MonolithicDirectLogProviderFacts, MonolithicDirectLogProviderPolicy,
+    inspect_direct_log_provider,
+)
 from .direct_log_storage import DirectLogStorageFacts, DirectLogStoragePolicy, inspect_direct_log_storage
 from .qemu_console_attachment import NetworkSmokeDirectConsoleAttachment, inspect_network_smoke_zero_nic_direct_console
 from .qemu_diagnostic_log import QemuDiagnosticLog, inspect_qemu_diagnostic_log
@@ -76,15 +79,16 @@ class NetworkSmokeDirectProviderPolicy:
 
     def __post_init__(self) -> None:
         if (
-            type(self.logs) is not NetworkSmokeDirectLogPolicy or type(self.daemon) is not DirectLogProviderPolicy
-            or self.daemon.socket_path != _DIRECT_SOCKET
+            type(self.logs) is not NetworkSmokeDirectLogPolicy
+            or type(self.daemon) not in (DirectLogProviderPolicy, MonolithicDirectLogProviderPolicy)
+            or (type(self.daemon) is DirectLogProviderPolicy and self.daemon.socket_path != _DIRECT_SOCKET)
             or type(self.driver_config_sha256) is not str or not _SHA256.fullmatch(self.driver_config_sha256)
         ):
-            raise NetworkSmokeDirectLogsError("Network smoke requires a dedicated write-capable modular provider")
+            raise NetworkSmokeDirectLogsError("Network smoke requires a dedicated write-capable libvirt provider")
 
     @property
     def uri(self) -> str:
-        return f"qemu+unix:///system?mode=direct&socket={self.daemon.socket_path}"
+        return self.daemon.uri
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +129,9 @@ def inspect_network_smoke_direct_provider(
         raise NetworkSmokeDirectLogsError("Direct provider observation requires its authorized enrollment")
     _require_boot_directory(policy.logs, boot)
     daemon = policy.daemon
+    monolithic = type(daemon) is MonolithicDirectLogProviderPolicy
+    if monolithic and peer_serial_storage is None:
+        raise NetworkSmokeDirectLogsError("The monolithic provider requires a paired lab and its second serial mount")
 
     def read_config() -> DirectLogConfigFacts:
         return inspect_direct_log_config(
@@ -137,7 +144,8 @@ def inspect_network_smoke_direct_provider(
         daemon, serial_storage=policy.logs.serial, diagnostics_storage=policy.logs.diagnostics, budget=budget,
         peer_serial_storage=peer_serial_storage,
     )
-    if endpoint.uri != policy.uri or read_config() != before:
+    endpoint_type = MonolithicDirectLogProviderFacts if monolithic else DirectLogProviderFacts
+    if type(endpoint) is not endpoint_type or endpoint.uri != policy.uri or read_config() != before:
         raise NetworkSmokeDirectLogsError("The direct provider URI or launch configuration differs from enrollment")
     budget.check()
     return NetworkSmokeDirectProvider(endpoint, before)

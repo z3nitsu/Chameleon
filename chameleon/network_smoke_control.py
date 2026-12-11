@@ -12,6 +12,7 @@ from time import monotonic, sleep
 
 from .console_capture import ConsoleCaptureResult, LogIdentity
 from .controller import Budget, ContainmentRejected
+from .direct_log_provider import MonolithicDirectLogProviderPolicy
 from .evidence_manifest import canonical_json
 from .host_link_identity import HostLinkIdentityError, read_host_boot_id
 from .libvirt_control import CommandRunner, _READ_VIRSH, _VIRSH, _run_virsh
@@ -61,6 +62,8 @@ class NetworkSmokeLab(_DirectBootLab[_LogPolicy]):
         ):
             raise PreflightError("The network smoke lab requires its reviewed zero-NIC image and initrd pin")
         if type(self.log) is NetworkSmokeDirectProviderPolicy:
+            if type(self.log.daemon) is MonolithicDirectLogProviderPolicy:
+                raise PreflightError("The monolithic provider is enrolled through the paired controller")
             if self.console_attribution_policy_sha256 is not None:
                 raise PreflightError("Direct logging uses its own enrolled native observation policy")
             if self.storage.filesystem_device in (

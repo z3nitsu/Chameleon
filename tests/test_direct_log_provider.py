@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, call, patch
 from chameleon import direct_log_provider as provider
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget, RunCancelled
+from chameleon.direct_log_config import DirectLogConfigFacts
 from chameleon.direct_log_storage import DirectLogStorageFacts, DirectLogStoragePolicy
 
 BOOT = "aaaaaaaa-0000-4000-8000-000000000001"
@@ -21,6 +22,11 @@ ARGV = b"/usr/sbin/virtqemud\x00--timeout\x00120\x00"
 POLICY = provider.DirectLogProviderPolicy(
     pid=411, start_ticks=567, executable_sha256="a" * 64, argv_sha256=sha256(ARGV).hexdigest(),
     socket_path="/run/libvirt/virtqemud-sock", socket_identity=LogIdentity(8, 772),
+)
+MONOLITHIC_ARGV = b"/usr/sbin/libvirtd\x00--config\x00/etc/libvirt/libvirtd.conf\x00"
+MONOLITHIC_POLICY = provider.MonolithicDirectLogProviderPolicy(
+    pid=411, start_ticks=567, executable_sha256="a" * 64, argv_sha256=sha256(MONOLITHIC_ARGV).hexdigest(),
+    socket_path="/run/libvirt/libvirt-sock", socket_identity=LogIdentity(8, 772), daemon_config_sha256="b" * 64,
 )
 SERIAL = DirectLogStoragePolicy(
     directory="/var/tmp/chameleon-serial", directory_owner_uid=1000, directory_identity=LogIdentity(42, 1),
@@ -33,6 +39,13 @@ LISTENER = b"0000000000000000: 00000002 00000000 00010000 0001 01 1977 /run/libv
 UNIX_TABLE = provider._UNIX_HEADER + b"\n" + LISTENER
 PROC_STATUS = b"Name:\tvirtqemud\nTgid:\t411\nNSpid:\t411\nUid:\t0\t0\t0\t0\n"
 PROC_STAT = b"411 (virtqemud) S " + b"0 " * 18 + b"567\n"
+MONOLITHIC_STATUS = PROC_STATUS.replace(b"virtqemud", b"libvirtd") + b"Gid:\t0\t0\t0\t0\n"
+MONOLITHIC_ENV = b"PATH=/usr/sbin:/usr/bin:/sbin:/bin\0LC_ALL=C\0"
+MONOLITHIC_TABLE = provider._UNIX_HEADER + b"\n" + b"".join(
+    f"0000000000000000: 00000002 00000000 00010000 0001 01 {inode} {name}\n".encode("ascii")
+    for inode, name in enumerate((MONOLITHIC_POLICY.socket_path, *provider._MONOLITHIC_COMPANIONS), start=1977)
+)
+DAEMON_CONFIG = DirectLogConfigFacts(411, 567, BOOT, "b" * 64, LogIdentity(5, 92), 201, 0o600, 3, 4)
 
 
 def stage():
@@ -63,6 +76,32 @@ class ProviderProfileTests(unittest.TestCase):
             with self.subTest(events=events), patch.object(provider, "_read_entry", side_effect=events):
                 with self.assertRaises(provider.DirectLogProviderError):
                     provider._require_generation(10, POLICY)
+
+    def test_monolithic_launch_binds_exact_argv_root_group_and_clean_environment(self):
+        with patch.object(provider, "_read_entry", side_effect=[PROC_STAT, MONOLITHIC_STATUS, MONOLITHIC_ARGV, MONOLITHIC_ENV]):
+            provider._require_generation(10, MONOLITHIC_POLICY)
+        for values in (
+            [PROC_STAT, MONOLITHIC_STATUS.replace(b"Gid:\t0", b"Gid:\t1000")],
+            [PROC_STAT, MONOLITHIC_STATUS, MONOLITHIC_ARGV + b"--listen\0"],
+            [PROC_STAT, MONOLITHIC_STATUS, MONOLITHIC_ARGV, MONOLITHIC_ENV + b"LISTEN_FDS=3\0"],
+            [PROC_STAT, MONOLITHIC_STATUS, MONOLITHIC_ARGV, MONOLITHIC_ENV + b"LD_PRELOAD=foreign.so\0"],
+            [PROC_STAT, MONOLITHIC_STATUS, MONOLITHIC_ARGV, MONOLITHIC_ENV[:-1]],
+        ):
+            with self.subTest(values=values), patch.object(provider, "_read_entry", side_effect=values):
+                with self.assertRaises(provider.DirectLogProviderError):
+                    provider._require_generation(10, MONOLITHIC_POLICY)
+
+    def test_monolithic_companion_socket_requires_private_effective_permissions(self):
+        fields = {"st_mode": stat.S_IFSOCK | 0o600, "st_nlink": 1, "st_uid": 0, "st_gid": 0, "st_dev": 8, "st_ino": 772}
+        with patch.object(provider, "_entry_stat", return_value=SimpleNamespace(**fields)):
+            self.assertEqual(provider._private_monolithic_socket(9, "libvirt-sock-ro"), LogIdentity(8, 772))
+        for update in (
+            {"st_mode": stat.S_IFSOCK | 0o660}, {"st_mode": stat.S_IFLNK | 0o777},
+            {"st_nlink": 2}, {"st_uid": 1000}, {"st_gid": 1000},
+        ):
+            with self.subTest(update=update), patch.object(provider, "_entry_stat", return_value=SimpleNamespace(**(fields | update))):
+                with self.assertRaises(provider.DirectLogProviderError):
+                    provider._private_monolithic_socket(9, "libvirt-sock-ro")
 
     def test_named_listener_identifies_only_bound_stream_listener(self):
         self.assertEqual(provider._listener_inode(UNIX_TABLE, POLICY.socket_path), 1977)
@@ -191,8 +230,8 @@ class ProviderObservationTests(unittest.TestCase):
         self.exe_end = self.enterContext(patch.object(provider, "_executable_at"))
         self.peer = self.enterContext(patch.object(provider, "_check_peer"))
 
-    def observe(self, budget=None, diagnostics=DIAGNOSTICS, peer=None):
-        return provider.inspect_direct_log_provider(POLICY, serial_storage=SERIAL, diagnostics_storage=diagnostics,
+    def observe(self, budget=None, diagnostics=DIAGNOSTICS, peer=None, policy=POLICY):
+        return provider.inspect_direct_log_provider(policy, serial_storage=SERIAL, diagnostics_storage=diagnostics,
                                                     budget=budget or stage(), peer_serial_storage=peer)
 
     def test_success_brackets_explicit_endpoint_with_root_generation_listener_and_caps(self):
@@ -221,6 +260,51 @@ class ProviderObservationTests(unittest.TestCase):
         self.assertEqual(got.peer_serial_storage, measured_storage(PEER_SERIAL, None))
         self.assertEqual(self.storage.call_args_list, [call(policy, launch) for policy in (SERIAL, DIAGNOSTICS, PEER_SERIAL)] * 2)
         self.peer.assert_called_once()
+
+    def test_monolithic_endpoint_binds_its_acl_configuration_and_all_daemon_listeners(self):
+        other_sockets = (LogIdentity(8, 773), LogIdentity(8, 774))
+        self.table.return_value = MONOLITHIC_TABLE
+        with (
+            patch.object(provider, "inspect_monolithic_daemon_config", return_value=DAEMON_CONFIG) as config,
+            patch.object(provider, "_private_monolithic_socket", side_effect=[MONOLITHIC_POLICY.socket_identity, *other_sockets] * 2),
+        ):
+            got = self.observe(peer=PEER_SERIAL, policy=MONOLITHIC_POLICY)
+        self.assertIs(type(got), provider.MonolithicDirectLogProviderFacts)
+        self.assertEqual(got.uri, "qemu+unix:///system?mode=legacy&socket=/run/libvirt/libvirt-sock")
+        self.assertEqual((got.listener_inode, got.daemon_config), (1977, DAEMON_CONFIG))
+        self.assertEqual(got.companion_sockets, ((other_sockets[0], 1978), (other_sockets[1], 1979)))
+        self.assertEqual(config.call_count, 2)
+        self.assertEqual(config.call_args.kwargs["config_sha256"], MONOLITHIC_POLICY.daemon_config_sha256)
+        self.assertEqual(
+            [observed.kwargs.get("socket_path") for observed in self.peer.call_args_list],
+            [None, *provider._MONOLITHIC_COMPANIONS],
+        )
+        self.assertEqual(
+            [observed.args[3] for observed in self.listener.call_args_list], [1977, 1978, 1979] * 2,
+        )
+
+    def test_monolithic_endpoint_refuses_unpaired_or_missing_companion_before_peer_probe(self):
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "paired deployment"):
+            self.observe(policy=MONOLITHIC_POLICY)
+        self.storage.assert_not_called()
+        self.table.return_value = MONOLITHIC_TABLE.replace(b"libvirt-sock-ro", b"unrelated-sock")
+        with (
+            patch.object(provider, "inspect_monolithic_daemon_config", return_value=DAEMON_CONFIG),
+            patch.object(provider, "_private_monolithic_socket", return_value=MONOLITHIC_POLICY.socket_identity),
+            self.assertRaisesRegex(provider.DirectLogProviderError, "no unique listener"),
+        ):
+            self.observe(peer=PEER_SERIAL, policy=MONOLITHIC_POLICY)
+        self.peer.assert_not_called()
+
+    def test_monolithic_endpoint_refuses_daemon_config_drift_after_peer_probe(self):
+        self.table.return_value = MONOLITHIC_TABLE
+        with (
+            patch.object(provider, "inspect_monolithic_daemon_config", side_effect=[DAEMON_CONFIG, replace(DAEMON_CONFIG, config_ctime_ns=5)]),
+            patch.object(provider, "_private_monolithic_socket", return_value=MONOLITHIC_POLICY.socket_identity),
+            self.assertRaisesRegex(provider.DirectLogProviderError, "configuration changed across endpoint verification"),
+        ):
+            self.observe(peer=PEER_SERIAL, policy=MONOLITHIC_POLICY)
+        self.assertEqual(self.peer.call_count, 3)
 
     def test_rejects_a_peer_mount_alias_before_connecting(self):
         with self.assertRaisesRegex(provider.DirectLogProviderError, "separate enrolled"):
