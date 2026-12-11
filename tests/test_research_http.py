@@ -36,6 +36,7 @@ RUNS = "/api/v1/runs"
 EVENTS = f"{RUNS}/{FIRST}/events"
 COMPARE = "/api/v1/compare"
 REPLAY = "/api/v1/replay/prepare"
+VERIFY_REPLAY = "/api/v1/replay/verify"
 CONTROLLER_STATUS = "/api/v1/controller/status"
 NETWORK_VALIDATE = "/api/v1/network/validate"
 BROKER_ISOLATION_VERIFY = "/api/v1/network/broker-isolation/verify"
@@ -44,10 +45,16 @@ UDP_MANIFEST = "a1" * 32
 DNS_STUDIES = "/api/v1/dns-studies"
 
 
-def seal(root: Path, run_id: str, world_name: str = "blackout") -> None:
+def seal(
+    root: Path, run_id: str, world_name: str = "blackout", *, replay_of: str | None = None,
+    replay_source_manifest_sha256: str | None = None,
+) -> None:
     metadata = evidence_fixture.metadata()
     world = load_world(evidence_fixture.REPOSITORY / "examples" / f"{world_name}.v1.json")
     metadata.update(experiment_id=run_id, world=world.settings(), world_sha256=world.sha256)
+    metadata["replay_of"] = replay_of
+    if replay_source_manifest_sha256 is not None:
+        metadata["replay_source_manifest_sha256"] = replay_source_manifest_sha256
     writer = EvidenceWriter(root, metadata)
     writer.add_artifact("source-log", "test-source", io.BytesIO(b"start\n" + RAW + b"finish\n"))
     event = evidence_fixture.observed()
@@ -399,6 +406,59 @@ class ResearchHTTPTests(unittest.TestCase):
         self.assertEqual({path.name for path in self.root.iterdir()}, {FIRST, SECOND})
         self.assertEqual(before, {path.relative_to(self.root): path.read_bytes()
                                   for path in self.root.glob("*/*") if path.is_file()})
+
+    def test_replay_verification_resolves_the_pinned_original_in_the_selected_root(self) -> None:
+        candidate = self.root / "candidate"
+        candidate.mkdir()
+        self.server._api = ResearchAPI(self.root, candidate_root=candidate)
+        seal(candidate, FIRST)
+        original = EvidenceBundle.open(candidate, FIRST)
+        seal(self.root, SECOND, replay_of=FIRST, replay_source_manifest_sha256=original.manifest.sha256)
+        successor = EvidenceBundle.open(self.root, SECOND)
+        request = {"run_id": SECOND, "manifest_sha256": successor.manifest.sha256, "source": "candidate"}
+        before = {path.relative_to(self.root): path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+
+        status, _, lineage = self.exchange("POST", VERIFY_REPLAY, body=request)
+        self.assertEqual((status, lineage["scope"]), (200, "verified-replay-lineage"))
+        self.assertEqual(lineage["source"], {
+            "experiment_id": FIRST, "manifest_sha256": original.manifest.sha256, "exit_code": 0,
+        })
+        self.assertEqual(lineage["replay"], {
+            "experiment_id": SECOND, "manifest_sha256": successor.manifest.sha256, "exit_code": 0,
+        })
+        self.assertEqual(before, {path.relative_to(self.root): path.read_bytes()
+                                  for path in self.root.rglob("*") if path.is_file()})
+        self.assert_error(self.exchange("POST", VERIFY_REPLAY, body={"run_id": SECOND}), 404, "not_found")
+        self.assert_error(self.exchange("POST", VERIFY_REPLAY, body=request | {"run_id": FIRST}), 404, "not_found")
+        self.assert_error(self.exchange("POST", VERIFY_REPLAY, body=request | {"manifest_sha256": "0" * 64}),
+                          409, "incompatible")
+
+        source_path = candidate / FIRST
+        artifact = source_path / "artifact-source-log.raw"
+        artifact.write_bytes(b"changed")
+        unavailable = self.exchange("POST", VERIFY_REPLAY, body=request)
+        self.assert_error(unavailable, 503, "unavailable")
+        self.assertNotIn(str(candidate), unavailable[2]["error"]["message"])
+        artifact.write_bytes(before[artifact.relative_to(self.root)])
+        manifest_path = source_path / "manifest.json"
+        reseal = json.loads(manifest_path.read_bytes())
+        reseal["limitations"].append("Synthetic same-ID replacement manifest")
+        manifest_path.write_bytes(canonical_json(reseal) + b"\n")
+        self.assertTrue(EvidenceBundle.open(candidate, FIRST).verify())
+        self.assert_error(self.exchange("POST", VERIFY_REPLAY, body=request), 409, "incompatible")
+
+    def test_replay_verification_rejects_unpinned_history_and_invalid_requests(self) -> None:
+        seal(self.root, FIRST)
+        seal(self.root, SECOND, replay_of=FIRST)
+        request = {"run_id": SECOND}
+        self.assert_error(self.exchange("POST", VERIFY_REPLAY, body=request), 409, "incompatible")
+        self.assert_error(self.exchange("POST", VERIFY_REPLAY, body=request, authorize=False), 401, "unauthorized")
+        self.assert_error(self.exchange("GET", VERIFY_REPLAY), 405, "method_not_allowed")
+        self.assert_error(self.exchange("POST", VERIFY_REPLAY + "?source=candidate", body=request), 400, "invalid_request")
+        for body in ({}, {"run_id": 1}, request | {"source": "/tmp/evidence"}, request | {"source": None},
+                     request | {"manifest_sha256": None}, request | {"path": "other"}):
+            with self.subTest(body=body):
+                self.assert_error(self.exchange("POST", VERIFY_REPLAY, body=body), 400, "invalid_request")
 
     def test_workspace_serves_only_fixed_assets_under_the_evidence_boundary(self) -> None:
         assets = {b"/workspace": (b"<!doctype html><title>Chameleon</title>", b"text/html; charset=utf-8")}

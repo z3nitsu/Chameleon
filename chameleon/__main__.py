@@ -309,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--port", type=int, default=0, help="IPv4 loopback port, or 0 for an available port")
     serve.add_argument("--workspace", action="store_true", help="Serve the built graphical workspace")
 
-    replay = commands.add_parser("replay", help="Check inputs for replay from a sealed experiment")
+    replay = commands.add_parser("replay", help="Prepare, execute, or verify a replay")
     replay_actions = replay.add_subparsers(dest="action", required=True)
     prepare = replay_actions.add_parser("prepare", help="Verify and export a replay plan without starting a run")
     prepare.add_argument("root", type=Path, help="Private evidence root directory")
@@ -320,6 +320,11 @@ def main(argv: list[str] | None = None) -> int:
     execute.add_argument("--lab", required=True, type=Path, help="Private operator enrollment JSON")
     execute.add_argument("--state", required=True, type=Path, help="Existing state directory containing source evidence")
     execute.add_argument("--manifest-sha256", help="Expected source manifest SHA-256 from the replay plan")
+    verify_replay = replay_actions.add_parser("verify", help="Verify a completed replay against its recorded source")
+    verify_replay.add_argument("root", type=Path, help="Private evidence root containing the completed replay")
+    verify_replay.add_argument("experiment_id", help="Replay UUID as 32 lowercase hex characters")
+    verify_replay.add_argument("--source-root", type=Path, help="Separate private evidence root containing the original run")
+    verify_replay.add_argument("--manifest-sha256", help="Previously recorded manifest SHA-256 of the replay")
 
     args = parser.parse_args(argv)
     try:
@@ -658,6 +663,17 @@ def main(argv: list[str] | None = None) -> int:
             except ControllerStatusError as exc:
                 raise ConfigurationError(str(exc)) from exc
             output = {"ok": True, **observed.to_dict()}
+        elif args.command == "replay" and args.action == "verify":
+            from .evidence import EvidenceBundle, EvidenceError
+            from .replay_verification import replay_source_pin, verify_replay_bundles
+
+            try:
+                successor = EvidenceBundle.open(args.root, args.experiment_id)
+                source_id, _ = replay_source_pin(successor, manifest_sha256=args.manifest_sha256)
+                original = EvidenceBundle.open(args.source_root or args.root, source_id)
+                output = {"ok": True, **verify_replay_bundles(original, successor)}
+            except EvidenceError as exc:
+                raise ConfigurationError(str(exc)) from exc
         else:
             from .evidence import EvidenceError
             from .replay import prepare_replay

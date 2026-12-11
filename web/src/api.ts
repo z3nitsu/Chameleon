@@ -341,6 +341,33 @@ export interface ReplayPlan extends WorldValidation {
   required_coverage: { collector_id: string; event_type: string }[];
 }
 
+export interface ReplayLineageSelection {
+  runId: string;
+  manifestSha256: string;
+  exitCode: number;
+  sourceRunId: string;
+  sourceManifestSha256: string;
+}
+
+interface ReplayLineageRun {
+  experiment_id: string;
+  manifest_sha256: string;
+  exit_code: number;
+}
+
+export interface ReplayLineage {
+  schema_version: 1;
+  scope: 'verified-replay-lineage';
+  source: ReplayLineageRun;
+  replay: ReplayLineageRun;
+  fixture: ReplayPlan['fixture'];
+  world_sha256: string;
+  lab_binding_sha256: string;
+  collectors: ReplayPlan['collectors'];
+  required_coverage: ReplayPlan['required_coverage'];
+  paired_enrollment_sha256: string | null;
+}
+
 export interface FixtureReceipt {
   source: 'fixture';
   event: string;
@@ -544,6 +571,10 @@ function isUdpCounter(value: unknown): value is RecordedInteger {
 
 function isDigest(value: unknown): value is string {
   return typeof value === 'string' && SHA256.test(value);
+}
+
+function isExitCode(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= -(2 ** 31) && value < 2 ** 31;
 }
 
 function isLogicalId(value: unknown): value is string {
@@ -1056,6 +1087,30 @@ export class ResearchClient {
       throw new ResearchError('response', 'The replay plan does not match the selected source evidence.');
     }
     return plan;
+  }
+
+  async verifyReplay(selection: ReplayLineageSelection, signal?: AbortSignal): Promise<ReplayLineage> {
+    const { runId, manifestSha256, exitCode, sourceRunId, sourceManifestSha256 } = selection;
+    if (!isRunId(runId) || !isRunId(sourceRunId) || sourceRunId === runId || !isDigest(manifestSha256)
+        || !isDigest(sourceManifestSha256) || !isExitCode(exitCode)) {
+      throw new ResearchError('invalid_request', 'Select a sealed replay with a source manifest to verify.');
+    }
+    const report = await this.request<ReplayLineage>('/replay/verify', signal,
+      JSON.stringify({ run_id: runId, manifest_sha256: manifestSha256 }));
+    if (report?.schema_version !== 1 || report.scope !== 'verified-replay-lineage'
+        || report.replay?.experiment_id !== runId || report.replay.manifest_sha256 !== manifestSha256
+        || report.replay.exit_code !== exitCode || report.source?.experiment_id !== sourceRunId
+        || report.source.manifest_sha256 !== sourceManifestSha256 || !isExitCode(report.source.exit_code)
+        || !isLogicalId(report.fixture?.id) || !isDigest(report.fixture.sha256)
+        || !isDigest(report.world_sha256) || !isDigest(report.lab_binding_sha256)
+        || (report.paired_enrollment_sha256 !== null && !isDigest(report.paired_enrollment_sha256))
+        || !Array.isArray(report.collectors) || !report.collectors.every(item => isLogicalId(item?.id)
+          && typeof item.version === 'string')
+        || !Array.isArray(report.required_coverage) || !report.required_coverage.every(item => isLogicalId(item?.collector_id)
+          && isLogicalId(item.event_type))) {
+      throw new ResearchError('response', 'The verification response does not match the selected replay evidence.');
+    }
+    return report;
   }
 
   validateWorld(world: unknown, signal?: AbortSignal): Promise<WorldValidation> {

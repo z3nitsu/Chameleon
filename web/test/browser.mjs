@@ -135,6 +135,16 @@ for identifier, world_name, phase in (('a' * 32, 'blackout', 'execute'), ('b' * 
         offset += len(line)
     seal(writer, scopes)
 
+replay_source = EvidenceBundle.open(root, 'a' * 32)
+replay_run = '8' * 32
+replay_fields = {**replay_source.manifest.run.to_dict(),
+                 'experiment_id': replay_run, 'replay_of': replay_source.manifest.run.experiment_id,
+                 'replay_source_manifest_sha256': replay_source.manifest.sha256}
+replay_writer = EvidenceWriter(root, replay_fields)
+replay_writer.add_artifact('source-log', 'test-source', io.BytesIO(b'start\\nexecute\\nfinish\\n'))
+replay_writer.add_event({**observed(), 'experiment_id': replay_run})
+seal(replay_writer, [coverage()], exit_code=7)
+
 independent = '9' * 32
 independent_world = load_world(Path('examples/ghost-internet.v1.json'))
 fields = metadata()
@@ -706,6 +716,58 @@ try {
   const replayDownload = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Export plan', exact: true }).click();
   assert.deepEqual(JSON.parse(await readFile(await (await replayDownload).path(), 'utf8')), replayPlan);
+
+  const verifyReplay = page.getByRole('button', { name: 'Verify replay', exact: true });
+  assert.equal(await verifyReplay.count(), 0);
+  const replaySuccessor = '8'.repeat(32);
+  const successorManifestPath = join(primaryRoot, replaySuccessor, 'manifest.json');
+  const successorManifest = await readFile(successorManifestPath);
+  const successorDigest = createHash('sha256').update(successorManifest).digest('hex');
+  await page.getByRole('button', { name: `Blackout run ${replaySuccessor}`, exact: true }).click();
+  const verifiedLineage = page.getByRole('region', { name: 'Replay lineage verified', exact: true });
+  const exportLineage = page.getByRole('button', { name: 'Export verification', exact: true });
+  await verifyReplay.waitFor();
+  const verificationPath = '/api/v1/replay/verify';
+  async function requestReplayVerification() {
+    const waiting = page.waitForResponse(response => new URL(response.url()).pathname === verificationPath
+      && response.request().method() === 'POST');
+    await verifyReplay.click();
+    const response = await waiting;
+    assert.deepEqual(response.request().postDataJSON(), { run_id: replaySuccessor, manifest_sha256: successorDigest });
+    return response;
+  }
+
+  const verified = await requestReplayVerification();
+  assert.equal(verified.status(), 200);
+  const lineage = await verified.json();
+  assert.equal(lineage.scope, 'verified-replay-lineage');
+  assert.deepEqual(lineage.source, { experiment_id: replaySource, manifest_sha256: replayManifestSha256, exit_code: 0 });
+  assert.deepEqual(lineage.replay, { experiment_id: replaySuccessor, manifest_sha256: successorDigest, exit_code: 7 });
+  await verifiedLineage.waitFor();
+  assert.deepEqual(await verifiedLineage.locator('dt').allTextContents(), ['Verified source', 'Source exit code', 'Replay exit code']);
+  assert.deepEqual(await verifiedLineage.locator('dd').allTextContents(), [replaySource, '0', '7']);
+  const lineageDownload = page.waitForEvent('download');
+  await exportLineage.click();
+  const downloadedLineage = await lineageDownload;
+  assert.equal(downloadedLineage.suggestedFilename(), `chameleon-${replaySuccessor}-replay-verification.json`);
+  assert.deepEqual(JSON.parse(await readFile(await downloadedLineage.path(), 'utf8')), lineage);
+
+  for (const alter of [
+    report => ({ ...report, source: { ...report.source, manifest_sha256: '0'.repeat(64) } }),
+    report => ({ ...report, replay: { ...report.replay, exit_code: 0 } }),
+  ]) {
+    await page.route(url => url.pathname === verificationPath, async route => {
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      await route.fulfill({ response, json: alter(await response.json()) });
+    }, { times: 1 });
+    assert.equal((await requestReplayVerification()).status(), 200);
+    await page.getByRole('alert').filter({ hasText: 'The verification response does not match the selected replay evidence.' }).waitFor();
+    await verifiedLineage.waitFor({ state: 'detached' });
+    assert.equal(await exportLineage.count(), 0);
+  }
+  assert.deepEqual(await readFile(replayManifestPath), replayManifest);
+  assert.deepEqual(await readFile(successorManifestPath), successorManifest);
 
   await page.getByRole('button', { name: `Ghost Internet run ${'b'.repeat(32)}`, exact: true }).click();
   const views = page.getByRole('navigation', { name: 'Evidence views' });
@@ -1491,7 +1553,7 @@ try {
   assert.deepEqual(reportPosts, ['/api/v1/compare', '/api/v1/compare', '/api/v1/fixture-profiles']);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packets, local broker isolation, DNS studies, finding timelines, comparison reports and exports, replay preparation, recorded world export, topology validation and export, and read-only controller status.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packets, local broker isolation, DNS studies, finding timelines, comparison reports and exports, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

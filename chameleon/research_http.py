@@ -53,6 +53,7 @@ _RECEIPT_RAW = re.compile(rb"/api/v1/runs/([^/]+)/fixture-receipts/([^/]+)/raw")
 _NETWORK_VALIDATE = b"/api/v1/network/validate"
 _BROKER_ISOLATION_VERIFY = b"/api/v1/network/broker-isolation/verify"
 _REPORT_VERIFY = b"/api/v1/reports/verify"
+_REPLAY_VERIFY = b"/api/v1/replay/verify"
 _UDP_PROBES = re.compile(
     rb"/api/v1/udp-probes(?:/([^/]+)(?:/(workload-resources|exchanges/(?:probe-forwarded|reply-denied|control-forwarded)))?)?",
 )
@@ -385,6 +386,16 @@ class _ResearchHandler(BaseRequestHandler):
             return {"environment": environment.settings(), "environment_sha256": environment.sha256}
 
         length = self._body_length(headers)
+
+        if path == _REPLAY_VERIFY:
+            _method(method, b"POST")
+            _query(query)
+            body = self._json_body(headers, prefix, length, deadline)
+            if not {"run_id"} <= body.keys() <= {"run_id", "manifest_sha256", "source"} or any(
+                type(value) is not str for value in body.values()
+            ):
+                raise _invalid("Replay verification requires an experiment ID and accepts an optional manifest digest and source.")
+            return api.verify_replay(body["run_id"], manifest_sha256=body.get("manifest_sha256"), source=body.get("source"))
 
         if path in (b"/api/v1/compare", b"/api/v1/fixture-profiles", b"/api/v1/replay/prepare", b"/api/v1/world/validate"):
             _method(method, b"POST")

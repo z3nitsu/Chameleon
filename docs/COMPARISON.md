@@ -144,4 +144,17 @@ python3 -m chameleon paired replay "$SOURCE_ID" --lab "$LAB" --state "$STATE" \
 
 Replay checks the source manifest, paired deployment, world digest, timeout, and collector policy before executing. It also reparses the sealed simulator readiness and any selected packet, HTTP, and QEMU resource artifacts. Paired resource observations retain separate analysis and simulator series. A successful replay seals a new bundle linked to the source ID and manifest digest. [Paired operations](INSTALL.md#paired-connected-worlds) · [Host resource observations](COLLECTION.md#host-qemu-resource-observations)
 
+## Verifying a completed replay
+
+Verify both retained bundles using the completed replay's recorded source ID and manifest SHA-256. The optional `--manifest-sha256` identifies a previously reviewed replay bundle. Use `--source-root` when the original lives in another private evidence directory.
+
+```sh
+chameleon replay verify "$EVIDENCE_ROOT" "$REPLAY_ID" \
+  --manifest-sha256 "$REPLAY_MANIFEST_SHA256"
+```
+
+The read-only report checks both sealed bundles and their matching fixture, world, timeout, lab and baseline, collector versions, and required coverage. For paired runs it also checks the same typed pair enrollment and reparses both original readiness receipts. It identifies each manifest and reports the two exit codes independently. Use a comparison report to analyze behavioral differences. [Comparison reports](#research-comparisons-and-replay)
+
+Both bundles need complete evidence, verified cleanup, and a recorded exit code. Replay bundles without a recorded source digest cannot establish an exact revision through this check. Keep the original and replay bundles under trusted custody. Live replay admission and containment remain separate qualification steps.
+
 To share just the world, run `python -m chameleon world export examples/ghost-internet.v1.json`. Its output is a standalone effective world document and can be loaded by `world validate` or `world compile`.

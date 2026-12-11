@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { EvidenceSource, RawReference, RecordedWorldSelection, ResearchClient, RunSummary } from './api';
+import type {
+  EvidenceSource, RawReference, RecordedWorldSelection, ReplayLineage, ReplayLineageSelection, ReplayPlan, ResearchClient, RunSummary,
+} from './api';
 import './run-workspace.css';
 
 type Page = Awaited<ReturnType<ResearchClient['events']>>;
 type Observation = Page['events'][number];
 type Raw = Awaited<ReturnType<ResearchClient['inspect']>>;
 type InspectedEvidence = { raw: Raw; observation?: Observation };
-type Replay = Awaited<ReturnType<ResearchClient['prepareReplay']>>;
 type Filter = NonNullable<Parameters<ResearchClient['events']>[1]>;
 type EventKind = NonNullable<Filter['event_type']>;
 type Clock = Observation['observed_at'];
@@ -264,11 +265,11 @@ function RawPreview({ raw }: { raw: Raw }) {
   </>;
 }
 
-function downloadPlan(plan: Replay, runId: string) {
-  const url = URL.createObjectURL(new Blob([JSON.stringify(plan, null, 2), '\n'], { type: 'application/json' }));
+function downloadReplayJson(report: ReplayPlan | ReplayLineage, runId: string, kind: 'plan' | 'verification') {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2), '\n'], { type: 'application/json' }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = `chameleon-${runId.replace(/[^a-z0-9-]/gi, '')}-replay-plan.json`;
+  link.download = `chameleon-${runId.replace(/[^a-z0-9-]/gi, '')}-replay-${kind}.json`;
   document.body.append(link);
   try {
     link.click();
@@ -290,6 +291,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const [retry, setRetry] = useState(0);
   const [rawRetry, setRawRetry] = useState(0);
   const [replayRequest, setReplayRequest] = useState<{ client: ResearchClient; manifestSha256: string }>();
+  const [lineageRequest, setLineageRequest] = useState<{ client: ResearchClient; selection: ReplayLineageSelection }>();
   const [selection, setSelection] = useState<{ client: ResearchClient; id: string | undefined; event?: Observation }>({ client, id: focusEventId });
   const opener = useRef<HTMLButtonElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -332,14 +334,27 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
     }
     return { raw, observation };
   } : null, [client, runId, canReadEvidence, selectedId, rawRetry, source, manifestSha256, pin]);
-  const fetchReplay = useMemo<Request<Replay> | null>(() => (
+  const fetchReplay = useMemo<Request<ReplayPlan> | null>(() => (
     !pin && canReadEvidence && replayRequest?.client === client && replayRequest.manifestSha256 === manifestSha256
       ? signal => client.prepareReplay(runId, signal, replayRequest.manifestSha256) : null
   ), [client, runId, pin, canReadEvidence, manifestSha256, replayRequest]);
+  const lineageSelection = useMemo<ReplayLineageSelection | undefined>(() => {
+    if (pin || run?.availability !== 'sealed' || run.outcome !== 'completed' || run.exit_code == null
+        || !run.manifest_sha256 || !run.replay_of || !run.replay_source_manifest_sha256) return undefined;
+    return {
+      runId, manifestSha256: run.manifest_sha256, exitCode: run.exit_code,
+      sourceRunId: run.replay_of, sourceManifestSha256: run.replay_source_manifest_sha256,
+    };
+  }, [pin, run, runId]);
+  const fetchLineage = useMemo<Request<ReplayLineage> | null>(() => (
+    lineageSelection && lineageRequest?.client === client && lineageRequest.selection === lineageSelection
+      ? signal => client.verifyReplay(lineageSelection, signal) : null
+  ), [client, lineageSelection, lineageRequest]);
 
   const rawResult = useLoad(fetchRaw);
   const pageResult = useLoad(fetchPage);
   const replayResult = useLoad(fetchReplay);
+  const lineageResult = useLoad(fetchLineage);
   const page = pageResult.phase === 'ready' ? pageResult.value : undefined;
   const outcome = page?.outcome ?? run?.outcome;
   const cleanup = page?.cleanup ?? run?.cleanup;
@@ -362,13 +377,17 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   return <section className="panel run-workspace" aria-label="Run evidence">
     <header className="section-head run-heading">
       <div><h2 ref={heading} tabIndex={-1}>Run evidence</h2><p className="mono subtle">{runId}</p></div>
-      {!pin && (worldSha256 || canReplay) && <div className="toolbar">
+      {!pin && (worldSha256 || canReplay || lineageSelection) && <div className="toolbar">
         {worldSha256 && <button className="button" type="button" onClick={() => onOpenWorld({
           runId, worldSha256, source: 'primary',
         })}>Open recorded world</button>}
         {canReplay && manifestSha256 && <button className="button" type="button" disabled={replayResult.phase === 'loading'}
           onClick={() => setReplayRequest({ client, manifestSha256 })}>
           {replayResult.phase === 'loading' ? 'Preparing replay…' : 'Prepare replay'}
+        </button>}
+        {lineageSelection && <button className="button" type="button" disabled={lineageResult.phase === 'loading'}
+          onClick={() => setLineageRequest({ client, selection: lineageSelection })}>
+          {lineageResult.phase === 'loading' ? 'Verifying replay…' : 'Verify replay'}
         </button>}
       </div>}
     </header>
@@ -397,9 +416,23 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
       {replayResult.phase === 'error' && <p className="error" role="alert">{replayResult.message}</p>}
       {replayResult.phase === 'ready' && <div className="run-replay">
         <div><h3>Replay plan prepared</h3><p className="subtle">Use the source manifest SHA-256 from the exported plan when running the replay.</p></div>
-        <button className="button" type="button" onClick={() => downloadPlan(replayResult.value, runId)}>Export plan</button>
+        <button className="button" type="button" onClick={() => downloadReplayJson(replayResult.value, runId, 'plan')}>Export plan</button>
         <details><summary>View plan JSON</summary><pre className="run-preview run-preview-text" tabIndex={0}>{JSON.stringify(replayResult.value, null, 2)}</pre></details>
       </div>}
+      {lineageResult.phase === 'error' && <p className="error" role="alert">{lineageResult.message}</p>}
+      {lineageResult.phase === 'ready' && <section className="run-replay" aria-labelledby="verified-replay-heading">
+        <div>
+          <h3 id="verified-replay-heading">Replay lineage verified</h3>
+          <dl className="run-facts">
+            <div><dt>Verified source</dt><dd className="mono">{lineageResult.value.source.experiment_id}</dd></div>
+            <div><dt>Source exit code</dt><dd className="mono">{lineageResult.value.source.exit_code}</dd></div>
+            <div><dt>Replay exit code</dt><dd className="mono">{lineageResult.value.replay.exit_code}</dd></div>
+          </dl>
+        </div>
+        <button className="button" type="button" onClick={() => downloadReplayJson(lineageResult.value, runId, 'verification')}>
+          Export verification
+        </button>
+      </section>}
       <nav className="run-tab-list" aria-label="Evidence views">
         {(Object.keys(views) as View[]).map(label => <button key={label} type="button" aria-pressed={view === label} onClick={() => {
           setView(label);

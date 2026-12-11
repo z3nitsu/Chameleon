@@ -33,6 +33,7 @@ from .fixture_profile_report import FIXTURE_RECEIPT_KINDS, _fixture_profile_rece
 from .network_attribution import _LOGICAL_ID
 from .normalization import NormalizationError
 from .replay import ReplayError, ReplayPlan, prepare_bundle_replay
+from .replay_verification import replay_source_pin, verify_replay_bundles
 from .udp_peer_probe_batch_packet import (
     BATCH_UDP_PROBE_SCOPE, _MAX_BATCH_MARKER_BYTES, _VerifiedUdpProbeBatchPacket, _read_verified_udp_probe_batch_packet,
 )
@@ -824,3 +825,23 @@ class ResearchAPI:
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Replay source evidence is unavailable.") from None
         root.check()
         return plan
+
+    def verify_replay(
+        self, run_id: str, *, manifest_sha256: str | None = None, source: str | None = None,
+    ) -> dict[str, object]:
+        """Verify a retained successor and its original source using their recorded pins."""
+        run_id = _run_id(run_id)
+        source_root = self._source("primary" if source is None else source)
+        replay = self._primary.open(run_id, manifest_sha256=manifest_sha256)
+        try:
+            source_id, source_digest = replay_source_pin(replay, manifest_sha256=manifest_sha256)
+            original = source_root.open(source_id, manifest_sha256=source_digest)
+            report = verify_replay_bundles(original, replay)
+        except ReplayError:
+            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "The retained experiments do not establish a verified replay lineage.") from None
+        except (EvidenceError, EventValidationError, OSError):
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Retained replay evidence failed verification.") from None
+        self._primary.check()
+        if source_root is not self._primary:
+            source_root.check()
+        return report
