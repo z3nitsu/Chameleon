@@ -1,0 +1,270 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise the protected native isolation manifest and public command routing."""
+
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import asdict, replace
+from hashlib import sha256
+from io import StringIO
+import json
+from pathlib import Path
+from threading import Event
+from time import monotonic
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from chameleon import qemu_isolation_config as config
+from chameleon.__main__ import main
+from chameleon.broker_isolation_fixture import isolation_fixture
+from chameleon.config import MAX_CONFIG_BYTES, ConfigurationError
+from chameleon.controller import RunCancelled
+from chameleon.evidence_manifest import EvidenceError, canonical_json
+from chameleon.isolation_probe_enrollment import compile_isolation_probe
+from chameleon.isolation_probe_images import MAX_ISOLATION_PROBE_IMAGES_BYTES
+from chameleon.probe_profile import ISOLATION_PROBE_KERNEL_COMMAND_LINE
+from chameleon.qemu_isolation_study import NativeIsolationActiveRun, NativeIsolationStudyResult
+from chameleon.scoped_route_probe_receipt import ScopedIsolationProbeReceipt
+from chameleon.udp_peer_probe_trace import udp_probe_port_document
+from test_boot_artifacts import policy as boot_policy
+from test_qemu_udp_probe_config import _firmware_document
+
+
+_LAB = Path("/private/isolation/lab.json")
+_IMAGES = Path("/private/isolation/images/complete.json")
+_OUTPUT = Path("isolation-output")
+_ACTIVE = "7" * 32
+_BOOT = "a35cf345-23f7-4bf5-a902-98211777bb41"
+_UID = 1099
+
+
+def isolation_documents():
+    images = {"version": 1, "scope": "isolation-probe-images", "environments": []}
+    guests = []
+    for fixture in isolation_fixture():
+        instance = fixture.binding.instance_id
+        digest = fixture.binding.plan.sha256
+        group = {"instance_id": instance, "topology": f"topology-{instance}.json", "topology_sha256": digest, "images": []}
+        for port in fixture.ports:
+            number = len(guests) + 1
+            role = port.attachment.machine_id
+            routes, probe = compile_isolation_probe(
+                instance, role, environment_sha256=digest, guest_mac=port.guest_mac.hex(":"), frontend_mac=port.frontend_mac.hex(":"),
+            )
+            initrd = f"isolation-{instance}.{role}.cpio.gz"
+            archive_digest = f"{number:064x}"
+            build = ScopedIsolationProbeReceipt(
+                ISOLATION_PROBE_KERNEL_COMMAND_LINE, role, digest, routes.sha256, "a" * 64, "b" * 64, "c" * 64,
+                archive_digest, 1024 + number, probe.sha256,
+            )
+            group["images"].append({"role": role, "initrd": initrd, "guest_mac": port.guest_mac.hex(),
+                                    "frontend_mac": port.frontend_mac.hex(), "image": build.to_dict()})
+            guest_boot = boot_policy("/private/isolation/images", owner_uid=_UID)
+            guest_boot = replace(guest_boot, initrd=replace(
+                guest_boot.initrd, path=f"{guest_boot.directory}/{initrd}", sha256=archive_digest,
+            ))
+            admitted = replace(port, attachment=replace(port.attachment, adapter_id="native-lab", generation="epoch-1"))
+            guests.append({
+                "port": udp_probe_port_document(admitted), "domain_uuid": f"e2ad45ce-66ee-4997-9c86-{number:012x}",
+                "boot_artifacts": asdict(guest_boot), "vcpus": 1, "memory_mib": 512, "pci_slot": 5,
+                "console": {"path": f"/private/isolation/consoles/{instance}.{role}", "identity": {"device": 21, "inode": 10 + number},
+                            "directory_identity": {"device": 21, "inode": 7}},
+            })
+        images["environments"].append(group)
+    marker = canonical_json(images) + b"\n"
+    lab = {
+        "version": 1, "state": {"root": "/private/isolation/state", "uid": _UID, "device": 24,
+                                "directory_inode": 1, "journal_inode": 2, "deployment_sha256": "d" * 64},
+        "policy": {"executable_sha256": "e" * 64, "uid": _UID, "apparmor_profile": "chameleon-qemu",
+                   "serial_limit_bytes": 128 * 1024, "max_vcpus": 6, "max_memory_mib": 3072, "qemu_version": [10, 2, 1],
+                   "firmware": _firmware_document()},
+        "namespace": {"boot_id": _BOOT, "device": 4, "inode": 55}, "images_manifest": "/private/isolation/images/complete.json",
+        "images_manifest_sha256": sha256(marker).hexdigest(), "guests": guests,
+    }
+    return lab, marker
+
+
+def _command(*args):
+    stdout, stderr = StringIO(), StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        code = main(["network", *args])
+    if bool(stdout.getvalue()) == bool(stderr.getvalue()):
+        raise AssertionError("The command did not write to exactly one stream")
+    return code, json.loads(stderr.getvalue() if code else stdout.getvalue())
+
+
+class NativeIsolationConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.lab, self.marker = isolation_documents()
+        self.enterContext(patch.object(config, "sys", SimpleNamespace(platform="linux")))
+        self.read = self.enterContext(patch.object(config, "_read_operator_file", side_effect=self._read))
+
+    def _read(self, path, *, limit, label):
+        if path == _LAB:
+            self.assertEqual((limit, label), (MAX_CONFIG_BYTES, "native isolation study enrollment"))
+            return canonical_json(self.lab)
+        self.assertEqual((path, limit, label), (_IMAGES, MAX_ISOLATION_PROBE_IMAGES_BYTES, "isolation image manifest"))
+        return self.marker
+
+    def test_loads_only_the_exact_manifest_and_reorders_six_typed_guests(self):
+        self.lab["guests"].reverse()
+
+        result = config.load_native_isolation_config(_LAB)
+
+        self.assertEqual(self.read.call_count, 2)
+        self.assertEqual(tuple(group.environment.instance_id for group in result.groups), ("alpha", "beta"))
+        for group, fixed in zip(result.groups, isolation_fixture(), strict=True):
+            self.assertEqual(group.environment.plan, fixed.binding.plan)
+            self.assertEqual(tuple(guest.member.machine_id for guest in group.guests), ("sender", "receiver", "witness"))
+            for entry in group.guests:
+                guest = entry.guest
+                self.assertEqual((guest.kernel_cmdline, guest.initrd_bytes, guest.boot_artifacts.initrd.sha256), (
+                    ISOLATION_PROBE_KERNEL_COMMAND_LINE, entry.image.archive_bytes, entry.image.archive_sha256,
+                ))
+                self.assertEqual(guest.port.attachment.adapter_id, "native-lab")
+        self.assertEqual(len(result.state.members), 6)
+        self.assertEqual(result.namespace.boot_id, _BOOT)
+
+    def test_refuses_bad_pin_wrong_archive_and_duplicate_guests(self):
+        original, _ = isolation_documents()
+        for change, message in (
+            (lambda lab: lab.update(images_manifest_sha256="f" * 64), "recorded SHA-256"),
+            (lambda lab: lab["guests"][0]["boot_artifacts"]["initrd"].update(sha256="c" * 64), "initrd name or SHA-256"),
+            (lambda lab: lab["guests"][0]["boot_artifacts"]["initrd"].update(path="/private/isolation/images/relabelled.cpio.gz"),
+             "initrd name or SHA-256"),
+            (lambda lab: lab["guests"][0]["port"].update(guest_mac="020000000099"), "role and MACs"),
+            (lambda lab: lab["guests"].__setitem__(0, lab["guests"][1]), "repeats a fixed guest role"),
+        ):
+            self.lab = json.loads(json.dumps(original))
+            change(self.lab)
+            with self.subTest(message=message), self.assertRaisesRegex(ConfigurationError, message):
+                config.load_native_isolation_config(_LAB)
+
+    def test_refuses_unreviewed_fields_and_missing_authority_inputs_before_image_read(self):
+        for update in ({"version": True}, {"topology": "elsewhere.json"}, {"guests": []}, {"images_manifest_sha256": True}):
+            self.lab, _ = isolation_documents()
+            self.lab.update(update)
+            self.read.reset_mock()
+            with self.subTest(update=tuple(update)), self.assertRaises(ConfigurationError):
+                config.load_native_isolation_config(_LAB)
+            self.assertEqual(self.read.call_count, 1)
+
+
+class NativeIsolationCliTests(unittest.TestCase):
+    def setUp(self):
+        from chameleon import qemu_isolation_cli as cli
+
+        self.config = SimpleNamespace(state=object(), policy=SimpleNamespace(uid=_UID), namespace=object(),
+                                      groups=tuple(SimpleNamespace(environment=fixture.binding) for fixture in isolation_fixture()))
+        self.cancellation = Event()
+        self.namespace = object()
+        self.packet = object()
+        self.events = []
+        self.load = self.enterContext(patch.object(cli, "load_native_isolation_config", return_value=self.config))
+        self.pin = self.enterContext(patch.object(cli, "pin_network_namespace", side_effect=self._pin))
+        self.enterContext(patch.object(cli, "_cancellation_signals", side_effect=self._cancellation))
+        self.check = self.enterContext(patch.object(cli, "check_native_isolation_study"))
+        self.run = self.enterContext(patch.object(cli, "run_native_isolation_study", side_effect=self._run))
+        self.recover = self.enterContext(patch.object(cli, "recover_native_isolation_study"))
+        self.output = self.enterContext(patch.object(cli, "open_isolation_study_output", side_effect=self._open_output))
+        self.publish = self.enterContext(patch.object(cli, "publish_isolation_study_packet", side_effect=self._publish))
+        self.args = "--lab", str(_LAB), "--operator-authorized"
+
+    @contextmanager
+    def _pin(self, *, expected):
+        self.assertIs(expected, self.config.namespace)
+        self.events.append("namespace pinned")
+        yield self.namespace
+        self.events.append("namespace verified and closed")
+
+    @contextmanager
+    def _cancellation(self):
+        yield self.cancellation
+
+    @contextmanager
+    def _open_output(self, path, *, owner_uid, run_id):
+        self.events.append("output reserved")
+        try:
+            yield self.packet
+        finally:
+            self.events.append("output closed")
+
+    def _run(self, state, groups, **options):
+        options["reserve_output"]()
+        self.events.append("run retired")
+        return NativeIsolationStudyResult(options["budget"].run_id, (), (), 1, (), ())
+
+    def _publish(self, packet, groups, result, *, budget):
+        self.assertEqual(budget.run_id, result.run_id)
+        self.assertIs(budget.cancellation, self.cancellation)
+        budget.check()
+        self.events.append("published")
+        return {"run_id": result.run_id}
+
+    def test_qualification_publishes_only_after_retirement_and_namespace_close(self):
+        code, report = _command("qualify-isolation-study", *self.args, "--output", str(_OUTPUT), "--timeout", "9", "--cleanup-timeout", "11")
+
+        self.assertEqual((code, report["ok"]), (0, True))
+        self.assertEqual(self.events, ["namespace pinned", "output reserved", "run retired", "namespace verified and closed",
+                                      "published", "output closed"])
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.args, (self.config.state, self.config.groups))
+        options = self.run.call_args.kwargs
+        self.assertEqual((options["budget"].run_id, options["cleanup_seconds"], options["namespace"]),
+                         (report["run_id"], 11, self.namespace))
+        self.assertIs(options["budget"].cancellation, self.cancellation)
+        self.assertGreater(options["budget"].deadline, monotonic())
+        self.output.assert_called_once_with(_OUTPUT.absolute(), owner_uid=_UID, run_id=report["run_id"])
+        self.assertEqual(self.publish.call_args.args[:2], (self.packet, self.config.groups))
+
+    def test_original_active_run_and_late_cancellation_withhold_publication(self):
+        self.run.side_effect = NativeIsolationActiveRun(_ACTIVE)
+        args = "qualify-isolation-study", *self.args, "--output", str(_OUTPUT)
+        code, active = _command(*args)
+        self.assertEqual((code, active["ok"], active["run_id"]), (1, False, _ACTIVE))
+        self.output.assert_not_called()
+
+        def cancel_after_retirement(*args, **options):
+            result = self._run(*args, **options)
+            self.cancellation.set()
+            return result
+
+        self.run.side_effect = cancel_after_retirement
+        code, cancelled = _command(*args)
+        self.assertEqual((code, cancelled["ok"], cancelled["error"]), (1, False, str(RunCancelled("cancellation requested"))))
+        self.publish.assert_not_called()
+        self.assertEqual(self.events[-2:], ["namespace verified and closed", "output closed"])
+
+    def test_readiness_recovery_and_offline_verification_use_separate_entrypoints(self):
+        code, readiness = _command("check-isolation-study", *self.args)
+        self.assertEqual((code, readiness["ok"], readiness["live_containment_verified"]), (0, True, False))
+        code, retired = _command("recover-isolation-study", _ACTIVE, *self.args)
+        self.assertEqual((code, retired["ok"], retired["run_id"], retired["retired"]), (0, True, _ACTIVE, True))
+        self.assertEqual(self.recover.call_args.kwargs["budget"].run_id, _ACTIVE)
+        self.assertIs(self.recover.call_args.kwargs["namespace"], self.namespace)
+        self.output.assert_not_called()
+        self.publish.assert_not_called()
+        self.run.assert_not_called()
+        self.pin.reset_mock()
+        self.load.reset_mock()
+        with patch("chameleon.isolation_study_packet.verify_isolation_study_packet", return_value={"run_id": _ACTIVE}) as verify:
+            pin = "a" * 64
+            self.assertEqual(_command("verify-isolation-study", "retained", "--manifest-sha256", pin), (0, {"ok": True, "run_id": _ACTIVE}))
+            verify.assert_called_once_with(Path("retained"), expected_manifest_sha256=pin)
+            verify.side_effect = EvidenceError("The selected packet is invalid")
+            self.assertEqual(_command("verify-isolation-study", "retained"), (1, {"ok": False, "error": "The selected packet is invalid"}))
+        self.pin.assert_not_called()
+        self.load.assert_not_called()
+
+    def test_requires_operator_authority_and_valid_budget_before_loading_lab(self):
+        for args in (("check-isolation-study", "--lab", str(_LAB)),
+                     ("qualify-isolation-study", *self.args, "--output", str(_OUTPUT), "--timeout", "0"),
+                     ("recover-isolation-study", "../missing", *self.args)):
+            with self.subTest(args=args):
+                code, report = _command(*args)
+                self.assertEqual((code, report["ok"]), (1, False))
+        self.load.assert_not_called()
+        self.pin.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

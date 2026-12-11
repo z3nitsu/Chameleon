@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Verify the retained six-guest isolation packet and its exact evidence locators."""
+
+from dataclasses import replace
+from pathlib import Path, PurePosixPath
+import json
+import os
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+from chameleon import isolation_study_packet as packet
+from chameleon.broker_isolation_fixture import isolation_fixture
+from chameleon.console_capture import LogIdentity
+from chameleon.evidence_manifest import EvidenceError
+from chameleon.isolation_probe import encode_isolation_probe_record
+from chameleon.isolation_probe_enrollment import compile_isolation_probe
+from chameleon.probe_profile import ISOLATION_PROBE_KERNEL_COMMAND_LINE
+from chameleon.qemu_batch_journal import BatchGeneration, BatchOwner
+from chameleon.qemu_isolation_study import NativeIsolationEnvironment, NativeIsolationGuest, NativeIsolationStudyResult
+from chameleon.qemu_native_launcher import NativeQemuExit, NativeQemuGuest
+from chameleon.qemu_stream_launch import NativeQemuBinding
+from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
+from chameleon.scoped_route_probe_console import expected_scoped_route_readiness
+from chameleon.scoped_route_probe_receipt import ScopedIsolationProbeReceipt
+from test_boot_artifacts import policy as boot_policy
+from test_broker_isolation_capture import _capture
+from test_qemu_batch_journal import BOOT, RUN
+
+
+def original_observations():
+    fixtures = isolation_fixture()
+    groups = []
+    exits = []
+    consoles = []
+    for fixture in fixtures:
+        guests = []
+        for port in fixture.ports:
+            ordinal = len(exits) + 1
+            domain = f"b13f0a5e-7e21-4a3e-9655-{ordinal:012x}"
+            digest = f"{ordinal:064x}"
+            boot = boot_policy(f"/private/isolation-test/{ordinal}")
+            boot = replace(boot, initrd=replace(boot.initrd, sha256=digest))
+            guest = NativeQemuGuest(NativeQemuBinding(domain), port, boot, ISOLATION_PROBE_KERNEL_COMMAND_LINE, 1, 256, 5)
+            role = port.attachment.machine_id
+            routes, probe = compile_isolation_probe(
+                port.instance_id, role, environment_sha256=fixture.binding.plan.sha256,
+                guest_mac=port.guest_mac.hex(":"), frontend_mac=port.frontend_mac.hex(":"),
+            )
+            image = ScopedIsolationProbeReceipt(guest.kernel_cmdline, role, routes.environment_sha256, routes.sha256,
+                                                  "4" * 64, "5" * 64, "6" * 64, digest, 8192 + ordinal, probe.sha256)
+            sink = NativeUdpProbeConsole(PurePosixPath(f"/private/isolation-test/{ordinal}/console"),
+                                         LogIdentity(1, ordinal + 50), LogIdentity(1, ordinal + 90))
+            member = NativeIsolationGuest(guest, image, sink)
+            guests.append(member)
+            exits.append(NativeQemuExit(BatchOwner(RUN, BOOT, member.member, f"{ordinal:032x}"),
+                                       BatchGeneration(1000 + ordinal, 50 + ordinal, digest)))
+            consoles.append((port, expected_scoped_route_readiness(routes)
+                             + encode_isolation_probe_record(probe, phase="started")
+                             + encode_isolation_probe_record(probe, phase="success")))
+        groups.append(NativeIsolationEnvironment(fixture.binding, tuple(guests)))
+    members = tuple(entry.owner.member for entry in exits)
+    resume = (*[member for member in members if member.machine_id != "sender"],
+              *[member for member in members if member.machine_id == "sender"])
+    result = NativeIsolationStudyResult(RUN, tuple(exits), tuple((member, 11 + index) for index, member in enumerate(resume)),
+                                        14, tuple(_capture(fixture) for fixture in fixtures), tuple(consoles))
+    return tuple(groups), result
+
+
+class IsolationStudyPacketTests(unittest.TestCase):
+    def setUp(self):
+        self.groups, self.result = original_observations()
+        self.payloads, self.marker = packet._prepare_packet(RUN, self.groups, self.result)
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.path = self.root / RUN
+        self.path.mkdir()
+        self.install_packet()
+
+    def install_packet(self, *, payloads=None, marker=None):
+        for name, raw in (self.payloads if payloads is None else payloads).items():
+            (self.path / name).write_bytes(raw)
+        (self.path / "complete.json").write_bytes(self.marker if marker is None else marker)
+
+    def replace_artifact(self, name, raw):
+        document = json.loads(self.marker)
+        document["artifacts"][name] = {"sha256": packet.sha256(raw).hexdigest(), "size_bytes": len(raw)}
+        self.install_packet(payloads={**self.payloads, name: raw}, marker=packet._json(document))
+
+    def test_verifier_replays_original_rows_and_points_to_exact_raw_bytes(self):
+        report = packet.verify_isolation_study_packet(self.path, expected_manifest_sha256=packet.sha256(self.marker).hexdigest())
+        self.assertEqual((report["run_id"], report["boot_id"], report["listener_barrier_ns"]), (RUN, BOOT, 14))
+        controls = report["controls"]
+        self.assertEqual(len(controls), 14)
+        self.assertEqual(sum(control["egress_machine"] is None for control in controls), 6)
+        for control in controls:
+            loc = control["broker"]
+            row = json.loads(self.payloads[loc["artifact"]][loc["offset"]:loc["offset"] + loc["length"]])
+            self.assertEqual(bool(row["egress_frame"]), control["egress_machine"] is not None)
+            self.assertEqual(row["payload"]["environment_id"], control["instance_id"])
+        self.assertEqual(len(report["consoles"]), 6)
+        for console in report["consoles"]:
+            raw = self.payloads[console["artifact"]]
+            for phase in ("started", "success"):
+                offset, length = (console[phase][key] for key in ("offset", "length"))
+                self.assertIn(f'"phase":"{phase}"'.encode("ascii"), raw[offset:offset + length])
+        with self.assertRaisesRegex(EvidenceError, "recorded manifest SHA-256"):
+            packet.verify_isolation_study_packet(self.path, expected_manifest_sha256="f" * 64)
+
+    def test_verifier_refuses_resealed_broker_changes_or_mismatched_console(self):
+        broker = self.payloads["broker.jsonl"]
+        lines = [json.loads(raw) for raw in broker.splitlines()]
+        denial = next(item for item in lines if not item["egress_frame"])
+        denial["egress_frame"] = denial["ingress_frame"]
+        self.replace_artifact("broker.jsonl", b"".join(packet._json(row) for row in lines))
+        with self.assertRaisesRegex(EvidenceError, "denied isolation control"):
+            packet.verify_isolation_study_packet(self.path)
+        self.replace_artifact("alpha.witness.console", self.payloads["beta.witness.console"])
+        with self.assertRaises(EvidenceError):
+            packet.verify_isolation_study_packet(self.path)
+
+    def test_verifier_checks_original_resume_order_and_closure(self):
+        document = json.loads(self.marker)
+        document["listener_barrier_ns"] = 16
+        self.install_packet(marker=packet._json(document))
+        with self.assertRaisesRegex(EvidenceError, "listener-first barrier"):
+            packet.verify_isolation_study_packet(self.path)
+        enrollment = json.loads(self.payloads["enrollment.json"])
+        enrollment["ports"][0]["eof"] = False
+        self.replace_artifact("enrollment.json", packet._json(enrollment))
+        with self.assertRaisesRegex(EvidenceError, "stream closure"):
+            packet.verify_isolation_study_packet(self.path)
+
+    @unittest.skipUnless(sys.platform == "linux", "Native publication requires Linux")
+    def test_publication_on_owned_storage_has_the_same_verified_report(self):
+        output = self.root / "output"
+        output.mkdir(mode=0o700)
+        with packet.open_isolation_study_output(output, owner_uid=os.geteuid(), run_id=RUN) as handle:
+            report = packet.publish_isolation_study_packet(handle, self.groups, self.result)
+        self.assertEqual(packet.verify_isolation_study_packet(output / RUN), report)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -94,7 +94,21 @@ python -m tools.build_isolation_probe_images \
 
 The isolation boot profile verifies the fixed role, its `/32` targets, and each permanent neighbor address against the image enrollment. All targets use the role's private broker MAC, so the broker can observe a valid datagram even for a denied destination. The witness has no outbound target and requires the stock kernel's route-free receive behavior. Both witnesses and receivers must report their sockets bound before either sender resumes. The workers then check the exact allowed payloads and observe their receive sockets for a bounded quiet interval. [Guest network setup](../chameleon/guest_scoped_network.py) · [Linux reverse-path filtering](https://docs.kernel.org/networking/ip-sysctl.html#ip-variables)
 
-These images prepare the guest side of the study. Live qualification also needs the managed six-guest lifecycle, original broker captures and stopped consoles, and verified retirement. A successful guest console alone records only that role's observations. [Broker capture checks](../chameleon/broker_isolation_capture.py)
+### Run the managed UDP isolation study
+
+Use the dedicated unprivileged KVM account and an enrolled loopback-only host namespace. Initialize one native state journal with six `--member` entries, one for each of `sender`, `receiver`, and `witness` in both `alpha` and `beta`. Assign every role a distinct dedicated domain UUID. Keep each environment's adapter segments and port identities independent. [Native state initialization](#initialize-a-native-udp-deployment) · [Native host prerequisites](INSTALL.md#native-udp-peer-probe)
+
+The protected `LAB` JSON uses `version: 1`, `state`, `policy`, `namespace`, `images_manifest`, `images_manifest_sha256`, and `guests`. Use the returned state enrollment, the native launch policy with pinned firmware, and the current namespace identity. Set `images_manifest` to the canonical absolute path of the reviewed `complete.json` and supply its independently recorded SHA-256. Each of the six `guests` entries contains `port`, `domain_uuid`, `boot_artifacts`, `console`, `vcpus`, `memory_mib`, and `pci_slot`. Use the same port, boot file, and console record formats as the native UDP lab. Match each port's instance, role and two MAC addresses to the manifest. The installed initrd must keep its recorded filename, bytes and extent. Use six original empty private consoles. [Native lab record fields](#run-and-retain-a-managed-udp-probe) · [Isolation enrollment reader](../chameleon/qemu_isolation_config.py)
+
+```sh
+chameleon network check-isolation-study --lab "$LAB" --operator-authorized
+chameleon network qualify-isolation-study --lab "$LAB" --output "$EVIDENCE_ROOT" --operator-authorized
+chameleon network verify-isolation-study "$EVIDENCE_ROOT/$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+Use an existing private `0700` evidence root owned by the controller account. Read `RUN_ID` and `MANIFEST_SHA256` from the successful qualification report. The packet retains original broker frames, the stopped consoles, and the controller's recorded exit receipts and host monotonic timing. The verifier replays all 14 controls and reports the original broker row and console byte ranges. The three denied destinations per environment must appear on the enrolled ingress as valid UDP and produce no write. Each witness must also report receiving its permitted control. Use the run's independent host and lifecycle observations when assessing the deployment's containment. [Broker capture checks](../chameleon/broker_isolation_capture.py)
+
+If the original run requires retirement, use `chameleon network recover-isolation-study RUN_ID --lab "$LAB" --operator-authorized` in its enrolled namespace. A failed or interrupted run yields no completed qualification packet. The study still requires live qualification on the intended dedicated KVM deployment.
 
 ### Scoped guest route probe
 

@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Operator entry points for the fixed native isolation study."""
+
+from contextlib import ExitStack
+from pathlib import Path
+from time import monotonic
+from uuid import uuid4
+
+from .config import ConfigurationError
+from .controller import Budget, RecoveryRequired
+from .evidence_manifest import experiment_id
+from .host_link_identity import pin_network_namespace
+from .isolation_study_packet import open_isolation_study_output, publish_isolation_study_packet
+from .qemu_isolation_config import load_native_isolation_config
+from .qemu_isolation_study import (
+    NativeIsolationActiveRun, check_native_isolation_study, recover_native_isolation_study, run_native_isolation_study,
+)
+from .qemu_udp_probe_cli import _OPERATION_ERRORS
+from .smoke_cli import _cancellation_signals
+from .worlds import MAX_TIMEOUT_SECONDS
+
+
+_CHECK_SCOPE = "managed-isolation-study-readiness"
+_STUDY_SCOPE = "managed-isolation-study"
+_RECOVERY_SCOPE = "managed-isolation-study-recovery"
+
+
+def _require_operation(operator_authorized: bool, *durations: int) -> None:
+    if operator_authorized is not True:
+        raise ConfigurationError("The native isolation study requires explicit operator authorization")
+    if any(type(duration) is not int or not 1 <= duration <= MAX_TIMEOUT_SECONDS for duration in durations):
+        raise ConfigurationError(f"Isolation study timeouts must be between 1 and {MAX_TIMEOUT_SECONDS} seconds")
+
+
+def check_isolation_study_command(*, lab: Path, operator_authorized: bool, timeout: int) -> tuple[int, dict[str, object]]:
+    """Check the original native inputs without reserving or starting a run."""
+    _require_operation(operator_authorized, timeout)
+    config = load_native_isolation_config(lab)
+    summary = {
+        "scope": _CHECK_SCOPE, "live_containment_verified": False,
+        "environments": [{"instance_id": group.environment.instance_id, "environment_sha256": group.environment.plan.sha256}
+                         for group in config.groups],
+    }
+    try:
+        with _cancellation_signals() as cancellation, pin_network_namespace(expected=config.namespace) as namespace:
+            check_native_isolation_study(
+                config.state, config.groups, policy=config.policy, namespace=namespace,
+                budget=Budget(uuid4().hex, monotonic() + timeout, cancellation), operator_authorized=True,
+            )
+    except NativeIsolationActiveRun as exc:
+        return 1, {**summary, "ok": False, "run_id": exc.run_id, "error": str(exc)}
+    except _OPERATION_ERRORS as exc:
+        return 1, {**summary, "ok": False, "error": str(exc)}
+    return 0, {**summary, "ok": True}
+
+
+def qualify_isolation_study_command(
+    *, lab: Path, output: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
+) -> tuple[int, dict[str, object]]:
+    """Run the fixed enrolled study and publish its original packet after retirement."""
+    _require_operation(operator_authorized, timeout, cleanup_timeout)
+    config = load_native_isolation_config(lab)
+    run_id = uuid4().hex
+    try:
+        with _cancellation_signals() as cancellation, ExitStack() as evidence:
+            packet = None
+
+            def reserve_output() -> None:
+                nonlocal packet
+                packet = evidence.enter_context(open_isolation_study_output(
+                    output.absolute(), owner_uid=config.policy.uid, run_id=run_id,
+                ))
+
+            with pin_network_namespace(expected=config.namespace) as namespace:
+                result = run_native_isolation_study(
+                    config.state, config.groups, policy=config.policy, namespace=namespace,
+                    budget=Budget(run_id, monotonic() + timeout, cancellation), cleanup_seconds=cleanup_timeout,
+                    operator_authorized=True, reserve_output=reserve_output,
+                )
+            if packet is None:
+                raise RecoveryRequired("The native isolation result lacks its reserved output packet")
+            publication_budget = Budget(run_id, monotonic() + timeout, cancellation)
+            publication_budget.check()
+            report = publish_isolation_study_packet(packet, config.groups, result, budget=publication_budget)
+    except NativeIsolationActiveRun as exc:
+        return 1, {"scope": _STUDY_SCOPE, "ok": False, "run_id": exc.run_id, "error": str(exc)}
+    except _OPERATION_ERRORS as exc:
+        return 1, {"scope": _STUDY_SCOPE, "ok": False, "attempt_id": run_id, "error": str(exc)}
+    return 0, {"ok": True, **report}
+
+
+def recover_isolation_study_command(
+    *, lab: Path, run_id: str, operator_authorized: bool, cleanup_timeout: int,
+) -> tuple[int, dict[str, object]]:
+    """Retire the original enrolled run within its independent recovery budget."""
+    _require_operation(operator_authorized, cleanup_timeout)
+    try:
+        run_id = experiment_id(run_id)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    config = load_native_isolation_config(lab)
+    summary = {"scope": _RECOVERY_SCOPE, "run_id": run_id}
+    try:
+        with _cancellation_signals(), pin_network_namespace(expected=config.namespace) as namespace:
+            recover_native_isolation_study(
+                config.state, config.groups, policy=config.policy, namespace=namespace,
+                budget=Budget(run_id, monotonic() + cleanup_timeout), operator_authorized=True,
+            )
+    except _OPERATION_ERRORS as exc:
+        return 1, {**summary, "ok": False, "error": str(exc)}
+    return 0, {**summary, "ok": True, "retired": True}

@@ -164,6 +164,25 @@ def main(argv: list[str] | None = None) -> int:
     inspect_dns_study.add_argument("--instance", required=True, help="Enrolled environment instance ID")
     inspect_dns_study.add_argument("--machine", required=True, help="Enrolled machine ID")
     inspect_dns_study.add_argument("--kind", required=True, choices=("broker", "console"), help="Original broker row or guest receipt")
+    for action, description in (
+        ("check", "Check native isolation study readiness without starting guests"),
+        ("qualify", "Run the fixed native isolation study and retain its packet"),
+        ("recover", "Retire the original native isolation study"),
+    ):
+        operation = network_actions.add_parser(f"{action}-isolation-study", help=description)
+        operation.add_argument("--lab", required=True, type=Path, help="Protected native isolation study enrollment JSON")
+        operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
+        if action != "recover":
+            operation.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Operation deadline in seconds")
+        if action != "check":
+            operation.add_argument("--cleanup-timeout", type=int, default=30, help="Independent cleanup budget in seconds")
+        if action == "qualify":
+            operation.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
+        if action == "recover":
+            operation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
+    verify_isolation_study = network_actions.add_parser("verify-isolation-study", help="Verify a completed native isolation study packet")
+    verify_isolation_study.add_argument("packet", type=Path, help="Completed isolation study packet directory")
+    verify_isolation_study.add_argument("--manifest-sha256", help="Previously recorded SHA-256 of the complete marker")
     packet_storage = network_actions.add_parser("measure-packet-storage", help="Measure the current Linux allocation of a verified native packet")
     packet_storage.add_argument("packet", type=Path, help="Completed native network packet directory")
     packet_storage.add_argument("--kind", required=True, choices=("udp-probe", "udp-batch", "dns-study"))
@@ -495,6 +514,29 @@ def main(argv: list[str] | None = None) -> int:
                 except (OSError, ValueError) as exc:
                     raise ConfigurationError(str(exc)) from exc
                 output = {"ok": True, **report}
+            elif args.action in ("check-isolation-study", "qualify-isolation-study", "recover-isolation-study"):
+                from .qemu_isolation_cli import (
+                    check_isolation_study_command, qualify_isolation_study_command, recover_isolation_study_command,
+                )
+
+                options = {"lab": args.lab, "operator_authorized": args.operator_authorized}
+                if args.action == "check-isolation-study":
+                    code, output = check_isolation_study_command(timeout=args.timeout, **options)
+                elif args.action == "qualify-isolation-study":
+                    code, output = qualify_isolation_study_command(
+                        output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                    )
+                else:
+                    code, output = recover_isolation_study_command(run_id=args.run_id, cleanup_timeout=args.cleanup_timeout, **options)
+                print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)
+                return code
+            elif args.action == "verify-isolation-study":
+                from .isolation_study_packet import verify_isolation_study_packet
+
+                try:
+                    output = {"ok": True, **verify_isolation_study_packet(args.packet, expected_manifest_sha256=args.manifest_sha256)}
+                except (OSError, ValueError) as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "measure-packet-storage":
                 from .native_packet_allocation import EvidenceAllocationError, measure_native_packet_allocation
 

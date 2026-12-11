@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise the managed isolation study with owned streams and a scripted provider."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
+import os
+from pathlib import Path, PurePosixPath
+import socket
+import sys
+from tempfile import TemporaryDirectory
+from time import monotonic
+import unittest
+from unittest.mock import Mock, patch
+
+from chameleon import qemu_isolation_study as study, qemu_managed_batch, qemu_native_launcher
+from chameleon.broker_isolation import _exercise
+from chameleon.broker_isolation_fixture import bind_isolation_fixture, isolation_fixture
+from chameleon.controller import Budget
+from chameleon.host_link_identity import pin_network_namespace
+from chameleon.isolation_probe import encode_isolation_probe_record
+from chameleon.isolation_probe_console import IsolationProbeConsoleError, find_isolation_probe_started
+from chameleon.isolation_probe_enrollment import compile_isolation_probe
+from chameleon.isolation_study_packet import (
+    open_isolation_study_output, publish_isolation_study_packet, verify_isolation_study_packet,
+)
+from chameleon.network_dns_port import DnsEthernetSession
+from chameleon.network_peer_port import EthernetPeerRouter
+from chameleon.network_policy import NetworkPolicy
+from chameleon.probe_profile import ISOLATION_PROBE_KERNEL_COMMAND_LINE
+from chameleon.qemu_batch_journal import BatchGeneration, BatchOperation, BatchPhase
+from chameleon.qemu_dns_environment import QemuDnsPortCandidate
+from chameleon.qemu_dns_session import QemuDnsPortEnrollment
+from chameleon.qemu_ethernet_environment import _QemuEthernetEnvironment
+from chameleon.qemu_managed_batch import StartedBatchPort
+from chameleon.qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES, NativeQemuFirmware
+from chameleon.qemu_native_launcher import NativeQemuEthernetBatch, NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy
+from chameleon.qemu_native_state import create_native_qemu_state, open_native_qemu_state
+from chameleon.qemu_stream_launch import NativeQemuBinding, QemuStreamLaunchProfile
+from chameleon.qemu_stream_network import QemuFrameStream
+from chameleon.qemu_udp_probe_consoles import observe_empty_udp_probe_console
+from chameleon.scoped_route_probe_console import expected_scoped_route_readiness
+from chameleon.scoped_route_probe_receipt import ScopedIsolationProbeReceipt
+from test_boot_artifacts import policy as boot_policy
+from test_qemu_batch_journal import DEPLOYMENT, RUN, _GUARD
+from test_qemu_dns_environment import EXECUTABLE, receipt
+
+
+def _groups(root, uid):
+    groups = []
+    for fixture in isolation_fixture():
+        guests = []
+        for port in fixture.ports:
+            instance, role = port.instance_id, port.attachment.machine_id
+            routes, probe = compile_isolation_probe(
+                instance, role, environment_sha256=fixture.binding.plan.sha256,
+                guest_mac=port.guest_mac.hex(":"), frontend_mac=port.frontend_mac.hex(":"),
+            )
+            index = 3 * len(groups) + len(guests) + 1
+            digest = f"{index:064x}"
+            boot = boot_policy(f"/private/isolation-test/{index}", owner_uid=uid)
+            boot = replace(boot, initrd=replace(boot.initrd, sha256=digest))
+            binding = NativeQemuBinding(f"b13f0a5e-7e21-4a3e-9655-{index:012x}")
+            guest = NativeQemuGuest(binding, port, boot, ISOLATION_PROBE_KERNEL_COMMAND_LINE, 1, 128, 5)
+            image = ScopedIsolationProbeReceipt(
+                guest.kernel_cmdline, role, routes.environment_sha256, routes.sha256,
+                "4" * 64, "5" * 64, "6" * 64, digest, 8192 + index, probe.sha256,
+            )
+            parent = root / f"console-{index}"
+            parent.mkdir(mode=0o700)
+            path = parent / "serial"
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            console = observe_empty_udp_probe_console(PurePosixPath(path), owner_uid=uid)
+            guests.append(study.NativeIsolationGuest(guest, image, console))
+        groups.append(study.NativeIsolationEnvironment(fixture.binding, tuple(guests)))
+    return tuple(groups)
+
+
+@unittest.skipUnless(sys.platform == "linux", "Requires Linux native state and anonymous Unix socketpairs")
+class NativeIsolationStudyTests(unittest.TestCase):
+    def setUp(self):
+        uid = os.geteuid()
+        if uid == 0:
+            self.skipTest("Native journal and console enrollment require an unprivileged owner")
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.groups = _groups(self.root, uid)
+        self.guests = tuple(guest for group in self.groups for guest in group.guests)
+        self.guests_by_member = {guest.member: guest for guest in self.guests}
+        self.listeners = tuple(guest for guest in self.guests if guest.probe.role != "sender")
+        self.order = self.listeners + tuple(guest for guest in self.guests if guest.probe.role == "sender")
+        self.state = create_native_qemu_state(self.root / "state", deployment_sha256=DEPLOYMENT,
+                                              members=tuple(self.guests_by_member), operator_authorized=True)
+        firmware = NativeQemuFirmware("/private/isolation-test/firmware", 0, tuple((name, "7" * 64) for name in NATIVE_QEMU_FIRMWARE_FILES))
+        self.policy = NativeQemuLaunchPolicy(EXECUTABLE.sha256, uid, "chameleon-qemu", 128 * 1024, 6, 768, firmware=firmware)
+        self.namespace = self.enterContext(pin_network_namespace())
+        self.owned = self.enterContext(ExitStack())
+        self.provider = Mock()
+        self.provider.read_boot_id.return_value = self.namespace.identity.boot_id
+        self.provider.verify_paused.side_effect = self.verify_paused
+        self.provider.stop_verified.return_value = True
+        self.attachments, self.children, self.peers, self.writers, self.resumed = {}, {}, {}, {}, []
+        self.future = None
+        self.invalid_listener = None
+        self.packet_root = self.root / "packets"
+        self.packet_root.mkdir(mode=0o700)
+        self.enterContext(patch.object(study, "open_native_qemu_ethernet_batch", side_effect=self.attach_provider))
+        self.enterContext(patch.object(qemu_managed_batch, "open_enrolled_qemu_ethernet_environments", side_effect=self.open_streams))
+        self.wait_exit = self.enterContext(patch.object(qemu_native_launcher, "_wait_owned_clean_exit", side_effect=self.observe_exit))
+        self.final_inventory = self.enterContext(patch.object(qemu_native_launcher, "require_loopback_only"))
+
+    @contextmanager
+    def attach_provider(self, state, environments, *, guests, policy, namespace, open_console, operator_authorized):
+        self.assertIs(state, self.state)
+        self.assertIs(policy, self.policy)
+        self.assertIs(namespace, self.namespace)
+        self.assertIs(operator_authorized, True)
+        self.assertEqual(tuple(guest.initrd_bytes for guest in guests), tuple(entry.image.archive_bytes for entry in self.guests))
+        with open_native_qemu_state(state, operator_authorized=True) as lease, ThreadPoolExecutor(max_workers=1) as fixture:
+            self.journal = lease.journal
+
+            def start(intent, budget):
+                self.assertEqual(intent.operation, BatchOperation.START_PAUSED)
+                self.assertEqual(self.journal.native_namespace(RUN), namespace.identity)
+                guest = self.guests_by_member[intent.owner.member].guest
+                index = len(self.children) + 1
+                port = guest.port
+                broker, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.peers[port] = self.owned.enter_context(peer)
+                profile = QemuStreamLaunchProfile(
+                    guest.binding, f"chameleon-{intent.owner.launch_id}", None,
+                    guest.boot_artifacts.kernel.path, guest.boot_artifacts.initrd.path, guest.kernel_cmdline,
+                    port.guest_mac, 34, guest.pci_slot, expected_monitor_fd=35,
+                )
+                candidate = QemuDnsPortCandidate(QemuDnsPortEnrollment(guest.binding.domain_uuid, port),
+                                                self.owned.enter_context(broker), 100 + index, profile,
+                                                200 + index, 300 + index, EXECUTABLE)
+                attachment = receipt(candidate, index)
+                self.attachments[port] = attachment
+                generation = BatchGeneration(attachment.pid, attachment.start_ticks, attachment.argv_sha256)
+                self.journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=namespace.identity)
+                guard = replace(_GUARD, pid=generation.pid, boot_id=intent.owner.boot_id, start_ticks=generation.start_ticks,
+                                process_inode=1000 + index, pidfd_inode=2000 + index)
+                self.journal.record_native_guard(intent, identity=guard, argv_sha256=generation.argv_sha256)
+                self.children[intent.owner] = qemu_native_launcher._OwnedNativeQemuChild(NativeQemuExit(intent.owner, generation), Mock(), 400 + index)
+                with open_console(intent.owner, budget) as writer:
+                    self.writers[intent.owner.member] = writer
+                return StartedBatchPort(candidate, generation)
+
+            def resume(intent, budget):
+                self.assertEqual(intent.operation, BatchOperation.RESUME)
+                entry = self.order[len(self.resumed)]
+                self.assertEqual((intent.owner.member, intent.generation), (entry.member, self.children[intent.owner].identity.generation))
+                if entry.probe.role == "sender":
+                    states = {state.owner.member: state for state in self.journal.states(RUN)}
+                    for listener in self.listeners:
+                        self.assertIs(states[listener.member].phase, BatchPhase.RUNNING)
+                        self.assertIsNone(states[listener.member].pending)
+                        raw = Path(listener.console.path).read_bytes()
+                        self.assertIsNotNone(find_isolation_probe_started(raw, routes=listener.routes, probe=listener.probe))
+                raw = expected_scoped_route_readiness(entry.routes) + encode_isolation_probe_record(entry.probe, phase="started")
+                if entry.member == self.invalid_listener:
+                    raw = raw.replace(entry.probe.sha256.encode("ascii"), b"0" * 64)
+                self.assertEqual(os.write(self.writers[entry.member], raw), len(raw))
+                self.resumed.append(entry.member)
+                if len(self.resumed) == len(self.order):
+                    self.future = fixture.submit(self.traffic, budget.deadline)
+                return True
+
+            self.provider.start_paused.side_effect = start
+            self.provider.resume.side_effect = resume
+            batch = NativeQemuEthernetBatch(lease, self.provider, environments, namespace, {RUN: self.children},
+                                             policy=policy, prepare_inputs=lambda _: nullcontext(), recovery_only=False)
+            with patch.object(batch, "_prepare_launch", return_value=nullcontext()):
+                yield batch
+
+    @contextmanager
+    def open_streams(self, inventory, *, scope, **_kwargs):
+        self.assertEqual(scope, "udp-qualification-v1")
+        with ExitStack() as owned:
+            barrier = object()
+            runtimes = []
+            for environment, entries in inventory:
+                policy = NetworkPolicy((environment,))
+                sessions = tuple((DnsEthernetSession(
+                    policy, item.enrollment.port, owned.enter_context(QemuFrameStream(item.broker, duplex=True)),
+                ), self.attachments[item.enrollment.port]) for item in entries)
+                runtimes.append(_QemuEthernetEnvironment(environment, sessions, service_batch=barrier, service_batch_size=len(inventory)))
+            yield tuple(runtimes)
+
+    def verify_paused(self, owner, generation, port, attachment, budget):
+        self.assertEqual(budget.run_id, RUN)
+        self.assertEqual(port, self.guests_by_member[owner.member].guest.port)
+        self.assertEqual(attachment, self.attachments[port])
+        self.assertEqual(generation, self.children[owner].identity.generation)
+        self.assertEqual(len(self.writers), 6)
+        return True
+
+    def traffic(self, deadline):
+        fixtures = bind_isolation_fixture(tuple((group.environment, tuple(guest.guest.port for guest in group.guests))
+                                                 for group in self.groups))
+        with ExitStack() as owned:
+            peers = {port: (owned.enter_context(QemuFrameStream(sock, duplex=True)), sock) for port, sock in self.peers.items()}
+            received = _exercise(fixtures, peers, deadline)
+            expected = {port: [] for port in peers}
+            for fixture in fixtures:
+                router = EthernetPeerRouter(fixture.binding, fixture.ports)
+                for case in fixture.cases:
+                    if case.egress is not None:
+                        expected[case.egress].append(router.route(case.ingress, case.frame).frame.hex())
+            self.assertEqual(received, expected)
+            for guest in self.guests:
+                record = encode_isolation_probe_record(guest.probe, phase="success")
+                self.assertEqual(os.write(self.writers[guest.member], record), len(record))
+
+    def observe_exit(self, child, budget):
+        self.assertIsNotNone(self.future)
+        self.future.result(timeout=max(0, budget.deadline - monotonic()))
+        self.assertEqual(child.identity, self.children[child.identity.owner].identity)
+
+    def run_study(self, reserve):
+        return study.run_native_isolation_study(self.state, self.groups, policy=self.policy, namespace=self.namespace,
+                                                budget=Budget(RUN, monotonic() + 12), cleanup_seconds=5,
+                                                operator_authorized=True, reserve_output=reserve)
+
+    def assert_retired(self):
+        with open_native_qemu_state(self.state, operator_authorized=True) as lease:
+            self.assertIsNone(lease.journal.active_run_id())
+            self.assertEqual(lease.journal.native_namespace(RUN), self.namespace.identity)
+            states = lease.journal.states(RUN)
+            self.assertTrue(all(state.phase is BatchPhase.RETIRED and state.pending is None for state in states))
+            self.assertEqual({state.owner: state.generation for state in states},
+                             {owner: child.identity.generation for owner, child in self.children.items()})
+        self.final_inventory.assert_called_once()
+        self.assertEqual([call.args[0].owner.member for call in self.provider.stop_verified.call_args_list],
+                         sorted(self.state.members, reverse=True))
+
+    def test_listener_barrier_original_exits_and_broker_denials_survive_packet_reopen(self):
+        with ExitStack() as publication:
+            output = None
+
+            def reserve():
+                nonlocal output
+                self.assertIsNone(self.journal.active_run_id())
+                output = publication.enter_context(open_isolation_study_output(self.packet_root, owner_uid=self.policy.uid, run_id=RUN))
+
+            result = self.run_study(reserve)
+            self.assert_retired()
+            self.assertEqual(self.wait_exit.call_count, 6)
+            self.assertCountEqual(result.exits, (child.identity for child in self.children.values()))
+            self.assertEqual(tuple(member for member, _ in result.resume_ack_ns), tuple(entry.member for entry in self.order))
+            stamps = tuple(stamp for _, stamp in result.resume_ack_ns)
+            self.assertLessEqual(stamps[3], result.listener_barrier_ns)
+            self.assertLessEqual(result.listener_barrier_ns, stamps[4])
+            self.assertFalse((self.packet_root / RUN / "complete.json").exists())
+            report = publish_isolation_study_packet(output, self.groups, result)
+
+        self.assertEqual(report, verify_isolation_study_packet(self.packet_root / RUN))
+        self.assertEqual((len(report["recorded_clean_exits"]), len(report["consoles"]), len(report["controls"])), (6, 6, 14))
+        self.assertCountEqual([(row["instance_id"], row["case"]) for row in report["controls"] if row["egress_machine"] is None],
+                              [(instance, case) for instance in ("alpha", "beta")
+                               for case in ("ungranted-peer", "other-environment", "outside-topology")])
+
+    def test_invalid_listener_startup_stops_every_original_guest_before_sender_resume(self):
+        self.invalid_listener = self.listeners[-1].member
+        with ExitStack() as publication:
+            def reserve():
+                publication.enter_context(open_isolation_study_output(self.packet_root, owner_uid=self.policy.uid, run_id=RUN))
+
+            with self.assertRaises(IsolationProbeConsoleError):
+                self.run_study(reserve)
+        self.assertEqual(self.resumed, [entry.member for entry in self.listeners])
+        self.assertIsNone(self.future)
+        self.wait_exit.assert_not_called()
+        self.assert_retired()
+        self.assertFalse((self.packet_root / RUN / "complete.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
