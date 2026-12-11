@@ -18,14 +18,16 @@ from chameleon.__main__ import main
 from chameleon.comparison import ComparisonError, compare_bundles
 from chameleon.ethernet_broker_evidence import ingest_ethernet_broker_capture
 from chameleon.ethernet_broker_format import ETHERNET_BROKER_COLLECTOR, INVENTORY_ID
+from chameleon.ethernet_broker_inventory import verify_ethernet_broker_inventory
 from chameleon.events import Collector, EventType, RawReference
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import CoverageStatus, EvidenceError, canonical_json
 from chameleon.network_dns_port import respond_to_dns_frame
 from chameleon.network_environment import validate_network_environment
-from chameleon.network_ethernet_shaping import EthernetEgressShaper, SimulatedPacketLoss
+from chameleon.network_ethernet_shaping import EthernetEgressShaper, ImpairmentObservation, SimulatedPacketLoss
 from chameleon.network_frames import (
     ArpRequest, UdpFrame, decode_network_frame, decode_tcp_frame, encode_arp_reply, encode_tcp_reply, encode_udp_reply,
+    route_udp_frame,
 )
 from chameleon.network_peer_port import EthernetPeerRouter
 from chameleon.network_policy import NetworkPolicy
@@ -193,7 +195,8 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         self.assertIs(coverage.status, CoverageStatus.PARTIAL)
         self.assertEqual(coverage.event_type, EventType.ETHERNET_EXCHANGE)
         self.assertEqual(coverage.artifact_id, INVENTORY_ID)
-        self.assertEqual((coverage.window_start.timestamp, coverage.window_end.timestamp), (_WINDOW_START, _WINDOW_END))
+        self.assertEqual((coverage.window_start.timestamp, coverage.window_end.timestamp),
+                         (result.window_start_ns, result.window_end_ns))
         return self._publish(writer, coverage.to_dict())
 
     def _publish(self, writer, broker_scope):
@@ -203,7 +206,7 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         }, broker_scope], limitations=["Synthetic broker-only observations in a private fixture environment."])
         return EvidenceBundle.open(self.root, writer.run_metadata.experiment_id)
 
-    def _reseal_exchange(self, source, world, run_id, event, metadata, ingress, egress):
+    def _reseal_exchange(self, source, world, run_id, event, metadata, ingress, egress, *, coverage_end=None):
         writer = self._writer(run_id, world)
         encoded = canonical_json(metadata)
         raw = _ROW_HEADER.pack(b"CHE1", len(encoded), len(ingress), len(egress)) + encoded + ingress + egress
@@ -225,12 +228,16 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
             if original.event_id == event.event_id:
                 row["payload"] = metadata["payload"]
                 row["raw_ref"]["length"] = len(raw)
+                row["observed_at"]["timestamp"] = metadata["completed_ns"]
             elif original.raw_ref.artifact_id == reference.artifact_id and original.raw_ref.offset > reference.offset:
                 row["raw_ref"]["offset"] += len(raw) - reference.length
             writer.add_event(row)
 
         coverage, = [scope for scope in source.manifest.coverage if scope.event_type is EventType.ETHERNET_EXCHANGE]
-        result = self._publish(writer, coverage.to_dict())
+        scope = coverage.to_dict()
+        if coverage_end is not None:
+            scope["window_end"]["timestamp"] = coverage_end
+        result = self._publish(writer, scope)
         altered = next(item for item in result.verify() if item.event_id == event.event_id)
         self.assertEqual(_read_row(result.inspect(altered.raw_ref)), (metadata, ingress, egress))
         self.assertEqual(altered.to_dict()["payload"], metadata["payload"])
@@ -305,6 +312,12 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         no_output, shaped = source.exchanges
         foreign = ports_for(self.foreign)[FINANCE]
         altered_loss = replace(shaped, impairment=replace(shaped.impairment, egress=foreign))
+        invented_loss = replace(shaped, impairment=replace(shaped.impairment, frame=shaped.ingress_frame))
+        egress = shaped.impairment.egress
+        denied_rewrite = route_udp_frame(no_output.ingress_frame, router_mac=egress.frontend_mac, guest_mac=egress.guest_mac)
+        self.assertIsNotNone(denied_rewrite)
+        unauthorized_loss = replace(shaped, ingress_frame=no_output.ingress_frame,
+                                    impairment=replace(shaped.impairment, frame=denied_rewrite))
         bad_wait = replace(shaped, impairment=replace(shaped.impairment, wait_ns=1))
         writer_capture = next(capture for capture in result.captures if capture.port.attachment.machine_id == FINANCE)
         written, = writer_capture.exchanges
@@ -316,6 +329,8 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         cases = (
             ("wrong-plan", replace(result, environment_sha256="0" * 64), "1.0.0", "environment result"),
             ("foreign-egress", altered_capture(exchanges=(no_output, altered_loss)), "1.0.0", "impairment observation"),
+            ("invented-loss-bytes", altered_capture(exchanges=(no_output, invented_loss)), "1.0.0", "exact routed frame"),
+            ("missing-loss-grant", altered_capture(exchanges=(no_output, unauthorized_loss)), "1.0.0", "directed grant"),
             ("out-of-window", altered_capture(completed_ns=(source.completed_ns[0], _WINDOW_END)), "1.0.0", "broker exchange"),
             ("invalid-wait", altered_capture(exchanges=(no_output, bad_wait)), "1.0.0", "loss contradicts"),
             ("wrong-version", result, "2.0.0", "does not enroll"),
@@ -415,6 +430,11 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         shaped = self._seal("f" * 32, shaped_world, shaped_environment, shaped_capture)
         loss = next(event for event in shaped.verify() if getattr(event.payload, "disposition", None) == "simulated-loss")
         shaped_metadata, shaped_ingress, shaped_egress = _read_row(shaped.inspect(loss.raw_ref))
+        shaped_source = next(port for port in shaped_capture.captures if port.port.attachment.machine_id == GHOST)
+        dropped = shaped_source.exchanges[-1].impairment
+        denied_ingress = shaped_source.exchanges[0].ingress_frame
+        denied_output = route_udp_frame(denied_ingress, router_mac=dropped.egress.frontend_mac, guest_mac=dropped.egress.guest_mac)
+        self.assertIsNotNone(denied_output)
         too_early = {**shaped_metadata["payload"], "disposition": "written", "delivery_kind": "udp"}
         contradicted_draw = {**too_early, "wait_ns": shaped_world.settings()["network"]["latency_ms"] * 1_000_000}
 
@@ -428,6 +448,10 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
             ("reported write contradicts the seeded drop", "differs from the enrolled seeded loss draw",
              (shaped, shaped_world, "9" * 32, loss, {**shaped_metadata, "payload": contradicted_draw},
               shaped_ingress, shaped_egress)),
+            ("invented intended bytes under a real loss decision", "exact routed frame",
+             (shaped, shaped_world, "a" * 32, loss, shaped_metadata, shaped_ingress, shaped_ingress)),
+            ("exact rewrite of an unauthorized original packet", "directed grant",
+             (shaped, shaped_world, "b" * 32, loss, shaped_metadata, denied_ingress, denied_output)),
         )
         for case, expected_error, inputs in cases:
             with self.subTest(case=case):
@@ -463,6 +487,92 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         writer = self._writer("7" * 32, world)
         with self.assertRaisesRegex(EvidenceError, "differs from the enrolled seeded loss draw"):
             ingest_ethernet_broker_capture(writer, (enrollment,), (capture,))
+
+    def test_authorized_dns_reply_is_retained_as_intended_output_on_seeded_loss(self):
+        world, enrollment, result = self._capture(shaped=True)
+        source = next(capture for capture in result.captures if capture.port.attachment.machine_id == GHOST)
+        port = source.port
+        query = udp_query(source=machine_settings(enrollment, GHOST)["address"],
+                          source_mac=port.guest_mac, dest_mac=port.frontend_mac)
+        reply = respond_to_dns_frame(NetworkPolicy((enrollment,)), port, query, apply_shaping=True)
+        self.assertIsNotNone(reply)
+        self.assertEqual(reply.kind, "dns")
+        write = Mock()
+        with self.assertRaises(SimulatedPacketLoss) as loss:
+            EthernetEgressShaper(GHOST, reply.decision.shaping).transmit(
+                port, reply.frame, deadline=monotonic() + 5, revoked=CancelEvent(), write=write,
+            )
+        write.assert_not_called()
+        lost_query = EthernetExchange(port, query, None, loss.exception.observation)
+        capture = replace(result, captures=tuple(
+            replace(source, exchanges=(source.exchanges[0], lost_query)) if cap is source else cap for cap in result.captures
+        ))
+        retained = self._seal("a1" * 16, world, enrollment, capture)
+        event = next(item for item in retained.verify() if getattr(item.payload, "disposition", None) == "simulated-loss")
+        code, output, error = self._cli_read(retained, event_id=event.event_id)
+        self.assertEqual((code, error), (0, ""))
+        metadata, ingress, egress = _read_row(b64decode(json.loads(output)["raw_base64"]))
+        self.assertEqual((ingress, egress), (query, reply.frame))
+        self.assertEqual((metadata["payload"]["ingress_machine"], metadata["payload"]["egress_machine"]), (GHOST, GHOST))
+        self.assertNotIn("delivery_kind", metadata["payload"])
+
+    def test_inventory_refuses_completion_at_exclusive_window_end(self):
+        world, enrollment, result = self._capture(shaped=False)
+        original = self._seal("a2" * 16, world, enrollment, result)
+        event = next(item for item in original.verify() if getattr(item.payload, "disposition", None) == "written")
+        metadata, ingress, egress = _read_row(original.inspect(event.raw_ref))
+        run_id = "a3" * 16
+        candidate = self._reseal_exchange(
+            original, world, run_id, event, {**metadata, "completed_ns": _WINDOW_END}, ingress, egress,
+            coverage_end=_WINDOW_END + 1,
+        )
+        # Retain the original coverage after verifying coherent event and raw hashes.
+        # The generic bundle reader also refuses this out-of-window event.
+        events = candidate.verify()
+        manifest = candidate.manifest.to_dict()
+        scope = next(row for row in manifest["coverage"] if row["event_type"] == "ethernet-exchange")
+        scope["window_end"]["timestamp"] = _WINDOW_END
+        (self.root / run_id / "manifest.json").write_bytes(canonical_json(manifest) + b"\n")
+        resealed = EvidenceBundle.open(self.root, run_id)
+        with self.assertRaisesRegex(EvidenceError, "window"):
+            verify_ethernet_broker_inventory(resealed, events)
+        code, output, error = self._cli_read(resealed)
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("window", json.loads(error)["error"])
+
+    def test_shaped_write_wait_cannot_exceed_elapsed_broker_time(self):
+        world, enrollment, result = self._capture(shaped=False)
+        topology = enrollment.plan.settings()
+        sender = next(machine for machine in topology["machines"] if machine["id"] == FINANCE)
+        settings = validate_world(sender["world"]).settings()
+        settings["name"] = "custom"
+        settings["network"]["latency_ms"] = 1
+        sender["world"] = validate_world(settings).settings()
+        enrollment = replace(enrollment, plan=validate_network_environment(topology))
+        source = next(capture for capture in result.captures if capture.port.attachment.machine_id == FINANCE)
+        original, = source.exchanges
+        router = EthernetPeerRouter(enrollment, tuple(cap.port for cap in result.captures), apply_shaping=True)
+        routed = router.route(source.port, original.ingress_frame)
+        self.assertIsNotNone(routed)
+        wait = 1_000_000
+        completed = _WINDOW_START + wait + 100_000
+        shaped = EthernetExchange(
+            source.port, original.ingress_frame, EthernetDelivery(source.port, routed.egress, routed.decision, routed.kind, routed.frame),
+            ImpairmentObservation(routed.decision.shaping, 1, routed.egress, routed.frame, "written", wait),
+        )
+        capture = replace(result, environment_sha256=enrollment.plan.sha256, window_end_ns=completed + 100_000, captures=tuple(
+            replace(source, exchanges=(shaped,), completed_ns=(completed,)) if cap is source else cap for cap in result.captures
+        ))
+        original = self._seal("a4" * 16, world, enrollment, capture)
+        status, _, error = self._cli_read(original)
+        self.assertEqual((status, error), (0, ""))
+        event = next(item for item in original.verify() if getattr(item.payload, "disposition", None) == "written")
+        metadata, ingress, egress = _read_row(original.inspect(event.raw_ref))
+        excessive = {**metadata["payload"], "wait_ns": completed - _WINDOW_START + 1}
+        altered = self._reseal_exchange(original, world, "a5" * 16, event, {**metadata, "payload": excessive}, ingress, egress)
+        code, output, error = self._cli_read(altered)
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("wait", json.loads(error)["error"])
 
     def test_frontend_replies_are_verified_against_original_requests_and_policy(self):
         world, enrolled, capture = self._frontend_capture()

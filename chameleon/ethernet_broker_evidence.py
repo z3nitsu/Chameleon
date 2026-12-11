@@ -9,7 +9,7 @@ from .ethernet_broker_format import (
     CLOCK_DOMAIN, ETHERNET_BROKER_COLLECTOR, EXCHANGE_ID_PREFIX, FRAMES_PREFIX, INVENTORY_ID, MAX_INVENTORY_BYTES,
     ROW_HEADER, ROW_MAGIC,
 )
-from .ethernet_broker_verify import _verify_broker_write
+from .ethernet_broker_verify import _verify_broker_loss, _verify_broker_write
 from .events import MAX_COUNTER, SCHEMA_VERSION, ClockBasis, Event, EventType, ObservationTime, RawReference
 from .evidence import EvidenceWriter
 from .evidence_manifest import (
@@ -119,6 +119,7 @@ def _exchange_rows(
                 if observation.outcome != "loss" or not profile.packet_loss_percent or observation.wait_ns:
                     raise EvidenceError("Simulated Ethernet loss contradicts its configured impairment")
                 target, frame = observation.egress, observation.frame
+                _verify_broker_loss(port, target, exchange.ingress_frame, frame, policy)
                 payload["disposition"] = "simulated-loss"
             elif (
                 observation.outcome != "written" or (observation.egress, observation.frame) != (target, frame)
@@ -127,6 +128,8 @@ def _exchange_rows(
                 raise EvidenceError("Ethernet impairment does not match the completed broker write")
             if (observation.outcome == "loss") != _seeded_ethernet_drop(attachment.machine_id, profile, observation.attempt):
                 raise EvidenceError("Ethernet broker impairment outcome differs from the enrolled seeded loss draw")
+            if observation.wait_ns > completed - result.window_start_ns:
+                raise EvidenceError("Ethernet broker impairment wait exceeds the elapsed collection window")
             last_attempt = observation.attempt
             payload.update(impairment_attempt=observation.attempt, wait_ns=observation.wait_ns)
         if target is not None:

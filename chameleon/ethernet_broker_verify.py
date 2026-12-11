@@ -198,6 +198,22 @@ def _verify_broker_write(
         _verify_tcp_service_reply(ingress, ingress_frame, egress_frame, policy)
 
 
+def _verify_broker_loss(
+    ingress: EthernetPort, egress: EthernetPort, ingress_frame: bytes, selected_egress: bytes, policy: NetworkPolicy,
+) -> None:
+    """Verify the intended delivery that the shaper withheld before writing."""
+    incoming = decode_network_frame(ingress_frame)
+    if isinstance(incoming, ArpRequest):
+        kind = "arp"
+    elif isinstance(incoming, UdpFrame):
+        kind = "dns" if egress == ingress else "udp"
+    elif decode_tcp_frame(ingress_frame) is not None:
+        kind = "tcp-service" if egress == ingress else "tcp"
+    else:
+        raise EvidenceError("Ethernet broker simulated loss lacks a supported original frame")
+    _verify_broker_write(ingress, egress, kind, ingress_frame, selected_egress, policy)
+
+
 def _row_port(
     ports: dict[tuple[str, str], EthernetPort], instance: str, machine: str | None, network: str | None,
 ) -> EthernetPort:
@@ -213,7 +229,7 @@ def verify_ethernet_broker_events(
     bundle: EvidenceBundle, events: tuple[Event, ...], *,
     enrolled_ports: dict[tuple[str, str], EthernetPort] | None = None, policy: NetworkPolicy | None = None,
 ) -> None:
-    """Check raw row provenance, exact peer rewrites, and enrolled frontend writes.
+    """Check raw row provenance and enrolled egress for writes and simulated losses.
 
     Checks against retained enrollment establish static eligibility and exact rewrites. They do not
     establish TCP state, collection completeness, or delivery beyond the broker's recorded write.
@@ -267,10 +283,13 @@ def verify_ethernet_broker_events(
                 offset += len(raw)
                 payload = event.payload
                 assert isinstance(payload, EthernetBrokerExchange)
-                if enrolled_ports is not None and policy is not None and payload.disposition == "written":
+                if enrolled_ports is not None and policy is not None and payload.disposition != "no-output":
                     ingress = _row_port(enrolled_ports, payload.environment_id, payload.ingress_machine, payload.ingress_network)
                     egress = _row_port(enrolled_ports, payload.environment_id, payload.egress_machine, payload.egress_network)
-                    _verify_broker_write(ingress, egress, payload.delivery_kind, ingress_frame, egress_frame, policy)
+                    if payload.disposition == "simulated-loss":
+                        _verify_broker_loss(ingress, egress, ingress_frame, egress_frame, policy)
+                    else:
+                        _verify_broker_write(ingress, egress, payload.delivery_kind, ingress_frame, egress_frame, policy)
             if stream.read(1) or offset != artifacts[name].size_bytes:
                 raise EvidenceError("Ethernet broker frame artifact contains unreferenced bytes")
         if digest.hexdigest() != artifacts[name].sha256:

@@ -4,12 +4,13 @@
 from collections import Counter
 from dataclasses import dataclass
 from hashlib import sha256
+from typing import cast
 
 from .config import decode_json_object
 from .ethernet_broker_format import CLOCK_DOMAIN, ETHERNET_BROKER_COLLECTOR, INVENTORY_ID, MAX_INVENTORY_BYTES
 from .ethernet_broker_verify import verify_ethernet_broker_events
 from .events import MAX_COUNTER, ClockBasis, EthernetBrokerExchange, Event, EventType, ObservationTime
-from .evidence import EvidenceBundle
+from .evidence import EvidenceBundle, _check_coverage
 from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceError, canonical_json
 from .network_attribution import NetworkAttachment, NetworkEnvironmentBindings
 from .network_environment import MAX_MACHINES, validate_network_environment
@@ -133,11 +134,16 @@ def verify_ethernet_broker_inventory(bundle: EvidenceBundle, events: tuple[Event
     )
     if scope != expected:
         raise EvidenceError("Ethernet broker coverage differs from the inventory and observed rows")
+    coverage = {(collector, EventType.ETHERNET_EXCHANGE.value): expected}
     counts: Counter[_PortKey] = Counter()
     last_attempt: dict[_PortKey, int] = {}
     for event in rows:
         payload = event.payload
         assert isinstance(payload, EthernetBrokerExchange)
+        if event.collector != ETHERNET_BROKER_COLLECTOR:
+            raise EvidenceError("Ethernet broker row has a different collector from the retained inventory")
+        _check_coverage(event, coverage)
+        completed = cast(int, event.observed_at.timestamp)
         key = (payload.environment_id, payload.ingress_machine)
         port = inventory.ports.get(key)
         if port is None or port.attachment.network_id != payload.ingress_network:
@@ -166,6 +172,8 @@ def verify_ethernet_broker_inventory(bundle: EvidenceBundle, events: tuple[Event
             if (payload.disposition == "simulated-loss") != _seeded_ethernet_drop(payload.ingress_machine, profile, attempt):
                 raise EvidenceError("Ethernet broker impairment outcome differs from the enrolled seeded loss draw")
             last_attempt[key] = attempt
+        if wait_ns is not None and wait_ns > completed - inventory.window[0]:
+            raise EvidenceError("Ethernet broker impairment wait exceeds elapsed time in its retained collection window")
         counts[key] += 1
     if any(counts[key] != expected for key, expected in inventory.counts.items()):
         raise EvidenceError("Ethernet broker per-port row counts differ from the inventory")
