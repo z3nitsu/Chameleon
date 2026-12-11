@@ -3,6 +3,7 @@
 
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import datetime, timedelta
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
@@ -13,11 +14,14 @@ from unittest.mock import patch
 from chameleon.__main__ import main
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import EvidenceError
+from chameleon.events import EventType
+from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from chameleon.replay import ReplayError, prepare_bundle_replay
 from chameleon.replay_verification import replay_source_pin, verify_replay_bundles
 from chameleon.worlds import load_world
 import test_evidence as fixture
 from test_network_smoke_evidence import result, transcript
+from test_network_smoke_files_evidence import _transcript as files_transcript
 import test_paired_network_smoke_store as paired_fixture
 
 
@@ -124,6 +128,63 @@ class ReplayVerificationTests(unittest.TestCase):
 
 
 class PairedReplayVerificationTests(unittest.TestCase):
+    def test_files_replay_checks_original_exit_events_and_coverage_after_reseal(self):
+        setup = paired_fixture.PairedNetworkSmokeStoreTests()
+        self.addCleanup(setup.doCleanups)
+        setup.setUp()
+        spec = replace(setup.spec, fixture_sha256=NETWORK_SMOKE_FILES_FIXTURE_SHA256)
+        provenance = replace(setup.provenance, analysis_image=replace(
+            setup.provenance.analysis_image, fixture_sha256=spec.fixture_sha256,
+        ))
+        reservation = setup.reservation | {"spec": spec, "paired": provenance}
+
+        def publish(run_id, exit_code, **pin):
+            setup.store.reserve(run_id, **reservation, **pin)
+            setup.store.stage_simulator_readiness(run_id, setup.prefix)
+            setup.store.stage_capture(run_id, result(files_transcript(exit_code)[0]))
+            return setup.store.publish(setup.terminal(run_id=run_id, spec=spec, exit_code=exit_code))
+
+        source = publish(paired_fixture.RUN, 0)
+        successor = publish(REPLAY, 1, replay_of=paired_fixture.RUN, replay_source_manifest_sha256=source.manifest.sha256)
+        report = verify_replay_bundles(source, successor)
+        self.assertEqual((report["source"]["exit_code"], report["replay"]["exit_code"]), (0, 1))
+
+        for mutation, original, reason in (
+            ("console", source, "console disagrees"),
+            ("file-event", successor, "events or coverage"),
+            ("coverage", successor, "events or coverage"),
+        ):
+            with self.subTest(mutation=mutation):
+                root = setup.root / mutation
+                root.mkdir()
+                manifest = original.manifest
+                writer = EvidenceWriter(root, manifest.run.to_dict())
+                for artifact in manifest.artifacts:
+                    with original.open_artifact(artifact.artifact_id) as stream:
+                        raw = stream.read()
+                    if mutation == "console" and artifact.artifact_id == "network-smoke-console":
+                        raw = files_transcript(1)[0]
+                    writer.add_artifact(artifact.artifact_id, artifact.collector_id, BytesIO(raw))
+                events = original.verify()
+                for event in events:
+                    if mutation != "file-event" or event.event_type is not EventType.FILE_MODIFY:
+                        writer.add_event(event.to_dict())
+                coverage = [item.to_dict() for item in manifest.coverage]
+                if mutation == "coverage":
+                    scope = next(item for item in coverage if item["event_type"] == EventType.FILE_MODIFY)
+                    end = scope["window_end"]
+                    end["timestamp"] = (datetime.fromisoformat(end["timestamp"]) + timedelta(microseconds=1)).isoformat()
+                fixture.seal(writer, coverage, exit_code=manifest.exit_code, limitations=list(manifest.limitations))
+                replacement = EvidenceBundle.open(root, manifest.run.experiment_id)
+                self.assertTrue(replacement.verify())
+                self.assertNotEqual(replacement.manifest.sha256, manifest.sha256)
+                with self.assertRaisesRegex(ReplayError, "paired analysis") as error:
+                    prepare_bundle_replay(replacement, manifest_sha256=replacement.manifest.sha256)
+                self.assertRegex(str(error.exception.__cause__), reason)
+                if original is successor:
+                    with self.assertRaisesRegex(ReplayError, "paired analysis"):
+                        verify_replay_bundles(source, replacement)
+
     def test_requires_the_same_typed_paired_enrollment_and_verified_readiness(self):
         setup = paired_fixture.PairedNetworkSmokeStoreTests()
         self.addCleanup(setup.doCleanups)

@@ -8,19 +8,16 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from typing import Literal, cast
 
-from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceError, RunMetadata, _SHA256
 from .events import Event, RawReference
 from .fixture_receipts import FixtureId
 from .http_log import HTTP_LOG_COLLECTOR
+from .network_smoke_analysis_evidence import NetworkSmokeAnalysisEvidenceError, verify_completed_network_smoke_analysis
 from .network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS
-from .network_smoke_evidence import (
-    _CAPTURE_INCOMPLETE_LIMITATION, _CONSOLE_ID, _EXIT_UNVERIFIED_LIMITATION, _INTERRUPTED_LIMITATION, _STDOUT_ID,
-    _assess_network_smoke_console, network_smoke_collection_profile,
-)
+from .network_smoke_evidence import _STDOUT_ID, network_smoke_collection_profile
 from .network_smoke_store import (
-    DNS_PCAP_ARTIFACT, _read_verified_paired_packets, _retained_bytes, read_paired_qdisc_evidence, read_paired_resource_events,
+    DNS_PCAP_ARTIFACT, _read_verified_paired_packets, read_paired_qdisc_evidence, read_paired_resource_events,
     verify_paired_http_events,
 )
 from .network_smoke_trace import COLLECTOR_ID, DNS_QDISC_COLLECTOR_VERSION, MEASUREMENT_COLLECTOR_VERSION
@@ -40,7 +37,6 @@ from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from .pcap import PCAP_COLLECTOR
 from .simulator_dns_terminal import SimulatorDnsTerminalError, scheduled_dns_frame_identity, terminal_dns_frame_identity
 from .simulator_paired_console import PairedSimulatorConsoleReadiness
-from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES
 
 
 class PairedDnsMeasurementEvidenceError(EvidenceError):
@@ -73,54 +69,14 @@ def claims_paired_dns_measurement(run: RunMetadata) -> bool:
 
 
 def _verify_analysis(bundle: EvidenceBundle, events: tuple[Event, ...]) -> bytes:
-    manifest = bundle.manifest
-    run = manifest.run
-    fixture = run.to_dict()["fixture"]
+    fixture = bundle.manifest.run.to_dict()["fixture"]
     digest = fixture["sha256"]
     if fixture["id"] != FixtureId.NETWORK or digest not in PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS:
         raise PairedDnsMeasurementEvidenceError("The retained bundle lacks the reviewed DNS measurement fixture")
-    profile = network_smoke_collection_profile(digest)
-    expected_collectors = {(source.id, source.version) for source in profile.collectors}
-    if (
-        run.required_coverage != profile.required_coverage
-        or not expected_collectors.issubset(run.collectors)
-    ):
-        raise PairedDnsMeasurementEvidenceError("The retained bundle lacks the reviewed DNS measurement analysis profile")
-    if (
-        manifest.outcome is not Outcome.COMPLETED or manifest.cleanup is not CleanupStatus.VERIFIED
-        or manifest.evidence_status is not EvidenceStatus.COMPLETE or manifest.exit_code not in (0, 1)
-        or {_CAPTURE_INCOMPLETE_LIMITATION, _EXIT_UNVERIFIED_LIMITATION, _INTERRUPTED_LIMITATION}.intersection(manifest.limitations)
-    ):
-        raise PairedDnsMeasurementEvidenceError("DNS measurement readback requires completed analysis and verified cleanup")
-
-    console = _retained_bytes(bundle, _CONSOLE_ID, MAX_SMOKE_CONSOLE_BYTES)
-    # The sealed run must declare a complete extent. Framing and every derived
-    # result still have to agree with the original bytes below.
-    observed = _assess_network_smoke_console(
-        run.experiment_id, console, console_eof=True, interrupted=False, fixture_sha256=digest,
-    )
-    if (
-        observed.observation.evidence is not EvidenceStatus.COMPLETE or observed.observation.measurement is None
-        or observed.observation.exit_code != manifest.exit_code
-        or not set(observed.observation.limitations).issubset(manifest.limitations)
-    ):
-        raise PairedDnsMeasurementEvidenceError("The original DNS measurement console disagrees with the recorded exit or coverage")
-
-    sources = {source.id for source in profile.collectors}
-    expected = {artifact: (collector, raw) for artifact, collector, raw in observed.artifacts}
-    retained = {record.artifact_id: record for record in manifest.artifacts
-                if record.collector_id in sources or record.artifact_id in expected}
-    if retained.keys() != expected.keys() or any(
-        retained[name].collector_id != collector or retained[name].size_bytes != len(raw)
-        or (name != _CONSOLE_ID and _retained_bytes(bundle, name, len(raw)) != raw)
-        for name, (collector, raw) in expected.items()
-    ):
-        raise PairedDnsMeasurementEvidenceError("The sealed DNS measurement streams differ from their original console frames")
-    if tuple(event for event in events if event.collector.id in sources) != observed.events or (
-        set(item for item in manifest.coverage if item.collector_id in sources) != set(observed.observation.coverage)
-    ):
-        raise PairedDnsMeasurementEvidenceError("The sealed DNS measurement events or coverage differ from their original observations")
-    return expected[_STDOUT_ID][1]
+    try:
+        return verify_completed_network_smoke_analysis(bundle, events)
+    except NetworkSmokeAnalysisEvidenceError as exc:
+        raise PairedDnsMeasurementEvidenceError(str(exc)) from exc
 
 
 def _verify_auxiliary_collectors(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:

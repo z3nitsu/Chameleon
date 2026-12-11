@@ -39,6 +39,7 @@ from chameleon.replay import ReplayError
 from chameleon.simulator_link import LinkRole
 from chameleon.simulator_paired_console import find_paired_simulator_readiness
 from chameleon.simulator_paired_observation import PairedSimulatorStartupPoll
+from chameleon.smoke_capture import Stream, decode_network_smoke_capture
 from chameleon.smoke_journal import Mutation, ProcessGeneration, SmokeJournal
 from chameleon.virtualization import PreflightError
 from chameleon.worlds import load_world
@@ -529,6 +530,37 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         prior_mutations = tuple(self.mutations)
         with patch.object(operator, "_controller") as start, self.assertRaisesRegex(ReplayError, "source manifest"):
             operator.replay(self.run_id, manifest_sha256=original)
+        start.assert_not_called()
+        self.registration.assert_not_called()
+        self.assertEqual(tuple(self.mutations), prior_mutations)
+
+    def test_replay_refuses_a_resealed_wait_record_that_differs_from_original_console(self):
+        self.session().run()
+        original = self.bundle()
+        events = original.verify()
+        original_digest = original.manifest.sha256
+        analysis = transcript(0, wait_exit=1)[0]
+        framed = decode_network_smoke_capture(analysis, artifact_id="network-smoke-console")
+        altered_wait = next(frame.data for frame in framed.frames if frame.stream is Stream.WAIT)
+        run_directory = self.evidence / self.run_id
+        raw = run_directory / "artifact-network-smoke-wait.raw"
+        self.assertNotEqual(raw.read_bytes(), altered_wait)
+        raw.write_bytes(altered_wait)
+        path = run_directory / "manifest.json"
+        manifest = decode_json_object(path.read_bytes())
+        record = next(item for item in manifest["artifacts"] if item["artifact_id"] == "network-smoke-wait")
+        record.update(sha256=sha256(altered_wait).hexdigest(), size_bytes=len(altered_wait))
+        path.write_bytes(canonical_json(manifest) + b"\n")
+        replacement = self.bundle()
+        self.assertNotEqual(replacement.manifest.sha256, original_digest)
+        self.assertEqual(replacement.verify(), events)
+
+        operator = self.session()
+        self.registration.reset_mock()
+        prior_mutations = tuple(self.mutations)
+        with patch.object(operator, "_controller") as start, self.assertRaisesRegex(ReplayError, "paired analysis") as error:
+            operator.replay(self.run_id, manifest_sha256=replacement.manifest.sha256)
+        self.assertRegex(str(error.exception.__cause__), "streams.*original console")
         start.assert_not_called()
         self.registration.assert_not_called()
         self.assertEqual(tuple(self.mutations), prior_mutations)
