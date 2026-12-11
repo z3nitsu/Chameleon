@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Scripted Linux KVM API checks. No real device or kernel ioctl is used."""
+"""Scripted and opt-in Linux KVM system API checks."""
 
 import errno
+import os
 from pathlib import PurePosixPath
 import stat
 import sys
@@ -13,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from chameleon import qemu_kvm as kvm
 from chameleon.controller import Budget, RunCancelled
-from chameleon.host_link_identity import PinnedNetworkNamespace
+from chameleon.host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from chameleon.link_topology import NetworkNamespaceIdentity
 
 
@@ -24,6 +25,14 @@ _DEVICE = PurePosixPath("/dev/kvm")
 _DEV_FD = 10
 _READ_FLAGS = 0x80800 | 0x20000
 _DEVICE_FLAGS = _READ_FLAGS | 0x100
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.environ.get("CHAMELEON_NATIVE_KVM_API_TEST") == "1",
+                     "requires an authorized unprivileged Linux KVM test account")
+class NativeQemuKvmTests(unittest.TestCase):
+    def test_real_registered_device_in_the_current_pinned_namespace(self):
+        with pin_network_namespace() as namespace:
+            kvm.require_kvm_api(namespace, uid=os.geteuid(), budget=Budget("b" * 32, monotonic() + 10))
 
 
 def metadata(device, inode, mode, *, uid=0, links=1, device_number=0):
