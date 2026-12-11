@@ -10,14 +10,15 @@ import stat
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
+from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import UUID
 
 from chameleon import controller, paired_network_smoke_backend as backend, paired_network_smoke_session as session
 from chameleon.console_capture import ActiveConsolePrefix, CaptureEnd, ConsoleCaptureResult
-from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome
+from chameleon.controller import Budget, CleanupStatus, ContainmentRejected, EvidenceStatus, Outcome
 from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import CoverageStatus, canonical_json
 from chameleon.events import EventType, RawReference
@@ -34,7 +35,7 @@ from chameleon.paired_startup import PairedStartupObservation
 from chameleon.simulator_link import LinkRole
 from chameleon.simulator_paired_console import find_paired_simulator_readiness
 from chameleon.simulator_paired_observation import PairedSimulatorStartupPoll
-from chameleon.smoke_journal import Mutation, ProcessGeneration
+from chameleon.smoke_journal import Mutation, ProcessGeneration, SmokeJournal
 from test_libvirt_control import POLICY as DISK_POLICY
 from test_network_smoke_evidence import transcript
 import test_paired_admission as fixture
@@ -292,6 +293,64 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         for name, role in (("analysis", ANALYSIS), ("simulator", SIMULATOR)):
             identity = self.roles[role].journal.identity(self.run_id)
             self.assertEqual(wire[name + "_identity_sha256"], sha256(canonical_json(asdict(identity))).hexdigest())
+
+    def prepare_paused_qualification(self):
+        a, s = self.lab.analysis, self.lab.simulator
+        analysis = SmokeJournal(self.root / "qualify-analysis.sqlite3", deployment_sha256=a.sha256)
+        simulator = SmokeJournal(self.root / "qualify-simulator.sqlite3", deployment_sha256=s.sha256)
+        journal = PairedRunJournal(self.root / "qualify-pair.sqlite3", deployment_sha256=self.lab.sha256,
+                                   analysis=analysis, simulator=simulator)
+        evidence = Mock(spec=NetworkSmokeEvidenceStore)
+        controller_backend = backend.PairedNetworkSmokeBackend(
+            self.lab, self.role_control(a, analysis, operator_authorized=True, require_mutation=journal.require_mutation),
+            self.role_control(s, simulator, operator_authorized=True, require_mutation=journal.require_mutation),
+            journal, evidence, operator_authorized=True, runner=self.read_provider,
+        )
+        budget = Budget(self.run_id, monotonic() + 10)
+        controller_backend.restore(self.lab.run_spec, budget)
+        return controller_backend, journal, evidence, budget
+
+    def assert_still_paused_without_capture(self, evidence):
+        self.assertEqual(self.states, {ANALYSIS: "paused", SIMULATOR: "paused"})
+        self.assertEqual(self.mutations, [
+            (ANALYSIS, Mutation.RESTORE), (SIMULATOR, Mutation.RESTORE),
+            (ANALYSIS, Mutation.DEFINE_NETWORK_SMOKE), (ANALYSIS, Mutation.START_PAUSED),
+            (SIMULATOR, Mutation.DEFINE_SIMULATOR_PROBE), (SIMULATOR, Mutation.START_PAUSED),
+        ])
+        self.assertEqual((self.startup_checks, self.captures, self.capture_checks, evidence.mock_calls), ([], [], [], []))
+
+    def test_qualification_returns_path_free_host_facts_without_resuming_or_collecting(self):
+        controller_backend, journal, evidence, budget = self.prepare_paused_qualification()
+        report = controller_backend.qualify_paused(self.lab.run_spec, budget)
+        before = journal.before_start(self.run_id)
+        self.assertEqual(report, {
+            "scope": "paired-paused-qualification", "run_id": self.run_id,
+            "deployment_sha256": self.lab.sha256, "world_sha256": self.lab.world.sha256,
+            "before_start_sha256": before.sha256,
+            "provider_sha256": sha256(canonical_json(asdict(self.fixture.provider))).hexdigest(),
+            "link_sha256": sha256(canonical_json(asdict(self.fixture.before))).hexdigest(),
+            "paused_link_sha256": sha256(canonical_json(asdict(self.fixture.after))).hexdigest(),
+            "roles": {
+                role.value: {"domain_uuid": paused.enrollment.binding.domain_uuid, "state": "paused", "tap_verified": True,
+                             "serial_writer_verified": True, "diagnostic_writer_verified": True}
+                for role, paused in self.paused.items()
+            },
+        })
+        self.assert_still_paused_without_capture(evidence)
+
+    def test_qualification_refuses_a_changed_paused_generation_without_resuming(self):
+        controller_backend, _, evidence, budget = self.prepare_paused_qualification()
+
+        def changed_analysis(*args, **kwargs):
+            observed = self.observe_pair(*args, **kwargs)
+            runtime = replace(observed.analysis.qemu, start_ticks=observed.analysis.qemu.start_ticks + 1)
+            attachment = replace(observed.analysis.attachment, runtime=runtime)
+            return replace(observed, analysis=replace(observed.analysis, attachment=attachment))
+
+        with patch.object(backend, "observe_paused_pair", side_effect=changed_analysis):
+            with self.assertRaisesRegex(ContainmentRejected, "changed after its role-specific paused start"):
+                controller_backend.qualify_paused(self.lab.run_spec, budget)
+        self.assert_still_paused_without_capture(evidence)
 
     def test_success_resumes_simulator_then_analysis_and_resets_both_roles(self):
         result = self.session().run()

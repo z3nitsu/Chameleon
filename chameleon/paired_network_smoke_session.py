@@ -5,14 +5,13 @@ import os
 import sqlite3
 import stat
 from contextlib import closing
-from functools import partial
 from os import scandir
 from pathlib import Path
 from threading import Event
 
 from .config import ConfigurationError
 from .console_capture import LogIdentity
-from .controller import Controller, RunRecord
+from .controller import ContainmentRejected, Controller, RunRecord
 from .evidence import EvidenceBundle
 from .evidence_storage import EvidenceStorageBinding
 from .http_log import HTTP_LOG_COLLECTOR
@@ -38,7 +37,8 @@ from .smoke_cli import (
     _CONTROLLER_DB, _MUTATION_DB, _SQLITE_SUFFIXES, _STATE_FILES, _entry_if_present, _private_database, _private_path,
     _require_linux, _state_bootstrap_lock,
 )
-from .smoke_journal import SmokeJournal
+from .simulator_link import LinkRole
+from .smoke_journal import Mutation, SmokeJournal
 
 
 _PAIR_JOURNALS = frozenset((_CONTROLLER_DB, _ANALYSIS_DB, _SIMULATOR_DB, _PAIRED_RUN_DB))
@@ -130,7 +130,7 @@ class PairedNetworkSmokeSession:
         excluded = self._log_devices | {lab.analysis.storage.filesystem_device, lab.simulator.storage.filesystem_device}
         return EvidenceStorageBinding(lab.evidence_storage, self._state, identity, lab.sha256, excluded_devices=excluded)
 
-    def _controller(self, *, allow_new: bool, replay_of: str | None = None) -> Controller:
+    def _controller(self, *, allow_new: bool, replay_of: str | None = None, paused_only: bool = False) -> Controller:
         state, lab = self._state, self._lab
         account = os.geteuid()
         identity = self._state_identity()
@@ -188,7 +188,11 @@ class PairedNetworkSmokeSession:
             simulator_journal = SmokeJournal(state / _SIMULATOR_DB, deployment_sha256=lab.simulator.sha256)
             journal = PairedRunJournal(state / _PAIRED_RUN_DB, deployment_sha256=lab.sha256,
                                        analysis=analysis_journal, simulator=simulator_journal)
-            guard = partial(journal.require_mutation, boot=lab.simulator.simulator_boot, peer=lab.simulator.peer_enrollment)
+            def guard(role: LinkRole, run_id: str, operation: Mutation) -> None:
+                if paused_only and operation is Mutation.RESUME:
+                    raise ContainmentRejected("Paused qualification forbids domain resume")
+                journal.require_mutation(role, run_id, operation, boot=lab.simulator.simulator_boot, peer=lab.simulator.peer_enrollment)
+
             analysis = PairedDomainControl(lab.analysis, analysis_journal, operator_authorized=True, require_mutation=guard)
             simulator = PairedDomainControl(lab.simulator, simulator_journal, operator_authorized=True, require_mutation=guard)
             evidence = (
@@ -199,8 +203,9 @@ class PairedNetworkSmokeSession:
                                                 operator_authorized=True, replay_of=replay_of, capture_dns=self._capture_dns,
                                                 capture_tcp=self._capture_tcp, capture_http=self._capture_http,
                                                 capture_resources=self._capture_resources)
+            operation = {"paused_observer": backend.qualify_paused} if paused_only else {"publisher": backend}
             controller = Controller(state / _CONTROLLER_DB, lab.lab_id, backend,
-                                    lab_binding_sha256=lab.sha256, publisher=backend)
+                                    lab_binding_sha256=lab.sha256, **operation)
             os.fsync(fd)
             if phase != "ready":
                 paired_lifecycle_bootstrap(enrollment, state, identity, fd, phase="ready")
@@ -210,6 +215,12 @@ class PairedNetworkSmokeSession:
         """Start the reviewed fixture with any explicitly selected collectors."""
         spec = self._lab.run_spec
         return self._controller(allow_new=True).run(spec, cancellation=cancellation)
+
+    def qualify_paused(self, *, cancellation: Event | None = None) -> tuple[RunRecord, dict[str, object] | None]:
+        """Check the original pair while paused and return only after verified cleanup."""
+        if any((self._capture_dns, self._capture_tcp, self._capture_http, self._capture_resources)):
+            raise ConfigurationError("Paused qualification does not enroll fixture collectors")
+        return self._controller(allow_new=True, paused_only=True).qualify_paused(self._lab.run_spec, cancellation=cancellation)
 
     def recover(self) -> RunRecord | None:
         """Reconcile a pending paired run without resuming either guest."""

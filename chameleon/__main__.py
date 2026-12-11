@@ -145,13 +145,16 @@ def main(argv: list[str] | None = None) -> int:
         ("run", "Run the reviewed paired network fixture"),
         ("recover", "Recover the paired lab's pending controller record"),
         ("replay", "Replay a sealed paired run in its original deployment"),
+        ("qualify-paused", "Check both enrolled guests while paused, then restore their baselines"),
     ):
         operation = paired_actions.add_parser(action, help=description)
         operation.add_argument("--lab", required=True, type=Path, help="Private paired operator enrollment JSON")
         operation.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
         if action == "replay":
             operation.add_argument("experiment_id", help="Sealed source UUID as 32 lowercase hex characters")
-        if action != "recover":
+        if action == "qualify-paused":
+            operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority to start and restore both enrolled guests")
+        if action in ("run", "replay"):
             operation.add_argument("--capture-dns", action="store_true", help="Collect scoped IPv4 UDP DNS packets")
             operation.add_argument("--capture-tcp", action="store_true", help="Include TCP control evidence with DNS capture")
             operation.add_argument("--capture-http", action="store_true", help="Collect enrolled simulator HTTP access rows")
@@ -476,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
                     capture_dns=getattr(args, "capture_dns", False), capture_tcp=getattr(args, "capture_tcp", False),
                     capture_http=getattr(args, "capture_http", False),
                     capture_resources=getattr(args, "capture_resources", False),
+                    operator_authorized=getattr(args, "operator_authorized", False),
                 )
                 print(json.dumps(output, indent=2, sort_keys=True))
                 return exit_code

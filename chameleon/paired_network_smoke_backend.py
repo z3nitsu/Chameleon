@@ -30,7 +30,7 @@ from .paired_domain_control import (
 )
 from .paired_network_smoke_evidence import PairedNetworkSmokeProvenance, PairedNetworkSmokeRole
 from .paired_resource_evidence import PairedResourceCapture, QemuResourceSample
-from .paired_run_journal import PairedBeforeStart, PairedRunJournal, PairedSimulatorReady
+from .paired_run_journal import PairedBeforeStart, PairedRunJournal, PairedSimulatorReady, _facts_sha256
 from .paired_startup import PairedStartupObservation, observe_paired_startup
 from .paired_state import PairedStateEnrollment
 from .qemu_resource_capture import MAX_QEMU_RESOURCE_SAMPLES, QemuResourceCaptureError, encode_qemu_resource_capture
@@ -114,6 +114,15 @@ class PairedNetworkSmokeLab:
             analysis_image=a.image, analysis_peer=a.peer_enrollment, simulator_image=s.image,
             simulator_boot=s.simulator_boot, simulator_peer=s.peer_enrollment,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _PairedPreparation:
+    before_start: PairedBeforeStart
+    provider: NetworkSmokeDirectProvider
+    link: ConnectedLinkPreCaptureFacts
+    analysis: PausedPairedNetworkSmokeFacts
+    simulator: PausedPairedSimulatorFacts
 
 
 class PairedNetworkSmokeBackend:
@@ -233,7 +242,7 @@ class PairedNetworkSmokeBackend:
         ) != (budget.run_id, role, deployment, local, serial, diag):
             raise ContainmentRejected("Role resume facts differ from the admitted paired generation")
 
-    def prepare_start(self, spec: RunSpec, budget: Budget) -> ContainmentReceipt:
+    def _prepare_paired_start(self, spec: RunSpec, budget: Budget) -> _PairedPreparation:
         self.validate(spec, budget)
         self._startup = None
         provider = self._provider(budget)
@@ -242,7 +251,7 @@ class PairedNetworkSmokeBackend:
             raise ContainmentRejected("Pre-start observations require both restored domains to remain idle")
         if self._provider(budget) != provider:
             raise ContainmentRejected("The provider changed during paired pre-start observation")
-        a, s = self.lab.analysis, self.lab.simulator
+        s = self.lab.simulator
         before_start = PairedBeforeStart.from_observations(
             budget.run_id, deployment_sha256=self.lab.sha256, provider=provider, link=before,
             boot=s.simulator_boot, peer=s.peer_enrollment,
@@ -250,29 +259,61 @@ class PairedNetworkSmokeBackend:
         self._journal.record_before_start(before_start)
         analysis = self._analysis.prepare_start(budget, provider=provider)
         simulator = self._simulator.prepare_start(budget, provider=provider)
+        return _PairedPreparation(before_start, provider, before, analysis, simulator)
+
+    def _observe_prepared_pair(self, prepared: _PairedPreparation, budget: Budget) -> PairedPausedObservation:
+        observed = observe_paused_pair(
+            self.lab.analysis.log, prepared.provider, self.lab.view, prepared.analysis.enrollment,
+            prepared.simulator.enrollment, prepared.link, budget, operator_authorized=True, runner=self._runner,
+        )
+        if (observed.run_id, observed.earlier_link, observed.analysis, observed.simulator) != (
+            budget.run_id, prepared.link, prepared.analysis, prepared.simulator,
+        ):
+            raise ContainmentRejected("A paired process changed after its role-specific paused start")
+        return observed
+
+    def qualify_paused(self, spec: RunSpec, budget: Budget) -> dict[str, object]:
+        """Check both paused domains, TAPs, and writers under the caller's lease."""
+        prepared = self._prepare_paired_start(spec, budget)
+        observed = self._observe_prepared_pair(prepared, budget)
+        before = prepared.before_start
+        roles = {
+            role.value: {
+                "domain_uuid": facts.enrollment.binding.domain_uuid, "state": "paused", "tap_verified": True,
+                "serial_writer_verified": True, "diagnostic_writer_verified": True,
+            }
+            for role, facts in ((LinkRole.ANALYSIS, observed.analysis), (LinkRole.SIMULATOR, observed.simulator))
+        }
+        budget.check()
+        return {
+            "scope": "paired-paused-qualification", "run_id": observed.run_id,
+            "deployment_sha256": before.deployment_sha256, "world_sha256": before.world_sha256,
+            "before_start_sha256": before.sha256, "provider_sha256": before.provider_sha256,
+            "link_sha256": before.link_sha256, "paused_link_sha256": _facts_sha256(observed.paused_link), "roles": roles,
+        }
+
+    def prepare_start(self, spec: RunSpec, budget: Budget) -> ContainmentReceipt:
+        prepared = self._prepare_paired_start(spec, budget)
         paired: PairedPausedObservation | None = None
 
         def authorize_simulator(request: PairedResumeRequest, current: Budget) -> PairedResumeAuthorization:
             nonlocal paired
-            observed = observe_paused_pair(
-                a.log, provider, self.lab.view, analysis.enrollment, simulator.enrollment, before, current,
-                operator_authorized=True, runner=self._runner,
-            )
-            if (observed.analysis, observed.simulator) != (analysis, simulator):
-                raise ContainmentRejected("A paired process changed after its role-specific paused start")
+            observed = self._observe_prepared_pair(prepared, current)
             self._require_local_resume(request, observed, LinkRole.SIMULATOR, current)
             paired = observed
             return PairedResumeAuthorization(request)
 
-        self._simulator.resume(budget, simulator, authorize=authorize_simulator)
+        self._simulator.resume(budget, prepared.simulator, authorize=authorize_simulator)
         if paired is None:
             raise ContainmentRejected("The simulator resume lacks its two-domain paused observation")
-        started = observe_paired_startup(a.log, paired, self.lab.view, budget, operator_authorized=True, runner=self._runner)
+        started = observe_paired_startup(
+            self.lab.analysis.log, paired, self.lab.view, budget, operator_authorized=True, runner=self._runner,
+        )
         recorded = self._journal.record_simulator_readiness(
             budget.run_id, analysis_paused=paired.analysis, simulator_startup=started.simulator,
         )
         self._evidence.stage_simulator_readiness(
-            budget.run_id, recorded.prefix, host_admission=PairedHostAdmission.from_journal(before_start, recorded),
+            budget.run_id, recorded.prefix, host_admission=PairedHostAdmission.from_journal(prepared.before_start, recorded),
         )
         if self._capture_http:
             self._require_http_source(recorded.prefix)

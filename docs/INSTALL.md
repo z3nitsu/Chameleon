@@ -69,6 +69,14 @@ Use a private state directory dedicated to this provider and fixture. Recovery t
 
 `chameleon paired preflight --lab LAB.json` inspects the provider, host link, boot files, and idle domains from the protected connected enrollment. The managed commands use the same enrollment and an existing private paired state directory. Collector flags are optional and replay must match the source collection policy. [Paired architecture](ARCHITECTURE.md#managed-paired-connected-worlds) · [Paired enrollment loader](../chameleon/paired_lab_config.py)
 
+Use `qualify-paused` for a bounded first live check of an authorized pair. It restores both enrolled domains, starts them in the paused state, and runs the normal joint admission checks on their generations, TAP attachments, host link, and output writers. The operation stops both domains and verifies the original baselines before returning `paused-verified`. It journals the check as `verify-paused`, and the role mutation gate refuses resume requests. The report covers paused host observations. Measure fixture execution, service delivery, and denied paths through the separate live qualification controls. [Scope and negative controls](THREAT_MODEL.md#admission-and-negative-controls)
+
+```sh
+chameleon paired qualify-paused --lab LAB.json --state STATE_DIRECTORY --operator-authorized
+```
+
+If the controller reports a pending record or is interrupted, use `paired recover` with the original enrollment and state directory. Resolve any remaining quarantine before starting another operation. Save a successful JSON report in private qualification storage alongside its run ID and enrollment digest.
+
 ```sh
 chameleon paired run --lab LAB.json --state STATE_DIRECTORY
 chameleon paired recover --lab LAB.json --state STATE_DIRECTORY

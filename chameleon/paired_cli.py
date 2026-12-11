@@ -41,10 +41,14 @@ def run_paired_preflight(lab_path: Path) -> dict[str, object]:
 def run_paired_command(
     action: str, *, lab_path: Path, state_path: Path, source_experiment_id: str | None = None,
     capture_dns: bool = False, capture_tcp: bool = False, capture_http: bool = False, capture_resources: bool = False,
+    operator_authorized: bool = False,
 ) -> tuple[int, dict[str, object]]:
-    """Dispatch the fixed fixture through the enrolled pair's controller."""
-    if action not in ("run", "recover", "replay"):
+    """Dispatch a managed operation through the enrolled pair's controller."""
+    paused_only = action == "qualify-paused"
+    if action not in ("run", "recover", "replay", "qualify-paused"):
         raise ConfigurationError("Unsupported paired controller action")
+    if paused_only and operator_authorized is not True:
+        raise ConfigurationError("Paired paused qualification requires explicit operator authorization")
     if (action == "replay") != (source_experiment_id is not None):
         raise ConfigurationError("Supply the sealed source experiment for paired replay")
     selections = capture_dns, capture_tcp, capture_http, capture_resources
@@ -52,9 +56,12 @@ def run_paired_command(
         raise ConfigurationError("Paired capture selections must be explicit booleans")
     if action == "recover" and any(selections):
         raise ConfigurationError("Paired recovery uses the original staged collector profile")
+    if paused_only and any(selections):
+        raise ConfigurationError("Paused qualification does not enroll fixture collectors")
     if capture_tcp and not capture_dns:
         raise ConfigurationError("Paired TCP capture requires DNS capture")
 
+    paused_observation = None
     try:
         if source_experiment_id is not None:
             source_experiment_id = experiment_id(source_experiment_id)
@@ -69,7 +76,9 @@ def run_paired_command(
                 return 0, {"ok": True, "status": "no-pending-run", "record": None}
         else:
             with _cancellation_signals() as cancellation:
-                if source_experiment_id is None:
+                if paused_only:
+                    record, paused_observation = session.qualify_paused(cancellation=cancellation)
+                elif source_experiment_id is None:
                     record = session.run(cancellation=cancellation)
                 else:
                     record = session.replay(source_experiment_id, cancellation=cancellation)
@@ -87,6 +96,17 @@ def run_paired_command(
         ok, status = False, "pending"
     elif action == "recover":
         ok, status = True, "recovered"
+    elif paused_only:
+        ok = (
+            record.outcome is Outcome.COMPLETED and record.cleanup is CleanupStatus.VERIFIED
+            and record.exit_code is None and record.evidence is EvidenceStatus.UNAVAILABLE
+            and type(paused_observation) is dict
+            and paused_observation.get("scope") == "paired-paused-qualification"
+            and paused_observation.get("run_id") == record.run_id
+            and paused_observation.get("deployment_sha256") == record.lab_binding_sha256
+            and paused_observation.get("world_sha256") == record.spec.world_sha256
+        )
+        status = "paused-verified" if ok else "failed"
     else:
         ok = (
             record.outcome is Outcome.COMPLETED and record.evidence is EvidenceStatus.COMPLETE
@@ -94,6 +114,8 @@ def run_paired_command(
         )
         status = "completed" if ok else "failed"
     code, result = _managed_record_result(record, ok=ok, status=status)
+    if paused_only and ok:
+        result["paused_observation"] = paused_observation
     if source_experiment_id is not None:
         result["replay_of"] = source_experiment_id
     return code, result

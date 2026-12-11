@@ -14,7 +14,7 @@ import test_paired_network_smoke_backend as scripted_pair
 from chameleon import paired_cli
 from chameleon.__main__ import main
 from chameleon.config import ConfigurationError
-from chameleon.controller import CleanupStatus, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec
+from chameleon.controller import CleanupStatus, ContainmentRejected, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec
 from chameleon.events import EventType
 from chameleon.fixture_receipts import FixtureId
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
@@ -139,6 +139,8 @@ class PairedControllerCliTests(unittest.TestCase):
             ("recover", ("--capture-dns",), None),
             ("recover", ("--capture-http",), None),
             ("recover", ("--capture-resources",), None),
+            ("qualify-paused", (), None),
+            ("qualify-paused", ("--operator-authorized", "--capture-dns"), None),
             ("run", ("--world", "other-world.json"), None),
             ("replay", ("--capture-tcp",), SOURCE_ID),
             ("replay", (), None),
@@ -166,6 +168,21 @@ class PairedControllerCliTests(unittest.TestCase):
                 paired_cli.run_paired_command("recover", lab_path=LAB, state_path=STATE, **{flag: True})
         self.load.assert_not_called()
         self.session_type.assert_not_called()
+
+    def test_paused_report_must_belong_to_the_completed_qualification(self):
+        record = replace(RECORD, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE)
+        self.session.qualify_paused.return_value = record, {
+            "scope": "paired-paused-qualification", "run_id": SOURCE_ID, "deployment_sha256": record.lab_binding_sha256,
+            "world_sha256": record.spec.world_sha256,
+        }
+        code, output, errors = self.invoke("qualify-paused", "--operator-authorized")
+        self.assertEqual((code, errors), (1, ""))
+        report = json.loads(output)
+        self.assertEqual((report["ok"], report["status"]), (False, "failed"))
+        self.assertNotIn("paused_observation", report)
+        self.assert_session()
+        self.assert_cancellable(self.session.qualify_paused)
+        self.session.run.assert_not_called()
 
 
 class PairedControllerCliIntegrationTests(unittest.TestCase):
@@ -201,10 +218,40 @@ class PairedControllerCliIntegrationTests(unittest.TestCase):
             self.assertEqual([call.args for call in load.call_args_list], [(LAB,), (LAB,)])
             self.assertEqual([call.kwargs["existing_only"] for call in scenario.registration.call_args_list], [False, True])
 
-    def invoke(self, operation, state):
+    def test_paused_qualification_returns_observed_roles_after_both_original_resets(self):
+        scenario = scripted_pair.PairedNetworkSmokeBackendTests()
+        self.addCleanup(scenario.doCleanups)
+        scenario.setUp()
+        with patch.object(paired_cli, "load_paired_lab", return_value=scenario.lab):
+            report = self.invoke("qualify-paused", scenario.root, "--operator-authorized")
+            record = report["record"]
+            paused = report["paused_observation"]
+            self.assertEqual((report["ok"], report["status"]), (True, "paused-verified"))
+            self.assertEqual((record["cleanup"], record["evidence"], record["exit_code"], record["pending"]),
+                             ("verified", "unavailable", None, False))
+            self.assertEqual((paused["run_id"], paused["deployment_sha256"], paused["world_sha256"]),
+                             (record["run_id"], scenario.lab.sha256, scenario.lab.world.sha256))
+            self.assertEqual(set(paused["roles"]), {"analysis", "simulator"})
+            for role in (LinkRole.ANALYSIS, LinkRole.SIMULATOR):
+                self.assertEqual(paused["roles"][role.value]["state"], "paused")
+                self.assertEqual(scenario.states[role], "blank")
+                with self.assertRaisesRegex(ContainmentRejected, "forbids domain resume"):
+                    scenario.roles[role].require_mutation(role, scenario.run_id, Mutation.RESUME)
+            self.assertEqual(scenario.mutations[-6:], [
+                (LinkRole.ANALYSIS, Mutation.STOP), (LinkRole.SIMULATOR, Mutation.STOP),
+                (LinkRole.ANALYSIS, Mutation.DEFINE_BLANK), (LinkRole.ANALYSIS, Mutation.RESET),
+                (LinkRole.SIMULATOR, Mutation.DEFINE_BLANK), (LinkRole.SIMULATOR, Mutation.RESET),
+            ])
+            self.assertFalse(any(mutation is Mutation.RESUME for _, mutation in scenario.mutations))
+            self.assertEqual(list(scenario.evidence.iterdir()), [])
+            self.assertEqual(scenario.captures, [])
+            self.assertEqual(scenario.startup_checks, [])
+            self.assertEqual(self.invoke("recover", scenario.root), {"ok": True, "status": "no-pending-run", "record": None})
+
+    def invoke(self, operation, state, *flags):
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
-            code = main(["paired", operation, "--lab", str(LAB), "--state", str(state)])
+            code = main(["paired", operation, "--lab", str(LAB), "--state", str(state), *flags])
         self.assertEqual((code, errors.getvalue()), (0, ""))
         return json.loads(output.getvalue())
 

@@ -70,6 +70,7 @@ class Phase(StrEnum):
     RESTORE = "restore"
     APPLY_WORLD = "apply-world"
     PREPARE_COLLECTION = "prepare-collection"
+    VERIFY_PAUSED = "verify-paused"
     VERIFY_LIVE = "verify-live"
     EXECUTE = "execute"
     STOP = "stop"
@@ -252,6 +253,7 @@ class Controller:
         operation_timeout_seconds: float = 30,
         cleanup_timeout_seconds: float = 30,
         publisher: TerminalEvidencePublisher | None = None,
+        paused_observer: Callable[[RunSpec, Budget], dict[str, object]] | None = None,
     ) -> None:
         _require_lab_id(lab_id)
         if not isinstance(lab_binding_sha256, str) or not _SHA256.fullmatch(lab_binding_sha256):
@@ -259,6 +261,8 @@ class Controller:
         for duration in (operation_timeout_seconds, cleanup_timeout_seconds):
             if type(duration) not in (float, int) or not 0 < duration <= 3600:
                 raise ValueError("operation and cleanup budgets must be between 0 and 3600 seconds")
+        if paused_observer is not None and not callable(paused_observer):
+            raise ValueError("paused qualification requires a callable observer")
         self._journal = Path(journal_path).resolve()
         self._lock_path = self._journal.with_name(f"{self._journal.name}.lease")
         self._lab_id = lab_id
@@ -267,6 +271,7 @@ class Controller:
         self._operation_timeout = operation_timeout_seconds
         self._cleanup_timeout = cleanup_timeout_seconds
         self._publisher = publisher
+        self._paused_observer = paused_observer
         with self._database() as db:
             db.executescript(_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
@@ -506,26 +511,50 @@ class Controller:
             raise TypeError("backend must return a bounded observed exit status")
         return exit_code
 
-    def run(self, spec: RunSpec, *, cancellation: Event | None = None) -> RunRecord:
-        with self._lease():
-            if self._pending() is not None:
-                raise RecoveryRequired("reconcile the pending run before starting another")
-            run_id = uuid4().hex
-            with self._database() as db:
-                db.execute(
-                    "INSERT INTO runs (run_id, fixture_id, fixture_sha256, world_sha256, timeout_seconds, start_utc) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (run_id, spec.fixture_id, spec.fixture_sha256, spec.world_sha256, spec.timeout_seconds, _now()),
-                )
-            return self._run(spec, run_id, cancellation)
+    def _reserve(self, spec: RunSpec) -> str:
+        if self._pending() is not None:
+            raise RecoveryRequired("reconcile the pending run before starting another")
+        run_id = uuid4().hex
+        with self._database() as db:
+            db.execute(
+                "INSERT INTO runs (run_id, fixture_id, fixture_sha256, world_sha256, timeout_seconds, start_utc) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, spec.fixture_id, spec.fixture_sha256, spec.world_sha256, spec.timeout_seconds, _now()),
+            )
+        return run_id
 
-    def _run(self, spec: RunSpec, run_id: str, cancellation: Event | None) -> RunRecord:
+    def run(self, spec: RunSpec, *, cancellation: Event | None = None) -> RunRecord:
+        if self._paused_observer is not None:
+            raise ValueError("a paused qualification controller cannot execute a fixture")
+        with self._lease():
+            record, _ = self._run(spec, self._reserve(spec), cancellation)
+            return record
+
+    def qualify_paused(
+        self, spec: RunSpec, *, cancellation: Event | None = None,
+    ) -> tuple[RunRecord, dict[str, object] | None]:
+        """Observe paused admission and return the report after verified cleanup.
+
+        The trusted observer starts the enrolled guests paused and must never
+        resume them. Stop and reset use the ordinary durable recovery path.
+        The report is carried in memory and is discarded if the run fails.
+        """
+        if self._paused_observer is None:
+            raise ValueError("paused qualification requires a configured observer")
+        with self._lease():
+            return self._run(spec, self._reserve(spec), cancellation)
+
+    def _run(
+        self, spec: RunSpec, run_id: str, cancellation: Event | None,
+    ) -> tuple[RunRecord, dict[str, object] | None]:
         phase = Phase.VALIDATE
         collecting = False
         reset_required = False
         outcome = Outcome.FAILED
         cleanup = CleanupStatus.NOT_REQUIRED
         evidence: EvidenceStatus | None = None
+        report = None
+        paused_observer = self._paused_observer
         try:
             self._stage(phase, self._budget(run_id, cancellation), lambda budget: self._backend.validate(spec, budget))
             phase = Phase.VERIFY_IDLE
@@ -537,28 +566,39 @@ class Controller:
             self._stage(phase, self._budget(run_id, cancellation), lambda budget: self._backend.restore(spec, budget))
             phase = Phase.APPLY_WORLD
             self._stage(phase, self._budget(run_id, cancellation), lambda budget: self._backend.apply_world(spec, budget))
-            phase = Phase.PREPARE_COLLECTION
-            with self._database() as db:
-                db.execute(
-                    "UPDATE runs SET collection_attempted = 1, publication_pending = ? WHERE run_id = ?",
-                    (self._publisher is not None, run_id),
+            if paused_observer is not None:
+                phase = Phase.VERIFY_PAUSED
+
+                def verify_paused(budget: Budget) -> dict[str, object]:
+                    observed = paused_observer(spec, budget)
+                    if type(observed) is not dict or any(type(key) is not str for key in observed):
+                        raise TypeError("paused observer must return a report with string keys")
+                    return observed
+
+                report = self._stage(phase, self._budget(run_id, cancellation), verify_paused)
+            else:
+                phase = Phase.PREPARE_COLLECTION
+                with self._database() as db:
+                    db.execute(
+                        "UPDATE runs SET collection_attempted = 1, publication_pending = ? WHERE run_id = ?",
+                        (self._publisher is not None, run_id),
+                    )
+                collecting = True
+                self._stage(
+                    phase, self._budget(run_id, cancellation), lambda budget: self._backend.prepare_collection(spec, budget)
                 )
-            collecting = True
-            self._stage(
-                phase, self._budget(run_id, cancellation), lambda budget: self._backend.prepare_collection(spec, budget)
-            )
-            phase = Phase.VERIFY_LIVE
-            receipt = self._stage(
-                phase, self._budget(run_id, cancellation), lambda budget: self._require_receipt(spec, budget)
-            )
-            phase = Phase.EXECUTE
-            exit_code = self._stage(
-                phase,
-                Budget(run_id, monotonic() + spec.timeout_seconds, cancellation),
-                lambda budget: self._observe(spec, receipt, budget),
-            )
-            with self._database() as db:
-                db.execute("UPDATE runs SET exit_code = ? WHERE run_id = ?", (exit_code, run_id))
+                phase = Phase.VERIFY_LIVE
+                receipt = self._stage(
+                    phase, self._budget(run_id, cancellation), lambda budget: self._require_receipt(spec, budget)
+                )
+                phase = Phase.EXECUTE
+                exit_code = self._stage(
+                    phase,
+                    Budget(run_id, monotonic() + spec.timeout_seconds, cancellation),
+                    lambda budget: self._observe(spec, receipt, budget),
+                )
+                with self._database() as db:
+                    db.execute("UPDATE runs SET exit_code = ? WHERE run_id = ?", (exit_code, run_id))
             outcome = Outcome.COMPLETED
         except RunCancelled:
             outcome = Outcome.CANCELLED
@@ -574,12 +614,17 @@ class Controller:
             cleanup, evidence = self._cleanup(
                 spec, run_id, collect=collecting, interrupted=outcome is not Outcome.COMPLETED
             )
-            if outcome is Outcome.COMPLETED and (cleanup is CleanupStatus.FAILED or evidence is not EvidenceStatus.COMPLETE):
+            if outcome is Outcome.COMPLETED and (
+                cleanup is CleanupStatus.FAILED or (paused_observer is None and evidence is not EvidenceStatus.COMPLETE)
+            ):
                 outcome = Outcome.FAILED
         elif phase is Phase.VERIFY_IDLE:
             # An idle result never arrived. Require explicit reconciliation.
             cleanup = CleanupStatus.FAILED
-        return self._finish(run_id, outcome, cleanup, evidence=evidence)
+        record = self._finish(run_id, outcome, cleanup, evidence=evidence)
+        if record.pending or record.outcome is not Outcome.COMPLETED or record.cleanup is not CleanupStatus.VERIFIED:
+            report = None
+        return record, report
 
     def recover(self, *, expected_spec: RunSpec | None = None, expected_run_id: str | None = None) -> RunRecord | None:
         """Reconcile the pending run, optionally requiring its exact ID and enrolled inputs."""
