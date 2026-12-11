@@ -2,7 +2,7 @@
 
 Chameleon is a differential software behaviour research project. Its goal is to run reviewed test programs in controlled, offline virtual worlds and compare what was observed across repeatable experiments. Reports will link observations to raw evidence and identify where telemetry was incomplete.
 
-Start on your own computer with the offline tools. To run live experiments on Linux KVM/QEMU, enroll a deployment with dedicated VM and network resources. Ubuntu 26.04 LTS on x86-64 is the reference environment for release qualification. [Installation](docs/INSTALL.md) · [Host requirements](docs/ENVIRONMENT.md) · [Release gates](docs/ROADMAP.md#release-gates)
+Start on your own computer with the offline tools. Live experiments target x86-64 Linux hosts with KVM/QEMU and dedicated VM and network resources enrolled by the operator. Ubuntu 26.04 LTS is the reference distribution for release qualification. [Installation](docs/INSTALL.md) · [Host requirements](docs/ENVIRONMENT.md) · [Release gates](docs/ROADMAP.md#release-gates)
 
 ## Start without a VM
 
