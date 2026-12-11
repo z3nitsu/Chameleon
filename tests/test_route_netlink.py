@@ -18,6 +18,7 @@ from chameleon.route_netlink import (
     dump_bridge_members,
     inspect_link,
     require_loopback_only,
+    require_paired_link_inventory,
 )
 
 
@@ -76,6 +77,19 @@ NAME_ATTRIBUTE = attribute(3, NAME.encode("ascii") + b"\0")
 TUN_KIND = attribute(1, b"tun\0")
 TAP_MODE = attribute(3, b"\x02")
 PERSISTENT = attribute(6, b"\x01")
+XDP_DISABLED = attribute(43, attribute(2, b"\0"))
+
+
+def paired_namespace_rows() -> tuple[tuple[LinkIdentity, ...], tuple[bytes, ...]]:
+    expected = (
+        LinkIdentity(BRIDGE_INDEX, "chamb0", True, None, "bridge", None, None, xdp_attached=False),
+        LinkIdentity(INDEX, NAME, True, BRIDGE_INDEX, "tun", "tap", True),
+        LinkIdentity(6, "chans0", True, BRIDGE_INDEX, "tun", "tap", True),
+    )
+    bridge_attrs = attribute(3, b"chamb0\0") + attribute(18, attribute(1, b"bridge\0")) + XDP_DISABLED
+    rows = (loopback(XDP_DISABLED), packet(bridge_attrs, index=BRIDGE_INDEX, flags=MULTI),
+            member(flags=MULTI), member(6, "chans0", flags=MULTI))
+    return expected, rows
 
 
 class SyntheticLinkTests(unittest.TestCase):
@@ -413,6 +427,45 @@ class SyntheticLinkTests(unittest.TestCase):
             with self.subTest(reply=reply), self.assertRaises(RouteNetlinkError):
                 self.reply(reply)
                 require_loopback_only()
+
+    def test_paired_inventory_matches_exact_links_in_one_complete_unfiltered_dump(self) -> None:
+        expected, (loop, bridge, analysis, simulator) = paired_namespace_rows()
+        self.replies(simulator + loop, analysis + bridge + done())
+
+        require_paired_link_inventory(expected)
+
+        request = HEADER.pack(32, 18, 0x301, 1, PORT) + bytes(IFINFO.size)
+        self.client.sendto.assert_called_once_with(request, (0, 0))
+        self.client.recvmsg.assert_has_calls([call(MAX_REPLY), call(MAX_REPLY)])
+
+    def test_paired_inventory_rejects_extra_down_links_duplicates_and_identity_changes(self) -> None:
+        expected, rows = paired_namespace_rows()
+        loop, bridge, analysis, simulator = rows
+        extra_down = packet(attribute(3, b"eth0\0"), index=17, link_flags=0, flags=MULTI)
+        for description, observed in (
+            ("extra down link", (*rows, extra_down)),
+            ("omitted TAP", rows[:-1]),
+            ("duplicate index", (loopback(XDP_DISABLED, index=INDEX), bridge, analysis, simulator)),
+            ("duplicate name", (loop, bridge, analysis, member(6, NAME, flags=MULTI))),
+            ("wrong TAP master", (loop, bridge, member(master=BRIDGE_INDEX + 1, flags=MULTI), simulator)),
+            ("unproved loopback XDP", (loopback(), bridge, analysis, simulator)),
+            ("foreign link instead of loopback", (extra_down, bridge, analysis, simulator)),
+        ):
+            with self.subTest(description=description), self.assertRaises(RouteNetlinkError):
+                self.reply(b"".join(observed) + done())
+                require_paired_link_inventory(expected)
+
+    def test_paired_inventory_refuses_filtered_data_or_unsuccessful_completion(self) -> None:
+        expected, rows = paired_namespace_rows()
+        for reply in (
+            b"".join((*rows[:-1], member(6, "chans0"), done())),
+            b"".join(rows) + done(flags=MULTI | FILTERED),
+            b"".join(rows) + done(flags=MULTI | 0x10),
+            b"".join(rows) + done(status=-ENOBUFS),
+        ):
+            with self.subTest(reply=reply), self.assertRaises(RouteNetlinkError):
+                self.reply(reply)
+                require_paired_link_inventory(expected)
 
     def test_shared_dump_uses_supported_read_types_and_returns_payload_without_padding(self) -> None:
         for request_type, reply_type, minimum_size in ((22, 20, 8), (26, 24, 12), (30, 28, 12), (106, 104, 8)):

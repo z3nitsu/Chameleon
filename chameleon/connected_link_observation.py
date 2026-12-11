@@ -107,7 +107,7 @@ def _inspect_link[SocketFacts, LinkFacts](
     budget.check()
 
     with pin_network_namespace(expected=policy.namespace) as namespace:
-        before = _snapshot(namespace, policy, view)
+        before = _snapshot(namespace, policy, view, deadline=budget.deadline)
         _validate_observation(policy, before)
         budget.check()
         sockets_before = observe_sockets(namespace)
@@ -131,7 +131,7 @@ def _inspect_link[SocketFacts, LinkFacts](
             raise LinkTopologyError("The enrolled firewall changed during connected link inspection")
         sockets_after = observe_sockets(namespace)
         budget.check()
-        after = _snapshot(namespace, policy, view)
+        after = _snapshot(namespace, policy, view, deadline=budget.deadline)
         budget.check()
         if read_nftables_generation(policy, namespace=namespace, operator_authorized=True) != generation:
             raise LinkTopologyError("The nftables generation changed during connected link inspection")

@@ -95,6 +95,9 @@ class ConnectedLinkObservationTests(unittest.TestCase):
             "read_link_firewall_observation", "inspect_packet_socket_absence", "_snapshot", "read_nftables_generation",
         ])
         self.calls.pin_network_namespace.assert_called_once_with(expected=NAMESPACE)
+        for call in self.calls._snapshot.call_args_list:
+            self.assertEqual(call.args, (self.namespace, POLICY, VIEW))
+            self.assertEqual(call.kwargs, {"deadline": self.budget.deadline})
         for name in ("read_nftables_generation", "read_link_firewall_observation", "read_link_hook_inventory",
                      "inspect_link_qdiscs", "read_tcx_observation"):
             for call in getattr(self.calls, name).call_args_list:

@@ -4,7 +4,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from chameleon.host_link_identity import LinkSysctlObservation
 from chameleon.host_link_topology import inspect_host_link_topology
@@ -12,7 +12,7 @@ from chameleon.link_bridge_state import BridgeLinkState, BridgePortState
 from chameleon.link_network_state import LinkNetworkCounts
 from chameleon.link_topology import LinkTopologyError
 from chameleon.link_upper_state import SysfsNetworkView
-from chameleon.route_netlink import LinkIdentity
+from chameleon.route_netlink import LinkIdentity, RouteNetlinkError
 from test_link_bridge_state import TOPOLOGY
 
 
@@ -39,6 +39,7 @@ class HostLinkTopologyTests(unittest.TestCase):
         self.uppers = self.enterContext(patch(prefix + "inspect_link_uppers", return_value=UPPERS))
         self.controls = self.enterContext(patch(prefix + "inspect_link_sysctls",
                                                 side_effect=lambda _, index, **__: CONTROLS[index]))
+        self.inventory = self.enterContext(patch(prefix + "require_paired_link_inventory"))
 
     def test_combines_two_complete_brackets_with_enrolled_sources(self) -> None:
         with patch("chameleon.host_link_topology.monotonic_ns", side_effect=(0, 1, 2, 3)):
@@ -48,9 +49,16 @@ class HostLinkTopologyTests(unittest.TestCase):
         self.assertEqual(self.network.call_count, 2)
         self.assertEqual(self.uppers.call_count, 2)
         self.assertEqual(self.controls.call_count, 6)
+        self.assertEqual(self.inventory.call_args_list, [call((BRIDGE, ANALYSIS, SIMULATOR), deadline=None)] * 2)
         self.assertEqual(value.namespace, NAMESPACE)
         self.assertLess(value.before_ns, value.after_ns)
         self.assertFalse(value.live_containment_verified)
+
+    def test_rejects_namespace_inventory_drift_in_the_second_snapshot(self) -> None:
+        self.inventory.side_effect = (None, RouteNetlinkError("The paired namespace has an unexpected link."))
+        with self.assertRaisesRegex(LinkTopologyError, "unexpected link"):
+            inspect_host_link_topology(TOPOLOGY, VIEW)
+        self.assertEqual(self.inventory.call_args_list, [call((BRIDGE, ANALYSIS, SIMULATOR), deadline=None)] * 2)
 
     def test_rejects_drift_between_link_and_sysctl_observations(self) -> None:
         switched = replace(ANALYSIS, master_ifindex=None)

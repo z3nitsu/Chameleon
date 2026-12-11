@@ -13,13 +13,14 @@ from .link_topology import (
     LinkTopologyPolicy, LinkTopologyProjection, TapObservation, validate_link_topology,
 )
 from .link_upper_state import SysfsNetworkView, inspect_link_uppers
+from .route_netlink import require_paired_link_inventory
 
 
 _MAX_BRACKET_NS = 5_000_000_000
 
 
 def _snapshot(
-    pinned: PinnedNetworkNamespace, policy: LinkTopologyPolicy, view: SysfsNetworkView,
+    pinned: PinnedNetworkNamespace, policy: LinkTopologyPolicy, view: SysfsNetworkView, *, deadline: float | None = None,
 ) -> LinkTopologyObservation:
     bridge = read_bridge_link_state(policy)
     links = (bridge.bridge, bridge.analysis.link, bridge.simulator.link)
@@ -48,6 +49,9 @@ def _snapshot(
                               hairpin=port.hairpin, isolated=port.isolated, vlan_tunnel=port.vlan_tunnel,
                               backup_ifindex=port.backup_ifindex, group_forward_mask=port.group_forward_mask)
 
+    pinned.recheck()
+    require_paired_link_inventory(links, deadline=deadline)
+    pinned.recheck()
     return LinkTopologyObservation(
         namespace=pinned.identity, observed_at_ns=monotonic_ns(),
         bridge=BridgeObservation(interface=interfaces[bridge.bridge.ifindex], member_ifindices=indices[1:],
@@ -61,7 +65,7 @@ def inspect_host_link_topology(policy: LinkTopologyPolicy, view: SysfsNetworkVie
     """Read two complete observations inside a bounded namespace bracket.
 
     The trusted operator enrolls the sysfs view for this namespace. The result
-    covers visible topology at the two observation times. Firewall rules,
+    covers the complete visible link inventory at both observation times. Firewall rules,
     cross-namespace attachment controls, and TAP/process ownership are separate.
     """
     if type(policy) is not LinkTopologyPolicy or type(view) is not SysfsNetworkView or view.namespace != policy.namespace:

@@ -51,6 +51,7 @@ _SOL_NETLINK = 270
 _NETLINK_GET_STRICT_CHK = 12
 _IFF_UP = 1
 _IFF_LOOPBACK = 0x8
+_ARPHRD_ETHER = 1
 _ARPHRD_LOOPBACK = 772
 _IFLA_IFNAME = 3
 _IFLA_MASTER = 10
@@ -437,6 +438,42 @@ def dump_bridge_members(bridge_ifindex: int) -> tuple[LinkIdentity, ...]:
     return tuple(identity for identity, _ in _bridge_members(bridge_ifindex))
 
 
+def _is_plain_loopback(payload: bytes, link: LinkIdentity) -> bool:
+    _, _, hardware_type, _, flags, _ = _IFINFO.unpack_from(payload)
+    return (
+        hardware_type == _ARPHRD_LOOPBACK and bool(flags & _IFF_LOOPBACK)
+        and link.master_ifindex is None and link.kind is None and link.xdp_attached is False
+    )
+
+
+def require_paired_link_inventory(links: tuple[LinkIdentity, ...], *, deadline: float | None = None) -> None:
+    """Require the current namespace to contain only loopback and the exact observed pair link."""
+    if type(links) is not tuple or len(links) != 3 or any(type(link) is not LinkIdentity for link in links):
+        raise RouteNetlinkError("The paired namespace inventory requires the observed bridge and both TAPs.")
+    expected = {link.name: link for link in links}
+    if len(expected) != 3 or "lo" in expected or len({link.ifindex for link in links}) != 3:
+        raise RouteNetlinkError("The paired namespace inventory requires distinct enrolled link identities.")
+
+    records = _dump(_RTM_GETLINK, _LINK_DUMP_REQUEST, _RTM_NEWLINK, deadline=deadline)
+    if len(records) != 4:
+        raise RouteNetlinkError("The paired namespace must contain exactly loopback, the enrolled bridge, and both TAPs.")
+    indices: set[int] = set()
+    names: set[str] = set()
+    for payload in records:
+        link = _link_identity(payload)
+        if link.ifindex in indices or link.name in names:
+            raise RouteNetlinkError("Linux returned a duplicate link in the paired namespace inventory.")
+        indices.add(link.ifindex)
+        names.add(link.name)
+        if link.name == "lo":
+            if not _is_plain_loopback(payload, link):
+                raise RouteNetlinkError("The paired namespace loopback has unexpected identity or XDP state.")
+        else:
+            _, _, hardware_type, _, flags, _ = _IFINFO.unpack_from(payload)
+            if hardware_type != _ARPHRD_ETHER or flags & _IFF_LOOPBACK or expected.get(link.name) != link:
+                raise RouteNetlinkError("The paired namespace inventory differs from the observed bridge and TAPs.")
+
+
 def require_loopback_only(*, deadline: float | None = None) -> None:
     """Require a complete loopback-only inventory in the calling thread's network namespace.
 
@@ -449,11 +486,7 @@ def require_loopback_only(*, deadline: float | None = None) -> None:
         raise RouteNetlinkError("The Linux network namespace must contain exactly one loopback link.")
     payload, = records
     link = _link_identity(payload, expected_name="lo")
-    _, _, hardware_type, _, flags, _ = _IFINFO.unpack_from(payload)
-    if (
-        hardware_type != _ARPHRD_LOOPBACK or not flags & _IFF_LOOPBACK
-        or link.master_ifindex is not None or link.kind is not None or link.xdp_attached is not False
-    ):
+    if not _is_plain_loopback(payload, link):
         raise RouteNetlinkError("The sole Linux link does not match the expected loopback identity and XDP state.")
 
 
