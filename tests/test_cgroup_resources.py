@@ -1,0 +1,217 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check cgroup v2 counter parsing and read the Linux test process's existing scope."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+from os import getpid
+from pathlib import Path
+import re
+import subprocess
+import sys
+from time import monotonic, monotonic_ns
+import unittest
+from unittest.mock import patch
+
+from chameleon.__main__ import main
+from chameleon.cgroup_counters import (
+    CgroupResourceError,
+    parse_cgroup_counter,
+    parse_cgroup_membership,
+    parse_cgroup_processes,
+    parse_cgroup_stats,
+)
+from chameleon.cgroup_resources import _require_mount, open_current_cgroup
+from chameleon.controller import Budget
+
+
+_CPU_FIELDS = ("usage_usec", "user_usec", "system_usec")
+_U64_MAX = (1 << 64) - 1
+
+
+def _run_cli() -> tuple[int, str, str]:
+    with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+        code = main(["evidence", "inspect-cgroup"])
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+class CgroupCounterTests(unittest.TestCase):
+    def test_v2_non_root_membership_has_exact_path_components(self):
+        self.assertEqual(parse_cgroup_membership(b"0::/user.slice/user-1000.slice/session-6.scope\n"), (
+            "user.slice", "user-1000.slice", "session-6.scope",
+        ))
+        self.assertEqual(parse_cgroup_membership(b"0::/scope with spaces/name\\x20\n"), ("scope with spaces", r"name\x20"))
+        for raw in (
+            b"0::/\n", b"0::/scope", b"0::scope\n", b"0::/scope/\n", b"0:://scope\n", b"0::/scope/..\n",
+            b"0::/./scope\n", b"0::/scope\x00\n", b"0::/scope\r\n", b"1:cpu:/scope\n",
+            b"0::/scope\n1:cpu:/scope\n", b"0::/first\n0::/second\n", b"0::/gone (deleted)\n",
+            b"0::/" + b"a" * 256 + b"\n", b"0::/" + b"a" * 100_000 + b"\n",
+        ):
+            with self.subTest(prefix=raw[:70]), self.assertRaises(CgroupResourceError):
+                parse_cgroup_membership(raw)
+
+    def test_unsigned_counter_requires_one_bounded_canonical_lf_record(self):
+        self.assertEqual(parse_cgroup_counter(b"0\n"), 0)
+        self.assertEqual(parse_cgroup_counter(f"{_U64_MAX}\n".encode("ascii")), _U64_MAX)
+        for raw in (
+            b"1", b"1\r\n", b"1\n\n", b" 1\n", b"1 \n", b"+1\n", b"-1\n", b"1e3\n", b"true\n",
+            b"01\n", b"1\x00\n", f"{_U64_MAX + 1}\n".encode("ascii"), b"1" * 65_536 + b"\n",
+        ):
+            with self.subTest(prefix=raw[:70]), self.assertRaises(CgroupResourceError):
+                parse_cgroup_counter(raw)
+
+    def test_process_table_requires_unique_bounded_positive_pids(self):
+        self.assertEqual(parse_cgroup_processes(b"19\n2\n1001\n"), frozenset({2, 19, 1001}))
+        self.assertEqual(parse_cgroup_processes(b""), frozenset())
+        self.assertEqual(parse_cgroup_processes(b"2147483647\n"), frozenset({2**31 - 1}))
+        for raw in (
+            b"1\n1\n", b"0\n", b"-4\n", b"+4\n", b"4 \n", b"2\n3", b"2\n\n3\n", b"2\r\n",
+            b"2147483648\n", b"9999999999999999999999\n", b"1\n" * 100_000,
+        ):
+            with self.subTest(prefix=raw[:70]), self.assertRaises(CgroupResourceError):
+                parse_cgroup_processes(raw)
+
+    def test_flat_stats_require_all_requested_keys_and_reject_duplicate_or_bad_rows(self):
+        valid = b"system_usec 13\nusage_usec 21\nuser_usec 8\n"
+        self.assertEqual(parse_cgroup_stats(valid, _CPU_FIELDS), {
+            "usage_usec": 21, "user_usec": 8, "system_usec": 13,
+        })
+        self.assertEqual(parse_cgroup_stats(valid + b"future_counter 42\n", _CPU_FIELDS)["future_counter"], 42)
+        self.assertEqual(parse_cgroup_stats(b"nr_descendants 0\nnr_dying_descendants 2\n", (
+            "nr_descendants", "nr_dying_descendants",
+        )), {"nr_descendants": 0, "nr_dying_descendants": 2})
+        for raw in (
+            b"usage_usec 21\nuser_usec 8\n", valid + b"usage_usec 21\n", valid[:-1],
+            valid.replace(b" 21", b" -21"), valid.replace(b" 21", b" 1e3"),
+            valid.replace(b" 21", f" {_U64_MAX + 1}".encode("ascii")), valid.replace(b" 21", b" 21 22"),
+            valid + b"future_counter true\n", valid + b"data " + b"1" * 100_000 + b"\n",
+        ):
+            with self.subTest(prefix=raw[:70]), self.assertRaises(CgroupResourceError):
+                parse_cgroup_stats(raw, _CPU_FIELDS)
+        with self.assertRaises(CgroupResourceError):
+            parse_cgroup_stats(valid, ("usage_usec", "usage_usec"))
+
+    def test_canonical_mount_requires_exact_kernel_filesystem_and_full_root_view(self):
+        expected = b"17 12 0:34 / /sys/fs/cgroup ro,nosuid,nodev,noexec - cgroup2 cgroup rw\n"
+        with (
+            patch("chameleon.cgroup_resources.os.major", return_value=0, create=True),
+            patch("chameleon.cgroup_resources.os.minor", return_value=34, create=True),
+        ):
+            _require_mount(expected, 17, 34)
+            for observed in (
+                b"", expected + expected, expected.replace(b"17 12", b"18 12"),
+                expected.replace(b"0:34", b"0:35"), expected.replace(b" / /sys", b" /delegated /sys"),
+                expected.replace(b"cgroup2 cgroup", b"tmpfs tmpfs"),
+            ):
+                with self.subTest(observed=observed), self.assertRaises(CgroupResourceError):
+                    _require_mount(observed, 17, 34)
+
+
+def _read_bounded(path: Path, limit: int = 65_536) -> bytes:
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Test kernel view exceeds its read bound")
+    return data
+
+
+def _kernel_stats(raw: str) -> dict[str, int]:
+    return {key: int(value) for key, value in (line.split() for line in raw.splitlines())}
+
+
+class CgroupResourceCliTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux cgroup v2")
+    def test_current_scope_uses_actual_kernel_records_and_bounded_live_cpu(self):
+        membership_path = Path("/proc/self/cgroup")
+        mount = Path("/sys/fs/cgroup")
+        try:
+            membership = _read_bounded(membership_path, 4096)
+            mountinfo = _read_bounded(Path("/proc/self/mountinfo"), 1024 * 1024)
+        except (OSError, ValueError):
+            self.skipTest("the caller's Linux mount or membership view is unavailable")
+        if not re.fullmatch(rb"0::(?:/[A-Za-z0-9_.@:-]+)+\n", membership):
+            self.skipTest("the caller is outside the supported non-root unified cgroup view")
+        parts = membership[4:-1].decode("ascii").split("/")
+        if any(part in (".", "..") for part in parts):
+            self.skipTest("the caller has a namespace-relative cgroup path outside the supported view")
+        mounted = False
+        for row in mountinfo.splitlines():
+            fields, separator, fs = row.partition(b" - ")
+            if separator and fields.split()[3:5] == [b"/", b"/sys/fs/cgroup"] and fs.split()[:1] == [b"cgroup2"]:
+                mounted = True
+                break
+        if not mounted:
+            self.skipTest("the ordinary unified cgroup mount is unavailable")
+
+        directory = mount.joinpath(*parts)
+        raw_names = {"cpu.stat", "cgroup.stat", "memory.current", "memory.peak"}
+        try:
+            if _read_bounded(directory / "cgroup.type", 64) != b"domain\n":
+                self.skipTest("the caller is outside a plain domain cgroup")
+            independent = {name: _read_bounded(directory / name).decode("ascii") for name in raw_names}
+            processes_before = frozenset(map(int, _read_bounded(directory / "cgroup.procs").splitlines()))
+        except OSError:
+            self.skipTest("the actual caller cgroup does not expose all required counters")
+        self.assertIn(getpid(), processes_before)
+        usage_before = _kernel_stats(independent["cpu.stat"])["usage_usec"]
+        group_before = _kernel_stats(independent["cgroup.stat"])
+
+        start = monotonic_ns()
+        code, stdout, stderr = _run_cli()
+        end = monotonic_ns()
+        usage_after = _kernel_stats(_read_bounded(directory / "cpu.stat").decode("ascii"))["usage_usec"]
+        group_after = _kernel_stats(_read_bounded(directory / "cgroup.stat").decode("ascii"))
+        processes_after = frozenset(map(int, _read_bounded(directory / "cgroup.procs").splitlines()))
+        if (
+            _read_bounded(membership_path, 4096) != membership or processes_before != processes_after
+            or any(group_before[key] != group_after[key] for key in ("nr_descendants", "nr_dying_descendants"))
+        ):
+            self.skipTest("the ambient cgroup membership or topology changed during the live check")
+        self.assertEqual((code, stderr), (0, ""))
+        report = json.loads(stdout)
+        self.assertIs(report["ok"], True)
+        self.assertEqual((report["schema_version"], report["scope"]), (1, "current-cgroup-v2-counters"))
+        self.assertRegex(report["scope_sha256"], r"\A[0-9a-f]{64}\Z")
+        self.assertTrue(start <= report["window_start_ns"] <= report["window_end_ns"] <= end)
+        self.assertEqual(report["process_count"], len(processes_before))
+        self.assertEqual(set(report["raw"]), raw_names)
+
+        cpu = _kernel_stats(report["raw"]["cpu.stat"])
+        cgroup = _kernel_stats(report["raw"]["cgroup.stat"])
+        self.assertLessEqual(usage_before, report["cpu_usage_usec"])
+        self.assertLessEqual(report["cpu_usage_usec"], usage_after)
+        self.assertEqual([report[f"cpu_{key}"] for key in _CPU_FIELDS], [cpu[key] for key in _CPU_FIELDS])
+        self.assertEqual(report["descendants"], cgroup["nr_descendants"])
+        self.assertEqual(report["dying_descendants"], cgroup["nr_dying_descendants"])
+        self.assertEqual(report["memory_current_bytes"], int(report["raw"]["memory.current"]))
+        self.assertEqual(report["lifetime_memory_peak_bytes"], int(report["raw"]["memory.peak"]))
+
+        budget = Budget("cgroup-counter-test", monotonic() + 10)
+        with open_current_cgroup(budget=budget) as group:
+            with self.assertRaisesRegex(CgroupResourceError, "roster differs"):
+                group.observe(budget, expected_pids=frozenset())
+            first = group.observe(budget)
+            child = (
+                "import sys; from pathlib import Path; "
+                "assert Path('/proc/self/cgroup').read_bytes().hex() == sys.argv[1]; "
+                "assert sum(range(5_000_000)) == 12_499_997_500_000; "
+                "data = bytearray(8 * 1024 * 1024); data[::4096] = b'x' * 2048"
+            )
+            result = subprocess.run([sys.executable, "-I", "-B", "-c", child, membership.hex()],
+                                    capture_output=True, timeout=5, check=False)
+            self.assertEqual((result.returncode, result.stderr), (0, b""))
+            last = group.observe(budget)
+        self.assertEqual(first["scope_sha256"], last["scope_sha256"])
+        self.assertLessEqual(first["window_end_ns"], last["window_start_ns"])
+        self.assertLess(first["cpu_usage_usec"], last["cpu_usage_usec"])
+        self.assertLessEqual(first["lifetime_memory_peak_bytes"], last["lifetime_memory_peak_bytes"])
+
+    @unittest.skipIf(sys.platform == "linux", "the reader is supported on Linux")
+    def test_cli_returns_a_structured_failure_on_other_platforms(self):
+        code, stdout, stderr = _run_cli()
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIs(json.loads(stderr)["ok"], False)
+
+
+if __name__ == "__main__":
+    unittest.main()

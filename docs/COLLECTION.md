@@ -119,6 +119,18 @@ The report rechecks original resource records against their normalized events an
 
 `retained_bytes` reports the logical lengths of all sealed raw artifacts and the full normalized event stream. Use the storage command below to measure the recognized sealed bundle on its current filesystem.
 
+### Inspect the calling cgroup
+
+On Linux, run the following command from the scope you want to observe.
+
+```sh
+chameleon evidence inspect-cgroup
+```
+
+The command observes the cgroup of the calling process. It requires the full unified cgroup v2 hierarchy at `/sys/fs/cgroup`, verifies the kernel mount and the caller's membership during the read, and accepts a non-root domain cgroup. It returns the original counter file contents alongside the normalized values and descendant counts, with an opaque scope digest for equality checks and a host-monotonic read window. The report omits local cgroup paths and process IDs.
+
+The CPU usage counters are cumulative microseconds for the cgroup and its descendants. Current memory and lifetime peak are kernel memory charges in bytes for that hierarchy. The command reads the peak since cgroup creation without resetting it. The read window dates the observations. A run-wide peak or attribution to an individual QEMU guest, the controller, or libvirt requires a separately enrolled workload and verified membership. [Linux cgroup CPU counters](https://docs.kernel.org/admin-guide/cgroup-v2.html#cpu-interface-files) · [Linux cgroup memory counters](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files) · [Resource budget](ROADMAP.md#resource-budgets)
+
 ### Measure sealed evidence storage
 
 On Linux, use the previously recorded canonical manifest SHA-256 to measure one retained bundle in its private evidence root.

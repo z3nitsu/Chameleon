@@ -245,6 +245,7 @@ def main(argv: list[str] | None = None) -> int:
     allocation.add_argument("root", type=Path, help="Private evidence root directory")
     allocation.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
     allocation.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    operations.add_parser("inspect-cgroup", help="Read current Linux cgroup v2 CPU and memory counters")
     calibration = operations.add_parser("verify-netem-calibration", help="Verify retained guest-local netem calibration evidence")
     calibration.add_argument("console", type=Path, metavar="CONSOLE", help="Original console from the stopped calibration guest")
     calibration.add_argument("--sha256", required=True, metavar="DIGEST", help="Previously recorded SHA-256 of the console bytes")
@@ -562,6 +563,13 @@ def main(argv: list[str] | None = None) -> int:
                         args.root, args.experiment_id, manifest_sha256=args.manifest_sha256,
                     )}
                 except EvidenceAllocationError as exc:
+                    raise ConfigurationError(str(exc)) from exc
+            elif args.action == "inspect-cgroup":
+                from .cgroup_resources import CgroupResourceError, observe_current_cgroup
+
+                try:
+                    output = {"ok": True, **observe_current_cgroup()}
+                except (CgroupResourceError, TimeoutError) as exc:
                     raise ConfigurationError(str(exc)) from exc
             elif args.action == "verify-netem-calibration":
                 output = _verify_netem_calibration(args.console, args.sha256)
