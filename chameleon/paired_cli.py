@@ -3,18 +3,24 @@
 
 import re
 import sqlite3
+from dataclasses import asdict
 from pathlib import Path
 from time import monotonic
 from uuid import UUID, uuid4
 
-from .config import ConfigurationError
+from .config import ConfigurationError, decode_json_object
 from .connected_link_observation import inspect_connected_link_before_capture
 from .controller import Budget, CleanupStatus, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord
 from .controller_status import ControllerStatusError, inspect_paused_report
 from .evidence_manifest import experiment_id, validate_replay_source_manifest
+from .link_firewall import LinkFirewallError, render_link_firewall
+from .link_hook_inventory import LinkHookInventoryError
+from .link_qdisc_inventory import LinkQdiscInventoryError
+from .link_qdisc_reader import LinkQdiscReaderError
 from .paired_admission import _require_host_scope
 from .paired_idle_preflight import inspect_idle_paired_lab
-from .paired_lab_config import load_paired_lab, load_paired_link
+from .paired_lab_config import load_paired_lab, load_paired_link, load_paired_link_recipe
+from .paired_link_enrollment import observe_paired_link
 from .paired_network_smoke_session import PairedNetworkSmokeSession
 from .paired_run_journal import _facts_sha256
 from .paused_report import encode_paused_report
@@ -28,6 +34,7 @@ _PAUSED_DIGEST_FIELDS = {
 }
 _PAUSED_ROLE_CHECKS = {"tap_verified", "serial_writer_verified", "diagnostic_writer_verified"}
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_LINK_REJECTIONS = (PreflightError, LinkFirewallError, LinkHookInventoryError, LinkQdiscInventoryError, LinkQdiscReaderError)
 
 
 def _paired_paused_report(record: RunRecord, observation: object) -> bool:
@@ -84,7 +91,7 @@ def run_paired_preflight(lab_path: Path) -> dict[str, object]:
     budget = Budget(uuid4().hex, monotonic() + 60)
     try:
         observed = inspect_idle_paired_lab(lab, budget, operator_authorized=True)
-    except PreflightError as exc:
+    except _LINK_REJECTIONS as exc:
         raise ConfigurationError(str(exc)) from exc
     except TimeoutError as exc:
         raise ConfigurationError("The paired idle preflight deadline elapsed") from exc
@@ -99,6 +106,37 @@ def run_paired_preflight(lab_path: Path) -> dict[str, object]:
     }
 
 
+def prepare_paired_link(recipe_path: Path, *, operator_authorized: bool = False) -> dict[str, object]:
+    """Emit only the enrollment fields consumed by check-link and the full lab."""
+    if operator_authorized is not True:
+        raise ConfigurationError("Paired link preparation requires explicit operator authorization")
+    bridge_name, analysis, simulator = load_paired_link_recipe(recipe_path)
+    budget = Budget(uuid4().hex, monotonic() + 60)
+    try:
+        topology, view = observe_paired_link(bridge_name, analysis, simulator, budget)
+    except PreflightError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    except TimeoutError as exc:
+        raise ConfigurationError("The paired link preparation deadline elapsed") from exc
+    except OSError as exc:
+        raise ConfigurationError("Could not sample the paired link enrollment identities") from exc
+    return {
+        "schema_version": 1,
+        "topology": asdict(topology),
+        "sysfs_view": {"mount_device": view.mount_device, "mount_inode": view.mount_inode, "mount_id": view.mount_id},
+    }
+
+
+def render_paired_link(enrollment_path: Path, output_format: str) -> dict[str, object]:
+    """Render the existing firewall or image input from a saved enrollment."""
+    topology, _ = load_paired_link(enrollment_path)
+    if output_format == "nftables":
+        return decode_json_object(render_link_firewall(topology.link))
+    if output_format == "image-policy":
+        return asdict(topology.link)
+    raise ConfigurationError("Unsupported paired link output format")
+
+
 def run_paired_link_check(enrollment_path: Path, *, operator_authorized: bool = False) -> dict[str, object]:
     """Observe the dedicated host link before enrolling a provider or domains."""
     if operator_authorized is not True:
@@ -108,7 +146,7 @@ def run_paired_link_check(enrollment_path: Path, *, operator_authorized: bool = 
     try:
         observed = inspect_connected_link_before_capture(topology, view, budget, operator_authorized=True)
         _require_host_scope(observed, topology, view, budget)
-    except PreflightError as exc:
+    except _LINK_REJECTIONS as exc:
         raise ConfigurationError(str(exc)) from exc
     except TimeoutError as exc:
         raise ConfigurationError("The paired link inspection deadline elapsed") from exc

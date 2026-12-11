@@ -125,6 +125,79 @@ Use a private state directory dedicated to this provider and fixture. Recovery t
 
 ### Paired connected worlds
 
+#### Check the isolated host link
+
+Prepare the link before building images or enrolling the libvirt domains. Reserve the two domain UUIDs and choose the guest MAC addresses and PCIe buses that the domain templates will use. Keep the guests off and both TAP queues free of guest or capture processes throughout preparation. The dedicated Linux network namespace must contain only loopback, the experiment bridge, and the two persistent TAPs. Keep management, uplinks, ordinary host services, and unrelated firewall rules outside it.
+
+Use one stable network and mount namespace for the link preparation, libvirt daemon, and controller. Mount a genuine `/sys` for that network namespace and keep the same root filesystem view for the daemon and controller. If using `ip netns exec`, enter the dedicated namespace once and run the commands and daemon supervisor within that session. Each separate `ip netns exec` invocation creates a new mount namespace, even when it selects the same network namespace. [iproute2 namespace setup](https://github.com/iproute2/iproute2/blob/v6.19.0/lib/namespace.c#L43-L91) · [Sysfs view checks](../chameleon/link_upper_state.py) · [Provider namespace checks](../chameleon/direct_log_provider.py)
+
+In that authorized namespace, set `BRIDGE`, `ANALYSIS_TAP`, and `SIMULATOR_TAP` to the three new interface names from the recipe. Create the bridge and ports before adding any guest. Leave the bridge and ports without host IP addresses, routes, proxy neighbors, XDP or TCX programs, or additional traffic-control attachments. Leave bridge-port hairpin, isolation, proxying, neighbor suppression, VLAN tunneling, and backup links disabled.
+
+```sh
+ip link add name "$BRIDGE" numtxqueues 1 numrxqueues 1 type bridge \
+  stp_state 0 vlan_filtering 0 vlan_default_pvid 0 group_fwd_mask 0 mcast_querier 0
+ip tuntap add dev "$ANALYSIS_TAP" mode tap vnet_hdr
+ip tuntap add dev "$SIMULATOR_TAP" mode tap vnet_hdr
+ip link set dev "$ANALYSIS_TAP" master "$BRIDGE"
+ip link set dev "$SIMULATOR_TAP" master "$BRIDGE"
+```
+
+Set PVID `0` before attaching ports. Linux defaults to PVID `1` even when VLAN filtering is off. The kernel must support bridge VLAN inventories so the checker can verify an empty VLAN group on the bridge and each TAP. Both TAPs use one queue, with virtio headers and no packet-info header. Keep the IPv6 sysctl interface available so the checker can verify that IPv6 is disabled on the three experiment devices. The namespace's `all` and per-device proxy settings must be off. [Linux bridge PVID](https://github.com/torvalds/linux/blob/v7.0/net/bridge/br_vlan.c#L1033-L1047) · [Linux VLAN inventory](https://github.com/torvalds/linux/blob/v7.0/net/bridge/br_vlan.c#L1875-L1987) · [iproute2 TAP flags](https://github.com/iproute2/iproute2/blob/v6.19.0/ip/iptuntap.c#L150-L163) · [Link control checks](../chameleon/host_link_identity.py)
+
+```sh
+sysctl -w net.ipv4.conf.all.proxy_arp=0 net.ipv4.conf.all.proxy_arp_pvlan=0 net.ipv6.conf.all.proxy_ndp=0
+for device in "$BRIDGE" "$ANALYSIS_TAP" "$SIMULATOR_TAP"; do
+  sysctl -w "net.ipv6.conf.$device.disable_ipv6=1" "net.ipv6.conf.$device.proxy_ndp=0" \
+    "net.ipv4.conf.$device.proxy_arp=0" "net.ipv4.conf.$device.proxy_arp_pvlan=0"
+  ip link set dev "$device" up
+  tc qdisc replace dev "$device" root handle 1: noqueue
+done
+```
+
+The checker requires one observed software `noqueue` root on each of the three devices. `tc qdisc replace` installs a reportable root using Linux's registered `noqueue` scheduler. `tc -s -d qdisc show dev "$BRIDGE" invisible` can show the resulting root. The full link check verifies the kernel inventory and rejects additional qdiscs. [Linux scheduler registration](https://github.com/torvalds/linux/blob/v7.0/net/sched/sch_api.c#L2364-L2369) · [Project qdisc policy](../chameleon/link_qdisc_inventory.py)
+
+Save a protected version 1 recipe with the prepared names and the exact intended guest identities. This example uses PCI bus `1` in each domain.
+
+```json
+{
+  "schema_version": 1,
+  "bridge_name": "chpaired0",
+  "analysis": {
+    "domain_uuid": "11111111-1111-4111-8111-111111111111",
+    "tap_name": "chana0",
+    "mac_address": "02:00:00:00:77:01",
+    "pci_bus": 1
+  },
+  "simulator": {
+    "domain_uuid": "22222222-2222-4222-8222-222222222222",
+    "tap_name": "chsim0",
+    "mac_address": "02:00:00:00:77:02",
+    "pci_bus": 1
+  }
+}
+```
+
+`prepare-link` checks the structural topology and reads the boot ID, namespace, interface indices, and sysfs mount identity. The operator must supply the genuine sysfs view mounted for the intended network namespace. The command measures that view's identity. Save the result as `LINK_ENROLLMENT`. It has `schema_version`, `topology`, and `sysfs_view`. Use the latter two objects unchanged in the complete paired lab enrollment. Use `render-link` to generate the firewall input and the `LINK` file for the image builder from that enrollment. Save the outputs under new names in a protected directory.
+
+```sh
+(umask 077; set -C; chameleon paired prepare-link --recipe "$LINK_RECIPE" \
+  --operator-authorized > "$LINK_ENROLLMENT")
+(umask 077; set -C; chameleon paired render-link --enrollment "$LINK_ENROLLMENT" \
+  --format nftables > "$FIREWALL")
+(umask 077; set -C; chameleon paired render-link --enrollment "$LINK_ENROLLMENT" \
+  --format image-policy > "$LINK")
+```
+
+Review the rendered firewall and load it only inside the prepared namespace. It creates the two experiment tables. `check-link` requires authority to read Netfilter, including any authorized module activation, and kernel support for the base-hook dump and TCX queries. For TCX, Linux requires `CAP_NET_ADMIN` or `CAP_SYS_ADMIN` in the initial user namespace. The check also verifies an empty packet socket table before any collector starts. [Firewall renderer](../chameleon/link_firewall.py) · [Netfilter hook support](https://github.com/torvalds/linux/blob/v7.0/net/netfilter/Kconfig#L33-L41) · [TCX checks](../chameleon/tcx_observation.py)
+
+```sh
+nft --check --json --file "$FIREWALL"
+nft --json --file "$FIREWALL"
+chameleon paired check-link --enrollment "$LINK_ENROLLMENT" --operator-authorized
+```
+
+A successful `paired-host-link` report records the link policy and observation digests at inspection time. After building the images and enrolling the provider and domains, run `paired preflight` with the full lab enrollment. The controller's paused qualification checks the live QEMU and TAP ownership and verifies cleanup. [Host link checks](../chameleon/connected_link_observation.py) · [Paired preflight](#qualify-and-run-the-pair)
+
 #### Stage the runtime packages
 
 Prepare a reviewed amd64 Linux package filesystem with matching Python 3.14 interpreter and standard-library packages, iproute2, strace, glibc, and their shared libraries. Ubuntu's package layout uses `usr/lib/python3.14` and `usr/lib/x86_64-linux-gnu`. Use a pinned package snapshot or a reviewed installation, and keep the recorded package versions and checksums for reproduction. [Ubuntu snapshots](https://snapshot.ubuntu.com/) · [Python interpreter](https://packages.ubuntu.com/resolute-updates/amd64/python3.14-minimal/filelist) · [Python standard library](https://packages.ubuntu.com/ca/resolute-updates/amd64/libpython3.14-stdlib/filelist)
@@ -143,7 +216,7 @@ Set `ANALYSIS_RUNTIME` and `SIMULATOR_RUNTIME` to `analysis-runtime` and `simula
 
 #### Build and verify the paired images
 
-Use the `link` object from the reviewed paired topology as `LINK.json`. Use the canonical simulator boot record for the selected world and exact enabled provider binaries. Stage separate analysis and simulator runtime manifests. The analysis includes the reviewed tracer. The simulator includes its enabled providers and the reviewed `ip` and `tc` binaries. [Simulator boot inputs](WORLDS.md#simulator-boot-enrollment) · [Analysis image builder](../tools/build_network_smoke.py)
+Use the `LINK` file emitted by `paired render-link --format image-policy` for the prepared topology. Use the canonical simulator boot record for the selected world and exact enabled provider binaries. Stage separate analysis and simulator runtime manifests. The analysis includes the reviewed tracer. The simulator includes its enabled providers and the reviewed `ip` and `tc` binaries. [Simulator boot inputs](WORLDS.md#simulator-boot-enrollment) · [Analysis image builder](../tools/build_network_smoke.py)
 
 ```sh
 python -m tools.build_paired_images \
@@ -165,18 +238,6 @@ python -m tools.verify_paired_images --images "$IMAGES" --manifest-sha256 "$IMAG
 ```
 
 Use `analysis-image.json` and `simulator-image.json` for the role receipts, and `simulator-boot.v1.json` for the simulator boot enrollment. Pin the corresponding archive for each role at its enrolled boot location. The image set is an offline artifact. The lab checks below establish provider, network, and snapshot readiness. [Paired image builder](../tools/build_paired_images.py) · [Image set verification](../tools/verify_paired_images.py)
-
-#### Check the isolated host link
-
-Before enrolling a libvirt provider or domains, prepare a protected JSON file with only `schema_version` set to `1`, `topology`, and `sysfs_view`. Use the same topology and sysfs view objects in the complete paired lab enrollment. The topology binds the namespace's Linux boot ID, device and inode, bridge name and index, both role endpoints, and TAP indices. Enroll the device, inode, and mount ID of the sysfs view prepared in the intended network namespace. [Enrollment fields](../chameleon/paired_lab_config.py) · [Sysfs view requirements](../chameleon/link_upper_state.py)
-
-Use the account and namespace intended for qualification, with exclusive control of the dedicated link during inspection. The namespace must contain exactly loopback, the experiment bridge, and the two enrolled persistent TAPs. Keep management and uplink interfaces in another namespace.
-
-```sh
-chameleon paired check-link --enrollment LINK_ENROLLMENT.json --operator-authorized
-```
-
-The command uses the same topology, firewall, hook, qdisc, TCX and packet socket checks as paired admission. It requires authority for all kernel queries, including possible module activation. A successful `paired-host-link` report contains the link policy and observation digests and covers the host link at inspection time. Provider and TAP ownership, live containment, and cleanup still require qualification through the paired controller. [Host link checks](../chameleon/connected_link_observation.py)
 
 #### Dedicated monolithic provider
 

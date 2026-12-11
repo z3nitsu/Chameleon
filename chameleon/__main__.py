@@ -257,6 +257,12 @@ def main(argv: list[str] | None = None) -> int:
 
     paired = commands.add_parser("paired", help="Inspect and operate an enrolled connected lab")
     paired_actions = paired.add_subparsers(dest="action", required=True)
+    paired_prepare_link = paired_actions.add_parser("prepare-link", help="Sample enrollment identities in a prepared namespace")
+    paired_prepare_link.add_argument("--recipe", required=True, type=Path, help="Protected recipe with the bridge and reviewed endpoints")
+    paired_prepare_link.add_argument("--operator-authorized", action="store_true", help="Confirm authority for the dedicated namespace queries")
+    paired_render_link = paired_actions.add_parser("render-link", help="Render offline firewall or image policy JSON")
+    paired_render_link.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
+    paired_render_link.add_argument("--format", required=True, choices=("nftables", "image-policy"), help="JSON format to write to stdout")
     paired_link = paired_actions.add_parser("check-link", help="Inspect the enrolled host network without libvirt")
     paired_link.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
     paired_link.add_argument("--operator-authorized", action="store_true", help="Confirm authority for the dedicated namespace queries")
@@ -802,10 +808,17 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(output, indent=2, sort_keys=True))
             return exit_code
         elif args.command == "paired":
-            from .paired_cli import run_paired_command, run_paired_link_check, run_paired_preflight, show_paired_paused_report
+            from .paired_cli import (
+                prepare_paired_link, render_paired_link, run_paired_command, run_paired_link_check,
+                run_paired_preflight, show_paired_paused_report,
+            )
 
             if args.action == "preflight":
                 output = run_paired_preflight(args.lab)
+            elif args.action == "prepare-link":
+                output = prepare_paired_link(args.recipe, operator_authorized=args.operator_authorized)
+            elif args.action == "render-link":
+                output = render_paired_link(args.enrollment, args.format)
             elif args.action == "check-link":
                 output = run_paired_link_check(args.enrollment, operator_authorized=args.operator_authorized)
             elif args.action == "show-paused":

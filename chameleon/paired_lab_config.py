@@ -20,7 +20,7 @@ from .paired_domain_control import PairedAnalysisLab, PairedSimulatorLab
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
 from .qemu_runtime import QemuProcessPolicy
 from .simulator_boot import MAX_SIMULATOR_BOOT_BYTES, SimulatorImageReceipt, decode_simulator_boot
-from .simulator_link import LinkBridge, LinkEndpoint, SimulatorLinkPolicy
+from .simulator_link import LinkBridge, LinkEndpoint, SimulatorLinkError, SimulatorLinkPolicy, _link_name
 from .simulator_peer_enrollment import enroll_simulator_peer
 from .smoke_cli import _BOOT_FIELDS, _boot_pin, _fields, _read_operator_file
 from .storage import StoragePolicy
@@ -32,6 +32,7 @@ _LAB_FIELDS = frozenset({
 })
 _ROLE_FIELDS = frozenset({"lab_id", "binding", "storage", "baseline_xml", "boot", "qemu_uid", "image_receipt"})
 _LINK_ENROLLMENT_FIELDS = frozenset({"schema_version", "topology", "sysfs_view"})
+_LINK_RECIPE_FIELDS = frozenset({"schema_version", "bridge_name", "analysis", "simulator"})
 _ENDPOINT_FIELDS = frozenset({"domain_uuid", "tap_name", "mac_address", "pci_bus"})
 _LOG_MOUNT_FIELDS = frozenset({
     "directory", "directory_owner_uid", "directory_identity", "host_boot_id", "mount_namespace_identity",
@@ -103,6 +104,28 @@ def load_paired_link(path: Path) -> tuple[LinkTopologyPolicy, SysfsNetworkView]:
         return _link_inputs(data["topology"], data["sysfs_view"])
     except (TypeError, ValueError) as exc:
         raise ConfigurationError(f"The paired topology and sysfs view are invalid. {exc}") from exc
+
+
+def load_paired_link_recipe(path: Path) -> tuple[str, LinkEndpoint, LinkEndpoint]:
+    """Read the operator-selected link identities without sampling the host."""
+    _require_linux()
+    raw = _read_operator_file(path, limit=MAX_CONFIG_BYTES, label="paired link recipe")
+    data = _fields(decode_json_object(raw), _LINK_RECIPE_FIELDS, "paired link recipe")
+    if type(data["schema_version"]) is not int or data["schema_version"] != 1:
+        raise ConfigurationError("Only paired link recipe schema version 1 is supported")
+    bridge = data["bridge_name"]
+    if not _link_name(bridge):
+        raise ConfigurationError("The paired link recipe requires a dedicated Linux bridge name")
+    try:
+        analysis = LinkEndpoint(**_fields(data["analysis"], _ENDPOINT_FIELDS, "analysis link endpoint"))
+        simulator = LinkEndpoint(**_fields(data["simulator"], _ENDPOINT_FIELDS, "simulator link endpoint"))
+    except (SimulatorLinkError, TypeError) as exc:
+        raise ConfigurationError(f"The paired link recipe endpoint is invalid. {exc}") from exc
+    if analysis.domain_uuid == simulator.domain_uuid or analysis.mac_address == simulator.mac_address:
+        raise ConfigurationError("The paired link recipe requires distinct domain UUIDs and guest MACs")
+    if len({bridge, analysis.tap_name, simulator.tap_name}) != 3:
+        raise ConfigurationError("The paired link recipe requires distinct bridge and TAP names")
+    return cast(str, bridge), analysis, simulator
 
 
 def _log_identity(value: object, label: str) -> LogIdentity:

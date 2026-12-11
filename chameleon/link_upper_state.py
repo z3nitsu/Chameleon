@@ -81,6 +81,22 @@ def _require_mount(view: SysfsNetworkView, fdinfo: int, fd: int) -> os.stat_resu
     return metadata
 
 
+def observe_sysfs_network_view(pinned: PinnedNetworkNamespace) -> SysfsNetworkView:
+    """Sample the fixed mount; its namespace provenance is supplied by the operator."""
+    pinned.recheck()
+    try:
+        with ExitStack() as stack:
+            root = _open_directory(stack, "/sys")
+            _require_sysfs(root)
+            opened = os.fstat(root)
+            fdinfo = _descend(stack, pinned._proc_fd, str(os.getpid()), "task", str(get_native_id()), "fdinfo")
+            view = SysfsNetworkView(pinned.identity, opened.st_dev, opened.st_ino, _mount_id(fdinfo, root, opened.st_ino))
+            pinned.recheck()
+            return view
+    except (AttributeError, OSError) as exc:
+        raise LinkUpperStateError("Could not sample the fixed Linux sysfs mount") from exc
+
+
 def _open_net_directory(stack: ExitStack, fdinfo: int, view: SysfsNetworkView) -> int:
     parent = _open_directory(stack, "/sys")
     _require_sysfs(parent)
