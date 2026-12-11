@@ -7,14 +7,16 @@ from dataclasses import dataclass, field, replace
 from time import monotonic, monotonic_ns, sleep
 from typing import cast
 
+from .cgroup_resources import _CurrentCgroup, open_current_cgroup
+from .cgroup_workload_evidence import NativeCgroupWorkload
 from .console_capture import ActiveConsolePrefix
 from .controller import Budget, ContainmentRejected, RecoveryRequired
 from .guest_route_enrollment import ScopedGuestRoutes
 from .host_link_identity import PinnedNetworkNamespace
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings, _MAX_ENVIRONMENTS
 from .network_ethernet import EthernetPort
-from .qemu_batch_journal import BatchMember, BatchOwner
-from .qemu_ethernet_batch import QemuBatchStartup
+from .qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
+from .qemu_ethernet_batch import QemuBatchStartup, _PausedParticipants
 from .qemu_ethernet_service import EthernetServiceResult, require_ethernet_service_budget
 from .qemu_native_launcher import NativeQemuEthernetBatch, NativeQemuLaunchPolicy, open_native_qemu_ethernet_batch
 from .qemu_native_state import NativeQemuStateEnrollment
@@ -73,6 +75,7 @@ class NativeUdpProbeBatchResult:
     pairs: tuple[NativeUdpProbeResult, ...]
     resume_ack_ns: tuple[tuple[BatchMember, int], ...]
     receiver_barrier_ns: int
+    workload: NativeCgroupWorkload | None = None
 
 
 def _member(guest: NativeUdpProbeGuest) -> BatchMember:
@@ -119,6 +122,7 @@ def _open_batch_inputs(
     state: NativeQemuStateEnrollment, pairs: tuple[NativeUdpProbePair, ...], *, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, max_frames_per_port: int,
     reserve_output: Callable[[], None] | None = None,
+    before_output: Callable[[ExitStack], None] | None = None,
 ) -> Iterator[tuple[NativeQemuEthernetBatch, dict[BatchMember, _HeldConsole]]]:
     if (
         operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace
@@ -150,6 +154,8 @@ def _open_batch_inputs(
             raise NativeUdpProbeActiveRun(active)
         if any(role.guest.initrd_bytes not in (None, role.image.archive_bytes) for role in roles):
             raise ContainmentRejected("A native UDP initrd extent differs from the reviewed image receipt")
+        if before_output is not None:
+            before_output(consoles)
         if reserve_output is not None:
             budget.check()
             reserve_output()
@@ -233,17 +239,47 @@ def _require_capture_window(
     return by_instance
 
 
+def _observe_workload_cgroup(
+    group: _CurrentCgroup, namespace: PinnedNetworkNamespace, budget: Budget, expected_pids: frozenset[int],
+) -> dict[str, object]:
+    budget.check()
+    if group.boot_id != namespace.identity.boot_id:
+        raise ContainmentRejected("The UDP workload cgroup belongs to a different host boot")
+    snapshot = group.observe(budget, expected_pids=expected_pids)
+    if snapshot.get("scope_sha256") != group.scope_sha256:
+        raise ContainmentRejected("The UDP workload cgroup scope changed")
+    if snapshot.get("descendants") != 0 or snapshot.get("dying_descendants") != 0:
+        raise ContainmentRejected("The UDP workload cgroup must have no live or dying descendants")
+    budget.check()
+    return snapshot
+
+
 def run_native_udp_peer_probe_batch(
     state: NativeQemuStateEnrollment, pairs: tuple[NativeUdpProbePair, ...], *, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, budget: Budget, cleanup_seconds: float, operator_authorized: bool,
     max_frames_per_port: int = 128, reserve_output: Callable[[], None] | None = None,
+    measure_workload_cgroup: bool = False,
 ) -> NativeUdpProbeBatchResult:
     """Run tagged environments together, then return evidence after verified retirement."""
     if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
         raise ContainmentRejected("Native UDP batch requires a bounded cleanup budget")
+    if type(measure_workload_cgroup) is not bool:
+        raise ContainmentRejected("Native UDP workload measurement requires an explicit Boolean selection")
+    group: _CurrentCgroup | None = None
+    before: dict[str, object] | None = None
+
+    def prepare_workload(handles: ExitStack) -> None:
+        nonlocal group, before
+        cgroup_handles = ExitStack()
+        # Close the read-only pin without passing unrelated run errors into its context manager.
+        handles.callback(cgroup_handles.close)
+        group = cgroup_handles.enter_context(open_current_cgroup(budget=budget))
+        before = _observe_workload_cgroup(group, namespace, budget, frozenset({group.pid}))
+
     with _open_batch_inputs(
         state, pairs, policy=policy, namespace=namespace, budget=budget, operator_authorized=operator_authorized,
         max_frames_per_port=max_frames_per_port, reserve_output=reserve_output,
+        before_output=prepare_workload if measure_workload_cgroup else None,
     ) as (batch, sources):
         receivers = tuple(pair.receiver for pair in pairs)
         senders = tuple(pair.sender for pair in pairs)
@@ -254,6 +290,25 @@ def run_native_udp_peer_probe_batch(
         receiver_barrier_ns: int | None = None
         ready: dict[BatchMember, tuple[ActiveConsolePrefix, UdpPeerProbeStarted]] = {}
         console_limit = min(policy.serial_limit_bytes, MAX_ROUTE_PROBE_CONSOLE_BYTES)
+        admitted: dict[str, object] | None = None
+        generations: dict[BatchMember, BatchGeneration] = {}
+
+        def before_resume(participants: _PausedParticipants, stage_budget: Budget) -> None:
+            nonlocal admitted, generations
+            if group is None or admitted is not None:
+                raise ContainmentRejected("The UDP workload requires one paused cgroup observation")
+            owners_by_port = dict(zip(order, owners, strict=True))
+            if len(participants) != len(order) or {port for port, _ in participants} != owners_by_port.keys():
+                raise ContainmentRejected("The paused cgroup observation differs from the enrolled UDP roster")
+            generations = {
+                owners_by_port[port]: BatchGeneration(attachment.pid, attachment.start_ticks, attachment.argv_sha256)
+                for port, attachment in participants
+            }
+            guest_pids = {generation.pid for generation in generations.values()}
+            roster = frozenset(guest_pids | {group.pid})
+            if len(roster) != len(order) + 1:
+                raise ContainmentRejected("The paused UDP workload requires distinct guest and controller PIDs")
+            admitted = _observe_workload_cgroup(group, namespace, stage_budget, roster)
 
         def after_resume(port: EthernetPort, stage_budget: Budget) -> None:
             nonlocal ready, receiver_barrier_ns
@@ -265,10 +320,12 @@ def run_native_udp_peer_probe_batch(
                 ready = _ready_receivers(pairs, sources, stage_budget, console_limit)
                 receiver_barrier_ns = monotonic_ns()
 
+        cleanup_budget: Budget | None = None
         try:
             captures = batch.serve(
                 namespace, budget=budget, max_ports=len(owners), max_frames_per_port=max_frames_per_port,
-                operator_authorized=True, scope=UDP_PEER_BROKER_SCOPE, startup=QemuBatchStartup(order, after_resume),
+                operator_authorized=True, scope=UDP_PEER_BROKER_SCOPE,
+                startup=QemuBatchStartup(order, after_resume, before_resume if group is not None else None),
             )
             if receiver_barrier_ns is None:
                 raise ContainmentRejected("The UDP batch never established its complete receiver barrier")
@@ -283,6 +340,10 @@ def run_native_udp_peer_probe_batch(
                 or any(entry.owner.run_id != budget.run_id or entry.owner.boot_id != namespace.identity.boot_id for entry in exits)
             ):
                 raise ContainmentRejected("UDP batch exit receipts differ from its complete original roster")
+            if group is not None and (
+                admitted is None or {member: entry.generation for member, entry in by_member.items()} != generations
+            ):
+                raise ContainmentRejected("UDP workload exit generations differ from the admitted cgroup roster")
             results = []
             for pair in pairs:
                 budget.check()
@@ -304,10 +365,23 @@ def run_native_udp_peer_probe_batch(
                     receiver_bytes, sender_bytes, capture, trace, evidence,
                 ))
             budget.check()
-            return NativeUdpProbeBatchResult(budget.run_id, tuple(results), acknowledgements, receiver_barrier_ns)
         finally:
             active = batch.active_run_id()
             if active is not None:
                 if active != budget.run_id:
                     raise RecoveryRequired("Native UDP batch cleanup requires its original run ID")
-                batch.stop(budget=Budget(budget.run_id, monotonic() + cleanup_seconds))
+                cleanup_budget = Budget(budget.run_id, monotonic() + cleanup_seconds)
+                batch.stop(budget=cleanup_budget)
+        workload = None
+        if group is not None:
+            if cleanup_budget is None or batch.active_run_id() is not None:
+                raise RecoveryRequired("The UDP workload requires verified batch retirement before its final cgroup observation")
+            if before is None or admitted is None:
+                raise ContainmentRejected("The UDP workload lacks its before or paused cgroup observation")
+            retired = _observe_workload_cgroup(group, namespace, cleanup_budget, frozenset({group.pid}))
+            workload = NativeCgroupWorkload(
+                run_id=budget.run_id, boot_id=group.boot_id, controller_pid=group.pid,
+                guests=tuple(sorted(generations.values(), key=lambda generation: generation.pid)),
+                before=before, admitted=admitted, retired=retired,
+            )
+        return NativeUdpProbeBatchResult(budget.run_id, tuple(results), acknowledgements, receiver_barrier_ns, workload)

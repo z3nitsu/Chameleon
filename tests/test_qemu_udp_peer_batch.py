@@ -15,6 +15,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from chameleon import qemu_udp_peer_batch as probes
+from chameleon.cgroup_counters import CgroupResourceError
+from chameleon.cgroup_workload_evidence import encode_cgroup_workload, verify_cgroup_workload
 from chameleon.config import read_json_object
 from chameleon.console_capture import ActiveConsolePrefix, LogIdentity
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
@@ -33,6 +35,7 @@ from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchan
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.qemu_native_launcher import NativeQemuExit, NativeQemuGuest, NativeQemuLaunchPolicy
 from chameleon.qemu_native_state import NativeQemuStateEnrollment
+from chameleon.qemu_stream_attachment import QemuStreamAttachment
 from chameleon.qemu_stream_launch import NativeQemuBinding
 from chameleon.qemu_stream_network import QemuFrameStream
 from chameleon.qemu_udp_peer_qualification import NativeUdpProbeActiveRun, NativeUdpProbeGuest
@@ -46,14 +49,18 @@ from chameleon.udp_peer_probe_enrollment import (
 )
 from chameleon.udp_peer_probe_evidence import UdpPeerProbeEvidenceError
 from chameleon.udp_peer_probe_packet import open_udp_probe_packet_output
+from chameleon.unix_stream_diag import UnixSocketIdentity
+from chameleon.unix_stream_peer import UnixStreamPair
 from test_boot_artifacts import UID, policy as boot_policy
 from test_network_dns_port import frame_with_length, recv_exact
 from test_qemu_batch_journal import DEPLOYMENT, RUN
-from test_qemu_dns_environment import EXECUTABLE, NAMESPACE, candidate, receipt
+from test_qemu_dns_environment import EXECUTABLE, NAMESPACE, NAMESPACE_COOKIE, candidate, receipt
 from test_udp_peer_probe_evidence import packet, transcript
 
 
 _MACS = ("02:00:00:00:00:01", "02:00:00:00:00:02")
+_CONTROLLER_PID = 500
+_CGROUP_SCOPE = "c" * 64
 
 
 class NativeUdpPeerBatchTests(unittest.TestCase):
@@ -184,6 +191,15 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         self.assertEqual(set(startup.order[:2]), set(self.ready))
         self.assertEqual(set(startup.order[2:]), set(self.member_by_port) - set(self.ready))
         self.window_start = monotonic_ns()
+        if startup.before_resume is not None:
+            ports = {member: port for port, member in self.member_by_port.items()}
+            participants = []
+            for slot, entry in enumerate(reversed(self.exits), 1):
+                pair = UnixStreamPair(NAMESPACE, NAMESPACE_COOKIE, UnixSocketIdentity(1, slot), UnixSocketIdentity(2, slot))
+                generation = entry.generation
+                observed = QemuStreamAttachment(generation.pid, generation.start_ticks, generation.argv_sha256, 34, pair)
+                participants.append((ports[entry.owner.member], observed))
+            startup.before_resume(tuple(participants), budget)
         for port in startup.order:
             if port not in self.ready:
                 for receiver in self.ready:
@@ -227,6 +243,61 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         options = dict(policy=self.policy, namespace=self.namespace, budget=self.budget,
                        cleanup_seconds=5, operator_authorized=True) | changes
         return probes.run_native_udp_peer_probe_batch(self.state, options.pop("pairs", self.pairs), **options)
+
+    def scripted_workload_cgroup(self, *, fail_at=None, boot_id=NAMESPACE.boot_id):
+        group = Mock(boot_id=boot_id, pid=_CONTROLLER_PID, scope_sha256=_CGROUP_SCOPE)
+        phase_names = iter(("before", "admitted", "retired"))
+        counter = iter(range(100, 1_000, 10))
+
+        def clock():
+            return next(counter)
+
+        self.enterContext(patch.object(probes, "monotonic_ns", side_effect=clock))
+        self.enterContext(patch(f"{__name__}.monotonic_ns", side_effect=clock))
+
+        def observe(budget, *, expected_pids):
+            phase = next(phase_names)
+            self.events.append(f"cgroup {phase}")
+            if phase == "admitted":
+                self.assertEqual((self.active, self.resumed), (RUN, []))
+                self.assertIs(budget, self.budget)
+                expected = {_CONTROLLER_PID, *(entry.generation.pid for entry in self.exits)}
+            else:
+                self.assertIsNone(self.active)
+                expected = {_CONTROLLER_PID}
+                if phase == "retired":
+                    self.assertIn("retired", self.events[:-1])
+                    self.assertIsNone(budget.cancellation)
+            self.assertEqual(expected_pids, frozenset(expected))
+            start = monotonic_ns()
+            descendants = int(phase == fail_at == "before")
+            if phase == fail_at == "admitted":
+                raise CgroupResourceError("scripted unexpected cgroup member")
+            if phase == fail_at == "retired":
+                raise CgroupResourceError("scripted unavailable final counters")
+            cpu = len(expected) + (10 if phase == "retired" else 0)
+            return {
+                "schema_version": 1, "scope": "current-cgroup-v2-counters", "scope_sha256": _CGROUP_SCOPE,
+                "window_start_ns": start, "window_end_ns": max(start + 1, monotonic_ns()), "process_count": len(expected),
+                "descendants": descendants, "dying_descendants": 0, "memory_current_bytes": 100,
+                "lifetime_memory_peak_bytes": 200, "cpu_usage_usec": cpu, "cpu_user_usec": cpu, "cpu_system_usec": 0,
+                "raw": {"memory.current": "100\n", "memory.peak": "200\n",
+                        "cpu.stat": f"usage_usec {cpu}\nuser_usec {cpu}\nsystem_usec 0\n",
+                        "cgroup.stat": f"nr_descendants {descendants}\nnr_dying_descendants 0\n"},
+            }
+
+        @contextmanager
+        def open_group(*, budget):
+            self.assertIs(budget, self.budget)
+            self.events.append("cgroup opened")
+            try:
+                yield group
+            finally:
+                self.events.append("cgroup closed")
+
+        group.observe.side_effect = observe
+        self.enterContext(patch.object(probes, "open_current_cgroup", side_effect=open_group))
+        return group
 
     def open_private_streams(self, streams):
         runtimes, peers = [], {}
@@ -316,6 +387,7 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
 
         result = self.run_probe(reserve_output=reserve_output)
         self.assertEqual(result.run_id, RUN)
+        self.assertIsNone(result.workload)
         self.assertEqual(self.events[-2:], ["retired", "lease released"])
         self.launch.assert_called_once()
         self.batch.serve.assert_called_once()
@@ -340,6 +412,57 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
             self.assertEqual(tuple(exchange.outcome for exchange in observed.evidence.exchanges),
                              ("probe-forwarded", "reply-denied", "control-forwarded"))
         self.assertEqual(len(tags), 2)
+
+    def test_workload_cgroup_brackets_output_reservation_admission_and_verified_retirement(self):
+        group = self.scripted_workload_cgroup()
+
+        def reserve_output():
+            self.assertEqual(self.events, ["lease acquired", "cgroup opened", "cgroup before"])
+            self.events.append("output reserved")
+
+        result = self.run_probe(measure_workload_cgroup=True, reserve_output=reserve_output)
+        workload = result.workload
+        self.assertEqual((workload.run_id, workload.boot_id, workload.controller_pid), (RUN, NAMESPACE.boot_id, _CONTROLLER_PID))
+        guests = tuple(entry.generation for entry in self.exits)
+        self.assertEqual(workload.guests, guests)
+        self.assertEqual(group.observe.call_count, 3)
+        self.assertEqual(self.events[-4:], ["retired", "cgroup retired", "lease released", "cgroup closed"])
+        capture = result.pairs[0].broker_capture
+        verify_cgroup_workload(
+            encode_cgroup_workload(workload), run_id=RUN, boot_id=NAMESPACE.boot_id, guests=guests,
+            broker_window=(capture.window_start_ns, capture.window_end_ns), first_resume_ns=result.resume_ack_ns[0][1],
+        )
+
+    def test_workload_cgroup_precondition_refuses_before_output_or_launch(self):
+        self.scripted_workload_cgroup(fail_at="before")
+        reserve_output = Mock()
+        with self.assertRaisesRegex(ContainmentRejected, "no live or dying descendants"):
+            self.run_probe(measure_workload_cgroup=True, reserve_output=reserve_output)
+        reserve_output.assert_not_called()
+        self.console.assert_not_called()
+        self.batch.serve.assert_not_called()
+        self.batch.stop.assert_not_called()
+        self.assertEqual(self.events[-2:], ["lease released", "cgroup closed"])
+
+    def test_workload_cgroup_paused_failure_prevents_resume_but_retires_the_batch(self):
+        group = self.scripted_workload_cgroup(fail_at="admitted")
+        with self.assertRaisesRegex(CgroupResourceError, "unexpected cgroup member"):
+            self.run_probe(measure_workload_cgroup=True)
+        self.assertEqual(group.observe.call_count, 2)
+        self.assertEqual(self.resumed, [])
+        self.batch.stop.assert_called_once()
+        self.assertIsNone(self.active)
+        self.assertEqual(self.events[-3:], ["retired", "lease released", "cgroup closed"])
+
+    def test_workload_cgroup_final_read_failure_preserves_verified_retirement(self):
+        group = self.scripted_workload_cgroup(fail_at="retired")
+        with self.assertRaisesRegex(CgroupResourceError, "unavailable final counters"):
+            self.run_probe(measure_workload_cgroup=True)
+        self.assertEqual(group.observe.call_count, 3)
+        self.assertEqual(len(self.resumed), len(self.exits))
+        self.batch.stop.assert_called_once()
+        self.assertIsNone(self.active)
+        self.assertEqual(self.events[-4:], ["retired", "cgroup retired", "lease released", "cgroup closed"])
 
     def test_cancelled_receiver_barrier_never_resumes_senders_and_still_retires(self):
         receiver = self.pairs[0].receiver

@@ -10,6 +10,9 @@ from unittest.mock import patch
 
 from chameleon import udp_peer_probe_batch_packet as batch_packet
 from chameleon import udp_peer_probe_packet as packet
+from chameleon.cgroup_workload_evidence import (
+    CGROUP_WORKLOAD_ARTIFACT, MAX_CGROUP_WORKLOAD_BYTES, NativeCgroupWorkload, encode_cgroup_workload,
+)
 from chameleon.config import decode_json_object
 from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.guest_route_enrollment import compile_scoped_guest_routes
@@ -30,6 +33,7 @@ from chameleon.udp_peer_probe_enrollment import (
     compile_udp_peer_probe, enrolled_udp_payload,
 )
 from chameleon.udp_peer_probe_evidence import verify_udp_peer_probe_evidence
+from test_cgroup_workload_evidence import snapshot
 from test_network_dns_port import arp_request
 from test_qemu_udp_probe_config import _document
 from test_udp_peer_probe_evidence import packet as udp_frame, transcript
@@ -117,6 +121,16 @@ class UdpPeerProbeBatchPacketTests(unittest.TestCase):
     def prepare(self, *, pairs=None, result=None):
         return batch_packet._prepare_batch(RUN, self.pairs if pairs is None else pairs, self.result if result is None else result)
 
+    def measured_result(self):
+        guests = tuple(exit.generation for pair in self.result.pairs for exit in pair.exits)
+        workload = NativeCgroupWorkload(
+            run_id=RUN, boot_id=BOOT, controller_pid=1234, guests=guests[::-1],
+            before=snapshot(2, 4, 1, peak=700, usage=100),
+            admitted=snapshot(12, 14, 5, peak=900, usage=124),
+            retired=snapshot(101, 106, 1, peak=1024, usage=183),
+        )
+        return replace(self.result, workload=workload)
+
     def make_packet(self, *, result=None):
         payloads, raw, report = self.prepare(result=result)
         for name, value in payloads.items():
@@ -134,6 +148,10 @@ class UdpPeerProbeBatchPacketTests(unittest.TestCase):
     def test_reopens_both_pairs_and_preserves_original_artifact_locators(self):
         marker, report = self.make_packet()
         self.assertEqual(marker["instances"], ["alpha", "beta"])
+        self.assertEqual((marker["version"], report["version"]), (1, 1))
+        self.assertNotIn("workload_resources", report)
+        self.assertNotIn(CGROUP_WORKLOAD_ARTIFACT, marker["artifacts"])
+        self.assertFalse((self.directory / CGROUP_WORKLOAD_ARTIFACT).exists())
         self.assertEqual(report, batch_packet.verify_udp_probe_batch_packet(self.directory))
         self.assertEqual(report["scope"], batch_packet.BATCH_UDP_PROBE_SCOPE)
         self.assertEqual((report["window_start_ns"], report["receiver_barrier_ns"], report["window_end_ns"]), (10, 22, 100))
@@ -147,6 +165,62 @@ class UdpPeerProbeBatchPacketTests(unittest.TestCase):
                              trace.splitlines(keepends=True))
         with self.assertRaises(EvidenceError):
             packet.verify_udp_probe_packet(self.directory)
+
+    def test_measured_v2_packet_preserves_exact_workload_bytes_and_verified_summary(self):
+        result = self.measured_result()
+        marker, report = self.make_packet(result=result)
+        self.assertEqual((marker["version"], report["version"]), (2, 2))
+        raw = (self.directory / CGROUP_WORKLOAD_ARTIFACT).read_bytes()
+        self.assertEqual(raw, encode_cgroup_workload(result.workload))
+        digest = sha256(raw).hexdigest()
+        self.assertEqual(marker["artifacts"][CGROUP_WORKLOAD_ARTIFACT], {"sha256": digest, "size_bytes": len(raw)})
+        self.assertEqual(report["workload_resources"], {
+            "scope": "native-udp-batch-cgroup-v2", "scope_sha256": "d" * 64, "guest_count": 4,
+            "window_start_ns": 2, "window_end_ns": 106, "cpu_usage_delta_usec": 83,
+            "memory_peak_before_bytes": 700, "lifetime_memory_peak_bytes": 1024, "peak_increased_during_observation": True,
+            "artifact": CGROUP_WORKLOAD_ARTIFACT, "artifact_sha256": digest,
+        })
+        self.assertEqual(batch_packet.verify_udp_probe_batch_packet(self.directory), report)
+
+    def test_rehashed_workload_must_match_raw_counters_exit_generations_and_resume_window(self):
+        for target, modify, diagnostic in (
+            (CGROUP_WORKLOAD_ARTIFACT, lambda data: data["retired"].update(cpu_usage_usec=184), "observation counters"),
+            ("beta.exits.json", lambda data: data["exits"][0]["generation"].update(start_ticks=9999), "guest generation"),
+            (CGROUP_WORKLOAD_ARTIFACT, lambda data: data["admitted"].update(window_end_ns=17), "bracket native broker"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                marker, _ = self.make_packet(result=self.measured_result())
+                data = decode_json_object((self.directory / target).read_bytes())
+                modify(data)
+                self.rewrite(marker, target, _json(data))
+                self.install_marker(marker)
+                with self.assertRaisesRegex(EvidenceError, diagnostic):
+                    batch_packet.verify_udp_probe_batch_packet(self.directory)
+
+        measured = self.measured_result()
+        invalid = replace(measured.workload, admitted=measured.workload.admitted | {"window_end_ns": 17})
+        output = packet._UdpProbePacketOutput([], 1000, RUN, (0, 0))
+        with patch.object(output, "_recheck"), patch.object(output, "_publish_prepared") as publish:
+            with self.assertRaisesRegex(EvidenceError, "bracket native broker"):
+                batch_packet.publish_udp_probe_batch_packet(output, self.pairs, replace(measured, workload=invalid))
+            publish.assert_not_called()
+
+    def test_workload_artifact_inventory_depends_strictly_on_version_and_declared_bound(self):
+        legacy, _ = self.make_packet()
+        self.install_marker(legacy | {"version": 2})
+        with self.assertRaisesRegex(EvidenceError, "artifact inventory"):
+            batch_packet.verify_udp_probe_batch_packet(self.directory)
+
+        measured, _ = self.make_packet(result=self.measured_result())
+        for version in (1, 3, True):
+            with self.subTest(version=version):
+                self.install_marker(measured | {"version": version})
+                with self.assertRaises(EvidenceError):
+                    batch_packet.verify_udp_probe_batch_packet(self.directory)
+        measured["artifacts"][CGROUP_WORKLOAD_ARTIFACT]["size_bytes"] = MAX_CGROUP_WORKLOAD_BYTES + 1
+        self.install_marker(measured)
+        with self.assertRaisesRegex(EvidenceError, "invalid size or digest"):
+            batch_packet.verify_udp_probe_batch_packet(self.directory)
 
     def test_public_publisher_claims_one_output_and_passes_exact_prepared_bytes(self):
         payloads, marker, report = self.prepare()

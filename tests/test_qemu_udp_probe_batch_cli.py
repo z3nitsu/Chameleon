@@ -104,8 +104,9 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         self.assertEqual((stdout if code else stderr).getvalue(), "")
         return code, json.loads((stderr if code else stdout).getvalue())
 
-    def qualify_command(self):
-        return self.command("qualify-udp-probe-batch", *_ARGS, "--output", "retained", "--timeout", "70", "--cleanup-timeout", "21")
+    def qualify_command(self, *extra_args):
+        return self.command("qualify-udp-probe-batch", *_ARGS, "--output", "retained", "--timeout", "70", "--cleanup-timeout", "21",
+                            *extra_args)
 
     def test_readiness_reports_all_instances_without_output_or_live_claim(self):
         code, report = self.command("check-udp-probe-batch", *_ARGS, "--timeout", "70")
@@ -129,7 +130,13 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
             "namespace pinned", "batch lease held", "output reserved", "batch retired", "namespace checked",
             "packet published", "output closed",
         ])
+        self.assertIs(self.run_batch.call_args.kwargs["measure_workload_cgroup"], False)
         self.publish.assert_called_once()
+
+    def test_qualification_routes_the_explicit_workload_measurement(self):
+        code, _ = self.qualify_command("--measure-workload-cgroup")
+        self.assertEqual(code, 0)
+        self.assertIs(self.run_batch.call_args.kwargs["measure_workload_cgroup"], True)
 
     def test_paused_qualification_calls_only_the_scoped_workflow_without_output(self):
         observation = {"run_id": _RUN, "retired": True}

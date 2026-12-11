@@ -14,18 +14,23 @@ from .qemu_stream_attachment import QemuStreamAttachment
 from .qemu_stream_network import QemuFrameStreamError
 
 
+type _PausedParticipants = tuple[tuple[EthernetPort, QemuStreamAttachment], ...]
+
+
 @dataclass(frozen=True, slots=True)
 class QemuBatchStartup:
-    """Order exact enrolled ports and observe each durable resume before proceeding."""
+    """Observe the paused roster and order durable resumes of the exact enrolled ports."""
 
     order: tuple[EthernetPort, ...]
     after_resume: Callable[[EthernetPort, Budget], None]
+    before_resume: Callable[[_PausedParticipants, Budget], None] | None = None
 
     def __post_init__(self) -> None:
         if (
             type(self.order) is not tuple or not 1 <= len(self.order) <= MAX_MACHINES
             or any(type(port) is not EthernetPort for port in self.order)
             or len(set(self.order)) != len(self.order) or not callable(self.after_resume)
+            or (self.before_resume is not None and not callable(self.before_resume))
         ):
             raise ContainmentRejected("Ethernet startup requires distinct enrolled ports and a readiness callback")
 
@@ -44,7 +49,7 @@ class PausedQemuBatchControl(Protocol):
 
 def _paused_participants(
     runtimes: tuple[_QemuEthernetEnvironment, ...],
-) -> tuple[tuple[EthernetPort, QemuStreamAttachment], ...]:
+) -> _PausedParticipants:
     if (
         type(runtimes) is not tuple or not 1 <= len(runtimes) <= MAX_MACHINES
         or any(type(runtime) is not _QemuEthernetEnvironment for runtime in runtimes)
@@ -94,10 +99,10 @@ def serve_paused_qemu_ethernet_batch(
     stop, reset and recovery for all started guests, including an ambiguous
     resume. Each resume operation enforces the supplied process generation at
     the provider. Broker workers begin frame I/O only after all resumes have
-    been acknowledged and any startup callbacks have completed. The optional
-    callback runs on the supervisor thread with the same stage budget and
-    must raise if its observation fails. An incomplete launch retires the
-    admitted channels.
+    been acknowledged and any startup callbacks have completed. The paused
+    roster callback runs after the whole roster passes its first paused check.
+    The callbacks run on the supervisor thread with the same stage budget and
+    must raise if their observation fails. An incomplete launch retires the admitted channels.
     """
     if startup is not None and type(startup) is not QemuBatchStartup:
         raise ContainmentRejected("Ethernet startup requires a typed startup plan")
@@ -112,6 +117,11 @@ def serve_paused_qemu_ethernet_batch(
             ordered = tuple((port, attachments[port]) for port in startup.order)
         for port, attachment in participants:
             _require_paused(port, attachment, budget, control.verify_paused)
+        if startup is not None and startup.before_resume is not None:
+            budget.check()
+            if startup.before_resume(participants, budget) is not None:
+                raise ContainmentRejected("Ethernet startup callback must complete or raise")
+            budget.check()
         for port, attachment in ordered:
             _require_paused(port, attachment, budget, control.verify_paused)
             try:

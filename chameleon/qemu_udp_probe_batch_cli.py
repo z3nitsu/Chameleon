@@ -56,9 +56,12 @@ def check_udp_probe_batch_command(
 
 def qualify_udp_probe_batch_command(
     *, lab: Path, output: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
+    measure_workload_cgroup: bool = False,
 ) -> tuple[int, dict[str, object]]:
     """Run the complete enrolled batch and publish a single packet after retirement."""
     _require_operation(operator_authorized, timeout, cleanup_timeout)
+    if type(measure_workload_cgroup) is not bool:
+        raise ConfigurationError("The native UDP batch requires an explicit workload measurement selection")
     config = load_native_udp_probe_batch_config(lab)
     run_id = uuid4().hex
     try:
@@ -75,7 +78,7 @@ def qualify_udp_probe_batch_command(
                 result = run_native_udp_peer_probe_batch(
                     config.state, config.pairs, policy=config.policy, namespace=namespace,
                     budget=Budget(run_id, monotonic() + timeout, cancellation), cleanup_seconds=cleanup_timeout,
-                    operator_authorized=True, reserve_output=reserve_output,
+                    operator_authorized=True, reserve_output=reserve_output, measure_workload_cgroup=measure_workload_cgroup,
                 )
             if packet is None:
                 raise RecoveryRequired("The native UDP batch result lacks its reserved output packet")

@@ -11,12 +11,15 @@ import stat
 from typing import TYPE_CHECKING, cast
 
 from . import boot_artifacts as boot
+from .cgroup_workload_evidence import (
+    CGROUP_WORKLOAD_ARTIFACT, MAX_CGROUP_WORKLOAD_BYTES, encode_cgroup_workload, verify_cgroup_workload,
+)
 from .config import decode_json_object
 from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _fields, experiment_id
 from .network_attribution import NetworkAttributionError, NetworkAttributor, NetworkEnvironmentBindings, _LOGICAL_ID, _MAX_ENVIRONMENTS
 from .network_environment import MAX_MACHINES, validate_network_environment
-from .qemu_batch_journal import BatchMember
+from .qemu_batch_journal import BatchGeneration, BatchMember
 from .qemu_network_scope import require_qemu_network_scope
 from .udp_peer_probe_console import UdpPeerProbeStarted
 from .udp_peer_probe_evidence import UdpPeerProbeEvidence
@@ -41,7 +44,7 @@ _ACK_FIELDS = {"instance_id", "machine_id", "domain_uuid", "monotonic_ns"}
 class _PairFacts:
     environment: NetworkEnvironmentBindings
     members: tuple[BatchMember, BatchMember]
-    pids: tuple[int, int]
+    generations: tuple[BatchGeneration, BatchGeneration]
     launch_ids: tuple[str, str]
     boot_id: str
     tag: str
@@ -88,7 +91,7 @@ def _pair_facts(
     owners = {row["role"]: cast(dict[str, object], row["owner"]) for row in exits}
     generations = {row["role"]: cast(dict[str, object], row["generation"]) for row in exits}
     sender_owner, receiver_owner = (owners[role] for role in _ROLES)
-    sender_pid, receiver_pid = (cast(int, generations[role]["pid"]) for role in _ROLES)
+    sender_generation, receiver_generation = (BatchGeneration(**generations[role]) for role in _ROLES)
     broker = decode_json_object(payloads["broker-observations.json"])
     captures = cast(list[dict[str, object]], broker["captures"])
     first_completion = min(
@@ -99,7 +102,7 @@ def _pair_facts(
         environment=environment,
         members=(BatchMember(**cast(dict[str, str], sender_owner["member"])),
                  BatchMember(**cast(dict[str, str], receiver_owner["member"]))),
-        pids=(sender_pid, receiver_pid),
+        generations=(sender_generation, receiver_generation),
         launch_ids=(cast(str, sender_owner["launch_id"]), cast(str, receiver_owner["launch_id"])),
         boot_id=cast(str, sender_owner["boot_id"]),
         tag=evidence.traffic_tag_sha256,
@@ -110,17 +113,20 @@ def _pair_facts(
     )
 
 
-def _batch_report(document: dict[str, object], manifest: bytes, facts: tuple[_PairFacts, ...]) -> dict[str, object]:
+def _batch_report(
+    document: dict[str, object], manifest: bytes, facts: tuple[_PairFacts, ...], *, workload: bytes | None,
+) -> dict[str, object]:
     try:
         NetworkAttributor(tuple(pair.environment for pair in facts))
     except NetworkAttributionError as exc:
         raise EvidenceError("The UDP batch requires independent enrolled adapter segments") from exc
     members = tuple(member for pair in facts for member in pair.members)
+    generations = tuple(generation for pair in facts for generation in pair.generations)
     if (
         len({pair.boot_id for pair in facts}) != 1 or len({pair.window for pair in facts}) != 1
         or len({pair.tag for pair in facts}) != len(facts)
         or len({member.domain_uuid for member in members}) != len(members)
-        or len({pid for pair in facts for pid in pair.pids}) != len(members)
+        or len({generation.pid for generation in generations}) != len(members)
         or len({launch_id for pair in facts for launch_id in pair.launch_ids}) != len(members)
     ):
         raise EvidenceError("The UDP batch requires one boot and broker window, with distinct domains, processes, launches and tags")
@@ -150,12 +156,18 @@ def _batch_report(document: dict[str, object], manifest: bytes, facts: tuple[_Pa
     if any(pair.first_completion_ns < previous for pair in facts):
         raise EvidenceError("A UDP batch broker exchange completed before all guests acknowledged resume")
 
-    return {
-        "version": 1, "scope": BATCH_UDP_PROBE_SCOPE, "run_id": document["run_id"],
+    report: dict[str, object] = {
+        "version": document["version"], "scope": BATCH_UDP_PROBE_SCOPE, "run_id": document["run_id"],
         "manifest_sha256": sha256(manifest).hexdigest(), "boot_id": facts[0].boot_id,
         "window_start_ns": start, "window_end_ns": end, "receiver_barrier_ns": barrier,
         "resume_ack_ns": rows, "pairs": [pair.report for pair in facts],
     }
+    if workload is not None:
+        report["workload_resources"] = verify_cgroup_workload(
+            workload, run_id=cast(str, document["run_id"]), boot_id=facts[0].boot_id, guests=generations,
+            broker_window=(start, end), first_resume_ns=acknowledgments[0],
+        )
+    return report
 
 
 def _prepare_batch(
@@ -193,15 +205,22 @@ def _prepare_batch(
         facts.append(observed)
         flattened.update({target: payloads[name] for name, target in _artifact_names(instance).items()})
 
+    workload = None
+    if result.workload is not None:
+        workload = encode_cgroup_workload(result.workload)
+        if not 0 < len(workload) <= MAX_CGROUP_WORKLOAD_BYTES:
+            raise EvidenceError("The UDP batch workload resource evidence exceeds its byte limit")
+        flattened[CGROUP_WORKLOAD_ARTIFACT] = workload
     document = {
-        "version": 1, "scope": BATCH_UDP_PROBE_SCOPE, "run_id": run_id, "instances": list(instances),
+        "version": 2 if workload is not None else 1,
+        "scope": BATCH_UDP_PROBE_SCOPE, "run_id": run_id, "instances": list(instances),
         "receiver_barrier_ns": _time(result.receiver_barrier_ns), "resume_ack_ns": rows,
         "artifacts": {name: {"size_bytes": len(raw), "sha256": sha256(raw).hexdigest()} for name, raw in flattened.items()},
     }
     manifest = _json(document)
     if len(manifest) > _MAX_BATCH_MARKER_BYTES:
         raise EvidenceError("The UDP batch completion marker exceeds its byte limit")
-    return flattened, manifest, _batch_report(document, manifest, tuple(facts))
+    return flattened, manifest, _batch_report(document, manifest, tuple(facts), workload=workload)
 
 
 def publish_udp_probe_batch_packet(
@@ -222,6 +241,17 @@ class _VerifiedUdpProbeBatchPacket:
     pairs: dict[str, tuple[UdpPeerProbeEvidence, bytes]]
 
 
+def _read_batch_artifact(path: Path, name: str, maximum: int, value: object) -> bytes:
+    record = _fields(value, "UDP batch packet artifact digest", {"size_bytes", "sha256"})
+    size, digest = record["size_bytes"], record["sha256"]
+    if type(size) is not int or not 0 < size <= maximum or type(digest) is not str or not _SHA256.fullmatch(digest):
+        raise EvidenceError("A UDP batch packet artifact has an invalid size or digest")
+    raw = _read_file(path / name, size, name)
+    if len(raw) != size or sha256(raw).hexdigest() != digest:
+        raise EvidenceError("A UDP batch packet artifact failed integrity verification")
+    return raw
+
+
 def _read_verified_udp_probe_batch_packet(directory: Path) -> _VerifiedUdpProbeBatchPacket:
     """Keep the report and original broker bytes after full batch verification."""
     try:
@@ -235,13 +265,15 @@ def _read_verified_udp_probe_batch_packet(directory: Path) -> _VerifiedUdpProbeB
             raise EvidenceError("The UDP batch packet must be an ordinary directory")
         marker = path / _COMPLETE
         manifest = _read_file(marker, _MAX_BATCH_MARKER_BYTES, "UDP batch packet complete marker")
-        document = _read_canonical(manifest, "UDP batch packet complete marker", _MARKER_FIELDS)
+        document = _read_canonical(manifest, "UDP batch packet complete marker", _MARKER_FIELDS, versions=(1, 2))
         if document["scope"] != BATCH_UDP_PROBE_SCOPE or document["run_id"] != run_id:
             raise EvidenceError("The UDP batch packet marker differs from its reserved run or scope")
         instances = _instances(document["instances"])
-        artifacts = {target for instance in instances for target in _artifact_names(instance).values()}
-        inventory = _fields(document["artifacts"], "UDP batch packet artifact inventory", artifacts)
-        allowed = artifacts | {_COMPLETE}
+        limits = {target: _LIMITS[name] for instance in instances for name, target in _artifact_names(instance).items()}
+        if document["version"] == 2:
+            limits[CGROUP_WORKLOAD_ARTIFACT] = MAX_CGROUP_WORKLOAD_BYTES
+        inventory = _fields(document["artifacts"], "UDP batch packet artifact inventory", set(limits))
+        allowed = {*limits, _COMPLETE}
         with os.scandir(path) as entries:
             if _known_names(entries, allowed) != allowed:
                 raise EvidenceError("The UDP batch packet is incomplete")
@@ -249,25 +281,21 @@ def _read_verified_udp_probe_batch_packet(directory: Path) -> _VerifiedUdpProbeB
         facts = []
         verified_pairs = {}
         for instance in instances:
-            payloads = {}
-            for name, target in _artifact_names(instance).items():
-                record = _fields(inventory[target], "UDP batch packet artifact digest", {"size_bytes", "sha256"})
-                size, digest = record["size_bytes"], record["sha256"]
-                if type(size) is not int or not 0 < size <= _LIMITS[name] or type(digest) is not str or not _SHA256.fullmatch(digest):
-                    raise EvidenceError("A UDP batch packet artifact has an invalid size or digest")
-                raw = _read_file(path / target, size, target)
-                if len(raw) != size or sha256(raw).hexdigest() != digest:
-                    raise EvidenceError("A UDP batch packet artifact failed integrity verification")
-                payloads[name] = raw
+            payloads = {name: _read_batch_artifact(path, target, limits[target], inventory[target])
+                        for name, target in _artifact_names(instance).items()}
             evidence, started, exits = _verify_observations(payloads, run_id)
             facts.append(_pair_facts(instance, payloads, evidence, started, cast(list[dict[str, object]], exits["exits"])))
             verified_pairs[instance] = evidence, payloads["broker.jsonl"]
+        workload = None
+        if document["version"] == 2:
+            name = CGROUP_WORKLOAD_ARTIFACT
+            workload = _read_batch_artifact(path, name, limits[name], inventory[name])
         if (
             boot._state(path.lstat(), exact=True) != boot._state(declared, exact=True) or path.resolve(strict=True) != path
             or _read_file(marker, _MAX_BATCH_MARKER_BYTES, "UDP batch packet complete marker") != manifest
         ):
             raise EvidenceError("The UDP batch packet changed during verification")
-        return _VerifiedUdpProbeBatchPacket(_batch_report(document, manifest, tuple(facts)), verified_pairs)
+        return _VerifiedUdpProbeBatchPacket(_batch_report(document, manifest, tuple(facts), workload=workload), verified_pairs)
     except EvidenceError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:

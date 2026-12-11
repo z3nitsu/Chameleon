@@ -101,6 +101,10 @@ def main(argv: list[str] | None = None) -> int:
             operation.add_argument("--cleanup-timeout", type=int, default=30, help="Independent cleanup budget in seconds")
         if action == "qualify":
             operation.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
+            operation.add_argument(
+                "--measure-workload-cgroup", action="store_true",
+                help="Measure the controller and guests in an operator-provisioned exclusive cgroup v2 leaf",
+            )
         if action == "recover":
             operation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
     verify_udp_batch_packet = network_actions.add_parser(
@@ -478,7 +482,8 @@ def main(argv: list[str] | None = None) -> int:
                     code, output = check_udp_probe_batch_command(timeout=args.timeout, **options)
                 elif args.action == "qualify-udp-probe-batch":
                     code, output = qualify_udp_probe_batch_command(
-                        output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout, **options,
+                        output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout,
+                        measure_workload_cgroup=args.measure_workload_cgroup, **options,
                     )
                 elif args.action == "qualify-udp-probe-batch-paused":
                     code, output = qualify_udp_probe_batch_paused_command(

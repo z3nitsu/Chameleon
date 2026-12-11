@@ -131,6 +131,20 @@ The command observes the cgroup of the calling process. It requires the full uni
 
 The CPU usage counters are cumulative microseconds for the cgroup and its descendants. Current memory and lifetime peak are kernel memory charges in bytes for that hierarchy. The command reads the peak since cgroup creation without resetting it. The read window dates the observations. A run-wide peak or attribution to an individual QEMU guest, the controller, or libvirt requires a separately enrolled workload and verified membership. [Linux cgroup CPU counters](https://docs.kernel.org/admin-guide/cgroup-v2.html#cpu-interface-files) · [Linux cgroup memory counters](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files) · [Resource budget](ROADMAP.md#resource-budgets)
 
+### Measure the native UDP workload
+
+Use a fresh, dedicated, non-root cgroup v2 domain leaf for each measured direct-QEMU batch. Before invoking the command, provision the leaf on the enrolled host with readable CPU and memory counters, start the controller inside it, and keep the launcher and unrelated processes outside. Ensure workloads stay in their inherited cgroup throughout the run. Chameleon reads the existing hierarchy and leaves placement and lifetime under operator control. [Concurrent UDP qualification](WORLDS.md#qualify-concurrent-native-udp-environments)
+
+```sh
+chameleon network qualify-udp-probe-batch --lab "$BATCH_LAB" \
+  --output "$BATCH_EVIDENCE_ROOT" --measure-workload-cgroup --operator-authorized
+chameleon network verify-udp-probe-batch-packet "$BATCH_EVIDENCE_ROOT/$RUN_ID"
+```
+
+The controller pins one cgroup and checks its process roster before output reservation, after the entire guest roster passes paused admission, and after verified retirement. The expected roster is the controller alone at the first and last checks, and the controller and exact admitted guests at the paused check. A failed roster, descendant, counter, or timing check prevents publication of a successful measured packet. These boundary observations rely on the operator to keep the leaf exclusive between checks.
+
+Measured packets use version 2 and include `workload-resources.json`. The verifier recomputes its reported values from the original kernel counter text and matches the guest generations to the batch's exit records. The `workload_resources` summary includes the cumulative CPU usage difference in microseconds across the observations, the lifetime memory peak before and after the workload, and whether the peak increased. Memory is reported in bytes and can include file cache and kernel charges. The final peak remains the cgroup's lifetime maximum, so an unchanged value cannot identify the maximum reached during the run. These totals cover the controller and its admitted direct-QEMU guests together. System libvirt and other provider services require their own verified measurements. [Linux cgroup CPU counters](https://docs.kernel.org/admin-guide/cgroup-v2.html#cpu-interface-files) · [Linux cgroup memory counters](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files)
+
 ### Measure sealed evidence storage
 
 On Linux, use the previously recorded canonical manifest SHA-256 to measure one retained bundle in its private evidence root.
