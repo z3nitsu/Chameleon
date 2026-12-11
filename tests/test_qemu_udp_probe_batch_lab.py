@@ -5,8 +5,11 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path, PurePosixPath
+import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -15,12 +18,20 @@ from chameleon import qemu_udp_probe_batch_config as batch_config
 from chameleon import qemu_udp_probe_batch_lab as batch_lab
 from chameleon import qemu_udp_probe_config as single_config
 from chameleon import qemu_udp_probe_lab as single_lab
+from chameleon.boot_artifacts import BootArtifactError
 from chameleon.config import ConfigurationError
 from chameleon.console_capture import ConsoleCaptureError, LogIdentity
+from chameleon.controller import Budget
+from chameleon.evidence_manifest import canonical_json
 from chameleon.link_topology import NetworkNamespaceIdentity
+from chameleon.network_environment import validate_network_environment
 from chameleon.qemu_batch_journal import BatchMember, QemuBatchJournal
+from chameleon.qemu_launch_inputs import open_qemu_boot_inputs
 from chameleon.qemu_udp_probe_consoles import NativeUdpProbeConsole
+from test_blackout_probe_build import synthetic_elf
+from test_blackout_smoke_build import ENCODINGS, LIBC, LOADER, PYTHON, runtime_elf, sha256
 from test_qemu_udp_probe_batch_config import batch_document
+from tools.build_udp_probe_batch import build_udp_probe_batch
 
 
 _ROLES = ("sender", "receiver")
@@ -56,6 +67,7 @@ class NativeUdpProbeBatchLabTests(unittest.TestCase):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.recipe_path = self.directory / "recipe.json"
         self.manifest_path = self.directory / "batch.json"
+        self.images_path = None
         self.topology_path = Path(self.recipe["pairs"][0]["topology"])
         self.topology_bytes = json.dumps(topology).encode()
         self.journal = QemuBatchJournal(self.directory / "batch.sqlite3",
@@ -85,7 +97,7 @@ class NativeUdpProbeBatchLabTests(unittest.TestCase):
         if path == self.topology_path:
             raw = self.topology_bytes
         else:
-            self.assertIn(path, (self.recipe_path, self.manifest_path))
+            self.assertIn(path, (self.recipe_path, self.manifest_path, self.images_path))
             raw = path.read_bytes()
         self.assertLessEqual(len(raw), limit, label)
         return raw
@@ -130,17 +142,68 @@ class NativeUdpProbeBatchLabTests(unittest.TestCase):
             self.assertIn(("open", path), self.events)
             self.assertNotIn(("close", path), self.events)
 
-    def enroll(self, *, expect_error=None):
+    def enroll(self, *, expect_error=None, **handoff):
         self.recipe_path.write_bytes(json.dumps(self.recipe).encode())
         before = {entry.name: entry.read_bytes() for entry in self.directory.iterdir()}
+        request = {"recipe": self.recipe_path, "operator_authorized": True, "timeout": 9, **handoff}
         if expect_error is None:
-            result = batch_lab.enroll_udp_probe_batch_command(recipe=self.recipe_path, operator_authorized=True, timeout=9)
+            result = batch_lab.enroll_udp_probe_batch_command(**request)
         else:
             with self.assertRaisesRegex(ConfigurationError, expect_error):
-                batch_lab.enroll_udp_probe_batch_command(recipe=self.recipe_path, operator_authorized=True, timeout=9)
+                batch_lab.enroll_udp_probe_batch_command(**request)
             result = None
         self.assertEqual({entry.name: entry.read_bytes() for entry in self.directory.iterdir()}, before)
         return result
+
+    def build_image_handoff(self, instances=("north", "south")):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve(strict=True)
+        busybox = root / "busybox"
+        busybox.write_bytes(synthetic_elf())
+        runtime = root / "runtime"
+        interpreter = b"/" + LOADER.encode("ascii") + b"\0"
+        files = {PYTHON: runtime_elf(interpreter), "usr/sbin/ip": runtime_elf(interpreter),
+                 LOADER: runtime_elf(), LIBC: runtime_elf(), ENCODINGS: b"# Inert encoding fixture.\n"}
+        for name, data in files.items():
+            path = runtime / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        runtime_manifest = root / "runtime.json"
+        raw = canonical_json({"schema_version": 1, "files": {name: sha256(data) for name, data in files.items()}})
+        runtime_manifest.write_bytes(raw)
+        output = root / "images"
+        first = self.recipe["pairs"][0]
+        manifest = build_udp_probe_batch(
+            busybox, sha256(busybox.read_bytes()), runtime, runtime_manifest, sha256(raw), output,
+            environment=validate_network_environment(json.loads(self.topology_bytes)), instances=instances,
+            sender="sender", receiver="receiver",
+            sender_mac=bytes.fromhex(first["sender"]["port"]["guest_mac"]).hex(":"),
+            receiver_mac=bytes.fromhex(first["receiver"]["port"]["guest_mac"]).hex(":"),
+        )
+        self.images_path = output / "complete.json"
+        indexed = {pair["instance_id"]: pair for pair in manifest["pairs"]}
+        for expected, original in zip(self.manifest["pairs"], self.recipe["pairs"], strict=True):
+            instance = original["sender"]["port"]["instance_id"]
+            for role in _ROLES:
+                receipt = indexed[instance][role]["image"]
+                archive = (output / indexed[instance][role]["initrd"]).read_bytes()
+                self.assertEqual((receipt["archive_sha256"], receipt["archive_bytes"]), (sha256(archive), len(archive)))
+                expected[role]["image"] = deepcopy(receipt)
+                expected[role]["boot_artifacts"]["initrd"]["sha256"] = receipt["archive_sha256"]
+                del original[role]["image"]
+                del original[role]["boot_artifacts"]["initrd"]["sha256"]
+        return manifest
+
+    def handoff(self):
+        return {"images": self.images_path, "images_sha256": sha256(self.images_path.read_bytes())}
+
+    def require_no_host_observation(self):
+        self.open_state.assert_not_called()
+        self.pin_namespace.assert_not_called()
+        self.observe.assert_not_called()
+        self.open_inputs.assert_not_called()
+        self.open_console.assert_not_called()
+        self.assertFalse(self.events)
+        self.assertIsNone(self.journal.active_run_id())
 
     def test_observed_manifest_round_trips_with_one_topology_read_and_a_complete_roster(self):
         result = self.enroll()
@@ -162,6 +225,141 @@ class NativeUdpProbeBatchLabTests(unittest.TestCase):
         self.assertEqual(loaded.namespace, self.namespace.identity)
         self.assertEqual(tuple(pair.environment.instance_id for pair in loaded.pairs), ("north", "south"))
         self.assertEqual(len({pair.traffic_tag_sha256 for pair in loaded.pairs}), 2)
+
+    def test_pinned_builder_handoff_fills_only_missing_image_data_and_round_trips(self):
+        self.build_image_handoff()
+        north, south = self.recipe["pairs"]
+        expected_north, expected_south = self.manifest["pairs"]
+        # Exercise all four combinations of omitted and matching supplied fields.
+        north["receiver"]["image"] = deepcopy(expected_north["receiver"]["image"])
+        south["sender"]["boot_artifacts"]["initrd"]["sha256"] = expected_south["sender"]["image"]["archive_sha256"]
+        south["receiver"]["image"] = deepcopy(expected_south["receiver"]["image"])
+        south["receiver"]["boot_artifacts"]["initrd"]["sha256"] = expected_south["receiver"]["image"]["archive_sha256"]
+
+        # The builder sorts its image roster. Enrollment keeps the operator's pair order.
+        self.recipe["pairs"].reverse()
+        self.manifest["pairs"].reverse()
+        marker = self.images_path.read_bytes()
+        result = self.enroll(**self.handoff())
+        self.assertEqual(self.images_path.read_bytes(), marker)
+        self.assertEqual(result, self.manifest)
+        self.assertEqual(self.open_inputs.call_count, 1)
+        self.assertEqual(self.read_topology.call_count, 1)
+        self.assertIsNone(self.journal.active_run_id())
+
+        self.manifest_path.write_bytes(canonical_json(result))
+        loaded = batch_config.load_native_udp_probe_batch_config(self.manifest_path)
+        self.assertIsInstance(loaded, batch_config.NativeUdpProbeBatchConfiguration)
+        self.assertEqual(loaded.state.members, tuple(sorted(self.roles)))
+        for pair, expected in zip(loaded.pairs, self.manifest["pairs"], strict=True):
+            for role in _ROLES:
+                guest = getattr(pair, role)
+                self.assertEqual(guest.image.to_dict(), expected[role]["image"])
+                self.assertEqual(asdict(guest.guest.boot_artifacts), expected[role]["boot_artifacts"])
+
+    @unittest.skipUnless(sys.platform == "linux", "Anchored QEMU boot inputs require Linux")
+    def test_linux_boot_holds_images_at_explicit_deployment_paths_from_the_handoff(self):
+        images = self.build_image_handoff()
+        installed = self.images_path.parent.parent / "installed"
+        installed.mkdir(mode=0o700)
+        kernel = installed / "kernel"
+        kernel.write_bytes(b"inert review kernel fixture")
+        kernel.chmod(0o444)
+        uid = os.geteuid()
+        for pair, expected, image_pair in zip(self.recipe["pairs"], self.manifest["pairs"], images["pairs"], strict=True):
+            for role in _ROLES:
+                initrd = installed / f"enrolled-{image_pair['instance_id']}-{role}"
+                initrd.write_bytes((self.images_path.parent / image_pair[role]["initrd"]).read_bytes())
+                initrd.chmod(0o444)
+                boot = {"directory": str(installed), "directory_owner_uid": uid,
+                        "kernel": {"path": str(kernel), "owner_uid": uid, "sha256": sha256(kernel.read_bytes())},
+                        "initrd": {"path": str(initrd), "owner_uid": uid}}
+                pair[role]["boot_artifacts"] = boot
+                expected[role]["boot_artifacts"] = deepcopy(boot)
+                expected[role]["boot_artifacts"]["initrd"]["sha256"] = image_pair[role]["image"]["archive_sha256"]
+
+        result = self.enroll(**self.handoff())
+        self.manifest_path.write_bytes(canonical_json(result))
+        loaded = batch_config.load_native_udp_probe_batch_config(self.manifest_path)
+        budget = Budget("native-udp-image-handoff", monotonic() + 5)
+        for pair in loaded.pairs:
+            for guest in (pair.sender, pair.receiver):
+                with open_qemu_boot_inputs(guest.guest.boot_artifacts, budget) as held:
+                    self.assertEqual(held.receipt.initrd.sha256, guest.image.archive_sha256)
+                    self.assertEqual(held.receipt.initrd.file_bytes, guest.image.archive_bytes)
+                    held.recheck()
+
+        policy = loaded.pairs[0].sender.guest.boot_artifacts
+        path = Path(policy.initrd.path)
+        original = path.read_bytes()
+        path.chmod(0o600)
+        path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        path.chmod(0o444)
+        with self.assertRaisesRegex(BootArtifactError, "SHA-256 differs"), open_qemu_boot_inputs(policy, budget):
+            self.fail("A changed initrd reached the held boot inputs")
+
+    def test_stale_pin_and_incomplete_handoff_options_refuse_before_live_observation(self):
+        self.build_image_handoff()
+        pinned = self.handoff()
+        original = self.images_path.read_bytes()
+        self.images_path.write_bytes(original + b"\n")
+        self.enroll(expect_error="recorded SHA-256", **pinned)
+        self.enroll(expect_error="canonical JSON", **self.handoff())
+        self.images_path.write_bytes(original)
+        self.enroll(expect_error="lowercase SHA-256", **(pinned | {"images_sha256": pinned["images_sha256"].upper()}))
+        for missing in pinned:
+            with self.subTest(missing=missing):
+                self.enroll(expect_error="lowercase SHA-256", **{key: value for key, value in pinned.items() if key != missing})
+        self.require_no_host_observation()
+
+    def test_rehashed_wrong_role_or_tag_refuses_before_live_observation(self):
+        self.build_image_handoff()
+        valid = json.loads(self.images_path.read_bytes())
+        changed = deepcopy(valid)
+        north = changed["pairs"][0]
+        north["sender"]["image"], north["receiver"]["image"] = north["receiver"]["image"], north["sender"]["image"]
+        self.images_path.write_bytes(canonical_json(changed) + b"\n")
+        self.enroll(expect_error="machine, MAC or tagged image", **self.handoff())
+
+        changed = deepcopy(valid)
+        changed["pairs"][0]["traffic_tag_sha256"] = "9" * 64
+        self.images_path.write_bytes(canonical_json(changed) + b"\n")
+        self.enroll(expect_error="traffic tag differs", **self.handoff())
+        self.require_no_host_observation()
+
+    def test_swapped_topology_or_mac_refuses_before_live_observation(self):
+        self.build_image_handoff()
+        original = self.topology_bytes
+        changed = json.loads(original)
+        changed["name"] = "foreign-topology"
+        self.topology_bytes = canonical_json(changed)
+        self.enroll(expect_error="topology differs", **self.handoff())
+
+        self.topology_bytes = original
+        self.recipe["pairs"][0]["sender"]["port"]["guest_mac"] = "020000000015"
+        self.enroll(expect_error="machine, MAC or tagged image", **self.handoff())
+        self.require_no_host_observation()
+
+    def test_exact_handoff_roster_refuses_extra_and_foreign_instances_before_live_observation(self):
+        images = self.build_image_handoff(("north", "south", "west"))
+        self.enroll(expect_error="exact pinned image roster", **self.handoff())
+
+        images["pairs"] = [pair for pair in images["pairs"] if pair["instance_id"] != "south"]
+        self.images_path.write_bytes(canonical_json(images) + b"\n")
+        self.enroll(expect_error="match the pinned image roster", **self.handoff())
+        self.require_no_host_observation()
+
+    def test_supplied_image_and_initrd_pin_must_individually_agree_with_handoff(self):
+        self.build_image_handoff()
+        sender = self.recipe["pairs"][0]["sender"]
+        sender["image"] = deepcopy(self.manifest["pairs"][0]["sender"]["image"])
+        sender["image"]["archive_bytes"] += 1
+        self.enroll(expect_error="recipe image differs", **self.handoff())
+
+        del sender["image"]
+        sender["boot_artifacts"]["initrd"]["sha256"] = "9" * 64
+        self.enroll(expect_error="initrd digest differs", **self.handoff())
+        self.require_no_host_observation()
 
     def test_active_journal_refuses_before_any_namespace_or_console_observation(self):
         self.journal.reserve(_ACTIVE, self.namespace.identity.boot_id)

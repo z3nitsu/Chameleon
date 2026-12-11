@@ -57,6 +57,29 @@ class NativeUdpProbeBatchLabCliTests(unittest.TestCase):
         self.assertEqual(json.loads(stderr), {"ok": False, "error": message})
         self.enroll.assert_called_once_with(recipe=Path(_RECIPE), operator_authorized=False, timeout=DEFAULT_TIMEOUT_SECONDS)
 
+    def test_pinned_build_manifest_uses_both_reviewed_inputs(self):
+        manifest = "private/images/complete.json"
+        digest = "a" * 64
+        self.enroll.return_value = {"version": 1}
+
+        code, stdout, stderr = self.invoke(
+            "--recipe", _RECIPE, "--operator-authorized", "--images", manifest, "--images-sha256", digest,
+        )
+
+        self.assertEqual((code, json.loads(stdout), stderr), (0, {"version": 1}, ""))
+        self.enroll.assert_called_once_with(
+            recipe=Path(_RECIPE), operator_authorized=True, timeout=DEFAULT_TIMEOUT_SECONDS,
+            images=Path(manifest), images_sha256=digest,
+        )
+
+    def test_either_image_manifest_argument_alone_is_refused_before_enrollment(self):
+        for suffix in (("--images", "private/images/complete.json"), ("--images-sha256", "a" * 64)):
+            with self.subTest(option=suffix[0]):
+                code, stdout, stderr = self.invoke("--recipe", _RECIPE, "--operator-authorized", *suffix)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertEqual(json.loads(stderr), {"ok": False, "error": "Supply --images and --images-sha256 together."})
+        self.enroll.assert_not_called()
+
     def test_parser_refuses_a_missing_recipe_nonnumeric_timeout_or_paths_outside_recipe(self):
         for suffix, message in (
             (("--operator-authorized",), "--recipe"),

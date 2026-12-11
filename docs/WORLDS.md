@@ -235,7 +235,7 @@ python -m tools.build_udp_probe_batch --environment examples/networks/udp-peer.j
 
 The output contains the exact canonical `topology.json` and `udp-<instance>-<role>.cpio.gz` archives. The builder writes `complete.json` after all images succeed and prints the same canonical manifest to standard output. The manifest lists relative archive names and the existing scoped image receipts, including each archive's SHA-256 and byte count. POSIX builds set archive mode `0444`. The builder refuses an existing output directory. A failed build can leave a directory with partial candidates. Use a completed output from a successful build and retain its manifest with the archives. [Batch image builder](../tools/build_udp_probe_batch.py)
 
-For the existing version 1 batch recipe, use the retained topology at its canonical absolute Linux path. Copy each role's exact receipt into its `image` field and set `boot_artifacts.initrd.sha256` to the receipt's `archive_sha256`. During transfer or installation, verify the destination archive against that digest and `archive_bytes`. Enroll the installed kernel and initrd as distinct single-link `0444` files directly under the same protected boot directory, using their canonical absolute paths and actual owners. Verify the kernel against its independently reviewed pin. At early boot the guest requires the enrolled Ethernet interface as `eth0` with the `virtio_net` driver already bound. Review the guest kernel for that support independently of the image build. [Boot artifact checks](../chameleon/boot_artifacts.py) · [Guest init](../fixtures/network_smoke_init.sh) · [Guest interface checks](../chameleon/simulator_peer.py)
+For the existing version 1 batch recipe, use the retained topology at its canonical absolute Linux path. During transfer or installation, verify each destination archive against the receipt's `archive_sha256` and `archive_bytes`. Enroll the installed kernel and initrd as distinct single-link `0444` files directly under the same protected boot directory, using their canonical absolute paths and actual owners. Verify the kernel against its independently reviewed pin. At early boot the guest requires the enrolled Ethernet interface as `eth0` with the `virtio_net` driver already bound. Review the guest kernel for that support independently of the image build. [Boot artifact checks](../chameleon/boot_artifacts.py) · [Guest init](../fixtures/network_smoke_init.sh) · [Guest interface checks](../chameleon/simulator_peer.py)
 
 Keep each recipe port's `instance_id` and machine ID aligned with the image. Encode `guest_mac` as twelve lowercase hexadecimal digits without colons in the recipe. Supply the independently enrolled port and adapter identities, domain UUIDs, console paths, journal state, and launch policy through the existing enrollment process.
 
@@ -245,6 +245,8 @@ Initialize one native state directory for the full roster. Repeat `--member` for
 
 Prepare a protected batch recipe with exactly `version`, `state`, `policy`, and `pairs` at the top level. Use version 1, the state record for the whole roster, and one launch policy with CPU and memory limits for the complete batch. Each of the 2–32 pair recipes supplies `topology`, `sender`, and `receiver`. Give each topology as a canonical absolute path and each role the same reviewed fields as in the single-pair recipe, including its `console_path`.
 
+To reuse the reviewed build manifest, pass both `--images` and `--images-sha256`. Record its SHA-256 separately when reviewing the exact bytes of `complete.json` or the byte-identical builder output, including the final line feed. Set `IMAGE_MANIFEST` to the protected manifest file and `IMAGE_MANIFEST_SHA256` to that saved digest. For this option, each recipe role may omit `image` and `boot_artifacts.initrd.sha256`. Any supplied receipt or initrd digest must match the manifest. Enrollment matches the whole roster, topology, machine IDs, guest MACs, and traffic tags before it opens the state lease. The recipe still supplies the installed initrd path and owner, the boot directory and kernel pins, the topology path, and all other deployment inputs. Enrollment reads the initrd at the recipe's explicit path.
+
 From the intended loopback-only namespace, use the enrolled account to generate the batch lab JSON. The command verifies every reviewed boot input and both consoles per pair under one idle state lease. It fills in the namespace, topology digests, and exact console identities. Use a new private output filename for `BATCH_LAB`.
 
 ```sh
@@ -252,9 +254,12 @@ From the intended loopback-only namespace, use the enrolled account to generate 
   umask 077
   set -C
   chameleon network enroll-udp-probe-batch --recipe "$BATCH_RECIPE" \
+    --images "$IMAGE_MANIFEST" --images-sha256 "$IMAGE_MANIFEST_SHA256" \
     --operator-authorized > "$BATCH_LAB"
 )
 ```
+
+For direct recipe enrollment, include each role's exact `image` receipt and set `boot_artifacts.initrd.sha256` to its `archive_sha256`. Omit both image manifest flags from the command.
 
 ```sh
 chameleon network check-udp-probe-batch --lab "$BATCH_LAB" --operator-authorized

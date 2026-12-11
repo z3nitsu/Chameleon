@@ -68,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
     enroll_udp_probe.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Enrollment deadline in seconds")
     enroll_udp_batch = network_actions.add_parser("enroll-udp-probe-batch", help="Print the private native UDP batch enrollment JSON")
     enroll_udp_batch.add_argument("--recipe", required=True, type=Path, help="Protected native UDP batch enrollment recipe")
+    enroll_udp_batch.add_argument("--images", type=Path, metavar="COMPLETE_JSON", help="Protected build manifest (requires --images-sha256)")
+    enroll_udp_batch.add_argument("--images-sha256", metavar="SHA256", help="SHA-256 of the reviewed build manifest (requires --images)")
     enroll_udp_batch.add_argument("--operator-authorized", action="store_true", help="Confirm authority over the deployment")
     enroll_udp_batch.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="Enrollment deadline in seconds")
     check_udp_probe = network_actions.add_parser("check-udp-probe", help="Check native UDP probe readiness without starting guests")
@@ -399,8 +401,11 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "enroll-udp-probe-batch":
                 from .qemu_udp_probe_batch_lab import enroll_udp_probe_batch_command
 
+                if (args.images is None) != (args.images_sha256 is None):
+                    raise ConfigurationError("Supply --images and --images-sha256 together.")
+                image_options = {} if args.images is None else {"images": args.images, "images_sha256": args.images_sha256}
                 output = enroll_udp_probe_batch_command(
-                    recipe=args.recipe, operator_authorized=args.operator_authorized, timeout=args.timeout,
+                    recipe=args.recipe, operator_authorized=args.operator_authorized, timeout=args.timeout, **image_options,
                 )
             elif args.action == "enroll-dns-frontend-study":
                 from .qemu_dns_frontend_lab import enroll_dns_frontend_study_command
