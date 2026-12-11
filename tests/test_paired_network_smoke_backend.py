@@ -38,6 +38,7 @@ from chameleon.simulator_link import LinkRole
 from chameleon.simulator_paired_console import find_paired_simulator_readiness
 from chameleon.simulator_paired_observation import PairedSimulatorStartupPoll
 from chameleon.smoke_journal import Mutation, ProcessGeneration, SmokeJournal
+from chameleon.virtualization import PreflightError
 from test_libvirt_control import POLICY as DISK_POLICY
 from test_network_smoke_evidence import transcript
 import test_paired_admission as fixture
@@ -453,6 +454,101 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         recovered = self.session().recover()
         self.assertTrue(recovered.pending)
         self.assertEqual(self.mutations, mutations)
+        self.assertFalse((self.evidence / self.run_id).exists())
+
+    def test_settled_analysis_stop_readback_failure_still_stops_the_owned_simulator(self):
+        self.cancel_analysis_after_ack = True
+        original_stop = _ScriptedRole.stop
+        stop_events = []
+        analysis_budget = []
+
+        def inspect_provider(*_args, **_kwargs):
+            stop_events.append("provider")
+            return self.fixture.provider
+
+        def stop(role, budget):
+            if role.role is SIMULATOR:
+                self.assertEqual(stop_events[-2:], ["analysis readback failed", "provider"])
+                self.assertIs(budget, analysis_budget[0])
+                self.assertTrue(self.roles[ANALYSIS].journal.acknowledged(budget.run_id, Mutation.STOP))
+                self.assertTrue(all(item.journal.pending() is None for item in self.roles.values()))
+                stop_events.append("simulator stop")
+            original_stop(role, budget)
+            if role.role is ANALYSIS:
+                analysis_budget.append(budget)
+                stop_events.append("analysis readback failed")
+                raise PreflightError("scripted analysis storage readback failure after acknowledged stop")
+
+        with (
+            patch.object(_ScriptedRole, "stop", new=stop),
+            patch.object(backend, "inspect_paired_direct_provider", side_effect=inspect_provider),
+        ):
+            record = self.session().run(cancellation=Event())
+
+        self.assertEqual((record.cleanup, record.pending), (CleanupStatus.FAILED, True))
+        self.assertEqual(self.states, {ANALYSIS: "off", SIMULATOR: "off"})
+        self.assertEqual(self.mutations[-2:], [(ANALYSIS, Mutation.STOP), (SIMULATOR, Mutation.STOP)])
+        self.assertEqual(self.captures, [])
+        self.assertFalse((self.evidence / self.run_id).exists())
+
+        prior_stops = [item for item in self.mutations if item[1] is Mutation.STOP]
+        recovered = self.session().recover()
+        self.assertEqual((recovered.run_id, recovered.cleanup, recovered.pending), (self.run_id, CleanupStatus.VERIFIED, False))
+        self.assertEqual([item for item in self.mutations if item[1] is Mutation.STOP], prior_stops)
+        self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+
+    def test_changed_provider_after_acknowledged_analysis_stop_prevents_simulator_stop(self):
+        self.cancel_analysis_after_ack = True
+        original_stop = _ScriptedRole.stop
+
+        def stop(role, budget):
+            original_stop(role, budget)
+            if role.role is ANALYSIS:
+                raise PreflightError("scripted analysis storage readback failure after acknowledged stop")
+
+        provider = self.fixture.provider
+        changed = replace(provider, config=replace(provider.config, config_sha256="9" * 64))
+        observed_after_stop = []
+
+        def inspect_provider(*_args, **_kwargs):
+            if (ANALYSIS, Mutation.STOP) not in self.mutations:
+                return provider
+            observed_after_stop.append(changed)
+            return changed
+
+        with (
+            patch.object(_ScriptedRole, "stop", new=stop),
+            patch.object(backend, "inspect_paired_direct_provider", side_effect=inspect_provider),
+        ):
+            record = self.session().run(cancellation=Event())
+
+        self.assertEqual((record.cleanup, record.pending), (CleanupStatus.FAILED, True))
+        self.assertEqual(self.mutations[-1], (ANALYSIS, Mutation.STOP))
+        self.assertTrue(all(item.journal.pending() is None for item in self.roles.values()))
+        self.assertEqual(self.states, {ANALYSIS: "off", SIMULATOR: "running"})
+        self.assertEqual(observed_after_stop, [changed])
+
+    def test_analysis_stop_without_acknowledgment_prevents_simulator_stop_and_recovery(self):
+        self.cancel_analysis_after_ack = True
+        self.lost = (ANALYSIS, Mutation.STOP)
+        original_stop = _ScriptedRole.stop
+
+        def stop(role, budget):
+            try:
+                original_stop(role, budget)
+            except TimeoutError as exc:
+                raise PreflightError("scripted provider failure with unresolved stop") from exc
+
+        with patch.object(_ScriptedRole, "stop", new=stop):
+            record = self.session().run(cancellation=Event())
+        self.assertEqual((record.cleanup, record.pending), (CleanupStatus.FAILED, True))
+        self.assertIs(self.roles[ANALYSIS].journal.pending().operation, Mutation.STOP)
+        self.assertNotIn((SIMULATOR, Mutation.STOP), self.mutations)
+        self.assertEqual(self.states, {ANALYSIS: "off", SIMULATOR: "running"})
+
+        prior = list(self.mutations)
+        self.assertTrue(self.session().recover().pending)
+        self.assertEqual(self.mutations, prior)
         self.assertFalse((self.evidence / self.run_id).exists())
 
     def test_cancellation_after_acknowledged_analysis_resume_captures_partial_under_cleanup(self):

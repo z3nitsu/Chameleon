@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run the reviewed connected network fixture under one controller lease."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from time import monotonic, monotonic_ns, sleep
@@ -38,6 +38,8 @@ from .qemu_resources import QemuResourceError, inspect_qemu_resources
 from .simulator_link import LinkRole
 from .simulator_paired_observation import PausedPairedSimulatorFacts
 from .smoke_evidence import SmokeResourceWriteError
+from .smoke_journal import Mutation
+from .virtualization import PreflightError
 from .worlds import WorldPlan, validate_connected_world_plan
 
 
@@ -442,8 +444,20 @@ class PairedNetworkSmokeBackend:
             self.validate(spec, budget)
             self._startup = None
             self._journal.require_settled()
-            self._provider(budget)
-            self._analysis.stop(budget)
+            provider = self._provider(budget)
+            try:
+                self._analysis.stop(budget)
+            except PreflightError:
+                # An acknowledged analysis stop can precede a failed readback.
+                # Retire the simulator independently while preserving the original failure.
+                with suppress(Exception):
+                    self._journal.require_settled()
+                    analysis, _ = self._journal._phases(budget.run_id)
+                    budget.check()
+                    if analysis[-1:] == (Mutation.STOP,) and self._provider(budget) == provider:
+                        budget.check()
+                        self._simulator.stop(budget)
+                raise
             if self._http_simulator is not None and self._resumed is not None and (
                 self._analysis.has_admitted_resume(budget.run_id, self._resumed)
             ):
@@ -451,7 +465,8 @@ class PairedNetworkSmokeBackend:
                 sleep(min(_HTTP_RELAY_GRACE_SECONDS, remaining / 2))
             self._simulator.stop(budget)
         except BaseException:
-            self._close_dns()
+            with suppress(Exception):
+                self._close_dns()
             raise
 
     def _close_dns(self) -> None:
