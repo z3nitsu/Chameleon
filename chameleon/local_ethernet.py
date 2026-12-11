@@ -60,7 +60,7 @@ def open_local_ethernet_environments(
                 broker, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
                 owned.enter_context(broker)
                 owned.enter_context(peer)
-                stream = owned.enter_context(QemuFrameStream(broker, duplex=True))
+                stream = owned.enter_context(QemuFrameStream(broker, duplex=True, keep_write_on_eof=True))
                 fixture = owned.enter_context(QemuFrameStream(peer, duplex=True))
                 sessions.append(DnsEthernetSession(policy, port, stream))
                 peers[port] = fixture, peer

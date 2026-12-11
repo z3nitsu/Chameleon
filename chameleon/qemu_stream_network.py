@@ -53,11 +53,15 @@ class QemuFrameStream:
     On validation failure, construction leaves ownership with the caller.
     Duplex mode allows one reader and serializes writers independently. It
     requires exclusive ownership and sets the socket nonblocking at entry.
+    A duplex owner may keep writes open after a clean read EOF and retire the
+    socket itself once its remaining writers have finished.
     """
 
-    def __init__(self, channel: socket.socket, *, duplex: bool = False) -> None:
+    def __init__(self, channel: socket.socket, *, duplex: bool = False, keep_write_on_eof: bool = False) -> None:
         if type(duplex) is not bool:
             raise QemuFrameStreamError("QEMU frame stream requires an explicit boolean duplex setting")
+        if type(keep_write_on_eof) is not bool or (keep_write_on_eof and not duplex):
+            raise QemuFrameStreamError("Keeping writes open on read EOF requires a duplex frame stream")
         if not isinstance(channel, socket.socket) or channel.family != getattr(socket, "AF_UNIX", None):
             raise QemuFrameStreamError("QEMU framing requires a connected AF_UNIX stream")
         try:
@@ -68,6 +72,7 @@ class QemuFrameStream:
         if not stream or not unix_names:
             raise QemuFrameStreamError("QEMU framing requires a connected AF_UNIX stream")
         self._duplex = duplex
+        self._keep_write_on_eof = keep_write_on_eof
         self._state = Lock()
         self._reader = Lock()
         self._writer = Lock() if duplex else self._reader
@@ -188,12 +193,13 @@ class QemuFrameStream:
             remaining = remaining[sent:]
 
     def read_frame(self, *, deadline: float) -> bytes | None:
-        """Read one frame or close and return None on EOF between frames."""
+        """Read one frame or return None on EOF, closing unless the owner opted to keep writes open."""
         with self._operation(deadline) as channel:
             prefix = self._read_exact(channel, _LENGTH.size, deadline)
             self._require_channel()
             if not prefix:
-                self.close()
+                if not self._keep_write_on_eof:
+                    self.close()
                 return None
             if len(prefix) != _LENGTH.size:
                 raise QemuFrameStreamError("QEMU frame stream ended within a frame length")

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise actual Linux demo sockets and portable packet verification."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from hashlib import sha256
@@ -11,6 +12,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic
 import unittest
 from unittest.mock import patch
@@ -21,7 +23,8 @@ from chameleon.config import read_json_object
 from chameleon.controller import Budget
 from chameleon.local_ethernet import open_local_ethernet_environments, serve_local_ethernet_environments
 from chameleon.network_environment import validate_network_environment
-from chameleon.qemu_ethernet_service import serve_qemu_ethernet_environments
+from chameleon.network_frames import route_udp_frame
+from chameleon.qemu_ethernet_service import _ServiceEnvironment, serve_qemu_ethernet_environments
 from chameleon.qemu_stream_network import QemuFrameStreamError
 
 
@@ -214,6 +217,49 @@ class BrokerDemoLinuxTests(unittest.TestCase):
             with self.assertRaises(QemuFrameStreamError):
                 serve_local_ethernet_environments(runtimes[:1], **options)
         self.assertTrue(all(channel.fileno() == -1 for channel in sockets))
+
+    def test_half_closed_receivers_still_get_their_own_environment_frames(self):
+        pairs = _demo_pairs(validate_network_environment(read_json_object(_TOPOLOGY)))
+        groups = tuple((pair.environment, (pair.sender, pair.receiver)) for pair in pairs)
+        receiver_eof = {pair.environment.instance_id: Event() for pair in pairs}
+        saw_eof = _ServiceEnvironment.saw_eof
+
+        def observe_eof(environment):
+            saw_eof(environment)
+            receiver_eof[environment.runtime.instance_id].set()
+
+        cancellation = Event()
+        budget = Budget("demo-receiver-half-close", monotonic() + 6, cancellation)
+        with (
+            open_local_ethernet_environments(groups) as (runtimes, peers),
+            patch.object(_ServiceEnvironment, "saw_eof", observe_eof),
+            ThreadPoolExecutor(max_workers=1) as worker,
+        ):
+            service = worker.submit(serve_local_ethernet_environments, runtimes, budget=budget,
+                                    max_ports=4, max_frames_per_port=8)
+            try:
+                for pair in pairs:
+                    peers[pair.receiver][1].shutdown(socket.SHUT_WR)
+                # The only ports able to report EOF so far are the receivers.
+                for observed in receiver_eof.values():
+                    self.assertTrue(observed.wait(2))
+                for pair in pairs:
+                    peers[pair.sender][0].write_frame(pair.forward, deadline=budget.deadline)
+                for pair in pairs:
+                    expected = route_udp_frame(pair.forward, router_mac=pair.receiver.frontend_mac,
+                                               guest_mac=pair.receiver.guest_mac)
+                    self.assertIsNotNone(expected)
+                    self.assertEqual(peers[pair.receiver][0].read_frame(deadline=budget.deadline), expected)
+                    peers[pair.sender][1].shutdown(socket.SHUT_WR)
+
+                for result in service.result(timeout=3):
+                    self.assertEqual((result.reason, result.cleanup_failed), ("ports-closed", False))
+                    self.assertTrue(all(capture.eof for capture in result.captures))
+                    self.assertEqual(tuple(len(capture.exchanges) for capture in result.captures), (1, 0))
+                for stream, _ in peers.values():
+                    self.assertIsNone(stream.read_frame(deadline=budget.deadline))
+            finally:
+                cancellation.set()
 
     def test_socket_setup_failure_retires_the_already_owned_pair(self):
         groups = tuple((pair.environment, (pair.sender, pair.receiver)) for pair in

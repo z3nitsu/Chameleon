@@ -330,6 +330,33 @@ class QemuFrameStreamTests(unittest.TestCase):
                 stream.write_frame(_MIN_FRAME, deadline=monotonic() + 1)
             channel.close.assert_called_once_with()
 
+    def test_read_eof_opt_in_requires_duplex_and_keeps_writes_only_on_clean_eof(self):
+        channel = self._channel()
+        with self.assertRaisesRegex(QemuFrameStreamError, "requires a duplex"):
+            QemuFrameStream(channel, keep_write_on_eof=True)
+        channel.setblocking.assert_not_called()
+        channel.close.assert_not_called()
+
+        channel.recv.return_value = b""
+        record = _encoded(_MIN_FRAME)
+        channel.send.return_value = len(record)
+        with patch("chameleon.qemu_stream_network.select.select", side_effect=lambda r, w, e, _t: (r, w, e)):
+            with QemuFrameStream(channel, duplex=True, keep_write_on_eof=True) as stream:
+                deadline = monotonic() + 1
+                self.assertIsNone(stream.read_frame(deadline=deadline))
+                channel.close.assert_not_called()
+                stream.write_frame(_MIN_FRAME, deadline=deadline)
+                channel.send.assert_called_once()
+                self.assertEqual(channel.send.call_args.args[0].tobytes(), record)
+            channel.close.assert_called_once_with()
+
+            channel = self._channel()
+            channel.recv.side_effect = [record[:4], record[4:-1], b""]
+            stream = QemuFrameStream(channel, duplex=True, keep_write_on_eof=True)
+            with self.assertRaisesRegex(QemuFrameStreamError, "within an Ethernet frame"):
+                stream.read_frame(deadline=monotonic() + 1)
+            channel.close.assert_called_once_with()
+
 
     def test_duplex_poll_supports_high_descriptors_and_bounds_wait_extents(self):
         channel = self._channel()
