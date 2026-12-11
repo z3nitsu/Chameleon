@@ -140,13 +140,25 @@ python -m tools.verify_paired_images --images "$IMAGES" --manifest-sha256 "$IMAG
 
 Use `analysis-image.json` and `simulator-image.json` for the role receipts, and `simulator-boot.v1.json` for the simulator boot enrollment. Pin the corresponding archive for each role at its enrolled boot location. The image set is an offline artifact. The lab checks below establish provider, network, and snapshot readiness. [Paired image builder](../tools/build_paired_images.py) · [Image set verification](../tools/verify_paired_images.py)
 
+#### Check the isolated host link
+
+Before enrolling a libvirt provider or domains, prepare a protected JSON file with only `schema_version` set to `1`, `topology`, and `sysfs_view`. Use the same topology and sysfs view objects in the complete paired lab enrollment. The topology binds the namespace's Linux boot ID, device and inode, bridge name and index, both role endpoints, and TAP indices. Enroll the device, inode, and mount ID of the sysfs view prepared in the intended network namespace. [Enrollment fields](../chameleon/paired_lab_config.py) · [Sysfs view requirements](../chameleon/link_upper_state.py)
+
+Use the account and namespace intended for qualification, with exclusive control of the dedicated link during inspection. The namespace must contain exactly loopback, the experiment bridge, and the two enrolled persistent TAPs. Keep management and uplink interfaces in another namespace.
+
+```sh
+chameleon paired check-link --enrollment LINK_ENROLLMENT.json --operator-authorized
+```
+
+The command uses the same topology, firewall, hook, qdisc, TCX and packet socket checks as paired admission. It requires authority for all kernel queries, including possible module activation. A successful `paired-host-link` report contains the link policy and observation digests and covers the host link at inspection time. Provider and TAP ownership, live containment, and cleanup still require qualification through the paired controller. [Host link checks](../chameleon/connected_link_observation.py)
+
 #### Qualify and run the pair
 
 `chameleon paired preflight --lab LAB.json` inspects the provider, host link, boot files, and idle domains from the protected connected enrollment. It also validates both proposed launch definitions against the enrolled snapshots without submitting them to libvirt. The managed commands use the same enrollment and an existing private paired state directory. Collector flags are optional and replay must match the source collection policy. [Paired architecture](ARCHITECTURE.md#managed-paired-connected-worlds) · [Paired enrollment loader](../chameleon/paired_lab_config.py)
 
 The controller account must own both enrolled boot and serial directories and have effective write and search access. Keep both directories protected from group and other listing and writes, and grant the enrolled QEMU processes the traversal and file access their profiles require. Preflight checks the original directory identities and permissions before checking the provider. Fresh runs, paused qualification, and replay repeat the directory checks before initializing controller state.
 
-The enrolled network namespace must contain exactly loopback, the experiment bridge, and the two enrolled TAPs. Keep management and uplink interfaces in another namespace. Both topology observations use a complete kernel link inventory and reject an unexpected interface even when it is administratively down. [Link inspection](../chameleon/host_link_topology.py)
+The paired controller repeats the host link checks. Both topology observations use a complete kernel link inventory and reject an unexpected interface even when it is administratively down. [Link inspection](../chameleon/host_link_topology.py)
 
 Use `qualify-paused` for a bounded first live check of an authorized pair. It restores both enrolled domains, starts them in the paused state, and runs the normal joint admission checks on their generations, TAP attachments, host link, and output writers. The operation stops both domains and verifies the original baselines before returning `paused-verified`. It journals the check as `verify-paused`, and the role mutation gate refuses resume requests. The report covers paused host observations. Measure fixture execution, service delivery, and denied paths through the separate live qualification controls. [Scope and negative controls](THREAT_MODEL.md#admission-and-negative-controls)
 

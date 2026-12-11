@@ -104,6 +104,29 @@ class PairedLabConfigTests(unittest.TestCase):
             "pair.json", "analysis.xml", "simulator.xml", "analysis-image.json", "simulator-image.json", "simulator-boot.json",
         })
 
+    def test_link_enrollment_reuses_the_full_lab_shape_without_reading_sidecars(self):
+        value = {key: self.document[key] for key in ("schema_version", "topology", "sysfs_view")}
+        path = self.root / "link.json"
+        with (
+            patch.object(config, "_require_linux"),
+            patch.object(config, "_read_operator_file", return_value=canonical_json(value)) as read,
+        ):
+            result = config.load_paired_link(path)
+        self.assertEqual(result, (self.lab.analysis.topology, self.lab.view))
+        read.assert_called_once_with(path, limit=config.MAX_CONFIG_BYTES, label="paired link enrollment")
+        for invalid in (
+            self.document,
+            value | {"schema_version": True},
+            value | {"sysfs_view": value["sysfs_view"] | {"mount_id": 0}},
+        ):
+            with (
+                self.subTest(invalid=invalid.keys()),
+                patch.object(config, "_require_linux"),
+                patch.object(config, "_read_operator_file", return_value=canonical_json(invalid)),
+                self.assertRaises(ConfigurationError),
+            ):
+                config.load_paired_link(path)
+
     def test_simulator_archive_member_digest_binds_only_the_simulator_role_and_pair(self):
         receipt = self.lab.simulator.image.to_dict()
         del receipt["netem_module_sha256"]

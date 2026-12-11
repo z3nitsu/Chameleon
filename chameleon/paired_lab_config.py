@@ -31,6 +31,7 @@ _LAB_FIELDS = frozenset({
     "schema_version", "lab_id", "deployment_sha256", "topology", "sysfs_view", "logging", "analysis", "simulator",
 })
 _ROLE_FIELDS = frozenset({"lab_id", "binding", "storage", "baseline_xml", "boot", "qemu_uid", "image_receipt"})
+_LINK_ENROLLMENT_FIELDS = frozenset({"schema_version", "topology", "sysfs_view"})
 _ENDPOINT_FIELDS = frozenset({"domain_uuid", "tap_name", "mac_address", "pci_bus"})
 _LOG_MOUNT_FIELDS = frozenset({
     "directory", "directory_owner_uid", "directory_identity", "host_boot_id", "mount_namespace_identity",
@@ -78,6 +79,30 @@ def _topology(value: object) -> LinkTopologyPolicy:
         analysis_ifindex=cast(int, data["analysis_ifindex"]),
         simulator_ifindex=cast(int, data["simulator_ifindex"]),
     )
+
+
+def _link_inputs(topology_value: object, view_value: object) -> tuple[LinkTopologyPolicy, SysfsNetworkView]:
+    topology = _topology(topology_value)
+    view = SysfsNetworkView(topology.namespace, **_fields(
+        view_value, frozenset({"mount_device", "mount_inode", "mount_id"}), "sysfs view",
+    ))
+    return topology, view
+
+
+def load_paired_link(path: Path) -> tuple[LinkTopologyPolicy, SysfsNetworkView]:
+    """Load only the protected host link enrollment, without touching the network."""
+    _require_linux()
+    if not isinstance(path, Path):
+        raise ConfigurationError("Paired link enrollment requires a configuration file path")
+    raw = _read_operator_file(path, limit=MAX_CONFIG_BYTES, label="paired link enrollment")
+    data = _fields(decode_json_object(raw), _LINK_ENROLLMENT_FIELDS, "paired link enrollment")
+    version = data["schema_version"]
+    if type(version) is not int or version != 1:
+        raise ConfigurationError("Only paired link enrollment schema version 1 is supported")
+    try:
+        return _link_inputs(data["topology"], data["sysfs_view"])
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(f"The paired topology and sysfs view are invalid. {exc}") from exc
 
 
 def _log_identity(value: object, label: str) -> LogIdentity:
@@ -168,10 +193,7 @@ def load_paired_lab(path: Path) -> PairedNetworkSmokeLab:
         data = _fields(decoded, _LAB_FIELDS | {"evidence_storage"} if version == 2 else _LAB_FIELDS, "paired operator configuration")
         evidence_storage = EvidenceStoragePolicy.from_mapping(data["evidence_storage"]) if version == 2 else None
         stage = "topology and sysfs view"
-        topology = _topology(data["topology"])
-        view = SysfsNetworkView(topology.namespace, **_fields(
-            data["sysfs_view"], frozenset({"mount_device", "mount_inode", "mount_id"}), "sysfs view",
-        ))
+        topology, view = _link_inputs(data["topology"], data["sysfs_view"])
         stage = "direct logging"
         log = _logging(data["logging"])
         stage = "role enrollment"

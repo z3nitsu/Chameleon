@@ -8,12 +8,15 @@ from time import monotonic
 from uuid import UUID, uuid4
 
 from .config import ConfigurationError
+from .connected_link_observation import inspect_connected_link_before_capture
 from .controller import Budget, CleanupStatus, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord
 from .controller_status import ControllerStatusError, inspect_paused_report
 from .evidence_manifest import experiment_id, validate_replay_source_manifest
+from .paired_admission import _require_host_scope
 from .paired_idle_preflight import inspect_idle_paired_lab
-from .paired_lab_config import load_paired_lab
+from .paired_lab_config import load_paired_lab, load_paired_link
 from .paired_network_smoke_session import PairedNetworkSmokeSession
+from .paired_run_journal import _facts_sha256
 from .paused_report import encode_paused_report
 from .smoke_cli import _MAX_ERROR_CHARS, _cancellation_signals, _managed_record_result, _storage_capacity_result
 from .storage_capacity import is_storage_capacity_error
@@ -92,6 +95,30 @@ def run_paired_preflight(lab_path: Path) -> dict[str, object]:
         "scope": "idle-paired-preflight",
         "deployment_sha256": observed.deployment_sha256,
         "world_sha256": lab.world.sha256,
+        "live_containment_verified": False,
+    }
+
+
+def run_paired_link_check(enrollment_path: Path, *, operator_authorized: bool = False) -> dict[str, object]:
+    """Observe the dedicated host link before enrolling a provider or domains."""
+    if operator_authorized is not True:
+        raise ConfigurationError("Paired link inspection requires explicit operator authorization")
+    topology, view = load_paired_link(enrollment_path)
+    budget = Budget(uuid4().hex, monotonic() + 60)
+    try:
+        observed = inspect_connected_link_before_capture(topology, view, budget, operator_authorized=True)
+        _require_host_scope(observed, topology, view, budget)
+    except PreflightError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    except TimeoutError as exc:
+        raise ConfigurationError("The paired link inspection deadline elapsed") from exc
+    except OSError as exc:
+        raise ConfigurationError("Could not complete the paired link inspection") from exc
+    return {
+        "ok": True,
+        "scope": "paired-host-link",
+        "link_policy_sha256": topology.link.sha256,
+        "link_observation_sha256": _facts_sha256(observed),
         "live_containment_verified": False,
     }
 

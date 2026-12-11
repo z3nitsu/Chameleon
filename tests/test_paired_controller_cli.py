@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import patch, sentinel
 
+import test_connected_link_observation as scripted_link
 import test_paired_network_smoke_backend as scripted_pair
 from chameleon import paired_cli
 from chameleon.__main__ import main
@@ -202,6 +203,50 @@ class PairedControllerCliTests(unittest.TestCase):
         inspect.assert_called_once_with(STATE, run_id=SOURCE_ID)
         self.load.assert_not_called()
         self.session_type.assert_not_called()
+
+
+class PairedLinkCliTests(unittest.TestCase):
+    def setUp(self):
+        self.link = self.enterContext(patch.object(
+            paired_cli, "load_paired_link", return_value=(scripted_link.POLICY, scripted_link.VIEW),
+        ))
+        for target in ("sqlite3.connect", "chameleon.libvirt_control.subprocess.Popen", "chameleon.paired_cli.load_paired_lab"):
+            self.enterContext(patch(target, side_effect=AssertionError(f"Unexpected link check side effect {target}")))
+
+    def invoke(self, *flags):
+        output, errors = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            code = main(["paired", "check-link", "--enrollment", str(LAB), *flags])
+        return code, output.getvalue(), errors.getvalue()
+
+    def test_link_only_report_runs_the_full_inspector(self):
+        case = scripted_link.ConnectedLinkObservationTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        code, output, errors = self.invoke("--operator-authorized")
+        self.assertEqual((code, errors), (0, ""))
+        self.link.assert_called_once_with(LAB)
+        case.calls.pin_network_namespace.assert_called_once_with(expected=scripted_link.POLICY.namespace)
+        case.calls.read_tcx_observation.assert_called_once()
+        self.assertEqual(case.calls.inspect_packet_socket_absence.call_count, 2)
+        report = json.loads(output)
+        self.assertRegex(report.pop("link_observation_sha256"), r"^[0-9a-f]{64}$")
+        self.assertEqual(report, {
+            "ok": True, "scope": "paired-host-link", "link_policy_sha256": scripted_link.LINK.sha256,
+            "live_containment_verified": False,
+        })
+
+    def test_missing_authorization_and_timeout_do_not_emit_a_report(self):
+        with patch.object(paired_cli, "inspect_connected_link_before_capture") as inspect:
+            code, output, errors = self.invoke()
+            self.assertEqual((code, output), (1, ""))
+            self.assertIn("explicit operator authorization", json.loads(errors)["error"])
+            self.link.assert_not_called()
+            inspect.assert_not_called()
+            inspect.side_effect = TimeoutError()
+            code, output, errors = self.invoke("--operator-authorized")
+            self.assertEqual((code, output), (1, ""))
+            self.assertIn("deadline elapsed", json.loads(errors)["error"])
 
 
 class PairedControllerCliIntegrationTests(unittest.TestCase):

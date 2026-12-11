@@ -249,6 +249,9 @@ def main(argv: list[str] | None = None) -> int:
 
     paired = commands.add_parser("paired", help="Inspect and operate an enrolled connected lab")
     paired_actions = paired.add_subparsers(dest="action", required=True)
+    paired_link = paired_actions.add_parser("check-link", help="Inspect the enrolled host network without libvirt")
+    paired_link.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
+    paired_link.add_argument("--operator-authorized", action="store_true", help="Confirm authority for the dedicated namespace queries")
     paired_preflight = paired_actions.add_parser("preflight", help="Verify the enrolled provider, link and idle domains")
     paired_preflight.add_argument("--lab", required=True, type=Path, help="Private paired operator enrollment JSON")
     paired_paused_report = paired_actions.add_parser("show-paused", help="Read a retained successful paused qualification")
@@ -769,10 +772,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(output, indent=2, sort_keys=True))
             return exit_code
         elif args.command == "paired":
-            from .paired_cli import run_paired_command, run_paired_preflight, show_paired_paused_report
+            from .paired_cli import run_paired_command, run_paired_link_check, run_paired_preflight, show_paired_paused_report
 
             if args.action == "preflight":
                 output = run_paired_preflight(args.lab)
+            elif args.action == "check-link":
+                output = run_paired_link_check(args.enrollment, operator_authorized=args.operator_authorized)
             elif args.action == "show-paused":
                 exit_code, output = show_paired_paused_report(args.state, run_id=args.run)
                 print(json.dumps(output, indent=2, sort_keys=True))
