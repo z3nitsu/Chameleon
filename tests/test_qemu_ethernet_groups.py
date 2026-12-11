@@ -5,6 +5,7 @@ import select
 import socket
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 from struct import unpack_from
@@ -28,7 +29,7 @@ from test_network_dns_port import QUESTION, frame_with_length, recv_exact, udp_q
 from test_network_environment import grant
 from test_network_peer_port import UDP_PORT
 from test_network_policy import BROKEN, DNS_FRONTEND, GHOST, HTTP_FRONTEND, machine_settings
-from test_network_tcp_peer import tcp_peer_frame
+from test_network_tcp_peer import CLIENT_ISN, CLIENT_PORT, SERVER_ISN, SERVER_PORT, tcp_peer_frame
 from test_qemu_dns_environment import NAMESPACE, UDP_SCOPE, candidate, environment, receipt, with_machine_world
 
 
@@ -420,39 +421,44 @@ class QemuEthernetGroupTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux" and hasattr(socket, "AF_UNIX"), "Requires Linux private Unix stream sockets")
 class NativeQemuEthernetGroupTests(unittest.TestCase):
+    def owned_groups(self, stack, pinned, left, right):
+        peers = {}
+        fixtures = {}
+
+        def owned_ports(binding, first_identity):
+            ports = []
+            for item in group_candidates(binding, first_identity):
+                broker, guest = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                stack.enter_context(broker)
+                stack.enter_context(guest)
+                guest.settimeout(2)
+                current = replace(item, broker=broker)
+                ports.append(current)
+                peers[broker] = guest
+                fixtures[broker] = current
+            return tuple(ports)
+
+        def prove_owned_fixture(*, broker, namespace, pid, start_ticks, profile, **_kwargs):
+            item = fixtures[broker]
+            self.assertIs(namespace, pinned)
+            self.assertEqual((pid, start_ticks, profile), (item.pid, item.start_ticks, item.profile))
+            # Membership comes from socketpair creation. Only QEMU's process and slot are scripted.
+            a, b = _observe_stream(broker), _observe_stream(peers[broker])
+            self.assertEqual(a.namespace_cookie, b.namespace_cookie)
+            self.assertNotEqual(a.identity, b.identity)
+            observed = UnixStreamPair(pinned.identity, a.namespace_cookie, a.identity, b.identity)
+            return replace(receipt(item, item.pid), pair=observed)
+
+        groups = ((left, owned_ports(left, 32)), (right, owned_ports(right, 42)))
+        stack.enter_context(patch("chameleon.qemu_dns_session.inspect_pinned_qemu_stream", side_effect=prove_owned_fixture))
+        return groups, peers
+
     def test_independent_environments_over_private_socketpairs(self):
         left, right = group_environments()
         with ExitStack() as stack:
             pinned = stack.enter_context(pin_network_namespace())
-            peers = {}
-            fixtures = {}
-
-            def owned_ports(binding, first_identity):
-                ports = []
-                for item in group_candidates(binding, first_identity):
-                    broker, guest = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-                    stack.enter_context(broker)
-                    stack.enter_context(guest)
-                    guest.settimeout(2)
-                    current = replace(item, broker=broker)
-                    ports.append(current)
-                    peers[broker] = guest
-                    fixtures[broker] = current
-                return tuple(ports)
-
-            left_ports, right_ports = owned_ports(left, 32), owned_ports(right, 42)
-
-            def prove_owned_fixture(*, broker, namespace, pid, start_ticks, profile, **_kwargs):
-                item = fixtures[broker]
-                self.assertIs(namespace, pinned)
-                self.assertEqual((pid, start_ticks, profile), (item.pid, item.start_ticks, item.profile))
-                # Membership in these pairs comes from socketpair creation. Only QEMU's process and slot are scripted.
-                a, b = _observe_stream(broker), _observe_stream(peers[broker])
-                self.assertEqual(a.namespace_cookie, b.namespace_cookie)
-                self.assertNotEqual(a.identity, b.identity)
-                observed = UnixStreamPair(pinned.identity, a.namespace_cookie, a.identity, b.identity)
-                return replace(receipt(item, item.pid), pair=observed)
-
+            groups, peers = self.owned_groups(stack, pinned, left, right)
+            left_ports, right_ports = (candidates for _, candidates in groups)
             left_source, left_target = left_ports
             right_source, right_target = right_ports
             left_port, right_port = left_source.enrollment.port, right_source.enrollment.port
@@ -466,11 +472,9 @@ class NativeQemuEthernetGroupTests(unittest.TestCase):
             datagram = frame_with_length(udp_query(**ethernet, target=peer_address, port=UDP_PORT, question=b"local fixture"))
             query = frame_with_length(udp_query(**ethernet, target=DNS_FRONTEND, question=QUESTION))
             budget = Budget("native-group-fixture", monotonic() + 10)
-            with (
-                patch("chameleon.qemu_dns_session.inspect_pinned_qemu_stream", side_effect=prove_owned_fixture),
-                open_enrolled_qemu_ethernet_environments(((left, left_ports), (right, right_ports)), namespace=pinned,
-                                                        budget=budget, operator_authorized=True, scope=UDP_SCOPE) as (a, b),
-            ):
+            with open_enrolled_qemu_ethernet_environments(
+                groups, namespace=pinned, budget=budget, operator_authorized=True, scope=UDP_SCOPE,
+            ) as (a, b):
                 left_guest.sendall(datagram + query)
                 right_guest.sendall(datagram + query)
                 with self.assertRaises(QemuFrameStreamError):
@@ -496,6 +500,95 @@ class NativeQemuEthernetGroupTests(unittest.TestCase):
                 self.assertEqual((broken.kind, unpack_from("!H", broken.frame, 44)[0]), ("dns", 0x8403))
                 self.assertEqual(recv_exact(right_guest, 4 + len(broken.frame)), frame_with_length(broken.frame))
             self.assertEqual(right_guest.recv(1), b"")
+
+    def test_final_tcp_ack_and_fin_retry_cross_private_streams_after_both_close_acks(self):
+        left, right = group_environments()
+        plan = left.plan.settings()
+        plan["allow"] = [grant(GHOST, BROKEN, "tcp", SERVER_PORT)]
+        left = replace(left, plan=validate_network_environment(plan))
+        addresses = tuple(machine_settings(left, machine)["address"] for machine in (GHOST, BROKEN))
+        self.assertEqual(addresses, tuple(machine_settings(right, machine)["address"] for machine in (GHOST, BROKEN)))
+        cancelled = Event()
+        budget = Budget("native-group-tcp-close", monotonic() + 10, cancelled)
+
+        with ExitStack() as stack:
+            pinned = stack.enter_context(pin_network_namespace())
+            groups, peers = self.owned_groups(stack, pinned, left, right)
+            left_ports, right_ports = (tuple(candidate.enrollment.port for candidate in items) for _, items in groups)
+            sockets = {candidate.enrollment.port: peers[candidate.broker] for _, items in groups for candidate in items}
+            self.assertEqual(tuple((port.guest_mac, port.frontend_mac) for port in left_ports),
+                             tuple((port.guest_mac, port.frontend_mac) for port in right_ports))
+            expected = {port: [] for port in sockets}
+
+            def transfer(sender, sequence, acknowledgment, flags, payload=b"", *, permitted=True):
+                recipient = 1 - sender
+                ingress, egress = left_ports[sender], left_ports[recipient]
+                source_port, destination_port = (CLIENT_PORT, SERVER_PORT) if sender == 0 else (SERVER_PORT, CLIENT_PORT)
+                fields = dict(source=addresses[sender], target=addresses[recipient], source_port=source_port,
+                              destination_port=destination_port, sequence=sequence, acknowledgment=acknowledgment,
+                              flags=flags, payload=payload)
+                original = tcp_peer_frame(**fields, source_mac=ingress.guest_mac, destination_mac=ingress.frontend_mac, ttl=46)
+                sockets[ingress].sendall(frame_with_length(original))
+                if permitted:
+                    wire = tcp_peer_frame(**fields, source_mac=egress.frontend_mac, destination_mac=egress.guest_mac, ttl=45)
+                    packet = frame_with_length(wire)
+                    self.assertEqual(recv_exact(sockets[egress], len(packet)), packet)
+                    expected[ingress].append((original, egress, wire))
+                else:
+                    expected[ingress].append((original, None, None))
+                return original
+
+            runtimes = stack.enter_context(open_enrolled_qemu_ethernet_environments(
+                groups, namespace=pinned, budget=budget, operator_authorized=True, scope="tcp-peer-qualification-v1",
+            ))
+            with ThreadPoolExecutor(max_workers=1) as supervisor:
+                serving = supervisor.submit(serve_qemu_ethernet_environments, runtimes, budget=budget,
+                                            max_ports=4, max_frames_per_port=16)
+                try:
+                    client, server = CLIENT_ISN + 1, SERVER_ISN + 1
+                    transfer(0, CLIENT_ISN, 0, TCP_SYN)
+                    transfer(1, SERVER_ISN, client, TCP_SYN | TCP_ACK)
+                    transfer(0, client, server, TCP_ACK)
+                    request, response = b"fixture data", b"fixture reply"
+                    transfer(0, client, server, TCP_PSH | TCP_ACK, request)
+                    client += len(request)
+                    transfer(1, server, client, TCP_PSH | TCP_ACK, response)
+                    server += len(response)
+
+                    transfer(0, client, server, TCP_FIN | TCP_ACK)
+                    transfer(1, server, client + 1, TCP_ACK)
+                    final_fin = transfer(1, server, client + 1, TCP_FIN | TCP_ACK)
+                    # Read the first final ACK from the wire and discard it at the fixture endpoint.
+                    final_ack = transfer(0, client + 1, server + 1, TCP_ACK)
+                    transfer(1, server + 1, client + 1, TCP_FIN | TCP_ACK, permitted=False)
+                    sockets[right_ports[1]].sendall(frame_with_length(final_fin))
+                    expected[right_ports[1]].append((final_fin, None, None))
+                    self.assertEqual(transfer(1, server, client + 1, TCP_FIN | TCP_ACK), final_fin)
+                    self.assertEqual(transfer(0, client + 1, server + 1, TCP_ACK), final_ack)
+
+                    for guest in sockets.values():
+                        guest.shutdown(socket.SHUT_WR)
+                    results = serving.result(timeout=5)
+                    self.assertEqual(tuple(result.reason for result in results), ("ports-closed", "ports-closed"))
+                    for guest in sockets.values():
+                        self.assertEqual(guest.recv(1), b"")
+                finally:
+                    cancelled.set()
+
+            observed = {capture.port: capture for result in results for capture in result.captures}
+            self.assertEqual(observed.keys(), expected.keys())
+            for port, records in expected.items():
+                capture = observed[port]
+                self.assertIs(capture.eof, True)
+                self.assertEqual(len(capture.exchanges), len(records))
+                for exchange, (original, egress, wire) in zip(capture.exchanges, records, strict=True):
+                    self.assertEqual(exchange.ingress_frame, original)
+                    if egress is None:
+                        self.assertIsNone(exchange.delivery)
+                    else:
+                        self.assertIsNotNone(exchange.delivery)
+                        self.assertEqual((exchange.delivery.kind, exchange.delivery.egress, exchange.delivery.frame),
+                                         ("tcp", egress, wire))
 
 
 if __name__ == "__main__":

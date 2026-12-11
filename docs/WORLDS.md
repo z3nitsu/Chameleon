@@ -151,6 +151,8 @@ The manifest uses `schema_version` and `files`, with each file pinned by SHA-256
 
 Use `--tcp-peer-returns` for TCP peer route qualification. It adds on-link host routes to machines that can initiate TCP to this guest. Admission still checks the exact directed grant before forwarding a SYN, and return traffic needs matching flow state. The UDP peer workload uses its existing route scope. [TCP peer routing](../chameleon/network_tcp_peer.py)
 
+After forwarding the acknowledgment that completes both FIN exchanges, the broker allows matching FIN and final ACK retries to the original peers for up to ten seconds. A fresh SYN for the same tuple goes through normal admission after the window expires. The guests manage their own TCP close timers. [TCP connection closing](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.6) · [Broker flow state](../chameleon/network_tcp_flow.py)
+
 In a separately confined guest with its approved virtio NIC, the probe checks and applies the enrolled IPv4 address and routes, emits one `CHAMELEON_SCOPED_ROUTES READY` record on its output-only serial console, and powers off. The record contains the environment digest, machine ID, route enrollment digest and destination count. Verify the stopped console with `verify_scoped_route_probe_console`. The verifier records the original byte range and the capture digest, and requires one complete readiness line matching the enrollment. A controlled connected run is required to verify packet delivery and host isolation. [Console verification](../chameleon/scoped_route_probe_console.py)
 
 ### Shared DNS frontend fixture

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from .network_frames import (
     MAX_ETHERNET_FRAME_BYTES, TCP_ACK, TCP_CWR, TCP_ECE, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TcpFrame,
@@ -21,10 +21,21 @@ _DATA_FLAGS = TCP_ACK | TCP_PSH | TCP_FIN
 
 
 @dataclass(frozen=True, slots=True)
+class _Fin:
+    end: int
+    acknowledgment: int
+    payload: bytes = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class _Direction:
     acknowledgment: int
-    fin_end: int | None = None
+    fin: _Fin | None = None
     fin_acknowledged: bool = False
+
+    @property
+    def fin_end(self) -> int | None:
+        return None if self.fin is None else self.fin.end
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +53,12 @@ class TcpPeerFlow:
     def established(self) -> bool:
         """The admitted three-way exchange completed, including while closing."""
         return self._initiator is not None
+
+    @property
+    def closed(self) -> bool:
+        """Both directions have forwarded a FIN and its acknowledgment."""
+        sender, responder = self._initiator, self._responder
+        return (sender is not None and responder is not None and sender.fin_acknowledged and responder.fin_acknowledged)
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,9 +135,26 @@ def _handshake(flow: TcpPeerFlow, frame: TcpFrame, *, reverse: bool) -> TcpFlowT
     return _established(completed, frame, reverse=False)
 
 
+def _matches_close_retry(frame: TcpFrame, own: _Fin, peer: _Fin, *, ecn: bool) -> bool:
+    flags = frame.flags & ~_ECN_FLAGS if ecn else frame.flags
+    if flags == TCP_ACK:
+        return not frame.payload and frame.sequence == own.end and frame.acknowledgment == peer.end
+    if flags not in (TCP_FIN | TCP_ACK, TCP_FIN | TCP_ACK | TCP_PSH) or frame.acknowledgment not in (
+        own.acknowledgment, peer.end,
+    ):
+        return False
+    if not frame.payload:
+        return flags == TCP_FIN | TCP_ACK and frame.sequence == _plus(own.end, -1)
+    return frame.payload == own.payload and frame.sequence == _plus(own.end, -len(own.payload) - 1)
+
+
 def _established(flow: TcpPeerFlow, frame: TcpFrame, *, reverse: bool) -> TcpFlowTransition | None:
     own, peer = (flow._responder, flow._initiator) if reverse else (flow._initiator, flow._responder)
     if own is None or peer is None:
+        return None
+    if flow.closed:
+        if own.fin is not None and peer.fin is not None and _matches_close_retry(frame, own.fin, peer.fin, ecn=flow._ecn_seen):
+            return TcpFlowTransition(flow)
         return None
     if reverse and own.fin_end is None and peer.fin_end is None and _matches_syn_ack(flow, frame):
         return TcpFlowTransition(flow)
@@ -130,13 +164,15 @@ def _established(flow: TcpPeerFlow, frame: TcpFrame, *, reverse: bool) -> TcpFlo
     if not frame.flags & TCP_ACK or frame.flags & ~allowed_flags:
         return None
 
-    fin_end = own.fin_end
     payload_end = _plus(frame.sequence, len(frame.payload))
+    fin_end = own.fin_end
     if frame.flags & TCP_FIN:
         proposed = _plus(payload_end)
         if fin_end is not None and fin_end != proposed:
             return None
         fin_end = proposed
+        if own.fin is None:
+            own = replace(own, fin=_Fin(fin_end, frame.acknowledgment, frame.payload))
     elif fin_end is not None and frame.payload:
         distance_to_fin = (fin_end - 1 - payload_end) & _SEQUENCE_MASK
         if distance_to_fin >= _HALF_SEQUENCE_SPACE:
@@ -145,14 +181,10 @@ def _established(flow: TcpPeerFlow, frame: TcpFrame, *, reverse: bool) -> TcpFlo
     acknowledgment = frame.acknowledgment
     if _after(acknowledgment, own.acknowledgment):
         own = replace(own, acknowledgment=acknowledgment)
-    if own.fin_end != fin_end:
-        own = replace(own, fin_end=fin_end)
     if peer.fin_end is not None and acknowledgment == peer.fin_end and (
         fin_end is None or frame.sequence == fin_end or frame.flags & TCP_FIN or bool(frame.payload)
     ):
         peer = replace(peer, fin_acknowledged=True)
-    if own.fin_acknowledged and peer.fin_acknowledged:
-        return TcpFlowTransition(None)
     initiator, responder = (peer, own) if reverse else (own, peer)
     return TcpFlowTransition(replace(flow, _initiator=initiator, _responder=responder))
 

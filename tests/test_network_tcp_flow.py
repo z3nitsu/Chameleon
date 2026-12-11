@@ -118,7 +118,7 @@ class TcpPeerFlowTests(unittest.TestCase):
         self.assertIsNone(self.step(seen, tcp(CLIENT + 8, TCP_RST)))
         self.assertIsNone(self.step(seen, tcp(SERVER + 1, TCP_RST | TCP_ACK, CLIENT + 8), reverse=True))
 
-    def test_half_close_preserves_open_direction_and_retires_after_both_fin_acks(self):
+    def test_half_close_preserves_open_direction_and_closes_after_both_fin_acks(self):
         established = self.handshake()
         fin = tcp(CLIENT + 1, TCP_FIN | TCP_ACK | TCP_PSH, SERVER + 1, b"tail")
         first = self.step(established, fin)
@@ -135,16 +135,66 @@ class TcpPeerFlowTests(unittest.TestCase):
         other_fin = tcp(SERVER + 1 + len(other_data.payload), TCP_ACK | TCP_FIN, CLIENT + 6)
         closing = self.step(half_closed, other_fin, reverse=True)
         self.assertTrue(closing.established)
-        self.assertTrue(self.step(closing, tcp(CLIENT + 7, TCP_ACK, other_fin.sequence + 1)).established)
-        self.assertTrue(self.step(closing, tcp(CLIENT + 6, TCP_ACK, other_fin.sequence + 2)).established)
-        self.assertIsNone(self.step(closing, tcp(CLIENT + 6, TCP_ACK, other_fin.sequence + 1)))
+        self.assertFalse(closing.closed)
+        self.assertFalse(self.step(closing, tcp(CLIENT + 7, TCP_ACK, other_fin.sequence + 1)).closed)
+        self.assertFalse(self.step(closing, tcp(CLIENT + 6, TCP_ACK, other_fin.sequence + 2)).closed)
+        closed = self.step(closing, tcp(CLIENT + 6, TCP_ACK, other_fin.sequence + 1))
+        self.assertTrue(closed.closed)
+        self.assertTrue(closed.established)
+
+    def test_closed_flow_accepts_only_exact_close_retries_in_both_directions(self):
+        flow = self.handshake()
+        retained_fin = tcp(CLIENT + 1, TCP_FIN | TCP_ACK | TCP_PSH, SERVER + 1, b"cat")
+        first = self.step(flow, retained_fin)
+        empty_fin = tcp(CLIENT + 4, TCP_FIN | TCP_ACK, SERVER + 1)
+        after_empty = self.step(first, empty_fin)
+        self.assertEqual(after_empty, first)
+        other_fin = tcp(SERVER + 1, TCP_FIN | TCP_ACK, CLIENT + 5, b"tip")
+        closing = self.step(after_empty, other_fin, reverse=True)
+        final_ack = tcp(CLIENT + 5, TCP_ACK, SERVER + 5)
+        closed = self.step(closing, final_ack)
+        self.assertTrue(closed.closed)
+        self.assertNotIn("b'cat'", repr(closed))
+        self.assertNotIn("b'tip'", repr(closed))
+
+        for frame, reverse in (
+            (final_ack, False), (tcp(SERVER + 5, TCP_ACK, CLIENT + 5), True),
+            (retained_fin, False), (replace(retained_fin, acknowledgment=SERVER + 5), False),
+            (other_fin, True), (replace(other_fin, flags=TCP_FIN | TCP_ACK | TCP_PSH), True),
+            (empty_fin, False), (replace(empty_fin, acknowledgment=SERVER + 5), False),
+            (tcp(SERVER + 4, TCP_FIN | TCP_ACK, CLIENT + 5), True),
+        ):
+            with self.subTest(frame=frame, reverse=reverse):
+                self.assertIs(self.step(closed, frame, reverse=reverse), closed)
+
+        for frame, reverse in (
+            (replace(retained_fin, sequence=CLIENT + 2, payload=b"at"), False), (replace(retained_fin, payload=b"cax"), False),
+            (replace(retained_fin, sequence=CLIENT + 3), False), (replace(retained_fin, acknowledgment=SERVER + 2), False),
+            (replace(other_fin, payload=b"TIP"), True), (replace(other_fin, acknowledgment=CLIENT + 4), True),
+            (tcp(CLIENT + 5, TCP_FIN | TCP_ACK, SERVER + 5), False),
+            (tcp(CLIENT + 4, TCP_FIN | TCP_ACK | TCP_PSH, SERVER + 5), False),
+            (replace(final_ack, payload=b"unexpected"), False), (replace(final_ack, flags=TCP_ACK | TCP_ECE), False),
+            (replace(final_ack, sequence=True), False), (replace(final_ack, flags=TCP_RST | TCP_ACK), False),
+            (tcp(CLIENT, TCP_SYN), False), (tcp(SERVER, TCP_RST), True),
+            (replace(other_fin, flags=TCP_FIN), True),
+        ):
+            with self.subTest(frame=frame, reverse=reverse):
+                self.assertIsNone(advance_tcp_flow(closed, frame, reverse=reverse))
 
     def test_handshake_fin_and_acknowledgment_work_across_sequence_wrap(self):
-        flow = self.handshake(client=MASK, server=MASK)
-        first = self.step(flow, tcp(0, TCP_ACK | TCP_FIN, 0))
-        closing = self.step(first, tcp(0, TCP_ACK | TCP_FIN, 1), reverse=True)
+        flow = self.handshake(client=MASK - 1, server=MASK, ecn=True)
+        fin = tcp(MASK, TCP_ACK | TCP_FIN, 0, b"x")
+        first = self.step(flow, fin)
+        opposing_fin = tcp(0, TCP_ACK | TCP_FIN, 1, b"y")
+        closing = self.step(first, opposing_fin, reverse=True)
         self.assertTrue(closing.established)
-        self.assertIsNone(self.step(closing, tcp(1, TCP_ACK, 1)))
+        final_ack = tcp(1, TCP_ACK | TCP_ECE, 2)
+        closed = self.step(closing, final_ack)
+        self.assertTrue(closed.closed)
+        self.assertIs(self.step(closed, final_ack), closed)
+        self.assertIs(self.step(closed, replace(fin, acknowledgment=2, flags=TCP_ACK | TCP_FIN | TCP_CWR)), closed)
+        self.assertIs(self.step(closed, tcp(0, TCP_ACK | TCP_FIN, 2)), closed)
+        self.assertIs(self.step(closed, opposing_fin, reverse=True), closed)
 
     def test_unsupported_established_control_flags_fail_closed(self):
         flow = self.handshake()

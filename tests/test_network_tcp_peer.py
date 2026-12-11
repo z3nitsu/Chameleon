@@ -12,11 +12,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from chameleon import network_tcp_peer
 from chameleon.controller import Budget
 from chameleon.host_link_identity import PinnedNetworkNamespace
 from chameleon.network_dns_port import DnsEthernetSession
 from chameleon.network_environment import validate_network_environment
-from chameleon.network_ethernet_shaping import ImpairmentObservation, SimulatedPacketLoss
+from chameleon.network_ethernet_shaping import EthernetEgressShaper, EthernetShapingTimeout, ImpairmentObservation, SimulatedPacketLoss
 from chameleon.network_peer_port import EthernetPeerRouter
 from chameleon.network_policy import NetworkImpairment, NetworkPolicy
 from chameleon.network_tcp_peer import TcpPeerRouter
@@ -33,7 +34,7 @@ CLIENT_PORT = 41008
 SERVER_PORT = 6443
 CLIENT_ISN = 1000
 SERVER_ISN = 8000
-SYN, RST, PSH, ACK = 0x02, 0x04, 0x08, 0x10
+FIN, SYN, RST, PSH, ACK = 0x01, 0x02, 0x04, 0x08, 0x10
 
 
 def _pseudo_header(source, target, length):
@@ -90,7 +91,18 @@ class NetworkTcpPeerTests(unittest.TestCase):
         self.assertIsNotNone(self.send(reverse=True))
         self.assertIsNotNone(self.send(flags=ACK, sequence=CLIENT_ISN + 1, acknowledgment=SERVER_ISN + 1))
 
-    def assert_routed(self, delivery, *, egress, original):
+    def send_fins(self):
+        self.establish()
+        client_tail, server_tail = b"client tail", b"server tail"
+        client_end = CLIENT_ISN + len(client_tail) + 2
+        server_end = SERVER_ISN + len(server_tail) + 2
+        client_fin = dict(flags=FIN | PSH | ACK, sequence=CLIENT_ISN + 1, acknowledgment=SERVER_ISN + 1, payload=client_tail)
+        server_fin = dict(reverse=True, flags=FIN | PSH | ACK, sequence=SERVER_ISN + 1, acknowledgment=client_end, payload=server_tail)
+        self.assertIsNotNone(self.send(**client_fin))
+        self.assertIsNotNone(self.send(**server_fin))
+        return client_fin, server_fin, dict(flags=ACK, sequence=client_end, acknowledgment=server_end)
+
+    def assert_routed(self, delivery, *, egress, original, deadline=None):
         self.assertIsNotNone(delivery)
         self.assertEqual((delivery.kind, delivery.egress), ("tcp", egress))
         wire = delivery.frame
@@ -101,7 +113,16 @@ class NetworkTcpPeerTests(unittest.TestCase):
         self.assertEqual(wire[34:], original[34:])
         tcp_bytes = unpack_from("!H", wire, 16)[0] - 20
         self.assertEqual(checksum(_pseudo_header(wire[26:30], wire[30:34], tcp_bytes) + wire[34:34 + tcp_bytes]), 0)
-        self.write.assert_called_with(egress, wire, self.deadline)
+        self.write.assert_called_with(egress, wire, self.deadline if deadline is None else deadline)
+
+    def use_shaped_peers(self):
+        document = self.environment.plan.settings()
+        shaped = machine_settings(self.environment, SLOW)["world"]
+        for machine in document["machines"]:
+            if machine["id"] in (GHOST, FINANCE):
+                machine["world"] = shaped
+        self.environment = replace(self.environment, plan=validate_network_environment(document))
+        self.policy = NetworkPolicy((self.environment,))
 
     def test_directional_grant_forwards_handshake_and_bidirectional_data_on_the_original_tuple(self):
         self.assertNotEqual(self.sender.attachment.segment_id, self.recipient.attachment.segment_id)
@@ -226,13 +247,7 @@ class NetworkTcpPeerTests(unittest.TestCase):
         self.establish()
 
     def test_planned_loss_releases_initial_reservation_and_preserves_committed_flow(self):
-        document = self.environment.plan.settings()
-        shaped = machine_settings(self.environment, SLOW)["world"]
-        for machine in document["machines"]:
-            if machine["id"] in (GHOST, FINANCE):
-                machine["world"] = shaped
-        self.environment = replace(self.environment, plan=validate_network_environment(document))
-        self.policy = NetworkPolicy((self.environment,))
+        self.use_shaped_peers()
         all_ports = tuple(self.ports.values())
         self.router = TcpPeerRouter(self.policy, all_ports, max_flows=1)
         self.assertIsNone(self.send())
@@ -346,6 +361,155 @@ class NetworkTcpPeerTests(unittest.TestCase):
         self.write.assert_not_called()
         self.assertIsNotNone(self.send(source_port=CLIENT_PORT + 1))
         self.write.assert_called_once()
+
+    def test_close_grace_allows_only_matching_teardown_and_does_not_extend_expiry(self):
+        self.assertEqual(network_tcp_peer._CLOSE_GRACE_SECONDS, 10)
+        start, closed_at = 100.0, 101.0
+        expiry = closed_at + 10
+        self.deadline = start + 30
+        self.router = TcpPeerRouter(self.policy, tuple(self.ports.values()), max_flows=1)
+        with patch("chameleon.network_tcp_peer.monotonic", return_value=start) as clock:
+            client_fin, server_fin, final = self.send_fins()
+
+            def complete_write(*_):
+                clock.return_value = closed_at
+
+            self.write.side_effect = complete_write
+            self.assertIsNotNone(self.send(**final))
+            self.write.reset_mock(side_effect=True)
+            clock.return_value = expiry - 0.25
+            client_end, server_end = final["sequence"], final["acknowledgment"]
+            stale = replace(self.recipient, attachment=replace(self.recipient.attachment, generation="old-generation"))
+            for frame in (
+                {}, {"sequence": CLIENT_ISN + 20}, {"source_port": CLIENT_PORT + 1},
+                final | {"payload": b"new content", "flags": PSH | ACK}, final | {"flags": RST | ACK},
+                final | {"sequence": client_end - 1}, final | {"acknowledgment": server_end - 1},
+                final | {"source_port": CLIENT_PORT + 1}, server_fin | {"ingress": stale},
+                client_fin | {"payload": b"other bytes"}, client_fin | {"sequence": CLIENT_ISN + 2},
+                client_fin | {"acknowledgment": server_end + 1},
+            ):
+                with self.subTest(rejected=frame):
+                    self.assertIsNone(self.send(**frame))
+            self.write.assert_not_called()
+
+            for frame, egress in (
+                (client_fin, self.recipient), (server_fin, self.sender),
+                (client_fin | {"acknowledgment": server_end}, self.recipient),
+                (client_fin | {"flags": FIN | ACK, "sequence": client_end - 1, "payload": b""}, self.recipient),
+                (final, self.recipient),
+                (dict(reverse=True, flags=ACK, sequence=server_end, acknowledgment=client_end), self.sender),
+            ):
+                with self.subTest(retained_retry=frame):
+                    self.assert_routed(self.send(**frame), egress=egress, original=self.packet(**frame), deadline=expiry)
+
+            self.write.reset_mock()
+            clock.return_value = expiry
+            self.assertIsNone(self.send(**final))
+            self.assertIsNone(self.send(**server_fin))
+            self.assertIsNone(self.send(reverse=True, flags=SYN, acknowledgment=0))
+            self.write.assert_not_called()
+            self.assert_routed(self.send(sequence=CLIENT_ISN + 20), egress=self.recipient,
+                               original=self.packet(sequence=CLIENT_ISN + 20))
+
+    def test_closed_tuple_does_not_share_state_or_capacity_with_overlapping_environment(self):
+        independent = replace(self.separate, plan=self.environment.plan)
+        independent_ports = ports_for(independent)
+        policy = NetworkPolicy((self.environment, independent))
+        self.router = TcpPeerRouter(policy, tuple(self.ports.values()), max_flows=1)
+        other = TcpPeerRouter(policy, tuple(independent_ports.values()), max_flows=1)
+        _, server_fin, final = self.send_fins()
+        self.assertIsNotNone(self.send(**final))
+        other_write = Mock()
+        self.assertIsNone(other.forward(independent_ports[FINANCE], self.packet(**server_fin),
+                                        deadline=self.deadline, write=other_write))
+        other_write.assert_not_called()
+        opened = other.forward(independent_ports[GHOST], self.packet(), deadline=self.deadline, write=other_write)
+        self.assertIsNotNone(opened)
+        self.assertEqual((opened.decision.source.instance_id, opened.egress),
+                         (independent.instance_id, independent_ports[FINANCE]))
+        self.assertIsNotNone(self.send(**server_fin))
+
+    def test_failed_final_ack_or_closed_retry_write_releases_state(self):
+        for already_closed in (False, True):
+            with self.subTest(already_closed=already_closed):
+                self.router = TcpPeerRouter(self.policy, tuple(self.ports.values()), max_flows=1)
+                _, server_fin, final = self.send_fins()
+                if already_closed:
+                    self.assertIsNotNone(self.send(**final))
+                failure = OSError("scripted closing write failure")
+                self.write.side_effect = failure
+                with self.assertRaises(OSError) as caught:
+                    self.send(**final)
+                self.assertIs(caught.exception, failure)
+                self.write.reset_mock(side_effect=True)
+                self.assertIsNone(self.send(**final))
+                self.assertIsNone(self.send(**server_fin))
+                self.write.assert_not_called()
+                self.assertIsNotNone(self.send(source_port=CLIENT_PORT + 1))
+
+    def test_simulated_loss_of_final_ack_preserves_pre_close_state(self):
+        self.use_shaped_peers()
+        self.router = TcpPeerRouter(self.policy, tuple(self.ports.values()), max_flows=1, apply_shaping=True)
+        start = 100.0
+        self.deadline = start + 30
+        impairment = NetworkImpairment(150, 5, 1)
+
+        def drop(egress, frame, _deadline):
+            raise SimulatedPacketLoss(ImpairmentObservation(impairment, 1, egress, frame, "loss", 0))
+
+        with patch("chameleon.network_tcp_peer.monotonic", return_value=start) as clock:
+            _, server_fin, final = self.send_fins()
+            self.write.side_effect = drop
+            with self.assertRaises(SimulatedPacketLoss) as lost:
+                self.send(**final)
+            self.assertEqual(lost.exception.observation.egress, self.recipient)
+            self.write.reset_mock(side_effect=True)
+            clock.return_value = start + 11
+            # The active close must survive beyond the grace a successful ACK would have started.
+            self.assert_routed(self.send(**server_fin), egress=self.sender, original=self.packet(**server_fin))
+            self.assert_routed(self.send(**final), egress=self.recipient, original=self.packet(**final))
+            self.assert_routed(self.send(**server_fin), egress=self.sender, original=self.packet(**server_fin),
+                               deadline=clock.return_value + 10)
+
+    def test_shaped_close_retry_drops_on_flow_expiry_and_propagates_stage_timeout(self):
+        self.use_shaped_peers()
+        shaper = EthernetEgressShaper(FINANCE, NetworkImpairment(150, 0, None))
+        revoked = Event()
+        transport_write = Mock()
+        start = 100.0
+        expiry = start + network_tcp_peer._CLOSE_GRACE_SECONDS
+        for flow_deadline_first in (True, False):
+            with self.subTest(flow_deadline_first=flow_deadline_first), patch(
+                "chameleon.network_tcp_peer.monotonic", return_value=start,
+            ) as clock, patch("chameleon.network_ethernet_shaping.monotonic", clock), patch(
+                "chameleon.network_ethernet_shaping.monotonic_ns", side_effect=lambda: round(clock.return_value * 1_000_000_000),
+            ):
+                self.router = TcpPeerRouter(self.policy, tuple(self.ports.values()), max_flows=1, apply_shaping=True)
+                self.deadline = start + 30
+                _, server_fin, final = self.send_fins()
+                self.assertIsNotNone(self.send(**final))
+                self.deadline = start + 30 if flow_deadline_first else expiry - 0.05
+                clock.return_value = expiry - 0.1
+
+                def expire_before_write(delay):
+                    self.assertGreater(delay, 0)
+                    clock.return_value = min(expiry, self.deadline)
+                    return False
+
+                self.write.side_effect = lambda port, frame, deadline: shaper.transmit(
+                    port, frame, deadline=deadline, revoked=revoked, write=transport_write,
+                )
+                with patch.object(revoked, "wait", side_effect=expire_before_write):
+                    if flow_deadline_first:
+                        self.assertIsNone(self.send(**server_fin))
+                    else:
+                        with self.assertRaises(EthernetShapingTimeout):
+                            self.send(**server_fin)
+                transport_write.assert_not_called()
+                self.write.reset_mock(side_effect=True)
+                self.deadline = start + 30
+                self.assertIsNone(self.send(**server_fin))
+                self.assertIsNotNone(self.send(source_port=CLIENT_PORT + 1))
 
     def test_public_qemu_context_writes_the_handshake_only_with_tcp_peer_scope(self):
         environment = without_shaping(self.environment)

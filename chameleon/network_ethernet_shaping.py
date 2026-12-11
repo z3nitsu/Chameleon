@@ -40,12 +40,16 @@ class SimulatedPacketLoss(Exception):
         self.observation = observation
 
 
+class EthernetShapingTimeout(TimeoutError):
+    """The shaping deadline elapsed before the transport writer was called."""
+
+
 def _remaining(deadline: float, revoked: Event) -> float:
     if revoked.is_set():
         raise InterruptedError("Ethernet egress was revoked")
     remaining = deadline - monotonic()
     if remaining <= 0:
-        raise TimeoutError("Ethernet egress deadline elapsed")
+        raise EthernetShapingTimeout("Ethernet egress deadline elapsed")
     return remaining
 
 

@@ -12,7 +12,7 @@ from time import monotonic
 from .network_attribution import NetworkAttachment
 from .network_environment import MAX_MACHINES
 from .network_ethernet import EthernetPort
-from .network_ethernet_shaping import SimulatedPacketLoss
+from .network_ethernet_shaping import EthernetShapingTimeout, SimulatedPacketLoss
 from .network_frames import decode_tcp_frame, route_tcp_frame
 from .network_peer_port import PeerEthernetDelivery
 from .network_policy import NetworkIngress, NetworkPolicy
@@ -23,6 +23,7 @@ from .worlds import MAX_TIMEOUT_SECONDS
 _MAX_FLOWS = 256
 _HANDSHAKE_SECONDS = 15
 _ACTIVE_SECONDS = 120
+_CLOSE_GRACE_SECONDS = 10
 _Endpoint = tuple[str, int]
 _FlowKey = tuple[_Endpoint, _Endpoint]
 
@@ -165,6 +166,14 @@ class TcpPeerRouter:
             try:
                 write(egress, routed, write_deadline)
             except BaseException as error:
+                if (
+                    isinstance(error, EthernetShapingTimeout) and active is not None and active.state.closed
+                    and write_deadline < deadline
+                ):
+                    # The closed flow expired in shaping before it could write to the stream.
+                    with self._guard:
+                        self._flows.pop(key, None)
+                    return None
                 planned_loss = (
                     self._apply_shaping and decision.shaping.packet_loss_percent > 0
                     and isinstance(error, SimulatedPacketLoss)
@@ -177,7 +186,10 @@ class TcpPeerRouter:
             with self._guard:
                 if next_state is None:
                     self._flows.pop(key, None)
-                else:
-                    lifetime = _ACTIVE_SECONDS if next_state.established else _HANDSHAKE_SECONDS
+                elif active is None or not active.state.closed:
+                    # Only the initial close transition sets a deadline for its retries.
+                    lifetime = _CLOSE_GRACE_SECONDS if next_state.closed else (
+                        _ACTIVE_SECONDS if next_state.established else _HANDSHAKE_SECONDS
+                    )
                     self._flows[key] = _Flow(origin, initiation, next_state, monotonic() + lifetime)
             return PeerEthernetDelivery(decision, egress, "tcp", routed)
