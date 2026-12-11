@@ -164,6 +164,10 @@ def main(argv: list[str] | None = None) -> int:
     inspect_dns_study.add_argument("--instance", required=True, help="Enrolled environment instance ID")
     inspect_dns_study.add_argument("--machine", required=True, help="Enrolled machine ID")
     inspect_dns_study.add_argument("--kind", required=True, choices=("broker", "console"), help="Original broker row or guest receipt")
+    packet_storage = network_actions.add_parser("measure-packet-storage", help="Measure the current Linux allocation of a verified native packet")
+    packet_storage.add_argument("packet", type=Path, help="Completed native network packet directory")
+    packet_storage.add_argument("--kind", required=True, choices=("udp-probe", "udp-batch", "dns-study"))
+    packet_storage.add_argument("--manifest-sha256", required=True, help="Previously recorded SHA-256 of the complete marker")
 
     preflight = commands.add_parser("preflight", help="Inspect one dedicated Blackout VM without changing it")
     preflight.add_argument("binding", type=Path, help="Path to the operator's JSON lab binding")
@@ -481,6 +485,15 @@ def main(argv: list[str] | None = None) -> int:
                 except (OSError, ValueError) as exc:
                     raise ConfigurationError(str(exc)) from exc
                 output = {"ok": True, **report}
+            elif args.action == "measure-packet-storage":
+                from .native_packet_allocation import EvidenceAllocationError, measure_native_packet_allocation
+
+                try:
+                    output = {"ok": True, **measure_native_packet_allocation(
+                        args.packet, kind=args.kind, manifest_sha256=args.manifest_sha256,
+                    )}
+                except EvidenceAllocationError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action in ("check-udp-probe", "qualify-udp-probe", "recover-udp-probe"):
                 from .qemu_udp_probe_cli import check_udp_probe_command, qualify_udp_probe_command, recover_udp_probe_command
 

@@ -459,6 +459,32 @@ class _VerifiedUdpProbePacket:
     broker_trace: bytes
 
 
+def _verify_udp_packet_contents(
+    run_id: str, manifest: bytes, *, read: Callable[[str, int], bytes],
+    require_names: Callable[[set[str]], None],
+) -> _VerifiedUdpProbePacket:
+    experiment_id(run_id)
+    if type(manifest) is not bytes or not 0 < len(manifest) <= _MAX_COMPLETE_BYTES:
+        raise EvidenceError("The UDP packet complete marker has an invalid size")
+    require_names({*_LIMITS, _COMPLETE})
+    document = _read_canonical(manifest, "UDP packet complete marker", {"version", "scope", "run_id", "artifacts"})
+    if document["scope"] != _SCOPE or document["run_id"] != run_id:
+        raise EvidenceError("The UDP packet marker differs from its reserved run or scope")
+    records = _fields(document["artifacts"], "UDP packet artifact inventory", set(_LIMITS))
+    payloads = {}
+    for name, limit in _LIMITS.items():
+        record = _fields(records[name], "UDP packet artifact digest", {"size_bytes", "sha256"})
+        size, digest = record["size_bytes"], record["sha256"]
+        if type(size) is not int or not 0 < size <= limit or type(digest) is not str or not _SHA256.fullmatch(digest):
+            raise EvidenceError("A UDP packet artifact has an invalid size or digest")
+        raw = read(name, size)
+        if len(raw) != size or sha256(raw).hexdigest() != digest:
+            raise EvidenceError("A UDP packet artifact failed integrity verification")
+        payloads[name] = raw
+    evidence, started, exits = _verify_observations(payloads, run_id)
+    return _VerifiedUdpProbePacket(_report(manifest, run_id, evidence, started, exits), evidence, payloads["broker.jsonl"])
+
+
 def _read_verified_udp_probe_packet(directory: Path) -> _VerifiedUdpProbePacket:
     """Keep the verified report and the exact broker bytes from one read.
 
@@ -474,33 +500,26 @@ def _read_verified_udp_probe_packet(directory: Path) -> _VerifiedUdpProbePacket:
             or getattr(declared, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
         ):
             raise EvidenceError("The UDP packet must be an ordinary directory")
-        allowed = {*_LIMITS, _COMPLETE}
         with os.scandir(path) as entries:
-            if _known_names(entries, allowed) != allowed:
+            names = _known_names(entries, {*_LIMITS, _COMPLETE})
+        if _COMPLETE not in names:
+            raise EvidenceError("The UDP packet is incomplete")
+
+        def require_names(allowed: set[str]) -> None:
+            if names != allowed:
                 raise EvidenceError("The UDP packet is incomplete")
+
         marker = path / _COMPLETE
         manifest = _read_file(marker, _MAX_COMPLETE_BYTES, "UDP packet complete marker")
-        document = _read_canonical(manifest, "UDP packet complete marker", {"version", "scope", "run_id", "artifacts"})
-        if document["scope"] != _SCOPE or document["run_id"] != run_id:
-            raise EvidenceError("The UDP packet marker differs from its reserved run or scope")
-        records = _fields(document["artifacts"], "UDP packet artifact inventory", set(_LIMITS))
-        payloads = {}
-        for name, limit in _LIMITS.items():
-            record = _fields(records[name], "UDP packet artifact digest", {"size_bytes", "sha256"})
-            size, digest = record["size_bytes"], record["sha256"]
-            if type(size) is not int or not 0 < size <= limit or type(digest) is not str or not _SHA256.fullmatch(digest):
-                raise EvidenceError("A UDP packet artifact has an invalid size or digest")
-            raw = _read_file(path / name, size, name)
-            if len(raw) != size or sha256(raw).hexdigest() != digest:
-                raise EvidenceError("A UDP packet artifact failed integrity verification")
-            payloads[name] = raw
-        evidence, started, exits = _verify_observations(payloads, run_id)
+        verified = _verify_udp_packet_contents(
+            run_id, manifest, read=lambda name, limit: _read_file(path / name, limit, name), require_names=require_names,
+        )
         if (
             boot._state(path.lstat(), exact=True) != boot._state(declared, exact=True)
             or path.resolve(strict=True) != path or _read_file(marker, _MAX_COMPLETE_BYTES, "UDP packet complete marker") != manifest
         ):
             raise EvidenceError("The UDP packet changed during verification")
-        return _VerifiedUdpProbePacket(_report(manifest, run_id, evidence, started, exits), evidence, payloads["broker.jsonl"])
+        return verified
     except EvidenceError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:

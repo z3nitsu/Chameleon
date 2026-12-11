@@ -27,7 +27,7 @@ _MAX_MEMBERS = 3 + 2 * MAX_ARTIFACTS
 
 
 class EvidenceAllocationError(ValueError):
-    """The requested bundle allocation could not be measured and verified."""
+    """An evidence allocation measurement could not be verified."""
 
 
 def _identity(info: os.stat_result) -> tuple[int, int, int]:
@@ -62,11 +62,11 @@ def _observed_file(
     with _read_regular(Path(name), maximum, directory_fd=directory_fd) as stream:
         initial = os.fstat(stream.fileno())
         if initial.st_dev != device:
-            raise EvidenceAllocationError("A sealed bundle file is on a different filesystem device")
+            raise EvidenceAllocationError("An evidence file is on a different filesystem device")
         state = _allocation_state(initial)
         yield stream
         if _allocation_state(os.fstat(stream.fileno())) != state:
-            raise EvidenceAllocationError("A sealed bundle file changed during allocation measurement")
+            raise EvidenceAllocationError("An evidence file changed during allocation measurement")
         observed[name] = initial
 
 

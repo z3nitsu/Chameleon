@@ -352,6 +352,24 @@ def _study_inventory(
     return document, groups, inventory
 
 
+def _verify_dns_study_contents(
+    run_id: str, manifest: bytes, *, read: Callable[[str, int], bytes], require_names: Callable[[set[str]], None],
+) -> _VerifiedStudy:
+    """Verify a completed packet using the caller's protected file reader and inventory check."""
+    experiment_id(run_id)
+    if type(manifest) is not bytes or not 0 < len(manifest) <= _MAX_MARKER_BYTES:
+        raise EvidenceError("The DNS study completion marker is empty or exceeds its byte limit")
+    document, groups, inventory = _study_inventory(manifest, run_id)
+    require_names(set(inventory) | {_COMPLETE})
+    payloads = {}
+    for name, (size, digest) in inventory.items():
+        raw = read(name, size)
+        if type(raw) is not bytes or len(raw) != size or sha256(raw).hexdigest() != digest:
+            raise EvidenceError("A DNS study artifact failed integrity verification")
+        payloads[name] = raw
+    return _replay_packet(document, manifest, groups, payloads)
+
+
 def _resume_output(
     root: Path, owner_uid: int, run_id: str, identity: tuple[int, int], stack: ExitStack,
 ) -> _UdpProbePacketOutput:
@@ -526,18 +544,15 @@ def _read_verified_study(directory: Path) -> _VerifiedStudy:
             raise EvidenceError("The DNS study packet must be an ordinary directory")
         marker = path / _COMPLETE
         manifest = _read_file(marker, _MAX_MARKER_BYTES, "DNS study completion marker")
-        document, groups, inventory = _study_inventory(manifest, run_id)
-        allowed = {*inventory, _COMPLETE}
-        with os.scandir(path) as entries:
-            if _known_names(entries, allowed) != allowed:
-                raise EvidenceError("The DNS study packet is incomplete")
-        payloads = {}
-        for name, (size, digest) in inventory.items():
-            raw = _read_file(path / name, size, name)
-            if len(raw) != size or sha256(raw).hexdigest() != digest:
-                raise EvidenceError("A DNS study artifact failed integrity verification")
-            payloads[name] = raw
-        study = _replay_packet(document, manifest, groups, payloads)
+
+        def require_names(expected: set[str]) -> None:
+            with os.scandir(path) as entries:
+                if _known_names(entries, expected) != expected:
+                    raise EvidenceError("The DNS study packet is incomplete")
+
+        study = _verify_dns_study_contents(
+            run_id, manifest, read=lambda name, limit: _read_file(path / name, limit, name), require_names=require_names,
+        )
         if (
             boot._state(path.lstat(), exact=True) != boot._state(declared, exact=True) or path.resolve(strict=True) != path
             or _read_file(marker, _MAX_MARKER_BYTES, "DNS study completion marker") != manifest

@@ -162,3 +162,16 @@ chameleon evidence measure-storage "$EVIDENCE_ROOT" "$RUN_ID" --manifest-sha256 
 The read-only command verifies the direct sealed layout. It covers `manifest.json`, `run.json`, `events.jsonl`, every raw artifact listed in the manifest, and any matching artifact index ledgers present. It refuses unexpected entries, linked files, files on another device, changes detected during inspection, and a mismatched manifest pin. The report gives the logical file bytes and filesystem-reported allocation by component, plus the directory allocation and total. It gives the SHA-256 of the original `manifest.json` file separately from the canonical digest used for the pin.
 
 Allocation is a point-in-time measurement calculated from `st_blocks` in 512-byte units. Sparse files, compression, and shared extents can affect these figures. The sum describes what the filesystem reports for the selected inodes. Separate measurements are required for quota charges, peak storage, and the rest of the deployment, including spools, journals, VM disks, and provider logs. Host and cgroup peaks and controller costs also require the dedicated release workload measurements. [Linux inode metadata](https://man7.org/linux/man-pages/man7/inode.7.html#DESCRIPTION) · [Resource budget](ROADMAP.md#resource-budgets)
+
+### Measure native network packet storage
+
+Use the `manifest_sha256` recorded by the original qualification or a trusted packet verification. It pins the exact `complete.json` bytes. On Linux, run the read-only storage measurement against the completed packet directory.
+
+```sh
+chameleon network measure-packet-storage "$BATCH_EVIDENCE_ROOT/$RUN_ID" \
+  --kind udp-batch --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+Select `udp-probe` for a native UDP pair or `dns-study` for a managed shared DNS packet. The command replays the selected packet using the same descriptors it uses to read the file sizes and allocation counters. It includes `complete.json`, all retained packet files, and the packet directory. Missing or extra files, links, different filesystem devices, unrecognized packet formats, and changes detected during measurement cause refusal.
+
+The JSON report lists logical and allocated bytes per file, total logical file bytes, and allocated bytes for the entire packet, including the directory. A measured UDP batch includes its replay-verified `recorded_workload` summary. `checked_at_utc` timestamps the current storage observation. The CPU and memory figures retain their original recorded study window. Use separate measurements for storage peaks, shared extent ownership, quota charges, and deployment resources outside this packet. [Native UDP workload](#measure-the-native-udp-workload) · [Resource budget](ROADMAP.md#resource-budgets)

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import os
@@ -242,15 +243,48 @@ class _VerifiedUdpProbeBatchPacket:
     workload: bytes | None
 
 
-def _read_batch_artifact(path: Path, name: str, maximum: int, value: object) -> bytes:
+def _read_batch_artifact(read: Callable[[str, int], bytes], name: str, maximum: int, value: object) -> bytes:
     record = _fields(value, "UDP batch packet artifact digest", {"size_bytes", "sha256"})
     size, digest = record["size_bytes"], record["sha256"]
     if type(size) is not int or not 0 < size <= maximum or type(digest) is not str or not _SHA256.fullmatch(digest):
         raise EvidenceError("A UDP batch packet artifact has an invalid size or digest")
-    raw = _read_file(path / name, size, name)
+    raw = read(name, size)
     if len(raw) != size or sha256(raw).hexdigest() != digest:
         raise EvidenceError("A UDP batch packet artifact failed integrity verification")
     return raw
+
+
+def _verify_udp_batch_packet_contents(
+    run_id: str, manifest: bytes, *, read: Callable[[str, int], bytes],
+    require_names: Callable[[set[str]], None],
+) -> _VerifiedUdpProbeBatchPacket:
+    experiment_id(run_id)
+    if type(manifest) is not bytes or not 0 < len(manifest) <= _MAX_BATCH_MARKER_BYTES:
+        raise EvidenceError("The UDP batch packet complete marker has an invalid size")
+    document = _read_canonical(manifest, "UDP batch packet complete marker", _MARKER_FIELDS, versions=(1, 2))
+    if document["scope"] != BATCH_UDP_PROBE_SCOPE or document["run_id"] != run_id:
+        raise EvidenceError("The UDP batch packet marker differs from its reserved run or scope")
+    instances = _instances(document["instances"])
+    limits = {target: _LIMITS[name] for instance in instances for name, target in _artifact_names(instance).items()}
+    if document["version"] == 2:
+        limits[CGROUP_WORKLOAD_ARTIFACT] = MAX_CGROUP_WORKLOAD_BYTES
+    inventory = _fields(document["artifacts"], "UDP batch packet artifact inventory", set(limits))
+    require_names({*limits, _COMPLETE})
+
+    facts = []
+    verified_pairs = {}
+    for instance in instances:
+        payloads = {name: _read_batch_artifact(read, target, limits[target], inventory[target])
+                    for name, target in _artifact_names(instance).items()}
+        evidence, started, exits = _verify_observations(payloads, run_id)
+        facts.append(_pair_facts(instance, payloads, evidence, started, cast(list[dict[str, object]], exits["exits"])))
+        verified_pairs[instance] = evidence, payloads["broker.jsonl"]
+    workload = None
+    if document["version"] == 2:
+        name = CGROUP_WORKLOAD_ARTIFACT
+        workload = _read_batch_artifact(read, name, limits[name], inventory[name])
+    report = _batch_report(document, manifest, tuple(facts), workload=workload)
+    return _VerifiedUdpProbeBatchPacket(report, verified_pairs, workload)
 
 
 def _read_verified_udp_probe_batch_packet(directory: Path) -> _VerifiedUdpProbeBatchPacket:
@@ -264,40 +298,23 @@ def _read_verified_udp_probe_batch_packet(directory: Path) -> _VerifiedUdpProbeB
             or getattr(declared, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
         ):
             raise EvidenceError("The UDP batch packet must be an ordinary directory")
+
+        def require_names(allowed: set[str]) -> None:
+            with os.scandir(path) as entries:
+                if _known_names(entries, allowed) != allowed:
+                    raise EvidenceError("The UDP batch packet is incomplete")
+
         marker = path / _COMPLETE
         manifest = _read_file(marker, _MAX_BATCH_MARKER_BYTES, "UDP batch packet complete marker")
-        document = _read_canonical(manifest, "UDP batch packet complete marker", _MARKER_FIELDS, versions=(1, 2))
-        if document["scope"] != BATCH_UDP_PROBE_SCOPE or document["run_id"] != run_id:
-            raise EvidenceError("The UDP batch packet marker differs from its reserved run or scope")
-        instances = _instances(document["instances"])
-        limits = {target: _LIMITS[name] for instance in instances for name, target in _artifact_names(instance).items()}
-        if document["version"] == 2:
-            limits[CGROUP_WORKLOAD_ARTIFACT] = MAX_CGROUP_WORKLOAD_BYTES
-        inventory = _fields(document["artifacts"], "UDP batch packet artifact inventory", set(limits))
-        allowed = {*limits, _COMPLETE}
-        with os.scandir(path) as entries:
-            if _known_names(entries, allowed) != allowed:
-                raise EvidenceError("The UDP batch packet is incomplete")
-
-        facts = []
-        verified_pairs = {}
-        for instance in instances:
-            payloads = {name: _read_batch_artifact(path, target, limits[target], inventory[target])
-                        for name, target in _artifact_names(instance).items()}
-            evidence, started, exits = _verify_observations(payloads, run_id)
-            facts.append(_pair_facts(instance, payloads, evidence, started, cast(list[dict[str, object]], exits["exits"])))
-            verified_pairs[instance] = evidence, payloads["broker.jsonl"]
-        workload = None
-        if document["version"] == 2:
-            name = CGROUP_WORKLOAD_ARTIFACT
-            workload = _read_batch_artifact(path, name, limits[name], inventory[name])
+        verified = _verify_udp_batch_packet_contents(
+            run_id, manifest, read=lambda name, limit: _read_file(path / name, limit, name), require_names=require_names,
+        )
         if (
             boot._state(path.lstat(), exact=True) != boot._state(declared, exact=True) or path.resolve(strict=True) != path
             or _read_file(marker, _MAX_BATCH_MARKER_BYTES, "UDP batch packet complete marker") != manifest
         ):
             raise EvidenceError("The UDP batch packet changed during verification")
-        report = _batch_report(document, manifest, tuple(facts), workload=workload)
-        return _VerifiedUdpProbeBatchPacket(report, verified_pairs, workload)
+        return verified
     except EvidenceError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:
