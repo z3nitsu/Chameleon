@@ -20,6 +20,17 @@ _LOSS_DOMAIN = b"chameleon/ethernet-egress-loss/v1\0"
 _SAMPLE_SPACE = 2**64
 
 
+def _seeded_ethernet_drop(machine_id: str, profile: NetworkImpairment, attempt: int) -> bool:
+    """Return the loss draw for a validated machine, profile and attempt."""
+    seed = profile.loss_seed
+    if seed is None:
+        return False
+    key = _LOSS_DOMAIN + seed.to_bytes(4, "big") + machine_id.encode("ascii") + b"\0"
+    ticket = key + attempt.to_bytes(8, "big")
+    sample = int.from_bytes(sha256(ticket).digest()[:8], "big")
+    return sample * 100 < profile.packet_loss_percent * _SAMPLE_SPACE
+
+
 @dataclass(frozen=True, slots=True)
 class ImpairmentObservation:
     """The outcome of one already authorized egress attempt."""
@@ -78,18 +89,10 @@ class EthernetEgressShaper:
             raise ValueError("Ethernet delay alone cannot specify a loss seed")
 
         self._profile = profile
-        self._loss_prefix = (
-            None if seed is None else _LOSS_DOMAIN + seed.to_bytes(4, "big") + machine_id.encode("ascii") + b"\0"
-        )
+        self._machine_id = machine_id
         self._delay_ns = profile.delay_ms * 1_000_000
         self._attempt = 0
         self._counter_lock = Lock()
-
-    def _drops(self, attempt: int) -> bool:
-        if self._loss_prefix is None:
-            return False
-        sample = int.from_bytes(sha256(self._loss_prefix + attempt.to_bytes(8, "big")).digest()[:8], "big")
-        return sample * 100 < self._profile.packet_loss_percent * _SAMPLE_SPACE
 
     def transmit(
         self, egress: EthernetPort, frame: bytes, *, deadline: float, revoked: Event,
@@ -112,7 +115,7 @@ class EthernetEgressShaper:
             self._attempt += 1
             attempt = self._attempt
             admitted_at = monotonic_ns()
-        if self._drops(attempt):
+        if _seeded_ethernet_drop(self._machine_id, self._profile, attempt):
             _remaining(deadline, revoked)
             raise SimulatedPacketLoss(ImpairmentObservation(self._profile, attempt, egress, frame, "loss", 0))
 

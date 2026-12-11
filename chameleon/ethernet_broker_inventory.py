@@ -14,6 +14,7 @@ from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceError, ca
 from .network_attribution import NetworkAttachment, NetworkEnvironmentBindings
 from .network_environment import MAX_MACHINES, validate_network_environment
 from .network_ethernet import MAX_FRAMES_PER_PORT, EthernetPort
+from .network_ethernet_shaping import _seeded_ethernet_drop
 from .network_policy import NetworkPolicy
 
 
@@ -162,6 +163,8 @@ def verify_ethernet_broker_inventory(bundle: EvidenceBundle, events: tuple[Event
         if attempt is not None:
             if attempt <= last_attempt.get(key, 0):
                 raise EvidenceError("Ethernet broker impairment attempts must increase per ingress port")
+            if (payload.disposition == "simulated-loss") != _seeded_ethernet_drop(payload.ingress_machine, profile, attempt):
+                raise EvidenceError("Ethernet broker impairment outcome differs from the enrolled seeded loss draw")
             last_attempt[key] = attempt
         counts[key] += 1
     if any(counts[key] != expected for key, expected in inventory.counts.items()):

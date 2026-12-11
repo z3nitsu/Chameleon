@@ -15,12 +15,13 @@ from .evidence_manifest import MAX_EVENT_BYTES, ArtifactRecord, EvidenceError, c
 from .network_dns_port import respond_to_dns_frame
 from .network_ethernet import EthernetPort
 from .network_frames import (
-    ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES, TCP_ACK, TCP_RST, ArpRequest, TcpFrame, UdpFrame,
-    decode_network_frame, decode_tcp_frame, encode_arp_reply, route_tcp_frame, route_udp_frame,
+    ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, ArpRequest, TcpFrame,
+    UdpFrame, decode_network_frame, decode_tcp_frame, encode_arp_reply, encode_tcp_reply, route_tcp_frame, route_udp_frame,
 )
 from .network_peer_port import peer_neighbor_decision
 from .network_policy import NetworkPolicy
-from .network_tcp_service import respond_to_tcp_service_neighbor
+from .network_tcp_service import _service_decision, respond_to_tcp_service_neighbor
+from .network_tcp_service_state import MAX_TCP_SERVICE_REPLY_BYTES, start_service_tcp
 
 
 _COLLECTOR_ID = ETHERNET_BROKER_COLLECTOR.id
@@ -145,6 +146,39 @@ def _verify_arp_reply(ingress: EthernetPort, frame: bytes, reply: bytes, policy:
         raise EvidenceError("Ethernet broker ARP reply lacks an enrolled peer or service target")
 
 
+def _verify_tcp_service_reply(ingress: EthernetPort, frame: bytes, reply: bytes, policy: NetworkPolicy) -> None:
+    request, response = decode_tcp_frame(frame), decode_tcp_frame(reply)
+    if request is None or response is None:
+        raise EvidenceError("Ethernet broker TCP service requires valid TCP ingress and egress")
+    if (request.source_mac, request.destination_mac) != (ingress.guest_mac, ingress.frontend_mac):
+        raise EvidenceError("Ethernet broker TCP service ingress MACs differ from the enrolled port")
+    if _service_decision(policy, ingress, request.source_address, request.destination_address,
+                         request.destination_port, apply_shaping=True) is None:
+        raise EvidenceError("Ethernet broker TCP service write lacks an enrolled source and frontend")
+
+    if response.flags == (TCP_SYN | TCP_ACK):
+        started = start_service_tcp(request, server_isn=response.sequence)
+        if (
+            started is None or started.reply is None or response.acknowledgment != started.reply.acknowledgment
+            or response.payload
+        ):
+            raise EvidenceError("Ethernet broker TCP service SYN acknowledgment differs from its request")
+    elif (
+        not request.flags & TCP_ACK or request.flags & ~(TCP_ACK | TCP_PSH | TCP_FIN)
+        or response.flags not in (TCP_ACK, TCP_RST | TCP_ACK, TCP_FIN | TCP_ACK, TCP_FIN | TCP_ACK | TCP_PSH)
+        or bool(response.flags & TCP_PSH) != bool(response.payload) or len(response.payload) > MAX_TCP_SERVICE_REPLY_BYTES
+    ):
+        raise EvidenceError("Ethernet broker TCP service reply differs from its supported wire shape")
+
+    # Later responses may acknowledge or retransmit earlier segments of the same connection.
+    expected = encode_tcp_reply(
+        request, frontend_mac=ingress.frontend_mac, sequence=response.sequence, acknowledgment=response.acknowledgment,
+        flags=response.flags, payload=response.payload,
+    )
+    if reply != expected:
+        raise EvidenceError("Ethernet broker TCP service egress differs from the original frontend return tuple or encoding")
+
+
 def _verify_broker_write(
     ingress: EthernetPort, egress: EthernetPort, kind: str | None, ingress_frame: bytes, egress_frame: bytes,
     policy: NetworkPolicy,
@@ -160,6 +194,8 @@ def _verify_broker_write(
         reply = respond_to_dns_frame(policy, ingress, ingress_frame, apply_shaping=True)
         if reply is None or reply.kind != "dns" or reply.frame != egress_frame:
             raise EvidenceError("Ethernet broker DNS egress differs from the exact enrolled response")
+    else:
+        _verify_tcp_service_reply(ingress, ingress_frame, egress_frame, policy)
 
 
 def _row_port(
@@ -177,7 +213,7 @@ def verify_ethernet_broker_events(
     bundle: EvidenceBundle, events: tuple[Event, ...], *,
     enrolled_ports: dict[tuple[str, str], EthernetPort] | None = None, policy: NetworkPolicy | None = None,
 ) -> None:
-    """Check raw row provenance, exact peer rewrites, and stateless frontend responses.
+    """Check raw row provenance, exact peer rewrites, and enrolled frontend writes.
 
     Checks against retained enrollment establish static eligibility and exact rewrites. They do not
     establish TCP state, collection completeness, or delivery beyond the broker's recorded write.

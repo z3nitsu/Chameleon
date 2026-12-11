@@ -24,7 +24,9 @@ from chameleon.evidence_manifest import CoverageStatus, EvidenceError, canonical
 from chameleon.network_dns_port import respond_to_dns_frame
 from chameleon.network_environment import validate_network_environment
 from chameleon.network_ethernet_shaping import EthernetEgressShaper, SimulatedPacketLoss
-from chameleon.network_frames import ArpRequest, UdpFrame, decode_network_frame, encode_arp_reply, encode_udp_reply
+from chameleon.network_frames import (
+    ArpRequest, UdpFrame, decode_network_frame, decode_tcp_frame, encode_arp_reply, encode_tcp_reply, encode_udp_reply,
+)
 from chameleon.network_peer_port import EthernetPeerRouter
 from chameleon.network_policy import NetworkPolicy
 from chameleon.network_service_wire import dns_reply
@@ -32,11 +34,14 @@ from chameleon.network_tcp_service import TcpServicePort
 from chameleon.qemu_ethernet_environment import EthernetDelivery, EthernetExchange
 from chameleon.qemu_ethernet_service import EthernetPortCapture, EthernetServiceResult
 from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
+from chameleon.simulation import DNS_PORT, HTTP_PORT
+from chameleon.simulator_http import build_http_readiness_request, verify_http_readiness_reply
 from chameleon.worlds import load_world, validate_world
-from test_network_dns_port import arp_request, checksum, udp_query
+from test_network_dns_port import QUESTION, arp_request, checksum, udp_query
 from test_network_environment import grant
 from test_network_peer_port import PAYLOAD, UDP_PORT, ports_for
 from test_network_policy import BROKEN, DNS_FRONTEND, FINANCE, GHOST, HTTP_FRONTEND, SLOW, machine_settings, policy_fixture
+from test_network_tcp_peer import ACK, CLIENT_ISN, CLIENT_PORT, PSH, SYN, tcp_peer_frame
 
 
 _EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -411,6 +416,7 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
         loss = next(event for event in shaped.verify() if getattr(event.payload, "disposition", None) == "simulated-loss")
         shaped_metadata, shaped_ingress, shaped_egress = _read_row(shaped.inspect(loss.raw_ref))
         too_early = {**shaped_metadata["payload"], "disposition": "written", "delivery_kind": "udp"}
+        contradicted_draw = {**too_early, "wait_ns": shaped_world.settings()["network"]["latency_ms"] * 1_000_000}
 
         cases = (
             ("changed egress TTL", "exact routed frame",
@@ -419,6 +425,9 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
              (original, world, "e" * 32, written, {**metadata, "payload": fake_loss}, ingress, egress)),
             ("insufficient recorded delay on a shaped source", "written impairment differs from the configured profile",
              (shaped, shaped_world, "0" * 32, loss, {**shaped_metadata, "payload": too_early}, shaped_ingress, shaped_egress)),
+            ("reported write contradicts the seeded drop", "differs from the enrolled seeded loss draw",
+             (shaped, shaped_world, "9" * 32, loss, {**shaped_metadata, "payload": contradicted_draw},
+              shaped_ingress, shaped_egress)),
         )
         for case, expected_error, inputs in cases:
             with self.subTest(case=case):
@@ -438,6 +447,22 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
                 self.assertIs(inspection.exception.problem, ResearchProblem.UNAVAILABLE)
                 with self.assertRaises(ComparisonError):
                     compare_bundles([original], [altered])
+
+    def test_capture_writer_refuses_delivery_on_a_seeded_drop_attempt(self):
+        world, enrollment, result = self._capture(shaped=True)
+        port_captures = {capture.port.attachment.machine_id: capture for capture in result.captures}
+        source = port_captures[GHOST]
+        loss = source.exchanges[-1]
+        router = EthernetPeerRouter(enrollment, tuple(capture.port for capture in result.captures), apply_shaping=True)
+        intended = router.route(source.port, loss.ingress_frame)
+        delivery = EthernetDelivery(source.port, intended.egress, intended.decision, intended.kind, intended.frame)
+        declared_write = replace(loss.impairment, outcome="written", wait_ns=intended.decision.shaping.delay_ms * 1_000_000)
+        exchanged = replace(loss, delivery=delivery, impairment=declared_write)
+        port_captures[GHOST] = replace(source, exchanges=(*source.exchanges[:-1], exchanged))
+        capture = replace(result, captures=tuple(port_captures.values()))
+        writer = self._writer("7" * 32, world)
+        with self.assertRaisesRegex(EvidenceError, "differs from the enrolled seeded loss draw"):
+            ingest_ethernet_broker_capture(writer, (enrollment,), (capture,))
 
     def test_frontend_replies_are_verified_against_original_requests_and_policy(self):
         world, enrolled, capture = self._frontend_capture()
@@ -512,6 +537,105 @@ class EthernetBrokerEvidenceTests(unittest.TestCase):
                 with self.assertRaises(ResearchAPIError) as inspection:
                     api.inspect(invalid_id, event.event_id, manifest_sha256=invalid.manifest.sha256)
                 self.assertIs(inspection.exception.problem, ResearchProblem.UNAVAILABLE)
+                with self.assertRaises(ComparisonError):
+                    compare_bundles([original], [invalid])
+
+    def test_tcp_service_write_requires_exact_enrolled_frontend_return(self):
+        environment = self.primary
+        world = validate_world(machine_settings(environment, GHOST)["world"])
+        ports = ports_for(environment)
+        port = ports[GHOST]
+        address = machine_settings(environment, GHOST)["address"]
+        policy = NetworkPolicy((environment,))
+        service = TcpServicePort(policy, port)
+        deadline = monotonic() + 8
+        observed = []
+
+        def outgoing(frame):
+            write = Mock()
+            reply = service.forward(frame, deadline=deadline, write=write)
+            self.assertIsNotNone(reply)
+            write.assert_called_once()
+            self.assertEqual(write.call_args.args[:2], (port, reply.frame))
+            observed.append(EthernetExchange(port, frame, EthernetDelivery(port, port, reply.decision, reply.kind, reply.frame)))
+            decoded = decode_tcp_frame(reply.frame)
+            self.assertIsNotNone(decoded)
+            return decoded
+
+        def syn_options(target, number, source=address):
+            return dict(source=source, target=target, source_mac=port.guest_mac, destination_mac=port.frontend_mac,
+                        source_port=CLIENT_PORT, destination_port=number, sequence=CLIENT_ISN, acknowledgment=0, flags=SYN)
+
+        applications = (
+            (DNS_FRONTEND, DNS_PORT, len(QUESTION).to_bytes(2, "big") + QUESTION),
+            (HTTP_FRONTEND, HTTP_PORT, build_http_readiness_request()),
+        )
+        for target, number, request in applications:
+            options = syn_options(target, number)
+            handshake = outgoing(tcp_peer_frame(**options))
+            answer = outgoing(tcp_peer_frame(**(options | {
+                "sequence": CLIENT_ISN + 1, "acknowledgment": (handshake.sequence + 1) & 0xFFFFFFFF,
+                "flags": ACK | PSH, "payload": request,
+            })))
+            if number == DNS_PORT:
+                resolved = dns_reply(QUESTION, response="address", answer_address=HTTP_FRONTEND)
+                self.assertIsNotNone(resolved)
+                self.assertEqual(answer.payload, len(resolved).to_bytes(2, "big") + resolved)
+            else:
+                verify_http_readiness_reply(answer.payload, expected_status=200)
+
+        owner = EthernetPortCapture(port, tuple(observed), False, tuple(_WINDOW_START + n for n in range(1, 5)))
+        capture = EthernetServiceResult(environment.instance_id, "deadline", None, (owner, *(
+            EthernetPortCapture(other, (), False) for other in ports.values() if other != port
+        )), False, _WINDOW_START, _WINDOW_END, environment.plan.sha256)
+        original = self._seal("1a" * 16, world, environment, capture)
+        code, stdout, stderr = self._cli_read(original)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertTrue(json.loads(stdout)["ok"])
+        events = [event for event in original.verify() if event.event_type is EventType.ETHERNET_EXCHANGE]
+        self.assertEqual([event.payload.delivery_kind for event in events], ["tcp-service"] * len(observed))
+        self.assertEqual([_read_row(original.inspect(event.raw_ref))[2] for event in events],
+                         [exchange.delivery.frame for exchange in observed])
+
+        selected = events[0]
+        metadata, original_request, original_reply = _read_row(original.inspect(selected.raw_ref))
+        request, response = decode_tcp_frame(original_request), decode_tcp_frame(original_reply)
+        self.assertIsNotNone(request)
+        self.assertIsNotNone(response)
+
+        def handshake_reply(request, *, window=1024):
+            return encode_tcp_reply(request, frontend_mac=port.frontend_mac, sequence=response.sequence,
+                                    acknowledgment=response.acknowledgment, flags=response.flags, window=window)
+
+        wrong_source = tcp_peer_frame(**syn_options(DNS_FRONTEND, DNS_PORT, machine_settings(environment, BROKEN)["address"]))
+        spoof = decode_tcp_frame(wrong_source)
+        self.assertIsNotNone(spoof)
+        udp = udp_query(source=address, source_mac=port.guest_mac, dest_mac=port.frontend_mac)
+        udp_reply = respond_to_dns_frame(policy, port, udp)
+        self.assertIsNotNone(udp_reply)
+        cases = (
+            (udp, udp_reply.frame, "requires valid TCP ingress and egress"),
+            (wrong_source, handshake_reply(spoof), "lacks an enrolled source and frontend"),
+            (original_request, handshake_reply(replace(request, source_port=CLIENT_PORT + 1)), "return tuple or encoding"),
+            (original_request, handshake_reply(request, window=2048), "return tuple or encoding"),
+        )
+        for index, (ingress, egress, reason) in enumerate(cases, 1):
+            with self.subTest(case=index):
+                exchange = replace(observed[0], ingress_frame=ingress, delivery=replace(observed[0].delivery, frame=egress))
+                invalid_capture = replace(capture, captures=(replace(owner, exchanges=(exchange, *observed[1:])),
+                                                             *capture.captures[1:]))
+                pending_id = f"{index:032x}"
+                writer = self._writer(pending_id, world)
+                directory = self.root / pending_id
+                before = {path.name: path.read_bytes() for path in directory.iterdir()}
+                with self.assertRaisesRegex(EvidenceError, reason):
+                    ingest_ethernet_broker_capture(writer, (environment,), (invalid_capture,))
+                self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, before)
+
+                invalid = self._reseal_exchange(original, world, f"{index + 2:02x}" * 16, selected, metadata, ingress, egress)
+                code, stdout, stderr = self._cli_read(invalid, event_id=selected.event_id)
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn(reason, json.loads(stderr)["error"])
                 with self.assertRaises(ComparisonError):
                     compare_bundles([original], [invalid])
 

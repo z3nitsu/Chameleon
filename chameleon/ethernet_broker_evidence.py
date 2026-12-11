@@ -18,7 +18,7 @@ from .evidence_manifest import (
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings
 from .network_environment import MAX_MACHINES
 from .network_ethernet import MAX_FRAMES_PER_PORT, EthernetPort
-from .network_ethernet_shaping import ImpairmentObservation
+from .network_ethernet_shaping import ImpairmentObservation, _seeded_ethernet_drop
 from .network_frames import ETHERNET_HEADER_BYTES, MAX_ETHERNET_FRAME_BYTES
 from .network_policy import NetworkDecision, NetworkPolicy
 from .qemu_ethernet_environment import EthernetDelivery, EthernetExchange
@@ -125,6 +125,8 @@ def _exchange_rows(
                 or observation.wait_ns < profile.delay_ms * 1_000_000
             ):
                 raise EvidenceError("Ethernet impairment does not match the completed broker write")
+            if (observation.outcome == "loss") != _seeded_ethernet_drop(attachment.machine_id, profile, observation.attempt):
+                raise EvidenceError("Ethernet broker impairment outcome differs from the enrolled seeded loss draw")
             last_attempt = observation.attempt
             payload.update(impairment_attempt=observation.attempt, wait_ns=observation.wait_ns)
         if target is not None:
