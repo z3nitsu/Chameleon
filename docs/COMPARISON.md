@@ -69,6 +69,25 @@ chameleon evidence corroborate-network-smoke "$EVIDENCE_ROOT" "$RUN_ID" \
 
 For paired runs, collect the independent DNS PCAP and HTTP access log with `--capture-dns --capture-http` where those collectors apply. The corroboration report distinguishes matching observations, conflicting results, ambiguous sets of observations, and missing or unusable sources. Each matching observation retains its exact raw byte locator. A successful report command means the sealed bundle and selected manifest were readable and verified. Use the separate protocol results to assess the run. Assess coverage of unobserved traffic and external network isolation through their separate qualification controls. Keep the run, report, and independent scope together in private research storage. [Paired collectors](COLLECTION.md#paired-network-smoke-startup) · [Evidence contract](EVIDENCE.md)
 
+### Verify recorded repeatability across worlds
+
+Use the same reviewed `network-smoke` v2 fixture and configured execution timeout for all runs. Select at least three distinct Blackout runs and at least one run in each of Ghost Internet, Broken Internet, Slow Internet, and Custom. Runs within each world must share their effective world, lab and snapshot, collector versions, and required collection policy. Retain the manifest digests and the independent DNS scopes from the original enrollments.
+
+The plan is a version 1 JSON object with `version` and `worlds`. The `worlds` object has exactly the keys `blackout`, `ghost-internet`, `broken-internet`, `slow-internet`, and `custom`. Each entry has `world_sha256` and a `runs` array. Each run has `experiment_id`, `manifest_sha256`, and `dns_scope`. Use `null` for a run without a DNS capture scope. For a retained DNS capture, use the enrolled `boot_id`, `device`, `inode`, and `analysis_ifindex` in the `dns_scope` object. The plan supports up to eight runs per world and sixteen across the study. The command reads the evidence roots separately, so the plan carries no local paths.
+
+```sh
+chameleon evidence verify-world-repeatability "$PLAN" \
+  --root blackout "$BLACKOUT_EVIDENCE" \
+  --root ghost-internet "$GHOST_EVIDENCE" \
+  --root broken-internet "$BROKEN_EVIDENCE" \
+  --root slow-internet "$SLOW_EVIDENCE" \
+  --root custom "$CUSTOM_EVIDENCE"
+```
+
+The report checks the recorded run completion, cleanup, fixture receipts, and independently retained protocol results. It replays the reviewed process and filesystem trace and checks the original console frames that supplied the fixture stdout, trace, and supervisor wait. Enabled services require at least one corroborated response with the enrolled code in each world. For a shaped world, the report can keep an explicit fixture timeout from a run with independently verified collection. The report distinguishes those timeouts from matched replies and retains the original locators. The study exits 0 when `recorded_outcomes_met` is true. Unmet observations produce a report on standard output and exit 1. An invalid plan, manifest mismatch, or unverifiable retained artifact produces an error on standard error and exit 1. Keep the plan with the report and sealed bundles to reproduce it.
+
+The result covers the selected recordings. Establish timing, loss, external isolation, and recovery by exercising the intended lab and its independent qualification controls. [Repeatability and containment gates](ROADMAP.md#release-gates)
+
 ## Verifying a saved report
 
 Verify a workspace export or a successful CLI comparison with per-run manifest digests. Supply the original baseline evidence directory and the candidate evidence directory if they differ.

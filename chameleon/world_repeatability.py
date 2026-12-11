@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check a manifest-pinned network smoke study across the reviewed worlds."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
+
+from .comparison import MAX_COMPARISON_EVENTS, MAX_COMPARISON_LOG_BYTES, MAX_COMPARISON_RAW_BYTES, MAX_REPORT_BYTES
+from .evidence import EvidenceBundle, EvidenceError
+from .evidence_manifest import canonical_json
+from .fixture_profile_report import _cohort_identity
+from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
+from .world_repeatability_observations import assess_world_repeatability_run
+from .world_repeatability_plan import RepeatabilityRun, RepeatabilityWorld, WorldRepeatabilityPlan, decode_world_repeatability_plan
+from .worlds import WORLD_NAMES, WorldPlan, validate_world
+
+
+_LIMITATIONS = (
+    "This review covers the selected sealed runs and their recorded protocol observations.",
+    "The worlds can use different enrolled deployments. Code agreement describes the retained observations.",
+    "Verify external isolation, capture completeness, wire delay and loss, and recovery independently on the intended lab.",
+)
+
+
+class WorldRepeatabilityError(ValueError):
+    """The study inputs could not be opened, pinned, or compared."""
+
+
+@dataclass(frozen=True, slots=True)
+class _WorldEvidence:
+    selection: RepeatabilityWorld
+    world: WorldPlan
+    identity: dict[str, object]
+    runs: tuple[tuple[RepeatabilityRun, EvidenceBundle], ...]
+
+
+def _open_world_evidence(selection: RepeatabilityWorld, root: Path) -> _WorldEvidence:
+    runs = []
+    for pin in selection.runs:
+        try:
+            bundle = EvidenceBundle.open(root, pin.experiment_id)
+        except EvidenceError as exc:
+            raise WorldRepeatabilityError(f"{selection.name} run {pin.experiment_id} could not be opened: {exc}") from exc
+        manifest = bundle.manifest
+        if manifest.sha256 != pin.manifest_sha256:
+            raise WorldRepeatabilityError(f"{selection.name} run {pin.experiment_id} differs from its pinned manifest")
+        metadata = manifest.run.to_dict()
+        world = cast(dict[str, object], metadata["world"])
+        if world["name"] != selection.name or metadata["world_sha256"] != selection.world_sha256:
+            raise WorldRepeatabilityError(f"{selection.name} run {pin.experiment_id} differs from its pinned world")
+        if metadata["fixture"] != {"id": "network-smoke", "sha256": NETWORK_SMOKE_FILES_FIXTURE_SHA256}:
+            raise WorldRepeatabilityError(f"{selection.name} run {pin.experiment_id} requires the reviewed network-smoke v2 fixture")
+        runs.append((pin, bundle))
+    try:
+        identity = _cohort_identity(tuple(bundle for _, bundle in runs))
+    except ValueError as exc:
+        raise WorldRepeatabilityError(f"{selection.name} runs are incompatible: {exc}") from exc
+    return _WorldEvidence(selection, validate_world(identity["world"]), identity, tuple(runs))
+
+
+def _require_study_budget(worlds: tuple[_WorldEvidence, ...]) -> None:
+    manifests = tuple(bundle.manifest for cohort in worlds for _, bundle in cohort.runs)
+    if (
+        sum(manifest.event_count for manifest in manifests) > MAX_COMPARISON_EVENTS
+        or sum(manifest.events.size_bytes for manifest in manifests) > MAX_COMPARISON_LOG_BYTES
+        or sum(item.size_bytes for manifest in manifests for item in manifest.artifacts) > MAX_COMPARISON_RAW_BYTES
+    ):
+        raise WorldRepeatabilityError("The repeatability study exceeds the combined evidence verification budget")
+
+
+def _review_world(cohort: _WorldEvidence) -> dict[str, object]:
+    name = cohort.selection.name
+    reports = []
+    for pin, bundle in cohort.runs:
+        try:
+            report = assess_world_repeatability_run(
+                bundle, world=cohort.world, manifest_sha256=pin.manifest_sha256, dns_scope=pin.dns_scope,
+            )
+        except ValueError as exc:
+            raise WorldRepeatabilityError(f"{name} run {pin.experiment_id} could not be verified: {exc}") from exc
+        reports.append(report)
+
+    protocols = {}
+    issues = []
+    for protocol in ("dns", "http"):
+        observations = [cast(dict[str, object], report[protocol]) for report in reports]
+        expected = observations[0]["expected_code"]
+        counts = {
+            status: sum(observation["status"] == status for observation in observations)
+            for status in ("corroborated", "expected-unavailable", "recorded-timeout", "not-met")
+        }
+        protocols[protocol] = {"expected_code": expected, "counts": counts}
+        if expected is not None and counts["corroborated"] == 0:
+            issues.append(f"{protocol.upper()} needs at least one corroborated reply in this world")
+
+    return {
+        "name": name,
+        "world_sha256": cohort.selection.world_sha256,
+        "world": cohort.world.settings(),
+        "lab": cohort.identity["lab"],
+        "collectors": cohort.identity["collectors"],
+        "required_coverage": cohort.identity["required_coverage"],
+        "recorded_outcomes_met": not issues and all(report["matches"] is True for report in reports),
+        "issues": issues,
+        "protocols": protocols,
+        "runs": reports,
+    }
+
+
+def verify_world_repeatability(plan: WorldRepeatabilityPlan, roots: Mapping[str, Path]) -> dict[str, object]:
+    """Open each selected run, check cohort compatibility, and review recorded outcomes."""
+    if roots.keys() != set(WORLD_NAMES) or any(not isinstance(root, Path) for root in roots.values()):
+        raise WorldRepeatabilityError("Supply one local evidence root for each reviewed world")
+    if type(plan) is not WorldRepeatabilityPlan:
+        raise WorldRepeatabilityError("Supply a validated version 1 repeatability plan")
+    try:
+        checked = decode_world_repeatability_plan(plan.to_dict())
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise WorldRepeatabilityError("The repeatability plan has an invalid selection") from exc
+    if checked != plan:
+        raise WorldRepeatabilityError("The repeatability plan selection or digest differs from its canonical form")
+    cohorts = tuple(_open_world_evidence(selection, roots[selection.name]) for selection in plan.worlds)
+    _require_study_budget(cohorts)
+    timeout = cohorts[0].world.timeout_seconds
+    if any(cohort.world.timeout_seconds != timeout for cohort in cohorts):
+        raise WorldRepeatabilityError("All worlds in a repeatability study require the same configured execution timeout")
+    results = [_review_world(cohort) for cohort in cohorts]
+    report = {
+        "schema_version": 1,
+        "scope": "recorded-world-repeatability",
+        "plan_sha256": plan.sha256,
+        "fixture": {"id": "network-smoke", "sha256": NETWORK_SMOKE_FILES_FIXTURE_SHA256},
+        "timeout_seconds": timeout,
+        "recorded_outcomes_met": all(result["recorded_outcomes_met"] is True for result in results),
+        "worlds": results,
+        "limitations": list(_LIMITATIONS),
+    }
+    if len(canonical_json(report)) > MAX_REPORT_BYTES:
+        raise WorldRepeatabilityError("The repeatability review exceeds the report budget")
+    return report

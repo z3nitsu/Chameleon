@@ -211,6 +211,14 @@ def main(argv: list[str] | None = None) -> int:
         "--dns-scope", nargs=4, metavar=("BOOT_UUID", "DEVICE", "NAMESPACE_INODE", "ANALYSIS_IFINDEX"),
         help="Independent analysis TAP and namespace identities from the original paired enrollment",
     )
+    repeatability = operations.add_parser(
+        "verify-world-repeatability", help="Check the recorded outcomes of a sealed network smoke study across worlds",
+    )
+    repeatability.add_argument("plan", type=Path, help="Versioned JSON plan pinning each world and sealed run")
+    repeatability.add_argument(
+        "--root", required=True, action="append", nargs=2, metavar=("WORLD", "DIRECTORY"),
+        help="Private evidence root for a reviewed world. Repeat once for each world.",
+    )
 
     compare = commands.add_parser("compare", help="Compare cohorts of sealed evidence bundles")
     compare.add_argument("root", type=Path, help="Private evidence root for baseline runs and, by default, candidate runs")
@@ -474,6 +482,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "evidence":
             if args.action == "corroborate-network-smoke":
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
+            elif args.action == "verify-world-repeatability":
+                output = _verify_world_repeatability(args.plan, args.root)
+                met = output["recorded_outcomes_met"] is True
+                print(json.dumps({"ok": met, **output}, indent=2, sort_keys=True))
+                return 0 if met else 1
             else:
                 output = _check_evidence(args.root, args.experiment_id, args.action, getattr(args, "event_id", None))
         elif args.command == "compare":
@@ -610,6 +623,20 @@ def _corroborate_network_smoke(
         bundle = EvidenceBundle.open(root, experiment_id)
         return {"ok": True, **corroborate_fixture_network(bundle, manifest_sha256=manifest_sha256, expected_dns_scope=expected_scope)}
     except (EvidenceError, FixtureNetworkCorroborationError) as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _verify_world_repeatability(plan_path: Path, world_roots: list[list[str]]) -> dict[str, object]:
+    from .world_repeatability import WorldRepeatabilityError, verify_world_repeatability
+    from .world_repeatability_plan import load_world_repeatability_plan
+    from .worlds import WORLD_NAMES
+
+    roots = {world: Path(directory) for world, directory in world_roots}
+    if len(world_roots) != len(WORLD_NAMES) or roots.keys() != set(WORLD_NAMES):
+        raise ConfigurationError("Specify exactly one --root for each reviewed world")
+    try:
+        return verify_world_repeatability(load_world_repeatability_plan(plan_path), roots)
+    except WorldRepeatabilityError as exc:
         raise ConfigurationError(str(exc)) from exc
 
 
