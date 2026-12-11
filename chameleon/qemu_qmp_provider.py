@@ -32,6 +32,7 @@ class _QmpEthernetBatchProvider:
         self, journal: QemuBatchJournal, namespace: PinnedNetworkNamespace,
         launch: Callable[[BatchIntent, Budget], AbstractContextManager[QemuLaunchedGuest]],
         expected_version: tuple[int, int, int], handles: ExitStack, *, native_guard_required: bool,
+        defer_native_dispatch: bool,
     ) -> None:
         self._journal = journal
         self._namespace = namespace
@@ -39,6 +40,7 @@ class _QmpEthernetBatchProvider:
         self._version = expected_version
         self._handles = handles
         self._native_guard_required = native_guard_required
+        self._defer_native_dispatch = defer_native_dispatch
         self._guests: dict[BatchOwner, tuple[BatchGeneration, QemuGuestControl]] = {}
         self._open = True
 
@@ -68,10 +70,11 @@ class _QmpEthernetBatchProvider:
         if intent.owner.boot_id != self.read_boot_id(budget):
             raise RecoveryRequired("QEMU start requires the original host boot")
         budget.check()
-        self._journal.claim_start_dispatch(
-            intent, native_guard_required=self._native_guard_required,
-            native_namespace=self._namespace.identity if self._native_guard_required else None,
-        )
+        if not self._defer_native_dispatch:
+            self._journal.claim_start_dispatch(
+                intent, native_guard_required=self._native_guard_required,
+                native_namespace=self._namespace.identity if self._native_guard_required else None,
+            )
         with ExitStack() as guest_handles, ExitStack() as unclaimed:
             guest = guest_handles.enter_context(self._launch(intent, budget))
             if type(guest) is not QemuLaunchedGuest or type(guest.started) is not StartedBatchPort:
@@ -82,6 +85,14 @@ class _QmpEthernetBatchProvider:
             if type(started.candidate) is not QemuDnsPortCandidate or not isinstance(started.candidate.broker, socket):
                 raise ContainmentRejected("The QEMU launcher did not return an owned Ethernet broker")
             unclaimed.callback(_close_unclaimed_socket, started.candidate.broker)
+            if self._defer_native_dispatch:
+                guard = self._journal.native_guard_dispatch(intent.owner)
+                if (
+                    guard is None or guard.identity is None or guard.argv_sha256 is None
+                    or type(started.generation) is not BatchGeneration
+                    or started.generation != BatchGeneration(guard.identity.pid, guard.identity.start_ticks, guard.argv_sha256)
+                ):
+                    raise RecoveryRequired("Native QEMU handoff requires the exact durable guard receipt")
             control = guest_handles.enter_context(open_journaled_qemu_control(
                 self._journal, start_intent=intent, generation=started.generation, candidate=started.candidate,
                 monitor=guest.monitor, namespace=self._namespace, expected_version=self._version,
@@ -147,18 +158,21 @@ def open_qmp_ethernet_batch_provider(
     journal: QemuBatchJournal, *, namespace: PinnedNetworkNamespace,
     launch: Callable[[BatchIntent, Budget], AbstractContextManager[QemuLaunchedGuest]],
     expected_version: tuple[int, int, int], operator_authorized: bool,
-    native_guard_required: bool = False,
+    native_guard_required: bool = False, defer_native_dispatch: bool = False,
 ) -> Iterator[_QmpEthernetBatchProvider]:
     """Hold the trusted launcher's anchors through batch service and cleanup.
 
     The authorized launcher owns all launch resources until handoff and
     retains its process anchor, boot and resource pins for the scope. It reaps
     its exact children. The journal authorizes one launcher dispatch per
-    launch ID. The caller holds the exclusive deployment lease.
+    launch ID. With deferred native dispatch, the trusted direct launcher
+    claims at guard spawn and the provider checks the durable receipt before
+    opening QMP. The caller holds the exclusive deployment lease.
     """
     if (
         operator_authorized is not True or type(namespace) is not PinnedNetworkNamespace
         or not callable(launch) or type(native_guard_required) is not bool
+        or type(defer_native_dispatch) is not bool or (defer_native_dispatch and not native_guard_required)
     ):
         raise ContainmentRejected("QMP batch control requires an authorized private launcher and namespace")
     if (
@@ -169,6 +183,7 @@ def open_qmp_ethernet_batch_provider(
     with ExitStack() as handles:
         provider = _QmpEthernetBatchProvider(
             journal, namespace, launch, expected_version, handles, native_guard_required=native_guard_required,
+            defer_native_dispatch=defer_native_dispatch,
         )
         try:
             yield provider

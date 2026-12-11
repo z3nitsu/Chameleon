@@ -46,11 +46,12 @@ class QmpEthernetProviderTests(unittest.TestCase):
             "chameleon.qemu_qmp_provider.open_journaled_qemu_control", side_effect=self._open_control,
         ))
 
-    def _factory(self, journal=None, *, native_guard_required=False, namespace=None):
+    def _factory(self, journal=None, *, native_guard_required=False, defer_native_dispatch=False, namespace=None):
         return open_qmp_ethernet_batch_provider(
             self.journal if journal is None else journal,
             namespace=self.managed.group.namespace if namespace is None else namespace,
             launch=self._launch, expected_version=_VERSION, operator_authorized=True, native_guard_required=native_guard_required,
+            defer_native_dispatch=defer_native_dispatch,
         )
 
     @contextmanager
@@ -151,6 +152,29 @@ class QmpEthernetProviderTests(unittest.TestCase):
             time_namespace_device=4, time_namespace_inode=24, proc_mount_device=17, proc_mount_inode=1,
             pidfd_device=27, pidfd_inode=generation.pid + 2,
         )
+
+    def test_deferred_native_handoff_requires_exact_guard_receipt_before_qmp(self):
+        budget, (owner, *_) = self._reserve_recovery(native_guard_required=True)
+        intent = self.journal.begin(owner, BatchOperation.START_PAUSED)
+
+        @contextmanager
+        def incomplete_handoff(_intent, _budget):
+            yield QemuLaunchedGuest(
+                StartedBatchPort(self.managed.candidates[owner.member], self.managed.generations[owner.member]),
+                self.monitors[owner.member],
+            )
+
+        with (
+            patch.object(self, "_launch", incomplete_handoff),
+            self._factory(native_guard_required=True, defer_native_dispatch=True) as provider,
+            self.assertRaisesRegex(RecoveryRequired, "exact durable guard receipt"),
+        ):
+            provider.start_paused(intent, budget)
+
+        self.open_control.assert_not_called()
+        self.monitors[owner.member].close.assert_called_once_with()
+        self.managed.candidates[owner.member].broker.close.assert_called_once_with()
+        self.assertIsNone(self.journal.native_guard_dispatch(owner))
 
     def _record_start_for_recovery(self, owner, *, native=True, receipt=True, acknowledged=False):
         start = self.journal.begin(owner, BatchOperation.START_PAUSED)
@@ -500,6 +524,7 @@ class QmpEthernetProviderTests(unittest.TestCase):
 
         @contextmanager
         def guarded_launch(intent, budget):
+            self.journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=self.managed.group.namespace.identity)
             with launch(intent, budget) as guest:
                 identity = self._guard_identity(intent.owner)
                 self.journal.record_native_guard(intent, identity=identity, argv_sha256=guest.started.generation.argv_sha256)
@@ -524,7 +549,10 @@ class QmpEthernetProviderTests(unittest.TestCase):
         self.open_control.side_effect = admit_control
         absence = self._mock_guard_absence()
         absence.side_effect = prove_absence
-        with patch.object(self, "_launch", guarded_launch), self._factory(native_guard_required=True) as provider:
+        with (
+            patch.object(self, "_launch", guarded_launch),
+            self._factory(native_guard_required=True, defer_native_dispatch=True) as provider,
+        ):
             manager = self._manager(provider)
             with self.assertRaises(RecoveryRequired) as failure:
                 self._serve(manager)

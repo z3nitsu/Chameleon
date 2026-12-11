@@ -26,8 +26,7 @@ from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings
 from .network_environment import MAX_MACHINES
 from .network_ethernet import EthernetPort
 from .qemu_batch_journal import (
-    BatchGeneration, BatchIntent, BatchMember, BatchMemberState, BatchOperation, BatchOwner, BatchPhase, NativeGuardDispatch,
-    QemuBatchJournal,
+    BatchGeneration, BatchIntent, BatchMember, BatchMemberState, BatchOperation, BatchOwner, BatchPhase, QemuBatchJournal,
 )
 from .qemu_descriptor_capacity import require_native_qemu_descriptor_capacity
 from .qemu_direct_launch import build_direct_qemu_argv
@@ -508,7 +507,7 @@ def _open_direct_qemu_guest(
     boot: _PinnedBootArtifacts, firmware: PinnedNativeQemuFirmware,
     retain_child: Callable[[_OwnedNativeQemuChild], None] | None = None,
 ) -> Iterator[QemuLaunchedGuest]:
-    """Start one guest after the managed provider consumes the durable launch claim."""
+    """Prepare one guest, then consume its durable launch claim at guard spawn."""
     owner = intent.owner
     if (
         intent.operation is not BatchOperation.START_PAUSED or owner.run_id != budget.run_id
@@ -517,8 +516,6 @@ def _open_direct_qemu_guest(
         != (guest.port.instance_id, guest.port.attachment.machine_id, guest.binding.domain_uuid)
     ):
         raise ContainmentRejected("The native QEMU launch differs from the original batch owner")
-    if journal.native_guard_dispatch(owner) != NativeGuardDispatch(None, None):
-        raise RecoveryRequired("Native QEMU launch requires a fresh durable guard marker")
     _require_native_launch(namespace, policy, budget)
     serial_identity = _check_serial(serial_fd, policy.uid)
     kernel_fd, initrd_fd = boot.kernel_fd, boot.initrd_fd
@@ -554,9 +551,14 @@ def _open_direct_qemu_guest(
             executable.recheck()
             boot.recheck()
             firmware.recheck()
+
+            def claim_dispatch() -> None:
+                journal.claim_start_dispatch(intent, native_guard_required=True, native_namespace=namespace.identity)
+
             child = spawn_guarded_qemu(
                 argv, executable_fd=executable.fd, inherited=inherited, serial_limit_bytes=policy.serial_limit_bytes,
                 source_uid=policy.uid, budget=budget, release_fd=release_fd, firmware_fd=firmware.directory_fd,
+                claim_dispatch=claim_dispatch,
             )
             reader.close()
             try:
@@ -723,7 +725,7 @@ def open_native_qemu_ethernet_batch(
 
         with open_qmp_ethernet_batch_provider(
             journal, namespace=namespace, launch=launch, expected_version=policy.qemu_version, operator_authorized=True,
-            native_guard_required=True,
+            native_guard_required=True, defer_native_dispatch=True,
         ) as provider:
             managed = NativeQemuEthernetBatch(
                 lease, provider, environments, namespace, children, policy=policy, prepare_inputs=prepare_inputs,

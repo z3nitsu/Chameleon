@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from math import inf
 import os
 import subprocess
@@ -104,11 +105,14 @@ def require_qemu_guard_preflight(*, source_uid: int, serial_limit_bytes: int) ->
 def spawn_guarded_qemu(
     argv: tuple[str, ...], *, executable_fd: int, inherited: tuple[int, ...],
     release_fd: int, firmware_fd: int, serial_limit_bytes: int, source_uid: int, budget: Budget,
+    claim_dispatch: Callable[[], None],
 ) -> subprocess.Popen[bytes]:
     """Launch the caller's prevalidated QEMU argv as a directly owned child.
 
     The caller pins the executable, validates the closed argv and descriptors,
-    and holds the launch identity and deployment lease. It supplies the read
+    and holds the launch identity and deployment lease. The dispatch callback
+    must durably consume the exact START claim and is called immediately
+    before spawning. The caller supplies the read
     end of a fresh private pipe and keeps sole ownership of its writer. After
     acquiring the child's pidfd and registering cleanup, the caller may send
     one byte (0x01) to allow QEMU to execute. Closing the writer without that
@@ -116,6 +120,8 @@ def spawn_guarded_qemu(
     and closes its descriptor before exec. The caller retains and reaps the
     returned child.
     """
+    if not callable(claim_dispatch):
+        raise QemuExecGuardError("Guarded QEMU launch requires a durable dispatch claim")
     gid = _checked_guard_gid(source_uid=source_uid, serial_limit_bytes=serial_limit_bytes)
     if type(inherited) is not tuple or len(inherited) != 5:
         raise QemuExecGuardError("Guarded QEMU launch requires exactly five inherited guest descriptors")
@@ -139,6 +145,7 @@ def spawn_guarded_qemu(
         str(firmware_fd), *argv,
     )
     budget.check()
+    claim_dispatch()
     return subprocess.Popen(
         command, executable="/proc/self/exe", cwd="/", env={}, close_fds=True, pass_fds=descriptors,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

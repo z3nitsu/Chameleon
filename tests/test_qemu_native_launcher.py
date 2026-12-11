@@ -15,7 +15,7 @@ from threading import Event
 from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import ANY, MagicMock, Mock, call, patch
 
 from chameleon.boot_artifacts import BootArtifactError, _PinnedBootArtifacts
 from chameleon.console_capture import LogIdentity
@@ -463,6 +463,7 @@ class NativeQemuLauncherTests(unittest.TestCase):
                 options = provider.call_args.kwargs
                 self.assertEqual(options["expected_version"], (10, 2, 1))
                 self.assertTrue(options["native_guard_required"])
+                self.assertTrue(options["defer_native_dispatch"])
                 intent = self.start_intent()
                 with options["launch"](intent, self.budget) as guest:
                     profile = guest.started.candidate.profile
@@ -873,7 +874,14 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.signal_pidfd = self.enterContext(patch("chameleon.qemu_native_launcher.signal.pidfd_send_signal", create=True))
         self.await_child = self.enterContext(patch("chameleon.qemu_native_launcher._await_confined_qemu", side_effect=self.observe_child))
 
-    def spawn_child(self, *_args, **_kwargs):
+    def spawn_child(self, *_args, claim_dispatch, **_kwargs):
+        if hasattr(self, "owner"):
+            self.assertIsNone(self.journal.native_guard_dispatch(self.owner))
+        claim_dispatch()
+        if hasattr(self, "owner"):
+            marker = self.journal.native_guard_dispatch(self.owner)
+            self.assertIsNotNone(marker)
+            self.assertIsNone(marker.identity)
         self.trace.append("spawn")
         for endpoint in self.channels:
             endpoint.close.assert_not_called()
@@ -933,11 +941,13 @@ class NativeQemuLauncherTests(unittest.TestCase):
         return BatchGeneration(_PID, _START_TICKS, sha256(expected_argv).hexdigest())
 
     def start_intent(self, *, native_guard_required=True):
-        owners = self.journal.reserve(RUN, NAMESPACE.boot_id)
+        owners = self.journal.reserve(RUN, NAMESPACE.boot_id, native_guard_required=native_guard_required,
+                                      native_namespace=NAMESPACE if native_guard_required else None)
         role = self.guests[0].port.attachment.machine_id
         self.owner = next(item for item in owners if item.member.machine_id == role)
         intent = self.journal.begin(self.owner, BatchOperation.START_PAUSED)
-        self.journal.claim_start_dispatch(intent, native_guard_required=native_guard_required)
+        if not native_guard_required:
+            self.journal.claim_start_dispatch(intent)
         return intent
 
     def open_guest(self, *, native_guard_required=True):
@@ -979,7 +989,8 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.spawn.assert_called_once_with(argv, executable_fd=_EXECUTABLE_FD,
                                           inherited=(_KERNEL_FD, _INITRD_FD, _SERIAL_FD, _ETHERNET_CHILD, _MONITOR_CHILD),
                                           release_fd=_GATE_READER, firmware_fd=_FIRMWARE_FD,
-                                          serial_limit_bytes=self.policy.serial_limit_bytes, source_uid=UID, budget=self.budget)
+                                          serial_limit_bytes=self.policy.serial_limit_bytes, source_uid=UID, budget=self.budget,
+                                          claim_dispatch=ANY)
         self.assertEqual(self.firmware.recheck.call_count, 3)
         self.pipe2.assert_called_once_with(os.O_CLOEXEC)
         self.assertEqual(self.socketpair.call_args_list, [call(socket.AF_UNIX, socket.SOCK_STREAM)] * 2)
@@ -1011,6 +1022,69 @@ class NativeQemuLauncherTests(unittest.TestCase):
         self.pidfd_open.assert_not_called()
         for endpoint in self.channels:
             endpoint.close.assert_called_once_with()
+
+    def test_preparation_failure_settles_on_fresh_native_recovery_without_process_probe(self):
+        self.script_native_launch()
+        self.open_console.side_effect = None
+        self.open_console.return_value = nullcontext(_SERIAL_FD)
+        failure = QemuNativeFirmwareError("scripted launch firmware drift")
+        self.firmware.recheck.side_effect = (None, failure)
+        with self.open_batch() as managed, self.assertRaises(RecoveryRequired) as caught:
+            managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+        self.assertIs(caught.exception.__cause__, failure)
+        self.spawn.assert_not_called()
+        self._recover_after_unfinished_start(claimed=False)
+
+    def test_spawn_failure_after_claim_stays_pending_on_fresh_native_recovery(self):
+        self.script_native_launch()
+        self.open_console.side_effect = None
+        self.open_console.return_value = nullcontext(_SERIAL_FD)
+        failure = OSError("scripted lost spawn result")
+
+        def lost_spawn_result(*_args, claim_dispatch, **_kwargs):
+            claim_dispatch()
+            raise failure
+
+        self.spawn.side_effect = lost_spawn_result
+        with self.open_batch() as managed, self.assertRaises(RecoveryRequired) as caught:
+            managed.serve(self.namespace, budget=self.budget, max_ports=2, max_frames_per_port=1, operator_authorized=True)
+        self.assertIs(caught.exception.__cause__, failure)
+        self.spawn.assert_called_once()
+        self._recover_after_unfinished_start(claimed=True)
+
+    def _recover_after_unfinished_start(self, *, claimed):
+        reopened = QemuBatchJournal(self.journal_path, deployment_sha256=DEPLOYMENT,
+                                    members=self.enrollment.members, existing_only=True)
+        self.assertEqual(reopened.active_run_id(), RUN)
+        self.assertEqual(reopened.native_namespace(RUN), NAMESPACE)
+        pending, = (state for state in reopened.states(RUN) if state.pending is not None)
+        self.assertEqual((pending.phase, pending.pending.operation, pending.generation),
+                         (BatchPhase.RESERVED, BatchOperation.START_PAUSED, None))
+        marker = reopened.native_guard_dispatch(pending.owner)
+        self.assertEqual(marker is not None, claimed)
+        if claimed:
+            self.assertIsNone(marker.identity)
+        self.open_state.return_value = nullcontext(SimpleNamespace(journal=reopened, recheck=Mock()))
+        self.open_console.reset_mock()
+        with (
+            patch("chameleon.qemu_qmp_provider.prove_qemu_guard_absent") as probe,
+            patch("chameleon.qemu_qmp_provider.open_journaled_qemu_control") as monitor,
+            self.open_batch(recover=True) as recovery,
+        ):
+            if claimed:
+                with self.assertRaisesRegex(RecoveryRequired, "cleanup remains unresolved"):
+                    recovery.stop(budget=self.budget)
+                self.assertIn(pending, reopened.states(RUN))
+                self.assertEqual(reopened.active_run_id(), RUN)
+            else:
+                recovery.stop(budget=self.budget)
+                self.assertIsNone(reopened.active_run_id())
+                self.assertTrue(all(state.phase is BatchPhase.RETIRED for state in reopened.states(RUN)))
+            probe.assert_not_called()
+            monitor.assert_not_called()
+        self.open_console.assert_not_called()
+        self.pidfd_open.assert_not_called()
+        self.release.assert_not_called()
 
     def assert_unreleased_guard_reaped(self):
         self.release.assert_not_called()
@@ -1086,9 +1160,10 @@ class NativeQemuLauncherTests(unittest.TestCase):
 
     def test_generic_claim_cannot_start_a_native_guard(self):
         self.script_native_launch()
-        with self.assertRaisesRegex(RecoveryRequired, "durable guard marker"), self.open_guest(native_guard_required=False):
+        with self.assertRaisesRegex(RecoveryRequired, "claim is absent or already consumed"), self.open_guest(native_guard_required=False):
             self.fail("An unguarded dispatch claim launched the native shim")
-        self.spawn.assert_not_called()
+        self.assertNotIn("spawn", self.trace)
+        self.pidfd_open.assert_not_called()
 
     def test_failure_to_record_guard_closes_gate_without_releasing_guest(self):
         self.script_native_launch()

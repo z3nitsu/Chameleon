@@ -42,11 +42,12 @@ class GuardedQemuSpawnTests(unittest.TestCase):
         self.enterContext(patch.object(guard, "os", self.os))
         self.enterContext(patch.dict(sys.modules, {"resource": self.resource}))
         self.popen = self.enterContext(patch.object(guard.subprocess, "Popen"))
+        self.claim = Mock()
 
     def _spawn(self, argv=_ARGV, **overrides):
         params = dict(
             executable_fd=_EXEC, inherited=_INHERITED, release_fd=_RELEASE, firmware_fd=_FIRMWARE,
-            serial_limit_bytes=_LIMIT, source_uid=_UID, budget=self.budget,
+            serial_limit_bytes=_LIMIT, source_uid=_UID, budget=self.budget, claim_dispatch=self.claim,
         )
         return guard.spawn_guarded_qemu(argv, **(params | overrides))
 
@@ -54,6 +55,7 @@ class GuardedQemuSpawnTests(unittest.TestCase):
         child = Mock()
 
         def dispatch(*_args, **_kwargs):
+            self.claim.assert_called_once_with()
             self.cancel.set()
             return child
 
@@ -70,6 +72,7 @@ class GuardedQemuSpawnTests(unittest.TestCase):
     def test_refuses_wrong_credentials_argv_descriptor_or_limit_before_popen(self):
         for edits in (
             {"source_uid": 0}, {"source_uid": _UID + 1}, {"inherited": (_EXEC, *_INHERITED[1:])},
+            {"claim_dispatch": None},
             {"inherited": _INHERITED[:-1]}, {"executable_fd": 1}, {"executable_fd": True},
             {"release_fd": _EXEC}, {"release_fd": _INHERITED[0]}, {"release_fd": True}, {"release_fd": 2},
             {"firmware_fd": _EXEC}, {"firmware_fd": _INHERITED[4]}, {"firmware_fd": _RELEASE},
@@ -83,6 +86,7 @@ class GuardedQemuSpawnTests(unittest.TestCase):
         self.os.getresgid.return_value = (_GID, _GID + 1, _GID)
         with self.assertRaises(guard.QemuExecGuardError):
             self._spawn()
+        self.claim.assert_not_called()
         self.popen.assert_not_called()
 
     def test_cancellation_and_infinite_deadline_never_spawn(self):
@@ -91,6 +95,16 @@ class GuardedQemuSpawnTests(unittest.TestCase):
         self.cancel.set()
         with self.assertRaises(RunCancelled):
             self._spawn()
+        self.claim.assert_not_called()
+        self.popen.assert_not_called()
+
+    def test_failed_durable_claim_prevents_spawn(self):
+        failure = OSError("scripted durable claim write failure")
+        self.claim.side_effect = failure
+        with self.assertRaises(OSError) as caught:
+            self._spawn()
+        self.assertIs(caught.exception, failure)
+        self.claim.assert_called_once_with()
         self.popen.assert_not_called()
 
     def test_read_only_preflight_accepts_exact_hard_limit_even_with_lower_soft_limit(self):
