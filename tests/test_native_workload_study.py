@@ -7,6 +7,7 @@ from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -62,6 +63,15 @@ def _capture(pair, run_id, boot_id, index, offset):
     return replace(original, run_id=run_id, exits=exits, broker_capture=capture)
 
 
+def compare_cli(kind, packets, *options):
+    args = ["network", "compare-workloads", "--kind", kind, *options]
+    for directory, pin in packets:
+        args.extend(("--packet", str(directory), pin))
+    with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+        code = main(args)
+    return code, out.getvalue(), err.getvalue()
+
+
 class NativeWorkloadStudyTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -114,13 +124,7 @@ class NativeWorkloadStudyTests(unittest.TestCase):
         return directory, pin
 
     def _cli(self, *packets):
-        args = ["network", "compare-workloads", "--kind", "udp-batch"]
-        for directory, pin in packets:
-            args.extend(("--packet", str(directory), pin))
-        out, err = StringIO(), StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
-            code = main(args)
-        return code, out.getvalue(), err.getvalue()
+        return compare_cli("udp-batch", packets)
 
     def test_cli_reports_three_ordered_measurements_with_exact_artifact_references(self):
         packets = (self.first, self._write(2), self._write(3))
@@ -210,6 +214,64 @@ class NativeWorkloadStudyTests(unittest.TestCase):
                 code, out, err = self._cli(b, a)
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn("memory.max", json.loads(err)["error"])
+
+    def test_required_leaf_limit_preserves_measurements_and_independent_event_deltas(self):
+        limit = 1 << 30
+        profile = self._profile()
+        packets = (
+            self._write(3, profile=profile, memory={"limit": limit, "events": (1, 2, 3, 4, 5)}),
+            self._write(2, profile=profile, memory={"limit": limit}),
+        )
+        original = compare_native_workloads(packets, kind="udp-batch")
+        self.assertEqual(original["schema_version"], 1)
+        self.assertNotIn("required_leaf_memory_bytes", original)
+        checked = compare_native_workloads(packets, kind="udp-batch", required_leaf_memory_bytes=limit)
+        self.assertEqual(checked, {**original, "schema_version": 3, "required_leaf_memory_bytes": limit})
+        self.assertEqual(checked["runs"][1]["memory_control"]["events_delta"], {
+            "low": 1, "high": 2, "max": 3, "oom": 4, "oom_kill": 5,
+        })
+        for extras in ((), ("--include-storage",)) if sys.platform == "linux" else ((),):
+            with self.subTest(options=extras):
+                code, out, err = compare_cli("udp-batch", packets, "--require-leaf-memory-bytes", str(limit), *extras)
+                self.assertEqual((code, err), (0, ""))
+                report = json.loads(out)
+                self.assertEqual((report["schema_version"], report["required_leaf_memory_bytes"]), (3, limit))
+                self.assertEqual(report["workload_inputs_sha256"], original["workload_inputs_sha256"])
+                self.assertEqual("storage" in report, bool(extras))
+                for actual, prior in zip(report["runs"], original["runs"], strict=True):
+                    self.assertEqual({key: actual[key] for key in prior}, prior)
+                for wrong in (limit - 1, limit + 1):
+                    code, out, err = compare_cli("udp-batch", packets, "--require-leaf-memory-bytes", str(wrong), *extras)
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertIn("memory.max", json.loads(err)["error"])
+
+    def test_required_leaf_limit_refuses_uniformly_legacy_unlimited_or_zero_measurements(self):
+        profile = self._profile()
+        for i, memory in enumerate((None, {"limit": None}, {"limit": 0})):
+            with self.subTest(memory=memory):
+                packets = tuple(self._write(n + 2 * i, profile=profile, memory=memory) for n in (2, 3))
+                self.assertEqual(compare_native_workloads(packets, kind="udp-batch")["schema_version"], 1)
+                with self.assertRaisesRegex(EvidenceError, r"memory\.max"):
+                    compare_native_workloads(packets, kind="udp-batch", required_leaf_memory_bytes=1 << 30)
+                code, out, err = compare_cli("udp-batch", packets, "--require-leaf-memory-bytes", str(1 << 30))
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("memory.max", json.loads(err)["error"])
+
+    def test_invalid_and_duplicate_limit_requirements_fail_before_reading_packets(self):
+        missing = (self.root / ("f" * 32), "f" * 64)
+        packets = (missing, self.first)
+        for value in (True, False, 0, -1, 2**64, 1.0, "1"):
+            with self.subTest(value=value), self.assertRaisesRegex(EvidenceError, r"memory\.max"):
+                compare_native_workloads(packets, kind="udp-batch", required_leaf_memory_bytes=value)
+        flag = "--require-leaf-memory-bytes"
+        for value in ("0", "01", "+1", "1.0", "1 ", "max", str(2**64), ""):
+            with self.subTest(value=value):
+                code, out, err = compare_cli("udp-batch", packets, flag, value)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("memory.max", json.loads(err)["error"])
+        code, out, err = compare_cli("udp-batch", packets, flag, "1234", flag, "1234")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("only once", json.loads(err)["error"])
 
     def test_rejects_one_changed_launch_setting_at_a_time(self):
         baseline = self._write(2, profile=self._profile())

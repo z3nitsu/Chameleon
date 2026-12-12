@@ -11,9 +11,10 @@ from pathlib import Path
 import sys
 from typing import Any, cast
 
+from .cgroup_counters import _MAX_COUNTER
 from .config import decode_json_object
 from .evidence_allocation import EvidenceAllocationError, _AllocationTarget, _STAT_BLOCK_BYTES
-from .evidence_manifest import EvidenceError, _SHA256, canonical_json, experiment_id
+from .evidence_manifest import EvidenceError, _SHA256, _unsigned, canonical_json, experiment_id
 from .isolation_study_packet import _VerifiedIsolationStudy, _read_verified_isolation_study
 from .native_packet_allocation import observe_native_packet_allocation
 from .udp_peer_probe_batch_packet import _VerifiedUdpProbeBatchPacket, _read_verified_udp_probe_batch_packet
@@ -123,10 +124,15 @@ def _measured_run(stack: ExitStack, target: _AllocationTarget, pin: str, kind: s
 
 def compare_native_workloads(
     packets: tuple[tuple[Path, str], ...], *, kind: str, include_storage: bool = False,
+    required_leaf_memory_bytes: int | None = None,
 ) -> dict[str, object]:
-    """Verify one bounded series and optionally measure the same files on Linux."""
+    """Verify a series against an optional finite leaf limit and optionally measure its files on Linux."""
     if type(include_storage) is not bool:
         raise EvidenceError("Storage selection must be a boolean")
+    if required_leaf_memory_bytes is not None and not _unsigned(
+        required_leaf_memory_bytes, "required leaf memory.max byte count", _MAX_COUNTER,
+    ):
+        raise EvidenceError("The required leaf memory.max byte count must be positive")
     if type(kind) is not str or kind not in ("udp-batch", "isolation-study"):
         raise EvidenceError("Choose one native UDP batch or isolation study packet kind")
     if type(packets) is not tuple or not 2 <= len(packets) <= MAX_WORKLOAD_RUNS:
@@ -146,7 +152,8 @@ def compare_native_workloads(
         pins.add(pin)
 
     if not include_storage:
-        return _compare([_read_run(path, pin, kind) for path, pin in packets], kind, include_storage=False)
+        runs = [_read_run(path, pin, kind) for path, pin in packets]
+        return _compare(runs, kind, include_storage=False, required_leaf_memory_bytes=required_leaf_memory_bytes)
     if sys.platform != "linux":
         raise EvidenceError("Native workload allocation measurement requires Linux")
     # Bind every directory before reading the first marker. Retain the handles
@@ -155,19 +162,28 @@ def compare_native_workloads(
         targets = [(_AllocationTarget.select(path.absolute().parent, path.name), pin) for path, pin in packets]
         with ExitStack() as stack:
             runs = [_measured_run(stack, target, pin, kind) for target, pin in targets]
-            return _compare(runs, kind, include_storage=True)
+            return _compare(runs, kind, include_storage=True, required_leaf_memory_bytes=required_leaf_memory_bytes)
     except EvidenceAllocationError as exc:
         raise EvidenceError(str(exc)) from exc
     except OSError as exc:
         raise EvidenceError("Could not finish measuring native workload storage") from exc
 
 
-def _compare(runs: list[_Run], kind: str, *, include_storage: bool) -> dict[str, object]:
+def _compare(
+    runs: list[_Run], kind: str, *, include_storage: bool, required_leaf_memory_bytes: int | None,
+) -> dict[str, object]:
     runs.sort(key=lambda run: run.values["window_start_ns"])
     first = runs[0]
     # A recorded null means the kernel returned "max". Older measurements omit the key.
     unrecorded = object()
     limit = first.inputs.get("leaf_memory_limit_bytes", unrecorded)
+    if required_leaf_memory_bytes is not None:
+        if limit is unrecorded:
+            raise EvidenceError("The required leaf memory.max was not recorded")
+        if limit is None:
+            raise EvidenceError("The recorded leaf memory.max is unlimited but a finite limit was required")
+        if limit != required_leaf_memory_bytes:
+            raise EvidenceError("The recorded leaf memory.max differs from the required byte limit")
     scopes: set[str] = set()
     launches: set[str] = set()
     generations: set[tuple[int, int]] = set()
@@ -223,8 +239,11 @@ def _compare(runs: list[_Run], kind: str, *, include_storage: bool) -> dict[str,
         limitations.append(
             "Logical packet bytes include the completion marker. Filesystem allocation and temporary storage require separate measurements."
         )
+    version = 2 if include_storage else 1
     return {
-        "schema_version": 2 if include_storage else 1, "scope": "native-workload-comparison", "packet_kind": kind,
+        "schema_version": 3 if required_leaf_memory_bytes is not None else version,
+        "scope": "native-workload-comparison", "packet_kind": kind,
+        **({"required_leaf_memory_bytes": required_leaf_memory_bytes} if required_leaf_memory_bytes is not None else {}),
         "packet_version": first.version, "boot_id": first.boot_id, "run_count": len(rows),
         "guest_count": first.values["guest_count"], "workload_inputs": first.inputs,
         "workload_inputs_sha256": sha256(canonical_json(first.inputs)).hexdigest(),

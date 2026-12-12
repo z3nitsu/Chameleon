@@ -3,7 +3,9 @@
 
 from dataclasses import replace
 from hashlib import sha256
+import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -13,7 +15,7 @@ from chameleon.native_workload_study import compare_native_workloads
 from cgroup_fixtures import with_memory_control
 from test_cgroup_workload_evidence import snapshot
 from test_isolation_study_packet import listener_observations, measured_observations
-from test_native_workload_study import extend_console, launch_profile
+from test_native_workload_study import compare_cli, extend_console, launch_profile
 from test_qemu_batch_journal import BOOT, RUN
 
 
@@ -140,6 +142,43 @@ class IsolationWorkloadStudyTests(unittest.TestCase):
         for series in ((first, changed), (legacy, second)):
             with self.assertRaisesRegex(EvidenceError, r"memory\.max"):
                 compare_native_workloads(series, kind="isolation-study")
+
+    def test_requires_each_isolation_measurement_to_match_the_independent_leaf_limit(self):
+        limit = 2 << 30
+        profile = launch_profile(tuple(entry.guest for group in self.groups for entry in group.guests))
+        original = replace(self.original, workload=replace(self.original.workload, launch_profile=profile))
+
+        def measured(result, maximum):
+            workload = with_memory_control(result.workload, limit=maximum, events=(1, 5, 1, 0, 0))
+            return self._write(self.groups, replace(result, workload=workload))
+
+        first = measured(original, limit)
+        second = measured(_repeat(original), limit)
+        changed = measured(_repeat(original), limit + 1)
+        packets = (second, first)
+        baseline = compare_native_workloads(packets, kind="isolation-study")
+        for storage in (False, True) if sys.platform == "linux" else (False,):
+            options = ("--include-storage",) if storage else ()
+            with self.subTest(storage=storage):
+                report = compare_native_workloads(
+                    packets, kind="isolation-study", include_storage=storage, required_leaf_memory_bytes=limit,
+                )
+                self.assertEqual((report["schema_version"], report["required_leaf_memory_bytes"]), (3, limit))
+                self.assertEqual(report["workload_inputs"], baseline["workload_inputs"])
+                self.assertEqual("storage" in report, storage)
+                self.assertEqual([row["memory_control"]["events_delta"]["high"] for row in report["runs"]], [5, 5])
+                code, out, err = compare_cli("isolation-study", packets, "--require-leaf-memory-bytes", str(limit), *options)
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(json.loads(out)["required_leaf_memory_bytes"], limit)
+                code, out, err = compare_cli(
+                    "isolation-study", (changed, first), "--require-leaf-memory-bytes", str(limit), *options,
+                )
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("memory.max", json.loads(err)["error"])
+                with self.assertRaisesRegex(EvidenceError, r"memory\.max"):
+                    compare_native_workloads(
+                        packets, kind="isolation-study", include_storage=storage, required_leaf_memory_bytes=limit + 1,
+                    )
 
     def test_profile_serial_limit_bounds_every_stopped_console_in_the_last_environment(self):
         profile = launch_profile(tuple(entry.guest for group in self.groups for entry in group.guests))
