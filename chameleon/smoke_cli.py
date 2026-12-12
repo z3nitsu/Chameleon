@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
+from threading import Event
 from typing import TYPE_CHECKING, Literal, cast
 
 from . import boot_artifacts
@@ -574,12 +575,15 @@ def run_blackout_command(
     expected_run_id: str | None = None, expected_publication: RunRecord | None = None,
     publication_scope: _PublicationScope | None = None,
     verify_publication: Callable[[], None] | None = None,
+    qualification_cancellation: Event | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Manage the enrolled fixture, with an optional internal qualification factory for a run."""
     if action not in ("run", "recover", "replay"):
         raise ConfigurationError("Unsupported Blackout controller action")
     if control_factory is not None and (action != "run" or not callable(control_factory)):
         raise ConfigurationError("A Blackout qualification factory requires an original run")
+    if qualification_cancellation is not None and (control_factory is None or type(qualification_cancellation) is not Event):
+        raise ConfigurationError("An existing cancellation event requires a Blackout qualification run")
     if publication_scope is not None and (not callable(publication_scope) or control_factory is None):
         raise ConfigurationError("A publication observer requires an enrolled qualification run")
     if verify_publication is not None and (expected_publication is None or not callable(verify_publication)):
@@ -684,6 +688,12 @@ def run_blackout_command(
                 result = controller.recover(expected_spec=spec, expected_run_id=expected_run_id)
             if result is None:
                 return 0, {"ok": True, "status": "no-pending-run", "record": None}
+        elif qualification_cancellation is not None:
+            # The enclosing qualification owns SIGINT and SIGTERM through
+            # cleanup and readback. A second handler would hide cancellation.
+            if qualification_cancellation.is_set():
+                raise ConfigurationError("Blackout qualification was cancelled before dispatch")
+            result = controller.run(spec, cancellation=qualification_cancellation)
         else:
             result = _run_cancellable(controller, spec)
         code, response = _record_result(result, recover=recover)

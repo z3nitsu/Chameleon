@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 import errno
@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import platform
 import sqlite3
+from threading import Event
 
 from chameleon.controller import Budget, EvidenceStatus, Outcome, Phase, RunRecord, RunSpec
 from chameleon.controller_status import inspect_controller_status
@@ -61,7 +62,7 @@ class _Session:
     lab: SmokeLab
     volume: _QualificationVolume
     policy: DirectLogStoragePolicy
-    cancelled: Callable[[], bool]
+    cancellation: Event
 
     def observe(self, record: RunRecord, stage: str) -> _Observation:
         _check_launch(self.job, self.lab, record.spec)
@@ -89,7 +90,7 @@ class _Session:
         root = self.volume.directory
 
         def factory(lab: SmokeLab, journal: SmokeJournal, spec: RunSpec) -> SmokeLibvirtControl:
-            if self.cancelled() or lab != self.lab:
+            if self.cancellation.is_set() or lab != self.lab:
                 raise QualificationError("Blackout qualification was cancelled or the enrollment changed")
             _check_launch(self.job, lab, spec)
             verify_inventory(root, first.record.run_id)
@@ -108,7 +109,7 @@ class _Session:
             if starting is not None or record.run_id != budget.run_id:
                 raise QualificationError("The quota check requires one uninterrupted terminal publication")
             if (
-                self.cancelled() or record.outcome is not Outcome.COMPLETED or record.exit_code != 0
+                self.cancellation.is_set() or record.outcome is not Outcome.COMPLETED or record.exit_code != 0
                 or record.evidence is not EvidenceStatus.COMPLETE
             ):
                 # Preserve ordinary publication of an unsuccessful run. It
@@ -121,6 +122,9 @@ class _Session:
             starting = self.observe(record, "publishing")
             self.check_baseline(first)
             budget.check()
+            if self.cancellation.is_set():
+                yield
+                return
             allocation = held.enter_context(self.volume.exhausted())
             if (
                 allocation.errno != errno.ENOSPC or allocation.capacity_bytes != self.policy.capacity_bytes
@@ -137,7 +141,7 @@ class _Session:
         with ExitStack() as held:
             result = run_blackout_command(
                 "run", lab_path=self.job.lab_path, state_path=self.job.state, world_path=self.job.world_path,
-                control_factory=factory, publication_scope=pressure,
+                control_factory=factory, publication_scope=pressure, qualification_cancellation=self.cancellation,
             )
             if starting is None or allocation is None or publication_errno != errno.ENOSPC:
                 raise QualificationError("The original publisher did not report ENOSPC under verified pressure")
@@ -211,7 +215,7 @@ def qualify(
         enrolled_qualification_volume(policy, job.state, lab.evidence_storage) as volume,
     ):
         _require_volume(baseline, volume)
-        session = _Session(job, lab, volume, policy, cancelled.is_set)
+        session = _Session(job, lab, volume, policy, cancelled)
         verify_inventory(volume.directory, baseline_run_id)
         first = session.observe(_record(job, baseline_run_id, pending=False), "baseline")
         if first.manifest_sha256 != manifest_sha256 or cancelled.is_set():
@@ -219,8 +223,8 @@ def qualify(
         pending, allocation = session.run(first)
         final = session.recover(first, pending)
         _verify_restored(lab, job, baseline, final.record.run_id)
-        if cancelled.is_set():
-            raise QualificationError("Qualification was cancelled during the publication check")
+    if cancelled.is_set():
+        raise QualificationError("Qualification was cancelled during the publication check")
     return {
         "ok": True, "scope": _SCOPE, "kernel_release": platform.release(), "python_version": platform.python_version(),
         "baseline_run_id": baseline_run_id, "baseline_manifest_sha256": manifest_sha256,

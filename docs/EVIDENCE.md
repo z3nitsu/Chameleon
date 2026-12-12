@@ -81,7 +81,14 @@ This [operator test](../tools/qualify_blackout_quota.py) uses the reviewed smoke
 
 Before launch, the tool checks the baseline, available staging capacity and the enrolled directory inventory. The controller records the second result and verifies reset before the tool opens an unnamed filler file. The allocator and publisher must each report `ENOSPC`. While the filler is held, the first bundle must remain readable, the second capture must match its staging digests, and the controller must record publication as pending. The tool closes the filler, rechecks both observations and asks a fresh controller to retry only that publication. It compares the resulting bundle with the original staged inputs and the controller lifecycle through `finish`.
 
-Require exit zero, `ok: true`, scope `native-blackout-evidence-quota`, two distinct run IDs, verified cleanup, zero additional provider mutations and no pending publication. Preserve the report, original journals and both bundles on durable storage. Verify the copied bundle digests against `baseline_manifest_sha256` and `recovered_manifest_sha256` before retiring the disposable volume. A reboot or unmount can destroy the only copy of a pending capture.
+Require exit zero, `ok: true`, scope `native-blackout-evidence-quota`, two distinct run IDs, verified cleanup, zero additional provider mutations and no pending publication. Cancellation observed before allocation skips the filler. After exhaustion, the tool releases the filler and checks the original recovery inputs even if the operator cancels. A cancelled test cannot establish a passing result.
+
+Preserve the report, original journals and both bundles on durable storage. Verify the copied bundles before retiring the disposable volume. A reboot or unmount can destroy the only copy of a pending capture. Use the independently recorded control pin and the returned `recovered_run_id` and `recovered_manifest_sha256`.
+
+```sh
+chameleon evidence verify "$ARCHIVE" "$CONTROL_ID" --manifest-sha256 "$CONTROL_PIN"
+chameleon evidence verify "$ARCHIVE" "$RECOVERED_ID" --manifest-sha256 "$RECOVERED_PIN"
+```
 
 On failure, keep the VM unavailable for scheduling. Check `chameleon status "$STATE"` and retain the original mount, state, spool and enrollment. Reconcile any identity, evidence or provider mismatch before authorizing further recovery. The qualification command expects a single clean control and cannot be rerun against a partially completed workspace. This test covers publication after cleanup. Capacity exhaustion during collection and total deployment storage require separate measurements.
 

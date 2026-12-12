@@ -160,6 +160,8 @@ After natural shutdown and complete collection, a second SQLite connection tempo
 
 Both checks require a **failed experiment** with verified cleanup. A successful qualification reports `ok: true` after checking the original disk, snapshot, sealed console digest, lifecycle history and replay refusal. Retain the returned manifest and journal digests separately. If qualification fails, inspect `chameleon status "$STATE" --history` and resolve any pending work using the original enrollment before another boot. [Recovery boundaries](THREAT_MODEL.md#blackout-fault-qualification)
 
+The console, reset and [evidence quota](EVIDENCE.md#qualify-blackout-publication-on-a-full-volume) checks share the controller's cancellation event. If the operator cancels before dispatch, the guest stays off. During a run cancellation requests a stop and leaves cleanup enabled. A cancellation observed before the fault skips the fault. If reset contention or a full evidence volume has already blocked publication, the tool still attempts the applicable recovery checks. Inspect the journal and verify the idle baseline after any interrupted test.
+
 #### Enroll the quiet control
 
 Build the reviewed quiet initramfs from the same pinned BusyBox and Linux runtime inputs used for the Blackout smoke image.

@@ -7,6 +7,7 @@ import errno
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
+import signal
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -181,6 +182,50 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         self.assertEqual(tuple(self.provider.writes), before)
         self.assertEqual(self.writes, [])
         self.assertEqual(self.original, _files(self.root / self.first))
+
+    def test_cancellation_after_factory_check_does_not_dispatch_the_guest(self):
+        before = tuple(self.provider.writes)
+        self.volume.require_staging_space.side_effect = lambda *_args, **_kwargs: signal.getsignal(signal.SIGTERM)(
+            signal.SIGTERM, None,
+        )
+        with self.assertRaises(ValueError):
+            self._qualify()
+        self.assertEqual(tuple(self.provider.writes), before)
+        self.assertEqual(self.writes, [])
+
+    def test_cancellation_before_filler_keeps_normal_publication(self):
+        check = quota._Session.check_baseline
+        seen = []
+
+        def cancel_after_observation(session, first):
+            check(session, first)
+            if not seen and self.provider.writes[-1][1] != self.first:
+                seen.append(self.provider.writes[-1][1])
+                signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+
+        with patch.object(quota._Session, "check_baseline", cancel_after_observation), self.assertRaises(ValueError):
+            self._qualify()
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(self.writes, [])
+        self.assertTrue(evidence.EvidenceBundle.open(self.root, seen[0]).verify())
+        self.assertFalse(controller_status.inspect_controller_status(self.job.state, run_id=seen[0]).record.pending)
+
+    def test_cancellation_after_filling_finishes_recovery_without_claiming_success(self):
+        @contextmanager
+        def cancel_under_pressure():
+            with self._exhausted() as receipt:
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+                yield receipt
+
+        self.volume.exhausted = cancel_under_pressure
+        with self.assertRaisesRegex(QualificationError, "cancelled"):
+            self._qualify()
+        self.assertFalse(self.pressure)
+        self.assertEqual(len(self.writes), 1)
+        current = controller_status.inspect_controller_status(self.job.state, run_id=self.pending.run_id)
+        self.assertEqual(current.status, "finished")
+        self.assertFalse(current.record.pending)
+        self.assertTrue(evidence.EvidenceBundle.open(self.root, self.pending.run_id).verify())
 
     def test_conflicting_exit_reports_publish_partial_evidence_without_pressure_or_retry(self):
         self.scenario.transcript = console(wrapper_exit=1)

@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import platform
 import sqlite3
+from threading import Event
 
 from chameleon.blackout_observation_evidence import verify_blackout_observation_events
 from chameleon.console_capture import CaptureEnd, ConsoleCaptureResult
@@ -53,10 +54,13 @@ class _CaptureProof:
 class _FaultControl(SmokeLibvirtControl):
     """Use normal admission, shutdown, capture bracketing and provider journaling."""
 
-    def __init__(self, lab: SmokeLab, journal: SmokeJournal, job: _Job, fault: str, **kwargs) -> None:
+    def __init__(
+        self, lab: SmokeLab, journal: SmokeJournal, job: _Job, fault: str, *, cancellation: Event | None = None, **kwargs,
+    ) -> None:
         super().__init__(lab, journal, **kwargs)
         self._job = job
         self._fault = fault
+        self._cancellation = cancellation
         self.receipt: BlackoutResumeFacts | None = None
         self.capture_proof: _CaptureProof | None = None
         self.contended = False
@@ -79,7 +83,10 @@ class _FaultControl(SmokeLibvirtControl):
         return self._graceful
 
     def _recover_console(self, budget: Budget, identity: SmokeRunIdentity) -> ConsoleCaptureResult:
-        if self._fault == _OVERFLOW and self._graceful and self.capture_proof is None:
+        if (
+            self._fault == _OVERFLOW and self._graceful and self.capture_proof is None
+            and (self._cancellation is None or not self._cancellation.is_set())
+        ):
             if self.receipt is None or (budget.run_id, identity) != (self.receipt.run_id, self.receipt.identity):
                 raise QualificationError("The overflow probe lost the original console enrollment")
             return recover_smoke_console(
@@ -101,6 +108,7 @@ class _FaultControl(SmokeLibvirtControl):
         capture = self.capture_proof
         if (
             operation is not Mutation.DEFINE_BLANK or self._fault != _CONTENTION or self.contended
+            or (self._cancellation is not None and self._cancellation.is_set())
             or not self._graceful or self.receipt is None or self.receipt.run_id != budget.run_id
             or capture is None or capture.end is not CaptureEnd.EOF or not capture.size_bytes
             or capture.retained_bytes != capture.size_bytes
@@ -112,6 +120,8 @@ class _FaultControl(SmokeLibvirtControl):
             # A failed qualification precondition must not obstruct ordinary cleanup.
             return super()._begin_mutation(operation, budget, recheck=recheck)
         budget.check()
+        if self._cancellation is not None and self._cancellation.is_set():
+            return super()._begin_mutation(operation, budget, recheck=recheck)
         # A separate writer reserves the database without writing a row. The ordinary
         # intent insert must fail before the controller can call the provider.
         with self._journal._database() as holder:
@@ -142,21 +152,22 @@ def _verify_quarantine(job: _Job, resume: BlackoutResumeFacts, code: int, respon
 
 
 def _run_fault(
-    lab: SmokeLab, job: _Job, fault: str, *, cancelled: Callable[[], bool] = lambda: False,
+    lab: SmokeLab, job: _Job, fault: str, *, cancellation: Event | None = None,
 ) -> tuple[BlackoutResumeFacts, _CaptureProof, dict[str, object]]:
     control: _FaultControl | None = None
 
     def factory(current: SmokeLab, journal: SmokeJournal, spec: RunSpec) -> _FaultControl:
         nonlocal control
-        if cancelled() or control is not None or current != lab:
+        if (cancellation is not None and cancellation.is_set()) or control is not None or current != lab:
             raise QualificationError("The fault requires exactly one enrolled Blackout controller")
         _check_launch(job, current, spec)
-        control = _FaultControl(current, journal, job, fault)
+        control = _FaultControl(current, journal, job, fault, cancellation=cancellation)
         return control
 
     try:
         code, response = run_blackout_command(
             "run", lab_path=job.lab_path, state_path=job.state, world_path=job.world_path, control_factory=factory,
+            qualification_cancellation=cancellation,
         )
         if control is None or control.receipt is None or control.capture_proof is None:
             raise QualificationError("The original Blackout run did not reach the requested fault")
@@ -231,10 +242,10 @@ def qualify(lab_path: Path, state: Path, world_path: Path, *, authorized_fault: 
     if type(authorized_fault) is not str or authorized_fault not in (_OVERFLOW, _CONTENTION):
         raise QualificationError("Select exactly one authorized Blackout fault")
     lab, job, baseline = _prepare_job(lab_path, state, world_path, operator_authorized=True)
-    # The managed run has its own cooperative handlers. Keep the surrounding
-    # quarantine inspection and bounded same-run recovery protected as well.
+    # Keep the same cancellation event through dispatch, quarantine inspection
+    # and bounded recovery. Cleanup retains its independent deadlines.
     with cancellation_signals() as cancellation:
-        resume, capture, response = _run_fault(lab, job, authorized_fault, cancelled=cancellation.is_set)
+        resume, capture, response = _run_fault(lab, job, authorized_fault, cancellation=cancellation)
     if cancellation.is_set():
         raise QualificationError("The qualification was cancelled during recovery")
     facts = verify_fault_journals(job.state, lab, resume.run_id, fault=authorized_fault, spec=job.spec, resume=resume)

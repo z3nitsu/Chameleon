@@ -6,6 +6,7 @@ from io import StringIO
 import json
 from pathlib import Path
 import sqlite3
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -101,6 +102,30 @@ class FaultBoundaryTests(unittest.TestCase):
         self.case._phases((Phase.RESET,))
         with self.assertRaises(BlackoutJournalError):
             check()
+
+    def test_cancellation_keeps_the_original_console_limit(self):
+        event = Event()
+        control = fault._FaultControl(self.case.lab, self.case.mutations, self.job, "console-overflow", cancellation=event)
+        control.receipt, control._graceful = self.resume, True
+        event.set()
+        budget = fault.Budget(fixtures.RUN, recovery.monotonic() + 10)
+        with (patch.object(fault.SmokeLibvirtControl, "_recover_console") as normal,
+              patch.object(fault, "recover_smoke_console") as overflow):
+            self.assertIs(control._recover_console(budget, self.resume.identity), normal.return_value)
+            normal.assert_called_once_with(budget, self.resume.identity)
+            overflow.assert_not_called()
+
+    def test_cancellation_during_reset_check_prevents_contention_and_allows_reset(self):
+        event = Event()
+        control = fault._FaultControl(self.case.lab, self.case.mutations, self.job, "reset-contention", cancellation=event)
+        control.receipt, control.capture_proof, control._graceful = self.resume, self.capture, True
+        with (patch.object(control, "_read_host_boot", return_value=fixtures.BOOT),
+              patch.object(fault, "verify_reset_ready", side_effect=lambda *args, **kwargs: event.set())):
+            intent = control._begin_mutation(Mutation.DEFINE_BLANK, fault.Budget(fixtures.RUN, recovery.monotonic() + 10))
+        self.assertTrue(event.is_set())
+        self.assertFalse(control.contended)
+        self.assertEqual(self.case.mutations.pending(), intent)
+        self.case.mutations.acknowledge(intent)
 
     def test_incomplete_collection_leaves_ordinary_reset_intent_available(self):
         control = fault._FaultControl(self.case.lab, self.case.mutations, self.job, "reset-contention")

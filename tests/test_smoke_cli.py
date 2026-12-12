@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
@@ -455,6 +456,15 @@ class SmokeCommandTests(unittest.TestCase):
         factory.assert_not_called()
         self.load_lab.assert_not_called()
         self.journal.assert_not_called()
+
+    def test_qualification_cancellation_requires_an_enrolled_controller_factory(self) -> None:
+        for cancellation, factory in ((Event(), None), (False, Mock()), (Mock(), Mock())):
+            with self.subTest(cancellation=cancellation), self.assertRaisesRegex(ConfigurationError, "cancellation event"):
+                smoke_cli.run_blackout_command(
+                    "run", lab_path=LAB_PATH, state_path=STATE_PATH, world_path=WORLD_PATH,
+                    control_factory=factory, qualification_cancellation=cancellation,
+                )
+        self.load_lab.assert_not_called()
 
     def test_qualification_factory_cannot_substitute_the_enrolled_journal(self) -> None:
         substitute = Mock(deployment_sha256=self.record.lab_binding_sha256)
