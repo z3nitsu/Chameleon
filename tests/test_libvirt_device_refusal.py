@@ -7,6 +7,7 @@ from dataclasses import replace
 from hashlib import sha256
 import os
 from pathlib import Path
+import stat
 import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -125,8 +126,8 @@ def _pin_private_share(path: str, stack: ExitStack) -> Callable[[], None]:
     flags, _ = boot_artifacts._linux_flags()
     chain = boot_artifacts._directory_chain(path, os.geteuid(), flags, stack)
     directory = chain[-1]
-    if directory.initial.st_mode & 0o077:
-        raise PreflightError("The device control share must be private to the operator")
+    if stat.S_IMODE(directory.initial.st_mode) != 0o700:
+        raise PreflightError("The device control share requires operator mode 0700")
 
     def verify() -> None:
         boot_artifacts._check_chain(chain)
@@ -186,16 +187,18 @@ def _verify_device_case(case, *, endpoint, binding, policy, baseline_xml, expect
         return storage
 
     before = observe()
+    checks = []
     if expected == "clean":
-        BoundLibvirtControl(binding, policy, runner=read).inspect_idle(budget)
+        checks.append(BoundLibvirtControl(binding, policy, runner=read).inspect_idle(budget))
     else:
         _require_rejected(case, binding, policy, read, "The domain XML differs from the reviewed digest.")
         _require_rejected(
             case, reviewed, replace(policy, lab_binding_sha256=reviewed.sha256), read,
             "The reviewed XML contains an element outside the Blackout profile.",
         )
-    after = observe()
-    case.assertTrue(before == replace(after, checked_at_utc=before.checked_at_utc), "Offline storage changed")
+    checks.append(observe())
+    for measured in checks:
+        case.assertTrue(before == replace(measured, checked_at_utc=before.checked_at_utc), "Offline storage changed")
     budget.check()
 
 

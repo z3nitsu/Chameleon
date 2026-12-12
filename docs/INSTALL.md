@@ -419,7 +419,7 @@ CHAMELEON_NATIVE_DEVICE_XML_SHA256="$EXPECTED_XML_SHA256" \
   python3 -B -m unittest discover -s tests -p test_libvirt_device_refusal.py -v
 ```
 
-Require a passing, unskipped `NativeDeviceRefusalTests` result each time. Retain the reviewed digests, case labels, provider observations and test output privately. Each changed definition must fail once against the original XML digest and again against the device policy with the changed bytes pinned in memory. Confirm the original definition, snapshot, disk and powered-off state before retiring the disposable resources. This test covers the shared blank-domain admission check. The full paired deployment still requires [separate qualification](THREAT_MODEL.md#admission-and-negative-controls).
+Require a passing, unskipped `NativeDeviceRefusalTests` result each time. Each clean check compares the idle adapter's disk measurement with the two surrounding measurements. The changed definitions must fail before the controller reaches disk inspection. In those cases, the test compares the two surrounding measurements. Only the collection timestamp may differ. Retain the reviewed digests, case labels, provider observations and test output privately. Each changed definition must fail once against the original XML digest and again against the device policy with the changed bytes pinned in memory. Confirm the original definition, snapshot, disk and powered-off state before retiring the disposable resources. This test covers the shared blank-domain admission check. The full paired deployment still requires [separate qualification](THREAT_MODEL.md#admission-and-negative-controls).
 
 #### Prepare the direct-file provider
 

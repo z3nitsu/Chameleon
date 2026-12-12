@@ -47,6 +47,7 @@ def _domain(device, baseline=ANALYSIS_BLANK):
 class DeviceRefusalControlTests(TestCase):
     def verify(
         self, expected, domain, *, pin=None, overrides=None, baseline=ANALYSIS_BLANK, endpoint=ANALYSIS, share=None,
+        storage_changes=None,
     ):
         saved = SNAPSHOT_XML.replace(DOMAIN_XML, baseline)
         binding = replace(BINDING, domain_xml_sha256=sha256(baseline).hexdigest(), snapshot_xml_sha256=sha256(saved).hexdigest())
@@ -73,6 +74,8 @@ class DeviceRefusalControlTests(TestCase):
 
         with ExitStack() as stack:
             inspect = stack.enter_context(patch("chameleon.libvirt_control.inspect_storage", return_value=storage))
+            if storage_changes is not None:
+                inspect.side_effect = [replace(storage, **change) for change in storage_changes]
             if expected == "read-only-share" and share is None:
                 # Portable XML-only cases use a synthetic POSIX path.
                 stack.enter_context(patch("test_libvirt_device_refusal._pin_private_share", return_value=Mock()))
@@ -94,6 +97,34 @@ class DeviceRefusalControlTests(TestCase):
                 self.assertEqual(set(seen), {_LIST, INFO[6:], CURRENT[6:], SNAPSHOT[6:], INACTIVE[6:]})
                 self.assertGreaterEqual(seen.count(INACTIVE[6:]), 2)
                 self.assertEqual(checks, [call(_BINDING, _POLICY)] * (3 if expected == "clean" else 2))
+
+    def test_clean_check_cannot_discard_a_changed_intermediate_disk_measurement(self):
+        for change in (
+            {"allocated_bytes": STORAGE.allocated_bytes + 4096},
+            {"file_bytes": STORAGE.file_bytes + 4096},
+            {"qcow2": replace(STORAGE.qcow2, snapshot_id="2")},
+            {"revision": replace(STORAGE.revision, changed_ns=102)},
+            {"revision": replace(STORAGE.revision, modified_ns=99)},
+        ):
+            for readings in (({}, change, {}), ({}, {}, change)):
+                with self.subTest(readings=readings), self.assertRaisesRegex(AssertionError, "Offline storage changed"):
+                    self.verify("clean", _domain(b""), storage_changes=readings)
+        self.verify("clean", _domain(b""), storage_changes=(
+            {}, {"checked_at_utc": "2026-12-08T15:00:01+00:00"}, {"checked_at_utc": "2026-12-08T15:00:02+00:00"},
+        ))
+
+    @skipUnless(sys.platform == "linux", "requires native no-follow directory checks")
+    def test_share_requires_the_reviewed_operator_mode_before_domain_queries(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        for mode in (0o500, 0o1700, 0o2700):
+            share = root / str(mode)
+            share.mkdir(mode=0o700)
+            share.chmod(mode)
+            self.assertEqual(share.stat().st_mode & 0o7777, mode)
+            query = Mock(return_value=_UUID + b"\n")
+            with self.subTest(mode=oct(mode)), self.assertRaises(PreflightError):
+                self.verify("read-only-share", _domain(_SHARE), share=share, overrides={_LIST: query})
+            query.assert_not_called()
 
     @skipUnless(sys.platform == "linux", "requires native no-follow directory checks")
     def test_matching_read_only_share_must_be_empty_and_private(self):
