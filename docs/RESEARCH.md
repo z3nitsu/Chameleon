@@ -111,6 +111,8 @@ Supply the comparison report's lowercase `manifest_sha256` when following its ev
 
 The paired packet overview omits `raw_base64`. With `record=1`, the `records` array contains only the first packet and its `raw_base64` includes the 16-byte PCAP record header and original frame. A valid number beyond the retained count returns HTTP 404. The service requires the TAP scope sealed in the host admission. A missing scope or failed verification returns HTTP 503. For older runs with an independently recorded scope, use the [packet inspection CLI](COLLECTION.md#inspect-paired-packets).
 
+The same endpoint can return `retained-paired-packet-prefix` for a [diagnostic prefix](COLLECTION.md#interrupted-packet-collection). **Run evidence → Packets** marks this as **Interrupted capture**. You can inspect the original records and per-frame kernel metadata. The final kernel packet and drop counts are unavailable. The browser rejects numeric counters for a prefix, including zero.
+
 Sealed run summaries expose their verified manifest identity as `manifest_sha256`. The workspace carries that digest into replay preparation and exports it in the plan. A replacement bundle under the same ID causes HTTP 409 when it differs from the selected digest. Sealed replay summaries expose their recorded source digest when available. [Executing a pinned replay](COMPARISON.md#executing-a-blackout-replay)
 
 In **Run evidence**, **Verify replay** checks the selected completed replay against its recorded original in the primary root. The report keeps both exit codes visible. Use the `source` selector in the replay verification API or `--source-root` in the CLI if the original is kept in a separate root. [Verifying a completed replay](COMPARISON.md#verifying-a-completed-replay)

@@ -713,16 +713,23 @@ def read_paired_packet_prefix(
     bundle: EvidenceBundle, *, expected_scope: tuple[NetworkNamespaceIdentity, int] | None = None,
 ) -> PairedPacketPrefix:
     """Verify a diagnostic prefix under the same TAP admission and unavailable coverage."""
-    if expected_scope is not None:
-        expected_scope = _checked_dns_scope(expected_scope)
-    collector = PAIRED_TRANSPORT_PCAP_COLLECTOR
-    sample = _read_verified_packet_sample(
-        bundle, expected_scope=expected_scope, include_tcp=(collector.id, collector.version) in bundle.manifest.run.collectors,
-        verified_events=bundle.verify(),
-    )
+    sample = read_paired_packet_sample(bundle, expected_scope=expected_scope)
     if not isinstance(sample, PairedPacketPrefix):
         raise NetworkSmokeStoreError("The paired capture is not an interrupted packet prefix")
     return sample
+
+
+def read_paired_packet_sample(
+    bundle: EvidenceBundle, *, expected_scope: tuple[NetworkNamespaceIdentity, int] | None = None,
+) -> PairedDnsCaptureEvidence | PairedPacketPrefix:
+    """Read retained packets for inspection, preserving the distinction between receipts."""
+    if expected_scope is not None:
+        expected_scope = _checked_dns_scope(expected_scope)
+    collector = PAIRED_TRANSPORT_PCAP_COLLECTOR
+    return _read_verified_packet_sample(
+        bundle, expected_scope=expected_scope, include_tcp=(collector.id, collector.version) in bundle.manifest.run.collectors,
+        verified_events=bundle.verify(),
+    )
 
 
 def _read_verified_packet_sample(

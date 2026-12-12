@@ -10,10 +10,12 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceError
 from .link_topology import NetworkNamespaceIdentity
 from .network_frames import ETHERNET_HEADER_BYTES, _IPV4, _IPV4_PAYLOAD_OFFSET, _TCP, _TCP_PROTOCOL, _UDP, _UDP_PROTOCOL
-from .network_smoke_store import _pcap_artifacts, read_paired_dns_capture_evidence
+from .network_smoke_store import (
+    PACKET_PREFIX_METADATA_ARTIFACT, PACKET_PREFIX_PCAP_ARTIFACT, _pcap_artifacts, read_paired_packet_sample,
+)
 from .packet_auxdata import PACKET_AUXDATA_BYTES, packet_checksum_status, validate_packet_auxdata
 from .packet_capture_pcap import iter_managed_pcap
-from .paired_dns_capture_evidence import PAIRED_TRANSPORT_PCAP_COLLECTOR, paired_udp_checksum_form
+from .paired_dns_capture_evidence import PairedPacketPrefix, paired_udp_checksum_form
 from .simulation import ANALYSIS_ADDRESS
 
 
@@ -62,12 +64,17 @@ def inspect_paired_packets(
     if type(include_raw) is not bool:
         raise EvidenceError("Raw packet inclusion requires a boolean")
 
-    collector = PAIRED_TRANSPORT_PCAP_COLLECTOR
-    include_tcp = (collector.id, collector.version) in manifest.run.collectors
-    capture = read_paired_dns_capture_evidence(bundle, expected_scope=expected_scope, include_tcp=include_tcp)
+    capture = read_paired_packet_sample(bundle, expected_scope=expected_scope)
     if record is not None and record > capture.packet_records:
         raise PacketRecordNotFound("The requested record is outside the retained paired capture")
-    pcap_id, receipt_id = _pcap_artifacts(include_tcp)
+    if isinstance(capture, PairedPacketPrefix):
+        pcap_id, receipt_id = PACKET_PREFIX_PCAP_ARTIFACT, PACKET_PREFIX_METADATA_ARTIFACT
+        scope, completeness = "retained-paired-packet-prefix", "incomplete"
+        packets = drops = None
+    else:
+        pcap_id, receipt_id = _pcap_artifacts(capture.include_tcp)
+        scope, completeness = "retained-paired-packets", "unknown"
+        packets, drops = capture.kernel_packets, capture.kernel_drops
     auxiliary = capture.packet_auxdata
     # The decoder has already required exact canonical bytes for the sealed receipt.
     metadata = capture.metadata_bytes
@@ -97,11 +104,11 @@ def inspect_paired_packets(
             row["raw_base64"] = b64encode(original).decode("ascii")
         rows.append(row)
     return {
-        "schema_version": 1, "scope": "retained-paired-packets",
+        "schema_version": 1, "scope": scope,
         "experiment_id": capture.run_id, "manifest_sha256": manifest_sha256, "pcap_sha256": capture.pcap_sha256,
-        "clock": "host-realtime", "capture_completeness": "unknown", "packet_records": capture.packet_records,
+        "clock": "host-realtime", "capture_completeness": completeness, "packet_records": capture.packet_records,
         "protocol_scope": list(capture.protocol_scope),
-        "kernel_packets": capture.kernel_packets, "kernel_drops": capture.kernel_drops,
+        "kernel_packets": packets, "kernel_drops": drops,
         "limit": capture.limit.value if capture.limit is not None else None,
         "kernel_metadata_retained": auxiliary is not None, "records": rows,
     }

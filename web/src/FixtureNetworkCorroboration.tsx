@@ -14,6 +14,7 @@ const CHECK_LABEL: Record<FixtureCorroborationStatus, string> = {
 };
 const SOURCE_LABEL: Record<FixtureCorroborationIndependentStatus, string> = {
   matched: "Linked exchange", ambiguous: "Ambiguous exchange", invalid: "Source failed verification",
+  interrupted: "Capture interrupted before verification finished",
   "not-selected": "Collector was not selected", "missing-artifacts": "Capture artifacts missing",
   "no-linked-exchange": "No linked exchange", "scope-required": "Capture scope unavailable",
 };

@@ -131,6 +131,8 @@ chameleon evidence inspect-paired-packets "$EVIDENCE_ROOT" "$RUN_ID" \
 
 The command verifies the whole bundle, capture scope, paired endpoints, normalized packet events and coverage before selecting a record. For earlier admissions without a sealed TAP scope, supply the independently recorded `--dns-scope` values described under [corroboration](COMPARISON.md#corroborate-one-network-smoke-run). The result includes every retained record in capture order, even a SYN/ACK with no event of its own. Use the packet's `raw_ref` for the header and frame, and `frame_sha256` for the frame alone. Timestamps are decimal strings in host realtime nanoseconds.
 
+Check `scope` before interpreting the result. A closed capture reports `retained-paired-packets` and includes the kernel counters. A [diagnostic prefix](#interrupted-packet-collection) reports `retained-paired-packet-prefix` with `capture_completeness` set to `incomplete`. Both `kernel_packets` and `kernel_drops` are `null`. The prefix always requires the sealed TAP admission, even when you supply an independent scope.
+
 | Field | Interpretation |
 | --- | --- |
 | `udp_checksum_form` | `full` verifies over the datagram, `partial` matches the folded pseudo-header sum, `omitted` means a zero field and `unverified` means the byte checks failed. TCP records have `null`. |

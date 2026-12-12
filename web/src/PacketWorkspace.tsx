@@ -109,7 +109,8 @@ function CaptureTable({ client, capture, anchor }: { client: ResearchClient; cap
   const selected = selection.row;
   const packets = capture.records.filter(row => filter === 'all' || row.protocol === filter);
   const first = capture.records[0]?.timestamp_ns;
-  const unretained = capture.kernel_packets - capture.kernel_drops - capture.packet_records;
+  const interrupted = capture.scope === 'retained-paired-packet-prefix';
+  const unretained = interrupted ? null : capture.kernel_packets - capture.kernel_drops - capture.packet_records;
   function select(row?: PacketRecord) {
     setSelection(previous => ({ row, revision: previous.revision + 1 }));
   }
@@ -118,6 +119,10 @@ function CaptureTable({ client, capture, anchor }: { client: ResearchClient; cap
   }, [anchor]);
   if (anchor && !initial) return <p role="alert" className="error">The event locator has no matching record in this capture.</p>;
   return <>
+    {interrupted && <p role="status" className="packet-note">
+      <strong>Interrupted capture</strong> · Only the last verified packet prefix is available.
+      These records are excluded from comparisons and have no coverage window.
+    </p>}
     <div className="run-toolbar packet-toolbar">
       <label className="field">Filter packets
         <select value={filter} onChange={event => { setFilter(event.target.value); select(); }}>
@@ -126,10 +131,11 @@ function CaptureTable({ client, capture, anchor }: { client: ResearchClient; cap
           {capture.protocol_scope.includes('tcp-http-control') && <option value="tcp">TCP controls</option>}
         </select>
       </label>
-      <p>{packets.length} of {capture.packet_records} records · {capture.kernel_drops} socket drops
-        {unretained > 0 && ` · ${unretained} additional packets outside the capture`}
+      <p>{packets.length} of {capture.packet_records} records · {interrupted
+        ? <span>Socket drops unavailable</span> : `${capture.kernel_drops} socket drops`}
+        {unretained !== null && unretained > 0 && ` · ${unretained} additional packets outside the capture`}
         {capture.limit && ` · ${capture.limit === 'capture-limit' ? 'Byte' : 'Record'} limit reached`}
-        <span className="subtle"> · Completeness unknown</span>
+        {!interrupted && <span className="subtle"> · Completeness unknown</span>}
       </p>
     </div>
     <div className="run-body packet-body" data-inspecting={Boolean(selected)}>
@@ -168,7 +174,7 @@ function CaptureTable({ client, capture, anchor }: { client: ResearchClient; cap
             <div><dt>Evidence source</dt><dd>{capture.source} · analysis TAP</dd></div>
             <div><dt>Manifest SHA-256</dt><dd className="mono">{capture.manifest_sha256}</dd></div>
             <div><dt>PCAP SHA-256</dt><dd className="mono">{capture.pcap_sha256}</dd></div>
-            <div><dt>Kernel packet count</dt><dd>{capture.kernel_packets}</dd></div>
+            <div><dt>Kernel packet count</dt><dd>{capture.kernel_packets ?? 'Unavailable'}</dd></div>
           </dl>
         </details>
       </div>

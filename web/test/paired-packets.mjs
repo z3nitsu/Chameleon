@@ -54,12 +54,14 @@ export async function checkReportPackets(page, session, { report, run, source, d
   await open.waitFor();
 }
 
-export async function checkPairedPackets(page, session, root, seed) {
+export async function checkPairedPackets(page, session, root, seed, { interrupted = false } = {}) {
   const directory = join(root, seed.id);
   const manifest = sha256(await readFile(join(directory, 'manifest.json')));
-  const pcap = await readFile(join(directory, 'artifact-paired-transport-pcap.raw'));
-  const metadata = await readFile(join(directory, 'artifact-paired-transport-metadata.raw'));
+  const stem = interrupted ? 'paired-packet-prefix' : 'paired-transport';
+  const pcap = await readFile(join(directory, `artifact-${stem}-pcap.raw`));
+  const metadata = await readFile(join(directory, `artifact-${stem}-metadata.raw`));
   const matchesPackets = url => url.origin === session.origin && url.pathname === `/api/v1/runs/${seed.id}/paired-packets`;
+  const overviewRoute = url => matchesPackets(url) && !url.searchParams.has('record');
 
   async function request(button, record) {
     const pending = page.waitForResponse(response => matchesPackets(new URL(response.url())));
@@ -85,35 +87,27 @@ export async function checkPairedPackets(page, session, root, seed) {
   await page.getByRole('button', { name: new RegExp(` run ${seed.id}$`) }).click();
   const evidence = page.getByRole('region', { name: 'Run evidence', exact: true });
   const views = evidence.getByRole('navigation', { name: 'Evidence views' });
-  const overview = await request(views.getByRole('button', { name: 'Packets', exact: true }));
-  assert.equal(overview.scope, 'retained-paired-packets');
-  assert.equal(overview.packet_records, 5);
+  const packets = views.getByRole('button', { name: 'Packets', exact: true });
+  const overview = await request(packets);
   assert.equal(overview.kernel_metadata_retained, true);
-  assert.deepEqual(overview.records.map(row => [row.record, row.protocol, row.kernel.status]), [
-    [1, 'udp', 9], [2, 'udp', 129], [3, 'tcp', 1], [4, 'tcp', 9], [5, 'tcp', 129],
-  ]);
   assert.ok(overview.records.every(row => !('raw_base64' in row)));
   const table = evidence.getByRole('table', { name: 'Paired TAP packets' });
-  const filter = evidence.getByRole('combobox', { name: 'Filter packets' });
   const inspect = number => table.getByRole('button', { name: `Inspect packet ${number}`, exact: true });
-  for (const [protocol, numbers] of [['all', [1, 2, 3, 4, 5]], ['udp', [1, 2]], ['tcp', [3, 4, 5]]]) {
-    if (protocol === 'all') assert.equal(await filter.inputValue(), 'all');
-    else await filter.selectOption(protocol);
-    for (const number of numbers) await inspect(number).waitFor();
-    assert.equal(await table.getByRole('row').count(), numbers.length + 1);
-  }
-
   const selected = evidence.getByRole('region', { name: 'Selected packet', exact: true });
   const preview = selected.locator('pre');
   async function verifyPacket(number, frameHex) {
     const detail = await request(inspect(number), number);
     const row = overview.records[number - 1];
     const { artifact_id: artifact, offset, length } = row.raw_ref;
-    assert.equal(artifact, 'paired-transport-pcap');
+    assert.equal(artifact, `${stem}-pcap`);
     const bytes = pcap.subarray(offset, offset + length);
     assert.equal(bytes.subarray(16).toString('hex'), frameHex);
     assert.equal(row.frame_sha256, sha256(bytes.subarray(16)));
-    assert.deepEqual(detail.records, [{ ...row, raw_base64: bytes.toString('base64') }]);
+    assert.deepEqual(detail, { ...overview, records: [{ ...row, raw_base64: bytes.toString('base64') }] });
+    const ref = row.kernel.raw_ref;
+    assert.equal(ref.artifact_id, `${stem}-metadata`);
+    assert.equal(ref.length, 40);
+    assert.equal(metadata.subarray(ref.offset, ref.offset + ref.length).toString('ascii'), row.kernel.raw_hex);
     await preview.waitFor();
     const lines = (await preview.textContent()).trimEnd().split('\n');
     assert.equal(lines.length, Math.ceil(length / 16));
@@ -125,15 +119,57 @@ export async function checkPairedPackets(page, session, root, seed) {
     assert.equal(await evidence.getByRole('alert').count(), 0);
   }
 
+  if (interrupted) {
+    assert.equal(overview.scope, 'retained-paired-packet-prefix');
+    assert.equal(overview.capture_completeness, 'incomplete');
+    assert.equal(overview.kernel_packets, null);
+    assert.equal(overview.kernel_drops, null);
+    assert.equal(overview.packet_records, 2);
+    await inspect(2).waitFor();
+    assert.equal(await table.getByRole('row').count(), 3);
+    const text = await evidence.innerText();
+    assert.match(text, /Interrupted capture/);
+    assert.match(text, /Socket drops unavailable/);
+    assert.doesNotMatch(text, /0 socket drops/i);
+    await verifyPacket(2, seed.response);
+    await selected.getByText(overview.records[1].kernel.raw_hex, { exact: true }).waitFor();
+
+    // An interrupted receiver has no final counters, including a zero-drop observation.
+    for (const counter of ['kernel_packets', 'kernel_drops']) {
+      await views.getByRole('button', { name: 'Network', exact: true }).click();
+      await page.route(overviewRoute, async route => {
+        const response = await route.fetch({ maxRedirects: 0 });
+        const report = await response.json();
+        await route.fulfill({ response, json: { ...report, [counter]: 0 } });
+      }, { times: 1 });
+      assert.equal((await request(packets))[counter], 0);
+      await evidence.getByRole('alert').waitFor();
+      assert.equal(await table.count(), 0);
+      assert.equal(await preview.count(), 0);
+    }
+    assert.deepEqual(await request(evidence.getByRole('button', { name: 'Retry capture', exact: true })), overview);
+    await inspect(1).waitFor();
+    return;
+  }
+
+  assert.equal(overview.scope, 'retained-paired-packets');
+  assert.equal(overview.packet_records, 5);
+  assert.deepEqual(overview.records.map(row => [row.record, row.protocol, row.kernel.status]), [
+    [1, 'udp', 9], [2, 'udp', 129], [3, 'tcp', 1], [4, 'tcp', 9], [5, 'tcp', 129],
+  ]);
+  const filter = evidence.getByRole('combobox', { name: 'Filter packets' });
+  for (const [protocol, numbers] of [['all', [1, 2, 3, 4, 5]], ['udp', [1, 2]], ['tcp', [3, 4, 5]]]) {
+    if (protocol === 'all') assert.equal(await filter.inputValue(), 'all');
+    else await filter.selectOption(protocol);
+    for (const number of numbers) await inspect(number).waitFor();
+    assert.equal(await table.getByRole('row').count(), numbers.length + 1);
+  }
+
   await verifyPacket(4, seed.tcp.syn_ack);
   const synAck = overview.records[3];
   assert.equal(synAck.tcp_flags, 0x12);
   assert.equal(synAck.timestamp_ns, '1800000001000000074');
   assert.equal(synAck.kernel.checksum_status, 'not-ready');
-  const ref = synAck.kernel.raw_ref;
-  assert.equal(ref.artifact_id, 'paired-transport-metadata');
-  assert.equal(ref.length, 40);
-  assert.equal(metadata.subarray(ref.offset, ref.offset + ref.length).toString('ascii'), synAck.kernel.raw_hex);
   assert.equal(Buffer.from(synAck.kernel.raw_hex, 'hex').readUInt32LE(), 9);
   await selected.getByText(synAck.timestamp_ns, { exact: true }).waitFor();
   await selected.getByText('not-ready', { exact: true }).waitFor();
@@ -190,7 +226,6 @@ export async function checkPairedPackets(page, session, root, seed) {
     'The packet inspector overflowed the mobile viewport.');
   await page.setViewportSize({ width: 1400, height: 950 });
 
-  const overviewRoute = url => matchesPackets(url) && !url.searchParams.has('record');
   for (const alter of [
     report => { report.source = 'candidate'; },
     report => { report.manifest_sha256 = '0'.repeat(64); },

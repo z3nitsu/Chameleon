@@ -802,7 +802,7 @@ const CORROBORATION_STATUSES = [
   'ambiguous', 'corroborated', 'invalid', 'mismatch', 'missing-fixture', 'missing-independent', 'scope-required', 'unavailable',
 ] as const;
 const CORROBORATION_INDEPENDENT_STATUSES = [
-  'ambiguous', 'invalid', 'matched', 'missing-artifacts', 'no-linked-exchange', 'not-selected', 'scope-required',
+  'ambiguous', 'interrupted', 'invalid', 'matched', 'missing-artifacts', 'no-linked-exchange', 'not-selected', 'scope-required',
 ] as const;
 const CORROBORATION_TAP_STATUSES = [
   'ambiguous', 'capture-gaps', 'paired-timestamps', 'query-observed', 'timestamps-not-increasing', 'unavailable',
@@ -985,6 +985,10 @@ function isCorroborationProtocol(protocol: FixtureCorroborationProtocol, kind: '
     || !independent.issues.every(issue => isLogicalId(issue?.code) && Number.isSafeInteger(issue.count) && issue.count > 0)
     || (independent.health !== null && (!isLogicalId(independent.health?.status)
       || independent.health.capture_completeness !== 'unknown'))) return false;
+  if (independent.status === 'interrupted') {
+    return kind === 'dns' && independent.matching_pairs === 0 && independent.health === null
+      && ['missing-independent', 'missing-fixture', 'invalid', 'unavailable'].includes(protocol.status);
+  }
   if (protocol.status === 'corroborated' || protocol.status === 'mismatch') {
     return receipt?.outcome === 'observed' && independent.status === 'matched'
       && (receiptCode === independent.pairs[0].code) === (protocol.status === 'corroborated');
@@ -1048,6 +1052,8 @@ function matchesCorroborationReport(report: FixtureNetworkCorroborationReport, r
     && report.experiment_id === runId && report.manifest_sha256 === manifestSha256
     && report.fixture?.id === 'network-smoke' && isDigest(report.fixture.sha256) && isDigest(report.world_sha256)
     && isCorroborationProtocol(report.dns, 'dns') && isCorroborationTap(report.dns.tap_observation)
+    && (report.dns.independent.status !== 'interrupted' || (report.dns.tap_observation.status === 'unavailable'
+      && report.dns.tap_observation.request === null && report.dns.tap_observation.response === null && report.tcp_tap === null))
     && isCorroborationProtocol(report.http, 'http') && isTcpTap(report) && Array.isArray(report.limitations)
     && report.limitations.length > 0 && report.limitations.length <= 16
     && report.limitations.every(line => typeof line === 'string' && line.length > 0 && line.length <= 512);

@@ -74,6 +74,8 @@ Check for unavailable DNS and HTTP receipts in Blackout and DNS `NOERROR` and HT
 
 ### Corroborate one network smoke run
 
+If `dns.independent.status` is `interrupted`, the packet collector retained a [diagnostic prefix](COLLECTION.md#interrupted-packet-collection). Even if the raw bytes contain a complete DNS exchange, the verifier reports no matching pairs, DNS interval or TCP handshake from that prefix. A separately verified simulator access log can still corroborate an HTTP receipt.
+
 Record the per-run `manifest_sha256` from the fixture profile report when accepting the sealed bundle. The verifier uses the analysis TAP scope from a verified sealed paired admission record when available. For earlier paired bundles that lack the sealed scope, supply the host boot ID, namespace device and inode, and analysis TAP ifindex from the original enrollment. If you supply a scope for a modern bundle, it must match the sealed scope. Omit `--dns-scope` for Blackout or runs without retained DNS capture.
 
 ```sh

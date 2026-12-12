@@ -40,7 +40,7 @@ import sys
 from unittest.mock import patch
 sys.path.insert(0, 'tests')
 from chameleon.console_capture import LogIdentity
-from chameleon.controller import CleanupStatus, Controller
+from chameleon.controller import CleanupStatus, Controller, EvidenceStatus, Outcome
 from chameleon.dns_frontend_probe_console import encode_dns_frontend_result
 from chameleon.dns_frontend_probe_evidence import verify_dns_frontend_probe_capture
 from chameleon.dns_frontend_study_packet import _prepare_study, verify_dns_frontend_study_packet
@@ -55,6 +55,7 @@ from chameleon.network_ethernet_shaping import ImpairmentObservation
 from chameleon.network_peer_port import EthernetPeerRouter
 from chameleon.network_policy import NetworkPolicy
 from chameleon.packet_capture_pcap import PacketCapturePcap
+from chameleon.paired_dns_capture_evidence import PairedPacketPrefix
 from chameleon.paired_http_console import encode_http_console_row
 from chameleon.qemu_batch_journal import BatchGeneration, BatchOwner
 from chameleon.qemu_dns_frontend_study import NativeDnsFrontendObservation, NativeDnsFrontendStudyResult
@@ -78,7 +79,7 @@ from test_network_dns_port import arp_request, udp_query
 from test_network_environment import grant
 from test_network_peer_port import UDP_PORT, ports_for
 from test_network_policy import BROKEN, GHOST, machine_settings
-from test_paired_dns_capture_evidence import auxdata as tap_auxdata, envelope
+from test_paired_dns_capture_evidence import AFTER as TAP_AFTER, BEFORE as TAP_BEFORE, auxdata as tap_auxdata, envelope
 from test_paired_dns_capture_store import _SCOPE as TAP_SCOPE
 from test_paired_http_store import PairedHttpStoreTests
 from test_paired_network_smoke_store import PairedNetworkSmokeStoreTests
@@ -278,7 +279,7 @@ builder.next_run = int('d' * 32, 16)
 candidate = builder.bundle(world='broken-internet', fixture_exit=0, paired=True, timeout=73)
 candidate_world = candidate.manifest.run.to_dict()
 
-def seed_corroboration(destination, run_id, *, rcode, status, retain_scope=True, include_tcp=False):
+def seed_corroboration(destination, run_id, *, rcode, status, retain_scope=True, include_tcp=False, interrupted=False):
     staged = PairedHttpStoreTests()
     startup = PairedNetworkSmokeStoreTests()
     try:
@@ -290,13 +291,12 @@ def seed_corroboration(destination, run_id, *, rcode, status, retain_scope=True,
             admission = replace(admission, capture_scope=TAP_SCOPE)
         staged._reserve(run_id=run_id, dns_scope=TAP_SCOPE, include_tcp=include_tcp)
         staged.store.stage_simulator_readiness(run_id, staged.prefix, host_admission=admission)
-        staged.store.stage_capture(run_id, fixture_console())
+        staged.store.stage_capture(run_id, fixture_console(), interrupted=interrupted)
         query, response = exchange(rcode=rcode)
         pcap = PacketCapturePcap()
         pcap.append(query, seconds=1_800_000_000, nanoseconds=950_000_000)
         pcap.append(response, seconds=1_800_000_000, nanoseconds=955_000_123)
         controls = {}
-        kernel_records = None
         if include_tcp:
             controls = dict(zip(('syn', 'syn_ack', 'ack'), handshake(), strict=True))
             # The handshake spans a second boundary beyond JavaScript's exact integer range.
@@ -304,15 +304,24 @@ def seed_corroboration(destination, run_id, *, rcode, status, retain_scope=True,
             for frame, stamp in zip(controls.values(), stamps, strict=True):
                 seconds, nanos = divmod(stamp, 1_000_000_000)
                 pcap.append(frame, seconds=seconds, nanoseconds=nanos)
-            frames = (query, response, *controls.values())
-            kernel_records = tuple(tap_auxdata(frame, word) for frame, word in zip(frames, (9, 129, 1, 9, 129), strict=True))
-        observed = envelope(pcap, run_id=run_id, kernel_packets=pcap.record_count, kernel_drops=0,
-                            include_tcp=include_tcp, packet_auxdata=kernel_records)
-        staged.store.stage_dns_capture(run_id, observed)
+        frames = (query, response, *controls.values())
+        words = (9, 129, 1, 9, 129) if include_tcp else (9, 129)
+        kernel_records = tuple(tap_auxdata(frame, word) for frame, word in zip(frames, words, strict=True))
+        terminal = staged._terminal(run_id=run_id)
+        if interrupted:
+            staged.store.stage_packet_prefix(run_id, PairedPacketPrefix(
+                run_id=run_id, before=TAP_BEFORE, after=TAP_AFTER, pcap=pcap.to_bytes(), packet_records=pcap.record_count,
+                include_tcp=include_tcp, limit=None, packet_auxdata=kernel_records,
+            ))
+            terminal = replace(terminal, outcome=Outcome.FAILED, exit_code=None, evidence=EvidenceStatus.PARTIAL)
+        else:
+            observed = envelope(pcap, run_id=run_id, kernel_packets=pcap.record_count, kernel_drops=0,
+                                include_tcp=include_tcp, packet_auxdata=kernel_records if include_tcp else None)
+            staged.store.stage_dns_capture(run_id, observed)
         access = HTTP_ACCESS_LINE.replace(b'"status":"200"', f'"status":"{status}"'.encode('ascii'))
         console = staged.prefix + encode_http_console_row(access, offset=0)
         staged.store.stage_http_capture(run_id, staged._evidence(console, run_id=run_id))
-        bundle = staged.store.publish(staged._terminal(run_id=run_id))
+        bundle = staged.store.publish(terminal)
         copytree(staged.root / run_id, destination / run_id)
         return {'id': run_id, 'world_sha256': bundle.manifest.run.to_dict()['world_sha256'],
                 'query': query.hex(), 'response': response.hex(), 'http': access.hex(),
@@ -323,6 +332,7 @@ def seed_corroboration(destination, run_id, *, rcode, status, retain_scope=True,
 
 corroboration_inputs = {
     'primary': seed_corroboration(root, '4' * 32, rcode=0, status=200, include_tcp=True),
+    'prefix': seed_corroboration(root, '3a' * 16, rcode=0, status=200, interrupted=True),
     'candidate': seed_corroboration(builder.root, '5' * 32, rcode=3, status=503),
     'legacy': seed_corroboration(builder.root, '6' * 32, rcode=0, status=200, retain_scope=False),
 }
@@ -1360,6 +1370,7 @@ try {
   await inspector.locator('pre.run-preview').filter({ hasText: /43 48 45 31/ }).waitFor();
 
   await checkPairedPackets(page, session, primaryRoot, corroborationInputs.primary);
+  await checkPairedPackets(page, session, primaryRoot, corroborationInputs.prefix, { interrupted: true });
 
   const nav = page.getByRole('navigation', { name: 'Workspace views' });
   await nav.getByRole('button', { name: 'Compare', exact: true }).click();

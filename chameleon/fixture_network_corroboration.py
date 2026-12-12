@@ -16,7 +16,8 @@ from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analy
 from .network_smoke_store import (
     DNS_METADATA_ARTIFACT, DNS_PCAP_ARTIFACT, PAIRED_HTTP_CONSOLE_ARTIFACT, PAIRED_HTTP_INDEX,
     PAIRED_HTTP_LOG_ARTIFACT, TRANSPORT_METADATA_ARTIFACT, TRANSPORT_PCAP_ARTIFACT,
-    PairedDnsScopeRequired, read_paired_dns_capture_evidence, read_paired_http_evidence,
+    PACKET_PREFIX_METADATA_ARTIFACT, PACKET_PREFIX_PCAP_ARTIFACT, PairedDnsScopeRequired, read_paired_dns_capture_evidence,
+    read_paired_http_evidence, read_paired_packet_prefix,
 )
 from .packet_capture_pcap import iter_managed_pcap
 from .paired_dns_capture_evidence import PAIRED_TRANSPORT_PCAP_COLLECTOR, paired_udp_checksum_form
@@ -99,12 +100,20 @@ def _artifact_status(
 def _matched_transport(
     bundle: EvidenceBundle, events: tuple[Event, ...], expected_scope: tuple[NetworkNamespaceIdentity, int] | None,
 ) -> tuple[_Independent, dict[str, object], dict[str, object] | None]:
+    unavailable = describe_dns_tap(None, None, match_status="unavailable")
+    if any(item.artifact_id in (PACKET_PREFIX_PCAP_ARTIFACT, PACKET_PREFIX_METADATA_ARTIFACT)
+           for item in bundle.manifest.artifacts):
+        try:
+            read_paired_packet_prefix(bundle, expected_scope=expected_scope)
+        except EvidenceError:
+            return _Independent("invalid"), unavailable, None
+        return _Independent("interrupted"), unavailable, None
+
     combined = dict(bundle.manifest.run.collectors).get(PCAP_COLLECTOR.id) == PAIRED_TRANSPORT_PCAP_COLLECTOR.version
     collector = PAIRED_TRANSPORT_PCAP_COLLECTOR if combined else PCAP_COLLECTOR
     capture_id, expected = (TRANSPORT_PCAP_ARTIFACT, _TRANSPORT_ARTIFACTS) if combined else (DNS_PCAP_ARTIFACT, _DNS_ARTIFACTS)
     artifact_status = _artifact_status(bundle, collector_id=collector.id, version=collector.version,
                                        expected=expected, reserved=_DNS_ARTIFACTS | _TRANSPORT_ARTIFACTS)
-    unavailable = describe_dns_tap(None, None, match_status="unavailable")
     if artifact_status is not None:
         return _Independent(artifact_status), unavailable, None
     try:

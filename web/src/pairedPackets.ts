@@ -23,23 +23,31 @@ export interface PacketRecord {
   kernel: PacketKernel | null;
 }
 
-export interface PacketCapture<RecordType extends PacketRecord = PacketRecord> {
-  schema_version: 1;
+type CaptureReceipt = {
   scope: 'retained-paired-packets';
+  capture_completeness: 'unknown';
+  kernel_packets: number;
+  kernel_drops: number;
+} | {
+  scope: 'retained-paired-packet-prefix';
+  capture_completeness: 'incomplete';
+  kernel_packets: null;
+  kernel_drops: null;
+};
+
+export type PacketCapture<RecordType extends PacketRecord = PacketRecord> = CaptureReceipt & {
+  schema_version: 1;
   source: EvidenceSource;
   experiment_id: string;
   manifest_sha256: string;
   pcap_sha256: string;
   clock: 'host-realtime';
-  capture_completeness: 'unknown';
   protocol_scope: string[];
   packet_records: number;
-  kernel_packets: number;
-  kernel_drops: number;
   limit: 'capture-limit' | 'record-limit' | null;
   kernel_metadata_retained: boolean;
   records: RecordType[];
-}
+};
 
 export type SelectedPacket = PacketCapture<PacketRecord & { raw_base64: string }>;
 const maxRecords = 512;
@@ -58,8 +66,7 @@ function endpoint(value: Endpoint): boolean {
   return parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
 }
 
-function kernelMatches(kernel: PacketKernel, combined: boolean, offset: number, length: number): boolean {
-  const artifact = combined ? 'paired-transport-metadata' : 'paired-dns-capture-metadata';
+function kernelMatches(kernel: PacketKernel, artifact: string, offset: number, length: number): boolean {
   if (typeof kernel?.raw_hex !== 'string' || !/^[0-9a-f]{40}$/.test(kernel.raw_hex)
     || kernel.raw_ref?.artifact_id !== artifact || kernel.raw_ref.length !== auxHexWidth
     || kernel.raw_ref.offset !== offset || !integer(offset, maxReceipt - auxHexWidth)) return false;
@@ -76,17 +83,27 @@ function kernelMatches(kernel: PacketKernel, combined: boolean, offset: number, 
 }
 
 export function validCapture(capture: PacketCapture, runId: string, manifest: string, source: EvidenceSource): boolean {
-  if (capture?.schema_version !== 1 || capture.scope !== 'retained-paired-packets'
+  if (capture?.schema_version !== 1
     || capture.source !== source || capture.experiment_id !== runId || capture.manifest_sha256 !== manifest
     || typeof capture.pcap_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(capture.pcap_sha256)
-    || capture.clock !== 'host-realtime' || capture.capture_completeness !== 'unknown'
+    || capture.clock !== 'host-realtime'
     || typeof capture.kernel_metadata_retained !== 'boolean' || !integer(capture.packet_records, maxRecords)
-    || !integer(capture.kernel_packets, 0xffffffff) || !integer(capture.kernel_drops, 0xffffffff)
     || !Array.isArray(capture.records) || capture.records.length !== capture.packet_records
     || !Array.isArray(capture.protocol_scope) || capture.protocol_scope[0] !== 'udp-dns') return false;
   const combined = capture.protocol_scope.length === 2 && capture.protocol_scope[1] === 'tcp-http-control';
   if (!combined && capture.protocol_scope.length !== 1) return false;
-  const artifact = combined ? 'paired-transport-pcap' : 'paired-dns-pcap';
+  const prefix = capture.scope === 'retained-paired-packet-prefix';
+  if (prefix) {
+    if (capture.capture_completeness !== 'incomplete' || !capture.packet_records || !capture.kernel_metadata_retained
+      || capture.kernel_packets !== null || capture.kernel_drops !== null) return false;
+  } else {
+    if (capture.scope !== 'retained-paired-packets' || capture.capture_completeness !== 'unknown'
+      || !integer(capture.kernel_packets, 0xffffffff) || !integer(capture.kernel_drops, 0xffffffff)) return false;
+    const received = capture.kernel_packets - capture.kernel_drops;
+    if (received < capture.packet_records || (capture.limit !== null && received === capture.packet_records)) return false;
+  }
+  const artifact = prefix ? 'paired-packet-prefix-pcap' : combined ? 'paired-transport-pcap' : 'paired-dns-pcap';
+  const metadata = prefix ? 'paired-packet-prefix-metadata' : combined ? 'paired-transport-metadata' : 'paired-dns-capture-metadata';
   let offset = 24;
   const start = capture.records[0]?.kernel?.raw_ref?.offset;
   for (const [index, row] of capture.records.entries()) {
@@ -104,14 +121,12 @@ export function validCapture(capture: PacketCapture, runId: string, manifest: st
       || row.udp_checksum_form !== null || row.udp_checksum_hex !== undefined) return false;
     if (capture.kernel_metadata_retained) {
       if (!row.kernel || start === undefined || start < 1 || start > 2048
-        || !kernelMatches(row.kernel, combined, start + auxHexWidth * index, row.raw_ref.length - headerBytes)) return false;
+        || !kernelMatches(row.kernel, metadata, start + auxHexWidth * index, row.raw_ref.length - headerBytes)) return false;
     } else if (row.kernel !== null) return false;
     offset += row.raw_ref.length;
   }
-  const received = capture.kernel_packets - capture.kernel_drops;
-  if (offset > maxPcap || received < capture.packet_records) return false;
+  if (offset > maxPcap) return false;
   if (capture.limit === null) return true;
-  if (received === capture.packet_records) return false;
   return capture.limit === 'record-limit' ? capture.packet_records === maxRecords
     : capture.limit === 'capture-limit' && capture.packet_records < maxRecords && offset + headerBytes + 576 > maxPcap;
 }
