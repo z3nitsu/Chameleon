@@ -20,15 +20,17 @@ from .cgroup_counters import (
 from .controller import Budget, ContainmentRejected
 from .direct_log_storage import _read_mountinfo
 from .evidence_manifest import canonical_json
-from .host_link_identity import PinnedNetworkNamespace, _boot_id, _descend, _identity, _open_directory, _require_procfs
+from .host_link_identity import (
+    PinnedNetworkNamespace, _boot_id, _descend, _identity, _namespace_fd_identity_at, _open_directory,
+    _open_namespace_entry, _require_procfs,
+)
 from .link_upper_state import _mount_id
 from .network_environment import MAX_MACHINES
 
 
 _MOUNT = "/sys/fs/cgroup"
 _CGROUP2_SUPER_MAGIC = 0x63677270
-_NS_GET_NSTYPE = 0xB703
-_NAMESPACE_TYPES = {"mnt": 0x00020000, "cgroup": 0x02000000}
+_NAMESPACES = ("mnt", "cgroup")
 _CPU_FIELDS = ("usage_usec", "user_usec", "system_usec")
 _TREE_FIELDS = ("nr_descendants", "nr_dying_descendants")
 _COUNTER_LIMITS = {
@@ -68,17 +70,6 @@ def _require_mount(raw: bytes, mount_id: int, device: int) -> None:
         or fields[2:4] != [expected_device, b"/"] or filesystem[0] != b"cgroup2"
     ):
         raise CgroupResourceError("Cgroup inspection requires a full unified hierarchy at the canonical mount point")
-
-
-def _pin_namespace(stack: ExitStack, namespace_dir: int, name: str) -> int:
-    import fcntl
-
-    # Open only a fixed proc magic link and check the resulting namespace type.
-    fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC, dir_fd=namespace_dir)
-    stack.callback(os.close, fd)
-    if fcntl.ioctl(fd, _NS_GET_NSTYPE) != _NAMESPACE_TYPES[name]:
-        raise CgroupResourceError("The calling process has an unexpected Linux namespace type")
-    return fd
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,8 +113,9 @@ class _CurrentCgroup:
     proc_mount: int
     task: int
     fdinfo: int
+    descriptors: int
     namespace_dir: int
-    namespaces: dict[str, int]
+    namespaces: dict[str, tuple[int, tuple[int, int]]]
     pid: int
     tid: int
     boot_id: str
@@ -143,9 +135,19 @@ class _CurrentCgroup:
             or _boot_id(self.proc) != self.boot_id
         ):
             raise CgroupResourceError("The observer thread, proc mount, or Linux boot changed")
-        for name, fd in self.namespaces.items():
-            if _identity(os.stat(name, dir_fd=self.namespace_dir)) != _identity(os.fstat(fd)):
-                raise CgroupResourceError("The observer's cgroup or mount namespace changed")
+        namespace_dir = os.fstat(self.namespace_dir)
+        if (
+            _identity(os.stat("ns", dir_fd=self.task, follow_symlinks=False)) != _identity(namespace_dir)
+            or _mount_id(self.fdinfo, self.namespace_dir, namespace_dir.st_ino) != self.proc_mount
+        ):
+            raise CgroupResourceError("The observer's namespace directory changed")
+        with ExitStack() as current_namespaces:
+            for name, (fd, expected) in self.namespaces.items():
+                _, current = _open_namespace_entry(
+                    current_namespaces, self.namespace_dir, name, fdinfo=self.fdinfo, descriptors=self.descriptors,
+                )
+                if current != expected or _namespace_fd_identity_at(self.fdinfo, self.descriptors, fd, name) != expected:
+                    raise CgroupResourceError("The observer's cgroup or mount namespace changed")
         root = os.fstat(self.chain[0])
         if (
             _identity(os.stat(_MOUNT, follow_symlinks=False)) != _identity(root)
@@ -228,11 +230,15 @@ def open_current_cgroup(*, budget: Budget) -> Iterator[_CurrentCgroup]:
                 raise CgroupResourceError("The proc mount does not identify the calling thread")
             task = _descend(stack, proc, str(pid), "task", str(tid))
             fdinfo = _open_directory(stack, "fdinfo", parent=task)
+            descriptors = _open_directory(stack, "fd", parent=task)
             namespace_dir = _open_directory(stack, "ns", parent=task)
             proc_mount = _mount_id(fdinfo, proc, os.fstat(proc).st_ino)
-            if any(_mount_id(fdinfo, fd, os.fstat(fd).st_ino) != proc_mount for fd in (task, fdinfo, namespace_dir)):
+            if any(_mount_id(fdinfo, fd, os.fstat(fd).st_ino) != proc_mount for fd in (task, fdinfo, descriptors, namespace_dir)):
                 raise CgroupResourceError("The observer's proc directories crossed their mount boundary")
-            namespaces = {name: _pin_namespace(stack, namespace_dir, name) for name in _NAMESPACE_TYPES}
+            namespaces = {
+                name: _open_namespace_entry(stack, namespace_dir, name, fdinfo=fdinfo, descriptors=descriptors)
+                for name in _NAMESPACES
+            }
             boot_id = _boot_id(proc)
             membership = _open_entry(stack, task, "cgroup", MAX_CGROUP_MEMBERSHIP_BYTES, fdinfo, proc_mount)
             parts = parse_cgroup_membership(membership.read(budget))
@@ -254,10 +260,10 @@ def open_current_cgroup(*, budget: Budget) -> Iterator[_CurrentCgroup]:
             entries = {name: _open_entry(stack, directory, name, limit, fdinfo, mount) for name, limit in _COUNTER_LIMITS.items()}
             scope = sha256(canonical_json({
                 "kind": "linux-cgroup-v2-domain-v1", "boot_id": boot_id, "mount_id": mount,
-                "namespaces": {name: _identity(os.fstat(fd)) for name, fd in namespaces.items()},
+                "namespaces": {name: identity for name, (_, identity) in namespaces.items()},
                 "directory": _identity(os.fstat(directory)), "parts": parts,
             })).hexdigest()
-            pinned = _CurrentCgroup(proc, proc_mount, task, fdinfo, namespace_dir, namespaces, pid, tid,
+            pinned = _CurrentCgroup(proc, proc_mount, task, fdinfo, descriptors, namespace_dir, namespaces, pid, tid,
                                     boot_id, mount, membership, parts, tuple(chain), entries, scope)
             pinned._recheck(budget)
             yield pinned

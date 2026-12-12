@@ -2,6 +2,7 @@
 """Check cgroup v2 counter parsing and read the Linux test process's existing scope."""
 
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from hashlib import sha256
 from io import StringIO
 import json
 from os import getpid
@@ -10,6 +11,7 @@ import re
 import subprocess
 import sys
 from time import monotonic, monotonic_ns
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -23,6 +25,7 @@ from chameleon.cgroup_counters import (
 )
 from chameleon.cgroup_resources import _CurrentCgroup, _require_mount, open_current_cgroup
 from chameleon.controller import Budget
+from chameleon.evidence_manifest import canonical_json
 from chameleon.network_environment import MAX_MACHINES
 
 
@@ -123,7 +126,7 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
         self.processes = Mock(side_effect=(self.before, self.after))
         self.entries["cgroup.procs"] = Mock(read=self.processes)
         self.group = _CurrentCgroup(
-            proc=0, proc_mount=0, task=0, fdinfo=0, namespace_dir=0, namespaces={}, pid=27, tid=27,
+            proc=0, proc_mount=0, task=0, fdinfo=0, descriptors=0, namespace_dir=0, namespaces={}, pid=27, tid=27,
             boot_id="12345678-abcd-4321-9876-567890abcdef", mount=0, membership=Mock(), parts=("fixture",),
             chain=(), entries=self.entries, scope_sha256="d" * 64,
         )
@@ -169,6 +172,55 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
         self.assertEqual(self.processes.call_count, 2)
 
 
+class CgroupNamespaceRecheckTests(unittest.TestCase):
+    def test_refuses_drift_in_either_current_or_held_namespace_before_reading_counters(self):
+        namespace_ids = {"mnt": (5, 301), "cgroup": (5, 302)}
+        boot_id = "12345678-abcd-4321-9876-567890abcdef"
+        proc = SimpleNamespace(st_dev=3, st_ino=110)
+        ns_directory = SimpleNamespace(st_dev=3, st_ino=120)
+        io = SimpleNamespace(
+            getpid=lambda: 27,
+            readlink=lambda name, *, dir_fd: {(10, "thread-self"): "27/task/41"}[dir_fd, name],
+            stat=Mock(side_effect=lambda name, *, dir_fd=None, follow_symlinks: {
+                (None, "/proc", False): proc, (11, "ns", False): ns_directory,
+            }[dir_fd, name, follow_symlinks]),
+            fstat=lambda fd: {10: proc, 14: ns_directory}[fd],
+        )
+        membership = Mock()
+        namespaces = {"mnt": (30, namespace_ids["mnt"]), "cgroup": (31, namespace_ids["cgroup"])}
+        group = _CurrentCgroup(
+            proc=10, proc_mount=20, task=11, fdinfo=12, descriptors=13, namespace_dir=14,
+            namespaces=namespaces, pid=27, tid=41, boot_id=boot_id, mount=21, membership=membership,
+            parts=("fixture",), chain=(), entries={}, scope_sha256="d" * 64,
+        )
+        budget = Budget("cgroup-namespace-test", monotonic() + 5)
+
+        for name in namespace_ids:
+            for boundary in ("current", "held"):
+                with self.subTest(name=name, boundary=boundary):
+                    device, inode = namespace_ids[name]
+                    changed = (device, inode + 1) if boundary == "current" else (device + 1, inode)
+                    current, held = namespace_ids.copy(), namespace_ids.copy()
+                    (current if boundary == "current" else held)[name] = changed
+                    with (
+                        patch("chameleon.cgroup_resources.os", io),
+                        patch("chameleon.cgroup_resources.get_native_id", return_value=41),
+                        patch("chameleon.cgroup_resources._boot_id", return_value=boot_id),
+                        patch("chameleon.cgroup_resources._mount_id", return_value=20),
+                        patch(
+                            "chameleon.cgroup_resources._open_namespace_entry",
+                            side_effect=lambda _stack, _fd, kind, **_opts: (40, current[kind]),
+                        ),
+                        patch(
+                            "chameleon.cgroup_resources._namespace_fd_identity_at",
+                            side_effect=lambda _fdinfo, _fds, _fd, kind: held[kind],
+                        ),
+                        self.assertRaisesRegex(CgroupResourceError, "The observer's cgroup or mount namespace changed"),
+                    ):
+                        group.observe(budget)
+                    membership.read.assert_not_called()
+
+
 def _read_bounded(path: Path, limit: int = 65_536) -> bytes:
     with path.open("rb") as stream:
         data = stream.read(limit + 1)
@@ -196,13 +248,14 @@ class CgroupResourceCliTests(unittest.TestCase):
         parts = membership[4:-1].decode("ascii").split("/")
         if any(part in (".", "..") for part in parts):
             self.skipTest("the caller has a namespace-relative cgroup path outside the supported view")
-        mounted = False
+        mount_id = None
         for row in mountinfo.splitlines():
             fields, separator, fs = row.partition(b" - ")
-            if separator and fields.split()[3:5] == [b"/", b"/sys/fs/cgroup"] and fs.split()[:1] == [b"cgroup2"]:
-                mounted = True
+            entries = fields.split()
+            if separator and entries[3:5] == [b"/", b"/sys/fs/cgroup"] and fs.split()[:1] == [b"cgroup2"]:
+                mount_id = int(entries[0])
                 break
-        if not mounted:
+        if mount_id is None:
             self.skipTest("the ordinary unified cgroup mount is unavailable")
 
         directory = mount.joinpath(*parts)
@@ -234,6 +287,20 @@ class CgroupResourceCliTests(unittest.TestCase):
         self.assertIs(report["ok"], True)
         self.assertEqual((report["schema_version"], report["scope"]), (1, "current-cgroup-v2-counters"))
         self.assertRegex(report["scope_sha256"], r"\A[0-9a-f]{64}\Z")
+        try:
+            namespace_infos = {name: Path(f"/proc/thread-self/ns/{name}").stat() for name in ("mnt", "cgroup")}
+        except PermissionError:
+            # Enforcing AppArmor can permit the production O_PATH proof while denying direct namespace stat.
+            pass
+        else:
+            directory_info = directory.stat()
+            boot_id = _read_bounded(Path("/proc/sys/kernel/random/boot_id"), 37).decode("ascii").removesuffix("\n")
+            legacy_scope = {
+                "kind": "linux-cgroup-v2-domain-v1", "boot_id": boot_id, "mount_id": mount_id,
+                "namespaces": {name: (info.st_dev, info.st_ino) for name, info in namespace_infos.items()},
+                "directory": (directory_info.st_dev, directory_info.st_ino), "parts": parts,
+            }
+            self.assertEqual(report["scope_sha256"], sha256(canonical_json(legacy_scope)).hexdigest())
         self.assertTrue(start <= report["window_start_ns"] <= report["window_end_ns"] <= end)
         self.assertEqual(report["process_count"], len(processes_before))
         self.assertEqual(set(report["raw"]), raw_names)

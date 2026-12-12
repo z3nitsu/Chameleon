@@ -20,7 +20,10 @@ _PROC_SUPER_MAGIC = 0x9FA0
 _NSFS_MAGIC = 0x6E736673
 _NS_GET_NSTYPE = 0xB703  # Linux UAPI _IO(0xb7, 0x3).
 _CLONE_NEWNET = 0x40000000
-_NAMESPACE_TYPES = {"net": _CLONE_NEWNET, "pid": 0x20000000, "time": 0x00000080}
+_NAMESPACE_TYPES = {
+    "net": _CLONE_NEWNET, "pid": 0x20000000, "time": 0x00000080,
+    "mnt": 0x00020000, "cgroup": 0x02000000,
+}
 _NAMESPACE_FDINFO = re.compile(
     rb"pos:\t0\nflags:\t0([0-7]{1,11})\nmnt_id:\t([1-9][0-9]{0,9})\nino:\t([1-9][0-9]{0,19})\n"
 )
@@ -163,45 +166,63 @@ def _calling_proc_thread(proc: int, holder: ExitStack) -> int:
     return _descend(holder, proc, pid, "task", tid)
 
 
+def _namespace_fd_identity_at(fdinfo: int, descriptors: int, fd: int, name: str) -> tuple[int, int]:
+    slot = str(fd)
+    record = _read_entry(fdinfo, slot, 128)
+    match = _NAMESPACE_FDINFO.fullmatch(record)
+    if (
+        match is None or int(match[1], 8) != (os.O_PATH | os.O_CLOEXEC)
+        or int(match[2]) > 2**31 - 1 or int(match[3]) > 2**64 - 1
+    ):
+        raise HostLinkIdentityError("The Linux namespace descriptor has invalid proc fdinfo")
+    inode = int(match[3])
+    if os.readlink(slot, dir_fd=descriptors) != f"{name}:[{inode}]":
+        raise HostLinkIdentityError("The held Linux namespace descriptor has the wrong type or inode")
+    device = _namespace_device(fd)
+    if device == 0:
+        with ExitStack() as stack:
+            device = _legacy_namespace_device(stack, descriptors, slot, name, inode)
+    if _read_entry(fdinfo, slot, 128) != record:
+        raise HostLinkIdentityError("The held Linux namespace descriptor changed")
+    return device, inode
+
+
+def _calling_descriptor_dirs(proc: int, holder: ExitStack) -> tuple[int, int]:
+    caller = _calling_proc_thread(proc, holder)
+    fdinfo = _open_directory(holder, "fdinfo", parent=caller)
+    descriptors = _open_directory(holder, "fd", parent=caller)
+    return fdinfo, descriptors
+
+
 def _namespace_fd_identity(proc: int, fd: int, name: str) -> tuple[int, int]:
     with ExitStack() as stack:
-        caller = _calling_proc_thread(proc, stack)
-        fdinfo = _open_directory(stack, "fdinfo", parent=caller)
-        descriptors = _open_directory(stack, "fd", parent=caller)
-        slot = str(fd)
-        record = _read_entry(fdinfo, slot, 128)
-        match = _NAMESPACE_FDINFO.fullmatch(record)
-        if (
-            match is None or int(match[1], 8) != (os.O_PATH | os.O_CLOEXEC)
-            or int(match[2]) > 2**31 - 1 or int(match[3]) > 2**64 - 1
-        ):
-            raise HostLinkIdentityError("The Linux namespace descriptor has invalid proc fdinfo")
-        inode = int(match[3])
-        if os.readlink(slot, dir_fd=descriptors) != f"{name}:[{inode}]":
-            raise HostLinkIdentityError("The held Linux namespace descriptor has the wrong type or inode")
-        device = _namespace_device(fd)
-        if device == 0:
-            device = _legacy_namespace_device(stack, descriptors, slot, name, inode)
-        if _read_entry(fdinfo, slot, 128) != record:
-            raise HostLinkIdentityError("The held Linux namespace descriptor changed")
-        return device, inode
+        fdinfo, descriptors = _calling_descriptor_dirs(proc, stack)
+        return _namespace_fd_identity_at(fdinfo, descriptors, fd, name)
+
+
+def _open_namespace_entry(
+    holder: ExitStack, entries: int, name: str, *, fdinfo: int, descriptors: int,
+) -> tuple[int, tuple[int, int]]:
+    """Pin a typed namespace entry using the caller's already held proc directories."""
+    if name not in _NAMESPACE_TYPES:
+        raise HostLinkIdentityError("Unknown Linux namespace type")
+    before = os.readlink(name, dir_fd=entries)
+    # Follow only the fixed proc magic link. Keep the target pinned without
+    # needing a readable or ioctl-capable handle on the internal mount.
+    fd = os.open(name, os.O_PATH | os.O_CLOEXEC, dir_fd=entries)
+    holder.callback(os.close, fd)
+    identity = _namespace_fd_identity_at(fdinfo, descriptors, fd, name)
+    expected = f"{name}:[{identity[1]}]"
+    if before != expected or os.readlink(name, dir_fd=entries) != expected:
+        raise HostLinkIdentityError("The fixed Linux namespace changed or differs from the held descriptor")
+    return fd, identity
 
 
 def _open_proc_namespace(proc: int, process: int, name: str, holder: ExitStack) -> tuple[int, tuple[int, int]]:
-    if name not in _NAMESPACE_TYPES:
-        raise HostLinkIdentityError("Unknown Linux namespace type")
     with ExitStack() as stack:
         entries = _open_directory(stack, "ns", parent=process)
-        before = os.readlink(name, dir_fd=entries)
-        # Follow only the fixed proc magic link. Keep the target pinned without
-        # needing a readable or ioctl-capable handle on the internal mount.
-        fd = os.open(name, os.O_PATH | os.O_CLOEXEC, dir_fd=entries)
-        holder.callback(os.close, fd)
-        identity = _namespace_fd_identity(proc, fd, name)
-        expected = f"{name}:[{identity[1]}]"
-        if before != expected or os.readlink(name, dir_fd=entries) != expected:
-            raise HostLinkIdentityError("The fixed Linux namespace changed or differs from the held descriptor")
-        return fd, identity
+        fdinfo, descriptors = _calling_descriptor_dirs(proc, stack)
+        return _open_namespace_entry(holder, entries, name, fdinfo=fdinfo, descriptors=descriptors)
 
 
 def _open_namespace(proc: int, holder: ExitStack) -> tuple[int, tuple[int, int]]:

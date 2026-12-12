@@ -266,15 +266,14 @@ class NamespaceDescriptorTests(unittest.TestCase):
                                    readlink=Mock(side_effect=[f"net:[{NAMESPACE.inode}]", f"net:[{NAMESPACE.inode + 1}]"]))
         with (
             patch.object(identity, "os", os_calls),
-            patch.object(identity, "_open_directory", return_value=42),
-            patch.object(identity, "_namespace_fd_identity", return_value=(NAMESPACE.device, NAMESPACE.inode)) as proof,
+            patch.object(identity, "_namespace_fd_identity_at", return_value=(NAMESPACE.device, NAMESPACE.inode)) as proof,
             ExitStack() as stack,
             self.assertRaisesRegex(identity.HostLinkIdentityError, "changed or differs from the held descriptor"),
         ):
-            identity._open_proc_namespace(30, 41, "net", stack)
+            identity._open_namespace_entry(stack, 42, "net", fdinfo=40, descriptors=41)
         os_calls.open.assert_called_once_with("net", _PATH_FLAGS, dir_fd=42)
         os_calls.close.assert_called_once_with(31)
-        proof.assert_called_once_with(30, 31, "net")
+        proof.assert_called_once_with(40, 41, 31, "net")
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires native Linux proc and netlink")
@@ -286,7 +285,10 @@ class NativeHostLinkIdentityTests(unittest.TestCase):
             proc = identity._open_directory(stack, "/proc")
             identity._require_procfs(proc)
             thread = identity._descend(stack, proc, str(os.getpid()), "task", str(identity.get_native_id()))
-            for name, kind in (("net", 0x40000000), ("pid", 0x20000000), ("time", 0x00000080)):
+            for name, kind, wrong_kind in (
+                ("net", 0x40000000, "pid"), ("pid", 0x20000000, "net"), ("time", 0x00000080, "net"),
+                ("mnt", 0x00020000, "cgroup"), ("cgroup", 0x02000000, "mnt"),
+            ):
                 with self.subTest(name=name):
                     original = os.open(f"/proc/thread-self/ns/{name}", os.O_RDONLY | os.O_CLOEXEC)
                     stack.callback(os.close, original)
@@ -297,7 +299,6 @@ class NativeHostLinkIdentityTests(unittest.TestCase):
                     self.assertEqual(observed, (info.st_dev, info.st_ino))
                     self.assertEqual(fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_PATH, os.O_PATH)
                     self.assertFalse(os.get_inheritable(descriptor))
-                    wrong_kind = "pid" if name == "net" else "net"
                     with self.assertRaises(identity.HostLinkIdentityError):
                         identity._namespace_fd_identity(proc, descriptor, wrong_kind)
 
