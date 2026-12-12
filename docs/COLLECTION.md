@@ -314,7 +314,23 @@ Read `storage.roles.analysis` and, for paired worlds, `storage.roles.simulator`.
 
 In the [Blackout smoke measurement](STATUS.md#secure-execution-foundation), a 64 MiB virtual disk occupied 228 KiB on the host. Only the allocated host blocks contribute to the total. The [reader](../chameleon/idle_storage.py) rejects repeated file identities and missing counters. It checks both boot files on the open descriptors and requires matching observations across the preflight. An observed zero allocation is a valid measurement.
 
-For a before-and-after comparison, retain both successful reports. Check the same `deployment_sha256`, role names and per-role `lab_binding_sha256` values. The deployment digest covers the full enrollment. The per-role digest identifies the domain binding used by its storage policy. Compare each file's allocated bytes separately. A change describes the two observation times only. Filesystem compression, sparse regions and shared extents can affect the figures. Measure evidence, journals, spools, provider logs, directory overhead, quota charges and peak usage separately. [Resource budgets](ROADMAP.md#resource-budgets)
+### Compare idle guest storage
+
+Run the same [idle measurement](#measure-idle-guest-storage) before the study and after verified cleanup. Save each successful command's entire stdout to a new private file. Use `sha256sum` on each file when collected and record the two lowercase SHA-256 values independently. Retain the original bytes including the final newline. Use a separate pair of reports for each deployment.
+
+The [comparison](../chameleon/idle_storage_comparison.py) runs offline on either Linux or Windows. Supply the original files and the recorded digests.
+
+```sh
+chameleon evidence compare-idle-storage \
+  --before "$BEFORE" --before-sha256 "$BEFORE_PIN" \
+  --after "$AFTER" --after-sha256 "$AFTER_PIN"
+```
+
+Require exit zero, `ok: true` and scope `idle-guest-storage-comparison`. The reader checks each digest, the original command scope, profile, deployment and per-role binding identities. It recomputes both levels of allocation totals. Every first-report disk timestamp must precede every second-report disk timestamp. A changed virtual capacity or a different kernel or initrd length makes the reports incompatible. The command rejects missing reports, links, unknown fields and files above 16 KiB.
+
+Each role lists `disk`, `kernel` and `initrd` with separate `logical_bytes` and `allocated_bytes`. Each counter gives `before`, `after` and signed `delta` in bytes. For example, a disk can grow by 4,096 logical bytes while its allocation stays constant. Check the file and role changes even when `total_allocated_bytes.delta` is zero. Growth on one role can cancel a decrease on another.
+
+The timestamps identify disk reads. They cannot establish that a particular run occurred between reads, attribute growth to that run or prove that either preflight was free from concurrent writes. Filesystem compression, sparse regions and shared extents can affect the figures. Measure evidence, journals, spools, provider logs, directory overhead, quota charges and peak usage separately. [Resource budgets](ROADMAP.md#resource-budgets)
 
 ### Measure sealed evidence storage
 
