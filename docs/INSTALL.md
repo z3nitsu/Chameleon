@@ -599,11 +599,19 @@ chameleon paired replay "$SOURCE_ID" --lab LAB.json --state STATE_DIRECTORY \
 
 Use a dedicated Linux deployment with exclusive operator control. This checkout tool **starts both enrolled guests once** and exercises the normal snapshot, admission and cleanup path. Obtain authorization for that run and the host inspections. Use an existing registered state directory and a successful network-smoke v2 experiment from the same deployment. Record its manifest SHA-256 independently. A replay reference also requires the retained original. The reference needs a corroborated DNS exchange and a closed capture without a socket drop or capture limit. It can include TCP. Both DNS packets need a valid full or partial UDP checksum.
 
+Set `RECEIPT` to a new file in a private directory outside the evidence store. Decide whether to [record TAP settings](#observe-host-tap-offload-settings) before launching. Save the exact stdout of this one authorized run.
+
 ```sh
-python -B -m tools.qualify_paired_interruption \
-  --lab "$LAB" --state "$STATE" --reference "$REFERENCE_ID" \
-  --manifest-sha256 "$REFERENCE_SHA256" --authorize-packet-interruption
+(
+  umask 077
+  set -C
+  python -B -m tools.qualify_paired_interruption \
+    --lab "$LAB" --state "$STATE" --reference "$REFERENCE_ID" \
+    --manifest-sha256 "$REFERENCE_SHA256" --authorize-packet-interruption > "$RECEIPT"
+) && sha256sum -- "$RECEIPT"
 ```
+
+After a successful exit, retain the printed SHA-256 separately in a trusted record. Keep the receipt unchanged, including the final newline. A digest calculated only when inspecting a backup cannot establish which report the original tool produced.
 
 The new run selects DNS capture only. After the analysis guest shuts down, the controller checks for exactly one query and its enrolled answer at the analysis TAP. The test interrupts collection before the socket returns final statistics. Missing or unexpected traffic, external cancellation and incomplete cleanup all fail qualification. The tool never retries automatically. If it fails, check `chameleon status "$STATE" --history` and the returned run ID when available. Preserve the journals and evidence. Resolve any pending recovery under separate authorization before another launch.
 
@@ -611,7 +619,7 @@ Success requires both resumes and resets in the role journals, a cancelled exper
 
 ##### Observe host TAP offload settings
 
-To collect device settings during the same interruption test, append `--observe-tap-features` to the command above. Select this option before dispatch. Running the command again would start another experiment. The check uses the Linux ethtool read interface on the two enrolled TAPs. It needs no additional service or external endpoint. Keep the provider and network configuration under exclusive control and retain an external watchdog for blocking kernel calls.
+To collect device settings during the same interruption test, add `--observe-tap-features` before the output redirection in the command above. Select this option before dispatch. Running the command again would start another experiment. The check uses the Linux ethtool read interface on the two enrolled TAPs. It needs no additional service or external endpoint. Keep the provider and network configuration under exclusive control and retain an external watchdog for blocking kernel calls.
 
 Version 2 of the qualification report adds `tap_features`. The ordinary command retains version 1. Each observation reads both interfaces twice and requires matching results for all eight selected names. Missing features or conflicting reads fail qualification. The three phases have different meanings.
 
@@ -624,6 +632,18 @@ Version 2 of the qualification report adds `tap_features`. The ordinary command 
 Each live row includes a host monotonic time interval and the number of records already drained. A zero count means that the collector had no retained frames at that poll. It does not establish an absence of traffic. If the last packets arrive only during the final drain after shutdown, the report has no live reading for that batch.
 
 For each role, `active` lists the enabled features among `selected_names`. The other lists describe changeable features (`available`), the requested settings (`requested`) and features the kernel marks unchangeable across all devices (`never_changed`). Keep the report private with the run ID and manifest pin. Device settings are supplemental observations outside the sealed packet bundle. [Observation limits](THREAT_MODEL.md#managed-paired-connected-worlds) · [Linux ethtool feature fields](https://codebrowser.dev/linux/linux/include/uapi/linux/ethtool.h.html#1654)
+
+##### Verify a saved interruption receipt
+
+Use the installed Linux command with the original protected enrollment and its sidecars. Keep the state and evidence idle throughout inspection. You can use a consistent private backup of the controller, paired run and two role journals together with both sealed experiments. Include the original source bundle for a replay reference. Supply `--evidence-root` for a separate store or backup. Otherwise the command uses `$STATE/evidence`.
+
+```sh
+chameleon paired verify-interruption \
+  --lab "$LAB" --state "$STATE" \
+  --receipt "$RECEIPT" --receipt-sha256 "$RECEIPT_SHA256"
+```
+
+The command checks the reference completed before the interrupted run began using the controller's event sequence. It verifies both manifest pins, both roles' startup and reset records, the guest console, the interrupted DNS exchange and the original report bytes. A successful result has scope `paired-interruption-journals`, `live_provider_checked: false` and unavailable packet coverage. Version 2 receipts also undergo checks on interface indices, feature names, sample times and packet counts. The receipt remains the source for the actual host readings and idle checks. The command neither opens a provider session nor starts recovery. [Trust assumptions](THREAT_MODEL.md#managed-paired-connected-worlds)
 
 #### Paired DNS measurements
 
