@@ -21,7 +21,7 @@ from .comparison import (
     compare_bundles,
 )
 from .comparison_verification import ReportVerificationError, _parse_saved_report, _recompute_saved_report
-from .config import ConfigurationError, decode_json_object
+from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .controller_status import ControllerStatusError, _operator_path, inspect_controller_status
 from .dns_frontend_study_packet import _VerifiedStudy, _read_verified_study
@@ -50,6 +50,8 @@ from .udp_peer_probe_batch_packet import (
 from .udp_peer_probe_files import _read_file
 from .udp_peer_probe_packet import _SCOPE as _SINGLE_UDP_PROBE_SCOPE
 from .udp_peer_probe_packet import _COMPLETE, _VerifiedUdpProbePacket, _read_verified_udp_probe_packet
+from .world_repeatability import verify_world_repeatability
+from .world_repeatability_plan import decode_world_repeatability_plan
 from .worlds import WorldPlan, validate_world
 
 MAX_INVENTORY_ENTRIES = 512
@@ -955,6 +957,39 @@ class ResearchAPI:
         self._primary.check()
         self._candidate.check()
         return report
+
+    def verify_world_study(
+        self, raw: bytes, *, plan_sha256: str, connected_source: str = "primary",
+    ) -> dict[str, object]:
+        """Verify a pinned five-world plan against enrolled evidence, keeping Blackout on primary."""
+        connected = self._source(connected_source)
+        if type(plan_sha256) is not str or _SHA256.fullmatch(plan_sha256) is None:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid world study plan digest.")
+        if type(raw) is not bytes:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Expected world study plan bytes.")
+        if len(raw) > MAX_CONFIG_BYTES:
+            raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "World study plan exceeds its byte limit.")
+        try:
+            plan = decode_world_repeatability_plan(decode_json_object(raw))
+        except ConfigurationError:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid world study plan.") from None
+        if plan.sha256 != plan_sha256:
+            raise ResearchAPIError(ResearchProblem.INCOMPATIBLE, "World study plan does not match its pinned digest.")
+
+        roots = {}
+        for world in plan.worlds:
+            root = self._primary if world.name == "blackout" else connected
+            for run in world.runs:
+                root.require_run(run.experiment_id)
+            roots[world.name] = root.path
+        try:
+            report = verify_world_repeatability(plan, roots, include_resources=True, include_timing=True)
+        except (OSError, ValueError):
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "World study evidence could not be verified.") from None
+        self._primary.check()
+        if connected is not self._primary:
+            connected.check()
+        return {"ok": report["recorded_outcomes_met"], **report}
 
     def verify_saved_report(self, raw: bytes, *, candidate_source: str | None = None) -> dict[str, object]:
         """Reopen a saved comparison against only the service's enrolled evidence roots."""

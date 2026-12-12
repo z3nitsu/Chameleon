@@ -63,6 +63,7 @@ _LOWERCASE_SHA256 = re.compile(r"[0-9a-f]{64}")
 _BROKER_ISOLATION_VERIFY = b"/api/v1/network/broker-isolation/verify"
 _ENTERPRISE_DEMO_VERIFY = b"/api/v1/network/enterprise-demo/verify"
 _REPORT_VERIFY = b"/api/v1/reports/verify"
+_WORLD_STUDY_VERIFY = b"/api/v1/studies/worlds/verify"
 _REPLAY_VERIFY = b"/api/v1/replay/verify"
 _UDP_PROBES = re.compile(
     rb"/api/v1/udp-probes(?:/([^/]+)(?:/(workload-resources|exchanges/(?:probe-forwarded|reply-denied|control-forwarded)))?)?",
@@ -390,6 +391,17 @@ class _ResearchHandler(BaseRequestHandler):
             length = self._body_length(headers, maximum=MAX_SAVED_REPORT_BYTES)
             raw = self._json_bytes(headers, prefix, length, deadline)
             return api.verify_saved_report(raw, candidate_source=values.get("candidate_source"))
+
+        if path == _WORLD_STUDY_VERIFY:
+            _method(method, b"POST")
+            values = _query(query, ("plan_sha256", "connected_source"))
+            if "plan_sha256" not in values:
+                raise _invalid("A world study plan digest is required.")
+            length = self._body_length(headers, maximum=MAX_CONFIG_BYTES)
+            raw = self._json_bytes(headers, prefix, length, deadline)
+            return api.verify_world_study(
+                raw, plan_sha256=values["plan_sha256"], connected_source=values.get("connected_source", "primary"),
+            )
 
         if path == _NETWORK_VALIDATE:
             _method(method, b"POST")

@@ -1,6 +1,6 @@
 # Local research API
 
-`chameleon.research_api.ResearchAPI` is the Python read interface for a private evidence root, for example the `evidence` directory under an operator's enrolled controller state. The operator can supply a second local `Path` as `candidate_root` for fixture profiles and saved comparisons. A caller supplies experiment and event IDs to look up records. All operations work offline.
+`chameleon.research_api.ResearchAPI` is the Python read interface for a private evidence root, for example the `evidence` directory under an operator's enrolled controller state. The operator can supply a second local `Path` as `candidate_root` for fixture profiles, world studies and saved comparisons. A caller supplies experiment and event IDs to look up records. All operations work offline.
 
 | Operation | Result and limits |
 | --- | --- |
@@ -12,6 +12,7 @@
 | `inspect(run_id, event_id, manifest_sha256=None)` | Verifies the bundle and returns the raw artifact ID, byte offset, length, and Base64 encoding of the original span. The event determines the locator. |
 | `compare(baseline, candidate)` | Verifies and compares up to eight distinct run IDs per cohort, within the comparison engine's combined evidence limits. Comparison findings retain their raw evidence references. |
 | `fixture_profiles(baseline, candidate)` | Reads the baseline from the primary root and the candidate from the enrolled candidate root, or from the primary root when serving one. Returns the bounded descriptive report for the pinned `network-smoke` fixture. |
+| `verify_world_study(raw, plan_sha256=..., connected_source="primary")` | Verifies the canonical selection digest, reopens each sealed run and returns the version 6 five-world report with timing and resources. |
 | `verify_saved_report(raw, candidate_source=None)` | Recomputes a saved strict comparison or fixture profile report using the report's manifest digests. Returns `kind`, the SHA-256 of the original file bytes, the selected `candidate_source`, and the recomputed `report`. |
 | `verify_broker_isolation(raw)` | Replays a fixed local broker isolation packet up to 128 KiB. Returns its SHA-256 and the original ASCII trace row, including the terminating line feed, for each control. Offsets and lengths are relative to the decoded `broker_jsonl` field for that control's ingress port. |
 | `inspect_fixture_receipt(run_id, kind, source="primary", manifest_sha256=None)` | Verifies the bundle and returns the exact retained DNS, HTTP, or terminal receipt bytes. The server derives the locator from the verified fixture stdout. |
@@ -139,6 +140,7 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `GET /api/v1/isolation-studies/{run_id}/artifacts/{kind}` | Requires `manifest_sha256`. Use `broker` with `instance_id` and `case`, `console` with `instance_id`, `role`, and phase `routes`, `started`, or `success`, or `workload` with the digest alone. Returns the original artifact name, offset, length, base64 bytes, and SHA-256 of those bytes. |
 | `POST /api/v1/compare` | JSON object with `baseline` and `candidate` ID arrays |
 | `POST /api/v1/fixture-profiles` | JSON object with `baseline` and `candidate` ID arrays for a descriptive fixture profile report |
+| `POST /api/v1/studies/worlds/verify` | Version 1 study plan as `application/json`, up to 64 KiB. Requires `plan_sha256`. Optional `connected_source` selects `primary` (default) or `candidate`. |
 | `POST /api/v1/reports/verify` | Original saved report bytes as `application/json`, up to 2 MiB plus 12 bytes for the CLI envelope. Optional `candidate_source` is `primary` or `candidate`. |
 | `POST /api/v1/replay/prepare` | JSON object with `run_id` and optional `manifest_sha256`. Returns the verified plan with `source_manifest_sha256`. |
 | `POST /api/v1/replay/verify` | JSON object with the completed replay's `run_id`, optional `manifest_sha256` for that replay, and optional `source` to select the configured root for its original. Returns a verified lineage report with both manifest digests and exit codes. |
@@ -159,6 +161,8 @@ The same endpoint can return `retained-paired-packet-prefix` for a [diagnostic p
 Sealed run summaries expose their verified manifest identity as `manifest_sha256`. The workspace carries that digest into replay preparation and exports it in the plan. A replacement bundle under the same ID causes HTTP 409 when it differs from the selected digest. Sealed replay summaries expose their recorded source digest when available. [Executing a pinned replay](COMPARISON.md#executing-a-blackout-replay)
 
 In **Run evidence**, **Verify replay** checks the selected completed replay against its recorded original in the primary root. The report keeps both exit codes visible. Use the `source` selector in the replay verification API or `--source-root` in the CLI if the original is kept in a separate root. [Verifying a completed replay](COMPARISON.md#verifying-a-completed-replay)
+
+World studies use the [canonical plan digest](COMPARISON.md#verify-recorded-repeatability-across-worlds) retained independently during selection. Blackout always uses the primary evidence root. The other four worlds use the selected connected root. Use the CLI when those runs span additional roots. The service checks the plan before opening evidence and returns HTTP 409 on a digest mismatch. A valid study with unmet expectations returns HTTP 200 with `ok` and `recorded_outcomes_met` both false. Inspect world issues and run issues to distinguish a missing reply across the cohort from a failed run.
 
 Saved report verification always opens the baseline in the primary root. The default candidate source is `primary` for strict comparisons and `candidate` for fixture profiles. Set `candidate_source` explicitly when the report used a different candidate root. The service verifies the report in memory and returns HTTP 409 if the pinned evidence is unavailable or the report differs from the recomputed result.
 
