@@ -235,6 +235,24 @@ class QemuResourceEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "was not declared"):
             ingest_qemu_resource_capture(writer, capture, artifact_id="qemu-stat")
 
+    def test_comparison_refuses_a_standalone_capture_missing_all_its_events(self):
+        bundles = []
+        for run_id in ("f" * 32, "0" * 32):
+            _, capture = self.capture(run_id, user=32, rss=64)
+            writer = self.writer(run_id)
+            ingest_qemu_resource_capture(writer, capture, artifact_id="first-sample")
+            if bundles:
+                _, later = self.capture(run_id, user=33, rss=70)
+                writer.add_artifact("unreported-sample", QEMU_RESOURCE_COLLECTOR.id, BytesIO(later))
+            writer.seal(
+                ended_at="2026-12-08T00:00:01Z", outcome="failed", exit_code=None, cleanup="verified",
+                coverage=[], limitations=[],
+            )
+            bundles.append(EvidenceBundle.open(self.root, run_id))
+        self.assertEqual([len(bundle.verify()) for bundle in bundles], [1, 1])
+        with self.assertRaisesRegex(ComparisonError, "QEMU resource verification failed"):
+            compare_bundles(bundles[:1], bundles[1:])
+
     def test_comparison_refuses_resealed_standalone_counter_that_differs_from_raw(self):
         bundles = []
         for run_id in ("d" * 32, "e" * 32):

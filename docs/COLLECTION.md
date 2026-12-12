@@ -203,6 +203,8 @@ The report rechecks original resource records against their normalized events an
 
 `retained_bytes` reports the logical lengths of all sealed raw artifacts and the full normalized event stream. Use the storage command below to measure the recognized sealed bundle on its current filesystem.
 
+For standalone imports, each artifact attributed to `host-qemu-stat` must have the samples reconstructed from that capture. Comparison rejects a retained capture with no corresponding events even when other captures in the same run have valid samples. A managed run with no retained sample artifact can still report unavailable coverage.
+
 ### Inspect the calling cgroup
 
 On Linux, run the following command from the scope you want to observe.

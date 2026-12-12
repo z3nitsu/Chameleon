@@ -83,6 +83,8 @@ def _verify_standalone_samples(bundle: EvidenceBundle, events: tuple[Event, ...]
         for artifact in bundle.manifest.artifacts:
             samples = observed.get(artifact.artifact_id)
             if not samples:
+                if artifact.collector_id == source.id:
+                    raise ResourceQualificationError("A retained standalone QEMU capture has no normalized samples")
                 continue
             if any(event.collector != source for event in samples) or not 0 < artifact.size_bytes <= MAX_QEMU_RESOURCE_CAPTURE_BYTES:
                 raise ResourceQualificationError("A standalone QEMU resource source or raw artifact is outside its format bound")
