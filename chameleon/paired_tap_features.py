@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read selected Linux ethtool features on the two enrolled host TAPs."""
 
-import ctypes
 from dataclasses import dataclass
 from math import isfinite
 import platform
@@ -17,14 +16,13 @@ from .link_topology import LinkTopologyError, LinkTopologyPolicy, NetworkNamespa
 from .packet_capture_pcap import MAX_MANAGED_PCAP_RECORDS
 from .paired_admission import PairedPausedObservation
 from .simulator_link import _LINUX_LINK_NAME
+from .tap_ethtool import _IFREQ, _query
 
 
-_SIOCETHTOOL = 0x8946
 _GSTRINGS, _GSSET_INFO, _GFEATURES = 0x1B, 0x37, 0x3A
 _FEATURES = 4  # ETH_SS_FEATURES
 _STRING_BYTES = 32
 _MAX_FEATURES = 256
-_IFREQ = struct.Struct("@16sP16x")
 _INFO = struct.Struct("=IIQI")
 _STRINGS = struct.Struct("=III")
 _HEADER = struct.Struct("=II")
@@ -64,18 +62,6 @@ class LiveTapSample:
     after_ns: int
     drained_records: int
     features: PairedTapFeatures
-
-
-def _query(channel: socket.socket, name: bytes, request: bytes) -> bytes:
-    import fcntl
-
-    # ifr_data points at a separate, writable, fixed-size allocation. Keep
-    # that allocation live until the synchronous device query has returned.
-    data = ctypes.create_string_buffer(request, len(request))
-    interface = bytearray(_IFREQ.pack(name, ctypes.addressof(data)))
-    if fcntl.ioctl(channel, _SIOCETHTOOL, interface, True) != 0:
-        raise LinkTopologyError("Linux did not complete the ethtool query")
-    return data.raw
 
 
 def _read_features(name: str, ifindex: int) -> TapFeatures:

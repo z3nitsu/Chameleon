@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
-from chameleon import paired_tap_features as tap
+from chameleon import paired_tap_features as tap, tap_ethtool
 from chameleon.link_topology import LinkTopologyError
 
 
@@ -51,7 +51,7 @@ class TapEthtoolTests(unittest.TestCase):
             buffers.append(data)
             return data
 
-        self.enterContext(patch.object(tap, "ctypes", SimpleNamespace(
+        self.enterContext(patch.object(tap_ethtool, "ctypes", SimpleNamespace(
             create_string_buffer=allocate, addressof=ctypes.addressof,
         )))
         masks = (
