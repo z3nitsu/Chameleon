@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { matchesRecordBytes, matchesSelection, validCapture, type PacketCapture, type SelectedPacket } from './pairedPackets';
+import { appendFilePage, FILE_PAGE_SIZE, type FileActivity, type FileActivityPage } from './fileActivity';
 import { appendProcessPage, PROCESS_PAGE_SIZE, type ProcessTree, type ProcessTreePage } from './processTree';
 import {
   isWorkloadCounter, matchesMemorySamples, MAX_UINT64, MEMORY_EVENTS, validMemoryControl, type MemoryControl, type WorkloadSample,
@@ -1891,6 +1892,17 @@ export class ResearchClient {
 
   events(runId: string, filters: EventFilters = {}, signal?: AbortSignal): Promise<EventPage> {
     return this.request(`/runs/${encodeURIComponent(runId)}/events${query({ ...filters })}`, signal);
+  }
+
+  async fileActivity(runId: string, manifest: string, source: EvidenceSource, previous?: FileActivity, signal?: AbortSignal): Promise<FileActivity> {
+    const parameters = pinnedEvidenceQuery(runId, manifest, source);
+    const after = previous?.records.length ?? 0;
+    const page = await this.boundedGet<FileActivityPage>(
+      `/runs/${runId}/file-activity${parameters}&after=${after}&limit=${FILE_PAGE_SIZE}`, 4 * 1024 * 1024, 'file activity', signal,
+    );
+    const result = appendFilePage(previous, page, runId, manifest, source);
+    if (!result) throw new ResearchError('response', 'File activity does not match the selected evidence.');
+    return result;
   }
 
   async processTree(runId: string, manifest: string, source: EvidenceSource, previous?: ProcessTree, signal?: AbortSignal): Promise<ProcessTree> {

@@ -24,7 +24,7 @@ export async function checkQuietCoverage(page, session, { complete, partial }) {
   const trace = await openFilesystem(complete);
   assert.deepEqual(trace.observed_absence, trace.coverage.filter(row => row.event_type.startsWith('file-')));
   const message = await absence.innerText();
-  const search = evidence.getByRole('searchbox', { name: 'Search this page' });
+  const search = evidence.getByRole('searchbox', { name: 'Search loaded files' });
   await search.fill('missing text');
   assert.equal(await absence.innerText(), message);
   await search.fill('');

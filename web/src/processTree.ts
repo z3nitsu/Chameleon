@@ -28,10 +28,10 @@ export interface ProcessTreePage extends ProcessTree {
 }
 
 export const PROCESS_PAGE_SIZE = 64;
-const MAX_EVENTS = 25_000;
-const MAX_PID = 2 ** 31 - 1;
+export const MAX_EVENTS = 25_000;
+export const MAX_PID = 2 ** 31 - 1;
 
-function integer(value: unknown, min: number, max: number): value is number {
+export function integer(value: unknown, min: number, max: number): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
 }
 
@@ -44,34 +44,55 @@ function id(value: unknown) {
   return typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(value);
 }
 
-function validEvent(event: ResearchEvent, kind: 'process-start' | 'process-exit', runId: string): boolean {
+const utf8 = new TextEncoder();
+const MAX_PATH_BYTES = 4096;
+
+export function validPath(value: unknown): value is string {
+  // TextEncoder would silently substitute U+FFFD for an unpaired surrogate.
+  if (typeof value !== 'string' || !value.length || value.length > MAX_PATH_BYTES || /[\u0000\ud800-\udfff]/u.test(value)) {
+    return false;
+  }
+  // Each valid UTF-16 code unit needs at most three UTF-8 bytes.
+  return value.length * 3 <= MAX_PATH_BYTES || utf8.encode(value).length <= MAX_PATH_BYTES;
+}
+
+export function validEventEnvelope(event: ResearchEvent, runId: string): boolean {
   if (!event || event.schema_version !== 1 || event.experiment_id !== runId || !id(event.event_id)
-    || event.event_type !== kind || !counter(event.source_sequence, 1) || !id(event.collector?.id)
+    || !counter(event.source_sequence, 1) || !id(event.collector?.id)
     || typeof event.collector.version !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$/.test(event.collector.version)
     || !id(event.raw_ref?.artifact_id) || !integer(event.raw_ref.offset, 0, 64 * 1024 * 1024)
     || !integer(event.raw_ref.length, 1, 32768) || event.raw_ref.offset + event.raw_ref.length > 64 * 1024 * 1024
-    || !id(event.observed_at?.clock_domain) || !integer(event.payload?.pid, 1, MAX_PID)) return false;
+    || !id(event.observed_at?.clock_domain)
+    || !event.payload || typeof event.payload !== 'object' || Array.isArray(event.payload)
+    || Object.keys(event).length !== 9 || Object.keys(event.collector).length !== 2
+    || Object.keys(event.raw_ref).length !== 3 || Object.keys(event.observed_at).length !== 3) return false;
   const { basis, timestamp } = event.observed_at;
-  if (basis === 'monotonic' ? !counter(timestamp, 0) : basis !== 'utc' || typeof timestamp !== 'string'
-      || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$/.test(timestamp)
-      || !Number.isFinite(Date.parse(timestamp))) return false;
+  if (basis === 'monotonic') return counter(timestamp, 0);
+  if (basis !== 'utc' || typeof timestamp !== 'string' || timestamp.startsWith('0000')
+    || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$/.test(timestamp)) return false;
+  const date = new Date(timestamp);
+  return Number.isFinite(date.valueOf()) && date.toISOString().slice(0, 19) === timestamp.slice(0, 19);
+}
+
+export function validProcessEvent(event: ResearchEvent, kind: 'process-start' | 'process-exit', runId: string): boolean {
+  if (!validEventEnvelope(event, runId) || event.event_type !== kind || !integer(event.payload.pid, 1, MAX_PID)) return false;
   const { executable, parent_pid, exit_code, signal } = event.payload;
   const allowed = kind === 'process-start' ? ['pid', 'executable', 'parent_pid'] : ['pid', 'exit_code', 'signal'];
   if (Object.keys(event.payload).some(key => !allowed.includes(key))) return false;
-  return (executable === undefined || (typeof executable === 'string' && executable.length > 0 && executable.length <= 4096))
+  return (executable === undefined || validPath(executable))
     && (parent_pid === undefined || integer(parent_pid, 0, MAX_PID))
     && (exit_code === undefined || (signal === undefined && integer(exit_code, 0, MAX_PID)))
     && (signal === undefined || integer(signal, 1, 255));
 }
 
-function sameCollector(a: ResearchEvent, b: ResearchEvent) {
+export function sameCollector(a: ResearchEvent, b: ResearchEvent) {
   return a.collector.id === b.collector.id && a.collector.version === b.collector.version;
 }
 
-export function matchesProcessEvent(expected: ResearchEvent, actual: ResearchEvent) {
-  const kind = expected.event_type;
-  return (kind === 'process-start' || kind === 'process-exit') && validEvent(actual, kind, expected.experiment_id)
-    && expected.event_id === actual.event_id && expected.source_sequence === actual.source_sequence
+export function sameObservation(expected: ResearchEvent, actual: ResearchEvent) {
+  return expected.schema_version === actual.schema_version
+    && expected.event_id === actual.event_id && expected.event_type === actual.event_type
+    && expected.experiment_id === actual.experiment_id && expected.source_sequence === actual.source_sequence
     && sameCollector(expected, actual) && sameLocator(expected.raw_ref, actual.raw_ref)
     && expected.observed_at.basis === actual.observed_at.basis && expected.observed_at.clock_domain === actual.observed_at.clock_domain
     && expected.observed_at.timestamp === actual.observed_at.timestamp
@@ -79,10 +100,16 @@ export function matchesProcessEvent(expected: ResearchEvent, actual: ResearchEve
     && Object.entries(expected.payload).every(([key, value]) => actual.payload[key] === value);
 }
 
+export function matchesProcessEvent(expected: ResearchEvent, actual: ResearchEvent) {
+  const kind = expected.event_type;
+  return (kind === 'process-start' || kind === 'process-exit') && validProcessEvent(actual, kind, expected.experiment_id)
+    && sameObservation(expected, actual);
+}
+
 function validLifetime(node: ProcessNode, runId: string): boolean {
   const { start, exit, lifetime_status: status } = node;
-  if (start !== null && !validEvent(start, 'process-start', runId)) return false;
-  if (exit !== null && !validEvent(exit, 'process-exit', runId)) return false;
+  if (start !== null && !validProcessEvent(start, 'process-start', runId)) return false;
+  if (exit !== null && !validProcessEvent(exit, 'process-exit', runId)) return false;
   if (!start) return !!exit && node.child_count === 0 && (status === 'no-start' || status === 'ambiguous');
   if (!exit) return status === 'no-exit' || status === 'ambiguous' || status === 'gap';
   return status === 'exited' && sameCollector(start, exit) && start.payload.pid === exit.payload.pid

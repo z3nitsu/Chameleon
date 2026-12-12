@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { checkPairedPackets, checkReportPackets } from './paired-packets.mjs';
+import { checkFileActivity } from './file-activity.mjs';
 import { checkProcessTree } from './process-tree.mjs';
 import { checkQuietCoverage } from './quiet-coverage.mjs';
 
@@ -211,7 +212,7 @@ finally:
 # This parent stays active across all 64 children. The final child is on the next tree page.
 tree_id = 'f3' * 16
 tree_fields = {**metadata(), 'experiment_id': tree_id}
-tree_kinds = ('process-start', 'process-exit')
+tree_kinds = ('process-start', 'process-exit', 'file-create', 'file-modify', 'file-delete')
 tree_fields['required_coverage'] = [{'collector_id': 'test-source', 'event_type': kind} for kind in tree_kinds]
 tree_writer = EvidenceWriter(root, tree_fields)
 records = [('process-start', {'pid': 300, 'parent_pid': 0, 'executable': '/fixture/group'})]
@@ -221,13 +222,24 @@ for pid in range(301, 365):
         path += '-<mark>long-name</mark>-' + 'x' * 160
     records.append(('process-start', {'pid': pid, 'parent_pid': 300, 'executable': path}))
     records.append(('process-exit', {'pid': pid, 'exit_code': 7}))
-records.append(('process-exit', {'pid': 300, 'exit_code': 0}))
+# All file operations come after four full pages of other observations.
+target = '/fixture/target.txt'
+records.append(('file-create', {'pid': 300, 'path': target}))
+for index in range(63):
+    records.append(('file-modify', {'pid': 300, 'path': f'/fixture/group-{index}.txt'}))
+records.extend([
+    ('file-modify', {'pid': 300, 'path': target}),
+    ('file-delete', {'pid': 300, 'path': target}),
+    ('file-create', {'pid': 364, 'path': '/fixture//target.txt'}),
+    ('file-modify', {'path': '../<mark>escaped</mark>-' + chr(0x202e) + 'x' * 160}),
+    ('process-exit', {'pid': 300, 'exit_code': 0}),
+])
 lines = [canonical_json(payload) + b'\\n' for _, payload in records]
 tree_writer.add_artifact('source-log', 'test-source', io.BytesIO(b''.join(lines)))
 offset = 0
 for sequence, ((kind, payload), line) in enumerate(zip(records, lines, strict=True), 1):
     tree_writer.add_event({**observed(), 'experiment_id': tree_id, 'source_sequence': sequence,
-                           'event_id': kind + '-' + str(payload['pid']), 'event_type': kind, 'payload': payload,
+                           'event_id': kind + '-' + str(sequence if kind.startswith('file-') else payload['pid']), 'event_type': kind, 'payload': payload,
                            'raw_ref': {'artifact_id': 'source-log', 'offset': offset, 'length': len(line)}})
     offset += len(line)
 seal(tree_writer, [coverage('complete', kind) for kind in tree_kinds])
@@ -1594,6 +1606,7 @@ try {
   await inspector.locator('pre.run-preview').filter({ hasText: '{"host": "fixture.test", "method": "GET", "target": "/health"}' }).waitFor();
 
   await checkProcessTree(page, session, primaryRoot, treeId);
+  await checkFileActivity(page, session, primaryRoot, treeId);
 
   const brokerRun = 'f'.repeat(32);
   await page.getByRole('button', { name: `Slow Internet run ${brokerRun}`, exact: true }).click();
@@ -1801,6 +1814,18 @@ try {
     assert.equal(original.event.event_id, eventId);
     assert.deepEqual(original.event.raw_ref, reference.raw_ref);
     assert.deepEqual(Buffer.from(original.raw_base64, 'base64'), expected);
+    if (kind === 'file-create') {
+      const history = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/runs/${findingRun.experiment_id}/file-activity`);
+      await inspector.getByRole('button', { name: 'Open file history' }).click();
+      const selection = new URL((await history).url()).searchParams;
+      assert.equal(selection.get('manifest_sha256'), findingRun.manifest_sha256);
+      assert.equal(selection.get('source'), 'primary');
+      const activity = page.getByRole('region', { name: 'File activity', exact: true });
+      await activity.getByText('Exact path', { exact: false }).first().waitFor();
+      await activity.getByRole('button', { name: 'Inspect start PID 21 for created-file' }).click();
+      await inspector.locator('pre.run-preview:visible').filter({ hasText: findingSources[0][2] }).waitFor();
+      assert.equal(await inspector.getByText('child-process', { exact: true }).count(), 1);
+    }
   }
   const staleManifest = `${findingRun.manifest_sha256[0] === '0' ? '1' : '0'}${findingRun.manifest_sha256.slice(1)}`;
   const staleFinding = await page.evaluate(async ({ path, token, manifest }) => {
@@ -2785,7 +2810,7 @@ try {
   assert.deepEqual(reportPosts, requestedReports);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence and process lineage, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, fixture network corroboration, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence, process lineage and file activity, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, fixture network corroboration, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

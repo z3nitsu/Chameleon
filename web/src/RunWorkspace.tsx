@@ -3,6 +3,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { canonicalConfigJson } from './api';
 import { hexDump, sameLocator, useLoad, visibleText, type Request } from './runEvidence';
 import { PacketWorkspace } from './PacketWorkspace';
+import { FileActivityView, type FileFocus } from './FileActivityView';
+import { matchesFileEvent, validFileEvent } from './fileActivity';
 import { ProcessTreeView } from './ProcessTreeView';
 import { matchesProcessEvent } from './processTree';
 import type {
@@ -330,6 +332,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const manifestSha256 = pin?.manifestSha256 ?? run?.manifest_sha256 ?? undefined;
   const source = pin?.source;
   const [view, setView] = useState<View>('Timeline');
+  const [fileFocus, setFileFocus] = useState<FileFocus>();
   const [packets, setPackets] = useState<{ anchor?: RawReference } | undefined>(reportCapture ? {} : undefined);
   const [eventType, setEventType] = useState<EventKind | ''>('');
   const [collector, setCollector] = useState('');
@@ -347,7 +350,8 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const worldSha256 = run?.availability === 'sealed' ? run.world_sha256 : null;
   const after = history.at(-1) ?? 0;
   const selectedId = selection.client === client ? selection.id : focusEventId;
-  const treeEvent = view === 'Process tree' && selection.client === client ? selection.event : undefined;
+  const linkedEvent = (view === 'Process tree' || view === 'Filesystem') && selection.client === client
+    ? selection.event : undefined;
 
   useEffect(() => {
     if (reportCapture) heading.current?.focus();
@@ -371,7 +375,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   } : null, [client, runId, showEvents, eventType, collector, after, retry, manifestSha256, source]);
   const fetchRaw = useMemo<Request<InspectedEvidence> | null>(() => canReadEvidence && selectedId ? async signal => {
     let observation: Observation | undefined;
-    if (pin || treeEvent) {
+    if (pin || linkedEvent) {
       const context = await client.eventWindow(runId, selectedId, 1, signal, manifestSha256, source);
       const anchor = context.events[0];
       if (context.experiment_id !== runId || context.anchor_event_id !== selectedId || context.events.length !== 1 || !anchor ||
@@ -379,7 +383,9 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
           (pin && 'eventId' in pin && selectedId === pin.eventId && !sameLocator(anchor.raw_ref, pin.rawRef))) {
         throw new Error('The selected observation does not match its report reference.');
       }
-      if (treeEvent && !matchesProcessEvent(treeEvent, anchor)) {
+      if (linkedEvent && fileKinds.some(kind => kind === linkedEvent.event_type)) {
+        if (!matchesFileEvent(linkedEvent, anchor)) throw new Error('The file observation does not match its recorded event.');
+      } else if (linkedEvent && !matchesProcessEvent(linkedEvent, anchor)) {
         throw new Error('The process observation does not match its recorded event.');
       }
       observation = anchor;
@@ -390,7 +396,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
       throw new Error('The service returned a different raw evidence reference.');
     }
     return { raw, observation };
-  } : null, [client, runId, canReadEvidence, selectedId, rawRetry, source, manifestSha256, pin, treeEvent]);
+  } : null, [client, runId, canReadEvidence, selectedId, rawRetry, source, manifestSha256, pin, linkedEvent]);
   const fetchReplay = useMemo<Request<ReplayPlan> | null>(() => (
     !pin && canReadEvidence && replayRequest?.client === client && replayRequest.manifestSha256 === manifestSha256
       ? signal => client.prepareReplay(runId, signal, replayRequest.manifestSha256) : null
@@ -428,12 +434,27 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const showAbsence = view === 'Filesystem' && Boolean(page?.observed_absence?.length);
   const next = page?.next_cursor;
   const inspected = rawResult.phase === 'ready' ? rawResult.value : undefined;
-  const selectedEvent = pin || treeEvent ? inspected?.observation
+  const selectedEvent = pin || linkedEvent ? inspected?.observation
     : page?.events.find(event => event.event_id === selectedId) ?? (selection.client === client ? selection.event : undefined);
   const relatedEvent = selectedEvent ? payload(selectedEvent).request_event_id ?? payload(selectedEvent).attempt_event_id : undefined;
   const rawRef = inspected?.raw.raw_ref;
   const eventRef = selectedEvent?.raw_ref;
   const conflictingLocator = rawRef && eventRef && !sameLocator(rawRef, eventRef);
+  function changeFilter() {
+    setHistory([0]);
+    if (view === 'Filesystem') setSelection({ client, id: undefined });
+  }
+
+  function focusFiles(focus?: FileFocus) {
+    setSelection({ client, id: undefined });
+    setView('Filesystem');
+    setEventType('');
+    setCollector('');
+    setSearch('');
+    setHistory([0]);
+    setFileFocus(focus);
+  }
+
   function selectObservation(event: Observation, button: HTMLButtonElement) {
     opener.current = button;
     setSelection({ client, id: event.event_id, event });
@@ -507,7 +528,8 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
       <nav className="run-tab-list" aria-label="Evidence views">
         {(Object.keys(views) as View[]).map(label => <button key={label} type="button" aria-pressed={!showPackets && view === label} onClick={() => {
           setPackets(undefined);
-          if (label === 'Process tree' || view === 'Process tree') {
+          if (label === 'Process tree' || view === 'Process tree' || label === 'Filesystem' || view === 'Filesystem') {
+            setFileFocus(undefined);
             setSelection({ client, id: undefined });
             setCollector('');
             setEventType('');
@@ -523,15 +545,19 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
       {showPackets && manifestSha256 ? <PacketWorkspace client={client} source={source ?? 'primary'} runId={runId}
         manifest={manifestSha256} anchor={packets?.anchor} report={reportCapture} /> : <>
       {view !== 'Process tree' && <div className="toolbar run-toolbar">
-        <label className="field">Kind<select value={eventType} onChange={event => { setEventType(event.target.value as EventKind | ''); setHistory([0]); }}>
+        <label className="field">Kind<select value={eventType} onChange={event => { setEventType(event.target.value as EventKind | ''); changeFilter(); }}>
           <option value="">All kinds</option>{kinds.map(kind => <option key={kind} value={kind}>{kindLabel(kind)}</option>)}
         </select></label>
-        <label className="field">Collector<select value={collector} onChange={event => { setCollector(event.target.value); setHistory([0]); }}>
+        <label className="field">Collector<select value={collector} onChange={event => { setCollector(event.target.value); changeFilter(); }}>
           <option value="">All collectors</option>
           {collector && !page && <option value={collector}>{collector}</option>}
           {page?.collectors.map(source => <option key={source.id} value={source.id}>{source.id} · {source.version}</option>)}
         </select></label>
-        <label className="field run-search">Search this page<input type="search" value={search} maxLength={256} onChange={event => setSearch(event.target.value)} /></label>
+        <label className="field run-search">{view === 'Filesystem' ? 'Search loaded files' : 'Search this page'}
+          <input type="search" value={search} maxLength={256} onChange={event => {
+            setSearch(event.target.value);
+            if (view === 'Filesystem') setSelection({ client, id: undefined });
+          }} /></label>
       </div>}
       <div className="run-body" data-inspecting={Boolean(selectedId)}>
         <div className="run-events">
@@ -539,13 +565,21 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
           {pageResult.phase === 'error' && <div className="run-request-error"><p className="error" role="alert">{pageResult.message}</p>
             <button className="button" type="button" onClick={() => setRetry(count => count + 1)}>Retry</button>
           </div>}
+          {view === 'Filesystem' && manifestSha256 && !showAbsence && pageResult.phase !== 'error' &&
+            <div hidden={!page}>
+              <FileActivityView client={client} runId={runId} manifest={manifestSha256} source={source ?? 'primary'}
+                selectedId={selectedId} onClear={() => setSelection({ client, id: undefined })} onSelect={selectObservation}
+                focus={fileFocus} onFocus={focusFiles} kind={eventType} collector={collector} search={search} />
+            </div>}
           {page && <>
-            {view === 'Process tree' ? (manifestSha256
-              ? <ProcessTreeView client={client} runId={runId} manifest={manifestSha256} source={source ?? 'primary'}
-                  selectedId={selectedId} onClear={() => setSelection({ client, id: undefined })}
-                  onSelect={selectObservation} />
-              : <p role="alert" className="error">Select a run with a recorded manifest digest.</p>)
-              : showAbsence ? <FileAbsence page={page} /> : <>
+            {(view === 'Process tree' || view === 'Filesystem') && !manifestSha256 &&
+              <p role="alert" className="error">Select a run with a recorded manifest digest.</p>}
+            {view === 'Process tree' && manifestSha256 &&
+              <ProcessTreeView client={client} runId={runId} manifest={manifestSha256} source={source ?? 'primary'}
+                selectedId={selectedId} onClear={() => setSelection({ client, id: undefined })}
+                onSelect={selectObservation} />}
+            {showAbsence && <FileAbsence page={page} />}
+            {view !== 'Process tree' && view !== 'Filesystem' && <>
               <Timeline rows={rows} selectedId={selectedId} relations={processRelations} view={view} onSelect={selectObservation} />
               <div className="run-pagination">
                 <p className="subtle">{page.events.length > 0 ? `${after + 1}–${after + page.events.length} of ${page.matching_count} verified events` : '0 events on this page'}
@@ -573,7 +607,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
             </dl>
             <details><summary>Normalized payload</summary><pre className="run-preview run-preview-text" tabIndex={0}>{visibleText(JSON.stringify(selectedEvent.payload, null, 2))}</pre></details>
             {typeof relatedEvent === 'string' && <button className="button" type="button" onClick={() => setSelection({ client, id: relatedEvent })}>Inspect related event</button>}
-          </> : !pin && !treeEvent && <p className="subtle">Normalized fields are available when this event is on the loaded page.</p>}
+          </> : !pin && !linkedEvent && <p className="subtle">Normalized fields are available when this event is on the loaded page.</p>}
           {rawResult.phase === 'loading' && <p className="empty" role="status">Verifying raw bytes…</p>}
           {rawResult.phase === 'error' && <div className="run-request-error"><p className="error" role="alert">{rawResult.message}</p>
             <button className="button" type="button" onClick={() => setRawRetry(count => count + 1)}>Retry raw bytes</button>
@@ -586,6 +620,11 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
             }}>Recheck evidence</button>
           </div>}
           {inspected && !conflictingLocator && <RawPreview key={selectedId} raw={inspected.raw} />}
+          {view !== 'Filesystem' && manifestSha256 && inspected && !conflictingLocator && selectedEvent
+            && validFileEvent(selectedEvent, runId) &&
+            <button type="button" className="button" onClick={() => focusFiles({ kind: 'path', event: selectedEvent })}>
+              Open file history
+            </button>}
           {packetCollectorSelected && manifestSha256 && inspected && !conflictingLocator && selectedEvent?.collector.id === 'host-pcap' &&
             <button type="button" className="button packet-anchor" onClick={() => setPackets({ anchor: selectedEvent.raw_ref })}>
               Show in capture

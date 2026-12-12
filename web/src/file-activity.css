@@ -1,0 +1,107 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.file-activity {
+  container: files / inline-size;
+  min-inline-size: 0;
+}
+
+.file-summary,
+.file-focus {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.file-focus {
+  background: var(--accent-soft);
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+}
+
+.file-caption {
+  font-size: .88rem;
+  margin-bottom: 12px;
+}
+
+.file-edges {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  max-block-size: 36rem;
+  overflow: auto;
+  border-block-start: 1px solid var(--line-strong);
+}
+
+.file-edge {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 7rem minmax(0, 1.3fr);
+  align-items: center;
+  padding-block: 10px;
+  border-block-end: 1px solid var(--line);
+  font-size: .9rem;
+  overflow-wrap: anywhere;
+}
+
+.file-node {
+  min-inline-size: 0;
+  padding: 8px 10px;
+  background: var(--surface);
+  border-inline-start: 3px solid var(--line-strong);
+}
+
+.file-node[data-selected="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.file-node bdi,
+.file-focus bdi {
+  white-space: pre-wrap;
+}
+
+.file-trace {
+  border: none;
+  padding: 3px 0;
+  background: transparent;
+  font-weight: 600;
+  color: var(--accent);
+  font-size: .82rem;
+}
+
+.file-trace:hover { text-decoration: underline; }
+
+.file-operation {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-weight: 600;
+  font-size: .8rem;
+}
+
+.file-operation::before,
+.file-operation::after {
+  content: "";
+  flex: 1;
+  border-block-start: 1px solid currentColor;
+}
+
+.file-operation[data-kind="file-create"] { color: var(--positive); }
+.file-operation[data-kind="file-delete"] { color: var(--error); }
+.file-edge[data-linked="false"] .file-operation::before { border-block-start-style: dashed; }
+.file-edge[data-linked="false"] .file-node:first-child { background: transparent; }
+
+.file-time {
+  grid-column: 1 / -1;
+  margin-top: 6px;
+  font-size: .78rem;
+}
+
+@container files (max-width: 36rem) {
+  .file-edge { grid-template-columns: minmax(0, 1fr); }
+  .file-operation { padding: 4px 10px; }
+  .file-operation::before { flex: 0 0 14px; }
+  .file-operation::after { flex: 0 0 14px; }
+}
