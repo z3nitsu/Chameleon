@@ -60,6 +60,31 @@ Run both commands as that operator in the same mount namespace. [Preparation](..
 
 Require a successful exit and `ok: true`. The report records `ENOSPC` for allocation and publication. Recovery in a separate process must publish the pending run under its original ID, preserve the baseline manifest and console, verify cleanup and leave no publication pending. The controller checks the run ID and pending terminal record under the recovery lease before recording a retry. A stale receipt cannot authorize a different pending run, changed terminal result or new VM cleanup. Preserve the two sealed bundles from the qualification subdirectory and verify their manifest pins on durable storage before retiring the mount. Host-wide capacity and live guest fault handling require separate tests. [Recorded results](STATUS.md#worlds-and-evidence)
 
+## Qualify Blackout publication on a full volume
+
+This [operator test](../tools/qualify_blackout_quota.py) uses the reviewed smoke fixture on a disposable zero-NIC Blackout VM. It needs one baseline boot and one additional boot on the same Linux host boot. Reserve the deployment exclusively until verification and evidence export finish. The test deliberately exhausts the evidence filesystem after guest shutdown and verified reset.
+
+1. Provision a fresh dedicated tmpfs in a disposable mount namespace as described [above](#qualify-recovery-after-storage-exhaustion). Prepare its mount policy while empty. Keep the mount, namespace and boot stable throughout. Reserve separate devices for evidence and for the state and disk. Keep logs, enrollment files, reports and every other writer off the tmpfs.
+2. As the nonroot operator, create only `$VOLUME/evidence` with mode `0700`. Use a fresh [version 2 enrollment](#independent-evidence-storage) with this exact directory, its device and inode, and the same byte and inode totals as the mount policy. Use a new private state directory and a dedicated VM identity. Existing deployments retain their original enrollment.
+3. With approval for the baseline, [run the Blackout control](INSTALL.md#run-and-recover-blackout). Require a clean first run with the original smoke fixture, exit zero, complete required observations, at least one QEMU resource sample and verified cleanup. Verify the sealed bundle. Record its experiment ID and manifest SHA-256 independently as `CONTROL_ID` and `CONTROL_PIN`.
+4. With approval for the second boot and publication failure, run the following command from the matching checkout in the same namespace. Use a new private report path on durable storage.
+
+```sh
+(
+  set -euC
+  umask 077
+  python3 -B -m tools.qualify_blackout_quota --lab "$LAB" --state "$STATE" \
+    --world "$BLACKOUT_WORLD" --mount-policy "$POLICY" --baseline "$CONTROL_ID" \
+    --manifest-sha256 "$CONTROL_PIN" --authorize-publication-quota > "$REPORT"
+)
+```
+
+Before launch, the tool checks the baseline, available staging capacity and the enrolled directory inventory. The controller records the second result and verifies reset before the tool opens an unnamed filler file. The allocator and publisher must each report `ENOSPC`. While the filler is held, the first bundle must remain readable, the second capture must match its staging digests, and the controller must record publication as pending. The tool closes the filler, rechecks both observations and asks a fresh controller to retry only that publication. It compares the resulting bundle with the original staged inputs and the controller lifecycle through `finish`.
+
+Require exit zero, `ok: true`, scope `native-blackout-evidence-quota`, two distinct run IDs, verified cleanup, zero additional provider mutations and no pending publication. Preserve the report, original journals and both bundles on durable storage. Verify the copied bundle digests against `baseline_manifest_sha256` and `recovered_manifest_sha256` before retiring the disposable volume. A reboot or unmount can destroy the only copy of a pending capture.
+
+On failure, keep the VM unavailable for scheduling. Check `chameleon status "$STATE"` and retain the original mount, state, spool and enrollment. Reconcile any identity, evidence or provider mismatch before authorizing further recovery. The qualification command expects a single clean control and cannot be rerun against a partially completed workspace. This test covers publication after cleanup. Capacity exhaustion during collection and total deployment storage require separate measurements.
+
 ## Independent evidence storage
 
 Blackout and paired operator enrollment schema version 2 adds one `evidence_storage` object to the version 1 fields. The `directory` is a canonical absolute Linux path to an existing, empty, operator-owned `0700` directory. Enroll its filesystem device and inode under `directory_identity`, and set positive `capacity_bytes` and `inode_capacity` ceilings for the filesystem's reported total allocation. The evidence filesystem must be separate from the journal and VM disk filesystems. Paired enrollment also excludes the direct-log filesystems. [Evidence storage enrollment](../chameleon/evidence_storage.py)

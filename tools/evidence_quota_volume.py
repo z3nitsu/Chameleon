@@ -125,6 +125,14 @@ class _QualificationVolume:
             raise QualificationVolumeError("The quota qualification workspace is closed")
         self._check(_budget())
 
+    def require_staging_space(self, file_limits: tuple[int, ...], *, inodes: int) -> None:
+        """Reject a known shortage before dispatch, allowing for per-file page rounding."""
+        self.verify()
+        available = _free_blocks(self._directory_fd, self._policy, required_inodes=inodes)
+        block = os.fstatvfs(self._directory_fd).f_frsize
+        if block <= 0 or available <= sum(((limit + block - 1) // block) * block for limit in file_limits):
+            raise QualificationVolumeError("The volume lacks space for the bounded staging files and a filler")
+
     @contextmanager
     def exhausted(self) -> Iterator[QuotaExhaustion]:
         """Hold an unnamed filler while the caller tests writes on this volume.

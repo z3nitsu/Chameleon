@@ -83,6 +83,15 @@ class HeldVolumeTests(unittest.TestCase):
         receipt = volume.QuotaExhaustion(errno.ENOSPC, self.bytes_written, CAPACITY)
         self.enterContext(patch.object(volume, "_fill", return_value=receipt))
 
+    def test_staging_budget_rounds_files_independently_and_leaves_room_for_pressure(self):
+        self.calls.fstatvfs = Mock(return_value=SimpleNamespace(f_frsize=4096))
+        self.free.side_effect = (8192, 12288)
+        with self.assertRaisesRegex(volume.QualificationVolumeError, "staging"):
+            self.work.require_staging_space((10, 1), inodes=20)
+        self.work.require_staging_space((10, 1), inodes=20)
+        self.free.assert_called_with(8, POLICY, required_inodes=20)
+        self.calls.open.assert_not_called()
+
     def test_unlinked_filler_closes_when_caller_fails_and_live_verification_is_available(self):
         with self.assertRaisesRegex(RuntimeError, "injected worker error"):
             with self.work.exhausted() as receipt:
