@@ -40,6 +40,7 @@ from chameleon.worlds import validate_world
 from fixtures import blackout_smoke_supervisor as supervisor
 from test_network_smoke_evidence import result
 from test_paired_dns_capture_evidence import NAMESPACE, SOCKET, capture, envelope
+from test_paired_dns_measurement import udp_checksum_frame
 import test_paired_network_smoke_store as paired_fixture
 from test_paired_qdisc_console import _NAMESPACE, _OBSERVATION, _listing
 from test_pcap import A_RECORD, dns, frame
@@ -135,7 +136,7 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
 
     def seal_queue(
         self, run_id=_BASELINE, *, change_ingress=False, permanent=True, full_loss=False, no_replies=False,
-        ingress_indices=None, changed_attempt=None, first_tap_checksum=None,
+        ingress_indices=None, changed_attempt=None, first_tap_checksum=None, terminal_reply=False,
     ):
         staged = self.staged
         provenance = staged.provenance
@@ -203,7 +204,12 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
             first_query = packets[0]
             packets = (first_query[:40] + first_tap_checksum + first_query[42:], *packets[1:])
         staged.store.stage_capture(run_id, captured)
-        staged.store.stage_dns_capture(run_id, envelope(capture(*packets, tap), run_id=run_id, kernel_packets=len(packets) + 1))
+        packets = [*packets, tap]
+        if terminal_reply:
+            answer = dns(transaction=TERMINAL_TRANSACTION_ID, flags=0x8400, answers=(A_RECORD,))
+            raw = frame(answer, client_port=TERMINAL_CLIENT_PORT, response=True)
+            packets.append(udp_checksum_frame(self.analysis_mac + self.simulator_mac + raw[12:], "partial"))
+        staged.store.stage_dns_capture(run_id, envelope(capture(*packets), run_id=run_id, kernel_packets=len(packets)))
         console = staged.prefix + b"\n" + after
         staged.store.stage_qdisc_capture(run_id, ConsoleCaptureResult(
             console, CaptureEnd.EOF, len(console), admission.role_identities[1].output,
@@ -223,6 +229,55 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
 
     def _checksums(self, bundle):
         return verify_paired_dns_measurement(bundle, manifest_sha256=bundle.manifest.sha256, include_query_checksums=True)
+
+    def test_complete_checksum_report_resolves_each_response_including_cutoff_and_terminal(self):
+        bundle = self.seal_queue(ingress_indices=(0, 2), terminal_reply=True)
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            code = main(["evidence", "verify-paired-dns-measurement", str(self.staged.root), _BASELINE,
+                         "--manifest-sha256", bundle.manifest.sha256, "--include-checksums"])
+        self.assertEqual((code, err.getvalue()), (0, ""))
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["schema_version"], 4)
+        self.assertNotIn("query_checksums", report)
+        checks = report["checksums"]
+        queries = self._checksums(bundle)["query_checksums"]
+        for match, row, query in zip(report["attempts"], checks["attempts"], queries["attempts"], strict=True):
+            self.assertEqual(row["index"], match["index"])
+            self.assertEqual((row["tap_query"], row["simulator_ingress"]), (query["tap"], query["simulator"]))
+            point = row["tap_response"]
+            if match["index"] == 4:
+                self.assertIsNone(point)
+                continue
+            self.assertEqual(point["record"], match["tap_response"])
+            original = bundle.inspect(RawReference.from_mapping(point["record"]))[16:]
+            self.assertEqual((point["frame_sha256"], point["form"]), (sha256(original).hexdigest(), "omitted"))
+        self.assertEqual(report["attempts"][1]["guest_outcome"], "deadline")
+        self.assertIsNotNone(checks["attempts"][1]["tap_response"])
+        terminal = checks["terminal"]
+        self.assertEqual(terminal["tap_query"], queries["terminal"]["tap"])
+        self.assertEqual(terminal["simulator_ingress"], queries["terminal"]["simulator"])
+        point = terminal["tap_response"]
+        record = bundle.inspect(RawReference.from_mapping(point["record"]))
+        self.assertEqual(point["form"], "partial")
+        self.assertEqual(sha256(record[16:]).hexdigest(), point["frame_sha256"])
+        self.assertEqual(int.from_bytes(record[58:60], "big"), TERMINAL_TRANSACTION_ID)
+
+    def test_checksum_report_preserves_missing_responses_and_nonqueue_scope(self):
+        plain = self.seal()
+        report = verify_paired_dns_measurement(plain, manifest_sha256=plain.manifest.sha256, include_checksums=True)
+        self.assertIsNone(report["checksums"]["terminal"])
+        for attempt in report["checksums"]["attempts"]:
+            self.assertIsNone(attempt["simulator_ingress"])
+            self.assertEqual(attempt["tap_query"]["form"], "full")
+        queue = self.seal_queue(_CANDIDATE, full_loss=True, no_replies=True, ingress_indices=(2,))
+        report = verify_paired_dns_measurement(queue, manifest_sha256=queue.manifest.sha256, include_checksums=True)
+        self.assertTrue(all(row["tap_response"] is None for row in report["checksums"]["attempts"]))
+        self.assertIsNone(report["checksums"]["terminal"]["tap_response"])
+        with self.assertRaisesRegex(PairedDnsMeasurementEvidenceError, "one DNS checksum"):
+            verify_paired_dns_measurement(queue, manifest_sha256=queue.manifest.sha256, include_query_checksums=True,
+                                          include_checksums=True)
+        with self.assertRaisesRegex(PairedDnsMeasurementEvidenceError, "boolean"):
+            verify_paired_dns_measurement(queue, manifest_sha256=queue.manifest.sha256, include_checksums=1)
 
     def test_query_checksum_cli_preserves_sparse_ingress_and_exact_frame_references(self):
         indices = (0, 2, 7)

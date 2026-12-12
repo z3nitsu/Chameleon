@@ -112,6 +112,15 @@ The fixture finishes each receive before it sends the next query. A guest-report
 
 The report links each guest receipt to its original TAP records and separates datagrams observed before the cutoff, elapsed receive cutoffs, and late datagrams. Guest elapsed bounds include endpoint processing and scheduling. Use separate controls to establish device-specific loss or a shaping effect. Replay and strict comparison verify the same retained analysis and capture scope. Replay can reproduce the reviewed inputs even when the recorded measurements were inconclusive. [Collection scope](COLLECTION.md#paired-network-smoke-startup)
 
+To inspect both directions of a paired DNS measurement, use the version 4 report.
+
+```sh
+chameleon evidence verify-paired-dns-measurement "$EVIDENCE_ROOT" "$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256" --include-checksums
+```
+
+The `checksums.attempts` rows link each TAP query and any retained reply to the exact PCAP record. A `tap_response` can appear alongside a guest cutoff. Each available `simulator_ingress` points to the simulator console record that contains the query frame. The report gives each frame digest and checksum form. A missing observation appears as `null`. The separate `checksums.terminal` entry is present for the queue profile and null for a measurement without a terminal query. The extended queue checks require full or partial query checksums.
+
 For a DNS queue run, add `--include-query-checksums` to the verification command to request a version 3 report. The `query_checksums` section lists the eight scheduled queries and the terminal query separately. It checks every original TAP query, including attempts with no retained simulator ingress observation. Each observation gives the SHA-256 of the complete frame and a reference to the containing PCAP or simulator queue record. A missing simulator observation appears as `null`.
 
 The verifier accepts a valid full checksum or the exact partial sum for the enrolled UDP pseudo-header. It checks the rest of the frame against the enrolled query. An invalid checksum prevents the extended report. The recorded form alone cannot identify which component performed checksum completion or prove delivery. This check excludes replies and does not change the default study report.

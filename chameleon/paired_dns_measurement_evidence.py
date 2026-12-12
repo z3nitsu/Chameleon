@@ -22,7 +22,8 @@ from .network_smoke_store import (
     verify_paired_http_events,
 )
 from .network_smoke_trace import COLLECTOR_ID, DNS_QDISC_COLLECTOR_VERSION, MEASUREMENT_COLLECTOR_VERSION
-from .paired_dns_capture_evidence import PairedDnsCaptureEvidence
+from .packet_capture_pcap import iter_managed_pcap
+from .paired_dns_capture_evidence import PairedDnsCaptureEvidence, paired_udp_checksum_form
 from .paired_dns_measurement import (
     PairedDnsMeasurementError, PairedDnsMeasurementMatch, PairedDnsMeasurementWindow,
     match_paired_dns_measurement, match_paired_dns_measurement_window,
@@ -299,7 +300,7 @@ def _checksum_point(frame: bytes, expected: UdpFrame, reference: RawReference) -
     return {"form": form, "frame_sha256": sha256(frame).hexdigest(), "record": reference.to_dict()}
 
 
-def _query_checksum_report(measured: _MeasuredRun) -> dict[str, object]:
+def _query_checksum_points(measured: _MeasuredRun) -> tuple[list[dict[str, object]], dict[str, object]]:
     """Classify the original query bytes at each available observation point."""
     window = measured.window
     if window is None:
@@ -309,7 +310,7 @@ def _query_checksum_report(measured: _MeasuredRun) -> dict[str, object]:
     packets = window.packets
     expected = _expected_terminal(measured.provenance.analysis_peer, measured.provenance.simulator_peer)
     observations = {item.index: item.frame for item in after.ingress or ()}
-    attempts = []
+    attempts: list[dict[str, object]] = []
     for match, tap in zip(packets.attempts, packets.attempt_query_frames, strict=True):
         index = match.receipt.index
         query = _expected_attempt(expected, index)
@@ -318,12 +319,16 @@ def _query_checksum_report(measured: _MeasuredRun) -> dict[str, object]:
             "index": index, "tap": _checksum_point(tap, query, match.query),
             "simulator": None if simulator is None else _checksum_point(simulator, query, after.raw_ref),
         })
+    return attempts, {
+        "tap": _checksum_point(packets.terminal_frame, expected, packets.terminal_query),
+        "simulator": _checksum_point(after.terminal.frame, expected, after.raw_ref),
+    }
+
+
+def _query_checksum_report(measured: _MeasuredRun) -> dict[str, object]:
+    attempts, terminal = _query_checksum_points(measured)
     return {
-        "attempts": attempts,
-        "terminal": {
-            "tap": _checksum_point(packets.terminal_frame, expected, packets.terminal_query),
-            "simulator": _checksum_point(after.terminal.frame, expected, after.raw_ref),
-        },
+        "attempts": attempts, "terminal": terminal,
         "limitations": [
             "Partial denotes the exact folded UDP pseudo-header sum in the original query bytes.",
             "The checksum field alone cannot identify an offload setting, subsequent completion or delivery.",
@@ -332,14 +337,60 @@ def _query_checksum_report(measured: _MeasuredRun) -> dict[str, object]:
     }
 
 
+def _checksum_report(
+    measured: _MeasuredRun, matches: tuple[PairedDnsMeasurementMatch, ...],
+) -> dict[str, object]:
+    """Resolve the matched requests and replies in the already authenticated PCAP."""
+    frames = {
+        RawReference(DNS_PCAP_ARTIFACT, record.offset, record.length): record.frame
+        for record in iter_managed_pcap(measured.capture.pcap)
+    }
+
+    def tap(ref: RawReference | None) -> dict[str, object] | None:
+        if ref is None:
+            return None
+        frame = frames.get(ref)
+        if frame is None or (form := paired_udp_checksum_form(frame)) is None:
+            raise PairedDnsMeasurementEvidenceError("A DNS checksum reference lacks a valid TAP record")
+        return {"form": form, "frame_sha256": sha256(frame).hexdigest(), "record": ref.to_dict()}
+
+    window = measured.window
+    terminal = None
+    if window is not None:
+        # Preserve the stronger enrolled-query check even for TAP-only attempts.
+        points, last = _query_checksum_points(measured)
+        terminal = {
+            "tap_query": last["tap"], "tap_response": tap(window.packets.terminal_response),
+            "simulator_ingress": last["simulator"],
+        }
+    else:
+        points = [{"tap": tap(match.query), "simulator": None} for match in matches]
+    return {
+        "attempts": [{
+            "index": match.receipt.index, "tap_query": point["tap"], "tap_response": tap(match.response),
+            "simulator_ingress": point["simulator"],
+        } for match, point in zip(matches, points, strict=True)],
+        "terminal": terminal,
+        "limitations": [
+            "Full covers the original UDP bytes. Partial matches the pseudo-header sum. Omitted denotes a zero UDP field.",
+            "Partial and omitted forms do not check the payload. The checksum alone cannot establish delivery or offload settings.",
+            "Null marks an observation without a retained record or an inapplicable terminal query.",
+        ],
+    }
+
+
 def verify_paired_dns_measurement(
-    bundle: EvidenceBundle, *, manifest_sha256: str, include_query_checksums: bool = False,
+    bundle: EvidenceBundle, *, manifest_sha256: str, include_query_checksums: bool = False, include_checksums: bool = False,
 ) -> dict[str, object]:
     """Report guest cutoff outcomes and original peer records from one pinned run."""
-    if type(include_query_checksums) is not bool:
-        raise PairedDnsMeasurementEvidenceError("Query checksum selection requires a boolean")
+    if type(include_query_checksums) is not bool or type(include_checksums) is not bool:
+        raise PairedDnsMeasurementEvidenceError("Checksum selection requires a boolean")
+    if include_checksums and include_query_checksums:
+        raise PairedDnsMeasurementEvidenceError("Select only one DNS checksum report format")
     measured, matches = _match_measurement_bundle(bundle, manifest_sha256=manifest_sha256)
     report = _measurement_report(bundle, measured, matches)
     if include_query_checksums:
         report.update(schema_version=3, query_checksums=_query_checksum_report(measured))
+    elif include_checksums:
+        report.update(schema_version=4, checksums=_checksum_report(measured, matches))
     return report

@@ -414,8 +414,11 @@ def main(argv: list[str] | None = None) -> int:
     measurement.add_argument("root", type=Path, help="Private evidence root directory")
     measurement.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
     measurement.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
-    measurement.add_argument("--include-query-checksums", action="store_true",
-                             help="Check the UDP checksum form of every retained queue query at the TAP and simulator")
+    checksums = measurement.add_mutually_exclusive_group()
+    checksums.add_argument("--include-checksums", action="store_true",
+                           help="Report DNS query and reply checksum forms with original capture references")
+    checksums.add_argument("--include-query-checksums", action="store_true",
+                           help="Check the UDP checksum form of every retained queue query at the TAP and simulator")
     prepare_measurements = operations.add_parser(
         "prepare-paired-dns-measurements", help="Verify sealed DNS measurement cohorts and emit their portable study plan",
     )
@@ -991,6 +994,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "verify-paired-dns-measurement":
                 output = _verify_paired_dns_measurement(
                     args.root, args.experiment_id, args.manifest_sha256, include_query_checksums=args.include_query_checksums,
+                    include_checksums=args.include_checksums,
                 )
             elif args.action == "prepare-paired-dns-measurements":
                 from .paired_dns_study import PairedDnsStudyError, prepare_paired_dns_study
@@ -1228,7 +1232,7 @@ def _corroborate_network_smoke(
 
 
 def _verify_paired_dns_measurement(
-    root: Path, experiment_id: str, manifest_sha256: str, *, include_query_checksums: bool,
+    root: Path, experiment_id: str, manifest_sha256: str, *, include_query_checksums: bool, include_checksums: bool,
 ) -> dict[str, object]:
     from .evidence import EvidenceBundle, EvidenceError
     from .paired_dns_measurement_evidence import verify_paired_dns_measurement
@@ -1237,6 +1241,7 @@ def _verify_paired_dns_measurement(
         bundle = EvidenceBundle.open(root, experiment_id)
         report = verify_paired_dns_measurement(
             bundle, manifest_sha256=manifest_sha256, include_query_checksums=include_query_checksums,
+            include_checksums=include_checksums,
         )
         return {"ok": True, **report}
     except EvidenceError as exc:
