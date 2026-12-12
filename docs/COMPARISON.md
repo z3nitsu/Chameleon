@@ -226,6 +226,8 @@ On Linux, add `--include-spool` to `chameleon evidence verify-world-repeatabilit
 
 Each run's `storage.spool` identifies the retained input files and their SHA-256 digests. In the world and study summaries, `components.spool` counts the staged files and `directory_allocated_bytes` includes the separate spool directories. These bytes are included in `allocated_bytes`. The report counts only the selected runs and includes those with unmet protocol outcomes. If verification of any selected spool fails, the command returns an error without partial totals.
 
+The verifier holds four directory descriptors per selected run until it completes the study. A maximum-size plan of 16 recorded runs needs 64 of these descriptors plus transient file reads and the process's other open descriptors. This limit applies to the offline selection of experiments. It does not set the number of guests in a network.
+
 ### Verify idle guest storage around a study
 
 Save the [idle preflight output](COLLECTION.md#measure-idle-guest-storage) for each deployment before its first selected run and after its last. Keep the SHA-256 digest of each original file independently, including the final newline. Use the zero-NIC `network-smoke` preflight for Blackout and the paired preflight for each connected world. Keep the resulting ten files outside the evidence bundles.
