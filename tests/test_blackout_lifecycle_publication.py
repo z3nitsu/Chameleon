@@ -94,8 +94,8 @@ class BlackoutLifecyclePublicationTests(unittest.TestCase):
         first = smoke.qemu_sample(pid=smoke.PROCESS.pid, start=smoke.PROCESS.start_ticks)
         self.fixture._running_polls(1)
         with (
-            patch("chameleon.smoke_backend.inspect_qemu_resources", return_value=first),
-            patch("chameleon.smoke_backend.monotonic_ns", side_effect=(1_000_000_000, 1_000_000_110)),
+            patch("chameleon.smoke_resource_sampling.inspect_qemu_resources", return_value=first),
+            patch("chameleon.smoke_resource_sampling.monotonic_ns", side_effect=(1_000_000_000, 1_000_000_110)),
         ):
             record = self.run_fixture(self.controller(capture_resources=True))
         self.assertEqual((record.outcome, record.cleanup, record.evidence, record.exit_code, record.pending), (

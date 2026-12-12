@@ -12,7 +12,7 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
-from chameleon import libvirt_control, smoke_admission, smoke_backend, smoke_control
+from chameleon import libvirt_control, smoke_admission, smoke_backend, smoke_control, smoke_resource_sampling
 from chameleon.blackout_observation_evidence import verify_blackout_observations
 from chameleon.controller import (
     CleanupStatus, Controller, EvidenceStatus, LabBusy, Outcome, Phase, RecoveryRequired, TerminalLifecycleRow,
@@ -111,7 +111,7 @@ def _scripted_controller(
         stack.enter_context(patch.object(smoke_admission, "inspect_paused_boot_artifacts", return_value=BOOT))
         stack.enter_context(patch.object(smoke_admission, "verify_empty_console"))
         stack.enter_context(patch.object(
-            smoke_backend, "inspect_qemu_resources", return_value=_sample(),
+            smoke_resource_sampling, "inspect_qemu_resources", return_value=_sample(),
             side_effect=None if resource_available else QemuResourceError("sample unavailable"),
         ))
         # Supply a parseable transcript so an unauthorized re-read would create positive evidence.

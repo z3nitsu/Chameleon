@@ -216,8 +216,8 @@ class SmokeBackendTests(unittest.TestCase):
         second = qemu_sample(pid=PROCESS.pid, start=PROCESS.start_ticks, user=34, rss=352)
         self._running_polls(3)
         with (
-            patch("chameleon.smoke_backend.inspect_qemu_resources", side_effect=(first, second)) as reader,
-            patch("chameleon.smoke_backend.monotonic_ns", side_effect=(
+            patch("chameleon.smoke_resource_sampling.inspect_qemu_resources", side_effect=(first, second)) as reader,
+            patch("chameleon.smoke_resource_sampling.monotonic_ns", side_effect=(
                 1_000_000_000, 1_000_000_110, 1_250_000_000, 2_250_000_000, 2_250_000_110,
             )),
         ):
@@ -237,8 +237,8 @@ class SmokeBackendTests(unittest.TestCase):
         first = qemu_sample(pid=PROCESS.pid, start=PROCESS.start_ticks)
         self._running_polls(2)
         with (
-            patch("chameleon.smoke_backend.inspect_qemu_resources", side_effect=(first, QemuResourceError("proc unavailable"))),
-            patch("chameleon.smoke_backend.monotonic_ns", side_effect=(1_000_000_000, 1_000_000_110, 2_250_000_000)),
+            patch("chameleon.smoke_resource_sampling.inspect_qemu_resources", side_effect=(first, QemuResourceError("proc unavailable"))),
+            patch("chameleon.smoke_resource_sampling.monotonic_ns", side_effect=(1_000_000_000, 1_000_000_110, 2_250_000_000)),
         ):
             record = self._resource_controller().run(smoke_run_spec(self.world))
         self.assertEqual((record.outcome, record.evidence, record.pending), (Outcome.COMPLETED, EvidenceStatus.COMPLETE, False))
@@ -265,8 +265,8 @@ class SmokeBackendTests(unittest.TestCase):
 
         with (
             patch.object(self.evidence, "stage_resources", side_effect=write_once) as stage,
-            patch("chameleon.smoke_backend.inspect_qemu_resources", return_value=first) as reader,
-            patch("chameleon.smoke_backend.monotonic_ns", side_effect=(
+            patch("chameleon.smoke_resource_sampling.inspect_qemu_resources", return_value=first) as reader,
+            patch("chameleon.smoke_resource_sampling.monotonic_ns", side_effect=(
                 1_000_000_000, 1_000_000_110, 2_250_000_000, 2_250_000_110, 3_500_000_000, 3_500_000_110,
             )),
         ):
@@ -285,8 +285,8 @@ class SmokeBackendTests(unittest.TestCase):
         self.control.capture.return_value = None
         first = qemu_sample(pid=PROCESS.pid, start=PROCESS.start_ticks)
         with (
-            patch("chameleon.smoke_backend.inspect_qemu_resources", return_value=first) as reader,
-            patch("chameleon.smoke_backend.monotonic_ns", side_effect=(1_000_000_000, 1_000_000_110)),
+            patch("chameleon.smoke_resource_sampling.inspect_qemu_resources", return_value=first) as reader,
+            patch("chameleon.smoke_resource_sampling.monotonic_ns", side_effect=(1_000_000_000, 1_000_000_110)),
         ):
             record = self._resource_controller().run(smoke_run_spec(self.world))
         reader.assert_called_once_with(pid=PROCESS.pid, start_ticks=PROCESS.start_ticks)
@@ -301,8 +301,8 @@ class SmokeBackendTests(unittest.TestCase):
     def test_replay_keeps_the_exact_resource_profile_available_after_sampling_failure(self):
         self._running_polls(1)
         with (
-            patch("chameleon.smoke_backend.inspect_qemu_resources", side_effect=QemuResourceError("proc unavailable")) as reader,
-            patch("chameleon.smoke_backend.monotonic_ns", side_effect=(1_000_000_000, 2_000_000_000)),
+            patch("chameleon.smoke_resource_sampling.inspect_qemu_resources", side_effect=QemuResourceError("proc unavailable")) as reader,
+            patch("chameleon.smoke_resource_sampling.monotonic_ns", side_effect=(1_000_000_000, 2_000_000_000)),
         ):
             source = self._resource_controller().run(smoke_run_spec(self.world))
             self.assertIs(source.outcome, Outcome.COMPLETED)

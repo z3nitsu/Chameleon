@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from chameleon import (
     console_capture, controller_status, libvirt_control, smoke_admission, smoke_backend,
-    smoke_control, smoke_definition,
+    smoke_control, smoke_definition, smoke_resource_sampling,
 )
 from chameleon.console_capture import CaptureEnd, LogIdentity
 from chameleon.controller import CleanupStatus, Controller, EvidenceStatus, Outcome, RecoveryRequired
@@ -75,7 +75,7 @@ class BlackoutFaultIntegrationTests(unittest.TestCase):
             self.enterContext(patch.object(module, "inspect_qemu_runtime", side_effect=self.provider.runtime))
         self.enterContext(patch.object(smoke_admission, "inspect_paused_boot_artifacts", return_value=BOOT))
         self.enterContext(patch.object(smoke_admission, "verify_empty_console"))
-        self.enterContext(patch.object(smoke_backend, "inspect_qemu_resources", side_effect=self._observe_guest))
+        self.enterContext(patch.object(smoke_resource_sampling, "inspect_qemu_resources", side_effect=self._observe_guest))
         self.reads = self.enterContext(
             patch.object(smoke_definition, "_recover_probe_console", side_effect=self._read_log),
         )

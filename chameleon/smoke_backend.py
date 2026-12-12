@@ -1,26 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Controller backend for the reviewed Blackout fixtures."""
 
-from time import monotonic_ns
-
 from .blackout_profile import BLACKOUT_FIXTURE_DIGESTS, BLACKOUT_SMOKE_FIXTURE_ID
 from .controller import Budget, ContainmentReceipt, ContainmentRejected, EvidenceStatus, RunSpec
 from .evidence_manifest import validate_replay_source_manifest
-from .qemu_resource_capture import (
-    MAX_QEMU_RESOURCE_SAMPLES, QemuResourceCaptureError, encode_qemu_resource_capture,
-)
-from .qemu_resources import QemuResourceError, QemuResourceObservation, inspect_qemu_resources
 from .replay import ReplayError, ReplayLab, ReplayPlan
 from .smoke_admission import PausedSmokeFacts
 from .smoke_control import SmokeLab, SmokeLibvirtControl
-from .smoke_evidence import (
-    SmokeEvidenceStore, SmokeResourceWriteError, smoke_collector_profiles, smoke_required_coverage,
-)
-from .smoke_journal import ProcessGeneration
+from .smoke_evidence import SmokeEvidenceStore, smoke_collector_profiles, smoke_required_coverage
+from .smoke_resource_sampling import resource_sampler
 from .worlds import WorldPlan, validate_world
-
-
-_RESOURCE_SAMPLE_INTERVAL_NS = 1_000_000_000
 
 
 def smoke_run_spec(world: WorldPlan, *, fixture_id: str = BLACKOUT_SMOKE_FIXTURE_ID) -> RunSpec:
@@ -132,45 +121,17 @@ class SmokeBackend:
         self._paused = facts
         return self._receipt(spec, facts)
 
-    def _wait_and_sample(self, budget: Budget) -> bool:
-        samples: list[tuple[int, QemuResourceObservation]] = []
-        next_sample_ns: int | None = 0
-
-        def sample(process: ProcessGeneration) -> None:
-            nonlocal next_sample_ns
-            if next_sample_ns is None or len(samples) >= MAX_QEMU_RESOURCE_SAMPLES:
-                return
-            now = monotonic_ns()
-            if now < next_sample_ns:
-                return
-            next_sample_ns = now + _RESOURCE_SAMPLE_INTERVAL_NS
-            try:
-                observation = inspect_qemu_resources(pid=process.pid, start_ticks=process.start_ticks)
-                entry = (monotonic_ns(), observation)
-                if (observation.pid, observation.start_ticks) != (process.pid, process.start_ticks):
-                    raise QemuResourceError("Resource observation differs from the admitted process generation")
-                capture = encode_qemu_resource_capture((*samples, entry), experiment_id=budget.run_id)
-            except (QemuResourceError, QemuResourceCaptureError):
-                # Optional resource coverage describes only successfully retained samples.
-                return
-            budget.check()
-            try:
-                self._evidence.stage_resources(budget.run_id, capture)
-            except SmokeResourceWriteError:
-                # A replace may have committed despite losing its acknowledgement.
-                next_sample_ns = None
-                return
-            samples.append(entry)
-
-        return self._control.wait_for_shutdown(budget, on_running=sample)
-
     def observe(self, spec: RunSpec, receipt: ContainmentReceipt, budget: Budget) -> int:
         self.validate(spec, budget)
         facts, self._paused = self._paused, None
         if facts is None or receipt != self._receipt(spec, facts) or facts.run_id != budget.run_id:
             raise ContainmentRejected("Execution requires the current same-run Blackout receipt")
         self._control.resume(budget, facts)
-        graceful = self._wait_and_sample(budget) if self._resource_capture else self._control.wait_for_shutdown(budget)
+        if self._resource_capture:
+            sample = resource_sampler(budget, self._evidence.stage_resources)
+            graceful = self._control.wait_for_shutdown(budget, on_running=sample)
+        else:
+            graceful = self._control.wait_for_shutdown(budget)
         capture = self._control.capture(budget, expected_log=facts.log)
         if capture is None:
             raise RuntimeError("The enrolled Blackout console is unavailable after shutdown")
