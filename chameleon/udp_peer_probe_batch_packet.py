@@ -54,6 +54,7 @@ class _PairFacts:
     broker_version: int
     window: tuple[int, int]
     first_completion_ns: int
+    largest_console_bytes: int
     report: dict[str, object]
 
 
@@ -113,9 +114,17 @@ def _pair_facts(
         broker_version=cast(int, broker["version"]),
         window=(_time(broker["window_start_ns"]), _time(broker["window_end_ns"])),
         first_completion_ns=first_completion,
+        largest_console_bytes=max(len(payloads["sender.raw"]), len(payloads["receiver.raw"])),
         report={**evidence.to_dict(), "receiver_started": asdict(started), "recorded_clean_exits": exits,
                 "artifacts": _artifact_names(instance)},
     )
+
+
+def _require_workload_console_limit(resources: dict[str, object], largest_console_bytes: int) -> None:
+    """Check stopped consoles against the per-file limit when the verified workload retains a launch profile."""
+    profile = cast(dict[str, object] | None, resources.get("launch_profile"))
+    if profile is not None and largest_console_bytes > cast(int, profile["serial_limit_bytes"]):
+        raise EvidenceError("A retained guest console exceeds the workload serial limit")
 
 
 def _batch_report(
@@ -168,11 +177,13 @@ def _batch_report(
         "resume_ack_ns": rows, "pairs": [pair.report for pair in facts],
     }
     if workload is not None:
-        report["workload_resources"] = verify_cgroup_workload(
+        resources = verify_cgroup_workload(
             workload, run_id=cast(str, document["run_id"]), boot_id=facts[0].boot_id, guests=generations,
             broker_window=(start, end), first_resume_ns=acknowledgments[0],
             domain_initrds={member.domain_uuid: None for member in members},
         )
+        _require_workload_console_limit(resources, max(pair.largest_console_bytes for pair in facts))
+        report["workload_resources"] = resources
     return report
 
 

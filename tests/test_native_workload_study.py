@@ -32,6 +32,22 @@ def launch_profile(guests):
     return native_workload_profile(policy, guests)
 
 
+def extend_console(directory, name, extent):
+    """Append ordinary console output and repin the artifact and completion marker."""
+    path = directory / name
+    original = path.read_bytes()
+    if len(original) >= extent:
+        raise ValueError("The console must grow")
+    raw = original + b"." * (extent - len(original) - 1) + b"\n"
+    path.write_bytes(raw)
+    marker = directory / "complete.json"
+    document = json.loads(marker.read_bytes())
+    document["artifacts"][name] = {"sha256": sha256(raw).hexdigest(), "size_bytes": len(raw)}
+    encoded = _json(document)
+    marker.write_bytes(encoded)
+    return sha256(encoded).hexdigest()
+
+
 def _capture(pair, run_id, boot_id, index, offset):
     original = _retained(pair, index)
     exits = tuple(replace(
@@ -169,6 +185,24 @@ class NativeWorkloadStudyTests(unittest.TestCase):
                 other = self._write(i, profile=profile)
                 with self.assertRaisesRegex(EvidenceError, "enrolled inputs"):
                     compare_native_workloads((baseline, other), kind="udp-batch")
+
+    def test_profile_serial_limit_bounds_every_stopped_console_in_a_later_pair(self):
+        limit = 4096
+        profile = self._profile() | {"serial_limit_bytes": limit}
+        for number, role in enumerate(("sender", "receiver"), 2):
+            with self.subTest(role=role):
+                directory, _ = self._write(number, profile=profile)
+                name = f"beta.{role}.raw"
+                pin = extend_console(directory, name, limit)
+                verify_udp_probe_batch_packet(directory, expected_manifest_sha256=pin)
+                pin = extend_console(directory, name, limit + 1)
+                with self.assertRaisesRegex(EvidenceError, "serial limit"):
+                    verify_udp_probe_batch_packet(directory, expected_manifest_sha256=pin)
+
+    def test_measured_batch_preparation_refuses_consoles_beyond_the_recorded_limit(self):
+        with self.assertRaisesRegex(EvidenceError, "serial limit"):
+            self._write(2, profile=self._profile() | {"serial_limit_bytes": 1})
+        self.assertFalse((self.root / f"{2:032x}").exists())
 
     def test_rehashed_profile_cannot_change_the_verified_roster_or_downgrade_the_schema(self):
         for i, change in enumerate(("domain", "downgrade", "missing", "sample"), 2):

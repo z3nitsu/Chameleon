@@ -12,7 +12,7 @@ from chameleon.evidence_manifest import EvidenceError
 from chameleon.native_workload_study import compare_native_workloads
 from test_cgroup_workload_evidence import snapshot
 from test_isolation_study_packet import listener_observations, measured_observations
-from test_native_workload_study import launch_profile
+from test_native_workload_study import extend_console, launch_profile
 from test_qemu_batch_journal import BOOT, RUN
 
 
@@ -118,6 +118,21 @@ class IsolationWorkloadStudyTests(unittest.TestCase):
         a["initrd_sha256"], b["initrd_sha256"] = b["initrd_sha256"], a["initrd_sha256"]
         with self.assertRaisesRegex(EvidenceError, "boot inputs"):
             self._write(self.groups, result)
+
+    def test_profile_serial_limit_bounds_every_stopped_console_in_the_last_environment(self):
+        profile = launch_profile(tuple(entry.guest for group in self.groups for entry in group.guests))
+        limit = 4096
+        profile["serial_limit_bytes"] = limit
+        result = replace(self.original, workload=replace(self.original.workload, launch_profile=profile))
+        for entry in self.groups[-1].guests:
+            name = packet._console_name(entry.guest.port)
+            with self.subTest(console=name):
+                directory, _ = self._write(self.groups, result)
+                pin = extend_console(directory, name, limit)
+                packet.verify_isolation_study_packet(directory, expected_manifest_sha256=pin)
+                pin = extend_console(directory, name, limit + 1)
+                with self.assertRaisesRegex(EvidenceError, "serial limit"):
+                    packet.verify_isolation_study_packet(directory, expected_manifest_sha256=pin)
 
     def test_rejects_reassigned_sender_with_unchanged_image_and_ports(self):
         group, *others = self.groups

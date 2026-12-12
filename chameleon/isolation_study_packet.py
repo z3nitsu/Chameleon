@@ -38,7 +38,7 @@ from .ethernet_broker_service import EthernetPortCapture, EthernetServiceResult
 from .qemu_native_launcher import NativeQemuExit
 from .scoped_route_probe_console import MAX_ROUTE_PROBE_CONSOLE_BYTES
 from .scoped_route_probe_receipt import ScopedIsolationProbeReceipt
-from .udp_peer_probe_batch_packet import _read_batch_artifact
+from .udp_peer_probe_batch_packet import _read_batch_artifact, _require_workload_console_limit
 from .udp_peer_probe_files import _read_file
 from .udp_peer_probe_packet import _COMPLETE, _UdpProbePacketOutput, _json, _known_names, _read_canonical, open_udp_probe_packet_output
 from .udp_peer_probe_trace import decode_udp_probe_port, udp_probe_port_document
@@ -394,12 +394,14 @@ def _verify_packet_contents(
                              "started": asdict(observed.started), "success": asdict(observed.success)})
     report = {key: value for key, value in document.items() if key != "artifacts"}
     if measured:
-        report["workload_resources"] = verify_cgroup_workload(
+        resources = verify_cgroup_workload(
             payloads[CGROUP_WORKLOAD_ARTIFACT], run_id=run_id, boot_id=boot_id,
             guests=tuple(entry.generation for entry in exits.values()),
             domain_initrds={entry.owner.member.domain_uuid: images[port].archive_sha256 for port, entry in exits.items()},
             broker_window=(start, end), first_resume_ns=first_resume, expected_scope=ISOLATION_CGROUP_WORKLOAD_SCOPE,
         )
+        _require_workload_console_limit(resources, max(len(payloads[_console_name(port)]) for port in ports))
+        report["workload_resources"] = resources
     report.update(manifest_sha256=sha256(manifest).hexdigest(), boot_id=boot_id, controls=controls, consoles=consoles)
     return _VerifiedIsolationStudy(report, payloads, manifest)
 
