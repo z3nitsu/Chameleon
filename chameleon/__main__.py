@@ -623,6 +623,8 @@ def main(argv: list[str] | None = None) -> int:
         "--controller-report", action="append", nargs=3, metavar=("RUN_ID", "PATH", "SHA256"),
         help="Verify saved controller measurements. Repeat once for each selected experiment.",
     )
+    repeatability.add_argument("--canonical", action="store_true",
+                               help="Write compact, sorted report JSON with a single trailing line feed")
     repeatability.add_argument("--include-timing", action="store_true",
                                help="Report recorded controller durations, gaps and overlaps across the selected runs")
     repeatability.add_argument("--include-resources", action="store_true",
@@ -1245,7 +1247,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except PairedDnsStudyError as exc:
                     raise ConfigurationError(str(exc)) from exc
-                _write_study_plan(plan.to_dict())
+                _write_canonical_json(plan.to_dict())
                 return 0
             elif args.action == "compare-paired-dns-measurements":
                 output = _compare_paired_dns_measurements(args.plan, args.reference_root, args.shaped_root)
@@ -1311,7 +1313,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 output = {"ok": True, **verify_paired_link_qualification_console(args.console, sha256=args.sha256)}
             elif args.action == "prepare-world-repeatability":
-                _write_study_plan(_prepare_world_repeatability(args.root, args.run, args.dns_scope))
+                _write_canonical_json(_prepare_world_repeatability(args.root, args.run, args.dns_scope))
                 return 0
             elif args.action == "verify-world-repeatability":
                 output = _verify_world_repeatability(
@@ -1320,7 +1322,11 @@ def main(argv: list[str] | None = None) -> int:
                     plan_sha256=_study_pin(args.plan_sha256), controller_reports=args.controller_report,
                 )
                 met = output["recorded_outcomes_met"] is True
-                print(json.dumps({"ok": met, **output}, indent=2, sort_keys=True))
+                report = {"ok": met, **output}
+                if args.canonical:
+                    _write_canonical_json(report)
+                else:
+                    print(json.dumps(report, indent=2, sort_keys=True))
                 return 0 if met else 1
             elif args.action == "compare-world-repeatability":
                 from .world_repeatability import WorldRepeatabilityError
@@ -1557,7 +1563,7 @@ def _verify_paired_dns_measurement(
         raise ConfigurationError(str(exc)) from exc
 
 
-def _write_study_plan(document: dict[str, object]) -> None:
+def _write_canonical_json(document: dict[str, object]) -> None:
     from .evidence_manifest import canonical_json
 
     encoded = canonical_json(document) + b"\n"

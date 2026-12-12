@@ -790,6 +790,26 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         self.assertEqual((code, stdout), (1, ""))
         self.assertIn("timeout", json.loads(stderr)["error"])
 
+    def test_canonical_output_preserves_success_unmet_and_integrity_failure(self):
+        for expected in (0, 1):
+            if expected:
+                self.bundles["ghost-internet"] = [self.seal("ghost-internet", 8, crossed_dns=True)]
+            plan = decode_world_repeatability_plan(self.plan())
+            self.plan_path.write_bytes(canonical_json(plan.to_dict()))
+            options = ("--include-resources", "--include-timing", "--plan-sha256", plan.sha256)
+            code, pretty, errors = self._verify_prepared(self.roots, *options)
+            self.assertEqual((code, errors), (expected, ""))
+            report = json.loads(pretty)
+            self.assertEqual(pretty, json.dumps(report, indent=2, sort_keys=True) + "\n")
+            code, compact, errors = self._verify_prepared(self.roots, *options, "--canonical")
+            self.assertEqual((code, errors), (expected, ""))
+            self.assertEqual(compact.encode(), canonical_json(report) + b"\n")
+            self.assertIs(report["ok"], expected == 0)
+
+        code, stdout, errors = self._verify_prepared(self.roots, "--canonical", "--plan-sha256", "0" * 64)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIs(json.loads(errors)["ok"], False)
+
     def test_seven_v2_bundles_meet_recorded_outcomes_and_crossed_dns_is_a_reported_mismatch(self):
         self.assertEqual(sum(map(len, self.bundles.values())), 7)
         selection = self.plan()
