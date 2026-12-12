@@ -129,6 +129,14 @@ export async function checkProcessTree(page, session, root, treeId) {
     page.off('request', recordRead);
   }
 
+  // Even a matching event window cannot authorize different artifact bytes.
+  await alterOnce(endpoint(gapId, 'events/later-process/raw'), body => { body.raw_ref.offset++; });
+  await inspector.getByRole('button', { name: 'Retry raw bytes' }).click();
+  await inspector.getByRole('alert').filter({ hasText: 'The service returned a different raw evidence reference.' }).waitFor();
+  assert.equal(await inspector.locator('pre.run-preview').count(), 0);
+  await inspector.getByRole('button', { name: 'Close', exact: true }).click();
+  await inspect(gap, gap.nodes[2].start);
+
   await page.getByRole('button', { name: `Blackout run ${treeId}`, exact: true }).click();
   await evidence.getByRole('table', { name: 'Timeline observations' }).waitFor();
   assert.equal(await inspector.count(), 0);
