@@ -41,6 +41,11 @@ _STORAGE_LIMITATIONS = (
     "Filesystem allocation is sampled per bundle. Shared extents can count more than once. "
     "These values exclude spools, journals, VM disks and provider logs and do not measure peak usage.",
 )
+_SPOOL_LIMITATIONS = (
+    "Storage includes every selected bundle and its retained recovery inputs, including runs with unmet outcomes.",
+    "The two run directories are counted once each. Shared parents, journals, VM disks and provider logs are excluded.",
+    "Allocation is sampled per run. Shared extents can count more than once. These values do not measure peak usage.",
+)
 _IDLE_LIMITATIONS = (
     "Idle disk checks bracket each world's selected runs using recorded UTC times. They rely on trustworthy clocks "
     "and independently saved report digests. Other activity may contribute to the changes.",
@@ -316,8 +321,8 @@ def _storage_summary(measurements: list[dict[str, Any]]) -> dict[str, object]:
 def _review_storage(
     cohorts: tuple[_WorldEvidence, ...], targets: Mapping[str, _AllocationTarget],
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
-    # The combined study budget has already passed. Hold both directories
-    # per run until every protocol and resource observation has been checked.
+    # Keep each selected bundle and optional spool open until every protocol
+    # and resource observation has been checked against the combined budget.
     try:
         with ExitStack() as stack:
             measured: dict[str, dict[str, Any]] = {
@@ -405,12 +410,13 @@ def _require_canonical_plan(plan: WorldRepeatabilityPlan) -> None:
 
 def verify_world_repeatability(
     plan: WorldRepeatabilityPlan, roots: Mapping[str, Path], *, include_resources: bool = False, include_storage: bool = False,
-    idle_storage: Mapping[str, IdleStoragePair] | None = None,
+    include_spool: bool = False, idle_storage: Mapping[str, IdleStoragePair] | None = None,
 ) -> dict[str, object]:
     """Open each selected run, check cohort compatibility, and review recorded outcomes."""
     _require_study_roots(roots)
-    if type(include_resources) is not bool or type(include_storage) is not bool:
-        raise WorldRepeatabilityError("Resource and storage selection require boolean flags")
+    if any(type(flag) is not bool for flag in (include_resources, include_storage, include_spool)):
+        raise WorldRepeatabilityError("Resource, storage and spool selection require boolean flags")
+    include_storage = include_storage or include_spool
     _require_canonical_plan(plan)
     if idle_storage is not None and (
         not isinstance(idle_storage, Mapping) or idle_storage.keys() != set(WORLD_NAMES)
@@ -420,18 +426,21 @@ def verify_world_repeatability(
         raise WorldRepeatabilityError("Supply one pinned idle storage pair for each reviewed world")
     targets: dict[str, _AllocationTarget] = {}
 
-    def open_selected(name: str, run_id: str) -> EvidenceBundle:
+    def open_selected(name: str, pin: RepeatabilityRun) -> EvidenceBundle:
+        run_id = pin.experiment_id
         root = roots[name]
         if include_storage:
             try:
-                targets[run_id] = _AllocationTarget.select(root, run_id)
+                targets[run_id] = _AllocationTarget.select(
+                    root, run_id, spool_manifest_sha256=pin.manifest_sha256 if include_spool else None,
+                )
             except EvidenceAllocationError as exc:
                 raise WorldRepeatabilityError(str(exc)) from exc
             root = targets[run_id].root
         return _open_run(root, name, run_id)
 
     cohorts = tuple(_world_evidence(
-        selection, (open_selected(selection.name, pin.experiment_id) for pin in selection.runs),
+        selection, (open_selected(selection.name, pin) for pin in selection.runs),
     ) for selection in plan.worlds)
     timeout = _study_timeout(cohorts)
     idle = {} if idle_storage is None else {
@@ -440,7 +449,8 @@ def verify_world_repeatability(
     storage = None
     if include_storage:
         results, storage = _review_storage(cohorts, targets)
-        limitations = _LIMITATIONS + _resource_limitations(cohorts) + _STORAGE_LIMITATIONS
+        limits = _SPOOL_LIMITATIONS if include_spool else _STORAGE_LIMITATIONS
+        limitations = _LIMITATIONS + _resource_limitations(cohorts) + limits
     else:
         results = [_review_world(cohort, include_resources=include_resources) for cohort in cohorts]
         limitations = _LIMITATIONS + (_resource_limitations(cohorts) if include_resources else ())
@@ -450,6 +460,8 @@ def verify_world_repeatability(
             result.update(idle[cast(str, result["name"])])
         limitations += _IDLE_LIMITATIONS
         version = 4
+    if include_spool:
+        version = 5
     report = {
         "schema_version": version,
         "scope": "recorded-world-repeatability",

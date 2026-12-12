@@ -63,7 +63,7 @@ _WRONG_DNS_ADDRESS = "203.0.113.10"
 _WRONG_A_RECORD = A_RECORD[:-4] + IPv4Address(_WRONG_DNS_ADDRESS).packed
 
 
-def _storage_totals(directories):
+def _storage_totals(directories, *, include_spool=False):
     components = {}
     for kind, pattern in (
         ("manifest", "manifest.json"), ("run_metadata", "run.json"), ("normalized_events", "events.jsonl"),
@@ -74,7 +74,15 @@ def _storage_totals(directories):
             "files": len(stats), "logical_bytes": sum(item.st_size for item in stats),
             "allocated_bytes": sum(item.st_blocks for item in stats) * 512,
         }
-    directory_bytes = sum(directory.stat().st_blocks for directory in directories) * 512
+    spools = []
+    if include_spool:
+        spools = [path.parent / ".network-smoke" / path.name for path in directories]
+        stats = [stage.stat() for spool in spools for stage in spool.iterdir()]
+        components["spool"] = {
+            "files": len(stats), "logical_bytes": sum(item.st_size for item in stats),
+            "allocated_bytes": sum(item.st_blocks for item in stats) * 512,
+        }
+    directory_bytes = sum(directory.stat().st_blocks for directory in (*directories, *spools)) * 512
     return {
         "bundles": len(directories),
         "files": sum(row["files"] for row in components.values()),
@@ -447,6 +455,79 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         self.assertEqual((code, out), (1, ""))
         self.assertIn("bundle member changed", json.loads(err)["error"])
 
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux filesystem allocation counters")
+    def test_measures_only_selected_spools_including_unmet_protocol_outcomes(self):
+        analysis = (100_000_000, observation(pid=100, start=200))
+        simulator = (115_000_000, observation(pid=101, start=201))
+        self.bundles["ghost-internet"] = [
+            self.seal("ghost-internet", 8, retain_dns_scope=True, resource_samples=((analysis,), (simulator,))),
+            self.seal("ghost-internet", 9, retain_dns_scope=True, resource_samples=((analysis,), ())),
+        ]
+        self.bundles["slow-internet"] = [self.seal("slow-internet", 10, crossed_dns=True)]
+        self.plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        code, out, err = self._verify_prepared(self.roots, "--include-spool")
+        self.assertEqual((code, err), (1, ""))
+        self.assertNotIn(self.root.name, out)
+        report = json.loads(out)
+        self.assertEqual(report["schema_version"], 5)
+        self.assertIs(report["recorded_outcomes_met"], False)
+        self.assertFalse(any("exclude spools" in text for text in report["limitations"]))
+        selected = []
+        for world in report["worlds"]:
+            name = world["name"]
+            self.assertIn("resource_summary", world)
+            directories = [self.roots[name] / b.manifest.run.experiment_id for b in self.bundles[name]]
+            for row, directory in zip(world["runs"], directories, strict=True):
+                storage = row["storage"]
+                self.assertEqual(storage["manifest_sha256"], row["qemu_resources"]["manifest_sha256"])
+                self.assertEqual(storage["components"], _storage_totals([directory], include_spool=True)["components"])
+                self.assertEqual(storage["spool"]["kind"], "network-smoke")
+                if name == "ghost-internet":
+                    self.assertIn("paired-qemu-resources.stage", storage["spool"]["files"])
+            self.assertEqual(world["storage_summary"], _storage_totals(directories, include_spool=True))
+            selected.extend(directories)
+        self.assertEqual(report["storage_summary"], _storage_totals(selected, include_spool=True))
+        self.assertEqual(report["storage_summary"]["bundles"], 8)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux directory descriptors")
+    def test_spool_replacement_after_selection_rejects_an_identical_copy(self):
+        self.plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        run = self.bundles["custom"][0].manifest.run.experiment_id
+        spool = self.roots["custom"] / ".network-smoke" / run
+        check_budget = repeatability._study_timeout
+
+        def replace_checked_spool(cohorts):
+            timeout = check_budget(cohorts)
+            saved = spool.rename(self.root / "previous")
+            shutil.copytree(saved, spool)
+            return timeout
+
+        with patch.object(repeatability, "_study_timeout", side_effect=replace_checked_spool):
+            code, out, err = self._verify_prepared(self.roots, "--include-spool")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("spool changed", json.loads(err)["error"])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux directory descriptors")
+    def test_last_world_cannot_change_an_earlier_spool_or_leave_partial_totals(self):
+        self.plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        run = self.bundles[WORLD_NAMES[0]][0].manifest.run.experiment_id
+        stage = self.roots[WORLD_NAMES[0]] / ".network-smoke" / run / "console.stage"
+        review = repeatability._review_world
+
+        def change_measured_spool(cohort, **kwargs):
+            result = review(cohort, **kwargs)
+            if cohort.selection.name == WORLD_NAMES[-1]:
+                stage.write_bytes(stage.read_bytes() + b"x")
+            return result
+
+        with patch.object(repeatability, "_review_world", side_effect=change_measured_spool):
+            code, out, err = self._verify_prepared(self.roots, "--include-storage", "--include-spool")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("spool file changed", json.loads(err)["error"])
+        code, out, err = self._verify_prepared(self.roots, "--include-storage")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["schema_version"], 3)
+
     def test_resealed_rss_disagreement_refuses_the_whole_resource_report(self):
         name = "ghost-internet"
         sample = (100_000_000, observation(pid=100, start=200, rss=900))
@@ -773,6 +854,8 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                 repeatability.verify_world_repeatability(typed, self.roots, include_resources="yes")
             with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "boolean"):
                 repeatability.verify_world_repeatability(typed, self.roots, include_storage=1)
+            with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "boolean"):
+                repeatability.verify_world_repeatability(typed, self.roots, include_spool=1)
             for forged in (replace(typed, worlds=typed.worlds[:1]), replace(typed, sha256="0" * 64)):
                 with self.subTest(worlds=len(forged.worlds)), self.assertRaises(repeatability.WorldRepeatabilityError):
                     repeatability.verify_world_repeatability(forged, self.roots)
@@ -790,7 +873,10 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                 repeatability, "_hold_evidence_allocation", side_effect=AssertionError("Measured before budget check"),
             ) as measured,
         ):
-            for options in ({}, {"include_storage": True}):
+            options_to_check = [{}, {"include_storage": True}]
+            if sys.platform == "linux":
+                options_to_check.append({"include_spool": True})
+            for options in options_to_check:
                 with self.subTest(options=options), self.assertRaisesRegex(
                     repeatability.WorldRepeatabilityError, "combined evidence verification budget",
                 ):

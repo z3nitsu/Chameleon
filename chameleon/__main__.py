@@ -563,6 +563,8 @@ def main(argv: list[str] | None = None) -> int:
                                help="Verify per-role QEMU samples and report retained bytes for each world")
     repeatability.add_argument("--include-storage", action="store_true",
                                help="Include resource observations and measure sealed Linux storage by run, world and study")
+    repeatability.add_argument("--include-spool", action="store_true",
+                               help="Include storage and verify retained recovery inputs for every selected run on Linux")
     repeatability.add_argument(
         "--idle-storage", action="append", nargs=5, metavar=("WORLD", "BEFORE", "BEFORE_SHA256", "AFTER", "AFTER_SHA256"),
         help="Verify pinned idle preflights around the selected runs. Repeat once for each world.",
@@ -1205,7 +1207,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "verify-world-repeatability":
                 output = _verify_world_repeatability(
                     args.plan, args.root, include_resources=args.include_resources, include_storage=args.include_storage,
-                    idle_storage=args.idle_storage,
+                    include_spool=args.include_spool, idle_storage=args.idle_storage,
                 )
                 met = output["recorded_outcomes_met"] is True
                 print(json.dumps({"ok": met, **output}, indent=2, sort_keys=True))
@@ -1540,7 +1542,7 @@ def _prepare_world_repeatability(
 
 def _verify_world_repeatability(
     plan_path: Path, world_roots: list[list[str]], *, include_resources: bool, include_storage: bool,
-    idle_storage: list[list[str]] | None = None,
+    include_spool: bool = False, idle_storage: list[list[str]] | None = None,
 ) -> dict[str, object]:
     from .world_repeatability import IdleStoragePair, WorldRepeatabilityError, verify_world_repeatability
     from .world_repeatability_plan import load_world_repeatability_plan
@@ -1558,7 +1560,7 @@ def _verify_world_repeatability(
     try:
         return verify_world_repeatability(
             load_world_repeatability_plan(plan_path), roots, include_resources=include_resources, include_storage=include_storage,
-            idle_storage=pairs,
+            include_spool=include_spool, idle_storage=pairs,
         )
     except WorldRepeatabilityError as exc:
         raise ConfigurationError(str(exc)) from exc

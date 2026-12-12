@@ -112,6 +112,14 @@ class WorldStudyIdleStorageTests(unittest.TestCase):
             for name, bundles in self.case.bundles.items() for bundle in bundles
         ]
         self.assertEqual(result["storage_summary"], fixtures._storage_totals(selected))
+        code, out, err = self.verify(self.arguments(self.pairs), "--include-spool")
+        self.assertEqual((code, err), (0, ""))
+        combined = json.loads(out)
+        self.assertEqual(combined["schema_version"], 5)
+        self.assertEqual(combined["storage_summary"], fixtures._storage_totals(selected, include_spool=True))
+        for sealed, managed in zip(result["worlds"], combined["worlds"], strict=True):
+            self.assertEqual(managed["idle_storage"], sealed["idle_storage"])
+            self.assertEqual(managed["resource_summary"], sealed["resource_summary"])
         for world in result["worlds"]:
             self.assertEqual(world["idle_storage"]["deployment_sha256"], world["lab"]["binding_sha256"])
             self.assertIn("resource_summary", world)

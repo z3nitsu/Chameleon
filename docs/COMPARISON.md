@@ -218,7 +218,13 @@ Each run's `storage` records its canonical manifest pin, the digest of the origi
 
 Each world's `storage_summary` and the top-level summary count the selected bundles, including those with unmet protocol outcomes. `logical_bytes` sums file lengths. `allocated_bytes` includes filesystem-reported file allocation plus `directory_allocated_bytes` for the bundle directories. `components` breaks out manifests, run metadata, normalized events, raw artifacts and any retained artifact indexes. Files outside the selected bundles are excluded.
 
-Allocation can change when bundles move or when the filesystem shares extents. These observations describe the inspected copies. Measure spools, logs, journals, VM disks and peak usage separately. If two study plans share control runs, adding their totals counts those controls twice.
+Allocation can change when bundles move or when the filesystem shares extents. These observations describe the inspected copies. The version 3 totals exclude spools, logs, journals, VM disks and peak usage. If two study plans share control runs, adding their totals counts those controls twice.
+
+### Include recovery inputs across a study
+
+On Linux, add `--include-spool` to `chameleon evidence verify-world-repeatability` with the same plan and roots. This selects version 5 and includes the resource and sealed storage checks. Each selected run must still have its [original recovery inputs](COLLECTION.md#measure-retained-controller-inputs) under the corresponding evidence root. The command also accepts `--include-storage` alongside this flag.
+
+Each run's `storage.spool` identifies the retained input files and their SHA-256 digests. In the world and study summaries, `components.spool` counts the staged files and `directory_allocated_bytes` includes the separate spool directories. These bytes are included in `allocated_bytes`. The report counts only the selected runs and includes those with unmet protocol outcomes. If verification of any selected spool fails, the command returns an error without partial totals.
 
 ### Verify idle guest storage around a study
 
@@ -238,9 +244,9 @@ done
 chameleon evidence verify-world-repeatability "$PLAN" "${args[@]}"
 ```
 
-This selects version 4. Each world's `idle_storage` holds its [pinned allocation comparison](COLLECTION.md#compare-idle-guest-storage). The verifier checks that every role's first disk observation precedes `run_window_utc.earliest_start` and every final observation follows `run_window_utc.latest_end`. Equal timestamps fail. The verifier matches the deployment digest and fixture for Blackout. For each connected run it also checks the world digest, both role bindings and both initrd lengths against sealed enrollment. Missing or inconsistent records prevent a report.
+This selects version 4 unless combined with `--include-spool`, which selects version 5. Each world's `idle_storage` holds its [pinned allocation comparison](COLLECTION.md#compare-idle-guest-storage). The verifier checks that every role's first disk observation precedes `run_window_utc.earliest_start` and every final observation follows `run_window_utc.latest_end`. Equal timestamps fail. The verifier matches the deployment digest and fixture for Blackout. For each connected run it also checks the world digest, both role bindings and both initrd lengths against sealed enrollment. Missing or inconsistent records prevent a report.
 
-Add `--include-resources` for sampled QEMU usage or `--include-storage` on Linux for both resources and sealed file allocation. The idle comparison itself works offline on Windows and Linux. Guest disk changes remain separate from sealed storage totals. UTC checks rely on the original clocks and cannot establish which operation caused a change or how much space was used at peak.
+Add `--include-resources` for sampled QEMU usage or `--include-storage` on Linux for both resources and sealed file allocation. The idle comparison itself works offline on Windows and Linux. Guest disk changes remain separate from both bundle and spool storage totals. UTC checks rely on the original clocks and cannot establish which operation caused a change or how much space was used at peak.
 
 ### Compare two studies with one replaced cohort
 
