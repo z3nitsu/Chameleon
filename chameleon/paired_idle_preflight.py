@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from math import isfinite
 import os
 
-from .boot_artifacts import BootArtifactsReceipt, inspect_boot_artifacts
+from .boot_artifacts import BootArtifactsReceipt, _open_boot_artifacts
 from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
 from .console_capture import LogIdentity
 from .controller import Budget
@@ -92,28 +92,36 @@ def inspect_idle_paired_lab(
             peer_enrollment=simulator.peer_enrollment, simulator_boot=simulator.simulator_boot,
         )
 
-        boots = []
-        for role, serial in ((analysis, log.provider.logs.serial), (simulator, log.simulator_serial)):
-            budget.check()
-            boot = inspect_boot_artifacts(role.boot)
-            if (
-                LogIdentity(boot.directory_filesystem_device, boot.directory_inode) != serial.directory_identity
-                or (boot.initrd.sha256, boot.initrd.file_bytes) != (role.image.archive_sha256, role.image.archive_bytes)
-            ):
-                raise PreflightError("The paired boot files differ from the enrolled image or serial mount")
-            boots.append(boot)
-
-        link = inspect_connected_link_before_capture(analysis.topology, lab.view, budget, operator_authorized=True)
-        _require_host_scope(link, analysis.topology, lab.view, budget)
-        for control, earlier in ((a_control, analysis_storage), (s_control, simulator_storage)):
-            latest = control.inspect_idle(budget)
-            if replace(latest, checked_at_utc=earlier.checked_at_utc) != earlier:
-                raise PreflightError("A paired disk changed during idle preflight")
-        if observe_provider() != provider:
-            raise PreflightError("The paired provider changed during idle preflight")
-        executable.recheck()
         budget.check()
-    analysis_boot, simulator_boot = boots
+        with (
+            _open_boot_artifacts(analysis.boot, None, check_budget=budget.check) as analysis_pins,
+            _open_boot_artifacts(simulator.boot, None, check_budget=budget.check) as simulator_pins,
+        ):
+            analysis_boot, simulator_boot = analysis_pins.receipt, simulator_pins.receipt
+            for role, serial, boot in (
+                (analysis, log.provider.logs.serial, analysis_boot),
+                (simulator, log.simulator_serial, simulator_boot),
+            ):
+                if (
+                    LogIdentity(boot.directory_filesystem_device, boot.directory_inode) != serial.directory_identity
+                    or (boot.initrd.sha256, boot.initrd.file_bytes) != (role.image.archive_sha256, role.image.archive_bytes)
+                ):
+                    raise PreflightError("The paired boot files differ from the enrolled image or serial mount")
+
+            link = inspect_connected_link_before_capture(analysis.topology, lab.view, budget, operator_authorized=True)
+            _require_host_scope(link, analysis.topology, lab.view, budget)
+            for control, earlier in ((a_control, analysis_storage), (s_control, simulator_storage)):
+                latest = control.inspect_idle(budget)
+                if replace(latest, checked_at_utc=earlier.checked_at_utc) != earlier:
+                    raise PreflightError("A paired disk changed during idle preflight")
+            if observe_provider() != provider:
+                raise PreflightError("The paired provider changed during idle preflight")
+            budget.check()
+            lab.require_console_directories(geteuid())
+            analysis_pins.recheck()
+            simulator_pins.recheck()
+            executable.recheck()
+            budget.check()
     return PairedIdlePreflight(
         enrollment.deployment_sha256, provider, link, analysis_storage, simulator_storage, analysis_boot, simulator_boot,
     )

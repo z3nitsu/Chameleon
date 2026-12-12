@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
 from unittest import TestCase, skipUnless
@@ -14,6 +15,7 @@ from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
 from chameleon import libvirt_control, paired_idle_preflight as preflight, paired_network_smoke_backend as backend
+from chameleon.boot_artifacts import BootArtifactError, _open_boot_artifacts
 from chameleon.controller import Budget
 from chameleon.direct_log_provider import DirectLogProviderError
 from chameleon.link_topology import LinkTopologyError
@@ -25,6 +27,7 @@ from chameleon.qemu_executable import QemuExecutableError
 from chameleon.smoke_definition import SmokeDefinitionError
 from chameleon.storage import StorageError
 from chameleon.virtualization import PreflightError
+from test_boot_artifacts import INITRD, KERNEL, policy as boot_policy
 from test_libvirt_control import POLICY as DISK_POLICY, STORAGE
 import test_paired_admission as fixture
 from test_simulator_link import DEDICATED_PORT
@@ -166,16 +169,38 @@ class PairedIdlePreflightTests(TestCase):
         self.provider = self.enterContext(patch.object(preflight, "inspect_paired_direct_provider", return_value=pair.provider))
         self.link = self.enterContext(patch.object(preflight, "inspect_connected_link_before_capture", return_value=pair.before))
         self.disks = self.enterContext(patch.object(libvirt_control, "inspect_storage", side_effect=lambda binding, _: self.storage[binding]))
-        self.files = self.enterContext(patch.object(preflight, "inspect_boot_artifacts", side_effect=self.boot.__getitem__))
+        self.files = self.enterContext(patch.object(preflight, "_open_boot_artifacts", side_effect=self.open_boot))
+        self.recheck_boot = Mock()
+        self.held = set()
         self.recheck_executable = Mock()
         self.close_executable = Mock()
         self.read_executable = self.enterContext(patch.object(
             preflight, "open_libvirt_qemu_executable", side_effect=self.open_executable,
         ))
         for name in (
-            "runner", "provider", "link", "disks", "files", "serial_directories", "read_executable", "recheck_executable", "close_executable",
+            "runner", "provider", "link", "disks", "files", "recheck_boot", "serial_directories",
+            "read_executable", "recheck_executable", "close_executable",
         ):
             self.effects.attach_mock(getattr(self, name), name)
+
+    @contextmanager
+    def open_boot(self, policy, qemu_uid, *, check_budget):
+        self.assertIsNone(qemu_uid)
+        self.assertEqual(check_budget, self.budget.check)
+        check_budget()
+        initial = self.boot[policy]
+
+        def recheck():
+            self.assertEqual(self.held, set(self.boot))
+            self.recheck_boot(policy)
+            if self.boot[policy] != initial:
+                raise BootArtifactError("A boot artifact changed during inspection")
+
+        self.held.add(policy)
+        try:
+            yield SimpleNamespace(receipt=initial, recheck=recheck)
+        finally:
+            self.held.remove(policy)
 
     @contextmanager
     def open_executable(self, digest, budget):
@@ -250,7 +275,7 @@ class PairedIdlePreflightTests(TestCase):
         self.assertEqual([call.args for call in self.serial_directories.call_args_list], [
             (lab.analysis.boot, lab.analysis.log.provider.logs.serial.directory_identity),
             (lab.simulator.boot, lab.analysis.log.simulator_serial.directory_identity),
-        ])
+        ] * 2)
         self.assertEqual(self.provider.call_args_list, [call(
             lab.analysis.log, lab.analysis.boot, lab.simulator.boot, self.budget,
             expected_network_namespace=lab.analysis.topology.namespace, operator_authorized=True,
@@ -266,6 +291,11 @@ class PairedIdlePreflightTests(TestCase):
         self.assertGreater(providers[1], link)
         self.assertEqual(order[:link].count("disks"), 2)
         self.assertEqual(order[link:].count("disks"), 2)
+        self.assertEqual(order[:link].count("files"), 2)
+        self.assertEqual(order[providers[1]:].count("serial_directories"), 2)
+        self.assertGreater(order.index("recheck_boot"), providers[1])
+        self.assertEqual(self.recheck_boot.call_args_list, [call(lab.analysis.boot), call(lab.simulator.boot)])
+        self.assertFalse(self.held)
         self.assertLess(order.index("read_executable"), providers[0])
         self.assertEqual(order[-2:], ["recheck_executable", "close_executable"])
         self.read_executable.assert_called_once_with(lab.analysis.log.provider.logs.qemu_sha256, self.budget)
@@ -389,6 +419,91 @@ class PairedIdlePreflightTests(TestCase):
         self.boot[policy] = replace(reviewed, directory_inode=reviewed.directory_inode + 1)
         with self.assertRaises(PreflightError):
             self.inspect()
+
+    def test_refuses_replaced_boot_inputs_during_link_and_final_provider_reads(self):
+        for role in (self.lab.analysis, self.lab.simulator):
+            policy = role.boot
+            original = self.boot[policy]
+            for field in ("kernel", "initrd", "directory"):
+                if field == "directory":
+                    altered = replace(original, directory_inode=original.directory_inode + 1)
+                else:
+                    before = getattr(original, field)
+                    altered = replace(original, **{field: replace(before, inode=before.inode + 1)})
+
+                def change_at_final_provider(*args, **kwargs):
+                    if self.provider.call_count == 2:
+                        self.boot[policy] = altered
+                    return self.pair.provider
+
+                def change_at_link(*args, **kwargs):
+                    self.boot[policy] = altered
+                    return self.pair.before
+
+                for stage in ("link", "provider"):
+                    with self.subTest(role=role.lab_id, field=field, stage=stage):
+                        self.provider.reset_mock()
+                        self.boot[policy] = original
+                        self.link.side_effect = change_at_link if stage == "link" else None
+                        self.provider.side_effect = change_at_final_provider if stage == "provider" else None
+                        with self.assertRaisesRegex(PreflightError, "boot artifact"):
+                            self.inspect()
+                        self.assertEqual(self.provider.call_count, 2)
+                        self.assertFalse(self.held)
+                self.boot[policy] = original
+
+    @skipUnless(sys.platform == "linux", "requires Linux boot file descriptors")
+    def test_rechecks_linux_file_and_directory_pins_after_the_final_provider_read(self):
+        # The provider's two serial mounts are scripted. Each role holds real
+        # descriptors for a separate private directory throughout inspection.
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        directories = {role.boot: root / role.lab_id for role in (self.lab.analysis, self.lab.simulator)}
+        contents = {"kernel": KERNEL, "initrd": INITRD}
+        for directory in directories.values():
+            directory.mkdir(mode=0o700)
+            for name, data in contents.items():
+                (directory / name).write_bytes(data)
+                (directory / name).chmod(0o444)
+
+        @contextmanager
+        def open_local(policy, qemu_uid, *, check_budget):
+            local = boot_policy(directories[policy].as_posix(), os.geteuid())
+            with _open_boot_artifacts(local, qemu_uid, check_budget=check_budget) as pins:
+                yield replace(pins, receipt=self.boot[policy])
+
+        self.files.side_effect = open_local
+        self.inspect()
+        for directory in directories.values():
+            for entry in ("kernel", "initrd", "directory"):
+                with self.subTest(role=directory.name, entry=entry):
+                    def substitute(*args, **kwargs):
+                        if self.provider.call_count == 2:
+                            if entry == "directory":
+                                directory.rename(root / (directory.name + "-retained"))
+                                directory.mkdir(mode=0o700)
+                            else:
+                                replacement = directory / "replacement"
+                                replacement.write_bytes(contents[entry])
+                                replacement.chmod(0o444)
+                                replacement.replace(directory / entry)
+                        return self.pair.provider
+
+                    self.provider.reset_mock()
+                    self.provider.side_effect = substitute
+                    with self.assertRaisesRegex(BootArtifactError, "boot artifact .*changed during inspection"):
+                        self.inspect()
+                    self.assertEqual(self.provider.call_count, 2)
+                    if entry == "directory":
+                        directory.rmdir()
+                        (root / (directory.name + "-retained")).rename(directory)
+
+    def test_unavailable_final_serial_directory_releases_both_boot_pins(self):
+        self.serial_directories.side_effect = (None, None, None, SmokeDefinitionError("Changed serial directory"))
+        with self.assertRaisesRegex(PreflightError, "Changed serial directory"):
+            self.inspect()
+        self.assertEqual(self.provider.call_count, 2)
+        self.assertFalse(self.held)
+        self.close_executable.assert_called_once()
 
     def test_refuses_disk_extent_change_after_first_valid_offline_sample(self):
         target = self.lab.simulator.binding
