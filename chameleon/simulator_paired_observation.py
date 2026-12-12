@@ -19,6 +19,7 @@ from .controller import Budget
 from .host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace, read_host_boot_id
 from .libvirt_control import CommandRunner, _run_virsh
 from .link_topology import LinkTopologyPolicy
+from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .simulator_boot import SimulatorBootEnrollment, SimulatorImageReceipt
 from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from .simulator_link import LinkEndpointProjection
@@ -129,6 +130,7 @@ class PairedSimulatorObserver:
             verify_empty_console(
                 Path(enrolled.output_path), expected_identity=enrolled.output_identity,
                 directory_identity=paused.directory_identity, owner_uid=enrolled.boot_policy.directory_owner_uid,
+                qemu_uid=qemu.leader_uid if type(enrolled.log) is NetworkSmokeDirectProvider else None,
             )
         except ConsoleCaptureError as exc:
             raise PreflightError("The reserved paired simulator console could not be verified empty") from exc
@@ -156,6 +158,7 @@ class PairedSimulatorObserver:
                 Path(enrolled.output_path), expected_identity=enrolled.output_identity,
                 directory_identity=paused.directory_identity, owner_uid=enrolled.boot_policy.directory_owner_uid,
                 max_bytes=MAX_SIMULATOR_STARTUP_BYTES, previous=None if previous is None else previous.prefix,
+                qemu_uid=paused.qemu.leader_uid if type(enrolled.log) is NetworkSmokeDirectProvider else None,
             )
             budget.check()
             ready = find_paired_simulator_readiness(

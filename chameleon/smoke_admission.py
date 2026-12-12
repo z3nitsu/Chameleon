@@ -12,6 +12,7 @@ from typing import cast
 from .boot_artifacts import BootArtifactsPolicy, BootArtifactsReceipt, inspect_paused_boot_artifacts
 from .console_capture import ConsoleCaptureError, LogIdentity, verify_empty_console
 from .controller import Budget
+from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .probe_profile import validate_probe_from_baseline
 from .qemu_runtime import QemuProcessPolicy, QemuRuntimeFacts, inspect_qemu_runtime
 from .virtlogd import VirtlogdFacts, VirtlogdPolicy, inspect_virtlogd
@@ -118,6 +119,7 @@ class _ProbeObserver(_ReadOnlyPreflight):
                 Path(enrolled.output_path), expected_identity=enrolled.output_identity,
                 directory_identity=LogIdentity(boot.directory_filesystem_device, boot.directory_inode),
                 owner_uid=enrolled.boot_policy.directory_owner_uid,
+                qemu_uid=runtime.uid if type(log) is NetworkSmokeDirectProvider else None,
             )
         except ConsoleCaptureError as exc:
             raise PreflightError("The enrolled output-only console is unavailable for paused admission") from exc

@@ -140,6 +140,8 @@ class ConsoleLogAdmissionTests(unittest.TestCase):
 
 
 class EmptyConsoleAdmissionTests(unittest.TestCase):
+    qemu_uid = 64055
+
     def setUp(self) -> None:
         self.path = Path("/lab/console.log")
         self.by_name = {(None, "/"): 10, (10, "lab"): 11, (11, "console.log"): 12}
@@ -209,6 +211,58 @@ class EmptyConsoleAdmissionTests(unittest.TestCase):
                 setattr(self.by_fd[12], attribute, value)
                 self.verify()
         self.fake_os.read.assert_not_called()
+
+    def test_enrolled_qemu_can_own_the_same_paused_and_active_console(self) -> None:
+        self.by_fd[11] = self.info(11, owner=0, mode=stat.S_IFDIR | 0o700)
+        self.by_fd[12] = self.info(12, owner=0, mode=stat.S_IFREG | 0o600)
+        self.verify(owner_uid=0, qemu_uid=self.qemu_uid)
+
+        self.by_fd[12] = self.info(12, owner=self.qemu_uid, mode=stat.S_IFREG | 0o600)
+        self.verify(owner_uid=0, qemu_uid=self.qemu_uid)
+        self.by_fd[12].st_size = 3
+        self.fake_os.read.return_value = b"abc"
+        prefix = self.active(owner_uid=0, qemu_uid=self.qemu_uid)
+        self.assertEqual(prefix, ActiveConsolePrefix(LogIdentity(7, 12), 3, b"abc"))
+
+    def test_qemu_uid_does_not_relax_pinned_identity_mode_or_legacy_ownership(self) -> None:
+        for operation in (self.verify, self.active):
+            for attribute, value, reason in (
+                ("st_uid", self.qemu_uid + 1, "enrolled owner"),
+                ("st_mode", stat.S_IFREG | 0o640, "0600"),
+                ("st_ino", 20, "enrolled identity"),
+            ):
+                with self.subTest(operation=operation.__name__, attribute=attribute):
+                    self.by_fd[12] = self.info(12, owner=self.qemu_uid, mode=stat.S_IFREG | 0o600)
+                    setattr(self.by_fd[12], attribute, value)
+                    with self.assertRaisesRegex(ConsoleCaptureError, reason):
+                        operation(qemu_uid=self.qemu_uid)
+            self.by_fd[12] = self.info(12, owner=self.qemu_uid, mode=stat.S_IFREG | 0o600)
+            with self.assertRaisesRegex(ConsoleCaptureError, "enrolled owner"):
+                operation()
+        self.fake_os.read.assert_not_called()
+
+    def test_invalid_explicit_qemu_uid_refuses_before_console_open(self) -> None:
+        for qemu_uid in (0, -1, True, 2**32 - 1, "64055"):
+            with self.subTest(qemu_uid=qemu_uid), self.assertRaisesRegex(ConsoleCaptureError, "non-root QEMU UID"):
+                self.verify(qemu_uid=qemu_uid)
+        self.assertNotIn("console.log", [entry.args[0] for entry in self.fake_os.open.call_args_list])
+        self.fake_os.read.assert_not_called()
+
+    def test_owner_cannot_change_between_allowed_uids_during_a_sample(self) -> None:
+        for operation, content in ((self.verify, b""), (self.active, b"abc")):
+            for before, after in ((1000, self.qemu_uid), (self.qemu_uid, 1000)):
+                with self.subTest(operation=operation.__name__, before=before):
+                    info = self.info(12, owner=before, mode=stat.S_IFREG | 0o600)
+                    info.st_size = len(content)
+                    self.by_fd[12] = info
+
+                    def switch_owner(_fd, _size):
+                        info.st_uid = after
+                        return content
+
+                    self.fake_os.read.side_effect = switch_owner
+                    with self.assertRaisesRegex(ConsoleCaptureError, "enrolled owner"):
+                        operation(qemu_uid=self.qemu_uid)
 
     def test_any_reviewed_rollover_entry_including_symlink_is_refused(self) -> None:
         self.by_fd[13] = self.info(13, mode=stat.S_IFLNK | 0o777)

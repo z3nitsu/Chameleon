@@ -122,6 +122,7 @@ class PairedNetworkSmokeObservationTests(unittest.TestCase):
         self.boot.assert_called_once_with(BOOT, _BOOT_FILES, qemu_uid=_QEMU_UID)
         self.empty.assert_called_once_with(
             Path(OUTPUT), expected_identity=_OUTPUT_IDENTITY, directory_identity=_DIRECTORY, owner_uid=BOOT.directory_owner_uid,
+            qemu_uid=None,
         )
         sample = ["namespace", *(["provider"] * 6), "tap", "log", "namespace"]
         self.assertEqual([entry[0] for entry in self.effects.mock_calls], sample + ["boot", "empty"] + sample)

@@ -128,6 +128,7 @@ class NetworkSmokeControlTests(unittest.TestCase):
             scripted.use_dedicated_provider()
         uri = "qemu+unix:///system?mode=legacy&socket=/run/libvirt/libvirt-sock"
         recorded = scripted.session.run(scripted.world)
+        self.assertEqual(scripted.verify_empty.call_args.kwargs["qemu_uid"], scripted.lab.qemu.uid)
         self.assertEqual((recorded.outcome, recorded.evidence, recorded.exit_code, recorded.cleanup, recorded.pending),
                          (Outcome.COMPLETED, EvidenceStatus.COMPLETE, 1, CleanupStatus.VERIFIED, False))
         bundle = EvidenceBundle.open(scripted.root, recorded.run_id)

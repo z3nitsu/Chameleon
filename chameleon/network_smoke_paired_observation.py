@@ -15,6 +15,7 @@ from .host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace
 from .libvirt_control import CommandRunner, _run_virsh
 from .link_topology import LinkTopologyPolicy
 from .network_smoke_definition import _enrolled_profile, validate_network_smoke_definition
+from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .network_smoke_enrollment import AnalysisPeerEnrollment, NetworkSmokeBuildReceipt
 from .simulator_link import LinkEndpointProjection, LinkRole
 from .smoke_admission import _ProbeEnrollment, _ProbeObserver
@@ -121,6 +122,7 @@ class PairedNetworkSmokeObserver[LogFactsT]:
             verify_empty_console(
                 Path(output), expected_identity=enrolled.output_identity, directory_identity=paused.directory_identity,
                 owner_uid=enrolled.boot_policy.directory_owner_uid,
+                qemu_uid=attachment.runtime.leader_uid if type(log) is NetworkSmokeDirectProvider else None,
             )
         except ConsoleCaptureError as exc:
             raise PreflightError("The paired analysis output-only console could not be verified empty") from exc

@@ -125,7 +125,7 @@ class PairedDomainControlTests(unittest.TestCase):
 
         self.tap = self.enterContext(patch.object(source_observer, native_tap, side_effect=observe_tap))
         self.enterContext(patch.object(source_observer, "inspect_paused_boot_artifacts", return_value=self.prepared_boot))
-        self.enterContext(patch.object(source_observer, "verify_empty_console"))
+        self.verify_empty = self.enterContext(patch.object(source_observer, "verify_empty_console"))
         self.enterContext(patch.object(control, "inspect_network_smoke_paired_direct_console", side_effect=self.serial))
         self.enterContext(patch.object(control, "inspect_paired_direct_console", side_effect=self.serial))
         self.enterContext(patch.object(control, "inspect_qemu_diagnostic_log", side_effect=self.diagnostics))
@@ -249,6 +249,7 @@ class PairedDomainControlTests(unittest.TestCase):
                 self.configure(role)
                 self.assertTrue(self.driver.verify_idle(self.budget))
                 paused = self.prepare()
+                self.assertEqual(self.verify_empty.call_args.kwargs["qemu_uid"], self.lab.qemu.uid)
                 self.assertEqual(self.writes, [Mutation.RESTORE, self.definition_operation, Mutation.START_PAUSED])
                 self.driver.resume(self.budget, paused, authorize=self.authorize)
                 with self.assertRaises(RecoveryRequired):

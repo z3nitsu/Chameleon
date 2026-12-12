@@ -91,7 +91,7 @@ class QemuConsoleAttachmentTests(unittest.TestCase):
         self.qemu_policy = QemuProcessPolicy(QEMU_UID)
         self.entries = ("41", "1", "40", "9")
         self.console_file = SimpleNamespace(st_dev=OUTPUT.device, st_ino=OUTPUT.inode, st_mode=stat.S_IFREG | 0o600,
-                                            st_uid=OWNER, st_nlink=1, st_size=65, st_mtime_ns=4, st_ctime_ns=5)
+                                            st_uid=OWNER, st_gid=0, st_nlink=1, st_size=65, st_mtime_ns=4, st_ctime_ns=5)
         self.other_file = SimpleNamespace(**(vars(self.console_file) | {"st_ino": OUTPUT.inode + 1}))
         self.stat_for_fd = {"40": self.console_file, "41": self.console_file}
         self.info_for_fd = {"40": fdinfo(), "41": fdinfo()}
@@ -203,6 +203,27 @@ class QemuConsoleAttachmentTests(unittest.TestCase):
         self.syscall.assert_called_once()
         self.runtime.assert_not_called()
         self.network_runtime.assert_not_called()
+
+    def test_direct_console_accepts_exact_qemu_owner_from_all_reviewed_runtimes(self):
+        for observe, qemu_uid in (
+            (self.observe, RUNTIME.leader_uid), (self.observe_network, NETWORK_RUNTIME.uid),
+            (self.observe_paired_network, PAIRED_RUNTIME.leader_uid),
+        ):
+            with self.subTest(profile=observe.__name__):
+                self.console_file.st_uid = qemu_uid
+                self.console_file.st_gid = 991
+                self.assertEqual(observe().output, OUTPUT)
+
+    def test_direct_console_rejects_a_different_owner_or_group_on_the_same_inode(self):
+        active_file = SimpleNamespace(**(vars(self.console_file) | {"st_uid": RUNTIME.leader_uid, "st_gid": 991}))
+        self.path_stat.return_value = active_file
+        self.stat_for_fd["40"] = active_file
+        with self.assertRaises(attachment.DirectConsoleAttachmentError):
+            self.observe()
+        self.stat_for_fd["41"] = active_file
+        with self.assertRaisesRegex(attachment.DirectConsoleAttachmentError, "group changed"):
+            self.path_stat.side_effect = [active_file, SimpleNamespace(**(vars(active_file) | {"st_gid": 992}))]
+            self.observe()
 
     def test_paired_network_refuses_inactive_wrong_role_or_unmatched_active_projection(self):
         other = self.topology.link.simulator

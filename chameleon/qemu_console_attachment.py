@@ -20,7 +20,7 @@ from .connected_qemu_runtime import (
 )
 from .console_capture import (
     ConsoleCaptureError, LogIdentity, _check_rollovers, _console_directory, _enrolled_console_path,
-    _enrolled_console_state,
+    _enrolled_console_state, _select_console_owner,
 )
 from .controller import Budget
 from .host_link_identity import _open_directory, _read_entry, _require_procfs, read_host_boot_id
@@ -88,8 +88,15 @@ class PairedNetworkSmokeDirectConsoleAttachment(_DirectConsoleAttachment[Connect
     link_policy_sha256: str
 
 
+def _require_console_ownership(info: os.stat_result, output: LogIdentity, owner_uid: int, group_gid: int) -> None:
+    _enrolled_console_state(info, output, owner_uid)
+    if info.st_gid != group_gid:
+        raise DirectConsoleAttachmentError("The direct console group changed during inspection")
+
+
 def _writer_slots(
-    proc_fd: int, proc_fdinfo: int, console_identity: LogIdentity, owner_uid: int, budget: Budget, *, max_bytes: int,
+    proc_fd: int, proc_fdinfo: int, console_identity: LogIdentity, owner_uid: int, budget: Budget, *,
+    group_gid: int, max_bytes: int,
 ) -> tuple[tuple[int, int], int]:
     writers = {}
     seen = set()
@@ -109,7 +116,7 @@ def _writer_slots(
                     continue
                 if slot < 3:
                     raise DirectConsoleAttachmentError("QEMU standard I/O aliases the enrolled serial sink")
-                _enrolled_console_state(metadata, console_identity, owner_uid)
+                _require_console_ownership(metadata, console_identity, owner_uid, group_gid)
                 if metadata.st_size > max_bytes:
                     raise DirectConsoleAttachmentError("The direct console exceeds its startup byte limit")
                 raw = _read_entry(proc_fdinfo, entry.name, _MAX_FDINFO)
@@ -119,7 +126,7 @@ def _writer_slots(
                     or int(record[1]) > max_bytes
                 ):
                     raise DirectConsoleAttachmentError("A direct console descriptor is outside the write-only append profile")
-                _enrolled_console_state(os.stat(entry.name, dir_fd=proc_fd), console_identity, owner_uid)
+                _require_console_ownership(os.stat(entry.name, dir_fd=proc_fd), console_identity, owner_uid, group_gid)
                 writers[slot] = int(record[3])
     if len(writers) != 2 or len(set(writers.values())) != 1:
         raise DirectConsoleAttachmentError("The direct console requires two append aliases on the same mount")
@@ -287,6 +294,7 @@ def _inspect_direct_console[RuntimeT: (ConnectedQemuRuntimeFacts, QemuRuntimeFac
         budget.check()
         first = observe_runtime()
         argv_sha256 = first.argv_sha256 if isinstance(first, QemuRuntimeFacts) else first.link.arguments.argv_sha256
+        qemu_uid = first.uid if isinstance(first, QemuRuntimeFacts) else first.leader_uid
         with ExitStack() as stack:
             flags, _ = _linux_flags()
             chain = _console_directory(canonical_path, directory, owner, flags, stack)
@@ -299,15 +307,22 @@ def _inspect_direct_console[RuntimeT: (ConnectedQemuRuntimeFacts, QemuRuntimeFac
             proc_fdinfo = _open_directory(stack, "fdinfo", parent=process)
             _require_generation(process, pid=first.pid, start_ticks=first.start_ticks, argv_sha256=argv_sha256)
             executable = inspect_qemu_executable(process, qemu_sha256, budget)
-            _enrolled_console_state(_entry_stat(path.name, console_parent), output, owner)
+            initial = _entry_stat(path.name, console_parent)
+            writer_uid = _select_console_owner(initial, owner, qemu_uid)
+            writer_gid = initial.st_gid
+            _enrolled_console_state(initial, output, writer_uid)
             _check_rollovers(path.name, console_parent)
-            slots, mount = _writer_slots(proc_fd, proc_fdinfo, output, owner, budget, max_bytes=max_bytes)
+            slots, mount = _writer_slots(
+                proc_fd, proc_fdinfo, output, writer_uid, budget, group_gid=writer_gid, max_bytes=max_bytes,
+            )
             _require_generation(process, pid=first.pid, start_ticks=first.start_ticks, argv_sha256=argv_sha256)
             budget.check()
             _check_same_writer(first.pid, slots)
-            if _writer_slots(proc_fd, proc_fdinfo, output, owner, budget, max_bytes=max_bytes) != (slots, mount):
+            if _writer_slots(
+                proc_fd, proc_fdinfo, output, writer_uid, budget, group_gid=writer_gid, max_bytes=max_bytes,
+            ) != (slots, mount):
                 raise DirectConsoleAttachmentError("QEMU direct console descriptors changed during inspection")
-            _enrolled_console_state(_entry_stat(path.name, console_parent), output, owner)
+            _require_console_ownership(_entry_stat(path.name, console_parent), output, writer_uid, writer_gid)
             _check_rollovers(path.name, console_parent)
             _check_chain(chain)
             budget.check()

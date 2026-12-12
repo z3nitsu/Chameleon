@@ -67,7 +67,7 @@ class NetworkSmokeSessionTests(unittest.TestCase):
         self.enterContext(patch.object(smoke_control, "inspect_virtlogd", return_value=LOGGER))
         self.enterContext(patch.object(smoke_admission, "inspect_virtlogd", return_value=LOGGER))
         self.enterContext(patch.object(smoke_admission, "inspect_paused_boot_artifacts", return_value=BOOT))
-        self.enterContext(patch.object(smoke_admission, "verify_empty_console"))
+        self.verify_empty = self.enterContext(patch.object(smoke_admission, "verify_empty_console"))
 
     def make_control(self, lab, journal, **options):
         if self.provider is None:

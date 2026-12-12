@@ -141,7 +141,7 @@ class PairedSimulatorObservationTests(unittest.TestCase):
         self.boot.assert_called_once_with(BOOT_POLICY, BOOT_FILES, qemu_uid=QEMU_UID)
         self.empty.assert_called_once_with(
             Path(CONSOLE), expected_identity=CONSOLE_IDENTITY, directory_identity=DIRECTORY,
-            owner_uid=BOOT_POLICY.directory_owner_uid,
+            owner_uid=BOOT_POLICY.directory_owner_uid, qemu_uid=None,
         )
         self.assertEqual(self.runner.call_args_list, read_only_queries(self.budget) * 2)
         self.assert_between_samples("boot", "empty")
@@ -165,6 +165,7 @@ class PairedSimulatorObservationTests(unittest.TestCase):
         self.console.assert_called_once_with(
             Path(CONSOLE), expected_identity=CONSOLE_IDENTITY, directory_identity=DIRECTORY,
             owner_uid=BOOT_POLICY.directory_owner_uid, max_bytes=MAX_SIMULATOR_STARTUP_BYTES, previous=first.prefix,
+            qemu_uid=None,
         )
         self.assertEqual(completed.prefix.data, raw)
         self.assertEqual(completed.ready.prefix_sha256, sha256(raw).hexdigest())
