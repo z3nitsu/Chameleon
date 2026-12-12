@@ -17,16 +17,20 @@ from unittest.mock import patch
 
 from chameleon import paired_cli, paired_lab_config
 from chameleon.__main__ import main
+from chameleon.config import ConfigurationError
 from chameleon.controller import CleanupStatus, Outcome
 from chameleon.controller_status import _CONTROLLER_DB
 from chameleon.evidence_manifest import canonical_json
-from chameleon.link_firewall import MAX_FIREWALL_JSON_BYTES, render_link_firewall
+from chameleon.link_firewall import MAX_FIREWALL_JSON_BYTES, inspect_link_firewall, render_link_firewall
+from chameleon.paired_link_controls import MAX_CONTROL_REPORT_BYTES, enrolled_controls, verify_link_controls
 from chameleon.paired_run_journal import PairedBeforeStart
 from chameleon.paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _SIMULATOR_DB
 from chameleon.paused_report import encode_paused_report
 from chameleon.simulator_link import LinkRole
 from test_link_firewall import _encode, _saved_fixture
+from test_paired_admission import host_facts
 import test_paired_lab_config as scripted_enrollment
+import test_paired_link_controls as transfers
 import test_paired_network_smoke_backend as scripted_pair
 
 
@@ -50,9 +54,11 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.policy = self.scenario.lab.analysis.topology.link
         self.listing = _encode(_saved_fixture(self.policy))
         fixture = self.scenario.fixture
-        fixture.before = _with_listing(fixture.before, self.listing)
-        fixture.after = _with_listing(fixture.after, self.listing)
-        self.scenario.reset_link = _with_listing(self.scenario.reset_link, self.listing)
+        # Leave room for a complete transfer series ahead of paused startup.
+        start = 30_000_000_000
+        fixture.before = _with_listing(host_facts(start, start + 20, attached=False), self.listing)
+        fixture.after = _with_listing(host_facts(start + 40, start + 70), self.listing)
+        self.scenario.reset_link = _with_listing(host_facts(start + 140, start + 165, attached=False), self.listing)
         record, self.observation = self.scenario.session().qualify_paused()
         self.assertEqual((record.outcome, record.cleanup), (Outcome.COMPLETED, CleanupStatus.VERIFIED))
         self.assertIsNotNone(self.observation)
@@ -82,6 +88,9 @@ class PairedPausedJournalTests(unittest.TestCase):
             self.enterContext(patch.object(paired_cli, "_read_operator_file", side_effect=self._read_listing))
 
     def _read_listing(self, path: Path, *, limit: int, label: str) -> bytes:
+        if label == "paired control report":
+            self.assertEqual((path.parent, limit), (self.ruleset.parent, MAX_CONTROL_REPORT_BYTES))
+            return path.read_bytes()
         self.assertEqual((path, limit), (self.ruleset, MAX_FIREWALL_JSON_BYTES))
         return path.read_bytes()
 
@@ -99,6 +108,7 @@ class PairedPausedJournalTests(unittest.TestCase):
 
     def invoke(
         self, state: Path, *, corroborate: bool = True, report_digest: str | None = None, ruleset: bool = False,
+        link_controls: tuple[Path, str, Path, str] | None = None,
     ) -> tuple[int, str, str]:
         arguments = [
             "paired", "verify-paused", "--lab", str(self.lab_path), "--state", str(state),
@@ -109,6 +119,8 @@ class PairedPausedJournalTests(unittest.TestCase):
         if ruleset:
             original = self.ruleset.read_bytes()
             arguments.extend(("--ruleset", str(self.ruleset)))
+        if link_controls is not None:
+            arguments.extend(("--link-controls", *map(str, link_controls)))
         stdout, stderr = StringIO(), StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             code = main(arguments)
@@ -119,9 +131,12 @@ class PairedPausedJournalTests(unittest.TestCase):
 
     def verified(
         self, state: Path, *, corroborate: bool = True, report_digest: str | None = None, ruleset: bool = False,
+        link_controls: tuple[Path, str, Path, str] | None = None,
     ) -> dict:
         before = self.files(state)
-        code, output, error = self.invoke(state, corroborate=corroborate, report_digest=report_digest, ruleset=ruleset)
+        code, output, error = self.invoke(
+            state, corroborate=corroborate, report_digest=report_digest, ruleset=ruleset, link_controls=link_controls,
+        )
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(self.files(state), before)
         self.assertEqual(tuple(self.scenario.mutations), self.mutations)
@@ -129,9 +144,12 @@ class PairedPausedJournalTests(unittest.TestCase):
 
     def refused(
         self, state: Path, *, corroborate: bool = True, report_digest: str | None = None, ruleset: bool = False,
+        link_controls: tuple[Path, str, Path, str] | None = None,
     ) -> None:
         before = self.files(state)
-        code, output, error = self.invoke(state, corroborate=corroborate, report_digest=report_digest, ruleset=ruleset)
+        code, output, error = self.invoke(
+            state, corroborate=corroborate, report_digest=report_digest, ruleset=ruleset, link_controls=link_controls,
+        )
         self.assertEqual((code, output), (1, ""))
         result = json.loads(error)
         self.assertIs(result["ok"], False)
@@ -199,6 +217,152 @@ class PairedPausedJournalTests(unittest.TestCase):
                 self.ruleset.write_bytes(self.listing + b"\n")
                 self.refused(state, corroborate=corroborate, ruleset=True)
                 self.ruleset.write_bytes(self.listing)
+
+    @staticmethod
+    def _offset_transfer_counters(report, increments):
+        for row in report["controls"]:
+            for edge in ("before", "after"):
+                for device, counters in increments.items():
+                    totals = row["bridge_" + edge] if device == "bridge" else row[edge][device]
+                    for name, delta in counters.items():
+                        totals[name] += delta
+        for edge, row in (("before", report["controls"][0]), ("after", report["controls"][-1])):
+            report["idle_counters"][edge] = deepcopy({**row[edge], "bridge": row["bridge_" + edge]})
+
+    def _transfer_report(self, *, after: bool) -> dict:
+        report, *_ = transfers.control_report()
+        topology = self.scenario.lab.analysis.topology
+        offset = 40_000_000_000 if after else 0
+        if after:
+            report["run_id"] = "89ebd91b38754946b02b027afa601a17"
+            self._offset_transfer_counters(report, deepcopy(report["idle_counters"]["after"]))
+        report["enrollment"] = self.observation["link_enrollment"]
+        for stage in transfers._STAGES:
+            source = "paused_link" if stage.startswith("attached") else "before_start_link"
+            link = deepcopy(self.observation[source])
+            link["run_id"] = report["run_id"]
+            transfers._shift(link, offset + report[stage]["topology"]["before_ns"] - link["topology"]["before_ns"])
+            report[stage] = link
+        controls = (
+            control for role in ("analysis", "simulator")
+            for control in enrolled_controls(topology, report["host_macs"], role)
+        )
+        for row, control in zip(report["controls"], controls, strict=True):
+            row.update(
+                analysis_ifindex=topology.analysis_ifindex, simulator_ifindex=topology.simulator_ifindex,
+                bridge_ifindex=topology.link.bridge.ifindex, sent=control.frame.hex(),
+                received=control.frame.hex() if control.allowed else None,
+            )
+            for field in ("before_ns", "sent_ns", "after_ns"):
+                row[field] += offset
+        return report
+
+    def _transfer_files(self, before: dict, after: dict) -> tuple[Path, str, Path, str]:
+        def save(name, document):
+            path = self.ruleset.with_name(name)
+            raw = canonical_json(document) + b"\n"
+            path.write_bytes(raw)
+            path.chmod(0o600)
+            return path, sha256(raw).hexdigest()
+
+        return (*save("before.json", before), *save("after.json", after))
+
+    def test_transfer_controls_bind_the_entire_paused_qualification(self) -> None:
+        state = self.backup()
+        before, after = self._transfer_report(after=False), self._transfer_report(after=True)
+        controls = self._transfer_files(before, after)
+        original = self.verified(state, ruleset=True)
+        report = self.verified(state, ruleset=True, link_controls=controls)
+        bracket = report.pop("link_controls")
+        self.assertEqual(report, original)
+        self.assertEqual(bracket["scope"], "paired-paused-link-controls")
+        self.assertIs(bracket["live_containment_verified"], False)
+        for stage, raw, path, digest in (("before", before, *controls[:2]), ("after", after, *controls[2:])):
+            summary = bracket[stage]
+            self.assertEqual((summary["delivered"], summary["not_delivered"]), (4, 12))
+            self.assertIs(summary["live_containment_verified"], False)
+            self.assertIs(summary["idle_counters_verified"], True)
+            self.assertEqual(summary["run_id"], raw["run_id"])
+            self.assertEqual(summary["ruleset_sha256"], report["ruleset_verification"]["ruleset_sha256"])
+            self.assertEqual(summary["report_sha256"], digest)
+            self.assertEqual(sha256(path.read_bytes()).hexdigest(), digest)
+        self.assertEqual(bracket["before"]["host_policy_sha256"], bracket["after"]["host_policy_sha256"])
+        self.refused(state, ruleset=True, corroborate=False, link_controls=controls)
+        self.refused(state, link_controls=controls)
+        self.refused(self.backup((_CONTROLLER_DB,)), ruleset=True, link_controls=controls)
+        self.refused(state, ruleset=True, link_controls=(*controls[2:], *controls[:2]))
+        self.refused(state, ruleset=True, link_controls=(*controls[:2], *controls[:2]))
+        self.refused(state, ruleset=True, link_controls=(controls[0], "0" * 64, *controls[2:]))
+        controls[2].write_bytes(controls[2].read_bytes() + b"\n")
+        self.refused(state, ruleset=True, link_controls=controls)
+        for invalid in ((), list(controls), controls[:2], (str(controls[0]), *controls[1:]), (*controls[:3], None)):
+            with self.subTest(selection=invalid), self.assertRaises(ConfigurationError):
+                paired_cli.verify_paired_paused_report(
+                    self.lab_path, state, run_id=self.run_id, report_sha256=self.report_digest,
+                    corroborate_journals=True, ruleset=self.ruleset, link_controls=invalid,
+                )
+
+    def test_idle_counters_can_increase_across_qualification_and_cannot_roll_back(self) -> None:
+        state = self.backup()
+        lab = self.scenario.lab
+        firewall = inspect_link_firewall(self.policy, ruleset_json=self.listing, exclusive=True)
+        before, after = self._transfer_report(after=False), self._transfer_report(after=True)
+        self.assertEqual(before["idle_counters"]["after"], after["idle_counters"]["before"])
+        for device, name in (("analysis", "rx_packets"), ("simulator", "tx_bytes"), ("bridge", "tx_dropped")):
+            with self.subTest(device=device, counter=name):
+                earlier, later = deepcopy(before), deepcopy(after)
+                self._offset_transfer_counters(earlier, {device: {name: 1}})
+                verify_link_controls(earlier, lab.analysis.topology, lab.view, firewall=firewall)
+                self.refused(state, ruleset=True, link_controls=self._transfer_files(earlier, after))
+                self._offset_transfer_counters(later, {device: {name: 1}})
+                self.verified(state, ruleset=True, link_controls=self._transfer_files(before, later))
+
+    def test_resealed_transfers_must_share_the_host_policy_and_bracket_both_idle_reads(self) -> None:
+        state = self.backup()
+        lab = self.scenario.lab
+        firewall = inspect_link_firewall(self.policy, ruleset_json=self.listing, exclusive=True)
+        start = self.observation["before_start_link"]["tap_channels"]["before"]["analysis"]["observed_at_ns"]
+        finish = self.observation["cleanup"]["link"]["topology"]["after_ns"]
+        for case in ("generation", "incomplete", "legacy", "reused", "mac", "touch-start", "touch-finish", "overlap"):
+            with self.subTest(case=case):
+                before, after = self._transfer_report(after=False), self._transfer_report(after=True)
+                if case == "generation":
+                    for report in (before, after):
+                        for stage in transfers._STAGES:
+                            report[stage]["ruleset_generation"] += 1
+                elif case == "incomplete":
+                    before["controls"].pop()
+                elif case == "legacy":
+                    after["schema_version"] = 1
+                    del after["idle_counters"]
+                elif case == "reused":
+                    after["run_id"] = before["run_id"]
+                    for stage in transfers._STAGES:
+                        after[stage]["run_id"] = before["run_id"]
+                elif case == "mac":
+                    after["host_macs"]["simulator"] = "02:00:00:00:90:23"
+                elif case == "touch-start":
+                    link = before["idle_after"]
+                    transfers._shift(link, start - link["topology"]["after_ns"])
+                else:
+                    link = after["idle_before"]
+                    current = link["tap_channels"]["before"]["analysis"]["observed_at_ns"]
+                    transfers._shift(link, finish - current - int(case == "overlap"))
+                if case != "incomplete":
+                    for report in (before, after):
+                        verify_link_controls(report, lab.analysis.topology, lab.view, firewall=firewall)
+                self.refused(state, ruleset=True, link_controls=self._transfer_files(before, after))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires protected Linux operator file reads")
+    def test_both_transfer_reports_require_protected_operator_files(self) -> None:
+        controls = self._transfer_files(self._transfer_report(after=False), self._transfer_report(after=True))
+        state = self.backup()
+        for path in (controls[0], controls[2]):
+            with self.subTest(report=path.name):
+                path.chmod(0o622)
+                self.refused(state, ruleset=True, link_controls=controls)
+                path.chmod(0o600)
+        self.verified(state, ruleset=True, link_controls=controls)
 
     def test_fresh_link_and_report_digests_cannot_replace_exclusive_firewall_validation(self) -> None:
         # Give the controller report and pre-start commitment the same listing

@@ -324,7 +324,7 @@ chameleon paired verify-link-controls --enrollment "$LINK_ENROLLMENT" \
   --ruleset "$RULESET" --report "$CONTROLS" --report-sha256 "$CONTROLS_SHA256"
 ```
 
-The [reader](../chameleon/paired_link_controls.py) checks four observations in host monotonic order. Each TAP has zero attached queues before the series, one on both sides of the frame tests and zero after cleanup. The observations must describe one namespace, sysfs view, firewall generation, queue configuration and hook inventory. The series has a 60-second limit and a 128 KiB report limit.
+The [reader](../chameleon/paired_link_controls.py) checks four observations in host monotonic order. Each TAP has zero attached queues before the series, one on both sides of the frame tests and zero after cleanup. The observations must describe one namespace, sysfs view, firewall generation, queue configuration and hook inventory. The series has a 60-second limit and a 128 KiB report limit. Version 2 adds packet, byte, error and drop counters for all three interfaces at idle. They must match the start and end of the transfer series exactly. The reader reports `idle_counters_verified: false` for version 1, which omits these checks.
 
 Each direction starts and ends with a different permitted IPv4 frame. Between them the receiver must stay quiet for at least 400 ms per negative control. These check an unexpected sender, the host bridge address, an unapproved peer, an unassigned address, a destination in a separate documentation prefix and IPv6. Every frame requires exact sender accounting. Permitted deliveries require the original peer bytes and matching counters. No bridge counter may change. The summary gives four deliveries and twelve observed non-deliveries. It does not identify a particular drop rule or establish current containment. See [observation limits](THREAT_MODEL.md#managed-paired-connected-worlds).
 
@@ -630,6 +630,18 @@ chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
 ```
 
 The reader requires a protected regular file up to 256 KiB. It checks the exclusive policy against the enrolled link, then matches the listing digest, nftables version and policy facts across pre-start, paused and cleanup observations. Formatting changes invalidate the digest. Use the original listing from `nft`. The commands produced by `render-link` cannot substitute for it.
+
+##### Match host controls to paused admission
+
+Keep a separately pinned [version 2 control report](#verify-retained-paired-link-controls) from before startup and another from after verified cleanup. Run both controls and paused admission within the same trusted host monotonic clock domain. Keep the namespace and deployed link intact across all three operations. Retain the SHA-256 of each original report file including its trailing newline. Use the controller's recorded digest for the paused observation.
+
+```sh
+chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
+  --report-sha256 "$REPORT_SHA256" --corroborate-journals --ruleset "$RULESET" \
+  --link-controls "$BEFORE" "$BEFORE_SHA256" "$AFTER" "$AFTER_SHA256"
+```
+
+The command checks the original four journals, the saved firewall listing and both complete transfer series. The three observation windows must be strictly ordered, with distinct identifiers and identical host policy digests. The two control reports must agree on host Ethernet addresses and show no counter rollback between series. The `link_controls` result preserves both control summaries and their report digests. A match supplies historical evidence only. [Trust assumptions](THREAT_MODEL.md#managed-paired-connected-worlds)
 
 On success, `ruleset_verification` has scope `paired-paused-ruleset`, `exclusive: true` and `live_containment_verified: false`. The reported generation comes from the three host observations. The listing itself supplies no generation or time. Without `--ruleset`, the verifier checks the retained report as before and omits this field. Earlier reports lack the necessary observations. [Verification limits](THREAT_MODEL.md#managed-paired-connected-worlds)
 

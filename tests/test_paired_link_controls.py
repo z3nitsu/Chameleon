@@ -43,7 +43,7 @@ def control_report():
     listing = b64decode(receipt["ruleset_base64"], validate=True)
     host_macs = {"bridge": "02:00:00:00:90:01", "analysis": "02:00:00:00:90:02", "simulator": "02:00:00:00:90:03"}
     report = {
-        "schema_version": 1, "scope": "paired-host-link-controls", "ok": True, "live_containment_verified": False,
+        "schema_version": 2, "scope": "paired-host-link-controls", "ok": True, "live_containment_verified": False,
         "run_id": baseline["run_id"], "enrollment": receipt["enrollment"], "host_macs": host_macs,
         "vnet_header_bytes": {"analysis": 10, "simulator": 12}, "controls": [],
     }
@@ -76,6 +76,11 @@ def control_report():
                 "before": before, "after": deepcopy(counters),
                 "bridge_before": bridge.copy(), "bridge_after": bridge.copy(),
             })
+    first, last = report["controls"][0], report["controls"][-1]
+    report["idle_counters"] = deepcopy({
+        "before": {**first["before"], "bridge": first["bridge_before"]},
+        "after": {**last["after"], "bridge": last["bridge_after"]},
+    })
     return report, TOPOLOGY, view, listing
 
 
@@ -111,6 +116,19 @@ class PairedLinkControlTests(unittest.TestCase):
         self.assertEqual(summary["link_policy_sha256"], self.policy.link.sha256)
         self.assertEqual(summary["run_id"], self.report["run_id"])
         self.assertEqual(canonical_json(self.report), before)
+
+    def test_idle_counters_match_every_interface_and_cannot_be_omitted(self):
+        self.assertIs(self.verify(self.report)["idle_counters_verified"], True)
+        for edge in ("before", "after"):
+            for name in (*_ROLES, "bridge"):
+                self.check_changes(((("idle_counters", edge, name, "rx_packets"), 99),))
+        legacy = deepcopy(self.report)
+        legacy["schema_version"] = 1
+        self.refuse(legacy)
+        legacy.pop("idle_counters")
+        self.assertIs(self.verify(legacy)["idle_counters_verified"], False)
+        legacy["schema_version"] = 2
+        self.refuse(legacy)
 
     def test_controls_use_the_enrolled_guests_and_observed_bridge(self):
         hosts = self.report["host_macs"]

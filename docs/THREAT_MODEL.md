@@ -141,6 +141,8 @@ The [quota archive verifier](EVIDENCE.md#verify-an-archived-blackout-quota-trial
 
 ### Managed paired connected worlds
 
+[Paused admission corroboration](INSTALL.md#match-host-controls-to-paused-admission) assumes the two transfer series and the paused inspection used the same trusted monotonic clock domain. A matching host boot and network namespace cannot establish a common Linux time namespace. Counters may advance between checks, and a timestamp gap cannot establish uninterrupted exclusion of writers. Keep the link reserved for the complete qualification.
+
 The [paired host transfer verifier](INSTALL.md#verify-retained-paired-link-controls) requires a separately retained report digest and an independent enrollment and exclusive ruleset listing. It checks the bridge and two TAP identities, rejects guest MACs colliding with recorded host addresses, reconstructs the fixed frames and checks both TAPs' packet and byte deltas. The host bridge must show no activity during the series. A quiet receiver alone would also be consistent with a detached or stalled port. Successful transfers bracket each group of negative controls. This combination documents observations over those intervals. It cannot establish why a frame disappeared, rule out a transient change between observations, prove host integrity or replace live provider admission.
 
 The paired packet collector checks its pinned namespace and exclusive socket before and after each receive batch. Cancellation or deadline expiry inside this interval closes the socket. A later cleanup deadline cannot validate frames from the interrupted batch. [Interruption checks](../tests/test_paired_dns_capture.py)

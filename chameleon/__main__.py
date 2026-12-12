@@ -349,6 +349,10 @@ def main(argv: list[str] | None = None) -> int:
     paired_verify_paused.add_argument(
         "--ruleset", type=Path, help="Match a protected native nftables listing to all three version 3 link observations",
     )
+    paired_verify_paused.add_argument(
+        "--link-controls", nargs=4, metavar=("BEFORE", "BEFORE_SHA256", "AFTER", "AFTER_SHA256"),
+        help="Verify pinned transfer reports around paused admission with --ruleset and --corroborate-journals",
+    )
     paired_verify_paused.add_argument("--corroborate-journals", action="store_true", help="Cross-check the complete paired lifecycle journals")
     paired_startup = paired_actions.add_parser("verify-startup", help="Match sealed simulator startup to both role journals")
     paired_startup.add_argument("--lab", required=True, type=Path, help="Protected original paired operator enrollment JSON")
@@ -1072,6 +1076,9 @@ def main(argv: list[str] | None = None) -> int:
                 output = verify_paired_paused_report(
                     args.lab, args.state, run_id=args.run, report_sha256=args.report_sha256,
                     corroborate_journals=args.corroborate_journals, ruleset=args.ruleset,
+                    link_controls=(
+                        Path(args.link_controls[0]), args.link_controls[1], Path(args.link_controls[2]), args.link_controls[3],
+                    ) if args.link_controls else None,
                 )
             elif args.action == "verify-interruption":
                 from .paired_interruption_receipt import verify_paired_interruption

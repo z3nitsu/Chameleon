@@ -85,8 +85,8 @@ def verify_link_controls(
 ) -> dict[str, object]:
     """Reconstruct one control series from the enrolled link and independent firewall listing."""
     if (
-        type(report) is not dict or report.keys() != _FIELDS
-        or type(report["schema_version"]) is not int or report["schema_version"] != 1
+        type(report) is not dict or type(report.get("schema_version")) is not int or report["schema_version"] not in (1, 2)
+        or report.keys() != (_FIELDS if report["schema_version"] == 1 else _FIELDS | {"idle_counters"})
         or report["scope"] != CONTROL_SCOPE or report["ok"] is not True or report["live_containment_verified"] is not False
         or type(report["run_id"]) is not str or not _RUN.fullmatch(report["run_id"])
         or type(firewall) is not LinkFirewallFacts
@@ -116,6 +116,13 @@ def verify_link_controls(
         for row, (role, control) in zip(rows, expected, strict=True):
             verify_control_row(row, policy, role, control, previous)
             previous = row
+        if report["schema_version"] == 2:
+            expected_idle = {
+                "before": {**rows[0]["before"], "bridge": rows[0]["bridge_before"]},
+                "after": {**rows[-1]["after"], "bridge": rows[-1]["bridge_after"]},
+            }
+            if canonical_json(report["idle_counters"]) != canonical_json(expected_idle):
+                raise ConfigurationError("The idle counters differ from the complete transfer series")
     except ConfigurationError:
         raise
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
@@ -135,7 +142,7 @@ def verify_link_controls(
         "host_policy_sha256": _host_policy_sha256(first), "ruleset_sha256": firewall.ruleset_sha256,
         "ruleset_generation": first.ruleset_generation, "host_macs": report["host_macs"],
         "started_ns": start, "finished_ns": end, "delivered": delivered, "not_delivered": len(rows) - delivered,
-        "live_containment_verified": False,
+        "idle_counters_verified": report["schema_version"] == 2, "live_containment_verified": False,
     }
 
 

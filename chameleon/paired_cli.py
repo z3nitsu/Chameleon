@@ -4,6 +4,7 @@
 import re
 import sqlite3
 from dataclasses import asdict
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from typing import cast
@@ -14,7 +15,9 @@ from .connected_link_observation import inspect_connected_link_before_capture
 from .controller import Budget, CleanupStatus, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord
 from .controller_status import ControllerStatusError, RetainedPausedReport, inspect_paused_report
 from .evidence_manifest import experiment_id, validate_replay_source_manifest
-from .link_firewall import MAX_FIREWALL_JSON_BYTES, LinkFirewallError, inspect_link_firewall, render_link_firewall
+from .link_firewall import (
+    MAX_FIREWALL_JSON_BYTES, LinkFirewallError, LinkFirewallFacts, inspect_link_firewall, render_link_firewall,
+)
 from .link_hook_inventory import LinkHookInventoryError
 from .link_qdisc_inventory import LinkQdiscInventoryError
 from .link_qdisc_reader import LinkQdiscReaderError
@@ -25,8 +28,9 @@ from .paired_idle_preflight import inspect_idle_paired_lab
 from .paired_lab_config import (
     _require_linux, load_paired_lab, load_paired_link, load_paired_link_recipe, load_refusal_endpoint, parse_paired_link_enrollment,
 )
+from .paired_link_controls import MAX_CONTROL_REPORT_BYTES, verify_link_controls
 from .paired_link_enrollment import observe_paired_link
-from .paired_network_smoke_backend import PAIRED_PAUSED_REPORT_VERSION
+from .paired_network_smoke_backend import PAIRED_PAUSED_REPORT_VERSION, PairedNetworkSmokeLab
 from .paired_network_smoke_session import PairedNetworkSmokeSession
 from .paired_paused_journals import corroborate_paused_journals
 from .paired_paused_links import link_enrollment_record, link_record, verify_paused_links
@@ -130,9 +134,56 @@ def show_paired_paused_report(state: Path, *, run_id: str | None = None) -> tupl
     return _paired_pause_result(retained)
 
 
+def _verify_paused_link_controls(
+    controls: tuple[Path, str, Path, str], *, lab: PairedNetworkSmokeLab, observation: dict,
+    firewall: LinkFirewallFacts, host_policy_sha256: str,
+) -> dict[str, object]:
+    """Bind two complete host transfer series to the same paused policy and clock."""
+    if type(controls) is not tuple or len(controls) != 4:
+        raise ConfigurationError("Expected a report and SHA-256 for each side of paused qualification")
+    first_path, first_pin, last_path, last_pin = controls
+    if (
+        not isinstance(first_path, Path) or not isinstance(last_path, Path) or first_path == last_path
+        or any(type(pin) is not str or not _DIGEST.fullmatch(pin) for pin in (first_pin, last_pin))
+    ):
+        raise ConfigurationError("Expected distinct paired control reports with lowercase SHA-256 digests")
+
+    def verify(path: Path, pin: str) -> tuple[dict[str, object], dict]:
+        raw = _read_operator_file(path, limit=MAX_CONTROL_REPORT_BYTES, label="paired control report")
+        if sha256(raw).hexdigest() != pin:
+            raise ConfigurationError("The paired control report differs from its retained SHA-256")
+        report = decode_json_object(raw)
+        summary = verify_link_controls(report, lab.analysis.topology, lab.view, firewall=firewall)
+        if summary.get("idle_counters_verified") is not True:
+            raise ConfigurationError("Paused qualification requires verified idle counters in both control reports")
+        if summary["host_policy_sha256"] != host_policy_sha256:
+            raise ConfigurationError("The transfer controls differ from the paused host policy")
+        return {**summary, "report_sha256": pin}, cast(dict, report["idle_counters"])
+
+    first, earlier = verify(first_path, first_pin)
+    last, later = verify(last_path, last_pin)
+    if len({first["run_id"], observation["run_id"], last["run_id"]}) != 3:
+        raise ConfigurationError("The transfer controls and paused qualification require three distinct run IDs")
+    if first["host_macs"] != last["host_macs"]:
+        raise ConfigurationError("Host Ethernet addresses changed between the transfer controls")
+    start = observation["before_start_link"]["tap_channels"]["before"]["analysis"]["observed_at_ns"]
+    finish = observation["cleanup"]["link"]["topology"]["after_ns"]
+    if cast(int, first["finished_ns"]) >= start or cast(int, last["started_ns"]) <= finish:
+        raise ConfigurationError("The transfer controls must precede startup and follow cleanup without overlap")
+    if any(
+        later["before"][device][key] < value
+        for device, counters in earlier["after"].items() for key, value in counters.items()
+    ):
+        raise ConfigurationError("A bridge or TAP counter decreased between the paired transfer controls")
+    return {
+        "scope": "paired-paused-link-controls", "live_containment_verified": False,
+        "before": first, "after": last,
+    }
+
+
 def verify_paired_paused_report(
     lab_path: Path, state: Path, *, run_id: str, report_sha256: str, corroborate_journals: bool = False,
-    ruleset: Path | None = None,
+    ruleset: Path | None = None, link_controls: tuple[Path, str, Path, str] | None = None,
 ) -> dict[str, object]:
     """Match a historical paused qualification to the selected lab and independent observation pin."""
     if type(run_id) is not str:
@@ -159,6 +210,7 @@ def verify_paired_paused_report(
 
     observation = retained.observation
     firewall = None
+    before = None
     if observation.get("schema_version") == PAIRED_PAUSED_REPORT_VERSION:
         policy = lab.analysis.topology
         if parse_paired_link_enrollment(observation["link_enrollment"]) != (policy, lab.view):
@@ -185,6 +237,12 @@ def verify_paired_paused_report(
         raise ConfigurationError("Ruleset verification requires a version 3 paired paused observation")
 
     _, result = _paired_pause_result(retained)
+    if link_controls is not None:
+        if not corroborate_journals or firewall is None or before is None:
+            raise ConfigurationError("Paired link controls require journal corroboration and the original nftables listing")
+        result["link_controls"] = _verify_paused_link_controls(
+            link_controls, lab=lab, observation=observation, firewall=firewall, host_policy_sha256=before.host_policy_sha256,
+        )
     result["enrollment_verified"] = True
     if firewall is not None:
         result["ruleset_verification"] = {
