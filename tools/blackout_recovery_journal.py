@@ -21,7 +21,8 @@ from chameleon import boot_artifacts
 from chameleon.blackout_profile import BLACKOUT_SMOKE_FIXTURE_ID, BLACKOUT_SMOKE_FIXTURE_SHA256
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import (
-    CleanupStatus, EvidenceStatus, Outcome, Phase, RecoveryRequired, RunSpec, TerminalLifecycleRow, _is_journal_utc,
+    STORAGE_CAPACITY_EXHAUSTED, CleanupStatus, EvidenceStatus, Outcome, Phase, RecoveryRequired, RunSpec,
+    TerminalLifecycleRow, _is_journal_utc,
 )
 from chameleon.controller_lifecycle_evidence import encode_controller_lifecycle
 from chameleon.smoke_cli import _CONTROLLER_DB, _MUTATION_DB, _domain_registry_name, _entry_if_present, _private_database
@@ -53,6 +54,14 @@ _FAULT_TAILS = {
         (Phase.FINISH, None), (Phase.RECOVER, None), (Phase.STOP, None), (Phase.RESET, None),
         (Phase.VERIFY_IDLE, None), (Phase.FINISH, None), (Phase.PUBLISH, None),
     ),
+}
+_QUOTA_LIFECYCLE = (*_EXECUTION_PHASES, Phase.STOP, Phase.FINALIZE, Phase.RESET, Phase.VERIFY_IDLE, Phase.FINISH)
+_CAPACITY_FAILURE = (Phase.PUBLISH, STORAGE_CAPACITY_EXHAUSTED)
+_QUOTA_PUBLICATION = {
+    "baseline": ((Phase.PUBLISH, None),),
+    "publishing": ((Phase.PUBLISH, None),),
+    "pending": ((Phase.PUBLISH, None), _CAPACITY_FAILURE),
+    "recovered": ((Phase.PUBLISH, None), _CAPACITY_FAILURE, (Phase.RECOVER, None), (Phase.PUBLISH, None)),
 }
 
 
@@ -86,6 +95,18 @@ class BlackoutFaultFacts:
     stop_acknowledged: bool
     lifecycle_sha256: str
     lifecycle_rows: tuple[TerminalLifecycleRow, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BlackoutQuotaFacts(BlackoutFaultFacts):
+    """Pinned execution and first publication attempt, unchanged by publication-only recovery."""
+
+    state_identity: LogIdentity
+    lab_binding_sha256: str
+    host_boot_id: str
+    mutation_rows: tuple[tuple[int, str, str, str], ...]
+    publication_intent: TerminalLifecycleRow
+    publication_failure: TerminalLifecycleRow | None
 
 
 @contextmanager
@@ -363,6 +384,23 @@ def verify_reset_ready(state: Path, *, lab: SmokeLab, spec: RunSpec, resume: Bla
             raise BlackoutJournalError("Reset contention requires the first reset after normal shutdown and collection")
 
 
+def _natural_reset_mutations(db: sqlite3.Connection, run_id: str) -> tuple[tuple[int, str, str, str], ...]:
+    expected = _STARTUP + _RESET
+    calls = _rows(
+        db, """SELECT sequence,operation,started_utc,acknowledged_utc FROM mutations
+               WHERE run_id = ? ORDER BY sequence LIMIT ?""",
+        run_id, len(expected) + 1,
+    )
+    if tuple(call[1] for call in calls) != expected:
+        raise BlackoutJournalError("The fault run requires natural shutdown and one acknowledged baseline reset")
+    previous = 0
+    for sequence, _, start, ack in calls:
+        if type(sequence) is not int or sequence <= previous or not _is_journal_utc(start) or not _is_journal_utc(ack):
+            raise BlackoutJournalError("The fault run requires valid mutation sequences and acknowledgment timestamps")
+        previous = sequence
+    return calls
+
+
 def verify_fault_journals(
     state_root: Path, lab: SmokeLab, run_id: str, *, fault: str, spec: RunSpec, resume: BlackoutResumeFacts,
 ) -> BlackoutFaultFacts:
@@ -398,20 +436,7 @@ def verify_fault_journals(
         identity = _run_identity(mutations, run_id, resume.host_boot_id)
         if identity != resume.identity:
             raise BlackoutJournalError("Fault qualification changed the original process or console enrollment")
-        expected_operations = _STARTUP + _RESET
-        calls = _rows(
-            mutations, """SELECT sequence,operation,started_utc,acknowledged_utc FROM mutations
-                          WHERE run_id = ? ORDER BY sequence LIMIT ?""",
-            run_id, len(expected_operations) + 1,
-        )
-        operations = tuple(call[1] for call in calls)
-        if operations != expected_operations:
-            raise BlackoutJournalError("The fault run requires natural shutdown and one acknowledged baseline reset")
-        if any(
-            type(sequence) is not int or sequence <= 0 or not _is_journal_utc(start) or not _is_journal_utc(ack)
-            for sequence, _, start, ack in calls
-        ):
-            raise BlackoutJournalError("The fault run requires valid mutation sequences and acknowledgment timestamps")
+        _natural_reset_mutations(mutations, run_id)
 
         expected = tuple((phase, None) for phase in _EXECUTION_PHASES) + _FAULT_TAILS[fault]
         rows = _read_lifecycle(controller, run_id, len(expected))
@@ -425,6 +450,78 @@ def verify_fault_journals(
             raise BlackoutJournalError("The first lifecycle finish differs from the terminal run timestamp")
         lifecycle = encode_controller_lifecycle(rows[:-1], run_id=run_id)
         return BlackoutFaultFacts(
-            run_id, run["start_utc"], run["end_utc"], identity, Mutation.STOP in operations,
+            run_id, run["start_utc"], run["end_utc"], identity, False,
             sha256(lifecycle).hexdigest(), rows[:-1],
+        )
+
+
+def _quota_terminal(run: sqlite3.Row, spec: RunSpec, *, pending: bool) -> None:
+    _require_spec(run, spec)
+    if (
+        (run["outcome"], run["cleanup"]) != (Outcome.COMPLETED, CleanupStatus.VERIFIED)
+        or run["evidence"] != EvidenceStatus.COMPLETE
+        or (run["exit_code"], run["reset_required"], run["collection_attempted"]) != (0, 1, 1)
+        or (run["pending"], run["publication_pending"]) != (int(pending), int(pending))
+        or not _is_journal_utc(run["start_utc"]) or not _is_journal_utc(run["end_utc"])
+        or _utc(run["end_utc"]) < _utc(run["start_utc"])
+    ):
+        raise BlackoutJournalError("Quota qualification requires a successful terminal smoke run with verified cleanup")
+
+
+def verify_quota_journals(
+    state: Path, lab: SmokeLab, run_id: str, *, spec: RunSpec, host_boot_id: str, stage: str,
+) -> BlackoutQuotaFacts:
+    """Check a clean baseline or one publication fault before, during and after recovery.
+
+    The controller records a capacity diagnostic. The caller must establish the
+    exact kernel error independently and compare the pending and recovered facts.
+    """
+    if type(stage) is not str or stage not in _QUOTA_PUBLICATION:
+        raise BlackoutJournalError("Unknown Blackout quota qualification stage")
+    with _journals(state, lab) as (controller, mutations, state_identity):
+        if (
+            type(spec) is not RunSpec or lab.fixture_id != BLACKOUT_SMOKE_FIXTURE_ID
+            or spec.fixture_id != lab.fixture_id or spec.fixture_sha256 != BLACKOUT_SMOKE_FIXTURE_SHA256
+        ):
+            raise BlackoutJournalError("Quota qualification requires the reviewed Blackout smoke fixture")
+        runs = tuple(controller.execute("SELECT * FROM runs WHERE run_id = ? LIMIT 2", (_run(run_id),)))
+        if len(runs) != 1 or _pending_mutations(mutations):
+            raise BlackoutJournalError("Quota qualification requires the original run with settled provider calls")
+        run, = runs
+        pending = stage in ("publishing", "pending")
+        _quota_terminal(run, spec, pending=pending)
+        active = _pending_runs(controller)
+        if stage == "baseline" and len(active) == 1 and active[0]["run_id"] != run_id:
+            # The previous bundle must remain readable while the second run
+            # awaits publication. Its own journal must already be settled.
+            _quota_terminal(active[0], spec, pending=True)
+        elif tuple(row["run_id"] for row in active) != ((run_id,) if pending else ()):
+            raise BlackoutJournalError("The pending Blackout allocation differs from the quota stage")
+
+        identity = _run_identity(mutations, run_id, host_boot_id)
+        calls = _natural_reset_mutations(mutations, run_id)
+        if stage != "baseline" and mutations.execute(
+            "SELECT 1 FROM mutations WHERE sequence >= ? AND run_id != ? LIMIT 1", (calls[0][0], run_id),
+        ).fetchone() is not None:
+            raise BlackoutJournalError("Another provider call overlapped or followed the quota run")
+        if (
+            controller.execute("SELECT 1 FROM paused_reports WHERE run_id = ?", (run_id,)).fetchone() is not None
+            or mutations.execute("SELECT 1 FROM simulator_ready_records WHERE run_id = ?", (run_id,)).fetchone() is not None
+        ):
+            raise BlackoutJournalError("A quota run cannot include a paused qualification or simulator record")
+        expected = tuple((phase, None) for phase in _QUOTA_LIFECYCLE) + _QUOTA_PUBLICATION[stage]
+        rows = _read_lifecycle(controller, run_id, len(expected))
+        if tuple((row.phase, row.error) for row in rows) != expected:
+            raise BlackoutJournalError("The recorded lifecycle differs from the quota publication stage")
+        # Only the original prefix through FINISH belongs to the sealed export.
+        # Retain publication rows independently to detect changes across retry.
+        boundary = len(_QUOTA_LIFECYCLE)
+        exported = rows[:boundary]
+        if exported[-1].timestamp_utc != run["end_utc"]:
+            raise BlackoutJournalError("The quota run's lifecycle finish differs from its terminal timestamp")
+        lifecycle = encode_controller_lifecycle(exported, run_id=run_id)
+        return BlackoutQuotaFacts(
+            run_id, run["start_utc"], run["end_utc"], identity, False, sha256(lifecycle).hexdigest(), exported,
+            state_identity, lab.sha256, host_boot_id, calls, rows[boundary],
+            rows[boundary + 1] if stage in ("pending", "recovered") else None,
         )
