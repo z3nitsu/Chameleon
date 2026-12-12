@@ -30,10 +30,13 @@ from .paired_lab_config import (
 )
 from .paired_link_controls import MAX_CONTROL_REPORT_BYTES, verify_link_controls
 from .paired_link_enrollment import observe_paired_link
-from .paired_network_smoke_backend import PAIRED_PAUSED_REPORT_VERSION, PairedNetworkSmokeLab
+from .paired_network_smoke_backend import PairedNetworkSmokeLab
 from .paired_network_smoke_session import PairedNetworkSmokeSession
 from .paired_paused_journals import corroborate_paused_journals
-from .paired_paused_links import link_enrollment_record, link_record, verify_paused_links
+from .paired_paused_links import (
+    LINK_REPORT_VERSIONS, PAIRED_PAUSED_REPORT_VERSION, PINNED_ROLE_VERSIONS,
+    link_enrollment_record, link_record, verify_paused_links,
+)
 from .paired_provider_enrollment import observe_paired_provider
 from .paired_provider_recipe import parse_paired_provider_recipe
 from .paired_run_journal import PairedBeforeStart, _facts_sha256
@@ -57,13 +60,15 @@ def _paired_paused_report(record: RunRecord, observation: object) -> bool:
     if type(observation) is not dict:
         return False
     version = observation.get("schema_version")
-    pinned_roles = type(version) is int and version in (2, PAIRED_PAUSED_REPORT_VERSION)
+    pinned_roles = type(version) is int and version in PINNED_ROLE_VERSIONS
     report_fields = _PAUSED_DIGEST_FIELDS | {"scope", "run_id", "roles"}
     role_fields = _PAUSED_ROLE_CHECKS | {"domain_uuid", "state"}
     if pinned_roles:
         report_fields.add("schema_version")
         role_fields.add("identity_sha256")
     if pinned_roles and version == PAIRED_PAUSED_REPORT_VERSION:
+        report_fields.add("clock_before")
+    if pinned_roles and version in LINK_REPORT_VERSIONS:
         report_fields.update(("link_enrollment", "before_start_link", "paused_link", "cleanup"))
     if (
         observation.keys() != report_fields
@@ -97,7 +102,7 @@ def _paired_paused_report(record: RunRecord, observation: object) -> bool:
         domains.add(domain)
     if len(domains) != 2:
         return False
-    if version == PAIRED_PAUSED_REPORT_VERSION:
+    if version in LINK_REPORT_VERSIONS:
         try:
             policy, view = parse_paired_link_enrollment(observation["link_enrollment"])
             verify_paused_links(observation, policy, view)
@@ -166,8 +171,18 @@ def _verify_paused_link_controls(
         raise ConfigurationError("The transfer controls and paused qualification require three distinct run IDs")
     if first["host_macs"] != last["host_macs"]:
         raise ConfigurationError("Host Ethernet addresses changed between the transfer controls")
-    start = observation["before_start_link"]["tap_channels"]["before"]["analysis"]["observed_at_ns"]
-    finish = observation["cleanup"]["link"]["topology"]["after_ns"]
+    # The retained observations and both transfer summaries have already
+    # passed their own boot, endpoint and interval checks.
+    if observation["schema_version"] == PAIRED_PAUSED_REPORT_VERSION:
+        clock = observation["clock_before"]["clock"]
+        start = observation["clock_before"]["observed_at_ns"]
+        finish = observation["cleanup"]["clock_after"]["observed_at_ns"]
+    else:
+        clock = None
+        start = observation["before_start_link"]["tap_channels"]["before"]["analysis"]["observed_at_ns"]
+        finish = observation["cleanup"]["link"]["topology"]["after_ns"]
+    if first.get("clock") != clock or last.get("clock") != clock:
+        raise ConfigurationError("The three paired observations require matching host clock evidence")
     if cast(int, first["finished_ns"]) >= start or cast(int, last["started_ns"]) <= finish:
         raise ConfigurationError("The transfer controls must precede startup and follow cleanup without overlap")
     if any(
@@ -178,6 +193,7 @@ def _verify_paused_link_controls(
     return {
         "scope": "paired-paused-link-controls", "live_containment_verified": False,
         "before": first, "after": last,
+        **({"clock": clock} if clock is not None else {}),
     }
 
 
@@ -211,7 +227,7 @@ def verify_paired_paused_report(
     observation = retained.observation
     firewall = None
     before = None
-    if observation.get("schema_version") == PAIRED_PAUSED_REPORT_VERSION:
+    if observation.get("schema_version") in LINK_REPORT_VERSIONS:
         policy = lab.analysis.topology
         if parse_paired_link_enrollment(observation["link_enrollment"]) != (policy, lab.view):
             raise ConfigurationError("The retained link differs from the selected paired lab enrollment")
@@ -234,7 +250,7 @@ def verify_paired_paused_report(
         if before.sha256 != observation["before_start_sha256"]:
             raise ConfigurationError("The retained link differs from the pinned before-start observation")
     elif ruleset is not None:
-        raise ConfigurationError("Ruleset verification requires a version 3 paired paused observation")
+        raise ConfigurationError("Ruleset verification requires a version 3 or 4 paired paused observation")
 
     _, result = _paired_pause_result(retained)
     if link_controls is not None:

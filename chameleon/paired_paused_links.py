@@ -8,6 +8,7 @@ import re
 from .config import ConfigurationError, decode_json_object
 from .connected_link_observation import ConnectedLinkPreCaptureFacts
 from .evidence_manifest import canonical_json
+from .host_clock import HostClockSample
 from .link_firewall import LinkFirewallFacts, render_link_firewall
 from .link_firewall_observation import LinkFirewallObservation
 from .link_hook_inventory import LinkHookInventoryFacts, _expected_registrations
@@ -19,6 +20,11 @@ from .paired_admission import _require_host_continuity, require_capture_bracket
 from .paired_run_journal import _facts_sha256, _host_policy_sha256
 from .tap_channels import validate_channel_report
 from .tcx_observation import TCXObservation, TCXSlotObservation
+
+
+PAIRED_PAUSED_REPORT_VERSION = 4
+LINK_REPORT_VERSIONS = (3, PAIRED_PAUSED_REPORT_VERSION)
+PINNED_ROLE_VERSIONS = (2, *LINK_REPORT_VERSIONS)
 
 
 def link_enrollment_record(policy: LinkTopologyPolicy, view: SysfsNetworkView) -> dict[str, object]:
@@ -134,7 +140,11 @@ def verify_paused_links(
     """Bind each phase to its recorded digest and return the stable host policy digest."""
     try:
         cleanup = report["cleanup"]
-        if type(cleanup) is not dict or cleanup.keys() != {"link", "link_sha256"}:
+        clocked = report["schema_version"] == PAIRED_PAUSED_REPORT_VERSION
+        fields = {"link", "link_sha256"}
+        if clocked:
+            fields.add("clock_after")
+        if type(cleanup) is not dict or cleanup.keys() != fields:
             raise ConfigurationError("Expected one post-reset link observation")
         run_id = report["run_id"]
         before = _read_link(report["before_start_link"], policy, view, run_id, attached=False)
@@ -146,6 +156,15 @@ def verify_paused_links(
             raise ConfigurationError("The paired link observations differ from their recorded digests")
         _require_host_continuity(before, paused)
         _require_host_continuity(paused, after)
+        if clocked:
+            start = HostClockSample.decode(report["clock_before"], policy.namespace.boot_id)
+            finish = HostClockSample.decode(cleanup["clock_after"], policy.namespace.boot_id)
+            if (
+                start.clock != finish.clock
+                or start.observed_at_ns > before.tap_channels.before.analysis.observed_at_ns
+                or finish.observed_at_ns < after.topology.after_ns
+            ):
+                raise ConfigurationError("The paused host clock does not bracket the link observations")
     except (KeyError, TypeError, ValueError) as exc:
         raise ConfigurationError("Invalid paired link observations across paused qualification") from exc
     # Continuity already requires identical firewall facts in all three observations.

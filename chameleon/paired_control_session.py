@@ -16,6 +16,7 @@ from uuid import uuid4
 from .config import ConfigurationError
 from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
 from .controller import Budget
+from .host_clock import HostClockSample
 from .host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from .link_control_evidence import QUIET_WINDOW_NS, LinkControl
 from .link_firewall import LinkFirewallError
@@ -201,7 +202,10 @@ def _observe(
 
 def _collect(policy: LinkTopologyPolicy, view: SysfsNetworkView, budget: Budget) -> dict:
     with pin_network_namespace(expected=policy.namespace) as pinned:
+        clock_before = HostClockSample.current(policy.namespace.boot_id)
         first = _observe(policy, view, budget, False)
+        if first.tap_channels.before.analysis.observed_at_ns < clock_before.observed_at_ns:
+            raise ConfigurationError("The idle link observation predates the initial host clock sample")
         generation = first.ruleset_generation
         addresses, initial_taps, initial_bridge = _sample(policy, pinned, generation, budget)
         initial = {**initial_taps, "bridge": initial_bridge}
@@ -233,13 +237,15 @@ def _collect(policy: LinkTopologyPolicy, view: SysfsNetworkView, budget: Budget)
                 raise ConfigurationError("Cleanup could not verify the idle link. Keep it offline for inspection") from exc
         _require_host_continuity(closing, last)
         budget.check()
+    clock_after = HostClockSample.current(policy.namespace.boot_id)
 
     def record(facts: ConnectedLinkPreCaptureFacts, attached: bool) -> dict:
         return link_record(facts, policy, view, budget.run_id, attached=attached)
 
     report = {
         "idle_counters": {"before": initial, "after": {**final_taps, "bridge": final_bridge}},
-        "schema_version": 2, "scope": CONTROL_SCOPE, "ok": True, "live_containment_verified": False,
+        "schema_version": 3, "scope": CONTROL_SCOPE, "ok": True, "live_containment_verified": False,
+        "clock_before": asdict(clock_before), "clock_after": asdict(clock_after),
         "run_id": budget.run_id, "enrollment": link_enrollment_record(policy, view), "host_macs": addresses,
         "vnet_header_bytes": dict(zip(ROLES, sizes, strict=True)), "controls": rows,
         "idle_before": record(first, False), "attached_before": record(opened, True),

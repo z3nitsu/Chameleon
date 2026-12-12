@@ -35,7 +35,7 @@ def _channels(reading, count):
     reading.update(combined_count=count, reply_hex=pack("<I12xI12xI", 0x3C, 1, count).hex())
 
 
-def control_report():
+def control_report(*, version=2):
     """Build one complete synthetic observation sequence using the retained Linux fixture."""
     receipt = observation_receipt()
     baseline = receipt["link_check"]["link_observation"]
@@ -43,7 +43,7 @@ def control_report():
     listing = b64decode(receipt["ruleset_base64"], validate=True)
     host_macs = {"bridge": "02:00:00:00:90:01", "analysis": "02:00:00:00:90:02", "simulator": "02:00:00:00:90:03"}
     report = {
-        "schema_version": 2, "scope": "paired-host-link-controls", "ok": True, "live_containment_verified": False,
+        "schema_version": version, "scope": "paired-host-link-controls", "ok": True, "live_containment_verified": False,
         "run_id": baseline["run_id"], "enrollment": receipt["enrollment"], "host_macs": host_macs,
         "vnet_header_bytes": {"analysis": 10, "simulator": 12}, "controls": [],
     }
@@ -81,6 +81,12 @@ def control_report():
         "before": {**first["before"], "bridge": first["bridge_before"]},
         "after": {**last["after"], "bridge": last["bridge_after"]},
     })
+    if version == 3:
+        clock = {"boot_id": TOPOLOGY.namespace.boot_id, "time_namespace_device": 4, "time_namespace_inode": 17}
+        start = report["idle_before"]["tap_channels"]["before"]["analysis"]["observed_at_ns"]
+        finish = report["idle_after"]["topology"]["after_ns"]
+        report["clock_before"] = {"clock": clock.copy(), "observed_at_ns": start - 1}
+        report["clock_after"] = {"clock": clock.copy(), "observed_at_ns": finish + 1}
     return report, TOPOLOGY, view, listing
 
 
@@ -129,6 +135,73 @@ class PairedLinkControlTests(unittest.TestCase):
         self.assertIs(self.verify(legacy)["idle_counters_verified"], False)
         legacy["schema_version"] = 2
         self.refuse(legacy)
+
+    def test_clock_brackets_extend_the_summary_without_changing_legacy_reports(self):
+        report, *_ = control_report(version=3)
+        raw = canonical_json(report)
+        summary = self.verify(report)
+        before, after = report["clock_before"], report["clock_after"]
+        self.assertEqual(summary, {
+            **self.verify(self.report), "clock": before["clock"],
+            "started_ns": before["observed_at_ns"], "finished_ns": after["observed_at_ns"],
+        })
+        self.assertIs(summary["idle_counters_verified"], True)
+        self.assertEqual(raw, canonical_json(report))
+        for version in (1, 2):
+            old = deepcopy(self.report)
+            if version == 1:
+                old.pop("idle_counters")
+            old["schema_version"] = version
+            retained = self.verify(old)
+            self.assertNotIn("clock", retained)
+            self.assertEqual(retained["started_ns"], before["observed_at_ns"] + 1)
+            self.assertEqual(retained["finished_ns"], after["observed_at_ns"] - 1)
+            self.refuse(old | {"clock_before": before, "clock_after": after})
+
+    def test_clock_encloses_every_observation_and_its_full_duration_is_bounded(self):
+        report, *_ = control_report(version=3)
+        before, after = report["clock_before"], report["clock_after"]
+        before["observed_at_ns"] += 1
+        after["observed_at_ns"] -= 1
+        self.verify(report)
+        self.refuse(report | {"clock_before": after, "clock_after": before})
+        before["observed_at_ns"] += 1
+        self.refuse(report)
+        before["observed_at_ns"] -= 1
+        after["observed_at_ns"] -= 1
+        self.refuse(report)
+        after["observed_at_ns"] = before["observed_at_ns"] + 60 * _SECOND
+        self.verify(report)
+        after["observed_at_ns"] += 1
+        self.refuse(report)
+
+    def test_clock_identity_fields_and_idle_traffic_remain_mandatory(self):
+        self.report, *_ = control_report(version=3)
+        for name in ("clock_before", "clock_after", "idle_counters"):
+            with self.subTest(missing=name):
+                self.refuse({k: v for k, v in self.report.items() if k != name})
+        for name in ("clock_before", "clock_after"):
+            sample = self.report[name]
+            self.check_changes((
+                ((name,), sample | {"unknown": 0}),
+                ((name,), {"clock": sample["clock"]}),
+                ((name, "clock"), sample["clock"] | {"other": 0}),
+                ((name, "clock", "time_namespace_device"), 7),
+                ((name, "clock", "time_namespace_inode"), 20),
+                ((name, "clock", "time_namespace_inode"), False),
+                ((name, "observed_at_ns"), True),
+                ((name, "observed_at_ns"), -1),
+                ((name, "observed_at_ns"), 2**63),
+            ))
+        self.check_changes((
+            (("schema_version",), 4),
+            (("idle_counters", "before", "analysis", "rx_packets"), 123),
+            (("idle_counters", "after", "bridge", "rx_packets"), 123),
+            (("controls", 1, "received"), self.report["controls"][1]["sent"]),
+        ))
+        for key in ("clock_before", "clock_after"):
+            self.report[key]["clock"]["boot_id"] = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee"
+        self.refuse(self.report)
 
     def test_controls_use_the_enrolled_guests_and_observed_bridge(self):
         hosts = self.report["host_macs"]

@@ -6,7 +6,6 @@ import re
 import sys
 import time
 from collections.abc import Callable
-from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -18,14 +17,13 @@ from .controller import CleanupStatus, EvidenceStatus, Outcome, _require_lab_id
 from .evidence import EvidenceBundle, _read_regular
 from .evidence_manifest import EvidenceManifest, canonical_json, experiment_id
 from .fixture_receipts import FixtureId
-from .host_link_identity import _boot_id, _calling_proc_thread, _open_directory, _open_proc_namespace, _require_procfs
+from .host_clock import HostClock as ControllerClock
 from .managed_evidence import observe_publications
 from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS, PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS
 from .paired_network_smoke_evidence import (
     PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX, read_paired_host_admission, read_paired_network_smoke_provenance,
 )
 from .resource_qualification import qemu_sample_windows, verify_qemu_resource_events
-from .smoke_journal import _host_boot_id
 
 
 _MAX_REPORT_BYTES = 32 * 1024
@@ -33,31 +31,6 @@ _MAX_COUNTER = (1 << 63) - 1
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _SCOPE = "linux-controller-process"
 type CommandResult = tuple[int, dict[str, object]]
-
-
-@dataclass(frozen=True, slots=True)
-class ControllerClock:
-    """Identity of one Linux monotonic clock as observed by the calling thread."""
-
-    boot_id: str
-    time_namespace_device: int
-    time_namespace_inode: int
-
-    def __post_init__(self) -> None:
-        _host_boot_id(self.boot_id)
-        if any(type(value) is not int or not 0 < value < 2**64 for value in (
-            self.time_namespace_device, self.time_namespace_inode,
-        )):
-            raise ValueError("Invalid controller time namespace")
-
-    @classmethod
-    def current(cls) -> "ControllerClock":
-        with ExitStack() as stack:
-            proc = _open_directory(stack, "/proc")
-            _require_procfs(proc)
-            thread = _calling_proc_thread(proc, stack)
-            _, (device, inode) = _open_proc_namespace(proc, thread, "time", stack)
-            return cls(_boot_id(proc), device, inode)
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,10 +66,7 @@ class Sample:
             return cls(**value)
         if value.keys() != fields | {"clock"} or type(value["clock"]) is not dict:
             raise ValueError("Invalid controller sample fields")
-        clock = value["clock"]
-        if clock.keys() != {"boot_id", "time_namespace_device", "time_namespace_inode"}:
-            raise ValueError("Invalid controller clock fields")
-        return cls(**{**value, "clock": ControllerClock(**clock)})
+        return cls(**{**value, "clock": ControllerClock.decode(value["clock"])})
 
 
 def _sample() -> Sample:

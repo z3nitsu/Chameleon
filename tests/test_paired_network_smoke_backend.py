@@ -25,6 +25,7 @@ from chameleon.controller import Budget, CleanupStatus, ContainmentRejected, Evi
 from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import CoverageStatus, canonical_json
 from chameleon.events import EventType, RawReference
+from chameleon.host_clock import HostClock, HostClockSample
 from chameleon.link_topology import LinkTopologyError
 from chameleon.network_smoke_console_inspection import inspect_network_smoke_console
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
@@ -234,6 +235,8 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         )))
         self.enterContext(patch.object(backend, "inspect_paired_direct_provider", return_value=pair.provider))
         self.reset_link = fixture.host_facts(240, 265, attached=False)
+        self.clock = HostClock(self.lab.analysis.topology.namespace.boot_id, 4, 12345)
+        self.clock_read = self.enterContext(patch.object(HostClockSample, "current", side_effect=self.sample_clock))
         self.enterContext(patch.object(backend, "inspect_connected_link_before_capture", side_effect=self.idle_link))
         self.enterContext(patch.object(backend, "observe_paused_pair", side_effect=self.observe_pair))
         self.enterContext(patch.object(backend, "observe_paired_startup", side_effect=self.observe_startup))
@@ -276,6 +279,12 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
                                 "--no-pkttyagent", "--quiet", "list", "--all", "--uuid"))
         self.assertEqual(budget.run_id, self.run_id)
         return self.fixture.inventory
+
+    def sample_clock(self, boot_id):
+        self.assertEqual(boot_id, self.clock.boot_id)
+        if self.clock_read.call_count == 1:
+            return HostClockSample(self.clock, self.fixture.before.tap_channels.before.analysis.observed_at_ns - 1)
+        return HostClockSample(self.clock, self.reset_link.topology.after_ns + 1)
 
     def idle_link(self, policy, view, budget, *, taps_attached, operator_authorized):
         self.assertIs(taps_attached, False)
@@ -454,7 +463,8 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
             for role in (ANALYSIS, SIMULATOR)
         }
         self.assertEqual(report, {
-            "schema_version": 3, "scope": "paired-paused-qualification", "run_id": self.run_id,
+            "schema_version": 4, "scope": "paired-paused-qualification", "run_id": self.run_id,
+            "clock_before": asdict(HostClockSample(self.clock, self.fixture.before.tap_channels.before.analysis.observed_at_ns - 1)),
             "link_enrollment": {
                 "schema_version": 1, "topology": asdict(self.lab.analysis.topology),
                 "sysfs_view": {key: value for key, value in asdict(self.lab.view).items() if key != "namespace"},
@@ -491,6 +501,7 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
             observer.paused_cleanup_report(spec, replace(budget, run_id="f" * 32))
         with patch.object(backend, "inspect_connected_link_before_capture", side_effect=AssertionError("unexpected read")):
             observed = observer.paused_cleanup_report(spec, budget)
+        self.assertEqual(observed["clock_after"], asdict(HostClockSample(self.clock, self.reset_link.topology.after_ns + 1)))
         self.assertEqual(observed["link"], decode_json_object(canonical_json(asdict(self.reset_link))))
         self.assertEqual(observed["link_sha256"], sha256(canonical_json(asdict(self.reset_link))).hexdigest())
         with patch.object(backend, "inspect_connected_link_before_capture", side_effect=LinkTopologyError):
@@ -498,6 +509,30 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
                 observer.verify_idle(budget)
         with self.assertRaises(ContainmentRejected):
             observer.paused_cleanup_report(spec, budget)
+
+    def test_link_before_the_initial_clock_reading_refuses_both_paused_starts(self):
+        stale = self.fixture.before.tap_channels.before.analysis.observed_at_ns
+        self.clock_read.side_effect = [HostClockSample(self.clock, stale + 1)]
+        record, report = self.session().qualify_paused()
+        self.assertIsNone(report)
+        self.assertEqual((record.outcome, record.cleanup, record.pending), (Outcome.REJECTED, CleanupStatus.VERIFIED, False))
+        self.assertFalse(any(operation in (Mutation.START_PAUSED, Mutation.RESUME) for _, operation in self.mutations))
+        self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+
+    def test_changed_clock_after_reset_withholds_the_receipt_without_repeating_cleanup(self):
+        changed = replace(self.clock, time_namespace_inode=self.clock.time_namespace_inode + 1)
+        self.clock_read.side_effect = [
+            HostClockSample(self.clock, self.fixture.before.tap_channels.before.analysis.observed_at_ns),
+            HostClockSample(changed, self.reset_link.topology.after_ns),
+        ]
+        record, report = self.session().qualify_paused()
+        self.assertIsNone(report)
+        self.assertEqual((record.outcome, record.cleanup, record.pending), (Outcome.REJECTED, CleanupStatus.VERIFIED, False))
+        self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        for role in (ANALYSIS, SIMULATOR):
+            self.assertEqual(self.mutations.count((role, Mutation.RESET)), 1)
+        with closing(sqlite3.connect(self.root / session._CONTROLLER_DB)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM paused_reports WHERE run_id = ?", (self.run_id,)).fetchone())
 
     def test_pre_start_sample_reused_after_reset_quarantines_without_publishing_a_report(self):
         self.reset_link = self.fixture.before

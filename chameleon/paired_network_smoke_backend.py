@@ -15,6 +15,7 @@ from .controller import Budget, ContainmentReceipt, ContainmentRejected, Evidenc
 from .evidence_manifest import EvidenceError, canonical_json
 from .evidence_storage import EvidenceStoragePolicy
 from .fixture_receipts import FixtureId
+from .host_clock import HostClockSample
 from .host_link_identity import pin_network_namespace
 from .libvirt_control import CommandRunner, _run_virsh
 from .link_upper_state import SysfsNetworkView
@@ -38,7 +39,7 @@ from .paired_domain_control import (
     PairedAnalysisLab, PairedDomainControl, PairedResumeAuthorization, PairedResumeRequest, PairedSimulatorLab,
 )
 from .paired_network_smoke_evidence import PairedNetworkSmokeProvenance, PairedNetworkSmokeRole, require_paired_neighbor_mode
-from .paired_paused_links import link_enrollment_record, link_record
+from .paired_paused_links import PAIRED_PAUSED_REPORT_VERSION, link_enrollment_record, link_record
 from .paired_qdisc_console import (
     PairedQdiscConsoleError, PairedQdiscObservation, require_paired_qdisc_startup, verify_paired_qdisc_console,
 )
@@ -58,7 +59,6 @@ from .virtualization import PreflightError
 from .worlds import WorldPlan, validate_connected_world_plan
 
 
-PAIRED_PAUSED_REPORT_VERSION = 3
 PacketCheckpointObserver = Callable[[PairedPacketPrefix, Budget], None]
 TapSampleObserver = Callable[[LiveTapSample], None]
 _HTTP_RELAY_GRACE_SECONDS = 0.5
@@ -210,6 +210,7 @@ class PairedNetworkSmokeBackend:
         self._replay_of = replay_of
         self._replay_source_manifest_sha256 = replay_source_manifest_sha256
         self._spec = lab.run_spec
+        self._qualification_clock: HostClockSample | None = None
         self._qualification_link: ConnectedLinkPreCaptureFacts | None = None
         self._qualification_cleanup: ConnectedLinkPreCaptureFacts | None = None
         self._startup: PairedStartupObservation | None = None
@@ -274,6 +275,7 @@ class PairedNetworkSmokeBackend:
 
     def restore(self, spec: RunSpec, budget: Budget) -> None:
         self.validate(spec, budget)
+        self._qualification_clock = None
         self._qualification_link = self._qualification_cleanup = None
         self._startup = self._resumed = None
         self._dns_result = None
@@ -326,11 +328,15 @@ class PairedNetworkSmokeBackend:
         ) != (budget.run_id, role, deployment, local, serial, diag):
             raise ContainmentRejected("Role resume facts differ from the admitted paired generation")
 
-    def _prepare_paired_start(self, spec: RunSpec, budget: Budget) -> _PairedPreparation:
+    def _prepare_paired_start(
+        self, spec: RunSpec, budget: Budget, *, clock: HostClockSample | None = None,
+    ) -> _PairedPreparation:
         self.validate(spec, budget)
         self._startup = None
         provider = self._provider(budget)
         before = self._link(budget)
+        if clock is not None and clock.observed_at_ns > before.tap_channels.before.analysis.observed_at_ns:
+            raise ContainmentRejected("The pre-start link inspection predates its clock reading")
         if self._dns_scope is not None and self._dns_scope != (before.topology.namespace, before.topology.analysis_ifindex):
             raise ContainmentRejected("The enrolled capture scope differs from the verified pre-start analysis TAP")
         if self._analysis.verify_idle(budget) is not True or self._simulator.verify_idle(budget) is not True:
@@ -362,7 +368,9 @@ class PairedNetworkSmokeBackend:
 
     def qualify_paused(self, spec: RunSpec, budget: Budget) -> dict[str, object]:
         """Check both paused domains, TAPs, and writers under the caller's lease."""
-        prepared = self._prepare_paired_start(spec, budget)
+        self.validate(spec, budget)
+        clock = HostClockSample.current(self.lab.analysis.topology.namespace.boot_id)
+        prepared = self._prepare_paired_start(spec, budget, clock=clock)
         observed = self._observe_prepared_pair(prepared, budget)
         before = prepared.before_start
         self._journal.require_settled()
@@ -385,8 +393,10 @@ class PairedNetworkSmokeBackend:
         earlier = link_record(prepared.link, topology, view, observed.run_id, attached=False)
         paused = link_record(observed.paused_link, topology, view, observed.run_id, attached=True)
         budget.check()
+        self._qualification_clock = clock
         self._qualification_link = observed.paused_link
         return {
+            "clock_before": asdict(clock),
             "link_enrollment": link_enrollment_record(topology, view),
             "before_start_link": earlier, "paused_link": paused,
             "schema_version": PAIRED_PAUSED_REPORT_VERSION, "scope": "paired-paused-qualification", "run_id": observed.run_id,
@@ -399,9 +409,14 @@ class PairedNetworkSmokeBackend:
         """Use only the same-run link from the final idle check after both resets."""
         self.validate(spec, budget)
         link = self._qualification_cleanup
-        if link is None or link.run_id != budget.run_id:
+        start = self._qualification_clock
+        if link is None or link.run_id != budget.run_id or start is None:
             raise ContainmentRejected("Missing the verified post-reset link for this paused qualification")
+        finish = HostClockSample.current(self.lab.analysis.topology.namespace.boot_id)
+        if start.clock != finish.clock or finish.observed_at_ns < link.topology.after_ns:
+            raise ContainmentRejected("The post-reset observation differs from the paused host clock")
         return {
+            "clock_after": asdict(finish),
             "link_sha256": _facts_sha256(link),
             "link": link_record(link, self.lab.analysis.topology, self.lab.view, budget.run_id, attached=False),
         }

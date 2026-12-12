@@ -9,7 +9,8 @@ from typing import cast
 from .config import ConfigurationError
 from .controller import RecoveryRequired
 from .controller_status import RetainedPausedReport, _controller_database, _read_database
-from .paired_network_smoke_backend import PAIRED_PAUSED_REPORT_VERSION, PairedNetworkSmokeLab
+from .paired_network_smoke_backend import PairedNetworkSmokeLab
+from .paired_paused_links import PINNED_ROLE_VERSIONS
 from .paired_run_journal import _facts_sha256, read_paused_before_start, read_paused_role_journal
 from .paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _SIMULATOR_DB
 from .simulator_link import LinkRole
@@ -21,7 +22,7 @@ def corroborate_paused_journals(
     """Match protected journals to an independently verified historical receipt."""
     analysis, simulator = lab.analysis, lab.simulator
     observation = retained.observation
-    pinned_roles = observation.get("schema_version") in (2, PAIRED_PAUSED_REPORT_VERSION)
+    pinned_roles = observation.get("schema_version") in PINNED_ROLE_VERSIONS
     recorded_roles = cast(dict[str, dict[str, object]], observation["roles"])
     run_id = retained.record.run_id
     logs = analysis.log

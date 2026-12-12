@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from hashlib import sha256
 from io import StringIO
+from itertools import product
 import json
 from pathlib import Path
 import sqlite3
@@ -36,7 +37,7 @@ import test_paired_network_smoke_backend as scripted_pair
 
 
 _DATABASES = (_CONTROLLER_DB, _PAIRED_RUN_DB, _ANALYSIS_DB, _SIMULATOR_DB)
-_LINK_FIELDS = {"link_enrollment", "before_start_link", "paused_link", "cleanup"}
+_LINK_FIELDS = {"link_enrollment", "clock_before", "before_start_link", "paused_link", "cleanup"}
 _TIME = "2026-12-09T14:00:00Z"
 
 
@@ -53,6 +54,10 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.addCleanup(self.scenario.doCleanups)
         self.scenario.setUp()
         self.policy = self.scenario.lab.analysis.topology.link
+        self.clock = {
+            "boot_id": self.scenario.lab.analysis.topology.namespace.boot_id,
+            "time_namespace_device": 4, "time_namespace_inode": 12345,
+        }
         self.listing = _encode(_saved_fixture(self.policy))
         fixture = self.scenario.fixture
         # Leave room for a complete transfer series ahead of paused startup.
@@ -230,7 +235,16 @@ class PairedPausedJournalTests(unittest.TestCase):
         for edge, row in (("before", report["controls"][0]), ("after", report["controls"][-1])):
             report["idle_counters"][edge] = deepcopy({**row[edge], "bridge": row["bridge_" + edge]})
 
-    def _transfer_report(self, *, after: bool) -> dict:
+    def _add_transfer_clock(self, report: dict) -> None:
+        first = report["idle_before"]["tap_channels"]["before"]["analysis"]["observed_at_ns"]
+        last = report["idle_after"]["topology"]["after_ns"]
+        report.update(
+            schema_version=3,
+            clock_before={"clock": self.clock.copy(), "observed_at_ns": first - 1},
+            clock_after={"clock": self.clock.copy(), "observed_at_ns": last + 1},
+        )
+
+    def _transfer_report(self, *, after: bool, clocked: bool = True) -> dict:
         report, *_ = transfers.control_report()
         topology = self.scenario.lab.analysis.topology
         offset = 40_000_000_000 if after else 0
@@ -256,6 +270,8 @@ class PairedPausedJournalTests(unittest.TestCase):
             )
             for field in ("before_ns", "sent_ns", "after_ns"):
                 row[field] += offset
+        if clocked:
+            self._add_transfer_clock(report)
         return report
 
     def _transfer_files(self, before: dict, after: dict) -> tuple[Path, str, Path, str]:
@@ -278,8 +294,11 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.assertEqual(report, original)
         self.assertEqual(bracket["scope"], "paired-paused-link-controls")
         self.assertIs(bracket["live_containment_verified"], False)
+        self.assertEqual(bracket["clock"], self.clock)
         for stage, raw, path, digest in (("before", before, *controls[:2]), ("after", after, *controls[2:])):
             summary = bracket[stage]
+            self.assertEqual(summary["started_ns"], raw["clock_before"]["observed_at_ns"])
+            self.assertEqual(summary["finished_ns"], raw["clock_after"]["observed_at_ns"])
             self.assertEqual((summary["delivered"], summary["not_delivered"]), (4, 12))
             self.assertIs(summary["live_containment_verified"], False)
             self.assertIs(summary["idle_counters_verified"], True)
@@ -302,6 +321,117 @@ class PairedPausedJournalTests(unittest.TestCase):
                     self.lab_path, state, run_id=self.run_id, report_sha256=self.report_digest,
                     corroborate_journals=True, ruleset=self.ruleset, link_controls=invalid,
                 )
+
+    def test_transfer_and_paused_clocks_must_agree_even_when_each_report_is_valid(self) -> None:
+        state = self.backup()
+        lab = self.scenario.lab
+        firewall = inspect_link_firewall(self.policy, ruleset_json=self.listing, exclusive=True)
+        for field in ("time_namespace_device", "time_namespace_inode"):
+            for stage in ("before", "paused", "after"):
+                with self.subTest(field=field, stage=stage):
+                    before, after = self._transfer_report(after=False), self._transfer_report(after=True)
+                    paused = deepcopy(self.observation)
+                    target = {"before": before, "paused": paused, "after": after}[stage]
+                    end = target["cleanup"] if stage == "paused" else target
+                    target["clock_before"]["clock"][field] += 1
+                    end["clock_after"]["clock"][field] += 1
+                    for document in (before, after):
+                        verify_link_controls(document, lab.analysis.topology, lab.view, firewall=firewall)
+                    pin = self.replace_report(state, paused)
+                    self.verified(state, report_digest=pin, ruleset=True)
+                    self.refused(state, report_digest=pin, ruleset=True, link_controls=self._transfer_files(before, after))
+
+    def test_transfer_clocks_must_strictly_bracket_paused_clocks_even_with_ordered_link_inspections(self) -> None:
+        state = self.backup()
+        lab = self.scenario.lab
+        firewall = inspect_link_firewall(self.policy, ruleset_json=self.listing, exclusive=True)
+        start = self.observation["clock_before"]["observed_at_ns"]
+        finish = self.observation["cleanup"]["clock_after"]["observed_at_ns"]
+        for stage in ("before", "after"):
+            for gap in (1, 0, -1):
+                with self.subTest(stage=stage, gap_ns=gap):
+                    before, after = self._transfer_report(after=False), self._transfer_report(after=True)
+                    if stage == "before":
+                        before["clock_after"]["observed_at_ns"] = start - gap
+                    else:
+                        after["clock_before"]["observed_at_ns"] = finish + gap
+                    for document in (before, after):
+                        verify_link_controls(document, lab.analysis.topology, lab.view, firewall=firewall)
+                    check = self.verified if gap > 0 else self.refused
+                    check(state, ruleset=True, link_controls=self._transfer_files(before, after))
+
+    def test_clock_readings_must_enclose_the_link_inspections_in_each_report(self) -> None:
+        state = self.backup()
+        for stage in ("before", "paused", "after"):
+            for edge in ("start", "finish"):
+                with self.subTest(stage=stage, edge=edge):
+                    before, after = self._transfer_report(after=False), self._transfer_report(after=True)
+                    paused = deepcopy(self.observation)
+                    target = {"before": before, "paused": paused, "after": after}[stage]
+                    if edge == "start":
+                        first = target["before_start_link"] if stage == "paused" else target["idle_before"]
+                        start = first["tap_channels"]["before"]["analysis"]["observed_at_ns"]
+                        target["clock_before"]["observed_at_ns"] = start + 1
+                    else:
+                        end = target["cleanup"] if stage == "paused" else target
+                        last = end["link"] if stage == "paused" else end["idle_after"]
+                        end["clock_after"]["observed_at_ns"] = last["topology"]["after_ns"] - 1
+                    pin = self.replace_report(state, paused)
+                    self.refused(state, report_digest=pin, ruleset=True, link_controls=self._transfer_files(before, after))
+                    if stage == "paused":
+                        self.refused(state, corroborate=False, report_digest=pin)
+
+    def test_paused_clock_identity_and_types_are_verified_without_transfer_reports(self) -> None:
+        state = self.backup((_CONTROLLER_DB,))
+        paused = deepcopy(self.observation)
+        first = paused["clock_before"]
+        last = paused["cleanup"]["clock_after"]
+        first["observed_at_ns"] = paused["before_start_link"]["tap_channels"]["before"]["analysis"]["observed_at_ns"]
+        last["observed_at_ns"] = paused["cleanup"]["link"]["topology"]["after_ns"]
+        self.verified(state, corroborate=False, report_digest=self.replace_report(state, paused))
+        for sample in (first, last):
+            for field in ("time_namespace_device", "time_namespace_inode"):
+                with self.subTest(field=field), patch.dict(sample["clock"], {field: self.clock[field] + 1}):
+                    self.refused(state, corroborate=False, report_digest=self.replace_report(state, paused))
+            for changes in ({"observed_at_ns": True}, {"extra": 0}, {"clock": None}):
+                with self.subTest(changes=changes), patch.dict(sample, changes):
+                    self.refused(state, corroborate=False, report_digest=self.replace_report(state, paused))
+        for sample in (first, last):
+            sample["clock"]["boot_id"] = "22222222-2222-4222-8222-222222222222"
+        self.refused(state, corroborate=False, report_digest=self.replace_report(state, paused))
+
+    def test_legacy_link_reports_stay_readable_without_mixing_clock_formats(self) -> None:
+        state = self.backup()
+        legacy = deepcopy(self.observation)
+        legacy["schema_version"] = 3
+        del legacy["clock_before"], legacy["cleanup"]["clock_after"]
+        pin = self.replace_report(state, legacy)
+        before = self._transfer_report(after=False, clocked=False)
+        after = self._transfer_report(after=True, clocked=False)
+        report = self.verified(state, report_digest=pin, ruleset=True, link_controls=self._transfer_files(before, after))
+        self.assertEqual(report["paused_observation"], legacy)
+        self.assertIs(report["journal_corroboration"]["role_identities_pinned"], True)
+        bracket = report["link_controls"]
+        self.assertNotIn("clock", bracket)
+        for stage, raw in (("before", before), ("after", after)):
+            self.assertNotIn("clock", bracket[stage])
+            first_read = raw["idle_before"]["tap_channels"]["before"]["analysis"]
+            self.assertEqual(bracket[stage]["started_ns"], first_read["observed_at_ns"])
+            self.assertEqual(bracket[stage]["finished_ns"], raw["idle_after"]["topology"]["after_ns"])
+        for first, clocked, last in product((False, True), repeat=3):
+            if first == clocked == last:
+                continue
+            with self.subTest(before=first, paused=clocked, after=last):
+                pin = self.replace_report(state, self.observation if clocked else legacy)
+                before = self._transfer_report(after=False, clocked=first)
+                after = self._transfer_report(after=True, clocked=last)
+                self.refused(state, report_digest=pin, ruleset=True, link_controls=self._transfer_files(before, after))
+        for changed in (
+            legacy | {"schema_version": 4}, self.observation | {"schema_version": 3},
+            legacy | {"clock_before": self.observation["clock_before"]},
+            self.observation | {"cleanup": legacy["cleanup"]},
+        ):
+            self.refused(state, report_digest=self.replace_report(state, changed))
 
     def test_idle_counters_can_increase_across_qualification_and_cannot_roll_back(self) -> None:
         state = self.backup()
@@ -326,7 +456,8 @@ class PairedPausedJournalTests(unittest.TestCase):
         finish = self.observation["cleanup"]["link"]["topology"]["after_ns"]
         for case in ("generation", "incomplete", "legacy", "reused", "mac", "touch-start", "touch-finish", "overlap"):
             with self.subTest(case=case):
-                before, after = self._transfer_report(after=False), self._transfer_report(after=True)
+                before = self._transfer_report(after=False)
+                after = self._transfer_report(after=True, clocked=case != "legacy")
                 if case == "generation":
                     for report in (before, after):
                         for stage in transfers._STAGES:
@@ -345,10 +476,12 @@ class PairedPausedJournalTests(unittest.TestCase):
                 elif case == "touch-start":
                     link = before["idle_after"]
                     transfers._shift(link, start - link["topology"]["after_ns"])
+                    self._add_transfer_clock(before)
                 else:
                     link = after["idle_before"]
                     current = link["tap_channels"]["before"]["analysis"]["observed_at_ns"]
                     transfers._shift(link, finish - current - int(case == "overlap"))
+                    self._add_transfer_clock(after)
                 if case != "incomplete":
                     for report in (before, after):
                         verify_link_controls(report, lab.analysis.topology, lab.view, firewall=firewall)
@@ -412,10 +545,14 @@ class PairedPausedJournalTests(unittest.TestCase):
 
     def test_retained_links_pin_both_taps_before_start_while_paused_and_after_reset(self) -> None:
         report = self.verified(self.backup())["paused_observation"]
-        self.assertEqual(report["schema_version"], 3)
+        self.assertEqual(report["schema_version"], 4)
         topology, view = paired_lab_config.parse_paired_link_enrollment(report["link_enrollment"])
         self.assertEqual((topology, view), (self.scenario.lab.analysis.topology, self.scenario.lab.view))
-        self.assertEqual(set(report["cleanup"]), {"link", "link_sha256"})
+        self.assertEqual(set(report["cleanup"]), {"clock_after", "link", "link_sha256"})
+        self.assertEqual(report["clock_before"]["clock"], self.clock)
+        self.assertEqual(report["cleanup"]["clock_after"]["clock"], self.clock)
+        first = report["before_start_link"]["tap_channels"]["before"]["analysis"]["observed_at_ns"]
+        self.assertLessEqual(report["clock_before"]["observed_at_ns"], first)
         previous = -1
         for link, digest, count in (
             (report["before_start_link"], report["link_sha256"], 0),
@@ -437,6 +574,7 @@ class PairedPausedJournalTests(unittest.TestCase):
                 self.assertEqual(completed, link["topology"][stage + "_ns"])
                 self.assertGreaterEqual(completed, previous)
                 previous = completed
+        self.assertGreaterEqual(report["cleanup"]["clock_after"]["observed_at_ns"], previous)
 
     def test_rehashed_link_samples_must_match_role_phase_and_observation_order(self) -> None:
         backup = self.backup((_CONTROLLER_DB,))
@@ -562,7 +700,7 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.assertIs(self.verified(backup, report_digest=digest)["journal_corroboration"]["role_identities_pinned"], False)
         self.refused(backup, report_digest=digest, ruleset=True)
 
-        for version in (2, 3):
+        for version in (2, 3, 4):
             with self.subTest(version=version):
                 self.refused(backup, report_digest=self.replace_report(backup, legacy | {"schema_version": version}))
         for key in sorted(_LINK_FIELDS):

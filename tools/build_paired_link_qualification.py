@@ -105,9 +105,9 @@ def _project_sources(guest: str) -> dict[str, bytes]:
     paths = tuple(name for name in _tracked_files(_ROOT) if name.startswith("chameleon/"))
     if len(paths) > _MAX_SOURCE_FILES or len({name.casefold() for name in paths}) != len(paths):
         raise PairedLinkQualificationBuildError("The tracked Python source inventory exceeds its bounds or repeats a path")
-    controls = {"chameleon/paired_control_session.py", "chameleon/paired_link_controls.py"}
+    controls = {"chameleon/paired_control_session.py", "chameleon/paired_link_controls.py", "chameleon/host_clock.py"}
     if guest == _CONTROL_GUEST and not controls.issubset(paths):
-        raise PairedLinkQualificationBuildError("The tracked sources omit the paired control session or verifier")
+        raise PairedLinkQualificationBuildError("The tracked sources omit the paired control session, clock reader or verifier")
     files = {}
     total = 0
     for path in paths:

@@ -5,12 +5,14 @@ The original firewall stays in place. Non-delivery is an observation over a
 bounded interval. It cannot identify which kernel rule rejected a frame.
 """
 
+from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
 import re
 
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .evidence_manifest import canonical_json
+from .host_clock import HostClockSample
 from .link_control_evidence import LinkControl, _check_link_totals, _ethernet_controls, verify_link_control
 from .link_firewall import MAX_FIREWALL_JSON_BYTES, LinkFirewallError, LinkFirewallFacts, inspect_link_firewall
 from .link_topology import LinkTopologyPolicy
@@ -30,6 +32,11 @@ _PHASES = ("idle_before", "attached_before", "attached_after", "idle_after")
 _FIELDS = {
     "schema_version", "scope", "ok", "live_containment_verified", "run_id", "enrollment", "host_macs",
     "vnet_header_bytes", "controls", *_PHASES,
+}
+_REPORT_FIELDS = {
+    1: _FIELDS,
+    2: _FIELDS | {"idle_counters"},
+    3: _FIELDS | {"idle_counters", "clock_before", "clock_after"},
 }
 _MAC = re.compile(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}")
 _RUN = re.compile(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}")
@@ -85,8 +92,8 @@ def verify_link_controls(
 ) -> dict[str, object]:
     """Reconstruct one control series from the enrolled link and independent firewall listing."""
     if (
-        type(report) is not dict or type(report.get("schema_version")) is not int or report["schema_version"] not in (1, 2)
-        or report.keys() != (_FIELDS if report["schema_version"] == 1 else _FIELDS | {"idle_counters"})
+        type(report) is not dict or type(report.get("schema_version")) is not int
+        or report.keys() != _REPORT_FIELDS.get(report["schema_version"])
         or report["scope"] != CONTROL_SCOPE or report["ok"] is not True or report["live_containment_verified"] is not False
         or type(report["run_id"]) is not str or not _RUN.fullmatch(report["run_id"])
         or type(firewall) is not LinkFirewallFacts
@@ -116,7 +123,7 @@ def verify_link_controls(
         for row, (role, control) in zip(rows, expected, strict=True):
             verify_control_row(row, policy, role, control, previous)
             previous = row
-        if report["schema_version"] == 2:
+        if report["schema_version"] >= 2:
             expected_idle = {
                 "before": {**rows[0]["before"], "bridge": rows[0]["bridge_before"]},
                 "after": {**rows[-1]["after"], "bridge": rows[-1]["bridge_after"]},
@@ -129,6 +136,16 @@ def verify_link_controls(
         raise ConfigurationError("Inconsistent host observations in the paired controls") from exc
 
     start, end = first.tap_channels.before.analysis.observed_at_ns, last.topology.after_ns
+    clock = None
+    if report["schema_version"] == 3:
+        before = HostClockSample.decode(report["clock_before"], policy.namespace.boot_id)
+        after = HostClockSample.decode(report["clock_after"], policy.namespace.boot_id)
+        if before.clock != after.clock:
+            raise ConfigurationError("The paired controls used different host clocks")
+        if not before.observed_at_ns <= start < end <= after.observed_at_ns:
+            raise ConfigurationError("The host clock samples do not enclose the paired link observations")
+        start, end = before.observed_at_ns, after.observed_at_ns
+        clock = asdict(before.clock)
     if (
         end - start > CONTROL_SECONDS * 1_000_000_000
         or rows[0]["before_ns"] <= opened.topology.after_ns
@@ -142,7 +159,8 @@ def verify_link_controls(
         "host_policy_sha256": _host_policy_sha256(first), "ruleset_sha256": firewall.ruleset_sha256,
         "ruleset_generation": first.ruleset_generation, "host_macs": report["host_macs"],
         "started_ns": start, "finished_ns": end, "delivered": delivered, "not_delivered": len(rows) - delivered,
-        "idle_counters_verified": report["schema_version"] == 2, "live_containment_verified": False,
+        "idle_counters_verified": report["schema_version"] >= 2, "live_containment_verified": False,
+        **({"clock": clock} if clock is not None else {}),
     }
 
 

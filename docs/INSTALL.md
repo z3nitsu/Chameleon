@@ -343,6 +343,8 @@ chameleon paired verify-link-controls --enrollment "$LINK_ENROLLMENT" \
 
 The [reader](../chameleon/paired_link_controls.py) checks four observations in host monotonic order. Each TAP has zero attached queues before the series, one on both sides of the frame tests and zero after cleanup. The observations must describe one namespace, sysfs view, firewall generation, queue configuration and hook inventory. The series has a 60-second limit and a 128 KiB report limit. Version 2 adds packet, byte, error and drop counters for all three interfaces at idle. They must match the start and end of the transfer series exactly. The reader reports `idle_counters_verified: false` for version 1, which omits these checks.
 
+Version 3 adds `clock_before` and `clock_after`. Each contains a monotonic timestamp and a `clock` object identifying the host boot and Linux time namespace. The reader requires the same identity at both ends and a match to the enrolled boot. The 60-second limit now includes the initial inspection and final idle counter check between those readings. For new reports, the verified `started_ns` and `finished_ns` use these outer bounds. Earlier reports use the first and last link observations and omit `clock`.
+
 Each direction starts and ends with a different permitted IPv4 frame. Between them the receiver must stay quiet for at least 400 ms per negative control. These check an unexpected sender, the host bridge address, an unapproved peer, an unassigned address, a destination in a separate documentation prefix and IPv6. Every frame requires exact sender accounting. Permitted deliveries require the original peer bytes and matching counters. No bridge counter may change. The summary gives four deliveries and twelve observed non-deliveries. It does not identify a particular drop rule or establish current containment. See [observation limits](THREAT_MODEL.md#managed-paired-connected-worlds).
 
 #### Stage the runtime packages
@@ -628,7 +630,7 @@ chameleon paired show-paused --state STATE_DIRECTORY --run RUN_ID
 
 On success, `qualify-paused` and `show-paused` report `status: "paused-verified"` with `record`, `paused_observation`, and `paused_report_sha256`. A lookup with no matching retained receipt reports `status: "no-paused-report"` and exits 1. That includes incomplete runs and runs recorded before receipt retention was introduced. Invalid or corrupt state is rejected.
 
-In version 3, `paused_observation.link_enrollment` describes the enrolled topology and sysfs view. Each row below contains four [TAP readings](#check-the-isolated-host-link) under `tap_channels`, one per role at both ends of the observation. Each role has a maximum of one queue.
+In versions 3 and 4, `paused_observation.link_enrollment` describes the enrolled topology and sysfs view. Each row below contains four [TAP readings](#check-the-isolated-host-link) under `tap_channels`, one per role at both ends of the observation. Each role has a maximum of one queue.
 
 | Field in `paused_observation` | Observation | Expected `combined_count` per reading | Digest field |
 | --- | --- | --- | --- |
@@ -636,7 +638,9 @@ In version 3, `paused_observation.link_enrollment` describes the enrolled topolo
 | `paused_link` | Both domains paused | 1 | `paused_link_sha256` |
 | `cleanup.link` | Final idle check after both resets | 0 | `cleanup.link_sha256` |
 
-Use version 3 for the three-phase queue check. The controller freezes the first two observations before stopping the pair and uses the link already inspected during the final idle check. A failed idle check keeps the deployment pending. A reporting failure after a verified reset leaves the cleanup result intact and produces no successful receipt. Recovery cannot recreate a missing historical observation.
+New qualifications produce version 4. The initial `clock_before` sample precedes the pre-start link inspection. The final `cleanup.clock_after` sample follows the verified post-reset link inspection. Both require access to the calling thread's time namespace and the enrolled boot ID through procfs. A failed initial reading prevents both paused starts. A clock change or unreadable final sample prevents a successful report.
+
+The controller freezes the first two observations before stopping the pair and uses the link already inspected during the final idle check. A failed idle check keeps the deployment pending. A reporting failure after a verified reset leaves the cleanup result intact and produces no successful receipt. Recovery cannot recreate a missing historical observation.
 
 ##### Verify a retained paused report
 
@@ -649,7 +653,7 @@ chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
 
 Verification checks the exact retained digest and matches the selected enrollment to the historical controller run identity, world and fixture, and both role domain UUIDs. It uses protected local reads and returns the `paused-verified` report with `enrollment_verified: true` on success. Use `show-paused` to retrieve the historical journal report directly. Use a fresh live qualification to establish the current deployment's paused observations and cleanup. [Paused qualification scope](THREAT_MODEL.md#managed-paired-connected-worlds)
 
-For version 3, both read commands recompute the three link digests and validate the recorded driver replies, interface identities, monotonic timing, packet socket checks and stable network policy. `verify-paused` also matches the original link enrollment and reconstructs the pre-start digest from the reported host facts and the supplied lab. [Recorded link checks](../chameleon/paired_paused_links.py)
+For versions 3 and 4, both read commands recompute the three link digests and validate the recorded driver replies, interface identities, monotonic timing, packet socket checks and stable network policy. `verify-paused` also matches the original link enrollment and reconstructs the pre-start digest from the reported host facts and the supplied lab. [Recorded link checks](../chameleon/paired_paused_links.py)
 
 To corroborate the qualification across journals, add `--corroborate-journals`. Use the original complete protected state directory or a trusted, consistent backup containing `controller.sqlite3`, `paired-runs.sqlite3`, `paired-analysis-mutations.sqlite3`, and `paired-simulator-mutations.sqlite3`.
 
@@ -660,11 +664,11 @@ chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
 
 This read-only check matches the pre-start record to the pinned report. The role journals supply the recorded host boot, distinct guest generations and console identities, and paused-only mutation histories with acknowledged resets. A resume or readiness record invalidates corroboration. Paused, startup and interruption verification check each role's restore-to-reset sequence independently. They reject a different run inside that sequence, one that spans it, or an earlier provider call with no acknowledgment. A later unresolved call leaves earlier settled history readable. Unused sequence numbers are allowed. Stop and blank-definition acknowledgments are optional when the original controller observed those steps were already satisfied. The `journal_corroboration` summary records acknowledged operations and each role's identity SHA-256. [Paired journal scope](THREAT_MODEL.md#managed-paired-connected-worlds)
 
-Versions 2 and 3 of the paused observation include an `identity_sha256` for each role, covering the observed and journaled process generation, definition, and console identity. Corroboration checks both pins and reports `role_identities_pinned: true`. Original unversioned reports remain readable and their corroboration reports `role_identities_pinned: false`. Neither those reports nor version 2 includes the three link observations.
+Versions 2 through 4 of the paused observation include an `identity_sha256` for each role, covering the observed and journaled process generation, definition, and console identity. Corroboration checks both pins and reports `role_identities_pinned: true`. Original unversioned reports remain readable and their corroboration reports `role_identities_pinned: false`. Neither those reports nor version 2 includes the three link observations.
 
 ##### Check the saved firewall listing
 
-For a version 3 paused report, add `--ruleset` to [verify-paused](#verify-a-retained-paused-report) to check the saved native listing. The following example checks the original four journals as well.
+For a version 3 or 4 paused report, add `--ruleset` to [verify-paused](#verify-a-retained-paused-report) to check the saved native listing. The following example checks the original four journals as well.
 
 ```sh
 chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
@@ -675,7 +679,7 @@ The reader requires a protected regular file up to 256 KiB. It checks the exclus
 
 ##### Match host controls to paused admission
 
-Keep a separately pinned [version 2 control report](#verify-retained-paired-link-controls) from before startup and another from after verified cleanup. Run both controls and paused admission within the same trusted host monotonic clock domain. Keep the namespace and deployed link intact across all three operations. Retain the SHA-256 of each original report file including its trailing newline. Use the controller's recorded digest for the paused observation.
+For a version 4 paused qualification, keep a separately pinned [version 3 control report](#verify-retained-paired-link-controls) from before startup and another from after verified cleanup. Run both controls and paused admission within the same trusted host monotonic clock domain. Keep the namespace and deployed link intact across all three operations. Retain the SHA-256 of each original report file including its trailing newline. Use the controller's recorded digest for the paused observation.
 
 ```sh
 chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
@@ -683,7 +687,11 @@ chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
   --link-controls "$BEFORE" "$BEFORE_SHA256" "$AFTER" "$AFTER_SHA256"
 ```
 
-The command checks the original four journals, the saved firewall listing and both complete transfer series. The three observation windows must be strictly ordered, with distinct identifiers and identical host policy digests. The two control reports must agree on host Ethernet addresses and show no counter rollback between series. The `link_controls` result preserves both control summaries and their report digests. A match supplies historical evidence only. [Trust assumptions](THREAT_MODEL.md#managed-paired-connected-worlds)
+The command checks the original four journals, the saved firewall listing and both complete transfer series. Check `link_controls.clock` for the common boot ID and time namespace device and inode. The six clock readings must agree on that identity. A positive gap must separate each transfer series from the paused inspection, including their outer clock readings. Touching intervals fail verification.
+
+A historical version 3 paused report can still be verified with two version 2 transfer reports under the original operator clock assumption. Its result omits `link_controls.clock`. Mixing reports with and without clock readings fails verification.
+
+For either combination, the three observation windows must be strictly ordered, with distinct identifiers and identical host policy digests. The two control reports must agree on host Ethernet addresses and show no counter rollback between series. The `link_controls` result preserves both control summaries and their report digests. A match supplies historical evidence only. [Trust assumptions](THREAT_MODEL.md#managed-paired-connected-worlds)
 
 On success, `ruleset_verification` has scope `paired-paused-ruleset`, `exclusive: true` and `live_containment_verified: false`. The reported generation comes from the three host observations. The listing itself supplies no generation or time. Without `--ruleset`, the verifier checks the retained report as before and omits this field. Earlier reports lack the necessary observations. [Verification limits](THREAT_MODEL.md#managed-paired-connected-worlds)
 

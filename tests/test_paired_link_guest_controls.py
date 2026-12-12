@@ -35,10 +35,10 @@ def _identify(controls, run_id):
         controls[stage]["run_id"] = run_id
 
 
-def controls_receipt() -> dict:
+def controls_receipt(*, version=2) -> dict:
     """Combine two independently identified child checks on the same synthetic link."""
     document = observation_receipt()
-    controls, _, _, _ = control_report()
+    controls, _, _, _ = control_report(version=version)
     _identify(controls, "645e4d29ec4745598f27dc94b7afba01")
     document.update(
         schema_version=4, controls=controls, controls_started_ns=_SECOND, controls_finished_ns=21 * _SECOND,
@@ -95,6 +95,17 @@ class PairedLinkGuestControlTests(unittest.TestCase):
         path.write_bytes(raw + b"\n")
         with self.assertRaises(ConfigurationError):
             verify_paired_link_qualification_console(path, sha256=digest)
+
+    def test_transfer_clock_samples_must_also_fit_within_the_guest_command(self):
+        document = controls_receipt(version=3)
+        controls = document["controls"]
+        checked = _verify_controls(document)
+        self.assertEqual(checked["clock"], controls["clock_before"]["clock"])
+        document["controls_started_ns"] = checked["started_ns"]
+        document["controls_finished_ns"] = checked["finished_ns"]
+        self.verify(document)
+        self.refuse(document | {"controls_started_ns": checked["started_ns"] + 1})
+        self.refuse(document | {"controls_finished_ns": checked["finished_ns"] - 1})
 
     def test_refuses_marker_downgrades_mixed_records_and_partial_duplicates(self):
         v3 = canonical_json(observation_receipt()) + b"\n"

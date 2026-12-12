@@ -212,7 +212,7 @@ class ControllerUsageIntegrationTests(unittest.TestCase):
             calls.append(True)
             return 1, {"ok": False, "status": "failed"}
 
-        with patch.object(controller_usage, "_open_proc_namespace", side_effect=OSError):
+        with patch("chameleon.host_clock._open_proc_namespace", side_effect=OSError):
             with self.assertRaisesRegex(ConfigurationError, "unavailable before dispatch"):
                 controller_usage.measure_controller(dispatch)
         self.assertFalse(calls)

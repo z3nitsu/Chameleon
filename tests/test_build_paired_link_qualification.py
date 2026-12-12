@@ -37,7 +37,7 @@ _MODULES = (
     "chameleon/__init__.py", "chameleon/__main__.py", "chameleon/paired_cli.py",
     "chameleon/link_control_evidence.py", "chameleon/link_firewall.py", "chameleon/route_netlink.py",
     "chameleon/link_drop_counters.py", "chameleon/link_drop_evidence.py", "chameleon/nftables_generation.py",
-    "chameleon/paired_control_session.py", "chameleon/paired_link_controls.py",
+    "chameleon/paired_control_session.py", "chameleon/paired_link_controls.py", "chameleon/host_clock.py",
 )
 _GUEST = "tools/qualify_paired_link_guest.py"
 _FRAME_GUEST = "tools/qualify_link_guest.py"
@@ -333,7 +333,7 @@ class BuildPairedLinkQualificationTests(unittest.TestCase):
         self.assertEqual(self.build().to_dict()["scope"], "paired-link-qualification-image")
 
     def test_paired_controls_refuse_missing_runner_or_untracked_control_modules(self):
-        for omitted in ("chameleon/paired_control_session.py", "chameleon/paired_link_controls.py"):
+        for omitted in ("chameleon/paired_control_session.py", "chameleon/paired_link_controls.py", "chameleon/host_clock.py"):
             modules = tuple(name for name in _MODULES if name != omitted)
             with self.subTest(omitted=omitted), patch.object(
                 package, "_index", return_value=_git_rows((*package._METADATA, *modules)),

@@ -123,8 +123,8 @@ class GuestLinkChannelsTests(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(guest.QualificationError):
                 guest._required_marker(path)
 
-    def combined_boot(self, *, change_listing=False, replace_enrollment=False, change_row=False):
-        record = controls_receipt()
+    def combined_boot(self, *, change_listing=False, replace_enrollment=False, change_row=False, version=3):
+        record = controls_receipt(version=version)
         if change_row:
             record["controls"]["controls"][0]["received"] = None
 
@@ -155,11 +155,14 @@ class GuestLinkChannelsTests(unittest.TestCase):
 
     def test_combined_image_runs_the_active_cli_only_after_a_verified_idle_result(self):
         raw = self.combined_boot()
-        self.assertEqual(raw, b"CHAMELEON_PAIRED_LINK_QUALIFICATION_V4 " + canonical_json(controls_receipt()) + b"\n")
+        self.assertEqual(raw, b"CHAMELEON_PAIRED_LINK_QUALIFICATION_V4 " + canonical_json(controls_receipt(version=3)) + b"\n")
         console = self.root / "complete.raw"
         console.write_bytes(raw)
         verified = verify_paired_link_qualification_console(console, sha256=sha256(raw).hexdigest())
-        self.assertEqual(verified["controls"], controls_receipt()["controls"])
+        self.assertEqual(verified["controls"], controls_receipt(version=3)["controls"])
+
+    def test_fresh_qualification_refuses_a_legacy_transfer_report_without_clock_identity(self):
+        self.assertEqual(self.combined_boot(version=2), guest._CONTROL_PREFIX + b"FAIL LINK_CONTROLS\n")
 
     def test_failed_idle_verification_stops_before_transfer_command(self):
         self.check["link_observation"]["tap_channels"]["after"]["simulator"]["combined_count"] = 1

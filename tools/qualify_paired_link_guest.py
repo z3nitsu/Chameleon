@@ -307,8 +307,12 @@ def _exercise_link(prepared: _PreparedLink, deadline: float, idle: bytes) -> byt
     if b64encode(listing).decode("ascii") != observation["ruleset_base64"]:
         raise QualificationError("The native listing changed during the transfer series")
     prepared.require_original()
+    controls = decode_json_object(raw)
+    # Older consoles remain verifiable, but a fresh run requires the clocked series.
+    if controls.get("schema_version") != 3:
+        raise QualificationError("Expected transfer controls with host clock observations")
     document = canonical_json({
-        **observation, "schema_version": PAIRED_CONTROL_GUEST_VERSION, "controls": decode_json_object(raw),
+        **observation, "schema_version": PAIRED_CONTROL_GUEST_VERSION, "controls": controls,
         "controls_started_ns": started, "controls_finished_ns": finished,
     })
     verify_paired_link_record(document, PAIRED_CONTROL_GUEST_VERSION)

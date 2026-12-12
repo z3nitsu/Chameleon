@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import UUID
 
-from chameleon import paired_control_session as session
+from chameleon import host_clock, paired_control_session as session
 from chameleon.__main__ import main
 from chameleon.config import ConfigurationError
 from chameleon.paired_paused_links import _read_link
@@ -26,7 +26,7 @@ class PairedControlSessionTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        self.report, self.policy, self.view, _ = control_report()
+        self.report, self.policy, self.view, _ = control_report(version=3)
         self.rows = self.report["controls"]
         self.usages = []
         self.closed = []
@@ -49,8 +49,13 @@ class PairedControlSessionTests(unittest.TestCase):
             self.samples.extend((self.report["host_macs"], row[key], row["bridge_" + key]) for key in ("before", "after"))
         self.samples.insert(0, deepcopy(self.samples[0]))
         self.samples.append(deepcopy(self.samples[-1]))
-        self.mock("_sample", side_effect=self.samples)
+        self.sample = self.mock("_sample", side_effect=self.samples)
         self.transfer = self.mock("_transfer", side_effect=self.exchange)
+        self.clock = host_clock.HostClock.decode(self.report["clock_before"]["clock"])
+        self.identify = self.stack.enter_context(patch.object(host_clock.HostClock, "current", return_value=self.clock))
+        self.ticks = self.stack.enter_context(patch.object(host_clock, "monotonic_ns", side_effect=[
+            self.report[key]["observed_at_ns"] for key in ("clock_before", "clock_after")
+        ]))
 
     def mock(self, name, **kwargs):
         return self.stack.enter_context(patch.object(session, name, **kwargs))
@@ -102,13 +107,49 @@ class PairedControlSessionTests(unittest.TestCase):
             with self.assertRaises(ConfigurationError):
                 session.qualify_host_link(Path("private.json"), operator_authorized=args[0], exclusive_idle_link=args[1])
         self.load.assert_not_called()
+        self.identify.assert_not_called()
         self.attach.assert_not_called()
 
     def test_full_series_rechecked_and_released_before_publication(self):
+        observations = []
+
+        def identify():
+            observations.append((self.usages.copy(), self.sample.call_count, self.closed.copy()))
+            return self.clock
+
+        self.identify.side_effect = identify
         self.assertEqual(self.invoke(success=True), self.report)
         self.assertEqual(self.usages, list(self.phases))
         self.assertEqual(self.attached, [self.policy.link.analysis.tap_name, self.policy.link.simulator.tap_name])
         self.assertEqual(self.closed, [31, 30])
+        self.assertEqual(self.transfer.call_count, 16)
+        self.assertEqual(observations, [([], 0, []), (list(self.phases), len(self.samples), [31, 30])])
+
+    def test_first_clock_requires_enrolled_boot_before_observation_or_attachment(self):
+        self.identify.return_value = replace(self.clock, boot_id="bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee")
+        self.assertIn("enrolled boot", self.invoke())
+        self.observe.assert_not_called()
+        self.attach.assert_not_called()
+        self.transfer.assert_not_called()
+
+    def test_reversed_initial_clock_blocks_before_attachment(self):
+        self.ticks.side_effect = [self.report["clock_before"]["observed_at_ns"] + 2]
+        self.assertIn("predates", self.invoke())
+        self.assertEqual(self.usages, ["idle_before"])
+        self.attach.assert_not_called()
+
+    def test_final_clock_read_error_does_not_skip_idle_cleanup(self):
+        self.identify.side_effect = [self.clock, OSError()]
+        self.assertIn("host clock", self.invoke())
+        self.assertEqual(self.closed, [31, 30])
+        self.assertEqual(self.usages, list(self.phases))
+        self.assertEqual(self.sample.call_count, len(self.samples))
+
+    def test_different_time_namespace_after_cleanup_refuses_publication(self):
+        self.identify.side_effect = [self.clock, replace(self.clock, time_namespace_inode=52)]
+        self.assertIn("different host clocks", self.invoke())
+        self.assertEqual(self.closed, [31, 30])
+        self.assertEqual(self.usages[-1], "idle_after")
         self.assertEqual(self.transfer.call_count, 16)
 
     def test_idle_inspection_failure_prevents_all_attachments(self):
@@ -187,6 +228,7 @@ class PairedControlSessionTests(unittest.TestCase):
         self.phases["idle_after"] = replace(self.phases["idle_after"], ruleset_generation=22)
         self.assertIn("offline", self.invoke())
         self.assertEqual(self.closed, [31, 30])
+        self.identify.assert_called_once_with()
 
 
 class CounterSampleTests(unittest.TestCase):

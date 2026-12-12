@@ -361,9 +361,9 @@ class PairedControllerCliIntegrationTests(unittest.TestCase):
             self.assertEqual((paused["run_id"], paused["deployment_sha256"], paused["world_sha256"]),
                              (record["run_id"], scenario.lab.sha256, scenario.lab.world.sha256))
             self.assertEqual(set(paused["roles"]), {"analysis", "simulator"})
-            self.assertEqual(paused["schema_version"], 3)
+            self.assertEqual(paused["schema_version"], 4)
             legacy = {key: value for key, value in paused.items()
-                      if key not in ("link_enrollment", "before_start_link", "paused_link", "cleanup")}
+                      if key not in ("clock_before", "link_enrollment", "before_start_link", "paused_link", "cleanup")}
             legacy["schema_version"] = 2
             with patch.object(path_type, "lstat", real_lstat):
                 retained = paired_cli.inspect_paused_report(scenario.root, run_id=record["run_id"])
@@ -483,7 +483,7 @@ class PairedControllerCliIntegrationTests(unittest.TestCase):
             assert_refused("not a valid paired paused qualification", pin=changed_digest)
 
             # Version 2 has no embedded link enrollment. Only the selected lab can identify swapped roles.
-            for field in ("link_enrollment", "before_start_link", "paused_link", "cleanup"):
+            for field in ("clock_before", "link_enrollment", "before_start_link", "paused_link", "cleanup"):
                 del observation[field]
             observation["schema_version"] = 2
             changed, changed_digest = encode_paused_report(observation)
