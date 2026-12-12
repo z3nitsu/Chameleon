@@ -28,7 +28,7 @@ from chameleon.events import EventType, RawReference
 from chameleon.network_smoke_console_inspection import inspect_network_smoke_console
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
 from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
-from chameleon.paired_admission import PairedPausedObservation
+from chameleon.paired_admission import PairedAdmissionError, PairedPausedObservation
 from chameleon.paired_direct_logs import PairedDirectLogFacts
 from chameleon.paired_domain_control import PairedAnalysisLab, PairedResumeAuthorization, PairedResumeRequest, PairedSimulatorLab
 from chameleon.paired_host_admission import PairedHostAdmission
@@ -38,7 +38,9 @@ from chameleon.paired_network_smoke_evidence import (
 from chameleon.paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from chameleon.paired_run_journal import PairedRunJournal
 from chameleon.paired_startup import PairedStartupObservation
+from chameleon.paired_startup_journals import verify_paired_startup_journals
 from chameleon.replay import ReplayError
+from chameleon.simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from chameleon.simulator_link import LinkRole
 from chameleon.simulator_paired_console import find_paired_simulator_readiness
 from chameleon.simulator_paired_observation import PairedSimulatorStartupPoll
@@ -933,3 +935,239 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual((record.cleanup, record.evidence, record.publication_pending),
                          (CleanupStatus.VERIFIED, EvidenceStatus.UNAVAILABLE, False))
         self.assert_retained_host_admission(self.bundle())
+
+
+class PairedStartupJournalTests(unittest.TestCase):
+    def setUp(self):
+        self.real_lstat = type(Path()).lstat
+        self.pair = PairedNetworkSmokeBackendTests()
+        self.addCleanup(self.pair.doCleanups)
+        self.pair.setUp()
+        self.state, self.lab, self.run_id = self.pair.root, self.pair.lab, self.pair.run_id
+
+    def run_pair(self, *, refuse=False):
+        def observe(*args, **kwargs):
+            observation = self.pair.observe_startup(*args, **kwargs)
+            if refuse and kwargs.get("first") is not None:
+                raise PairedAdmissionError("private-marker")
+            return observation
+
+        with patch.object(backend, "observe_paired_startup", side_effect=observe):
+            record = self.pair.session().run()
+        return self.prepare_readback(record)
+
+    def prepare_readback(self, record):
+        self.assertEqual(self.pair.startup_checks, [False, True])
+        self.assertEqual((record.cleanup, record.pending), (CleanupStatus.VERIFIED, False))
+        # Readback must check the real state owner, outside the scripted provider identity.
+        self.enterContext(patch.object(type(Path()), "lstat", self.real_lstat))
+        self.pair.registration.reset_mock()
+        self.pair.bootstrap.reset_mock()
+        bundle = EvidenceBundle.open(self.pair.evidence, self.run_id)
+        self.digest = bundle.manifest.sha256
+        self.admission = read_paired_host_admission(bundle, self.lab.provenance)
+        self.assertIsNotNone(self.admission)
+        return record
+
+    def verify(self, **changes):
+        def snapshot():
+            return {path.relative_to(self.state): (path.stat().st_mtime_ns, path.read_bytes())
+                    for path in self.state.rglob("*") if path.is_file()}
+
+        options = {"lab": self.lab, "run_id": self.run_id, "manifest_sha256": self.digest}
+        files, mutations = snapshot(), tuple(self.pair.mutations)
+        try:
+            return verify_paired_startup_journals(self.state, **(options | changes))
+        finally:
+            self.assertEqual(snapshot(), files)
+            self.assertEqual(tuple(self.pair.mutations), mutations)
+            self.pair.registration.assert_not_called()
+            self.pair.bootstrap.assert_not_called()
+
+    def assert_startup(self, record):
+        report = self.verify()
+        self.assertIs(report["ok"], True)
+        self.assertEqual(report["scope"], "paired-startup-journals")
+        self.assertEqual((report["run_id"], report["manifest_sha256"]), (self.run_id, self.digest))
+        self.assertEqual(report["readiness_sha256"], self.admission.readiness_sha256)
+        self.assertEqual(report["before_start_sha256"], self.admission.before_start.sha256)
+        self.assertEqual(report["deployment_sha256"], self.lab.sha256)
+        startup = report["startup"]
+        self.assertEqual(startup["artifact_id"], PAIRED_STARTUP_ARTIFACT)
+        self.assertEqual(startup["size_bytes"], len(self.pair.prefix))
+        self.assertEqual(startup["sha256"], sha256(self.pair.prefix).hexdigest())
+        for name, frame in (("link", self.pair.ready.link), ("service", self.pair.ready.service)):
+            self.assertEqual(startup[name], {"offset": frame.offset, "length": frame.length})
+        self.assertEqual(report["outcome"], record.outcome.value)
+        self.assertEqual(set(report["roles"]), {"analysis", "simulator"})
+        for role in (ANALYSIS, SIMULATOR):
+            observed = report["roles"][role.value]
+            operations = [operation.value for actor, operation in self.pair.mutations if actor == role]
+            self.assertEqual(observed["acknowledged_operations"], operations)
+            self.assertIs(observed["resume_acknowledged"], "resume" in operations)
+            identity = self.pair.roles[role].journal.identity(self.run_id)
+            self.assertEqual(observed["identity_sha256"], sha256(canonical_json(asdict(identity))).hexdigest())
+        with closing(sqlite3.connect(f"{(self.state / session._CONTROLLER_DB).as_uri()}?mode=ro", uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                "SELECT sequence, phase, timestamp_utc, error FROM events "
+                "WHERE run_id = ? AND error IS NOT NULL ORDER BY sequence", (self.run_id,),
+            )
+            self.assertEqual(report["diagnostics"], [dict(row) for row in rows])
+        return report
+
+    def test_second_startup_refusal_preserves_simulator_readiness_without_analysis_resume(self):
+        record = self.run_pair(refuse=True)
+        self.assertEqual((record.outcome, record.evidence), (Outcome.FAILED, EvidenceStatus.UNAVAILABLE))
+        self.assertEqual(self.pair.captures, [])
+        report = self.assert_startup(record)
+        self.assertIs(report["roles"]["simulator"]["resume_acknowledged"], True)
+        self.assertIs(report["roles"]["analysis"]["resume_acknowledged"], False)
+        self.assertEqual([(entry["phase"], entry["error"]) for entry in report["diagnostics"]],
+                         [("execute", "PairedAdmissionError")])
+        self.assertNotIn("private-marker", repr(report))
+
+    def test_startup_refuses_unmatched_diagnostics_and_duplicate_phases_after_refusal(self):
+        record = self.run_pair(refuse=True)
+        self.assertEqual(record.outcome, Outcome.FAILED)
+        self.assert_refuses_journal_changes(record, (
+            ("orphaned execute diagnostic", session._CONTROLLER_DB,
+             "DELETE FROM events WHERE phase = 'execute' AND error IS NULL AND run_id = ?", ()),
+            ("wrong diagnostic phase", session._CONTROLLER_DB,
+             "UPDATE events SET phase = 'stop' WHERE phase = 'execute' AND error IS NOT NULL AND run_id = ?", ()),
+            ("duplicate execute", session._CONTROLLER_DB,
+             "UPDATE events SET error = NULL WHERE phase = 'execute' AND error IS NOT NULL AND run_id = ?", ()),
+            ("duplicate publish without recovery", session._CONTROLLER_DB,
+             "INSERT INTO events (run_id, phase, timestamp_utc) SELECT run_id, phase, timestamp_utc "
+             "FROM events WHERE phase = 'publish' AND run_id = ?", ()),
+        ))
+
+    def test_startup_requires_analysis_resume_for_unframed_console_without_events(self):
+        raw = b"[    0.678] synthetic boot failure\r\n"
+        with (
+            patch.object(_ScriptedRole, "wait_for_shutdown", side_effect=TimeoutError("deadline exceeded")),
+            patch(__name__ + ".transcript", return_value=(raw, b"", b"")),
+        ):
+            record = self.prepare_readback(self.pair.session().run())
+        self.assertEqual((record.outcome, record.exit_code, record.evidence),
+                         (Outcome.TIMED_OUT, None, EvidenceStatus.UNAVAILABLE))
+        bundle = self.pair.bundle()
+        self.assertEqual(bundle.verify(), ())
+        report = inspect_network_smoke_console(bundle, manifest_sha256=self.digest, offset=0, limit=4096)
+        self.assertEqual(b64decode(report["raw_base64"], validate=True), raw)
+        self.assert_refuses_journal_changes(record, (
+            ("missing analysis resume", session._ANALYSIS_DB,
+             "DELETE FROM mutations WHERE operation = 'resume' AND run_id = ?", ()),
+        ))
+
+    def test_completed_startup_matches_both_resumes_and_requires_the_original_pins(self):
+        record = self.run_pair()
+        self.assertEqual(record.outcome, Outcome.COMPLETED)
+        report = self.assert_startup(record)
+        self.assertEqual(report["diagnostics"], [])
+        self.assertTrue(all(role["resume_acknowledged"] for role in report["roles"].values()))
+        for change in ({"manifest_sha256": "0" * 64}, {"run_id": "f" * 32}, {"lab": replace(self.lab, lab_id="other")}):
+            with self.subTest(field=next(iter(change))), self.assertRaises(ConfigurationError):
+                self.verify(**change)
+
+    def test_largest_supported_readiness_prefix_exceeds_the_controller_row_limit(self):
+        extra = MAX_SIMULATOR_STARTUP_BYTES - len(self.pair.prefix)
+        self.pair.prefix = b"x" * (extra - 1) + b"\n" + self.pair.prefix
+        self.pair.ready = find_paired_simulator_readiness(
+            self.pair.prefix, boot=self.lab.simulator.simulator_boot, peer=self.lab.simulator.peer_enrollment,
+        )
+        report = self.assert_startup(self.run_pair())
+        self.assertEqual(report["startup"]["size_bytes"], MAX_SIMULATOR_STARTUP_BYTES)
+        self.assertGreaterEqual(report["startup"]["link"]["offset"], extra)
+
+    def test_legacy_guest_only_startup_cannot_corroborate_host_admission(self):
+        stage = NetworkSmokeEvidenceStore.stage_simulator_readiness
+
+        def guest_only(store, run_id, prefix, *, host_admission=None):
+            return stage(store, run_id, prefix)
+
+        with patch.object(NetworkSmokeEvidenceStore, "stage_simulator_readiness", new=guest_only):
+            record = self.pair.session().run()
+        self.assertEqual(record.outcome, Outcome.COMPLETED)
+        self.enterContext(patch.object(type(Path()), "lstat", self.real_lstat))
+        self.pair.registration.reset_mock()
+        self.pair.bootstrap.reset_mock()
+        self.digest = self.pair.bundle().manifest.sha256
+        with self.assertRaisesRegex(ConfigurationError, "sealed host admission"):
+            self.verify()
+
+    def test_recovered_reset_keeps_the_original_error_and_complete_capture(self):
+        with patch.object(_ScriptedRole, "reset", side_effect=PreflightError("scripted reset refusal")):
+            failed = self.pair.session().run()
+        self.assertEqual((failed.cleanup, failed.evidence, failed.pending),
+                         (CleanupStatus.FAILED, EvidenceStatus.COMPLETE, True))
+        recovered = self.prepare_readback(self.pair.session().recover())
+        self.assertEqual((recovered.outcome, recovered.end_utc, recovered.evidence),
+                         (Outcome.FAILED, failed.end_utc, EvidenceStatus.COMPLETE))
+        report = self.assert_startup(recovered)
+        self.assertEqual([(row["phase"], row["error"]) for row in report["diagnostics"]],
+                         [("reset", "PreflightError")])
+
+    def test_publication_only_recovery_retains_the_original_acknowledgements(self):
+        with patch.object(NetworkSmokeEvidenceStore, "publish_terminal", side_effect=OSError("scripted publication cut")):
+            failed = self.pair.session().run()
+        self.assertEqual((failed.cleanup, failed.publication_pending), (CleanupStatus.VERIFIED, True))
+        mutations = list(self.pair.mutations)
+        recovered = self.prepare_readback(self.pair.session().recover())
+        self.assertEqual(self.pair.mutations, mutations)
+        self.assertEqual(recovered.outcome, Outcome.COMPLETED)
+        report = self.assert_startup(recovered)
+        self.assertEqual([(row["phase"], row["error"]) for row in report["diagnostics"]], [("publish", "OSError")])
+
+    def test_startup_refuses_inconsistent_settled_histories_and_substituted_readiness(self):
+        record = self.run_pair()
+        journal = PairedRunJournal(
+            self.state / session._PAIRED_RUN_DB, deployment_sha256=self.lab.sha256,
+            analysis=self.pair.roles[ANALYSIS].journal, simulator=self.pair.roles[SIMULATOR].journal,
+        )
+        ready = journal.simulator_readiness(self.run_id, boot=self.lab.simulator.simulator_boot,
+                                           peer=self.lab.simulator.peer_enrollment)
+        # Change only the preamble, preserving both valid console frames and their original offsets.
+        changed = replace(ready, prefix=b"X" + ready.prefix[1:])
+        self.assertNotEqual(changed.sha256, self.admission.readiness_sha256)
+        cases = (
+            ("missing analysis resume", session._ANALYSIS_DB,
+             "DELETE FROM mutations WHERE operation = 'resume' AND run_id = ?", ()),
+            ("missing simulator resume", session._SIMULATOR_DB,
+             "DELETE FROM mutations WHERE operation = 'resume' AND run_id = ?", ()),
+            ("duplicate resume", session._SIMULATOR_DB,
+             "UPDATE mutations SET operation = 'resume' WHERE operation = 'stop' AND run_id = ?", ()),
+            ("unacknowledged reset", session._ANALYSIS_DB,
+             "UPDATE mutations SET acknowledged_utc = NULL WHERE operation = 'reset' AND run_id = ?", ()),
+            ("generation", session._SIMULATOR_DB, "UPDATE enrollments SET start_ticks = ? WHERE run_id = ?",
+             (str(ready.simulator.process.start_ticks + 1),)),
+            ("substituted prefix", session._PAIRED_RUN_DB,
+             "UPDATE paired_simulator_ready SET prefix = ?, prefix_sha256 = ?, observation_sha256 = ? WHERE run_id = ?",
+             (changed.prefix, changed.prefix_sha256, changed.sha256)),
+            ("controller exit", session._CONTROLLER_DB, "UPDATE runs SET exit_code = 9 WHERE run_id = ?", ()),
+            ("pending publication", session._CONTROLLER_DB,
+             "UPDATE runs SET pending = 1, publication_pending = 1 WHERE run_id = ?", ()),
+            ("missing stop", session._CONTROLLER_DB, "DELETE FROM events WHERE phase = 'stop' AND run_id = ?", ()),
+            ("missing reset", session._CONTROLLER_DB, "DELETE FROM events WHERE phase = 'reset' AND run_id = ?", ()),
+            ("missing final idle check", session._CONTROLLER_DB,
+             "DELETE FROM events WHERE sequence = (SELECT MAX(sequence) FROM events WHERE phase = 'verify-idle' AND run_id = ?)",
+             ()),
+            ("missing execute", session._CONTROLLER_DB, "DELETE FROM events WHERE phase = 'execute' AND run_id = ?", ()),
+            ("substituted execute", session._CONTROLLER_DB,
+             "UPDATE events SET phase = 'verify-live' WHERE phase = 'execute' AND run_id = ?", ()),
+        )
+        self.assert_refuses_journal_changes(record, cases)
+
+    def assert_refuses_journal_changes(self, record, cases):
+        for label, name, statement, params in cases:
+            with self.subTest(label=label):
+                path = self.state / name
+                original = path.read_bytes()
+                try:
+                    with closing(sqlite3.connect(path)) as db, db:
+                        self.assertEqual(db.execute(statement, (*params, self.run_id)).rowcount, 1)
+                    with self.assertRaises(ConfigurationError):
+                        self.verify()
+                finally:
+                    path.write_bytes(original)
+        self.assert_startup(record)

@@ -478,6 +478,21 @@ This read-only check matches the pre-start record to the pinned report. The role
 
 Version 2 paused observations include an `identity_sha256` for each role, covering the observed and journaled process generation, definition, and console identity. Corroboration checks both pins and reports `role_identities_pinned: true`. Earlier reports remain readable and their corroboration reports `role_identities_pinned: false`.
 
+##### Verify a retained paired startup
+
+Use this Linux check for a settled experiment that retained the simulator readiness prefix and a host admission record. It also works when the analysis guest failed admission after simulator readiness. Supply the original protected enrollment and sidecars, the four journals listed above, and the independently retained manifest digest for this run.
+
+```sh
+chameleon paired verify-startup --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+The default evidence root is `$STATE/evidence`. For separately enrolled evidence storage or a consistent backup, pass `--evidence-root "$EVIDENCE_ROOT"` pointing to the directory of sealed runs. Use protected copies taken while the deployment was idle. Recovery of unsettled state requires the original deployment.
+
+The command checks the sealed enrollment, simulator prefix, byte ranges and host admission against the recorded controller run and both role histories. Each role reports its identity digest, acknowledged operations and `resume_acknowledged`. The `diagnostics` entries point to the original journal sequences. A successful verification can report `outcome: failed`. For example, the controller can enter `execute` and refuse its final readiness check before recording any analysis resume. Check the operation list alongside the outcome and evidence status.
+
+This read-only check never opens a provider session. A missing host admission, inconsistent role history, stale manifest pin or unfinished publication prevents verification. Earlier guest-only receipts remain available for direct inspection. [Trust and limitations](THREAT_MODEL.md#managed-paired-connected-worlds) · [Startup evidence](COLLECTION.md#paired-network-smoke-startup)
+
 ##### Run, recover, and replay
 
 Use `chameleon status "$STATE" --run "$RUN_ID" --history` to see earlier refusal identifiers even after cleanup. The simulator observer distinguishes failure to verify an empty paused console (`PausedSimulatorConsoleRejected`), disagreement across paused samples (`PausedSimulatorSampleChanged`) and disagreement limited to QEMU threads (`PausedSimulatorSampleThreadsChanged`). After resume, `SimulatorStartupConsoleRejected` identifies an unreadable or inconsistent prefix and `SimulatorStartupRecordsRejected` identifies rejected startup records. `SimulatorLoggerChanged`, `SimulatorTapChanged` and `SimulatorGenerationChanged` identify different logging, attachment and process checks. Earlier journals can contain only the broader `PreflightError` identifier for these checks. [Managed run status](RESEARCH.md#managed-run-status)

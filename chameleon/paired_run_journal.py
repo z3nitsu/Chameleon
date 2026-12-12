@@ -185,10 +185,10 @@ def _read_before_start(db: sqlite3.Connection, run_id: str, deployment_sha256: s
     return before
 
 
-def read_paused_before_start(
+def read_retained_before_start(
     db: sqlite3.Connection, run_id: str, *, deployment_sha256: str, analysis_sha256: str, simulator_sha256: str,
 ) -> PairedBeforeStart:
-    """Read the exact paused run's before-start record in the caller's read snapshot."""
+    """Read the selected run's before-start record in the caller's read snapshot."""
     run_id = _run(run_id)
     expected = (1, _digest(deployment_sha256), _digest(analysis_sha256), _digest(simulator_sha256))
     try:
@@ -196,10 +196,23 @@ def read_paused_before_start(
             "SELECT singleton, deployment_sha256, analysis_sha256, simulator_sha256 FROM paired_deployment LIMIT 2",
         ).fetchall()
         if len(deployments) != 1 or type(deployments[0][0]) is not int or tuple(deployments[0]) != expected:
-            raise RecoveryRequired("The paused run journal differs from the enrolled deployment and role journals")
+            raise RecoveryRequired("The paired run journal differs from the enrolled deployment and role journals")
         before = _read_before_start(db, run_id, deployment_sha256)
         if before is None:
-            raise RecoveryRequired("The paused run lacks its original before-start record")
+            raise RecoveryRequired("The paired run lacks its original before-start record")
+    except sqlite3.Error as exc:
+        raise RecoveryRequired("Could not verify the paired before-start journal") from exc
+    return before
+
+
+def read_paused_before_start(
+    db: sqlite3.Connection, run_id: str, *, deployment_sha256: str, analysis_sha256: str, simulator_sha256: str,
+) -> PairedBeforeStart:
+    """A paused-only qualification cannot include simulator readiness."""
+    before = read_retained_before_start(
+        db, run_id, deployment_sha256=deployment_sha256, analysis_sha256=analysis_sha256, simulator_sha256=simulator_sha256,
+    )
+    try:
         if db.execute("SELECT 1 FROM paired_simulator_ready WHERE run_id = ? LIMIT 1", (run_id,)).fetchone() is not None:
             raise RecoveryRequired("The paused run unexpectedly contains paired simulator readiness")
     except sqlite3.Error as exc:
@@ -207,11 +220,11 @@ def read_paused_before_start(
     return before
 
 
-def read_paused_role_journal(
+def read_retained_role_journal(
     db: sqlite3.Connection, run_id: str, *, role: LinkRole, deployment_sha256: str, host_boot_id: str,
     directory: LogIdentity,
 ) -> tuple[SmokeRunIdentity, tuple[Mutation, ...]]:
-    """Read one settled historical pause/reset sequence and the original role generation."""
+    """Read one settled historical startup/reset sequence and the original role generation."""
     if type(role) is not LinkRole or type(directory) is not LogIdentity:
         raise ValueError("Paused role inspection requires an exact role and console directory")
     run_id, host_boot_id = _run(run_id), _host_boot_id(host_boot_id)
@@ -224,11 +237,11 @@ def read_paused_role_journal(
         if len(boots) != 1 or tuple(boots[0]) != (run_id, host_boot_id):
             raise RecoveryRequired("The paused role journal differs from the original host boot")
 
-        # At most six selected-run mutations are possible. Read one extra to
-        # reject excess history, including mutations that have no acknowledgement.
+        # At most seven mutations including a possible resume. Read one extra
+        # to reject excess history, including unacknowledged mutations.
         rows = db.execute(
             "SELECT run_id, sequence, operation, started_utc, acknowledged_utc "
-            "FROM mutations WHERE run_id = ? ORDER BY sequence LIMIT 7",
+            "FROM mutations WHERE run_id = ? ORDER BY sequence LIMIT 8",
             (run_id,),
         ).fetchall()
         previous = 0
@@ -245,6 +258,8 @@ def read_paused_role_journal(
             previous = sequence
         history = tuple(operations)
         prefix = _ANALYSIS_PAUSED if role is LinkRole.ANALYSIS else _SIMULATOR_PAUSED
+        if Mutation.RESUME in history:
+            prefix = (*prefix, Mutation.RESUME)
         if (
             history[:len(prefix)] != prefix or history[len(prefix):-1] not in _PAUSED_CLEANUP_PREFIXES
             or history[-1:] != (Mutation.RESET,)
@@ -255,6 +270,19 @@ def read_paused_role_journal(
         identity = _read_retained_run_identity(db, run_id, directory=directory)
     except sqlite3.Error as exc:
         raise RecoveryRequired("Could not verify the paused role journal") from exc
+    return identity, history
+
+
+def read_paused_role_journal(
+    db: sqlite3.Connection, run_id: str, *, role: LinkRole, deployment_sha256: str, host_boot_id: str,
+    directory: LogIdentity,
+) -> tuple[SmokeRunIdentity, tuple[Mutation, ...]]:
+    """Require a settled paired role that never received a resume operation."""
+    identity, history = read_retained_role_journal(
+        db, run_id, role=role, deployment_sha256=deployment_sha256, host_boot_id=host_boot_id, directory=directory,
+    )
+    if Mutation.RESUME in history:
+        raise RecoveryRequired("The paused role lacks its exact paused start and acknowledged reset sequence")
     return identity, history
 
 
@@ -305,6 +333,13 @@ class PairedSimulatorReady:
             run_id=self.run_id, before_start_sha256=self.before_start_sha256,
             analysis_identity_sha256=_facts_sha256(self.analysis), simulator_identity_sha256=_facts_sha256(self.simulator),
             prefix_sha256=self.prefix_sha256, observed_size_bytes=self.observed_size_bytes, frame_ranges=self.frame_ranges,
+        )
+
+    def journal_values(self) -> tuple[object, ...]:
+        """All persisted readiness fields, including the original console prefix."""
+        return (
+            self.run_id, self.before_start_sha256, _facts_sha256(self.analysis), _facts_sha256(self.simulator),
+            self.prefix, self.prefix_sha256, self.observed_size_bytes, *self.frame_ranges, self.sha256,
         )
 
 
@@ -551,9 +586,7 @@ class PairedRunJournal:
                 return original
             db.execute(
                 "INSERT INTO paired_simulator_ready VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (run_id, record.before_start_sha256, _facts_sha256(record.analysis), _facts_sha256(record.simulator),
-                 record.prefix, record.prefix_sha256, record.observed_size_bytes, record.link_offset, record.link_length,
-                 record.service_offset, record.service_length, record.sha256),
+                record.journal_values(),
             )
         return record
 

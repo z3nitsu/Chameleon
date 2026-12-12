@@ -313,6 +313,12 @@ def main(argv: list[str] | None = None) -> int:
     paired_verify_paused.add_argument("--run", required=True, help="Run UUID as 32 lowercase hex characters")
     paired_verify_paused.add_argument("--report-sha256", required=True, help="Independently retained paused report SHA-256")
     paired_verify_paused.add_argument("--corroborate-journals", action="store_true", help="Cross-check the complete paired lifecycle journals")
+    paired_startup = paired_actions.add_parser("verify-startup", help="Match sealed simulator startup to both role journals")
+    paired_startup.add_argument("--lab", required=True, type=Path, help="Protected original paired operator enrollment JSON")
+    paired_startup.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
+    paired_startup.add_argument("--run", required=True, help="Recorded run UUID as 32 lowercase hex characters")
+    paired_startup.add_argument("--manifest-sha256", required=True, help="Independently retained evidence manifest SHA-256")
+    paired_startup.add_argument("--evidence-root", type=Path, help="Private evidence root for separate storage or a backup")
     for action, description in (
         ("run", "Run the reviewed paired network fixture"),
         ("recover", "Recover the paired lab's pending controller record"),
@@ -955,6 +961,14 @@ def main(argv: list[str] | None = None) -> int:
                 output = verify_paired_paused_report(
                     args.lab, args.state, run_id=args.run, report_sha256=args.report_sha256,
                     corroborate_journals=args.corroborate_journals,
+                )
+            elif args.action == "verify-startup":
+                from .paired_lab_config import load_paired_lab
+                from .paired_startup_journals import verify_paired_startup_journals
+
+                output = verify_paired_startup_journals(
+                    args.state, load_paired_lab(args.lab), run_id=args.run, manifest_sha256=args.manifest_sha256,
+                    evidence_root=args.evidence_root,
                 )
             else:
                 manifest_sha256 = getattr(args, "manifest_sha256", None)
