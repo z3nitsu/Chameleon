@@ -51,7 +51,7 @@ _CURSOR = re.compile(r"(?:0|[1-9][0-9]{0,4})")
 _EVENTS = re.compile(rb"/api/v1/runs/([^/]+)/events")
 _EVENT_WINDOW = re.compile(rb"/api/v1/runs/([^/]+)/event-window")
 _RECORDED_WORLD = re.compile(rb"/api/v1/runs/([^/]+)/world")
-_NETWORK_CORROBORATION = re.compile(rb"/api/v1/runs/([^/]+)/network-corroboration")
+_NETWORK_CORROBORATION = re.compile(rb"/api/v1/runs/([^/]+)/network-corroboration(/syn-ack/raw)?")
 _RAW = re.compile(rb"/api/v1/runs/([^/]+)/events/([^/]+)/raw")
 _RECEIPT_RAW = re.compile(rb"/api/v1/runs/([^/]+)/fixture-receipts/([^/]+)/raw")
 _NETWORK_VALIDATE = b"/api/v1/network/validate"
@@ -542,9 +542,11 @@ class _ResearchHandler(BaseRequestHandler):
             values = _query(query, ("manifest_sha256", "source"))
             if "manifest_sha256" not in values:
                 raise _invalid("An exact lowercase manifest SHA-256 digest is required.")
-            return api.network_corroboration(
-                corroboration[1].decode("ascii"), manifest_sha256=values["manifest_sha256"], source=values.get("source", "primary"),
-            )
+            run_id = corroboration[1].decode("ascii")
+            pin, source = values["manifest_sha256"], values.get("source", "primary")
+            if corroboration[2] is not None:
+                return api.inspect_tcp_syn_ack(run_id, manifest_sha256=pin, source=source).to_dict()
+            return api.network_corroboration(run_id, manifest_sha256=pin, source=source)
         if window is not None:
             values = _query(query, ("anchor_event_id", "limit", "source", "manifest_sha256"))
             if "anchor_event_id" not in values:

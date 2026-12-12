@@ -38,6 +38,7 @@ from .isolation_study_packet import (
     _IsolationArtifactSelection, _VerifiedIsolationStudy, _read_verified_isolation_study,
 )
 from .network_attribution import _LOGICAL_ID
+from .network_smoke_store import TRANSPORT_PCAP_ARTIFACT
 from .normalization import NormalizationError
 from .replay import ReplayError, ReplayPlan, prepare_bundle_replay
 from .replay_verification import replay_source_pin, verify_replay_bundles
@@ -777,6 +778,12 @@ class ResearchAPI:
 
     def network_corroboration(self, run_id: str, *, manifest_sha256: str, source: str = "primary") -> dict[str, object]:
         """Corroborate one pinned run using the independently retained capture scope."""
+        _, _, report = self._verified_network(run_id, manifest_sha256=manifest_sha256, source=source)
+        return report
+
+    def _verified_network(
+        self, run_id: str, *, manifest_sha256: str, source: str,
+    ) -> tuple[_EvidenceRoot, EvidenceBundle, dict[str, object]]:
         run_id = _run_id(run_id)
         if manifest_sha256 is None:
             raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "An exact lowercase manifest SHA-256 digest is required.")
@@ -789,7 +796,22 @@ class ResearchAPI:
                 raise ResearchAPIError(ResearchProblem.LIMIT_EXCEEDED, "Network corroboration exceeds its supported budget.") from None
             raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Network corroboration evidence could not be verified.") from None
         root.check()
-        return report
+        return root, bundle, report
+
+    def inspect_tcp_syn_ack(self, run_id: str, *, manifest_sha256: str, source: str = "primary") -> RawInspection:
+        """Resolve the non-event setup packet from this revision's verified transport capture."""
+        root, bundle, report = self._verified_network(run_id, manifest_sha256=manifest_sha256, source=source)
+        tap = report["tcp_tap"]
+        packet = tap.get("syn_ack") if isinstance(tap, dict) else None
+        if packet is None:
+            raise ResearchAPIError(ResearchProblem.NOT_FOUND, "No unique verified SYN-ACK is available for this experiment.")
+        try:
+            reference = RawReference.from_mapping(packet["raw_ref"])
+        except (EventValidationError, KeyError, TypeError):
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "The SYN-ACK locator is invalid.") from None
+        if reference.artifact_id != TRANSPORT_PCAP_ARTIFACT:
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "The SYN-ACK locator is outside the transport capture.")
+        return _inspect_reference(root, bundle, "syn-ack", reference)
 
     def inspect(
         self, run_id: str, event_id: str, *, source: str = "primary", manifest_sha256: str | None = None,

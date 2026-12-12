@@ -540,6 +540,34 @@ class ResearchHTTPTests(unittest.TestCase):
             "GET", f"{run_path}/network-corroboration?manifest_sha256={primary.manifest.sha256}&source=candidate",
         ), 409, "incompatible")
 
+    def test_syn_ack_inspection_resolves_only_the_verified_packet_in_the_selected_revision(self) -> None:
+        fixtures = corroboration_fixture.FixtureNetworkCorroborationTests()
+        self.addCleanup(fixtures.doCleanups)
+        syn, middle, ack = corroboration_fixture.handshake()
+        ambiguous = fixtures.paired(frames=(syn, syn, middle, ack), include_tcp=True, retain_scope=True, kernel_drops=0)
+        unique = fixtures.paired(frames=(syn, middle, ack), include_tcp=True, retain_scope=True, kernel_drops=0)
+        self.server._api = ResearchAPI(ambiguous._path.parent, candidate_root=unique._path.parent)
+        path = f"{RUNS}/{corroboration_fixture.RUN}/network-corroboration/syn-ack/raw"
+        pin = f"manifest_sha256={unique.manifest.sha256}"
+        url = f"{path}?{pin}&source=candidate"
+        status, _, raw = self.exchange("GET", url)
+        self.assertEqual(status, 200)
+        self.assertEqual((raw["experiment_id"], raw["event_id"], raw["encoding"]), (corroboration_fixture.RUN, "syn-ack", "base64"))
+        ref = fixtures.corroborate(unique, scope=None)["tcp_tap"]["syn_ack"]["raw_ref"]
+        self.assertEqual(raw["raw_ref"], ref)
+        self.assertEqual(b64decode(raw["data"], validate=True), unique.inspect(RawReference.from_mapping(ref)))
+        self.assert_error(self.exchange("GET", f"{path}?manifest_sha256={ambiguous.manifest.sha256}"), 404, "not_found")
+        self.assert_error(self.exchange("GET", f"{path}?{pin}"), 409, "incompatible")
+        self.assert_error(self.exchange("GET", url, authorize=False), 401, "unauthorized")
+        self.assert_error(self.exchange("POST", url), 405, "method_not_allowed")
+        with patch("chameleon.research_api.corroborate_fixture_network") as verify:
+            for invalid in (path, f"{url}&{pin}", f"{url}&offset=0", f"{url}&artifact_id=fixture-stdout", f"{url}&length=1"):
+                self.assert_error(self.exchange("GET", invalid), 400, "invalid_request")
+            verify.assert_not_called()
+            for forged in ({}, {**ref, "artifact_id": "fixture-stdout", "offset": 0, "length": 1}):
+                verify.return_value = {"tcp_tap": {"syn_ack": {"raw_ref": forged}}}
+                self.assert_error(self.exchange("GET", url), 503, "unavailable")
+
     def test_run_corroboration_keeps_unqualified_scope_and_rejects_request_overrides(self) -> None:
         fixtures = corroboration_fixture.FixtureNetworkCorroborationTests()
         self.addCleanup(fixtures.doCleanups)

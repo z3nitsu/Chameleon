@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Match sealed fixture receipts with independent retained DNS and HTTP bytes."""
 
+from base64 import b64decode
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import BytesIO, StringIO
@@ -50,6 +51,15 @@ def exchange(*, transaction=123, rcode=0, request_flags=0, reply_question=QUESTI
     response = _peer_frame(dns(transaction=transaction, flags=0x8400 | rcode, question=reply_question,
                                answers=answers), response=True)
     return request, response
+
+
+def handshake():
+    query, response = exchange()
+    return (
+        query[:12] + tcp_control(0x02, 10)[12:],
+        response[:12] + tcp_control(0x12, 30, 11, reply=True)[12:],
+        query[:12] + tcp_control(0x10, 11, 31)[12:],
+    )
 
 
 def stage_paired_readiness(staged, *, retain_scope, include_tcp=False):
@@ -160,11 +170,7 @@ class FixtureNetworkCorroborationTests(unittest.TestCase):
 
     def test_transport_timing_uses_only_the_scoped_original_handshake_records(self):
         query, response = exchange()
-        controls = (
-            query[:12] + tcp_control(0x02, 10)[12:],
-            response[:12] + tcp_control(0x12, 30, 11, reply=True)[12:],
-            query[:12] + tcp_control(0x10, 11, 31)[12:],
-        )
+        controls = handshake()
         pcap = capture(query, response)
         stamps = (1_800_000_000_999_999_831, 1_800_000_001_000_000_074, 1_800_000_001_000_000_086)
         for stamp, frame in zip(stamps, controls, strict=True):
@@ -197,6 +203,34 @@ class FixtureNetworkCorroborationTests(unittest.TestCase):
             observation = self.corroborate(partial)["tcp_tap"]
             self.assertEqual(observation["status"], "capture-gaps")
             self.assertIsNone(observation["syn_to_syn_ack_ns"])
+
+    def test_cli_pins_the_original_syn_ack_and_refuses_ambiguous_or_changed_captures(self):
+        def invoke(bundle, pin):
+            argv = ["evidence", "inspect-tcp-syn-ack", str(bundle._path.parent), RUN, "--manifest-sha256", pin]
+            with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+                code = main(argv)
+            return code, stdout.getvalue(), stderr.getvalue()
+
+        syn, middle, ack = handshake()
+        for drops in (0, 1):
+            bundle = self.paired(frames=(syn, middle, ack), include_tcp=True, kernel_drops=drops, retain_scope=True)
+            pin = bundle.manifest.sha256
+            code, stdout, stderr = invoke(bundle, pin)
+            self.assertEqual((code, stderr), (0, ""))
+            raw = json.loads(stdout)
+            self.assertEqual((raw["ok"], raw["manifest_sha256"], raw["event_id"]), (True, pin, "syn-ack"))
+            ref = self.corroborate(bundle, scope=None)["tcp_tap"]["syn_ack"]["raw_ref"]
+            self.assertEqual(raw["raw_ref"], ref)
+            record = b64decode(raw["data"], validate=True)
+            self.assertEqual(record, bundle.inspect(RawReference.from_mapping(ref)))
+            self.assertEqual(record[16:], middle)
+        self.assertEqual(invoke(bundle, "0" * 64)[:2], (1, ""))
+        path = _raw_path(bundle._path, ref["artifact_id"])
+        path.write_bytes(path.read_bytes()[:-1])
+        self.assertEqual(invoke(bundle, pin)[:2], (1, ""))
+        for frames, scoped in (((syn, syn, middle, ack), True), ((syn, middle), True), ((syn, middle, ack), False)):
+            missing = self.paired(frames=frames, include_tcp=True, kernel_drops=0, retain_scope=scoped)
+            self.assertEqual(invoke(missing, missing.manifest.sha256)[:2], (1, ""))
 
     def test_unique_query_remains_attributable_without_a_linked_reply(self):
         query, _ = exchange()

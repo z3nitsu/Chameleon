@@ -378,6 +378,10 @@ def main(argv: list[str] | None = None) -> int:
     inspect_receipt.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
     inspect_receipt.add_argument("kind", choices=("dns", "http", "terminal"), help="Fixture receipt kind")
     inspect_receipt.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    syn_ack = operations.add_parser("inspect-tcp-syn-ack", help="Read the unique SYN-ACK in a verified network smoke handshake")
+    syn_ack.add_argument("root", type=Path, help="Private evidence root directory")
+    syn_ack.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    syn_ack.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
     console = operations.add_parser(
         "inspect-network-smoke-console", help="Inspect retained analysis console bytes even when no fixture events were recorded",
     )
@@ -940,16 +944,18 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "evidence":
             if args.action == "corroborate-network-smoke":
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
-            elif args.action == "inspect-fixture-receipt":
+            elif args.action in ("inspect-fixture-receipt", "inspect-tcp-syn-ack"):
                 from .research_api import ResearchAPI, ResearchAPIError
 
                 try:
-                    receipt = ResearchAPI(args.root).inspect_fixture_receipt(
-                        args.experiment_id, args.kind, manifest_sha256=args.manifest_sha256,
-                    )
+                    api = ResearchAPI(args.root)
+                    if args.action == "inspect-tcp-syn-ack":
+                        inspection = api.inspect_tcp_syn_ack(args.experiment_id, manifest_sha256=args.manifest_sha256)
+                    else:
+                        inspection = api.inspect_fixture_receipt(args.experiment_id, args.kind, manifest_sha256=args.manifest_sha256)
                 except ResearchAPIError as exc:
                     raise ConfigurationError(str(exc)) from exc
-                output = {"ok": True, "manifest_sha256": args.manifest_sha256, **receipt.to_dict()}
+                output = {"ok": True, "manifest_sha256": args.manifest_sha256, **inspection.to_dict()}
             elif args.action == "inspect-network-smoke-console":
                 from .evidence import EvidenceBundle, EvidenceError
                 from .network_smoke_console_inspection import inspect_network_smoke_console

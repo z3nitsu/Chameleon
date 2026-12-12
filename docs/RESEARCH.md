@@ -74,6 +74,7 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `GET /api/v1/runs/{run_id}/events/{event_id}/raw` | IDs from a verified event response and optional `source` and `manifest_sha256` query values |
 | `GET /api/v1/runs/{run_id}/fixture-receipts/{kind}/raw` | Receipt kind `dns`, `http`, or `terminal` and optional `source` and `manifest_sha256` query values |
 | `GET /api/v1/runs/{run_id}/network-corroboration` | Requires the exact `manifest_sha256` and takes optional `source`. Uses DNS capture scope from the retained paired admission. Returns verdicts and original event locators from the shared corroboration verifier. |
+| `GET /api/v1/runs/{run_id}/network-corroboration/syn-ack/raw` | Requires the exact `manifest_sha256` and takes optional `source`. Resolves the unique SYN-ACK from a verified transport handshake and returns its PCAP record in base64. The `event_id` field carries the fixed selector `syn-ack`. A missing or ambiguous packet returns 404. |
 | `GET /api/v1/udp-probes` | Optional `after_run_id` and `limit` query values. Returns `configured`, `run_ids`, and `next_after_run_id`. |
 | `GET /api/v1/udp-probes/{run_id}` | Empty query. Returns the verified retained single-pair or batch report, identified by its `scope`. |
 | `GET /api/v1/udp-probes/{run_id}/exchanges/{outcome}` | Required `manifest_sha256` from the report. Batch packets also require a reported `instance_id`. Outcome is `probe-forwarded`, `reply-denied`, or `control-forwarded`. |
