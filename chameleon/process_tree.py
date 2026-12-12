@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Project observed process generations from one verified, stored event stream."""
+"""Project process generations and file activity from one verified, stored event stream."""
 
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from .events import Collector, Event, ProcessExit, ProcessStart
+from .events import Collector, Event, FileActivity, ProcessExit, ProcessStart
 from .evidence_manifest import MAX_EVENTS, _SHA256, experiment_id as check_experiment_id
 
 
@@ -45,13 +45,16 @@ class _Source:
         self.sequence = sequence
 
     def parent(self, start: ProcessStart) -> tuple[str, _Node | None]:
-        if start.parent_pid is None:
-            return "unreported", None
         if start.parent_pid == 0:
             return "reported-zero", None
         if start.parent_pid == start.pid:
             return "self", None
-        candidate = self.active.get(start.parent_pid)
+        return self.lookup(start.parent_pid)
+
+    def lookup(self, pid: int | None) -> tuple[str, _Node | None]:
+        if pid is None:
+            return "unreported", None
+        candidate = self.active.get(pid)
         if candidate is None:
             return "unresolved", None
         if candidate.lifetime_status == "ambiguous":
@@ -59,7 +62,28 @@ class _Source:
         return "linked", candidate
 
 
-def _forest(events: tuple[Event, ...], experiment_id: str) -> tuple[list[_Node], list[int]]:
+@dataclass(slots=True)
+class _FilePage:
+    after: int
+    end: int
+    count: int = 0
+    records: list[dict[str, object]] = field(default_factory=list)
+
+    def observe(self, event: Event, source: _Source, pid: int | None) -> None:
+        if self.after <= self.count < self.end:
+            # Resolve at the operation. A subsequent PID conflict cannot
+            # invalidate a link already observed in an unambiguous prefix.
+            status, node = source.lookup(pid)
+            self.records.append({
+                "event": event.to_dict(), "attribution": status,
+                "process_start": node.start.to_dict() if node and node.start else None,
+            })
+        self.count += 1
+
+
+def _forest(
+    events: tuple[Event, ...], experiment_id: str, *, files: _FilePage | None = None,
+) -> tuple[list[_Node], list[int]]:
     sources: defaultdict[Collector, _Source] = defaultdict(_Source)
     identities: set[str] = set()
     nodes: list[_Node] = []
@@ -95,7 +119,40 @@ def _forest(events: tuple[Event, ...], experiment_id: str) -> tuple[list[_Node],
             else:
                 prior.exit = event
                 prior.lifetime_status = "exited"
+        elif files is not None and isinstance(payload, FileActivity):
+            files.observe(event, source, payload.pid)
     return nodes, roots
+
+
+def _check_page(events: tuple[Event, ...], experiment_id: str, manifest_sha256: str, after: int, limit: int) -> None:
+    check_experiment_id(experiment_id)
+    if type(manifest_sha256) is not str or not _SHA256.fullmatch(manifest_sha256):
+        raise ValueError("Process observations require a canonical manifest SHA-256")
+    if type(events) is not tuple or len(events) > MAX_EVENTS:
+        raise ValueError("Process observations require a bounded event tuple")
+    if type(after) is not int or not 0 <= after <= MAX_EVENTS:
+        raise ValueError("Process cursor exceeds the event bound")
+    if type(limit) is not int or not 1 <= limit <= MAX_PROCESS_PAGE:
+        raise ValueError("Process page size exceeds the page bound")
+
+
+def file_activity_page(
+    events: tuple[Event, ...], *, experiment_id: str, manifest_sha256: str,
+    after: int = 0, limit: int = MAX_PROCESS_PAGE,
+) -> dict[str, object]:
+    """Page verified file observations in stored order, resolving PIDs across the entire stream.
+
+    Paths retain their recorded spelling. A shared path does not establish
+    file identity, and an empty page makes no assertion about coverage.
+    """
+    _check_page(events, experiment_id, manifest_sha256, after, limit)
+    files = _FilePage(after, after + limit)
+    _forest(events, experiment_id, files=files)
+    return {
+        "schema_version": 1, "scope": "file-activity", "experiment_id": experiment_id,
+        "manifest_sha256": manifest_sha256, "matching_count": files.count, "start_index": after,
+        "next_cursor": files.end if files.end < files.count else None, "records": files.records,
+    }
 
 
 def process_tree_page(
@@ -108,16 +165,7 @@ def process_tree_page(
     Links describe observed starts within one continuous collector version.
     A missing start or exit establishes neither absence nor continued execution.
     """
-    check_experiment_id(experiment_id)
-    if type(manifest_sha256) is not str or not _SHA256.fullmatch(manifest_sha256):
-        raise ValueError("Process observations require a canonical manifest SHA-256")
-    if type(events) is not tuple or len(events) > MAX_EVENTS:
-        raise ValueError("Process observations require a bounded event tuple")
-    if type(after) is not int or not 0 <= after <= MAX_EVENTS:
-        raise ValueError("Process cursor exceeds the event bound")
-    if type(limit) is not int or not 1 <= limit <= MAX_PROCESS_PAGE:
-        raise ValueError("Process page size exceeds the page bound")
-
+    _check_page(events, experiment_id, manifest_sha256, after, limit)
     nodes, roots = _forest(events, experiment_id)
     end = after + limit
     page = []

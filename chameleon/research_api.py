@@ -41,7 +41,7 @@ from .normalization import NormalizationError
 from .observation_verification import VerifiedTimeline, read_verified_timeline
 from .packet_capture_pcap import MAX_MANAGED_PCAP_RECORDS
 from .paired_packet_inspection import PacketRecordNotFound, inspect_paired_packets
-from .process_tree import MAX_PROCESS_PAGE, process_tree_page
+from .process_tree import MAX_PROCESS_PAGE, file_activity_page, process_tree_page
 from .replay import ReplayError, ReplayPlan, prepare_bundle_replay
 from .replay_verification import replay_source_pin, verify_replay_bundles
 from .udp_peer_probe_batch_packet import (
@@ -801,16 +801,30 @@ class ResearchAPI:
         after: int = 0, limit: int = MAX_PROCESS_PAGE,
     ) -> dict[str, object]:
         """Resolve process links across the full verified timeline before paging nodes."""
-        _bounded_integer(after, 0, MAX_EVENTS, "Process cursor")
-        _bounded_integer(limit, 1, MAX_PROCESS_PAGE, "Process page limit")
+        return self._activity_page(run_id, manifest_sha256, source, after, limit, files=False)
+
+    def file_activity(
+        self, run_id: str, *, manifest_sha256: str, source: str = "primary",
+        after: int = 0, limit: int = MAX_PROCESS_PAGE,
+    ) -> dict[str, object]:
+        """Page file observations with process starts resolved from the complete verified stream."""
+        return self._activity_page(run_id, manifest_sha256, source, after, limit, files=True)
+
+    def _activity_page(
+        self, run_id: str, manifest_sha256: str, source: str, after: int, limit: int, *, files: bool,
+    ) -> dict[str, object]:
+        label = "File activity" if files else "Process"
+        project = file_activity_page if files else process_tree_page
+        _bounded_integer(after, 0, MAX_EVENTS, f"{label} cursor")
+        _bounded_integer(limit, 1, MAX_PROCESS_PAGE, f"{label} page limit")
         root, bundle = self._pinned_bundle(run_id, manifest_sha256=manifest_sha256, source=source)
         timeline = _verified_timeline(bundle)
         try:
-            report = process_tree_page(
+            report = project(
                 timeline.events, experiment_id=run_id, manifest_sha256=manifest_sha256, after=after, limit=limit,
             )
         except ValueError:
-            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Process evidence failed verification.") from None
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, f"{label} evidence failed verification.") from None
         root.check()
         return {**report, "source": source}
 

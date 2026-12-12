@@ -465,12 +465,16 @@ def main(argv: list[str] | None = None) -> int:
     verify.add_argument("root", type=Path, help="Private evidence root directory")
     verify.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
     verify.add_argument("--manifest-sha256", help="Previously recorded digest of the sealed manifest")
-    tree = operations.add_parser("process-tree", help="Page process lifetimes and parent links from verified events")
-    tree.add_argument("root", type=Path, help="Private evidence root directory")
-    tree.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
-    tree.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
-    tree.add_argument("--after", type=int, default=0, help="Number of process nodes already read (default 0)")
-    tree.add_argument("--limit", type=int, default=64, help="Maximum process nodes to return (1 to 64, default 64)")
+    for command, label, description in (
+        ("process-tree", "process nodes", "Page process lifetimes and parent links from verified events"),
+        ("file-activity", "file observations", "Page file operations and their observed process starts"),
+    ):
+        activity = operations.add_parser(command, help=description)
+        activity.add_argument("root", type=Path, help="Private evidence root directory")
+        activity.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
+        activity.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+        activity.add_argument("--after", type=int, default=0, help=f"Number of {label} already read (default 0)")
+        activity.add_argument("--limit", type=int, default=64, help=f"Maximum {label} to return (1 to 64, default 64)")
     inspect = operations.add_parser("inspect", help="Print one event and its original bytes encoded as base64")
     inspect.add_argument("root", type=Path, help="Private evidence root directory")
     inspect.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
@@ -1181,11 +1185,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "evidence":
             if args.action == "corroborate-network-smoke":
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
-            elif args.action == "process-tree":
+            elif args.action in ("process-tree", "file-activity"):
                 from .research_api import ResearchAPI, ResearchAPIError
 
                 try:
-                    output = {"ok": True, **ResearchAPI(args.root).process_tree(
+                    api = ResearchAPI(args.root)
+                    project = api.file_activity if args.action == "file-activity" else api.process_tree
+                    output = {"ok": True, **project(
                         args.experiment_id, manifest_sha256=args.manifest_sha256, after=args.after, limit=args.limit,
                     )}
                 except ResearchAPIError as exc:

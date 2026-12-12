@@ -7,6 +7,7 @@
 | `list_runs(after_run_id=None, limit=20)` | Lists direct run directories in ascending experiment ID order. It validates sealed manifests and initial metadata and reports unavailable runs without metadata. It scans at most 512 directory entries and returns up to 20 rows. |
 | `events(run_id, event_type=None, collector_id=None, after=0, limit=32, manifest_sha256=None)` | Returns up to 64 verified events in stored order, matching coverage records, collector versions, execution and cleanup outcomes, and an offset in the filtered stream for the next page. Use the same filters and manifest digest for subsequent pages. Interpret timestamps using each event's clock basis and domain. |
 | `event_window(run_id, anchor_event_id, limit=64, manifest_sha256=None)` | Returns a bounded window centered around a verified event, in stored order, on its exact collector and clock. The zero-based `start_index` and `matching_count` describe the window within that retained source. |
+| `file_activity(run_id, manifest_sha256=..., source="primary", after=0, limit=64)` | Pages file observations in stored order with the original [process start](#file-activity) when attributable. |
 | `process_tree(run_id, manifest_sha256=..., source="primary", after=0, limit=64)` | Reconstructs process links across the verified run before returning up to 64 nodes. Each node includes the original start, exit or both. [Process relationships](#process-relationships) |
 | `inspect(run_id, event_id, manifest_sha256=None)` | Verifies the bundle and returns the raw artifact ID, byte offset, length, and Base64 encoding of the original span. The event determines the locator. |
 | `compare(baseline, candidate)` | Verifies and compares up to eight distinct run IDs per cohort, within the comparison engine's combined evidence limits. Comparison findings retain their raw evidence references. |
@@ -51,6 +52,26 @@ The tree groups starts and exits within each collector ID and version. It assume
 Read `parent_status` and `lifetime_status` before interpreting a branch. A top-level node may be a process with an unreported or unresolved parent, a reported parent PID of zero, a self-reference, or an exit without an attributable start. Missing events establish neither absence nor continued execution. These are within-run observations. The separate [comparison](COMPARISON.md) uses normalized process identities for matching across runs.
 
 The result lists parents before descendants, with siblings in recorded order. `parent_event_id` names the parent's original start. `depth` and `child_count` apply to the entire tree. Pass a non-null `next_cursor` as `--after` on the same pinned run for the next page. `matching_count` counts nodes. Each start and exit carries an event ID, source clock and original raw locator. Use the inspect command to verify either end of a lifetime.
+
+## File activity
+
+Use the selected manifest digest and read each non-null `next_cursor` as the next `--after` value. Only file observations count toward the page limit. A process start from an earlier portion of the run can still appear beside its file operation.
+
+```sh
+chameleon evidence file-activity "$EVIDENCE_ROOT" "$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
+chameleon evidence inspect "$EVIDENCE_ROOT" "$RUN_ID" "$EVENT_ID" --manifest-sha256 "$MANIFEST_SHA256"
+```
+
+Each record contains the original `event`, its `attribution` and an optional `process_start`. Use either event ID to inspect its original byte range. The [projection](../chameleon/process_tree.py) checks the full verified stream in collector sequence order before returning a page. It assumes one PID namespace per collector ID and version.
+
+| Attribution | Evidence at the operation |
+| --- | --- |
+| `linked` | A single observed start for this PID remained active in the same uninterrupted source sequence. |
+| `unreported` | The file observation omitted the PID. |
+| `unresolved` | No start was available in this sequence. An exit or sequence gap can cause this. |
+| `ambiguous` | Multiple starts overlap for this PID. |
+
+A later PID reuse cannot redirect a previous link. Recorded paths retain their original spelling. Equal paths can refer to different files, and the operations alone cannot establish the final contents. An empty page supplies no evidence of absence. Read the collection coverage and any verified absence in the event response.
 
 ## Managed run status
 
@@ -98,6 +119,7 @@ The first line on standard output is a JSON object with `origin` and `bearer_tok
 | `GET /api/v1/controller/status` | Empty query and body. Returns `configured` and, when enabled, the pending journal observation. |
 | `GET /api/v1/runs/{run_id}/events` | Optional `event_type`, `collector_id`, `after`, `limit`, `source`, and `manifest_sha256` query values |
 | `GET /api/v1/runs/{run_id}/event-window` | Required `anchor_event_id` and optional `limit`, `source`, and `manifest_sha256` query values |
+| `GET /api/v1/runs/{run_id}/file-activity` | Required `manifest_sha256` and optional `source`, `after` and `limit`. Pages [file activity](#file-activity) with up to 64 operations per request. |
 | `GET /api/v1/runs/{run_id}/process-tree` | Required `manifest_sha256` and optional `source`, `after` and `limit`. Pages the [verified process tree](#process-relationships) by node. |
 | `GET /api/v1/runs/{run_id}/world` | Optional `source` query value. Returns `experiment_id`, `world`, and `world_sha256`. |
 | `GET /api/v1/runs/{run_id}/events/{event_id}/raw` | IDs from a verified event response and optional `source` and `manifest_sha256` query values |

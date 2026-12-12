@@ -51,7 +51,7 @@ _LENGTH = re.compile(rb"(?:0|[1-9][0-9]{0,8})")
 _CURSOR = re.compile(r"(?:0|[1-9][0-9]{0,4})")
 _EVENTS = re.compile(rb"/api/v1/runs/([^/]+)/events")
 _EVENT_WINDOW = re.compile(rb"/api/v1/runs/([^/]+)/event-window")
-_PROCESS_TREE = re.compile(rb"/api/v1/runs/([^/]+)/process-tree")
+_ACTIVITY = re.compile(rb"/api/v1/runs/([^/]+)/(process-tree|file-activity)")
 _RECORDED_WORLD = re.compile(rb"/api/v1/runs/([^/]+)/world")
 _PAIRED_PACKETS = re.compile(rb"/api/v1/runs/([^/]+)/paired-packets")
 _NETWORK_CORROBORATION = re.compile(rb"/api/v1/runs/([^/]+)/network-corroboration(/syn-ack/raw)?")
@@ -476,7 +476,7 @@ class _ResearchHandler(BaseRequestHandler):
 
         events = _EVENTS.fullmatch(path)
         window = _EVENT_WINDOW.fullmatch(path)
-        tree = _PROCESS_TREE.fullmatch(path)
+        activity = _ACTIVITY.fullmatch(path)
         world = _RECORDED_WORLD.fullmatch(path)
         packets = _PAIRED_PACKETS.fullmatch(path)
         corroboration = _NETWORK_CORROBORATION.fullmatch(path)
@@ -485,7 +485,7 @@ class _ResearchHandler(BaseRequestHandler):
         udp_probe = _UDP_PROBES.fullmatch(path)
         dns_study = _DNS_STUDIES.fullmatch(path)
         isolation_study = _ISOLATION_STUDIES.fullmatch(path)
-        if not any((events, window, tree, world, packets, corroboration, raw, receipt, udp_probe, dns_study, isolation_study)):
+        if not any((events, window, activity, world, packets, corroboration, raw, receipt, udp_probe, dns_study, isolation_study)):
             raise _HTTPProblem(HTTPStatus.NOT_FOUND, "not_found", "Research resource was not found.")
         _method(method, b"GET")
         if length or prefix:
@@ -543,12 +543,13 @@ class _ResearchHandler(BaseRequestHandler):
         if world is not None:
             values = _query(query, ("source",))
             return api.recorded_world(world[1].decode("ascii"), source=values.get("source", "primary")).to_dict()
-        if tree is not None:
+        if activity is not None:
             values = _query(query, ("manifest_sha256", "source", "after", "limit"))
             if "manifest_sha256" not in values:
                 raise _invalid("An exact lowercase manifest SHA-256 digest is required.")
-            return api.process_tree(
-                tree[1].decode("ascii"), manifest_sha256=values["manifest_sha256"], source=values.get("source", "primary"),
+            project = api.file_activity if activity[2] == b"file-activity" else api.process_tree
+            return project(
+                activity[1].decode("ascii"), manifest_sha256=values["manifest_sha256"], source=values.get("source", "primary"),
                 after=_integer(values, "after", 0), limit=_integer(values, "limit", MAX_PROCESS_PAGE),
             )
         if packets is not None:
