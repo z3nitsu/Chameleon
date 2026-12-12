@@ -17,10 +17,10 @@ from chameleon import native_packet_allocation
 from chameleon.__main__ import main
 from chameleon.cgroup_workload_evidence import CGROUP_WORKLOAD_ARTIFACT, ISOLATION_CGROUP_WORKLOAD_SCOPE
 from chameleon.dns_frontend_study_packet import verify_dns_frontend_study_packet
-from chameleon.evidence_allocation import EvidenceAllocationError
+from chameleon.evidence_allocation import EvidenceAllocationError, _AllocationTarget
 from chameleon.evidence_manifest import canonical_json
 from chameleon.isolation_study_packet import _prepare_packet as prepare_isolation_packet, verify_isolation_study_packet
-from chameleon.native_packet_allocation import measure_native_packet_allocation
+from chameleon.native_packet_allocation import measure_native_packet_allocation, observe_native_packet_allocation
 from chameleon.udp_peer_probe_batch_packet import verify_udp_probe_batch_packet
 from test_isolation_study_packet import measured_observations, original_observations
 from test_research_dns_studies import make_dns_study_packet
@@ -127,6 +127,81 @@ class NativePacketAllocationTests(unittest.TestCase):
         self.assertEqual(allocation["recorded_workload"]["membership_verification"], "exact-pid-set")
         self.assertIn(CGROUP_WORKLOAD_ARTIFACT, {row["artifact"] for row in allocation["files"]})
         self.assertEqual(_retained_state(packet), before)
+
+    def test_held_observation_reuses_the_verified_marker_and_reads_each_member_once(self):
+        packet, report = _batch(self, measured=True)
+        digest = report["manifest_sha256"]
+        manifest = (packet / _COMPLETE).read_bytes()
+        target = _AllocationTarget.select(packet.parent, packet.name)
+        with patch.object(native_packet_allocation, "_observed_file", wraps=native_packet_allocation._observed_file) as read:
+            with observe_native_packet_allocation(
+                packet, kind="udp-batch", manifest_sha256=digest, target=target,
+            ) as (verified, allocation):
+                self.assertEqual(verified.manifest, manifest)
+                self.assertEqual(verified.report, report)
+                self.assertEqual(allocation["recorded_workload"], verified.report["workload_resources"])
+                self.assert_stat_totals(packet, allocation, report)
+        self.assertCountEqual([call.args[1] for call in read.call_args_list], [path.name for path in packet.iterdir()])
+
+    def test_preselection_rejects_moved_or_replaced_directories_before_any_member_is_read(self):
+        for change in ("parent", "directory", "path"):
+            with self.subTest(change=change):
+                packet, report = _batch(self)
+                root = packet.parent
+                parent = root / "packets"
+                parent.mkdir()
+                packet = packet.rename(parent / packet.name)
+                target = _AllocationTarget.select(parent, packet.name)
+                if change == "parent":
+                    moved = parent.rename(root / "old")
+                    parent.mkdir()
+                    (moved / packet.name).rename(packet)
+                elif change == "directory":
+                    packet.rename(parent / "old")
+                    packet.mkdir()
+                else:
+                    packet = packet.rename(parent / ("f" * 32))
+                with patch.object(native_packet_allocation, "_observed_file") as read:
+                    with self.assertRaisesRegex(EvidenceAllocationError, "before allocation measurement"):
+                        with observe_native_packet_allocation(
+                            packet, kind="udp-batch", manifest_sha256=report["manifest_sha256"], target=target,
+                        ):
+                            self.fail("a changed selection was admitted")
+                    read.assert_not_called()
+
+    def test_held_observation_rechecks_member_metadata_and_inventory_at_exit(self):
+        for name in (_COMPLETE, _CONSOLE, "unexpected"):
+            with self.subTest(member=name):
+                packet, report = _batch(self)
+                path = packet / name
+                with self.assertRaises(EvidenceAllocationError):
+                    with observe_native_packet_allocation(packet, kind="udp-batch", manifest_sha256=report["manifest_sha256"]):
+                        if name == "unexpected":
+                            path.write_bytes(b"late addition")
+                        else:
+                            info = path.stat()
+                            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns - 2_000_000_000))
+
+    def test_held_observation_rejects_a_replaced_parent_even_if_the_original_directory_is_intact(self):
+        packet, report = _batch(self)
+        parent = packet.parent / "packets"
+        parent.mkdir()
+        packet = packet.rename(parent / packet.name)
+        moved = parent.with_name("moved")
+        with self.assertRaisesRegex(EvidenceAllocationError, "directory changed"):
+            with observe_native_packet_allocation(packet, kind="udp-batch", manifest_sha256=report["manifest_sha256"]):
+                parent.rename(moved)
+                parent.mkdir()
+        self.assertEqual(verify_udp_probe_batch_packet(moved / packet.name), report)
+
+    def test_failed_comparison_keeps_its_original_error_when_the_inventory_also_changes(self):
+        packet, report = _batch(self)
+        error = OSError("comparison failed")
+        with self.assertRaises(OSError) as caught:
+            with observe_native_packet_allocation(packet, kind="udp-batch", manifest_sha256=report["manifest_sha256"]):
+                (packet / "unexpected").touch()
+                raise error
+        self.assertIs(caught.exception, error)
 
     def test_dns_study_and_single_udp_probe_report_their_verified_packet_scopes(self):
         directory = Path(self.enterContext(TemporaryDirectory())).resolve()
