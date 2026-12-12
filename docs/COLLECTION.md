@@ -215,9 +215,12 @@ The CPU usage counters are cumulative microseconds for the cgroup and its descen
 
 Use a fresh, dedicated, non-root cgroup v2 domain leaf for each measured direct-QEMU batch. Before invoking the command, provision the leaf on the enrolled host with readable CPU and memory counters, start the controller inside it, and keep the launcher and unrelated processes outside. Ensure workloads stay in their inherited cgroup throughout the run. Chameleon reads the existing hierarchy and leaves placement and lifetime under operator control. [Concurrent UDP qualification](WORLDS.md#qualify-concurrent-native-udp-environments)
 
+For a qualification with a fixed memory budget, set `LEAF_BYTES` to the approved finite `memory.max` in bytes. Use the value from the reviewed deployment policy. Supply one positive decimal integer with no sign, separators or leading zeros. Both commands below require the exact value before reserving output or starting a guest. A higher limit, a lower limit or the kernel setting `max` causes refusal. This check never writes the limit. Omit `--require-leaf-memory-bytes` for an observation without an expected value. The flag requires `--measure-workload-cgroup`.
+
 ```sh
 chameleon network qualify-udp-probe-batch --lab "$BATCH_LAB" \
-  --output "$BATCH_EVIDENCE_ROOT" --measure-workload-cgroup --operator-authorized
+  --output "$BATCH_EVIDENCE_ROOT" --measure-workload-cgroup \
+  --require-leaf-memory-bytes "$LEAF_BYTES" --operator-authorized
 chameleon network verify-udp-probe-batch-packet "$BATCH_EVIDENCE_ROOT/$RUN_ID" \
   --manifest-sha256 "$MANIFEST_SHA256"
 ```
@@ -226,7 +229,7 @@ Use the same dedicated cgroup procedure for the six-guest isolation study. Start
 
 ```sh
 chameleon network qualify-isolation-study --lab "$LAB" --output "$EVIDENCE_ROOT" \
-  --measure-workload-cgroup --operator-authorized
+  --measure-workload-cgroup --require-leaf-memory-bytes "$LEAF_BYTES" --operator-authorized
 chameleon network verify-isolation-study "$EVIDENCE_ROOT/$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
 ```
 
