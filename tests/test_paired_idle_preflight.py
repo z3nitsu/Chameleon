@@ -306,7 +306,9 @@ class PairedIdlePreflightTests(TestCase):
             lab.analysis.log, lab.analysis.boot, lab.simulator.boot, self.budget,
             expected_network_namespace=lab.analysis.topology.namespace, operator_authorized=True,
         )] * 2)
-        self.link.assert_called_once_with(lab.analysis.topology, lab.view, self.budget, operator_authorized=True)
+        self.link.assert_called_once_with(
+            lab.analysis.topology, lab.view, self.budget, taps_attached=False, operator_authorized=True,
+        )
         calls = [call.args[0][6:] for call in self.runner.call_args_list]
         self.assertEqual(set(calls), set(self.responses))
         self.assertGreaterEqual(calls.count(("list", "--all", "--uuid")), 2)

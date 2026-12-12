@@ -145,7 +145,9 @@ class PairedAdmissionTests(unittest.TestCase):
         self.assertEqual(observed.logs.simulator_diagnostics.runtime, observed.simulator.qemu)
         self.assertEqual([entry.args[0][6] for entry in self.runner.call_args_list],
                          ["list", "list", "dominfo", "domstate", "dumpxml", "dominfo", "domstate", "dumpxml"])
-        self.observe_link.assert_called_once_with(_TOPOLOGY, _VIEW, self.budget, operator_authorized=True)
+        self.observe_link.assert_called_once_with(
+            _TOPOLOGY, _VIEW, self.budget, taps_attached=True, operator_authorized=True,
+        )
 
     def test_rejects_extra_visible_domain_before_inspecting_either_guest(self):
         self.inventory += b"12345678-1234-4234-8234-123456789abc\n"

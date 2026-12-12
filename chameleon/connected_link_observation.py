@@ -53,7 +53,7 @@ class ConnectedLinkDuringCaptureFacts(_ConnectedLinkFacts[PacketSocketExclusivit
 
 
 def inspect_connected_link_before_capture(
-    policy: LinkTopologyPolicy, view: SysfsNetworkView, budget: Budget, *, operator_authorized: bool,
+    policy: LinkTopologyPolicy, view: SysfsNetworkView, budget: Budget, *, taps_attached: bool, operator_authorized: bool,
 ) -> ConnectedLinkPreCaptureFacts:
     """Collect matching observations under one pinned calling namespace.
 
@@ -63,11 +63,13 @@ def inspect_connected_link_before_capture(
     queries, and possible kernel module activation. The stage deadline is
     cooperative. A kernel call may need an external watchdog.
 
-    These checks precede packet collector startup. They supply no provider
+    Both TAPs must be idle during preparation and cleanup, and attached once
+    both domains have started. These queue counts supply no provider
     TAP descriptor ownership, collector readiness, or execution authorization.
     """
     return _inspect_link(
         policy, view, budget, operator_authorized=operator_authorized,
+        taps_attached=taps_attached,
         observe_sockets=lambda pin: inspect_packet_socket_absence(pin, expected=policy.namespace),
         construct=ConnectedLinkPreCaptureFacts,
     )
@@ -89,6 +91,7 @@ def inspect_connected_link_during_capture(
         raise LinkTopologyError("Live packet observation requires the attributed analysis TAP socket")
     return _inspect_link(
         policy, view, budget, operator_authorized=operator_authorized,
+        taps_attached=True,
         observe_sockets=partial(inspect_packet_socket_exclusive, expected=policy.namespace, identity=socket_identity),
         construct=ConnectedLinkDuringCaptureFacts,
     )
@@ -96,18 +99,21 @@ def inspect_connected_link_during_capture(
 
 def _inspect_link[SocketFacts, LinkFacts](
     policy: LinkTopologyPolicy, view: SysfsNetworkView, budget: Budget, *, operator_authorized: bool,
+    taps_attached: bool,
     observe_sockets: Callable[[PinnedNetworkNamespace], SocketFacts], construct: Callable[..., LinkFacts],
 ) -> LinkFacts:
     if operator_authorized is not True:
         raise LinkTopologyError("Explicit operator authorization is required for connected link inspection")
     if type(policy) is not LinkTopologyPolicy or type(view) is not SysfsNetworkView or view.namespace != policy.namespace:
         raise LinkTopologyError("A topology policy and its enrolled sysfs namespace view are required")
+    if type(taps_attached) is not bool:
+        raise LinkTopologyError("Connected link inspection requires an explicit TAP attachment state")
     if type(budget) is not Budget or not math.isfinite(budget.deadline):
         raise LinkTopologyError("Connected link inspection requires a finite stage deadline")
     budget.check()
 
     with pin_network_namespace(expected=policy.namespace) as namespace:
-        before = _snapshot(namespace, policy, view, deadline=budget.deadline)
+        before = _snapshot(namespace, policy, view, taps_attached=taps_attached, deadline=budget.deadline)
         _validate_observation(policy, before)
         budget.check()
         sockets_before = observe_sockets(namespace)
@@ -131,7 +137,7 @@ def _inspect_link[SocketFacts, LinkFacts](
             raise LinkTopologyError("The enrolled firewall changed during connected link inspection")
         sockets_after = observe_sockets(namespace)
         budget.check()
-        after = _snapshot(namespace, policy, view, deadline=budget.deadline)
+        after = _snapshot(namespace, policy, view, taps_attached=taps_attached, deadline=budget.deadline)
         budget.check()
         if read_nftables_generation(policy, namespace=namespace, operator_authorized=True) != generation:
             raise LinkTopologyError("The nftables generation changed during connected link inspection")

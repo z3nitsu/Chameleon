@@ -115,7 +115,9 @@ def inspect_idle_paired_lab(
 
             files = {"analysis": (analysis_storage, analysis_pins), "simulator": (simulator_storage, simulator_pins)}
             allocation = observe_idle_storage(files) if include_storage else None
-            link = inspect_connected_link_before_capture(analysis.topology, lab.view, budget, operator_authorized=True)
+            link = inspect_connected_link_before_capture(
+                analysis.topology, lab.view, budget, taps_attached=False, operator_authorized=True,
+            )
             _require_host_scope(link, analysis.topology, lab.view, budget)
             for control, earlier in ((a_control, analysis_storage), (s_control, simulator_storage)):
                 latest = control.inspect_idle(budget)

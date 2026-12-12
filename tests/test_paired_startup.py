@@ -160,4 +160,6 @@ class PairedStartupTests(unittest.TestCase):
             ))
             with self.assertRaisesRegex(PairedCaptureScopeChanged, "required collection state"):
                 self.observe(first=first, socket_identity=identity)
-        self.host.assert_called_once()
+        self.host.assert_called_once_with(
+            policy, pair_case._VIEW, self.pair.budget, taps_attached=True, operator_authorized=True,
+        )

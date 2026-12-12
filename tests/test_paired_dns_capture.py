@@ -224,6 +224,7 @@ class PairedDnsCaptureTests(unittest.TestCase):
             observed = opened.finish(self.budget)
             self.assertTrue(self.transport.closed)
         self.open_socket.assert_called_once()
+        self.assertIs(capture.inspect_connected_link_before_capture.call_args.kwargs["taps_attached"], True)
         self.assertEqual(self.transport.calls[:7], [
             "attach", "lock", "check-lock", (_SOL_SOCKET, _SO_RCVBUF, 256 * 1024),
             (_SOL_SOCKET, _SO_TIMESTAMPNS_NEW, 1), (_SOL_PACKET, _PACKET_AUXDATA, 1), ("bind", (self.tap, _ETH_P_ALL)),

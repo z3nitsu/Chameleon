@@ -40,12 +40,16 @@ class HostLinkTopologyTests(unittest.TestCase):
         self.controls = self.enterContext(patch(prefix + "inspect_link_sysctls",
                                                 side_effect=lambda _, index, **__: CONTROLS[index]))
         self.inventory = self.enterContext(patch(prefix + "require_paired_link_inventory"))
+        self.channels = self.enterContext(patch(prefix + "require_tap_channels"))
 
     def test_combines_two_complete_brackets_with_enrolled_sources(self) -> None:
         with patch("chameleon.host_link_topology.monotonic_ns", side_effect=(0, 1, 2, 3)):
             value = inspect_host_link_topology(TOPOLOGY, VIEW)
         self.pin.assert_called_once_with(expected=NAMESPACE)
         self.assertEqual(self.bridge.call_count, 2)
+        self.assertEqual(self.channels.call_args_list, [
+            call(ANALYSIS, attached=False), call(SIMULATOR, attached=False),
+        ] * 2)
         self.assertEqual(self.network.call_count, 2)
         self.assertEqual(self.uppers.call_count, 2)
         self.assertEqual(self.controls.call_count, 6)
@@ -53,6 +57,12 @@ class HostLinkTopologyTests(unittest.TestCase):
         self.assertEqual(value.namespace, NAMESPACE)
         self.assertLess(value.before_ns, value.after_ns)
         self.assertFalse(value.live_containment_verified)
+
+    def test_rejects_an_attachment_on_either_idle_tap_in_either_snapshot(self) -> None:
+        for offset in range(4):
+            self.channels.side_effect = [None] * offset + [LinkTopologyError("unexpected attachment")]
+            with self.subTest(offset=offset), self.assertRaisesRegex(LinkTopologyError, "unexpected attachment"):
+                inspect_host_link_topology(TOPOLOGY, VIEW)
 
     def test_rejects_namespace_inventory_drift_in_the_second_snapshot(self) -> None:
         self.inventory.side_effect = (None, RouteNetlinkError("The paired namespace has an unexpected link."))

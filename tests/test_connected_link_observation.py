@@ -75,7 +75,9 @@ class ConnectedLinkObservationTests(unittest.TestCase):
         self.budget = Budget("f" * 32, monotonic() + 10)
 
     def inspect(self):
-        return connected.inspect_connected_link_before_capture(POLICY, VIEW, self.budget, operator_authorized=True)
+        return connected.inspect_connected_link_before_capture(
+            POLICY, VIEW, self.budget, taps_attached=False, operator_authorized=True,
+        )
 
     def test_binds_all_pre_capture_checks_to_one_pinned_namespace(self):
         facts = self.inspect()
@@ -97,12 +99,26 @@ class ConnectedLinkObservationTests(unittest.TestCase):
         self.calls.pin_network_namespace.assert_called_once_with(expected=NAMESPACE)
         for call in self.calls._snapshot.call_args_list:
             self.assertEqual(call.args, (self.namespace, POLICY, VIEW))
-            self.assertEqual(call.kwargs, {"deadline": self.budget.deadline})
+            self.assertEqual(call.kwargs, {"taps_attached": False, "deadline": self.budget.deadline})
         for name in ("read_nftables_generation", "read_link_firewall_observation", "read_link_hook_inventory",
                      "inspect_link_qdiscs", "read_tcx_observation"):
             for call in getattr(self.calls, name).call_args_list:
                 self.assertEqual(call.args, (POLICY,))
                 self.assertEqual(call.kwargs, {"namespace": self.namespace, "operator_authorized": True})
+
+    def test_requires_both_queues_on_each_paused_observation(self):
+        connected.inspect_connected_link_before_capture(
+            POLICY, VIEW, self.budget, taps_attached=True, operator_authorized=True,
+        )
+        self.assertEqual([call.kwargs["taps_attached"] for call in self.calls._snapshot.call_args_list], [True, True])
+
+    def test_attachment_expectation_requires_an_explicit_boolean(self):
+        for invalid in (None, 0, 1, "idle"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(LinkTopologyError, "attachment state"):
+                connected.inspect_connected_link_before_capture(
+                    POLICY, VIEW, self.budget, taps_attached=invalid, operator_authorized=True,
+                )
+        self.calls.pin_network_namespace.assert_not_called()
 
     def test_live_capture_brackets_the_same_socket_alongside_all_existing_checks(self):
         identity = PacketSocketIdentity(POLICY.analysis_ifindex, 574, 1000)
@@ -113,6 +129,7 @@ class ConnectedLinkObservationTests(unittest.TestCase):
                 POLICY, VIEW, self.budget, socket_identity=identity, operator_authorized=True,
             )
         self.assertIs(type(facts), connected.ConnectedLinkDuringCaptureFacts)
+        self.assertEqual([call.kwargs["taps_attached"] for call in self.calls._snapshot.call_args_list], [True, True])
         self.assertEqual((facts.packet_sockets_before, facts.packet_sockets_after), (before, after))
         self.assertEqual((facts.firewall, facts.hooks, facts.qdiscs, facts.tcx),
                          (self.firewall, self.hooks, self.qdiscs, self.tcx))
@@ -186,7 +203,9 @@ class ConnectedLinkObservationTests(unittest.TestCase):
 
     def test_guard_rejects_missing_authorization_or_cancellation_before_opening_the_namespace(self):
         with self.assertRaisesRegex(LinkTopologyError, "operator authorization"):
-            connected.inspect_connected_link_before_capture(POLICY, VIEW, self.budget, operator_authorized=False)
+            connected.inspect_connected_link_before_capture(
+                POLICY, VIEW, self.budget, taps_attached=False, operator_authorized=False,
+            )
         cancelled = Event()
         cancelled.set()
         self.budget = replace(self.budget, cancellation=cancelled)

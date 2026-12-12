@@ -234,6 +234,7 @@ class PairedLinkCliTests(unittest.TestCase):
         self.link.assert_called_once_with(LAB)
         case.calls.pin_network_namespace.assert_called_once_with(expected=scripted_link.POLICY.namespace)
         case.calls.read_tcx_observation.assert_called_once()
+        self.assertEqual([call.kwargs["taps_attached"] for call in case.calls._snapshot.call_args_list], [False, False])
         self.assertEqual(case.calls.inspect_packet_socket_absence.call_count, 2)
         report = json.loads(output)
         self.assertRegex(report.pop("link_observation_sha256"), r"^[0-9a-f]{64}$")

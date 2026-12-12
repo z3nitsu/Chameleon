@@ -283,7 +283,9 @@ def run_paired_link_check(enrollment_path: Path, *, operator_authorized: bool = 
     topology, view = load_paired_link(enrollment_path)
     budget = Budget(uuid4().hex, monotonic() + 60)
     try:
-        observed = inspect_connected_link_before_capture(topology, view, budget, operator_authorized=True)
+        observed = inspect_connected_link_before_capture(
+            topology, view, budget, taps_attached=False, operator_authorized=True,
+        )
         _require_host_scope(observed, topology, view, budget)
     except _LINK_REJECTIONS as exc:
         raise ConfigurationError(str(exc)) from exc

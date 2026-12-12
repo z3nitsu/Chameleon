@@ -300,7 +300,9 @@ def open_paired_dns_capture(
     view = startup.link.view
     _require_host_scope(startup.link, policy, view, budget)
     with pin_network_namespace(expected=policy.namespace) as pin:
-        host = inspect_connected_link_before_capture(policy, view, budget, operator_authorized=True)
+        host = inspect_connected_link_before_capture(
+            policy, view, budget, taps_attached=True, operator_authorized=True,
+        )
         _require_host_scope(host, policy, view, budget)
         _require_host_continuity(startup.link, host)
         pin.recheck()

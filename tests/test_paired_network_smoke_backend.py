@@ -25,6 +25,7 @@ from chameleon.controller import Budget, CleanupStatus, ContainmentRejected, Evi
 from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import CoverageStatus, canonical_json
 from chameleon.events import EventType, RawReference
+from chameleon.link_topology import LinkTopologyError
 from chameleon.network_smoke_console_inspection import inspect_network_smoke_console
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
 from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
@@ -529,6 +530,24 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
         self.assertEqual(self.executable_checks, [ANALYSIS])
         self.assertEqual((self.startup_checks, self.captures), ([], []))
+
+    def test_attached_queue_after_reset_keeps_cleanup_pending_until_idle_recheck(self):
+        def idle_link(*args, taps_attached, **kwargs):
+            self.assertIs(taps_attached, False)
+            if (SIMULATOR, Mutation.RESET) in self.mutations:
+                raise LinkTopologyError("A TAP queue remains attached")
+            return self.fixture.before
+
+        with patch.object(backend, "inspect_connected_link_before_capture", side_effect=idle_link) as observer:
+            record = self.session().run()
+        self.assertIs(observer.call_args.kwargs["taps_attached"], False)
+        self.assertIn((SIMULATOR, Mutation.RESET), self.mutations)
+        self.assertEqual((record.cleanup, record.pending), (CleanupStatus.FAILED, True))
+        self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        previous = self.mutations.copy()
+        recovered = self.session().recover()
+        self.assertEqual((recovered.run_id, recovered.cleanup, recovered.pending), (self.run_id, CleanupStatus.VERIFIED, False))
+        self.assertEqual(self.mutations, previous)
 
     def test_success_resumes_simulator_then_analysis_and_resets_both_roles(self):
         result = self.session().run()

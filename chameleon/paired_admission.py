@@ -184,7 +184,9 @@ def observe_paused_pair(
         if s.check_paused(simulator, budget) != first_simulator or a.check_paused(analysis, budget) != first_analysis:
             raise PairedAdmissionError("One of the paused domains changed during paired writer observation")
         _require_visible_pair(read_provider, topology, budget)
-        after = inspect_connected_link_before_capture(topology, view, budget, operator_authorized=True)
+        after = inspect_connected_link_before_capture(
+            topology, view, budget, taps_attached=True, operator_authorized=True,
+        )
         _require_host_scope(after, topology, view, budget)
         _require_host_continuity(before, after)
         observe_provider(budget)

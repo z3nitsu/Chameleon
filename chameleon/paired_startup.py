@@ -143,7 +143,9 @@ def _observe_startup(
         ):
             raise SimulatorWriterChanged("The running simulator's admitted diagnostic writer changed")
         if socket_identity is None:
-            link = inspect_connected_link_before_capture(topology, view, budget, operator_authorized=True)
+            link = inspect_connected_link_before_capture(
+                topology, view, budget, taps_attached=True, operator_authorized=True,
+            )
         else:
             link = inspect_connected_link_during_capture(
                 topology, view, budget, socket_identity=socket_identity, operator_authorized=True,

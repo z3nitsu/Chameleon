@@ -239,7 +239,9 @@ class PairedNetworkSmokeBackend:
         return provider
 
     def _link(self, budget: Budget) -> ConnectedLinkPreCaptureFacts:
-        return inspect_connected_link_before_capture(self.lab.analysis.topology, self.lab.view, budget, operator_authorized=True)
+        return inspect_connected_link_before_capture(
+            self.lab.analysis.topology, self.lab.view, budget, taps_attached=False, operator_authorized=True,
+        )
 
     def verify_idle(self, budget: Budget) -> bool:
         self._journal.require_settled()

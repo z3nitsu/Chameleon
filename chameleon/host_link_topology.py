@@ -14,16 +14,20 @@ from .link_topology import (
 )
 from .link_upper_state import SysfsNetworkView, inspect_link_uppers
 from .route_netlink import require_paired_link_inventory
+from .tap_channels import require_tap_channels
 
 
 _MAX_BRACKET_NS = 5_000_000_000
 
 
 def _snapshot(
-    pinned: PinnedNetworkNamespace, policy: LinkTopologyPolicy, view: SysfsNetworkView, *, deadline: float | None = None,
+    pinned: PinnedNetworkNamespace, policy: LinkTopologyPolicy, view: SysfsNetworkView, *,
+    taps_attached: bool, deadline: float | None = None,
 ) -> LinkTopologyObservation:
     bridge = read_bridge_link_state(policy)
     links = (bridge.bridge, bridge.analysis.link, bridge.simulator.link)
+    for link in links[1:]:
+        require_tap_channels(link, attached=taps_attached)
     indices = tuple(link.ifindex for link in links)
     network = read_link_network_counts(indices)
     uppers = inspect_link_uppers(pinned, policy, view)
@@ -62,7 +66,7 @@ def _snapshot(
 
 
 def inspect_host_link_topology(policy: LinkTopologyPolicy, view: SysfsNetworkView) -> LinkTopologyProjection:
-    """Read two complete observations inside a bounded namespace bracket.
+    """Read two complete idle link observations inside a bounded namespace bracket.
 
     The trusted operator enrolls the sysfs view for this namespace. The result
     covers the complete visible link inventory at both observation times. Firewall rules,
@@ -72,8 +76,8 @@ def inspect_host_link_topology(policy: LinkTopologyPolicy, view: SysfsNetworkVie
         raise LinkTopologyError("A topology policy and its enrolled sysfs namespace view are required")
     started = monotonic_ns()
     with pin_network_namespace(expected=policy.namespace) as pinned:
-        before = _snapshot(pinned, policy, view)
-        after = _snapshot(pinned, policy, view)
+        before = _snapshot(pinned, policy, view, taps_attached=False)
+        after = _snapshot(pinned, policy, view, taps_attached=False)
         pinned.recheck()
     if monotonic_ns() - started > _MAX_BRACKET_NS:
         raise LinkTopologyError("The host topology observation exceeded its bracket deadline")
