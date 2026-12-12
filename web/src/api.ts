@@ -1438,16 +1438,32 @@ function decodeCorroboration(text: string): unknown {
   });
 }
 
+function nativeInteger(value: unknown, context?: { source: string }): unknown {
+  // JSON.parse can round a decimal or exponent to a safe integer before the reviver sees it.
+  if (typeof value !== 'number') return value;
+  if (context === undefined) {
+    throw new ResearchError('precision', 'This browser cannot verify the original numeric tokens in native evidence.');
+  }
+  if (!/^(?:0|[1-9][0-9]{0,19})$/.test(context.source)) {
+    throw new ResearchError('response', 'The packet response has an invalid evidence layout.');
+  }
+  return exactInteger(value, context);
+}
+
+function decodeUdpPacket(text: string): unknown {
+  return JSON.parse(text, (_key: string, value: unknown, context?: { source: string }) => nativeInteger(value, context));
+}
+
 function decodeDnsStudy(text: string): unknown {
   // The DNS endpoint requires decimal strings for clocks. Preserve an invalid numeric wire type for validation.
   return JSON.parse(text, (key: string, value: unknown, context?: { source: string }) => (
-    DNS_CLOCK_FIELDS.has(key) ? value : exactInteger(value, context)
+    DNS_CLOCK_FIELDS.has(key) ? value : nativeInteger(value, context)
   ));
 }
 
 function decodeIsolationStudy(text: string): unknown {
   return JSON.parse(text, (key: string, value: unknown, context?: { source: string }) => (
-    ISOLATION_DECIMAL_FIELDS.has(key) ? value : exactInteger(value, context)
+    ISOLATION_DECIMAL_FIELDS.has(key) ? value : nativeInteger(value, context)
   ));
 }
 
@@ -1683,7 +1699,7 @@ export class ResearchClient {
   }
 
   async udpProbePacket(runId: string, signal?: AbortSignal): Promise<UdpProbePacket> {
-    const packet = await this.request<UdpProbePacket>(`/udp-probes/${encodeURIComponent(runId)}`, signal);
+    const packet = await this.request<UdpProbePacket>(`/udp-probes/${encodeURIComponent(runId)}`, signal, undefined, decodeUdpPacket);
     if (packet?.run_id !== runId || !isDigest(packet.manifest_sha256)) {
       throw new ResearchError('response', 'The packet response does not match the selected run.');
     }

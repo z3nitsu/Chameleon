@@ -843,6 +843,15 @@ try {
 
   await checkInvalidGuestEvidence(page, session.origin, 'udp-probes', udpBatch, {
     'an overflowing leaf limit': report => { report.workload_resources.memory_control.limit_bytes = '18446744073709551616'; },
+    'a fractional leaf limit rounded to one': report => {
+      report.workload_resources.memory_control.limit_bytes = JSON.rawJSON('1.00000000000000000001');
+    },
+    'an event delta that underflows to zero': report => {
+      report.workload_resources.memory_control.events_delta.oom = JSON.rawJSON('1e-400');
+    },
+    'a negative zero event delta': report => {
+      report.workload_resources.memory_control.events_delta.oom_kill = JSON.rawJSON('-0');
+    },
     'missing local events': report => { delete report.workload_resources.memory_control.events_delta.oom_kill; },
     'a negative local event delta': report => { report.workload_resources.memory_control.events_delta.low = -1; },
     'a leaf limit without a profile': report => { delete report.workload_resources.launch_profile; },
@@ -1153,6 +1162,10 @@ try {
   await page.getByRole('button', { name: 'DNS studies', exact: true }).click();
   await page.getByRole('heading', { name: 'DNS study packets', exact: true }).waitFor();
   await checkInvalidGuestEvidence(page, session.origin, 'dns-studies', dnsStudy, {
+    'a rounded process ID': report => {
+      const generation = report.recorded_clean_exits[0].generation;
+      generation.pid = JSON.rawJSON(`${generation.pid}.00000000000000000001`);
+    },
     'interleaved DNS environments': ({ recorded_clean_exits: exits, resume_ack_ns: acks }) => {
       const last = exits.length - 1;
       assert.notEqual(acks[0].instance_id, acks[last].instance_id);
@@ -1243,7 +1256,9 @@ try {
   const studyRaw = page.getByLabel('Original isolation bytes (base64)', { exact: true });
   const studyWorkload = page.getByRole('heading', { name: 'Workload resources', exact: true });
   const { unmeasured: plainStudy, measured: measuredStudy, startup: startupStudy } = isolationStudies;
-  await checkInvalidGuestEvidence(page, session.origin, 'isolation-studies', plainStudy);
+  await checkInvalidGuestEvidence(page, session.origin, 'isolation-studies', plainStudy, {
+    'an exponent in the packet version': report => { report.version = JSON.rawJSON(`${report.version}e0`); },
+  });
   const plainDetail = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/isolation-studies/${plainStudy.run_id}`);
   await page.getByRole('button', { name: 'Retry packet', exact: true }).click();
   const plainResponse = await plainDetail;
