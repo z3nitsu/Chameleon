@@ -131,6 +131,7 @@ def _paired_observations(bundle: EvidenceBundle) -> tuple[str | None, dict[str, 
         return enrollment.sha256, None
     readiness = verify_paired_network_smoke_readiness(bundle, provenance)
     return enrollment.sha256, {
+        "enrolled_neighbor_mode": "permanent" if provenance.analysis_image.simulator_neighbor_sha256 else "dynamic",
         "link": RawReference(PAIRED_STARTUP_ARTIFACT, readiness.link.offset, readiness.link.length).to_dict(),
         "service": RawReference(PAIRED_STARTUP_ARTIFACT, readiness.service.offset, readiness.service.length).to_dict(),
     }

@@ -15,6 +15,7 @@ from .simulator_link import SimulatorLinkPolicy, _MAC_ADDRESS
 MAX_ANALYSIS_PEER_BYTES = 2048
 MAX_SIMULATOR_NEIGHBOR_BYTES = MAX_ANALYSIS_PEER_BYTES
 DNS_QDISC_SIMULATOR_NEIGHBOR_FILE = "dns-qdisc-simulator-neighbor.v1.json"
+NETWORK_SMOKE_SIMULATOR_NEIGHBOR_FILE = "network-smoke-simulator-neighbor.v1.json"
 NETWORK_SMOKE_FIXTURE_SHA256 = "123c5139036b523dd4801eebf775ccafd42703a6519178bae40b5a9f4283091c"
 NETWORK_SMOKE_FILES_FIXTURE_SHA256 = "c60e310bb9ba417181d3cdfd2b7ff9a3c613046f7c84767d5a84ee588522f6ac"
 NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256 = "d24db2fce2d2de9c6702eac7a9524b9379402672b4b2393e2d59a619711b89d8"
@@ -25,7 +26,7 @@ PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS = NETWORK_SMOKE_FIXTURE_DIGESTS | PAIRED_DN
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _FIELDS = {"version", "analysis_mac", "link_policy_sha256"}
 _NEIGHBOR_FIELDS = {"version", "simulator_mac", "link_policy_sha256"}
-_NEIGHBOR_DIGEST_FIELD = "dns_qdisc_simulator_neighbor_sha256"
+_NEIGHBOR_DIGEST_FIELDS = ("dns_qdisc_simulator_neighbor_sha256", "simulator_neighbor_sha256")
 _IMAGE_FIELDS = {
     "mode", "kernel_command_line", "busybox_sha256", "fixture_sha256", "init_sha256",
     "supervisor_sha256", "runtime_manifest_sha256", "runtime_files", "runtime_bytes",
@@ -55,6 +56,7 @@ class NetworkSmokeBuildReceipt:
     archive_bytes: int
     peer_enrollment_sha256: str | None
     dns_qdisc_simulator_neighbor_sha256: str | None = None
+    simulator_neighbor_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in ("zero-nic", "paired") or (self.mode == "paired") != (self.peer_enrollment_sha256 is not None):
@@ -73,6 +75,11 @@ class NetworkSmokeBuildReceipt:
             or type(neighbor) is not str or not _SHA256.fullmatch(neighbor)
         ):
             raise ValueError("A simulator neighbor digest requires a paired DNS qdisc image and a lowercase SHA-256 pin")
+        if self.simulator_neighbor_sha256 is not None and (
+            self.mode != "paired" or self.fixture_sha256 != NETWORK_SMOKE_FILES_FIXTURE_SHA256
+            or type(self.simulator_neighbor_sha256) is not str or not _SHA256.fullmatch(self.simulator_neighbor_sha256)
+        ):
+            raise ValueError("The network smoke simulator neighbor requires a paired v2 image and a lowercase SHA-256 pin")
         fixture_digests = PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS if self.mode == "paired" else NETWORK_SMOKE_FIXTURE_DIGESTS
         if any(type(value) is not str or not _SHA256.fullmatch(value) for value in digests) or (
             self.fixture_sha256 not in fixture_digests
@@ -88,8 +95,9 @@ class NetworkSmokeBuildReceipt:
     def to_dict(self) -> dict[str, object]:
         """Keep the original receipt fields when no simulator neighbor was enrolled."""
         result = asdict(self)
-        if self.dns_qdisc_simulator_neighbor_sha256 is None:
-            del result[_NEIGHBOR_DIGEST_FIELD]
+        for name in _NEIGHBOR_DIGEST_FIELDS:
+            if result[name] is None:
+                del result[name]
         return result
 
 
@@ -101,9 +109,10 @@ def decode_network_smoke_image_receipt(raw: bytes) -> NetworkSmokeBuildReceipt:
         data = decode_json_object(raw)
     except ConfigurationError as exc:
         raise ValueError("The analysis image receipt must be strict JSON") from exc
-    if data.keys() not in (_IMAGE_FIELDS, _IMAGE_FIELDS | {_NEIGHBOR_DIGEST_FIELD}):
+    optional = data.keys() - _IMAGE_FIELDS
+    if not _IMAGE_FIELDS <= data.keys() or len(optional) > 1 or not optional.issubset(_NEIGHBOR_DIGEST_FIELDS):
         raise ValueError("Unknown analysis image receipt fields")
-    if _NEIGHBOR_DIGEST_FIELD in data and data[_NEIGHBOR_DIGEST_FIELD] is None:
+    if any(data[name] is None for name in optional):
         raise ValueError("An explicit simulator neighbor digest must be a nonnull SHA-256 pin")
     return NetworkSmokeBuildReceipt(**data)
 

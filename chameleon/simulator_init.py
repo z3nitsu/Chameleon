@@ -22,9 +22,9 @@ from .controller import Budget
 from .evidence_manifest import canonical_json
 from .host_link_identity import _open_directory, _read_entry, _require_procfs
 from .netem_module import MAX_NETEM_MODULE_BYTES, validate_netem_module
-from .simulation import compile_simulation
+from .simulation import ANALYSIS_ADDRESS, compile_simulation
 from .simulator_boot import (
-    DNS_QDISC_ANALYSIS_PEER_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_MARKER,
+    ANALYSIS_NEIGHBOR_FILE, DNS_QDISC_ANALYSIS_PEER_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_MARKER,
     SimulatorBootEnrollment, decode_simulator_boot,
 )
 from .simulator_entry import _read_boot_record, _read_enrollment, _valid_handoff_fds
@@ -98,16 +98,23 @@ def _has_permanent_neighbors_marker() -> bool:
     return True
 
 
+def _optional_analysis_record(name: str) -> bytes | None:
+    try:
+        return _read_boot_record(name, MAX_SIMULATOR_PEER_BYTES)
+    except FileNotFoundError:
+        return None
+
+
 def _configure_paired_boot(deadline: float) -> _PairedBoot:
     boot = decode_simulator_boot(_read_enrollment())
     peer = decode_simulator_peer(_read_boot_record(_PEER_ENROLLMENT, MAX_SIMULATOR_PEER_BYTES))
     if peer.boot_enrollment_sha256 != boot.sha256:
         raise SimulatorInitError("Simulator peer enrollment differs from the main boot record")
     permanent = _has_permanent_neighbors_marker()
-    try:
-        analysis_enrollment = _read_boot_record(DNS_QDISC_ANALYSIS_PEER_FILE, MAX_SIMULATOR_PEER_BYTES)
-    except FileNotFoundError:
-        analysis_enrollment = None
+    analysis_enrollment = _optional_analysis_record(DNS_QDISC_ANALYSIS_PEER_FILE)
+    neighbor = _optional_analysis_record(ANALYSIS_NEIGHBOR_FILE)
+    if neighbor is not None and (permanent or analysis_enrollment is not None):
+        raise SimulatorInitError("The analysis neighbor and DNS queue profiles cannot be combined")
     if permanent and analysis_enrollment is None:
         raise SimulatorInitError("Simulator permanent neighbors require the immutable DNS qdisc analysis peer")
 
@@ -118,18 +125,33 @@ def _configure_paired_boot(deadline: float) -> _PairedBoot:
         analysis = decode_qdisc_analysis_peer(analysis_enrollment, boot=boot, peer=peer)
         if permanent:
             peer_mac = analysis.analysis_mac
+    elif neighbor is not None:
+        from .network_smoke_enrollment import decode_analysis_peer
+
+        try:
+            analysis = decode_analysis_peer(neighbor)
+        except ValueError as exc:
+            raise SimulatorInitError("The permanent analysis neighbor enrollment is invalid") from exc
+        if analysis.link_policy_sha256 != peer.link_policy_sha256 or analysis.analysis_mac == peer.simulator_mac:
+            raise SimulatorInitError("The permanent analysis neighbor differs from the enrolled link")
+        peer_mac = analysis.analysis_mac
 
     if peer_mac is None:
         configure_simulator_peer(peer.simulator_mac, deadline=deadline)
         neighbors = None
     else:
         neighbors = configure_simulator_peer(peer.simulator_mac, peer_mac=peer_mac, deadline=deadline)
-        if type(neighbors) is not SimulatorPeerNeighborObservation:
+        if (
+            type(neighbors) is not SimulatorPeerNeighborObservation or neighbors.peer_address != ANALYSIS_ADDRESS
+            or neighbors.local_mac != peer.simulator_mac or neighbors.peer_mac != peer_mac
+        ):
             raise SimulatorInitError("Simulator permanent neighbors lack their exact setup readback")
     plan = compile_simulation(boot.world).netem
     if plan is not None:
         _load_netem_module(deadline)
     netem = configure_simulator_netem(plan, deadline=deadline)
+    if neighbors is not None and neighbors.ifindex != netem.ifindex:
+        raise SimulatorInitError("Simulator neighbor and queue observations refer to different interfaces")
     raw = netem.raw_qdisc
     record = {
         "version": 1,
@@ -302,8 +324,11 @@ def main() -> int:
             cancellation.set()
 
     try:
-        if profile == _BOOT_MARKER and _has_permanent_neighbors_marker():
-            raise SimulatorInitError("Simulator permanent neighbors require paired boot")
+        if profile == _BOOT_MARKER and (
+            _has_permanent_neighbors_marker() or _optional_analysis_record(ANALYSIS_NEIGHBOR_FILE) is not None
+            or _optional_analysis_record(DNS_QDISC_ANALYSIS_PEER_FILE) is not None
+        ):
+            raise SimulatorInitError("Simulator analysis peer records require paired boot")
         for signum in (signal.SIGINT, signal.SIGTERM):
             signal.signal(signum, request_stop)
         with ExitStack() as owners:

@@ -41,6 +41,7 @@ def build_paired_images(
     simulator_runtime_root: Path, simulator_runtime_manifest: Path, simulator_runtime_manifest_sha256: str,
     output: Path, fixture_version: Literal["v1", "v2", "dns-measurement", "dns-qdisc"] = "v2",
     netem_module: Path | None = None, netem_module_sha256: str | None = None,
+    permanent_neighbors: bool = False,
 ) -> PairedImageSet:
     """Build and publish one fixed image set in a new protected directory."""
     try:
@@ -49,6 +50,8 @@ def build_paired_images(
         link = decode_paired_image_link(canonical_json(asdict(link)))
         if type(fixture_version) is not str or fixture_version not in _FIXTURE_VERSIONS:
             raise PairedImagesBuildError("Select a reviewed paired fixture version")
+        if type(permanent_neighbors) is not bool or (permanent_neighbors and fixture_version != "v2"):
+            raise PairedImagesBuildError("Explicit permanent neighbors require the paired v2 fixture")
         for digest, label in (
             (busybox_sha256, "BusyBox"), (analysis_runtime_manifest_sha256, "Analysis runtime manifest"),
             (simulator_runtime_manifest_sha256, "Simulator runtime manifest"),
@@ -71,7 +74,8 @@ def build_paired_images(
             raise PairedImagesBuildError("The paired DNS image set requires an enabled simulated DNS provider")
 
         sources: dict[Path, bytes] = {}
-        for member in (*_analysis_project_inputs(fixture_version), *_simulator_project_inputs(qdisc=qdisc)):
+        simulator_inputs = _simulator_project_inputs(qdisc=qdisc, permanent_neighbors=permanent_neighbors)
+        for member in (*_analysis_project_inputs(fixture_version), *simulator_inputs):
             if member.source not in sources:
                 sources[member.source] = _read_source(member.source, member.maximum, member.label)
         project_snapshot = MappingProxyType(sources)
@@ -93,13 +97,15 @@ def build_paired_images(
         analysis_image = build_network_smoke(
             busybox, busybox_sha256, analysis_runtime_root, analysis_runtime_manifest, analysis_runtime_manifest_sha256,
             analysis_archive, peer_enrollment=analysis_sidecar, fixture_version=fixture_version,
-            dns_qdisc_simulator_peer=simulator_sidecar if qdisc else None, _project_snapshot=project_snapshot,
+            dns_qdisc_simulator_peer=simulator_sidecar if qdisc else None,
+            simulator_neighbor=simulator_sidecar if permanent_neighbors else None, _project_snapshot=project_snapshot,
         )
         simulator_image = build_simulator_image(
             busybox, busybox_sha256, simulator_runtime_root, simulator_runtime_manifest, simulator_runtime_manifest_sha256,
             boot_sidecar, simulator_archive, peer_enrollment=simulator_sidecar,
             netem_module=netem_module, netem_module_sha256=netem_module_sha256,
-            dns_qdisc_analysis_peer=analysis_sidecar if qdisc else None, _project_snapshot=project_snapshot,
+            dns_qdisc_analysis_peer=analysis_sidecar if qdisc else None,
+            analysis_neighbor=analysis_sidecar if permanent_neighbors else None, _project_snapshot=project_snapshot,
         )
         image_set = PairedImageSet(link, boot, analysis_image, simulator_image)
         fixture_sha256 = NETWORK_SMOKE_FILES_FIXTURE_SHA256 if fixture_version == "v2" else _FIXTURE_SOURCES[fixture_version][1]
@@ -110,6 +116,7 @@ def build_paired_images(
             or simulator_image.runtime_manifest_sha256 != simulator_runtime_manifest_sha256
             or simulator_image.netem_module_sha256 != netem_module_sha256
             or (qdisc and simulator_image.dns_qdisc_permanent_neighbors is not True)
+            or (analysis_image.simulator_neighbor_sha256 is not None) != permanent_neighbors
         ):
             raise PairedImagesBuildError("The paired image receipts differ from the requested inputs")
 
@@ -153,6 +160,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument(f"--{role}-runtime-manifest-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True, help="New directory beneath a protected parent")
     parser.add_argument("--fixture-version", choices=_FIXTURE_VERSIONS, default="v2")
+    parser.add_argument(
+        "--permanent-neighbors", action="store_true",
+        help="Pin reciprocal IPv4 neighbors for v2 instead of resolving the peer using ARP",
+    )
     parser.add_argument("--netem-module", type=Path)
     parser.add_argument("--netem-module-sha256")
     inputs = vars(parser.parse_args(argv))

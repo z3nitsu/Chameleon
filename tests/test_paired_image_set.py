@@ -57,6 +57,22 @@ def image_set(*, qdisc=False):
 
 
 class PairedImageManifestTests(unittest.TestCase):
+    def test_v2_neighbor_pins_cannot_be_mixed_with_dynamic_or_other_link_receipts(self):
+        dynamic = image_set()
+        peer = SimulatorNeighborEnrollment(PEER.simulator_mac, PEER.link_policy_sha256)
+        analysis = replace(dynamic.analysis_image, simulator_neighbor_sha256=peer.sha256)
+        simulator = replace(dynamic.simulator_image, analysis_neighbor_sha256=ANALYSIS_PEER.sha256)
+        static = replace(dynamic, analysis_image=analysis, simulator_image=simulator)
+        self.assertNotEqual(static.sha256, dynamic.sha256)
+        self.assertEqual(decode_paired_image_set(static.encoded(), expected_sha256=static.sha256), static)
+        for left, right in (
+            (dynamic.analysis_image, simulator), (analysis, dynamic.simulator_image),
+            (replace(analysis, simulator_neighbor_sha256="c" * 64), simulator),
+            (analysis, replace(simulator, analysis_neighbor_sha256="c" * 64)),
+        ):
+            with self.subTest(left=left, right=right), self.assertRaisesRegex(PairedImageSetError, "reciprocal"):
+                replace(dynamic, analysis_image=left, simulator_image=right)
+
     def test_link_is_closed_and_validated_before_any_build(self):
         document = asdict(POLICY)
         self.assertEqual(decode_paired_image_link(json.dumps(document).encode()), POLICY)

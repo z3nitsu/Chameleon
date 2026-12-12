@@ -15,11 +15,12 @@ from unittest.mock import patch
 from chameleon.evidence_manifest import canonical_json
 from chameleon.network_smoke_enrollment import (
     DNS_QDISC_SIMULATOR_NEIGHBOR_FILE, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FILES_FIXTURE_SHA256,
-    NETWORK_SMOKE_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, SimulatorNeighborEnrollment,
+    NETWORK_SMOKE_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256, NETWORK_SMOKE_SIMULATOR_NEIGHBOR_FILE,
+    SimulatorNeighborEnrollment,
 )
 from chameleon.paired_image_set import decode_paired_image_set
 from chameleon.simulator_boot import (
-    DNS_QDISC_ANALYSIS_PEER_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_MARKER,
+    ANALYSIS_NEIGHBOR_FILE, DNS_QDISC_ANALYSIS_PEER_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_MARKER,
     enroll_simulator_boot,
 )
 from chameleon.simulator_supervisor import SimulatorProviderPins
@@ -118,26 +119,63 @@ class PairedImagesBuildTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o700)
             self.assertTrue(all(stat.S_IMODE((output / name).stat().st_mode) == 0o444 for name in (*RECORD_NAMES, *ARCHIVE_NAMES)))
 
-    def test_default_cli_emits_reproducible_complete_set_for_v2(self):
+    def build_cli(self, *options):
         args = self.inputs | {"link": self.link_path}
-        command = [sys.executable, "-B", "-m", "tools.build_paired_images"]
+        command = [sys.executable, "-B", "-m", "tools.build_paired_images", *options]
         for name, value in args.items():
             command.extend(("--" + name.replace("_", "-"), str(value)))
         completed = subprocess.run(command, cwd=REPO, capture_output=True, check=True, timeout=15)
         output = self.inputs["output"]
         self.assertEqual(completed.stderr, b"")
         self.assertEqual(completed.stdout, (output / "complete.json").read_bytes())
-        first = decode_paired_image_set(completed.stdout, expected_sha256=sha256(completed.stdout))
+        return decode_paired_image_set(completed.stdout, expected_sha256=sha256(completed.stdout))
+
+    def test_default_cli_emits_reproducible_complete_set_for_v2(self):
+        first = self.build_cli()
+        output = self.inputs["output"]
         self.assertEqual(first.analysis_image.fixture_sha256, NETWORK_SMOKE_FILES_FIXTURE_SHA256)
         self.assertEqual(first.link, POLICY)
         self.assertEqual(first.simulator_boot, self.boot)
         self.assertNotIn("dns_qdisc_simulator_neighbor_sha256", json.loads((output / "analysis-image.json").read_bytes()))
         self.assertIsNone(first.simulator_image.dns_qdisc_analysis_peer_sha256)
+        self.assertNotIn("simulator_neighbor_sha256", first.analysis_image.to_dict())
+        self.assertNotIn("analysis_neighbor_sha256", first.simulator_image.to_dict())
         self.check_members(first, output)
         duplicate = self.root / "duplicate"
         self.assertEqual(self.build(output=duplicate), first)
         self.assertEqual({file.name: file.read_bytes() for file in output.iterdir()},
                          {file.name: file.read_bytes() for file in duplicate.iterdir()})
+
+    def test_permanent_neighbors_bind_both_v2_images_without_changing_the_fixture_or_world(self):
+        self.write_boot(SLOW)
+        selected = self.build_cli("--permanent-neighbors")
+        output = self.inputs["output"]
+        self.check_members(selected, output)
+        self.assertEqual(selected, self.build(output=self.root / "duplicate", permanent_neighbors=True))
+        dynamic = self.build(output=self.root / "dynamic")
+        self.assertEqual(selected.simulator_boot, dynamic.simulator_boot)
+        self.assertEqual(selected.analysis_image.fixture_sha256, NETWORK_SMOKE_FILES_FIXTURE_SHA256)
+        expected = SimulatorNeighborEnrollment(selected.simulator_peer.simulator_mac, POLICY.sha256)
+        self.assertEqual(selected.analysis_image.simulator_neighbor_sha256, expected.sha256)
+        self.assertEqual(selected.simulator_image.analysis_neighbor_sha256, selected.analysis_peer.sha256)
+        for name, sidecar, raw in (
+            ("analysis.cpio.gz", NETWORK_SMOKE_SIMULATOR_NEIGHBOR_FILE, expected.canonical_json),
+            ("simulator.cpio.gz", ANALYSIS_NEIGHBOR_FILE, selected.analysis_peer.canonical_json),
+        ):
+            with self.subTest(name=name):
+                entries = archive_entries(gzip.decompress((output / name).read_bytes()))
+                original = archive_entries(gzip.decompress((self.root / "dynamic" / name).read_bytes()))
+                self.assertEqual(entries[f"etc/chameleon/{sidecar}"][1], raw)
+                self.assertNotIn(f"etc/chameleon/{sidecar}", original)
+                self.assertFalse(any("dns-qdisc" in path for path in entries))
+                for path in original:
+                    self.assertEqual(entries[path][1], original[path][1], path)
+
+    def test_invalid_neighbor_selection_fails_before_output_creation(self):
+        for version, flag in (("v1", True), ("dns-measurement", True), ("dns-qdisc", True), ("v2", 1), ("v2", None)):
+            with self.subTest(version=version, flag=flag), self.assertRaisesRegex(paired.PairedImagesBuildError, "v2 fixture"):
+                self.build(fixture_version=version, permanent_neighbors=flag)
+            self.assertFalse(self.inputs["output"].exists())
 
     def test_shared_project_members_use_one_snapshot_across_the_two_archives(self):
         source = REPO / "chameleon" / "simulation.py"

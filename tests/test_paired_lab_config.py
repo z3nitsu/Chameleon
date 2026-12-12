@@ -16,7 +16,9 @@ from unittest.mock import patch
 from chameleon import network_smoke_lab_config, paired_lab_config as config, paired_state, smoke_cli
 from chameleon.config import ConfigurationError
 from chameleon.evidence_manifest import canonical_json
-from chameleon.network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, SimulatorNeighborEnrollment
+from chameleon.network_smoke_enrollment import (
+    NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FILES_FIXTURE_SHA256, SimulatorNeighborEnrollment,
+)
 from chameleon.simulator_boot import enroll_simulator_boot
 from chameleon.simulator_peer_enrollment import enroll_simulator_peer
 from chameleon.worlds import load_world
@@ -173,6 +175,37 @@ class PairedLabConfigTests(unittest.TestCase):
         self._json("analysis-image.json", a.image.to_dict())
         self._json("simulator-image.json", simulator.image.to_dict())
         with self.assertRaisesRegex(ConfigurationError, "same analysis peer"):
+            self._load()
+
+    def test_reciprocal_v2_neighbors_are_pinned_in_both_lab_and_sealed_provenance(self):
+        a, s = self.lab.analysis, self.lab.simulator
+        peer = s.peer_enrollment
+        neighbor = SimulatorNeighborEnrollment(peer.simulator_mac, peer.link_policy_sha256)
+        dynamic = replace(a, image=replace(a.image, fixture_sha256=NETWORK_SMOKE_FILES_FIXTURE_SHA256))
+        analysis = replace(a, image=replace(dynamic.image, simulator_neighbor_sha256=neighbor.sha256))
+        simulator = replace(s, image=replace(s.image, analysis_neighbor_sha256=a.peer_enrollment.sha256))
+        expected = replace(self.lab, analysis=analysis, simulator=simulator)
+        self._populate(expected)
+        loaded = self._load()
+        self.assertEqual(loaded, expected)
+        self.assertFalse(loaded.capture_qdisc)
+        self.assertNotEqual(loaded.sha256, replace(self.lab, analysis=dynamic).sha256)
+        retained = loaded.provenance
+        self.assertEqual(type(retained).decode(retained.encoded()), retained)
+        for left, right in (
+            (dynamic.image, simulator.image), (analysis.image, s.image),
+            (replace(analysis.image, simulator_neighbor_sha256="e" * 64), simulator.image),
+            (analysis.image, replace(simulator.image, analysis_neighbor_sha256="e" * 64)),
+        ):
+            self._json("analysis-image.json", left.to_dict())
+            self._json("simulator-image.json", right.to_dict())
+            with self.subTest(layer="lab", left=left, right=right), self.assertRaisesRegex(ConfigurationError, "reciprocal"):
+                self._load()
+            with self.subTest(layer="provenance", left=left, right=right), self.assertRaisesRegex(ValueError, "reciprocal"):
+                replace(retained, analysis_image=left, simulator_image=right)
+        self._json("analysis-image.json", dynamic.image.to_dict())
+        self._json("simulator-image.json", s.image.to_dict() | {"analysis_neighbor_sha256": None})
+        with self.assertRaisesRegex(ConfigurationError, "omitted"):
             self._load()
 
     def test_dns_qdisc_permanent_neighbors_require_both_pins_and_the_exact_simulator(self):

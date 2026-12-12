@@ -5,6 +5,7 @@ import stat
 import unittest
 from base64 import b64decode
 from contextlib import ExitStack, nullcontext
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -154,6 +155,44 @@ class SimulatorPairedSetupTests(unittest.TestCase):
                 self.records[init.DNS_QDISC_PERMANENT_NEIGHBORS_FILE] = raw_marker
                 if analysis is not None:
                     self.records[init.DNS_QDISC_ANALYSIS_PEER_FILE] = analysis.canonical_json
+                init._configure_paired_boot(12.5)
+        self.configure.assert_not_called()
+        self.load_module.assert_not_called()
+        self.netem.assert_not_called()
+
+    def test_ordinary_permanent_neighbor_preserves_the_regular_worker_profile(self):
+        analysis = AnalysisPeerEnrollment("02:00:00:00:00:01", self.peer.link_policy_sha256)
+        self.records[init.ANALYSIS_NEIGHBOR_FILE] = analysis.canonical_json
+        namespace = NetworkNamespaceIdentity(boot_id="11111111-2222-4333-8444-555555555555", device=7, inode=31)
+        observed = SimulatorPeerNeighborObservation(
+            namespace, 2, "192.0.2.1", analysis.analysis_mac, b"neighbor", b"[]\n", self.peer.simulator_mac,
+        )
+        self.configure.return_value = observed
+        paired = init._configure_paired_boot(12.5)
+        self.configure.assert_called_once_with(self.peer.simulator_mac, peer_mac=analysis.analysis_mac, deadline=12.5)
+        self.assertIsNone(paired.analysis_enrollment)
+        self.assertIs(paired.neighbors, observed)
+        self.netem.assert_called_once_with(compile_simulation(self.boot.world).netem, deadline=12.5)
+        for bad in (
+            None, replace(observed, ifindex=3), replace(observed, peer_address="192.0.2.2"),
+            replace(observed, peer_mac=self.peer.simulator_mac), replace(observed, local_mac=analysis.analysis_mac),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(init.SimulatorInitError):
+                self.configure.return_value = bad
+                init._configure_paired_boot(12.5)
+
+    def test_ordinary_neighbor_rejects_ambiguous_or_invalid_sidecars_before_link_setup(self):
+        analysis = AnalysisPeerEnrollment("02:00:00:00:00:01", self.peer.link_policy_sha256)
+        marker = {init.DNS_QDISC_PERMANENT_NEIGHBORS_FILE: init.DNS_QDISC_PERMANENT_NEIGHBORS_MARKER}
+        queue = {init.DNS_QDISC_ANALYSIS_PEER_FILE: analysis.canonical_json}
+        for raw, extra in (
+            (analysis.canonical_json, queue), (analysis.canonical_json, marker), (analysis.canonical_json, queue | marker),
+            (replace(analysis, analysis_mac=self.peer.simulator_mac).canonical_json, {}),
+            (replace(analysis, link_policy_sha256="d" * 64).canonical_json, {}),
+            (analysis.canonical_json + b"\n", {}),
+        ):
+            with self.subTest(raw=raw, extra=extra), self.assertRaises(init.SimulatorInitError):
+                self.records = {init._PEER_ENROLLMENT: self.peer.canonical_json, init.ANALYSIS_NEIGHBOR_FILE: raw, **extra}
                 init._configure_paired_boot(12.5)
         self.configure.assert_not_called()
         self.load_module.assert_not_called()
@@ -442,6 +481,36 @@ class SimulatorInitMainTests(unittest.TestCase):
             init.main()
         self.events.open.assert_not_called()
         self.events.launch.assert_not_called()
+        self.events.poweroff.assert_called_once_with()
+
+    def test_probe_rejects_analysis_sidecars_even_without_queue_marker(self):
+        self.events.guard.return_value = init._BOOT_MARKER
+        for sidecar in (init.ANALYSIS_NEIGHBOR_FILE, init.DNS_QDISC_ANALYSIS_PEER_FILE):
+            def read(name, maximum):
+                if name == sidecar:
+                    return b"unexpected"
+                raise FileNotFoundError(name)
+
+            with self.subTest(sidecar=sidecar), patch.object(init, "_read_boot_record", side_effect=read):
+                with self.assertRaisesRegex(init.SimulatorInitError, "require paired boot"):
+                    init.main()
+        self.events.open.assert_not_called()
+        self.events.launch.assert_not_called()
+
+    def test_ordinary_permanent_neighbor_starts_services_without_waiting_for_a_terminal_query(self):
+        self.events.guard.return_value = init._PAIRED_BOOT_MARKER
+        paired = init._PairedBoot(sentinel.boot, sentinel.peer, sentinel.netem, b"link", None, sentinel.neighbors)
+        with (
+            patch.object(init, "_configure_paired_boot", return_value=paired),
+            patch.object(init, "_console_writer", return_value=sentinel.writer),
+            patch.object(init, "_write_console_frame") as emit,
+            patch.object(window, "run_simulator_qdisc_window") as queue,
+        ):
+            init.main()
+        queue.assert_not_called()
+        self.assertEqual(emit.call_args.args[:3], (4, sentinel.writer, b"link"))
+        self.events.launch.assert_called_once_with(3, 4)
+        self.events.wait.assert_called_once()
         self.events.poweroff.assert_called_once_with()
 
     def test_queue_failure_reports_only_reviewed_locations_and_preserves_shutdown(self):

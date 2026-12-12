@@ -16,6 +16,7 @@ from .worlds import WorldPlan, validate_world
 
 
 MAX_SIMULATOR_BOOT_BYTES = 8192
+ANALYSIS_NEIGHBOR_FILE = "analysis-neighbor.v1.json"
 DNS_QDISC_ANALYSIS_PEER_FILE = "dns-qdisc-analysis-peer.v1.json"
 DNS_QDISC_PERMANENT_NEIGHBORS_FILE = "dns-qdisc-permanent-neighbors.v1"
 DNS_QDISC_PERMANENT_NEIGHBORS_MARKER = b"CHAMELEON_DNS_QDISC_PERMANENT_NEIGHBORS_V1\n"
@@ -50,6 +51,7 @@ class SimulatorImageReceipt:
     common_archive_members_v1_sha256: str | None = None
     dns_qdisc_analysis_peer_sha256: str | None = None
     dns_qdisc_permanent_neighbors: bool | None = None
+    analysis_neighbor_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not all(map(_valid_digest, (
@@ -73,6 +75,11 @@ class SimulatorImageReceipt:
             self.dns_qdisc_permanent_neighbors is not True or self.dns_qdisc_analysis_peer_sha256 is None
         ):
             raise SimulatorBootError("Simulator image receipt requires the paired DNS qdisc analysis peer for permanent neighbors")
+        if self.analysis_neighbor_sha256 is not None and (
+            self.peer_enrollment_sha256 is None or self.dns_qdisc_analysis_peer_sha256 is not None
+            or not _valid_digest(self.analysis_neighbor_sha256)
+        ):
+            raise SimulatorBootError("The analysis neighbor digest requires a paired simulator without the DNS queue profile")
         if (
             type(self.runtime_files) is not int or self.runtime_files < 1
             or type(self.runtime_bytes) is not int or self.runtime_bytes < 1
@@ -89,6 +96,8 @@ class SimulatorImageReceipt:
             del data["dns_qdisc_analysis_peer_sha256"]
         if self.dns_qdisc_permanent_neighbors is None:
             del data["dns_qdisc_permanent_neighbors"]
+        if self.analysis_neighbor_sha256 is None:
+            del data["analysis_neighbor_sha256"]
         return data
 
 

@@ -7,10 +7,10 @@ from hashlib import sha256
 from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import EvidenceError, _SHA256, _fields, canonical_json
 from .network_smoke_enrollment import (
-    NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS,
+    PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS,
     AnalysisPeerEnrollment, NetworkSmokeBuildReceipt, decode_network_smoke_image_receipt, enroll_analysis_peer,
 )
-from .paired_network_smoke_evidence import require_paired_dns_neighbor_mode
+from .paired_network_smoke_evidence import require_paired_neighbor_mode
 from .probe_profile import NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE
 from .simulation import compile_simulation
 from .simulator_boot import SimulatorBootEnrollment, SimulatorBootError, SimulatorImageReceipt, decode_simulator_boot
@@ -83,11 +83,8 @@ class PairedImageSet:
             raise PairedImageSetError("The distinct paired image receipts must bind the exact original link and boot enrollment")
         if analysis.fixture_sha256 in PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS and self.simulator_boot.pins.dns_sha256 is None:
             raise PairedImageSetError("Paired DNS measurement images require the enrolled simulated DNS provider")
-        queue_peer = analysis_peer.sha256 if analysis.fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256 else None
-        if simulator.dns_qdisc_analysis_peer_sha256 != queue_peer:
-            raise PairedImageSetError("The paired DNS queue images must bind the same analysis peer and profile")
         try:
-            require_paired_dns_neighbor_mode(analysis, simulator, simulator_peer)
+            require_paired_neighbor_mode(analysis, simulator, analysis_peer, simulator_peer)
         except EvidenceError as exc:
             raise PairedImageSetError(str(exc)) from exc
         if simulator.netem_module_sha256 is not None and compile_simulation(world).netem is None:

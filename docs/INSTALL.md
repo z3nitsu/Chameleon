@@ -240,6 +240,10 @@ python -m tools.build_paired_images \
   --fixture-version v2 --output "$IMAGES"
 ```
 
+The v2 build resolves its peer with ARP by default. For a separate control, add `--permanent-neighbors` to the paired v2 build above. The builder installs each enrolled peer’s IPv4 and Ethernet mapping on the opposite guest. Both images must come from the same reviewed link. For individual builds, give `tools.build_network_smoke` the simulator peer file with `--simulator-neighbor` and `tools.build_simulator_image` the analysis peer file with `--analysis-neighbor`. Each builder still needs its own `--peer-enrollment`. The DNS queue fixture retains its separate automatic neighbor enrollment.
+
+Use a distinct enrollment, state directory and paired image set for each control. Keep the application, resolved world and capture options fixed. Record the neighbor mode with the results. A change in the number of ARP frames can change which packets encounter a seeded egress impairment. A [repeatability study](COMPARISON.md#verify-recorded-repeatability-across-worlds) requires one paired enrollment within each world.
+
 Choose a new output directory under an existing protected parent. A complete set includes both boot archives, both image receipts, and the canonical boot and peer records. Retain the SHA-256 of `complete.json` independently. When the set moves to the intended lab, use that pin to verify its exact inventory and peer assignments before enrolling the role files.
 
 ```sh

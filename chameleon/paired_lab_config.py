@@ -197,7 +197,7 @@ def _simulator_image(value: object) -> SimulatorImageReceipt:
     data = decode_json_object(raw)
     optional = {
         "netem_module_sha256", "common_archive_members_v1_sha256", "dns_qdisc_analysis_peer_sha256",
-        "dns_qdisc_permanent_neighbors",
+        "dns_qdisc_permanent_neighbors", "analysis_neighbor_sha256",
     }
     fields = _SIMULATOR_IMAGE_FIELDS | (data.keys() & optional)
     if "common_archive_members_v1_sha256" in data and data["common_archive_members_v1_sha256"] is None:
@@ -206,6 +206,8 @@ def _simulator_image(value: object) -> SimulatorImageReceipt:
         raise ConfigurationError("The simulator DNS qdisc analysis peer digest must be omitted when unavailable")
     if "dns_qdisc_permanent_neighbors" in data and data["dns_qdisc_permanent_neighbors"] is not True:
         raise ConfigurationError("The simulator permanent neighbor mode must be true or omitted")
+    if "analysis_neighbor_sha256" in data and data["analysis_neighbor_sha256"] is None:
+        raise ConfigurationError("The simulator analysis neighbor digest must be omitted when unavailable")
     return SimulatorImageReceipt(**_fields(data, fields, "simulator image receipt"))
 
 

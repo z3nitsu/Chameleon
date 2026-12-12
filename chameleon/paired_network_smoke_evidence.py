@@ -13,7 +13,8 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import MAX_EVENT_BYTES, EvidenceError, canonical_json
 from .events import Collector, RawReference
 from .network_smoke_enrollment import (
-    AnalysisPeerEnrollment, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NetworkSmokeBuildReceipt, SimulatorNeighborEnrollment,
+    AnalysisPeerEnrollment, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FILES_FIXTURE_SHA256,
+    NetworkSmokeBuildReceipt, SimulatorNeighborEnrollment,
     decode_analysis_peer, decode_network_smoke_image_receipt,
 )
 from .paired_host_admission import PairedHostAdmission
@@ -41,15 +42,24 @@ def _is_digest(value: object) -> bool:
     return type(value) is str and _DIGEST.fullmatch(value) is not None
 
 
-def require_paired_dns_neighbor_mode(
-    analysis: NetworkSmokeBuildReceipt, simulator: SimulatorImageReceipt, peer: SimulatorPeerEnrollment,
+def require_paired_neighbor_mode(
+    analysis: NetworkSmokeBuildReceipt, simulator: SimulatorImageReceipt,
+    analysis_peer: AnalysisPeerEnrollment, simulator_peer: SimulatorPeerEnrollment,
 ) -> None:
-    """Tie the analysis neighbor to the simulator that verifies the reciprocal entry."""
-    expected = None
-    if simulator.dns_qdisc_permanent_neighbors is True:
-        expected = SimulatorNeighborEnrollment(peer.simulator_mac, peer.link_policy_sha256).sha256
-    if analysis.dns_qdisc_simulator_neighbor_sha256 != expected:
+    """Bind both guest images to the enrolled endpoints and the same neighbor policy."""
+    queue = analysis.fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256
+    if simulator.dns_qdisc_analysis_peer_sha256 != (analysis_peer.sha256 if queue else None):
+        raise EvidenceError("The paired DNS queue images must bind the same analysis peer and profile")
+    opposite = SimulatorNeighborEnrollment(simulator_peer.simulator_mac, simulator_peer.link_policy_sha256).sha256
+    expected_queue_neighbor = opposite if simulator.dns_qdisc_permanent_neighbors is True else None
+    if analysis.dns_qdisc_simulator_neighbor_sha256 != expected_queue_neighbor:
         raise EvidenceError("Paired DNS queue images require matching permanent neighbor enrollment for the exact simulator peer")
+    if analysis.simulator_neighbor_sha256 is not None or simulator.analysis_neighbor_sha256 is not None:
+        if (
+            analysis.fixture_sha256 != NETWORK_SMOKE_FILES_FIXTURE_SHA256
+            or analysis.simulator_neighbor_sha256 != opposite or simulator.analysis_neighbor_sha256 != analysis_peer.sha256
+        ):
+            raise EvidenceError("Permanent v2 neighbors require reciprocal pins for the exact enrolled peers")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -127,11 +137,7 @@ class PairedNetworkSmokeProvenance:
             or self.analysis_peer.analysis_mac == self.simulator_peer.simulator_mac
         ):
             raise EvidenceError("Paired image or peer enrollment differs from the reviewed pair")
-        queue_peer = self.simulator_image.dns_qdisc_analysis_peer_sha256
-        queue_fixture = self.analysis_image.fixture_sha256 == NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256
-        if (queue_peer is not None) != queue_fixture or (queue_fixture and queue_peer != self.analysis_peer.sha256):
-            raise EvidenceError("Paired queue evidence requires matching analysis and simulator image profiles")
-        require_paired_dns_neighbor_mode(self.analysis_image, self.simulator_image, self.simulator_peer)
+        require_paired_neighbor_mode(self.analysis_image, self.simulator_image, self.analysis_peer, self.simulator_peer)
         if self.simulator_image.runtime_files > 2**31 - 1 or self.simulator_image.runtime_bytes > 2**63 - 1:
             raise EvidenceError("Paired evidence requires a bounded simulator runtime image")
 

@@ -10,8 +10,9 @@ from unittest.mock import Mock, call, patch
 
 from chameleon import network_smoke_init as init
 from chameleon.network_smoke_enrollment import (
-    DNS_QDISC_SIMULATOR_NEIGHBOR_FILE, MAX_ANALYSIS_PEER_BYTES, SimulatorNeighborEnrollment,
-    decode_analysis_peer, enroll_analysis_peer,
+    DNS_QDISC_SIMULATOR_NEIGHBOR_FILE, MAX_ANALYSIS_PEER_BYTES, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256,
+    NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_SHA256, NETWORK_SMOKE_SIMULATOR_NEIGHBOR_FILE,
+    SimulatorNeighborEnrollment, decode_analysis_peer, enroll_analysis_peer,
 )
 from chameleon.simulator_peer import SimulatorPeerError
 from test_simulator_link import POLICY
@@ -76,6 +77,57 @@ class AnalysisPeerSidecarTests(unittest.TestCase):
         self.recheck = self.enterContext(patch.object(init, "_check_chain"))
         self.enterContext(patch.object(init, "_linux_flags", return_value=(0x10000, 0x20000)))
         self.enterContext(patch.object(init, "os", self.os))
+
+    def test_neighbor_records_are_optional_exclusive_and_bound_to_the_installed_fixture(self):
+        neighbor = SimulatorNeighborEnrollment(POLICY.simulator.mac_address, POLICY.sha256)
+        self.reader.read.return_value = neighbor.canonical_json
+        self.file.st_size = len(neighbor.canonical_json)
+        fixture = Mock()
+        supervisor = SimpleNamespace(_network_fixture=fixture)
+        self.enterContext(patch.dict(sys.modules, {"chameleon.network_smoke_supervisor": supervisor}))
+        present = set()
+
+        def lookup(name, fd):
+            self.assertEqual(fd, 60)
+            if name not in present:
+                raise FileNotFoundError
+            return self.file
+
+        self.entry.side_effect = lookup
+        self.assertIsNone(init._read_simulator_neighbor())
+        fixture.assert_not_called()
+        for name, digest in (
+            (NETWORK_SMOKE_SIMULATOR_NEIGHBOR_FILE, NETWORK_SMOKE_FILES_FIXTURE_SHA256),
+            (DNS_QDISC_SIMULATOR_NEIGHBOR_FILE, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256),
+        ):
+            with self.subTest(name=name):
+                present = {name}
+                fixture.return_value = ("fixture", digest)
+                self.assertEqual(init._read_simulator_neighbor(), neighbor)
+                self.os.open.assert_called_once_with(name, 0x20000, dir_fd=60)
+                self.os.open.reset_mock()
+                profiles = {NETWORK_SMOKE_FIXTURE_SHA256, NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256}
+                for other in profiles - {digest}:
+                    fixture.return_value = ("fixture", other)
+                    with self.assertRaisesRegex(ValueError, "installed network fixture"):
+                        init._read_simulator_neighbor()
+                    self.os.open.assert_not_called()
+        present = {NETWORK_SMOKE_SIMULATOR_NEIGHBOR_FILE, DNS_QDISC_SIMULATOR_NEIGHBOR_FILE}
+        with self.assertRaisesRegex(ValueError, "conflicting simulator neighbor"):
+            init._read_simulator_neighbor()
+        self.os.open.assert_not_called()
+
+    def test_selected_neighbor_must_remain_present_and_canonical(self):
+        supervisor = SimpleNamespace(_network_fixture=lambda: ("fixture", NETWORK_SMOKE_FILES_FIXTURE_SHA256))
+        self.enterContext(patch.dict(sys.modules, {"chameleon.network_smoke_supervisor": supervisor}))
+        self.entry.side_effect = (FileNotFoundError(), self.file, FileNotFoundError())
+        with self.assertRaises(FileNotFoundError):
+            init._read_simulator_neighbor()
+        self.os.open.assert_not_called()
+        self.entry.side_effect = (FileNotFoundError(), self.file, self.file, self.file)
+        with self.assertRaisesRegex(ValueError, "simulator neighbor enrollment"):
+            init._read_simulator_neighbor()
+        self.os.close.assert_called_once_with(61)
 
     def test_sidecar_is_anchored_bounded_and_binds_only_the_enrolled_analysis_role(self):
         result = init._read_peer()
@@ -161,10 +213,12 @@ class AnalysisNetworkPreparationTests(unittest.TestCase):
         self.assertEqual(self.descend.call_args.args[1:], (70, "class", "net"))
         self.assertEqual(self.os.path.lexists.call_args_list, [
             call(f"{PEER_DIR}/{SIDE_CAR}"), call(f"{PEER_DIR}/{DNS_QDISC_SIMULATOR_NEIGHBOR_FILE}"),
+            call(f"{PEER_DIR}/{NETWORK_SMOKE_SIMULATOR_NEIGHBOR_FILE}"),
         ])
-        self.os.path.lexists.return_value = True
-        with self.assertRaisesRegex(ValueError, "cannot contain a paired peer"):
-            init._prepare_network(ZERO_NIC)
+        for sidecar in (SIDE_CAR, DNS_QDISC_SIMULATOR_NEIGHBOR_FILE, NETWORK_SMOKE_SIMULATOR_NEIGHBOR_FILE):
+            self.os.path.lexists.side_effect = {f"{PEER_DIR}/{sidecar}"}.__contains__
+            with self.subTest(sidecar=sidecar), self.assertRaisesRegex(ValueError, "cannot contain a paired peer"):
+                init._prepare_network(ZERO_NIC)
         self.os.path.lexists.reset_mock()
         self.names = ["lo", "eth0"]
         with self.assertRaisesRegex(ValueError, "interface inventory"):

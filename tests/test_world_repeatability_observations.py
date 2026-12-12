@@ -10,7 +10,9 @@ import test_paired_http_store as paired_fixture
 from chameleon.controller import Outcome
 from chameleon.evidence import EvidenceBundle, EvidenceWriter, _raw_path
 from chameleon.events import EventType, RawReference
-from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_SHA256
+from chameleon.network_smoke_enrollment import (
+    NETWORK_SMOKE_FILES_FIXTURE_SHA256, NETWORK_SMOKE_FIXTURE_SHA256, SimulatorNeighborEnrollment,
+)
 from chameleon.paired_http_console import encode_http_console_row
 from chameleon.paired_network_smoke_evidence import PAIRED_STARTUP_ARTIFACT
 from chameleon.smoke_capture import Stream, decode_network_smoke_capture
@@ -40,13 +42,21 @@ class WorldRepeatabilityObservationsTests(unittest.TestCase):
         return self.files.seal(digest, raw, run_id=run_id, interrupted=interrupted,
                                outcome=Outcome.COMPLETED if include_unlink else Outcome.CANCELLED)[0]
 
-    def paired(self, *, dns_code=0, http_code=200, timeout_dns=False, retain_scope=False):
+    def paired(self, *, dns_code=0, http_code=200, timeout_dns=False, retain_scope=False, permanent=False):
         staged = paired_fixture.PairedHttpStoreTests()
         self.addCleanup(staged.doCleanups)
         staged.setUp()
         digest = NETWORK_SMOKE_FILES_FIXTURE_SHA256
         staged.spec = replace(staged.spec, fixture_sha256=digest)
         staged.paired = replace(staged.paired, analysis_image=replace(staged.paired.analysis_image, fixture_sha256=digest))
+        if permanent:
+            a, s = staged.paired.analysis_peer, staged.paired.simulator_peer
+            neighbor = SimulatorNeighborEnrollment(s.simulator_mac, s.link_policy_sha256)
+            staged.paired = replace(
+                staged.paired,
+                analysis_image=replace(staged.paired.analysis_image, simulator_neighbor_sha256=neighbor.sha256),
+                simulator_image=replace(staged.paired.simulator_image, analysis_neighbor_sha256=a.sha256),
+            )
         staged.reservation.update(spec=staged.spec, paired=staged.paired)
         stage_paired_readiness(staged, retain_scope=retain_scope)
         if timeout_dns:
@@ -122,12 +132,19 @@ class WorldRepeatabilityObservationsTests(unittest.TestCase):
         with self.assertRaisesRegex(WorldRepeatabilityObservationError, "paired deployment"):
             self.assess(resealed)
 
+    def test_permanent_peer_policy_is_disclosed_from_sealed_enrollment(self):
+        bundle, world, _, _ = self.paired(permanent=True)
+        report = self.assess(bundle, world=world, scope=_SCOPE)
+        self.assertTrue(report["matches"])
+        self.assertEqual(report["paired_readiness"]["enrolled_neighbor_mode"], "permanent")
+
     def test_connected_requires_both_correlated_sources_and_the_independent_dns_pin(self):
         bundle, world, frames, line = self.paired()
         report = self.assess(bundle, world=world, scope=_SCOPE)
         self.assertTrue(report["matches"])
         self.assertEqual(report["expected_exit_code"], 0)
         self.assertEqual(report["evidence_status"], "complete")
+        self.assertEqual(report["paired_readiness"]["enrolled_neighbor_mode"], "dynamic")
         self.assertIn(b"CHAMELEON_SIMULATOR_LINK_V1 ", bundle.inspect(RawReference.from_mapping(report["paired_readiness"]["link"])))
         self.assertEqual([report[kind]["expected_code"] for kind in ("dns", "http")], [0, 200])
         self.assertEqual([report[kind]["status"] for kind in ("dns", "http")], ["corroborated", "corroborated"])

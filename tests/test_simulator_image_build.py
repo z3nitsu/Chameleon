@@ -31,6 +31,7 @@ INIT = REPOSITORY / "fixtures" / "simulator_guest_init.sh"
 ENROLLMENT = "etc/chameleon/simulator-boot.v1.json"
 PEER = "etc/chameleon/simulator-peer.v1.json"
 NETEM = "etc/chameleon/sch_netem.ko"
+ANALYSIS_NEIGHBOR = "etc/chameleon/analysis-neighbor.v1.json"
 DNS_QDISC_ANALYSIS_PEER = "etc/chameleon/dns-qdisc-analysis-peer.v1.json"
 DNS_QDISC_PERMANENT_NEIGHBORS = "etc/chameleon/dns-qdisc-permanent-neighbors.v1"
 IPADDRESS = "usr/lib/python3.14/ipaddress.py"
@@ -50,7 +51,7 @@ def common_archive_digest(entries: dict[str, tuple[tuple[int, ...], bytes]]) -> 
     return sha256(json.dumps({"version": 1, "members": members}, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
 
-def guest_modules(*, dns_qdisc=False) -> set[str]:
+def guest_modules(*, dns_qdisc=False, permanent_neighbors=False) -> set[str]:
     """Resolve explicit relative imports without executing packaged code."""
     required = {"__init__"}
     pending = ["simulator_init", "simulator_entry"]
@@ -65,9 +66,12 @@ def guest_modules(*, dns_qdisc=False) -> set[str]:
         tree = ast.parse(source)
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.level == 1:
-                if module == "simulator_init" and node.module == "simulator_qdisc_window" and not dns_qdisc:
+                if module == "simulator_init" and (
+                    (node.module == "simulator_qdisc_window" and not dns_qdisc)
+                    or (node.module == "network_smoke_enrollment" and not permanent_neighbors)
+                ):
                     if node in tree.body:
-                        raise AssertionError("The optional simulator window must not be imported by legacy boot")
+                        raise AssertionError("Optional peer modules must not be imported by legacy boot")
                     continue
                 pending.extend([node.module] if node.module else [alias.name for alias in node.names])
     return {f"{name}.py" for name in required}
@@ -120,13 +124,13 @@ class SimulatorImageBuildTests(unittest.TestCase):
         return sha256(raw)
 
     def build(self, *, busybox_digest=None, manifest_digest=None, output=None, peer_enrollment=None,
-              netem_module=None, netem_module_sha256=None, dns_qdisc_analysis_peer=None):
+              netem_module=None, netem_module_sha256=None, dns_qdisc_analysis_peer=None, analysis_neighbor=None):
         return image.build_simulator_image(
             self.busybox, sha256(self.busybox_bytes) if busybox_digest is None else busybox_digest,
             self.runtime, self.manifest_path, self.write_manifest() if manifest_digest is None else manifest_digest,
             self.enrollment_path, self.output if output is None else output,
             peer_enrollment=peer_enrollment, netem_module=netem_module, netem_module_sha256=netem_module_sha256,
-            dns_qdisc_analysis_peer=dns_qdisc_analysis_peer,
+            dns_qdisc_analysis_peer=dns_qdisc_analysis_peer, analysis_neighbor=analysis_neighbor,
         )
 
     def test_exact_sorted_archive_members_root_ownership_and_receipt(self):
@@ -231,6 +235,8 @@ class SimulatorImageBuildTests(unittest.TestCase):
         legacy_archive = archive_entries(gzip.decompress(self.output.read_bytes()))
         self.assertNotIn(DNS_QDISC_ANALYSIS_PEER, legacy_archive)
         self.assertNotIn(DNS_QDISC_PERMANENT_NEIGHBORS, legacy_archive)
+        self.assertNotIn(ANALYSIS_NEIGHBOR, legacy_archive)
+        self.assertNotIn("analysis_neighbor_sha256", normal.to_dict())
         self.assertNotIn("dns_qdisc_analysis_peer_sha256", normal.to_dict())
         self.assertNotIn("dns_qdisc_permanent_neighbors", normal.to_dict())
         self.assertEqual({name.removeprefix(PROJECT) for name in legacy_archive if name.startswith(PROJECT)}, guest_modules())
@@ -256,6 +262,8 @@ class SimulatorImageBuildTests(unittest.TestCase):
         ))
         self.assertEqual(receipt.dns_qdisc_analysis_peer_sha256, analysis.sha256)
         self.assertIs(receipt.dns_qdisc_permanent_neighbors, True)
+        self.assertNotIn(ANALYSIS_NEIGHBOR, entries)
+        self.assertNotIn("analysis_neighbor_sha256", receipt.to_dict())
         self.assertNotIn("dns_qdisc_permanent_neighbors", replace(receipt, dns_qdisc_permanent_neighbors=None).to_dict())
         self.assertEqual(receipt.archive_sha256, sha256(archive))
         self.assertEqual(receipt.common_archive_members_v1_sha256, common_archive_digest(entries))
@@ -273,6 +281,69 @@ class SimulatorImageBuildTests(unittest.TestCase):
         ):
             with self.subTest(alterations=alterations), self.assertRaises(SimulatorBootError):
                 replace(receipt, **alterations)
+
+    def test_permanent_analysis_neighbor_for_ordinary_workers_is_immutable_and_reproducible(self):
+        for name in ("usr/sbin/ip", "usr/sbin/tc"):
+            self.runtime_files[name] = runtime_elf(INTERPRETER)
+            self.stage(name, self.runtime_files[name])
+        analysis = enroll_analysis_peer(POLICY)
+        peer_path = self.root / "simulator.json"
+        peer_path.write_bytes(enroll_simulator_peer(self.write_enrollment("slow-internet"), POLICY).canonical_json)
+        analysis_path = self.root / "analysis.json"
+        analysis_path.write_bytes(analysis.canonical_json)
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(image.main([
+                "--busybox", str(self.busybox), "--busybox-sha256", sha256(self.busybox_bytes),
+                "--runtime-root", str(self.runtime), "--runtime-manifest", str(self.manifest_path),
+                "--runtime-manifest-sha256", self.write_manifest(), "--boot-enrollment", str(self.enrollment_path),
+                "--peer-enrollment", str(peer_path), "--analysis-neighbor", str(analysis_path), "--output", str(self.output),
+            ]), 0)
+        receipt = SimulatorImageReceipt(**json.loads(stdout.getvalue()))
+        raw = self.output.read_bytes()
+        entries = archive_entries(gzip.decompress(raw))
+        fields, data = entries[ANALYSIS_NEIGHBOR]
+        self.assertEqual((fields[1], fields[2:6], data), (stat.S_IFREG | 0o444, (0, 0, 1, 0), analysis.canonical_json))
+        self.assertEqual(receipt.analysis_neighbor_sha256, analysis.sha256)
+        self.assertEqual(receipt.archive_sha256, sha256(raw))
+        self.assertEqual(receipt.common_archive_members_v1_sha256, common_archive_digest(entries))
+        self.assertNotIn("dns_qdisc_analysis_peer_sha256", receipt.to_dict())
+        self.assertNotIn("dns_qdisc_permanent_neighbors", receipt.to_dict())
+        self.assertNotIn(DNS_QDISC_ANALYSIS_PEER, entries)
+        self.assertNotIn(DNS_QDISC_PERMANENT_NEIGHBORS, entries)
+        modules = {name.removeprefix(PROJECT) for name in entries if name.startswith(PROJECT)}
+        self.assertEqual(modules, guest_modules(permanent_neighbors=True))
+        self.assertEqual(modules - guest_modules(), {"network_smoke_enrollment.py"})
+        repeated = self.root / "repeat.cpio.gz"
+        self.assertEqual(self.build(output=repeated, peer_enrollment=peer_path, analysis_neighbor=analysis_path), receipt)
+        self.assertEqual(repeated.read_bytes(), raw)
+        for changes in (
+            {"analysis_neighbor_sha256": "A" * 64}, {"analysis_neighbor_sha256": True}, {"peer_enrollment_sha256": None},
+            {"dns_qdisc_analysis_peer_sha256": analysis.sha256}, {"dns_qdisc_permanent_neighbors": True},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(SimulatorBootError):
+                replace(receipt, **changes)
+
+    def test_permanent_analysis_neighbor_requires_an_exact_distinct_peer_and_no_queue_profile(self):
+        peer = enroll_simulator_peer(self.enrollment, POLICY)
+        analysis = enroll_analysis_peer(POLICY)
+        peer_path = self.root / "simulator.json"
+        peer_path.write_bytes(peer.canonical_json)
+        analysis_path = self.root / "analysis.json"
+        analysis_path.write_bytes(analysis.canonical_json)
+        with self.assertRaisesRegex(image.SimulatorImageBuildError, "requires a paired simulator"):
+            self.build(analysis_neighbor=analysis_path)
+        with self.assertRaisesRegex(image.SimulatorImageBuildError, "cannot be combined"):
+            self.build(peer_enrollment=peer_path, analysis_neighbor=analysis_path, dns_qdisc_analysis_peer=analysis_path)
+        for raw in (
+            replace(analysis, analysis_mac=peer.simulator_mac).canonical_json,
+            replace(analysis, link_policy_sha256="0" * 64).canonical_json,
+            analysis.canonical_json + b"\n",
+        ):
+            analysis_path.write_bytes(raw)
+            with self.subTest(raw=raw), self.assertRaisesRegex(image.SimulatorImageBuildError, "analysis peer|canonical bytes"):
+                self.build(peer_enrollment=peer_path, analysis_neighbor=analysis_path)
+        self.assertFalse(self.output.exists())
 
     def test_dns_qdisc_request_refuses_foreign_peer_missing_runtime_or_disabled_dns(self):
         peer = enroll_simulator_peer(self.enrollment, POLICY)

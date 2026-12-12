@@ -123,7 +123,7 @@ The simulator’s version 1 common archive digest omits the simulator boot recor
 
 ### Verify recorded repeatability across worlds
 
-Use the same reviewed `network-smoke` v2 fixture and configured execution timeout for all runs. Select at least three distinct Blackout runs and at least one run in each of Ghost Internet, Broken Internet, Slow Internet, and Custom. Runs within each world must share their effective world, lab and snapshot, collector versions, and required collection policy. Retain the manifest digests and any independent DNS scopes needed to verify earlier captures.
+Use the same reviewed `network-smoke` v2 fixture and configured execution timeout for all runs. In each connected run with verified startup, `paired_readiness.enrolled_neighbor_mode` identifies the dynamic or permanent policy from the sealed image receipts. It describes the configured policy. The transport capture excludes ARP and cannot confirm an address-resolution exchange. Compare distinct neighbor policies in separate studies and retain both sets of outcomes. Select at least three distinct Blackout runs and at least one run in each of Ghost Internet, Broken Internet, Slow Internet, and Custom. Runs within each world must share their effective world, lab and snapshot, collector versions, and required collection policy. Retain the manifest digests and any independent DNS scopes needed to verify earlier captures.
 
 Build the zero-NIC analysis image with `--fixture-version v2` and use `network-smoke run` for the Blackout baselines. Use `paired run` with `--capture-dns --capture-http` for the checked-in Ghost, Broken, and Slow worlds, and with `--capture-http` for the checked-in Custom world. [Operator procedures](INSTALL.md#live-linux-operations)
 

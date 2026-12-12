@@ -18,7 +18,8 @@ from .host_link_identity import _descend, _open_directory, _read_entry, _require
 from .link_upper_state import _require_sysfs
 from .network_smoke_enrollment import (
     DNS_QDISC_SIMULATOR_NEIGHBOR_FILE, MAX_ANALYSIS_PEER_BYTES, MAX_SIMULATOR_NEIGHBOR_BYTES,
-    AnalysisPeerEnrollment, SimulatorNeighborEnrollment,
+    NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_FILES_FIXTURE_SHA256,
+    NETWORK_SMOKE_SIMULATOR_NEIGHBOR_FILE, AnalysisPeerEnrollment, SimulatorNeighborEnrollment,
     decode_analysis_peer, decode_simulator_neighbor,
 )
 from .simulator_peer import configure_analysis_peer
@@ -31,6 +32,10 @@ _ZERO_NIC = b"chameleon.analysis=zero-nic-v1"
 _PAIRED = b"chameleon.analysis=paired-v1"
 _PEER_DIRECTORY = "/etc/chameleon"
 _PEER_FILE = "analysis-peer.v1.json"
+_NEIGHBOR_FIXTURES = {
+    DNS_QDISC_SIMULATOR_NEIGHBOR_FILE: NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256,
+    NETWORK_SMOKE_SIMULATOR_NEIGHBOR_FILE: NETWORK_SMOKE_FILES_FIXTURE_SHA256,
+}
 
 
 def _boot_profile(*, allowed: frozenset[bytes] = frozenset({_ZERO_NIC, _PAIRED})) -> bytes:
@@ -56,13 +61,28 @@ def _read_peer() -> AnalysisPeerEnrollment:
 
 
 def _read_simulator_neighbor() -> SimulatorNeighborEnrollment | None:
-    try:
-        raw = _read_sidecar(
-            DNS_QDISC_SIMULATOR_NEIGHBOR_FILE, MAX_SIMULATOR_NEIGHBOR_BYTES, "The enrolled simulator neighbor",
-        )
-    except FileNotFoundError:
-        return None
-    return decode_simulator_neighbor(raw)
+    with ExitStack() as stack:
+        flags, _ = _linux_flags()
+        chain = _directory_chain(_PEER_DIRECTORY, 0, flags, stack)
+        selected = None
+        for name in _NEIGHBOR_FIXTURES:
+            try:
+                _entry_stat(name, chain[-1].fd)
+            except FileNotFoundError:
+                continue
+            if selected is not None:
+                raise ValueError("The analysis image contains conflicting simulator neighbor records")
+            selected = name
+        neighbor = None
+        if selected is not None:
+            from .network_smoke_supervisor import _network_fixture
+
+            if _network_fixture()[1] != _NEIGHBOR_FIXTURES[selected]:
+                raise ValueError("The simulator neighbor record differs from the installed network fixture")
+            raw = _read_sidecar(selected, MAX_SIMULATOR_NEIGHBOR_BYTES, "The enrolled simulator neighbor")
+            neighbor = decode_simulator_neighbor(raw)
+        _check_chain(chain)
+        return neighbor
 
 
 def _read_sidecar(name: str, maximum: int, label: str) -> bytes:
@@ -118,7 +138,7 @@ def _prepare_network(profile: bytes) -> None:
     if names != expected:
         raise ValueError("The analysis guest interface inventory differs from its boot profile")
     if profile == _ZERO_NIC:
-        if any(os.path.lexists(f"{_PEER_DIRECTORY}/{name}") for name in (_PEER_FILE, DNS_QDISC_SIMULATOR_NEIGHBOR_FILE)):
+        if any(os.path.lexists(f"{_PEER_DIRECTORY}/{name}") for name in (_PEER_FILE, *_NEIGHBOR_FIXTURES)):
             raise ValueError("The zero-NIC image cannot contain a paired peer record")
         return
     analysis = _read_peer()
