@@ -13,6 +13,8 @@ INIT = Path(__file__).resolve().parents[1] / "fixtures" / "simulator_guest_init.
 SHELL = shutil.which("sh")
 MARKER = "chameleon.simulator=probe-v1"
 PAIRED_MARKER = "chameleon.simulator=paired-v1"
+IPV6_CONTROL = "proc/sys/net/ipv6/conf/lo/disable_ipv6"
+PORT_FLOOR = "proc/sys/net/ipv4/ip_unprivileged_port_start"
 GUEST_PATHS = {
     "proc": "/proc",
     "sys": "/sys",
@@ -37,6 +39,14 @@ mock_busybox() {
             esac
             ;;
         id) printf '%s\\n' 0 ;;
+        cat)
+            [ "$#" -eq 2 ] || return 127
+            if [ "$2" = "${CHAMELEON_TEST_SYSCTL_PATH:-}" ]; then
+                printf '%s\\n' "$CHAMELEON_TEST_SYSCTL_VALUE"
+                return "$CHAMELEON_TEST_SYSCTL_STATUS"
+            fi
+            /bin/cat -- "$2"
+            ;;
         ip)
             [ "${CHAMELEON_TEST_FAIL_IP:-0}" != 1 ]
             ;;
@@ -90,6 +100,12 @@ class SimulatorGuestInitOfflineTests(unittest.TestCase):
         offsets = [source.index(fragment) for fragment in required]
         self.assertEqual(offsets, sorted(offsets))
 
+    def test_integer_sysctl_readback_uses_busybox_cat(self) -> None:
+        source = INIT.read_text(encoding="ascii")
+        for path in (IPV6_CONTROL.replace("/lo/", "/$interface/"), PORT_FLOOR):
+            with self.subTest(path=path):
+                self.assertIn(f'/bin/busybox cat "${path}"', source)
+
 
 @unittest.skipUnless(sys.platform == "linux" and SHELL is not None, "mock init commands require a Linux POSIX shell")
 class SimulatorGuestInitTests(unittest.TestCase):
@@ -105,8 +121,8 @@ class SimulatorGuestInitTests(unittest.TestCase):
             (self.root / directory).mkdir(parents=True)
         for path, data in (
             ("dev/null", b""), ("dev/ttyS0", b""), ("sys/class/net/lo/type", b"772\n"),
-            ("proc/sys/net/ipv6/conf/lo/disable_ipv6", b"0\n"),
-            ("proc/sys/net/ipv4/ip_unprivileged_port_start", b"1024\n"),
+            (IPV6_CONTROL, b"0\n"),
+            (PORT_FLOOR, b"1024\n"),
             ("usr/bin/python3.14", b"mock only\n"),
         ):
             (self.root / path).write_bytes(data)
@@ -115,15 +131,24 @@ class SimulatorGuestInitTests(unittest.TestCase):
 
     def run_mock(
         self, command_line: str, *, pid: int = 1, fail_ip: bool = False, extra: tuple[str, ...] = (),
+        sysctl_read: tuple[str, str, int] | None = None,
     ) -> tuple[subprocess.CompletedProcess, list[str]]:
         (self.root / "proc/cmdline").write_bytes((command_line + "\n").encode("ascii"))
         self.trace.write_bytes(b"")
+        sysctl_environment = {}
+        if sysctl_read is not None:
+            path, value, status = sysctl_read
+            sysctl_environment = {
+                "CHAMELEON_TEST_SYSCTL_PATH": (self.root / path).as_posix(),
+                "CHAMELEON_TEST_SYSCTL_VALUE": value, "CHAMELEON_TEST_SYSCTL_STATUS": str(status),
+            }
         result = subprocess.run(
             (SHELL, self.script.as_posix(), *extra), cwd=self.root, stdin=subprocess.DEVNULL,
             capture_output=True, check=False, timeout=8, env={
                 "CHAMELEON_TEST_ROOT": self.root.as_posix(), "CHAMELEON_TEST_TRACE": self.trace.as_posix(),
                 "CHAMELEON_TEST_PID": str(pid), "CHAMELEON_TEST_FAIL_IP": str(int(fail_ip)),
                 **({"SystemRoot": os.environ["SystemRoot"]} if "SystemRoot" in os.environ else {}),
+                **sysctl_environment,
             },
         )
         return result, self.trace.read_text(encoding="ascii").splitlines()
@@ -180,8 +205,11 @@ class SimulatorGuestInitTests(unittest.TestCase):
         self.assertEqual([line for line in trace if line.startswith("ip ")], [
             "ip link set dev lo up", "ip -4 addr add 192.0.2.2/32 dev lo",
         ])
-        self.assertEqual((self.root / "proc/sys/net/ipv6/conf/lo/disable_ipv6").read_bytes(), b"1\n")
-        self.assertEqual((self.root / "proc/sys/net/ipv4/ip_unprivileged_port_start").read_bytes(), b"53\n")
+        self.assertEqual((self.root / IPV6_CONTROL).read_bytes(), b"1\n")
+        self.assertEqual((self.root / PORT_FLOOR).read_bytes(), b"53\n")
+        self.assertEqual([line for line in trace if line.startswith("cat ")], [
+            f"cat {(self.root / IPV6_CONTROL).as_posix()}", f"cat {(self.root / PORT_FLOOR).as_posix()}",
+        ])
         self.assertTrue(any("size=20m,nr_inodes=256,mode=0755,nosuid,nodev,noexec" in line for line in trace))
         self.assertIn(f"mkdir -m 0700 {self.root.as_posix()}/run/chameleon/simulator", trace)
         self.assertIn(f"chown 10000:10000 {self.root.as_posix()}/run/chameleon/simulator", trace)
@@ -190,6 +218,17 @@ class SimulatorGuestInitTests(unittest.TestCase):
             f"env -i {self.root.as_posix()}/usr/bin/python3.14 -I -S -B -m chameleon.simulator_init"
         ))
         self.assertFalse(any(line.startswith("poweroff ") for line in trace))
+
+    def test_invalid_or_unsuccessful_sysctl_reads_prevent_python_handoff(self) -> None:
+        for path, expected, invalid in ((IPV6_CONTROL, "1", "1\n0"), (PORT_FLOOR, "53", "5")):
+            for value, status in ((invalid, 0), (expected, 1)):
+                with self.subTest(path=path, value=value, status=status):
+                    result, trace = self.run_mock(MARKER, sysctl_read=(path, value, status))
+                    self.assertEqual(result.returncode, 44, result.stderr)
+                    self.assertEqual(trace[-3:], [
+                        f"cat {(self.root / path).as_posix()}", "poweroff -f", "sleep 2147483647",
+                    ])
+                    self.assertFalse(any(line.startswith(("ip ", "env ")) for line in trace))
 
     def test_ip_failure_cannot_fall_back_to_a_provider_or_other_workload(self) -> None:
         result, trace = self.run_mock(MARKER, fail_ip=True)
@@ -223,5 +262,9 @@ class SimulatorGuestInitTests(unittest.TestCase):
         self.assertEqual((settings / "core/default_qdisc").read_bytes(), b"pfifo_fast\n")
         self.assertEqual((settings / "ipv4/ip_forward").read_bytes(), b"0\n")
         self.assertEqual((settings / "ipv6/conf/eth0/disable_ipv6").read_bytes(), b"1\n")
+        self.assertEqual([line for line in trace if line.startswith("cat ")], [
+            f"cat {(self.root / path).as_posix()}"
+            for path in (IPV6_CONTROL, IPV6_CONTROL.replace("/lo/", "/eth0/"), PORT_FLOOR)
+        ])
         self.assertFalse(any(line.startswith("ip ") for line in trace))
         self.assertTrue(trace[-1].endswith("-m chameleon.simulator_init"))

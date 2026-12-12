@@ -114,11 +114,13 @@ printf '%s\n' 53 >"$proc/sys/net/ipv4/ip_unprivileged_port_start" || fail
 for table in tcp tcp6 udp udp6; do
     [ -r "$proc/net/$table" ] || fail
 done
+# Integer sysctls can return EOF on a second read, even after a short first read.
 for interface in $interfaces; do
-    IFS= read -r ipv6_disabled <"$proc/sys/net/ipv6/conf/$interface/disable_ipv6" &&
-        [ "$ipv6_disabled" = 1 ] || fail
+    ipv6_disabled=$(/bin/busybox cat "$proc/sys/net/ipv6/conf/$interface/disable_ipv6") || fail
+    [ "$ipv6_disabled" = 1 ] || fail
 done
-IFS= read -r port_floor <"$proc/sys/net/ipv4/ip_unprivileged_port_start" && [ "$port_floor" = 53 ] || fail
+port_floor=$(/bin/busybox cat "$proc/sys/net/ipv4/ip_unprivileged_port_start") || fail
+[ "$port_floor" = 53 ] || fail
 
 check_guest_interfaces || fail
 if [ "$profile" = probe-v1 ]; then
