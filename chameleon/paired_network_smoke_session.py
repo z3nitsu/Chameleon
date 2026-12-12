@@ -5,6 +5,7 @@ import os
 import sqlite3
 import stat
 from contextlib import closing
+from dataclasses import dataclass
 from os import scandir
 from pathlib import Path
 from threading import Event
@@ -95,6 +96,15 @@ def _check_lifecycle_journals(
                     raise ConfigurationError("An initializing paired journal already contains lifecycle activity")
         except sqlite3.Error as exc:
             raise ConfigurationError("Could not verify an existing paired journal") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class PairedEvidenceLocation:
+    """Identities for checking existing paired state across a read-only operation."""
+
+    root: Path
+    state_identity: LogIdentity
+    evidence_identity: LogIdentity
 
 
 class PairedNetworkSmokeSession:
@@ -262,14 +272,8 @@ class PairedNetworkSmokeSession:
         spec = self._lab.run_spec
         return self._controller(allow_new=False).recover(expected_spec=spec)
 
-    def replay(
-        self, source_experiment_id: str, *, cancellation: Event | None = None, manifest_sha256: str | None = None,
-    ) -> RunRecord:
-        """Verify the sealed pair, world and collector policy before replay."""
-        spec = self._lab.run_spec
-        _require_paired_measurement_capture(
-            spec.fixture_sha256, capture_dns=self._capture_dns, capture_tcp=self._capture_tcp,
-        )
+    def existing_evidence(self) -> PairedEvidenceLocation:
+        """Resolve and verify the enrolled evidence directory without initializing state."""
         identity = self._state_identity()
         storage = self._evidence_storage(identity)
         evidence_root = self._state / "evidence"
@@ -281,14 +285,24 @@ class PairedNetworkSmokeSession:
             if evidence_info is not None:
                 raise ConfigurationError("Separate paired evidence storage conflicts with existing state/evidence")
             storage.verify()
-            evidence_root = storage.root
-        else:
-            if evidence_info is None:
-                raise ConfigurationError("Existing paired state requires the complete original journal and evidence set")
-            if evidence_root.resolve(strict=True) != evidence_root:
-                raise ConfigurationError("Paired replay requires the original unlinked evidence directory")
-            _require_local_evidence_directory(evidence_info, identity, os.geteuid())
-        bundle = EvidenceBundle.open(evidence_root, source_experiment_id)
+            return PairedEvidenceLocation(storage.root, identity, storage.policy.directory_identity)
+        if evidence_info is None:
+            raise ConfigurationError("Existing paired state requires the complete original journal and evidence set")
+        if evidence_root.resolve(strict=True) != evidence_root:
+            raise ConfigurationError("Paired replay requires the original unlinked evidence directory")
+        _require_local_evidence_directory(evidence_info, identity, os.geteuid())
+        return PairedEvidenceLocation(evidence_root, identity, LogIdentity(evidence_info.st_dev, evidence_info.st_ino))
+
+    def replay(
+        self, source_experiment_id: str, *, cancellation: Event | None = None, manifest_sha256: str | None = None,
+    ) -> RunRecord:
+        """Verify the sealed pair, world and collector policy before replay."""
+        spec = self._lab.run_spec
+        _require_paired_measurement_capture(
+            spec.fixture_sha256, capture_dns=self._capture_dns, capture_tcp=self._capture_tcp,
+        )
+        location = self.existing_evidence()
+        bundle = EvidenceBundle.open(location.root, source_experiment_id)
         plan = prepare_bundle_replay(bundle, manifest_sha256=manifest_sha256)
         binding = self._lab.analysis.binding
         expected_lab = ReplayLab(self._lab.sha256, binding.domain_uuid, binding.snapshot_name, binding.snapshot_xml_sha256)
@@ -320,8 +334,8 @@ class PairedNetworkSmokeSession:
             verify_paired_http_events(bundle, verified_events=bundle.events())
         if self._capture_resources:
             read_paired_resource_evidence(bundle)
-        if storage is not None:
-            storage.verify()
+        if self.existing_evidence() != location:
+            raise ConfigurationError("The paired evidence directory changed during replay verification")
         controller = self._controller(
             allow_new=False, replay_of=plan.source_experiment_id, replay_source_manifest_sha256=plan.source_manifest_sha256,
         )

@@ -569,6 +569,25 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual(dispatch.call_args.kwargs, {"cancellation": cancel})
         self.assertTrue(self.registration.call_args.kwargs["existing_only"])
 
+    def test_replay_refuses_replaced_local_evidence_directory_after_source_verification(self):
+        active = self.session()
+        original = active.run()
+        verify = session.verify_paired_network_smoke_readiness
+
+        def replace_directory(bundle, provenance):
+            result = verify(bundle, provenance)
+            self.evidence.rename(self.root / "earlier")
+            self.evidence.mkdir(mode=0o700)
+            return result
+
+        with (
+            patch.object(session, "verify_paired_network_smoke_readiness", side_effect=replace_directory),
+            patch.object(active, "_controller") as dispatch,
+            self.assertRaisesRegex(ConfigurationError, "directory changed"),
+        ):
+            active.replay(original.run_id, manifest_sha256=self.bundle().manifest.sha256)
+        dispatch.assert_not_called()
+
     def test_fresh_run_and_paused_qualification_require_console_owner_before_bootstrap(self):
         operator = self.session()
         with patch.object(session.os, "geteuid", return_value=self.lab.analysis.boot.directory_owner_uid + 1):
