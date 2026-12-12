@@ -123,7 +123,7 @@ CHAMELEON_NATIVE_BLACKOUT_PREFLIGHT_LAB="$LAB" \
   python3 -B -m unittest discover -s tests -p test_libvirt_control.py -v
 ```
 
-To exercise a failed read through the controller, exclude other operators and keep the enrolled guest powered off throughout this check. The [read-only test](../tests/test_blackout_idle_refusal.py) creates temporary journals with no access to the deployment's controller state. It permits only the original domain's read-only `dominfo`, inactive `dumpxml`, `snapshot-current` and `snapshot-dumpxml` queries. It cannot dispatch a restore or start the guest.
+To exercise a failed read through the controller, exclude other operators and keep the enrolled guest powered off throughout this check. The [read-only test](../tests/test_blackout_idle_refusal.py) uses its own temporary journals and leaves the deployment's controller state untouched. It permits only the original domain's read-only `dominfo`, inactive `dumpxml`, `snapshot-current` and `snapshot-dumpxml` queries. It cannot dispatch a restore or start the guest.
 
 ```sh
 CHAMELEON_NATIVE_BLACKOUT_PREFLIGHT_LAB="$LAB" \
