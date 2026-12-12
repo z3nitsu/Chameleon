@@ -405,7 +405,7 @@ Run the [admission test](../tests/test_libvirt_device_refusal.py) once per case 
 1. Select `clean` with the original blank baseline and no devices added.
 2. Select `disabled-nic` with one extra Ethernet interface. Use the exact MAC in the endpoint file, virtio model and [link state down](https://libvirt.org/formatdomain.html#modifying-virtual-link-state). Omit the source, target and scripts.
 3. Return to the exact blank definition and repeat `clean`.
-4. Select `read-only-share` with one extra [filesystem](https://libvirt.org/formatdomain.html#filesystems) of type `mount`, access mode `squash`, target `chameleon-test` and an explicit `readonly` element. Use a new empty private directory. Export `CHAMELEON_NATIVE_DEVICE_SHARE` with its absolute path for this case only.
+4. Select `read-only-share` with one extra [filesystem](https://libvirt.org/formatdomain.html#filesystems) of type `mount`, access mode `squash`, target `chameleon-test` and an explicit `readonly` element. Create a new empty directory owned by the test operator with mode `0700` under a trusted parent. Export `CHAMELEON_NATIVE_DEVICE_SHARE` with its canonical absolute path for this case only. The test pins the directory without following symlinks and rechecks its identity, metadata and emptiness around each provider read. Keep writers excluded throughout.
 5. Restore the blank definition, clear the share variable and repeat `clean`.
 
 ```sh
