@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import { useEffect, useState } from 'react';
+import type { RawReference } from './api';
+
+export type Request<T> = (signal: AbortSignal) => Promise<T>;
+type Loaded<T> = { phase: 'ready'; value: T } | { phase: 'error'; message: string };
+
+export function useLoad<T>(request: Request<T> | null): Loaded<T> | { phase: 'idle' | 'loading' } {
+  const [result, setResult] = useState<{ request: Request<T>; value: Loaded<T> }>();
+  useEffect(() => {
+    if (!request) return;
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const value = await request(controller.signal);
+        if (!controller.signal.aborted) setResult({ request, value: { phase: 'ready', value } });
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          const message = error instanceof Error ? error.message : 'The research service could not complete the request.';
+          setResult({ request, value: { phase: 'error', message } });
+        }
+      }
+    })();
+    return () => controller.abort();
+  }, [request]);
+  if (!request) return { phase: 'idle' };
+  return result?.request === request ? result.value : { phase: 'loading' };
+}
+
+export function sameLocator(left: RawReference, right: RawReference): boolean {
+  return left.artifact_id === right.artifact_id && left.offset === right.offset && left.length === right.length;
+}
+
+export function hexDump(bytes: Uint8Array, offset: number): string {
+  const lines: string[] = [];
+  for (let index = 0; index < bytes.length; index += 16) {
+    const hex = Array.from(bytes.subarray(index, index + 16), byte => byte.toString(16).padStart(2, '0')).join(' ');
+    lines.push(`${(offset + index).toString(16).padStart(8, '0')}  ${hex}`);
+  }
+  return lines.join('\n');
+}

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+import { matchesRecordBytes, matchesSelection, validCapture, type PacketCapture, type SelectedPacket } from './pairedPackets';
 
 export interface RunSummary {
   experiment_id: string;
@@ -1500,11 +1501,11 @@ function query(values: Record<string, string | number | undefined>): string {
   return result.size ? `?${result}` : '';
 }
 
-function corroborationQuery(runId: string, manifestSha256: string, source: EvidenceSource): string {
+function networkEvidenceQuery(runId: string, manifestSha256: string, source: EvidenceSource, record?: number): string {
   if (!isRunId(runId) || !isDigest(manifestSha256) || (source !== 'primary' && source !== 'candidate')) {
     throw new ResearchError('invalid_request', 'Select a recorded experiment with its exact manifest and evidence source.');
   }
-  return query({ manifest_sha256: manifestSha256, source });
+  return query({ manifest_sha256: manifestSha256, source, record });
 }
 
 export class ResearchClient {
@@ -1774,8 +1775,38 @@ export class ResearchClient {
     return this.request(`/runs/${encodeURIComponent(runId)}/fixture-receipts/${kind}/raw${parameters}`, signal);
   }
 
+  async pairedPackets(runId: string, manifest: string, source: EvidenceSource, signal?: AbortSignal): Promise<PacketCapture> {
+    const parameters = networkEvidenceQuery(runId, manifest, source);
+    const report = await this.boundedGet<PacketCapture>(
+      `/runs/${runId}/paired-packets${parameters}`, 512 * 1024, 'paired packet overview', signal, JSON.parse,
+    );
+    if (!validCapture(report, runId, manifest, source)) {
+      throw new ResearchError('response', 'The capture does not match the selected experiment and manifest.');
+    }
+    return report;
+  }
+
+  async inspectPairedPacket(capture: PacketCapture, number: number, signal?: AbortSignal): Promise<Uint8Array> {
+    if (!Number.isInteger(number) || number < 1 || number > capture.packet_records) {
+      throw new ResearchError('invalid_request', 'Select a packet in the retained capture.');
+    }
+    const parameters = networkEvidenceQuery(capture.experiment_id, capture.manifest_sha256, capture.source, number);
+    const result = await this.boundedGet<SelectedPacket>(
+      `/runs/${capture.experiment_id}/paired-packets${parameters}`, 4096, 'paired packet record', signal, JSON.parse,
+    );
+    const row = capture.records[number - 1];
+    const mismatch = new ResearchError('response', 'The packet bytes do not match the selected capture record.');
+    if (!matchesSelection(capture, number, result)) throw mismatch;
+    const encoded = result.records[0].raw_base64;
+    if (!isExactBase64(encoded, row.raw_ref.length)) throw mismatch;
+    const bytes = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+    if (!matchesRecordBytes(row, bytes)
+      || await sha256Hex(bytes.subarray(16), 'This browser cannot hash the selected frame.', signal) !== row.frame_sha256) throw mismatch;
+    return bytes;
+  }
+
   async inspectTcpSynAck(runId: string, manifestSha256: string, source: EvidenceSource, signal?: AbortSignal): Promise<RawInspection> {
-    const parameters = corroborationQuery(runId, manifestSha256, source);
+    const parameters = networkEvidenceQuery(runId, manifestSha256, source);
     const raw = await this.boundedGet<RawInspection>(
       `/runs/${encodeURIComponent(runId)}/network-corroboration/syn-ack/raw${parameters}`, 4096, 'TCP SYN-ACK record', signal,
     );
@@ -1787,7 +1818,7 @@ export class ResearchClient {
   }
 
   async networkCorroboration(runId: string, manifestSha256: string, source: EvidenceSource, signal?: AbortSignal): Promise<FixtureNetworkCorroborationReport> {
-    const parameters = corroborationQuery(runId, manifestSha256, source);
+    const parameters = networkEvidenceQuery(runId, manifestSha256, source);
     const report = await this.boundedGet<FixtureNetworkCorroborationReport>(
       `/runs/${encodeURIComponent(runId)}/network-corroboration${parameters}`, MAX_CORROBORATION_REPORT_BYTES,
       'network corroboration report', signal, decodeCorroboration,

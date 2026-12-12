@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { checkPairedPackets } from './paired-packets.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const python = process.env.CHAMELEON_PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3');
@@ -53,6 +54,7 @@ from chameleon.network_environment import validate_network_environment
 from chameleon.network_ethernet_shaping import ImpairmentObservation
 from chameleon.network_peer_port import EthernetPeerRouter
 from chameleon.network_policy import NetworkPolicy
+from chameleon.packet_capture_pcap import PacketCapturePcap
 from chameleon.paired_http_console import encode_http_console_row
 from chameleon.qemu_batch_journal import BatchGeneration, BatchOwner
 from chameleon.qemu_dns_frontend_study import NativeDnsFrontendObservation, NativeDnsFrontendStudyResult
@@ -76,7 +78,7 @@ from test_network_dns_port import arp_request, udp_query
 from test_network_environment import grant
 from test_network_peer_port import UDP_PORT, ports_for
 from test_network_policy import BROKEN, GHOST, machine_settings
-from test_paired_dns_capture_evidence import capture, envelope
+from test_paired_dns_capture_evidence import auxdata as tap_auxdata, envelope
 from test_paired_dns_capture_store import _SCOPE as TAP_SCOPE
 from test_paired_http_store import PairedHttpStoreTests
 from test_paired_network_smoke_store import PairedNetworkSmokeStoreTests
@@ -290,8 +292,11 @@ def seed_corroboration(destination, run_id, *, rcode, status, retain_scope=True,
         staged.store.stage_simulator_readiness(run_id, staged.prefix, host_admission=admission)
         staged.store.stage_capture(run_id, fixture_console())
         query, response = exchange(rcode=rcode)
-        pcap = capture(query, response)
+        pcap = PacketCapturePcap()
+        pcap.append(query, seconds=1_800_000_000, nanoseconds=950_000_000)
+        pcap.append(response, seconds=1_800_000_000, nanoseconds=955_000_123)
         controls = {}
+        kernel_records = None
         if include_tcp:
             controls = dict(zip(('syn', 'syn_ack', 'ack'), handshake(), strict=True))
             # The handshake spans a second boundary beyond JavaScript's exact integer range.
@@ -299,8 +304,11 @@ def seed_corroboration(destination, run_id, *, rcode, status, retain_scope=True,
             for frame, stamp in zip(controls.values(), stamps, strict=True):
                 seconds, nanos = divmod(stamp, 1_000_000_000)
                 pcap.append(frame, seconds=seconds, nanoseconds=nanos)
-        observed = envelope(pcap, run_id=run_id, kernel_packets=pcap.record_count, kernel_drops=0)
-        staged.store.stage_dns_capture(run_id, replace(observed, include_tcp=include_tcp))
+            frames = (query, response, *controls.values())
+            kernel_records = tuple(tap_auxdata(frame, word) for frame, word in zip(frames, (9, 129, 1, 9, 129), strict=True))
+        observed = envelope(pcap, run_id=run_id, kernel_packets=pcap.record_count, kernel_drops=0,
+                            include_tcp=include_tcp, packet_auxdata=kernel_records)
+        staged.store.stage_dns_capture(run_id, observed)
         access = HTTP_ACCESS_LINE.replace(b'"status":"200"', f'"status":"{status}"'.encode('ascii'))
         console = staged.prefix + encode_http_console_row(access, offset=0)
         staged.store.stage_http_capture(run_id, staged._evidence(console, run_id=run_id))
@@ -1350,6 +1358,8 @@ try {
   await inspector.locator('pre').filter({ hasText: /"disposition": "simulated-loss"/ }).waitFor();
   await inspector.getByRole('button', { name: 'Hex', exact: true }).click();
   await inspector.locator('pre.run-preview').filter({ hasText: /43 48 45 31/ }).waitFor();
+
+  await checkPairedPackets(page, session, primaryRoot, corroborationInputs.primary);
 
   const nav = page.getByRole('navigation', { name: 'Workspace views' });
   await nav.getByRole('button', { name: 'Compare', exact: true }).click();

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { canonicalConfigJson } from './api';
+import { hexDump, sameLocator, useLoad, type Request } from './runEvidence';
+import { PacketWorkspace } from './PacketWorkspace';
 import type {
   EvidenceSource, RawReference, RecordedWorldSelection, ReplayLineage, ReplayLineageSelection, ReplayNetworkEnvironment,
   ReplayNetworkPlan, ReplayPlan, ResearchClient, RunSummary,
@@ -39,31 +41,6 @@ export interface RunWorkspaceProps {
   run: RunSummary | undefined;
   pin?: PinnedEvidenceSelection;
   onOpenWorld: (selection: RecordedWorldSelection) => void;
-}
-
-type Request<T> = (signal: AbortSignal) => Promise<T>;
-type Loaded<T> = { phase: 'ready'; value: T } | { phase: 'error'; message: string };
-
-function useLoad<T>(request: Request<T> | null): Loaded<T> | { phase: 'idle' | 'loading' } {
-  const [result, setResult] = useState<{ request: Request<T>; value: Loaded<T> }>();
-  useEffect(() => {
-    if (!request) return;
-    const controller = new AbortController();
-    void (async () => {
-      try {
-        const value = await request(controller.signal);
-        if (!controller.signal.aborted) setResult({ request, value: { phase: 'ready', value } });
-      } catch (error) {
-        if (!controller.signal.aborted) {
-          const message = error instanceof Error ? error.message : 'The research service could not complete the request.';
-          setResult({ request, value: { phase: 'error', message } });
-        }
-      }
-    })();
-    return () => controller.abort();
-  }, [request]);
-  if (!request) return { phase: 'idle' };
-  return result?.request === request ? result.value : { phase: 'loading' };
 }
 
 function visibleText(value: string): string {
@@ -222,19 +199,6 @@ function rawBytes(raw: Raw): Uint8Array {
   return Uint8Array.from(binary, char => char.charCodeAt(0));
 }
 
-function sameLocator(left: RawReference, right: RawReference): boolean {
-  return left.artifact_id === right.artifact_id && left.offset === right.offset && left.length === right.length;
-}
-
-function hexDump(bytes: Uint8Array, offset: number): string {
-  const lines: string[] = [];
-  for (let index = 0; index < bytes.length; index += 16) {
-    const hex = Array.from(bytes.subarray(index, index + 16), byte => byte.toString(16).padStart(2, '0')).join(' ');
-    lines.push(`${(offset + index).toString(16).padStart(8, '0')}  ${hex}`);
-  }
-  return lines.join('\n');
-}
-
 function RawPreview({ raw }: { raw: Raw }) {
   const [mode, setMode] = useState<'text' | 'hex'>('text');
   const preview = useMemo(() => {
@@ -318,6 +282,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const manifestSha256 = pin?.manifestSha256 ?? run?.manifest_sha256 ?? undefined;
   const source = pin?.source;
   const [view, setView] = useState<View>('Timeline');
+  const [packets, setPackets] = useState<{ anchor?: RawReference }>();
   const [eventType, setEventType] = useState<EventKind | ''>('');
   const [collector, setCollector] = useState('');
   const [search, setSearch] = useState('');
@@ -390,6 +355,9 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const replayResult = useLoad(fetchReplay);
   const lineageResult = useLoad(fetchLineage);
   const page = pageResult.phase === 'ready' ? pageResult.value : undefined;
+  const packetCollectorSelected = page?.collectors.some(item => item.id === 'paired-enrollment')
+    && page.collectors.some(item => item.id === 'host-pcap');
+  const showPackets = Boolean(packets && packetCollectorSelected && manifestSha256);
   const outcome = page?.outcome ?? run?.outcome;
   const cleanup = page?.cleanup ?? run?.cleanup;
   const evidence = page?.evidence_status ?? run?.evidence_status;
@@ -474,11 +442,16 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
         </button>
       </section>}
       <nav className="run-tab-list" aria-label="Evidence views">
-        {(Object.keys(views) as View[]).map(label => <button key={label} type="button" aria-pressed={view === label} onClick={() => {
+        {(Object.keys(views) as View[]).map(label => <button key={label} type="button" aria-pressed={!showPackets && view === label} onClick={() => {
+          setPackets(undefined);
           setView(label);
           if (eventType && !(views[label] as readonly string[]).includes(eventType)) { setEventType(''); setHistory([0]); }
         }}>{label}</button>)}
+        {packetCollectorSelected && manifestSha256 &&
+          <button type="button" aria-pressed={showPackets} onClick={() => setPackets({})}>Packets</button>}
       </nav>
+      {showPackets && manifestSha256 ? <PacketWorkspace client={client} source={source ?? 'primary'} runId={runId}
+        manifest={manifestSha256} anchor={packets?.anchor} /> : <>
       <div className="toolbar run-toolbar">
         <label className="field">Kind<select value={eventType} onChange={event => { setEventType(event.target.value as EventKind | ''); setHistory([0]); }}>
           <option value="">All kinds</option>{kinds.map(kind => <option key={kind} value={kind}>{kindLabel(kind)}</option>)}
@@ -539,8 +512,13 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
             }}>Recheck evidence</button>
           </div>}
           {inspected && !conflictingLocator && <RawPreview key={selectedId} raw={inspected.raw} />}
+          {packetCollectorSelected && manifestSha256 && inspected && !conflictingLocator && selectedEvent?.collector.id === 'host-pcap' &&
+            <button type="button" className="button packet-anchor" onClick={() => setPackets({ anchor: selectedEvent.raw_ref })}>
+              Show in capture
+            </button>}
         </section>}
       </div>
+      </>}
     </>}
   </section>;
 }
@@ -549,5 +527,5 @@ export function RunWorkspace({ client, run, pin, onOpenWorld }: RunWorkspaceProp
   if (pin) return <RunSession key={`${pin.source}/${pin.runId}/${pin.eventId}/${pin.manifestSha256}`} client={client}
     runId={pin.runId} run={undefined} pin={pin} onOpenWorld={onOpenWorld} />;
   if (!run) return <section className="panel run-workspace" aria-label="Run evidence"><p className="empty">Select a run to inspect its evidence.</p></section>;
-  return <RunSession key={run.experiment_id} client={client} runId={run.experiment_id} run={run} onOpenWorld={onOpenWorld} />;
+  return <RunSession key={`${run.experiment_id}/${run.manifest_sha256}`} client={client} runId={run.experiment_id} run={run} onOpenWorld={onOpenWorld} />;
 }

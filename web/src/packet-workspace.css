@@ -1,0 +1,28 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.packet-anchor { margin-top: 12px; }
+.packet-toolbar p { padding-block: 6px; }
+.packet-table { font-size: .875rem; white-space: nowrap; }
+.packet-table :is(th, td) { padding: 8px; }
+.packet-table th { position: sticky; top: 0; }
+.packet-table tr[data-selected="true"] { background: var(--accent-soft); }
+.packet-table .run-event-link { color: var(--accent); min-width: 36px; }
+.packet-flow {
+  display: inline-grid;
+  grid-template-columns: 5ch 3ch 5ch;
+  align-items: center;
+}
+.packet-flow span:first-child { text-align: right; }
+.packet-flow strong { text-align: center; color: var(--accent); font: 600 1.15rem/1 system-ui, sans-serif; }
+.packet-note { margin-block: 12px; font-size: .9rem; }
+.packet-origins { display: grid; grid-template-columns: minmax(0, 1fr); }
+.packet-body .packet-detail { padding: 12px; overflow-wrap: anywhere; }
+.packet-detail h4 { font-size: .9rem; margin: 0 0 4px; }
+.packet-detail .mono { font-size: .86rem; }
+.packet-detail .run-preview { padding: 8px; }
+.packet-detail .packet-origins { margin-bottom: 0; }
+
+@container run-evidence (min-width: 62rem) {
+  .run-body.packet-body[data-inspecting="true"] {
+    grid-template-columns: minmax(0, 1fr) clamp(24rem, 42%, 34rem);
+  }
+}
