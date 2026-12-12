@@ -38,6 +38,7 @@ _CONSOLE_ID = "network-smoke-console"
 _TRACE_ID = "network-smoke-trace"
 _STDOUT_ID = "fixture-stdout"
 _WAIT_ID = "network-smoke-wait"
+_NO_CONSOLE_LIMITATION = "No console capture was committed for this experiment."
 _CAPTURE_INCOMPLETE_LIMITATION = "The retained console has incomplete framing or exceeds the capture window."
 _EXIT_UNVERIFIED_LIMITATION = "The root trace, fixture stdout and supervisor wait did not establish an agreed fixture exit."
 _INTERRUPTED_LIMITATION = "Collection was interrupted."
@@ -244,7 +245,7 @@ def _assess_network_smoke_console(
     if raw_console is None:
         decoded = SmokeCapture((), SmokeCaptureProblem.MISSING_END)
         framed = False
-        limitations.append("No console capture was committed for this experiment.")
+        limitations.append(_NO_CONSOLE_LIMITATION)
     else:
         artifacts.append((_CONSOLE_ID, NETWORK_SMOKE_CONSOLE_COLLECTOR.id, raw_console))
         decoded = decode_network_smoke_capture(raw_console, artifact_id=_CONSOLE_ID)

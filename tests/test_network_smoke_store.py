@@ -2,6 +2,7 @@
 """Exercise the real local spool and evidence bundles with synthetic captures."""
 
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -12,11 +13,12 @@ from unittest.mock import patch
 from chameleon import network_smoke_store as storage, smoke_evidence
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome, RunCancelled, RunRecord, RunSpec
-from chameleon.evidence import EvidenceBundle
+from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.evidence_manifest import CoverageStatus, EvidenceError
 from chameleon.events import EventType
 from chameleon.fixture_receipts import FixtureId
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
+from chameleon.observation_verification import read_verified_timeline
 from chameleon.worlds import load_world
 from test_network_smoke_evidence import result, transcript
 
@@ -200,6 +202,34 @@ class NetworkSmokeStoreTests(unittest.TestCase):
         self.assertTrue(all(scope.status is CoverageStatus.UNAVAILABLE for scope in bundle.manifest.coverage))
         with self.assertRaisesRegex(EvidenceError, "after network smoke publication"):
             self.store.stage_capture(RUN, result(self.raw))
+
+    def test_no_console_keeps_unavailable_scopes_and_cannot_supply_guest_streams(self):
+        self.store.reserve(RUN, **self.reservation)
+        bundle = self.store.publish(self.terminal(
+            outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE,
+        ))
+        self.assertEqual(read_verified_timeline(bundle).events, ())
+        manifest = bundle.manifest
+        for changed in ("extra-stdout", "missing-scope", "missing-limitation"):
+            with self.subTest(change=changed):
+                root = Path(self.enterContext(TemporaryDirectory())).resolve()
+                writer = EvidenceWriter(root, manifest.run.to_dict())
+                if changed == "extra-stdout":
+                    writer.add_artifact("fixture-stdout", "fixture-stdout", BytesIO(self.stdout))
+                coverage = [item.to_dict() for item in manifest.coverage]
+                limitations = list(manifest.limitations)
+                if changed == "missing-scope":
+                    coverage.pop()
+                if changed == "missing-limitation":
+                    limitations.remove("No console capture was committed for this experiment.")
+                writer.seal(
+                    ended_at=manifest.ended_at, outcome=manifest.outcome.value, exit_code=None,
+                    cleanup=manifest.cleanup.value, coverage=coverage, limitations=limitations,
+                )
+                altered = EvidenceBundle.open(root, RUN)
+                self.assertEqual(altered.verify(), ())
+                with self.assertRaises(EvidenceError):
+                    read_verified_timeline(altered)
 
     def test_tampered_staged_data_and_cancelled_publish_do_not_create_a_bundle(self):
         self.prepare()

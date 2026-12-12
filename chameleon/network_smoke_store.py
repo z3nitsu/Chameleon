@@ -803,10 +803,15 @@ def _retained_bytes(bundle: EvidenceBundle, artifact: str, maximum: int) -> byte
     return raw
 
 
+def has_paired_provenance(artifact_names: set[str]) -> bool:
+    """Identify retained enrollment or startup material independently of collector declarations."""
+    return bool(artifact_names & {PAIRED_ENROLLMENT_ARTIFACT, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX})
+
+
 def _claims_paired_run(collectors: dict[str, str], artifact_names: set[str]) -> bool:
     return (
         PAIRED_ENROLLMENT_COLLECTOR.id in collectors or PAIRED_STARTUP_COLLECTOR.id in collectors
-        or bool(artifact_names & {PAIRED_ENROLLMENT_ARTIFACT, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX})
+        or has_paired_provenance(artifact_names)
     )
 
 

@@ -252,6 +252,18 @@ class PairedHttpStoreTests(unittest.TestCase):
         self.assertIs(bundle.manifest.evidence_status, EvidenceStatus.PARTIAL)
         self.assertEqual(storage.read_paired_http_evidence(bundle), self.evidence)
         self.assertEqual([item.status for item in self._http_coverage(bundle)], [CoverageStatus.PARTIAL] * 2)
+        self.assertEqual(ResearchAPI(self.root).events(RUN, manifest_sha256=bundle.manifest.sha256).events, bundle.verify())
+
+    def test_interrupted_http_run_cannot_retain_a_guest_trace_without_its_console(self):
+        self._prepare()
+        self.store.stage_http_capture(RUN, self.evidence)
+        original = self.store.publish(self._terminal(outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.PARTIAL))
+        self.assertEqual(ResearchAPI(self.root).events(RUN, manifest_sha256=original.manifest.sha256).events, original.verify())
+        altered = self._reseal(original, omitted_artifact="network-smoke-console")
+        self.assertTrue(any(event.event_type is EventType.PROCESS_START for event in altered.verify()))
+        with self.assertRaises(ResearchAPIError) as failure:
+            ResearchAPI(altered._path.parent).events(RUN, event_type=EventType.HTTP_RESPONSE, manifest_sha256=altered.manifest.sha256)
+        self.assertIs(failure.exception.problem, ResearchProblem.UNAVAILABLE)
 
     def _reseal(
         self, original, *, omitted_artifact=None, change_raw=False, change_event=False, change_coverage=False,
