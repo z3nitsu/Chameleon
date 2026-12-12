@@ -17,7 +17,7 @@ import platform
 import signal
 import sqlite3
 import sys
-from time import monotonic
+from time import monotonic, monotonic_ns
 
 from chameleon.blackout_observation_evidence import verify_blackout_observation_events
 from chameleon.blackout_profile import BLACKOUT_SMOKE_FIXTURE_ID
@@ -33,6 +33,7 @@ from chameleon.libvirt_control import BoundLibvirtControl
 from chameleon.qemu_resource_capture import (
     MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR, _decode_resource_records,
 )
+from chameleon.run_cancellation import cancellation_signals
 from chameleon.smoke_backend import smoke_run_spec
 from chameleon.smoke_cli import (
     _bind_blackout_evidence, _blackout_state_identity, _prepare_state, _private_path, _read_operator_file,
@@ -72,6 +73,21 @@ class _Job:
     host_boot: str
 
 
+@dataclass(frozen=True, slots=True)
+class _Baseline:
+    evidence_root: Path
+    evidence_identity: LogIdentity
+    storage: StorageReceipt
+
+
+def _check_launch(job: _Job, lab: SmokeLab, spec: RunSpec) -> None:
+    if (
+        lab.sha256 != job.deployment or spec != job.spec or read_host_boot_id() != job.host_boot
+        or _blackout_state_identity(job.state, os.geteuid()) != job.state_identity
+    ):
+        raise QualificationError("The Blackout enrollment, world, or host changed before launch")
+
+
 class _InterruptedControl(SmokeLibvirtControl):
     def __init__(self, lab: SmokeLab, journal: SmokeJournal, pipe: Connection) -> None:
         super().__init__(lab, journal)
@@ -100,20 +116,17 @@ class _InterruptedControl(SmokeLibvirtControl):
             return super().wait_for_shutdown(budget, on_running=on_running)
         if final != (reason, name, active):
             raise QualificationError("The admitted Blackout VM changed during running-cut inspection")
-        self._pipe.send_bytes(budget.run_id.encode("ascii"))
-
-        # Defer cooperative signals while the supervisor still owns the cut.
-        self._pipe.poll(None)
+        # A delayed supervisor must not act on an expired notification. Leave a
+        # short grace period for a timely interruption to reach the parked worker.
+        deadline_ns = monotonic_ns() + _CUT_SECONDS * 1_000_000_000
+        self._pipe.send_bytes(budget.run_id.encode("ascii") + deadline_ns.to_bytes(8, "big"))
+        self._pipe.poll(_CUT_SECONDS + _REAP_SECONDS)
         raise RunCancelled("The supervisor released the recovery cut without interrupting the controller")
 
 
 def _run_worker(pipe: Connection, job: _Job) -> None:
     def factory(lab: SmokeLab, journal: SmokeJournal, spec: RunSpec) -> SmokeLibvirtControl:
-        if (
-            lab.sha256 != job.deployment or spec != job.spec or read_host_boot_id() != job.host_boot
-            or _blackout_state_identity(job.state, os.geteuid()) != job.state_identity
-        ):
-            raise QualificationError("The Blackout enrollment, world, or host changed before launch")
+        _check_launch(job, lab, spec)
         return _InterruptedControl(lab, journal, pipe)
 
     with pipe:
@@ -154,29 +167,34 @@ def _receive(pipe: Connection, maximum: int, timeout: float, message: str) -> by
         raise QualificationError(message) from exc
 
 
-def _interrupt(job: _Job, lab: SmokeLab) -> BlackoutResumeFacts:
+def _interrupt(job: _Job, lab: SmokeLab, *, cancelled: Callable[[], bool] = lambda: False) -> BlackoutResumeFacts:
+    if cancelled():
+        raise QualificationError("The qualification was cancelled before launch")
     with _worker(_run_worker, job) as (pipe, child):
-        raw_id = _receive(pipe, 32, _STARTUP_SECONDS, "The owned controller did not reach the acknowledged running cut")
-        deadline = monotonic() + _CUT_SECONDS
-        run_id = experiment_id(raw_id.decode("ascii"))
+        limit = monotonic() + _STARTUP_SECONDS
+        while not pipe.poll(0.2):
+            if cancelled() or monotonic() >= limit:
+                raise QualificationError("The owned controller did not reach the running cut before cancellation or timeout")
+        cut = _receive(pipe, 40, 0, "The owned controller did not reach the acknowledged running cut")
+        deadline = int.from_bytes(cut[32:], "big")
+        if len(cut) != 40 or not 0 < deadline - monotonic_ns() <= _CUT_SECONDS * 1_000_000_000:
+            raise QualificationError("The owned controller did not present a current running cut")
+        run_id = experiment_id(cut[:32].decode("ascii"))
         resume = observe_acknowledged_resume(job.state, lab=lab, spec=job.spec, host_boot_id=job.host_boot)
         if resume is None or resume.run_id != run_id or resume.state_identity != job.state_identity:
             raise QualificationError("The running-cut notification did not match the original durable run")
-        if monotonic() >= deadline or not child.is_alive():
+        if cancelled() or monotonic_ns() >= deadline or not child.is_alive():
             raise QualificationError("The owned controller left the running cut before interruption")
         child.kill()
         child.join(_REAP_SECONDS)
         if child.exitcode != -signal.SIGKILL:
             raise QualificationError("The owned controller did not terminate with SIGKILL")
 
-    interruption = observe_acknowledged_resume(job.state, lab=lab, spec=job.spec, host_boot_id=job.host_boot)
-    if interruption != resume:
-        raise QualificationError("The interrupted run changed before recovery")
     return resume
 
 
 def _recover(job: _Job, run_id: str) -> dict[str, object]:
-    # This supervisor has never held the dead controller's backend or lease.
+    # Use a fresh controller after the original lease is released.
     if read_host_boot_id() != job.host_boot or _blackout_state_identity(job.state, os.geteuid()) != job.state_identity:
         raise QualificationError("The Blackout host or controller state changed before recovery")
     if load_smoke_lab(job.lab_path).sha256 != job.deployment:
@@ -227,12 +245,10 @@ def _verify_lifecycle(bundle: EvidenceBundle, events: tuple[Event, ...], *, life
     return {"status": "retained", "phases": [phase.value for phase in phases], "journal_export_sha256": lifecycle_sha256}
 
 
-def _verify_bundle(
+def _read_terminal(
     root: Path, lab: SmokeLab, spec: RunSpec, resume: BlackoutResumeFacts, response: dict[str, object],
-    *, lifecycle_sha256: str,
-) -> dict[str, object]:
-    if type(lifecycle_sha256) is not str or not _SHA256.fullmatch(lifecycle_sha256):
-        raise QualificationError("Recovery qualification requires an exact lifecycle journal SHA-256")
+    *, outcome: Outcome, status: EvidenceStatus, exit_code: int | None,
+) -> tuple[EvidenceBundle, tuple[Event, ...]]:
     bundle = EvidenceBundle.open(root, resume.run_id)
     events = bundle.verify()
     manifest = bundle.manifest
@@ -241,13 +257,14 @@ def _verify_bundle(
     record = response.get("record")
     if (
         type(record) is not dict or record.get("run_id") != resume.run_id or record.get("lab_id") != lab.lab_id
-        or record.get("lab_binding_sha256") != lab.sha256 or record.get("outcome") != Outcome.INTERRUPTED
+        or record.get("lab_binding_sha256") != lab.sha256 or record.get("outcome") != outcome
         or record.get("spec") != asdict(spec) or record.get("start_utc") != resume.started_utc
-        or record.get("cleanup") != CleanupStatus.VERIFIED or record.get("exit_code") is not None
+        or record.get("cleanup") != CleanupStatus.VERIFIED or record.get("exit_code") != exit_code
+        or type(record.get("exit_code")) is not type(exit_code)
         or record.get("pending") is not False or record.get("publication_pending") is not False
         or record.get("evidence") != manifest.evidence_status
-        or manifest.outcome is not Outcome.INTERRUPTED or manifest.cleanup is not CleanupStatus.VERIFIED
-        or manifest.exit_code is not None or manifest.evidence_status is not EvidenceStatus.PARTIAL
+        or manifest.outcome is not outcome or manifest.cleanup is not CleanupStatus.VERIFIED
+        or manifest.exit_code != exit_code or manifest.evidence_status is not status
         or manifest.run.started_at != resume.started_utc or manifest.ended_at != record.get("end_utc")
         or metadata["world_sha256"] != spec.world_sha256
         or metadata["fixture"] != {"id": spec.fixture_id, "sha256": spec.fixture_sha256}
@@ -257,7 +274,20 @@ def _verify_bundle(
         or profile != (True, True)
         or manifest.run.required_coverage != tuple(sorted(SMOKE_REQUIRED_COVERAGE))
     ):
-        raise QualificationError("Sealed evidence did not match the recovered, interrupted Blackout run")
+        raise QualificationError("Sealed evidence did not match the terminal Blackout run")
+    return bundle, events
+
+
+def _verify_bundle(
+    root: Path, lab: SmokeLab, spec: RunSpec, resume: BlackoutResumeFacts, response: dict[str, object],
+    *, lifecycle_sha256: str,
+) -> dict[str, object]:
+    if type(lifecycle_sha256) is not str or not _SHA256.fullmatch(lifecycle_sha256):
+        raise QualificationError("Recovery qualification requires an exact lifecycle journal SHA-256")
+    bundle, events = _read_terminal(
+        root, lab, spec, resume, response, outcome=Outcome.INTERRUPTED, status=EvidenceStatus.PARTIAL, exit_code=None,
+    )
+    manifest = bundle.manifest
     allowed = {QEMU_RESOURCE_COLLECTOR.id, CONTROLLER_LIFECYCLE_COLLECTOR.id}
     if any(artifact.artifact_id not in allowed or artifact.collector_id != artifact.artifact_id for artifact in manifest.artifacts):
         raise QualificationError("The interrupted run has unexpected raw evidence")
@@ -284,8 +314,9 @@ def _existing_evidence(lab: SmokeLab, job: _Job) -> Path:
     return job.state / "evidence"
 
 
-def qualify(lab_path: Path, state: Path, world_path: Path, *, operator_authorized: bool) -> dict[str, object]:
-    """Exercise the exact same-run restart boundary under existing Blackout authority."""
+def _prepare_job(
+    lab_path: Path, state: Path, world_path: Path, *, operator_authorized: bool,
+) -> tuple[SmokeLab, _Job, _Baseline]:
     if operator_authorized is not True or sys.platform != "linux" or os.geteuid() == 0:
         raise QualificationError("The qualification requires explicit authorization and an enrolled non-root Linux operator")
     lab_path = _private_path(lab_path, "qualification lab")
@@ -293,30 +324,51 @@ def qualify(lab_path: Path, state: Path, world_path: Path, *, operator_authorize
     world_path = _private_path(world_path, "qualification world")
     lab = load_smoke_lab(lab_path)
     if lab.fixture_id != BLACKOUT_SMOKE_FIXTURE_ID:
-        raise QualificationError("This process-death qualification requires the reviewed Blackout smoke fixture")
+        raise QualificationError("This qualification requires the reviewed Blackout smoke fixture")
     world = validate_world(decode_json_object(_read_operator_file(world_path, limit=MAX_CONFIG_BYTES, label="qualification world")))
     spec = smoke_run_spec(world)
     state_identity = verify_idle_journals(state, lab=lab)
     job = _Job(lab_path, state, world_path, lab.sha256, spec, state_identity, read_host_boot_id())
     evidence_root = _existing_evidence(lab, job)
     original_evidence = evidence_root.lstat()
-    before = _inspect_baseline(lab, job.host_boot, "0" * 32)
+    identity = LogIdentity(original_evidence.st_dev, original_evidence.st_ino)
+    baseline = _Baseline(evidence_root, identity, _inspect_baseline(lab, job.host_boot, "0" * 32))
+    return lab, job, baseline
 
-    resume = _interrupt(job, lab)
-    response = _recover(job, resume.run_id)
-    recovery = verify_recovered_journals(state, lab=lab, spec=spec, resume=resume)
-    after = _inspect_baseline(lab, job.host_boot, resume.run_id)
+
+def _verify_restored(lab: SmokeLab, job: _Job, baseline: _Baseline, run_id: str) -> None:
+    before = baseline.storage
+    after = _inspect_baseline(lab, job.host_boot, run_id)
     if (after.filesystem_device, after.inode, after.owner_uid, after.qcow2) != (
         before.filesystem_device, before.inode, before.owner_uid, before.qcow2,
     ):
         raise QualificationError("The recovered disk and blank snapshot differ from their independent initial inspection")
     observed_evidence = _existing_evidence(lab, job)
     current_evidence = observed_evidence.lstat()
-    if observed_evidence != evidence_root or (current_evidence.st_dev, current_evidence.st_ino) != (
-        original_evidence.st_dev, original_evidence.st_ino,
-    ):
+    current = LogIdentity(current_evidence.st_dev, current_evidence.st_ino)
+    if observed_evidence != baseline.evidence_root or current != baseline.evidence_identity:
         raise QualificationError("The enrolled evidence root changed during recovery")
-    evidence = _verify_bundle(evidence_root, lab, spec, resume, response, lifecycle_sha256=recovery.lifecycle_sha256)
+
+
+def qualify(lab_path: Path, state: Path, world_path: Path, *, operator_authorized: bool) -> dict[str, object]:
+    """Exercise the exact same-run restart boundary under existing Blackout authority."""
+    lab, job, baseline = _prepare_job(lab_path, state, world_path, operator_authorized=operator_authorized)
+    spec = job.spec
+    with cancellation_signals() as cancellation:
+        resume = _interrupt(job, lab, cancelled=cancellation.is_set)
+        try:
+            interruption = observe_acknowledged_resume(job.state, lab=lab, spec=spec, host_boot_id=job.host_boot)
+            if interruption != resume:
+                raise QualificationError("The interrupted run changed before recovery")
+        finally:
+            # Once the worker is dead a failed read must not skip the ordinary
+            # recovery checks for the already pinned run, state and host boot.
+            response = _recover(job, resume.run_id)
+    if cancellation.is_set():
+        raise QualificationError("The qualification was cancelled during recovery")
+    recovery = verify_recovered_journals(job.state, lab=lab, spec=spec, resume=resume)
+    _verify_restored(lab, job, baseline, resume.run_id)
+    evidence = _verify_bundle(baseline.evidence_root, lab, spec, resume, response, lifecycle_sha256=recovery.lifecycle_sha256)
     return {
         "ok": True, "scope": _SCOPE, "kernel_release": platform.release(), "python_version": platform.python_version(),
         "experiment_id": resume.run_id, "world_sha256": spec.world_sha256, "fixture_sha256": spec.fixture_sha256,
@@ -328,7 +380,7 @@ def qualify(lab_path: Path, state: Path, world_path: Path, *, operator_authorize
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--lab", required=True, type=Path, help="Existing disposable Blackout deployment enrollment")
     parser.add_argument("--state", required=True, type=Path, help="Existing registered private controller state")
     parser.add_argument("--world", required=True, type=Path, help="Protected Blackout world configuration")

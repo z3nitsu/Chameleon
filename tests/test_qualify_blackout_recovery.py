@@ -77,12 +77,42 @@ class BlackoutRecoveryQualificationTests(unittest.TestCase):
         )
         child = Mock()
         pipe = Mock()
-        pipe.recv_bytes.return_value = RUN.encode("ascii")
+        pipe.recv_bytes.return_value = RUN.encode("ascii") + (qualification.monotonic_ns() + 5_000_000_000).to_bytes(8, "big")
         with (patch.object(qualification, "_worker", return_value=nullcontext((pipe, child))),
               patch.object(qualification, "observe_acknowledged_resume", return_value=different)):
             with self.assertRaisesRegex(qualification.QualificationError, "original durable run"):
                 qualification._interrupt(job, self.lab)
         child.kill.assert_not_called()
+
+    def test_stale_worker_notice_cannot_trigger_interruption(self) -> None:
+        job = qualification._Job(Path("lab.json"), Path("state"), WORLD, self.lab.sha256, self.spec, _STATE, HOST_BOOT)
+        pipe, child = Mock(), Mock()
+        pipe.recv_bytes.return_value = RUN.encode("ascii") + qualification.monotonic_ns().to_bytes(8, "big")
+        with (patch.object(qualification, "_worker", return_value=nullcontext((pipe, child))),
+              patch.object(qualification, "observe_acknowledged_resume") as observe,
+              self.assertRaisesRegex(qualification.QualificationError, "current running cut")):
+            qualification._interrupt(job, self.lab)
+        observe.assert_not_called()
+        child.kill.assert_not_called()
+
+    def test_supervisor_cancellation_while_waiting_does_not_authorize_kill(self) -> None:
+        job = qualification._Job(Path("lab.json"), Path("state"), WORLD, self.lab.sha256, self.spec, _STATE, HOST_BOOT)
+        pipe, child = Mock(), Mock()
+        pipe.poll.return_value = False
+        with (patch.object(qualification, "_worker", return_value=nullcontext((pipe, child))),
+              self.assertRaisesRegex(qualification.QualificationError, "cancellation")):
+            qualification._interrupt(job, self.lab, cancelled=Mock(side_effect=[False, True]))
+        child.kill.assert_not_called()
+
+    def test_failure_to_reread_after_confirmed_death_still_attempts_pinned_recovery(self) -> None:
+        job = qualification._Job(Path("lab.json"), Path("state"), WORLD, self.lab.sha256, self.spec, _STATE, HOST_BOOT)
+        resume = BlackoutResumeFacts(RUN, _STATE, self.lab.sha256, HOST_BOOT, _START, _IDENTITY, _EXECUTION_ROWS)
+        with (patch.object(qualification, "_prepare_job", return_value=(self.lab, job, Mock())),
+              patch.object(qualification, "_interrupt", return_value=resume),
+              patch.object(qualification, "observe_acknowledged_resume", side_effect=OSError("unavailable")),
+              patch.object(qualification, "_recover") as recover, self.assertRaisesRegex(OSError, "unavailable")):
+            qualification.qualify(job.lab_path, job.state, job.world_path, operator_authorized=True)
+        recover.assert_called_once_with(job, RUN)
 
     def test_live_cut_checks_the_owned_generation_before_notifying_the_parent(self) -> None:
         journal = Mock(deployment_sha256=self.lab.sha256)
@@ -100,7 +130,11 @@ class BlackoutRecoveryQualificationTests(unittest.TestCase):
             with self.assertRaises(RunCancelled):
                 control.wait_for_shutdown(budget, on_running=sample)
             sample.assert_called_once_with(GENERATION)
-            pipe.send_bytes.assert_called_once_with(RUN.encode("ascii"))
+            pipe.send_bytes.assert_called_once()
+            notice, = pipe.send_bytes.call_args.args
+            self.assertEqual((len(notice), notice[:32]), (40, RUN.encode("ascii")))
+            self.assertGreater(int.from_bytes(notice[32:], "big"), qualification.monotonic_ns())
+            pipe.poll.assert_called_once_with(qualification._CUT_SECONDS + qualification._REAP_SECONDS)
 
             pipe.reset_mock()
             runtime.return_value = replace(QEMU, start_ticks=QEMU.start_ticks + 1)
