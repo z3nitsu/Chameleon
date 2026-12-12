@@ -5,12 +5,14 @@ import sys
 import unittest
 from dataclasses import replace
 from errno import ENOBUFS
+from pathlib import Path
 from struct import Struct, pack
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
 from chameleon.host_link_identity import pin_network_namespace
 from chameleon.route_netlink import (
+    LinkCounters,
     LinkIdentity,
     RouteNetlinkError,
     _bridge_member_payloads,
@@ -19,6 +21,7 @@ from chameleon.route_netlink import (
     _read_link,
     dump_bridge_members,
     inspect_link,
+    inspect_link_counters,
     require_loopback_only,
     require_paired_link_inventory,
 )
@@ -132,6 +135,54 @@ class SyntheticLinkTests(unittest.TestCase):
         )
         self.client.recvmsg.assert_called_once_with(MAX_REPLY)
         self.client.__exit__.assert_called_once()
+
+    def test_link_counters_preserve_unsigned_64_bit_values_and_identity_from_one_reply(self) -> None:
+        values = (0, 2**32 + 3, 2**63 + 1, 2**64 - 1, 4, 5, 6, 7, *range(8, 25))
+        stats = b"".join(value.to_bytes(8, sys.byteorder) for value in values)
+        info = attribute(18, TUN_KIND + attribute(2, TAP_MODE + PERSISTENT))
+        attrs = NAME_ATTRIBUTE + info + attribute(10, pack("=I", BRIDGE_INDEX)) + XDP_DISABLED
+        self.reply(packet(attrs + attribute(7, bytes(24 * 4)) + attribute(23, stats)))
+        identity, counters = inspect_link_counters(INDEX, expected_name=NAME)
+        expected = LinkIdentity(INDEX, NAME, True, BRIDGE_INDEX, "tun", "tap", True, xdp_attached=False)
+        self.assertEqual(identity, expected)
+        self.assertEqual(counters, LinkCounters(
+            rx_packets=0, tx_packets=2**32 + 3, rx_bytes=2**63 + 1, tx_bytes=2**64 - 1,
+            rx_errors=4, tx_errors=5, rx_dropped=6, tx_dropped=7,
+        ))
+        self.client.sendto.assert_called_once_with(
+            HEADER.pack(32, 18, 1, 1, PORT) + IFINFO.pack(0, 0, 0, INDEX, 0, 0), (0, 0),
+        )
+        self.client.recvmsg.assert_called_once_with(MAX_REPLY)
+
+    def test_link_counters_allow_appended_whole_fields(self) -> None:
+        self.reply(packet(attribute(23, pack("=27Q", *range(27))) + NAME_ATTRIBUTE))
+        self.assertEqual(inspect_link_counters(INDEX, expected_name=NAME)[1], LinkCounters(*range(8)))
+
+    def test_link_counters_require_one_complete_unflagged_stats64_attribute(self) -> None:
+        stats = bytes(25 * 8)
+        cases = {
+            "missing": b"",
+            "32-bit only": attribute(7, bytes(24 * 4)),
+            "empty": attribute(23, b""),
+            "prefix only": attribute(23, stats[:64]),
+            "short layout": attribute(23, stats[:-8]),
+            "partial last field": attribute(23, stats[:-1]),
+            "partial extra field": attribute(23, stats + bytes(4)),
+            "duplicate": attribute(23, stats) * 2,
+            "nested": attribute(23 | 0x8000, stats),
+            "network order": attribute(23 | 0x4000, stats),
+        }
+        for label, attrs in cases.items():
+            with self.subTest(label=label), self.assertRaises(RouteNetlinkError):
+                self.reply(packet(NAME_ATTRIBUTE + attrs))
+                inspect_link_counters(INDEX, expected_name=NAME)
+
+    def test_link_counters_require_the_same_enrolled_interface(self) -> None:
+        attrs = NAME_ATTRIBUTE + attribute(23, bytes(25 * 8))
+        for index, name in ((INDEX + 1, NAME), (INDEX, "different")):
+            with self.subTest(index=index, name=name), self.assertRaises(RouteNetlinkError):
+                self.reply(packet(attrs, index=index))
+                inspect_link_counters(INDEX, expected_name=name)
 
     def test_reads_explicit_tx_queue_count_without_inferring_a_missing_value(self) -> None:
         self.reply(packet(NAME_ATTRIBUTE))
@@ -292,8 +343,9 @@ class SyntheticLinkTests(unittest.TestCase):
     def test_validates_enrolled_inputs_before_opening_socket(self) -> None:
         for index, name in ((0, NAME), (True, NAME), (-1, NAME), (2**31, NAME), (INDEX, "../tap"),
                             (INDEX, "x" * 16), (INDEX, "tap\0"), (INDEX, "tapé")):
-            with self.subTest(index=index, name=name), self.assertRaises(RouteNetlinkError):
-                inspect_link(index, expected_name=name)
+            for query in (inspect_link, inspect_link_counters):
+                with self.subTest(index=index, name=name, query=query.__name__), self.assertRaises(RouteNetlinkError):
+                    query(index, expected_name=name)
         self.socket_factory.assert_not_called()
 
     def test_transport_deadline_and_error_fail_closed(self) -> None:
@@ -574,6 +626,28 @@ class SyntheticLinkTests(unittest.TestCase):
 
 
 class NativeLinuxLinkTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux NETLINK_ROUTE and sysfs")
+    def test_loopback_counters_fall_between_independent_sysfs_reads(self) -> None:
+        link = Path("/sys/class/net/lo")
+        index = socket.if_nametoindex("lo")
+
+        def snapshot() -> dict[str, int]:
+            self.assertEqual(int((link / "ifindex").read_bytes()), index)
+            names = (
+                "rx_packets", "tx_packets", "rx_bytes", "tx_bytes",
+                "rx_errors", "tx_errors", "rx_dropped", "tx_dropped",
+            )
+            return {name: int((link / "statistics" / name).read_bytes()) for name in names}
+
+        before = snapshot()
+        identity, counters = inspect_link_counters(index, expected_name="lo")
+        after = snapshot()
+        self.assertEqual((identity.ifindex, identity.name), (index, "lo"))
+        for name, lower in before.items():
+            with self.subTest(counter=name):
+                self.assertLessEqual(lower, getattr(counters, name))
+                self.assertLessEqual(getattr(counters, name), after[name])
+
     @unittest.skipUnless(sys.platform == "linux", "requires native Linux NETLINK_ROUTE")
     def test_reads_only_current_namespace_loopback_by_ifindex(self) -> None:
         index = socket.if_nametoindex("lo")

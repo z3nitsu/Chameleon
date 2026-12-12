@@ -25,6 +25,8 @@ _TCMSG = Struct("=BBHiIII")
 _ATTRIBUTE = Struct("=HH")
 _I32 = Struct("=i")
 _U32 = Struct("=I")
+_LINK_COUNTERS = Struct("=8Q")
+_STATS64_MIN_BYTES = 25 * 8  # rtnl_link_stats64 through rx_otherhost_dropped.
 _NLM_F_REQUEST = 1
 _NLM_F_MULTI = 2
 _NLM_F_DUMP_INTR = 0x10
@@ -56,6 +58,7 @@ _ARPHRD_LOOPBACK = 772
 _IFLA_IFNAME = 3
 _IFLA_MASTER = 10
 _IFLA_LINKINFO = 18
+_IFLA_STATS64 = 23
 _IFLA_NUM_TX_QUEUES = 31
 _IFLA_XDP = 43
 _IFLA_XDP_ATTACHED = 2
@@ -118,6 +121,20 @@ class LinkIdentity:
     xdp_attached: bool | None = None
     num_tx_queues: int | None = None
     tun_packet_info: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LinkCounters:
+    """Cumulative link totals in kernel receive and transmit directions."""
+
+    rx_packets: int
+    tx_packets: int
+    rx_bytes: int
+    tx_bytes: int
+    rx_errors: int
+    tx_errors: int
+    rx_dropped: int
+    tx_dropped: int
 
 
 def _attribute_entries(data: memoryview) -> Iterator[tuple[int, int, memoryview]]:
@@ -490,16 +507,38 @@ def require_loopback_only(*, deadline: float | None = None) -> None:
         raise RouteNetlinkError("The sole Linux link does not match the expected loopback identity and XDP state.")
 
 
-def inspect_link(ifindex: int, *, expected_name: str) -> LinkIdentity:
-    """Query an enrolled ifindex and confirm its exact name using the local kernel.
-
-    This is a single observation. Namespace enrollment, link generation, bridge
-    policy, and TAP ownership require independent checks.
-    """
+def _enrolled_link_reply(ifindex: int, expected_name: str) -> tuple[LinkIdentity, bytes]:
     _require_ifindex(ifindex)
     if (
         type(expected_name) is not str or not 1 <= len(expected_name) <= 15
         or not expected_name.isascii() or _IFNAME.fullmatch(expected_name.encode("ascii")) is None
     ):
         raise RouteNetlinkError("An enrolled canonical Linux interface name is required.")
-    return _link_identity(_read_link(ifindex), ifindex, expected_name)
+    payload = _read_link(ifindex)
+    return _link_identity(payload, ifindex, expected_name), payload
+
+
+def inspect_link(ifindex: int, *, expected_name: str) -> LinkIdentity:
+    """Query an enrolled ifindex and confirm its exact name using the local kernel.
+
+    This is a single observation. Namespace enrollment, link generation, bridge
+    policy, and TAP ownership require independent checks.
+    """
+    identity, _ = _enrolled_link_reply(ifindex, expected_name)
+    return identity
+
+
+def inspect_link_counters(ifindex: int, *, expected_name: str) -> tuple[LinkIdentity, LinkCounters]:
+    """Read identity and 64-bit counters from one direct kernel reply.
+
+    The caller must pin the namespace and exclude link replacement. Aggregate
+    counters alone cannot identify individual packets or establish delivery.
+    """
+    identity, payload = _enrolled_link_reply(ifindex, expected_name)
+    attributes = _attributes(memoryview(payload)[_IFINFO.size:], scalars=(_IFLA_STATS64,))
+    stats = attributes.get(_IFLA_STATS64)
+    # New kernels can append counters. Require the entire supported layout
+    # and whole native-endian u64 fields, even beyond the prefix we consume.
+    if stats is None or len(stats) < _STATS64_MIN_BYTES or len(stats) % 8:
+        raise RouteNetlinkError("Linux omitted or truncated the 64-bit link statistics.")
+    return identity, LinkCounters(*_LINK_COUNTERS.unpack_from(stats))
