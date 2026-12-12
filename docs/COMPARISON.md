@@ -220,6 +220,28 @@ Each world's `storage_summary` and the top-level summary count the selected bund
 
 Allocation can change when bundles move or when the filesystem shares extents. These observations describe the inspected copies. Measure spools, logs, journals, VM disks and peak usage separately. If two study plans share control runs, adding their totals counts those controls twice.
 
+### Verify idle guest storage around a study
+
+Save the [idle preflight output](COLLECTION.md#measure-idle-guest-storage) for each deployment before its first selected run and after its last. Keep the SHA-256 digest of each original file independently, including the final newline. Use the zero-NIC `network-smoke` preflight for Blackout and the paired preflight for each connected world. Keep the resulting ten files outside the evidence bundles.
+
+Add one `--idle-storage WORLD BEFORE BEFORE_SHA256 AFTER AFTER_SHA256` argument per world. For example, in Bash, prepare the evidence paths and independently recorded digests in arrays indexed by world name.
+
+```bash
+# Define evidence, before, before_pin, after and after_pin as associative arrays.
+args=()
+for world in blackout ghost-internet broken-internet slow-internet custom
+do
+  args+=(--root "$world" "${evidence[$world]}")
+  args+=(--idle-storage "$world" "${before[$world]}" "${before_pin[$world]}" \
+         "${after[$world]}" "${after_pin[$world]}")
+done
+chameleon evidence verify-world-repeatability "$PLAN" "${args[@]}"
+```
+
+This selects version 4. Each world's `idle_storage` holds its [pinned allocation comparison](COLLECTION.md#compare-idle-guest-storage). The verifier checks that every role's first disk observation precedes `run_window_utc.earliest_start` and every final observation follows `run_window_utc.latest_end`. Equal timestamps fail. The verifier matches the deployment digest and fixture for Blackout. For each connected run it also checks the world digest, both role bindings and both initrd lengths against sealed enrollment. Missing or inconsistent records prevent a report.
+
+Add `--include-resources` for sampled QEMU usage or `--include-storage` on Linux for both resources and sealed file allocation. The idle comparison itself works offline on Windows and Linux. Guest disk changes remain separate from sealed storage totals. UTC checks rely on the original clocks and cannot establish which operation caused a change or how much space was used at peak.
+
 ### Compare two studies with one replaced cohort
 
 Prepare two [repeatability plans](#verify-recorded-repeatability-across-worlds) that keep the same five effective world hashes. Replace all runs in one world with distinct runs. Keep the IDs, manifest pins and DNS scopes in the other four worlds unchanged. The command identifies the replaced world from the two selections. Supply the five original roots and one root containing its replacement runs.

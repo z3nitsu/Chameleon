@@ -559,6 +559,10 @@ def main(argv: list[str] | None = None) -> int:
                                help="Verify per-role QEMU samples and report retained bytes for each world")
     repeatability.add_argument("--include-storage", action="store_true",
                                help="Include resource observations and measure sealed Linux storage by run, world and study")
+    repeatability.add_argument(
+        "--idle-storage", action="append", nargs=5, metavar=("WORLD", "BEFORE", "BEFORE_SHA256", "AFTER", "AFTER_SHA256"),
+        help="Verify pinned idle preflights around the selected runs. Repeat once for each world.",
+    )
     study_comparison = operations.add_parser(
         "compare-world-repeatability", help="Compare two pinned studies with one replaced world cohort",
     )
@@ -1197,6 +1201,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "verify-world-repeatability":
                 output = _verify_world_repeatability(
                     args.plan, args.root, include_resources=args.include_resources, include_storage=args.include_storage,
+                    idle_storage=args.idle_storage,
                 )
                 met = output["recorded_outcomes_met"] is True
                 print(json.dumps({"ok": met, **output}, indent=2, sort_keys=True))
@@ -1534,14 +1539,25 @@ def _prepare_world_repeatability(
 
 def _verify_world_repeatability(
     plan_path: Path, world_roots: list[list[str]], *, include_resources: bool, include_storage: bool,
+    idle_storage: list[list[str]] | None = None,
 ) -> dict[str, object]:
-    from .world_repeatability import WorldRepeatabilityError, verify_world_repeatability
+    from .world_repeatability import IdleStoragePair, WorldRepeatabilityError, verify_world_repeatability
     from .world_repeatability_plan import load_world_repeatability_plan
 
     roots = _repeatability_roots(world_roots)
+    pairs = None
+    if idle_storage is not None:
+        pairs = {}
+        for name, before, left_pin, after, right_pin in idle_storage:
+            if name not in roots or name in pairs:
+                raise ConfigurationError("Specify exactly one --idle-storage pair for each reviewed world")
+            pairs[name] = IdleStoragePair(
+                before=Path(before), before_sha256=left_pin, after=Path(after), after_sha256=right_pin,
+            )
     try:
         return verify_world_repeatability(
             load_world_repeatability_plan(plan_path), roots, include_resources=include_resources, include_storage=include_storage,
+            idle_storage=pairs,
         )
     except WorldRepeatabilityError as exc:
         raise ConfigurationError(str(exc)) from exc

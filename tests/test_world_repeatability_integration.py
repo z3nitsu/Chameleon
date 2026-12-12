@@ -124,6 +124,7 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         self, name, index, *, baseline=BASELINE, crossed_dns=False, dns_timeout=False,
         dns_timestamps=(123, 246), dns_answers=None, kernel_drops=0, interrupted=False, simulator_archive_sha256=None,
         retain_dns_scope=False, resource_samples=None,
+        started_at="2026-12-08T00:00:00Z", ended_at="2026-12-08T00:00:02Z",
     ):
         world = self.worlds[name]
         root = self.roots[name]
@@ -195,7 +196,7 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         expected_status = EvidenceStatus.PARTIAL if interrupted else EvidenceStatus.COMPLETE
         self.assertEqual((staged.exit_code, staged.evidence_status), (exit_code, expected_status))
         store.publish(RunRecord(
-            run_id, "synthetic-repeatability-lab", deployment, spec, "2026-12-08T00:00:00Z", "2026-12-08T00:00:02Z",
+            run_id, "synthetic-repeatability-lab", deployment, spec, started_at, ended_at,
             Outcome.INTERRUPTED if interrupted else Outcome.COMPLETED, exit_code, expected_status, CleanupStatus.VERIFIED, True, True,
         ))
         return EvidenceBundle.open(root, run_id)

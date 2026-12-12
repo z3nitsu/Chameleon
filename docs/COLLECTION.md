@@ -330,7 +330,7 @@ Require exit zero, `ok: true` and scope `idle-guest-storage-comparison`. The rea
 
 Each role lists `disk`, `kernel` and `initrd` with separate `logical_bytes` and `allocated_bytes`. Each counter gives `before`, `after` and signed `delta` in bytes. For example, a disk can grow by 4,096 logical bytes while its allocation stays constant. Check the file and role changes even when `total_allocated_bytes.delta` is zero. Growth on one role can cancel a decrease on another.
 
-The timestamps identify disk reads. They cannot establish that a particular run occurred between reads, attribute growth to that run or prove that either preflight was free from concurrent writes. Filesystem compression, sparse regions and shared extents can affect the figures. Measure evidence, journals, spools, provider logs, directory overhead, quota charges and peak usage separately. [Resource budgets](ROADMAP.md#resource-budgets)
+The standalone comparison orders disk reads only. For a five-world study, [verify both reads against the selected run windows](COMPARISON.md#verify-idle-guest-storage-around-a-study). The timestamps cannot attribute growth to a particular run or prove that either preflight was free from concurrent writes. Filesystem compression, sparse regions and shared extents can affect the figures. Measure evidence, journals, spools, provider logs, directory overhead, quota charges and peak usage separately. [Resource budgets](ROADMAP.md#resource-budgets)
 
 ### Measure sealed evidence storage
 

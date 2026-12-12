@@ -4,6 +4,7 @@
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,7 +14,9 @@ from .evidence import EvidenceBundle, EvidenceError
 from .evidence_allocation import EvidenceAllocationError, _AllocationTarget, _hold_evidence_allocation
 from .evidence_manifest import canonical_json
 from .fixture_profile_report import _cohort_identity
+from .idle_storage_comparison import _PAIRED, _ZERO_NIC, compare_idle_storage
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
+from .paired_network_smoke_evidence import read_paired_network_smoke_provenance
 from .qemu_resource_capture import QEMU_RESOURCE_COLLECTOR
 from .world_repeatability_observations import assess_world_repeatability_run
 from .world_repeatability_plan import (
@@ -38,10 +41,26 @@ _STORAGE_LIMITATIONS = (
     "Filesystem allocation is sampled per bundle. Shared extents can count more than once. "
     "These values exclude spools, journals, VM disks and provider logs and do not measure peak usage.",
 )
+_IDLE_LIMITATIONS = (
+    "Idle disk checks bracket each world's selected runs using recorded UTC times. They rely on trustworthy clocks "
+    "and independently saved report digests. Other activity may contribute to the changes.",
+    "Guest allocation changes cannot establish peak usage. Blackout runs identify the deployment and fixture. "
+    "They provide no separate disk binding or boot image length. No live provider was queried.",
+)
 
 
 class WorldRepeatabilityError(ValueError):
     """The study inputs could not be opened, pinned, or compared."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class IdleStoragePair:
+    """The original preflight output on either side of a deployment's selected runs."""
+
+    before: Path
+    before_sha256: str
+    after: Path
+    after_sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,6 +350,48 @@ def _review_storage(
         raise WorldRepeatabilityError("Could not safely finish the study storage measurement") from exc
 
 
+def _review_idle_storage(cohort: _WorldEvidence, pair: IdleStoragePair) -> dict[str, object]:
+    name = cohort.selection.name
+    try:
+        comparison = compare_idle_storage(
+            pair.before, pair.after, before_sha256=pair.before_sha256, after_sha256=pair.after_sha256,
+        )
+        roles = cast(dict[str, Any], comparison["roles"])
+        lab = cast(dict[str, str], cohort.identity["lab"])
+        if comparison["deployment_sha256"] != lab["binding_sha256"]:
+            raise EvidenceError("The measured deployment differs from the selected runs")
+        if name == "blackout":
+            if comparison["source_scope"] != _ZERO_NIC or comparison["fixture_sha256"] != NETWORK_SMOKE_FILES_FIXTURE_SHA256:
+                raise EvidenceError("Blackout requires the zero-NIC network-smoke v2 preflight")
+        else:
+            if comparison["source_scope"] != _PAIRED or comparison["world_sha256"] != cohort.world.sha256:
+                raise EvidenceError("The paired preflight differs from the selected world")
+            for _, bundle in cohort.runs:
+                sealed = read_paired_network_smoke_provenance(bundle)
+                for role, binding, image in (
+                    ("analysis", sealed.analysis, sealed.analysis_image),
+                    ("simulator", sealed.simulator, sealed.simulator_image),
+                ):
+                    # The comparison already requires identical bindings and boot lengths on both sides.
+                    if (
+                        roles[role]["lab_binding_sha256"] != binding.binding_sha256
+                        or roles[role]["initrd"]["logical_bytes"]["before"] != image.archive_bytes
+                    ):
+                        raise EvidenceError(f"The {role} binding or boot image length differs from sealed enrollment")
+        start = min(datetime.fromisoformat(bundle.manifest.run.started_at) for _, bundle in cohort.runs)
+        end = max(datetime.fromisoformat(bundle.manifest.ended_at) for _, bundle in cohort.runs)
+        for role in roles.values():
+            times = role["disk_checked_at_utc"]
+            if not datetime.fromisoformat(times["before"]) < start <= end < datetime.fromisoformat(times["after"]):
+                raise EvidenceError("The idle disk checks must strictly bracket every selected run")
+    except EvidenceError as exc:
+        raise WorldRepeatabilityError(f"{name} idle storage could not be verified: {exc}") from exc
+    return {
+        "idle_storage": comparison,
+        "run_window_utc": {"earliest_start": start.isoformat(), "latest_end": end.isoformat()},
+    }
+
+
 def _require_canonical_plan(plan: WorldRepeatabilityPlan) -> None:
     if type(plan) is not WorldRepeatabilityPlan:
         raise WorldRepeatabilityError("Supply a validated version 1 repeatability plan")
@@ -344,12 +405,19 @@ def _require_canonical_plan(plan: WorldRepeatabilityPlan) -> None:
 
 def verify_world_repeatability(
     plan: WorldRepeatabilityPlan, roots: Mapping[str, Path], *, include_resources: bool = False, include_storage: bool = False,
+    idle_storage: Mapping[str, IdleStoragePair] | None = None,
 ) -> dict[str, object]:
     """Open each selected run, check cohort compatibility, and review recorded outcomes."""
     _require_study_roots(roots)
     if type(include_resources) is not bool or type(include_storage) is not bool:
         raise WorldRepeatabilityError("Resource and storage selection require boolean flags")
     _require_canonical_plan(plan)
+    if idle_storage is not None and (
+        not isinstance(idle_storage, Mapping) or idle_storage.keys() != set(WORLD_NAMES)
+        or any(type(row) is not IdleStoragePair or not isinstance(row.before, Path) or not isinstance(row.after, Path)
+               for row in idle_storage.values())
+    ):
+        raise WorldRepeatabilityError("Supply one pinned idle storage pair for each reviewed world")
     targets: dict[str, _AllocationTarget] = {}
 
     def open_selected(name: str, run_id: str) -> EvidenceBundle:
@@ -366,6 +434,9 @@ def verify_world_repeatability(
         selection, (open_selected(selection.name, pin.experiment_id) for pin in selection.runs),
     ) for selection in plan.worlds)
     timeout = _study_timeout(cohorts)
+    idle = {} if idle_storage is None else {
+        cohort.selection.name: _review_idle_storage(cohort, idle_storage[cohort.selection.name]) for cohort in cohorts
+    }
     storage = None
     if include_storage:
         results, storage = _review_storage(cohorts, targets)
@@ -373,8 +444,14 @@ def verify_world_repeatability(
     else:
         results = [_review_world(cohort, include_resources=include_resources) for cohort in cohorts]
         limitations = _LIMITATIONS + (_resource_limitations(cohorts) if include_resources else ())
+    version = 3 if include_storage else 2 if include_resources else 1
+    if idle:
+        for result in results:
+            result.update(idle[cast(str, result["name"])])
+        limitations += _IDLE_LIMITATIONS
+        version = 4
     report = {
-        "schema_version": 3 if include_storage else 2 if include_resources else 1,
+        "schema_version": version,
         "scope": "recorded-world-repeatability",
         "plan_sha256": plan.sha256,
         "fixture": {"id": "network-smoke", "sha256": NETWORK_SMOKE_FILES_FIXTURE_SHA256},
