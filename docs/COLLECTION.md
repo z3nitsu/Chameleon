@@ -191,7 +191,7 @@ An unavailable initial reading stops the command before dispatch. A failed comma
 
 ### Verify a controller measurement
 
-Use the sealed experiment ID and the original report file. For a replay, select the successor's manifest. The verifier accepts a regular single-link report of up to 32 KiB. It checks the exact report bytes before decoding them, matches the settled record and lineage to the pinned bundle, recomputes the counter summary and verifies the retained evidence. Only recorded measurements qualify. Verification runs offline on Linux and Windows.
+Use the sealed experiment ID and the original report file. For a replay, select the successor's manifest. The verifier accepts a regular single-link report of up to 32 KiB. It checks the exact report bytes before decoding them, matches the settled record and lineage to the pinned bundle, recomputes the counter summary and verifies the retained evidence. Only recorded measurements qualify. Verification runs offline on Linux and Windows. You can also [verify all selected reports together](COMPARISON.md#compare-controller-usage-across-worlds).
 
 ```sh
 chameleon evidence verify-controller-usage "$EVIDENCE_ROOT" "$RUN_ID" \

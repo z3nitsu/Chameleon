@@ -1,0 +1,190 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Check controller reports against a portable five-world evidence selection."""
+
+from dataclasses import replace
+from hashlib import sha256
+import json
+import sys
+import unittest
+from unittest.mock import patch
+
+from chameleon import controller_usage, world_repeatability as repeatability
+from chameleon.controller import Outcome
+from chameleon.evidence import EvidenceBundle
+from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
+from chameleon.smoke_cli import _managed_record_result
+from chameleon.world_repeatability_plan import decode_world_repeatability_plan
+import test_world_repeatability_integration as fixture
+
+
+class StudyControllerUsageTests(unittest.TestCase):
+    def setUp(self):
+        self.study = fixture.WorldRepeatabilityIntegrationTests()
+        self.addCleanup(self.study.doCleanups)
+        self.pins = {}
+        self.measurements = {}
+        publish = NetworkSmokeEvidenceStore.publish
+
+        def measured_publish(store, record):
+            def dispatch():
+                nonlocal bundle
+                bundle = publish(store, record)
+                settled = replace(record, pending=False, publication_pending=False)
+                ok = record.outcome is Outcome.COMPLETED
+                return _managed_record_result(settled, ok=ok, status="completed" if ok else "failed")
+
+            bundle = None
+            index = int(record.run_id, 16)
+            peak = 2048 if index in (1, 3, 7, 8) else 1024 + index
+            samples = (
+                controller_usage.Sample(100, 50, 1000, 110),
+                controller_usage.Sample(110 + index * 100, 50 + index * 10, peak, 120 + index * 100),
+            )
+            with patch.object(controller_usage, "_sample", side_effect=samples):
+                _, report = controller_usage.measure_controller(dispatch)
+            usage = report["controller_usage"]
+            self.assertEqual(usage["status"], "recorded")
+            raw = (json.dumps(report, sort_keys=True, indent=2) + "\n").encode("utf-8")
+            path = self.study.root / f"report-{record.run_id}.json"
+            path.write_bytes(raw)
+            digest = sha256(raw).hexdigest()
+            self.pins[record.run_id] = (path, digest)
+            self.measurements[record.run_id] = {**usage, "report_sha256": digest}
+            return bundle
+
+        with patch.object(NetworkSmokeEvidenceStore, "publish", new=measured_publish):
+            self.study.setUp()
+            # Keep one valid, unselected report available for substitution and selection checks.
+            self.crossed = self.study.seal("ghost-internet", 8, crossed_dns=True)
+
+    def _selected(self):
+        ids = (bundle.manifest.run.experiment_id for bundles in self.study.bundles.values() for bundle in bundles)
+        return [(run_id, *self.pins[run_id]) for run_id in ids]
+
+    def _review(self, reports, *options):
+        self.study.plan_path.write_text(json.dumps(self.study.plan()), encoding="utf-8")
+        flags = [arg for run_id, path, digest in reports for arg in ("--controller-report", run_id, str(path), digest)]
+        return self.study._verify_prepared(self.study.roots, *options, *flags)
+
+    def _assert_measured(self, result, indices):
+        run_ids = [f"{i:032x}" for i in indices]
+        peak = max(self.measurements[key]["lifetime_peak_rss_bytes"] for key in run_ids)
+        self.assertEqual(result["controller_usage_summary"], {
+            "run_count": len(indices),
+            "sum_cpu_delta_ns": sum(indices) * 10,
+            "sum_elapsed_ns": sum(indices) * 100,
+            "max_lifetime_peak_rss_bytes": peak,
+            "peak_rss_runs": sorted(
+                key for key in run_ids if self.measurements[key]["lifetime_peak_rss_bytes"] == peak
+            ),
+        })
+
+    def test_unordered_reports_are_bound_to_runs_and_summarized_without_implying_other_options(self):
+        selected = self._selected()
+        code, out, err = self._review(reversed(selected))
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn(self.study.root.name, out)
+        self.assertEqual(self._review(selected), (code, out, err))
+        result = json.loads(out)
+        self.assertEqual(result["schema_version"], 7)
+        self.assertTrue(result["recorded_outcomes_met"])
+        self.assertNotIn("timing_summary", result)
+        self.assertNotIn("storage_summary", result)
+        self._assert_measured(result, range(1, 8))
+        for world in result["worlds"]:
+            self.assertNotIn("resource_summary", world)
+            self.assertNotIn("timing_summary", world)
+            ids = [bundle.manifest.run.experiment_id for bundle in self.study.bundles[world["name"]]]
+            self._assert_measured(world, [int(key, 16) for key in ids])
+            for run, run_id in zip(world["runs"], ids, strict=True):
+                self.assertEqual(run["experiment_id"], run_id)
+                self.assertEqual(run["controller_usage"], self.measurements[run_id])
+
+    def test_controller_totals_include_unmet_outcomes_alongside_timing_and_qemu_observations(self):
+        self.study.bundles["ghost-internet"] = [self.crossed]
+        options = ("--include-timing", "--include-resources")
+        code, out, err = self._review([], *options)
+        self.assertEqual((code, err), (1, ""))
+        previous = json.loads(out)
+        self.assertEqual(previous["schema_version"], 6)
+        self.assertNotIn("controller_usage_summary", previous)
+        code, out, err = self._review(self._selected(), *options)
+        self.assertEqual((code, err), (1, ""))
+        result = json.loads(out)
+        self.assertEqual(result["schema_version"], 7)
+        self.assertFalse(result["recorded_outcomes_met"])
+        self.assertEqual(result["plan_sha256"], previous["plan_sha256"])
+        self.assertEqual(result["timing_summary"], previous["timing_summary"])
+        self._assert_measured(result, (1, 2, 3, 8, 5, 6, 7))
+        for old, world in zip(previous["worlds"], result["worlds"], strict=True):
+            self.assertNotIn("controller_usage_summary", old)
+            self.assertEqual(world["resource_summary"], old["resource_summary"])
+            for original, run in zip(old["runs"], world["runs"], strict=True):
+                self.assertEqual(run.pop("controller_usage"), self.measurements[run["experiment_id"]])
+                self.assertEqual(run, original)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux directory descriptors")
+    def test_storage_stays_open_through_the_last_controller_report(self):
+        selected = self._selected()
+        options = ("--include-spool", "--include-timing")
+        code, out, err = self._review(selected, *options)
+        self.assertEqual((code, err), (0, ""))
+        result = json.loads(out)
+        self._assert_measured(result, range(1, 8))
+        for world in result["worlds"]:
+            for row in world["runs"]:
+                self.assertEqual(row["storage"]["experiment_id"], row["controller_usage"]["experiment_id"])
+                self.assertEqual(row["qemu_resources"]["manifest_sha256"], row["controller_usage"]["manifest_sha256"])
+
+        first = self.study.roots["blackout"] / ".network-smoke" / selected[0][0] / "console.stage"
+        verify = repeatability.read_controller_usage
+
+        def change_first_spool(manifest, pin):
+            checked = verify(manifest, pin)
+            if manifest.run.experiment_id == selected[-1][0]:
+                first.write_bytes(first.read_bytes() + b"x")
+            return checked
+
+        with patch.object(repeatability, "read_controller_usage", side_effect=change_first_spool):
+            code, out, err = self._review(selected, *options)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("spool file changed", json.loads(err)["error"])
+
+    def test_inexact_selection_or_invalid_final_report_never_returns_partial_totals(self):
+        rows = self._selected()
+        extra_id = self.crossed.manifest.run.experiment_id
+        last, path, digest = rows[-1]
+        other, other_path, other_digest = rows[-2]
+        swapped = [(other, path, digest), (last, other_path, other_digest)]
+        changed = json.loads(path.read_bytes())
+        changed["controller_usage"]["end"]["cpu_ns"] += 1
+        altered = self.study.root / "changed.json"
+        altered.write_bytes(json.dumps(changed).encode("utf-8"))
+        repinned = (last, altered, sha256(altered.read_bytes()).hexdigest())
+        for label, selection, reason in (
+            ("missing", rows[:-1], "every selected experiment"),
+            ("duplicate", rows + [rows[0]], "only once per experiment"),
+            ("extra", rows + [(extra_id, *self.pins[extra_id])], "every selected experiment"),
+            ("wrong run", rows[:-2] + swapped, "another experiment or manifest"),
+            ("wrong digest", rows[:-1] + [(last, path, "f" * 64)], "differs from the supplied digest"),
+            ("repinned counter", rows[:-1] + [repinned], "differs from its counters"),
+        ):
+            with self.subTest(label=label):
+                code, out, err = self._review(selection)
+                self.assertEqual((code, out), (1, ""))
+                error = json.loads(err)
+                self.assertIs(error["ok"], False)
+                self.assertIn(reason, error["error"])
+
+    def test_python_api_rejects_mismatched_keys_and_invalid_pins_before_opening_evidence(self):
+        plan = decode_world_repeatability_plan(self.study.plan())
+        pins = {
+            key: controller_usage.ControllerReportPin(path=path, sha256=digest)
+            for key, path, digest in self._selected()
+        }
+        key = next(iter(pins))
+        with patch.object(EvidenceBundle, "open", side_effect=AssertionError("Unexpected evidence access")) as opened:
+            for invalid in ({}, {**pins, "f" * 32: pins[key]}, {**pins, key: self.pins[key]}):
+                with self.subTest(count=len(invalid)), self.assertRaises(repeatability.WorldRepeatabilityError):
+                    repeatability.verify_world_repeatability(plan, self.study.roots, controller_reports=invalid)
+            opened.assert_not_called()

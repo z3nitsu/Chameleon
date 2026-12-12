@@ -615,6 +615,10 @@ def main(argv: list[str] | None = None) -> int:
     repeatability.add_argument("plan", type=Path, help="Versioned JSON plan pinning each world and sealed run")
     repeatability.add_argument("--plan-sha256", action="append", metavar="SHA256",
                                help="Require the independently recorded canonical plan digest before opening runs")
+    repeatability.add_argument(
+        "--controller-report", action="append", nargs=3, metavar=("RUN_ID", "PATH", "SHA256"),
+        help="Verify saved controller measurements. Repeat once for each selected experiment.",
+    )
     repeatability.add_argument("--include-timing", action="store_true",
                                help="Report recorded controller durations, gaps and overlaps across the selected runs")
     repeatability.add_argument("--include-resources", action="store_true",
@@ -1307,7 +1311,7 @@ def main(argv: list[str] | None = None) -> int:
                 output = _verify_world_repeatability(
                     args.plan, args.root, include_resources=args.include_resources, include_storage=args.include_storage,
                     include_spool=args.include_spool, idle_storage=args.idle_storage, include_timing=args.include_timing,
-                    plan_sha256=_study_pin(args.plan_sha256),
+                    plan_sha256=_study_pin(args.plan_sha256), controller_reports=args.controller_report,
                 )
                 met = output["recorded_outcomes_met"] is True
                 print(json.dumps({"ok": met, **output}, indent=2, sort_keys=True))
@@ -1653,12 +1657,20 @@ def _study_pin[T](values: list[T] | None) -> T | None:
 def _verify_world_repeatability(
     plan_path: Path, world_roots: list[list[str]], *, include_resources: bool, include_storage: bool,
     include_spool: bool = False, idle_storage: list[list[str]] | None = None, include_timing: bool = False,
-    plan_sha256: str | None = None,
+    plan_sha256: str | None = None, controller_reports: list[list[str]] | None = None,
 ) -> dict[str, object]:
+    from .controller_usage import ControllerReportPin
     from .world_repeatability import IdleStoragePair, WorldRepeatabilityError, verify_world_repeatability
     from .world_repeatability_plan import load_world_repeatability_plan
 
     roots = _repeatability_roots(world_roots)
+    reports = None
+    if controller_reports is not None:
+        reports = {}
+        for run_id, path, digest in controller_reports:
+            if run_id in reports:
+                raise ConfigurationError("Specify --controller-report only once per experiment")
+            reports[run_id] = ControllerReportPin(path=Path(path), sha256=digest)
     pairs = None
     if idle_storage is not None:
         pairs = {}
@@ -1672,7 +1684,7 @@ def _verify_world_repeatability(
         return verify_world_repeatability(
             load_world_repeatability_plan(plan_path, expected_sha256=plan_sha256), roots,
             include_resources=include_resources, include_storage=include_storage,
-            include_spool=include_spool, idle_storage=pairs, include_timing=include_timing,
+            include_spool=include_spool, idle_storage=pairs, include_timing=include_timing, controller_reports=reports,
         )
     except WorldRepeatabilityError as exc:
         raise ConfigurationError(str(exc)) from exc

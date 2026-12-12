@@ -155,31 +155,55 @@ def measure_controller(command: Callable[[], CommandResult]) -> CommandResult:
     return code, {**output, "controller_usage": usage}
 
 
-def verify_controller_usage(
-    root: Path, run_id: str, *, manifest_sha256: str, report: Path, report_sha256: str,
-) -> dict[str, object]:
-    """Recompute the receipt against one independently pinned command output and bundle."""
-    if any(type(pin) is not str or not _SHA256.fullmatch(pin) for pin in (manifest_sha256, report_sha256)):
-        raise ConfigurationError("Supply lowercase SHA-256 pins for the controller report and manifest")
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ControllerReportPin:
+    """A saved managed command output and the independent digest of its bytes."""
+
+    path: Path
+    sha256: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, Path) or type(self.sha256) is not str or not _SHA256.fullmatch(self.sha256):
+            raise ConfigurationError("Supply a controller report file and lowercase SHA-256 digest")
+
+
+def read_controller_usage(manifest: EvidenceManifest, report: ControllerReportPin) -> dict[str, object]:
+    """Check the receipt against a manifest. The caller verifies the underlying bundle."""
     try:
-        experiment_id(run_id)
-        with _read_regular(report, _MAX_REPORT_BYTES) as stream:
+        with _read_regular(report.path, _MAX_REPORT_BYTES) as stream:
             raw = stream.read(_MAX_REPORT_BYTES + 1)
-        if len(raw) > _MAX_REPORT_BYTES or sha256(raw).hexdigest() != report_sha256:
+        if len(raw) > _MAX_REPORT_BYTES or sha256(raw).hexdigest() != report.sha256:
             raise ConfigurationError("The controller report differs from the supplied digest")
         result = decode_json_object(raw)
         usage = result.pop("controller_usage", None)
         if type(usage) is not dict or usage.get("status") != "recorded":
             raise ConfigurationError("A recorded controller measurement is required")
-        if usage.get("experiment_id") != run_id or usage.get("manifest_sha256") != manifest_sha256:
+        if usage.get("experiment_id") != manifest.run.experiment_id or usage.get("manifest_sha256") != manifest.sha256:
             raise ConfigurationError("The controller measurement belongs to another experiment or manifest")
         counters = _counters(Sample.decode(usage.get("start")), Sample.decode(usage.get("end")))
+        expected = _bind(manifest, result, counters)
+        if canonical_json(usage) != canonical_json(expected):
+            raise ConfigurationError("The recorded controller summary differs from its counters")
+        return expected
+    except ConfigurationError:
+        raise
+    except (OSError, RecursionError, ValueError, TypeError) as exc:
+        raise ConfigurationError("Invalid controller measurement") from exc
+
+
+def verify_controller_usage(
+    root: Path, run_id: str, *, manifest_sha256: str, report: Path, report_sha256: str,
+) -> dict[str, object]:
+    """Recompute the receipt against one independently pinned command output and bundle."""
+    pin = ControllerReportPin(path=report, sha256=report_sha256)
+    if type(manifest_sha256) is not str or not _SHA256.fullmatch(manifest_sha256):
+        raise ConfigurationError("Supply a lowercase SHA-256 pin for the sealed manifest")
+    try:
+        experiment_id(run_id)
         bundle = EvidenceBundle.open(root, run_id)
         if bundle.manifest.sha256 != manifest_sha256:
             raise ConfigurationError("The experiment differs from the supplied manifest digest")
-        expected = _bind(bundle.manifest, result, counters)
-        if canonical_json(usage) != canonical_json(expected):
-            raise ConfigurationError("The recorded controller summary differs from its counters")
+        expected = read_controller_usage(bundle.manifest, pin)
         bundle.verify()
     except ConfigurationError:
         raise

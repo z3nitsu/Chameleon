@@ -236,6 +236,32 @@ The byte totals cover the raw artifacts and normalized event streams. The resour
 
 The result covers the selected recordings. Establish timing, loss, external isolation, and recovery by exercising the intended lab and its independent qualification controls. [Repeatability and containment gates](ROADMAP.md#release-gates)
 
+### Compare controller usage across worlds
+
+Save [controller measurements](COLLECTION.md#measure-the-controller-process) during each managed run and replay. For the seven-run selection above, keep the original JSON reports and record each file's SHA-256 separately. Pass the ID, path and digest together for each selected experiment. An additional run needs its own entry. Report order is immaterial.
+
+```sh
+chameleon evidence verify-world-repeatability "$PLAN" --plan-sha256 "$PLAN_SHA256" \
+  --root blackout "$BLACKOUT_EVIDENCE" \
+  --root ghost-internet "$GHOST_EVIDENCE" \
+  --root broken-internet "$BROKEN_EVIDENCE" \
+  --root slow-internet "$SLOW_EVIDENCE" \
+  --root custom "$CUSTOM_EVIDENCE" \
+  --controller-report "$BLACKOUT_RUN_1" "$REPORT_1" "$SHA256_1" \
+  --controller-report "$BLACKOUT_RUN_2" "$REPORT_2" "$SHA256_2" \
+  --controller-report "$BLACKOUT_RUN_3" "$REPORT_3" "$SHA256_3" \
+  --controller-report "$GHOST_RUN" "$GHOST_REPORT" "$GHOST_SHA256" \
+  --controller-report "$BROKEN_RUN" "$BROKEN_REPORT" "$BROKEN_SHA256" \
+  --controller-report "$SLOW_RUN" "$SLOW_REPORT" "$SLOW_SHA256" \
+  --controller-report "$CUSTOM_RUN" "$CUSTOM_REPORT" "$CUSTOM_SHA256"
+```
+
+This selects version 7. The portable study plan remains unchanged. Every run's `controller_usage` includes the original readings, the recomputed summary, the report digest and the sealed manifest digest. A missing, duplicate, extra, unbound or mismatched report prevents a result. For earlier studies without these files, omit all `--controller-report` arguments. The verifier cannot reconstruct past controller counters from a bundle.
+
+The study and each world have a `controller_usage_summary` covering all selected commands, including unmet protocol outcomes. `sum_cpu_delta_ns` adds their CPU usage. `sum_elapsed_ns` adds the measured durations through publication. Concurrent operations can contribute the same wall time more than once. `max_lifetime_peak_rss_bytes` is the largest process high-water mark and `peak_rss_runs` lists all runs tied for it. A high-water mark may predate the measured command. Guest memory, child processes and external providers are outside this scope.
+
+Use `--include-timing` for the separate controller UTC intervals and `--include-resources` for QEMU observations. On Linux, `--include-spool` keeps the selected evidence and recovery files under inspection while the verifier checks the controller reports. The same protocol checks and exit codes apply with any combination.
+
 ### Measure storage across a repeatability study
 
 On Linux, add `--include-storage` to `chameleon evidence verify-world-repeatability` with the same plan and roots. This selects a version 3 report and includes the version 2 resource checks. Keep the evidence roots and all selected bundles stable for the duration of the command.

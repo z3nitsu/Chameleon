@@ -10,6 +10,7 @@ from typing import Any, cast
 
 from .comparison import MAX_COMPARISON_EVENTS, MAX_COMPARISON_LOG_BYTES, MAX_COMPARISON_RAW_BYTES, MAX_REPORT_BYTES
 from .controller import CleanupStatus, Outcome
+from .controller_usage import ControllerReportPin, read_controller_usage
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_allocation import EvidenceAllocationError, _AllocationTarget, _hold_evidence_allocation
 from .evidence_manifest import canonical_json
@@ -259,7 +260,9 @@ def _resource_summary(reports: list[dict[str, object]]) -> dict[str, object]:
     }
 
 
-def _review_world(cohort: _WorldEvidence, *, include_resources: bool) -> dict[str, object]:
+def _review_world(
+    cohort: _WorldEvidence, *, include_resources: bool, controller_reports: Mapping[str, ControllerReportPin] | None = None,
+) -> dict[str, object]:
     name = cohort.selection.name
     reports = []
     for pin, bundle in cohort.runs:
@@ -270,6 +273,13 @@ def _review_world(cohort: _WorldEvidence, *, include_resources: bool) -> dict[st
             )
         except ValueError as exc:
             raise WorldRepeatabilityError(f"{name} run {pin.experiment_id} could not be verified: {exc}") from exc
+        if controller_reports is not None:
+            saved = controller_reports[pin.experiment_id]
+            try:
+                usage = read_controller_usage(bundle.manifest, saved)
+            except ValueError as exc:
+                raise WorldRepeatabilityError(f"Invalid controller report for {pin.experiment_id}: {exc}") from exc
+            report["controller_usage"] = {**usage, "report_sha256": saved.sha256}
         reports.append(report)
 
     paired_enrollments = {row["paired_enrollment_artifact_sha256"] for row in reports
@@ -303,6 +313,19 @@ def _review_world(cohort: _WorldEvidence, *, include_resources: bool) -> dict[st
         "dns_tap": _dns_tap_summary(reports),
         **({"resource_summary": _resource_summary(reports)} if include_resources else {}),
         "runs": reports,
+    }
+
+
+def _controller_summary(measurements: list[dict[str, Any]]) -> dict[str, object]:
+    peak = max(row["lifetime_peak_rss_bytes"] for row in measurements)
+    return {
+        "run_count": len(measurements),
+        "sum_cpu_delta_ns": sum(row["cpu_delta_ns"] for row in measurements),
+        "sum_elapsed_ns": sum(row["elapsed_ns"] for row in measurements),
+        "max_lifetime_peak_rss_bytes": peak,
+        "peak_rss_runs": sorted(
+            row["experiment_id"] for row in measurements if row["lifetime_peak_rss_bytes"] == peak
+        ),
     }
 
 
@@ -348,6 +371,7 @@ def _storage_summary(measurements: list[dict[str, Any]]) -> dict[str, object]:
 
 def _review_storage(
     cohorts: tuple[_WorldEvidence, ...], targets: Mapping[str, _AllocationTarget],
+    controller_reports: Mapping[str, ControllerReportPin] | None,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     # Keep each selected bundle and optional spool open until every protocol
     # and resource observation has been checked against the combined budget.
@@ -359,7 +383,9 @@ def _review_storage(
                 )
                 for cohort in cohorts for pin in cohort.selection.runs
             }
-            results = [_review_world(cohort, include_resources=True) for cohort in cohorts]
+            results = [
+                _review_world(cohort, include_resources=True, controller_reports=controller_reports) for cohort in cohorts
+            ]
             for result in results:
                 runs = cast(list[dict[str, Any]], result["runs"])
                 for run in runs:
@@ -439,7 +465,7 @@ def _require_canonical_plan(plan: WorldRepeatabilityPlan) -> None:
 def verify_world_repeatability(
     plan: WorldRepeatabilityPlan, roots: Mapping[str, Path], *, include_resources: bool = False, include_storage: bool = False,
     include_spool: bool = False, idle_storage: Mapping[str, IdleStoragePair] | None = None,
-    include_timing: bool = False,
+    include_timing: bool = False, controller_reports: Mapping[str, ControllerReportPin] | None = None,
 ) -> dict[str, object]:
     """Open each selected run, check cohort compatibility, and review recorded outcomes."""
     _require_study_roots(roots)
@@ -449,6 +475,14 @@ def verify_world_repeatability(
         raise WorldRepeatabilityError("Timing selection requires a boolean flag")
     include_storage = include_storage or include_spool
     _require_canonical_plan(plan)
+    if controller_reports is not None:
+        selected = {run.experiment_id for world in plan.worlds for run in world.runs}
+        if (
+            not isinstance(controller_reports, Mapping) or controller_reports.keys() != selected
+            or any(type(pin) is not ControllerReportPin for pin in controller_reports.values())
+        ):
+            raise WorldRepeatabilityError("Supply exactly one pinned controller report for every selected experiment")
+        controller_reports = dict(controller_reports)
     if idle_storage is not None and (
         not isinstance(idle_storage, Mapping) or idle_storage.keys() != set(WORLD_NAMES)
         or any(type(row) is not IdleStoragePair or not isinstance(row.before, Path) or not isinstance(row.after, Path)
@@ -479,11 +513,14 @@ def verify_world_repeatability(
     }
     storage = None
     if include_storage:
-        results, storage = _review_storage(cohorts, targets)
+        results, storage = _review_storage(cohorts, targets, controller_reports)
         limits = _SPOOL_LIMITATIONS if include_spool else _STORAGE_LIMITATIONS
         limitations = _LIMITATIONS + _resource_limitations(cohorts) + limits
     else:
-        results = [_review_world(cohort, include_resources=include_resources) for cohort in cohorts]
+        results = [
+            _review_world(cohort, include_resources=include_resources, controller_reports=controller_reports)
+            for cohort in cohorts
+        ]
         limitations = _LIMITATIONS + (_resource_limitations(cohorts) if include_resources else ())
     version = 3 if include_storage else 2 if include_resources else 1
     if idle:
@@ -506,6 +543,20 @@ def verify_world_repeatability(
                 "Reads are discrete and asynchronous. No deployment peak or common CPU delta is measured.",
             )
         version = 6
+    controller_summary = None
+    if controller_reports is not None:
+        measurements = []
+        for result in results:
+            world = [run["controller_usage"] for run in cast(list[dict[str, Any]], result["runs"])]
+            result["controller_usage_summary"] = _controller_summary(world)
+            measurements.extend(world)
+        controller_summary = _controller_summary(measurements)
+        limitations += (
+            "Controller CPU and elapsed sums cover individual commands through publication. "
+            "Elapsed sums can include overlapping operations. Lifetime RSS peaks can predate dispatch. "
+            "Controller readings exclude children, providers and guests.",
+        )
+        version = 7
     report = {
         "schema_version": version,
         "scope": "recorded-world-repeatability",
@@ -515,6 +566,7 @@ def verify_world_repeatability(
         "recorded_outcomes_met": all(result["recorded_outcomes_met"] is True for result in results),
         "worlds": results,
         **({"timing_summary": timing} if timing is not None else {}),
+        **({"controller_usage_summary": controller_summary} if controller_summary is not None else {}),
         **({"storage_summary": storage} if storage is not None else {}),
         "limitations": list(limitations),
     }
