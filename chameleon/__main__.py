@@ -378,6 +378,14 @@ def main(argv: list[str] | None = None) -> int:
     inspect_receipt.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
     inspect_receipt.add_argument("kind", choices=("dns", "http", "terminal"), help="Fixture receipt kind")
     inspect_receipt.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    console = operations.add_parser(
+        "inspect-network-smoke-console", help="Inspect retained analysis console bytes even when no fixture events were recorded",
+    )
+    console.add_argument("root", type=Path, help="Private evidence root directory")
+    console.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
+    console.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    console.add_argument("--offset", type=int, default=0, help="First byte in the retained console (default 0)")
+    console.add_argument("--limit", type=int, default=4096, help="Maximum bytes to return (1 to 32768, default 4096)")
     pending = operations.add_parser("pending", help="Verify raw files indexed before a bundle was sealed")
     pending.add_argument("root", type=Path, help="Private evidence root directory")
     pending.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
@@ -933,6 +941,17 @@ def main(argv: list[str] | None = None) -> int:
                 except ResearchAPIError as exc:
                     raise ConfigurationError(str(exc)) from exc
                 output = {"ok": True, "manifest_sha256": args.manifest_sha256, **receipt.to_dict()}
+            elif args.action == "inspect-network-smoke-console":
+                from .evidence import EvidenceBundle, EvidenceError
+                from .network_smoke_console_inspection import inspect_network_smoke_console
+
+                try:
+                    output = {"ok": True, **inspect_network_smoke_console(
+                        EvidenceBundle.open(args.root, args.experiment_id), manifest_sha256=args.manifest_sha256,
+                        offset=args.offset, limit=args.limit,
+                    )}
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "verify-paired-dns-measurement":
                 output = _verify_paired_dns_measurement(args.root, args.experiment_id, args.manifest_sha256)
             elif args.action == "compare-paired-dns-measurements":

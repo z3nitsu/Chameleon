@@ -91,6 +91,17 @@ Set `capture_tcp=True` together with `capture_dns=True` to collect TCP setup for
 
 The combined profile records `host-pcap` version 2 and seals its own transport PCAP and capture metadata. Replay requires the original profile and verifies the reconstructed observations from the retained frames. Positive DNS and TCP observations carry partial coverage over their recorded timestamp extent. Native KVM qualification remains pending.
 
+### Inspect the retained analysis console
+
+A timed-out run can retain boot output even when no fixture events were recorded. Use the original manifest digest to inspect the sealed analysis console from a paired or zero-NIC network smoke run.
+
+```sh
+chameleon evidence inspect-network-smoke-console "$EVIDENCE_ROOT" "$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256" --offset 0 --limit 4096
+```
+
+The command verifies the bundle and decodes framing across the retained console (up to 256 KiB). It returns the requested bytes as Base64, their byte range, and the artifact digest. Pass `next_offset` as `--offset` until it is null. Each response includes up to 32 KiB of raw data. An empty console has a null byte range. A missing artifact fails inspection. Treat decoded bytes as untrusted and keep them private. Guest messages and framing alone cannot establish the cause of a timeout, fixture exit, or coverage. The `recorded` fields come from the sealed manifest.
+
 ## Network smoke filesystem control
 
 Images built with `--fixture-version v2` enroll `network-smoke-strace` version 2. Alongside the reviewed process start and exit, this collector records successful creation, modification, and deletion of the fixture's one scratch file. It attributes writes to the descriptor returned by the reviewed create call and requires a verified close before attributing deletion. Each event retains the exact syscall byte range. The v2 profile requires all three filesystem observations for complete required evidence. Interrupted or incomplete traces can retain independently attributable positive events. [Trace parser](../chameleon/network_smoke_trace.py) · [Fixture build](../fixtures/README.md#network-smoke)

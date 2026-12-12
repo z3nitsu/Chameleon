@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Paired session with scripted provider effects and durable local state."""
 
+from base64 import b64decode
 from contextlib import closing, nullcontext
 from dataclasses import asdict, replace
 from functools import partial
@@ -24,6 +25,7 @@ from chameleon.controller import Budget, CleanupStatus, ContainmentRejected, Evi
 from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import CoverageStatus, canonical_json
 from chameleon.events import EventType, RawReference
+from chameleon.network_smoke_console_inspection import inspect_network_smoke_console
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
 from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
 from chameleon.paired_admission import PairedPausedObservation
@@ -833,6 +835,35 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         self.assertEqual({scope.status for scope in bundle.manifest.coverage}, {CoverageStatus.PARTIAL})
         self.assertEqual([event.event_type for event in bundle.verify()],
                          [EventType.PROCESS_START, EventType.PROCESS_EXIT, EventType.FIXTURE_EXIT])
+
+    def test_analysis_timeout_retains_unframed_boot_bytes_without_fixture_observations(self):
+        raw = b"[    0.678] Kernel panic - not syncing: synthetic boot failure\r\n"
+
+        def wait_for_shutdown(role, budget, paused):
+            self.assertEqual((role.role, role.state, role.admitted), (ANALYSIS, "running", paused))
+            with patch.object(controller, "monotonic", return_value=budget.deadline):
+                budget.check()
+
+        with (
+            patch.object(_ScriptedRole, "wait_for_shutdown", new=wait_for_shutdown),
+            patch(__name__ + ".transcript", return_value=(raw, b"", b"")),
+        ):
+            record = self.session().run()
+        self.assertEqual((record.outcome, record.cleanup, record.evidence, record.exit_code, record.pending),
+                         (Outcome.TIMED_OUT, CleanupStatus.VERIFIED, EvidenceStatus.UNAVAILABLE, None, False))
+        self.assertEqual(self.capture_checks, [(ANALYSIS, self.run_id)])
+        self.assertEqual(self.captures, [self.run_id])
+        self.assertIn((ANALYSIS, Mutation.STOP), self.mutations)
+        self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        bundle = self.bundle()
+        self.assertEqual(bundle.verify(), ())
+        self.assertEqual({scope.status for scope in bundle.manifest.coverage}, {CoverageStatus.UNAVAILABLE})
+        report = inspect_network_smoke_console(bundle, manifest_sha256=bundle.manifest.sha256, offset=0, limit=4096)
+        self.assertEqual(report["recorded"], {
+            "outcome": "timed-out", "cleanup": "verified", "evidence_status": "unavailable", "exit_code": None,
+        })
+        self.assertEqual(report["framing"], {"problem": "missing-end", "frames": []})
+        self.assertEqual(b64decode(report["raw_base64"], validate=True), raw)
 
     def test_cancellation_before_analysis_resume_intent_skips_unattributed_capture(self):
         self.cancel_analysis_before_intent = True
