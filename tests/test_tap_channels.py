@@ -16,9 +16,17 @@ from chameleon.route_netlink import LinkIdentity
 
 
 LINK = LinkIdentity(7, "chana0", True, 4, "tun", "tap", True, False, 1, False)
-REQUEST = pack("=I32x", 0x3C)
-IDLE = pack("=I12xI12xI", 0x3C, 1, 0)
-ATTACHED = pack("=I12xI12xI", 0x3C, 1, 1)
+REQUEST = pack("<I32x", 0x3C)
+IDLE = pack("<I12xI12xI", 0x3C, 1, 0)
+ATTACHED = pack("<I12xI12xI", 0x3C, 1, 1)
+
+
+def channel_pair(policy, end, *, attached):
+    reply = (ATTACHED if attached else IDLE).hex()
+    return tap.TapChannelPair(
+        tap.TapChannelReading(policy.analysis_ifindex, end - 1, 1, int(attached), reply),
+        tap.TapChannelReading(policy.simulator_ifindex, end, 1, int(attached), reply),
+    )
 
 
 class TapChannelTests(unittest.TestCase):
@@ -40,7 +48,9 @@ class TapChannelTests(unittest.TestCase):
                 self.channel.reset_mock()
                 self.query.reset_mock()
                 self.query.return_value = response
-                self.assertIsNone(tap.require_tap_channels(LINK, attached=attached))
+                with patch.object(tap, "monotonic_ns", return_value=560):
+                    reading = tap.require_tap_channels(LINK, attached=attached)
+                self.assertEqual(reading, tap.TapChannelReading(LINK.ifindex, 560, 1, int(attached), response.hex()))
                 self.open.assert_called_once_with(1, 0x80002)
                 self.query.assert_called_once_with(self.channel, b"chana0", REQUEST)
                 self.channel.__exit__.assert_called_once()

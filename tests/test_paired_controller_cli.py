@@ -243,6 +243,23 @@ class PairedLinkCliTests(unittest.TestCase):
             "live_containment_verified": False,
         })
 
+    def test_retains_idle_driver_replies_for_both_ports_in_snapshot_order(self):
+        case = scripted_link.ConnectedLinkObservationTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        code, output, errors = self.invoke("--operator-authorized", "--include-channels")
+        self.assertEqual((code, errors), (0, ""))
+        observed = json.loads(output)
+        self.assertIs(observed["live_containment_verified"], False)
+        channels = observed["tap_channels"]
+        self.assertEqual((channels["before_ns"], channels["after_ns"]), (200, 220))
+        for stage in ("before", "after"):
+            for role in ("analysis", "simulator"):
+                item = channels[stage][role]
+                self.assertEqual(item["ifindex"], getattr(scripted_link.POLICY, role + "_ifindex"))
+                self.assertEqual((item["combined_count"], item["max_combined"]), (0, 1))
+                self.assertEqual(bytes.fromhex(item["reply_hex"]), b"\x3c" + bytes(15) + b"\x01" + bytes(19))
+
     def test_missing_authorization_and_timeout_do_not_emit_a_report(self):
         with patch.object(paired_cli, "inspect_connected_link_before_capture") as inspect:
             code, output, errors = self.invoke()

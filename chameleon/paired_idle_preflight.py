@@ -118,7 +118,7 @@ def inspect_idle_paired_lab(
             link = inspect_connected_link_before_capture(
                 analysis.topology, lab.view, budget, taps_attached=False, operator_authorized=True,
             )
-            _require_host_scope(link, analysis.topology, lab.view, budget)
+            _require_host_scope(link, analysis.topology, lab.view, budget, taps_attached=False)
             for control, earlier in ((a_control, analysis_storage), (s_control, simulator_storage)):
                 latest = control.inspect_idle(budget)
                 if replace(latest, checked_at_utc=earlier.checked_at_utc) != earlier:

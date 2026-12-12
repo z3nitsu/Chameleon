@@ -6,12 +6,12 @@ from hashlib import sha256
 from math import isfinite
 
 from .connected_link_observation import (
-    ConnectedLinkDuringCaptureFacts, ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture,
+    ConnectedLinkDuringCaptureFacts, ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture, require_link_channels,
 )
 from .controller import Budget
 from .host_link_identity import pin_network_namespace
 from .libvirt_control import CommandRunner, _READ_VIRSH, _run_virsh
-from .link_topology import LinkTopologyPolicy
+from .link_topology import LinkTopologyError, LinkTopologyPolicy
 from .link_upper_state import SysfsNetworkView
 from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .network_smoke_paired_observation import (
@@ -57,7 +57,8 @@ class PairedPausedObservation:
 
 def _require_host_scope(
     facts: ConnectedLinkPreCaptureFacts | ConnectedLinkDuringCaptureFacts,
-    policy: LinkTopologyPolicy, view: SysfsNetworkView, budget: Budget, *, socket_identity: PacketSocketIdentity | None = None,
+    policy: LinkTopologyPolicy, view: SysfsNetworkView, budget: Budget, *,
+    taps_attached: bool, socket_identity: PacketSocketIdentity | None = None,
 ) -> None:
     expected = ConnectedLinkPreCaptureFacts if socket_identity is None else ConnectedLinkDuringCaptureFacts
     if type(facts) is not expected or facts.run_id != budget.run_id or facts.view != view or (
@@ -80,13 +81,17 @@ def _require_host_scope(
         facts.topology.before_ns <= first.before_ns < first.after_ns <= last.before_ns < last.after_ns <= facts.topology.after_ns
     ):
         raise PairedCaptureScopeChanged("The observed packet socket table is outside the host link observation bracket")
+    try:
+        require_link_channels(facts, policy, attached=taps_attached)
+    except LinkTopologyError as exc:
+        raise PairedHostLinkChanged("The TAP channel evidence differs from the required host observation") from exc
 
 
 def _require_host_continuity(
     before: ConnectedLinkPreCaptureFacts | ConnectedLinkDuringCaptureFacts,
     after: ConnectedLinkPreCaptureFacts | ConnectedLinkDuringCaptureFacts,
 ) -> None:
-    if before.topology.after_ns >= after.topology.before_ns or (
+    if before.topology.after_ns >= after.tap_channels.before.analysis.observed_at_ns or (
         before.ruleset_generation, before.firewall, before.hooks, before.qdiscs, before.tcx,
         before.packet_sockets_before.namespace, before.packet_sockets_after.namespace,
     ) != (
@@ -148,7 +153,7 @@ def observe_paused_pair(
         or topology.namespace.boot_id != policy.provider.logs.serial.host_boot_id
     ):
         raise PairedAdmissionError("The paused domain enrollments do not belong to this provider, run and link")
-    _require_host_scope(before, topology, view, budget)
+    _require_host_scope(before, topology, view, budget, taps_attached=False)
 
     def observe_provider(current_budget: Budget) -> NetworkSmokeDirectProvider:
         observed = inspect_paired_direct_provider(
@@ -187,7 +192,7 @@ def observe_paused_pair(
         after = inspect_connected_link_before_capture(
             topology, view, budget, taps_attached=True, operator_authorized=True,
         )
-        _require_host_scope(after, topology, view, budget)
+        _require_host_scope(after, topology, view, budget, taps_attached=True)
         _require_host_continuity(before, after)
         observe_provider(budget)
         require_paused(first_analysis)

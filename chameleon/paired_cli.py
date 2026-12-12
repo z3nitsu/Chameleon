@@ -276,17 +276,21 @@ def prepare_paired_role_baseline(
     return {"baseline_xml": str(baseline_path.absolute()), "binding": asdict(binding), "storage": asdict(storage)}
 
 
-def run_paired_link_check(enrollment_path: Path, *, operator_authorized: bool = False) -> dict[str, object]:
+def run_paired_link_check(
+    enrollment_path: Path, *, operator_authorized: bool = False, include_channels: bool = False,
+) -> dict[str, object]:
     """Observe the dedicated host link before enrolling a provider or domains."""
     if operator_authorized is not True:
         raise ConfigurationError("Paired link inspection requires explicit operator authorization")
+    if type(include_channels) is not bool:
+        raise ConfigurationError("Channel reporting requires an explicit boolean")
     topology, view = load_paired_link(enrollment_path)
     budget = Budget(uuid4().hex, monotonic() + 60)
     try:
         observed = inspect_connected_link_before_capture(
             topology, view, budget, taps_attached=False, operator_authorized=True,
         )
-        _require_host_scope(observed, topology, view, budget)
+        _require_host_scope(observed, topology, view, budget, taps_attached=False)
     except _LINK_REJECTIONS as exc:
         raise ConfigurationError(str(exc)) from exc
     except TimeoutError as exc:
@@ -298,6 +302,7 @@ def run_paired_link_check(enrollment_path: Path, *, operator_authorized: bool = 
         "scope": "paired-host-link",
         "link_policy_sha256": topology.link.sha256,
         "link_observation_sha256": _facts_sha256(observed),
+        **({"tap_channels": asdict(observed.tap_channels)} if include_channels else {}),
         "live_containment_verified": False,
     }
 

@@ -96,7 +96,7 @@ def _observe_startup(
         or a.log_policy != policy or s.log_policy != policy or a.log != provider or s.log != provider or s.topology != topology
     ):
         raise PairedAdmissionError("Simulator startup requires the same run, provider and paused domain pair")
-    _require_host_scope(paused.paused_link, topology, view, budget)
+    _require_host_scope(paused.paused_link, topology, view, budget, taps_attached=True)
 
     def observe_provider(current_budget: Budget) -> NetworkSmokeDirectProvider:
         observed = inspect_paired_direct_provider(
@@ -150,7 +150,7 @@ def _observe_startup(
             link = inspect_connected_link_during_capture(
                 topology, view, budget, socket_identity=socket_identity, operator_authorized=True,
             )
-        _require_host_scope(link, topology, view, budget, socket_identity=socket_identity)
+        _require_host_scope(link, topology, view, budget, taps_attached=True, socket_identity=socket_identity)
         _require_host_continuity(paused.paused_link, link)
         observe_provider(budget)
         _require_visible_pair(read, topology, budget)

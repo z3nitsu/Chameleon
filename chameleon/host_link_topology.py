@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from time import monotonic_ns
 
 from .host_link_identity import PinnedNetworkNamespace, inspect_link_sysctls, pin_network_namespace
@@ -14,20 +15,28 @@ from .link_topology import (
 )
 from .link_upper_state import SysfsNetworkView, inspect_link_uppers
 from .route_netlink import require_paired_link_inventory
-from .tap_channels import require_tap_channels
+from .tap_channels import TapChannelPair, require_tap_channels
 
 
 _MAX_BRACKET_NS = 5_000_000_000
 
 
+@dataclass(frozen=True, slots=True)
+class _HostLinkSnapshot:
+    topology: LinkTopologyObservation
+    channels: TapChannelPair
+
+
 def _snapshot(
     pinned: PinnedNetworkNamespace, policy: LinkTopologyPolicy, view: SysfsNetworkView, *,
     taps_attached: bool, deadline: float | None = None,
-) -> LinkTopologyObservation:
+) -> _HostLinkSnapshot:
     bridge = read_bridge_link_state(policy)
     links = (bridge.bridge, bridge.analysis.link, bridge.simulator.link)
-    for link in links[1:]:
-        require_tap_channels(link, attached=taps_attached)
+    channels = TapChannelPair(
+        require_tap_channels(bridge.analysis.link, attached=taps_attached),
+        require_tap_channels(bridge.simulator.link, attached=taps_attached),
+    )
     indices = tuple(link.ifindex for link in links)
     network = read_link_network_counts(indices)
     uppers = inspect_link_uppers(pinned, policy, view)
@@ -56,13 +65,14 @@ def _snapshot(
     pinned.recheck()
     require_paired_link_inventory(links, deadline=deadline)
     pinned.recheck()
-    return LinkTopologyObservation(
+    topology = LinkTopologyObservation(
         namespace=pinned.identity, observed_at_ns=monotonic_ns(),
         bridge=BridgeObservation(interface=interfaces[bridge.bridge.ifindex], member_ifindices=indices[1:],
                                  stp_enabled=bridge.stp_enabled, vlan_filtering=bridge.vlan_filtering,
                                  vlan_default_pvid=bridge.vlan_default_pvid, group_forward_mask=bridge.group_forward_mask),
         analysis=tap(bridge.analysis), simulator=tap(bridge.simulator),
     )
+    return _HostLinkSnapshot(topology, channels)
 
 
 def inspect_host_link_topology(policy: LinkTopologyPolicy, view: SysfsNetworkView) -> LinkTopologyProjection:
@@ -81,4 +91,4 @@ def inspect_host_link_topology(policy: LinkTopologyPolicy, view: SysfsNetworkVie
         pinned.recheck()
     if monotonic_ns() - started > _MAX_BRACKET_NS:
         raise LinkTopologyError("The host topology observation exceeded its bracket deadline")
-    return validate_link_topology(policy, before, after)
+    return validate_link_topology(policy, before.topology, after.topology)

@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from chameleon import connected_link_observation as connected
 from chameleon.controller import Budget, RunCancelled
 from chameleon.host_link_identity import PinnedNetworkNamespace
+from chameleon.host_link_topology import _HostLinkSnapshot
 from chameleon.link_firewall import LinkFirewallFacts
 from chameleon.link_firewall_observation import LinkFirewallObservation
 from chameleon.link_hook_inventory import LinkHookInventoryError, LinkHookInventoryFacts
@@ -20,6 +21,7 @@ from chameleon.packet_socket_observation import PacketSocketAbsence, PacketSocke
 from chameleon.tcx_observation import TCXObservation, TCXSlotObservation
 from test_link_hook_inventory import LINK, NAMESPACE, POLICY
 from test_link_topology import interface
+from test_tap_channels import channel_pair
 
 
 DEVICES = ((LINK.bridge.name, LINK.bridge.ifindex), (LINK.analysis.tap_name, POLICY.analysis_ifindex),
@@ -27,20 +29,21 @@ DEVICES = ((LINK.bridge.name, LINK.bridge.ifindex), (LINK.analysis.tap_name, POL
 VIEW = SysfsNetworkView(namespace=NAMESPACE, mount_device=17, mount_inode=1, mount_id=42)
 
 
-def snapshot(at_ns):
+def snapshot(at_ns, *, attached=False):
     bridge_name, bridge_index = DEVICES[0]
     taps = [
         TapObservation(interface=interface(name, "tun", index, bridge_index), mode="tap", persistent=True,
                        hairpin=False, isolated=False, vlan_tunnel=False, backup_ifindex=None, group_forward_mask=0)
         for name, index in DEVICES[1:]
     ]
-    return LinkTopologyObservation(
+    topology = LinkTopologyObservation(
         namespace=NAMESPACE, observed_at_ns=at_ns,
         bridge=BridgeObservation(interface=interface(bridge_name, "bridge", bridge_index),
                                  member_ifindices=tuple(index for _, index in DEVICES[1:]),
                                  stp_enabled=False, vlan_filtering=False, vlan_default_pvid=0, group_forward_mask=0),
         analysis=taps[0], simulator=taps[1],
     )
+    return _HostLinkSnapshot(topology, channel_pair(POLICY, at_ns, attached=attached))
 
 
 class ConnectedLinkObservationTests(unittest.TestCase):
@@ -107,10 +110,25 @@ class ConnectedLinkObservationTests(unittest.TestCase):
                 self.assertEqual(call.kwargs, {"namespace": self.namespace, "operator_authorized": True})
 
     def test_requires_both_queues_on_each_paused_observation(self):
-        connected.inspect_connected_link_before_capture(
+        self.calls._snapshot.side_effect = (snapshot(200, attached=True), snapshot(220, attached=True))
+        facts = connected.inspect_connected_link_before_capture(
             POLICY, VIEW, self.budget, taps_attached=True, operator_authorized=True,
         )
         self.assertEqual([call.kwargs["taps_attached"] for call in self.calls._snapshot.call_args_list], [True, True])
+
+        self.assertEqual(facts.tap_channels.before, channel_pair(POLICY, 200, attached=True))
+        self.assertEqual(facts.tap_channels.after, channel_pair(POLICY, 220, attached=True))
+
+    def test_refuses_a_queue_read_with_the_wrong_attachment_state(self):
+        self.calls._snapshot.side_effect = (snapshot(200), snapshot(220, attached=True))
+        with self.assertRaisesRegex(LinkTopologyError, "queue state"):
+            self.inspect()
+
+    def test_refuses_readings_reused_from_before_the_socket_observation(self):
+        stale = replace(snapshot(220), channels=channel_pair(POLICY, 216, attached=False))
+        self.calls._snapshot.side_effect = (snapshot(200), stale)
+        with self.assertRaisesRegex(LinkTopologyError, "packet socket"):
+            self.inspect()
 
     def test_attachment_expectation_requires_an_explicit_boolean(self):
         for invalid in (None, 0, 1, "idle"):
@@ -121,6 +139,7 @@ class ConnectedLinkObservationTests(unittest.TestCase):
         self.calls.pin_network_namespace.assert_not_called()
 
     def test_live_capture_brackets_the_same_socket_alongside_all_existing_checks(self):
+        self.calls._snapshot.side_effect = (snapshot(200, attached=True), snapshot(220, attached=True))
         identity = PacketSocketIdentity(POLICY.analysis_ifindex, 574, 1000)
         before = PacketSocketExclusivity(NAMESPACE, 201, 202, identity)
         after = PacketSocketExclusivity(NAMESPACE, 218, 219, identity)
@@ -147,7 +166,8 @@ class ConnectedLinkObservationTests(unittest.TestCase):
 
     def test_rejects_an_unenrolled_topology_before_network_wide_queries(self):
         initial = snapshot(200)
-        drifted = replace(initial, bridge=replace(initial.bridge, member_ifindices=(21, 23)))
+        bridge = replace(initial.topology.bridge, member_ifindices=(21, 23))
+        drifted = replace(initial, topology=replace(initial.topology, bridge=bridge))
         self.calls._snapshot.side_effect = (drifted,)
         with self.assertRaisesRegex(LinkTopologyError, "exactly its two enrolled"):
             self.inspect()

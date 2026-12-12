@@ -18,6 +18,8 @@ from chameleon.link_firewall_observation import LinkFirewallObservation
 from chameleon.link_hook_inventory import LinkHookInventoryFacts
 from chameleon.link_qdisc_inventory import LinkQdiscInventoryFacts
 from chameleon.link_topology import LinkTopologyProjection
+from chameleon.tap_channels import TapChannelBracket
+from test_tap_channels import channel_pair
 from chameleon.link_upper_state import SysfsNetworkView
 from chameleon.network_smoke_definition import validate_network_smoke_definition
 from chameleon.network_smoke_direct_logs import NetworkSmokeDirectLogPolicy, NetworkSmokeDirectProvider, NetworkSmokeDirectProviderPolicy
@@ -40,7 +42,7 @@ _TOPOLOGY = a._TOPOLOGY
 _VIEW = SysfsNetworkView(_TOPOLOGY.namespace, 17, 1, 42)
 
 
-def host_facts(start, stop):
+def host_facts(start, stop, *, attached=True):
     scope, link = _TOPOLOGY, _TOPOLOGY.link
     ns = scope.namespace
     devices = ((link.bridge.name, link.bridge.ifindex), (link.analysis.tap_name, scope.analysis_ifindex),
@@ -56,6 +58,7 @@ def host_facts(start, stop):
         TCXObservation(ns, link.sha256, tuple(TCXSlotObservation(index, name, direction, 0, 1)
                        for name, index in devices for direction in ("ingress", "egress"))),
         PacketSocketAbsence(ns, start + 1, start + 2), PacketSocketAbsence(ns, stop - 2, stop - 1),
+        TapChannelBracket(start, stop, channel_pair(scope, start, attached=attached), channel_pair(scope, stop, attached=attached)),
     )
 
 
@@ -99,7 +102,7 @@ class PairedAdmissionTests(unittest.TestCase):
                                                   s_dir, self.simulator.output_identity, (4, 5), 32)
         self.inventory = f"{s.BINDING.domain_uuid}\n{a._BINDING.domain_uuid}\n".encode("ascii")
         self.runner = Mock(side_effect=self.readonly_provider)
-        self.before, self.after = host_facts(100, 120), host_facts(140, 170)
+        self.before, self.after = host_facts(100, 120, attached=False), host_facts(140, 170)
         self.observe_provider = Mock(return_value=self.provider)
         self.observe_link = Mock(return_value=self.after)
         self.a_reader = Mock(return_value=Mock(check_paused=Mock(return_value=self.a_paused)))
@@ -176,6 +179,21 @@ class PairedAdmissionTests(unittest.TestCase):
         self.runner.assert_not_called()
         self.observe_link.return_value = replace(self.after, ruleset_generation=22)
         with self.assertRaisesRegex(admission.PairedAdmissionError, "policy or observation order changed"):
+            self.observe()
+
+    def test_first_queue_read_after_start_must_follow_the_entire_idle_observation(self):
+        # The next topology snapshot ends later but its first reading overlaps.
+        self.observe_link.return_value = host_facts(121, 170)
+        with self.assertRaisesRegex(admission.PairedHostLinkChanged, "observation order"):
+            self.observe()
+
+    def test_rejects_wrong_phase_or_reused_tap_readings(self):
+        for first in (host_facts(100, 120, attached=True), host_facts(80, 95, attached=False)):
+            with self.subTest(readings=first.tap_channels), self.assertRaisesRegex(admission.PairedHostLinkChanged, "channel"):
+                self.observe(before=replace(self.before, tap_channels=first.tap_channels))
+        self.observe_link.assert_not_called()
+        self.observe_link.return_value = host_facts(140, 170, attached=False)
+        with self.assertRaisesRegex(admission.PairedHostLinkChanged, "channel"):
             self.observe()
 
     def test_rejects_a_crossed_simulator_serial_mount(self):

@@ -25,7 +25,9 @@ from .network_smoke_enrollment import (
 )
 from .network_smoke_paired_observation import PausedPairedNetworkSmokeFacts
 from .network_smoke_store import NetworkSmokeEvidenceStore
-from .paired_admission import PairedPausedObservation, _read_only_provider, _require_visible_pair, observe_paused_pair
+from .paired_admission import (
+    PairedPausedObservation, _read_only_provider, _require_host_scope, _require_visible_pair, observe_paused_pair,
+)
 from .paired_direct_logs import inspect_paired_direct_provider
 from .paired_dns_capture import PairedDnsCapture, open_paired_dns_capture
 from .paired_dns_capture_evidence import PairedDnsCaptureEvidence, PairedPacketPrefix
@@ -239,9 +241,11 @@ class PairedNetworkSmokeBackend:
         return provider
 
     def _link(self, budget: Budget) -> ConnectedLinkPreCaptureFacts:
-        return inspect_connected_link_before_capture(
+        link = inspect_connected_link_before_capture(
             self.lab.analysis.topology, self.lab.view, budget, taps_attached=False, operator_authorized=True,
         )
+        _require_host_scope(link, self.lab.analysis.topology, self.lab.view, budget, taps_attached=False)
+        return link
 
     def verify_idle(self, budget: Budget) -> bool:
         self._journal.require_settled()

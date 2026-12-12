@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from functools import partial
 
 from .controller import Budget
@@ -24,6 +24,7 @@ from .nftables_generation import read_nftables_generation
 from .packet_socket_observation import (
     PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity, inspect_packet_socket_absence, inspect_packet_socket_exclusive,
 )
+from .tap_channels import TapChannelBracket, TapChannelPair, TapChannelReading, validate_channel_report
 from .tcx_observation import TCXObservation, read_tcx_observation
 
 
@@ -39,6 +40,7 @@ class _ConnectedLinkFacts[SocketFacts]:
     tcx: TCXObservation
     packet_sockets_before: SocketFacts
     packet_sockets_after: SocketFacts
+    tap_channels: TapChannelBracket
     live_containment_verified: bool = field(default=False, init=False)
 
 
@@ -50,6 +52,27 @@ class ConnectedLinkPreCaptureFacts(_ConnectedLinkFacts[PacketSocketAbsence]):
 @dataclass(frozen=True, slots=True)
 class ConnectedLinkDuringCaptureFacts(_ConnectedLinkFacts[PacketSocketExclusivity]):
     """The same checks with exactly the attributed analysis TAP socket active."""
+
+
+def require_link_channels(
+    facts: ConnectedLinkPreCaptureFacts | ConnectedLinkDuringCaptureFacts,
+    policy: LinkTopologyPolicy, *, attached: bool,
+) -> None:
+    """Keep both port readings in their original topology and socket interval."""
+    channels = facts.tap_channels
+    if (
+        type(channels) is not TapChannelBracket
+        or (channels.before_ns, channels.after_ns) != (facts.topology.before_ns, facts.topology.after_ns)
+        or any(
+            type(pair) is not TapChannelPair or type(pair.analysis) is not TapChannelReading
+            or type(pair.simulator) is not TapChannelReading
+            for pair in (channels.before, channels.after)
+        )
+    ):
+        raise LinkTopologyError("TAP channels do not belong to this topology observation")
+    validate_channel_report(asdict(channels), policy, attached=attached)
+    if channels.after.analysis.observed_at_ns < facts.packet_sockets_after.after_ns:
+        raise LinkTopologyError("The final TAP observations precede the last packet socket inspection")
 
 
 def inspect_connected_link_before_capture(
@@ -114,7 +137,7 @@ def _inspect_link[SocketFacts, LinkFacts](
 
     with pin_network_namespace(expected=policy.namespace) as namespace:
         before = _snapshot(namespace, policy, view, taps_attached=taps_attached, deadline=budget.deadline)
-        _validate_observation(policy, before)
+        _validate_observation(policy, before.topology)
         budget.check()
         sockets_before = observe_sockets(namespace)
         budget.check()
@@ -142,8 +165,11 @@ def _inspect_link[SocketFacts, LinkFacts](
         if read_nftables_generation(policy, namespace=namespace, operator_authorized=True) != generation:
             raise LinkTopologyError("The nftables generation changed during connected link inspection")
     budget.check()
-    topology = validate_link_topology(policy, before, after)
-    return construct(
+    topology = validate_link_topology(policy, before.topology, after.topology)
+    channels = TapChannelBracket(topology.before_ns, topology.after_ns, before.channels, after.channels)
+    facts = construct(
         run_id=budget.run_id, view=view, topology=topology, firewall=firewall, ruleset_generation=generation, hooks=hooks, qdiscs=qdiscs,
-        tcx=tcx, packet_sockets_before=sockets_before, packet_sockets_after=sockets_after,
+        tcx=tcx, packet_sockets_before=sockets_before, packet_sockets_after=sockets_after, tap_channels=channels,
     )
+    require_link_channels(facts, policy, attached=taps_attached)
+    return facts

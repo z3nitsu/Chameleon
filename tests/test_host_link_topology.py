@@ -7,13 +7,14 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from chameleon.host_link_identity import LinkSysctlObservation
-from chameleon.host_link_topology import inspect_host_link_topology
+from chameleon.host_link_topology import _snapshot, inspect_host_link_topology
 from chameleon.link_bridge_state import BridgeLinkState, BridgePortState
 from chameleon.link_network_state import LinkNetworkCounts
 from chameleon.link_topology import LinkTopologyError
 from chameleon.link_upper_state import SysfsNetworkView
 from chameleon.route_netlink import LinkIdentity, RouteNetlinkError
 from test_link_bridge_state import TOPOLOGY
+from test_tap_channels import channel_pair
 
 
 NAMESPACE = TOPOLOGY.namespace
@@ -57,6 +58,16 @@ class HostLinkTopologyTests(unittest.TestCase):
         self.assertEqual(value.namespace, NAMESPACE)
         self.assertLess(value.before_ns, value.after_ns)
         self.assertFalse(value.live_containment_verified)
+
+    def test_retains_the_original_two_driver_readings_alongside_their_snapshot(self) -> None:
+        for attached in (False, True):
+            pair = channel_pair(TOPOLOGY, 105, attached=attached)
+            self.channels.side_effect = (pair.analysis, pair.simulator)
+            with patch("chameleon.host_link_topology.monotonic_ns", return_value=106):
+                result = _snapshot(self.pinned, TOPOLOGY, VIEW, taps_attached=attached)
+            self.assertIs(result.channels.analysis, pair.analysis)
+            self.assertIs(result.channels.simulator, pair.simulator)
+            self.assertEqual(result.topology.observed_at_ns, 106)
 
     def test_rejects_an_attachment_on_either_idle_tap_in_either_snapshot(self) -> None:
         for offset in range(4):
