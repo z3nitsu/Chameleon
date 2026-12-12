@@ -119,6 +119,7 @@ def compare_native_workloads(packets: tuple[tuple[Path, str], ...], *, kind: str
     scopes: set[str] = set()
     launches: set[str] = set()
     generations: set[tuple[int, int]] = set()
+    argument_digests: set[str] = set()
     for run in runs:
         if run.boot_id != first.boot_id or run.version != first.version or run.inputs != first.inputs:
             raise EvidenceError("Workload packets differ in boot, format, broker version, guest assignment or enrolled inputs")
@@ -126,12 +127,22 @@ def compare_native_workloads(packets: tuple[tuple[Path, str], ...], *, kind: str
             raise EvidenceError("Measured runs must have distinct cgroup scopes")
         if not launches.isdisjoint(run.launches) or not generations.isdisjoint(run.generations):
             raise EvidenceError("A workload repeats a guest launch or process generation")
+        # Every direct QEMU command includes its unique launch ID in the guest name.
+        digests = set(run.values["guest_argv_sha256"].values())
+        if len(digests) != len(run.launches) or not argument_digests.isdisjoint(digests):
+            raise EvidenceError("Distinct guest launches must have distinct argument digests")
         scopes.add(run.values["scope_sha256"])
         launches.update(run.launches)
         generations.update(run.generations)
+        argument_digests.update(digests)
+    for earlier, later in pairwise(runs):
+        if earlier.values["window_end_ns"] > later.values["window_start_ns"]:
+            raise EvidenceError("Measured workload observation windows overlap")
+        # /proc start times are boot-clock ticks. Compare their order separately
+        # from monotonic nanoseconds and allow distinct PIDs in the same tick.
+        if max(t for _, t in earlier.generations) > min(t for _, t in later.generations):
+            raise EvidenceError("Guest start ticks contradict the workload observation order")
     rows = [run.values for run in runs]
-    if any(a["window_end_ns"] > b["window_start_ns"] for a, b in pairwise(rows)):
-        raise EvidenceError("Measured workload observation windows overlap")
     return {
         "schema_version": 1, "scope": "native-workload-comparison", "packet_kind": kind,
         "packet_version": first.version, "boot_id": first.boot_id, "run_count": len(rows),

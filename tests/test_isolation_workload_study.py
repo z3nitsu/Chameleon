@@ -47,6 +47,13 @@ def _repeat(original, *, offset=1000, scope="e" * 64):
                    resume_ack_ns=tuple((member, t + offset) for member, t in original.resume_ack_ns))
 
 
+def _change_first_generation(result, **changes):
+    first, *peers = result.exits
+    exits = (replace(first, generation=replace(first.generation, **changes)), *peers)
+    workload = replace(result.workload, guests=tuple(entry.generation for entry in exits))
+    return replace(result, exits=exits, workload=workload)
+
+
 class IsolationWorkloadStudyTests(unittest.TestCase):
     def setUp(self):
         self.groups, self.original = listener_observations(measured=True)
@@ -129,6 +136,27 @@ class IsolationWorkloadStudyTests(unittest.TestCase):
 
     def test_rejects_reused_cgroup(self):
         self._reject(_repeat(self.original, scope=self.original.workload.before["scope_sha256"]))
+
+    def test_rejects_duplicate_guest_argument_digests_with_distinct_launches(self):
+        repeat = _repeat(self.original)
+        for label, source in (("same run", repeat), ("previous run", self.original)):
+            with self.subTest(source=label):
+                digest = source.exits[-1].generation.argv_sha256
+                second = self._write(self.groups, _change_first_generation(repeat, argv_sha256=digest))
+                with self.assertRaisesRegex(EvidenceError, "argument digest"):
+                    compare_native_workloads((second, self.first), kind="isolation-study")
+
+    def test_compares_start_ticks_across_distinct_pids_in_observation_order(self):
+        repeat = _repeat(self.original)
+        last_tick = max(entry.generation.start_ticks for entry in self.original.exits)
+        # The next run's first guest and the previous run's last guest have different PIDs.
+        tied = self._write(self.groups, _change_first_generation(repeat, start_ticks=last_tick))
+        report = compare_native_workloads((tied, self.first), kind="isolation-study")
+        self.assertEqual([row["run_id"] for row in report["runs"]], [RUN, repeat.run_id])
+
+        reversed_ticks = self._write(self.groups, _change_first_generation(repeat, start_ticks=last_tick - 1))
+        with self.assertRaisesRegex(EvidenceError, "start ticks"):
+            compare_native_workloads((reversed_ticks, self.first), kind="isolation-study")
 
     def test_rejects_overlapping_observations_even_when_broker_windows_are_disjoint(self):
         self._reject(_repeat(self.original, offset=103))

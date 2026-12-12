@@ -38,12 +38,16 @@ class NativeWorkloadStudyTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.first = self._write(1)
 
-    def _write(self, number, *, boot=BOOT, membership="exact", segment="alpha", legacy=()):
+    def _write(self, number, *, boot=BOOT, membership="exact", segment="alpha", legacy=(), first_generation=None):
         run_id = f"{number:032x}"
         offset = 1000 * number
         pairs = (_pair("alpha", 1, physical_instance=segment), _pair("beta", 3))
         results = tuple(_capture(pair, run_id, boot, index, offset)
                         for pair, index in zip(pairs, (1, 3), strict=True))
+        if first_generation is not None:
+            first, peer = results[0].exits
+            changed = replace(first, generation=replace(first.generation, **first_generation))
+            results = (replace(results[0], exits=(changed, peer)), results[1])
         members = tuple(pair.exits[role].owner.member for role in (1, 0) for pair in results)
         guests = tuple(entry.generation for result in results for entry in result.exits)
         controller = frozenset({1234})
@@ -128,6 +132,20 @@ class NativeWorkloadStudyTests(unittest.TestCase):
             other = self._write(number, membership=membership)
             with self.assertRaisesRegex(EvidenceError, "exact process membership"):
                 compare_native_workloads((self.first, other), kind="udp-batch")
+
+    def test_cli_rejects_stale_guest_arguments_and_out_of_order_starts_in_a_series(self):
+        second = self._write(2)
+        first_exits = json.loads((self.first[0] / "beta.exits.json").read_bytes())["exits"]
+        second_exits = json.loads((second[0] / "beta.exits.json").read_bytes())["exits"]
+        for number, changes, reason in (
+            (3, {"argv_sha256": first_exits[-1]["generation"]["argv_sha256"]}, "argument digest"),
+            (4, {"start_ticks": second_exits[-1]["generation"]["start_ticks"] - 1}, "start ticks"),
+        ):
+            with self.subTest(reason=reason):
+                later = self._write(number, first_generation=changes)
+                code, out, err = self._cli(later, self.first, second)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn(reason, json.loads(err)["error"])
 
     def test_cli_preserves_failure_for_stale_marker_or_changed_workload(self):
         path, pin = self._write(2)
