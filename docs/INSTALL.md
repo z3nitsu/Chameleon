@@ -123,6 +123,15 @@ CHAMELEON_NATIVE_BLACKOUT_PREFLIGHT_LAB="$LAB" \
   python3 -B -m unittest discover -s tests -p test_libvirt_control.py -v
 ```
 
+To exercise a failed read through the controller, exclude other operators and keep the enrolled guest powered off throughout this check. The [read-only test](../tests/test_blackout_idle_refusal.py) creates temporary journals with no access to the deployment's controller state. It permits only the original domain's read-only `dominfo`, inactive `dumpxml`, `snapshot-current` and `snapshot-dumpxml` queries. It cannot dispatch a restore or start the guest.
+
+```sh
+CHAMELEON_NATIVE_BLACKOUT_PREFLIGHT_LAB="$LAB" \
+  python3 -B -m unittest discover -s tests -p test_blackout_idle_refusal.py -v
+```
+
+Confirm that `NativeBlackoutIdleRefusalTests` ran. The test first verifies the original baseline and then limits the inactive XML read to one byte in the client. The controller must reject admission, refuse a second run and remain quarantined on recovery while the limit applies. After a complete read, recovery must settle the same rejected run without a provider write. The test checks the original offline storage again and leaves no experimental evidence bundle. A passing scripted test alone gives no information about the live provider.
+
 #### Qualify Blackout recovery after controller death
 
 Use a disposable zero-NIC Blackout smoke deployment that has already passed preflight and a managed run. Run the qualification from the matching source checkout as the enrolled non-root Linux operator. It requires separate authorization to terminate the test controller, recover the same run and restore the guest. Keep all other controllers away from this deployment during the test.
