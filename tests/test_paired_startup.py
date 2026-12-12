@@ -10,6 +10,7 @@ from chameleon import paired_startup as startup
 from chameleon.console_capture import ActiveConsolePrefix
 from chameleon.controller import RunCancelled
 from chameleon.packet_socket_observation import PacketSocketExclusivity, PacketSocketIdentity
+from chameleon.paired_admission import PairedCaptureScopeChanged, PairedHostLinkChanged
 from chameleon.simulator_paired_console import find_paired_simulator_readiness
 from chameleon.simulator_paired_observation import PairedSimulatorStartupPoll
 import test_paired_admission as pair_case
@@ -71,17 +72,47 @@ class PairedStartupTests(unittest.TestCase):
 
     def test_rejects_analysis_leaving_its_admitted_state_during_readiness(self):
         self.analysis.check_paused.side_effect = (self.paused.analysis, replace(self.paused.analysis, log=None))
-        with self.assertRaisesRegex(startup.PairedAdmissionError, "changed after simulator readiness"):
+        with self.assertRaisesRegex(startup.PausedAnalysisChanged, "changed after simulator readiness"):
             self.observe()
+
+    def test_worker_drift_is_distinct_from_other_changes_and_always_blocks_startup(self):
+        original = self.paused.analysis
+        runtime = replace(original.qemu, threads=(*original.qemu.threads, replace(WORKER, tid=1702)))
+        for current, expected in (
+            (runtime, startup.PausedAnalysisThreadsChanged),
+            (replace(runtime, start_ticks=runtime.start_ticks + 1), startup.PausedAnalysisChanged),
+        ):
+            with self.subTest(expected=expected):
+                self.analysis.check_paused.return_value = replace(
+                    original, attachment=replace(original.attachment, runtime=current),
+                )
+                with self.assertRaises(startup.PairedAdmissionError) as raised:
+                    self.observe()
+                self.assertIs(type(raised.exception), expected)
+        self.simulator.poll_startup.assert_not_called()
+
+    def test_writer_and_provider_failures_produce_distinct_journal_classes(self):
+        for inspector, record in (
+            ("inspect_paired_direct_console", self.running_serial),
+            ("inspect_qemu_diagnostic_log", self.running_diag),
+        ):
+            with self.subTest(inspector=inspector), patch.object(
+                startup, inspector, return_value=replace(record, mount_id=record.mount_id + 1),
+            ), self.assertRaises(startup.SimulatorWriterChanged):
+                self.observe()
+        with patch.object(startup, "inspect_paired_direct_provider", return_value=None):
+            with self.assertRaises(startup.PairedProviderChanged):
+                self.observe()
+        self.host.assert_not_called()
 
     def test_refuses_rewritten_prefix_and_drifted_host(self):
         first = self.observe()
         self.readiness = b"Early bytes changed\n" + self.readiness
         self.host.return_value = pair_case.host_facts(210, 230)
-        with self.assertRaisesRegex(startup.PairedAdmissionError, "readiness records changed"):
+        with self.assertRaisesRegex(startup.SimulatorReadinessChanged, "readiness records changed"):
             self.observe(first=first)
         self.host.return_value = replace(self.host.return_value, ruleset_generation=22)
-        with self.assertRaisesRegex(startup.PairedAdmissionError, "host link policy"):
+        with self.assertRaisesRegex(PairedHostLinkChanged, "host link policy"):
             self.observe(first=first)
 
     def test_pending_readiness_uses_original_cancellation_budget(self):
@@ -112,6 +143,6 @@ class PairedStartupTests(unittest.TestCase):
             active.return_value = replace(observed, packet_sockets_after=replace(
                 observed.packet_sockets_after, identity=replace(identity, inode=identity.inode + 1),
             ))
-            with self.assertRaisesRegex(startup.PairedAdmissionError, "required collection state"):
+            with self.assertRaisesRegex(PairedCaptureScopeChanged, "required collection state"):
                 self.observe(first=first, socket_identity=identity)
         self.host.assert_called_once()

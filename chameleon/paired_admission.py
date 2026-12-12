@@ -27,6 +27,14 @@ class PairedAdmissionError(PreflightError):
     """Paired observations could not establish one consistent paused state."""
 
 
+class PairedHostLinkChanged(PairedAdmissionError):
+    """Successive host policy observations differ or overlap."""
+
+
+class PairedCaptureScopeChanged(PairedAdmissionError):
+    """The required packet socket state or its observation bracket changed."""
+
+
 @dataclass(frozen=True, slots=True)
 class PairedPausedObservation:
     """Paired provider, host and writer observations before any guest executes."""
@@ -59,11 +67,11 @@ def _require_host_scope(
     if type(first) is not socket_type or type(last) is not socket_type or (
         socket_identity is not None and (first.identity != socket_identity or last.identity != socket_identity)
     ):
-        raise PairedAdmissionError("The observed packet socket table differs from the required collection state")
+        raise PairedCaptureScopeChanged("The observed packet socket table differs from the required collection state")
     if first.namespace != policy.namespace or last.namespace != policy.namespace or not (
         facts.topology.before_ns <= first.before_ns < first.after_ns <= last.before_ns < last.after_ns <= facts.topology.after_ns
     ):
-        raise PairedAdmissionError("The observed packet socket table is outside the host link observation bracket")
+        raise PairedCaptureScopeChanged("The observed packet socket table is outside the host link observation bracket")
 
 
 def _require_host_continuity(
@@ -77,7 +85,7 @@ def _require_host_continuity(
         after.ruleset_generation, after.firewall, after.hooks, after.qdiscs, after.tcx,
         after.packet_sockets_before.namespace, after.packet_sockets_after.namespace,
     ):
-        raise PairedAdmissionError("The host link policy or observation order changed across paused startup")
+        raise PairedHostLinkChanged("The host link policy or observation order changed across paused startup")
 
 
 def _read_only_provider(uri: str, runner: CommandRunner) -> CommandRunner:

@@ -15,7 +15,7 @@ from .host_link_identity import pin_network_namespace
 from .libvirt_control import CommandRunner, _run_virsh
 from .link_upper_state import SysfsNetworkView
 from .network_smoke_direct_logs import NetworkSmokeDirectProvider
-from .network_smoke_paired_observation import PairedNetworkSmokeObserver
+from .network_smoke_paired_observation import PairedNetworkSmokeObserver, PausedPairedNetworkSmokeFacts
 from .packet_socket_observation import PacketSocketIdentity
 from .paired_admission import (
     PairedAdmissionError, PairedPausedObservation, _read_only_provider, _require_host_continuity, _require_host_scope,
@@ -25,6 +25,41 @@ from .paired_direct_logs import PairedDirectLogPolicy, inspect_paired_direct_pro
 from .qemu_console_attachment import DirectConsoleAttachment, inspect_paired_direct_console
 from .qemu_diagnostic_log import QemuDiagnosticLog, inspect_qemu_diagnostic_log
 from .simulator_paired_observation import PairedSimulatorObserver, PairedSimulatorStartupPoll
+
+
+class PausedAnalysisChanged(PairedAdmissionError):
+    """The analysis role differs from its original paused observation."""
+
+
+class PausedAnalysisThreadsChanged(PausedAnalysisChanged):
+    """Only the paused analysis QEMU thread observations differ."""
+
+
+class SimulatorWriterChanged(PairedAdmissionError):
+    """The running simulator no longer has its admitted console or diagnostics writer."""
+
+
+class SimulatorReadinessChanged(PairedAdmissionError):
+    """A previously accepted readiness record changed or disappeared."""
+
+
+class PairedProviderChanged(PairedAdmissionError):
+    """The provider differs from the one admitted before simulator resume."""
+
+
+def _require_paused_analysis(
+    original: PausedPairedNetworkSmokeFacts, current: PausedPairedNetworkSmokeFacts, *, ready: bool,
+) -> None:
+    if current == original:
+        return
+    # The lifecycle journal stores the exception class only. Classify thread
+    # changes separately without recording process details or accepting drift.
+    when = "after simulator readiness" if ready else "during simulator startup"
+    if type(current) is PausedPairedNetworkSmokeFacts and current.qemu.threads != original.qemu.threads:
+        runtime = replace(current.qemu, threads=original.qemu.threads)
+        if replace(current, attachment=replace(current.attachment, runtime=runtime)) == original:
+            raise PausedAnalysisThreadsChanged(f"The paused analysis thread observations changed {when}")
+    raise PausedAnalysisChanged(f"The analysis domain changed {when}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,7 +105,7 @@ def _observe_startup(
             expected_network_namespace=topology.namespace, operator_authorized=True,
         )
         if observed != provider or observed.endpoint.uri != policy.provider.uri:
-            raise PairedAdmissionError("The paired provider changed after simulator resume")
+            raise PairedProviderChanged("The paired provider changed after simulator resume")
         return observed
 
     read = _read_only_provider(provider.endpoint.uri, runner)
@@ -79,12 +114,10 @@ def _observe_startup(
         _require_visible_pair(read, topology, budget)
         analysis = PairedNetworkSmokeObserver(read, pinned=pinned, inspect_log=observe_provider, operator_authorized=True)
         simulator = PairedSimulatorObserver(read, pinned=pinned, inspect_log=observe_provider, operator_authorized=True)
-        if analysis.check_paused(a, budget) != paused.analysis:
-            raise PairedAdmissionError("The analysis domain changed during simulator startup")
+        _require_paused_analysis(paused.analysis, analysis.check_paused(a, budget), ready=False)
         poll = simulator.poll_startup(s, paused.simulator, budget, previous=previous)
         if poll.ready is None:
-            if analysis.check_paused(a, budget) != paused.analysis:
-                raise PairedAdmissionError("The analysis domain changed during simulator startup")
+            _require_paused_analysis(paused.analysis, analysis.check_paused(a, budget), ready=False)
             return poll
 
         serial = inspect_paired_direct_console(
@@ -98,7 +131,7 @@ def _observe_startup(
             _stable_runtime(serial.runtime) != _stable_runtime(prior_serial.runtime)
             or replace(serial, runtime=prior_serial.runtime) != prior_serial
         ):
-            raise PairedAdmissionError("The running simulator's admitted serial writer changed")
+            raise SimulatorWriterChanged("The running simulator's admitted serial writer changed")
         storage = provider.endpoint.diagnostics_storage
         diag = inspect_qemu_diagnostic_log(
             serial.runtime, serial.executable, host_boot_id=storage.host_boot_id, directory_path=storage.directory,
@@ -109,7 +142,7 @@ def _observe_startup(
         if (diag.output, diag.mount_id, diag.run_id, diag.host_boot_id, diag.directory) != (
             prior_diag.output, prior_diag.mount_id, prior_diag.run_id, prior_diag.host_boot_id, prior_diag.directory,
         ):
-            raise PairedAdmissionError("The running simulator's admitted diagnostic writer changed")
+            raise SimulatorWriterChanged("The running simulator's admitted diagnostic writer changed")
         if socket_identity is None:
             link = inspect_connected_link_before_capture(topology, view, budget, operator_authorized=True)
         else:
@@ -121,8 +154,7 @@ def _observe_startup(
         observe_provider(budget)
         _require_visible_pair(read, topology, budget)
         simulator._require_running(paused.simulator, budget)
-        if analysis.check_paused(a, budget) != paused.analysis:
-            raise PairedAdmissionError("The analysis domain changed after simulator readiness")
+        _require_paused_analysis(paused.analysis, analysis.check_paused(a, budget), ready=True)
         pinned.recheck()
         budget.check()
     return PairedStartupObservation(paused, poll, serial, diag, link)
@@ -160,10 +192,10 @@ def observe_paired_startup(
         if isinstance(observation, PairedStartupObservation):
             if first is not None:
                 if not _same_ready_records(first.simulator, observation.simulator):
-                    raise PairedAdmissionError("The accepted simulator readiness records changed")
+                    raise SimulatorReadinessChanged("The accepted simulator readiness records changed")
                 _require_host_continuity(first.link, observation.link)
             return observation
         if first is not None:
-            raise PairedAdmissionError("The accepted simulator readiness records disappeared")
+            raise SimulatorReadinessChanged("The accepted simulator readiness records disappeared")
         previous = observation
         sleep(min(0.05, max(0, budget.deadline - monotonic())))

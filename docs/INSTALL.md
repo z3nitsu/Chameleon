@@ -430,6 +430,8 @@ Version 2 paused observations include an `identity_sha256` for each role, coveri
 
 ##### Run, recover, and replay
 
+If startup fails after the simulator resumes, check the controller phase and error class alongside both mutation journals. `PausedAnalysisThreadsChanged` identifies a change confined to the analysis QEMU thread observations. Other changes to that paused role produce `PausedAnalysisChanged`. The journal separately identifies changes to the provider, simulator writers, readiness prefix, host policy or packet socket scope. These checks stop admission. Verify cleanup and current enrollment before another run. [Startup checks](../chameleon/paired_startup.py)
+
 ```sh
 chameleon paired run --lab LAB.json --state STATE_DIRECTORY
 chameleon paired recover --lab LAB.json --state STATE_DIRECTORY
