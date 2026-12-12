@@ -104,6 +104,8 @@ Retain the image receipt with the reviewed kernel and initrd digests. A rebuilt 
 
 #### Run and recover Blackout
 
+To measure the enrolled smoke or quiet guest while it is off, run `chameleon blackout measure-storage --lab LAB.json`. The report covers the QCOW2, kernel and initrd. [Idle guest storage](COLLECTION.md#measure-idle-guest-storage)
+
 Use `chameleon preflight BINDING.json` for a read-only inspection of the enrolled inactive VM and snapshot. `--storage-policy STORAGE.json` adds the offline disk check. `--paused` inspects an already-paused VM. The preflight uses a dedicated binding. The managed commands use a protected operator enrollment and an existing 0700 state directory. [Binding template](../examples/lab-binding.example.json) · [Blackout enrollment loader](../chameleon/smoke_cli.py)
 
 ```sh
@@ -199,6 +201,8 @@ Run the read-only preflight from the enrolled controller account. Keep the provi
 ```sh
 chameleon network-smoke preflight --lab "$LAB" --operator-authorized
 ```
+
+Add `--include-storage` to measure the [idle guest files](COLLECTION.md#measure-idle-guest-storage) on the same preflight.
 
 Preflight checks the dedicated provider and sole visible domain, the powered-off baseline and current snapshot, the enrolled disk, the boot image and serial directory, and the installed QEMU executable against `logging.logs.qemu_sha256`. It reports the deployment, fixture, and initrd digests under `idle-zero-nic-network-smoke-preflight`. The controller also checks the installed file at startup and verifies the paused process's mapped executable before resume. [Supported hosts and qualification](ENVIRONMENT.md#check-your-own-deployment)
 
@@ -513,7 +517,7 @@ The prepared `logging` object contains `simulator_serial` and `provider`. It bin
 
 #### Qualify and run the pair
 
-`chameleon paired preflight --lab LAB.json` inspects the provider, host link, boot files, installed QEMU executable, and idle domains from the protected connected enrollment. It validates both proposed launch definitions against the enrolled snapshots in memory. The managed commands use the same enrollment and an existing private paired state directory. Before either guest resumes, admission matches both paused QEMU executables to the files verified before their respective starts. Collector flags are optional and replay must match the source collection policy. [Paired architecture](ARCHITECTURE.md#managed-paired-connected-worlds) · [Paired enrollment loader](../chameleon/paired_lab_config.py)
+`chameleon paired preflight --lab LAB.json` inspects the provider, host link, boot files, installed QEMU executable, and idle domains from the protected connected enrollment. It validates both proposed launch definitions against the enrolled snapshots in memory. Add `--include-storage` to measure [both guests' disks and boot files](COLLECTION.md#measure-idle-guest-storage). The managed commands use the same enrollment and an existing private paired state directory. Before either guest resumes, admission matches both paused QEMU executables to the files verified before their respective starts. Collector flags are optional and replay must match the source collection policy. [Paired architecture](ARCHITECTURE.md#managed-paired-connected-worlds) · [Paired enrollment loader](../chameleon/paired_lab_config.py)
 
 The controller account must own both enrolled boot and serial directories and have effective write and search access. Keep both directories protected from group and other listing and writes, and grant the enrolled QEMU processes the traversal and file access their profiles require. Preflight checks the original directory identities and permissions before checking the provider. Fresh runs, paused qualification, and replay repeat the directory checks before initializing controller state.
 

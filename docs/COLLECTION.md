@@ -291,6 +291,31 @@ Keep all selected packets idle for the entire check. The timestamps in `runs[].s
 
 Check the controller build, host load, namespaces, cgroup placement and kernel-enforced limits separately. The profile describes enrolled settings. UDP batch packets retain initrd digests without separate image receipts. Scope digests and membership samples alone cannot establish exclusive use throughout a run. The reported ranges describe the selected runs and cannot establish a cause or a deployment capacity limit.
 
+### Measure idle guest storage
+
+Use the enrolled Linux controller account while every guest in the selected deployment is off. Exclude concurrent writers and lifecycle operations for the full check. Choose the command for that enrollment.
+
+| Enrollment | Read-only command |
+| --- | --- |
+| Blackout smoke or quiet | `chameleon blackout measure-storage --lab "$LAB"` |
+| Zero-NIC network fixture | `chameleon network-smoke preflight --lab "$LAB" --operator-authorized --include-storage` |
+| Paired connected world | `chameleon paired preflight --lab "$LAB" --include-storage` |
+
+The Blackout command checks the enrolled domain, current snapshot, disk and both boot files using read-only provider requests. It opens no controller journal. The other commands retain all checks and permission requirements of their usual idle preflight. Each returns a `storage` object with scope `idle-guest-storage` only after the final checks succeed. [Blackout reader](../chameleon/blackout_storage.py) · [Zero-NIC preflight](../chameleon/network_smoke_idle_preflight.py) · [Paired preflight](../chameleon/paired_idle_preflight.py)
+
+Read `storage.roles.analysis` and, for paired worlds, `storage.roles.simulator`. Each role gives the first disk inspection time in UTC, the domain binding digest and the following quantities.
+
+| Field | Interpretation |
+| --- | --- |
+| `disk_virtual_bytes` | Guest-visible QCOW2 capacity |
+| `disk.logical_bytes`, `kernel.logical_bytes`, `initrd.logical_bytes` | Host file lengths |
+| `allocated_bytes` on each file | Host filesystem allocation calculated as `st_blocks * 512` bytes |
+| `total_allocated_bytes` | Sum of those three allocations for the role, or the sum across roles at the top of `storage` |
+
+In the [Blackout smoke measurement](STATUS.md#secure-execution-foundation), a 64 MiB virtual disk occupied 228 KiB on the host. Only the allocated host blocks contribute to the total. The [reader](../chameleon/idle_storage.py) rejects repeated file identities and missing counters. It checks both boot files on the open descriptors and requires matching observations across the preflight. An observed zero allocation is a valid measurement.
+
+For a before-and-after comparison, retain both successful reports. Check the same `deployment_sha256`, role names and per-role `lab_binding_sha256` values. The deployment digest covers the full enrollment. The per-role digest identifies the domain binding used by its storage policy. Compare each file's allocated bytes separately. A change describes the two observation times only. Filesystem compression, sparse regions and shared extents can affect the figures. Measure evidence, journals, spools, provider logs, directory overhead, quota charges and peak usage separately. [Resource budgets](ROADMAP.md#resource-budgets)
+
 ### Measure sealed evidence storage
 
 On Linux, use the previously recorded canonical manifest SHA-256 to measure one retained bundle in its private evidence root.
