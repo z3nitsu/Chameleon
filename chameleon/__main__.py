@@ -344,6 +344,18 @@ def main(argv: list[str] | None = None) -> int:
     paired_prepare_baseline.add_argument("--owner-uid", required=True, type=int, help="Expected owner of the enrolled disk")
     paired_prepare_baseline.add_argument("--max-file-bytes", required=True, type=int)
     paired_prepare_baseline.add_argument("--max-virtual-bytes", required=True, type=int)
+    device = paired_actions.add_parser(
+        "check-device-refusal", allow_abbrev=False,
+        help="Capture one powered-off control on a dedicated read-only libvirt endpoint",
+    )
+    device.add_argument("--operator-authorized", action="store_true", help="Confirm exclusive use of the disposable provider")
+    device.add_argument("--baseline", metavar="PATH", required=True, help="Protected clean baseline from prepare-baseline")
+    device.add_argument("--refusal-endpoint", metavar="PATH", required=True, help="Protected disposable endpoint JSON")
+    device.add_argument("--socket-id", required=True, metavar="DEVICE:INODE", help="Reviewed read-only provider socket")
+    device.add_argument("--case", required=True, choices=("clean", "disabled-nic", "read-only-share"))
+    device.add_argument("--domain-sha256", required=True, help="Independent SHA-256 of the current inactive XML")
+    device.add_argument("--share", help="Canonical empty 0700 share directory for the read-only-share case only")
+    device.add_argument("--receipt", metavar="PATH", required=True, help="New private receipt file under a 0700 directory")
     transfers = paired_actions.add_parser("qualify-link-controls", help="Exercise an exclusively held paired link with both guests off")
     transfers.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
     transfers.add_argument("--operator-authorized", action="store_true", help="Authorize temporary TAP attachments and fixed local controls")
@@ -1130,6 +1142,14 @@ def main(argv: list[str] | None = None) -> int:
                     baseline_path=args.baseline_xml, snapshot_path=args.snapshot_xml,
                     disk_path=args.disk, snapshot_name=args.snapshot_name, owner_uid=args.owner_uid,
                     max_file_bytes=args.max_file_bytes, max_virtual_bytes=args.max_virtual_bytes,
+                )
+            elif args.action == "check-device-refusal":
+                from .device_refusal_capture import check_device_refusal
+
+                output = check_device_refusal(
+                    baseline_path=args.baseline, endpoint_path=args.refusal_endpoint, socket_id=args.socket_id,
+                    case=args.case, domain_sha256=args.domain_sha256, share_path=args.share, receipt_path=args.receipt,
+                    operator_authorized=args.operator_authorized,
                 )
             elif args.action == "qualify-link-controls":
                 from .paired_control_session import qualify_host_link

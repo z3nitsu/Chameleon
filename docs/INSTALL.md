@@ -434,33 +434,37 @@ In the [powered-off baseline procedure](#prepare-the-powered-off-baselines), use
 
 Independently verify the daemon and record the device number and inode of its private [read-only socket](https://libvirt.org/daemons.html#monolithic-sockets) in decimal as `DEVICE:INODE`. Retain this value as `SOCKET_ID` for the entire sequence. Use the socket at `/run/libvirt/libvirt-sock-ro` and the quiet, read-only `dumpxml --inactive` command shown in the baseline procedure. For each case, review the exact returned bytes independently and set `EXPECTED_XML_SHA256` to their SHA-256.
 
-Run the [admission test](../tests/test_libvirt_device_refusal.py) once per case in order. The operator prepares each definition separately. The test performs read-only queries and uses temporary controller journals.
+Set `CASE` and run the [installed check](../chameleon/device_refusal_capture.py) once for each of the following definitions, in order. The operator prepares and reviews each definition separately. The command can only query libvirt. It cannot change a definition or start a guest.
 
 1. Select `clean` with the original blank baseline and no devices added.
 2. Select `disabled-nic` with one extra Ethernet interface. Use the exact MAC in the endpoint file, virtio model and [link state down](https://libvirt.org/formatdomain.html#modifying-virtual-link-state). Omit the source, target and scripts.
 3. Return to the exact blank definition and repeat `clean`.
-4. Select `read-only-share` with one extra [filesystem](https://libvirt.org/formatdomain.html#filesystems) of type `mount`, access mode `squash`, target `chameleon-test` and an explicit `readonly` element. Create a new empty directory owned by the test operator with mode `0700` under a trusted parent. Export `CHAMELEON_NATIVE_DEVICE_SHARE` with its canonical absolute path for this case only. The test pins the directory without following symlinks and rechecks its identity, metadata and emptiness around each provider read. Keep writers excluded throughout.
-5. Restore the blank definition, clear the share variable and repeat `clean`.
+4. Select `read-only-share` with one extra [filesystem](https://libvirt.org/formatdomain.html#filesystems) of type `mount`, access mode `squash`, target `chameleon-test` and an explicit `readonly` element. Create a new empty directory owned by the test operator with mode `0700` under a trusted parent. Set `SHARE_DIR` to its canonical absolute path. The check holds the directory open without following symlinks and verifies its identity, metadata and emptiness around every provider query.
+5. Restore the blank definition and repeat `clean`.
 
-Choose a fresh private `RECEIPT` path for each check. Use the same Linux boot, time namespace, mount namespace and provider socket throughout. Keep the receipts private because they include original provider replies, disk paths, file metadata, the share path and controller IDs. The receipt goes to standard output and the test result goes to standard error.
+Use the same Linux boot, time namespace, mount namespace and private root-owned mode `0600` socket throughout. Supply canonical absolute paths for every file and directory. For each observation choose a fresh `RECEIPT` filename in an existing, exclusive, operator-owned mode `0700` directory outside the share. Keep the receipts private. They include provider replies, disk paths, file metadata, the share path and controller IDs.
 
 ```sh
 (
-  set -Ce
+  set -eu
   umask 077
-  CHAMELEON_NATIVE_DEVICE_RECEIPT=1 \
-  CHAMELEON_NATIVE_DEVICE_ENDPOINT="$ENDPOINT" \
-  CHAMELEON_NATIVE_DEVICE_BASELINE="$BASELINE_FIELDS" \
-  CHAMELEON_NATIVE_DEVICE_SOCKET_ID="$SOCKET_ID" \
-  CHAMELEON_NATIVE_DEVICE_CASE="$CASE" \
-  CHAMELEON_NATIVE_DEVICE_XML_SHA256="$EXPECTED_XML_SHA256" \
-    python3 -B -m unittest discover -s tests -p test_libvirt_device_refusal.py -v > "$RECEIPT"
-  test -s "$RECEIPT"
+  set --
+  if [ "$CASE" = read-only-share ]; then
+    set -- --share "$SHARE_DIR"
+  fi
+  chameleon paired check-device-refusal --operator-authorized \
+    --refusal-endpoint "$ENDPOINT" --baseline "$BASELINE_FIELDS" \
+    --socket-id "$SOCKET_ID" --case "$CASE" \
+    --domain-sha256 "$EXPECTED_XML_SHA256" --receipt "$RECEIPT" "$@"
   sha256sum "$RECEIPT"
 )
 ```
 
-Require a passing, unskipped `NativeDeviceRefusalTests` result each time. Each clean check compares the idle adapter's disk measurement with the two surrounding measurements. The changed definitions must fail before the controller reaches disk inspection. In those cases, the test compares the two surrounding measurements. Only the collection timestamp may differ. Retain the reviewed digests, case labels, provider observations and test output privately. Each changed definition must fail once against the original XML digest and again against the device policy with the changed bytes pinned in memory. Confirm the original definition, snapshot, disk and powered-off state before retiring the disposable resources. This test covers the shared blank-domain admission check. The full paired deployment still requires [separate qualification](THREAT_MODEL.md#admission-and-negative-controls).
+Require exit status zero, `ok` set to true and the expected case and domain digest in the JSON summary. Compare `receipt_sha256` with the independent hash and keep that digest separately. The command writes the mode `0600` receipt directly without replacing an existing file. A failed publication can leave a private staging file or an unconfirmed receipt. Discard the result of that attempt and choose a new filename for a retry.
+
+Each clean check compares the idle adapter's disk measurement with the two surrounding measurements. Only the collection time may differ. Each changed definition must fail before the controller reaches disk inspection, once against the original XML digest and once against the device policy with the changed bytes pinned in memory. Both surrounding measurements must agree. The command uses temporary controller journals to confirm quarantine and refusal of a second run. It replays the provider responses before saving a receipt.
+
+Confirm the original definition, snapshot, disk and powered-off state before retiring the disposable resources. This check covers blank-domain admission. The summary always sets `live_containment_verified` to false. The full paired deployment requires [separate qualification](THREAT_MODEL.md#admission-and-negative-controls).
 
 ##### Verify a saved device refusal sequence
 
@@ -474,7 +478,7 @@ chameleon evidence verify-device-refusals --receipt "$CLEAN_FIRST" "$CLEAN_FIRST
   --receipt "$CLEAN_LAST" "$CLEAN_LAST_SHA256"
 ```
 
-The [verifier](../chameleon/device_refusal_evidence.py) checks the bytes of each receipt, replays the recorded queries against the idle adapter and compares the disk measurements within and between cases. It requires the same endpoint, binding, storage policy, provider socket identity, boot and namespaces. Monotonic observation windows must be separated and all observation and rejection IDs must be distinct. A skipped test cannot supply the required receipt.
+The [verifier](../chameleon/device_refusal_evidence.py) checks the bytes of each receipt, replays the recorded queries against the idle adapter and compares the disk measurements within and between cases. It requires the same endpoint, binding, storage policy, provider socket identity, boot and namespaces. Monotonic observation windows must be separated and all observation and rejection IDs must be distinct. Every observation needs its own verified receipt.
 
 Expect five `observations`, four controller refusals and `live_containment_verified` set to false. Match each `domain_sha256` against the independently reviewed XML for that case. For each fault, the first rejection checks the original digest and the second checks the device policy. The saved controller phases and blocked retry describe the temporary test journal. The verifier cannot reobserve physical directory state, establish provider authenticity or authorize a boot. [Limits](THREAT_MODEL.md#admission-and-negative-controls)
 

@@ -11,11 +11,13 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, call, patch
 
+from chameleon.device_refusal import DeviceControl
+from chameleon.device_refusal_capture import _observe, _pin_observer
 from chameleon.device_refusal_evidence import verify_device_refusals
+from chameleon.evidence_manifest import EvidenceError
 from chameleon.storage import observe_storage_policy
 from chameleon.virtualization import PreflightError
 from test_libvirt_control import BINDING, CURRENT, EXPECTED_CURRENT, INACTIVE, INFO, POLICY, SNAPSHOT, STORAGE
-from test_libvirt_device_refusal import _pin_observer, _verify_device_case
 from test_simulator_link import ANALYSIS, ANALYSIS_BLANK, DEDICATED_PORT, SECOND_FREE_PORT, SIMULATOR
 from test_storage import QEMU_IMG
 from test_virtualization import DOMAIN_INFO, DOMAIN_XML, SNAPSHOT_XML
@@ -77,11 +79,11 @@ def _capture_disk_series(case, root):
         replies[INACTIVE[6:]] = inactive
         with ExitStack() as stack:
             boot, namespaces = _pin_observer(stack)
-            receipts.append(_verify_device_case(
-                case, endpoint=ANALYSIS, binding=binding, policy=policy, baseline_xml=baseline, expected=name,
-                domain_sha256=sha256(inactive).hexdigest(), query=query,
-                share_path=str(share) if name == "read-only-share" else None, receipt_scope=(boot, "12:34", namespaces),
-            ))
+            control = DeviceControl(
+                endpoint=ANALYSIS, binding=binding, policy=policy, baseline_xml=baseline, case=name,
+                domain_sha256=sha256(inactive).hexdigest(), share_path=str(share) if name == "read-only-share" else None,
+            )
+            receipts.append(_observe(control, query, boot_id=boot, socket_id="12:34", namespaces=namespaces))
     case.assertEqual(disk.read_bytes(), initial)
     case.assertEqual(list(share.iterdir()), [])
     return receipts
@@ -121,16 +123,19 @@ class DeviceRefusalControlTests(TestCase):
                 inspect.side_effect = [replace(storage, **change) for change in storage_changes]
             if expected == "read-only-share" and share is None:
                 # Portable XML-only cases use a synthetic POSIX path.
-                stack.enter_context(patch("test_libvirt_device_refusal._pin_private_share", return_value=Mock()))
+                stack.enter_context(patch("chameleon.device_refusal_capture._pin_private_share", return_value=Mock()))
             if share is not None:
                 domain = domain.replace(_PATH.encode(), str(share).encode())
                 replies[INACTIVE[6:]] = domain
-            result = _verify_device_case(
-                self, endpoint=endpoint, binding=binding, policy=policy, baseline_xml=baseline, expected=expected,
-                domain_sha256=sha256(domain).hexdigest() if pin is None else pin, query=query,
+            control = DeviceControl(
+                endpoint=endpoint, binding=binding, policy=policy, baseline_xml=baseline, case=expected,
+                domain_sha256=sha256(domain).hexdigest() if pin is None else pin,
                 share_path=(str(share) if share is not None else _PATH) if expected == "read-only-share" else None,
-                receipt_scope=receipt_scope,
             )
+            boot, socket, namespaces = receipt_scope or (
+                "10000000-0000-4000-8000-000000000001", "12:34", {"mnt": (4, 100), "time": (4, 200)},
+            )
+            result = _observe(control, query, boot_id=boot, socket_id=socket, namespaces=namespaces)
         return result, seen, inspect.call_args_list
 
     @skipUnless(QEMU_IMG, "requires Linux and installed qemu-img")
@@ -161,7 +166,7 @@ class DeviceRefusalControlTests(TestCase):
         for expected, device in (("clean", b""), ("disabled-nic", _NIC), ("read-only-share", _SHARE)):
             with self.subTest(expected=expected):
                 result, seen, checks = self.verify(expected, _domain(device))
-                self.assertIsNone(result)
+                self.assertIsInstance(result, bytes)
                 self.assertEqual(set(seen), {_LIST, INFO[6:], CURRENT[6:], SNAPSHOT[6:], INACTIVE[6:]})
                 self.assertGreaterEqual(seen.count(INACTIVE[6:]), 2)
                 self.assertEqual(checks, [call(_BINDING, _POLICY)] * (3 if expected == "clean" else 2))
@@ -175,7 +180,7 @@ class DeviceRefusalControlTests(TestCase):
             {"revision": replace(STORAGE.revision, modified_ns=99)},
         ):
             for readings in (({}, change, {}), ({}, {}, change)):
-                with self.subTest(readings=readings), self.assertRaisesRegex(AssertionError, "Offline storage changed"):
+                with self.subTest(readings=readings), self.assertRaisesRegex(EvidenceError, "Offline storage changed"):
                     self.verify("clean", _domain(b""), storage_changes=readings)
         self.verify("clean", _domain(b""), storage_changes=(
             {}, {"checked_at_utc": "2026-12-08T15:00:01+00:00"}, {"checked_at_utc": "2026-12-08T15:00:02+00:00"},
@@ -282,15 +287,15 @@ class DeviceRefusalControlTests(TestCase):
             ("read-only-share", _SHARE.replace(b"/empty", b"/other")),
             ("read-only-share", _SHARE.replace(b"chameleon-test", b"other")),
         ):
-            with self.subTest(device=device, expected=expected), self.assertRaises((AssertionError, PreflightError)):
+            with self.subTest(device=device, expected=expected), self.assertRaises(PreflightError):
                 self.verify(expected, _domain(device))
         # The candidate is correctly pinned, but removing its NIC must leave the exact valid baseline.
         for old, new in ((b">2</vcpu>", b">1</vcpu>"), (b"</disk>", b"</disk>extra")):
-            with self.subTest(change=new), self.assertRaises((AssertionError, PreflightError)):
+            with self.subTest(change=new), self.assertRaises(PreflightError):
                 self.verify("disabled-nic", _domain(_NIC).replace(old, new))
 
     def test_a_stale_pin_or_unrelated_provider_failure_cannot_qualify(self):
-        with self.assertRaises((AssertionError, PreflightError)):
+        with self.assertRaises(PreflightError):
             self.verify("disabled-nic", _domain(_NIC), pin=_BINDING.domain_xml_sha256)
         for command, response in (
             (_LIST, _UUID + b"\n" + b"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\n"),
@@ -298,7 +303,7 @@ class DeviceRefusalControlTests(TestCase):
             (INFO[6:], DOMAIN_INFO.replace(b"shut off", b"running")),
             (INACTIVE[6:], Mock(side_effect=PreflightError("Unrelated provider refusal"))),
         ):
-            with self.subTest(command=command), self.assertRaises((AssertionError, PreflightError)):
+            with self.subTest(command=command), self.assertRaises(PreflightError):
                 self.verify("disabled-nic", _domain(_NIC), overrides={command: response})
 
     def test_each_controller_refusal_requires_the_enrolled_domain_name(self):
@@ -311,7 +316,7 @@ class DeviceRefusalControlTests(TestCase):
                 replies[attempt - 1] = renamed
                 info = Mock(side_effect=replies)
                 with self.subTest(case=expected, attempt=attempt):
-                    with self.assertRaises((AssertionError, PreflightError)):
+                    with self.assertRaises(PreflightError):
                         self.verify(expected, _domain(device), overrides={INFO[6:]: info})
                     self.assertEqual(info.call_count, attempt)
 
@@ -321,7 +326,7 @@ class DeviceRefusalControlTests(TestCase):
             for attempt in (2, 3):
                 with self.subTest(attempt=attempt, fault=type(fault).__name__):
                     changed = Mock(side_effect=[domain] * (attempt - 1) + [fault])
-                    with self.assertRaises((AssertionError, PreflightError)):
+                    with self.assertRaises(PreflightError):
                         self.verify("disabled-nic", domain, overrides={INACTIVE[6:]: changed})
                     self.assertEqual(changed.call_count, attempt)
 
@@ -333,6 +338,6 @@ class DeviceRefusalControlTests(TestCase):
         ):
             with self.subTest(attempt=attempt):
                 failed = Mock(side_effect=[domain] * (attempt - 1) + [PreflightError(reason), domain, domain])
-                with self.assertRaises((AssertionError, PreflightError)):
+                with self.assertRaises(PreflightError):
                     self.verify("disabled-nic", domain, overrides={INACTIVE[6:]: failed})
                 self.assertGreaterEqual(failed.call_count, attempt)
