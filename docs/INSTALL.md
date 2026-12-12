@@ -365,6 +365,30 @@ From the dedicated deployment, supervise the root process `/usr/sbin/libvirtd --
 
 Admission checks the read-write, read-only, and admin listeners and their peer credentials before using the explicit monolithic URI. Each listener is owned by `root:root` with mode `0600`. With ordinary Unix permissions, connecting to them requires effective root. The authorized controller also needs kernel permission to inspect the enrolled daemon and QEMU processes and descriptors. Its effective UID must own the enrolled boot and serial directory for each guest and the private state directory. Enroll the confined non-root QEMU UID separately. Use the ordinary paired preflight and paused qualification to verify the deployment's daemon, private link, QEMU processes, output writers, and cleanup. The [paired Ghost Internet qualification](STATUS.md#worlds-and-evidence) exercised this profile in a dedicated zero-NIC Ubuntu VM. Repeat the checks for each new deployment. [Libvirt connection authentication](https://libvirt.org/auth.html) · [Libvirt access drivers](https://libvirt.org/acl.html)
 
+#### Check refusal of an extra device
+
+Use a separate [monolithic provider](#dedicated-monolithic-provider) with exactly one disposable domain. Obtain authorization for the provider and every definition change. Keep the domain powered off, with autostart disabled, throughout the sequence. Exclude other writers. Use a clean [baseline fragment](#prepare-the-powered-off-baselines) for that domain, with its own disk, current snapshot and spare PCIe root port. Preserve the fragment and clean XML unchanged for every step. Never use the active experiment deployment for this test.
+
+Independently verify the daemon and record the device number and inode of its private [read-only socket](https://libvirt.org/daemons.html#monolithic-sockets) in decimal as `DEVICE:INODE`. Retain this value as `SOCKET_ID` for the entire sequence. Use the socket at `/run/libvirt/libvirt-sock-ro` and the quiet, read-only `dumpxml --inactive` command shown in the baseline procedure. For each case, review the exact returned bytes independently and set `EXPECTED_XML_SHA256` to their SHA-256.
+
+Run the [admission test](../tests/test_libvirt_device_refusal.py) once per case in order. The operator prepares each definition separately. The test performs read-only queries and uses temporary controller journals.
+
+1. Select `clean` with the original blank baseline and no devices added.
+2. Select `disabled-nic` with one extra Ethernet interface. Use a dedicated MAC, virtio model and [link state down](https://libvirt.org/formatdomain.html#modifying-virtual-link-state). Omit the source, target and scripts.
+3. Return to the exact blank definition and repeat `clean`.
+4. Select `read-only-share` with one extra [filesystem](https://libvirt.org/formatdomain.html#filesystems) of type `mount`, access mode `squash`, target `chameleon-test` and an explicit `readonly` element. Use a new empty private directory. Export `CHAMELEON_NATIVE_DEVICE_SHARE` with its absolute path for this case only.
+5. Restore the blank definition, clear the share variable and repeat `clean`.
+
+```sh
+CHAMELEON_NATIVE_DEVICE_BASELINE="$BASELINE_FIELDS" \
+CHAMELEON_NATIVE_DEVICE_SOCKET_ID="$SOCKET_ID" \
+CHAMELEON_NATIVE_DEVICE_CASE="$CASE" \
+CHAMELEON_NATIVE_DEVICE_XML_SHA256="$EXPECTED_XML_SHA256" \
+  python3 -B -m unittest discover -s tests -p test_libvirt_device_refusal.py -v
+```
+
+Require a passing, unskipped `NativeDeviceRefusalTests` result each time. Retain the reviewed digests, case labels, provider observations and test output privately. Each changed definition must fail once against the original XML digest and again against the device policy with the changed bytes pinned in memory. Confirm the original definition, snapshot, disk and powered-off state before retiring the disposable resources. This test covers the shared blank-domain admission check. The full paired deployment still requires [separate qualification](THREAT_MODEL.md#admission-and-negative-controls).
+
 #### Prepare the direct-file provider
 
 Use the dedicated, already running daemon in the intended controller's mount namespace. Prepare three distinct, non-nested, private writable tmpfs mounts with enforced byte and inode limits. Each serial directory also holds its role's boot artifacts. Both serial directories use the same enrolled controller UID. Diagnostics have the fixed path `/var/log/libvirt/qemu` and owner UID `0`.
