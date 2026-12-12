@@ -6,11 +6,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import combinations, pairwise
-from typing import Self
+from typing import Any, Self
 
 from .evidence_manifest import EvidenceManifest
 from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from .resource_qualification import qemu_sample_windows
+from .world_repeatability_plan import _MAX_RUNS
 
 
 def _microseconds(duration: timedelta) -> int:
@@ -52,6 +53,103 @@ def paired_sample_overlap_ns(manifest: EvidenceManifest, *, generation_verificat
             return None
         intervals.append((first, last))
     return max(0, min(end for _, end in intervals) - max(start for start, _ in intervals))
+
+
+@dataclass(frozen=True, slots=True)
+class _ControllerWindow:
+    experiment_id: str
+    outer_start: int
+    inner_start: int
+    inner_end: int
+    outer_end: int
+
+    @property
+    def positive(self) -> bool:
+        return self.inner_start < self.inner_end
+
+
+def summarize_controller_windows(measurements: Iterable[dict[str, Any]]) -> dict[str, object]:
+    """Compare verified command brackets only on a shared Linux monotonic clock.
+
+    The inner interval excludes counter reads. The outer interval includes
+    them. A positive inner overlap or a positive outer gap survives uncertainty
+    about the instant of each read. No command order is inferred across clocks.
+    """
+    groups: dict[tuple[str, int, int], list[_ControllerWindow]] = {}
+    seen: set[str] = set()
+    missing = []
+    zero = []
+    for row in measurements:
+        if len(seen) >= _MAX_RUNS:
+            raise ValueError("Controller timing exceeds the repeatability plan limit")
+        run_id = row["experiment_id"]
+        if run_id in seen:
+            raise ValueError("Controller timing requires distinct experiments")
+        seen.add(run_id)
+        start, end = row["start"], row["end"]
+        bounds = (start["before_ns"], start["after_ns"], end["before_ns"], end["after_ns"])
+        if any(type(t) is not int or t < 0 for t in bounds) or any(a > b for a, b in pairwise(bounds)):
+            raise ValueError("Controller timing requires ordered sample brackets")
+        window = _ControllerWindow(run_id, *bounds)
+        if not window.positive:
+            zero.append(run_id)
+        if row["schema_version"] == 1:
+            missing.append(run_id)
+            continue
+        clock = start.get("clock")
+        if (
+            row["schema_version"] != 2 or type(clock) is not dict
+            or clock.keys() != {"boot_id", "time_namespace_device", "time_namespace_inode"}
+            or clock != end.get("clock")
+        ):
+            raise ValueError("Controller timing requires a consistent clock identity")
+        key = (clock["boot_id"], clock["time_namespace_device"], clock["time_namespace_inode"])
+        groups.setdefault(key, []).append(window)
+
+    count = len(seen)
+    if not count:
+        raise ValueError("Controller timing requires at least one experiment")
+    incomparable = count * (count - 1) // 2
+    clocks = []
+    separated = []
+    overlaps = []
+    inconclusive = []
+    for (boot, device, inode), runs in sorted(groups.items()):
+        runs.sort(key=lambda run: (run.outer_start, run.experiment_id))
+        clocks.append({
+            "clock": {"boot_id": boot, "time_namespace_device": device, "time_namespace_inode": inode},
+            "chronological_experiment_ids": [run.experiment_id for run in runs],
+        })
+        for left, right in combinations(runs, 2):
+            incomparable -= 1
+            ids = [left.experiment_id, right.experiment_id]
+            gap = right.outer_start - left.outer_end
+            # Counter brackets may nest or reverse the apparent start order.
+            overlap = min(left.inner_end, right.inner_end) - max(left.inner_start, right.inner_start)
+            if not left.positive or not right.positive:
+                reason = "zero-duration"
+            elif gap > 0:
+                separated.append({"experiment_ids": ids, "gap_ns": gap})
+                continue
+            elif overlap > 0:
+                overlaps.append({"experiment_ids": ids, "overlap_ns": overlap})
+                continue
+            else:
+                reason = "touching" if gap == 0 or overlap == 0 else "sampling-margins"
+            inconclusive.append({"experiment_ids": ids, "reason": reason})
+
+    separated_status = None if missing or incomparable or zero or inconclusive else True
+    return {
+        "run_count": count,
+        "clock_groups": clocks,
+        "missing_clock_ids": sorted(missing),
+        "zero_duration_ids": sorted(zero),
+        "incomparable_pair_count": incomparable,
+        "separated_pairs": separated,
+        "overlapping_pairs": overlaps,
+        "inconclusive_pairs": inconclusive,
+        "strictly_separated": False if overlaps else separated_status,
+    }
 
 
 def summarize_windows(windows: Iterable[RunWindow]) -> dict[str, object]:

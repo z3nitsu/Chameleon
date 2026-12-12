@@ -6,6 +6,7 @@ import re
 import sys
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -17,9 +18,14 @@ from .controller import CleanupStatus, EvidenceStatus, Outcome, _require_lab_id
 from .evidence import EvidenceBundle, _read_regular
 from .evidence_manifest import EvidenceManifest, canonical_json, experiment_id
 from .fixture_receipts import FixtureId
+from .host_link_identity import _boot_id, _calling_proc_thread, _open_directory, _open_proc_namespace, _require_procfs
 from .managed_evidence import observe_publications
 from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS, PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS
+from .paired_network_smoke_evidence import (
+    PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX, read_paired_host_admission, read_paired_network_smoke_provenance,
+)
 from .resource_qualification import qemu_sample_windows, verify_qemu_resource_events
+from .smoke_journal import _host_boot_id
 
 
 _MAX_REPORT_BYTES = 32 * 1024
@@ -30,26 +36,67 @@ type CommandResult = tuple[int, dict[str, object]]
 
 
 @dataclass(frozen=True, slots=True)
+class ControllerClock:
+    """Identity of one Linux monotonic clock as observed by the calling thread."""
+
+    boot_id: str
+    time_namespace_device: int
+    time_namespace_inode: int
+
+    def __post_init__(self) -> None:
+        _host_boot_id(self.boot_id)
+        if any(type(value) is not int or not 0 < value < 2**64 for value in (
+            self.time_namespace_device, self.time_namespace_inode,
+        )):
+            raise ValueError("Invalid controller time namespace")
+
+    @classmethod
+    def current(cls) -> "ControllerClock":
+        with ExitStack() as stack:
+            proc = _open_directory(stack, "/proc")
+            _require_procfs(proc)
+            thread = _calling_proc_thread(proc, stack)
+            _, (device, inode) = _open_proc_namespace(proc, thread, "time", stack)
+            return cls(_boot_id(proc), device, inode)
+
+
+@dataclass(frozen=True, slots=True)
 class Sample:
     before_ns: int
     cpu_ns: int
     max_rss_kib: int
     after_ns: int
+    clock: ControllerClock | None = None
 
     def __post_init__(self) -> None:
         if (
             any(type(v) is not int or not 0 <= v <= _MAX_COUNTER for v in (
                 self.before_ns, self.after_ns, self.cpu_ns, self.max_rss_kib,
             ))
+            or (self.clock is not None and type(self.clock) is not ControllerClock)
             or self.before_ns > self.after_ns or not 0 < self.max_rss_kib <= _MAX_COUNTER // 1024
         ):
             raise ValueError("Invalid controller counter sample")
 
+    def to_dict(self) -> dict[str, object]:
+        result = asdict(self)
+        if self.clock is None:
+            del result["clock"]  # Version 1 has no clock identity.
+        return result
+
     @classmethod
     def decode(cls, value: object) -> "Sample":
-        if type(value) is not dict or value.keys() != {"before_ns", "cpu_ns", "max_rss_kib", "after_ns"}:
+        fields = {"before_ns", "cpu_ns", "max_rss_kib", "after_ns"}
+        if type(value) is not dict:
+            raise ValueError("Invalid controller sample")
+        if value.keys() == fields:
+            return cls(**value)
+        if value.keys() != fields | {"clock"} or type(value["clock"]) is not dict:
             raise ValueError("Invalid controller sample fields")
-        return cls(**value)
+        clock = value["clock"]
+        if clock.keys() != {"boot_id", "time_namespace_device", "time_namespace_inode"}:
+            raise ValueError("Invalid controller clock fields")
+        return cls(**{**value, "clock": ControllerClock(**clock)})
 
 
 def _sample() -> Sample:
@@ -58,17 +105,20 @@ def _sample() -> Sample:
     import resource
 
     before = time.monotonic_ns()
+    clock = ControllerClock.current()
     cpu = time.clock_gettime_ns(time.CLOCK_PROCESS_CPUTIME_ID)
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return Sample(before, cpu, peak, time.monotonic_ns())
+    return Sample(before, cpu, peak, time.monotonic_ns(), clock)
 
 
 def _counters(start: Sample, end: Sample) -> dict[str, object]:
+    if start.clock != end.clock:
+        raise ValueError("Controller measurements use different host clocks")
     if end.before_ns < start.after_ns or end.cpu_ns < start.cpu_ns or end.max_rss_kib < start.max_rss_kib:
         raise ValueError("Controller measurements moved backwards")
     return {
-        "schema_version": 1, "scope": _SCOPE,
-        "start": asdict(start), "end": asdict(end),
+        "schema_version": 2 if start.clock is not None else 1, "scope": _SCOPE,
+        "start": start.to_dict(), "end": end.to_dict(),
         "elapsed_ns": end.before_ns - start.after_ns,
         "cpu_delta_ns": end.cpu_ns - start.cpu_ns,
         "lifetime_peak_rss_bytes": end.max_rss_kib * 1024,
@@ -149,7 +199,8 @@ def measure_controller(command: Callable[[], CommandResult]) -> CommandResult:
                 raise ValueError("Controller process changed")
             counters = _counters(start, end)
         except (ImportError, AttributeError, OSError, ValueError, OverflowError):
-            return code, {**output, "controller_usage": {"schema_version": 1, "scope": _SCOPE, "status": "unavailable"}}
+            version = 2 if start.clock is not None else 1
+            return code, {**output, "controller_usage": {"schema_version": version, "scope": _SCOPE, "status": "unavailable"}}
 
     usage = {**counters, "status": "unbound"}
     if len(published) == 1:
@@ -197,6 +248,18 @@ def read_controller_usage(manifest: EvidenceManifest, report: ControllerReportPi
         raise ConfigurationError("Invalid controller measurement") from exc
 
 
+def verify_controller_boot(bundle: EvidenceBundle, usage: dict[str, Any]) -> None:
+    """Cross-check a verified v2 clock when sealed paired startup includes a host admission."""
+    if usage["schema_version"] == 1:
+        return
+    if not any(record.artifact_id in (PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX) for record in bundle.manifest.artifacts):
+        return
+    provenance = read_paired_network_smoke_provenance(bundle)
+    admission = read_paired_host_admission(bundle, provenance)
+    if admission is not None and admission.before_start.host_boot_id != usage["start"]["clock"]["boot_id"]:
+        raise ConfigurationError("The controller clock differs from the admitted host boot")
+
+
 def verify_controller_usage(
     root: Path, run_id: str, *, manifest_sha256: str, report: Path, report_sha256: str,
 ) -> dict[str, object]:
@@ -211,6 +274,7 @@ def verify_controller_usage(
             raise ConfigurationError("The experiment differs from the supplied manifest digest")
         expected = read_controller_usage(bundle.manifest, pin)
         verify_qemu_resource_events(bundle, bundle.verify())
+        verify_controller_boot(bundle, expected)
     except ConfigurationError:
         raise
     except (OSError, RecursionError, ValueError, TypeError) as exc:

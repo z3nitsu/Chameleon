@@ -21,6 +21,7 @@ import test_network_smoke_store as fixture
 
 _START = usage.Sample(100, 501, 2000, 110)
 _END = usage.Sample(200, 721, 2100, 215)
+_CLOCK = usage.ControllerClock("abcdef01-2222-4333-8444-555555555555", 4, 12345)
 
 
 class ControllerUsageTests(unittest.TestCase):
@@ -31,7 +32,7 @@ class ControllerUsageTests(unittest.TestCase):
         self.lab.prepare()
         self.path = Path(self.enterContext(TemporaryDirectory())).resolve() / "run.json"
 
-    def measure(self, *, publications=1, pending=False, failed=False):
+    def measure(self, *, publications=1, pending=False, failed=False, clock=None):
         record = self.lab.terminal(outcome=Outcome.FAILED if failed else Outcome.COMPLETED)
         final = replace(record, pending=pending, publication_pending=pending)
         result = _managed_record_result(
@@ -43,7 +44,8 @@ class ControllerUsageTests(unittest.TestCase):
                 self.lab.store.publish(record)
             return result
 
-        with patch.object(usage, "_sample", side_effect=[_START, _END]):
+        samples = [replace(point, clock=clock) for point in (_START, _END)]
+        with patch.object(usage, "_sample", side_effect=samples):
             code, response = usage.measure_controller(dispatch)
         self.assertEqual(code, result[0])
         self.assertEqual({k: v for k, v in response.items() if k != "controller_usage"}, result[1])
@@ -75,6 +77,64 @@ class ControllerUsageTests(unittest.TestCase):
         self.assertEqual(counters["lifetime_peak_rss_bytes"], 2100 * 1024)
         self.assertEqual(counters["start"]["max_rss_kib"], 2000)
         self.assertEqual(counters, report["controller_usage"])
+
+    def test_version_two_requires_exact_valid_clock_identities_at_both_samples(self):
+        original = self.measure(clock=_CLOCK)
+        counters = self.verify(self.save(original))["controller_usage"]
+        self.assertEqual(counters, original["controller_usage"])
+        self.assertEqual(counters["schema_version"], 2)
+        self.assertEqual(counters["start"]["clock"], counters["end"]["clock"])
+        self.assertEqual(counters["start"]["clock"]["boot_id"], _CLOCK.boot_id)
+        for field, value in (
+            ("time_namespace_device", True), ("time_namespace_device", 0), ("time_namespace_inode", 1 << 64),
+            ("time_namespace_inode", 3.0), ("time_namespace_inode", -1), ("boot_id", _CLOCK.boot_id.upper()),
+            ("boot_id", "00000000-0000-0000-0000-000000000000"), ("boot_id", None), ("unknown", 0),
+        ):
+            with self.subTest(field=field, value=value), self.assertRaises(ConfigurationError):
+                changed = deepcopy(original)
+                for side in ("start", "end"):
+                    changed["controller_usage"][side]["clock"][field] = value
+                self.verify(self.save(changed))
+        for edit in ("v1", "one", "both", "partial", "null", "device", "inode", "boot"):
+            with self.subTest(edit=edit), self.assertRaises(ConfigurationError):
+                changed = deepcopy(original)
+                usage_row = changed["controller_usage"]
+                end = usage_row["end"]
+                if edit == "v1":
+                    usage_row["schema_version"] = 1
+                elif edit in ("one", "both"):
+                    del end["clock"]
+                    if edit == "both":
+                        del usage_row["start"]["clock"]
+                elif edit == "partial":
+                    del end["clock"]["time_namespace_inode"]
+                elif edit == "null":
+                    end["clock"] = None
+                elif edit == "boot":
+                    end["clock"]["boot_id"] = "11111111-2222-4333-8444-555555555555"
+                else:
+                    end["clock"][f"time_namespace_{edit}"] += 1
+                self.verify(self.save(changed))
+
+    def test_clock_change_preserves_the_acknowledged_result_without_redispatch(self):
+        samples = (
+            replace(_START, clock=_CLOCK),
+            replace(_END, clock=replace(_CLOCK, time_namespace_inode=54321)),
+        )
+        with patch.object(usage, "_sample", side_effect=samples):
+            calls = []
+
+            def publish():
+                calls.append(self.lab.store.publish(self.lab.terminal()))
+                return 0, {"ok": True}
+
+            code, result = usage.measure_controller(publish)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].manifest, self.manifest())
+        self.assertEqual((code, result["ok"]), (0, True))
+        self.assertEqual(result["controller_usage"], {
+            "schema_version": 2, "scope": "linux-controller-process", "status": "unavailable",
+        })
 
     def test_requires_exactly_one_acknowledged_publication_and_resets_context(self):
         for count, pending in ((1, True), (0, False), (2, False), (1, False)):

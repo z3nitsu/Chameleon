@@ -256,11 +256,24 @@ chameleon evidence verify-world-repeatability "$PLAN" --plan-sha256 "$PLAN_SHA25
   --controller-report "$CUSTOM_RUN" "$CUSTOM_REPORT" "$CUSTOM_SHA256"
 ```
 
-This selects version 7. The portable study plan remains unchanged. Every run's `controller_usage` includes the original readings, the recomputed summary, the report digest and the sealed manifest digest. A missing, duplicate, extra, unbound or mismatched report prevents a result. For earlier studies without these files, omit all `--controller-report` arguments. The verifier cannot reconstruct past controller counters from a bundle.
+A selection containing any version 2 controller measurement produces a version 8 study. A selection of only version 1 measurements still produces version 7. The portable study plan remains unchanged. Every run's `controller_usage` includes the original readings, the recomputed summary, the report digest and the sealed manifest digest. A missing, duplicate, extra, unbound or mismatched report prevents a result. For earlier studies without these files, omit all `--controller-report` arguments. The verifier cannot reconstruct past controller counters from a bundle.
 
 The study and each world have a `controller_usage_summary` covering all selected commands, including unmet protocol outcomes. `sum_cpu_delta_ns` adds their CPU usage. `sum_elapsed_ns` adds the measured durations through publication. Concurrent operations can contribute the same wall time more than once. `max_lifetime_peak_rss_bytes` is the largest process high-water mark and `peak_rss_runs` lists all runs tied for it. A high-water mark may predate the measured command. Guest memory, child processes and external providers are outside this scope.
 
 The study checks each retained QEMU sample window against its [controller command interval](COLLECTION.md#verify-a-controller-measurement) even when resource totals are omitted. A contradiction prevents publication of the entire study report. Use `--include-timing` for the separate controller UTC intervals and `--include-resources` for QEMU observations. On Linux, `--include-spool` keeps the selected evidence and recovery files under inspection while the verifier checks the controller reports. The same protocol checks and exit codes apply with any combination.
+
+#### Check for overlap through publication
+
+In a version 8 study, inspect the top-level `controller_usage_summary.command_windows`. Its `clock_groups` match the Linux boot ID and both time namespace identifiers. Within each group, `chronological_experiment_ids` orders the start of the first reading, breaking ties by experiment ID. Overlapping first readings can leave dispatch order uncertain.
+
+| Pair result | Interpretation |
+| --- | --- |
+| `separated_pairs` | A positive `gap_ns` separates the end of one final reading from the beginning of the next command's first reading. |
+| `overlapping_pairs` | Both inner command intervals were active together for at least `overlap_ns`. |
+| `inconclusive_pairs` | The bounds touch, the time spent reading counters obscures the order, or a command has zero measured duration. |
+| `incomparable_pair_count` | The two commands use different clocks or at least one lacks a recorded clock. |
+
+Require `strictly_separated` to be `true` for evidence of sequential execution through publication across the selection. A proven overlap sets it to `false`. Otherwise any uncertainty leaves it `null`. Review `missing_clock_ids` and `zero_duration_ids` for affected commands. This check is independent of the recorded world outcomes. It cannot account for unselected runs or demonstrate that a scheduler prevented concurrency.
 
 ### Measure storage across a repeatability study
 

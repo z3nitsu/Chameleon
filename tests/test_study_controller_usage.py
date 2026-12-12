@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Check controller reports against a portable five-world evidence selection."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -20,7 +21,9 @@ import test_resource_qualification as resources
 import test_world_repeatability_integration as fixture
 
 
-class StudyControllerUsageTests(unittest.TestCase):
+class _PublicationStudy(unittest.TestCase):
+    real_counters = False
+
     def setUp(self):
         self.study = fixture.WorldRepeatabilityIntegrationTests()
         self.addCleanup(self.study.doCleanups)
@@ -43,7 +46,8 @@ class StudyControllerUsageTests(unittest.TestCase):
                 controller_usage.Sample(100, 50, 1000, 110),
                 controller_usage.Sample(110 + index * 100, 50 + index * 10, peak, 120 + index * 100),
             )
-            with patch.object(controller_usage, "_sample", side_effect=samples):
+            counters = nullcontext() if self.real_counters else patch.object(controller_usage, "_sample", side_effect=samples)
+            with counters:
                 _, report = controller_usage.measure_controller(dispatch)
             usage = report["controller_usage"]
             self.assertEqual(usage["status"], "recorded")
@@ -70,6 +74,31 @@ class StudyControllerUsageTests(unittest.TestCase):
         flags = [arg for run_id, path, digest in reports for arg in ("--controller-report", run_id, str(path), digest)]
         return self.study._verify_prepared(self.study.roots, *options, *flags)
 
+
+@unittest.skipUnless(sys.platform == "linux", "requires Linux process counters and time namespace")
+class LinuxControllerStudyTests(_PublicationStudy):
+    real_counters = True
+
+    def test_sequential_publications_share_the_host_clock_and_have_positive_gaps(self):
+        rows = self._selected()
+        code, out, err = self._review(reversed(rows))
+        self.assertEqual((code, err), (0, ""))
+        report = json.loads(out)
+        self.assertEqual(report["schema_version"], 8)
+        summary = report["controller_usage_summary"]["command_windows"]
+        self.assertIs(summary["strictly_separated"], True)
+        group, = summary["clock_groups"]
+        ids = [row[0] for row in rows]
+        self.assertEqual(group["chronological_experiment_ids"], ids)
+        self.assertEqual(len(summary["separated_pairs"]), 21)
+        for pair in summary["separated_pairs"]:
+            left, right = pair["experiment_ids"]
+            gap = self.measurements[right]["start"]["before_ns"] - self.measurements[left]["end"]["after_ns"]
+            self.assertGreater(gap, 0)
+            self.assertEqual(pair["gap_ns"], gap)
+
+
+class StudyControllerUsageTests(_PublicationStudy):
     def _assert_measured(self, result, indices):
         run_ids = [f"{i:032x}" for i in indices]
         peak = max(self.measurements[key]["lifetime_peak_rss_bytes"] for key in run_ids)
@@ -153,6 +182,66 @@ class StudyControllerUsageTests(unittest.TestCase):
             code, out, err = self._review(selected, *options)
         self.assertEqual((code, out), (1, ""))
         self.assertIn("spool file changed", json.loads(err)["error"])
+
+    def _set_clock(self, run_id, *, boot=fixture._SCOPE[0].boot_id, inode=12345, shift=0):
+        path, _ = self.pins[run_id]
+        report = json.loads(path.read_bytes())
+        counters = report["controller_usage"]
+        counters["schema_version"] = 2
+        for side in ("start", "end"):
+            counters[side]["clock"] = {"boot_id": boot, "time_namespace_device": 4, "time_namespace_inode": inode}
+            for key in ("before_ns", "after_ns"):
+                counters[side][key] += shift
+        raw = json.dumps(report).encode()
+        path.write_bytes(raw)
+        self.pins[run_id] = (path, sha256(raw).hexdigest())
+        return self.pins[run_id]
+
+    def test_study_compares_only_commands_with_matching_clocks_independently_of_manifest_time(self):
+        ids = [run_id for run_id, _, _ in self._selected()]
+        for index, run_id in enumerate(ids[:-1]):
+            self._set_clock(run_id, shift=index * 10_000)
+
+        def review():
+            code, out, err = self._review(self._selected(), "--include-timing")
+            self.assertEqual((code, err), (0, ""))
+            result = json.loads(out)
+            self.assertEqual(result["schema_version"], 8)
+            self.assertIs(result["timing_summary"]["strictly_separated"], False)
+            return result["controller_usage_summary"]["command_windows"]
+
+        mixed = review()
+        self.assertIsNone(mixed["strictly_separated"])
+        self.assertEqual(mixed["missing_clock_ids"], ids[-1:])
+        self.assertEqual(mixed["incomparable_pair_count"], 6)
+        self._set_clock(ids[-1], inode=99, shift=60_000)
+        distinct = review()
+        self.assertIsNone(distinct["strictly_separated"])
+        self.assertEqual(distinct["missing_clock_ids"], [])
+        self.assertEqual(distinct["incomparable_pair_count"], 6)
+        self._set_clock(ids[-1])
+        sequential = review()
+        self.assertIs(sequential["strictly_separated"], True)
+        self.assertEqual(len(sequential["separated_pairs"]), 21)
+        self.assertEqual(sequential["clock_groups"][0]["chronological_experiment_ids"], ids)
+        self.assertEqual(self._review(self._selected()), self._review(reversed(self._selected())))
+        self._set_clock(ids[-1], shift=-60_000)
+        concurrent = review()
+        self.assertIs(concurrent["strictly_separated"], False)
+        self.assertEqual(concurrent["overlapping_pairs"], [{"experiment_ids": [ids[0], ids[-1]], "overlap_ns": 100}])
+
+    def test_paired_admission_checks_the_saved_boot_even_with_a_new_controller_digest(self):
+        bundle = self._measured_pair()
+        run_id = bundle.manifest.run.experiment_id
+        pin = self._set_clock(run_id)
+        self.assertTrue(self._verify_pair(bundle, *pin)["ok"])
+        self.assertEqual(self._review(self._selected())[0], 0)
+        changed = self._set_clock(run_id, boot="abcdefff-2222-4333-8444-555555555555")
+        with self.assertRaisesRegex(ConfigurationError, "admitted host boot"):
+            self._verify_pair(bundle, *changed)
+        code, out, err = self._review(self._selected())
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("admitted host boot", json.loads(err)["error"])
 
     def _measured_pair(self):
         # The first analysis and last simulator readings tie the command's

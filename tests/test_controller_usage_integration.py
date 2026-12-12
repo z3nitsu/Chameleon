@@ -16,6 +16,7 @@ from uuid import UUID
 
 from chameleon import controller, controller_usage, network_smoke_cli, paired_cli, smoke_cli, smoke_control
 from chameleon.__main__ import main
+from chameleon.config import ConfigurationError
 from chameleon.console_capture import LogIdentity
 from chameleon.evidence import EvidenceBundle
 from chameleon.events import EventType
@@ -204,6 +205,27 @@ class ControllerUsageIntegrationTests(unittest.TestCase):
         self.assertEqual([e.observed_at.timestamp for e in events if e.event_type is EventType.RESOURCE_SAMPLE], [301])
 
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process counters")
+    def test_missing_time_namespace_never_causes_a_retry_or_a_legacy_record(self):
+        calls = []
+
+        def dispatch():
+            calls.append(True)
+            return 1, {"ok": False, "status": "failed"}
+
+        with patch.object(controller_usage, "_open_proc_namespace", side_effect=OSError):
+            with self.assertRaisesRegex(ConfigurationError, "unavailable before dispatch"):
+                controller_usage.measure_controller(dispatch)
+        self.assertFalse(calls)
+        clock = controller_usage.ControllerClock.current()
+        with patch.object(controller_usage.ControllerClock, "current", side_effect=[clock, OSError]):
+            code, result = controller_usage.measure_controller(dispatch)
+        self.assertEqual(calls, [True])
+        self.assertEqual(result.pop("controller_usage"), {
+            "schema_version": 2, "scope": "linux-controller-process", "status": "unavailable",
+        })
+        self.assertEqual((code, result), (1, {"ok": False, "status": "failed"}))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process counters")
     def test_zero_nic_publication_with_real_controller_counters(self):
         root = self._zero_nic(sample=True)
         manifest = self._measured(
@@ -214,5 +236,14 @@ class ControllerUsageIntegrationTests(unittest.TestCase):
         observed, = [event.observed_at.timestamp for event in events if event.event_type is EventType.RESOURCE_SAMPLE]
         report = json.loads((self.reports / f"{manifest.run.experiment_id}.json").read_bytes())
         counters = report["controller_usage"]
+        self.assertEqual(counters["schema_version"], 2)
+        namespace = Path("/proc/thread-self/ns/time").stat()
+        observed_clock = {
+            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text("ascii").strip(),
+            "time_namespace_device": namespace.st_dev,
+            "time_namespace_inode": namespace.st_ino,
+        }
+        for side in ("start", "end"):
+            self.assertEqual(counters[side]["clock"], observed_clock)
         self.assertLessEqual(counters["start"]["after_ns"], observed)
         self.assertLessEqual(observed, counters["end"]["before_ns"])

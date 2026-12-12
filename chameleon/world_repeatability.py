@@ -10,7 +10,7 @@ from typing import Any, cast
 
 from .comparison import MAX_COMPARISON_EVENTS, MAX_COMPARISON_LOG_BYTES, MAX_COMPARISON_RAW_BYTES, MAX_REPORT_BYTES
 from .controller import CleanupStatus, Outcome
-from .controller_usage import ControllerReportPin, read_controller_usage
+from .controller_usage import ControllerReportPin, read_controller_usage, verify_controller_boot
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_allocation import EvidenceAllocationError, _AllocationTarget, _hold_evidence_allocation
 from .evidence_manifest import canonical_json
@@ -19,7 +19,7 @@ from .idle_storage_comparison import _PAIRED, _ZERO_NIC, compare_idle_storage
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .paired_network_smoke_evidence import read_paired_network_smoke_provenance
 from .qemu_resource_capture import QEMU_RESOURCE_COLLECTOR
-from .study_timing import RunWindow, paired_sample_overlap_ns, summarize_windows
+from .study_timing import RunWindow, paired_sample_overlap_ns, summarize_controller_windows, summarize_windows
 from .world_repeatability_observations import assess_world_repeatability_run
 from .world_repeatability_plan import (
     RepeatabilityRun, RepeatabilityWorld, WorldRepeatabilityPlan, _require_cohort_size, _run_identifier,
@@ -277,6 +277,7 @@ def _review_world(
             saved = controller_reports[pin.experiment_id]
             try:
                 usage = read_controller_usage(bundle.manifest, saved)
+                verify_controller_boot(bundle, usage)
             except ValueError as exc:
                 raise WorldRepeatabilityError(f"Invalid controller report for {pin.experiment_id}: {exc}") from exc
             report["controller_usage"] = {**usage, "report_sha256": saved.sha256}
@@ -557,6 +558,13 @@ def verify_world_repeatability(
             "Controller readings exclude children, providers and guests.",
         )
         version = 7
+        if any(usage["schema_version"] == 2 for usage in measurements):
+            controller_summary["command_windows"] = summarize_controller_windows(measurements)
+            limitations += (
+                "Command separation concerns only the selected reports. Different boots, time namespaces and "
+                "legacy reports cannot establish a common monotonic timeline.",
+            )
+            version = 8
     report = {
         "schema_version": version,
         "scope": "recorded-world-repeatability",
