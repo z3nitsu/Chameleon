@@ -268,7 +268,7 @@ def _read_enrollment(raw: bytes) -> tuple[tuple[IsolationEnvironment, ...], dict
 
 def _read_lifecycle(
     run_id: str, document: dict[str, object], ports: tuple[EthernetPort, ...], window: tuple[int, int],
-) -> tuple[str, tuple[BatchGeneration, ...], int, int, dict[EthernetPort, dict[str, object]]]:
+) -> tuple[str, dict[EthernetPort, NativeQemuExit], int, int, dict[EthernetPort, dict[str, object]]]:
     entries = document["recorded_clean_exits"]
     acks = document["resume_ack_ns"]
     barrier = _timestamp(document["listener_barrier_ns"])
@@ -323,7 +323,7 @@ def _read_lifecycle(
             ):
                 raise EvidenceError("An isolation startup prefix has an invalid length or digest")
             samples[port] = row
-    return next(iter(boots)), tuple(exit.generation for exit in exits.values()), _timestamp(acks[0]["monotonic_ns"]), previous, samples
+    return next(iter(boots)), exits, _timestamp(acks[0]["monotonic_ns"]), previous, samples
 
 
 def _artifact_limits() -> dict[str, int]:
@@ -359,7 +359,7 @@ def _verify_packet_contents(
     payloads = {name: _read_batch_artifact(read, name, limit, inventory[name]) for name, limit in limits.items()}
     fixtures, images = _read_enrollment(payloads[_ENROLLMENT])
     ports = tuple(port for fixture in fixtures for port in fixture.ports)
-    boot_id, generations, first_resume, final_resume, samples = _read_lifecycle(run_id, document, ports, (start, end))
+    boot_id, exits, first_resume, final_resume, samples = _read_lifecycle(run_id, document, ports, (start, end))
     controls = _replay_broker(fixtures, payloads[_BROKER], (start, end), final_resume)
     consoles = []
     for fixture in fixtures:
@@ -395,7 +395,9 @@ def _verify_packet_contents(
     report = {key: value for key, value in document.items() if key != "artifacts"}
     if measured:
         report["workload_resources"] = verify_cgroup_workload(
-            payloads[CGROUP_WORKLOAD_ARTIFACT], run_id=run_id, boot_id=boot_id, guests=generations,
+            payloads[CGROUP_WORKLOAD_ARTIFACT], run_id=run_id, boot_id=boot_id,
+            guests=tuple(entry.generation for entry in exits.values()),
+            domain_initrds={entry.owner.member.domain_uuid: images[port].archive_sha256 for port, entry in exits.items()},
             broker_window=(start, end), first_resume_ns=first_resume, expected_scope=ISOLATION_CGROUP_WORKLOAD_SCOPE,
         )
     report.update(manifest_sha256=sha256(manifest).hexdigest(), boot_id=boot_id, controls=controls, consoles=consoles)

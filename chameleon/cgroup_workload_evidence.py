@@ -17,6 +17,7 @@ from .cgroup_counters import (
 from .config import ConfigurationError, decode_json_object
 from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _fields, _matching, _SHA256, _unsigned, canonical_json, experiment_id
+from .native_workload_profile import validate_workload_profile, verify_workload_profile_roster
 from .network_environment import MAX_MACHINES
 from .qemu_batch_journal import BatchGeneration
 
@@ -54,6 +55,7 @@ class NativeCgroupWorkload:
     admitted: dict[str, object]
     retired: dict[str, object]
     scope: str = _SCOPE
+    launch_profile: dict[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +205,11 @@ def encode_cgroup_workload(workload: NativeCgroupWorkload) -> bytes:
         "before": workload.before, "admitted": workload.admitted, "retired": workload.retired,
     }
     _phases(document, controller_pid, guests, version=version)
+    if workload.launch_profile is not None:
+        if version != 2:
+            raise EvidenceError("A launch profile requires exact process membership")
+        document["schema_version"] = 3
+        document["launch_profile"] = validate_workload_profile(workload.launch_profile, guest_count=len(guests))
     raw = canonical_json(document) + b"\n"
     if len(raw) > MAX_CGROUP_WORKLOAD_BYTES:
         raise EvidenceError("The cgroup workload artifact exceeds its byte limit")
@@ -212,6 +219,7 @@ def encode_cgroup_workload(workload: NativeCgroupWorkload) -> bytes:
 def verify_cgroup_workload(
     raw: bytes, *, run_id: str, boot_id: str, guests: tuple[BatchGeneration, ...],
     broker_window: tuple[int, int], first_resume_ns: int, expected_scope: str = _SCOPE,
+    domain_initrds: dict[str, str | None] | None = None,
 ) -> dict[str, object]:
     """Reconstruct retained counters and bind their phases to the verified batch observation."""
     if type(raw) is not bytes or not 0 < len(raw) <= MAX_CGROUP_WORKLOAD_BYTES:
@@ -227,20 +235,29 @@ def verify_cgroup_workload(
     ordered = _ordered_guests(guests)
 
     try:
-        document = _fields(decode_json_object(raw), "cgroup workload artifact", _DOCUMENT_FIELDS)
+        document = decode_json_object(raw)
     except ConfigurationError as exc:
         raise EvidenceError("Invalid cgroup workload JSON") from exc
-    version = document["schema_version"]
+    version = document.get("schema_version")
+    _fields(document, "cgroup workload artifact", _DOCUMENT_FIELDS | ({"launch_profile"} if version == 3 else set()))
     if (
-        type(version) is not int or version not in (1, 2) or document["scope"] != expected_scope
+        type(version) is not int or version not in (1, 2, 3) or document["scope"] != expected_scope
         or document["run_id"] != expected_run or document["boot_id"] != boot_id
     ):
         raise EvidenceError("The cgroup workload differs from the native batch version, run, boot or scope")
-    if expected_scope == ISOLATION_CGROUP_WORKLOAD_SCOPE and version != 2:
+    if expected_scope == ISOLATION_CGROUP_WORKLOAD_SCOPE and version == 1:
         raise EvidenceError("The isolation cgroup workload requires exact process membership")
     controller_pid = _require_controller(document["controller_pid"], ordered)
     _check_guest_rows(document["guests"], ordered)
-    before, admitted, retired = _phases(document, controller_pid, ordered, version=version)
+    profile = None
+    if version == 3:
+        if type(domain_initrds) is not dict or len(domain_initrds) != len(ordered) or any(
+            (digest is None) != (expected_scope == _SCOPE) for digest in domain_initrds.values()
+        ):
+            raise EvidenceError("The launch profile requires the original domain roster for this workload")
+        profile = verify_workload_profile_roster(document["launch_profile"], domain_initrds)
+    # Version 3 adds stable inputs to the envelope. Each kernel sample still uses the v2 PID roster.
+    before, admitted, retired = _phases(document, controller_pid, ordered, version=1 if version == 1 else 2)
     if not before.end_ns <= broker_start <= admitted.start_ns < admitted.end_ns <= first_resume < broker_end <= retired.start_ns:
         raise EvidenceError("Cgroup workload observations do not bracket native broker admission and retirement")
     if canonical_json(document) + b"\n" != raw:
@@ -248,7 +265,8 @@ def verify_cgroup_workload(
 
     return {
         "scope": expected_scope, "scope_sha256": before.scope_sha256,
-        "membership_verification": "exact-pid-set" if version == 2 else "count-only",
+        "membership_verification": "count-only" if version == 1 else "exact-pid-set",
+        **({"launch_profile": profile} if profile is not None else {}),
         "window_start_ns": before.start_ns, "window_end_ns": retired.end_ns, "guest_count": len(ordered),
         "cpu_usage_delta_usec": retired.cpu[0] - before.cpu[0], "memory_peak_before_bytes": before.peak_bytes,
         "lifetime_memory_peak_bytes": retired.peak_bytes,

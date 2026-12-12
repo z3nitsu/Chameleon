@@ -12,6 +12,7 @@ from chameleon.evidence_manifest import EvidenceError
 from chameleon.native_workload_study import compare_native_workloads
 from test_cgroup_workload_evidence import snapshot
 from test_isolation_study_packet import listener_observations, measured_observations
+from test_native_workload_study import launch_profile
 from test_qemu_batch_journal import BOOT, RUN
 
 
@@ -106,6 +107,17 @@ class IsolationWorkloadStudyTests(unittest.TestCase):
         changed = replace(first, image=image, guest=replace(first.guest, boot_artifacts=boot))
         groups = (replace(group, guests=(changed, *peers)), *others)
         self._reject(_repeat(self.original), groups=groups)
+
+    def test_measured_profile_binds_each_domain_to_its_enrolled_image(self):
+        profile = launch_profile(tuple(entry.guest for group in self.groups for entry in group.guests))
+        result = replace(self.original, workload=replace(self.original.workload, launch_profile=profile))
+        first, second = (self._write(self.groups, item) for item in (result, _repeat(result)))
+        report = compare_native_workloads((first, second), kind="isolation-study")
+        self.assertEqual(report["workload_inputs"]["launch_profile"], profile)
+        a, b, *_ = profile["guests"].values()
+        a["initrd_sha256"], b["initrd_sha256"] = b["initrd_sha256"], a["initrd_sha256"]
+        with self.assertRaisesRegex(EvidenceError, "boot inputs"):
+            self._write(self.groups, result)
 
     def test_rejects_reassigned_sender_with_unchanged_image_and_ports(self):
         group, *others = self.groups

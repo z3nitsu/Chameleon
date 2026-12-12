@@ -470,6 +470,8 @@ class NativeIsolationStudyTests(unittest.TestCase):
         self.assertEqual(report, verify_isolation_study_packet(directory))
         self.assertEqual(report["version"], 3)
         summary = report["workload_resources"]
+        self.assertEqual(summary["launch_profile"]["executable_sha256"], self.policy.executable_sha256)
+        self.assertEqual(len(summary["launch_profile"]["guests"]), len(result.exits))
         self.assertEqual((summary["scope"], summary["membership_verification"], summary["guest_count"]),
                          ("native-udp-isolation-study-cgroup-v2", "exact-pid-set", 6))
         self.assertEqual((summary["cpu_usage_delta_usec"], summary["memory_peak_before_bytes"], summary["lifetime_memory_peak_bytes"]),

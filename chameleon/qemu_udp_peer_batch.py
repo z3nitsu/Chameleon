@@ -15,6 +15,7 @@ from .guest_route_enrollment import ScopedGuestRoutes
 from .host_link_identity import PinnedNetworkNamespace
 from .link_topology import NetworkNamespaceIdentity
 from .native_paused_enrollment import native_paused_enrollment_sha256
+from .native_workload_profile import native_workload_profile
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings, _MAX_ENVIRONMENTS
 from .network_ethernet import EthernetPort
 from .qemu_batch_journal import BatchGeneration, BatchMember, BatchOwner
@@ -289,6 +290,9 @@ def run_native_udp_peer_probe_batch(
         senders = tuple(pair.sender for pair in pairs)
         order = tuple(role.guest.port for role in (*receivers, *senders))
         owners = tuple(_member(role) for role in (*receivers, *senders))
+        profile = None
+        if group is not None:
+            profile = native_workload_profile(policy, tuple(role.guest for role in (*receivers, *senders)))
         count = len(pairs)
         resume_ack_ns: list[tuple[BatchMember, int]] = []
         receiver_barrier_ns: int | None = None
@@ -386,7 +390,7 @@ def run_native_udp_peer_probe_batch(
             workload = NativeCgroupWorkload(
                 run_id=budget.run_id, boot_id=group.boot_id, controller_pid=group.pid,
                 guests=tuple(sorted(generations.values(), key=lambda generation: generation.pid)),
-                before=before, admitted=admitted, retired=retired,
+                before=before, admitted=admitted, retired=retired, launch_profile=profile,
             )
         result = NativeUdpProbeBatchResult(budget.run_id, tuple(results), acknowledgements, receiver_barrier_ns, workload)
         if publish_retired is not None:

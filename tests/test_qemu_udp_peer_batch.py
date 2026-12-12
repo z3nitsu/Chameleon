@@ -250,6 +250,7 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         return probes.run_native_udp_peer_probe_batch(self.state, options.pop("pairs", self.pairs), **options)
 
     def scripted_workload_cgroup(self, *, fail_at=None, boot_id=NAMESPACE.boot_id, legacy_at=None, missing_at=None):
+        self.policy = replace(self.policy, firmware=parse_native_qemu_firmware(_firmware_document()))
         group = Mock(boot_id=boot_id, pid=_CONTROLLER_PID, scope_sha256=_CGROUP_SCOPE)
         phase_names = iter(("before", "admitted", "retired"))
         counter = iter(range(100, 1_000, 10))
@@ -544,8 +545,11 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         summary = verify_cgroup_workload(
             encode_cgroup_workload(workload), run_id=RUN, boot_id=NAMESPACE.boot_id, guests=guests,
             broker_window=(capture.window_start_ns, capture.window_end_ns), first_resume_ns=result.resume_ack_ns[0][1],
+            domain_initrds={entry.owner.member.domain_uuid: None for entry in self.exits},
         )
         self.assertEqual(summary["membership_verification"], "exact-pid-set")
+        self.assertEqual(summary["launch_profile"]["executable_sha256"], self.policy.executable_sha256)
+        self.assertEqual(len(summary["launch_profile"]["guests"]), len(self.exits))
 
     def test_selected_workload_rejects_legacy_snapshot_before_output_or_launch(self):
         group = self.scripted_workload_cgroup(legacy_at="before")

@@ -21,7 +21,7 @@ _METRICS = (
     "lifetime_memory_peak_bytes", "logical_packet_bytes",
 )
 _LIMITATIONS = (
-    "Matching recorded inputs does not establish equal guest software, resource settings or controller versions.",
+    "Matching recorded inputs does not establish equal controller versions, host load or cgroup limits.",
     "Guest argument digests include per-launch identifiers and file descriptors. Use them to locate the original launches.",
     "Monotonic windows require the same host boot and time namespace. Membership was checked only at sampled boundaries.",
     "Distinct scope digests do not prove exclusive use. Use a fresh dedicated cgroup for each run.",
@@ -53,6 +53,8 @@ def _read_run(path: Path, pin: str, kind: str) -> _Run:
     counters = report.get("workload_resources")
     if not counters or counters["membership_verification"] != "exact-pid-set":
         raise EvidenceError("Each workload requires a measured packet with exact process membership")
+    if "launch_profile" in counters:
+        inputs["launch_profile"] = counters["launch_profile"]
 
     # Use the same marker bytes as the replay verifier. No directory rescan or
     # second lookup of untrusted files is needed to recover the inventory.
@@ -72,7 +74,8 @@ def _read_run(path: Path, pin: str, kind: str) -> _Run:
         launches=frozenset(entry["owner"]["launch_id"] for entry in exits),
         generations=frozenset((entry["generation"]["pid"], entry["generation"]["start_ticks"]) for entry in exits),
         values={
-            **counters, "run_id": report["run_id"], "manifest_sha256": report["manifest_sha256"],
+            **{key: value for key, value in counters.items() if key != "launch_profile"},
+            "run_id": report["run_id"], "manifest_sha256": report["manifest_sha256"],
             "guest_argv_sha256": {
                 entry["owner"]["member"]["domain_uuid"]: entry["generation"]["argv_sha256"] for entry in exits
             },
@@ -143,11 +146,14 @@ def compare_native_workloads(packets: tuple[tuple[Path, str], ...], *, kind: str
         if max(t for _, t in earlier.generations) > min(t for _, t in later.generations):
             raise EvidenceError("Guest start ticks contradict the workload observation order")
     rows = [run.values for run in runs]
+    limitations = list(_LIMITATIONS)
+    if "launch_profile" not in first.inputs:
+        limitations.insert(0, "Legacy measurements lack a launch profile. Verify guest software and resource settings separately.")
     return {
         "schema_version": 1, "scope": "native-workload-comparison", "packet_kind": kind,
         "packet_version": first.version, "boot_id": first.boot_id, "run_count": len(rows),
         "guest_count": first.values["guest_count"], "workload_inputs": first.inputs,
         "workload_inputs_sha256": sha256(canonical_json(first.inputs)).hexdigest(),
         "runs": rows, "extrema": {metric: _extrema(rows, metric) for metric in _METRICS},
-        "limitations": list(_LIMITATIONS),
+        "limitations": limitations,
     }

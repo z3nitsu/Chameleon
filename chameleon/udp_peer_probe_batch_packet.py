@@ -171,6 +171,7 @@ def _batch_report(
         report["workload_resources"] = verify_cgroup_workload(
             workload, run_id=cast(str, document["run_id"]), boot_id=facts[0].boot_id, guests=generations,
             broker_window=(start, end), first_resume_ns=acknowledgments[0],
+            domain_initrds={member.domain_uuid: None for member in members},
         )
     return report
 

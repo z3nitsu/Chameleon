@@ -13,11 +13,23 @@ import unittest
 from chameleon.__main__ import main
 from chameleon.cgroup_workload_evidence import NativeCgroupWorkload
 from chameleon.evidence_manifest import EvidenceError, canonical_json
+from chameleon.native_workload_profile import native_workload_profile
 from chameleon.native_workload_study import MAX_WORKLOAD_RUNS, compare_native_workloads
+from chameleon.qemu_native_firmware import parse_native_qemu_firmware
+from chameleon.qemu_native_launcher import NativeQemuLaunchPolicy
 from chameleon.qemu_udp_peer_batch import NativeUdpProbeBatchResult
 from chameleon.udp_peer_probe_batch_packet import _prepare_batch, verify_udp_probe_batch_packet
 from test_cgroup_workload_evidence import snapshot
+from test_qemu_udp_probe_config import _firmware_document
 from test_udp_peer_probe_batch_packet import BOOT, _json, _pair, _retained
+
+
+def launch_profile(guests):
+    policy = NativeQemuLaunchPolicy(
+        "a" * 64, 1000, "chameleon-qemu", 128 * 1024, 8, 4096,
+        firmware=parse_native_qemu_firmware(_firmware_document()),
+    )
+    return native_workload_profile(policy, guests)
 
 
 def _capture(pair, run_id, boot_id, index, offset):
@@ -38,7 +50,8 @@ class NativeWorkloadStudyTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.first = self._write(1)
 
-    def _write(self, number, *, boot=BOOT, membership="exact", segment="alpha", legacy=(), first_generation=None):
+    def _write(self, number, *, boot=BOOT, membership="exact", segment="alpha", legacy=(), first_generation=None,
+               profile=None):
         run_id = f"{number:032x}"
         offset = 1000 * number
         pairs = (_pair("alpha", 1, physical_instance=segment), _pair("beta", 3))
@@ -61,7 +74,7 @@ class NativeWorkloadStudyTests(unittest.TestCase):
         workload = NativeCgroupWorkload(
             run_id=run_id, boot_id=boot, controller_pid=1234, guests=guests,
             before=sample(2, 4, 100, controller), admitted=sample(12, 14, 111, roster),
-            retired=sample(101, 106, 180 + number, controller),
+            retired=sample(101, 106, 180 + number, controller), launch_profile=profile,
         ) if membership else None
         resumes = tuple((member, t + offset) for member, t in zip(members, (16, 20, 28, 30), strict=True))
         result = NativeUdpProbeBatchResult(run_id, results, resumes, 22 + offset, workload)
@@ -103,6 +116,7 @@ class NativeWorkloadStudyTests(unittest.TestCase):
         self.assertEqual(report["extrema"]["broker_duration_ns"]["minimum_runs"], [p.name for p, _ in packets])
         inputs = report["workload_inputs"]
         self.assertEqual(inputs["broker_version"], 2)
+        self.assertIn("lack a launch profile", report["limitations"][0])
         self.assertEqual(report["workload_inputs_sha256"], sha256(canonical_json(inputs)).hexdigest())
         self.assertEqual(len(inputs["artifact_digests"]), 4)
         for row, (directory, pin) in zip(report["runs"], packets, strict=True):
@@ -116,6 +130,69 @@ class NativeWorkloadStudyTests(unittest.TestCase):
                 for path in directory.glob("*.exits.json") for entry in json.loads(path.read_bytes())["exits"]
             }
             self.assertEqual(row["guest_argv_sha256"], expected)
+
+    def _profile(self):
+        return launch_profile(tuple(role.guest for pair in (_pair("alpha", 1), _pair("beta", 3))
+                                    for role in (pair.sender, pair.receiver)))
+
+    def test_cli_binds_stable_launch_settings_once_for_the_series(self):
+        profile = self._profile()
+        packets = tuple(self._write(i, profile=profile) for i in (2, 3))
+        code, out, err = self._cli(*packets)
+        self.assertEqual((code, err), (0, ""))
+        report = json.loads(out)
+        inputs = report["workload_inputs"]
+        self.assertEqual(inputs["launch_profile"], profile)
+        self.assertEqual(report["workload_inputs_sha256"], sha256(canonical_json(inputs)).hexdigest())
+        self.assertNotIn("/private/", out)
+        self.assertNotIn("lack a launch profile", out)
+        self.assertTrue(all("launch_profile" not in row for row in report["runs"]))
+        raw = json.loads((packets[0][0] / "workload-resources.json").read_bytes())
+        self.assertEqual(raw["schema_version"], 3)
+        self.assertEqual([raw[key]["schema_version"] for key in ("before", "admitted", "retired")], [2, 2, 2])
+        with self.assertRaisesRegex(EvidenceError, "enrolled inputs"):
+            compare_native_workloads((self.first, packets[0]), kind="udp-batch")
+        with self.assertRaisesRegex(EvidenceError, "exact process membership"):
+            self._write(4, profile=profile, membership="count-only")
+
+    def test_rejects_one_changed_launch_setting_at_a_time(self):
+        baseline = self._write(2, profile=self._profile())
+        for i, (target, field, value) in enumerate((
+            ("guest", "vcpus", 2), ("guest", "memory_mib", 192), ("guest", "pci_slot", 23),
+            ("guest", "initrd_sha256", "8" * 64), ("guest", "kernel_sha256", "9" * 64),
+            ("profile", "executable_sha256", "b" * 64), ("firmware", "bios-256k.bin", "4" * 64),
+        ), 3):
+            with self.subTest(field=field):
+                profile = self._profile()
+                guest = next(iter(profile["guests"].values()))
+                {"guest": guest, "profile": profile, "firmware": profile["firmware"]}[target][field] = value
+                other = self._write(i, profile=profile)
+                with self.assertRaisesRegex(EvidenceError, "enrolled inputs"):
+                    compare_native_workloads((baseline, other), kind="udp-batch")
+
+    def test_rehashed_profile_cannot_change_the_verified_roster_or_downgrade_the_schema(self):
+        for i, change in enumerate(("domain", "downgrade", "missing", "sample"), 2):
+            with self.subTest(change=change):
+                directory, _ = self._write(i, profile=self._profile())
+                marker = directory / "complete.json"
+                inventory = json.loads(marker.read_bytes())
+                artifact = directory / "workload-resources.json"
+                document = json.loads(artifact.read_bytes())
+                if change == "domain":
+                    guests = document["launch_profile"]["guests"]
+                    guests["00000000-0000-0000-0000-000000000123"] = guests.pop(next(iter(guests)))
+                elif change == "downgrade":
+                    document["schema_version"] = 2
+                elif change == "missing":
+                    del document["launch_profile"]
+                else:
+                    document["admitted"]["schema_version"] = 3
+                raw = _json(document)
+                artifact.write_bytes(raw)
+                inventory["artifacts"][artifact.name].update(sha256=sha256(raw).hexdigest(), size_bytes=len(raw))
+                marker.write_bytes(_json(inventory))
+                with self.assertRaises(EvidenceError):
+                    verify_udp_probe_batch_packet(directory, expected_manifest_sha256=sha256(marker.read_bytes()).hexdigest())
 
     def test_rejects_different_boot_ports_and_broker_semantics(self):
         for number, changes in enumerate((

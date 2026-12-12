@@ -234,6 +234,8 @@ Measured UDP batch packets use version 2. New isolation packets use version 3 an
 
 The verifier compares both membership reads at each sample against the expected PIDs. The `membership_verification` field reports `exact-pid-set` for new workload artifacts and `count-only` for earlier UDP batch artifacts. Keep measured packets private because the raw workload artifact contains local process identifiers. The top-level host-monotonic window measures the broker stage. The window in `workload_resources` brackets launch through retirement, before publication. Subtract the start timestamp from the end timestamp in the chosen window to obtain its duration in nanoseconds.
 
+New measurements use version 3 of `workload-resources.json`. The three counter samples retain their version 2 format. The added `launch_profile` records the QEMU version, executable and firmware digests, serial limit and aggregate CPU and memory ceilings. Each domain UUID maps to its vCPU count, memory in MiB, PCI slot and digests of the kernel, initrd and kernel command line. Verification matches the domains to the recorded exits and checks the command line for the selected fixture. Isolation studies also bind each initrd digest to its independently retained image receipt. [Launch inputs](../chameleon/native_workload_profile.py)
+
 Open a UDP batch packet in the browser workspace's UDP probes view to follow the resource summary to the original kernel counter record. Both the API and the workspace pin the displayed manifest before inspection. [Browser workspace](RESEARCH.md#browser-workspace)
 
 ### Compare repeated native workloads
@@ -250,11 +252,13 @@ Use `--kind isolation-study` for a series of measured isolation packets. The com
 
 All packets must agree on the recorded boot, packet version and ordered guest assignments. UDP batches also require one common broker version and matching per-environment topology and port digests. Isolation studies require the same enrollment digest, including the recorded image receipts. The `workload_inputs_sha256` field hashes the canonical JSON of `workload_inputs`. Guest command digests are recorded separately per domain because the arguments include a fresh launch ID and runtime file descriptors.
 
+When the first measurement has a launch profile, every other measurement must carry the same profile. The report includes it once in `workload_inputs`. This catches changes such as moving memory from one guest to another while preserving the same total. The comparison rejects a mix of profiled and older packets. A series of version 2 workload artifacts remains comparable with a warning about missing launch settings.
+
 The comparison rejects repeated argument digests within and across runs. It also compares guest process start ticks in observation order. The earliest guest in each later run must start at or after the last guest start in the preceding run. Distinct PIDs can share a clock tick. This check keeps kernel start ticks separate from the host monotonic timestamps used for the measurement windows. [Launch arguments](../chameleon/qemu_native_launcher.py) · [Workload checks](../chameleon/native_workload_study.py)
 
 The report sorts runs by the start of observation and names every run tied for each minimum and maximum. CPU deltas are in microseconds. The two durations in nanoseconds distinguish launch through retirement from the broker window. Check `peak_increased_during_observation` before interpreting a lifetime memory peak. The logical packet size counts the original marker and all inventoried artifact bytes. Use [native packet storage measurement](#measure-native-network-packet-storage) for current filesystem allocation.
 
-Check the controller build, guest kernel and image, resource settings, namespaces and cgroup placement separately. For example, UDP batch packets do not retain image receipts. Scope digests and membership samples alone cannot establish exclusive use throughout a run. The reported ranges describe the selected runs and cannot establish a cause or a deployment capacity limit.
+Check the controller build, host load, namespaces, cgroup placement and kernel-enforced limits separately. The profile describes enrolled settings. UDP batch packets retain initrd digests without separate image receipts. Scope digests and membership samples alone cannot establish exclusive use throughout a run. The reported ranges describe the selected runs and cannot establish a cause or a deployment capacity limit.
 
 ### Measure sealed evidence storage
 

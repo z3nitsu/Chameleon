@@ -21,6 +21,7 @@ from .isolation_probe_enrollment import (
 )
 from .link_topology import NetworkNamespaceIdentity
 from .native_paused_enrollment import native_paused_enrollment_sha256
+from .native_workload_profile import native_workload_profile
 from .network_attribution import NetworkEnvironmentBindings
 from .network_ethernet import EthernetPort
 from .probe_profile import ISOLATION_PROBE_KERNEL_COMMAND_LINE
@@ -341,6 +342,9 @@ def run_native_isolation_study(
     ) as (batch, guests, sources):
         if measure_workload_cgroup and (group is None or before is None):
             raise ContainmentRejected("The native isolation workload lacks its before cgroup observation")
+        profile = None
+        if group is not None:
+            profile = native_workload_profile(policy, tuple(entry.guest for entry in guests))
         listeners = tuple(entry for entry in guests if entry.probe.role != "sender")
         senders = tuple(entry for entry in guests if entry.probe.role == "sender")
         order = (*listeners, *senders)
@@ -437,6 +441,7 @@ def run_native_isolation_study(
                 run_id=budget.run_id, boot_id=group.boot_id, controller_pid=group.pid,
                 guests=tuple(sorted(generations.values(), key=lambda generation: generation.pid)),
                 before=before, admitted=admitted, retired=retired, scope=ISOLATION_CGROUP_WORKLOAD_SCOPE,
+                launch_profile=profile,
             )
         result = NativeIsolationStudyResult(
             budget.run_id, exits, tuple(resume_ack_ns), listener_barrier_ns,
