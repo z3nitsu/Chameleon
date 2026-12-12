@@ -12,7 +12,6 @@ from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
-from .blackout_observation_evidence import claims_managed_blackout_observations, verify_blackout_observation_events
 from .broker_isolation import MAX_BROKER_ISOLATION_PACKET_BYTES, verify_broker_isolation_bytes
 from .comparison import (
     MAX_RUNS_PER_COHORT,
@@ -27,7 +26,6 @@ from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .controller_status import ControllerStatusError, _operator_path, inspect_controller_status
 from .dns_frontend_study_packet import _VerifiedStudy, _read_verified_study
 from .enterprise_demo_evidence import MAX_ENTERPRISE_DEMO_PACKET_BYTES, verify_enterprise_demo_bytes
-from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .events import Event, EventType, EventValidationError, RawReference
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import MAX_EVENTS, CoverageRecord, EvidenceManifest, _SHA256, artifact_id, experiment_id
@@ -38,9 +36,9 @@ from .isolation_study_packet import (
     _IsolationArtifactSelection, _VerifiedIsolationStudy, _read_verified_isolation_study,
 )
 from .network_attribution import _LOGICAL_ID
-from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
-from .network_smoke_store import TRANSPORT_PCAP_ARTIFACT, verify_paired_packet_events
+from .network_smoke_store import TRANSPORT_PCAP_ARTIFACT
 from .normalization import NormalizationError
+from .observation_verification import VerifiedTimeline, read_verified_timeline
 from .packet_capture_pcap import MAX_MANAGED_PCAP_RECORDS
 from .paired_packet_inspection import PacketRecordNotFound, inspect_paired_packets
 from .process_tree import MAX_PROCESS_PAGE, process_tree_page
@@ -264,22 +262,9 @@ def _evidence_id(value: str, label: str) -> str:
         raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, f"Invalid {label}.") from None
 
 
-@dataclass(frozen=True, slots=True)
-class _VerifiedTimeline:
-    events: tuple[Event, ...]
-    observed_absence: tuple[CoverageRecord, ...]
-
-
-def _verified_timeline(bundle: EvidenceBundle) -> _VerifiedTimeline:
+def _verified_timeline(bundle: EvidenceBundle) -> VerifiedTimeline:
     try:
-        events = bundle.verify()
-        verify_ethernet_broker_observations(bundle, events)
-        verify_paired_packet_events(bundle, verified_events=events)
-        absences: tuple[CoverageRecord, ...] = ()
-        if claims_managed_blackout_observations(bundle.manifest.run):
-            absences = verify_blackout_observation_events(bundle, events)
-        verify_ordinary_network_smoke_analysis(bundle, events)
-        return _VerifiedTimeline(events, absences)
+        return read_verified_timeline(bundle)
     except EvidenceError:
         raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Experiment evidence failed verification.") from None
 

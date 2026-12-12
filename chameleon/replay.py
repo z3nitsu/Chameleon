@@ -5,9 +5,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
 
-from .blackout_observation_evidence import (
-    BlackoutObservationEvidenceError, claims_managed_blackout_observations, verify_blackout_observation_events,
-)
+from .blackout_observation_evidence import BlackoutObservationEvidenceError
 from .controller import CleanupStatus, EvidenceStatus, Outcome, RunSpec
 from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .events import EventType
@@ -17,6 +15,7 @@ from .network_environment import NetworkEnvironmentPlan
 from .network_smoke_analysis_evidence import (
     verify_completed_network_smoke_analysis, verify_ordinary_network_smoke_analysis,
 )
+from .observation_verification import verify_recorded_collectors
 from .paired_dns_measurement_evidence import claims_paired_dns_measurement, verify_paired_dns_measurement_evidence
 from .worlds import WorldPlan, validate_world
 
@@ -109,11 +108,6 @@ def prepare_bundle_replay(
     run = manifest.run
     events = bundle.verify()
     inventory = verify_ethernet_broker_observations(bundle, events)
-    if claims_managed_blackout_observations(run):
-        try:
-            verify_blackout_observation_events(bundle, events)
-        except BlackoutObservationEvidenceError as exc:
-            raise ReplayError("Replay source Blackout observations failed verification") from exc
     if claims_paired_dns_measurement(run):
         try:
             verify_paired_dns_measurement_evidence(bundle, events)
@@ -129,6 +123,12 @@ def prepare_bundle_replay(
             verify_ordinary_network_smoke_analysis(bundle, events)
         except EvidenceError as exc:
             raise ReplayError("Replay source zero-NIC or paired analysis evidence failed verification") from exc
+    try:
+        verify_recorded_collectors(bundle, events)
+    except BlackoutObservationEvidenceError as exc:
+        raise ReplayError("Replay source Blackout observations failed verification") from exc
+    except EvidenceError as exc:
+        raise ReplayError(str(exc)) from exc
 
     metadata = run.to_dict()
     fixture = cast(dict[str, str], metadata["fixture"])

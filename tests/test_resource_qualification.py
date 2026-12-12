@@ -1,19 +1,26 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Replay resource measurements from original bytes in sealed network fixture bundles."""
 
+from base64 import b64decode
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
-from io import BytesIO
+from io import BytesIO, StringIO
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from chameleon.__main__ import main
 from chameleon.comparison import ComparisonError, compare_bundles
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.events import Event, RawReference
 from chameleon.network_smoke_store import PAIRED_RESOURCE_ARTIFACTS
 from chameleon.paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS, PairedResourceCapture, encode_paired_resources
 from chameleon.qemu_resource_capture import QEMU_RESOURCE_COLLECTOR, encode_qemu_resource_capture, normalize_qemu_resource_capture
+from chameleon.replay import ReplayError, prepare_bundle_replay
+from chameleon.replay_verification import verify_replay_bundles
+from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.resource_qualification import ResourceQualificationError, verify_qemu_resource_events, verify_qemu_resources
 from chameleon.smoke_journal import ProcessGeneration
 from test_network_smoke_evidence import result, transcript
@@ -72,9 +79,10 @@ class ResourceQualificationTests(unittest.TestCase):
         lab.store.stage_capture(RUN, result(lab.raw))
         return lab.store.publish(lab.terminal())
 
-    def _reseal(self, original, *, events=None, artifacts=None):
+    def _reseal(self, original, *, events=None, artifacts=None, root=None):
         manifest = original.manifest
-        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        if root is None:
+            root = Path(self.enterContext(TemporaryDirectory())).resolve()
         writer = EvidenceWriter(root, manifest.run.to_dict())
         for record in manifest.artifacts:
             artifact = record.artifact_id
@@ -198,9 +206,8 @@ class ResourceQualificationTests(unittest.TestCase):
         with self.assertRaises(ResourceQualificationError):
             verify_qemu_resource_events(rewritten, events)
 
-    def test_standalone_network_samples_do_not_claim_managed_admission(self):
+    def _seal_standalone(self, root):
         metadata = self._seal_zero_nic(None).manifest.run.to_dict()
-        root = Path(self.enterContext(TemporaryDirectory())).resolve()
         writer = EvidenceWriter(root, metadata | {"collectors": [QEMU_RESOURCE_COLLECTOR.to_dict()], "required_coverage": []})
         raw = encode_qemu_resource_capture(self.capture.analysis_samples, experiment_id=RUN)
         writer.add_artifact("standalone-samples", QEMU_RESOURCE_COLLECTOR.id, BytesIO(raw))
@@ -209,15 +216,94 @@ class ResourceQualificationTests(unittest.TestCase):
             writer.add_event(sample.to_dict())
         writer.seal(ended_at="2026-12-08T00:00:02Z", outcome="failed", exit_code=None, cleanup="verified",
                     coverage=[], limitations=[])
-        bundle = EvidenceBundle.open(root, RUN)
+        return EvidenceBundle.open(root, RUN)
+
+    def test_standalone_network_samples_do_not_claim_managed_admission(self):
+        bundle = self._seal_standalone(Path(self.enterContext(TemporaryDirectory())).resolve())
         verify_qemu_resource_events(bundle, bundle.verify())
         with self.assertRaises(ResourceQualificationError):
             self._verify(bundle)
+
+    def test_public_readers_reconstruct_standalone_samples_even_with_a_fresh_manifest_pin(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        bundle = self._seal_standalone(root)
+        first, last = bundle.verify()
+        pin = bundle.manifest.sha256
+        expected = frame(*self.capture.analysis_samples[-1])
+        api = ResearchAPI(root)
+        self.assertEqual(api.events(RUN, manifest_sha256=pin).events, (first, last))
+        self.assertEqual(b64decode(api.inspect(RUN, last.event_id, manifest_sha256=pin).data, validate=True), expected)
+
+        def cli(directory, digest, action, *args):
+            with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as error:
+                code = main(["evidence", action, str(directory), RUN, *args, "--manifest-sha256", digest])
+            return code, output.getvalue(), error.getvalue()
+
+        for action in (("verify",), ("inspect", last.event_id)):
+            code, output, error = cli(root, pin, *action)
+            self.assertEqual((code, error), (0, ""))
+            report = json.loads(output)
+            self.assertIs(report["ok"], True)
+            if action[0] == "inspect":
+                self.assertEqual(report["event"], last.to_dict())
+                self.assertEqual(b64decode(report["raw_base64"], validate=True), expected)
+
+        data = last.to_dict()
+        data["payload"]["memory_bytes"] += 4096
+        changed = Event.from_mapping(data)
+        other = Path(self.enterContext(TemporaryDirectory())).resolve()
+        rewritten = self._reseal(bundle, events=(first, changed), root=other)
+        self.assertEqual(rewritten.manifest.artifacts, bundle.manifest.artifacts)
+        pin = rewritten.manifest.sha256
+        with self.assertRaises(ResourceQualificationError):
+            verify_qemu_resource_events(rewritten, rewritten.verify())
+        api = ResearchAPI(other)
+        for method, args in ((api.events, ()), (api.inspect, (last.event_id,))):
+            with self.subTest(method=method.__name__):
+                with self.assertRaises(ResearchAPIError) as caught:
+                    method(RUN, *args, manifest_sha256=pin)
+                self.assertEqual(caught.exception.problem, ResearchProblem.UNAVAILABLE)
+        for action in (("verify",), ("inspect", last.event_id)):
+            with self.subTest(command=action[0]):
+                code, output, error = cli(other, pin, *action)
+                self.assertEqual(code, 1)
+                self.assertEqual(output, "")
+                self.assertIs(json.loads(error)["ok"], False)
 
     def test_rejects_a_different_manifest_pin(self):
         bundle = self._seal(capture=self.capture)
         with self.assertRaises(ResourceQualificationError):
             verify_qemu_resources(bundle, manifest_sha256="0" * 64)
+
+    def test_paired_replay_refuses_resealed_analysis_rss_with_unchanged_raw_samples(self):
+        source = self._seal(capture=self.capture, retain_role_identities=True)
+        self.lab.reservation.update(replay_of=RUN, replay_source_manifest_sha256=source.manifest.sha256)
+        replay_id = "1" * 32
+        replay = self._seal(
+            capture=replace(self.capture, run_id=replay_id), run_id=replay_id, retain_role_identities=True,
+        )
+        pin = replay.manifest.sha256
+        plan = prepare_bundle_replay(replay, manifest_sha256=pin)
+        self.assertEqual(ResearchAPI(self.lab.root).prepare_replay(replay_id, manifest_sha256=pin), plan)
+        lineage = verify_replay_bundles(source, replay)
+        self.assertEqual(lineage["source"]["manifest_sha256"], source.manifest.sha256)
+        self.assertEqual(lineage["replay"]["manifest_sha256"], pin)
+
+        events = list(replay.verify())
+        index = next(i for i, event in enumerate(events) if event.collector == PAIRED_RESOURCE_COLLECTORS[0])
+        data = events[index].to_dict()
+        data["payload"]["memory_bytes"] += 4096
+        events[index] = Event.from_mapping(data)
+        other = Path(self.enterContext(TemporaryDirectory())).resolve()
+        rewritten = self._reseal(replay, events=events, root=other)
+        self.assertEqual(rewritten.manifest.artifacts, replay.manifest.artifacts)
+        pin = rewritten.manifest.sha256
+        with self.subTest(operation="prepare"), self.assertRaises(ReplayError):
+            prepare_bundle_replay(rewritten, manifest_sha256=pin)
+        with self.subTest(operation="lineage"), self.assertRaises(ReplayError):
+            verify_replay_bundles(source, rewritten)
+        with self.subTest(operation="research"), self.assertRaises(ResearchAPIError):
+            ResearchAPI(other).prepare_replay(replay_id, manifest_sha256=pin)
 
     def test_rejects_a_foreign_resource_event_even_without_coverage(self):
         original = self._seal(selected=False)

@@ -285,6 +285,12 @@ class BlackoutObservationEvidenceTests(unittest.TestCase):
         api = ResearchAPI(self.fixture.root / "dropped-delete")
         event_id = retained[0]["event_id"]
         pin = altered.manifest.sha256
+        for action, extra in (("verify", []), ("inspect", [event_id])):
+            with self.subTest(action=action), redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                code = main(["evidence", action, str(self.fixture.root / "dropped-delete"), smoke.RUN,
+                             *extra, "--manifest-sha256", pin])
+                self.assertEqual((code, out.getvalue()), (1, ""))
+                self.assertIs(json.loads(err.getvalue())["ok"], False)
         for method, args, options in (
             (api.events, (), {"event_type": EventType.FILE_DELETE}),
             (api.event_window, (event_id,), {}),

@@ -21,6 +21,7 @@ from chameleon.events import EventType, RawReference
 from chameleon.fixture_receipts import FixtureId
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
 from chameleon.pcap import PCAP_COLLECTOR
+from chameleon.replay import ReplayError, prepare_bundle_replay
 from chameleon.worlds import load_world
 from test_network_smoke_definition import BOOT as ANALYSIS_BOOT, PAIRED_IMAGE, PEER as ANALYSIS_PEER, inputs
 from test_network_smoke_evidence import result, transcript
@@ -349,6 +350,18 @@ class PairedDnsCaptureStoreTests(unittest.TestCase):
                 for change in ("payload", "locator", "coverage"):
                     with self.subTest(change=change), self.assertRaisesRegex(ComparisonError, "Evidence verification failed"):
                         compare_bundles((baseline,), (self._reseal(candidate, change=change, kind=kind),))
+
+    def test_replay_checks_retained_packet_locators_and_unavailable_coverage(self):
+        for include_tcp, baseline_id, candidate_id in _PROFILE_RUNS:
+            with self.subTest(include_tcp=include_tcp):
+                original = self._publish_packet_run(baseline_id, include_tcp=include_tcp)
+                missing = self._publish_packet_run(candidate_id, include_tcp=include_tcp, retain_capture=False)
+                for bundle in (original, missing):
+                    self.assertEqual(prepare_bundle_replay(bundle).source_manifest_sha256, bundle.manifest.sha256)
+                kind = EventType.CONNECTION_ATTEMPT if include_tcp else EventType.DNS_QUERY
+                for altered in (self._reseal(original, change="locator", kind=kind), self._reseal(missing, change="omit-coverage")):
+                    with self.subTest(run=altered.manifest.run.experiment_id), self.assertRaises(ReplayError):
+                        prepare_bundle_replay(altered, manifest_sha256=altered.manifest.sha256)
 
     def test_strict_comparison_keeps_only_exact_packet_no_capture_coverage(self):
         for include_tcp, baseline_id, candidate_id in _PROFILE_RUNS:

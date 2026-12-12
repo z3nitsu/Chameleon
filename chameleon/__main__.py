@@ -1367,10 +1367,9 @@ def _check_lab(path: Path, *, paused: bool, storage_policy: Path | None) -> dict
 def _check_evidence(
     root: Path, experiment_id: str, action: str, event_id: str | None, *, manifest_sha256: str | None = None,
 ) -> dict[str, object]:
-    from .ethernet_broker_inventory import verify_ethernet_broker_observations
     from .evidence import EvidenceBundle, EvidenceError, inspect_pending
     from .evidence_manifest import _SHA256
-    from .network_smoke_store import verify_paired_packet_events
+    from .observation_verification import read_verified_timeline
 
     try:
         if action == "pending":
@@ -1380,9 +1379,7 @@ def _check_evidence(
         bundle = EvidenceBundle.open(root, experiment_id)
         if manifest_sha256 is not None and bundle.manifest.sha256 != manifest_sha256:
             raise EvidenceError("The experiment manifest no longer matches the requested SHA-256")
-        events = bundle.verify() if action == "verify" else bundle.events()
-        verify_ethernet_broker_observations(bundle, events)
-        verify_paired_packet_events(bundle, verified_events=events)
+        events = read_verified_timeline(bundle).events
         if action == "verify":
             return {
                 "ok": True,

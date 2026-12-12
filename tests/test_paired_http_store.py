@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise immutable HTTP stage and replay artifacts with synthetic guest bytes."""
 
+from base64 import b64encode
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, StringIO
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -11,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from chameleon import network_smoke_store as storage, smoke_evidence
+from chameleon.__main__ import main
 from chameleon.collection import ingest_http_log
 from chameleon.comparison import ComparisonError, compare_bundles
 from chameleon.comparison_verification import ReportVerificationError, verify_comparison_report
@@ -30,7 +34,8 @@ from chameleon.paired_http_evidence import (
 )
 from chameleon.paired_network_smoke_evidence import PairedNetworkSmokeProvenance, PairedNetworkSmokeRole
 from chameleon.pcap import PCAP_COLLECTOR
-from chameleon.replay import prepare_bundle_replay
+from chameleon.replay import ReplayError, prepare_bundle_replay
+from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.simulator_boot import enroll_simulator_boot
 from chameleon.worlds import validate_world
 from test_http_log import LINE
@@ -324,6 +329,8 @@ class PairedHttpStoreTests(unittest.TestCase):
                 altered = self._reseal(bundle, **changes)
                 with self.assertRaisesRegex(EvidenceError, message):
                     storage.read_paired_http_evidence(altered)
+                with self.assertRaises(ReplayError):
+                    prepare_bundle_replay(altered, manifest_sha256=altered.manifest.sha256)
 
     def test_strict_comparison_replays_retained_http_events_and_their_coverage(self):
         baseline = self._publish_http_run(RUN)
@@ -339,6 +346,46 @@ class PairedHttpStoreTests(unittest.TestCase):
                 with self.assertRaisesRegex(ComparisonError, "Evidence verification failed") as failure:
                     compare_bundles((baseline,), (altered,))
                 self.assertIsInstance(failure.exception.__cause__, storage.NetworkSmokeStoreError)
+
+    def test_cli_and_research_readers_bind_paired_http_status_to_the_retained_log(self):
+        original = self._publish_http_run(RUN)
+        altered = self._reseal(original, change_event=True)
+        response = next(event for event in original.verify() if event.event_type is EventType.HTTP_RESPONSE)
+        changed = next(event for event in altered.verify() if event.event_id == response.event_id)
+        self.assertEqual((response.payload.status_code, changed.payload.status_code), (200, 503))
+        self.assertEqual(altered.inspect(changed.raw_ref), LINE)
+        encoded = b64encode(LINE).decode("ascii")
+
+        def invoke(bundle, action, *args):
+            with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                code = main(["evidence", action, str(bundle._path.parent), RUN, *args, "--manifest-sha256", bundle.manifest.sha256])
+            return code, out.getvalue(), err.getvalue()
+
+        for action, args in (("verify", ()), ("inspect", (response.event_id,))):
+            with self.subTest(command=action):
+                code, out, err = invoke(original, action, *args)
+                self.assertEqual((code, err), (0, ""))
+                report = json.loads(out)
+                self.assertIs(report["ok"], True)
+                if action == "inspect":
+                    self.assertEqual(report["event"], response.to_dict())
+                    self.assertEqual(report["raw_base64"], encoded)
+                code, out, err = invoke(altered, action, *args)
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertIs(json.loads(err)["ok"], False)
+
+        api = ResearchAPI(self.root)
+        pin = original.manifest.sha256
+        page = api.events(RUN, event_type=EventType.HTTP_RESPONSE, manifest_sha256=pin)
+        self.assertEqual(page.events, (response,))
+        self.assertEqual(api.inspect(RUN, response.event_id, manifest_sha256=pin).data, encoded)
+        api = ResearchAPI(altered._path.parent)
+        for reader, args in ((api.events, ()), (api.inspect, (response.event_id,))):
+            with self.subTest(reader=reader.__name__):
+                with self.assertRaises(ResearchAPIError) as failure:
+                    reader(RUN, *args, manifest_sha256=altered.manifest.sha256)
+                self.assertIs(failure.exception.problem, ResearchProblem.UNAVAILABLE)
 
     def test_strict_comparison_keeps_unavailable_http_when_capture_was_not_retained(self):
         baseline = self._publish_http_run(RUN)
