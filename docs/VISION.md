@@ -17,10 +17,10 @@ The first release supports offline research on a portable Python installation an
 
 The release covers Blackout, Ghost Internet, Broken Internet, and Slow Internet, plus custom combinations of the controls supported by those worlds. Simulated services use reserved test names and synthetic content. World configurations require external access to be disabled.
 
-The local research workspace is built after the headless workflow passes its core tests. Its release scope is experiment status, side-by-side comparisons, source evidence inspection, and replay through the controller. The CLI provides the same experiment, comparison, and replay records.
+The [local research workspace](RESEARCH.md#browser-workspace) supports experiment status, side-by-side comparisons, timeline charts and raw evidence inspection. Researchers can edit a world, configure a multi-VM topology and export validated configurations. The workspace prepares replay plans and checks completed replay lineage. An operator starts live experiments and replays through the controller CLI.
 
 The roadmap defines the release criteria, hardware budgets, and required observations for qualification. [Roadmap](ROADMAP.md)
 
 ## Later work
 
-Later work includes Windows guests, interactive world editing, specialized process and evidence graphs, and synchronized timelines. Additional telemetry providers can be evaluated against the same evidence and provenance requirements.
+Later work includes Windows guests, specialized process and evidence graphs, and synchronization across independent clock domains. Additional telemetry providers can be evaluated against the same evidence and provenance requirements.
