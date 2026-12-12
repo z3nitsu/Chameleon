@@ -175,6 +175,16 @@ Runs within one connected world must agree on the sealed paired enrollment, incl
 
 Each world's `dns_tap` summary draws from `completed_fixture_runs` with verified cleanup and matching fixture exit evidence. It counts corroborated `timestamp_pairs` and reports `minimum_timestamp_delta_ns` and `maximum_timestamp_delta_ns`, with `null` extrema when no pair qualifies. `fixture_timeouts`, `timeouts_with_retained_query`, and `timeouts_with_retained_reply` distinguish the fixture outcome from positive packet observations. The reply count is a subset of the query count. Repeatability acceptance continues to use the recorded outcomes and corroboration rules. Measuring a loss percentage requires a separate study.
 
+### Include resource observations in a repeatability study
+
+Add `--include-resources` to `chameleon evidence verify-world-repeatability` with the same plan and roots. The default report remains version 1. The option selects a version 2 report with the same outcome rules. A failed protocol observation remains in the report. Resource records that disagree with their original bytes prevent a report.
+
+For each paired run, `qemu_resources` contains the [verified QEMU samples](COLLECTION.md#verify-retained-resource-samples), including each role's first, last and highest sampled RSS references. Check `paired_generation_verification` for the strength of the process identity check. The unpaired Blackout network fixture has no QEMU collector. Its `unpaired-network-smoke` entry contains the logical byte counts and an empty role map.
+
+Each world's `resource_summary` covers all selected runs, including those with unmet outcomes. It separates analysis and simulator samples and lists every run tied for the highest sampled RSS. `interval_runs` counts runs with enough samples to measure a CPU counter change. A single sample can contribute an RSS observation without a CPU interval. Compare CPU deltas with their individual sample windows. Avoid adding the two roles' RSS values because shared pages can appear in both.
+
+The byte totals cover the raw artifacts and normalized event streams. The resource view does not measure complete deployment usage. Use [sealed storage measurement](COLLECTION.md#measure-sealed-evidence-storage) for filesystem allocation.
+
 The result covers the selected recordings. Establish timing, loss, external isolation, and recovery by exercising the intended lab and its independent qualification controls. [Repeatability and containment gates](ROADMAP.md#release-gates)
 
 ## Verifying a saved report

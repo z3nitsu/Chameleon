@@ -221,6 +221,16 @@ def corroborate_fixture_network(
     bundle: EvidenceBundle, *, manifest_sha256: str, expected_dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None,
 ) -> dict[str, object]:
     """Compare named protocol observations within one manifest-pinned local run."""
+    report, _ = _corroborate_with_events(
+        bundle, manifest_sha256=manifest_sha256, expected_dns_scope=expected_dns_scope,
+    )
+    return report
+
+
+def _corroborate_with_events(
+    bundle: EvidenceBundle, *, manifest_sha256: str, expected_dns_scope: tuple[NetworkNamespaceIdentity, int] | None,
+) -> tuple[dict[str, object], tuple[Event, ...]]:
+    """Keep the verified event stream for additional checks under the same pin."""
     if type(bundle) is not EvidenceBundle or type(manifest_sha256) is not str or _SHA256.fullmatch(manifest_sha256) is None:
         raise FixtureNetworkCorroborationError("Corroboration requires a sealed bundle and an exact manifest SHA-256")
     manifest = bundle.manifest
@@ -272,4 +282,4 @@ def corroborate_fixture_network(
         "outcome": manifest.outcome.value, "cleanup": manifest.cleanup.value, "evidence_status": manifest.evidence_status.value,
         "recorded_exit_code": manifest.exit_code,
         "fixture_receipts": receipts, "trace_exit": trace_exit, **protocols, "tcp_tap": tcp_tap, "limitations": limitations,
-    }
+    }, events

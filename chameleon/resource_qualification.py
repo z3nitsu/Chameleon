@@ -150,6 +150,20 @@ def verify_qemu_resources(bundle: EvidenceBundle, *, manifest_sha256: str) -> di
         events = bundle.verify()
     except EvidenceError as exc:
         raise ResourceQualificationError(str(exc)) from exc
+    return _resource_report(bundle, events)
+
+
+def _retained_bytes(bundle: EvidenceBundle) -> dict[str, int]:
+    manifest = bundle.manifest
+    return {
+        "raw_artifacts": sum(artifact.size_bytes for artifact in manifest.artifacts),
+        "normalized_events": manifest.events.size_bytes,
+    }
+
+
+def _resource_report(bundle: EvidenceBundle, events: tuple[Event, ...]) -> dict[str, object]:
+    """Reconstruct the role samples from a previously verified bundle and its events."""
+    manifest = bundle.manifest
     roles, samples, generation_verification = _read_samples(bundle, events)
 
     resources = {
@@ -160,12 +174,9 @@ def verify_qemu_resources(bundle: EvidenceBundle, *, manifest_sha256: str) -> di
     }
     report = {
         "schema_version": 1, "scope": "retained-qemu-resource-samples",
-        "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest_sha256,
+        "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest.sha256,
         "resources": resources,
-        "retained_bytes": {
-            "raw_artifacts": sum(artifact.size_bytes for artifact in manifest.artifacts),
-            "normalized_events": manifest.events.size_bytes,
-        },
+        "retained_bytes": _retained_bytes(bundle),
     }
     if generation_verification is not None:
         report["paired_generation_verification"] = generation_verification

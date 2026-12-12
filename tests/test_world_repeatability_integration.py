@@ -7,6 +7,7 @@ from hashlib import sha256
 from io import BytesIO, StringIO
 from ipaddress import IPv4Address
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -15,9 +16,9 @@ from unittest.mock import patch
 from chameleon import world_repeatability as repeatability
 from chameleon.__main__ import main
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome, RunRecord, RunSpec
-from chameleon.evidence import EvidenceBundle, _raw_path
+from chameleon.evidence import EvidenceBundle, EvidenceWriter, _raw_path
 from chameleon.evidence_manifest import canonical_json
-from chameleon.events import RawReference
+from chameleon.events import EventType, RawReference
 from chameleon.fixture_receipts import FixtureId
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
@@ -25,6 +26,8 @@ from chameleon.packet_capture_pcap import PacketCapturePcap
 from chameleon.paired_http_console import encode_http_console_row
 from chameleon.paired_http_evidence import PairedHttpEvidence
 from chameleon.paired_network_smoke_evidence import PAIRED_ENROLLMENT_ARTIFACT, read_paired_network_smoke_provenance
+from chameleon.paired_resource_evidence import PairedResourceCapture
+from chameleon.resource_qualification import verify_qemu_resources
 from chameleon.simulator_supervisor import SimulatorProviderPins
 from chameleon.simulation import SIMULATOR_ADDRESS
 from chameleon.world_repeatability_plan import decode_world_repeatability_plan
@@ -38,6 +41,7 @@ from test_network_smoke_store import BASELINE, DEPLOYMENT, SNAPSHOT, VM, result
 from test_paired_dns_capture_evidence import envelope
 from test_paired_dns_capture_store import _SCOPE
 from test_pcap import A_RECORD
+from test_qemu_resource_capture import frame, observation
 from test_simulator_boot import BOTH
 import test_fixture_profile_report as profile_fixture
 import test_paired_network_smoke_store as startup_fixture
@@ -72,7 +76,9 @@ def fixture_capture(dns_code, http_code, directory, *, dns_error="socket-error")
 
 class WorldRepeatabilityIntegrationTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        # Keep nested paired resource spool filenames within the Windows path limit.
+        windows_base = Path(__file__).resolve().parents[1] if os.name == "nt" else None
+        self.root = Path(self.enterContext(TemporaryDirectory(prefix=".evidence-test-", dir=windows_base))).resolve()
         self.plan_path = self.root / "repeatability.json"
         self.roots = {name: self.root / name for name in WORLD_NAMES}
         for root in self.roots.values():
@@ -91,7 +97,7 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
     def seal(
         self, name, index, *, baseline=BASELINE, crossed_dns=False, dns_timeout=False,
         dns_timestamps=(123, 246), dns_answers=None, kernel_drops=0, interrupted=False, simulator_archive_sha256=None,
-        retain_dns_scope=False,
+        retain_dns_scope=False, resource_samples=None,
     ):
         world = self.worlds[name]
         root = self.roots[name]
@@ -119,6 +125,7 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         store.reserve(
             run_id, spec=spec, world=world, lab_binding_sha256=deployment, vm_uuid=vm, snapshot_name=snapshot,
             baseline_sha256=baseline, paired=paired, dns_scope=dns_scope, capture_http=http_code is not None,
+            capture_resources=resource_samples is not None,
         )
         if paired is not None:
             qdisc = paired_world._SLOW_QDISC if name == "slow-internet" else paired_world.BASELINE
@@ -129,8 +136,13 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                 startup.world, startup.provenance, startup.prefix = world, paired, prefix
                 admission = replace(startup._host_admission(
                     run_id=run_id, deployment_sha256=deployment, host_boot_id=dns_scope[0].boot_id,
+                    retain_role_identities=resource_samples is not None,
                 ), capture_scope=dns_scope)
             store.stage_simulator_readiness(run_id, prefix, host_admission=admission)
+            if resource_samples is not None:
+                capture = PairedResourceCapture(run_id, deployment, (100, 200), (101, 201), *resource_samples)
+                store.stage_resources(run_id, capture)
+                store.verify_resource_generations(run_id, generations=(capture.analysis_generation, capture.simulator_generation))
             if dns_code is not None:
                 frames = exchange(rcode=3 if crossed_dns else dns_code, answers=dns_answers)
                 pcap = PacketCapturePcap()
@@ -189,6 +201,110 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
             code = main(["evidence", operation, *args])
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def _assert_world_resources(self, previous, world):
+        self.assertNotIn("resource_summary", previous)
+        name = world["name"]
+        summary = world["resource_summary"]
+        self.assertEqual(set(summary["roles"]), set() if name == "blackout" else {"analysis", "simulator"})
+        totals = {"raw_artifacts": 0, "normalized_events": 0}
+        for before, run, bundle in zip(previous["runs"], world["runs"], self.bundles[name], strict=True):
+            self.assertNotIn("qemu_resources", before)
+            self.assertEqual({k: v for k, v in run.items() if k != "qemu_resources"}, before)
+            measured = run["qemu_resources"]
+            manifest = bundle.manifest
+            self.assertEqual(measured["manifest_sha256"], manifest.sha256)
+            self.assertEqual(measured["experiment_id"], manifest.run.experiment_id)
+            sizes = {
+                "raw_artifacts": sum(item.size_bytes for item in manifest.artifacts),
+                "normalized_events": manifest.events.size_bytes,
+            }
+            self.assertEqual(measured["retained_bytes"], sizes)
+            for field, count in sizes.items():
+                totals[field] += count
+            if name == "blackout":
+                self.assertEqual(measured["scope"], "unpaired-network-smoke")
+                self.assertEqual(measured["resources"], {})
+            else:
+                self.assertEqual(measured, verify_qemu_resources(bundle, manifest_sha256=manifest.sha256))
+        self.assertEqual(summary["retained_bytes"], totals)
+
+    def test_optional_resource_review_keeps_tied_peaks_and_per_role_sample_windows(self):
+        name = "ghost-internet"
+        peak = (100_000_000, observation(pid=100, start=200, rss=900))
+        last = (1_400_000_000, observation(pid=100, start=200, user=39, rss=320))
+        simulator = (115_000_000, observation(pid=101, start=201, rss=188))
+        self.bundles[name] = [
+            self.seal(name, 8, retain_dns_scope=True, resource_samples=((peak, last), (simulator,))),
+            self.seal(name, 9, retain_dns_scope=True, resource_samples=((peak,), ())),
+        ]
+        code, out, err = self.invoke(self.plan())
+        self.assertEqual((code, err), (0, ""))
+        original = json.loads(out)
+        code, out, err = self._cli(
+            "verify-world-repeatability", str(self.plan_path), *self._root_args(self.roots), "--include-resources",
+        )
+        self.assertEqual((code, err), (0, ""))
+        report = json.loads(out)
+        self.assertEqual((original["schema_version"], report["schema_version"]), (1, 2))
+        self.assertEqual(report["plan_sha256"], original["plan_sha256"])
+        worlds = {world["name"]: world for world in report["worlds"]}
+        for previous in original["worlds"]:
+            with self.subTest(world=previous["name"]):
+                self._assert_world_resources(previous, worlds[previous["name"]])
+
+        for run, bundle in zip(worlds[name]["runs"], self.bundles[name], strict=True):
+            measured = run["qemu_resources"]
+            self.assertEqual(measured["paired_generation_verification"], "admission-bound")
+            locator = measured["resources"]["analysis"]["peak_rss_sample"]
+            self.assertEqual(bundle.inspect(RawReference.from_mapping(locator["raw_ref"])), frame(*peak))
+        for role in worlds["broken-internet"]["resource_summary"]["roles"].values():
+            self.assertEqual(role["status_counts"], {"sampled": 0, "unavailable": 0, "not-selected": 1})
+            self.assertEqual((role["peak_sampled_rss_bytes"], role["peak_rss_runs"]), (None, []))
+        summary = worlds[name]["resource_summary"]
+        self.assertEqual(summary["generation_verification_counts"], {"admission-bound": 2, "legacy-unbound": 0})
+        run_ids = [bundle.manifest.run.experiment_id for bundle in self.bundles[name]]
+        for role, count, intervals, rss, peaks, missing in (
+            ("analysis", 3, 1, 900, run_ids, 0), ("simulator", 1, 0, 188, run_ids[:1], 1),
+        ):
+            with self.subTest(role=role):
+                row = summary["roles"][role]
+                self.assertEqual(row["status_counts"], {"sampled": 2 - missing, "unavailable": missing, "not-selected": 0})
+                self.assertEqual((row["sample_count"], row["interval_runs"]), (count, intervals))
+                self.assertEqual((row["peak_sampled_rss_bytes"], row["peak_rss_runs"]), (rss * 4096, peaks))
+
+    def test_resealed_rss_disagreement_refuses_the_whole_resource_report(self):
+        name = "ghost-internet"
+        sample = (100_000_000, observation(pid=100, start=200, rss=900))
+        original = self.seal(name, 8, retain_dns_scope=True, resource_samples=((sample,), ()))
+        manifest = original.manifest
+        root = self.root / "resealed"
+        root.mkdir()
+        writer = EvidenceWriter(root, manifest.run.to_dict())
+        for artifact in manifest.artifacts:
+            with original.open_artifact(artifact.artifact_id) as stream:
+                writer.add_artifact(artifact.artifact_id, artifact.collector_id, stream)
+        for event in original.verify():
+            row = event.to_dict()
+            if event.event_type is EventType.RESOURCE_SAMPLE:
+                row["payload"]["memory_bytes"] += 4096
+            writer.add_event(row)
+        writer.seal(
+            ended_at=manifest.ended_at, outcome=manifest.outcome.value, exit_code=manifest.exit_code,
+            cleanup=manifest.cleanup.value, coverage=[scope.to_dict() for scope in manifest.coverage],
+            limitations=list(manifest.limitations),
+        )
+        resealed = EvidenceBundle.open(root, manifest.run.experiment_id)
+        resealed.verify()
+        self.assertNotEqual(resealed.manifest.sha256, manifest.sha256)
+        self.roots[name] = root
+        self.bundles[name] = [resealed]
+        self.plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        code, out, err = self._cli(
+            "verify-world-repeatability", str(self.plan_path), *self._root_args(self.roots), "--include-resources",
+        )
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("resource observations", json.loads(err)["error"])
 
     def test_cli_prepares_exact_portable_plan_for_sealed_scope_and_relocated_roots(self):
         for index, name in enumerate(("ghost-internet", "broken-internet", "slow-internet"), 8):
@@ -479,6 +595,8 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
     def test_python_api_refuses_an_incomplete_or_rehashed_plan_before_opening_evidence(self):
         typed = decode_world_repeatability_plan(self.plan())
         with patch.object(EvidenceBundle, "open", side_effect=AssertionError("Opened evidence before plan validation")) as opened:
+            with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "boolean"):
+                repeatability.verify_world_repeatability(typed, self.roots, include_resources="yes")
             for forged in (replace(typed, worlds=typed.worlds[:1]), replace(typed, sha256="0" * 64)):
                 with self.subTest(worlds=len(forged.worlds)), self.assertRaises(repeatability.WorldRepeatabilityError):
                     repeatability.verify_world_repeatability(forged, self.roots)

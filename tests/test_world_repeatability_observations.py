@@ -138,6 +138,24 @@ class WorldRepeatabilityObservationsTests(unittest.TestCase):
         self.assertTrue(report["matches"])
         self.assertEqual(report["paired_readiness"]["enrolled_neighbor_mode"], "permanent")
 
+    def test_resource_review_rejects_foreign_artifacts_in_a_resealed_unpaired_run(self):
+        bundle = self.reseal(
+            self.blackout(), run_id="f" * 32,
+            extra_artifacts=(("host-qemu-stat", "network-smoke-console", b"unrecognized resource record"),),
+        )
+        bundle.verify()
+        with self.assertRaisesRegex(WorldRepeatabilityObservationError, "unpaired network smoke"):
+            assess_world_repeatability_run(
+                bundle, world=self.world, manifest_sha256=bundle.manifest.sha256, dns_scope=None, include_resources=True,
+            )
+
+    def test_resource_selection_requires_a_boolean(self):
+        bundle = self.blackout()
+        with self.assertRaisesRegex(WorldRepeatabilityObservationError, "boolean"):
+            assess_world_repeatability_run(
+                bundle, world=self.world, manifest_sha256=bundle.manifest.sha256, dns_scope=None, include_resources=1,
+            )
+
     def test_connected_requires_both_correlated_sources_and_the_independent_dns_pin(self):
         bundle, world, frames, line = self.paired()
         report = self.assess(bundle, world=world, scope=_SCOPE)

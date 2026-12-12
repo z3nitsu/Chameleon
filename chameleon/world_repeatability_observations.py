@@ -8,9 +8,9 @@ from .collection import FIXTURE_STDOUT_COLLECTOR
 from .config import MAX_CONFIG_BYTES, decode_json_object
 from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .evidence import EvidenceBundle
-from .events import RawReference
+from .events import Event, EventType, RawReference
 from .fixture_receipts import MAX_FIXTURE_STDOUT_BYTES
-from .fixture_network_corroboration import corroborate_fixture_network
+from .fixture_network_corroboration import _corroborate_with_events
 from .host_link_identity import NetworkNamespaceIdentity
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .network_smoke_evidence import (
@@ -21,6 +21,7 @@ from .paired_network_smoke_evidence import (
     PAIRED_ENROLLMENT_ARTIFACT, PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX,
     read_paired_network_smoke_provenance, verify_paired_network_smoke_readiness,
 )
+from .resource_qualification import _resource_report, _retained_bytes
 from .simulation import SIMULATOR_ADDRESS
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BYTES, Stream, decode_network_smoke_capture
 from .smoke_trace import TraceStatus
@@ -74,7 +75,7 @@ def _capture_bytes(bundle: EvidenceBundle, artifact_id: str, collector_id: str, 
     return payload
 
 
-def _complete_trace(bundle: EvidenceBundle) -> dict[str, object] | None:
+def _complete_trace(bundle: EvidenceBundle, events: tuple[Event, ...]) -> dict[str, object] | None:
     profile = network_smoke_collection_profile(NETWORK_SMOKE_FILES_FIXTURE_SHA256)
     manifest = bundle.manifest
     if (
@@ -83,7 +84,7 @@ def _complete_trace(bundle: EvidenceBundle) -> dict[str, object] | None:
         or any(dict(manifest.run.collectors).get(source.id) != source.version for source in profile.collectors)
     ):
         return None
-    recorded = [event for event in bundle.events() if event.collector == profile.trace and event.event_type in profile.kinds]
+    recorded = [event for event in events if event.collector == profile.trace and event.event_type in profile.kinds]
     parsed = verify_network_smoke_trace(bundle, recorded, profile=profile)
     coverage, complete = _trace_coverage(parsed, parsed.status is TraceStatus.OBSERVED, [], profile)
     required = {scope for scope in manifest.coverage if (scope.collector_id, scope.event_type) in profile.required_coverage}
@@ -137,9 +138,32 @@ def _paired_observations(bundle: EvidenceBundle) -> tuple[str | None, dict[str, 
     }
 
 
+def _unpaired_resources(bundle: EvidenceBundle, events: tuple[Event, ...]) -> dict[str, object]:
+    """No resource collector exists for the single-guest network fixture."""
+    manifest = bundle.manifest
+    profile = network_smoke_collection_profile(NETWORK_SMOKE_FILES_FIXTURE_SHA256)
+    artifacts = {
+        _TRACE_ID: profile.trace.id, _CONSOLE_ID: NETWORK_SMOKE_CONSOLE_COLLECTOR.id,
+        _STDOUT_ID: FIXTURE_STDOUT_COLLECTOR.id, _WAIT_ID: NETWORK_SMOKE_WAIT_COLLECTOR.id,
+    }
+    if (
+        dict(manifest.run.collectors) != {source.id: source.version for source in profile.collectors}
+        or manifest.run.required_coverage != profile.required_coverage
+        or any(artifacts.get(item.artifact_id) != item.collector_id for item in manifest.artifacts)
+        or any(scope.event_type is EventType.RESOURCE_SAMPLE for scope in manifest.coverage)
+        or any(event.event_type is EventType.RESOURCE_SAMPLE for event in events)
+    ):
+        raise WorldRepeatabilityObservationError("Unexpected resource or collector profile in unpaired network smoke")
+    return {
+        "schema_version": 1, "scope": "unpaired-network-smoke",
+        "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest.sha256,
+        "resources": {}, "retained_bytes": _retained_bytes(bundle),
+    }
+
+
 def assess_world_repeatability_run(
     bundle: EvidenceBundle, *, world: WorldPlan, manifest_sha256: str,
-    dns_scope: tuple[NetworkNamespaceIdentity, int] | None,
+    dns_scope: tuple[NetworkNamespaceIdentity, int] | None, include_resources: bool = False,
 ) -> dict[str, object]:
     """Check retained run observations without inferring delivery or measured shaping."""
     if (
@@ -147,6 +171,8 @@ def assess_world_repeatability_run(
         or _SHA256.fullmatch(manifest_sha256) is None or bundle.manifest.sha256 != manifest_sha256
     ):
         raise WorldRepeatabilityObservationError("The sealed bundle differs from the selected manifest SHA-256")
+    if type(include_resources) is not bool:
+        raise WorldRepeatabilityObservationError("Resource selection requires a boolean")
     if (
         type(world) is not WorldPlan or type(world.canonical_json) is not bytes
         or len(world.canonical_json) > MAX_CONFIG_BYTES or type(world.timeout_seconds) is not int
@@ -168,9 +194,11 @@ def assess_world_repeatability_run(
     if not connected and any(artifact.artifact_id in _PAIRED_ARTIFACTS for artifact in manifest.artifacts):
         raise WorldRepeatabilityObservationError("Recorded Blackout evidence includes artifacts from a paired deployment")
     try:
-        retained = corroborate_fixture_network(bundle, manifest_sha256=manifest_sha256, expected_dns_scope=dns_scope)
-        wait = _complete_trace(bundle)
+        retained, events = _corroborate_with_events(bundle, manifest_sha256=manifest_sha256, expected_dns_scope=dns_scope)
+        wait = _complete_trace(bundle, events)
         enrollment_sha256, readiness = _paired_observations(bundle) if connected else (None, None)
+        if include_resources:
+            retained["qemu_resources"] = _resource_report(bundle, events) if connected else _unpaired_resources(bundle, events)
     except WorldRepeatabilityObservationError:
         raise
     except ValueError as exc:

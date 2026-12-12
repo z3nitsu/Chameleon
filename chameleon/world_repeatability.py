@@ -4,7 +4,7 @@
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from .comparison import MAX_COMPARISON_EVENTS, MAX_COMPARISON_LOG_BYTES, MAX_COMPARISON_RAW_BYTES, MAX_REPORT_BYTES
 from .controller import CleanupStatus, Outcome
@@ -24,6 +24,12 @@ _LIMITATIONS = (
     "This review covers the selected sealed runs and their recorded protocol observations.",
     "The worlds can use different enrolled deployments. Code agreement describes the retained observations.",
     "Verify external isolation, capture completeness, wire delay and loss, and recovery independently on the intended lab.",
+)
+_RESOURCE_LIMITATIONS = (
+    "Resource summaries include every selected run, including runs with unmet outcomes. Check per-run generation binding.",
+    "CPU deltas span each role's sample window. Sampled RSS can include shared pages and can miss a higher peak.",
+    "Retained bytes cover raw artifacts and normalized events. They exclude metadata and filesystem allocation.",
+    "The unpaired network fixture has no QEMU resource collector. An empty set of roles supplies no measurement.",
 )
 
 
@@ -166,13 +172,46 @@ def _dns_tap_summary(reports: list[dict[str, object]]) -> dict[str, object]:
     }
 
 
-def _review_world(cohort: _WorldEvidence) -> dict[str, object]:
+def _resource_summary(reports: list[dict[str, object]]) -> dict[str, object]:
+    """Summarize the selected samples without combining different QEMU roles or CPU windows."""
+    runs = [cast(dict[str, Any], report["qemu_resources"]) for report in reports]
+    roles = {}
+    for role in runs[0]["resources"]:
+        samples = [run["resources"][role] for run in runs]
+        peaks = [sample["peak_sampled_rss_bytes"] for sample in samples]
+        peak = max((value for value in peaks if value is not None), default=None)
+        roles[role] = {
+            "status_counts": {
+                status: sum(sample["status"] == status for sample in samples)
+                for status in ("sampled", "unavailable", "not-selected")
+            },
+            "sample_count": sum(sample["sample_count"] for sample in samples),
+            "interval_runs": sum(sample["cpu_counter_delta_ns"] is not None for sample in samples),
+            "peak_sampled_rss_bytes": peak,
+            "peak_rss_runs": [
+                run["experiment_id"] for run, value in zip(runs, peaks, strict=True) if value is not None and value == peak
+            ],
+        }
+    return {
+        "roles": roles,
+        "generation_verification_counts": {
+            status: sum(run.get("paired_generation_verification") == status for run in runs)
+            for status in ("admission-bound", "legacy-unbound")
+        },
+        "retained_bytes": {
+            name: sum(run["retained_bytes"][name] for run in runs) for name in ("raw_artifacts", "normalized_events")
+        },
+    }
+
+
+def _review_world(cohort: _WorldEvidence, *, include_resources: bool) -> dict[str, object]:
     name = cohort.selection.name
     reports = []
     for pin, bundle in cohort.runs:
         try:
             report = assess_world_repeatability_run(
                 bundle, world=cohort.world, manifest_sha256=pin.manifest_sha256, dns_scope=pin.dns_scope,
+                include_resources=include_resources,
             )
         except ValueError as exc:
             raise WorldRepeatabilityError(f"{name} run {pin.experiment_id} could not be verified: {exc}") from exc
@@ -207,13 +246,18 @@ def _review_world(cohort: _WorldEvidence) -> dict[str, object]:
         "issues": issues,
         "protocols": protocols,
         "dns_tap": _dns_tap_summary(reports),
+        **({"resource_summary": _resource_summary(reports)} if include_resources else {}),
         "runs": reports,
     }
 
 
-def verify_world_repeatability(plan: WorldRepeatabilityPlan, roots: Mapping[str, Path]) -> dict[str, object]:
+def verify_world_repeatability(
+    plan: WorldRepeatabilityPlan, roots: Mapping[str, Path], *, include_resources: bool = False,
+) -> dict[str, object]:
     """Open each selected run, check cohort compatibility, and review recorded outcomes."""
     _require_study_roots(roots)
+    if type(include_resources) is not bool:
+        raise WorldRepeatabilityError("Resource selection requires a boolean")
     if type(plan) is not WorldRepeatabilityPlan:
         raise WorldRepeatabilityError("Supply a validated version 1 repeatability plan")
     try:
@@ -227,16 +271,16 @@ def verify_world_repeatability(plan: WorldRepeatabilityPlan, roots: Mapping[str,
         for selection in plan.worlds
     )
     timeout = _study_timeout(cohorts)
-    results = [_review_world(cohort) for cohort in cohorts]
+    results = [_review_world(cohort, include_resources=include_resources) for cohort in cohorts]
     report = {
-        "schema_version": 1,
+        "schema_version": 2 if include_resources else 1,
         "scope": "recorded-world-repeatability",
         "plan_sha256": plan.sha256,
         "fixture": {"id": "network-smoke", "sha256": NETWORK_SMOKE_FILES_FIXTURE_SHA256},
         "timeout_seconds": timeout,
         "recorded_outcomes_met": all(result["recorded_outcomes_met"] is True for result in results),
         "worlds": results,
-        "limitations": list(_LIMITATIONS),
+        "limitations": list(_LIMITATIONS + (_RESOURCE_LIMITATIONS if include_resources else ())),
     }
     if len(canonical_json(report)) > MAX_REPORT_BYTES:
         raise WorldRepeatabilityError("The repeatability review exceeds the report budget")
