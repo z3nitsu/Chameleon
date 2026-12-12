@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import stat
 import sys
@@ -24,8 +25,16 @@ from .simulator_supervisor import _require_service_credentials
 
 _ENROLLMENT_DIRECTORY = "/etc/chameleon"
 _ENROLLMENT_NAME = "simulator-boot.v1.json"
-_NAMESPACE_FD = 3
-_CONSOLE_FD = 4
+_MAX_HANDOFF_FD = 2**31 - 1
+_FD_ARGUMENT = re.compile(r"[1-9][0-9]{0,9}")
+
+
+def _valid_handoff_fds(namespace_fd: int, console_fd: int) -> bool:
+    return (
+        type(namespace_fd) is int and 3 <= namespace_fd <= _MAX_HANDOFF_FD
+        and type(console_fd) is int and 3 <= console_fd <= _MAX_HANDOFF_FD
+        and namespace_fd != console_fd
+    )
 
 
 def _read_enrollment() -> bytes:
@@ -64,7 +73,12 @@ def _read_boot_record(name: str, max_bytes: int) -> bytes:
 
 def main() -> int:
     """Start only as the fixed unprivileged child of the reviewed guest init."""
-    if sys.platform != "linux" or len(sys.argv) != 1 or os.getppid() != 1 or os.uname().machine != "x86_64":
+    if sys.platform != "linux" or len(sys.argv) != 3 or os.getppid() != 1 or os.uname().machine != "x86_64":
+        return 2
+    if any(_FD_ARGUMENT.fullmatch(value) is None for value in sys.argv[1:]):
+        return 2
+    namespace_fd, console_fd = map(int, sys.argv[1:])
+    if not _valid_handoff_fds(namespace_fd, console_fd):
         return 2
 
     cancellation = Event()
@@ -78,12 +92,15 @@ def main() -> int:
 
     try:
         _require_service_credentials(SIMULATOR_UID, SIMULATOR_GID)
-        os.set_inheritable(_NAMESPACE_FD, False)
-        os.set_inheritable(_CONSOLE_FD, False)
-        inherited_namespace = os.fstat(_NAMESPACE_FD)
+        os.set_inheritable(namespace_fd, False)
+        os.set_inheritable(console_fd, False)
+        inherited_namespace = os.fstat(namespace_fd)
         with ExitStack() as handlers, pin_network_namespace() as pinned:
             if (inherited_namespace.st_dev, inherited_namespace.st_ino) != (pinned.identity.device, pinned.identity.inode):
                 raise SimulatorGuestError("The current guest network namespace differs from the init handoff")
+            console = os.fstat(console_fd)
+            if not stat.S_ISCHR(console.st_mode) or (os.major(console.st_rdev), os.minor(console.st_rdev)) != (4, 64):
+                raise SimulatorGuestError("The inherited simulator console is outside the reviewed UART profile")
             for signum in (signal.SIGINT, signal.SIGTERM):
                 previous = signal.getsignal(signum)
                 if previous is None:
@@ -96,7 +113,7 @@ def main() -> int:
                 uuid4().hex, monotonic() + enrollment.world.timeout_seconds + _STARTUP_ALLOWANCE_SECONDS, cancellation,
             )
             run_simulator_guest(
-                raw, console_fd=_CONSOLE_FD, namespace=pinned.identity, budget=budget, operator_authorized=True,
+                raw, console_fd=console_fd, namespace=pinned.identity, budget=budget, operator_authorized=True,
             )
     except RunCancelled:
         return 0

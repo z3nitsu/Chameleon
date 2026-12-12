@@ -28,14 +28,15 @@ EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "ghost-internet.v1.
 class SimulatorEntryTests(unittest.TestCase):
     def setUp(self):
         self.enrollment = enroll_simulator_boot(load_world(EXAMPLE), SimulatorProviderPins("a" * 64, "b" * 64))
-        self.sys = SimpleNamespace(platform="linux", argv=["simulator-entry"], stdout=io.StringIO(), stderr=io.StringIO())
+        self.sys = SimpleNamespace(platform="linux", argv=["simulator-entry", "3", "4"], stdout=io.StringIO(), stderr=io.StringIO())
         self.namespace_stat = SimpleNamespace(st_dev=IDENTITY.device, st_ino=IDENTITY.inode, st_mode=stat.S_IFREG)
-        console_stat = SimpleNamespace(st_dev=7, st_ino=20, st_mode=stat.S_IFCHR)
-        self.fds = {3: self.namespace_stat, 4: console_stat}
+        self.console_stat = SimpleNamespace(st_dev=7, st_ino=20, st_mode=stat.S_IFCHR, st_rdev=(4 << 8) | 64)
+        self.fds = {3: self.namespace_stat, 4: self.console_stat}
         self.os = SimpleNamespace(
             getppid=Mock(return_value=1), uname=Mock(return_value=SimpleNamespace(machine="x86_64")),
             getpid=Mock(return_value=2), geteuid=Mock(return_value=SIMULATOR_UID),
             fstat=Mock(side_effect=self.fds.__getitem__), set_inheritable=Mock(),
+            major=lambda device: device >> 8, minor=lambda device: device & 255,
         )
         self.original_handlers = {signal.SIGINT: sentinel.original_int, signal.SIGTERM: sentinel.original_term}
         self.handlers = self.original_handlers.copy()
@@ -119,6 +120,37 @@ class SimulatorEntryTests(unittest.TestCase):
         self.start_guest.assert_called_once()
         self.assertTrue(self.namespace_exited)
         self.assertEqual(self.handlers, self.original_handlers)
+
+    def test_accepts_the_descriptor_pair_observed_in_the_live_guest(self):
+        self.sys.argv = ["simulator-entry", "4", "5"]
+        self.fds.update({4: self.namespace_stat, 5: self.console_stat})
+        self.assertEqual(entry.main(), 0)
+        self.assertEqual(self.os.set_inheritable.call_args_list, [call(4, False), call(5, False)])
+        self.assertEqual(self.os.fstat.call_args_list, [call(4), call(5)])
+        self.assertEqual(self.start_guest.call_args.kwargs["console_fd"], 5)
+
+    def test_refuses_invalid_descriptor_arguments_before_credentials_or_fd_access(self):
+        for arguments in (
+            ("3", "3"), ("2", "5"), ("4", "0"), ("03", "4"), ("+3", "4"), ("3 ", "4"),
+            ("３", "4"), ("2147483648", "4"), ("3", "99999999999"), ("3", "4", "5"),
+        ):
+            with self.subTest(arguments=arguments):
+                self.sys.argv = ["simulator-entry", *arguments]
+                self.assertEqual(entry.main(), 2)
+        self.credentials.assert_not_called()
+        self.os.set_inheritable.assert_not_called()
+        self.os.fstat.assert_not_called()
+        self.start_guest.assert_not_called()
+
+    def test_refuses_non_uart_console_before_reading_enrollment(self):
+        for replacement in (
+            SimpleNamespace(st_mode=stat.S_IFREG),
+            SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=(4 << 8) | 65),
+        ):
+            with self.subTest(replacement=replacement), patch.dict(self.fds, {4: replacement}):
+                self.assertEqual(entry.main(), 1)
+        self.read.assert_not_called()
+        self.start_guest.assert_not_called()
 
     def test_rejects_each_wrong_namespace_identity_component_before_opening_enrollment(self):
         for wrong in (

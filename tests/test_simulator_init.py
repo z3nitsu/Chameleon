@@ -274,28 +274,30 @@ class SimulatorInitConsoleTests(unittest.TestCase):
 
 
 class SimulatorInitWorkerTests(unittest.TestCase):
-    def test_worker_uses_only_the_exact_handoff_fds_and_credentials(self):
-        calls = Mock()
-        calls.launch.return_value = sentinel.worker
-        with (
-            patch.object(init, "_require_no_new_privileges", calls.no_new_privileges),
-            patch.object(init.subprocess, "Popen", calls.launch),
-        ):
-            self.assertIs(init._start_worker(3, 4), sentinel.worker)
-        self.assertEqual([call[0] for call in calls.mock_calls], ["no_new_privileges", "launch"])
-        calls.launch.assert_called_once_with(
-            ("/usr/bin/python3.14", "-I", "-S", "-B", "-m", "chameleon.simulator_entry"),
-            cwd="/", env={}, stdin=init.subprocess.DEVNULL, stdout=init.subprocess.DEVNULL,
-            stderr=init.subprocess.DEVNULL, close_fds=True, pass_fds=(3, 4), user=init.SIMULATOR_UID,
-            group=init.SIMULATOR_GID, extra_groups=(), umask=0o077, start_new_session=True,
-        )
+    def test_worker_uses_only_the_actual_handoff_fds_and_credentials(self):
+        for namespace, console in ((3, 4), (4, 5)):
+            calls = Mock()
+            calls.launch.return_value = sentinel.worker
+            with (
+                self.subTest(namespace=namespace, console=console),
+                patch.object(init, "_require_no_new_privileges", calls.no_new_privileges),
+                patch.object(init.subprocess, "Popen", calls.launch),
+            ):
+                self.assertIs(init._start_worker(namespace, console), sentinel.worker)
+                self.assertEqual([call[0] for call in calls.mock_calls], ["no_new_privileges", "launch"])
+                calls.launch.assert_called_once_with(
+                    ("/usr/bin/python3.14", "-I", "-S", "-B", "-m", "chameleon.simulator_entry", str(namespace), str(console)),
+                    cwd="/", env={}, stdin=init.subprocess.DEVNULL, stdout=init.subprocess.DEVNULL,
+                    stderr=init.subprocess.DEVNULL, close_fds=True, pass_fds=(namespace, console), user=init.SIMULATOR_UID,
+                    group=init.SIMULATOR_GID, extra_groups=(), umask=0o077, start_new_session=True,
+                )
 
     def test_rejects_wrong_descriptors_before_privilege_or_process_calls(self):
         with (
             patch.object(init, "_require_no_new_privileges") as no_new_privileges,
             patch.object(init.subprocess, "Popen") as launch,
         ):
-            for descriptors in ((4, 3), (3, 3), (3, 5), (2, 4), (-1, 4)):
+            for descriptors in ((3, 3), (2, 4), (-1, 4), (4, True), ("4", 5), (4, 2**31)):
                 with self.subTest(descriptors=descriptors), self.assertRaisesRegex(init.SimulatorInitError, "handoff"):
                     init._start_worker(*descriptors)
         no_new_privileges.assert_not_called()

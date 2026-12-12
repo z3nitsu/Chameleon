@@ -27,7 +27,7 @@ from .simulator_boot import (
     DNS_QDISC_ANALYSIS_PEER_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_FILE, DNS_QDISC_PERMANENT_NEIGHBORS_MARKER,
     SimulatorBootEnrollment, decode_simulator_boot,
 )
-from .simulator_entry import _read_boot_record, _read_enrollment
+from .simulator_entry import _read_boot_record, _read_enrollment, _valid_handoff_fds
 from .simulator_guest import (
     SIMULATOR_GID, SIMULATOR_UID, _console_writer, _STARTUP_ALLOWANCE_SECONDS, _write_console_frame,
 )
@@ -207,11 +207,11 @@ def _require_no_new_privileges() -> None:
 
 
 def _start_worker(namespace: int, console: int) -> subprocess.Popen:
-    if (namespace, console) != (3, 4):
+    if not _valid_handoff_fds(namespace, console):
         raise SimulatorInitError("The simulator init descriptors differ from the reviewed handoff")
     _require_no_new_privileges()
     return subprocess.Popen(
-        (_PYTHON, "-I", "-S", "-B", "-m", "chameleon.simulator_entry"),
+        (_PYTHON, "-I", "-S", "-B", "-m", "chameleon.simulator_entry", str(namespace), str(console)),
         cwd="/", env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         close_fds=True, pass_fds=(namespace, console), user=SIMULATOR_UID, group=SIMULATOR_GID,
         extra_groups=(), umask=0o077, start_new_session=True,
