@@ -187,16 +187,29 @@ class PairedSimulatorObservationTests(unittest.TestCase):
         sample = ["host", *(["provider"] * 6), "runtime", "logger", "host"]
         self.assertEqual([entry[0] for entry in self.effects.mock_calls], sample + list(boundaries) + sample)
 
-    def test_paused_requires_stable_runtime_and_verified_empty_console(self):
-        self.arrange(qemu=(PAUSED_QEMU, RUNNING_QEMU))
-        with self.assertRaisesRegex(PreflightError, "changed during the paused observation"):
-            self.observer.check_paused(self.enrolled, self.budget)
-        self.empty.assert_called_once()
+    def test_paused_sample_diagnostics_distinguish_thread_only_changes(self):
+        # The controller journals the exception class name for each refusal.
+        for case, first, last, diagnostic in (
+            ("added", PAUSED_QEMU, RUNNING_QEMU, "PausedSimulatorSampleThreadsChanged"),
+            ("removed", RUNNING_QEMU, PAUSED_QEMU, "PausedSimulatorSampleThreadsChanged"),
+            ("replaced", RUNNING_QEMU, LATER_QEMU, "PausedSimulatorSampleThreadsChanged"),
+            ("leader", PAUSED_QEMU, replace(PAUSED_QEMU, pid=801), "PausedSimulatorSampleChanged"),
+            ("mixed", PAUSED_QEMU, replace(RUNNING_QEMU, pid=801), "PausedSimulatorSampleChanged"),
+        ):
+            with self.subTest(case=case):
+                self.arrange(qemu=(first, last))
+                with self.assertRaisesRegex(PreflightError, "changed during the paused observation") as caught:
+                    self.observer.check_paused(self.enrolled, self.budget)
+                self.assertEqual(type(caught.exception).__name__, diagnostic)
+                self.assert_between_samples("boot", "empty")
 
+    def test_paused_requires_verified_empty_console(self):
         self.arrange()
         self.empty.side_effect = ConsoleCaptureError("occupied console")
-        with self.assertRaisesRegex(PreflightError, "verified empty"):
+        with self.assertRaisesRegex(PreflightError, "verified empty") as caught:
             self.observer.check_paused(self.enrolled, self.budget)
+        self.assertEqual(type(caught.exception).__name__, "PausedSimulatorConsoleRejected")
+        self.assertIs(caught.exception.__cause__, self.empty.side_effect)
         self.assertEqual(self.runtime.call_count, 1)
 
     def test_refuses_current_snapshot_or_exact_xml_drift_before_or_after_console(self):
@@ -232,9 +245,12 @@ class PairedSimulatorObservationTests(unittest.TestCase):
         for side, changes in cases:
             self.arrange(running=True, **changes)
             self.stage_prefix(link_frame() + ready_frame())
-            with self.subTest(side=side, changes=tuple(changes)), self.assertRaises(PreflightError):
-                self.read_startup(paused)
-            self.assertEqual(self.console.call_count, side)
+            with self.subTest(side=side, changes=tuple(changes)):
+                with self.assertRaises(PreflightError) as caught:
+                    self.read_startup(paused)
+                diagnostic = "SimulatorGenerationChanged" if "qemu" in changes else "SimulatorLoggerChanged"
+                self.assertEqual(type(caught.exception).__name__, diagnostic)
+                self.assertEqual(self.console.call_count, side)
 
     def test_wrong_host_boot_fences_paused_and_running_observations(self):
         self.arrange(host=(OTHER_BOOT,))
@@ -282,10 +298,32 @@ class PairedSimulatorObservationTests(unittest.TestCase):
                 self.console.side_effect = invalid
             else:
                 self.stage_prefix(invalid)
-            with self.subTest(error=expected), self.assertRaisesRegex(PreflightError, "startup console") as caught:
-                self.read_startup(paused)
-            self.assertIsInstance(caught.exception.__cause__, expected)
-            self.assertEqual(self.runner.call_count, 6)
+            with self.subTest(error=expected):
+                with self.assertRaisesRegex(PreflightError, "startup console") as caught:
+                    self.read_startup(paused)
+                diagnostic = (
+                    "SimulatorStartupConsoleRejected" if expected is ConsoleCaptureError
+                    else "SimulatorStartupRecordsRejected"
+                )
+                self.assertEqual(type(caught.exception).__name__, diagnostic)
+                self.assertIsInstance(caught.exception.__cause__, expected)
+                self.assertEqual(self.runner.call_count, 6)
+
+    def test_console_interruptions_retain_the_controller_exception(self):
+        paused = self.admitted()
+        for failure in (TimeoutError("deadline"), RunCancelled("cancelled")):
+            for running in (False, True):
+                with self.subTest(failure=type(failure).__name__, running=running):
+                    self.arrange(running=running)
+                    reader = self.console if running else self.empty
+                    reader.side_effect = failure
+                    with self.assertRaises(type(failure)) as caught:
+                        if running:
+                            self.read_startup(paused)
+                        else:
+                            self.observer.check_paused(self.enrolled, self.budget)
+                    self.assertIs(caught.exception, failure)
+                    self.assertEqual(self.runner.call_count, 6)
 
     def test_expired_budget_or_cancellation_during_console_read_grants_no_readiness(self):
         paused = self.admitted()
@@ -360,9 +398,16 @@ class PairedSimulatorObservationTests(unittest.TestCase):
             tap_check.side_effect = (
                 replace(attached, runtime=RUNNING_QEMU), replace(attached, runtime=LATER_QEMU, descriptor=changed),
             )
-            with self.assertRaisesRegex(PreflightError, "differs from its paused attachment"):
+            with self.assertRaisesRegex(PreflightError, "differs from its paused attachment") as caught:
                 self.read_startup(paused)
+            self.assertEqual(type(caught.exception).__name__, "SimulatorTapChanged")
             self.console.assert_called_once()
+
+            self.arrange()
+            tap_check.side_effect = (attached, replace(attached, runtime=RUNNING_QEMU, descriptor=changed))
+            with self.assertRaises(PreflightError) as caught:
+                self.observer.check_paused(self.enrolled, self.budget)
+            self.assertEqual(type(caught.exception).__name__, "PausedSimulatorSampleChanged")
 
     def test_alternate_logging_stays_enrolled_and_requires_native_tap_observation(self):
         alternate = Mock(return_value="observed direct provider")
@@ -385,5 +430,6 @@ class PairedSimulatorObservationTests(unittest.TestCase):
             self.assertEqual(alternate.call_args_list, [call(self.budget)] * 2)
             self.arrange()
             alternate.return_value = "different direct provider"
-            with self.assertRaisesRegex(PreflightError, "logger identity or bounds changed"):
+            with self.assertRaisesRegex(PreflightError, "logger identity or bounds changed") as caught:
                 self.observer.check_paused(self.enrolled, self.budget)
+            self.assertEqual(type(caught.exception).__name__, "SimulatorLoggerChanged")

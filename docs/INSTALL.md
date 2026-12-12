@@ -480,6 +480,8 @@ Version 2 paused observations include an `identity_sha256` for each role, coveri
 
 ##### Run, recover, and replay
 
+Use `chameleon status "$STATE" --run "$RUN_ID" --history` to see earlier refusal identifiers even after cleanup. The simulator observer distinguishes failure to verify an empty paused console (`PausedSimulatorConsoleRejected`), disagreement across paused samples (`PausedSimulatorSampleChanged`) and disagreement limited to QEMU threads (`PausedSimulatorSampleThreadsChanged`). After resume, `SimulatorStartupConsoleRejected` identifies an unreadable or inconsistent prefix and `SimulatorStartupRecordsRejected` identifies rejected startup records. `SimulatorLoggerChanged`, `SimulatorTapChanged` and `SimulatorGenerationChanged` identify different logging, attachment and process checks. Earlier journals can contain only the broader `PreflightError` identifier for these checks. [Managed run status](RESEARCH.md#managed-run-status)
+
 If startup fails after the simulator resumes, check the controller phase and error class alongside both mutation journals. `PausedAnalysisSampleThreadsChanged` identifies a thread-only difference between the samples taken before and after checking the analysis boot files and console. `PausedAnalysisSampleChanged` covers other differences within that check. When a completed check differs from the original paused admission, `PausedAnalysisThreadsChanged` identifies a thread-only difference and `PausedAnalysisChanged` covers other changes. The journal separately identifies changes to the provider, simulator writers, readiness prefix, host policy or packet socket scope. These checks stop admission. Verify cleanup and current enrollment before another run. [Startup checks](../chameleon/paired_startup.py)
 
 ```sh

@@ -2,7 +2,7 @@
 """Read the enrolled paired simulator before resume and during startup."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from math import isfinite
 from pathlib import Path
@@ -34,6 +34,38 @@ from .virtlogd import VirtlogdPolicy, inspect_virtlogd
 from .virtualization import PreflightError
 
 
+class PausedSimulatorConsoleRejected(PreflightError):
+    """The reserved output could not be verified empty before simulator resume."""
+
+
+class PausedSimulatorSampleChanged(PreflightError):
+    """The samples bracketing the simulator boot and console checks disagree."""
+
+
+class PausedSimulatorSampleThreadsChanged(PausedSimulatorSampleChanged):
+    """Only the QEMU thread observations differ between the two samples."""
+
+
+class SimulatorStartupConsoleRejected(PreflightError):
+    """The active simulator console prefix could not be read and verified."""
+
+
+class SimulatorStartupRecordsRejected(PreflightError):
+    """The observed prefix failed the simulator startup record checks."""
+
+
+class SimulatorLoggerChanged(PreflightError):
+    """The observed logger differs from the enrolled simulator logger."""
+
+
+class SimulatorTapChanged(PreflightError):
+    """The running simulator's TAP differs from its paused attachment."""
+
+
+class SimulatorGenerationChanged(PreflightError):
+    """The running domain or process no longer matches its paused identity."""
+
+
 @dataclass(frozen=True, slots=True)
 class PairedSimulatorEnrollment(_ProbeEnrollment):
     """Prepared same-run simulator records and the operator's fixed host link policy."""
@@ -57,6 +89,12 @@ class PausedPairedSimulatorFacts:
     @property
     def directory_identity(self) -> LogIdentity:
         return LogIdentity(self.boot.directory_filesystem_device, self.boot.directory_inode)
+
+    def differs_only_in_threads(self, current: "PausedPairedSimulatorFacts") -> bool:
+        """Classify a rejected observation without recording process details."""
+        if type(current) is not PausedPairedSimulatorFacts or current.qemu.threads == self.qemu.threads:
+            return False
+        return replace(current, qemu=replace(current.qemu, threads=self.qemu.threads)) == self
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,9 +171,17 @@ class PairedSimulatorObserver:
                 qemu_uid=qemu.leader_uid if type(enrolled.log) is NetworkSmokeDirectProvider else None,
             )
         except ConsoleCaptureError as exc:
-            raise PreflightError("The reserved paired simulator console could not be verified empty") from exc
-        if self._sample(enrolled, budget, state="paused") != (active, qemu, tap):
-            raise PreflightError("The paired simulator changed during the paused observation")
+            raise PausedSimulatorConsoleRejected(
+                "The reserved paired simulator console could not be verified empty"
+            ) from exc
+        last = self._sample(enrolled, budget, state="paused")
+        if last != (active, qemu, tap):
+            active, qemu, tap = last
+            current = replace(paused, active=active, qemu=qemu, tap=tap)
+            message = "The paired simulator changed during the paused observation"
+            if paused.differs_only_in_threads(current):
+                raise PausedSimulatorSampleThreadsChanged(message)
+            raise PausedSimulatorSampleChanged(message)
         return paused
 
     def poll_startup(
@@ -164,8 +210,10 @@ class PairedSimulatorObserver:
             ready = find_paired_simulator_readiness(
                 prefix.data, boot=enrolled.simulator_boot, peer=enrolled.peer_enrollment,
             )
-        except (ConsoleCaptureError, SimulatorPairedConsoleError) as exc:
-            raise PreflightError("The paired simulator startup console could not be verified") from exc
+        except ConsoleCaptureError as exc:
+            raise SimulatorStartupConsoleRejected("The paired simulator startup console could not be verified") from exc
+        except SimulatorPairedConsoleError as exc:
+            raise SimulatorStartupRecordsRejected("The paired simulator startup console could not be verified") from exc
         self._require_running(paused, budget)
         return PairedSimulatorStartupPoll(paused, prefix, ready)
 
@@ -210,7 +258,7 @@ class PairedSimulatorObserver:
         else:
             log = self._inspect_log(budget)
         if type(log) is not type(enrolled.log) or log != enrolled.log:
-            raise PreflightError("The logger identity or bounds changed during paired simulator observation")
+            raise SimulatorLoggerChanged("The logger identity or bounds changed during paired simulator observation")
         _require_host_boot(enrolled, budget)
         budget.check()
         return active, qemu, tap
@@ -218,7 +266,7 @@ class PairedSimulatorObserver:
     def _require_running(self, paused: PausedPairedSimulatorFacts, budget: Budget) -> None:
         active, qemu, tap = self._sample(paused.enrollment, budget, state="running")
         if tap != paused.tap:
-            raise PreflightError("The running simulator's TAP differs from its paused attachment observation")
+            raise SimulatorTapChanged("The running simulator's TAP differs from its paused attachment observation")
         previous = paused.qemu
         # Scheduling can create or retire workers after resume. Every sample
         # independently verifies the complete observed group and its leader.
@@ -228,4 +276,4 @@ class PairedSimulatorObserver:
             previous.domain_name, previous.pid, previous.start_ticks, previous.leader_uid,
             previous.leader_apparmor_label, previous.link.identity,
         ):
-            raise PreflightError("The running paired simulator differs from its paused generation")
+            raise SimulatorGenerationChanged("The running paired simulator differs from its paused generation")
