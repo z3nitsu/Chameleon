@@ -121,6 +121,7 @@ class PausedSimulatorProbeAdmissionTests(unittest.TestCase):
         self.logger.assert_called_once_with(self.enrolled.log_policy)
         self.console.assert_called_once_with(
             Path(CONSOLE), expected_identity=CONSOLE_IDENTITY, directory_identity=LogIdentity(1, 2), owner_uid=UID,
+            qemu_uid=None,
         )
 
     def test_rejects_wrong_run_console_or_boot_enrollment_before_queries(self):
