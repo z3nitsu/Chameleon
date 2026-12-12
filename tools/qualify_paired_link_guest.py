@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise paired host-link preparation and readback in a zero-NIC guest."""
 
+from base64 import b64encode
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from hashlib import sha256
@@ -23,12 +24,15 @@ from chameleon.link_firewall import MAX_FIREWALL_JSON_BYTES, render_link_firewal
 from chameleon.link_topology import LinkTopologyPolicy, NetworkNamespaceIdentity
 from chameleon.link_upper_state import _require_sysfs
 from chameleon.paired_lab_config import load_paired_link, parse_paired_link_enrollment
+from chameleon.paired_link_qualification_console import (
+    LINK_CHECK_SECONDS, MAX_PAIRED_LINK_LISTING_BYTES, PAIRED_LINK_GUEST_VERSION, verify_paired_link_record,
+)
+from chameleon.qualification_uart import QualificationUartError, configure_output_console, drain_output_console
 from chameleon.route_netlink import require_loopback_only
-from chameleon.tap_channels import validate_channel_report
 
 
 _MARKER = b"chameleon.paired_link_qualification=1"
-_PREFIX = b"CHAMELEON_PAIRED_LINK_QUALIFICATION_V2 "
+_PREFIX = f"CHAMELEON_PAIRED_LINK_QUALIFICATION_V{PAIRED_LINK_GUEST_VERSION} ".encode("ascii")
 _SCOPE = "guest-paired-link-qualification"
 _BRIDGE = "chpaired0"
 _ANALYSIS_TAP, _SIMULATOR_TAP = "chana0", "chsim0"
@@ -61,9 +65,7 @@ _CLI = ("/usr/bin/python3.14", "-I", "-S", "-B", "-m", "chameleon", "paired")
 _ENV = {"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/bin"}
 _OVERALL_SECONDS = 60.0
 _COMMAND_SECONDS = 5.0
-_CHECK_SECONDS = 45.0
-_MAX_REPORT_BYTES = 4096
-_DIGEST = re.compile(r"[0-9a-f]{64}")
+_CHECK_SECONDS = float(LINK_CHECK_SECONDS)
 _RELEASE = re.compile(rb"[0-9][A-Za-z0-9._+-]{0,127}\n")
 
 
@@ -245,37 +247,35 @@ def _stage_inputs(deadline: float, namespace: NetworkNamespaceIdentity) -> _Prep
     return _PreparedLink(enrollment, revision, sha256(firewall).hexdigest())
 
 
-def _inspect_link(prepared: _PreparedLink, deadline: float) -> dict[str, object]:
-    topology = prepared.require_original()
+def _inspect_link(prepared: _PreparedLink, deadline: float, release: str) -> bytes:
+    prepared.require_original()
     _run((_NFT, "--check", "--json", "--file", str(_FIREWALL_PATH)), deadline=deadline)
     _run((_NFT, "--json", "--file", str(_FIREWALL_PATH)), deadline=deadline)
     started = monotonic_ns()
     raw = _run(
-        (*_CLI, "check-link", "--enrollment", str(_ENROLLMENT_PATH), "--operator-authorized", "--include-channels"),
+        (*_CLI, "check-link", "--enrollment", str(_ENROLLMENT_PATH), "--operator-authorized", "--include-observation"),
         deadline=deadline, seconds=_CHECK_SECONDS, limit=MAX_CONFIG_BYTES,
     )
     finished = monotonic_ns()
-    checked = decode_json_object(raw)
-    observation = checked.get("link_observation_sha256")
-    if (
-        checked.keys() != {
-            "ok", "scope", "link_policy_sha256", "link_observation_sha256", "live_containment_verified", "tap_channels",
-        }
-        or checked["ok"] is not True or checked["scope"] != "paired-host-link"
-        or checked["link_policy_sha256"] != topology.link.sha256 or checked["live_containment_verified"] is not False
-        or type(observation) is not str or _DIGEST.fullmatch(observation) is None
-    ):
-        raise QualificationError("The checked link report differs from its required scope")
-    channels = checked["tap_channels"]
-    validate_channel_report(channels, topology, attached=False)
-    if channels["before"]["analysis"]["observed_at_ns"] < started or channels["after_ns"] > finished:
-        raise QualificationError("The TAP observations fall outside the guest link check")
     prepared.require_original()
-    return checked
+    listing = _run(
+        (_NFT, "--json", "--handle", "list", "ruleset"), deadline=deadline, limit=MAX_PAIRED_LINK_LISTING_BYTES,
+    )
+    prepared.require_original()
+    document = canonical_json({
+        "schema_version": PAIRED_LINK_GUEST_VERSION, "scope": _SCOPE, "kernel_release": release,
+        "enrollment": prepared.enrollment, "rendered_firewall_sha256": prepared.firewall_sha256,
+        "link_check": decode_json_object(raw), "check_started_ns": started, "check_finished_ns": finished,
+        "ruleset_base64": b64encode(listing).decode("ascii"),
+    })
+    verify_paired_link_record(document, PAIRED_LINK_GUEST_VERSION)
+    return document
 
 
 def _emit(document: bytes) -> None:
-    sys.stdout.buffer.write(_PREFIX + document + b"\n")
+    line = _PREFIX + document + b"\n"
+    if sys.stdout.buffer.write(line) != len(line):
+        raise QualificationError("Incomplete paired guest console record")
     sys.stdout.buffer.flush()
 
 
@@ -302,9 +302,9 @@ def main() -> int:
     deadline = monotonic() + _OVERALL_SECONDS
     try:
         release = _guest_kernel()
+        configure_output_console(sys.stdout.fileno())
     except (OSError, ValueError, RuntimeError):
-        _emit(b"FAIL GUEST_GUARD")
-        # A failed guest guard gives no authority to power down the current OS.
+        # A failed guard gives no authority to use the console or power off.
         _park()
     stage = "INITIAL_LINK"
     try:
@@ -316,21 +316,23 @@ def main() -> int:
             stage = "PREPARE_RENDER"
             prepared = _stage_inputs(deadline, pinned.identity)
             stage = "CHECK_LINK"
-            checked = _inspect_link(prepared, deadline)
+            document = _inspect_link(prepared, deadline, release)
             pinned.recheck()
         stage = "REPORT"
-        document = canonical_json({
-            "schema_version": 2, "scope": _SCOPE, "kernel_release": release,
-            "enrollment": prepared.enrollment, "rendered_firewall_sha256": prepared.firewall_sha256, "link_check": checked,
-        })
-        if len(document) > _MAX_REPORT_BYTES:
-            raise QualificationError("Guest receipt exceeds its output bound")
         _remaining(deadline)
-        _emit(document)
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
-        _emit(b"FAIL " + stage.encode("ascii"))
-    finally:
-        _poweroff()
+        document = b"FAIL " + stage.encode("ascii")
+    try:
+        _emit(document)
+        drain_output_console(sys.stdout.fileno())
+    except (OSError, QualificationError, QualificationUartError):
+        # Invalidate a complete-looking line if the UART failed its final drain.
+        try:
+            _emit(b"FAIL CONSOLE_DRAIN")
+        finally:
+            # With no confirmed output, leave retirement to the host deadline.
+            _park()
+    _poweroff()
 
 
 if __name__ == "__main__":
