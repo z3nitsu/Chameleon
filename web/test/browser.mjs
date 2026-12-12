@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { checkPairedPackets, checkReportPackets } from './paired-packets.mjs';
+import { checkProcessTree } from './process-tree.mjs';
 import { checkQuietCoverage } from './quiet-coverage.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
@@ -205,6 +206,30 @@ try:
         quiet_runs[label] = {'id': run_id, 'manifest': bundle.manifest.sha256}
 finally:
     quiet.doCleanups()
+
+# This parent stays active across all 64 children. The final child is on the next tree page.
+tree_id = 'f3' * 16
+tree_fields = {**metadata(), 'experiment_id': tree_id}
+tree_kinds = ('process-start', 'process-exit')
+tree_fields['required_coverage'] = [{'collector_id': 'test-source', 'event_type': kind} for kind in tree_kinds]
+tree_writer = EvidenceWriter(root, tree_fields)
+records = [('process-start', {'pid': 300, 'parent_pid': 0, 'executable': '/fixture/group'})]
+for pid in range(301, 365):
+    path = '/fixture/worker-' + str(pid)
+    if pid == 364:
+        path += '-<mark>long-name</mark>-' + 'x' * 160
+    records.append(('process-start', {'pid': pid, 'parent_pid': 300, 'executable': path}))
+    records.append(('process-exit', {'pid': pid, 'exit_code': 7}))
+records.append(('process-exit', {'pid': 300, 'exit_code': 0}))
+lines = [canonical_json(payload) + b'\\n' for _, payload in records]
+tree_writer.add_artifact('source-log', 'test-source', io.BytesIO(b''.join(lines)))
+offset = 0
+for sequence, ((kind, payload), line) in enumerate(zip(records, lines, strict=True), 1):
+    tree_writer.add_event({**observed(), 'experiment_id': tree_id, 'source_sequence': sequence,
+                           'event_id': kind + '-' + str(payload['pid']), 'event_type': kind, 'payload': payload,
+                           'raw_ref': {'artifact_id': 'source-log', 'offset': offset, 'length': len(line)}})
+    offset += len(line)
+seal(tree_writer, [coverage('complete', kind) for kind in tree_kinds])
 
 # A separate synthetic sealed run uses the actual broker writer and raw row codec.
 environment = with_machine_world(group_environments()[0], GHOST, 'slow-internet')
@@ -469,6 +494,7 @@ print(json.dumps({
     'candidate': {'world': candidate_world['world'], 'sha256': candidate_world['world_sha256']},
     'corroboration': corroboration_inputs,
     'quiet_runs': quiet_runs,
+    'tree_id': tree_id,
     'controller_run': pending.run_id,
     'udp_packet': report,
     'udp_batch': batch_report,
@@ -592,14 +618,15 @@ let server;
 let browser;
 try {
   await Promise.all([primaryRoot, controllerState, udpPacketRoot, dnsStudyRoot, isolationStudyRoot].map(path => mkdir(path, { mode: 0o700 })));
-  const seeded = spawnSync(python, ['-B', '-c', evidenceSeed, primaryRoot, candidateRoot, controllerState, udpPacketRoot, dnsStudyRoot,
+  // Stream the fixtures so longer workspace paths cannot exceed the Windows command-line limit.
+  const seeded = spawnSync(python, ['-B', '-', primaryRoot, candidateRoot, controllerState, udpPacketRoot, dnsStudyRoot,
     isolationStudyRoot], {
-    ...pythonOptions, encoding: 'utf8', timeout: 10000,
+    ...pythonOptions, input: evidenceSeed, encoding: 'utf8', timeout: 10000,
   });
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
   const {
     primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun, udp_packet: udpPacket,
-    corroboration: corroborationInputs, quiet_runs: quietRuns,
+    corroboration: corroborationInputs, quiet_runs: quietRuns, tree_id: treeId,
     udp_batch: udpBatch, udp_workload_peak: workloadPeak, isolation_packet: syntheticIsolationPacket,
     enterprise_packet: syntheticEnterprisePacket,
     dns_study: dnsStudy, dns_clock: dnsClock,
@@ -1439,6 +1466,8 @@ try {
   await inspector.locator('pre.run-preview').filter({ hasText: '{"request_event_id": "simulator-request", "status_code": 200}' }).waitFor();
   await inspector.getByRole('button', { name: 'Inspect related event' }).click();
   await inspector.locator('pre.run-preview').filter({ hasText: '{"host": "fixture.test", "method": "GET", "target": "/health"}' }).waitFor();
+
+  await checkProcessTree(page, session, primaryRoot, treeId);
 
   const brokerRun = 'f'.repeat(32);
   await page.getByRole('button', { name: `Slow Internet run ${brokerRun}`, exact: true }).click();

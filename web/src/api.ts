@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { matchesRecordBytes, matchesSelection, validCapture, type PacketCapture, type SelectedPacket } from './pairedPackets';
+import { appendProcessPage, PROCESS_PAGE_SIZE, type ProcessTree, type ProcessTreePage } from './processTree';
 
 export interface RunSummary {
   experiment_id: string;
@@ -1582,7 +1583,7 @@ function query(values: Record<string, string | number | undefined>): string {
   return result.size ? `?${result}` : '';
 }
 
-function networkEvidenceQuery(runId: string, manifestSha256: string, source: EvidenceSource, record?: number): string {
+function pinnedEvidenceQuery(runId: string, manifestSha256: string, source: EvidenceSource, record?: number): string {
   if (!isRunId(runId) || !isDigest(manifestSha256) || (source !== 'primary' && source !== 'candidate')) {
     throw new ResearchError('invalid_request', 'Select a recorded experiment with its exact manifest and evidence source.');
   }
@@ -1839,6 +1840,17 @@ export class ResearchClient {
     return this.request(`/runs/${encodeURIComponent(runId)}/events${query({ ...filters })}`, signal);
   }
 
+  async processTree(runId: string, manifest: string, source: EvidenceSource, previous?: ProcessTree, signal?: AbortSignal): Promise<ProcessTree> {
+    const parameters = pinnedEvidenceQuery(runId, manifest, source);
+    const after = previous?.nodes.length ?? 0;
+    const page = await this.boundedGet<ProcessTreePage>(
+      `/runs/${runId}/process-tree${parameters}&after=${after}&limit=${PROCESS_PAGE_SIZE}`, 4 * 1024 * 1024, 'process tree', signal,
+    );
+    const result = appendProcessPage(previous, page, runId, manifest, source);
+    if (!result) throw new ResearchError('response', 'The process tree does not match the selected evidence.');
+    return result;
+  }
+
   eventWindow(runId: string, eventId: string, limit: number, signal?: AbortSignal, manifestSha256?: string, source?: EvidenceSource): Promise<EventWindow> {
     const parameters = query({ anchor_event_id: eventId, limit, manifest_sha256: manifestSha256, source });
     return this.request(`/runs/${encodeURIComponent(runId)}/event-window${parameters}`, signal);
@@ -1859,7 +1871,7 @@ export class ResearchClient {
   }
 
   async pairedPackets(runId: string, manifest: string, source: EvidenceSource, signal?: AbortSignal): Promise<PacketCapture> {
-    const parameters = networkEvidenceQuery(runId, manifest, source);
+    const parameters = pinnedEvidenceQuery(runId, manifest, source);
     const report = await this.boundedGet<PacketCapture>(
       `/runs/${runId}/paired-packets${parameters}`, 512 * 1024, 'paired packet overview', signal, JSON.parse,
     );
@@ -1873,7 +1885,7 @@ export class ResearchClient {
     if (!Number.isInteger(number) || number < 1 || number > capture.packet_records) {
       throw new ResearchError('invalid_request', 'Select a packet in the retained capture.');
     }
-    const parameters = networkEvidenceQuery(capture.experiment_id, capture.manifest_sha256, capture.source, number);
+    const parameters = pinnedEvidenceQuery(capture.experiment_id, capture.manifest_sha256, capture.source, number);
     const result = await this.boundedGet<SelectedPacket>(
       `/runs/${capture.experiment_id}/paired-packets${parameters}`, 4096, 'paired packet record', signal, JSON.parse,
     );
@@ -1889,7 +1901,7 @@ export class ResearchClient {
   }
 
   async inspectTcpSynAck(runId: string, manifestSha256: string, source: EvidenceSource, signal?: AbortSignal): Promise<RawInspection> {
-    const parameters = networkEvidenceQuery(runId, manifestSha256, source);
+    const parameters = pinnedEvidenceQuery(runId, manifestSha256, source);
     const raw = await this.boundedGet<RawInspection>(
       `/runs/${encodeURIComponent(runId)}/network-corroboration/syn-ack/raw${parameters}`, 4096, 'TCP SYN-ACK record', signal,
     );
@@ -1901,7 +1913,7 @@ export class ResearchClient {
   }
 
   async networkCorroboration(runId: string, manifestSha256: string, source: EvidenceSource, signal?: AbortSignal): Promise<FixtureNetworkCorroborationReport> {
-    const parameters = networkEvidenceQuery(runId, manifestSha256, source);
+    const parameters = pinnedEvidenceQuery(runId, manifestSha256, source);
     const report = await this.boundedGet<FixtureNetworkCorroborationReport>(
       `/runs/${encodeURIComponent(runId)}/network-corroboration${parameters}`, MAX_CORROBORATION_REPORT_BYTES,
       'network corroboration report', signal, decodeCorroboration,
