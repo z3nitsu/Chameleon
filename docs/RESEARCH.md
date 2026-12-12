@@ -236,6 +236,17 @@ The process view links observed starts and exits within the loaded page and one 
 
 To exercise the browser workflow after building, run `npm --prefix web run test:browser` with Chrome installed. Set `CHAMELEON_CHROMIUM` to an alternative installed Chromium executable and `CHAMELEON_PYTHON` to the controller's Python executable if needed. Set `CHAMELEON_CLI` to the absolute installed executable to serve from a fresh directory using the wheel. The test seals synthetic evidence and launches a temporary loopback service. It checks that a replaced managed isolation packet invalidates earlier inspection links. On Linux, the test also generates the fixed local broker isolation study through the selected CLI over private Unix sockets, verifies the exact bytes offline, and checks the same packet and original broker rows in the browser. Other platforms exercise local broker packet inspection with a synthetic fixture.
 
+### World study
+
+Use **World study** to reopen a [version 1 repeatability plan](COMPARISON.md#verify-recorded-repeatability-across-worlds). Start the service with the root containing the Blackout controls. If the connected runs share a second root, add `--candidate-root` when serving and select **Candidate evidence root** under **Connected runs**. The CLI can also read a different root for each world.
+
+1. Choose the plan file. Paste the independently retained canonical **Plan SHA-256** and select **Verify study**. The service reopens the sealed runs. The browser checks the returned worlds, run IDs and manifest pins against the selection. Changing the file, digest or source clears the current report and its byte inspector.
+2. Read the DNS and HTTP targets alongside their observed counts. A shaped run can match its individual criteria after a timeout. Each enabled service still needs at least one corroborated reply in its world. The [Slow Internet example](CASE_STUDY.md#observations) illustrates this distinction. The bars compare the longest recorded controller window in each world. The windows include preparation and can exclude later publication.
+3. Select a world and, for a repeated condition, choose a run. Inspect its receipts alongside the analysis TAP and simulator log. **Open exit event** follows the original trace into Evidence when available. **Open recorded world** loads the effective configuration in the editor. Expand **Timing, QEMU samples and evidence identity** to check the selected manifest, sample coverage, and original peak RSS records.
+4. Select **Export study JSON** to save the version 6 report with its SHA-256 in the filename. Reproduce those bytes with `chameleon evidence verify-world-repeatability` using the same selection and roots with `--include-resources --include-timing --canonical`. A study with unmet expectations can still be exported. To verify it again, retain the original plan, independent digest and sealed bundles.
+
+The report contains lab identities, run metadata and original evidence locators. Keep it private until reviewed for disclosure.
+
 ### Topology editor
 
 Open **Topology editor** to build a v1 multi-VM plan. **Load enterprise example** starts a draft with two private segments, shared DNS and HTTP, and a directional TCP grant. Assign each machine its own world profile, segment, and simulated service frontends. The preview groups attachments by segment and shows detached machines separately. Keep peer traffic explicitly scoped by source, destination, protocol, and port. [Network environments](WORLDS.md#network-environments)

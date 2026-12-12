@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import {
+  canonicalConfigJson, isCorroborationRange, isDigest, isLogicalId, isRunId, matchesCorroborationReport, ResearchError, sha256Hex,
+  type EvidenceSource, type FixtureCorroborationStatus, type FixtureNetworkCorroborationReport,
+  type FixtureProfileRun, type RawReference, type RecordedInteger, type ReportDocument, type ResearchClient,
+  type ResearchEvent, type WorldConfig,
+} from './api';
+import { integer, validEventEnvelope } from './processTree';
+import { isWorkloadCounter } from './workloadCounters';
+
+export const WORLD_LABELS = {
+  blackout: 'Blackout', 'ghost-internet': 'Ghost Internet', 'broken-internet': 'Broken Internet',
+  'slow-internet': 'Slow Internet', custom: 'Custom',
+};
+export const RESULT_LABELS = {
+  corroborated: 'corroborated', 'expected-unavailable': 'unavailable as expected',
+  'recorded-timeout': 'timed out', 'not-met': 'unmet',
+};
+type Name = keyof typeof WORLD_LABELS;
+type Result = keyof typeof RESULT_LABELS;
+type Protocol = 'dns' | 'http';
+type Network = FixtureNetworkCorroborationReport;
+type Observation<K extends Protocol> = Omit<Network[K], 'status'> & {
+  status: Result;
+  corroboration_status: FixtureCorroborationStatus;
+  expected_code: number | null;
+};
+type Pin = { experiment_id: string; manifest_sha256: string };
+type Selection = { world_sha256: string; runs: Pin[] };
+type Plan = { version: 1; worlds: Record<Name, Selection> };
+type Reference = { event_id: string; raw_ref: RawReference };
+type Binding = 'admission-bound' | 'legacy-unbound';
+interface Samples {
+  status: 'sampled' | 'unavailable' | 'not-selected';
+  sample_count: number;
+  cpu_counter_delta_ns: RecordedInteger | null;
+  peak_sampled_rss_bytes: RecordedInteger | null;
+  peak_rss_sample: Reference | null;
+}
+
+export interface StudyRun extends Omit<FixtureProfileRun, 'trace'> {
+  schema_version: 1;
+  scope: 'recorded-world-repeatability-run';
+  fixture: Network['fixture'];
+  world_sha256: string;
+  matches: boolean;
+  issues: string[];
+  trace_exit: ResearchEvent | null;
+  supervisor_wait: { exit_code: number } | null;
+  paired_readiness: { link: RawReference; service: RawReference } | null;
+  expected_exit_code: number | null;
+  dns: Observation<'dns'>;
+  http: Observation<'http'>;
+  tcp_tap: Network['tcp_tap'];
+  limitations: string[];
+  timing: { started_at: string; ended_at: string; recorded_wall_duration_us: RecordedInteger };
+  qemu_resources: Pin & {
+    schema_version: 1;
+    scope: 'unpaired-network-smoke' | 'retained-qemu-resource-samples';
+    resources: Record<string, Samples>;
+    retained_bytes: { raw_artifacts: number; normalized_events: number };
+    paired_generation_verification?: Binding;
+    zero_nic_generation_verification?: Binding;
+  };
+}
+
+export interface StudyWorld {
+  name: Name;
+  world: WorldConfig;
+  world_sha256: string;
+  runs: StudyRun[];
+  recorded_outcomes_met: boolean;
+  issues: string[];
+  protocols: Record<Protocol, { counts: Record<Result, number>; expected_code: number | null }>;
+}
+
+export interface WorldStudy {
+  schema_version: 6;
+  scope: 'recorded-world-repeatability';
+  fixture: Network['fixture'];
+  plan_sha256: string;
+  ok: boolean;
+  recorded_outcomes_met: boolean;
+  timing_summary: { run_count: number; chronological_experiment_ids: string[] };
+  worlds: StudyWorld[];
+  limitations: string[];
+}
+
+// A protocol can agree across collectors yet still violate the selected world's policy.
+export function networkForRun(run: StudyRun): Network {
+  return {
+    schema_version: 1, scope: 'fixture-network-corroboration',
+    experiment_id: run.experiment_id, manifest_sha256: run.manifest_sha256,
+    fixture: run.fixture, world_sha256: run.world_sha256, limitations: run.limitations,
+    dns: { ...run.dns, status: run.dns.corroboration_status },
+    http: { ...run.http, status: run.http.corroboration_status },
+    tcp_tap: run.tcp_tap,
+  };
+}
+
+function messages(lines: string[]) {
+  return Array.isArray(lines) && lines.length <= 32
+    && lines.every(line => typeof line === 'string' && line.length > 0 && line.length <= 1024);
+}
+
+function counter(value: unknown): value is RecordedInteger {
+  return isWorkloadCounter(value, (1n << 63n) - 1n)
+    && (typeof value !== 'string' || BigInt(value) > BigInt(Number.MAX_SAFE_INTEGER));
+}
+
+// Preserve sub-millisecond ordering and UTC ties from the controller clock.
+function instant(timestamp: string) {
+  const parts = typeof timestamp === 'string' && /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(?:Z|\+00:00)$/.exec(timestamp);
+  if (!parts || timestamp.startsWith('0000')) return null;
+  const time = new Date(parts[1] + 'Z');
+  if (!Number.isFinite(time.valueOf()) || time.toISOString().slice(0, 19) !== parts[1]) return null;
+  return BigInt(time.valueOf()) * 1000n + BigInt((parts[2] ?? '').padEnd(6, '0'));
+}
+
+function validSamples(row: Samples, artifact: string) {
+  if (!row || !integer(row.sample_count, 0, 64)) return false;
+  const { peak_rss_sample: peak, peak_sampled_rss_bytes: rss, cpu_counter_delta_ns: cpu } = row;
+  if (!row.sample_count) return (row.status === 'not-selected' || row.status === 'unavailable')
+    && peak === null && rss === null && cpu === null;
+  return row.status === 'sampled' && counter(rss) && (row.sample_count > 1 ? counter(cpu) : cpu === null)
+    && isLogicalId(peak?.event_id) && peak?.raw_ref?.artifact_id === artifact && isCorroborationRange(peak.raw_ref);
+}
+
+function validResources(run: StudyRun, blackout: boolean) {
+  const data = run.qemu_resources;
+  if (data?.schema_version !== 1 || data.experiment_id !== run.experiment_id || data.manifest_sha256 !== run.manifest_sha256
+    || !integer(data.retained_bytes?.raw_artifacts, 0, 256 * 1024 * 1024)
+    || !integer(data.retained_bytes.normalized_events, 0, 32 * 1024 * 1024)
+    || !data.resources || typeof data.resources !== 'object' || Array.isArray(data.resources)) return false;
+  const { analysis, simulator } = data.resources;
+  const roles = Object.keys(data.resources).length;
+  const { paired_generation_verification: paired, zero_nic_generation_verification: single } = data;
+  if (data.scope === 'unpaired-network-smoke') return blackout && roles === 0 && paired === undefined && single === undefined;
+  if (data.scope !== 'retained-qemu-resource-samples') return false;
+  if (blackout) return roles === 1 && paired === undefined && validSamples(analysis, 'host-qemu-stat')
+    && analysis.status !== 'not-selected' && single === (analysis.sample_count ? 'admission-bound' : undefined);
+  return roles === 2 && single === undefined && validSamples(analysis, 'paired-qemu-resources-analysis')
+    && validSamples(simulator, 'paired-qemu-resources-simulator')
+    && (analysis.status === 'not-selected') === (simulator.status === 'not-selected')
+    && (analysis.sample_count || simulator.sample_count
+      ? paired === 'admission-bound' || paired === 'legacy-unbound' : paired === undefined);
+}
+
+function protocolResult(run: StudyRun, kind: Protocol, shaped: boolean): Result {
+  const { fixture_receipt: receipt, independent, corroboration_status, expected_code: code } = run[kind];
+  if (!receipt || run.fixture_receipts.status !== 'complete') return 'not-met';
+  if (code === null) {
+    return receipt.outcome === 'unavailable' && (receipt.error === 'timeout' || receipt.error === 'socket-error')
+      && (independent.status === 'not-selected' || independent.status === 'no-linked-exchange')
+      ? 'expected-unavailable' : 'not-met';
+  }
+  // The reviewed address policy requires the simulator's single TEST-NET-1 answer.
+  const [pair] = independent.pairs;
+  const reply = independent.status === 'matched' && pair.code === code
+    && (kind !== 'dns' || code !== 0 || (pair.answers?.length === 1 && pair.answers[0] === '192.0.2.2'));
+  if (corroboration_status === 'corroborated' && reply) return 'corroborated';
+  return shaped && receipt.error === 'timeout' && (reply || independent.status === 'no-linked-exchange')
+    ? 'recorded-timeout' : 'not-met';
+}
+
+function validRun(run: StudyRun, world: StudyWorld, fixture: Network['fixture']) {
+  const blackout = world.name === 'blackout';
+  const { supervisor_wait: wait, paired_readiness: ready, trace_exit: trace } = run;
+  if (run.schema_version !== 1 || run.scope !== 'recorded-world-repeatability-run'
+    || run.world_sha256 !== world.world_sha256 || run.fixture?.sha256 !== fixture.sha256
+    || !messages(run.issues) || run.matches !== (run.issues.length === 0)
+    || !['completed', 'rejected', 'failed', 'cancelled', 'timed-out', 'interrupted'].includes(run.outcome)
+    || !['verified', 'failed', 'not-required'].includes(run.cleanup)
+    || !['complete', 'partial', 'unavailable'].includes(run.evidence_status)
+    || (run.recorded_exit_code !== null && !integer(run.recorded_exit_code, -(2 ** 31), 2 ** 31 - 1))
+    || !validResources(run, blackout)
+    || (trace !== null && (!validEventEnvelope(trace, run.experiment_id) || trace.event_type !== 'fixture-exit'
+      || trace.payload.fixture_id !== fixture.id || trace.payload.exit_code !== run.recorded_exit_code))
+    || (wait !== null && (run.evidence_status !== 'complete' || wait?.exit_code !== run.recorded_exit_code))
+    || (ready !== null && (blackout || !isCorroborationRange(ready?.link) || !isCorroborationRange(ready.service)))
+    || !run.dns || !run.http || !matchesCorroborationReport(networkForRun(run), run.experiment_id, run.manifest_sha256)) return false;
+  const receipts = run.fixture_receipts;
+  if (!['complete', 'missing', 'missing-artifact', 'incomplete'].includes(receipts?.status)
+    || (receipts.terminal !== null && (receipts.terminal?.raw_ref?.artifact_id !== 'fixture-stdout'
+      || !isCorroborationRange(receipts.terminal.raw_ref)))) return false;
+  const expected = receipts.status === 'complete' && receipts.dns && receipts.http
+    ? Number(receipts.dns.outcome === 'unavailable' || receipts.http.outcome === 'unavailable') : null;
+  const met = run.outcome === 'completed' && run.cleanup === 'verified' && !!wait && !!trace && (blackout || !!ready)
+    && expected !== null && receipts.terminal?.event === 'fixture_completed' && receipts.terminal.exit_code === expected
+    && run.recorded_exit_code === expected && run.dns.status !== 'not-met' && run.http.status !== 'not-met';
+  return run.expected_exit_code === expected && run.matches === met;
+}
+
+function validCounts(world: StudyWorld, kind: Protocol, policy: WorldConfig['network']) {
+  const summary = world.protocols?.[kind];
+  const results = Object.keys(RESULT_LABELS) as Result[];
+  const dns = policy.dns?.mode === 'simulated' ? (policy.dns.response === 'address' ? 0 : 3) : null;
+  const http = policy.http?.enabled ? policy.http.status_code : null;
+  const shaped = Boolean(policy.latency_ms || policy.packet_loss_percent);
+  return !!summary && summary.expected_code === (kind === 'dns' ? dns : http)
+    && world.runs.every(run => run[kind].expected_code === summary.expected_code
+      && JSON.stringify(run.fixture_receipts[kind]) === JSON.stringify(run[kind].fixture_receipt)
+      && run[kind].status === protocolResult(run, kind, shaped))
+    && results.every(status => summary.counts?.[status] === world.runs.filter(run => run[kind].status === status).length);
+}
+
+async function matchesStudy(study: WorldStudy, plan: Plan, digest: string, signal: AbortSignal) {
+  const names = Object.keys(WORLD_LABELS) as Name[];
+  if (plan?.version !== 1 || !plan.worlds || Object.keys(plan.worlds).length !== names.length
+    || study?.schema_version !== 6 || study.scope !== 'recorded-world-repeatability'
+    || study.plan_sha256 !== digest || study.ok !== study.recorded_outcomes_met
+    || study.fixture?.id !== 'network-smoke' || !isDigest(study.fixture.sha256)
+    || !messages(study.limitations) || !Array.isArray(study.worlds) || study.worlds.length !== names.length) return false;
+
+  const starts = new Map<string, bigint>();
+  for (const [index, name] of names.entries()) {
+    const world = study.worlds[index];
+    const selected = plan.worlds[name];
+    if (world?.name !== name || world.world?.name !== name || !world.world.network
+      || !isDigest(selected?.world_sha256) || world.world_sha256 !== selected.world_sha256
+      || !Array.isArray(selected.runs) || !Array.isArray(world.runs) || world.runs.length !== selected.runs.length
+      || world.runs.length < (name === 'blackout' ? 3 : 1) || world.runs.length > 8 || !messages(world.issues)) return false;
+    const config = new TextEncoder().encode(canonicalConfigJson(world.world));
+    if (await sha256Hex(config, 'Cannot hash the world configuration.', signal) !== selected.world_sha256) return false;
+    for (const run of world.runs) {
+      const start = instant(run?.timing?.started_at);
+      const end = instant(run?.timing?.ended_at);
+      if (start === null || end === null || !counter(run.timing.recorded_wall_duration_us)
+        || end - start !== BigInt(run.timing.recorded_wall_duration_us)
+        || !isRunId(run.experiment_id) || starts.has(run.experiment_id) || !isDigest(run.manifest_sha256)
+        || !selected.runs.some(pin => pin?.experiment_id === run.experiment_id && pin.manifest_sha256 === run.manifest_sha256)
+        || !validRun(run, world, study.fixture)) return false;
+      starts.set(run.experiment_id, start);
+    }
+    if (!validCounts(world, 'dns', world.world.network) || !validCounts(world, 'http', world.world.network)) return false;
+    const missing = [world.protocols.dns, world.protocols.http].filter(s => s.expected_code !== null && !s.counts.corroborated);
+    if (world.issues.length !== missing.length || world.recorded_outcomes_met !== (!missing.length && world.runs.every(run => run.matches))) return false;
+  }
+  const summary = study.timing_summary;
+  const ordered = [...starts].sort(([a, left], [b, right]) => Number(left - right) || a.localeCompare(b));
+  return starts.size <= 16 && summary?.run_count === starts.size && Array.isArray(summary.chronological_experiment_ids)
+    && summary.chronological_experiment_ids.length === starts.size && ordered.every(([id], i) => summary.chronological_experiment_ids[i] === id)
+    && study.ok === study.worlds.every(world => world.recorded_outcomes_met);
+}
+
+export async function reviewStudy(client: ResearchClient, file: File, pin: string, source: EvidenceSource,
+  signal: AbortSignal): Promise<ReportDocument<WorldStudy>> {
+  if (!file.size || file.size > 64 * 1024) throw new ResearchError('invalid_request', 'Select a nonempty study plan up to 64 KiB.');
+  const bytes = await file.arrayBuffer();
+  signal.throwIfAborted();
+  // Post the original selection without rounding any independent DNS scope identifiers.
+  const result = await client.verifyWorldStudy(new Blob([bytes]), pin, source, signal);
+  const plan = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as Plan;
+  const study = result.report as WorldStudy;
+  if (!await matchesStudy(study, plan, pin, signal)) {
+    throw new ResearchError('response', 'The returned world study does not match the pinned selection.');
+  }
+  signal.throwIfAborted();
+  return { ...result, report: study };
+}

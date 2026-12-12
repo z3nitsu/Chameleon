@@ -13,14 +13,16 @@ import { IsolationStudyWorkspace } from './IsolationStudyWorkspace';
 import { RunWorkspace, type PinnedEvidenceSelection } from './RunWorkspace';
 import { TopologyWorkspace } from './TopologyWorkspace';
 import { UdpProbeWorkspace } from './UdpProbeWorkspace';
+import { WorldStudyWorkspace } from './WorldStudyWorkspace';
 import { WorldWorkspace } from './WorldWorkspace';
 import './styles.css';
 
-type Screen = 'evidence' | 'compare' | 'udp-probes' | 'dns-studies' | 'isolation-studies' | 'enterprise-demo' | 'worlds' | 'topology' | 'controller';
+type Screen = 'evidence' | 'compare' | 'world-study' | 'udp-probes' | 'dns-studies' | 'isolation-studies' | 'enterprise-demo' | 'worlds' | 'topology' | 'controller';
 
 const screens: { id: Screen; label: string }[] = [
   { id: 'evidence', label: 'Evidence' },
   { id: 'compare', label: 'Compare' },
+  { id: 'world-study', label: 'World study' },
   { id: 'udp-probes', label: 'UDP probes' },
   { id: 'dns-studies', label: 'DNS studies' },
   { id: 'isolation-studies', label: 'Isolation studies' },
@@ -229,6 +231,9 @@ function Workspace({ session, disconnect }: { session: Session; disconnect: () =
           </div>
           <div hidden={screen !== 'compare'}>
             <CompareWorkspace client={client} runs={runs} onEvidence={showEvidence} onOpenWorld={showRecordedWorld} />
+          </div>
+          <div hidden={screen !== 'world-study'}>
+            <WorldStudyWorkspace client={client} onEvidence={showEvidence} onOpenWorld={showRecordedWorld} />
           </div>
           {screen === 'udp-probes' && <UdpProbeWorkspace client={client} />}
           {screen === 'dns-studies' && <DnsStudyWorkspace client={client} />}

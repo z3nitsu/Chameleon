@@ -101,6 +101,8 @@ The three observations are consistent across these traces. The guest trace clock
 
 ## Inspect one DNS result
 
+In the [World study view](RESEARCH.md#world-study), open each selection separately and select **Slow Internet**. Inspect both runs in each selection. Compare the DNS receipt with the TAP query and any retained response, then inspect the simulator access row. The original timeouts count as individual matches while leaving the world's DNS criterion unmet. The follow-up has two corroborated replies. Use the CLI below when the connected evidence spans several roots.
+
 Take `RUN_ID` and `PIN` from the selected run's `experiment_id` and `manifest_sha256`. Use the evidence root for that side. Set `QUERY_EVENT` to the run's `dns.tap_observation.request.event_id` when a request was retained.
 
 ```sh

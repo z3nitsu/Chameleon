@@ -13,6 +13,7 @@ import { checkPairedPackets, checkReportPackets } from './paired-packets.mjs';
 import { checkFileActivity } from './file-activity.mjs';
 import { checkProcessTree } from './process-tree.mjs';
 import { checkQuietCoverage } from './quiet-coverage.mjs';
+import { checkWorldStudy } from './world-study.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const python = process.env.CHAMELEON_PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3');
@@ -2804,13 +2805,14 @@ try {
   await page.getByRole('region', { name: 'Replay lineage verified', exact: true })
     .getByRole('heading', { name: 'Recorded network environments', exact: true }).waitFor();
 
+  await checkWorldStudy(page, session, { python, pythonOptions, primaryRoot, candidateRoot });
   assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
   await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
   await page.getByRole('heading', { name: 'Connect to the workspace' }).waitFor();
   assert.deepEqual(reportPosts, requestedReports);
   assert.deepEqual(errors, []);
   const source = installedCli === undefined ? 'checkout' : 'installed console';
-  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence, process lineage and file activity, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, fixture network corroboration, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
+  console.log(`Browser checks passed through the ${source} for authentication, scoped evidence, process lineage and file activity, Ethernet broker, UDP packets, local broker isolation, enterprise demo packets, native isolation and DNS study packets, finding timelines, comparison reports and exports, fixture network corroboration, five-world studies, replay preparation and verification, recorded world export, topology validation and export, and read-only controller status.`);
 } finally {
   await browser?.close();
   if (server && server.exitCode === null && server.signalCode === null) {

@@ -889,7 +889,7 @@ function isExitCode(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= -(2 ** 31) && value < 2 ** 31;
 }
 
-function isLogicalId(value: unknown): value is string {
+export function isLogicalId(value: unknown): value is string {
   return typeof value === 'string' && LOGICAL_ID.test(value);
 }
 
@@ -1022,7 +1022,7 @@ function isUdpBatch(packet: UdpProbeBatchPacket): boolean {
     && isUdpWorkload(packet) && matchesUdpLaunchRoster(packet);
 }
 
-function isRunId(value: unknown): value is string {
+export function isRunId(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
 }
 
@@ -1054,7 +1054,7 @@ function isIpv4Address(value: unknown): boolean {
   });
 }
 
-function isCorroborationRange(reference: RawReference | undefined): boolean {
+export function isCorroborationRange(reference: RawReference | undefined): boolean {
   return !!reference && isLogicalId(reference.artifact_id) && isDnsRange(reference, 64 * 1024 * 1024)
     && reference.length <= 32 * 1024;
 }
@@ -1157,7 +1157,7 @@ function isTcpTap({ tcp_tap: tap, dns }: FixtureNetworkCorroborationReport): boo
   return delta === null && status === 'timestamps-not-increasing' && (start === response || response === end);
 }
 
-function matchesCorroborationReport(report: FixtureNetworkCorroborationReport, runId: string, manifestSha256: string): boolean {
+export function matchesCorroborationReport(report: FixtureNetworkCorroborationReport, runId: string, manifestSha256: string): boolean {
   return report?.schema_version === 1 && report.scope === 'fixture-network-corroboration'
     && report.experiment_id === runId && report.manifest_sha256 === manifestSha256
     && report.fixture?.id === 'network-smoke' && isDigest(report.fixture.sha256) && isDigest(report.world_sha256)
@@ -1570,7 +1570,7 @@ function verifyWorkloadBytes(bytes: Uint8Array<ArrayBuffer>, workload: UdpProbeW
   }
 }
 
-async function sha256Hex(bytes: Uint8Array<ArrayBuffer>, message: string, signal?: AbortSignal): Promise<string> {
+export async function sha256Hex(bytes: Uint8Array<ArrayBuffer>, message: string, signal?: AbortSignal): Promise<string> {
   const subtle = globalThis.crypto?.subtle;
   if (subtle === undefined) throw new ResearchError('response', message);
   const digest = new Uint8Array(await subtle.digest('SHA-256', bytes));
@@ -1997,6 +1997,22 @@ export class ResearchClient {
 
   fixtureProfiles(baseline: string[], candidate: string[], signal?: AbortSignal): Promise<ReportDocument<FixtureProfileReport>> {
     return this.requestReport('/fixture-profiles', signal, { baseline, candidate });
+  }
+
+  async verifyWorldStudy(plan: Blob, pin: string, source: EvidenceSource, signal?: AbortSignal): Promise<ReportDocument<unknown>> {
+    if (!isDigest(pin) || (source !== 'primary' && source !== 'candidate') || !plan.size || plan.size > 64 * 1024) {
+      throw new ResearchError('invalid_request', 'Select a study plan up to 64 KiB, its canonical digest and an evidence source.');
+    }
+    const path = '/studies/worlds/verify' + query({ plan_sha256: pin, connected_source: source });
+    const response = await this.send(path, signal, plan);
+    const bytes = await readResponseBytes(response, MAX_SAVED_REPORT_BYTES, 'world study', signal);
+    signal?.throwIfAborted();
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    if (!response.ok) throw responseError(response, decode(text));
+    // Match --canonical output byte for byte, including large integers and the trailing LF.
+    const file = new Blob([bytes, '\n'], { type: 'application/json' });
+    const sha256 = await sha256Hex(new Uint8Array(await file.arrayBuffer()), 'Cannot hash the study report.', signal);
+    return { report: decodeCorroboration(text), file, sha256 };
   }
 
   async verifySavedReport(input: File, candidateSource?: EvidenceSource, signal?: AbortSignal): Promise<VerifiedSavedReport> {

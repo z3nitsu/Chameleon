@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+.world-study { overflow-wrap: anywhere; }
+.world-study h1 + p, .world-study h2 + p, .world-study h3 + p { margin-top: 5px; }
+.world-study .section-head { margin: 0; align-items: center; }
+.world-study summary { cursor: pointer; font-weight: 550; }
+.study-form {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(185px, 1.4fr) minmax(160px, auto) auto;
+  gap: 12px;
+  align-items: end;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+.study-form .field, .study-form .field > *, .world-study > *, .study-results > *, .study-run > * { min-width: 0; }
+.study-form .field > *, .study-form .button { width: 100%; min-height: 38px; }
+.study-results, .study-run, .study-help { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.study-help { max-width: 74ch; gap: 7px; }
+.study-table { background: var(--panel); border-bottom: 1px solid var(--line); }
+.study-table .data-table tbody th { background: transparent; }
+.study-table th, .study-table td { vertical-align: middle; }
+.study-table .data-table tr.study-selected { background: var(--accent-soft); }
+.study-table tr.study-selected th { border-inline-start: 3px solid var(--accent); padding-inline-start: 7px; }
+.study-table .subtle, .study-table td > .study-warning { font-size: 13px; }
+.study-duration svg { display: block; background: var(--line); fill: var(--accent); margin-top: 5px; }
+.study-met { color: var(--positive); font-weight: 600; }
+.study-warning { color: var(--error); font-weight: 600; }
+.study-run-choice { width: min(100%, 520px); }
+.study-run { margin-top: 6px; gap: 8px; }
+.study-run .compare-profile-table { background: var(--panel); }
+.study-run .compare-profile-table table { min-width: 560px; }
+.study-receipts { column-gap: 18px; padding: 3px 0 6px; }
+.study-measurements > * + *, .study-scope > * + * { margin-top: 8px; }
+.study-scope { border-top: 1px solid var(--line); padding-top: 12px; }
+.study-scope li + li { margin-top: 5px; }
+.study-run .compare-profile-inspector { background: var(--panel); border: 1px solid var(--line); }
+@media (max-width: 1120px) {
+  .study-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 620px) {
+  .study-form { grid-template-columns: minmax(0, 1fr); }
+  .study-table .data-table th, .study-table .data-table td { padding: 8px; }
+}
