@@ -72,7 +72,10 @@ class PairedStartupObservation:
 def _stable_runtime(runtime: ConnectedQemuRuntimeFacts) -> tuple[object, ...]:
     # Worker membership can change after resume. Each observation still checks
     # all sampled workers and binds their leader to the original generation.
-    return runtime.domain_name, runtime.pid, runtime.start_ticks, runtime.leader_uid, runtime.leader_apparmor_label, runtime.link
+    return (
+        runtime.domain_name, runtime.pid, runtime.start_ticks, runtime.leader_uid, runtime.leader_apparmor_label,
+        runtime.link.identity,
+    )
 
 
 def _same_ready_records(previous: PairedSimulatorStartupPoll, current: PairedSimulatorStartupPoll) -> bool:
@@ -120,7 +123,7 @@ def _observe_startup(
             paused.simulator.active, s.binding, domain_name=paused.simulator.qemu.domain_name,
             boot_policy=s.boot_policy, qemu_policy=s.qemu_policy, topology=topology,
             qemu_sha256=policy.provider.logs.qemu_sha256, output=s.output_identity,
-            directory=paused.simulator.directory_identity, budget=budget, operator_authorized=True,
+            directory=paused.simulator.directory_identity, budget=budget, operator_authorized=True, after_resume=True,
         )
         prior_serial = paused.logs.simulator_serial
         if (

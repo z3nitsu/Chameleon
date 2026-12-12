@@ -15,6 +15,7 @@ from xml.etree import ElementTree as ET
 from chameleon import qemu_console_attachment as attachment
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget, RunCancelled
+from chameleon.link_runtime import _match_link_fdinfo
 from chameleon.link_topology import LinkTopologyPolicy, NetworkNamespaceIdentity
 from chameleon.network_smoke_definition import build_network_smoke_definition, validate_network_smoke_definition
 from chameleon.qemu_executable import QemuExecutableError, QemuExecutableFacts
@@ -302,7 +303,7 @@ class QemuConsoleAttachmentTests(unittest.TestCase):
         self.syscall.assert_called_once()
         self.assertEqual(self.runtime.call_args_list, [call(
             ENDPOINT, BINDING, domain_name=NAME, kernel_path=BOOT_POLICY.kernel.path,
-            initrd_path=BOOT_POLICY.initrd.path, policy=self.qemu_policy,
+            initrd_path=BOOT_POLICY.initrd.path, policy=self.qemu_policy, after_resume=False,
         )] * 2)
         self.assertEqual([read for read in self.read.call_args_list if read.args[0] == PROC_FDINFO],
                          [call(PROC_FDINFO, "41", 512), call(PROC_FDINFO, "40", 512)] * 2)
@@ -314,6 +315,36 @@ class QemuConsoleAttachmentTests(unittest.TestCase):
         self.recheck_executable.assert_called_once_with(PROCESS, EXECUTABLE, self.budget)
         self.assertEqual(self.close.call_args_list,
                          [call(fd) for fd in (FD_SCAN, FD_SCAN, PROC_FDINFO, PROC_FDS, PROCESS, PROC, CONSOLE_PARENT)])
+
+    def test_only_running_simulator_accepts_a_new_packet_position_between_console_checks(self):
+        args = RUNTIME.link.arguments
+
+        def sample(position, *, inode=25):
+            raw = fdinfo(flags=0o2104002, position=position, inode=inode) + f"iff:\t{args.tap_name}\n".encode()
+            link = _match_link_fdinfo(args, fdinfo_fd=args.tap_fd, fdinfo=raw, after_resume=True)
+            return replace(RUNTIME, link=link)
+
+        first, last = sample(70), sample(147)
+        self.assertNotEqual(first.link.fdinfo_sha256, last.link.fdinfo_sha256)
+        self.runtime.side_effect = (first, last)
+        self.assertEqual(self.observe(after_resume=True).runtime, first)
+        self.assertEqual([item.kwargs["after_resume"] for item in self.runtime.call_args_list], [True, True])
+        for resumed, changed in (
+            (False, last), (True, sample(147, inode=26)), (True, replace(last, threads=())),
+            (True, replace(last, start_ticks=last.start_ticks + 1)),
+            (True, replace(last, link=replace(last.link, arguments=replace(args, tap_fd=args.tap_fd + 1)))),
+        ):
+            self.runtime.side_effect = (first, changed)
+            with self.subTest(resumed=resumed, changed=changed), self.assertRaisesRegex(
+                attachment.DirectConsoleAttachmentError, "runtime changed",
+            ):
+                self.observe(after_resume=resumed)
+
+    def test_running_simulator_requires_explicit_boolean(self):
+        for value in (1, None, "yes"):
+            with self.subTest(value=value), self.assertRaises(attachment.DirectConsoleAttachmentError):
+                self.observe(after_resume=value)
+        self.runtime.assert_not_called()
 
     def test_refuses_readable_nonappend_or_inheritable_writers_and_malformed_fdinfo(self):
         for raw in (fdinfo(flags=0o2106000), fdinfo(flags=0o2106002), fdinfo(flags=0o2104001),

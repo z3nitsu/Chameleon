@@ -166,7 +166,7 @@ def inspect_paired_direct_console(
     endpoint: LinkEndpointProjection, binding: LabBinding, *, domain_name: str, boot_policy: BootArtifactsPolicy,
     qemu_policy: QemuProcessPolicy, topology: LinkTopologyPolicy, qemu_sha256: str, output: LogIdentity,
     directory: LogIdentity,
-    budget: Budget, operator_authorized: bool,
+    budget: Budget, operator_authorized: bool, after_resume: bool = False,
 ) -> DirectConsoleAttachment:
     """Attribute direct serial output under the separately enrolled provider lease.
 
@@ -174,9 +174,12 @@ def inspect_paired_direct_console(
     logging configuration, and storage bounds for serial output and provider
     diagnostics. Exclude other writers, monitor changes, QEMU re-exec and FD
     rebinding throughout the sample. This read-only check supplies no
-    execution authority.
+    execution authority. Only the running simulator may advance its TAP
+    read position between observations of the same descriptor.
     """
     _require_scope(budget, operator_authorized)
+    if type(after_resume) is not bool:
+        raise DirectConsoleAttachmentError("Simulator resume state requires a Boolean")
     if type(topology) is not LinkTopologyPolicy or type(binding) is not LabBinding or type(endpoint) is not LinkEndpointProjection:
         raise DirectConsoleAttachmentError("Direct console attribution requires an enrolled simulator")
     simulator = topology.link.simulator
@@ -190,13 +193,14 @@ def inspect_paired_direct_console(
     def observe_runtime() -> ConnectedQemuRuntimeFacts:
         return inspect_paired_simulator_qemu_runtime(
             endpoint, binding, domain_name=domain_name, kernel_path=boot_policy.kernel.path,
-            initrd_path=boot_policy.initrd.path, policy=qemu_policy,
+            initrd_path=boot_policy.initrd.path, policy=qemu_policy, after_resume=after_resume,
         )
 
     host_boot = topology.namespace.boot_id
     runtime, executable, slots, mount = _inspect_direct_console(
         Path(simulator_probe_console_path(boot_policy, budget.run_id)), host_boot, boot_policy.directory_owner_uid,
         qemu_sha256, output, directory, budget, observe_runtime, max_bytes=MAX_SIMULATOR_STARTUP_BYTES,
+        after_resume=after_resume,
     )
     return DirectConsoleAttachment(budget.run_id, host_boot, binding.sha256, runtime, executable, directory, output, slots, mount)
 
@@ -285,7 +289,7 @@ def inspect_network_smoke_paired_direct_console(
 
 def _inspect_direct_console[RuntimeT: (ConnectedQemuRuntimeFacts, QemuRuntimeFacts)](
     path: Path, host_boot: str, owner: int, qemu_sha256: str, output: LogIdentity, directory: LogIdentity,
-    budget: Budget, observe_runtime: Callable[[], RuntimeT], *, max_bytes: int,
+    budget: Budget, observe_runtime: Callable[[], RuntimeT], *, max_bytes: int, after_resume: bool = False,
 ) -> tuple[RuntimeT, QemuExecutableFacts, tuple[int, int], int]:
     try:
         if read_host_boot_id() != host_boot:
@@ -326,7 +330,11 @@ def _inspect_direct_console[RuntimeT: (ConnectedQemuRuntimeFacts, QemuRuntimeFac
             _check_rollovers(path.name, console_parent)
             _check_chain(chain)
             budget.check()
-            if observe_runtime() != first:
+            last = observe_runtime()
+            stable = first == last
+            if after_resume:
+                stable = type(first) is ConnectedQemuRuntimeFacts and first.same_runtime(last)
+            if not stable:
                 raise DirectConsoleAttachmentError("The enrolled QEMU runtime changed across direct console observations")
             _require_generation(process, pid=first.pid, start_ticks=first.start_ticks, argv_sha256=argv_sha256)
             _recheck_qemu_executable(process, executable, budget)

@@ -70,6 +70,21 @@ class PairedStartupTests(unittest.TestCase):
         self.assertEqual(first.simulator.ready.service.readiness, later.simulator.ready.service.readiness)
         self.assertIs(self.simulator.poll_startup.call_args.kwargs["previous"], first.simulator)
 
+    def test_resumed_simulator_console_matches_the_original_tap_with_a_new_read_position(self):
+        before = self.paused.simulator.qemu.link
+        link = replace(before, fdinfo_sha256="1" * 64, zero_position_sha256=before.fdinfo_sha256)
+        current = replace(self.running_serial.runtime, link=link)
+        startup.inspect_paired_direct_console.return_value = replace(self.running_serial, runtime=current)
+        self.assertEqual(self.observe().serial.runtime.link, link)
+        self.assertIs(startup.inspect_paired_direct_console.call_args.kwargs["after_resume"], True)
+        for other in (
+            replace(link, zero_position_sha256="2" * 64),
+            replace(link, arguments=replace(link.arguments, tap_fd=link.arguments.tap_fd + 1)),
+        ):
+            startup.inspect_paired_direct_console.return_value = replace(self.running_serial, runtime=replace(current, link=other))
+            with self.subTest(link=other), self.assertRaises(startup.SimulatorWriterChanged):
+                self.observe()
+
     def test_rejects_analysis_leaving_its_admitted_state_during_readiness(self):
         self.analysis.check_paused.side_effect = (self.paused.analysis, replace(self.paused.analysis, log=None))
         with self.assertRaisesRegex(startup.PausedAnalysisChanged, "changed after simulator readiness"):
