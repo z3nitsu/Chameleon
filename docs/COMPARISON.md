@@ -119,6 +119,8 @@ chameleon evidence compare-paired-dns-measurements "$PLAN" \
 
 The study verifies every selected run before comparing guest observations. Each timing summary pools the datagrams observed before the cutoff within that cohort. The difference between cohort medians is an interval derived from the send brackets, and is unavailable when either cohort has no timely datagrams. The report gives exact attempt and cutoff counts, the original evidence ranges, and the software pins that matched, differed, or were unavailable. Save the report with the plan and sealed evidence. A comparison across deployments describes the selected runs under their recorded conditions. [Paired measurement evidence](COLLECTION.md#paired-network-smoke-startup)
 
+The simulator’s version 1 common archive digest omits the simulator boot record, simulator peer record and optional netem module. It includes the analysis peer record used by the queue profile. Independently enrolled links can therefore have different common digests even when all program bytes match. Verify both archive pins before comparing member names, modes and content hashes. [Archive member selection](../tools/build_simulator_image.py) · [Native study](STATUS.md#worlds-and-evidence)
+
 ### Verify recorded repeatability across worlds
 
 Use the same reviewed `network-smoke` v2 fixture and configured execution timeout for all runs. Select at least three distinct Blackout runs and at least one run in each of Ghost Internet, Broken Internet, Slow Internet, and Custom. Runs within each world must share their effective world, lab and snapshot, collector versions, and required collection policy. Retain the manifest digests and any independent DNS scopes needed to verify earlier captures.
