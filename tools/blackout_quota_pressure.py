@@ -22,11 +22,22 @@ _SPOOL_INODES = 4  # One directory and the three retained inputs.
 _BUNDLE_INODES = 16  # Directory, run, events, manifest and six raw/index pairs.
 _FAILED_WRITE_INODES = 2  # Candidate directory and empty run.json.
 REQUIRED_INODES = _SPOOL_INODES + _BUNDLE_INODES
+# Two claim directories, the spool root and the publication staging root.
+FRESH_INODES = 4 + 2 * REQUIRED_INODES
+# Each retained control file occupies at least one page. Account for both
+# per-run directories separately through the inode budget.
+_CONTROL_FILES = (_SPOOL_INODES - 1) + (_BUNDLE_INODES - 1)
+FRESH_FILE_LIMITS = (1,) * _CONTROL_FILES + STAGING_FILE_LIMITS
 _STAGES = ("baseline", "staged", "filled", "full", "released", "recovered")
 _COUNTERS = {
     "errno", "bytes_written", "capacity_bytes", "inode_capacity", "filler_inode_charge",
     "retained_growth_bytes", "retained_growth_inodes",
 }
+
+
+def supported_block_size(block: int) -> bool:
+    """Require page sizes the saved pressure report can represent."""
+    return 4096 <= block <= 65536 and block & (block - 1) == 0
 
 
 def verify_filled_space(staged: QuotaSpace, filled: QuotaSpace, allocation: QuotaExhaustion) -> int:
@@ -76,7 +87,7 @@ class QuotaPressure:
             or not 0 < policy.capacity_bytes <= MAX_QUALIFICATION_VOLUME_BYTES
             or self.allocation.capacity_bytes != policy.capacity_bytes or self.allocation.errno != errno.ENOSPC
             or self.allocation.bytes_written <= 0
-            or not 4096 <= block <= 65536 or block & (block - 1) or policy.capacity_bytes % block
+            or not supported_block_size(block) or policy.capacity_bytes % block
             or any(
                 not 0 <= sample.available_bytes < policy.capacity_bytes or sample.available_bytes % block
                 or not 0 <= sample.available_inodes < policy.inode_capacity

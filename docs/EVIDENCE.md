@@ -74,8 +74,19 @@ This [operator test](../tools/qualify_blackout_quota.py) uses the reviewed smoke
 
 1. Provision a fresh dedicated tmpfs in a disposable mount namespace as described [above](#qualify-recovery-after-storage-exhaustion). Prepare its mount policy while empty. Keep the mount, namespace and boot stable throughout. Reserve separate devices for evidence and for the state and disk. Keep logs, enrollment files, reports and every other writer off the tmpfs.
 2. As the nonroot operator, create only `$VOLUME/evidence` with mode `0700`. Use a fresh [version 2 enrollment](#independent-evidence-storage) with this exact directory, its device and inode, and the same byte and inode totals as the mount policy. Use a new private state directory and a dedicated VM identity. Existing deployments retain their original enrollment.
-3. With approval for the baseline, [run the Blackout control](INSTALL.md#run-and-recover-blackout). Require a clean first run with the original smoke fixture, exit zero, complete required observations, at least one QEMU resource sample and verified cleanup. Verify the sealed bundle. Record its experiment ID and manifest SHA-256 independently as `CONTROL_ID` and `CONTROL_PIN`.
-4. With approval for the second boot and publication failure, run the following command from the matching checkout in the same namespace. Use a new private report path on durable storage.
+3. Before registering the VM, run the [read-only storage check](../tools/check_blackout_quota.py) in that namespace. Use the same protected lab, world and mount policy files throughout the trial.
+
+   ```sh
+   python3 -B -m tools.check_blackout_quota --lab "$LAB" --state "$STATE" \
+     --world "$BLACKOUT_WORLD" --mount-policy "$POLICY"
+   ```
+
+   Require exit zero, scope `blackout-quota-storage-preflight` and `ok: true`. Keep the deployment, world and canonical mount policy digests for comparison with the final report. On refusal, `stage` identifies the failed check. For `mount-policy`, compare both limits and the enrolled child with the saved policy. For `registration`, check the disk identity and use a fresh deployment. Preserve all existing registrations and journals.
+
+   The check requires empty state and evidence directories, all data blocks free and at least 44 available inodes. It counts one page per nonempty retained control file, rounds each second-run staging limit up to a page and leaves at least one page for the filler. The minimum with 4 KiB pages is 884,736 bytes. Actual captures and publication can need more. The check creates no state, reserves no space and makes no provider calls. `provider_checked` is always false.
+
+4. With approval for the baseline, [run the Blackout control](INSTALL.md#run-and-recover-blackout). Require a clean first run with the original smoke fixture, exit zero, complete required observations, at least one QEMU resource sample and verified cleanup. Verify the sealed bundle. Record its experiment ID and manifest SHA-256 independently as `CONTROL_ID` and `CONTROL_PIN`.
+5. With approval for the second boot and publication failure, run the following command from the matching checkout in the same namespace. Use a new private report path on durable storage.
 
 ```sh
 (
@@ -87,11 +98,11 @@ This [operator test](../tools/qualify_blackout_quota.py) uses the reviewed smoke
 )
 ```
 
-Before launch, the tool checks the baseline, available staging capacity and the enrolled directory inventory. The controller records the second result and verifies reset before the tool opens an unnamed filler file. The allocator and publisher must each report `ENOSPC`. While the filler is held, the first bundle must remain readable, the second capture must match its staging digests, and the controller must record publication as pending. The tool closes the filler, rechecks both observations and asks a fresh controller to retry only that publication. It compares the resulting bundle with the original staged inputs and the controller lifecycle through `finish`.
+Before the second launch, the tool checks the retained baseline, current staging capacity and the enrolled directory inventory. The controller records the second result and verifies reset before the tool opens an unnamed filler file. The allocator and publisher must each report `ENOSPC`. While the filler is held, the first bundle must remain readable, the second capture must match its staging digests, and the controller must record publication as pending. The tool closes the filler, rechecks both observations and asks a fresh controller to retry only that publication. It compares the resulting bundle with the original staged inputs and the controller lifecycle through `finish`.
 
 Require exit zero, `ok: true`, scope `native-blackout-evidence-quota`, two distinct run IDs, verified cleanup, zero additional provider mutations and no pending publication. Cancellation observed before allocation skips the filler. After exhaustion, the tool releases the filler and checks the original recovery inputs even if the operator cancels. A cancelled test cannot establish a passing result.
 
-The report's `filesystem.samples` records the block size, available data bytes and available inodes at six points. Each sample uses the open evidence directory and checks the mount identity before and after reading the counters.
+Compare `deployment_sha256`, `world_sha256` and `mount_policy_sha256` with the preflight result. The report's `filesystem.samples` records the block size, available data bytes and available inodes at six points. Each sample uses the open evidence directory and checks the mount identity before and after reading the counters.
 
 | Sample | Expected observation |
 | --- | --- |

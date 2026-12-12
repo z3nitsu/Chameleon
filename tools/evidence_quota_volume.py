@@ -217,22 +217,27 @@ def require_evidence_mount(policy: DirectLogStoragePolicy, evidence: EvidenceSto
 @contextmanager
 def enrolled_qualification_volume(
     policy: DirectLogStoragePolicy, state_root: Path, evidence: EvidenceStoragePolicy,
+    *, fresh_state: LogIdentity | None = None,
 ) -> Iterator[_QualificationVolume]:
     """Pin the existing evidence child of a dedicated disposable tmpfs.
 
     The caller verifies the managed evidence claim and retained baseline
     before introducing pressure. Never create or remove the enrolled root.
+    Supply fresh_state only for a read-only inspection before registration.
     """
     if type(evidence) is not EvidenceStoragePolicy:
         raise QualificationVolumeError("Quota qualification requires the independent evidence enrollment")
-    with _qualification_volume(policy, state_root, evidence) as volume:
+    with _qualification_volume(policy, state_root, evidence, fresh_state=fresh_state) as volume:
         yield volume
 
 
 @contextmanager
 def _qualification_volume(
     policy: DirectLogStoragePolicy, state_root: Path, evidence: EvidenceStoragePolicy | None,
+    *, fresh_state: LogIdentity | None = None,
 ) -> Iterator[_QualificationVolume]:
+    if fresh_state is not None and (type(fresh_state) is not LogIdentity or evidence is None):
+        raise QualificationVolumeError("A fresh inspection requires the enrolled child and exact state identity")
     if (
         type(policy) is not DirectLogStoragePolicy or not 0 < policy.capacity_bytes <= MAX_QUALIFICATION_VOLUME_BYTES
         or not isinstance(state_root, Path) or not _canonical_path(state_root.as_posix())
@@ -260,10 +265,15 @@ def _qualification_volume(
         mount_identity = _private_directory(mount.initial, owner)
         if mount_identity != policy.directory_identity or state_identity.device == mount_identity.device:
             raise QualificationVolumeError("Quota qualification requires the enrolled tmpfs and an independent state device")
+        if fresh_state is not None and fresh_state != state_identity:
+            raise QualificationVolumeError("The fresh state directory changed before quota inspection")
+        # A live trial updates its directories. A preflight must keep the
+        # original metadata even if an intervening writer removes its entry.
+        check_leaf = _check_chain if fresh_state is not None else _refresh_leaf
         fcntl.flock(mount.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         inspect_direct_log_storage(policy, _budget())
-        _refresh_leaf(state_chain)
-        _refresh_leaf(mount_chain)
+        check_leaf(state_chain)
+        check_leaf(mount_chain)
         if evidence is None:
             if _names(mount.fd, directory_flags):
                 raise QualificationVolumeError("Quota qualification requires an empty dedicated mount")
@@ -287,11 +297,13 @@ def _qualification_volume(
 
         def recheck(budget: Budget) -> None:
             inspect_direct_log_storage(policy, budget)
-            _refresh_leaf(state_chain)
-            _refresh_leaf(mount_chain)
-            _refresh_leaf(workspace_chain)
             if _names(mount.fd, directory_flags) != (name,):
                 raise QualificationVolumeError("The dedicated mount contains entries outside the qualification workspace")
+            if fresh_state is not None and (_names(state_chain[-1].fd, directory_flags) or _names(directory, directory_flags)):
+                raise QualificationVolumeError("Quota preflight requires empty state and evidence directories")
+            check_leaf(state_chain)
+            check_leaf(mount_chain)
+            check_leaf(workspace_chain)
 
         volume = _QualificationVolume(root / name, workspace_identity, directory, policy, recheck)
         if evidence is None:
@@ -306,8 +318,8 @@ def _qualification_volume(
         finally:
             volume._active = False
             volume._release()
-            _refresh_leaf(mount_chain)
-            _refresh_leaf(workspace_chain)
+            check_leaf(mount_chain)
+            check_leaf(workspace_chain)
             if evidence is None and not _names(directory, directory_flags):
                 os.rmdir(name, dir_fd=mount.fd)
                 os.fsync(mount.fd)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+from contextlib import contextmanager
 from dataclasses import replace
 import errno
 import os
@@ -236,6 +237,33 @@ class WorkspaceScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(volume.QualificationVolumeError, "closed"):
             work.verify()
 
+    def test_preflight_requires_the_original_state_and_empty_directories_until_exit(self):
+        contents = {2: (), 3: ("evidence",), 6: ()}
+        self.names.side_effect = lambda fd, _flags: contents[fd]
+
+        def preflight(identity=LogIdentity(18, 3)):
+            return volume.enrolled_qualification_volume(POLICY, STATE, EVIDENCE, fresh_state=identity)
+
+        with self.assertRaisesRegex(volume.QualificationVolumeError, "state directory changed"):
+            with preflight(LogIdentity(18, 4)):
+                self.fail("accepted a replacement state")
+        with patch.object(volume, "_check_chain"):
+            with preflight() as work:
+                work.verify()
+            for fd in (2, 6):
+                with self.subTest(fd=fd, stage="entry"), self.assertRaisesRegex(volume.QualificationVolumeError, "empty"):
+                    contents[fd] = ("retained",)
+                    with preflight():
+                        self.fail("pre-existing entry accepted")
+                contents[fd] = ()
+                with self.subTest(fd=fd, stage="exit"), self.assertRaisesRegex(volume.QualificationVolumeError, "empty"):
+                    with preflight():
+                        contents[fd] = ("late",)
+                contents[fd] = ()
+        self.calls.mkdir.assert_not_called()
+        self.calls.rmdir.assert_not_called()
+        self.calls.fsync.assert_not_called()
+
     def test_missing_or_mismatched_enrollment_never_selects_a_fresh_workspace(self):
         for evidence in (
             None, replace(EVIDENCE, directory=MOUNT.as_posix()), replace(EVIDENCE, directory="/elsewhere/evidence"),
@@ -300,7 +328,8 @@ class EnrolledDirectoryTests(unittest.TestCase):
         self.assertTrue(0 <= sample.available_bytes <= policy.capacity_bytes)
         self.assertTrue(0 <= sample.available_inodes <= policy.inode_capacity)
 
-    def test_real_directory_lock_and_path_replacement_without_allocating_a_filler(self):
+    @contextmanager
+    def _enrollment(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch).resolve()
             mount, state = root / "volume", root / "state"
@@ -324,18 +353,43 @@ class EnrolledDirectoryTests(unittest.TestCase):
                 patch.object(volume, "_private_directory", side_effect=observed_identity),
                 patch.object(volume, "inspect_direct_log_storage"),
             ):
-                with volume.enrolled_qualification_volume(policy, state, evidence) as work:
-                    with self.assertRaises(BlockingIOError):
-                        with volume.enrolled_qualification_volume(policy, state, evidence):
-                            self.fail("another qualification held the same mount")
-                    (child / "control").write_bytes(b"preserved")
-                    work.verify()
-                    original = child.rename(root / "original")
-                    child.mkdir(mode=0o700)
-                    try:
-                        with self.assertRaisesRegex(BootArtifactError, "path changed"):
-                            work.verify()
-                    finally:
-                        child.rename(root / "replacement")
-                        original.rename(child)
-                self.assertEqual((child / "control").read_bytes(), b"preserved")
+                yield policy, state, evidence, observed_identity(state.stat(), owner)
+
+    def test_real_preflight_detects_transient_writers_and_unchanged_directories_remain_empty(self):
+        with self._enrollment() as (policy, state, evidence, identity):
+            child = Path(evidence.directory)
+
+            def preflight():
+                return volume.enrolled_qualification_volume(policy, state, evidence, fresh_state=identity)
+
+            with preflight() as work:
+                work.verify()
+            for directory in (state, child, child.parent):
+                os.utime(directory, ns=(1_000_000_000, 1_000_000_000))
+                with self.subTest(directory=directory), self.assertRaisesRegex(BootArtifactError, "path changed"):
+                    with preflight():
+                        transient = directory / "transient"
+                        transient.touch()
+                        transient.unlink()
+            self.assertEqual(list(child.iterdir()), [])
+            self.assertEqual(list(state.iterdir()), [])
+            self.assertEqual(list(child.parent.iterdir()), [child])
+
+    def test_real_directory_lock_and_path_replacement_without_allocating_a_filler(self):
+        with self._enrollment() as (policy, state, evidence, _identity):
+            root, child = state.parent, Path(evidence.directory)
+            with volume.enrolled_qualification_volume(policy, state, evidence) as work:
+                with self.assertRaises(BlockingIOError):
+                    with volume.enrolled_qualification_volume(policy, state, evidence):
+                        self.fail("another qualification held the same mount")
+                (child / "control").write_bytes(b"preserved")
+                work.verify()
+                original = child.rename(root / "original")
+                child.mkdir(mode=0o700)
+                try:
+                    with self.assertRaisesRegex(BootArtifactError, "path changed"):
+                        work.verify()
+                finally:
+                    child.rename(root / "replacement")
+                    original.rename(child)
+            self.assertEqual((child / "control").read_bytes(), b"preserved")
