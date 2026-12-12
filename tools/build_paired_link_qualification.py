@@ -35,6 +35,7 @@ _MODULE_DIRECTORY = "etc/chameleon/paired-link-modules"
 _MODULE_ORDER = ("llc", "stp", "bridge", "tun", "nfnetlink", "libcrc32c", "nf_tables", "nft_meta_bridge", "nfnetlink_hook")
 _GUEST = "fixture/qualify_paired_link_guest.py"
 _FRAME_GUEST = "fixture/qualify_link_guest.py"
+_CONTROL_GUEST = "fixture/qualify_paired_controls.py"
 _MAX_SOURCE_FILES = 512
 _MAX_SOURCE_BYTES = 128 * 1024
 _MAX_ALL_SOURCE_BYTES = 8 * 1024 * 1024
@@ -57,13 +58,16 @@ class PairedLinkQualificationImageReceipt:
     archive_sha256: str
     archive_bytes: int
     rendered_sha256: str | None = None
+    paired_controls: bool = False
 
     def to_dict(self) -> dict[str, object]:
         fields = asdict(self)
+        del fields["paired_controls"]
         if self.rendered_sha256 is not None:
             return {"schema_version": 1, "scope": "bridge-counted-frame-qualification-image", **fields}
         del fields["rendered_sha256"]
-        return {"schema_version": 1, "scope": "paired-link-qualification-image", **fields}
+        scope = "paired-link-controls-image" if self.paired_controls else "paired-link-qualification-image"
+        return {"schema_version": 1, "scope": scope, **fields}
 
 
 def _module_files(
@@ -101,6 +105,9 @@ def _project_sources(guest: str) -> dict[str, bytes]:
     paths = tuple(name for name in _tracked_files(_ROOT) if name.startswith("chameleon/"))
     if len(paths) > _MAX_SOURCE_FILES or len({name.casefold() for name in paths}) != len(paths):
         raise PairedLinkQualificationBuildError("The tracked Python source inventory exceeds its bounds or repeats a path")
+    controls = {"chameleon/paired_control_session.py", "chameleon/paired_link_controls.py"}
+    if guest == _CONTROL_GUEST and not controls.issubset(paths):
+        raise PairedLinkQualificationBuildError("The tracked sources omit the paired control session or verifier")
     files = {}
     total = 0
     for path in paths:
@@ -109,7 +116,9 @@ def _project_sources(guest: str) -> dict[str, bytes]:
         if len(content) > _MAX_SOURCE_BYTES or total > _MAX_ALL_SOURCE_BYTES:
             raise PairedLinkQualificationBuildError("The tracked Python sources exceed their byte bounds")
         files[str(_STDLIB / path)] = content
-    files[guest] = probe._read_source(_ROOT / "tools" / PurePosixPath(guest).name, _MAX_SOURCE_BYTES, "Qualification guest")
+    # The paired profiles share a runner. Its archive path fixes the permitted boot marker and commands.
+    source = _GUEST if guest == _CONTROL_GUEST else guest
+    files[guest] = probe._read_source(_ROOT / "tools" / PurePosixPath(source).name, _MAX_SOURCE_BYTES, "Qualification guest")
     return files
 
 
@@ -127,12 +136,17 @@ def _require_elf_closure(files: dict[str, bytes]) -> None:
 def build_paired_link_qualification(
     busybox: Path, busybox_sha256: str, runtime_root: Path, runtime_manifest: Path, runtime_manifest_sha256: str,
     kernel_release: str, output: Path, *, modules: tuple[ModuleInput, ...] = (), frame_controls: bool = False,
+    paired_controls: bool = False,
 ) -> PairedLinkQualificationImageReceipt:
     """Build one exclusive image with a pinned runtime and guest-kernel module roster."""
     try:
-        if type(frame_controls) is not bool:
-            raise PairedLinkQualificationBuildError("Guest fixture selection requires an explicit boolean")
+        if type(frame_controls) is not bool or type(paired_controls) is not bool:
+            raise PairedLinkQualificationBuildError("Guest fixture selection requires explicit booleans")
+        if frame_controls and paired_controls:
+            raise PairedLinkQualificationBuildError("Choose only one qualification guest profile")
         guest = _FRAME_GUEST if frame_controls else _GUEST
+        if paired_controls:
+            guest = _CONTROL_GUEST
         if type(kernel_release) is not str or _KERNEL_RELEASE.fullmatch(kernel_release) is None:
             raise PairedLinkQualificationBuildError("Supply the exact canonical qualification kernel release")
         if output.resolve().is_relative_to(runtime_root.resolve(strict=True)):
@@ -182,6 +196,7 @@ def build_paired_link_qualification(
             len(expected), runtime_bytes, runtime._sha256(archive), len(archive),
             # Firewall rendering uses interface names. The live fixture observes its own indices.
             runtime._sha256(render_counted_firewall(bridge_frame_policy(4))) if frame_controls else None,
+            paired_controls=paired_controls,
         )
         probe._write_new(output, archive)
         return receipt
@@ -201,7 +216,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kernel-release", required=True)
     parser.add_argument("--module", action="append", nargs=3, metavar=("NAME", "FILE", "SHA256"), default=[],
                         help="Stage one reviewed uncompressed kernel module")
-    parser.add_argument("--frame-controls", action="store_true", help="Build the bridge frame test with ingress drop counters")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--frame-controls", action="store_true", help="Build the bridge frame test with ingress drop counters")
+    profile.add_argument("--paired-controls", action="store_true", help="Build the idle paired check and fixed TAP transfer controls")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
@@ -209,6 +226,7 @@ def main(argv: list[str] | None = None) -> int:
         receipt = build_paired_link_qualification(
             args.busybox, args.busybox_sha256, args.runtime_root, args.runtime_manifest, args.runtime_manifest_sha256,
             args.kernel_release, args.output, modules=modules, frame_controls=args.frame_controls,
+            paired_controls=args.paired_controls,
         )
     except PairedLinkQualificationBuildError as exc:
         parser.exit(1, f"{exc}\n")

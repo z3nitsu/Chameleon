@@ -24,14 +24,20 @@ from chameleon.link_firewall import MAX_FIREWALL_JSON_BYTES, render_link_firewal
 from chameleon.link_topology import LinkTopologyPolicy, NetworkNamespaceIdentity
 from chameleon.link_upper_state import _require_sysfs
 from chameleon.paired_lab_config import load_paired_link, parse_paired_link_enrollment
+from chameleon.paired_link_controls import MAX_CONTROL_REPORT_BYTES
 from chameleon.paired_link_qualification_console import (
+    COMBINED_GUEST_SECONDS, CONTROL_COMMAND_SECONDS, PAIRED_CONTROL_GUEST_VERSION,
     LINK_CHECK_SECONDS, MAX_PAIRED_LINK_LISTING_BYTES, PAIRED_LINK_GUEST_VERSION, verify_paired_link_record,
 )
 from chameleon.qualification_uart import QualificationUartError, configure_output_console, drain_output_console
 from chameleon.route_netlink import require_loopback_only
 
 
+_IDLE_FILE = "/fixture/qualify_paired_link_guest.py"
+_CONTROL_FILE = "/fixture/qualify_paired_controls.py"
 _MARKER = b"chameleon.paired_link_qualification=1"
+_CONTROL_MARKER = b"chameleon.paired_link_qualification=2"
+_CONTROL_PREFIX = f"CHAMELEON_PAIRED_LINK_QUALIFICATION_V{PAIRED_CONTROL_GUEST_VERSION} ".encode("ascii")
 _PREFIX = f"CHAMELEON_PAIRED_LINK_QUALIFICATION_V{PAIRED_LINK_GUEST_VERSION} ".encode("ascii")
 _SCOPE = "guest-paired-link-qualification"
 _BRIDGE = "chpaired0"
@@ -80,7 +86,16 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+def _required_marker(path: str) -> bytes:
+    if path == _IDLE_FILE:
+        return _MARKER
+    if path == _CONTROL_FILE:
+        return _CONTROL_MARKER
+    raise QualificationError("Unknown paired guest archive entry")
+
+
 def _guest_kernel() -> str:
+    marker = _required_marker(__file__)
     kernel = os.uname()
     if (
         os.getresuid() != (0, 0, 0) or os.getresgid() != (0, 0, 0) or kernel.machine != "x86_64"
@@ -95,7 +110,7 @@ def _guest_kernel() -> str:
         tokens = cmdline.split()
         if (
             not cmdline.endswith(b"\n") or any(byte in cmdline for byte in (b"\0", b'"', b"'", b"\\")) or b"--" in tokens
-            or [token for token in tokens if token.startswith(b"chameleon.")] != [_MARKER]
+            or [token for token in tokens if token.startswith(b"chameleon.")] != [marker]
             or any(token == b"ipv6.disable" or token.startswith(b"ipv6.disable=") for token in tokens)
         ):
             raise QualificationError("Unexpected guest boot arguments")
@@ -272,8 +287,37 @@ def _inspect_link(prepared: _PreparedLink, deadline: float, release: str) -> byt
     return document
 
 
+def _exercise_link(prepared: _PreparedLink, deadline: float, idle: bytes) -> bytes:
+    """Require a complete idle observation before either temporary attachment."""
+    observation = verify_paired_link_record(idle, PAIRED_LINK_GUEST_VERSION)
+    prepared.require_original()
+    if canonical_json(observation["enrollment"]) != canonical_json(prepared.enrollment):
+        raise QualificationError("The idle observation uses a different link enrollment")
+    started = monotonic_ns()
+    raw = _run(
+        (*_CLI, "qualify-link-controls", "--enrollment", str(_ENROLLMENT_PATH),
+         "--operator-authorized", "--exclusive-idle-link"),
+        deadline=deadline, seconds=CONTROL_COMMAND_SECONDS, limit=MAX_CONTROL_REPORT_BYTES,
+    )
+    finished = monotonic_ns()
+    prepared.require_original()
+    listing = _run(
+        (_NFT, "--json", "--handle", "list", "ruleset"), deadline=deadline, limit=MAX_PAIRED_LINK_LISTING_BYTES,
+    )
+    if b64encode(listing).decode("ascii") != observation["ruleset_base64"]:
+        raise QualificationError("The native listing changed during the transfer series")
+    prepared.require_original()
+    document = canonical_json({
+        **observation, "schema_version": PAIRED_CONTROL_GUEST_VERSION, "controls": decode_json_object(raw),
+        "controls_started_ns": started, "controls_finished_ns": finished,
+    })
+    verify_paired_link_record(document, PAIRED_CONTROL_GUEST_VERSION)
+    return document
+
+
 def _emit(document: bytes) -> None:
-    line = _PREFIX + document + b"\n"
+    prefix = _CONTROL_PREFIX if __file__ == _CONTROL_FILE else _PREFIX
+    line = prefix + document + b"\n"
     if sys.stdout.buffer.write(line) != len(line):
         raise QualificationError("Incomplete paired guest console record")
     sys.stdout.buffer.flush()
@@ -299,7 +343,9 @@ def _poweroff() -> NoReturn:
 def main() -> int:
     if sys.platform != "linux" or os.getpid() != 1:
         return 2
-    deadline = monotonic() + _OVERALL_SECONDS
+    combined = __file__ == _CONTROL_FILE
+    start = monotonic()
+    deadline = start + _OVERALL_SECONDS
     try:
         release = _guest_kernel()
         configure_output_console(sys.stdout.fileno())
@@ -318,6 +364,12 @@ def main() -> int:
             stage = "CHECK_LINK"
             document = _inspect_link(prepared, deadline, release)
             pinned.recheck()
+            if combined:
+                stage = "LINK_CONTROLS"
+                _remaining(deadline)
+                deadline = start + COMBINED_GUEST_SECONDS
+                document = _exercise_link(prepared, deadline, document)
+                pinned.recheck()
         stage = "REPORT"
         _remaining(deadline)
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):

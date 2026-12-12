@@ -643,6 +643,14 @@ The fixture reads the full native nftables listing once more after the check. Th
 
 Earlier consoles remain readable. Version 2 retains four idle driver replies in `link_check.tap_channels` but lacks the rest of the observation needed to recompute its digest. Version 1 has no queue readings. The [bridge frame tests](#verify-a-retained-guest-bridge-qualification) use a separate fixture and record format.
 
+#### Exercise the paired control session inside a disposable guest
+
+For a rehearsal of [the active maintenance check](INSTALL.md#exercise-an-idle-paired-link), use the same verified inputs and add `--paired-controls` to the image builder. Require receipt scope `paired-link-controls-image`. This option installs the same Python runner under a separate, fixed archive path. The init wrapper and Python both require the matching kernel marker `chameleon.paired_link_qualification=2`. Leave the IPv6 sysctls available. A boot argument cannot enable transfers on an idle-only image. The counted bridge profile and this option are mutually exclusive.
+
+Keep the same external zero-NIC, diskless and output-only checks. Use a 180-second host deadline and a 256 KiB console limit. The guest retains the 60-second preparation and idle deadline. It runs `qualify-link-controls` only after the complete version 3 idle observation verifies. It checks the original enrollment and firewall listing again after both TAP descriptors close. A failed command, changed input or unconfirmed console drain invalidates the series.
+
+Verify the original console and its independently saved SHA-256 with the same `verify-paired-link-qualification` command. The combined fixture emits one `CHAMELEON_PAIRED_LINK_QUALIFICATION_V4` record of at most 224 KiB. It includes the idle fields and a complete version 2 transfer report in `controls`. The two inspections must have distinct IDs and the same stable host policy. The 70-second transfer command interval must follow the idle command and cover the original host readings. The combined guest work has a 135-second deadline, leaving time for serial output and shutdown. This rehearsal measures the link built inside the guest. [Deployment qualification](INSTALL.md#match-host-controls-to-paused-admission) requires separate reports from the actual host namespace and its paused journals.
+
 ### Guest-local netem calibration
 
 The separate Linux calibration tool uses the fixed `chameleon.netem_qualification=1 ipv6.disable=1` boot parameters. Start from the reviewed disposable image and exact kernel and iproute2 builds. Independently verify that the VM has zero NICs before boot and that it has stopped before retaining its original output-only console. Guest PID 1 starts with loopback as its sole interface and creates two guest-owned TAPs for the fixed Ethernet probes. [Calibration guest](../tools/qualify_netem_guest.py)

@@ -22,6 +22,7 @@ from chameleon.paired_lab_config import parse_paired_link_enrollment
 from chameleon.paired_link_qualification_console import (
     MAX_PAIRED_LINK_RECORD_BYTES, verify_paired_link_qualification_console,
 )
+from test_paired_link_guest_controls import controls_receipt
 from test_paired_link_observation_console import observation_receipt
 from test_paired_link_qualification_console import TOPOLOGY
 from tools import qualify_paired_link_guest as guest
@@ -114,6 +115,65 @@ class GuestLinkChannelsTests(unittest.TestCase):
         result = verify_paired_link_qualification_console(console, sha256=sha256(raw).hexdigest())
         self.assertEqual(result["link_check"], self.check)
         self.assertEqual(result["record"], {"offset": 0, "length": len(raw)})
+
+    def test_only_the_installed_guest_name_selects_the_boot_marker(self):
+        self.assertEqual(guest._required_marker("/fixture/qualify_paired_controls.py"), b"chameleon.paired_link_qualification=2")
+        self.assertEqual(guest._required_marker("/fixture/qualify_paired_link_guest.py"), b"chameleon.paired_link_qualification=1")
+        for path in ("/fixture/qualify_link_guest.py", "/other/qualify_paired_controls.py", "qualify_paired_controls.py"):
+            with self.subTest(path=path), self.assertRaises(guest.QualificationError):
+                guest._required_marker(path)
+
+    def combined_boot(self, *, change_listing=False, replace_enrollment=False, change_row=False):
+        record = controls_receipt()
+        if change_row:
+            record["controls"]["controls"][0]["received"] = None
+
+        def command(argv, *, deadline, **kwargs):
+            if "qualify-link-controls" not in argv:
+                return self.command(argv, deadline=deadline, **kwargs)
+            self.assertTrue(self.checked)
+            self.assertEqual(argv, (
+                *guest._CLI, "qualify-link-controls", "--enrollment", str(guest._ENROLLMENT_PATH),
+                "--operator-authorized", "--exclusive-idle-link",
+            ))
+            self.assertEqual(kwargs, {"seconds": 70, "limit": 128 * 1024})
+            if change_listing:
+                self.listing += b" "
+            if replace_enrollment:
+                path = guest._ENROLLMENT_PATH
+                original = path.rename(path.with_suffix(".prior"))
+                path.write_bytes(original.read_bytes())
+            return canonical_json(record["controls"])
+
+        self.run.side_effect = command
+        readings = [record[key] for key in ("check_started_ns", "check_finished_ns", "controls_started_ns", "controls_finished_ns")]
+        with (
+            patch.object(guest, "__file__", "/fixture/qualify_paired_controls.py"),
+            patch.object(guest, "monotonic_ns", side_effect=readings),
+        ):
+            return self.boot()
+
+    def test_combined_image_runs_the_active_cli_only_after_a_verified_idle_result(self):
+        raw = self.combined_boot()
+        self.assertEqual(raw, b"CHAMELEON_PAIRED_LINK_QUALIFICATION_V4 " + canonical_json(controls_receipt()) + b"\n")
+        console = self.root / "complete.raw"
+        console.write_bytes(raw)
+        verified = verify_paired_link_qualification_console(console, sha256=sha256(raw).hexdigest())
+        self.assertEqual(verified["controls"], controls_receipt()["controls"])
+
+    def test_failed_idle_verification_stops_before_transfer_command(self):
+        self.check["link_observation"]["tap_channels"]["after"]["simulator"]["combined_count"] = 1
+        self.assertEqual(self.combined_boot(), guest._CONTROL_PREFIX + b"FAIL CHECK_LINK\n")
+        self.assertFalse(any("qualify-link-controls" in call.args[0] for call in self.run.call_args_list))
+
+    def test_changed_listing_after_transfers_invalidates_the_combined_record(self):
+        self.assertEqual(self.combined_boot(change_listing=True), guest._CONTROL_PREFIX + b"FAIL LINK_CONTROLS\n")
+
+    def test_enrollment_replacement_during_transfers_blocks_publication(self):
+        self.assertEqual(self.combined_boot(replace_enrollment=True), guest._CONTROL_PREFIX + b"FAIL LINK_CONTROLS\n")
+
+    def test_failed_control_invalidates_the_complete_combined_record(self):
+        self.assertEqual(self.combined_boot(change_row=True), guest._CONTROL_PREFIX + b"FAIL LINK_CONTROLS\n")
 
     def test_refuses_unverified_terminal_before_inspection(self):
         raw = self.boot(setup_error=guest.QualificationUartError("wrong terminal"))

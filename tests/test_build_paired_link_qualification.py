@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 import gzip
 from io import StringIO
@@ -37,6 +37,7 @@ _MODULES = (
     "chameleon/__init__.py", "chameleon/__main__.py", "chameleon/paired_cli.py",
     "chameleon/link_control_evidence.py", "chameleon/link_firewall.py", "chameleon/route_netlink.py",
     "chameleon/link_drop_counters.py", "chameleon/link_drop_evidence.py", "chameleon/nftables_generation.py",
+    "chameleon/paired_control_session.py", "chameleon/paired_link_controls.py",
 )
 _GUEST = "tools/qualify_paired_link_guest.py"
 _FRAME_GUEST = "tools/qualify_link_guest.py"
@@ -60,10 +61,11 @@ class LinkQualificationSelectorTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.frames = self.root / "qualify_link_guest.py"
         self.paired = self.root / "qualify_paired_link_guest.py"
+        self.controls = self.root / "qualify_paired_controls.py"
         source = (_ROOT / _INIT).read_text(encoding="ascii")
         # Exercise only the marker selector, with local inert files and a returning refusal path.
         block = source[source.index("\nframes=/fixture/"):source.index("\nrelease=/etc/chameleon/")]
-        self.assertEqual(block.count("=/fixture/"), 2)
+        self.assertEqual(block.count("=/fixture/"), 3)
         block = block.replace("=/fixture/", "=")
         self.assertNotIn("/", block)
         self.assertNotIn("exec", block)
@@ -82,12 +84,13 @@ class LinkQualificationSelectorTests(unittest.TestCase):
         frames = "chameleon.link_qualification=1"
         disable = "ipv6.disable=1"
         paired = "chameleon.paired_link_qualification=1"
+        controls = "chameleon.paired_link_qualification=2"
         valid = f"{frames} {disable}"
         self.check_selection(valid)
         self.frames.touch()
         self.check_selection(f"quiet {valid}", "qualify_link_guest.py CHAMELEON_LINK_QUALIFICATION_V4")
         for invalid in (
-            "", frames, disable, paired, f"{valid} {frames}", f"{valid} {disable}", f"{valid} ipv6.disable=0",
+            "", frames, disable, paired, controls, f"{valid} {frames}", f"{valid} {disable}", f"{valid} ipv6.disable=0",
             f"{valid} {paired}", f"{valid} --", f"{valid} chameleon.unknown=1",
         ):
             self.check_selection(invalid)
@@ -96,8 +99,21 @@ class LinkQualificationSelectorTests(unittest.TestCase):
         self.check_selection(paired)
         self.frames.unlink()
         self.check_selection(paired, "qualify_paired_link_guest.py CHAMELEON_PAIRED_LINK_QUALIFICATION_V3")
-        for invalid in ("", frames, valid, f"{paired} {paired}", f"{paired} {disable}", f"{paired} {frames}"):
+        for invalid in ("", frames, valid, controls, f"{paired} {paired}", f"{paired} {disable}", f"{paired} {frames}"):
             self.check_selection(invalid)
+        self.controls.touch()
+        self.check_selection(paired)
+        self.check_selection(controls)
+        self.paired.unlink()
+        self.check_selection(f"quiet {controls}", "qualify_paired_controls.py CHAMELEON_PAIRED_LINK_QUALIFICATION_V4")
+        for invalid in (
+            "", paired, frames, valid, f"{controls} {paired}", f"{controls} {disable}", f"{controls} {controls}",
+            f"{controls} --", f"{controls} ipv6.disable=0", f"{controls} chameleon.unknown=1",
+        ):
+            self.check_selection(invalid)
+        self.frames.touch()
+        self.check_selection(valid)
+        self.check_selection(controls)
 
     def test_refuses_a_link_for_either_the_selected_or_unselected_script(self):
         real = self.root / "inert.py"
@@ -105,6 +121,8 @@ class LinkQualificationSelectorTests(unittest.TestCase):
         for selected, other, marker in (
             (self.frames, self.paired, "chameleon.link_qualification=1 ipv6.disable=1"),
             (self.paired, self.frames, "chameleon.paired_link_qualification=1"),
+            (self.paired, self.controls, "chameleon.paired_link_qualification=1"),
+            (self.controls, self.paired, "chameleon.paired_link_qualification=2"),
         ):
             selected.symlink_to(real)
             self.check_selection(marker)
@@ -253,13 +271,33 @@ class BuildPairedLinkQualificationTests(unittest.TestCase):
         hashes[guest] = sha256(entries[guest][1])
         self.assertEqual(receipt.project_sources_sha256, sha256(canonical_json(hashes)))
 
+    def test_paired_controls_image_pins_its_only_runner_under_the_active_profile_name(self):
+        idle = self.build(output=self.root / "idle.cpio.gz")
+        receipt = self.build(paired_controls=True)
+        report = receipt.to_dict()
+        self.assertEqual((report["schema_version"], report["scope"]), (1, "paired-link-controls-image"))
+        self.assertEqual(set(report), set(idle.to_dict()))
+        self.assertNotEqual(receipt.archive_sha256, idle.archive_sha256)
+        self.assertNotEqual(receipt.project_sources_sha256, idle.project_sources_sha256)
+        entries = archive_entries(gzip.decompress(self.output.read_bytes()))
+        guest = "fixture/qualify_paired_controls.py"
+        self.assertEqual({name for name in entries if name.startswith("fixture/")}, {guest})
+        self.assertEqual(entries[guest][1], (self.source / _GUEST).read_bytes())
+        self.assertEqual(stat.S_IMODE(entries[guest][0][1]), 0o444)
+        hashes = {_STDLIB + name: sha256((self.source / name).read_bytes()) for name in _MODULES}
+        for name, digest in hashes.items():
+            self.assertEqual(sha256(entries[name][1]), digest)
+        hashes[guest] = sha256(entries[guest][1])
+        self.assertEqual(receipt.project_sources_sha256, sha256(canonical_json(hashes)))
+
     def test_cli_reproduces_each_selection_with_the_same_reviewed_inputs(self):
         pin = self.pin("tun")
-        for enabled in (True, False):
-            with self.subTest(frame_controls=enabled):
-                target = self.root / f"api-{enabled}.cpio.gz"
-                expected = self.build(output=target, modules=(pin,), frame_controls=enabled)
-                output = self.root / f"cli-{enabled}.cpio.gz"
+        for profile in ("idle", "frame_controls", "paired_controls"):
+            with self.subTest(profile=profile):
+                target = self.root / f"api-{profile}.cpio.gz"
+                options = {} if profile == "idle" else {profile: True}
+                expected = self.build(output=target, modules=(pin,), **options)
+                output = self.root / f"cli-{profile}.cpio.gz"
                 arguments = [
                     "--busybox", str(self.busybox), "--busybox-sha256", sha256(self.busybox.read_bytes()),
                     "--runtime", str(self.runtime), "--runtime-manifest", str(self.manifest),
@@ -267,23 +305,45 @@ class BuildPairedLinkQualificationTests(unittest.TestCase):
                     "--kernel-release", _RELEASE, "--module", pin.name, str(pin.path), pin.sha256,
                     "--output", str(output),
                 ]
-                if enabled:
-                    arguments.append("--frame-controls")
+                if options:
+                    arguments.append("--" + profile.replace("_", "-"))
+                else:
+                    with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as rejected:
+                        image.main([*arguments, "--frame-controls", "--paired-controls"])
+                    self.assertEqual(rejected.exception.code, 2)
+                    self.assertFalse(output.exists())
                 with redirect_stdout(StringIO()) as stdout:
                     self.assertEqual(image.main(arguments), 0)
                 self.assertEqual(json.loads(stdout.getvalue()), json.loads(json.dumps(expected.to_dict())))
                 self.assertEqual(output.read_bytes(), target.read_bytes())
 
-    def test_frame_controls_refuse_ambiguous_selection_and_missing_guest(self):
-        for value in (None, 0, 1, "false", "true"):
-            with self.subTest(value=value), self.assertRaises(image.PairedLinkQualificationBuildError):
-                self.build(frame_controls=value)
-            self.assertFalse(self.output.exists())
+    def test_controls_refuse_ambiguous_selection_and_missing_guest(self):
+        for option in ("frame_controls", "paired_controls"):
+            for value in (None, 0, 1, "false", "true"):
+                with self.subTest(option=option, value=value), self.assertRaises(image.PairedLinkQualificationBuildError):
+                    self.build(**{option: value})
+                self.assertFalse(self.output.exists())
+        with self.assertRaises(image.PairedLinkQualificationBuildError):
+            self.build(frame_controls=True, paired_controls=True)
+        self.assertFalse(self.output.exists())
         (self.source / _FRAME_GUEST).unlink()
         with self.assertRaises(image.PairedLinkQualificationBuildError):
             self.build(frame_controls=True)
         self.assertFalse(self.output.exists())
         self.assertEqual(self.build().to_dict()["scope"], "paired-link-qualification-image")
+
+    def test_paired_controls_refuse_missing_runner_or_untracked_control_modules(self):
+        for omitted in ("chameleon/paired_control_session.py", "chameleon/paired_link_controls.py"):
+            modules = tuple(name for name in _MODULES if name != omitted)
+            with self.subTest(omitted=omitted), patch.object(
+                package, "_index", return_value=_git_rows((*package._METADATA, *modules)),
+            ), self.assertRaisesRegex(image.PairedLinkQualificationBuildError, "tracked sources omit"):
+                self.build(paired_controls=True)
+            self.assertFalse(self.output.exists())
+        (self.source / _GUEST).unlink()
+        with self.assertRaises(image.PairedLinkQualificationBuildError):
+            self.build(paired_controls=True)
+        self.assertFalse(self.output.exists())
 
     def test_refuses_invalid_module_extent_scope_release_or_dependency_order(self):
         exact = self.pin("tun")

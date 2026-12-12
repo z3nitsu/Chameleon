@@ -14,7 +14,9 @@ from .link_firewall import LinkFirewallError, inspect_link_firewall, render_link
 from .link_topology import LinkTopologyError, LinkTopologyPolicy
 from .link_upper_state import SysfsNetworkView
 from .paired_lab_config import parse_paired_link_enrollment
+from .paired_link_controls import verify_link_controls
 from .paired_paused_links import verify_idle_link_observation
+from .paired_run_journal import _host_policy_sha256
 from .simulator_link import LinkEndpoint
 from .udp_peer_probe_files import _read_file
 
@@ -22,13 +24,21 @@ from .udp_peer_probe_files import _read_file
 MAX_PAIRED_LINK_QUALIFICATION_CONSOLE_BYTES = 256 * 1024
 _STEM = b"CHAMELEON_PAIRED_LINK_"
 PAIRED_LINK_GUEST_VERSION = 3
+PAIRED_CONTROL_GUEST_VERSION = 4
+MAX_COMBINED_RECORD_BYTES = 224 * 1024
+CONTROL_COMMAND_SECONDS = 70
+COMBINED_GUEST_SECONDS = 135
 MAX_PAIRED_LINK_RECORD_BYTES = 96 * 1024
 MAX_PAIRED_LINK_LISTING_BYTES = 48 * 1024
 LINK_CHECK_SECONDS = 45
-_MARKERS = {_STEM + f"QUALIFICATION_V{version}".encode("ascii"): version for version in (1, 2, PAIRED_LINK_GUEST_VERSION)}
+_MARKERS = {
+    _STEM + f"QUALIFICATION_V{version}".encode("ascii"): version
+    for version in (1, 2, PAIRED_LINK_GUEST_VERSION, PAIRED_CONTROL_GUEST_VERSION)
+}
 _SCOPE = "guest-paired-link-qualification"
 _FIELDS = {"schema_version", "scope", "kernel_release", "enrollment", "rendered_firewall_sha256", "link_check"}
 _FULL_FIELDS = _FIELDS | {"ruleset_base64", "check_started_ns", "check_finished_ns"}
+_CONTROL_FIELDS = _FULL_FIELDS | {"controls", "controls_started_ns", "controls_finished_ns"}
 _CHECK_FIELDS = {"ok", "scope", "link_policy_sha256", "link_observation_sha256", "live_containment_verified"}
 _KERNEL_RELEASE = re.compile(r"[0-9][A-Za-z0-9._+-]{0,127}")
 _ANALYSIS = LinkEndpoint("11111111-1111-4111-8111-111111111111", "chana0", "02:00:00:00:77:01", 1)
@@ -62,13 +72,29 @@ def _verify_observation(document: dict, policy: LinkTopologyPolicy, view: SysfsN
         raise ConfigurationError("The paired guest listing differs from its dedicated firewall policy") from exc
     if firewall != facts.firewall.facts:
         raise ConfigurationError("The paired guest listing differs from the inspected firewall")
+    if document["schema_version"] == PAIRED_CONTROL_GUEST_VERSION:
+        controls = verify_link_controls(document["controls"], policy, view, firewall=firewall)
+        if (
+            controls["idle_counters_verified"] is not True or controls["run_id"] == facts.run_id
+            or controls["host_policy_sha256"] != _host_policy_sha256(facts)
+        ):
+            raise ConfigurationError("The transfer series requires a distinct inspection of the same idle host policy")
+        opened, closed = document["controls_started_ns"], document["controls_finished_ns"]
+        if (
+            type(opened) is not int or type(closed) is not int
+            or not finish < opened <= controls["started_ns"] < controls["finished_ns"] <= closed < 2**63
+            or closed - opened > CONTROL_COMMAND_SECONDS * 1_000_000_000
+            or closed - start > COMBINED_GUEST_SECONDS * 1_000_000_000
+        ):
+            raise ConfigurationError("The paired transfers fall outside their guest command interval")
 
 
 def verify_paired_link_record(payload: bytes, version: int) -> dict[str, object]:
     """Check one bounded canonical guest record during collection or offline readback."""
+    limit = MAX_COMBINED_RECORD_BYTES if version == PAIRED_CONTROL_GUEST_VERSION else MAX_PAIRED_LINK_RECORD_BYTES
     if (
         type(version) is not int or version not in _MARKERS.values()
-        or type(payload) is not bytes or not 0 < len(payload) <= MAX_PAIRED_LINK_RECORD_BYTES
+        or type(payload) is not bytes or not 0 < len(payload) <= limit
     ):
         raise ConfigurationError("Invalid paired link record version or size")
     try:
@@ -76,7 +102,7 @@ def verify_paired_link_record(payload: bytes, version: int) -> dict[str, object]
     except ConfigurationError:
         raise ConfigurationError("Invalid paired link qualification JSON") from None
     if (
-        document.keys() != (_FULL_FIELDS if version == 3 else _FIELDS)
+        document.keys() != {1: _FIELDS, 2: _FIELDS, 3: _FULL_FIELDS, 4: _CONTROL_FIELDS}[version]
         or type(document["schema_version"]) is not int or document["schema_version"] != version
         or document["scope"] != _SCOPE or type(document["kernel_release"]) is not str
         or not _KERNEL_RELEASE.fullmatch(document["kernel_release"])
@@ -87,7 +113,7 @@ def verify_paired_link_record(payload: bytes, version: int) -> dict[str, object]
     if (link.bridge.name, link.analysis, link.simulator) != ("chpaired0", _ANALYSIS, _SIMULATOR):
         raise ConfigurationError("The paired link qualification differs from the reviewed guest fixture")
     check = document["link_check"]
-    expected_fields = _CHECK_FIELDS | {1: set(), 2: {"tap_channels"}, 3: {"link_observation"}}[version]
+    expected_fields = _CHECK_FIELDS | {1: set(), 2: {"tap_channels"}}.get(version, {"link_observation"})
     if (
         type(check) is not dict or check.keys() != expected_fields or check["ok"] is not True
         or check["scope"] != "paired-host-link" or check["live_containment_verified"] is not False
@@ -100,7 +126,7 @@ def verify_paired_link_record(payload: bytes, version: int) -> dict[str, object]
             tap_channels.validate_channel_report(check["tap_channels"], topology, attached=False)
         except LinkTopologyError as exc:
             raise ConfigurationError("Invalid idle TAP channel observations in the paired link qualification") from exc
-    if version == 3:
+    if version >= 3:
         _verify_observation(document, topology, view)
     if document["rendered_firewall_sha256"] != digest_sha256(render_link_firewall(link)).hexdigest():
         raise ConfigurationError("The paired link qualification firewall digest differs from the rendered policy")

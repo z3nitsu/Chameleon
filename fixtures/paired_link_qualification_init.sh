@@ -37,16 +37,26 @@ esac
 # The archive selects exactly one fixture. Boot arguments only confirm that selection.
 frames=/fixture/qualify_link_guest.py
 paired=/fixture/qualify_paired_link_guest.py
-if [ -f "$frames" ] && [ ! -L "$frames" ] && [ ! -e "$paired" ] && [ ! -L "$paired" ]; then
-    fixture=$frames
+controls=/fixture/qualify_paired_controls.py
+fixture=
+for candidate in "$frames" "$paired" "$controls"; do
+    [ ! -L "$candidate" ] || park
+    [ -e "$candidate" ] || continue
+    [ -z "$fixture" ] && [ -f "$candidate" ] || park
+    fixture=$candidate
+done
+if [ "$fixture" = "$frames" ]; then
     required_marker=chameleon.link_qualification=1
     required_ipv6_disable=1
     prefix=CHAMELEON_LINK_QUALIFICATION_V4
-elif [ -f "$paired" ] && [ ! -L "$paired" ] && [ ! -e "$frames" ] && [ ! -L "$frames" ]; then
-    fixture=$paired
+elif [ "$fixture" = "$paired" ]; then
     required_marker=chameleon.paired_link_qualification=1
     required_ipv6_disable=0
     prefix=CHAMELEON_PAIRED_LINK_QUALIFICATION_V3
+elif [ "$fixture" = "$controls" ]; then
+    required_marker=chameleon.paired_link_qualification=2
+    required_ipv6_disable=0
+    prefix=CHAMELEON_PAIRED_LINK_QUALIFICATION_V4
 else
     park
 fi
