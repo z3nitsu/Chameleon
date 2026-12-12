@@ -201,14 +201,20 @@ def _open_disk(path: PurePosixPath, owner: int) -> int:
             if info.st_uid not in {0, owner, os.geteuid()} or (info.st_mode & _WRITABLE_BY_OTHER and not sticky_ancestor):
                 raise StorageError("The bound disk has a writable or untrusted ancestor directory")
         return os.open(
-            path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=descriptor
+            path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC, dir_fd=descriptor
         )
     finally:
         os.close(descriptor)
 
 
 def _disk_facts(info: os.stat_result) -> tuple[int, ...]:
-    return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+    blocks = getattr(info, "st_blocks", None)
+    if type(blocks) is not int or blocks < 0:
+        raise StorageError("The bound disk has no valid filesystem allocation counter")
+    return (
+        info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+        info.st_size, info.st_ctime_ns, info.st_mtime_ns, blocks,
+    )
 
 
 def _inspect_disk_metadata(
@@ -224,8 +230,17 @@ def _inspect_disk_metadata(
     image = inspect_qcow2(
         stream, file_size=info.st_size, snapshot_name=binding.snapshot_name, max_virtual_bytes=policy.max_virtual_bytes,
     )
-    if _disk_facts(os.fstat(stream.fileno())) != _disk_facts(info):
+    expected = _disk_facts(info)
+    if _disk_facts(os.fstat(stream.fileno())) != expected:
         raise StorageError("The bound disk changed during storage inspection")
+    # An ancestor can be replaced without changing the original open inode.
+    # Walk the enrolled path again while the inspected descriptor is still held.
+    current = _open_disk(PurePosixPath(binding.disk_path), policy.owner_uid)
+    try:
+        if any(_disk_facts(os.fstat(fd)) != expected for fd in (current, stream.fileno())):
+            raise StorageError("The bound disk path or identity changed during storage inspection")
+    finally:
+        os.close(current)
     return image
 
 
@@ -244,13 +259,6 @@ def observe_storage_policy(
             info = os.fstat(stream.fileno())
             policy = StoragePolicy(binding.sha256, info.st_dev, info.st_ino, owner_uid, max_file_bytes, max_virtual_bytes)
             _inspect_disk_metadata(stream, info, binding, policy)
-            expected = _disk_facts(info)
-            current = _open_disk(path, owner_uid)
-            try:
-                if any(_disk_facts(os.fstat(fd)) != expected for fd in (current, stream.fileno())):
-                    raise StorageError("The bound disk path or identity changed during storage observation")
-            finally:
-                os.close(current)
     except OSError as exc:
         raise StorageError("The enrolled disk could not be safely opened or read") from exc
     return policy
@@ -258,6 +266,8 @@ def observe_storage_policy(
 
 def inspect_storage(binding: LabBinding, policy: StoragePolicy) -> StorageReceipt:
     """Inspect the exact enrolled file through a read-only Linux descriptor."""
+    if type(binding) is not LabBinding or type(policy) is not StoragePolicy:
+        raise StorageError("Storage inspection requires an exact lab binding and storage policy")
     if binding.sha256 != policy.lab_binding_sha256:
         raise StorageError("Storage policy belongs to a different lab binding")
     if sys.platform != "linux":
