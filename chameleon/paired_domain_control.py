@@ -25,7 +25,10 @@ from .network_smoke_definition import (
 )
 from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .network_smoke_enrollment import AnalysisPeerEnrollment, NetworkSmokeBuildReceipt, enroll_analysis_peer
-from .network_smoke_paired_observation import PairedNetworkSmokeEnrollment, PairedNetworkSmokeObserver, PausedPairedNetworkSmokeFacts
+from .network_smoke_paired_observation import (
+    AnalysisLoggerChanged, AnalysisTapMismatch, PairedNetworkSmokeEnrollment, PairedNetworkSmokeObserver,
+    PausedAnalysisConsoleRejected, PausedAnalysisSampleChanged, PausedAnalysisSampleThreadsChanged, PausedPairedNetworkSmokeFacts,
+)
 from .paired_direct_logs import PairedDirectLogPolicy, inspect_paired_direct_provider
 from .probe_profile import NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE
 from .qemu_console_attachment import (
@@ -38,7 +41,10 @@ from .simulator_boot import SimulatorBootEnrollment, SimulatorImageReceipt
 from .simulator_console import MAX_SIMULATOR_STARTUP_BYTES
 from .simulator_link import LinkEndpointProjection, LinkRole
 from .simulator_paired_definition import prepare_paired_simulator_definition, validate_paired_simulator_definition
-from .simulator_paired_observation import PairedSimulatorEnrollment, PairedSimulatorObserver, PausedPairedSimulatorFacts
+from .simulator_paired_observation import (
+    PairedSimulatorEnrollment, PairedSimulatorObserver, PausedPairedSimulatorFacts, PausedSimulatorConsoleRejected,
+    PausedSimulatorSampleChanged, PausedSimulatorSampleThreadsChanged, SimulatorLoggerChanged,
+)
 from .simulator_peer_enrollment import SimulatorPeerEnrollment, enroll_simulator_peer
 from .simulator_probe_definition import simulator_probe_console_path
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES
@@ -47,6 +53,73 @@ from .smoke_definition import _PreparedProbeDefinition, _recover_probe_console
 from .smoke_journal import Mutation, MutationIntent, SmokeJournal, SmokeRunIdentity
 from .storage import StoragePolicy
 from .virtualization import LabBinding, PreflightError, _DIGEST, _MAX_XML_BYTES
+
+
+class LocalAnalysisConsoleRejected(ContainmentRejected):
+    """The domain-local analysis check could not verify an empty console."""
+
+
+class LocalAnalysisTapMismatch(ContainmentRejected):
+    """The analysis TAP differs from its local enrollment."""
+
+
+class LocalAnalysisLoggerChanged(ContainmentRejected):
+    """The analysis logger differs from its local enrollment."""
+
+
+class LocalAnalysisSampleChanged(ContainmentRejected):
+    """The local analysis samples bracketing the boot and console checks disagree."""
+
+
+class LocalAnalysisSampleThreadsChanged(LocalAnalysisSampleChanged):
+    """Only analysis thread observations differ between local samples."""
+
+
+class LocalSimulatorConsoleRejected(ContainmentRejected):
+    """The domain-local simulator check could not verify an empty console."""
+
+
+class LocalSimulatorLoggerChanged(ContainmentRejected):
+    """The simulator logger differs from its local enrollment."""
+
+
+class LocalSimulatorSampleChanged(ContainmentRejected):
+    """The local simulator samples bracketing the boot and console checks disagree."""
+
+
+class LocalSimulatorSampleThreadsChanged(LocalSimulatorSampleChanged):
+    """Only simulator thread observations differ between local samples."""
+
+
+class LocalAnalysisChanged(ContainmentRejected):
+    """The completed local analysis recheck differs from its original pause."""
+
+
+class LocalAnalysisThreadsChanged(LocalAnalysisChanged):
+    """Only analysis thread observations changed since the original pause."""
+
+
+class LocalSimulatorChanged(ContainmentRejected):
+    """The completed local simulator recheck differs from its original pause."""
+
+
+class LocalSimulatorThreadsChanged(LocalSimulatorChanged):
+    """Only simulator thread observations changed since the original pause."""
+
+
+# Controller diagnostics retain exception types. Only reviewed observations
+# get a more specific refusal, without exposing provider text or process data.
+_LOCAL_PAUSE_REJECTIONS: dict[type[PreflightError], type[ContainmentRejected]] = {
+    PausedAnalysisConsoleRejected: LocalAnalysisConsoleRejected,
+    AnalysisTapMismatch: LocalAnalysisTapMismatch,
+    AnalysisLoggerChanged: LocalAnalysisLoggerChanged,
+    PausedAnalysisSampleChanged: LocalAnalysisSampleChanged,
+    PausedAnalysisSampleThreadsChanged: LocalAnalysisSampleThreadsChanged,
+    PausedSimulatorConsoleRejected: LocalSimulatorConsoleRejected,
+    SimulatorLoggerChanged: LocalSimulatorLoggerChanged,
+    PausedSimulatorSampleChanged: LocalSimulatorSampleChanged,
+    PausedSimulatorSampleThreadsChanged: LocalSimulatorSampleThreadsChanged,
+}
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -233,7 +306,8 @@ class PairedDomainControl(_DirectBootLibvirtControl[PairedAnalysisLab | PairedSi
         if provider.endpoint.uri != self.lab.log.provider.uri or (
             self._expected_provider is not None and provider != self._expected_provider
         ):
-            raise ContainmentRejected("The direct provider differs from the enrolled paired endpoint or pre-start observation")
+            rejection = LocalAnalysisLoggerChanged if self.lab.role is LinkRole.ANALYSIS else LocalSimulatorLoggerChanged
+            raise rejection("The direct provider differs from the enrolled paired endpoint or pre-start observation")
         return provider
 
     def _verify_provider(self, budget: Budget) -> None:
@@ -546,13 +620,28 @@ class PairedDomainControl(_DirectBootLibvirtControl[PairedAnalysisLab | PairedSi
 
     def _observe_paused(self, enrolled: _Enrollment, budget: Budget) -> _LocalPause:
         self._require_current_boot(budget)
-        with pin_network_namespace(expected=self.lab.topology.namespace) as pinned:
-            observer = PairedNetworkSmokeObserver if isinstance(enrolled, PairedNetworkSmokeEnrollment) else PairedSimulatorObserver
-            paused = observer(self._runner, pinned=pinned, inspect_log=self._inspect_logger, operator_authorized=True).check_paused(
-                enrolled, budget,
-            )
+        try:
+            with pin_network_namespace(expected=self.lab.topology.namespace) as pinned:
+                observer = PairedNetworkSmokeObserver if isinstance(enrolled, PairedNetworkSmokeEnrollment) else PairedSimulatorObserver
+                paused = observer(
+                    self._runner, pinned=pinned, inspect_log=self._inspect_logger, operator_authorized=True,
+                ).check_paused(enrolled, budget)
+        except PreflightError as exc:
+            rejection = _LOCAL_PAUSE_REJECTIONS.get(type(exc))
+            if rejection is None:
+                raise
+            budget.check()
+            raise rejection("The paired role failed its local paused observation") from exc
         self._require_current_boot(budget)
         return _LocalPause(paused)
+
+    def _paused_admission_changed(self, previous: _LocalPause, current: _LocalPause) -> ContainmentRejected:
+        threads = previous.observed.differs_only_in_threads(current.observed)
+        if self.lab.role is LinkRole.ANALYSIS:
+            rejection = LocalAnalysisThreadsChanged if threads else LocalAnalysisChanged
+        else:
+            rejection = LocalSimulatorThreadsChanged if threads else LocalSimulatorChanged
+        return rejection("The local paired observation changed before resume")
 
     def _verify_active_definition(
         self, budget: Budget, inactive: bytes, snapshot: bytes, digest: str, active_xml: bytes, active_id: int,

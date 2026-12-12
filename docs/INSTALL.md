@@ -521,7 +521,9 @@ If startup fails after the simulator resumes, check the controller phase and err
 | `PausedAnalysisSampleThreadsChanged`, `PausedAnalysisSampleChanged` | The samples bracketing the analysis boot and console checks differed in threads alone or in other fields, respectively. |
 | `PausedAnalysisThreadsChanged`, `PausedAnalysisChanged` | The completed check differed from the original paused admission in threads alone or in other fields, respectively. |
 
-Earlier records with only `PreflightError` or `PairedAdmissionError` cannot distinguish these cases. The journal separately identifies changes to the provider, simulator writers, readiness prefix, host policy or packet socket scope. Verify cleanup and current enrollment before another run. [Startup checks](../chameleon/paired_startup.py)
+Each domain also checks its own pause before coordinator authorization. A `LocalAnalysis` or `LocalSimulator` prefix identifies that check. The suffixes `ConsoleRejected`, `LoggerChanged`, `SampleThreadsChanged`, `SampleChanged`, `ThreadsChanged` and `Changed` have the meanings above. `LocalAnalysisTapMismatch` identifies the local analysis attachment check. Even a change limited to threads consumes the pause and prevents resume.
+
+Earlier records with only `PreflightError`, `ContainmentRejected` or `PairedAdmissionError` cannot distinguish these cases. The journal separately identifies changes to the provider, simulator writers, readiness prefix, host policy or packet socket scope. Verify cleanup and current enrollment before another run. [Startup checks](../chameleon/paired_startup.py)
 
 ```sh
 chameleon paired run --lab LAB.json --state STATE_DIRECTORY

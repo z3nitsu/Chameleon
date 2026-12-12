@@ -342,6 +342,9 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
             budget.check()
             raise ContainmentRejected("The paused direct-boot admission check failed") from exc
 
+    def _paused_admission_changed(self, previous: FactsT, current: FactsT) -> ContainmentRejected:
+        return ContainmentRejected("Paused smoke admission changed before resume")
+
     def _resume(
         self, budget: Budget, facts: FactsT, *, authorize: Callable[[FactsT, Budget], None] | None = None,
     ) -> tuple[EnrollmentT, FactsT]:
@@ -351,7 +354,7 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
             raise ContainmentRejected("Resume requires the fresh same-run paused admission record")
         current = self._admission(prepared[0], budget)
         if current != facts:
-            raise ContainmentRejected("Paused smoke admission changed before resume")
+            raise self._paused_admission_changed(facts, current)
         if authorize is not None:
             authorize(current, budget)
         self._change(Mutation.RESUME, budget, lambda: self._runner(

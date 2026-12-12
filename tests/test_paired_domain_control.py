@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from chameleon import libvirt_control, network_smoke_paired_observation, paired_domain_control as control, simulator_paired_observation
-from chameleon.console_capture import CaptureEnd, ConsoleCaptureResult, LogIdentity
+from chameleon.console_capture import CaptureEnd, ConsoleCaptureError, ConsoleCaptureResult, LogIdentity
 from chameleon.controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
 from chameleon.direct_log_config import DirectLogConfigFacts
 from chameleon.direct_log_provider import DirectLogProviderFacts, DirectLogProviderPolicy, MonolithicDirectLogProviderFacts
@@ -118,10 +118,12 @@ class PairedDomainControlTests(unittest.TestCase):
         self.active_runtime = self.enterContext(patch.object(control, self.runtime_target, return_value=self.runtime))
         self.enterContext(patch.object(libvirt_control, "inspect_storage", return_value=self.storage))
 
+        self.attachment = attachment
+
         def observe_tap(*args, **kwargs):
             if self.journal.identity(self.budget.run_id).process is None:
                 self.assertTrue(self.executable_held)
-            return attachment
+            return self.attachment
 
         self.tap = self.enterContext(patch.object(source_observer, native_tap, side_effect=observe_tap))
         self.enterContext(patch.object(source_observer, "inspect_paused_boot_artifacts", return_value=self.prepared_boot))
@@ -412,6 +414,104 @@ class PairedDomainControlTests(unittest.TestCase):
         cleanup.reset(self.budget)
         self.assertTrue(cleanup.verify_idle(self.budget))
         self.assertEqual(self.writes[-3:], [Mutation.STOP, Mutation.DEFINE_BLANK, Mutation.RESET])
+
+    def assert_local_refusal(self, paused, expected):
+        authorize = Mock(side_effect=AssertionError("Local refusal reached coordinator authorization"))
+        with self.assertRaises(expected) as caught:
+            self.driver.resume(self.budget, paused, authorize=authorize)
+        self.assertIs(type(caught.exception), expected)
+        self.assertNotIn("private-marker", str(caught.exception))
+        with self.assertRaises(ContainmentRejected):
+            self.driver.resume(self.budget, paused, authorize=authorize)
+        authorize.assert_not_called()
+        self.assertIsNone(self.journal.pending())
+        self.assertNotIn(Mutation.RESUME, self.gates)
+        self.assertFalse(self.driver.has_admitted_resume(self.budget.run_id, paused))
+        self.log.return_value = self.provider
+        cleanup = self.reopen()
+        cleanup.stop(self.budget)
+        cleanup.reset(self.budget)
+        self.assertTrue(cleanup.verify_idle(self.budget))
+
+    def test_local_console_refusal_preserves_role_and_consumes_pause(self):
+        for role, refusal in ((LinkRole.ANALYSIS, control.LocalAnalysisConsoleRejected),
+                              (LinkRole.SIMULATOR, control.LocalSimulatorConsoleRejected)):
+            with self.subTest(role=role):
+                self.configure(role)
+                paused = self.prepare()
+                self.verify_empty.side_effect = ConsoleCaptureError("private-marker")
+                self.assert_local_refusal(paused, refusal)
+
+    def test_local_logger_and_tap_refusals_keep_their_distinct_diagnostics(self):
+        for role, refusal in ((LinkRole.ANALYSIS, control.LocalAnalysisLoggerChanged),
+                              (LinkRole.SIMULATOR, control.LocalSimulatorLoggerChanged)):
+            with self.subTest(role=role):
+                self.configure(role)
+                paused = self.prepare()
+                self.log.return_value = replace(self.provider, config=replace(self.provider.config, config_mtime_ns=100))
+                self.assert_local_refusal(paused, refusal)
+        self.state = Path(self.enterContext(TemporaryDirectory()))
+        self.configure()
+        paused = self.prepare()
+        self.attachment = replace(self.attachment, role=LinkRole.SIMULATOR)
+        self.assert_local_refusal(paused, control.LocalAnalysisTapMismatch)
+
+    def test_local_drift_distinguishes_sample_disagreement_from_completed_observation_change(self):
+        for role, sample, complete in (
+            (LinkRole.ANALYSIS, (control.LocalAnalysisSampleThreadsChanged, control.LocalAnalysisSampleChanged),
+             (control.LocalAnalysisThreadsChanged, control.LocalAnalysisChanged)),
+            (LinkRole.SIMULATOR, (control.LocalSimulatorSampleThreadsChanged, control.LocalSimulatorSampleChanged),
+             (control.LocalSimulatorThreadsChanged, control.LocalSimulatorChanged)),
+        ):
+            for between, errors in ((True, sample), (False, complete)):
+                for mixed, refusal in enumerate(errors):
+                    with self.subTest(role=role, sample=between, mixed=mixed):
+                        self.state = Path(self.enterContext(TemporaryDirectory()))
+                        self.budget = replace(self.budget, deadline=monotonic() + 15)
+                        self.configure(role)
+                        paused = self.prepare()
+                        original = self.attachment
+                        leader, = original.runtime.threads
+                        worker = replace(leader, tid=leader.tid + 1, start_ticks=leader.start_ticks + 1)
+                        runtime = replace(original.runtime, threads=(leader, worker))
+                        if mixed:
+                            runtime = replace(runtime, link=replace(runtime.link, fdinfo_sha256="f" * 64))
+                        changed = replace(original, runtime=runtime)
+                        self.tap.side_effect = (original if between else changed, changed)
+                        self.assert_local_refusal(paused, refusal)
+
+    def test_unreviewed_preflight_errors_keep_the_generic_refusal(self):
+        class UnreviewedConsoleRefusal(control.PausedAnalysisConsoleRejected):
+            pass
+
+        self.configure()
+        paused = self.prepare()
+        self.verify_empty.side_effect = UnreviewedConsoleRefusal("private-marker")
+        self.assert_local_refusal(paused, ContainmentRejected)
+
+    def test_local_refusal_does_not_override_cancellation_or_deadline(self):
+        for role, expected in ((LinkRole.ANALYSIS, RunCancelled), (LinkRole.SIMULATOR, TimeoutError)):
+            with self.subTest(role=role):
+                self.configure(role)
+                paused = self.prepare()
+                budget = replace(self.budget, cancellation=Event())
+                with patch("chameleon.controller.monotonic", return_value=monotonic()) as clock:
+                    def refuse(*args, **kwargs):
+                        if expected is RunCancelled:
+                            budget.cancellation.set()
+                        else:
+                            clock.return_value = budget.deadline
+                        raise ConsoleCaptureError("private-marker")
+
+                    self.verify_empty.side_effect = refuse
+                    with self.assertRaises(expected):
+                        self.driver.resume(budget, paused, authorize=self.authorize)
+                self.assertIsNone(self.journal.pending())
+                self.assertNotIn(Mutation.RESUME, self.gates)
+                with self.assertRaises(ContainmentRejected):
+                    self.driver.resume(self.budget, paused, authorize=self.authorize)
+                self.reopen().stop(self.budget)
+                self.reopen().reset(self.budget)
 
     def test_resume_rejects_foreign_authorization_and_consumes_pause(self):
         self.configure()
