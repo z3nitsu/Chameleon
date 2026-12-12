@@ -110,6 +110,10 @@ class _Capture:
     def unavailable(cls, failure: _Failure, *, retained: "_Capture | None" = None) -> "_Capture":
         # A failed wait cannot certify an exit. Preserve bounded bytes already
         # read from the two observation streams, including an explicit overflow.
+        # The v1 wait frame has one failure slot. Keep the first observation
+        # even if later stop or descriptor cleanup encounters another error.
+        if retained is not None and retained.failure is not None:
+            return retained
         capture = cls(failure=failure)
         if retained is not None:
             capture.stdout, capture.trace = retained.stdout, retained.trace
@@ -247,45 +251,50 @@ def _drain(
 ) -> _Capture:
     capture = _Capture()
     try:
-        return _collect_streams(process, trace, hold, deadline, capture)
+        _collect_streams(process, trace, hold, deadline, capture)
     except (OSError, subprocess.SubprocessError) as error:
-        return _Capture.unavailable(_Failure.from_error("trace-read", error), retained=capture)
+        capture = _Capture.unavailable(_Failure.from_error("trace-read", error), retained=capture)
+    finally:
+        if process.returncode is None:
+            try:
+                status = _stop_wrapper(process)
+            except (OSError, subprocess.SubprocessError) as error:
+                capture = _Capture.unavailable(_Failure.from_error("trace-read", error), retained=capture)
+            else:
+                if capture.failure is None:
+                    capture.returncode = status
+    return capture
 
 
 def _collect_streams(
     process: subprocess.Popen, trace: BinaryIO, hold: BinaryIO, deadline: float, capture: _Capture,
-) -> _Capture:
-    try:
-        with selectors.DefaultSelector() as selected:
-            selected.register(process.stdout, selectors.EVENT_READ, capture.stdout)
-            selected.register(process.stderr, selectors.EVENT_READ, capture.stderr)
-            selected.register(trace, selectors.EVENT_READ, capture.trace)
-            while (remaining := deadline - monotonic()) > 0:
-                if _wrapper_exited(process):
+) -> None:
+    with selectors.DefaultSelector() as selected:
+        selected.register(process.stdout, selectors.EVENT_READ, capture.stdout)
+        selected.register(process.stderr, selectors.EVENT_READ, capture.stderr)
+        selected.register(trace, selectors.EVENT_READ, capture.trace)
+        while (remaining := deadline - monotonic()) > 0:
+            if _wrapper_exited(process):
+                hold.close()
+                if not selected.get_map():
+                    capture.returncode = process.wait(timeout=0)
+                    capture.outcome = "exited" if capture.returncode >= 0 else "signaled"
+                    return
+            for key, _ in selected.select(min(remaining, 0.05)):
+                stream = key.data
+                data = os.read(key.fd, min(8192, stream.limit - len(stream.buffer) + 1))
+                if not data:
+                    selected.unregister(key.fileobj)
+                    continue
+                stream.append(data)
+                if stream is capture.trace and not hold.closed:
+                    # Preserve the existing writer and prevent subsequent opens.
+                    os.fchmod(key.fd, 0o600)
                     hold.close()
-                    if not selected.get_map():
-                        capture.returncode = process.wait(timeout=0)
-                        capture.outcome = "exited" if capture.returncode >= 0 else "signaled"
-                        return capture
-                for key, _ in selected.select(min(remaining, 0.05)):
-                    stream = key.data
-                    data = os.read(key.fd, min(8192, stream.limit - len(stream.buffer) + 1))
-                    if not data:
-                        selected.unregister(key.fileobj)
-                        continue
-                    stream.append(data)
-                    if stream is capture.trace and not hold.closed:
-                        # Preserve the existing writer and prevent subsequent opens.
-                        os.fchmod(key.fd, 0o600)
-                        hold.close()
-                    if stream.omission:
-                        capture.outcome = "capture-limit"
-                        return capture
-        capture.outcome = "timed-out"
-        return capture
-    finally:
-        if process.returncode is None:
-            capture.returncode = _stop_wrapper(process)
+                if stream.omission:
+                    capture.outcome = "capture-limit"
+                    return
+    capture.outcome = "timed-out"
 
 
 def _capture(fixture_path: str = FIXTURE, digest: str = FIXTURE_SHA256) -> _Capture:

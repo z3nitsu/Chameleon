@@ -357,6 +357,27 @@ class TestBlackoutSmokeSupervisor(unittest.TestCase):
                     read.assert_not_called()
                 stop.assert_called_once_with(process)
 
+    def test_secondary_cleanup_errors_do_not_replace_the_original_read_failure(self):
+        selected = MagicMock()
+        selected.__enter__.return_value = _SelectedReads([[12, 12]])
+        process = SimpleNamespace(stdout=10, stderr=11, returncode=None)
+        with (
+            patch.object(supervisor.selectors, "DefaultSelector", return_value=selected),
+            patch.object(supervisor, "monotonic", return_value=0),
+            patch.object(supervisor, "_wrapper_exited", return_value=False),
+            patch.object(supervisor.os, "read", side_effect=[quiet.START, OSError(errno.EIO, "read")]),
+            patch.object(supervisor.os, "fchmod", create=True),
+            patch.object(supervisor, "_stop_wrapper", side_effect=OSError(errno.EPERM, "stop")) as stop,
+            BytesIO() as hold,
+        ):
+            result = supervisor._drain(process, 12, hold, 1)
+        stop.assert_called_once_with(process)
+        self.assertEqual(result.failure, supervisor._Failure("trace-read", "os-error", errno.EIO))
+        closed = supervisor._Capture.unavailable(supervisor._Failure("trace-read", "os-error", errno.ENOSPC), retained=result)
+        self.assertEqual((closed.outcome, closed.returncode), ("unavailable", None))
+        self.assertEqual(closed.failure, supervisor._Failure("trace-read", "os-error", errno.EIO))
+        self.assertEqual(closed.trace.buffer, quiet.START)
+
     def test_pipe_restriction_failure_keeps_bytes_read_before_the_error(self):
         selected = MagicMock()
         selected.__enter__.return_value = _SelectedReads([[12]])
