@@ -226,8 +226,34 @@ class PairedIdlePreflightTests(TestCase):
         self.assertLessEqual(limit, 256 * 1024)
         return output
 
-    def inspect(self, *, authorized=True):
-        return preflight.inspect_idle_paired_lab(self.lab, self.budget, operator_authorized=authorized, runner=self.runner)
+    def inspect(self, *, authorized=True, include_storage=False):
+        return preflight.inspect_idle_paired_lab(
+            self.lab, self.budget, operator_authorized=authorized, runner=self.runner, include_storage=include_storage,
+        )
+
+    def test_storage_measurements_surround_the_link_check_and_use_both_enrolled_roles(self):
+        allocation = object()
+
+        def measure(files):
+            self.assertEqual(set(files), {"analysis", "simulator"})
+            self.assertEqual(self.held, set(self.boot))
+            for name, (disk, pins) in files.items():
+                role = getattr(self.lab, name)
+                self.assertEqual((disk, pins.receipt), (self.storage[role.binding], self.boot[role.boot]))
+            return allocation
+
+        with patch.object(preflight, "observe_idle_storage", side_effect=measure) as observe:
+            self.effects.attach_mock(observe, "measure")
+            self.assertIsNone(self.inspect().allocation)
+            observe.assert_not_called()
+            self.effects.reset_mock()
+            self.assertIs(self.inspect(include_storage=True).allocation, allocation)
+            order = [item[0] for item in self.effects.mock_calls if item[0] in ("measure", "link", "provider")]
+            self.assertEqual(order, ["provider", "measure", "link", "provider", "measure"])
+            observe.side_effect = (allocation, object())
+            with self.assertRaisesRegex(PreflightError, "allocation changed"):
+                self.inspect(include_storage=True)
+            self.assertFalse(self.held)
 
     def test_denied_authorization_starts_no_observations(self):
         for authorization in (False, 1):

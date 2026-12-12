@@ -77,6 +77,19 @@ class PairedPreflightCliTests(unittest.TestCase):
         self.assert_json_error("Operator enrollment is unavailable")
         self.inspect.assert_not_called()
 
+    def test_includes_the_requested_storage_only_after_a_successful_observation(self):
+        report = {"schema_version": 1, "scope": "idle-guest-storage", "total_allocated_bytes": 4096}
+        self.inspect.return_value.allocation = SimpleNamespace(to_dict=lambda: report)
+        command = ("paired", "preflight", "--lab", str(LAB_PATH), "--include-storage")
+        code, stdout, stderr = self.invoke(*command)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIs(self.inspect.call_args.kwargs["include_storage"], True)
+        self.assertEqual(json.loads(stdout)["storage"], report)
+        self.inspect.return_value.allocation = None
+        code, stdout, stderr = self.invoke(*command)
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("storage observation is missing", json.loads(stderr)["error"])
+
     def test_reports_typed_preflight_rejection_and_timeout_on_stderr(self):
         for error, message in (
             (PreflightError("The enrolled pair is not idle"), "The enrolled pair is not idle"),

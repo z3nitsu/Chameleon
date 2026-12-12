@@ -18,18 +18,18 @@ from .virtualization import PreflightError
 from .worlds import validate_world
 
 
-def _run_idle_preflight(lab_path: Path) -> tuple[int, dict[str, object]]:
+def _run_idle_preflight(lab_path: Path, *, include_storage: bool) -> tuple[int, dict[str, object]]:
     lab = load_network_smoke_lab(lab_path)
     budget = Budget(uuid4().hex, monotonic() + 60)
     try:
-        observed = inspect_idle_network_smoke_lab(lab, budget, operator_authorized=True)
+        observed = inspect_idle_network_smoke_lab(lab, budget, operator_authorized=True, include_storage=include_storage)
     except PreflightError as exc:
         raise ConfigurationError(str(exc)[:_MAX_ERROR_CHARS]) from exc
     except TimeoutError as exc:
         raise ConfigurationError("The idle network smoke preflight deadline elapsed") from exc
     except OSError as exc:
         raise ConfigurationError("Could not complete the idle network smoke preflight") from exc
-    return 0, {
+    result = {
         "ok": True,
         "scope": "idle-zero-nic-network-smoke-preflight",
         "deployment_sha256": observed.deployment_sha256,
@@ -37,22 +37,29 @@ def _run_idle_preflight(lab_path: Path) -> tuple[int, dict[str, object]]:
         "initrd_sha256": observed.boot.initrd.sha256,
         "live_containment_verified": False,
     }
+    if include_storage:
+        if observed.allocation is None:
+            raise ConfigurationError("The zero-NIC storage observation is missing")
+        result["storage"] = observed.allocation.to_dict()
+    return 0, result
 
 
 def run_network_smoke_command(
     action: str, *, lab_path: Path, state_path: Path | None = None, operator_authorized: bool,
     world_path: Path | None = None, source_experiment_id: str | None = None, source_manifest_sha256: str | None = None,
-    capture_resources: bool = False,
+    capture_resources: bool = False, include_storage: bool = False,
 ) -> tuple[int, dict[str, object]]:
     """Inspect the idle deployment or use its controller for a fixed fixture."""
     if operator_authorized is not True:
         raise ConfigurationError("Zero-NIC network smoke requires explicit operator authorization")
     if type(capture_resources) is not bool or (capture_resources and action != "run"):
         raise ConfigurationError("Only a new network smoke run may select QEMU resource capture")
+    if type(include_storage) is not bool or (include_storage and action != "preflight"):
+        raise ConfigurationError("Only idle preflight can measure enrolled guest storage")
     if action == "preflight":
         if any(value is not None for value in (state_path, world_path, source_experiment_id, source_manifest_sha256)):
             raise ConfigurationError("Idle network smoke preflight accepts only the authorized lab enrollment")
-        return _run_idle_preflight(lab_path)
+        return _run_idle_preflight(lab_path, include_storage=include_storage)
     if action not in ("run", "recover", "replay"):
         raise ConfigurationError("Unsupported zero-NIC network smoke action")
     if state_path is None:

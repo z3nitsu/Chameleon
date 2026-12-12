@@ -148,25 +148,32 @@ def verify_paired_paused_report(
     return result
 
 
-def run_paired_preflight(lab_path: Path) -> dict[str, object]:
-    """Verify the idle deployment and report only its scope and digests."""
+def run_paired_preflight(lab_path: Path, *, include_storage: bool = False) -> dict[str, object]:
+    """Verify the idle deployment and optionally measure its enrolled guest files."""
+    if type(include_storage) is not bool:
+        raise ConfigurationError("Idle storage selection requires an explicit boolean")
     lab = load_paired_lab(lab_path)
     budget = Budget(uuid4().hex, monotonic() + 60)
     try:
-        observed = inspect_idle_paired_lab(lab, budget, operator_authorized=True)
+        observed = inspect_idle_paired_lab(lab, budget, operator_authorized=True, include_storage=include_storage)
     except _LINK_REJECTIONS as exc:
         raise ConfigurationError(str(exc)) from exc
     except TimeoutError as exc:
         raise ConfigurationError("The paired idle preflight deadline elapsed") from exc
     except OSError as exc:
         raise ConfigurationError("Could not complete the paired idle preflight") from exc
-    return {
+    result = {
         "ok": True,
         "scope": "idle-paired-preflight",
         "deployment_sha256": observed.deployment_sha256,
         "world_sha256": lab.world.sha256,
         "live_containment_verified": False,
     }
+    if include_storage:
+        if observed.allocation is None:
+            raise ConfigurationError("The paired storage observation is missing")
+        result["storage"] = observed.allocation.to_dict()
+    return result
 
 
 def prepare_paired_link(recipe_path: Path, *, operator_authorized: bool = False) -> dict[str, object]:

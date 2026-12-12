@@ -9,6 +9,7 @@ from .boot_artifacts import BootArtifactsReceipt, _open_boot_artifacts
 from .connected_link_observation import ConnectedLinkPreCaptureFacts, inspect_connected_link_before_capture
 from .console_capture import LogIdentity
 from .controller import Budget
+from .idle_storage import IdleStorageAllocation, observe_idle_storage
 from .libvirt_control import BoundLibvirtControl, CommandRunner, _READ_VIRSH, _run_virsh
 from .network_smoke_definition import build_network_smoke_definition
 from .network_smoke_direct_logs import NetworkSmokeDirectProvider
@@ -32,10 +33,12 @@ class PairedIdlePreflight:
     simulator_storage: StorageReceipt
     analysis_boot: BootArtifactsReceipt
     simulator_boot: BootArtifactsReceipt
+    allocation: IdleStorageAllocation | None = None
 
 
 def inspect_idle_paired_lab(
     lab: PairedNetworkSmokeLab, budget: Budget, *, operator_authorized: bool, runner: CommandRunner = _run_virsh,
+    include_storage: bool = False,
 ) -> PairedIdlePreflight:
     """Check an owned, idle lab without opening lifecycle state or admitting a run.
 
@@ -46,6 +49,8 @@ def inspect_idle_paired_lab(
     """
     if operator_authorized is not True or type(lab) is not PairedNetworkSmokeLab or not callable(runner):
         raise PreflightError("Idle paired preflight requires explicit authorization and the enrolled lab")
+    if type(include_storage) is not bool:
+        raise PreflightError("Idle storage selection requires an explicit boolean")
     if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not isfinite(budget.deadline):
         raise PreflightError("Idle paired preflight requires a finite monotonic deadline")
     budget.check()
@@ -108,6 +113,8 @@ def inspect_idle_paired_lab(
                 ):
                     raise PreflightError("The paired boot files differ from the enrolled image or serial mount")
 
+            files = {"analysis": (analysis_storage, analysis_pins), "simulator": (simulator_storage, simulator_pins)}
+            allocation = observe_idle_storage(files) if include_storage else None
             link = inspect_connected_link_before_capture(analysis.topology, lab.view, budget, operator_authorized=True)
             _require_host_scope(link, analysis.topology, lab.view, budget)
             for control, earlier in ((a_control, analysis_storage), (s_control, simulator_storage)):
@@ -118,10 +125,13 @@ def inspect_idle_paired_lab(
                 raise PreflightError("The paired provider changed during idle preflight")
             budget.check()
             lab.require_console_directories(geteuid())
+            if include_storage and observe_idle_storage(files) != allocation:
+                raise PreflightError("The paired boot allocation changed during idle preflight")
             analysis_pins.recheck()
             simulator_pins.recheck()
             executable.recheck()
             budget.check()
     return PairedIdlePreflight(
         enrollment.deployment_sha256, provider, link, analysis_storage, simulator_storage, analysis_boot, simulator_boot,
+        allocation,
     )

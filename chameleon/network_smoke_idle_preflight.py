@@ -8,6 +8,7 @@ import os
 from .boot_artifacts import BootArtifactsReceipt, _open_boot_artifacts
 from .console_capture import LogIdentity
 from .controller import Budget
+from .idle_storage import IdleStorageAllocation, observe_idle_storage
 from .libvirt_control import BoundLibvirtControl, CommandRunner, _READ_VIRSH, _run_virsh
 from .network_smoke_control import NetworkSmokeLab
 from .network_smoke_definition import build_network_smoke_definition
@@ -29,10 +30,12 @@ class NetworkSmokeIdlePreflight:
     provider: NetworkSmokeDirectProvider
     storage: StorageReceipt
     boot: BootArtifactsReceipt
+    allocation: IdleStorageAllocation | None = None
 
 
 def inspect_idle_network_smoke_lab(
     lab: NetworkSmokeLab, budget: Budget, *, operator_authorized: bool, runner: CommandRunner = _run_virsh,
+    include_storage: bool = False,
 ) -> NetworkSmokeIdlePreflight:
     """Verify the original offline inputs while the operator excludes competing writers."""
     if (
@@ -40,6 +43,8 @@ def inspect_idle_network_smoke_lab(
         or type(lab.log) is not NetworkSmokeDirectProviderPolicy or not callable(runner)
     ):
         raise PreflightError("Idle network smoke preflight requires the authorized zero-NIC direct-file enrollment")
+    if type(include_storage) is not bool:
+        raise PreflightError("Idle storage selection requires an explicit boolean")
     if type(budget) is not Budget or type(budget.deadline) not in (int, float) or not isfinite(budget.deadline):
         raise PreflightError("Idle network smoke preflight requires a finite monotonic deadline")
     budget.check()
@@ -85,6 +90,8 @@ def inspect_idle_network_smoke_lab(
         provider = observe_provider()
         control = BoundLibvirtControl(binding, lab.storage, runner=read_provider)
         storage = control.inspect_idle(budget)
+        files = {"analysis": (storage, pinned)}
+        allocation = observe_idle_storage(files) if include_storage else None
         snapshot = read_provider(
             (*_READ_VIRSH, "snapshot-dumpxml", "--domain", binding.domain_uuid, "--snapshotname", binding.snapshot_name),
             _MAX_XML_BYTES, budget,
@@ -99,7 +106,9 @@ def inspect_idle_network_smoke_lab(
         if observe_provider() != provider:
             raise PreflightError("The direct logging provider changed during idle network smoke preflight")
         inspect_smoke_console_directory(lab.boot, serial)
+        if include_storage and observe_idle_storage(files) != allocation:
+            raise PreflightError("The zero-NIC boot allocation changed during idle preflight")
         pinned.recheck()
         executable.recheck()
         budget.check()
-    return NetworkSmokeIdlePreflight(lab.sha256, lab.image.fixture_sha256, provider, storage, boot)
+    return NetworkSmokeIdlePreflight(lab.sha256, lab.image.fixture_sha256, provider, storage, boot, allocation)

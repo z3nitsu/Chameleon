@@ -329,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
     paired_link.add_argument("--operator-authorized", action="store_true", help="Confirm authority for the dedicated namespace queries")
     paired_preflight = paired_actions.add_parser("preflight", help="Verify the enrolled provider, link and idle domains")
     paired_preflight.add_argument("--lab", required=True, type=Path, help="Private paired operator enrollment JSON")
+    paired_preflight.add_argument("--include-storage", action="store_true", help="Measure both disks and enrolled boot files")
     paired_paused_report = paired_actions.add_parser("show-paused", help="Read a retained successful paused qualification")
     paired_paused_report.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
     paired_paused_report.add_argument("--run", help="Run UUID as 32 lowercase hex characters (default: latest retained)")
@@ -384,6 +385,8 @@ def main(argv: list[str] | None = None) -> int:
         operation.add_argument("--lab", required=True, type=Path, help="Private zero-NIC network smoke enrollment JSON")
         if action != "preflight":
             operation.add_argument("--state", required=True, type=Path, help="Private state directory for this deployment")
+        else:
+            operation.add_argument("--include-storage", action="store_true", help="Measure the disk and enrolled boot files")
         operation.add_argument("--operator-authorized", required=True, action="store_true",
                                help="Confirm authority over the enrolled deployment")
         if action == "replay":
@@ -979,6 +982,7 @@ def main(argv: list[str] | None = None) -> int:
             pin = {} if manifest_sha256 is None else {"source_manifest_sha256": manifest_sha256}
             exit_code, output = run_network_smoke_command(
                 args.action, lab_path=args.lab, state_path=getattr(args, "state", None), operator_authorized=args.operator_authorized,
+                include_storage=getattr(args, "include_storage", False),
                 capture_resources=getattr(args, "capture_resources", False),
                 world_path=getattr(args, "world", None), source_experiment_id=getattr(args, "experiment_id", None), **pin,
             )
@@ -992,7 +996,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
             if args.action == "preflight":
-                output = run_paired_preflight(args.lab)
+                output = run_paired_preflight(args.lab, include_storage=args.include_storage)
             elif args.action == "prepare-link":
                 output = prepare_paired_link(args.recipe, operator_authorized=args.operator_authorized)
             elif args.action == "prepare-provider":

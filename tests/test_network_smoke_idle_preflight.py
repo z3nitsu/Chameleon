@@ -125,9 +125,10 @@ class NetworkSmokeIdlePreflightTests(TestCase):
         self.assertLessEqual(limit, 256 * 1024)
         return raw
 
-    def inspect(self, *, authorized=True, budget=None):
+    def inspect(self, *, authorized=True, budget=None, include_storage=False):
         return preflight.inspect_idle_network_smoke_lab(
             self.lab, self.budget if budget is None else budget, operator_authorized=authorized, runner=self.runner,
+            include_storage=include_storage,
         )
 
     def test_brackets_original_idle_domain_provider_disk_and_boot(self):
@@ -266,6 +267,17 @@ class NetworkSmokeIdlePreflightTests(TestCase):
         with self.assertRaisesRegex(PreflightError, "boot artifact changed"):
             self.inspect()
 
+    def test_storage_option_rechecks_held_inputs_and_refuses_a_different_allocation(self):
+        with patch.object(preflight, "observe_idle_storage", side_effect=[object(), object()]) as observation:
+            with self.assertRaisesRegex(PreflightError, "allocation changed"):
+                self.inspect(include_storage=True)
+            self.assertEqual(observation.call_count, 2)
+            for item in observation.call_args_list:
+                self.assertEqual(set(item.args[0]), {"analysis"})
+                disk, pinned = item.args[0]["analysis"]
+                self.assertEqual((disk, pinned.receipt), (STORAGE, self.boot))
+        self.close_executable.assert_called_once()
+
     @skipUnless(sys.platform == "linux", "requires Linux boot file descriptors")
     def test_holds_native_boot_file_identity_across_provider_reads(self):
         directory = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -294,6 +306,20 @@ class NetworkSmokeIdlePreflightTests(TestCase):
             original = self.inspect()
             self.assertEqual((original.boot.initrd.inode, original.boot.initrd.sha256), (initrd.stat().st_ino, boot.initrd.sha256))
             self.assertEqual({path.name for path in directory.iterdir()}, {"kernel", "initrd"})
+            with (
+                patch.object(cli, "load_network_smoke_lab", return_value=self.lab),
+                patch.object(cli, "inspect_idle_network_smoke_lab", partial(preflight.inspect_idle_network_smoke_lab, runner=self.runner)),
+                redirect_stdout(io.StringIO()) as stdout,
+            ):
+                code = main(["network-smoke", "preflight", "--lab", str(self.lab_path), "--operator-authorized", "--include-storage"])
+            self.assertEqual(code, 0)
+            report = json.loads(stdout.getvalue())
+            self.assertNotIn(str(directory), stdout.getvalue())
+            self.assertEqual(set(report["storage"]["roles"]), {"analysis"})
+            self.assertEqual(
+                report["storage"]["total_allocated_bytes"],
+                STORAGE.allocated_bytes + (kernel.stat().st_blocks + initrd.stat().st_blocks) * 512,
+            )
 
             def replace_before_final_observation(*args, **kwargs):
                 if self.read_provider.call_count == 2:
@@ -326,6 +352,9 @@ class NetworkSmokeIdlePreflightTests(TestCase):
 
     def test_cli_refuses_managed_arguments_before_loading_a_lab(self):
         with patch.object(cli, "load_network_smoke_lab") as load:
+            for action, flag in (("preflight", 1), ("run", True), ("recover", True), ("replay", True)):
+                with self.subTest(action=action), self.assertRaisesRegex(ConfigurationError, "idle preflight"):
+                    cli.run_network_smoke_command(action, lab_path=self.lab_path, operator_authorized=True, include_storage=flag)
             for extra in ({"state_path": Path("supplied-state")}, {"world_path": Path("supplied-world")}):
                 with self.subTest(extra=extra), self.assertRaisesRegex(ConfigurationError, "only the authorized lab"):
                     cli.run_network_smoke_command("preflight", lab_path=self.lab_path, operator_authorized=True, **extra)
