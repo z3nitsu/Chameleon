@@ -83,6 +83,18 @@ Before launch, the tool checks the baseline, available staging capacity and the 
 
 Require exit zero, `ok: true`, scope `native-blackout-evidence-quota`, two distinct run IDs, verified cleanup, zero additional provider mutations and no pending publication. Cancellation observed before allocation skips the filler. After exhaustion, the tool releases the filler and checks the original recovery inputs even if the operator cancels. A cancelled test cannot establish a passing result.
 
+The report's `filesystem.samples` records the block size, available data bytes and available inodes at five points. Each sample uses the open evidence directory and checks the mount identity before and after reading the counters.
+
+| Sample | Expected observation |
+| --- | --- |
+| `baseline` | Only the control run is retained. The controller has checked staging capacity before dispatch. |
+| `staged` | The second capture is complete. Its staged inputs take space and the filler will consume the remaining data blocks. |
+| `full` | The first attempt to write `run.json` failed. Zero data bytes and some inodes remain available. |
+| `released` | Closing the filler returned all its data blocks. The failed candidate directory and empty file still occupy inodes. |
+| `recovered` | The controller sealed the new bundle and verified both runs. |
+
+`filesystem.retained_growth_bytes` and `filesystem.retained_growth_inodes` measure the decrease in available capacity from `baseline` to `recovered`. They include the second run's staged inputs and sealed bundle. They exclude the temporary filler, journals, VM disks and storage elsewhere on the host. These point measurements cannot establish peak memory use.
+
 Preserve the report, original journals and both bundles on durable storage. Verify the copied bundles before retiring the disposable volume. A reboot or unmount can destroy the only copy of a pending capture. Use the independently recorded control pin and the returned `recovered_run_id` and `recovered_manifest_sha256`.
 
 ```sh

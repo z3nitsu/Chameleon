@@ -29,7 +29,7 @@ from test_evidence_quota_volume import POLICY
 from test_libvirt_control import STORAGE
 from test_smoke_evidence import console
 from tools import qualify_blackout_quota as quota
-from tools.evidence_quota_volume import QuotaExhaustion
+from tools.evidence_quota_volume import QuotaExhaustion, QuotaSpace
 from tools.qualify_blackout_recovery import QualificationError, _Baseline
 
 
@@ -71,9 +71,16 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         self.pressure = False
 
         # Translate the operator's mount and libvirt handles to the private test directories.
+        available = self.policy.capacity_bytes // 2
+        self.space_samples = [
+            QuotaSpace(4096, available, 211), QuotaSpace(4096, 0, 208),
+            QuotaSpace(4096, available, 209), QuotaSpace(4096, available - 131072, 195),
+        ]
+        self.pressure_at_sample = []
         self.volume = SimpleNamespace(
             directory=self.root, directory_identity=storage.directory_identity, verify=self._verify_volume,
-            exhausted=self._exhausted, require_staging_space=Mock(),
+            exhausted=self._exhausted, space=self._sample,
+            require_staging_space=Mock(return_value=QuotaSpace(4096, available + 65536, 215)),
         )
         binding = SimpleNamespace(root=self.root, verify=self._verify_volume)
         baseline = _Baseline(self.root, storage.directory_identity, STORAGE)
@@ -108,6 +115,10 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
 
     def _verify_volume(self):
         self.assertEqual(_identity(self.root), self.lab.evidence_storage.directory_identity)
+
+    def _sample(self):
+        self.pressure_at_sample.append(self.pressure)
+        return self.space_samples.pop(0)
 
     @contextmanager
     def _exhausted(self):
@@ -317,6 +328,25 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         self.assertEqual(_files(self.root / self.first), self.original)
         self.assertEqual(self.provider_calls, (tuple(self.provider.writes), tuple(self.provider.read_calls)))
 
+    def test_unaccounted_blocks_after_release_leave_original_publication_pending(self):
+        released = self.space_samples[2]
+        self.space_samples[2] = replace(released, available_bytes=released.available_bytes - released.block_bytes)
+        with self.assertRaisesRegex(QualificationError, "released filler"):
+            self._qualify()
+        self.assertEqual(self.pressure_at_sample, [False, True, False])
+        self.assertFalse(self.pressure)
+        current = controller_status.inspect_controller_status(self.job.state, run_id=self.pending.run_id)
+        self.assertEqual(current.record, self.pending)
+        self.assertEqual(self.original, _files(self.root / self.first))
+        self.assertFalse((self.root / self.pending.run_id).exists())
+
+    def test_missing_recovery_growth_cannot_establish_a_passing_measurement(self):
+        self.space_samples[-1] = self.space_samples[2]
+        with self.assertRaisesRegex(QualificationError, "storage measurement"):
+            self._qualify()
+        self.assertTrue(evidence.EvidenceBundle.open(self.root, self.pending.run_id).verify())
+        self.assertEqual(self.provider_calls, (tuple(self.provider.writes), tuple(self.provider.read_calls)))
+
     def test_same_run_recovery_after_unwritable_bundle_preserves_staged_and_baseline_bytes(self):
         with patch.object(quota, "run_blackout_command", wraps=smoke_cli.run_blackout_command) as command:
             report = self._qualify()
@@ -331,6 +361,14 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         self.assertIs(report["publication_pending"], False)
         self.assertEqual(report["provider_mutations_during_recovery"], 0)
         self.assertEqual(report["filesystem"]["errno"], errno.ENOSPC)
+        self.assertEqual(self.pressure_at_sample, [False, True, False, False])
+        self.assertEqual(report["filesystem"]["retained_growth_bytes"], 196608)
+        self.assertEqual(report["filesystem"]["retained_growth_inodes"], 20)
+        samples = report["filesystem"]["samples"]
+        self.assertEqual(set(samples), {"baseline", "staged", "full", "released", "recovered"})
+        self.assertEqual(samples["full"], {"block_bytes": 4096, "available_bytes": 0, "available_inodes": 208})
+        self.assertEqual(samples["staged"]["available_bytes"], report["filesystem"]["bytes_written"])
+        self.assertEqual(samples["released"]["available_bytes"], samples["staged"]["available_bytes"])
         self.assertEqual(report["inputs"]["console_sha256"], sha256(self.scenario.transcript).hexdigest())
         self.assertEqual(report["inputs"]["resources_sha256"], sha256(self.staged["resources.stage"]).hexdigest())
         run_id = self.pending.run_id

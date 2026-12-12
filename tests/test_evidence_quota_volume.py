@@ -74,7 +74,12 @@ class HeldVolumeTests(unittest.TestCase):
         self.work = volume._QualificationVolume(MOUNT / NAME, LogIdentity(17, 8), 8, POLICY, self.check)
         self.bytes_written = CAPACITY - 4096
         self.initial = info(17, 9, mode=stat.S_IFREG | 0o600, links=0)
+        self.space_info = SimpleNamespace(
+            f_flag=0, f_bsize=4096, f_frsize=4096, f_blocks=CAPACITY // 4096, f_bavail=3,
+            f_files=POLICY.inode_capacity, f_favail=20,
+        )
         self.calls = SimpleNamespace(
+            ST_RDONLY=1, fstatvfs=Mock(return_value=self.space_info),
             O_TMPFILE=1, O_WRONLY=2, O_CLOEXEC=4, open=Mock(return_value=9), close=Mock(),
             fstat=Mock(side_effect=(self.initial, SimpleNamespace(st_size=self.bytes_written))),
         )
@@ -84,12 +89,40 @@ class HeldVolumeTests(unittest.TestCase):
         self.enterContext(patch.object(volume, "_fill", return_value=receipt))
 
     def test_staging_budget_rounds_files_independently_and_leaves_room_for_pressure(self):
-        self.calls.fstatvfs = Mock(return_value=SimpleNamespace(f_frsize=4096))
-        self.free.side_effect = (8192, 12288)
+        self.space_info.f_bavail = 2
         with self.assertRaisesRegex(volume.QualificationVolumeError, "staging"):
             self.work.require_staging_space((10, 1), inodes=20)
-        self.work.require_staging_space((10, 1), inodes=20)
-        self.free.assert_called_with(8, POLICY, required_inodes=20)
+        self.space_info.f_bavail = 3
+        sample = self.work.require_staging_space((10, 1), inodes=20)
+        self.assertEqual(sample, volume.QuotaSpace(4096, 12288, 20))
+        self.assertEqual(self.calls.fstatvfs.call_count, 2)
+        self.space_info.f_favail = 19
+        with self.assertRaises(volume.QualificationVolumeError):
+            self.work.require_staging_space((10, 1), inodes=20)
+        self.calls.open.assert_not_called()
+
+    def test_space_rejects_invalid_facts_and_changed_enrollment(self):
+        for field, value in (
+            ("f_flag", self.calls.ST_RDONLY), ("f_frsize", 0), ("f_bsize", 8192),
+            ("f_blocks", self.space_info.f_blocks + 1), ("f_files", POLICY.inode_capacity - 1),
+            ("f_bavail", -1), ("f_bavail", self.space_info.f_blocks + 1),
+            ("f_favail", -1), ("f_favail", POLICY.inode_capacity + 1),
+        ):
+            self.calls.fstatvfs.return_value = SimpleNamespace(**(vars(self.space_info) | {field: value}))
+            with self.subTest(field=field, value=value), self.assertRaises(volume.QualificationVolumeError):
+                self.work.space()
+
+    def test_rechecks_the_volume_after_sampling_the_held_descriptor(self):
+        def sample(fd):
+            self.assertEqual(fd, 8)
+            self.check.assert_called_once()
+            return self.space_info
+
+        self.calls.fstatvfs.side_effect = sample
+        self.check.side_effect = (None, volume.QualificationVolumeError("mount changed"))
+        with self.assertRaisesRegex(volume.QualificationVolumeError, "mount changed"):
+            self.work.space()
+        self.calls.fstatvfs.assert_called_once_with(8)
         self.calls.open.assert_not_called()
 
     def test_unlinked_filler_closes_when_caller_fails_and_live_verification_is_available(self):
@@ -253,6 +286,20 @@ class WorkspaceScopeTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "requires anchored Linux reads as a nonroot operator")
 class EnrolledDirectoryTests(unittest.TestCase):
+    def test_read_available_space_from_a_real_directory_descriptor(self):
+        with TemporaryDirectory() as scratch:
+            fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                info = os.fstatvfs(fd)
+                policy = replace(POLICY, capacity_bytes=info.f_blocks * info.f_frsize, inode_capacity=info.f_files)
+                sample = volume._read_space(fd, policy)
+            finally:
+                os.close(fd)
+        self.assertEqual(sample.block_bytes, info.f_frsize)
+        self.assertEqual(sample.available_bytes % sample.block_bytes, 0)
+        self.assertTrue(0 <= sample.available_bytes <= policy.capacity_bytes)
+        self.assertTrue(0 <= sample.available_inodes <= policy.inode_capacity)
+
     def test_real_directory_lock_and_path_replacement_without_allocating_a_filler(self):
         with TemporaryDirectory() as scratch:
             root = Path(scratch).resolve()

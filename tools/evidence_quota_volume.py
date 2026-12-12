@@ -43,6 +43,15 @@ class QuotaExhaustion:
     capacity_bytes: int
 
 
+@dataclass(frozen=True, slots=True)
+class QuotaSpace:
+    """Available data pages and inodes from a single descriptor observation."""
+
+    block_bytes: int
+    available_bytes: int
+    available_inodes: int
+
+
 def _budget() -> Budget:
     return Budget(uuid4().hex, monotonic() + _STAGE_SECONDS)
 
@@ -72,15 +81,19 @@ def _refresh_leaf(chain: list[_Directory]) -> None:
     _check_chain(chain)
 
 
-def _free_blocks(fd: int, policy: DirectLogStoragePolicy, *, required_inodes: int = _INODES_AFTER_FILL) -> int:
+def _read_space(fd: int, policy: DirectLogStoragePolicy, *, required_inodes: int = 0) -> QuotaSpace:
     info = os.fstatvfs(fd)
     if (
         info.f_flag & os.ST_RDONLY or not 0 < info.f_frsize == info.f_bsize or info.f_blocks <= 0
         or info.f_blocks * info.f_frsize != policy.capacity_bytes or info.f_files != policy.inode_capacity
-        or not 0 <= info.f_bavail <= info.f_blocks or not required_inodes <= info.f_favail <= info.f_files
+        or not 0 <= info.f_bavail <= info.f_blocks or not 0 <= required_inodes <= info.f_favail <= info.f_files
     ):
         raise QualificationVolumeError("The enrolled qualification volume has invalid allocation or inode facts")
-    return info.f_bavail * info.f_frsize
+    return QuotaSpace(info.f_frsize, info.f_bavail * info.f_frsize, info.f_favail)
+
+
+def _free_blocks(fd: int, policy: DirectLogStoragePolicy, *, required_inodes: int = _INODES_AFTER_FILL) -> int:
+    return _read_space(fd, policy, required_inodes=required_inodes).available_bytes
 
 
 def _fill(fd: int, policy: DirectLogStoragePolicy, budget: Budget) -> QuotaExhaustion:
@@ -125,13 +138,20 @@ class _QualificationVolume:
             raise QualificationVolumeError("The quota qualification workspace is closed")
         self._check(_budget())
 
-    def require_staging_space(self, file_limits: tuple[int, ...], *, inodes: int) -> None:
-        """Reject a known shortage before dispatch, allowing for per-file page rounding."""
+    def space(self, *, required_inodes: int = 0) -> QuotaSpace:
+        """Bracket the capacity sample with mount and directory identity checks."""
         self.verify()
-        available = _free_blocks(self._directory_fd, self._policy, required_inodes=inodes)
-        block = os.fstatvfs(self._directory_fd).f_frsize
-        if block <= 0 or available <= sum(((limit + block - 1) // block) * block for limit in file_limits):
+        sample = _read_space(self._directory_fd, self._policy, required_inodes=required_inodes)
+        self.verify()
+        return sample
+
+    def require_staging_space(self, file_limits: tuple[int, ...], *, inodes: int) -> QuotaSpace:
+        """Reject a known shortage before dispatch, allowing for per-file page rounding."""
+        sample = self.space(required_inodes=inodes)
+        block = sample.block_bytes
+        if sample.available_bytes <= sum(((limit + block - 1) // block) * block for limit in file_limits):
             raise QualificationVolumeError("The volume lacks space for the bounded staging files and a filler")
+        return sample
 
     @contextmanager
     def exhausted(self) -> Iterator[QuotaExhaustion]:

@@ -27,7 +27,7 @@ from chameleon.smoke_journal import SmokeJournal
 from tools.blackout_quota_evidence import QuotaInputs, verify_inputs, verify_inventory
 from tools.blackout_recovery_journal import BlackoutQuotaFacts, verify_quota_journals
 from tools.evidence_quota_scenario import _publisher_errno
-from tools.evidence_quota_volume import QuotaExhaustion, _QualificationVolume, enrolled_qualification_volume
+from tools.evidence_quota_volume import QuotaExhaustion, QuotaSpace, _QualificationVolume, enrolled_qualification_volume
 from tools.qualify_blackout_recovery import QualificationError, _Baseline, _Job, _check_launch, _prepare_job, _verify_restored
 from tools.qualify_evidence_quota import _load_mount_policy
 
@@ -41,6 +41,46 @@ class _Observation:
     journals: BlackoutQuotaFacts
     inputs: QuotaInputs
     manifest_sha256: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Pressure:
+    allocation: QuotaExhaustion
+    baseline: QuotaSpace
+    staged: QuotaSpace
+    full: QuotaSpace
+    released: QuotaSpace
+
+    def verify_release(self) -> None:
+        # Only the filler accounts for data pages between staging and release.
+        # The failed candidate directory and its empty run.json still use inodes.
+        if (
+            not self.baseline.block_bytes == self.staged.block_bytes == self.full.block_bytes == self.released.block_bytes
+            or not self.baseline.available_bytes > self.staged.available_bytes == self.allocation.bytes_written
+            or self.full.available_bytes != 0 or self.released.available_bytes != self.staged.available_bytes
+            or not (
+                self.baseline.available_inodes > self.staged.available_inodes
+                > self.released.available_inodes > self.full.available_inodes > 0
+            )
+        ):
+            raise QualificationError("The evidence volume did not account for the staged capture and released filler")
+
+    def report(self, recovered: QuotaSpace, policy: DirectLogStoragePolicy) -> dict[str, object]:
+        if (
+            recovered.block_bytes != self.released.block_bytes
+            or recovered.available_bytes >= self.released.available_bytes
+            or recovered.available_inodes >= self.released.available_inodes
+        ):
+            raise QualificationError("The recovered evidence bundle lacks a matching storage measurement")
+        return {
+            "kind": "tmpfs", "inode_capacity": policy.inode_capacity, **asdict(self.allocation),
+            "samples": {
+                "baseline": asdict(self.baseline), "staged": asdict(self.staged), "full": asdict(self.full),
+                "released": asdict(self.released), "recovered": asdict(recovered),
+            },
+            "retained_growth_bytes": self.baseline.available_bytes - recovered.available_bytes,
+            "retained_growth_inodes": self.baseline.available_inodes - recovered.available_inodes,
+        }
 
 
 def _record(job: _Job, run_id: str, *, pending: bool) -> RunRecord:
@@ -82,14 +122,17 @@ class _Session:
         if self.observe(first.record, "baseline") != first:
             raise QualificationError("The previously sealed Blackout control changed during qualification")
 
-    def run(self, first: _Observation) -> tuple[_Observation, QuotaExhaustion]:
+    def run(self, first: _Observation) -> tuple[_Observation, _Pressure]:
         """Hold pressure beyond the failed write until the journal and both runs have been reread."""
         starting: _Observation | None = None
         allocation: QuotaExhaustion | None = None
+        baseline: QuotaSpace | None = None
+        staged: QuotaSpace | None = None
         publication_errno = None
         root = self.volume.directory
 
         def factory(lab: SmokeLab, journal: SmokeJournal, spec: RunSpec) -> SmokeLibvirtControl:
+            nonlocal baseline
             if self.cancellation.is_set() or lab != self.lab:
                 raise QualificationError("Blackout qualification was cancelled or the enrollment changed")
             _check_launch(self.job, lab, spec)
@@ -97,7 +140,7 @@ class _Session:
             self.check_baseline(first)
             # Allow for both generations of an atomic resource update. The
             # spool takes four inodes and a complete six-artifact bundle takes sixteen.
-            self.volume.require_staging_space((
+            baseline = self.volume.require_staging_space((
                 _MAX_RESERVATION_BYTES, MAX_SMOKE_CONSOLE_BYTES + _MAX_CAPTURE_HEADER,
                 MAX_QEMU_RESOURCE_CAPTURE_BYTES, MAX_QEMU_RESOURCE_CAPTURE_BYTES,
             ), inodes=20)
@@ -105,7 +148,7 @@ class _Session:
 
         @contextmanager
         def pressure(record: RunRecord, budget: Budget) -> Iterator[None]:
-            nonlocal starting, allocation, publication_errno
+            nonlocal starting, allocation, publication_errno, staged
             if starting is not None or record.run_id != budget.run_id:
                 raise QualificationError("The quota check requires one uninterrupted terminal publication")
             if (
@@ -121,6 +164,7 @@ class _Session:
             verify_inventory(root, first.record.run_id, current=record.run_id)
             starting = self.observe(record, "publishing")
             self.check_baseline(first)
+            staged = self.volume.space()
             budget.check()
             if self.cancellation.is_set():
                 yield
@@ -143,7 +187,10 @@ class _Session:
                 "run", lab_path=self.job.lab_path, state_path=self.job.state, world_path=self.job.world_path,
                 control_factory=factory, publication_scope=pressure, qualification_cancellation=self.cancellation,
             )
-            if starting is None or allocation is None or publication_errno != errno.ENOSPC:
+            if (
+                starting is None or allocation is None or publication_errno != errno.ENOSPC
+                or baseline is None or staged is None
+            ):
                 raise QualificationError("The original publisher did not report ENOSPC under verified pressure")
             run_id = starting.record.run_id
             record = _record(self.job, run_id, pending=True)
@@ -159,7 +206,10 @@ class _Session:
             ):
                 raise QualificationError("The original observations changed while storage was exhausted")
             self.check_baseline(first)
-        return pending, allocation
+            full = self.volume.space()
+        measurement = _Pressure(allocation, baseline, staged, full, self.volume.space())
+        measurement.verify_release()
+        return pending, measurement
 
     def recover(self, first: _Observation, pending: _Observation) -> _Observation:
         # Release the unnamed file before requesting a new controller. An
@@ -220,9 +270,10 @@ def qualify(
         first = session.observe(_record(job, baseline_run_id, pending=False), "baseline")
         if first.manifest_sha256 != manifest_sha256 or cancelled.is_set():
             raise QualificationError("The control pin changed or qualification was cancelled")
-        pending, allocation = session.run(first)
+        pending, pressure = session.run(first)
         final = session.recover(first, pending)
         _verify_restored(lab, job, baseline, final.record.run_id)
+        filesystem = pressure.report(volume.space(), policy)
     if cancelled.is_set():
         raise QualificationError("Qualification was cancelled during the publication check")
     return {
@@ -231,7 +282,7 @@ def qualify(
         "recovered_run_id": final.record.run_id, "recovered_manifest_sha256": final.manifest_sha256,
         "world_sha256": job.spec.world_sha256, "fixture_sha256": job.spec.fixture_sha256,
         "snapshot_xml_sha256": lab.binding.snapshot_xml_sha256, "inputs": asdict(final.inputs),
-        "filesystem": {"kind": "tmpfs", "inode_capacity": policy.inode_capacity, **asdict(allocation)},
+        "filesystem": filesystem,
         "publication_errno": errno.ENOSPC, "publication_pending": final.record.publication_pending,
         "cleanup": final.record.cleanup.value, "outcome": final.record.outcome.value,
         "provider_mutations_during_recovery": 0,
