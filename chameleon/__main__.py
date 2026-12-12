@@ -516,6 +516,12 @@ def main(argv: list[str] | None = None) -> int:
     allocation.add_argument("root", type=Path, help="Private evidence root directory")
     allocation.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
     allocation.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    idle_comparison = operations.add_parser(
+        "compare-idle-storage", help="Compare two pinned idle guest storage reports", allow_abbrev=False,
+    )
+    for point in ("before", "after"):
+        idle_comparison.add_argument(f"--{point}", required=True, type=Path, help=f"Original {point} report")
+        idle_comparison.add_argument(f"--{point}-sha256", required=True, help=f"Recorded digest of the {point} report")
     operations.add_parser("inspect-cgroup", help="Read current Linux cgroup v2 CPU and memory counters")
     calibration = operations.add_parser("verify-netem-calibration", help="Verify retained guest-local netem calibration evidence")
     calibration.add_argument("console", type=Path, metavar="CONSOLE", help="Original console from the stopped calibration guest")
@@ -1148,6 +1154,16 @@ def main(argv: list[str] | None = None) -> int:
                         args.root, args.experiment_id, manifest_sha256=args.manifest_sha256,
                     )}
                 except EvidenceAllocationError as exc:
+                    raise ConfigurationError(str(exc)) from exc
+            elif args.action == "compare-idle-storage":
+                from .evidence_manifest import EvidenceError
+                from .idle_storage_comparison import compare_idle_storage
+
+                try:
+                    output = {"ok": True, **compare_idle_storage(
+                        args.before, args.after, before_sha256=args.before_sha256, after_sha256=args.after_sha256,
+                    )}
+                except EvidenceError as exc:
                     raise ConfigurationError(str(exc)) from exc
             elif args.action == "inspect-cgroup":
                 from .cgroup_resources import CgroupResourceError, observe_current_cgroup

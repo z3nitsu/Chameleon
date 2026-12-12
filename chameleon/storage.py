@@ -21,6 +21,9 @@ _EXTENSION = struct.Struct(">II")
 _SNAPSHOT = struct.Struct(">QIHHIIQII")
 _FEATURE_NAMES = 0x6803F857
 _MAX_SNAPSHOTS = 128
+_MIN_CLUSTER_BITS = 9
+# The header and refcount table each require at least one cluster.
+MIN_QCOW2_BYTES = 2 << _MIN_CLUSTER_BITS
 _MAX_INTEGER = (1 << 63) - 1
 _WRITABLE_BY_OTHER = stat.S_IWGRP | stat.S_IWOTH
 
@@ -172,7 +175,7 @@ def inspect_qcow2(stream: BinaryIO, *, file_size: int, snapshot_name: str, max_v
         l1_size, l1_offset, refcount_offset, refcount_clusters, snapshots, snapshot_offset,
         incompatible, compatible, autoclear, refcount_order, header_size,
     ) = _HEADER.unpack(_read_at(stream, 0, _HEADER.size, file_size))
-    if magic != b"QFI\xfb" or version != 3 or not 9 <= cluster_bits <= 21:
+    if magic != b"QFI\xfb" or version != 3 or not _MIN_CLUSTER_BITS <= cluster_bits <= 21:
         raise StorageError("Storage must be a supported QCOW2 version 3 image")
     if backing_offset or backing_size or encryption or incompatible or compatible or autoclear:
         raise StorageError("QCOW2 has backing storage, encryption, or unsupported feature bits")
