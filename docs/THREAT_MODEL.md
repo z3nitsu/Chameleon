@@ -281,6 +281,12 @@ Preserve both digests separately. The verifier checks the report against the sea
 
 The [command comparison](COMPARISON.md#check-for-overlap-through-publication) trusts the host clock, the operator's selection and independent custody of the report digests. Each reading checks a typed time namespace descriptor and the boot ID through procfs. Matching endpoint observations cannot establish continuous namespace lifetime, exclude identifier reuse or distinguish a restored clone with the same identities. Only compare commands from a known deployment with a stable clock. Keep these reports private because the identifiers can link observations across studies.
 
+### Journal allocation
+
+The [journal observer](COLLECTION.md#measure-managed-journal-storage) needs an operator-controlled, quiescent local state root. It checks the configured journal layout, rollback headers, deployment bindings, pending work and sampled lease visibility. Read-only SQLite transactions and repeated directory and file metadata checks bracket the measurement. The observer reads lease metadata only. On Linux, closing an ordinary descriptor can release another thread's POSIX locks on that inode, so header reads use the isolated controller status reader.
+
+An absent writer observation cannot prove inactivity. PID namespaces limit lock visibility. File identities are hashes of filesystem device and inode numbers. Reuse, cloning, changes between observations or simultaneous writes can invalidate attribution. The experiment ID digest covers reservation order alone. It cannot authenticate journal contents. Protect both reports and their independently recorded digests and verify live containment separately.
+
 ### Retained recovery inputs
 
 The [combined storage measurement](COLLECTION.md#measure-retained-controller-inputs) selects a fixed spool family from the pinned fixture and uses the same experiment ID under the original evidence root. It opens direct children relative to held directory descriptors, limits names and lengths, rejects linked or nonprivate inputs and checks for a second publication candidate. The reader checks the stage inventory and file metadata again before releasing the descriptors. These observations require exclusive custody during measurement.

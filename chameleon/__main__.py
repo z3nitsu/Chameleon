@@ -574,12 +574,16 @@ def main(argv: list[str] | None = None) -> int:
     allocation.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
     allocation.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
     allocation.add_argument("--include-spool", action="store_true", help="Verify and count retained controller inputs")
-    idle_comparison = operations.add_parser(
-        "compare-idle-storage", help="Compare two pinned idle guest storage reports", allow_abbrev=False,
+    journal_storage = operations.add_parser(
+        "measure-journal-storage", help="Measure a Linux deployment's controller and role journal files", allow_abbrev=False,
     )
-    for point in ("before", "after"):
-        idle_comparison.add_argument(f"--{point}", required=True, type=Path, help=f"Original {point} report")
-        idle_comparison.add_argument(f"--{point}-sha256", required=True, help=f"Recorded digest of the {point} report")
+    journal_storage.add_argument("state", type=Path, help="Private managed controller state directory")
+    journal_storage.add_argument("--deployment-sha256", required=True, help="Previously recorded deployment binding digest")
+    for action, label in (("compare-idle-storage", "idle guest"), ("compare-journal-storage", "managed journal")):
+        comparison = operations.add_parser(action, help=f"Compare two pinned {label} storage reports", allow_abbrev=False)
+        for point in ("before", "after"):
+            comparison.add_argument(f"--{point}", required=True, type=Path, help=f"Original {point} report")
+            comparison.add_argument(f"--{point}-sha256", required=True, help=f"Recorded digest of the {point} report")
     operations.add_parser("inspect-cgroup", help="Read current Linux cgroup v2 CPU and memory counters")
     calibration = operations.add_parser("verify-netem-calibration", help="Verify retained guest-local netem calibration evidence")
     calibration.add_argument("console", type=Path, metavar="CONSOLE", help="Original console from the stopped calibration guest")
@@ -1273,12 +1277,22 @@ def main(argv: list[str] | None = None) -> int:
                     )}
                 except EvidenceAllocationError as exc:
                     raise ConfigurationError(str(exc)) from exc
-            elif args.action == "compare-idle-storage":
+            elif args.action == "measure-journal-storage":
                 from .evidence_manifest import EvidenceError
-                from .idle_storage_comparison import compare_idle_storage
+                from .journal_storage import measure_journal_storage
 
                 try:
-                    output = {"ok": True, **compare_idle_storage(
+                    output = {"ok": True, **measure_journal_storage(args.state, deployment_sha256=args.deployment_sha256)}
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
+            elif args.action in ("compare-idle-storage", "compare-journal-storage"):
+                from .evidence_manifest import EvidenceError
+                from .idle_storage_comparison import compare_idle_storage
+                from .journal_storage_comparison import compare_journal_storage
+
+                compare_storage = compare_idle_storage if args.action == "compare-idle-storage" else compare_journal_storage
+                try:
+                    output = {"ok": True, **compare_storage(
                         args.before, args.after, before_sha256=args.before_sha256, after_sha256=args.after_sha256,
                     )}
                 except EvidenceError as exc:

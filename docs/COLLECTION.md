@@ -380,7 +380,33 @@ Require exit zero, `ok: true` and scope `idle-guest-storage-comparison`. The rea
 
 Each role lists `disk`, `kernel` and `initrd` with separate `logical_bytes` and `allocated_bytes`. Each counter gives `before`, `after` and signed `delta` in bytes. For example, a disk can grow by 4,096 logical bytes while its allocation stays constant. Check the file and role changes even when `total_allocated_bytes.delta` is zero. Growth on one role can cancel a decrease on another.
 
-The standalone comparison orders disk reads only. For a five-world study, [verify both reads against the selected run windows](COMPARISON.md#verify-idle-guest-storage-around-a-study). The timestamps cannot attribute growth to a particular run or prove that either preflight was free from concurrent writes. Filesystem compression, sparse regions and shared extents can affect the figures. Measure evidence, journals, spools, provider logs, directory overhead, quota charges and peak usage separately. [Resource budgets](ROADMAP.md#resource-budgets)
+The standalone comparison orders disk reads only. For a five-world study, [verify both reads against the selected run windows](COMPARISON.md#verify-idle-guest-storage-around-a-study). The timestamps cannot attribute growth to a particular run or prove that either preflight was free from concurrent writes. Filesystem compression, sparse regions and shared extents can affect the figures. Measure evidence, [journals](#measure-managed-journal-storage), spools, provider logs, directory overhead, quota charges and peak usage separately. [Resource budgets](ROADMAP.md#resource-budgets)
+
+### Measure managed journal storage
+
+Use the original Linux state directory of a managed Blackout, zero-NIC network or paired deployment. Keep the deployment quiescent for the entire read. Set `DEPLOYMENT_SHA256` to its independently retained **controller binding**. This is `run.lab.binding_sha256` in a verified manifest. The operator's initial enrollment anchor and an individual domain's XML digest serve different purposes.
+
+Run this command before the first selected experiment. Save the output outside the state directory. Repeat after the last publication, writing to `"$AFTER"`.
+
+```sh
+chameleon evidence measure-journal-storage "$STATE" \
+  --deployment-sha256 "$DEPLOYMENT_SHA256" > "$BEFORE"
+sha256sum "$BEFORE"
+```
+
+Retain each digest independently. Require exit zero and `ok` true. A single-domain observation counts the controller and analysis mutation databases. A paired observation also includes the paired startup journal and simulator mutation database. Each report counts the lease file once if present. It can be absent before the first run. The observer requires an initialized, operator-owned 0700 directory, no outstanding work or SQLite sidecars, and protected regular files up to 64 MiB each. It never initializes a journal, starts a guest or performs recovery.
+
+The `managed-journal-storage` report gives file lengths and allocated bytes from Linux block counts in 512-byte units. It also records the controller's run count, lifecycle event count and insertion-order experiment ID digest. A journal is shared by runs, so measure it once per deployment. The values exclude directories, domain registrations, evidence, VM disks and provider logs. They cannot establish peak usage or quota charges.
+
+Compare the original files offline on Linux or Windows.
+
+```sh
+chameleon evidence compare-journal-storage \
+  --before "$BEFORE" --before-sha256 "$BEFORE_SHA256" \
+  --after "$AFTER" --after-sha256 "$AFTER_SHA256"
+```
+
+The verifier requires strictly ordered UTC windows and the same deployment, layout, state directory and existing file identities. It checks the totals and reports signed changes per file. A lease first seen after the baseline is marked `created`. Counts can stay unchanged as file allocation changes. The comparison cannot attribute growth to one operation or establish that no other writers were present. [Observation limits](THREAT_MODEL.md#journal-allocation)
 
 ### Measure sealed evidence storage
 
