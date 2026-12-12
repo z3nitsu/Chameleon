@@ -29,6 +29,8 @@
 
 Typed results serialize with `to_dict()`. Methods such as fixture profiles and network corroboration return report dictionaries. `ResearchAPIError.problem` carries a stable error code for invalid requests, unknown run or event IDs, unavailable evidence, budget limits, and incompatible operations. Inventory labels its verification scope as `manifest-only`. Event pages, event windows, and inspection verify the event log and raw artifacts, so their I/O cost depends on the full run even for a small response.
 
+For managed Blackout smoke and quiet runs, the API reconstructs observations from the retained supervisor frames before applying an event filter, opening a timeline window, or inspecting bytes. It refuses a missing or changed event even if the stored event log matches its manifest. Partial collections can still expose verified observations. An empty filtered page alone does not establish absence. [Blackout verification](COLLECTION.md#verify-retained-blackout-observations)
+
 Keep the root, its ancestors, and evidence writers under trusted operator control. Bundle hashes verify integrity against stored metadata. Evidence and replay provenance can contain private data. Display observed payloads and inspected bytes as data in any client.
 
 ## Managed run status

@@ -12,7 +12,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
-from .blackout_observation_evidence import claims_quiet_blackout_observations, verify_blackout_observation_events
+from .blackout_observation_evidence import claims_managed_blackout_observations, verify_blackout_observation_events
 from .broker_isolation import MAX_BROKER_ISOLATION_PACKET_BYTES, verify_broker_isolation_bytes
 from .comparison import (
     MAX_RUNS_PER_COHORT,
@@ -262,7 +262,7 @@ def _verified_events(bundle: EvidenceBundle) -> tuple[Event, ...]:
     try:
         events = bundle.verify()
         verify_ethernet_broker_observations(bundle, events)
-        if claims_quiet_blackout_observations(bundle.manifest.run):
+        if claims_managed_blackout_observations(bundle.manifest.run):
             verify_blackout_observation_events(bundle, events)
         return events
     except EvidenceError:

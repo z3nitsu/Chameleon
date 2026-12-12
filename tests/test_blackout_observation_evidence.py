@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Reverify sealed Blackout evidence against its original supervisor records."""
 
+from base64 import b64decode
 from hashlib import sha256
 from io import BytesIO
 import unittest
@@ -13,6 +14,7 @@ from chameleon.evidence import EvidenceBundle, EvidenceWriter
 from chameleon.events import EventType
 from chameleon.qemu_resource_capture import QEMU_RESOURCE_COLLECTOR, encode_qemu_resource_capture
 from chameleon.replay import ReplayError, prepare_bundle_replay
+from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.smoke_capture import Stream, decode_smoke_capture
 import test_smoke_evidence as smoke
 
@@ -175,6 +177,45 @@ class BlackoutObservationEvidenceTests(unittest.TestCase):
                     compare_bundles([baseline], [resealed])
                 with self.assertRaisesRegex(ReplayError, "Replay source Blackout observations failed verification"):
                     prepare_bundle_replay(resealed)
+
+    def test_research_reads_refuse_omitted_deletion_before_filtering_or_inspection(self):
+        original = self.seal()
+        retained = [event.to_dict() for event in original.verify() if event.event_type is not EventType.FILE_DELETE]
+        altered = self.reseal(original, "dropped-delete", events=retained)
+        self.assertIs(altered.manifest.evidence_status, EvidenceStatus.COMPLETE)
+        self.assert_reseal_refused(altered)
+        api = ResearchAPI(self.fixture.root / "dropped-delete")
+        event_id = retained[0]["event_id"]
+        pin = altered.manifest.sha256
+        for method, args, options in (
+            (api.events, (), {"event_type": EventType.FILE_DELETE}),
+            (api.event_window, (event_id,), {}),
+            (api.inspect, (event_id,), {}),
+        ):
+            with self.subTest(method=method.__name__):
+                with self.assertRaises(ResearchAPIError) as refusal:
+                    method(smoke.RUN, *args, manifest_sha256=pin, **options)
+                self.assertIs(refusal.exception.problem, ResearchProblem.UNAVAILABLE)
+
+    def test_research_reads_preserve_partial_positives_and_unavailable_coverage(self):
+        api = ResearchAPI(self.fixture.root)
+        for run_id, status in (
+            (smoke.RUN, EvidenceStatus.COMPLETE), ("b" * 32, EvidenceStatus.PARTIAL), ("c" * 32, EvidenceStatus.UNAVAILABLE),
+        ):
+            with self.subTest(status=status):
+                bundle = self.seal(run_id=run_id, evidence=status)
+                pin = bundle.manifest.sha256
+                page = api.events(run_id, event_type=EventType.FILE_DELETE, manifest_sha256=pin)
+                self.assertIs(page.evidence_status, status)
+                scope, = page.coverage
+                self.assertEqual((scope.event_type, scope.status.value), (EventType.FILE_DELETE, status.value))
+                if status is EvidenceStatus.UNAVAILABLE:
+                    self.assertEqual((page.matching_count, page.events), (0, ()))
+                    continue
+                event, = page.events
+                raw = api.inspect(run_id, event.event_id, manifest_sha256=pin)
+                self.assertEqual(raw.raw_ref, event.raw_ref)
+                self.assertEqual(b64decode(raw.data, validate=True), bundle.inspect(event.raw_ref))
 
     def test_resealed_stream_or_recorded_exit_must_agree_with_original_sources(self):
         bundle = self.seal()
