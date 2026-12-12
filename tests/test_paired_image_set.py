@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -229,3 +230,35 @@ class PairedImageDirectoryTests(unittest.TestCase):
         with patch.object(verifier, "_hash_file", side_effect=replace_marker_temporarily):
             with self.assertRaisesRegex(PairedImageSetError, "complete.json changed"):
                 self.verify()
+
+    def test_equal_timestamps_cannot_hide_same_length_changes_during_archive_hashing(self):
+        original_state = verifier._state
+        original_hash = verifier._hash_file
+
+        def coarse_timestamps(info, *, exact):
+            state = original_state(info, exact=exact)
+            if exact and stat.S_ISREG(info.st_mode):
+                return (*state[:-2], 0, 0)
+            return state
+
+        for name, raw in self.original.items():
+            changed = False
+
+            def change_after_read(fd, size):
+                nonlocal changed
+                digest = original_hash(fd, size)
+                if not changed and digest == self.manifest.simulator_image.archive_sha256:
+                    changed = True
+                    (self.path / name).write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+                return digest
+
+            with self.subTest(name=name), patch.object(verifier, "_state", side_effect=coarse_timestamps), patch.object(
+                verifier, "_hash_file", side_effect=change_after_read,
+            ):
+                try:
+                    with self.assertRaises(PairedImageSetError) as error:
+                        self.verify()
+                    self.assertIn(name, str(error.exception))
+                    self.assertTrue(changed)
+                finally:
+                    (self.path / name).write_bytes(raw)

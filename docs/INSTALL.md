@@ -329,6 +329,8 @@ Choose a new output directory under an existing protected parent. A complete set
 python -m tools.verify_paired_images --images "$IMAGES" --manifest-sha256 "$IMAGES_SHA256"
 ```
 
+The verifier checks both archives twice and rereads the role receipts, boot and peer records and `complete.json` against the original file identities. Allow for two reads of each compressed archive. Keep all eight files protected from writers through verification and enrollment.
+
 Use `analysis-image.json` and `simulator-image.json` for the role receipts, and `simulator-boot.v1.json` for the simulator boot enrollment. Pin the corresponding archive for each role at its enrolled boot location. The image set is an offline artifact. The lab checks below establish provider, network, and snapshot readiness. [Paired image builder](../tools/build_paired_images.py) · [Image set verification](../tools/verify_paired_images.py)
 
 #### Dedicated monolithic provider

@@ -78,11 +78,13 @@ def _member(
         or (os.name == "posix" and (before.st_uid != root.st_uid or before.st_mode & (stat.S_IWGRP | stat.S_IWOTH)))
     ):
         raise PairedImageSetError(f"{name} must be a bounded, protected single-link file in the image directory")
+    expected = _state(before, exact=True)
+    if snapshots.setdefault(name, expected) != expected:
+        raise PairedImageSetError(f"{name} changed between verification passes")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     flags |= getattr(os, "O_CLOEXEC", 0)
     filename = directory / name if directory_fd is None else name
     fd = os.open(filename, flags, dir_fd=directory_fd)
-    expected = _state(before, exact=True)
     try:
         opened = os.fstat(fd)
         if not _same_open_file(before, opened):
@@ -93,7 +95,6 @@ def _member(
             _state(current, exact=True) != expected or not _unlinked(current)
         ):
             raise PairedImageSetError(f"{name} changed during verification")
-        snapshots[name] = expected
     finally:
         os.close(fd)
 
@@ -134,13 +135,27 @@ def verify_paired_images(directory: Path, *, manifest_sha256: str) -> PairedImag
                 canonical_json(manifest.analysis_image.to_dict()) + b"\n", canonical_json(manifest.simulator_image.to_dict()) + b"\n",
                 manifest.analysis_peer.canonical_json, manifest.simulator_peer.canonical_json, manifest.simulator_boot.canonical_json,
             )
-            for name, body in zip((*_RECEIPTS, *_ENROLLMENTS), expected, strict=True):
-                if read(name, len(body)) != body:
-                    raise PairedImageSetError(f"{name} differs from its canonical enrolled bytes")
-            for name, receipt in zip(_ARCHIVES, (manifest.analysis_image, manifest.simulator_image), strict=True):
-                with _member(directory, directory_fd, root, name, receipt.archive_bytes, snapshots) as (fd, size):
-                    if size != receipt.archive_bytes or _hash_file(fd, size) != receipt.archive_sha256:
-                        raise PairedImageSetError(f"{name} differs from its enrolled size or SHA-256")
+
+            def check_sidecars() -> None:
+                for name, body in zip((*_RECEIPTS, *_ENROLLMENTS), expected, strict=True):
+                    if read(name, len(body)) != body:
+                        raise PairedImageSetError(f"{name} differs from its canonical enrolled bytes")
+
+            def check_archives() -> None:
+                for name, receipt in zip(_ARCHIVES, (manifest.analysis_image, manifest.simulator_image), strict=True):
+                    with _member(directory, directory_fd, root, name, receipt.archive_bytes, snapshots) as (fd, size):
+                        if size != receipt.archive_bytes or _hash_file(fd, size) != receipt.archive_sha256:
+                            raise PairedImageSetError(f"{name} differs from its enrolled size or SHA-256")
+
+            check_sidecars()
+            check_archives()
+            # A same-length write can leave all visible timestamps unchanged.
+            # Reopen against the original snapshots and finish with the marker.
+            recheck()
+            check_archives()
+            check_sidecars()
+            if read(_MARKER, MAX_PAIRED_IMAGE_SET_BYTES) != raw:
+                raise PairedImageSetError(f"{_MARKER} changed during archive verification")
             _require_names(directory, directory_fd)
             for name, snapshot in snapshots.items():
                 current = _member_stat(directory, directory_fd, name)
