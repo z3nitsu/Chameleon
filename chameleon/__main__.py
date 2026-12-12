@@ -532,7 +532,7 @@ def main(argv: list[str] | None = None) -> int:
     link.add_argument("--sha256", required=True, help="Previously recorded SHA-256 of the console bytes")
     link_pin = link.add_mutually_exclusive_group(required=True)
     link_pin.add_argument("--ruleset-sha256", help="Version 1 or 2 digest of the inspected ruleset")
-    link_pin.add_argument("--rendered-sha256", help="Version 3 policy digest from the bridge frame image receipt")
+    link_pin.add_argument("--rendered-sha256", help="Version 3 or 4 policy digest from the bridge frame image receipt")
     paired_link = operations.add_parser(
         "verify-paired-link-qualification", help="Verify the retained guest paired link qualification record",
     )

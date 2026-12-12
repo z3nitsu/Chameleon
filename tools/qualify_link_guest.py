@@ -26,11 +26,13 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, BinaryIO, NoReturn
 
 if TYPE_CHECKING:
+    from chameleon.host_link_identity import PinnedNetworkNamespace
     from chameleon.link_hook_inventory import LinkHookInventoryFacts
-    from chameleon.simulator_link import SimulatorLinkPolicy
+    from chameleon.link_topology import LinkTopologyPolicy
 
 
 _IP = "/usr/sbin/ip"
@@ -45,6 +47,9 @@ _IFF_TUN_EXCL = 0x8000
 _IFREQ = struct.Struct("=16sH22x")
 _COMMAND_TIMEOUT = 3.0
 _DELIVERY_SECONDS = 1.0
+# Reserve room for the initial 48 KiB listing in base64, markers and final status
+# in the 128 KiB console. Each of the eighteen controls emits two payloads.
+_MAX_CONTROL_BYTES = 3000
 
 
 class QualificationError(RuntimeError):
@@ -52,7 +57,7 @@ class QualificationError(RuntimeError):
 
 
 def _report(status: str) -> None:
-    print(f"CHAMELEON_LINK_QUALIFICATION_V3 {status}", flush=True)
+    print(f"CHAMELEON_LINK_QUALIFICATION_V4 {status}", flush=True)
 
 
 def _configure_frame_console(fd: int) -> None:
@@ -219,18 +224,49 @@ def _tap_counts(indices: tuple[int, int], bridge: int) -> dict[str, dict[str, in
     return counts
 
 
-def _exercise_controls(taps: tuple[int, int], bridge: int, indices: tuple[int, int]) -> None:
+@dataclass(frozen=True, slots=True)
+class _FirewallReader:
+    """Bind every listing and hook dump to one namespace and ruleset generation."""
+
+    policy: LinkTopologyPolicy
+    namespace: PinnedNetworkNamespace
+    generation: int
+
+    def check_generation(self) -> None:
+        from chameleon.nftables_generation import read_nftables_generation
+
+        observed = read_nftables_generation(self.policy, namespace=self.namespace, operator_authorized=True)
+        if observed != self.generation:
+            raise QualificationError("The guest firewall generation changed during the controls")
+
+    def read(self) -> bytes:
+        from chameleon.link_control_evidence import MAX_LISTING_BYTES
+
+        self.check_generation()
+        listing = _list_ruleset(MAX_LISTING_BYTES)
+        self.check_generation()
+        return listing
+
+
+def _exercise_controls(taps: tuple[int, int], reader: _FirewallReader, listing: bytes) -> bytes:
     from chameleon.evidence_manifest import canonical_json
     from chameleon.link_control_evidence import QUIET_WINDOW_NS, link_controls, verify_link_control
+    from chameleon.link_drop_evidence import MAX_FRAME_INTERVAL_NS, record_drop_sample
 
+    bridge = reader.policy.link.bridge.ifindex
+    indices = (reader.policy.analysis_ifindex, reader.policy.simulator_ifindex)
+    deadline = time.monotonic_ns() + MAX_FRAME_INTERVAL_NS
     previous = None
     for index, direction in enumerate(("analysis", "simulator")):
         sender, receiver = taps[index], taps[1 - index]
         for control in link_controls(direction):
             before = _tap_counts(indices, bridge)
+            reader.check_generation()
             if select.select(taps, [], [], 0)[0]:
                 raise QualificationError("A guest TAP already has a queued frame")
             start = time.monotonic_ns()
+            if start >= deadline:
+                raise QualificationError("The guest frame controls exceeded their deadline")
             if os.write(sender, control.frame) != len(control.frame):
                 raise QualificationError("Incomplete guest TAP frame write")
             sent = time.monotonic_ns()
@@ -249,55 +285,57 @@ def _exercise_controls(taps: tuple[int, int], bridge: int, indices: tuple[int, i
                 "analysis_ifindex": indices[0], "simulator_ifindex": indices[1], "bridge_ifindex": bridge,
             })
             previous = verify_link_control(payload, direction, control, previous)
+            current = reader.read()
+            drops = record_drop_sample(reader.policy.link, listing, current, reader.generation, direction, control)
+            if len(payload) + len(drops) > _MAX_CONTROL_BYTES:
+                raise QualificationError("The guest frame and drop records exceed the console budget")
+            if time.monotonic_ns() > deadline:
+                raise QualificationError("The guest frame controls exceeded their deadline")
             _report("FRAME " + payload.decode("ascii"))
+            _report("DROPS " + drops.decode("ascii"))
+            listing = current
         _report(("ANALYSIS_TO_SIMULATOR_PASS", "SIMULATOR_TO_ANALYSIS_PASS")[index])
+    return listing
 
 
-def _inspect_hooks(link: SimulatorLinkPolicy, ruleset_sha256: str) -> LinkHookInventoryFacts:
-    from chameleon.host_link_identity import pin_network_namespace
-    from chameleon.link_control_evidence import MAX_LISTING_BYTES
-    from chameleon.link_firewall import inspect_link_firewall
+def _inspect_hooks(reader: _FirewallReader, listing: bytes) -> LinkHookInventoryFacts:
     from chameleon.link_hook_inventory import inspect_link_hook_inventory
-    from chameleon.link_topology import LinkTopologyPolicy
     from chameleon.netfilter_hook_reader import read_link_hook_inventory
 
-    with pin_network_namespace() as namespace:
-        interfaces = dict(socket.if_nameindex())
-        policy = LinkTopologyPolicy(
-            link=link, namespace=namespace.identity,
-            analysis_ifindex=socket.if_nametoindex(link.analysis.tap_name),
-            simulator_ifindex=socket.if_nametoindex(link.simulator.tap_name),
-        )
-        observation = read_link_hook_inventory(policy, namespace=namespace, operator_authorized=True)
-        facts = inspect_link_hook_inventory(policy, observation=observation)
-        after = inspect_link_firewall(link, ruleset_json=_list_ruleset(MAX_LISTING_BYTES), exclusive=True)
-        namespace.recheck()
-        if dict(socket.if_nameindex()) != interfaces or after.ruleset_sha256 != ruleset_sha256:
-            raise QualificationError("The enrolled guest link or ruleset changed during inspection")
-        expected = {**dict(facts.enrolled_devices), "lo": 1}
-        if {name: index for index, name in interfaces.items()} != expected:
-            raise QualificationError("The guest bridge and TAP indices differ from the checked hook inventory")
-        return facts
+    interfaces = dict(socket.if_nameindex())
+    reader.check_generation()
+    observation = read_link_hook_inventory(reader.policy, namespace=reader.namespace, operator_authorized=True)
+    facts = inspect_link_hook_inventory(reader.policy, observation=observation)
+    if reader.read() != listing or dict(socket.if_nameindex()) != interfaces:
+        raise QualificationError("The enrolled guest link or ruleset changed during inspection")
+    expected = {**dict(facts.enrolled_devices), "lo": 1}
+    if {name: index for index, name in interfaces.items()} != expected:
+        raise QualificationError("The guest bridge and TAP indices differ from the checked hook inventory")
+    return facts
 
 
-def _checked_transfers(taps: tuple[int, int], policy: SimulatorLinkPolicy, ruleset_sha256: str) -> None:
-    initial = _inspect_hooks(policy, ruleset_sha256)
+def _checked_transfers(taps: tuple[int, int], reader: _FirewallReader, listing: bytes) -> None:
+    initial = _inspect_hooks(reader, listing)
+    _report(f"GENERATION {reader.generation}")
     _report(f"HOOKS_READY {initial.query_count} {initial.matched_registrations}")
-    devices = dict(initial.enrolled_devices)
-    _exercise_controls(taps, policy.bridge.ifindex, (devices[policy.analysis.tap_name], devices[policy.simulator.tap_name]))
-    final = _inspect_hooks(policy, ruleset_sha256)
+    last_listing = _exercise_controls(taps, reader, listing)
+    final = _inspect_hooks(reader, last_listing)
     if final != initial:
         raise QualificationError("The namespace, TAP identities or firewall observations changed across the controls")
     _report(f"HOOKS_MATCHED {final.query_count} {final.matched_registrations}")
+    _report(f"GENERATION_MATCHED {reader.generation}")
 
 
 def _qualify() -> None:
-    from chameleon.link_firewall import (
-        MAX_FIREWALL_JSON_BYTES, inspect_link_firewall, render_link_firewall,
-    )
+    from chameleon.host_link_identity import pin_network_namespace
     from chameleon.link_control_evidence import (
-        BRIDGE_MAC, FRAME_BRIDGE as _BRIDGE, FRAME_TAPS as _TAPS, MAX_LISTING_BYTES, bridge_frame_policy,
+        BRIDGE_MAC, FRAME_BRIDGE as _BRIDGE, FRAME_TAPS as _TAPS, bridge_frame_policy,
     )
+    from chameleon.link_drop_counters import render_counted_firewall
+    from chameleon.link_drop_evidence import require_initial_listing
+    from chameleon.link_firewall import MAX_FIREWALL_JSON_BYTES
+    from chameleon.link_topology import LinkTopologyPolicy
+    from chameleon.nftables_generation import read_nftables_generation
 
     stage = "LINK_SETUP"
     try:
@@ -310,14 +348,22 @@ def _qualify() -> None:
             policy = bridge_frame_policy(socket.if_nametoindex(_BRIDGE))
 
             stage = "RULESET_LOAD"
-            rendered = render_link_firewall(policy)
+            rendered = render_counted_firewall(policy)
             if not 0 < len(rendered) <= MAX_FIREWALL_JSON_BYTES:
                 raise QualificationError("Rendered policy exceeds its byte limits")
             _load_ruleset(rendered)
             stage = "RULESET_INSPECT"
-            listing = _list_ruleset(MAX_LISTING_BYTES)
+            namespace = stack.enter_context(pin_network_namespace())
+            topology = LinkTopologyPolicy(
+                link=policy, namespace=namespace.identity,
+                analysis_ifindex=socket.if_nametoindex(policy.analysis.tap_name),
+                simulator_ifindex=socket.if_nametoindex(policy.simulator.tap_name),
+            )
+            generation = read_nftables_generation(topology, namespace=namespace, operator_authorized=True)
+            reader = _FirewallReader(topology, namespace, generation)
+            listing = reader.read()
             _report_listing(listing)
-            firewall = inspect_link_firewall(policy, ruleset_json=listing, exclusive=True)
+            firewall = require_initial_listing(policy, listing)
             _report(f"RULESET_MATCHED {firewall.ruleset_sha256}")
 
             stage = "LINK_ACTIVATION"
@@ -329,7 +375,7 @@ def _qualify() -> None:
                 raise QualificationError("The bridge membership differs from the owned TAP pair")
 
             stage = "FRAME_CONTROLS"
-            _checked_transfers(taps, policy, firewall.ruleset_sha256)
+            _checked_transfers(taps, reader, listing)
     except (OSError, subprocess.SubprocessError, ValueError, QualificationError) as exc:
         _report(f"FAIL {stage} {type(exc).__name__} {_visible(str(exc))[:100]}")
     else:

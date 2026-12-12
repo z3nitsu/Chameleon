@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from chameleon.evidence_manifest import canonical_json
 from chameleon.link_control_evidence import bridge_frame_policy
-from chameleon.link_firewall import render_link_firewall
+from chameleon.link_drop_counters import render_counted_firewall
 from chameleon.netem_module import MAX_NETEM_MODULE_BYTES, read_kernel_module_identity
 
 from . import build_blackout_probe as probe
@@ -61,7 +61,7 @@ class PairedLinkQualificationImageReceipt:
     def to_dict(self) -> dict[str, object]:
         fields = asdict(self)
         if self.rendered_sha256 is not None:
-            return {"schema_version": 1, "scope": "bridge-frame-qualification-image", **fields}
+            return {"schema_version": 1, "scope": "bridge-counted-frame-qualification-image", **fields}
         del fields["rendered_sha256"]
         return {"schema_version": 1, "scope": "paired-link-qualification-image", **fields}
 
@@ -181,7 +181,7 @@ def build_paired_link_qualification(
             runtime._sha256(canonical_json(source_hashes)), module_receipts,
             len(expected), runtime_bytes, runtime._sha256(archive), len(archive),
             # Firewall rendering uses interface names. The live fixture observes its own indices.
-            runtime._sha256(render_link_firewall(bridge_frame_policy(4))) if frame_controls else None,
+            runtime._sha256(render_counted_firewall(bridge_frame_policy(4))) if frame_controls else None,
         )
         probe._write_new(output, archive)
         return receipt
@@ -201,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kernel-release", required=True)
     parser.add_argument("--module", action="append", nargs=3, metavar=("NAME", "FILE", "SHA256"), default=[],
                         help="Stage one reviewed uncompressed kernel module")
-    parser.add_argument("--frame-controls", action="store_true", help="Build the fixed two-way bridge frame test")
+    parser.add_argument("--frame-controls", action="store_true", help="Build the bridge frame test with ingress drop counters")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:

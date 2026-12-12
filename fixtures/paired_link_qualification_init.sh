@@ -41,7 +41,7 @@ if [ -f "$frames" ] && [ ! -L "$frames" ] && [ ! -e "$paired" ] && [ ! -L "$pair
     fixture=$frames
     required_marker=chameleon.link_qualification=1
     required_ipv6_disable=1
-    prefix=CHAMELEON_LINK_QUALIFICATION_V3
+    prefix=CHAMELEON_LINK_QUALIFICATION_V4
 elif [ -f "$paired" ] && [ ! -L "$paired" ] && [ ! -e "$frames" ] && [ ! -L "$frames" ]; then
     fixture=$paired
     required_marker=chameleon.paired_link_qualification=1

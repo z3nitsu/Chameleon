@@ -28,11 +28,11 @@ _MODULE_ORDER = ("llc", "stp", "bridge", "tun", "sch_netem")
 _MAX_SOURCE_BYTES = 128 * 1024
 _PROJECT_MODULES = (
     "__init__.py", "config.py", "controller.py", "events.py", "evidence_manifest.py", "host_link_identity.py",
-    "link_control_evidence.py", "link_firewall.py", "link_hook_inventory.py", "link_topology.py", "link_upper_state.py",
-    "netem_calibration.py",
-    "netfilter_hook_reader.py", "network_frames.py", "paused_report.py", "probe_profile.py", "qemu_runtime.py",
-    "qdisc_statistics.py", "qemu_stream_launch.py", "route_netlink.py", "simulation.py", "simulator_link.py", "simulator_netem.py",
-    "storage_capacity.py", "tap_descriptor.py", "virtualization.py", "worlds.py",
+    "link_control_evidence.py", "link_drop_counters.py", "link_drop_evidence.py", "link_firewall.py",
+    "link_hook_inventory.py", "link_topology.py", "link_upper_state.py", "netem_calibration.py",
+    "netfilter_hook_reader.py", "network_frames.py", "nftables_generation.py", "paused_report.py", "probe_profile.py",
+    "qdisc_statistics.py", "qemu_runtime.py", "qemu_stream_launch.py", "route_netlink.py", "simulation.py",
+    "simulator_link.py", "simulator_netem.py", "storage_capacity.py", "tap_descriptor.py", "virtualization.py", "worlds.py",
 )
 _GUEST_TOOLS = ("netem_calibration_probe.py", "qualify_link_guest.py", "qualify_netem_guest.py")
 

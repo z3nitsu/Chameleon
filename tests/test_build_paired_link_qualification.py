@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from chameleon.evidence_manifest import canonical_json
+from chameleon.link_drop_counters import render_counted_firewall
 from chameleon.link_firewall import render_link_firewall
 from chameleon.simulator_link import LinkBridge, LinkEndpoint, SimulatorLinkPolicy
 from test_blackout_probe_build import archive_entries, synthetic_elf
@@ -35,6 +36,7 @@ _RELEASE = "7.0.0-44-generic"
 _MODULES = (
     "chameleon/__init__.py", "chameleon/__main__.py", "chameleon/paired_cli.py",
     "chameleon/link_control_evidence.py", "chameleon/link_firewall.py", "chameleon/route_netlink.py",
+    "chameleon/link_drop_counters.py", "chameleon/link_drop_evidence.py", "chameleon/nftables_generation.py",
 )
 _GUEST = "tools/qualify_paired_link_guest.py"
 _FRAME_GUEST = "tools/qualify_link_guest.py"
@@ -83,7 +85,7 @@ class LinkQualificationSelectorTests(unittest.TestCase):
         valid = f"{frames} {disable}"
         self.check_selection(valid)
         self.frames.touch()
-        self.check_selection(f"quiet {valid}", "qualify_link_guest.py CHAMELEON_LINK_QUALIFICATION_V3")
+        self.check_selection(f"quiet {valid}", "qualify_link_guest.py CHAMELEON_LINK_QUALIFICATION_V4")
         for invalid in (
             "", frames, disable, paired, f"{valid} {frames}", f"{valid} {disable}", f"{valid} ipv6.disable=0",
             f"{valid} {paired}", f"{valid} --", f"{valid} chameleon.unknown=1",
@@ -226,13 +228,14 @@ class BuildPairedLinkQualificationTests(unittest.TestCase):
         paired = self.build(output=self.root / "paired.cpio.gz")
         receipt = self.build(frame_controls=True)
         report = receipt.to_dict()
-        self.assertEqual((report["schema_version"], report["scope"]), (1, "bridge-frame-qualification-image"))
+        self.assertEqual((report["schema_version"], report["scope"]), (1, "bridge-counted-frame-qualification-image"))
         policy = SimulatorLinkPolicy(
             LinkEndpoint("00000000-0000-4000-8000-000000000001", "chqualta0", "02:00:00:00:78:01", 1),
             LinkEndpoint("00000000-0000-4000-8000-000000000002", "chqualtb0", "02:00:00:00:78:02", 1),
             LinkBridge("chqualbr0", 4),
         )
-        self.assertEqual(report["rendered_sha256"], sha256(render_link_firewall(policy)))
+        self.assertEqual(report["rendered_sha256"], sha256(render_counted_firewall(policy)))
+        self.assertNotEqual(report["rendered_sha256"], sha256(render_link_firewall(policy)))
         self.assertNotIn("ruleset_sha256", report)
         raw = self.output.read_bytes()
         self.assertEqual((report["archive_sha256"], report["archive_bytes"]), (sha256(raw), len(raw)))
