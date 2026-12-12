@@ -13,7 +13,7 @@ from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget
 from chameleon.direct_log_config import DirectLogConfigFacts
 from chameleon.direct_log_provider import DirectLogProviderFacts, DirectLogProviderPolicy
-from chameleon.link_firewall import LinkFirewallFacts
+from chameleon.link_firewall import LinkFirewallFacts, render_link_firewall
 from chameleon.link_firewall_observation import LinkFirewallObservation
 from chameleon.link_hook_inventory import LinkHookInventoryFacts
 from chameleon.link_qdisc_inventory import LinkQdiscInventoryFacts
@@ -50,7 +50,7 @@ def host_facts(start, stop, *, attached=True):
     return ConnectedLinkPreCaptureFacts(
         _RUN, _VIEW, LinkTopologyProjection(ns, link.sha256, link.bridge.ifindex,
                                            scope.analysis_ifindex, scope.simulator_ifindex, start, stop),
-        LinkFirewallObservation(ns, LinkFirewallFacts(link.sha256, "a" * 64, "b" * 64, "1.1.6",
+        LinkFirewallObservation(ns, LinkFirewallFacts(link.sha256, sha256(render_link_firewall(link)).hexdigest(), "b" * 64, "1.1.6",
                                                       link.bridge.name, (link.analysis.tap_name, link.simulator.tap_name))),
         21, LinkHookInventoryFacts(namespace=ns, link_policy_sha256=link.sha256, enrolled_devices=devices,
                                     query_count=11, matched_registrations=5),

@@ -21,7 +21,7 @@ def corroborate_paused_journals(
     """Match protected journals to an independently verified historical receipt."""
     analysis, simulator = lab.analysis, lab.simulator
     observation = retained.observation
-    pinned_roles = observation.get("schema_version") == PAIRED_PAUSED_REPORT_VERSION
+    pinned_roles = observation.get("schema_version") in (2, PAIRED_PAUSED_REPORT_VERSION)
     recorded_roles = cast(dict[str, dict[str, object]], observation["roles"])
     run_id = retained.record.run_id
     logs = analysis.log

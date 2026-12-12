@@ -240,7 +240,10 @@ class PairedNetworkSmokeSession:
                                                 capture_resources=self._capture_resources,
                                                 on_packet_checkpoint=on_packet_checkpoint, on_tap_sample=on_tap_sample,
                                                 replay_source_manifest_sha256=replay_source_manifest_sha256)
-            operation = {"paused_observer": backend.qualify_paused} if paused_only else {"publisher": backend}
+            operation = {
+                "paused_observer": backend.qualify_paused,
+                "paused_cleanup_observer": backend.paused_cleanup_report,
+            } if paused_only else {"publisher": backend}
             controller = Controller(state / _CONTROLLER_DB, lab.lab_id, backend,
                                     lab_binding_sha256=lab.sha256, **operation)
             os.fsync(fd)

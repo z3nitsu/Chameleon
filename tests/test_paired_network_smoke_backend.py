@@ -233,7 +233,8 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
             backend.PairedNetworkSmokeBackend, runner=self.read_provider,
         )))
         self.enterContext(patch.object(backend, "inspect_paired_direct_provider", return_value=pair.provider))
-        self.enterContext(patch.object(backend, "inspect_connected_link_before_capture", return_value=pair.before))
+        self.reset_link = fixture.host_facts(240, 265, attached=False)
+        self.enterContext(patch.object(backend, "inspect_connected_link_before_capture", side_effect=self.idle_link))
         self.enterContext(patch.object(backend, "observe_paused_pair", side_effect=self.observe_pair))
         self.enterContext(patch.object(backend, "observe_paired_startup", side_effect=self.observe_startup))
 
@@ -275,6 +276,13 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
                                 "--no-pkttyagent", "--quiet", "list", "--all", "--uuid"))
         self.assertEqual(budget.run_id, self.run_id)
         return self.fixture.inventory
+
+    def idle_link(self, policy, view, budget, *, taps_attached, operator_authorized):
+        self.assertIs(taps_attached, False)
+        self.assertIs(operator_authorized, True)
+        if self.roles[SIMULATOR].journal.acknowledged(budget.run_id, Mutation.RESET):
+            return self.reset_link
+        return self.fixture.before
 
     def observe_pair(self, policy, provider, view, analysis, simulator, before, budget, **_options):
         self.assertEqual((policy, provider, view, analysis, simulator, before, budget.run_id), (
@@ -446,7 +454,13 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
             for role in (ANALYSIS, SIMULATOR)
         }
         self.assertEqual(report, {
-            "schema_version": 2, "scope": "paired-paused-qualification", "run_id": self.run_id,
+            "schema_version": 3, "scope": "paired-paused-qualification", "run_id": self.run_id,
+            "link_enrollment": {
+                "schema_version": 1, "topology": asdict(self.lab.analysis.topology),
+                "sysfs_view": {key: value for key, value in asdict(self.lab.view).items() if key != "namespace"},
+            },
+            "before_start_link": decode_json_object(canonical_json(asdict(self.fixture.before))),
+            "paused_link": decode_json_object(canonical_json(asdict(self.fixture.after))),
             "deployment_sha256": self.lab.sha256, "world_sha256": self.lab.world.sha256,
             "before_start_sha256": before.sha256,
             "provider_sha256": sha256(canonical_json(asdict(self.fixture.provider))).hexdigest(),
@@ -461,6 +475,42 @@ class PairedNetworkSmokeBackendTests(unittest.TestCase):
         })
         self.assert_still_paused_without_capture(evidence)
         self.assertEqual(self.executable_checks, [ANALYSIS, SIMULATOR])
+
+    def test_cleanup_report_uses_only_the_final_verified_link_for_the_same_run(self):
+        observer, _, _, budget = self.prepare_paused_qualification()
+        spec = self.lab.run_spec
+        observer.qualify_paused(spec, budget)
+        with self.assertRaises(ContainmentRejected):
+            observer.paused_cleanup_report(spec, budget)
+        observer.stop(spec, budget)
+        observer.reset(spec, budget)
+        with self.assertRaises(ContainmentRejected):
+            observer.paused_cleanup_report(spec, budget)
+        self.assertTrue(observer.verify_idle(budget))
+        with self.assertRaises(ContainmentRejected):
+            observer.paused_cleanup_report(spec, replace(budget, run_id="f" * 32))
+        with patch.object(backend, "inspect_connected_link_before_capture", side_effect=AssertionError("unexpected read")):
+            observed = observer.paused_cleanup_report(spec, budget)
+        self.assertEqual(observed["link"], decode_json_object(canonical_json(asdict(self.reset_link))))
+        self.assertEqual(observed["link_sha256"], sha256(canonical_json(asdict(self.reset_link))).hexdigest())
+        with patch.object(backend, "inspect_connected_link_before_capture", side_effect=LinkTopologyError):
+            with self.assertRaises(LinkTopologyError):
+                observer.verify_idle(budget)
+        with self.assertRaises(ContainmentRejected):
+            observer.paused_cleanup_report(spec, budget)
+
+    def test_pre_start_sample_reused_after_reset_quarantines_without_publishing_a_report(self):
+        self.reset_link = self.fixture.before
+        record, report = self.session().qualify_paused()
+        self.assertIsNone(report)
+        self.assertEqual((record.outcome, record.cleanup, record.pending), (Outcome.FAILED, CleanupStatus.FAILED, True))
+        self.assertFalse(any(operation is Mutation.RESUME for _, operation in self.mutations))
+        self.assertEqual(self.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        self.reset_link = fixture.host_facts(290, 310, attached=False)
+        recovered = self.session().recover()
+        self.assertEqual((recovered.run_id, recovered.cleanup, recovered.pending), (self.run_id, CleanupStatus.VERIFIED, False))
+        with closing(sqlite3.connect(self.root / session._CONTROLLER_DB)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM paused_reports WHERE run_id = ?", (self.run_id,)).fetchone())
 
     def test_qualification_refuses_a_changed_paused_generation_without_resuming(self):
         controller_backend, _, evidence, budget = self.prepare_paused_qualification()

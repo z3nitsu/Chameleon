@@ -17,7 +17,7 @@ from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .network_smoke_paired_observation import (
     PairedNetworkSmokeEnrollment, PairedNetworkSmokeObserver, PausedPairedNetworkSmokeFacts,
 )
-from .packet_socket_observation import PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity
+from .packet_socket_observation import PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity, _MAX_OBSERVATION_NS
 from .paired_direct_logs import PairedDirectLogFacts, PairedDirectLogPolicy, inspect_paired_direct_logs, inspect_paired_direct_provider
 from .simulator_paired_observation import PairedSimulatorEnrollment, PairedSimulatorObserver, PausedPairedSimulatorFacts
 from .virtualization import PreflightError, _MAX_INFO_BYTES, _MAX_XML_BYTES, _check_domain_info
@@ -71,6 +71,14 @@ def _require_host_scope(
         (item.namespace, item.link_policy_sha256) != identity for item in (facts.hooks, facts.qdiscs, facts.tcx)
     ):
         raise PairedAdmissionError("The host collectors differ from the enrolled network namespace or link")
+    require_capture_bracket(facts, policy, taps_attached=taps_attached, socket_identity=socket_identity)
+
+
+def require_capture_bracket(
+    facts: ConnectedLinkPreCaptureFacts | ConnectedLinkDuringCaptureFacts,
+    policy: LinkTopologyPolicy, *, taps_attached: bool, socket_identity: PacketSocketIdentity | None = None,
+) -> None:
+    """Check the socket table and TAP samples in one live or retained host observation."""
     first, last = facts.packet_sockets_before, facts.packet_sockets_after
     socket_type = PacketSocketAbsence if socket_identity is None else PacketSocketExclusivity
     if type(first) is not socket_type or type(last) is not socket_type or (
@@ -79,6 +87,8 @@ def _require_host_scope(
         raise PairedCaptureScopeChanged("The observed packet socket table differs from the required collection state")
     if first.namespace != policy.namespace or last.namespace != policy.namespace or not (
         facts.topology.before_ns <= first.before_ns < first.after_ns <= last.before_ns < last.after_ns <= facts.topology.after_ns
+        and first.after_ns - first.before_ns <= _MAX_OBSERVATION_NS
+        and last.after_ns - last.before_ns <= _MAX_OBSERVATION_NS
     ):
         raise PairedCaptureScopeChanged("The observed packet socket table is outside the host link observation bracket")
     try:

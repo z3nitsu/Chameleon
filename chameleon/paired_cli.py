@@ -22,14 +22,17 @@ from .paired_admission import _require_host_scope
 from .paired_baseline_capture import bind_paired_baseline
 from .paired_baseline_template import render_paired_baseline
 from .paired_idle_preflight import inspect_idle_paired_lab
-from .paired_lab_config import _require_linux, load_paired_lab, load_paired_link, load_paired_link_recipe, load_refusal_endpoint
+from .paired_lab_config import (
+    _require_linux, load_paired_lab, load_paired_link, load_paired_link_recipe, load_refusal_endpoint, parse_paired_link_enrollment,
+)
 from .paired_link_enrollment import observe_paired_link
 from .paired_network_smoke_backend import PAIRED_PAUSED_REPORT_VERSION
 from .paired_network_smoke_session import PairedNetworkSmokeSession
 from .paired_paused_journals import corroborate_paused_journals
+from .paired_paused_links import link_enrollment_record, verify_paused_links
 from .paired_provider_enrollment import observe_paired_provider
 from .paired_provider_recipe import parse_paired_provider_recipe
-from .paired_run_journal import _facts_sha256
+from .paired_run_journal import PairedBeforeStart, _facts_sha256
 from .paused_report import encode_paused_report
 from .simulator_link import LinkEndpoint, LinkRole
 from .smoke_cli import _MAX_ERROR_CHARS, _cancellation_signals, _managed_record_result, _read_operator_file, _storage_capacity_result
@@ -50,12 +53,14 @@ def _paired_paused_report(record: RunRecord, observation: object) -> bool:
     if type(observation) is not dict:
         return False
     version = observation.get("schema_version")
-    pinned_roles = type(version) is int and version == PAIRED_PAUSED_REPORT_VERSION
+    pinned_roles = type(version) is int and version in (2, PAIRED_PAUSED_REPORT_VERSION)
     report_fields = _PAUSED_DIGEST_FIELDS | {"scope", "run_id", "roles"}
     role_fields = _PAUSED_ROLE_CHECKS | {"domain_uuid", "state"}
     if pinned_roles:
         report_fields.add("schema_version")
         role_fields.add("identity_sha256")
+    if pinned_roles and version == PAIRED_PAUSED_REPORT_VERSION:
+        report_fields.update(("link_enrollment", "before_start_link", "paused_link", "cleanup"))
     if (
         observation.keys() != report_fields
         or observation["scope"] != "paired-paused-qualification"
@@ -86,7 +91,19 @@ def _paired_paused_report(record: RunRecord, observation: object) -> bool:
         if domain.int == 0 or str(domain) != role["domain_uuid"]:
             return False
         domains.add(domain)
-    return len(domains) == 2
+    if len(domains) != 2:
+        return False
+    if version == PAIRED_PAUSED_REPORT_VERSION:
+        try:
+            policy, view = parse_paired_link_enrollment(observation["link_enrollment"])
+            verify_paused_links(observation, policy, view)
+        except ConfigurationError:
+            return False
+        if (roles["analysis"]["domain_uuid"], roles["simulator"]["domain_uuid"]) != (
+            policy.link.analysis.domain_uuid, policy.link.simulator.domain_uuid,
+        ):
+            return False
+    return True
 
 
 def _retained_paired_pause(state: Path, run_id: str | None) -> RetainedPausedReport | None:
@@ -139,6 +156,22 @@ def verify_paired_paused_report(
     ):
         raise ConfigurationError("The retained paused qualification role UUIDs differ from the selected paired lab enrollment")
 
+    observation = retained.observation
+    if observation.get("schema_version") == PAIRED_PAUSED_REPORT_VERSION:
+        policy = lab.analysis.topology
+        if parse_paired_link_enrollment(observation["link_enrollment"]) != (policy, lab.view):
+            raise ConfigurationError("The retained link differs from the selected paired lab enrollment")
+        before = PairedBeforeStart(
+            run_id=run_id, deployment_sha256=lab.sha256, host_boot_id=policy.namespace.boot_id,
+            world_sha256=record.spec.world_sha256, provider_sha256=cast(str, observation["provider_sha256"]),
+            link_sha256=cast(str, observation["link_sha256"]),
+            host_policy_sha256=verify_paused_links(observation, policy, lab.view),
+            link_policy_sha256=policy.link.sha256, simulator_boot_sha256=lab.simulator.simulator_boot.sha256,
+            simulator_peer_sha256=lab.simulator.peer_enrollment.sha256,
+        )
+        if before.sha256 != observation["before_start_sha256"]:
+            raise ConfigurationError("The retained link differs from the pinned before-start observation")
+
     _, result = _paired_pause_result(retained)
     result["enrollment_verified"] = True
     if corroborate_journals:
@@ -190,11 +223,7 @@ def prepare_paired_link(recipe_path: Path, *, operator_authorized: bool = False)
         raise ConfigurationError("The paired link preparation deadline elapsed") from exc
     except OSError as exc:
         raise ConfigurationError("Could not sample the paired link enrollment identities") from exc
-    return {
-        "schema_version": 1,
-        "topology": asdict(topology),
-        "sysfs_view": {"mount_device": view.mount_device, "mount_inode": view.mount_inode, "mount_id": view.mount_id},
-    }
+    return link_enrollment_record(topology, view)
 
 
 def prepare_paired_provider(recipe_path: Path, *, operator_authorized: bool = False) -> dict[str, object]:
@@ -372,6 +401,7 @@ def run_paired_command(
         ok = (
             record.outcome is Outcome.COMPLETED and record.cleanup is CleanupStatus.VERIFIED
             and record.exit_code is None and record.evidence is EvidenceStatus.UNAVAILABLE
+            and type(paused_observation) is dict and paused_observation.get("schema_version") == PAIRED_PAUSED_REPORT_VERSION
             and _paired_paused_report(record, paused_observation)
         )
         status = "paused-verified" if ok else "failed"

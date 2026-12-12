@@ -128,7 +128,7 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         self.enterContext(patch.object(provider.controller, "uuid4", return_value=UUID(run_id)))
         self.enterContext(patch.object(admission, "_RUN", run_id))
         pair.before, pair.after = admission.host_facts(100, 120, attached=False), admission.host_facts(140, 170)
-        provider.backend.inspect_connected_link_before_capture.return_value = pair.before
+        scenario.reset_link = admission.host_facts(240, 265, attached=False)
 
         def rebind(xml):
             return xml.replace(previous.encode(), run_id.encode())

@@ -89,7 +89,7 @@ def _time(value: object) -> int:
     return value
 
 
-def _reading(value: object, index: int, attached: bool) -> int:
+def _reading(value: object, index: int, attached: bool) -> TapChannelReading:
     if (
         type(value) is not dict
         or value.keys() != {"ifindex", "observed_at_ns", "max_combined", "combined_count", "reply_hex"}
@@ -99,10 +99,11 @@ def _reading(value: object, index: int, attached: bool) -> int:
         or type(value["reply_hex"]) is not str or value["reply_hex"] != _expected_reply(attached).hex()
     ):
         raise LinkTopologyError("The TAP channel record differs from the enrolled port or its expected queue state")
-    return _time(value["observed_at_ns"])
+    _time(value["observed_at_ns"])
+    return TapChannelReading(**value)
 
 
-def validate_channel_report(value: object, policy: LinkTopologyPolicy, *, attached: bool) -> None:
+def validate_channel_report(value: object, policy: LinkTopologyPolicy, *, attached: bool) -> TapChannelBracket:
     """Require both original driver replies per role in host collection order."""
     if (
         type(attached) is not bool or type(policy) is not LinkTopologyPolicy
@@ -110,6 +111,7 @@ def validate_channel_report(value: object, policy: LinkTopologyPolicy, *, attach
         or type(value["schema_version"]) is not int or value["schema_version"] != 1
     ):
         raise LinkTopologyError("Invalid TAP channel observation format")
+    pairs = []
     previous = -1
     for stage in ("before", "after"):
         pair = value[stage]
@@ -118,6 +120,8 @@ def validate_channel_report(value: object, policy: LinkTopologyPolicy, *, attach
         analysis = _reading(pair["analysis"], policy.analysis_ifindex, attached)
         simulator = _reading(pair["simulator"], policy.simulator_ifindex, attached)
         completed = _time(value[stage + "_ns"])
-        if not previous < analysis < simulator <= completed:
+        if not previous < analysis.observed_at_ns < simulator.observed_at_ns <= completed:
             raise LinkTopologyError("The TAP channel readings are outside their ordered topology observations")
+        pairs.append(TapChannelPair(analysis, simulator))
         previous = completed
+    return TapChannelBracket(value["before_ns"], value["after_ns"], pairs[0], pairs[1])

@@ -322,6 +322,16 @@ class PairedControllerCliIntegrationTests(unittest.TestCase):
             self.assertEqual((paused["run_id"], paused["deployment_sha256"], paused["world_sha256"]),
                              (record["run_id"], scenario.lab.sha256, scenario.lab.world.sha256))
             self.assertEqual(set(paused["roles"]), {"analysis", "simulator"})
+            self.assertEqual(paused["schema_version"], 3)
+            legacy = {key: value for key, value in paused.items()
+                      if key not in ("link_enrollment", "before_start_link", "paused_link", "cleanup")}
+            legacy["schema_version"] = 2
+            with patch.object(path_type, "lstat", real_lstat):
+                retained = paired_cli.inspect_paused_report(scenario.root, run_id=record["run_id"])
+            with patch.object(paired_cli.PairedNetworkSmokeSession, "qualify_paused", return_value=(retained.record, legacy)):
+                refused = self.invoke("qualify-paused", scenario.root, "--operator-authorized", expected_code=1)
+                self.assertFalse(refused["ok"])
+                self.assertNotIn("paused_observation", refused)
             for role in (LinkRole.ANALYSIS, LinkRole.SIMULATOR):
                 self.assertEqual(paused["roles"][role.value]["state"], "paused")
                 self.assertEqual(scenario.states[role], "blank")
@@ -427,6 +437,16 @@ class PairedControllerCliIntegrationTests(unittest.TestCase):
             observation = deepcopy(source["paused_observation"])
             roles = observation["roles"]
             roles["analysis"], roles["simulator"] = roles["simulator"], roles["analysis"]
+            changed, changed_digest = encode_paused_report(observation)
+            rewrite("UPDATE paused_reports SET report_json = ?, report_sha256 = ? WHERE run_id = ?",
+                    changed, changed_digest, run_id)
+            self.assertEqual(self.invoke_result("show-paused", scenario.root, "--run", run_id)[:2], (1, ""))
+            assert_refused("not a valid paired paused qualification", pin=changed_digest)
+
+            # Version 2 has no embedded link enrollment. Only the selected lab can identify swapped roles.
+            for field in ("link_enrollment", "before_start_link", "paused_link", "cleanup"):
+                del observation[field]
+            observation["schema_version"] = 2
             changed, changed_digest = encode_paused_report(observation)
             rewrite("UPDATE paused_reports SET report_json = ?, report_sha256 = ? WHERE run_id = ?",
                     changed, changed_digest, run_id)
