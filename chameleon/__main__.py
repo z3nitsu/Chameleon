@@ -15,6 +15,28 @@ if TYPE_CHECKING:
     from .link_topology import NetworkNamespaceIdentity
 
 
+def _workload_options(operation: argparse.ArgumentParser) -> None:
+    operation.add_argument(
+        "--measure-workload-cgroup", action="store_true",
+        help="Measure the controller and guests in an operator-provisioned exclusive cgroup v2 leaf",
+    )
+    operation.add_argument(
+        "--require-leaf-memory-bytes", action="append", metavar="BYTES",
+        help="Require this exact finite memory.max before launch with --measure-workload-cgroup",
+    )
+
+
+def _required_leaf_memory(values: list[str] | None) -> int | None:
+    if values is None:
+        return None
+    if len(values) != 1:
+        raise ConfigurationError("Supply --require-leaf-memory-bytes only once")
+    value = values[0]
+    if not 1 <= len(value) <= 20 or not value.isascii() or not value.isdecimal() or value.startswith("0"):
+        raise ConfigurationError("The required memory.max limit must be a positive decimal byte count")
+    return int(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m chameleon")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -135,10 +157,7 @@ def main(argv: list[str] | None = None) -> int:
             operation.add_argument("--cleanup-timeout", type=int, default=30, help="Independent cleanup budget in seconds")
         if action == "qualify":
             operation.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
-            operation.add_argument(
-                "--measure-workload-cgroup", action="store_true",
-                help="Measure the controller and guests in an operator-provisioned exclusive cgroup v2 leaf",
-            )
+            _workload_options(operation)
         if action == "recover":
             operation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
     show_paused_udp_batch = network_actions.add_parser(
@@ -231,8 +250,7 @@ def main(argv: list[str] | None = None) -> int:
             operation.add_argument("--cleanup-timeout", type=int, default=30, help="Independent cleanup budget in seconds")
         if action == "qualify":
             operation.add_argument("--output", required=True, type=Path, help="Existing private evidence directory")
-            operation.add_argument("--measure-workload-cgroup", action="store_true",
-                                   help="Retain cgroup v2 CPU, memory and membership for the isolation study")
+            _workload_options(operation)
         if action == "recover":
             operation.add_argument("run_id", help="Original run ID as 32 lowercase hexadecimal characters")
     show_paused_isolation = network_actions.add_parser("show-isolation-study-paused", help="Read a retired isolation admission report")
@@ -795,6 +813,7 @@ def main(argv: list[str] | None = None) -> int:
                     code, output = qualify_isolation_study_command(
                         output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout,
                         measure_workload_cgroup=args.measure_workload_cgroup,
+                        required_leaf_memory_bytes=_required_leaf_memory(args.require_leaf_memory_bytes),
                         expected_enrollment_sha256=args.enrollment_sha256, **options,
                     )
                 elif args.action == "qualify-isolation-study-paused":
@@ -882,6 +901,7 @@ def main(argv: list[str] | None = None) -> int:
                     code, output = qualify_udp_probe_batch_command(
                         output=args.output, timeout=args.timeout, cleanup_timeout=args.cleanup_timeout,
                         measure_workload_cgroup=args.measure_workload_cgroup,
+                        required_leaf_memory_bytes=_required_leaf_memory(args.require_leaf_memory_bytes),
                         expected_enrollment_sha256=args.enrollment_sha256, **options,
                     )
                 elif args.action == "qualify-udp-probe-batch-paused":

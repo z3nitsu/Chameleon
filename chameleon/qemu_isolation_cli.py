@@ -21,7 +21,7 @@ from .qemu_isolation_study import (
     qualify_native_isolation_study_paused, recover_native_isolation_study, run_native_isolation_study,
 )
 from .qemu_native_state import open_native_qemu_state
-from .qemu_udp_probe_cli import _OPERATION_ERRORS, _qualification_failure
+from .qemu_udp_probe_cli import _OPERATION_ERRORS, _qualification_failure, _require_workload_options
 from .smoke_cli import _cancellation_signals
 from .worlds import MAX_TIMEOUT_SECONDS
 
@@ -70,11 +70,11 @@ def check_isolation_study_command(*, lab: Path, operator_authorized: bool, timeo
 def qualify_isolation_study_command(
     *, lab: Path, output: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
     measure_workload_cgroup: bool = False, expected_enrollment_sha256: str | None = None,
+    required_leaf_memory_bytes: int | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Run the fixed enrolled study and publish its original packet after retirement."""
     _require_operation(operator_authorized, timeout, cleanup_timeout)
-    if type(measure_workload_cgroup) is not bool:
-        raise ConfigurationError("Isolation workload measurement requires an explicit Boolean selection")
+    _require_workload_options(measure_workload_cgroup, required_leaf_memory_bytes)
     config = load_native_isolation_config(lab)
     if expected_enrollment_sha256 is not None:
         require_native_enrollment_sha256(expected_enrollment_sha256, _enrollment_sha256(config))
@@ -115,6 +115,7 @@ def qualify_isolation_study_command(
                     config.state, config.groups, policy=config.policy, namespace=namespace,
                     budget=Budget(run_id, monotonic() + timeout, cancellation), cleanup_seconds=cleanup_timeout,
                     operator_authorized=True, reserve_output=reserve_output, measure_workload_cgroup=measure_workload_cgroup,
+                    required_leaf_memory_bytes=required_leaf_memory_bytes,
                     publish_retired=publish_retired,
                 )
             if report is None:

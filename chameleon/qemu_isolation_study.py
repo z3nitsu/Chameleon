@@ -8,7 +8,9 @@ from time import monotonic, monotonic_ns, sleep
 
 from .broker_isolation_capture import verify_isolation_broker_capture
 from .broker_isolation_fixture import bind_isolation_fixture, isolation_fixture
-from .cgroup_resources import _CurrentCgroup, observe_workload_cgroup as _observe_workload_cgroup, open_current_cgroup
+from .cgroup_resources import (
+    _CurrentCgroup, observe_workload_cgroup as _observe_workload_cgroup, open_current_cgroup, require_workload_options,
+)
 from .cgroup_workload_evidence import ISOLATION_CGROUP_WORKLOAD_SCOPE, NativeCgroupWorkload
 from .config import ConfigurationError
 from .console_capture import ActiveConsolePrefix
@@ -316,13 +318,13 @@ def run_native_isolation_study(
     state: NativeQemuStateEnrollment, groups: tuple[NativeIsolationEnvironment, ...], *, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, budget: Budget, cleanup_seconds: float, operator_authorized: bool,
     reserve_output: Callable[[], None] | None = None, measure_workload_cgroup: bool = False,
+    required_leaf_memory_bytes: int | None = None,
     publish_retired: Callable[[NativeIsolationStudyResult, Callable[[str, int, int], None]], None] | None = None,
 ) -> NativeIsolationStudyResult:
     """Resume the listeners first and return verified original observations after retirement."""
     if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
         raise ContainmentRejected("The native isolation study requires a bounded cleanup budget")
-    if type(measure_workload_cgroup) is not bool:
-        raise ContainmentRejected("Native isolation workload measurement requires an explicit Boolean selection")
+    require_workload_options(measure_workload_cgroup, required_leaf_memory_bytes)
     if publish_retired is not None and not callable(publish_retired):
         raise ContainmentRejected("The native isolation study publication callback must be callable")
     group: _CurrentCgroup | None = None
@@ -334,7 +336,9 @@ def run_native_isolation_study(
         # Close the captured cgroup without passing unrelated provider errors through it.
         handles.callback(cgroup_handles.close)
         group = cgroup_handles.enter_context(open_current_cgroup(budget=budget))
-        before = _observe_workload_cgroup(group, namespace, budget, frozenset({group.pid}))
+        before = _observe_workload_cgroup(
+            group, namespace, budget, frozenset({group.pid}), required_leaf_memory_bytes=required_leaf_memory_bytes,
+        )
 
     with _open_isolation_study(
         state, groups, policy=policy, namespace=namespace, budget=budget, operator_authorized=operator_authorized,

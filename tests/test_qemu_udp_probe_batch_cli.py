@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from chameleon.__main__ import main
+from chameleon.config import ConfigurationError
 from chameleon.controller import Budget, RecoveryRequired, RunCancelled
 from chameleon.evidence_manifest import EvidenceError
 from chameleon.network_environment import validate_network_environment
@@ -159,6 +160,7 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
             "packet published", "namespace checked", "output closed",
         ])
         self.assertIs(self.run_batch.call_args.kwargs["measure_workload_cgroup"], False)
+        self.assertIsNone(self.run_batch.call_args.kwargs.get("required_leaf_memory_bytes"))
         self.publish.assert_called_once()
 
     def test_readiness_pin_controls_both_batch_qualification_modes_before_any_effect(self):
@@ -208,6 +210,48 @@ class NativeUdpProbeBatchCliTests(unittest.TestCase):
         code, _ = self.qualify_command("--measure-workload-cgroup")
         self.assertEqual(code, 0)
         self.assertIs(self.run_batch.call_args.kwargs["measure_workload_cgroup"], True)
+        self.assertIsNone(self.run_batch.call_args.kwargs.get("required_leaf_memory_bytes"))
+
+    def test_measured_batch_forwards_the_exact_requested_leaf_limit(self):
+        for limit in (1, 2**64 - 1):
+            with self.subTest(limit=limit):
+                code, report = self.qualify_command("--measure-workload-cgroup", "--require-leaf-memory-bytes", str(limit))
+                self.assertEqual((code, report["ok"]), (0, True))
+                options = self.run_batch.call_args.kwargs
+                self.assertIs(options["measure_workload_cgroup"], True)
+                self.assertIs(type(options["required_leaf_memory_bytes"]), int)
+                self.assertEqual(options["required_leaf_memory_bytes"], limit)
+
+    def test_invalid_leaf_limit_fails_before_batch_enrollment_or_output(self):
+        from chameleon.qemu_udp_probe_batch_cli import qualify_udp_probe_batch_command
+
+        for measure, limit in (
+            (False, 4096), (True, 0), (True, -1), (True, 2**64), (True, True), (True, False), (True, 1.0), (True, "1"),
+        ):
+            with self.subTest(measure=measure, limit=limit):
+                with self.assertRaises(ConfigurationError):
+                    qualify_udp_probe_batch_command(
+                        lab=Path(_LAB), output=Path("retained"), operator_authorized=True, timeout=70, cleanup_timeout=21,
+                        measure_workload_cgroup=measure, required_leaf_memory_bytes=limit,
+                    )
+        measured, pin = "--measure-workload-cgroup", "--require-leaf-memory-bytes"
+        invalid = ("0", "-1", str(2**64), "01", "1_0", "+1", "１", "max", "1" * 21)
+        for flags in ((pin, "4096"), (measured, pin, "1", pin, "2"), *((measured, pin, value) for value in invalid)):
+            with self.subTest(flags=flags):
+                code, report = self.qualify_command(*flags)
+                self.assertEqual((code, report["ok"]), (1, False))
+                self.assertIn("memory", report["error"])
+                self.assertNotIn("run_id", report)
+        for operation in (self.load, self.allocate_run, self.pin, self.run_batch, self.open_packet, self.publish):
+            operation.assert_not_called()
+
+    def test_leaf_limit_is_unsupported_outside_full_batch_qualification(self):
+        for action, args in (("check-udp-probe-batch", ()), (_PAUSED_ACTION, ()), ("recover-udp-probe-batch", (_RUN,))):
+            with self.subTest(action=action):
+                with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+                    main(["network", action, *args, *_ARGS, "--require-leaf-memory-bytes", "4096"])
+                self.assertEqual(exc.exception.code, 2)
+        self.load.assert_not_called()
 
     def test_late_cancellation_prevents_publication(self):
         def cancel_before_publication(*args, **kwargs):

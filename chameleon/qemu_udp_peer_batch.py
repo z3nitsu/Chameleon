@@ -7,7 +7,9 @@ from dataclasses import dataclass, field, replace
 from time import monotonic, monotonic_ns, sleep
 from typing import cast
 
-from .cgroup_resources import _CurrentCgroup, observe_workload_cgroup as _observe_workload_cgroup, open_current_cgroup
+from .cgroup_resources import (
+    _CurrentCgroup, observe_workload_cgroup as _observe_workload_cgroup, open_current_cgroup, require_workload_options,
+)
 from .cgroup_workload_evidence import NativeCgroupWorkload
 from .console_capture import ActiveConsolePrefix
 from .controller import Budget, ContainmentRejected, RecoveryRequired
@@ -260,14 +262,13 @@ def run_native_udp_peer_probe_batch(
     state: NativeQemuStateEnrollment, pairs: tuple[NativeUdpProbePair, ...], *, policy: NativeQemuLaunchPolicy,
     namespace: PinnedNetworkNamespace, budget: Budget, cleanup_seconds: float, operator_authorized: bool,
     max_frames_per_port: int = 128, reserve_output: Callable[[], None] | None = None,
-    measure_workload_cgroup: bool = False,
+    measure_workload_cgroup: bool = False, required_leaf_memory_bytes: int | None = None,
     publish_retired: Callable[[NativeUdpProbeBatchResult, Callable[[str, int, int], None]], None] | None = None,
 ) -> NativeUdpProbeBatchResult:
     """Run tagged environments together, then return evidence after verified retirement."""
     if type(cleanup_seconds) not in (int, float) or not 0 < cleanup_seconds <= MAX_TIMEOUT_SECONDS:
         raise ContainmentRejected("Native UDP batch requires a bounded cleanup budget")
-    if type(measure_workload_cgroup) is not bool:
-        raise ContainmentRejected("Native UDP workload measurement requires an explicit Boolean selection")
+    require_workload_options(measure_workload_cgroup, required_leaf_memory_bytes)
     if publish_retired is not None and not callable(publish_retired):
         raise ContainmentRejected("The native UDP batch publication callback must be callable")
     group: _CurrentCgroup | None = None
@@ -279,7 +280,9 @@ def run_native_udp_peer_probe_batch(
         # Close the read-only pin without passing unrelated run errors into its context manager.
         handles.callback(cgroup_handles.close)
         group = cgroup_handles.enter_context(open_current_cgroup(budget=budget))
-        before = _observe_workload_cgroup(group, namespace, budget, frozenset({group.pid}))
+        before = _observe_workload_cgroup(
+            group, namespace, budget, frozenset({group.pid}), required_leaf_memory_bytes=required_leaf_memory_bytes,
+        )
 
     with _open_batch_inputs(
         state, pairs, policy=policy, namespace=namespace, budget=budget, operator_authorized=operator_authorized,

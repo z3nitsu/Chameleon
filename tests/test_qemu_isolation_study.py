@@ -269,7 +269,7 @@ class NativeIsolationStudyTests(unittest.TestCase):
                                                 budget=budget or Budget(RUN, monotonic() + 12), cleanup_seconds=5,
                                                 operator_authorized=True, reserve_output=reserve, **options)
 
-    def script_cgroup(self, execution_budget, *, changed_final_scope=False, changed_final_limit=False):
+    def script_cgroup(self, execution_budget, *, limit=1048576, changed_final_scope=False, changed_final_limit=False):
         observations = []
         phases = iter(("before", "admitted", "retired"))
         group = Mock(boot_id=self.namespace.identity.boot_id, pid=3001, scope_sha256="c" * 64)
@@ -317,7 +317,7 @@ class NativeIsolationStudyTests(unittest.TestCase):
                     "descendants": 0, "dying_descendants": 0, "memory_current_bytes": 100,
                     "lifetime_memory_peak_bytes": peak, "cpu_usage_usec": usage, "cpu_user_usec": usage - 1,
                     "cpu_system_usec": 1, "raw": raw, "membership": membership}
-            return memory_sample(sample, limit=2097152 if phase == "retired" and changed_final_limit else 1048576)
+            return memory_sample(sample, limit=2097152 if phase == "retired" and changed_final_limit else limit)
 
         @contextmanager
         def open_cgroup(*, budget):
@@ -445,6 +445,12 @@ class NativeIsolationStudyTests(unittest.TestCase):
         self.assertFalse((self.packet_root / RUN / "complete.json").exists())
 
     def test_measured_study_binds_exact_cgroup_phases_to_the_completed_packet(self):
+        self._check_measured_study()
+
+    def test_matching_leaf_limit_allows_measurement_and_publication(self):
+        self._check_measured_study(required_leaf_memory_bytes=1048576)
+
+    def _check_measured_study(self, **options):
         budget = Budget(RUN, monotonic() + 12, Event())
         observed = self.script_cgroup(budget)
         with ExitStack() as publication:
@@ -455,7 +461,7 @@ class NativeIsolationStudyTests(unittest.TestCase):
                 self.assertEqual(observed, ["open", "before"])
                 output = publication.enter_context(open_isolation_study_output(self.packet_root, owner_uid=self.policy.uid, run_id=RUN))
 
-            result = self.run_study(reserve, budget=budget, measure_workload_cgroup=True)
+            result = self.run_study(reserve, budget=budget, measure_workload_cgroup=True, **options)
             self.assert_retired()
             self.assertEqual(observed, ["open", "before", "admitted", "retired", "close"])
             workload = result.workload
@@ -482,6 +488,35 @@ class NativeIsolationStudyTests(unittest.TestCase):
         self.assertEqual(data, encode_cgroup_workload(workload))
         self.assertEqual(summary["artifact_sha256"], sha256(data).hexdigest())
         self.assertEqual(summary["memory_control"]["limit_bytes"], 1048576)
+
+    def test_leaf_limit_requires_measurement_and_a_positive_integer(self):
+        reserve = Mock()
+        with self.assertRaisesRegex(ContainmentRejected, r"memory\.max"):
+            self.run_study(reserve, required_leaf_memory_bytes=1048576)
+        for limit in (0, -1, 2**64, True, 1048576.0, "1048576"):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ContainmentRejected, r"memory\.max"):
+                self.run_study(reserve, measure_workload_cgroup=True, required_leaf_memory_bytes=limit)
+        self.cgroup_open.assert_not_called()
+        reserve.assert_not_called()
+        self.provider.start_paused.assert_not_called()
+
+    def test_leaf_limit_mismatch_releases_the_lease_before_output_or_dispatch(self):
+        for observed in (524288, 2097152, None):
+            with self.subTest(observed=observed):
+                budget = Budget(RUN, monotonic() + 12, Event())
+                observations = self.script_cgroup(budget, limit=observed)
+                reserve, publish = Mock(), Mock()
+                with self.assertRaisesRegex(ContainmentRejected, r"memory\.max"):
+                    self.run_study(reserve, budget=budget, measure_workload_cgroup=True,
+                                   required_leaf_memory_bytes=1048576, publish_retired=publish)
+                self.assertEqual(observations, ["open", "before", "close"])
+                reserve.assert_not_called()
+                publish.assert_not_called()
+                self.provider.start_paused.assert_not_called()
+                self.provider.resume.assert_not_called()
+                self.assertEqual(tuple(self.packet_root.iterdir()), ())
+                with open_native_qemu_state(self.state, operator_authorized=True) as lease:
+                    self.assertIsNone(lease.journal.active_run_id())
 
     def test_changed_final_limit_withholds_publication_after_verified_retirement(self):
         budget = Budget(RUN, monotonic() + 12, Event())

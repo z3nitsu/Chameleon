@@ -225,6 +225,7 @@ class NativeIsolationCliTests(unittest.TestCase):
                          (report["run_id"], 11, self.namespace))
         self.assertIs(options["budget"].cancellation, self.cancellation)
         self.assertIs(options["measure_workload_cgroup"], False)
+        self.assertIsNone(options.get("required_leaf_memory_bytes"))
         self.assertGreater(options["budget"].deadline, monotonic())
         self.output.assert_called_once_with(_OUTPUT.absolute(), owner_uid=_UID, run_id=report["run_id"])
         self.assertEqual(self.publish.call_args.args[:2], (self.packet, self.config.groups))
@@ -241,6 +242,50 @@ class NativeIsolationCliTests(unittest.TestCase):
         code, report = _command("qualify-isolation-study", *self.args, "--output", str(_OUTPUT), "--measure-workload-cgroup")
         self.assertEqual((code, report["ok"]), (0, True))
         self.assertIs(self.run.call_args.kwargs["measure_workload_cgroup"], True)
+        self.assertIsNone(self.run.call_args.kwargs.get("required_leaf_memory_bytes"))
+
+    def test_measured_isolation_study_forwards_the_exact_requested_leaf_limit(self):
+        for limit in (1, 2**64 - 1):
+            with self.subTest(limit=limit):
+                code, report = _command("qualify-isolation-study", *self.args, "--output", str(_OUTPUT),
+                                        "--measure-workload-cgroup", "--require-leaf-memory-bytes", str(limit))
+                self.assertEqual((code, report["ok"]), (0, True))
+                options = self.run.call_args.kwargs
+                self.assertIs(options["measure_workload_cgroup"], True)
+                self.assertIs(type(options["required_leaf_memory_bytes"]), int)
+                self.assertEqual(options["required_leaf_memory_bytes"], limit)
+
+    def test_invalid_leaf_limit_fails_before_isolation_enrollment_or_output(self):
+        from chameleon.qemu_isolation_cli import qualify_isolation_study_command
+
+        for measure, limit in (
+            (False, 4096), (True, 0), (True, -1), (True, 2**64), (True, True), (True, False), (True, 1.0), (True, "1"),
+        ):
+            with self.subTest(measure=measure, limit=limit):
+                with self.assertRaises(ConfigurationError):
+                    qualify_isolation_study_command(
+                        lab=_LAB, output=_OUTPUT, operator_authorized=True, timeout=9, cleanup_timeout=11,
+                        measure_workload_cgroup=measure, required_leaf_memory_bytes=limit,
+                    )
+        measured, pin = "--measure-workload-cgroup", "--require-leaf-memory-bytes"
+        invalid = ("0", "-1", str(2**64), "01", "1_0", "+1", "１", "max", "1" * 21)
+        for flags in ((pin, "4096"), (measured, pin, "1", pin, "2"), *((measured, pin, value) for value in invalid)):
+            with self.subTest(flags=flags):
+                code, report = _command("qualify-isolation-study", *self.args, "--output", str(_OUTPUT), *flags)
+                self.assertEqual((code, report["ok"]), (1, False))
+                self.assertIn("memory", report["error"])
+                self.assertNotIn("run_id", report)
+        for operation in (self.load, self.pin, self.run, self.output, self.publish):
+            operation.assert_not_called()
+
+    def test_leaf_limit_is_unsupported_outside_full_isolation_qualification(self):
+        for action, args in (("check-isolation-study", ()), ("qualify-isolation-study-paused", ()),
+                             ("recover-isolation-study", (_ACTIVE,))):
+            with self.subTest(action=action):
+                with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+                    main(["network", action, *args, *self.args, "--require-leaf-memory-bytes", "4096"])
+                self.assertEqual(exc.exception.code, 2)
+        self.load.assert_not_called()
 
     def test_original_active_run_and_late_cancellation_withhold_publication(self):
         self.run.side_effect = NativeIsolationActiveRun(_ACTIVE)

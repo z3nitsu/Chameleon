@@ -15,7 +15,8 @@ from time import monotonic, monotonic_ns
 from .boot_artifacts import _linux_flags
 from .cgroup_counters import (
     MAX_CGROUP_COUNTER_BYTES, MAX_CGROUP_MEMBERSHIP_BYTES, MAX_CGROUP_PROCESSES_BYTES, MAX_CGROUP_STATS_BYTES,
-    CgroupResourceError, _MAX_PID, parse_cgroup_counter, parse_cgroup_membership, parse_cgroup_processes, parse_cgroup_stats,
+    CgroupResourceError, _MAX_COUNTER, _MAX_PID, parse_cgroup_counter, parse_cgroup_membership, parse_cgroup_processes,
+    parse_cgroup_stats,
     parse_memory_control,
 )
 from .controller import Budget, ContainmentRejected
@@ -288,12 +289,24 @@ def open_current_cgroup(*, budget: Budget) -> Iterator[_CurrentCgroup]:
         raise CgroupResourceError("Could not verify the calling cgroup or read its bounded accounting files") from exc
 
 
+def require_workload_options(measure: bool, required_leaf_memory_bytes: int | None) -> None:
+    """Require a measured workload for an operator-selected finite leaf limit."""
+    if type(measure) is not bool:
+        raise ContainmentRejected("Native workload measurement requires an explicit Boolean selection")
+    if required_leaf_memory_bytes is not None:
+        if not measure:
+            raise ContainmentRejected("A required memory.max limit needs --measure-workload-cgroup")
+        if type(required_leaf_memory_bytes) is not int or not 1 <= required_leaf_memory_bytes <= _MAX_COUNTER:
+            raise ContainmentRejected("The required memory.max limit must be a positive 64-bit unsigned byte count")
+
+
 def observe_workload_cgroup(
     group: _CurrentCgroup, namespace: PinnedNetworkNamespace, budget: Budget, expected_pids: frozenset[int],
-    *, previous: dict[str, object] | None = None,
+    *, previous: dict[str, object] | None = None, required_leaf_memory_bytes: int | None = None,
 ) -> dict[str, object]:
     """Retain the exact process roster and counters of the pinned workload leaf."""
     budget.check()
+    require_workload_options(True, required_leaf_memory_bytes)
     if group.boot_id != namespace.identity.boot_id:
         raise ContainmentRejected("The UDP workload cgroup belongs to a different host boot")
     snapshot = group.observe(budget, expected_pids=expected_pids, retain_membership=True)
@@ -311,6 +324,8 @@ def observe_workload_cgroup(
             parse_memory_control(previous.get("raw")).require_successor(current)
     except CgroupResourceError as exc:
         raise ContainmentRejected(str(exc)) from exc
+    if required_leaf_memory_bytes is not None and current.limit_bytes != required_leaf_memory_bytes:
+        raise ContainmentRejected("The observed leaf memory.max differs from the required byte limit")
     budget.check()
     return snapshot
 

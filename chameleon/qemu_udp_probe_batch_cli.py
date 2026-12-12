@@ -20,7 +20,9 @@ from .qemu_udp_peer_batch import (
 )
 from .qemu_udp_peer_qualification import NativeUdpProbeActiveRun
 from .qemu_udp_probe_batch_config import NativeUdpProbeBatchConfiguration, load_native_udp_probe_batch_config
-from .qemu_udp_probe_cli import _OPERATION_ERRORS, _qualification_failure, _refuse_recovery_console, _require_operation
+from .qemu_udp_probe_cli import (
+    _OPERATION_ERRORS, _qualification_failure, _refuse_recovery_console, _require_operation, _require_workload_options,
+)
 from .smoke_cli import _cancellation_signals
 from .udp_peer_probe_batch_packet import publish_udp_probe_batch_packet, resume_udp_probe_batch_packet
 from .udp_peer_probe_packet import open_udp_probe_packet_output
@@ -67,11 +69,11 @@ def check_udp_probe_batch_command(
 def qualify_udp_probe_batch_command(
     *, lab: Path, output: Path, operator_authorized: bool, timeout: int, cleanup_timeout: int,
     measure_workload_cgroup: bool = False, expected_enrollment_sha256: str | None = None,
+    required_leaf_memory_bytes: int | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Run the complete enrolled batch and publish a single packet after retirement."""
     _require_operation(operator_authorized, timeout, cleanup_timeout)
-    if type(measure_workload_cgroup) is not bool:
-        raise ConfigurationError("The native UDP batch requires an explicit workload measurement selection")
+    _require_workload_options(measure_workload_cgroup, required_leaf_memory_bytes)
     config = load_native_udp_probe_batch_config(lab)
     if expected_enrollment_sha256 is not None:
         require_native_enrollment_sha256(expected_enrollment_sha256, _enrollment_sha256(config))
@@ -111,6 +113,7 @@ def qualify_udp_probe_batch_command(
                     config.state, config.pairs, policy=config.policy, namespace=namespace,
                     budget=Budget(run_id, monotonic() + timeout, cancellation), cleanup_seconds=cleanup_timeout,
                     operator_authorized=True, reserve_output=reserve_output, measure_workload_cgroup=measure_workload_cgroup,
+                    required_leaf_memory_bytes=required_leaf_memory_bytes,
                     publish_retired=publish_retired,
                 )
             if report is None:

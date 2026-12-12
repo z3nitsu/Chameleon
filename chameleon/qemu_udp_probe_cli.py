@@ -7,6 +7,7 @@ from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
+from .cgroup_resources import require_workload_options
 from .config import ConfigurationError
 from .console_capture import ConsoleCaptureError
 from .controller import Budget, ContainmentRejected, RecoveryRequired, RunCancelled
@@ -60,6 +61,13 @@ def _qualification_failure(error: Exception) -> dict[str, object]:
         if current.__cause__ is not None and current.__cause__ is not current.__context__:
             pending.append(current.__cause__)
     return report
+
+
+def _require_workload_options(measure: bool, required_leaf_memory_bytes: int | None) -> None:
+    try:
+        require_workload_options(measure, required_leaf_memory_bytes)
+    except ContainmentRejected as exc:
+        raise ConfigurationError(str(exc)) from exc
 
 
 def _require_operation(operator_authorized: bool, *durations: int) -> None:

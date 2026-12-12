@@ -513,6 +513,12 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         self.assertEqual(len(tags), 2)
 
     def test_workload_cgroup_brackets_output_reservation_admission_and_verified_retirement(self):
+        self._check_measured_batch()
+
+    def test_matching_leaf_limit_allows_measurement_and_publication(self):
+        self._check_measured_batch(required_leaf_memory_bytes=1048576)
+
+    def _check_measured_batch(self, **options):
         group = self.scripted_workload_cgroup()
         observed = []
 
@@ -528,7 +534,8 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
             observed.append(result)
             self.events.append("published")
 
-        result = self.run_probe(measure_workload_cgroup=True, reserve_output=reserve_output, publish_retired=publish_retired)
+        result = self.run_probe(measure_workload_cgroup=True, reserve_output=reserve_output,
+                                publish_retired=publish_retired, **options)
         self.assertEqual(observed, [result])
         self.batch.record_udp_batch_packet_publication.assert_called_once_with(
             RUN, self.exits, manifest_sha256="a" * 64, directory_device=21, directory_inode=22,
@@ -558,6 +565,32 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         })
         self.assertEqual(summary["launch_profile"]["executable_sha256"], self.policy.executable_sha256)
         self.assertEqual(len(summary["launch_profile"]["guests"]), len(self.exits))
+
+    def test_leaf_limit_requires_measurement_and_a_positive_integer_before_opening_the_batch(self):
+        reserve = Mock()
+        with self.assertRaisesRegex(ContainmentRejected, r"memory\.max"):
+            self.run_probe(required_leaf_memory_bytes=1048576, reserve_output=reserve)
+        for limit in (0, -1, 2**64, True, 1048576.0, "1048576"):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ContainmentRejected, r"memory\.max"):
+                self.run_probe(measure_workload_cgroup=True, required_leaf_memory_bytes=limit, reserve_output=reserve)
+        self.launch.assert_not_called()
+        reserve.assert_not_called()
+
+    def test_leaf_limit_mismatch_releases_the_lease_before_output_or_dispatch(self):
+        for required, unbounded in ((524288, False), (2097152, False), (1048576, True)):
+            with self.subTest(required=required, unbounded=unbounded):
+                group = self.scripted_workload_cgroup(change_limit_at="before" if unbounded else None)
+                reserve, publish = Mock(), Mock()
+                with self.assertRaisesRegex(ContainmentRejected, r"memory\.max"):
+                    self.run_probe(measure_workload_cgroup=True, required_leaf_memory_bytes=required,
+                                   reserve_output=reserve, publish_retired=publish)
+                group.observe.assert_called_once()
+                reserve.assert_not_called()
+                publish.assert_not_called()
+                self.console.assert_not_called()
+                self.batch.serve.assert_not_called()
+                self.batch.stop.assert_not_called()
+                self.assertEqual(self.events[-3:], ["cgroup before", "lease released", "cgroup closed"])
 
     def test_selected_workload_rejects_legacy_snapshot_before_output_or_launch(self):
         group = self.scripted_workload_cgroup(legacy_at="before")
