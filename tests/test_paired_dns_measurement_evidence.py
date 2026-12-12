@@ -32,6 +32,7 @@ from chameleon.paired_dns_study_plan import decode_paired_dns_study_plan
 from chameleon.paired_qdisc_console import encode_paired_qdisc_sample
 from chameleon.replay import ReplayError, prepare_bundle_replay
 from chameleon.replay_verification import verify_replay_bundles
+from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.simulation import ANALYSIS_ADDRESS, DNS_PORT, SIMULATOR_ADDRESS, compile_simulation
 from chameleon.simulator_boot import enroll_simulator_boot
 from chameleon.simulator_dns_terminal import SimulatorDnsAttemptIngress, SimulatorDnsTerminalObservation
@@ -218,6 +219,7 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
 
     def test_terminal_wire_links_the_sealed_queue_brackets(self):
         bundle = self.seal_queue()
+        self._check_generic_readback(bundle, EventType.FIXTURE_EXIT)
         report = self.read(bundle)
         window = report["queue_window"]
         self.assertEqual(report["attempt_count"], 8)
@@ -502,6 +504,81 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(PairedDnsMeasurementEvidenceError, reason):
                     self.read(bundle)
 
+    @staticmethod
+    def _invoke(bundle, action, *args):
+        run_id = bundle.manifest.run.experiment_id
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            code = main(["evidence", action, str(bundle._path.parent), run_id, *args,
+                         "--manifest-sha256", bundle.manifest.sha256])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_generic_readers_reject_resealed_dns_measurement_observations(self):
+        original = self.seal()
+        exit_id = next(event.event_id for event in original.verify() if event.event_type is EventType.FIXTURE_EXIT)
+        for change in (
+            {"changed_artifact": "fixture-stdout"}, {"change_exit_locator": True}, {"extra_event": EventType.PROCESS_START},
+        ):
+            forged = self.reseal(original, **change)
+            api = ResearchAPI(forged._path.parent)
+            for action, args in (("verify", ()), ("inspect", (exit_id,))):
+                with self.subTest(change=change, command=action):
+                    code, out, err = self._invoke(forged, action, *args)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(out, "")
+                    self.assertIs(json.loads(err)["ok"], False)
+            for reader, args in ((api.events, ()), (api.inspect, (exit_id,))):
+                with self.subTest(change=change, reader=reader.__name__):
+                    with self.assertRaises(ResearchAPIError) as failure:
+                        reader(_BASELINE, *args, manifest_sha256=forged.manifest.sha256)
+                    self.assertIs(failure.exception.problem, ResearchProblem.UNAVAILABLE)
+
+    def _check_generic_readback(self, bundle, kind):
+        run_id, pin = bundle.manifest.run.experiment_id, bundle.manifest.sha256
+        code, out, err = self._invoke(bundle, "verify")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["evidence_status"], bundle.manifest.evidence_status.value)
+        api = ResearchAPI(self.staged.root)
+        page = api.events(run_id, manifest_sha256=pin)
+        self.assertEqual(page.events, bundle.verify())
+        self.assertEqual(page.observed_absence, ())
+        if kind is None:
+            self.assertEqual(page.events, ())
+            return
+        event, = (item for item in page.events if item.event_type is kind)
+        encoded = b64encode(bundle.inspect(event.raw_ref)).decode("ascii")
+        code, out, err = self._invoke(bundle, "inspect", event.event_id)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["raw_base64"], encoded)
+        self.assertEqual(api.inspect(run_id, event.event_id, manifest_sha256=pin).data, encoded)
+
+    def test_interrupted_dns_run_keeps_independent_packets_without_a_complete_console(self):
+        staged = self.staged
+        cases = ((b"partial boot", True), (None, True), (b"partial boot", False), (None, False))
+        for number, (prefix, tap) in enumerate(cases, start=1):
+            with self.subTest(prefix=prefix, tap=tap):
+                run_id = str(number) * 32
+                staged.store.reserve(run_id, **staged.reservation, dns_scope=_SCOPE)
+                admission = replace(staged._host_admission(run_id=run_id, host_boot_id=NAMESPACE.boot_id), capture_scope=_SCOPE)
+                staged.store.stage_simulator_readiness(run_id, staged.prefix, host_admission=admission)
+                if prefix is not None:
+                    staged.store.stage_capture(run_id, result(prefix), interrupted=True)
+                if tap:
+                    packet = self.query_frame(*attempt_identity(0))
+                    staged.store.stage_dns_capture(run_id, envelope(capture(packet), run_id=run_id, kernel_packets=1))
+                bundle = staged.store.publish(staged.terminal(
+                    run_id=run_id, outcome=Outcome.CANCELLED, exit_code=None, evidence=EvidenceStatus.UNAVAILABLE,
+                ))
+                if prefix is None:
+                    self.assertNotIn("network-smoke-console", {item.artifact_id for item in bundle.manifest.artifacts})
+                else:
+                    code, out, err = self._invoke(bundle, "inspect-network-smoke-console")
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertEqual(json.loads(out)["raw_base64"], b64encode(prefix).decode("ascii"))
+                self.assertIs(bundle.manifest.evidence_status, EvidenceStatus.PARTIAL if tap else EvidenceStatus.UNAVAILABLE)
+                self._check_generic_readback(bundle, EventType.DNS_QUERY if tap else None)
+                with self.assertRaises(PairedDnsMeasurementEvidenceError):
+                    self.read(bundle)
+
     def test_readback_replay_and_comparison_refuse_foreign_packet_observations(self):
         forged = self.reseal(self.seal(), extra_event=EventType.DNS_QUERY)
         with self.assertRaisesRegex(NetworkSmokeStoreError, "reviewed packet collector"):
@@ -516,6 +593,7 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaisesRegex(NetworkSmokeStoreError, "DNS-only capture"):
                 self.staged.store.reserve(_BASELINE, **self.staged.reservation, **options)
         missing = self.seal(include_capture=False)
+        self._check_generic_readback(missing, EventType.FIXTURE_EXIT)
         with self.assertRaisesRegex(NetworkSmokeStoreError, "capture artifacts"):
             self.read(missing)
         with self.assertRaises(ReplayError):

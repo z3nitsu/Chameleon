@@ -18,6 +18,7 @@ from chameleon.network_smoke_trace import (
     DNS_QDISC_COLLECTOR_VERSION, normalize_network_smoke_trace, normalize_paired_dns_measurement_trace,
     normalize_paired_dns_qdisc_measurement_trace,
 )
+from chameleon.observation_verification import read_verified_timeline
 from chameleon.paired_dns_measurement_protocol import PROFILE, encode_line
 from chameleon.smoke_trace import TraceStatus
 from fixtures import blackout_smoke_supervisor as supervisor
@@ -117,6 +118,7 @@ class NetworkSmokeMeasurementEvidenceTests(unittest.TestCase):
             )
             bundle = EvidenceBundle.open(root, RUN_ID)
             self.assertEqual(bundle.verify(), assessment.events)
+            self.assertEqual(read_verified_timeline(bundle).events, assessment.events)
             self.assertEqual(verify_network_smoke_trace(bundle, list(observed.trace.events), profile=profile), observed.trace)
             for name, expected in (("network-smoke-console", raw), ("fixture-stdout", stdout), ("network-smoke-trace", trace)):
                 with bundle.open_artifact(name) as source:

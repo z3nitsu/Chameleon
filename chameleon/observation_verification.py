@@ -10,6 +10,7 @@ from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import CoverageRecord
 from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
 from .network_smoke_store import verify_paired_http_events, verify_paired_packet_events, verify_paired_raw_collectors
+from .paired_dns_measurement_evidence import claims_paired_dns_measurement, verify_dns_measurement_timeline
 from .resource_qualification import ResourceQualificationError, verify_qemu_resource_events
 
 
@@ -39,5 +40,8 @@ def read_verified_timeline(bundle: EvidenceBundle) -> VerifiedTimeline:
     events = bundle.verify()
     verify_ethernet_broker_observations(bundle, events)
     absences = verify_recorded_collectors(bundle, events)
-    verify_ordinary_network_smoke_analysis(bundle, events)
+    if claims_paired_dns_measurement(bundle.manifest.run):
+        verify_dns_measurement_timeline(bundle, events)
+    else:
+        verify_ordinary_network_smoke_analysis(bundle, events)
     return VerifiedTimeline(events, absences)

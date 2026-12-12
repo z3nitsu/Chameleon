@@ -31,6 +31,11 @@ def verify_completed_network_smoke_analysis(bundle: EvidenceBundle, events: tupl
     return streams[_STDOUT_ID][1]
 
 
+def verify_retained_network_smoke_analysis(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
+    """Check a selected analysis profile without requiring an interrupted run to have finished."""
+    _verified_analysis_streams(bundle, events, require_completed=bundle.manifest.outcome is Outcome.COMPLETED)
+
+
 def _verified_analysis_streams(
     bundle: EvidenceBundle, events: tuple[Event, ...], *, require_completed: bool,
 ) -> dict[str, tuple[str, bytes]]:
@@ -50,7 +55,9 @@ def _verified_analysis_streams(
     ):
         raise NetworkSmokeAnalysisEvidenceError("Analysis readback requires completed observations and verified cleanup")
 
-    console = _retained_bytes(bundle, _CONSOLE_ID, MAX_SMOKE_CONSOLE_BYTES)
+    console = None
+    if require_completed or any(item.artifact_id == _CONSOLE_ID for item in manifest.artifacts):
+        console = _retained_bytes(bundle, _CONSOLE_ID, MAX_SMOKE_CONSOLE_BYTES)
     # A retained prefix can contain a full set of frames. Preserve the original
     # capture disposition when reconstructing a noncompleted experiment.
     observed = _assess_network_smoke_console(
@@ -65,7 +72,8 @@ def _verified_analysis_streams(
     ):
         raise NetworkSmokeAnalysisEvidenceError("The original analysis console disagrees with the recorded exit or coverage")
     if profile.measurement and (
-        observation.measurement is None or not set(observation.limitations).issubset(manifest.limitations)
+        (require_completed and observation.measurement is None)
+        or not set(observation.limitations).issubset(manifest.limitations)
     ):
         raise NetworkSmokeAnalysisEvidenceError("The original analysis console disagrees with the DNS measurement observations")
 
@@ -97,7 +105,7 @@ def verify_ordinary_network_smoke_analysis(bundle: EvidenceBundle, events: tuple
     names = {record.artifact_id for record in manifest.artifacts}
     collectors = dict(run.collectors)
     if _CONSOLE_ID in names:
-        _verified_analysis_streams(bundle, events, require_completed=manifest.outcome is Outcome.COMPLETED)
+        verify_retained_network_smoke_analysis(bundle, events)
     elif (manifest.outcome is Outcome.COMPLETED or manifest.evidence_status is EvidenceStatus.COMPLETE) and (
         NETWORK_SMOKE_CONSOLE_COLLECTOR.id in collectors or _claims_paired_run(collectors, names)
     ):

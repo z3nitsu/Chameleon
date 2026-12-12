@@ -14,7 +14,9 @@ from .events import Event, RawReference
 from .fixture_receipts import FixtureId
 from .http_log import HTTP_LOG_COLLECTOR
 from .network_frames import UdpFrame
-from .network_smoke_analysis_evidence import NetworkSmokeAnalysisEvidenceError, verify_completed_network_smoke_analysis
+from .network_smoke_analysis_evidence import (
+    NetworkSmokeAnalysisEvidenceError, verify_completed_network_smoke_analysis, verify_retained_network_smoke_analysis,
+)
 from .network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS
 from .network_smoke_evidence import _STDOUT_ID, network_smoke_collection_profile
 from .network_smoke_store import (
@@ -73,34 +75,53 @@ def claims_paired_dns_measurement(run: RunMetadata) -> bool:
     )
 
 
-def _verify_analysis(bundle: EvidenceBundle, events: tuple[Event, ...]) -> bytes:
-    fixture = bundle.manifest.run.to_dict()["fixture"]
+def _measurement_digest(run: RunMetadata) -> str:
+    fixture = run.to_dict()["fixture"]
     digest = fixture["sha256"]
     if fixture["id"] != FixtureId.NETWORK or digest not in PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS:
         raise PairedDnsMeasurementEvidenceError("The retained bundle lacks the reviewed DNS measurement fixture")
+    return digest
+
+
+def verify_dns_measurement_timeline(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
+    """Check the guest frames independently of packet availability and queue corroboration."""
+    _verify_measurement_roster(bundle.manifest.run, allow_analysis_only=True)
+    verify_retained_network_smoke_analysis(bundle, events)
+
+
+def _verify_analysis(bundle: EvidenceBundle, events: tuple[Event, ...]) -> bytes:
+    _measurement_digest(bundle.manifest.run)
     try:
         return verify_completed_network_smoke_analysis(bundle, events)
     except NetworkSmokeAnalysisEvidenceError as exc:
         raise PairedDnsMeasurementEvidenceError(str(exc)) from exc
 
 
-def _verify_auxiliary_collectors(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
-    manifest = bundle.manifest
-    run = manifest.run
-    digest = run.to_dict()["fixture"]["sha256"]
+def _verify_measurement_roster(run: RunMetadata, *, allow_analysis_only: bool) -> str:
+    digest = _measurement_digest(run)
     profile = network_smoke_collection_profile(digest)
-    required = {
-        (source.id, source.version) for source in (
-            *profile.collectors, PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR, PCAP_COLLECTOR,
-        )
+    enrolled = set(run.collectors)
+    analysis = {(source.id, source.version) for source in profile.collectors}
+    if allow_analysis_only and enrolled == analysis:
+        return digest
+    required = analysis | {
+        (source.id, source.version)
+        for source in (PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR, PCAP_COLLECTOR)
     }
     resources = {(source.id, source.version) for source in PAIRED_RESOURCE_COLLECTORS}
     qdisc = (PAIRED_QDISC_COLLECTOR.id, PAIRED_QDISC_COLLECTOR.version)
     http = (HTTP_LOG_COLLECTOR.id, HTTP_LOG_COLLECTOR.version)
     optional = resources | {qdisc, http}
-    enrolled = set(run.collectors)
     if not required <= enrolled <= (required | optional) or (enrolled & resources) not in (set(), resources):
         raise PairedDnsMeasurementEvidenceError("The bundle requires the reviewed DNS measurement collector roster")
+    return digest
+
+
+def _verify_auxiliary_collectors(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
+    manifest = bundle.manifest
+    run = manifest.run
+    digest = _verify_measurement_roster(run, allow_analysis_only=False)
+    enrolled = dict(run.collectors)
     try:
         verify_paired_raw_collectors(bundle, events)
     except EvidenceError as exc:
@@ -108,11 +129,11 @@ def _verify_auxiliary_collectors(bundle: EvidenceBundle, events: tuple[Event, ..
     enrollment = {item.artifact_id for item in manifest.artifacts if item.collector_id == PAIRED_ENROLLMENT_COLLECTOR.id}
     if enrollment != {PAIRED_ENROLLMENT_ARTIFACT}:
         raise PairedDnsMeasurementEvidenceError("Unexpected paired enrollment artifacts")
-    if http in enrolled:
+    if HTTP_LOG_COLLECTOR.id in enrolled:
         verify_paired_http_events(bundle, verified_events=events)
-    if resources <= enrolled:
+    if all(source.id in enrolled for source in PAIRED_RESOURCE_COLLECTORS):
         read_paired_resource_events(bundle, verified_events=events)
-    if qdisc in enrolled and digest != NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256:
+    if PAIRED_QDISC_COLLECTOR.id in enrolled and digest != NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256:
         read_paired_qdisc_evidence(bundle)
 
 
