@@ -579,16 +579,28 @@ The journal binds the run to the current host boot and pins its QEMU generation.
 
 ### Verify a retained guest bridge qualification
 
-The [bridge qualification fixture](../tools/qualify_link_guest.py) exercises a fixed bridge and two TAPs inside a separately inspected zero-NIC guest. Retain the original output-only console and its SHA-256 alongside the independently recorded ruleset digest and provider shutdown observation.
+The [bridge qualification fixture](../tools/qualify_link_guest.py) exercises a fixed bridge and two TAPs inside a separately inspected zero-NIC guest. Build the version 3 image from the [paired link runtime and reviewed kernel modules](#qualify-the-paired-link-commands-in-a-disposable-guest). Use the same staging command and add `--frame-controls` to the builder. Retain the kernel digest and the complete `bridge-frame-qualification-image` receipt. Its `rendered_sha256` identifies the expected firewall commands before boot.
+
+```sh
+python -m tools.build_paired_link_qualification --frame-controls \
+  --busybox "$BUSYBOX" --busybox-sha256 "$BUSYBOX_SHA256" \
+  --runtime "$STAGE/runtime" --runtime-manifest "$STAGE/manifest.json" \
+  --runtime-manifest-sha256 "$RUNTIME_MANIFEST_SHA256" \
+  --kernel-release "$KERNEL_RELEASE" --output "$INITRAMFS"
+```
+
+Append the required `--module NAME FILE SHA256` arguments for loadable dependencies. The image contains only the selected fixture. For this profile, direct boot with `quiet console=ttyS0,115200n8 rdinit=/init ipv6.disable=1 chameleon.link_qualification=1`. Check that the VM has no NICs, disks, shared filesystems or passed-through devices before resume. Use a 60-second host deadline and a 128 KiB output-only console. Retain the console bytes and their independently recorded SHA-256 after verifying shutdown through the provider.
 
 ```sh
 chameleon evidence verify-link-qualification "$CONSOLE" \
-  --sha256 "$CONSOLE_SHA256" --ruleset-sha256 "$RULESET_SHA256"
+  --sha256 "$CONSOLE_SHA256" --rendered-sha256 "$RENDERED_SHA256"
 ```
 
 The verifier checks the complete recorded sequence for initial loopback, ruleset identity, TAP traffic controls in both directions, eleven hook queries with five matched registrations, pass, and the poweroff request. The verifier rejects records embedded in other console lines, including a failure after the poweroff request. It returns the original byte range for each accepted record. The report covers the guest fixture's observations. The provider's evidence establishes shutdown and restored state, and connected analysis guests require their own qualification. [Network scope](THREAT_MODEL.md#admission-and-negative-controls)
 
-The version 2 fixture inspects the ruleset, hook inventory and interface identities before and after the transfers. It records nine frames in each direction. A broadcast ARP request and an IPv4 frame must reach the peer. The six following controls cover an unexpected source MAC, the bridge MAC, an unknown peer MAC, an unassigned address, a destination outside the test subnet and IPv6. A final permitted IPv4 frame has a different identifier and payload from the first. The IPv4 and IPv6 addresses are fixed documentation addresses inside the guest-owned bridge. No route to an external destination is needed.
+Version 3 retains the original nftables JSON listing, up to 48 KiB, as ordered base64 records. The verifier recomputes its `ruleset_sha256`, checks the loaded rules against the dedicated policy, rejects unrelated tables and compares the rendered policy digest with the build receipt. Each `ruleset_chunks` entry identifies the console range and the decoded range in the listing. Handles and native metadata can vary across boots. For archived version 1 and 2 consoles, supply the independently recorded `--ruleset-sha256 "$RULESET_SHA256"` in place of the rendered digest. Those versions do not contain a complete listing for independent inspection.
+
+Versions 2 and 3 inspect the ruleset, hook inventory and interface identities before and after the transfers. They record nine frames in each direction. A broadcast ARP request and an IPv4 frame must reach the peer. The six following controls cover an unexpected source MAC, the bridge MAC, an unknown peer MAC, an unassigned address, a destination outside the test subnet and IPv6. A final permitted IPv4 frame has a different identifier and payload from the first. The IPv4 and IPv6 addresses are fixed documentation addresses inside the guest-owned bridge. No route to an external destination is needed.
 
 For each row in `frames`, follow `offset` and `length` back to the original console line. The `sent` and `received` fields contain hexadecimal Ethernet bytes. A permitted frame requires an exact peer read. For a negative control, `received` must be `null` after at least 400 ms without a readable frame on either TAP. The guest records monotonic times and both TAPs' counters around each transfer. Each sent frame must advance only the sending TAP's RX packet and byte counts. For an allowed transfer, the receiving TAP's TX counts must also advance by that exact frame. All other observed counters must be unchanged. The next observation must begin with the previous counters. The verifier keeps version 1 reports in their original form without inferring missing frame data.
 
