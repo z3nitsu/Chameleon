@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Corroborate the two sealed runs used in a paired interruption qualification."""
+
+from hashlib import sha256
+from pathlib import Path
+
+from .config import ConfigurationError
+from .controller import CleanupStatus, EvidenceStatus, Outcome, Phase, RunRecord
+from .controller_status import inspect_controller_status
+from .evidence import EvidenceBundle
+from .evidence_manifest import CoverageStatus
+from .events import EventType
+from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
+from .network_smoke_store import read_paired_packet_prefix, read_paired_packet_sample
+from .paired_dns_capture_evidence import PairedPacketPrefix
+from .paired_interruption_prefix import verify_interrupted_exchange, verify_reference_exchange
+from .paired_network_smoke_backend import PairedNetworkSmokeLab
+from .paired_startup_journals import verify_paired_startup_journals
+from .pcap import PCAP_COLLECTOR
+from .replay import ReplayError, prepare_bundle_replay
+from .replay_verification import replay_source_pin, verify_replay_bundles
+from .world_repeatability_observations import assess_world_repeatability_run
+
+
+_DNS_TYPES = {EventType.DNS_QUERY, EventType.DNS_RESPONSE}
+_GUEST_TYPES = {
+    EventType.PROCESS_START, EventType.PROCESS_EXIT, EventType.FIXTURE_EXIT,
+    EventType.FILE_CREATE, EventType.FILE_MODIFY, EventType.FILE_DELETE,
+}
+_PHASES = (
+    Phase.VALIDATE, Phase.VERIFY_IDLE, Phase.RESTORE, Phase.APPLY_WORLD, Phase.PREPARE_COLLECTION,
+    Phase.VERIFY_LIVE, Phase.EXECUTE, Phase.EXECUTE, Phase.STOP, Phase.FINALIZE, Phase.RESET,
+    Phase.VERIFY_IDLE, Phase.FINISH, Phase.PUBLISH,
+)
+
+
+def verify_interruption_run(
+    state: Path, root: Path, lab: PairedNetworkSmokeLab, record: RunRecord, checkpoint: PairedPacketPrefix,
+) -> dict[str, object]:
+    """Compare the sealed bytes to the exact triggering batch and both role journals."""
+    if (
+        record.pending or record.publication_pending or record.storage_capacity_failure is not None
+        or record.outcome is not Outcome.CANCELLED or record.cleanup is not CleanupStatus.VERIFIED
+        or record.exit_code is not None or record.evidence is not EvidenceStatus.PARTIAL
+        or (record.lab_id, record.lab_binding_sha256, record.spec) != (lab.lab_id, lab.sha256, lab.run_spec)
+    ):
+        raise ConfigurationError("Interruption requires settled cancellation and partial evidence from this pair")
+    verify_interrupted_exchange(checkpoint, lab=lab, run_id=record.run_id)
+    status = inspect_controller_status(state, run_id=record.run_id, include_history=True)
+    if status.record != record or tuple(row.event.phase for row in status.history or ()) != _PHASES:
+        raise ConfigurationError("Interruption requires the original execution and a single settled cleanup")
+    bundle = EvidenceBundle.open(root, record.run_id)
+    manifest = bundle.manifest
+    startup = verify_paired_startup_journals(
+        state, lab, run_id=record.run_id, manifest_sha256=manifest.sha256, evidence_root=root,
+    )
+    if (
+        manifest.run.to_dict()["replay_of"] is not None
+        or [(row["phase"], row["error"]) for row in startup["diagnostics"]] != [(Phase.EXECUTE, "RunCancelled")]
+        or not all(
+            startup["roles"][role]["resume_acknowledged"]
+            and startup["roles"][role]["acknowledged_operations"][-1:] == ["reset"]
+            for role in ("analysis", "simulator")
+        )
+    ):
+        raise ConfigurationError("Interruption requires both resumes and resets and only execution cancellation")
+    topology = lab.analysis.topology
+    retained = read_paired_packet_prefix(bundle, expected_scope=(topology.namespace, topology.analysis_ifindex))
+    if retained != checkpoint:
+        raise ConfigurationError("The retained packet prefix differs from the triggering batch")
+    events = bundle.verify()
+    verify_ordinary_network_smoke_analysis(bundle, events)
+    scopes = [item for item in manifest.coverage if item.collector_id == PCAP_COLLECTOR.id]
+    if (
+        any(event.collector.id == PCAP_COLLECTOR.id for event in events)
+        or {event.event_type for event in events} != _GUEST_TYPES
+        or {item.event_type for item in scopes} != _DNS_TYPES
+        or {item.status for item in scopes} != {CoverageStatus.UNAVAILABLE}
+    ):
+        raise ConfigurationError("Interruption requires guest observations and unavailable packet coverage")
+    try:
+        prepare_bundle_replay(bundle, manifest_sha256=manifest.sha256)
+    except ReplayError:
+        pass
+    else:
+        raise ConfigurationError("An interrupted run unexpectedly qualified for replay")
+    return {
+        "run_id": record.run_id, "manifest_sha256": manifest.sha256, "packet_records": retained.packet_records,
+        "pcap_sha256": sha256(retained.pcap).hexdigest(), "metadata_sha256": sha256(retained.metadata_bytes).hexdigest(),
+        "packet_coverage": CoverageStatus.UNAVAILABLE, "packet_events": 0, "replay_refused": True,
+        "guest_events": len(events), "cleanup": record.cleanup, "outcome": record.outcome, "evidence": record.evidence,
+    }
+
+
+def verify_interruption_reference(state: Path, root: Path, lab: PairedNetworkSmokeLab, run_id: str, pin: str) -> None:
+    """Check the original journals and the expected DNS answer, including optional TCP captures."""
+    verify_paired_startup_journals(state, lab, run_id=run_id, manifest_sha256=pin, evidence_root=root)
+    bundle = EvidenceBundle.open(root, run_id)
+    prepare_bundle_replay(bundle, manifest_sha256=pin, require_network_smoke_analysis=True)
+    if bundle.manifest.run.to_dict()["replay_of"] is not None:
+        source, _ = replay_source_pin(bundle, manifest_sha256=pin)
+        verify_replay_bundles(EvidenceBundle.open(root, source), bundle)
+    topology = lab.analysis.topology
+    scope = topology.namespace, topology.analysis_ifindex
+    observation = assess_world_repeatability_run(bundle, world=lab.world, manifest_sha256=pin, dns_scope=scope)
+    if bundle.manifest.exit_code != 0 or observation["dns"]["status"] != "corroborated":
+        raise ConfigurationError("The reference lacks a successful fixture and corroborated enrolled DNS answer")
+    verify_reference_exchange(read_paired_packet_sample(bundle, expected_scope=scope), lab)
+
+
+def interruption_report(
+    lab: PairedNetworkSmokeLab, reference: str, reference_manifest_sha256: str, result: dict[str, object],
+) -> dict[str, object]:
+    """Assemble the original qualification report from validated run and optional TAP observations."""
+    return {
+        "schema_version": 2 if "tap_features" in result else 1, "scope": "paired-packet-interruption", "ok": True,
+        "deployment_sha256": lab.sha256, "fixture_sha256": lab.run_spec.fixture_sha256,
+        "world_sha256": lab.world.sha256, "reference": reference, "reference_manifest_sha256": reference_manifest_sha256,
+        "reference_verified_after_cleanup": True, "idle_verified_after_cleanup": True, **result,
+    }

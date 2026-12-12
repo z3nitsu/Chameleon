@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Check the DNS exchange at the interruption point of a paired qualification."""
 
-from chameleon.config import ConfigurationError
-from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
-from chameleon.packet_capture_pcap import iter_managed_pcap
-from chameleon.paired_dns_capture_evidence import PairedDnsCaptureEvidence, PairedPacketPrefix, paired_udp_checksum_form
-from chameleon.paired_dns_filter import matches_enrolled_dns_frame
-from chameleon.paired_network_smoke_backend import PairedNetworkSmokeLab
-from chameleon.pcap import _PacketIssue, _udp
-from chameleon.simulator_dns import SimulatorDnsError, build_dns_readiness_query, verify_dns_readiness_reply
+from .config import ConfigurationError
+from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
+from .packet_capture_pcap import iter_managed_pcap
+from .paired_dns_capture_evidence import PairedDnsCaptureEvidence, PairedPacketPrefix, paired_udp_checksum_form
+from .paired_dns_filter import matches_enrolled_dns_frame
+from .paired_network_smoke_backend import PairedNetworkSmokeLab
+from .pcap import _PacketIssue, _udp
+from .simulator_dns import SimulatorDnsError, build_dns_readiness_query, verify_dns_readiness_reply
 
 
 _DNS_HEADER_BYTES = 12

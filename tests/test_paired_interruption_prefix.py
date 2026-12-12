@@ -15,7 +15,7 @@ from chameleon.simulator_boot import enroll_simulator_boot
 from chameleon.simulator_peer_enrollment import enroll_simulator_peer
 from chameleon.worlds import load_world
 from fixtures.network_smoke import DNS_HEADER, DNS_QUESTION
-from tools.paired_interruption_prefix import verify_interrupted_exchange
+from chameleon.paired_interruption_prefix import verify_interrupted_exchange
 from test_paired_dns_capture_evidence import RUN, auxdata, capture, envelope
 from test_paired_dns_measurement import udp_checksum_frame
 import test_paired_idle_preflight as idle_fixture
