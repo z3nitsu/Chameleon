@@ -50,6 +50,10 @@ _PAIRED_SETUP_SECONDS = 20.0
 _WORKER_SECONDS = MAX_TIMEOUT_SECONDS + _STARTUP_ALLOWANCE_SECONDS + 5
 _STOP_SECONDS = 3.0
 _PR_SET_NO_NEW_PRIVS = 38
+_QUEUE_MODULES = frozenset({
+    "simulator_qdisc_window", "simulator_qdisc_sample", "simulator_dns_terminal", "simulator_listeners",
+    "simulator_peer", "simulator_netem", "simulator_guest", "paired_qdisc_console", "qdisc_statistics",
+})
 
 
 class SimulatorInitError(RuntimeError):
@@ -239,6 +243,33 @@ def _park() -> NoReturn:
         signal.pause()
 
 
+def _report_queue_failure(console: int, error: Exception) -> None:
+    """Emit only reviewed source locations before PID 1 powers off."""
+    locations = []
+    cause: BaseException | None = error
+    for _ in range(3):
+        if cause is None:
+            break
+        trace = cause.__traceback__
+        location = "unknown"
+        for _ in range(32):
+            if trace is None:
+                break
+            module = trace.tb_frame.f_globals.get("__name__")
+            if type(module) is str and module.startswith("chameleon."):
+                name = module.removeprefix("chameleon.")
+                if name in _QUEUE_MODULES and 0 < trace.tb_lineno <= 999999:
+                    location = f"{name}:{trace.tb_lineno}"
+            trace = trace.tb_next
+        locations.append(location)
+        cause = cause.__cause__
+    # The UART is nonblocking. A missing or truncated diagnostic cannot certify a sample.
+    try:
+        os.write(console, f"\nCHAMELEON_SIMULATOR_INIT_V1 QDISC_FAILURE {' '.join(locations)}\n".encode("ascii"))
+    except OSError:
+        pass
+
+
 def _poweroff() -> NoReturn:
     try:
         subprocess.run(
@@ -290,12 +321,16 @@ def main() -> int:
                     def emit(raw: bytes, budget: Budget) -> None:
                         _write_console_frame(console, _console_writer(console), raw, budget)
 
-                    run_simulator_qdisc_window(
-                        boot=paired.boot, peer=paired.peer, analysis_enrollment=paired.analysis_enrollment,
-                        netem=paired.netem, link_frame=paired.link_frame, setup_deadline=deadline,
-                        cancellation=cancellation, start_worker=lambda: _start_worker(namespace, console), emit=emit,
-                        neighbors=paired.neighbors,
-                    )
+                    try:
+                        run_simulator_qdisc_window(
+                            boot=paired.boot, peer=paired.peer, analysis_enrollment=paired.analysis_enrollment,
+                            netem=paired.netem, link_frame=paired.link_frame, setup_deadline=deadline,
+                            cancellation=cancellation, start_worker=lambda: _start_worker(namespace, console), emit=emit,
+                            neighbors=paired.neighbors,
+                        )
+                    except Exception as exc:
+                        _report_queue_failure(console, exc)
+                        raise
                     return 0
                 frame = paired.link_frame
                 _write_console_frame(

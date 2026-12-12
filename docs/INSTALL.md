@@ -319,7 +319,7 @@ Reserve a new domain name and private QCOW2 path for each role on the dedicated 
   --memory-mib "$MEMORY_MIB" --vcpus "$VCPUS" > "$TEMPLATE")
 ```
 
-Size each role for the expanded image, boot-time filesystem limits and the running workload. Verify the chosen kernel and image together. In the Ubuntu 26.04.1 qualification, a 512 MiB analysis guest exhausted its root tmpfs while extracting the image. With 1 GiB per role, both images booted and the fixture ran. These values describe one deployment. If boot fails, inspect the [retained console](COLLECTION.md#inspect-the-retained-analysis-console) and qualify any replacement baseline separately.
+Size each role for the expanded image, boot-time filesystem limits and the running workload. Verify the chosen kernel and image together. In the Ubuntu 26.04.1 qualification, a 512 MiB analysis guest and a 768 MiB DNS queue simulator both reported an initramfs write failure during extraction. With 1 GiB per role, the v2 smoke images booted and the fixture ran. These values describe one deployment. If boot fails, inspect the [retained console](COLLECTION.md#inspect-the-retained-analysis-console) and qualify any replacement baseline separately.
 
 Repeat for `analysis` and `simulator`. On the authorized dedicated daemon, define each new domain against its own newly provisioned blank QCOW2 file. Keep both domains powered off. For each, create a powered-off internal snapshot of the blank storage and make it current. Review the inactive domain and snapshot that libvirt returns. The commands below use the same quiet output mode as the controller so the saved XML has the same exact bytes. Use the explicit enrolled `PAIRED_URI` for the dedicated daemon.
 

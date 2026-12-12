@@ -444,6 +444,37 @@ class SimulatorInitMainTests(unittest.TestCase):
         self.events.launch.assert_not_called()
         self.events.poweroff.assert_called_once_with()
 
+    def test_queue_failure_reports_only_reviewed_locations_and_preserves_shutdown(self):
+        self.events.guard.return_value = init._PAIRED_BOOT_MARKER
+        paired = init._PairedBoot(sentinel.boot, sentinel.peer, sentinel.netem, b"link", b"peer", sentinel.neighbors)
+        error = RuntimeError("private path and untrusted\nconsole bytes")
+
+        def fail(**options):
+            try:
+                window._stop_worker(Mock(poll=Mock(return_value=1)), require_clean_exit=True)
+            except window.SimulatorQdiscWindowError as cause:
+                raise error from cause
+
+        with (
+            patch.object(init, "_configure_paired_boot", return_value=paired),
+            patch.object(window, "run_simulator_qdisc_window", side_effect=fail),
+            self.assertRaises(RuntimeError) as caught,
+        ):
+            init.main()
+        self.assertIs(caught.exception, error)
+        self.events.write.assert_called_once()
+        descriptor, frame = self.events.write.call_args.args
+        self.assertEqual(descriptor, 4)
+        self.assertRegex(frame, rb"\A\nCHAMELEON_SIMULATOR_INIT_V1 QDISC_FAILURE unknown simulator_qdisc_window:[1-9][0-9]{0,5}\n\Z")
+        self.assertEqual(self.events.mock_calls[-3:], [call.close(4), call.close(3), call.poweroff()])
+
+    def test_queue_diagnostic_bounds_a_cyclic_cause_and_tolerates_a_full_uart(self):
+        error = OSError("private details")
+        error.__cause__ = error
+        self.events.write.side_effect = BlockingIOError()
+        init._report_queue_failure(4, error)
+        self.events.write.assert_called_once_with(4, b"\nCHAMELEON_SIMULATOR_INIT_V1 QDISC_FAILURE unknown unknown unknown\n")
+
     def test_launch_failure_still_closes_handoff_and_requests_poweroff(self):
         self.events.launch.side_effect = OSError("launch failed")
         with self.assertRaises(OSError):
