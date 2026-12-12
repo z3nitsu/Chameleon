@@ -49,7 +49,7 @@ chameleon evidence inspect "$EVIDENCE_ROOT" "$RUN_ID" "$EVENT_ID" --manifest-sha
 chameleon evidence inspect-fixture-receipt "$EVIDENCE_ROOT" "$RUN_ID" dns --manifest-sha256 "$MANIFEST_SHA256"
 ```
 
-This descriptive report establishes neither protocol coverage nor observed absence, and recorded differences do not establish a causal effect of the world. The strict comparison without `--fixture-profiles` keeps its existing compatibility and coverage rules. Live paired execution and source observations for this cross-profile report remain pending qualification. [Evidence contract](EVIDENCE.md) · [Verification status](STATUS.md)
+This descriptive report establishes neither protocol coverage nor observed absence, and recorded differences do not establish a causal effect of the world. The strict comparison without `--fixture-profiles` keeps its existing compatibility and coverage rules. The [Ghost and Broken Internet comparison](STATUS.md#comparison-and-replay) used separate paired deployments and reproduced from the sealed inputs. The comparisons of three zero-NIC Blackout controls with Ghost and Broken Internet also reproduced from the original bundles. [Evidence contract](EVIDENCE.md) · [Verification status](STATUS.md)
 
 ### Compare Blackout and paired fixture runs
 
@@ -70,7 +70,7 @@ chameleon compare "$BLACKOUT_STATE/evidence" --fixture-profiles \
   --candidate "$GHOST_ID" --candidate-root "$GHOST_STATE/evidence"
 ```
 
-Check for unavailable DNS and HTTP receipts in Blackout and DNS `NOERROR` and HTTP `200` receipts in Ghost Internet. Open the original receipt and trace byte ranges from the report, then compare the Ghost receipts with its independently collected DNS and HTTP observations. For Broken Internet, the expected receipts are DNS `NXDOMAIN` and HTTP `503`. For Slow Internet and Custom World, use the reviewed fixture's deadline and that deployment's enrolled policy to interpret availability. Record results and measured conditions for each cohort. These are experimental expectations, and the live cross-world case study still requires qualification. [Fixture expectations](../fixtures/README.md#network-smoke) · [Repeatability and containment gates](ROADMAP.md#release-gates)
+Check for unavailable DNS and HTTP receipts in Blackout and DNS `NOERROR` and HTTP `200` receipts in Ghost Internet. Open the original receipt and trace byte ranges from the report, then compare the Ghost receipts with its independently collected DNS and HTTP observations. For Broken Internet, the expected receipts are DNS `NXDOMAIN` and HTTP `503`. For Slow Internet and Custom World, use the reviewed fixture's deadline and that deployment's enrolled policy to interpret availability. Record results and measured conditions for each cohort. The [nine-run study](STATUS.md#comparison-and-replay) matched the expected Blackout, Ghost, Broken and Custom outcomes. Slow Internet returned HTTP 200 twice and recorded two DNS timeouts. The study requires at least one corroborated DNS reply for that preset. [Fixture expectations](../fixtures/README.md#network-smoke) · [Repeatability and containment gates](ROADMAP.md#release-gates)
 
 ### Corroborate one network smoke run
 

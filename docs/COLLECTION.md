@@ -89,7 +89,7 @@ The current queue profile also retains up to eight original scheduled queries se
 
 Set `capture_tcp=True` together with `capture_dns=True` to collect TCP setup for the same fixture. The locked filter adds payload-free IPv4 TCP controls between the enrolled analysis peer and the simulator's port 8080. A client SYN provides an attempt locator. A linked outcome requires the matching SYN, SYN/ACK and ACK, or a consistent direct simulator reset. The original PCAP retains the intermediate SYN/ACK. An incomplete or ambiguous sequence leaves the outcome unknown. [TCP control reader](../chameleon/tcp_control_observation.py) · [TCP connection establishment](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.5)
 
-The combined profile records `host-pcap` version 2 and seals its own transport PCAP and capture metadata. Replay requires the original profile and verifies the reconstructed observations from the retained frames. Positive DNS and TCP observations carry partial coverage over their recorded timestamp extent. Native KVM qualification remains pending.
+The combined profile records `host-pcap` version 2 and seals its own transport PCAP and capture metadata. Replay requires the original profile and verifies the reconstructed observations from the retained frames. Positive DNS and TCP observations carry partial coverage over their recorded timestamp extent. The [Ghost Internet run and replay](STATUS.md#worlds-and-evidence) recorded both parts of this profile on KVM.
 
 ### Inspect the retained analysis console
 
@@ -106,7 +106,7 @@ The command verifies the bundle and decodes framing across the retained console 
 
 Images built with `--fixture-version v2` enroll `network-smoke-strace` version 2. Alongside the reviewed process start and exit, this collector records successful creation, modification, and deletion of the fixture's one scratch file. It attributes writes to the descriptor returned by the reviewed create call and requires a verified close before attributing deletion. Each event retains the exact syscall byte range. The v2 profile requires all three filesystem observations for complete required evidence. Interrupted or incomplete traces can retain independently attributable positive events. [Trace parser](../chameleon/network_smoke_trace.py) · [Fixture build](../fixtures/README.md#network-smoke)
 
-The fixture digest selects the trace version and required coverage in the reservation and replay checks. Version 1 uses its original process-only profile. The v2 trace covers the reviewed file under the guest strace clock. Native filesystem and connected-world qualification remain pending.
+The fixture digest selects the trace version and required coverage in the reservation and replay checks. Version 1 uses its original process-only profile. The v2 trace covers the reviewed file under the guest strace clock. The [Ghost Internet run and replay](STATUS.md#worlds-and-evidence) verified all three file operations in the v2 trace.
 
 ## Paired simulator HTTP access rows
 
@@ -114,7 +114,7 @@ A relay-capable simulator image exports bounded NGINX access rows over its exist
 
 Set `capture_http=True` in the paired operator session for an HTTP-enabled world to seal the exported rows. Admission requires the boot-bound source marker in the first retained startup prefix before analysis runs. After analysis stops, the controller allows the relay a bounded interval before stopping the simulator. It reads the stopped simulator's enrolled console, retains the original access-log bytes, and records both byte ranges for each row. The host selection controls evidence publication. The relay-capable image emits bounded console markers whenever HTTP is enabled. [Paired host workflow](../chameleon/paired_network_smoke_backend.py) · [HTTP evidence index](../chameleon/paired_http_evidence.py)
 
-Each eligible access row contributes linked server-side request and response observations with partial coverage. An empty or interrupted export leaves unobserved scopes unavailable. A malformed stopped export records an HTTP collection diagnostic and preserves independently established analysis evidence. Replay checks the exact selected collector, console, source marker, original log, and reconstructed events. Guest delivery and capture completeness require separate evidence. Native KVM qualification remains pending.
+Each eligible access row contributes linked server-side request and response observations with partial coverage. An empty or interrupted export leaves unobserved scopes unavailable. A malformed stopped export records an HTTP collection diagnostic and preserves independently established analysis evidence. Replay checks the exact selected collector, console, source marker, original log, and reconstructed events. Compare the server record with the fixture receipt to check whether their status codes agree. The [paired KVM qualification](STATUS.md#worlds-and-evidence) verified this agreement. Capture completeness remains unknown.
 
 ## Host QEMU resource observations
 

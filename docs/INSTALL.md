@@ -102,7 +102,7 @@ Use `chameleon network-smoke` when the same reviewed `network-smoke` fixture mus
 
 Set `schema_version` to `1` for modular `virtqemud` or `2` for dedicated monolithic `libvirtd`. The remaining fields are `lab_id`, `binding`, `storage`, `baseline_xml`, `boot`, `qemu_uid`, `image_receipt`, and `logging`. The `baseline_xml` and `image_receipt` values are absolute canonical paths to the protected baseline definition and builder receipt. The `binding`, `storage`, and `boot` objects enroll the same domain, snapshot, and direct boot files. The `logging` object uses the same `logs`, `daemon`, and `driver_config_sha256` fields as the paired enrollment's `logging.provider`. [Zero-NIC enrollment loader](../chameleon/network_smoke_lab_config.py)
 
-For version 2, use the dedicated monolithic provider launch and configuration. Set `logging.daemon.socket_path` to `/run/libvirt/libvirt-sock` and pin `libvirtd.conf` in `logging.daemon.daemon_config_sha256`. The controller connects through `qemu+unix:///system?mode=legacy&socket=/run/libvirt/libvirt-sock`. Keep the sole enrolled domain on an isolated dedicated host or outer VM. Enroll one bounded serial mount and one separate bounded diagnostics mount, both separate from the VM disk and controller state. Give the zero-NIC fixture its own daemon and state. Live qualification of the monolithic zero-NIC profile remains pending. [Dedicated monolithic provider](#dedicated-monolithic-provider)
+For version 2, use the dedicated monolithic provider launch and configuration. Set `logging.daemon.socket_path` to `/run/libvirt/libvirt-sock` and pin `libvirtd.conf` in `logging.daemon.daemon_config_sha256`. The controller connects through `qemu+unix:///system?mode=legacy&socket=/run/libvirt/libvirt-sock`. Keep the sole enrolled domain on an isolated dedicated host or outer VM. Enroll one bounded serial mount and one separate bounded diagnostics mount, both separate from the VM disk and controller state. Give the zero-NIC fixture its own daemon and state. [Three Blackout controls](STATUS.md#comparison-and-replay) exercised this profile in a zero-NIC Ubuntu VM. [Dedicated monolithic provider](#dedicated-monolithic-provider)
 
 Run the read-only preflight from the enrolled controller account. Keep the provider, domain, state of the blank snapshot, and boot paths stable for the check.
 
@@ -112,11 +112,20 @@ chameleon network-smoke preflight --lab "$LAB" --operator-authorized
 
 Preflight checks the dedicated provider and sole visible domain, the powered-off baseline and current snapshot, the enrolled disk, the boot image and serial directory, and the installed QEMU executable against `logging.logs.qemu_sha256`. It reports the deployment, fixture, and initrd digests under `idle-zero-nic-network-smoke-preflight`. The controller also checks the installed file at startup and verifies the paused process's mapped executable before resume. [Supported hosts and qualification](ENVIRONMENT.md#check-your-own-deployment)
 
+Choose a new absolute path `BLACKOUT_WORLD` in a private operator-owned directory. The controller requires a protected regular file with one link. A group-writable checkout can fail that check. Copy the reviewed bytes once and keep this file for recovery.
+
+```sh
+(umask 077; set -C; cat examples/blackout.v1.json > "$BLACKOUT_WORLD") &&
+  cmp examples/blackout.v1.json "$BLACKOUT_WORLD"
+```
+
+After the copy and comparison succeed, use the protected path for the run. Use `recover` only for a pending run.
+
 ```sh
 chameleon network-smoke run --lab "$LAB" --state "$STATE" \
-  --world examples/blackout.v1.json --operator-authorized
+  --world "$BLACKOUT_WORLD" --operator-authorized
 chameleon network-smoke recover --lab "$LAB" --state "$STATE" \
-  --world examples/blackout.v1.json --operator-authorized
+  --world "$BLACKOUT_WORLD" --operator-authorized
 chameleon network-smoke replay "$SOURCE_ID" --lab "$LAB" --state "$STATE" \
   --manifest-sha256 "$SOURCE_MANIFEST_SHA256" --operator-authorized
 ```
@@ -258,7 +267,7 @@ access_drivers = ["none"]
 
 From the dedicated deployment, supervise the root process `/usr/sbin/libvirtd --config /etc/libvirt/libvirtd.conf` with only `PATH=/usr/sbin:/usr/bin:/sbin:/bin` and `LC_ALL=C` in its initial environment. Prepare its logging enrollment with the command below. Version 3 accepts an optional evidence storage policy. Start a new enrollment with its own state and keep the original enrollment for any existing recovery or replay.
 
-Admission checks the read-write, read-only, and admin listeners and their peer credentials before using the explicit monolithic URI. Each listener is owned by `root:root` with mode `0600`. With ordinary Unix permissions, connecting to them requires effective root. The authorized controller also needs kernel permission to inspect the enrolled daemon and QEMU processes and descriptors. Its effective UID must own the enrolled boot and serial directory for each guest and the private state directory. Enroll the confined non-root QEMU UID separately. Use the ordinary paired preflight and paused qualification to verify the deployment's daemon, private link, QEMU processes, output writers, and cleanup. Live qualification of this provider profile remains pending. [Libvirt connection authentication](https://libvirt.org/auth.html) · [Libvirt access drivers](https://libvirt.org/acl.html)
+Admission checks the read-write, read-only, and admin listeners and their peer credentials before using the explicit monolithic URI. Each listener is owned by `root:root` with mode `0600`. With ordinary Unix permissions, connecting to them requires effective root. The authorized controller also needs kernel permission to inspect the enrolled daemon and QEMU processes and descriptors. Its effective UID must own the enrolled boot and serial directory for each guest and the private state directory. Enroll the confined non-root QEMU UID separately. Use the ordinary paired preflight and paused qualification to verify the deployment's daemon, private link, QEMU processes, output writers, and cleanup. The [paired Ghost Internet qualification](STATUS.md#worlds-and-evidence) exercised this profile in a dedicated zero-NIC Ubuntu VM. Repeat the checks for each new deployment. [Libvirt connection authentication](https://libvirt.org/auth.html) · [Libvirt access drivers](https://libvirt.org/acl.html)
 
 #### Prepare the direct-file provider
 
@@ -309,6 +318,8 @@ Reserve a new domain name and private QCOW2 path for each role on the dedicated 
   --role "$ROLE" --name "$DOMAIN_NAME" --disk "$DISK" --machine "$MACHINE" \
   --memory-mib "$MEMORY_MIB" --vcpus "$VCPUS" > "$TEMPLATE")
 ```
+
+Size each role for the expanded image, boot-time filesystem limits and the running workload. Verify the chosen kernel and image together. In the Ubuntu 26.04.1 qualification, a 512 MiB analysis guest exhausted its root tmpfs while extracting the image. With 1 GiB per role, both images booted and the fixture ran. These values describe one deployment. If boot fails, inspect the [retained console](COLLECTION.md#inspect-the-retained-analysis-console) and qualify any replacement baseline separately.
 
 Repeat for `analysis` and `simulator`. On the authorized dedicated daemon, define each new domain against its own newly provisioned blank QCOW2 file. Keep both domains powered off. For each, create a powered-off internal snapshot of the blank storage and make it current. Review the inactive domain and snapshot that libvirt returns. The commands below use the same quiet output mode as the controller so the saved XML has the same exact bytes. Use the explicit enrolled `PAIRED_URI` for the dedicated daemon.
 
