@@ -29,7 +29,7 @@ from .paired_link_enrollment import observe_paired_link
 from .paired_network_smoke_backend import PAIRED_PAUSED_REPORT_VERSION
 from .paired_network_smoke_session import PairedNetworkSmokeSession
 from .paired_paused_journals import corroborate_paused_journals
-from .paired_paused_links import link_enrollment_record, verify_paused_links
+from .paired_paused_links import link_enrollment_record, link_record, verify_paused_links
 from .paired_provider_enrollment import observe_paired_provider
 from .paired_provider_recipe import parse_paired_provider_recipe
 from .paired_run_journal import PairedBeforeStart, _facts_sha256
@@ -307,12 +307,15 @@ def prepare_paired_role_baseline(
 
 def run_paired_link_check(
     enrollment_path: Path, *, operator_authorized: bool = False, include_channels: bool = False,
+    include_observation: bool = False,
 ) -> dict[str, object]:
     """Observe the dedicated host link before enrolling a provider or domains."""
     if operator_authorized is not True:
         raise ConfigurationError("Paired link inspection requires explicit operator authorization")
-    if type(include_channels) is not bool:
-        raise ConfigurationError("Channel reporting requires an explicit boolean")
+    if type(include_channels) is not bool or type(include_observation) is not bool:
+        raise ConfigurationError("Link reporting requires explicit boolean selections")
+    if include_channels and include_observation:
+        raise ConfigurationError("The complete link observation already includes the TAP channel readings")
     topology, view = load_paired_link(enrollment_path)
     budget = Budget(uuid4().hex, monotonic() + 60)
     try:
@@ -326,12 +329,17 @@ def run_paired_link_check(
         raise ConfigurationError("The paired link inspection deadline elapsed") from exc
     except OSError as exc:
         raise ConfigurationError("Could not complete the paired link inspection") from exc
+    details = {}
+    if include_observation:
+        details["link_observation"] = link_record(observed, topology, view, budget.run_id, attached=False)
+    elif include_channels:
+        details["tap_channels"] = asdict(observed.tap_channels)
     return {
         "ok": True,
         "scope": "paired-host-link",
         "link_policy_sha256": topology.link.sha256,
         "link_observation_sha256": _facts_sha256(observed),
-        **({"tap_channels": asdict(observed.tap_channels)} if include_channels else {}),
+        **details,
         "live_containment_verified": False,
     }
 

@@ -9,6 +9,7 @@ import unittest
 from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -22,9 +23,12 @@ from chameleon.__main__ import main
 from chameleon.config import ConfigurationError
 from chameleon.controller import CleanupStatus, ContainmentRejected, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec
 from chameleon.controller_status import RetainedPausedReport
+from chameleon.evidence_manifest import canonical_json
 from chameleon.events import EventType
 from chameleon.fixture_receipts import FixtureId
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_SHA256
+from chameleon.link_firewall import render_link_firewall
+from chameleon.paired_paused_links import verify_idle_link_observation
 from chameleon.paused_report import encode_paused_report
 from chameleon.simulator_link import LinkRole
 from chameleon.smoke_journal import Mutation
@@ -259,6 +263,41 @@ class PairedLinkCliTests(unittest.TestCase):
                 self.assertEqual(item["ifindex"], getattr(scripted_link.POLICY, role + "_ifindex"))
                 self.assertEqual((item["combined_count"], item["max_combined"]), (0, 1))
                 self.assertEqual(bytes.fromhex(item["reply_hex"]), b"\x3c" + bytes(15) + b"\x01" + bytes(19))
+
+    def test_opt_in_complete_observation_matches_the_reported_digest_and_enrollment(self):
+        case = scripted_link.ConnectedLinkObservationTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        rendered = sha256(render_link_firewall(scripted_link.LINK)).hexdigest()
+        case.calls.read_link_firewall_observation.return_value = replace(
+            case.firewall, facts=replace(case.firewall.facts, rendered_policy_sha256=rendered),
+        )
+        code, output, errors = self.invoke("--operator-authorized", "--include-observation")
+        self.assertEqual((code, errors), (0, ""))
+        report = json.loads(output)
+        self.assertNotIn("tap_channels", report)
+        self.assertIs(report["live_containment_verified"], False)
+        raw = report["link_observation"]
+        digest = report["link_observation_sha256"]
+        self.assertEqual(sha256(canonical_json(raw)).hexdigest(), digest)
+        facts = verify_idle_link_observation(raw, scripted_link.POLICY, scripted_link.VIEW, expected_sha256=digest)
+        self.assertEqual(facts.ruleset_generation, 8)
+        self.assertEqual(facts.tcx, case.tcx)
+        self.assertEqual(facts.tap_channels.after.simulator.combined_count, 0)
+        with self.assertRaises(ConfigurationError):
+            verify_idle_link_observation(raw, scripted_link.POLICY, replace(scripted_link.VIEW, mount_id=77),
+                                         expected_sha256=digest)
+        with self.assertRaises(ConfigurationError):
+            verify_idle_link_observation(raw, scripted_link.POLICY, scripted_link.VIEW, expected_sha256="b" * 64)
+
+    def test_conflicting_fields_and_nonboolean_requests_are_rejected_before_inspection(self):
+        for flags in ({"include_channels": True, "include_observation": True},
+                      {"include_channels": 1}, {"include_observation": 0}):
+            with self.subTest(flags=flags), self.assertRaises(ConfigurationError):
+                paired_cli.run_paired_link_check(LAB, operator_authorized=True, **flags)
+        with self.assertRaises(SystemExit):
+            self.invoke("--operator-authorized", "--include-observation", "--include-channels")
+        self.link.assert_not_called()
 
     def test_missing_authorization_and_timeout_do_not_emit_a_report(self):
         with patch.object(paired_cli, "inspect_connected_link_before_capture") as inspect:

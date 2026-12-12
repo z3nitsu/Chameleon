@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Validate recorded link facts for a paused pair without consulting the live host."""
+"""Validate retained paired link observations without consulting the live host."""
 
 from dataclasses import asdict
 from hashlib import sha256
@@ -109,6 +109,23 @@ def link_record(
     raw = decode_json_object(canonical_json(asdict(facts)))
     _read_link(raw, policy, view, run_id, attached=attached)
     return raw
+
+
+def verify_idle_link_observation(
+    raw: object, policy: LinkTopologyPolicy, view: SysfsNetworkView, *, expected_sha256: str,
+) -> ConnectedLinkPreCaptureFacts:
+    """Bind a standalone check-link observation to its digest and idle enrollment."""
+    if type(raw) is not dict or type(raw.get("run_id")) is not str or not re.fullmatch(
+        r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", raw["run_id"],
+    ):
+        raise ConfigurationError("Expected a standalone paired link check identifier")
+    try:
+        facts = _read_link(raw, policy, view, raw["run_id"], attached=False)
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise ConfigurationError("Invalid idle paired link observation") from exc
+    if _facts_sha256(facts) != expected_sha256:
+        raise ConfigurationError("The idle link observation differs from its recorded digest")
+    return facts
 
 
 def verify_paused_links(report: dict, policy: LinkTopologyPolicy, view: SysfsNetworkView) -> str:
