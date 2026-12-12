@@ -302,8 +302,14 @@ def _verify_udp_batch_packet_contents(
     return _VerifiedUdpProbeBatchPacket(report, verified_pairs, workload)
 
 
-def _read_verified_udp_probe_batch_packet(directory: Path) -> _VerifiedUdpProbeBatchPacket:
+def _read_verified_udp_probe_batch_packet(
+    directory: Path, *, expected_manifest_sha256: str | None = None,
+) -> _VerifiedUdpProbeBatchPacket:
     """Keep the report and original broker and workload bytes after full batch verification."""
+    if expected_manifest_sha256 is not None and (
+        type(expected_manifest_sha256) is not str or not _SHA256.fullmatch(expected_manifest_sha256)
+    ):
+        raise EvidenceError("The UDP batch packet pin requires a lowercase manifest SHA-256")
     try:
         path = directory.absolute()
         run_id = experiment_id(path.name)
@@ -321,6 +327,8 @@ def _read_verified_udp_probe_batch_packet(directory: Path) -> _VerifiedUdpProbeB
 
         marker = path / _COMPLETE
         manifest = _read_file(marker, _MAX_BATCH_MARKER_BYTES, "UDP batch packet complete marker")
+        if expected_manifest_sha256 is not None and sha256(manifest).hexdigest() != expected_manifest_sha256:
+            raise EvidenceError("The UDP batch packet differs from its recorded manifest SHA-256")
         verified = _verify_udp_batch_packet_contents(
             run_id, manifest, read=lambda name, limit: _read_file(path / name, limit, name), require_names=require_names,
         )
@@ -336,9 +344,9 @@ def _read_verified_udp_probe_batch_packet(directory: Path) -> _VerifiedUdpProbeB
         raise EvidenceError("Could not verify the retained UDP batch packet") from exc
 
 
-def verify_udp_probe_batch_packet(directory: Path) -> dict[str, object]:
-    """Replay every retained pair and verify the common recorded batch scope."""
-    return _read_verified_udp_probe_batch_packet(directory).report
+def verify_udp_probe_batch_packet(directory: Path, *, expected_manifest_sha256: str | None = None) -> dict[str, object]:
+    """Check the optional completion marker pin before replaying every pair and the shared batch scope."""
+    return _read_verified_udp_probe_batch_packet(directory, expected_manifest_sha256=expected_manifest_sha256).report
 
 
 def resume_udp_probe_batch_packet(

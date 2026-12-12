@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Round-trip retained concurrent UDP evidence using synthetic provider facts."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 import errno
 from hashlib import sha256
+from io import StringIO
+import json
 import os
 from pathlib import Path
 import sys
@@ -16,6 +19,7 @@ from unittest.mock import patch
 
 from chameleon import udp_peer_probe_batch_packet as batch_packet
 from chameleon import udp_peer_probe_packet as packet
+from chameleon.__main__ import main
 from chameleon.cgroup_workload_evidence import (
     CGROUP_WORKLOAD_ARTIFACT, MAX_CGROUP_WORKLOAD_BYTES, NativeCgroupWorkload, encode_cgroup_workload,
 )
@@ -153,6 +157,62 @@ class UdpPeerProbeBatchPacketTests(unittest.TestCase):
 
     def install_marker(self, marker):
         (self.directory / "complete.json").write_bytes(_json(marker))
+
+    def verify_cli(self, digest):
+        argv = ["network", "verify-udp-probe-batch-packet", str(self.directory), "--manifest-sha256", digest]
+        with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+            code = main(argv)
+        self.assertEqual((stdout if code else stderr).getvalue(), "")
+        return code, json.loads((stderr if code else stdout).getvalue())
+
+    def test_pinned_cli_and_python_replay_both_packet_versions(self):
+        for result in (self.result, self.measured_result(exact_membership=True)):
+            with self.subTest(measured=result.workload is not None):
+                _, report = self.make_packet(result=result)
+                digest = sha256((self.directory / "complete.json").read_bytes()).hexdigest()
+                self.assertEqual(batch_packet.verify_udp_probe_batch_packet(self.directory, expected_manifest_sha256=digest), report)
+                self.assertEqual(self.verify_cli(digest), (0, decode_json_object(_json({"ok": True, **report}))))
+
+    def test_matching_pin_still_requires_intact_artifacts(self):
+        _, report = self.make_packet(result=self.measured_result(exact_membership=True))
+        (self.directory / "beta.sender.raw").write_bytes(b"wrong bytes")
+        with self.assertRaisesRegex(EvidenceError, "integrity verification"):
+            batch_packet.verify_udp_probe_batch_packet(self.directory, expected_manifest_sha256=report["manifest_sha256"])
+
+    def test_malformed_pin_precedes_reads_and_stale_pin_precedes_packet_replay(self):
+        marker, report = self.make_packet()
+        digest = report["manifest_sha256"]
+        with patch.object(batch_packet, "_read_file") as read:
+            for invalid in ("", "A" * 64, digest[:-1], digest + "\n", digest.encode(), True):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(EvidenceError, "lowercase manifest SHA-256"):
+                    batch_packet.verify_udp_probe_batch_packet(self.directory, expected_manifest_sha256=invalid)
+            code, failure = self.verify_cli("")
+            self.assertEqual((code, failure["ok"]), (1, False))
+            self.assertIn("lowercase manifest SHA-256", failure["error"])
+            read.assert_not_called()
+
+        self.install_marker(marker | {"receiver_barrier_ns": 23})
+        self.assertEqual(batch_packet.verify_udp_probe_batch_packet(self.directory)["receiver_barrier_ns"], 23)
+        with patch.object(batch_packet, "_verify_udp_batch_packet_contents") as replay:
+            with self.assertRaisesRegex(EvidenceError, "recorded manifest SHA-256"):
+                batch_packet.verify_udp_probe_batch_packet(self.directory, expected_manifest_sha256=digest)
+            code, failure = self.verify_cli(digest)
+            self.assertEqual((code, failure["ok"]), (1, False))
+            self.assertIn("recorded manifest SHA-256", failure["error"])
+            replay.assert_not_called()
+
+    def test_pinned_packet_rechecks_the_marker_after_replay(self):
+        marker, report = self.make_packet()
+        verify = batch_packet._verify_udp_batch_packet_contents
+
+        def change_after_replay(*args, **kwargs):
+            result = verify(*args, **kwargs)
+            self.install_marker(marker | {"receiver_barrier_ns": 23})
+            return result
+
+        with patch.object(batch_packet, "_verify_udp_batch_packet_contents", side_effect=change_after_replay):
+            with self.assertRaisesRegex(EvidenceError, "changed during verification"):
+                batch_packet.verify_udp_probe_batch_packet(self.directory, expected_manifest_sha256=report["manifest_sha256"])
 
     def test_reopens_both_pairs_and_preserves_original_artifact_locators(self):
         marker, report = self.make_packet()

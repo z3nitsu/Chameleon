@@ -155,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
         "verify-udp-probe-batch-packet", help="Verify a completed native UDP batch packet",
     )
     verify_udp_batch_packet.add_argument("packet", type=Path, help="Completed batch packet directory")
+    verify_udp_batch_packet.add_argument("--manifest-sha256", help="Previously recorded SHA-256 of the complete marker")
 
     enroll_dns_study = network_actions.add_parser("enroll-dns-frontend-study", help="Print the protected native DNS enrollment")
     enroll_dns_study.add_argument("--recipe", required=True, type=Path, help="Protected native DNS study recipe")
@@ -844,13 +845,17 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(output, indent=2, sort_keys=True), file=sys.stderr if code else sys.stdout)
                 return code
             elif args.action in ("verify-udp-probe-packet", "verify-udp-probe-batch-packet"):
+                verification_options = {}
                 if args.action == "verify-udp-probe-batch-packet":
                     from .udp_peer_probe_batch_packet import verify_udp_probe_batch_packet as verify_packet
+
+                    if args.manifest_sha256 is not None:
+                        verification_options["expected_manifest_sha256"] = args.manifest_sha256
                 else:
                     from .udp_peer_probe_packet import verify_udp_probe_packet as verify_packet
 
                 try:
-                    output = {"ok": True, **verify_packet(args.packet)}
+                    output = {"ok": True, **verify_packet(args.packet, **verification_options)}
                 except (OSError, ValueError) as exc:
                     raise ConfigurationError(str(exc)) from exc
             else:

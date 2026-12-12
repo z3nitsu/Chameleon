@@ -163,7 +163,8 @@ Use a fresh, dedicated, non-root cgroup v2 domain leaf for each measured direct-
 ```sh
 chameleon network qualify-udp-probe-batch --lab "$BATCH_LAB" \
   --output "$BATCH_EVIDENCE_ROOT" --measure-workload-cgroup --operator-authorized
-chameleon network verify-udp-probe-batch-packet "$BATCH_EVIDENCE_ROOT/$RUN_ID"
+chameleon network verify-udp-probe-batch-packet "$BATCH_EVIDENCE_ROOT/$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256"
 ```
 
 Use the same dedicated cgroup procedure for the six-guest isolation study. Start the controller inside the leaf. Use the run ID and manifest digest from the qualification output.
