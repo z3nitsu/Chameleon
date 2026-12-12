@@ -29,7 +29,7 @@ interface RawTarget {
   cohort: Cohort;
   locator: RawReference;
   label: string;
-  reference: { kind: "receipt"; id: FixtureReceiptKind } | { kind: "event"; id: string };
+  reference: { kind: "receipt"; id: FixtureReceiptKind } | { kind: "event"; id: string } | { kind: "syn-ack"; id: "syn-ack" };
   networkCheck?: true;
 }
 
@@ -210,9 +210,14 @@ export function FixtureProfileResults({ client, report, candidateSource, onOpenW
     setRaw({ status: "loading", target });
     try {
       const reference = target.reference;
-      const result = reference.kind === "receipt"
-        ? await client.inspectFixtureReceipt(target.run, reference.id, target.source, controller.signal, target.manifestSha256)
-        : await client.inspect(target.run, reference.id, controller.signal, target.source, target.manifestSha256);
+      let result: RawInspection;
+      if (reference.kind === "receipt") {
+        result = await client.inspectFixtureReceipt(target.run, reference.id, target.source, controller.signal, target.manifestSha256);
+      } else if (reference.kind === "syn-ack") {
+        result = await client.inspectTcpSynAck(target.run, target.manifestSha256, target.source, controller.signal);
+      } else {
+        result = await client.inspect(target.run, reference.id, controller.signal, target.source, target.manifestSha256);
+      }
       const bytes = preview(result, target);
       if (!controller.signal.aborted) setRaw({ status: "ready", target, ...bytes });
     } catch (error) {
@@ -314,6 +319,10 @@ export function FixtureProfileResults({ client, report, candidateSource, onOpenW
         void inspect({ run: check.run.experiment_id, manifestSha256: check.run.manifest_sha256,
           source: check.source, cohort: check.cohort, locator: reference.raw_ref, label,
           reference: { kind: "event", id: reference.event_id }, networkCheck: true });
+      }} inspectSynAck={(locator) => {
+        void inspect({ run: check.run.experiment_id, manifestSha256: check.run.manifest_sha256,
+          source: check.source, cohort: check.cohort, locator, label: "TAP SYN-ACK",
+          reference: { kind: "syn-ack", id: "syn-ack" }, networkCheck: true });
       }} />}
     </section>}
     {raw && <section className="inspector compare-profile-inspector" aria-label="Fixture profile original bytes" tabIndex={-1}

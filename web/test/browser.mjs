@@ -68,7 +68,7 @@ from test_cgroup_workload_evidence import snapshot
 from test_dns_frontend_probe_evidence import _dns_frame
 from test_enterprise_demo import _offline_packet as enterprise_packet
 from test_evidence import coverage, metadata, observed, seal
-from test_fixture_network_corroboration import exchange, fixture_console
+from test_fixture_network_corroboration import exchange, fixture_console, handshake
 from test_fixture_profile_report import FixtureProfileReportTests
 from test_http_log import LINE as HTTP_ACCESS_LINE
 from test_isolation_study_packet import listener_observations, measured_observations, original_observations
@@ -276,7 +276,7 @@ builder.next_run = int('d' * 32, 16)
 candidate = builder.bundle(world='broken-internet', fixture_exit=0, paired=True, timeout=73)
 candidate_world = candidate.manifest.run.to_dict()
 
-def seed_corroboration(destination, run_id, *, rcode, status, retain_scope=True):
+def seed_corroboration(destination, run_id, *, rcode, status, retain_scope=True, include_tcp=False):
     staged = PairedHttpStoreTests()
     startup = PairedNetworkSmokeStoreTests()
     try:
@@ -286,24 +286,35 @@ def seed_corroboration(destination, run_id, *, rcode, status, retain_scope=True)
         admission = startup._host_admission(run_id=run_id, host_boot_id=TAP_SCOPE[0].boot_id)
         if retain_scope:
             admission = replace(admission, capture_scope=TAP_SCOPE)
-        staged._reserve(run_id=run_id, dns_scope=TAP_SCOPE)
+        staged._reserve(run_id=run_id, dns_scope=TAP_SCOPE, include_tcp=include_tcp)
         staged.store.stage_simulator_readiness(run_id, staged.prefix, host_admission=admission)
         staged.store.stage_capture(run_id, fixture_console())
-        frames = exchange(rcode=rcode)
-        staged.store.stage_dns_capture(run_id, envelope(capture(*frames), run_id=run_id, kernel_packets=2, kernel_drops=0))
+        query, response = exchange(rcode=rcode)
+        pcap = capture(query, response)
+        controls = {}
+        if include_tcp:
+            controls = dict(zip(('syn', 'syn_ack', 'ack'), handshake(), strict=True))
+            # The handshake spans a second boundary beyond JavaScript's exact integer range.
+            stamps = (1_800_000_000_999_999_831, 1_800_000_001_000_000_074, 1_800_000_001_000_000_086)
+            for frame, stamp in zip(controls.values(), stamps, strict=True):
+                seconds, nanos = divmod(stamp, 1_000_000_000)
+                pcap.append(frame, seconds=seconds, nanoseconds=nanos)
+        observed = envelope(pcap, run_id=run_id, kernel_packets=pcap.record_count, kernel_drops=0)
+        staged.store.stage_dns_capture(run_id, replace(observed, include_tcp=include_tcp))
         access = HTTP_ACCESS_LINE.replace(b'"status":"200"', f'"status":"{status}"'.encode('ascii'))
         console = staged.prefix + encode_http_console_row(access, offset=0)
         staged.store.stage_http_capture(run_id, staged._evidence(console, run_id=run_id))
         bundle = staged.store.publish(staged._terminal(run_id=run_id))
         copytree(staged.root / run_id, destination / run_id)
         return {'id': run_id, 'world_sha256': bundle.manifest.run.to_dict()['world_sha256'],
-                'query': frames[0].hex(), 'response': frames[1].hex(), 'http': access.hex()}
+                'query': query.hex(), 'response': response.hex(), 'http': access.hex(),
+                'tcp': {key: frame.hex() for key, frame in controls.items()}}
     finally:
         startup.doCleanups()
         staged.doCleanups()
 
 corroboration_inputs = {
-    'primary': seed_corroboration(root, '4' * 32, rcode=0, status=200),
+    'primary': seed_corroboration(root, '4' * 32, rcode=0, status=200, include_tcp=True),
     'candidate': seed_corroboration(builder.root, '5' * 32, rcode=3, status=503),
     'legacy': seed_corroboration(builder.root, '6' * 32, rcode=0, status=200, retain_scope=False),
 }
@@ -1885,20 +1896,20 @@ try {
     assert.equal(response.status(), 200);
     return { report: await response.json(), run, directory, source };
   }
-  async function inspectCorroboration(check, reference, label, bytes, { pcap = false } = {}) {
-    const pending = page.waitForResponse(response => isRunRoute(new URL(response.url()), check.run.experiment_id,
-      `events/${reference.event_id}/raw`));
-    await corroborationTable.getByRole('button', { name: label, exact: true }).click();
+  async function inspectCorroboration(check, reference, label, bytes, { pcap, synAck = false } = {}) {
+    const path = synAck ? 'network-corroboration/syn-ack/raw' : `events/${reference.event_id}/raw`;
+    const pending = page.waitForResponse(response => isRunRoute(new URL(response.url()), check.run.experiment_id, path));
+    await corroborationPanel.getByRole('button', { name: label, exact: true }).click();
     const response = await pending;
     await assertCorroborationRequest(response, check.run, check.source);
     assert.equal(response.status(), 200);
     const raw = await response.json();
     assert.equal(raw.experiment_id, check.run.experiment_id);
-    assert.equal(raw.event_id, reference.event_id);
+    assert.equal(raw.event_id, synAck ? 'syn-ack' : reference.event_id);
     assert.equal(raw.encoding, 'base64');
     assert.deepEqual(raw.raw_ref, reference.raw_ref);
     const { artifact_id: artifact, offset, length } = reference.raw_ref;
-    assert.equal(artifact, pcap ? 'paired-dns-pcap' : 'paired-simulator-http-log');
+    assert.equal(artifact, pcap ?? 'paired-simulator-http-log');
     const retained = await readFile(join(check.directory, check.run.experiment_id, `artifact-${artifact}.raw`));
     const original = Buffer.from(raw.data, 'base64');
     assert.deepEqual(original, retained.subarray(offset, offset + length));
@@ -1926,14 +1937,45 @@ try {
   await matchedDns.getByText('Corroborated', { exact: true }).waitFor();
   await matchedHttp.getByText('Corroborated', { exact: true }).waitFor();
   const [tap] = beforeCheck.report.dns.independent.pairs;
-  await inspectCorroboration(beforeCheck, tap.request, 'Inspect TAP query', corroborationInputs.primary.query, { pcap: true });
-  await inspectCorroboration(beforeCheck, tap.response, 'Inspect TAP response', corroborationInputs.primary.response, { pcap: true });
+  const transport = { pcap: 'paired-transport-pcap' };
+  await inspectCorroboration(beforeCheck, tap.request, 'Inspect TAP query', corroborationInputs.primary.query, transport);
+  await inspectCorroboration(beforeCheck, tap.response, 'Inspect TAP response', corroborationInputs.primary.response, transport);
+  const setup = beforeCheck.report.tcp_tap;
+  assert.equal(setup.status, 'paired-timestamps');
+  assert.equal(setup.syn_to_syn_ack_ns, 243);
+  assert.equal(setup.syn_ack.event_id, undefined);
+  const tcpSetup = corroborationPanel.getByRole('group', { name: 'TCP setup at the analysis TAP', exact: true });
+  await tcpSetup.getByText('243 ns', { exact: true }).waitFor();
+  const { tcp } = corroborationInputs.primary;
+  await inspectCorroboration(beforeCheck, setup.syn, 'Inspect TAP SYN', tcp.syn, transport);
+  await inspectCorroboration(beforeCheck, setup.syn_ack, 'Inspect TAP SYN-ACK', tcp.syn_ack, { ...transport, synAck: true });
+  await inspectCorroboration(beforeCheck, setup.ack, 'Inspect TAP ACK', tcp.ack, transport);
   await inspectCorroboration(beforeCheck, beforeCheck.report.http.independent.pairs[0].response,
     'Inspect simulator access row', corroborationInputs.primary.http);
 
   await page.setViewportSize({ width: 390, height: 850 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   await page.setViewportSize({ width: 1400, height: 950 });
+
+  for (const change of [
+    value => { value.tcp_tap.syn_to_syn_ack_ns += 1; },
+    value => { value.tcp_tap.syn_ack.raw_ref.offset = value.tcp_tap.syn.raw_ref.offset; },
+    value => { value.dns.independent.health.kernel_packets += 1; },
+    value => { value.tcp_tap.syn_ack.timestamp_ns = Number(value.tcp_tap.syn_ack.timestamp_ns); },
+  ]) {
+    await page.route(url => isRunRoute(url, corroborationInputs.primary.id, 'network-corroboration'), async route => {
+      const upstream = await route.fetch();
+      assert.equal(upstream.status(), 200);
+      const value = await upstream.json();
+      change(value);
+      await route.fulfill({ response: upstream, json: value });
+    }, { times: 1 });
+    await checkIndependent(corroborationInputs.primary, 'primary');
+    await corroborationPanel.getByRole('alert').getByText('The network corroboration does not match the selected fixture evidence.',
+      { exact: true }).waitFor();
+    assert.equal(await corroborationPanel.getByRole('button', { name: /^Inspect TAP/ }).count(), 0);
+    assert.equal(await corroborationRaw.count(), 0);
+  }
 
   await page.route(url => isRunRoute(url, corroborationInputs.candidate.id, 'network-corroboration'), async route => {
     const upstream = await route.fetch();
@@ -1957,6 +1999,14 @@ try {
   await matchedDns.getByText('DNS RCODE 3 (NXDOMAIN)', { exact: true }).waitFor();
   await matchedHttp.getByText('Mismatch', { exact: true }).waitFor();
   await matchedHttp.getByText('HTTP 503', { exact: true }).waitFor();
+  assert.equal(candidateCheck.report.tcp_tap, null);
+  await tcpSetup.getByText('Transport observation unavailable', { exact: true }).waitFor();
+  assert.equal(await tcpSetup.getByRole('button').count(), 0);
+  const [dnsOnly] = candidateCheck.report.dns.independent.pairs;
+  await inspectCorroboration(candidateCheck, dnsOnly.request, 'Inspect TAP query', corroborationInputs.candidate.query,
+    { pcap: 'paired-dns-pcap' });
+  await inspectCorroboration(candidateCheck, dnsOnly.response, 'Inspect TAP response', corroborationInputs.candidate.response,
+    { pcap: 'paired-dns-pcap' });
   await inspectCorroboration(candidateCheck, candidateCheck.report.http.independent.pairs[0].response,
     'Inspect simulator access row', corroborationInputs.candidate.http);
 

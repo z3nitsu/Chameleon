@@ -529,7 +529,16 @@ export type FixtureCorroborationStatus = typeof CORROBORATION_STATUSES[number];
 export type FixtureCorroborationIndependentStatus = typeof CORROBORATION_INDEPENDENT_STATUSES[number];
 export type FixtureCorroborationReference = Pick<ResearchEvent, 'event_id' | 'collector' | 'observed_at' | 'raw_ref'>;
 
-export interface FixtureCorroborationProtocol {
+interface CaptureHealth { status: string; capture_completeness: 'unknown' }
+
+interface PacketCaptureHealth extends CaptureHealth {
+  packet_records: number;
+  kernel_packets: number;
+  kernel_drops: number;
+  capture_limit: 'capture-limit' | 'record-limit' | null;
+}
+
+export interface FixtureCorroborationProtocol<Health extends CaptureHealth = CaptureHealth> {
   status: FixtureCorroborationStatus;
   fixture_receipt: (FixtureReceipt & { outcome: 'observed' | 'unavailable' }) | null;
   independent: {
@@ -542,18 +551,29 @@ export interface FixtureCorroborationProtocol {
       answers?: string[] | null;
     }[];
     issues: { code: string; count: number }[];
-    health: { status: string; capture_completeness: 'unknown' } | null;
+    health: Health | null;
   };
 }
 
-type FixtureDnsTapReference = Pick<FixtureCorroborationReference, 'event_id' | 'raw_ref'> & { timestamp_ns: string };
+type TapRecord = { raw_ref: RawReference; timestamp_ns: string };
+type TapEvent = TapRecord & { event_id: string };
 
 export interface FixtureDnsTapObservation {
   status: typeof CORROBORATION_TAP_STATUSES[number];
   clock: 'host-realtime';
-  request: FixtureDnsTapReference | null;
-  response: FixtureDnsTapReference | null;
+  request: TapEvent | null;
+  response: TapEvent | null;
   timestamp_delta_ns: RecordedInteger | null;
+}
+
+export interface FixtureTcpTapObservation {
+  status: typeof TCP_TAP_STATUSES[number];
+  clock: 'host-realtime';
+  capture_completeness: 'unknown';
+  syn: TapEvent | null;
+  syn_ack: TapRecord | null;
+  ack: TapEvent | null;
+  syn_to_syn_ack_ns: RecordedInteger | null;
 }
 
 export interface FixtureNetworkCorroborationReport {
@@ -563,8 +583,9 @@ export interface FixtureNetworkCorroborationReport {
   manifest_sha256: string;
   fixture: { id: 'network-smoke'; sha256: string };
   world_sha256: string;
-  dns: FixtureCorroborationProtocol & { tap_observation: FixtureDnsTapObservation };
+  dns: FixtureCorroborationProtocol<PacketCaptureHealth> & { tap_observation: FixtureDnsTapObservation };
   http: FixtureCorroborationProtocol;
+  tcp_tap?: FixtureTcpTapObservation | null;
   limitations: string[];
 }
 
@@ -785,6 +806,9 @@ const CORROBORATION_INDEPENDENT_STATUSES = [
 const CORROBORATION_TAP_STATUSES = [
   'ambiguous', 'capture-gaps', 'paired-timestamps', 'query-observed', 'timestamps-not-increasing', 'unavailable',
 ] as const;
+const TCP_TAP_STATUSES = [
+  'ambiguous', 'capture-gaps', 'paired-timestamps', 'timestamps-not-increasing', 'unavailable',
+] as const;
 const ENTERPRISE_MACHINES = ['workstation-a', 'workstation-b', 'application-server'] as const;
 const ENTERPRISE_CLOCK_FIELDS = new Set(['window_start_ns', 'window_end_ns', 'completed_ns']);
 const LOGICAL_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -970,7 +994,7 @@ function isCorroborationProtocol(protocol: FixtureCorroborationProtocol, kind: '
 function isCorroborationTap(tap: FixtureDnsTapObservation): boolean {
   if (tap?.clock !== 'host-realtime' || !CORROBORATION_TAP_STATUSES.includes(tap.status)) return false;
   const { request, response, timestamp_delta_ns: delta } = tap;
-  const isPacket = (packet: FixtureDnsTapReference | null) => !!packet && isLogicalId(packet.event_id)
+  const isPacket = (packet: TapEvent | null) => !!packet && isLogicalId(packet.event_id)
     && isCorroborationRange(packet.raw_ref) && isDnsClock(packet.timestamp_ns);
   if ((request !== null && !isPacket(request)) || (response !== null && (!request || !isPacket(response)))) return false;
   if (tap.status === 'paired-timestamps') {
@@ -980,12 +1004,50 @@ function isCorroborationTap(tap: FixtureDnsTapObservation): boolean {
   return delta === null;
 }
 
+function isTransportRange(ref: RawReference): boolean {
+  // Classic nanosecond PCAP has a 24-byte file header and a 16-byte record header.
+  return ref?.artifact_id === 'paired-transport-pcap' && isDnsRange(ref, 256 * 1024)
+    && ref.offset >= 24 && ref.length >= 16 + 14 + 20 + 20 && ref.length <= 16 + 576;
+}
+
+function isTcpTap({ tcp_tap: tap, dns }: FixtureNetworkCorroborationReport): boolean {
+  if (tap === undefined || tap === null) return true;
+  if (tap.clock !== 'host-realtime' || tap.capture_completeness !== 'unknown' || !TCP_TAP_STATUSES.includes(tap.status)) return false;
+  const health = dns.independent.health;
+  if (!health || ![health.packet_records, health.kernel_packets, health.kernel_drops].every(
+    value => Number.isSafeInteger(value) && value >= 0 && value <= 0xffff_ffff,
+  ) || health.packet_records > 512 || health.kernel_packets - health.kernel_drops < health.packet_records
+    || ![null, 'capture-limit', 'record-limit'].includes(health.capture_limit)) return false;
+  const { status, syn, syn_ack: reply, ack, syn_to_syn_ack_ns: delta } = tap;
+  if (syn === null && reply === null && ack === null) {
+    return delta === null && (status === 'ambiguous' || status === 'unavailable' || status === 'timestamps-not-increasing');
+  }
+  if (!syn || !reply || !ack || ![syn, reply, ack].every(packet => isTransportRange(packet.raw_ref)
+    && isDnsClock(packet.timestamp_ns) && BigInt(packet.timestamp_ns) < (1n << 32n) * 1_000_000_000n)
+    || 'event_id' in reply) return false;
+  const ordinal = (packet: TapEvent) => typeof packet.event_id === 'string'
+    ? Number(/^pcap-tcp-([1-9][0-9]{0,2})$/.exec(packet.event_id)?.[1]) : NaN;
+  const first = ordinal(syn), last = ordinal(ack);
+  if (!(first + 2 <= last && last <= health.packet_records)
+    || syn.raw_ref.offset + syn.raw_ref.length > reply.raw_ref.offset
+    || reply.raw_ref.offset + reply.raw_ref.length > ack.raw_ref.offset) return false;
+  const start = BigInt(syn.timestamp_ns), response = BigInt(reply.timestamp_ns), end = BigInt(ack.timestamp_ns);
+  if (start > response || response > end) return false;
+  const gaps = health.capture_limit !== null || health.kernel_packets !== health.packet_records || health.kernel_drops > 0;
+  if (gaps) return status === 'capture-gaps' && delta === null;
+  if (status === 'paired-timestamps') {
+    return start < response && response < end && isWorkloadCounter(delta, MAX_MONOTONIC_NS)
+      && BigInt(delta) === response - start;
+  }
+  return delta === null && status === 'timestamps-not-increasing' && (start === response || response === end);
+}
+
 function matchesCorroborationReport(report: FixtureNetworkCorroborationReport, runId: string, manifestSha256: string): boolean {
   return report?.schema_version === 1 && report.scope === 'fixture-network-corroboration'
     && report.experiment_id === runId && report.manifest_sha256 === manifestSha256
     && report.fixture?.id === 'network-smoke' && isDigest(report.fixture.sha256) && isDigest(report.world_sha256)
     && isCorroborationProtocol(report.dns, 'dns') && isCorroborationTap(report.dns.tap_observation)
-    && isCorroborationProtocol(report.http, 'http') && Array.isArray(report.limitations)
+    && isCorroborationProtocol(report.http, 'http') && isTcpTap(report) && Array.isArray(report.limitations)
     && report.limitations.length > 0 && report.limitations.length <= 16
     && report.limitations.every(line => typeof line === 'string' && line.length > 0 && line.length <= 512);
 }
@@ -1264,6 +1326,17 @@ function decode(text: string): unknown {
   return JSON.parse(text, (_key: string, value: unknown, context?: { source: string }) => exactInteger(value, context));
 }
 
+function decodeCorroboration(text: string): unknown {
+  // Keep the wire distinction between decimal timestamp strings and integer intervals.
+  return JSON.parse(text, (key: string, value: unknown, context?: { source: string }) => {
+    if (key === 'timestamp_ns') return value;
+    if (key === 'syn_to_syn_ack_ns' && value !== null) {
+      return typeof value === 'number' ? context?.source ?? exactInteger(value, context) : undefined;
+    }
+    return exactInteger(value, context);
+  });
+}
+
 function decodeDnsStudy(text: string): unknown {
   // The DNS endpoint requires decimal strings for clocks. Preserve an invalid numeric wire type for validation.
   return JSON.parse(text, (key: string, value: unknown, context?: { source: string }) => (
@@ -1425,6 +1498,13 @@ function query(values: Record<string, string | number | undefined>): string {
     if (value !== undefined && value !== '') result.set(key, String(value));
   }
   return result.size ? `?${result}` : '';
+}
+
+function corroborationQuery(runId: string, manifestSha256: string, source: EvidenceSource): string {
+  if (!isRunId(runId) || !isDigest(manifestSha256) || (source !== 'primary' && source !== 'candidate')) {
+    throw new ResearchError('invalid_request', 'Select a recorded experiment with its exact manifest and evidence source.');
+  }
+  return query({ manifest_sha256: manifestSha256, source });
 }
 
 export class ResearchClient {
@@ -1694,14 +1774,23 @@ export class ResearchClient {
     return this.request(`/runs/${encodeURIComponent(runId)}/fixture-receipts/${kind}/raw${parameters}`, signal);
   }
 
-  async networkCorroboration(runId: string, manifestSha256: string, source: EvidenceSource, signal?: AbortSignal): Promise<FixtureNetworkCorroborationReport> {
-    if (!isRunId(runId) || !isDigest(manifestSha256) || (source !== 'primary' && source !== 'candidate')) {
-      throw new ResearchError('invalid_request', 'Select a recorded experiment with its exact manifest and evidence source.');
+  async inspectTcpSynAck(runId: string, manifestSha256: string, source: EvidenceSource, signal?: AbortSignal): Promise<RawInspection> {
+    const parameters = corroborationQuery(runId, manifestSha256, source);
+    const raw = await this.boundedGet<RawInspection>(
+      `/runs/${encodeURIComponent(runId)}/network-corroboration/syn-ack/raw${parameters}`, 4096, 'TCP SYN-ACK record', signal,
+    );
+    if (raw?.experiment_id !== runId || raw.event_id !== 'syn-ack' || raw.encoding !== 'base64'
+      || !isTransportRange(raw.raw_ref) || !isExactBase64(raw.data, raw.raw_ref.length)) {
+      throw new ResearchError('response', 'The returned bytes do not match the selected TCP SYN-ACK record.');
     }
-    const parameters = query({ manifest_sha256: manifestSha256, source });
+    return raw;
+  }
+
+  async networkCorroboration(runId: string, manifestSha256: string, source: EvidenceSource, signal?: AbortSignal): Promise<FixtureNetworkCorroborationReport> {
+    const parameters = corroborationQuery(runId, manifestSha256, source);
     const report = await this.boundedGet<FixtureNetworkCorroborationReport>(
       `/runs/${encodeURIComponent(runId)}/network-corroboration${parameters}`, MAX_CORROBORATION_REPORT_BYTES,
-      'network corroboration report', signal,
+      'network corroboration report', signal, decodeCorroboration,
     );
     if (!matchesCorroborationReport(report, runId, manifestSha256)) {
       throw new ResearchError('response', 'The network corroboration does not match the selected fixture evidence.');
