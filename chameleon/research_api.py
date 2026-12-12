@@ -167,6 +167,7 @@ class EventPage:
     evidence_status: EvidenceStatus
     coverage: tuple[CoverageRecord, ...]
     collectors: tuple[tuple[str, str], ...]
+    observed_absence: tuple[CoverageRecord, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -178,6 +179,7 @@ class EventPage:
             "cleanup": self.cleanup.value,
             "evidence_status": self.evidence_status.value,
             "coverage": [record.to_dict() for record in self.coverage],
+            "observed_absence": [record.to_dict() for record in self.observed_absence],
             "collectors": [{"id": identifier, "version": version} for identifier, version in self.collectors],
         }
 
@@ -261,15 +263,22 @@ def _evidence_id(value: str, label: str) -> str:
         raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, f"Invalid {label}.") from None
 
 
-def _verified_events(bundle: EvidenceBundle) -> tuple[Event, ...]:
+@dataclass(frozen=True, slots=True)
+class _VerifiedTimeline:
+    events: tuple[Event, ...]
+    observed_absence: tuple[CoverageRecord, ...]
+
+
+def _verified_timeline(bundle: EvidenceBundle) -> _VerifiedTimeline:
     try:
         events = bundle.verify()
         verify_ethernet_broker_observations(bundle, events)
         verify_paired_packet_events(bundle, verified_events=events)
+        absences: tuple[CoverageRecord, ...] = ()
         if claims_managed_blackout_observations(bundle.manifest.run):
-            verify_blackout_observation_events(bundle, events)
+            absences = verify_blackout_observation_events(bundle, events)
         verify_ordinary_network_smoke_analysis(bundle, events)
-        return events
+        return _VerifiedTimeline(events, absences)
     except EvidenceError:
         raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Experiment evidence failed verification.") from None
 
@@ -718,13 +727,19 @@ class ResearchAPI:
             collector_id = _evidence_id(collector_id, "collector ID")
         root = self._source(source)
         bundle = root.open(run_id, manifest_sha256=manifest_sha256)
+        timeline = _verified_timeline(bundle)
         matched = [
-            event for event in _verified_events(bundle)
+            event for event in timeline.events
             if (kind is None or kind is event.event_type)
             and (collector_id is None or collector_id == event.collector.id)
         ]
         end = after + limit
         manifest = bundle.manifest
+        coverage = tuple(
+            record for record in manifest.coverage
+            if (kind is None or kind is record.event_type)
+            and (collector_id is None or collector_id == record.collector_id)
+        )
         root.check()
         return EventPage(
             experiment_id=run_id,
@@ -734,11 +749,8 @@ class ResearchAPI:
             outcome=manifest.outcome,
             cleanup=manifest.cleanup,
             evidence_status=manifest.evidence_status,
-            coverage=tuple(
-                record for record in manifest.coverage
-                if (kind is None or kind is record.event_type)
-                and (collector_id is None or collector_id == record.collector_id)
-            ),
+            coverage=coverage,
+            observed_absence=tuple(scope for scope in timeline.observed_absence if scope in coverage),
             collectors=manifest.run.collectors,
         )
 
@@ -751,7 +763,7 @@ class ResearchAPI:
         anchor_event_id = _evidence_id(anchor_event_id, "anchor event ID")
         _bounded_integer(limit, 1, MAX_EVENT_PAGE, "Event window limit")
         root = self._source(source)
-        events = _verified_events(root.open(run_id, manifest_sha256=manifest_sha256))
+        events = _verified_timeline(root.open(run_id, manifest_sha256=manifest_sha256)).events
         root.check()
         anchor = next((event for event in events if event.event_id == anchor_event_id), None)
         if anchor is None:
@@ -770,7 +782,7 @@ class ResearchAPI:
         run_id = _run_id(run_id)
         root = self._source(source)
         bundle = root.open(run_id)
-        _verified_events(bundle)
+        _verified_timeline(bundle)
         metadata = bundle.manifest.run.to_dict()
         try:
             world = validate_world(metadata["world"])
@@ -850,7 +862,7 @@ class ResearchAPI:
         event_id = _evidence_id(event_id, "event ID")
         root = self._source(source)
         bundle = root.open(run_id, manifest_sha256=manifest_sha256)
-        event = next((event for event in _verified_events(bundle) if event.event_id == event_id), None)
+        event = next((event for event in _verified_timeline(bundle).events if event.event_id == event_id), None)
         if event is None:
             raise ResearchAPIError(ResearchProblem.NOT_FOUND, "Event was not found in this experiment.")
         return _inspect_reference(root, bundle, event_id, event.raw_ref)
@@ -864,7 +876,7 @@ class ResearchAPI:
             raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "Invalid fixture receipt kind.")
         root = self._source(source)
         bundle = root.open(run_id, manifest_sha256=manifest_sha256)
-        _verified_events(bundle)
+        _verified_timeline(bundle)
         try:
             receipt = _fixture_profile_receipt(bundle, kind)
         except ComparisonLimitError:

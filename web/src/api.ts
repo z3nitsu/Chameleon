@@ -308,6 +308,7 @@ export interface EventPage {
   cleanup: string;
   evidence_status: string;
   coverage: Coverage[];
+  observed_absence: Coverage[];
   collectors: { id: string; version: string }[];
 }
 

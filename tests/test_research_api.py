@@ -150,6 +150,7 @@ class ResearchAPITests(unittest.TestCase):
         result = json.loads(json.dumps(page.to_dict()))
         self.assertEqual(result["events"][0]["payload"]["path"], "/tmp/<test-data>")
         self.assertEqual(result["coverage"][0]["collector_id"], TRACE["id"])
+        self.assertEqual(result["observed_absence"], [])
         self.assertEqual(len(result["coverage"]), 1)
         self.assertEqual(result["collectors"], [CONTROL, TRACE])
         self.assertEqual((result["outcome"], result["cleanup"]), ("completed", "verified"))
@@ -162,6 +163,7 @@ class ResearchAPITests(unittest.TestCase):
         interrupted = self.api.events(SECOND, event_type="lifecycle").to_dict()
         self.assertEqual((interrupted["outcome"], interrupted["evidence_status"]), ("interrupted", "partial"))
         self.assertEqual(interrupted["coverage"][0]["status"], "complete")
+        self.assertEqual(interrupted["observed_absence"], [])
 
     def test_inspection_returns_exact_verified_binary_span(self) -> None:
         self.write_bundle(FIRST)

@@ -64,6 +64,57 @@ function kindLabel(kind: string): string {
   return kind.replaceAll('-', ' ');
 }
 
+const fileOperations = { 'file-create': 'file creation', 'file-modify': 'file modification', 'file-delete': 'file deletion' };
+
+function traceTime(time: Clock | null): string | undefined {
+  if (time?.clock_domain !== 'guest-strace' || time.basis !== 'utc' || typeof time.timestamp !== 'string') return;
+  const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{6}))?\+00:00$/.exec(time.timestamp);
+  if (!match) return;
+  const instant = new Date(time.timestamp);
+  if (Number.isFinite(instant.valueOf()) && instant.toISOString().slice(0, 19) === match[1]) {
+    return match[1] + '.' + (match[2] ?? '000000');
+  }
+}
+
+function checkFileAbsence(page: Page, kind: string, collector: string) {
+  const claims = page.observed_absence;
+  if (claims === undefined || (Array.isArray(claims) && claims.length === 0)) return;
+  const quiet = 'blackout-quiet-strace';
+  const expected = fileKinds.filter(key => !kind || key === kind);
+  const start = traceTime(claims?.[0]?.window_start);
+  const end = traceTime(claims?.[0]?.window_end);
+  function matches(rows: Page['coverage']) {
+    return expected.every(key => {
+      const scopes = rows.filter(row => row?.event_type === key);
+      const scope = scopes[0];
+      return scopes.length === 1 && scope.collector_id === quiet && scope.status === 'complete'
+        && scope.artifact_id === 'smoke-trace' && traceTime(scope.window_start) === start && traceTime(scope.window_end) === end;
+    });
+  }
+  if (!Array.isArray(claims) || !start || !end || start >= end || page.evidence_status !== 'complete'
+      || (collector && collector !== quiet) || !page.collectors.some(item => item.id === quiet && item.version === '1')
+      || claims.length !== expected.length || !matches(claims) || !matches(page.coverage)
+      || page.events.some(event => fileKinds.some(key => key === event.event_type))) {
+    throw new Error('The reported file absence does not match the verified collection coverage.');
+  }
+}
+
+function FileAbsence({ page }: { page: Page }) {
+  const scope = page.observed_absence[0];
+  const kinds = fileKinds.filter(key => page.observed_absence.some(item => item.event_type === key));
+  const actions = new Intl.ListFormat('en', { type: 'disjunction' }).format(kinds.map(key => fileOperations[key]));
+  return <section className="run-absence" aria-label="Observed file absence">
+    <h3>No {actions} observed</h3>
+    <p>Applies only to the reviewed quiet process during the complete trace window.</p>
+    <dl className="run-facts">
+      <div><dt>Start (inclusive)</dt><dd className="mono">{scope.window_start?.timestamp}</dd></div>
+      <div><dt>End (exclusive)</dt><dd className="mono">{scope.window_end?.timestamp}</dd></div>
+      <div><dt>Clock</dt><dd className="mono">{scope.window_start?.clock_domain} · UTC</dd></div>
+      <div><dt>Artifact</dt><dd className="mono">{scope.artifact_id}</dd></div>
+    </dl>
+  </section>;
+}
+
 function payload(event: Observation): Record<string, unknown> {
   return event.payload;
 }
@@ -316,6 +367,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
       source,
     }, signal);
     if (page.experiment_id !== runId) throw new Error('The service returned observations for a different run.');
+    checkFileAbsence(page, eventType, collector);
     return page;
   } : null, [client, runId, showEvents, eventType, collector, after, retry, manifestSha256, source]);
   const fetchRaw = useMemo<Request<InspectedEvidence> | null>(() => canReadEvidence && selectedId ? async signal => {
@@ -371,6 +423,7 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
   const term = search.trim().toLowerCase();
   const rows = page?.events.filter(event => (view === 'Timeline' || kinds.includes(event.event_type as EventKind)) && (!term ||
     `${event.event_id} ${event.event_type} ${event.collector.id} ${JSON.stringify(event.payload)}`.toLowerCase().includes(term))) ?? [];
+  const showAbsence = view === 'Filesystem' && Boolean(page?.observed_absence?.length);
   const next = page?.next_cursor;
   const inspected = rawResult.phase === 'ready' ? rawResult.value : undefined;
   const selectedEvent = pin ? inspected?.observation
@@ -474,16 +527,18 @@ function RunSession({ client, runId, run, pin, onOpenWorld }: RunWorkspaceProps 
             <button className="button" type="button" onClick={() => setRetry(count => count + 1)}>Retry</button>
           </div>}
           {page && <>
-            <Timeline rows={rows} selectedId={selectedId} relations={processRelations} view={view} onSelect={(event, button) => {
-              opener.current = button;
-              setSelection({ client, id: event.event_id, event });
-            }} />
-            <div className="run-pagination">
-              <p className="subtle">{page.events.length > 0 ? `${after + 1}–${after + page.events.length} of ${page.matching_count} verified events` : '0 events on this page'}
-                {rows.length !== page.events.length && ` · ${rows.length} shown`}</p>
-              <button className="button" type="button" disabled={history.length < 2} onClick={() => setHistory(previous => previous.slice(0, -1))}>Previous</button>
-              <button className="button" type="button" disabled={next == null} onClick={() => { if (next != null) setHistory(previous => [...previous, next]); }}>Next</button>
-            </div>
+            {showAbsence ? <FileAbsence page={page} /> : <>
+              <Timeline rows={rows} selectedId={selectedId} relations={processRelations} view={view} onSelect={(event, button) => {
+                opener.current = button;
+                setSelection({ client, id: event.event_id, event });
+              }} />
+              <div className="run-pagination">
+                <p className="subtle">{page.events.length > 0 ? `${after + 1}–${after + page.events.length} of ${page.matching_count} verified events` : '0 events on this page'}
+                  {rows.length !== page.events.length && ` · ${rows.length} shown`}</p>
+                <button className="button" type="button" disabled={history.length < 2} onClick={() => setHistory(previous => previous.slice(0, -1))}>Previous</button>
+                <button className="button" type="button" disabled={next == null} onClick={() => { if (next != null) setHistory(previous => [...previous, next]); }}>Next</button>
+              </div>
+            </>}
             <Coverage page={page} view={view} />
           </>}
         </div>

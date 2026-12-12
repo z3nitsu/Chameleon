@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 import { checkPairedPackets, checkReportPackets } from './paired-packets.mjs';
+import { checkQuietCoverage } from './quiet-coverage.mjs';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const python = process.env.CHAMELEON_PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3');
@@ -86,6 +87,7 @@ from test_paired_network_smoke_store import PairedNetworkSmokeStoreTests
 from test_qemu_dns_environment import with_machine_world
 from test_qemu_dns_frontend_study import _groups
 from test_qemu_ethernet_groups import group_environments
+from test_quiet_blackout_evidence import QuietBlackoutEvidenceTests, _CONFLICTING
 from test_udp_peer_probe_batch_packet import BOOT, RUN as BATCH_RUN, UdpPeerProbeBatchPacketTests
 from test_udp_peer_probe_packet import UdpPeerProbePacketTests
 
@@ -189,6 +191,19 @@ recorded['network'].update(latency_ms=237, packet_loss_percent=17, loss_seed=258
 recorded = validate_world(recorded)
 fields = {**metadata(), 'experiment_id': 'e' * 32, 'world': recorded.settings(), 'world_sha256': recorded.sha256}
 seal(EvidenceWriter(root, fields), [coverage('unavailable')], outcome='failed', exit_code=None)
+
+quiet = QuietBlackoutEvidenceTests()
+try:
+    quiet.setUp()
+    complete = quiet.seal(run_id='f1' * 16)
+    partial = quiet.seal(run_id='f2' * 16, trace=_CONFLICTING, outcome=Outcome.FAILED, evidence=EvidenceStatus.PARTIAL)
+    quiet_runs = {}
+    for label, bundle in (('complete', complete), ('partial', partial)):
+        run_id = bundle.manifest.run.experiment_id
+        copytree(quiet.fixture.root / run_id, root / run_id)
+        quiet_runs[label] = {'id': run_id, 'manifest': bundle.manifest.sha256}
+finally:
+    quiet.doCleanups()
 
 # A separate synthetic sealed run uses the actual broker writer and raw row codec.
 environment = with_machine_world(group_environments()[0], GHOST, 'slow-internet')
@@ -449,6 +464,7 @@ print(json.dumps({
     'primary': {'canonical': recorded.canonical_json.decode('ascii'), 'sha256': recorded.sha256},
     'candidate': {'world': candidate_world['world'], 'sha256': candidate_world['world_sha256']},
     'corroboration': corroboration_inputs,
+    'quiet_runs': quiet_runs,
     'controller_run': pending.run_id,
     'udp_packet': report,
     'udp_batch': batch_report,
@@ -548,7 +564,7 @@ try {
   assert.equal(seeded.status, 0, seeded.error?.message ?? seeded.stderr);
   const {
     primary: expectedRecorded, candidate: expectedCandidate, controller_run: controllerRun, udp_packet: udpPacket,
-    corroboration: corroborationInputs,
+    corroboration: corroborationInputs, quiet_runs: quietRuns,
     udp_batch: udpBatch, udp_workload_peak: workloadPeak, isolation_packet: syntheticIsolationPacket,
     enterprise_packet: syntheticEnterprisePacket,
     dns_study: dnsStudy, dns_clock: dnsClock,
@@ -1369,6 +1385,7 @@ try {
   await inspector.getByRole('button', { name: 'Hex', exact: true }).click();
   await inspector.locator('pre.run-preview').filter({ hasText: /43 48 45 31/ }).waitFor();
 
+  await checkQuietCoverage(page, session, quietRuns);
   await checkPairedPackets(page, session, primaryRoot, corroborationInputs.primary);
   await checkPairedPackets(page, session, primaryRoot, corroborationInputs.prefix, { interrupted: true });
 

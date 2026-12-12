@@ -133,6 +133,28 @@ class QuietBlackoutEvidenceTests(unittest.TestCase):
         self.assertFalse(smoke_replay_resources(plan))
         self.assertFalse(smoke_replay_lifecycle(plan))
 
+    def test_timeline_absences_follow_verified_scopes_independently_of_pagination(self):
+        bundle = self.seal(resources=True)
+        pin = bundle.manifest.sha256
+        api = ResearchAPI(self.fixture.root)
+        expected = self.verify(bundle)["observed_absence"]
+        for offset in (0, 1, 3):
+            page = api.events(_RUN, after=offset, limit=1, manifest_sha256=pin)
+            self.assertEqual(page.to_dict()["observed_absence"], expected)
+            self.assertEqual(len(page.events), int(offset < 3))
+        for kind in _FILE_KINDS:
+            page = api.events(_RUN, event_type=kind, collector_id=_COLLECTOR, manifest_sha256=pin)
+            self.assertEqual((page.events, page.matching_count), ((), 0))
+            self.assertEqual(page.observed_absence, (_complete_coverage(kind),))
+            self.assertEqual(page.coverage, page.observed_absence)
+        for filters in ({"collector_id": "host-qemu-stat"}, {"event_type": "process-exit"},
+                        {"event_type": "file-delete", "collector_id": "missing"}):
+            page = api.events(_RUN, manifest_sha256=pin, **filters)
+            self.assertEqual(page.observed_absence, ())
+        with self.assertRaises(ResearchAPIError) as refusal:
+            api.events(_RUN, event_type="file-create", manifest_sha256="0" * 64)
+        self.assertIs(refusal.exception.problem, ResearchProblem.INCOMPATIBLE)
+
     def test_optional_resource_sample_keeps_quiet_absences_and_replay_policy(self):
         bundle = self.seal(resources=True)
         report = self.verify(bundle)
@@ -155,6 +177,8 @@ class QuietBlackoutEvidenceTests(unittest.TestCase):
                 report = self.verify(bundle)
                 self.assertEqual((report["evidence_status"], report["exit_code"]), ("partial", exit_code))
                 self.assertEqual((report["observed_absence"], report["event_counts"]), ([], counts))
+                page = ResearchAPI(self.fixture.root).events(run_id, event_type="file-delete")
+                self.assertEqual((page.events, page.observed_absence), ((), ()))
                 self.assertEqual([scope.status for scope in bundle.manifest.coverage if scope.event_type in _FILE_KINDS],
                                  [CoverageStatus.UNAVAILABLE] * 3)
                 with self.assertRaises(ReplayError):
@@ -171,6 +195,11 @@ class QuietBlackoutEvidenceTests(unittest.TestCase):
         self.assertIs(forged.manifest.evidence_status, EvidenceStatus.COMPLETE)
         with self.assertRaisesRegex(BlackoutObservationEvidenceError, "coverage differs"):
             self.verify(forged)
+        with self.assertRaises(ResearchAPIError) as refusal:
+            ResearchAPI(self.fixture.root / "resealed").events(
+                _RUN, event_type="file-delete", manifest_sha256=forged.manifest.sha256,
+            )
+        self.assertIs(refusal.exception.problem, ResearchProblem.UNAVAILABLE)
         with self.assertRaisesRegex(ReplayError, "observations failed verification"):
             prepare_bundle_replay(forged)
 
@@ -218,6 +247,8 @@ class QuietBlackoutEvidenceTests(unittest.TestCase):
             report = json.loads(stdout.getvalue())
             self.assertIs(report["ok"], True)
             self.assertEqual("observed_absence" in report, manifest.run.fixture_id == _QUIET)
+            page = ResearchAPI(self.fixture.root).events(manifest.run.experiment_id, manifest_sha256=manifest.sha256)
+            self.assertEqual(page.to_dict()["observed_absence"], report.get("observed_absence", []))
 
 
 if __name__ == "__main__":

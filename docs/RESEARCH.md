@@ -32,6 +32,8 @@ Typed results serialize with `to_dict()`. Methods such as fixture profiles and n
 
 For managed Blackout smoke and quiet runs, the API reconstructs observations from the retained supervisor frames before applying an event filter, opening a timeline window, or inspecting bytes. It refuses a missing or changed event even if the stored event log matches its manifest. Partial collections can still expose verified observations. An empty filtered page alone does not establish absence. [Blackout verification](COLLECTION.md#verify-retained-blackout-observations)
 
+Event pages include `observed_absence`, a subset of `coverage` for file operations ruled out within a complete [quiet Blackout trace](COLLECTION.md#quiet-blackout-control). The API selects these records using the event type and collector filters before pagination. An empty list means the page supplies no such finding. Other profiles and incomplete traces always return an empty list.
+
 Keep the root, its ancestors, and evidence writers under trusted operator control. Bundle hashes verify integrity against stored metadata. Evidence and replay provenance can contain private data. Display observed payloads and inspected bytes as data in any client.
 
 ## Managed run status
@@ -130,6 +132,8 @@ python -m chameleon research serve /path/to/private/evidence --workspace
 ```
 
 Open the `workspace` URL printed by the service and enter its `bearer_token`. The browser holds the credential in the current page session. The inventory reads sealed manifests. Event views, byte inspection, comparison, and replay preparation use verified bundles. The comparison can open an exact raw reference in the original run. The editor accepts versioned world JSON and exports the validated canonical bytes with the SHA-256 in the filename. The operator launches experiments and eligible replay plans through the controller CLI.
+
+For a quiet Blackout run, open **Evidence → Filesystem**. A verified absence lists the file operations, source artifact and guest-clock interval, including the start and excluding the end. Use **Kind** to check one operation. **Search this page** filters event text only. The finding applies to the reviewed process during its trace window. For incomplete runs, expand **Collection coverage** to see which operations the trace could establish.
 
 For paired runs with packet collection selected, open **Evidence → Packets**. The table includes all retained analysis TAP records, including TCP controls without normalized events. The arrows show direction between the analysis and simulator ports. Times are signed differences from the first retained host realtime timestamp, with nanosecond precision. Filtering by protocol preserves the original record numbers and time origin. **Show in capture** opens the exact packet behind a selected network event.
 

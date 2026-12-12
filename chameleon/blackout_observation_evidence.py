@@ -13,7 +13,7 @@ from .controller_lifecycle_evidence import (
     normalize_controller_lifecycle,
 )
 from .evidence import EvidenceBundle
-from .evidence_manifest import ArtifactRecord, CoverageStatus, EvidenceError, RunMetadata
+from .evidence_manifest import ArtifactRecord, CoverageRecord, CoverageStatus, EvidenceError, RunMetadata
 from .events import Event, EventType
 from .fixture_receipts import MAX_FIXTURE_STDOUT_BYTES
 from .qemu_resource_capture import MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR
@@ -74,9 +74,25 @@ def _read_source(bundle: EvidenceBundle, record: ArtifactRecord) -> bytes:
     return payload
 
 
-def verify_blackout_observation_events(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
-    """Check a managed bundle whose sealed files and events the caller has verified."""
+def _quiet_absences(bundle: EvidenceBundle) -> tuple[CoverageRecord, ...]:
+    """Select the file scopes established by the verified quiet trace."""
+    manifest = bundle.manifest
+    if manifest.run.fixture_id != BLACKOUT_QUIET_FIXTURE_ID or manifest.evidence_status is not EvidenceStatus.COMPLETE:
+        return ()
+    file_kinds = {EventType.FILE_CREATE, EventType.FILE_MODIFY, EventType.FILE_DELETE}
+    return tuple(
+        scope for scope in manifest.coverage
+        if scope.collector_id == QUIET_TRACE_COLLECTOR.id and scope.event_type in file_kinds
+        and scope.status is CoverageStatus.COMPLETE
+    )
+
+
+def verify_blackout_observation_events(
+    bundle: EvidenceBundle, events: tuple[Event, ...],
+) -> tuple[CoverageRecord, ...]:
+    """Check previously verified files and events against the console and return scoped absences."""
     _verified_console(bundle, events, _sources(bundle))
+    return _quiet_absences(bundle)
 
 
 def _verified_console(
@@ -211,9 +227,5 @@ def verify_blackout_observations(
             "collection": _collection_report(observed, console_present=_CONSOLE_ID in artifacts),
         })
     if manifest.run.fixture_id == BLACKOUT_QUIET_FIXTURE_ID:
-        file_kinds = {EventType.FILE_CREATE, EventType.FILE_MODIFY, EventType.FILE_DELETE}
-        report["observed_absence"] = [
-            scope.to_dict() for scope in manifest.coverage
-            if scope.event_type in file_kinds and scope.status is CoverageStatus.COMPLETE
-        ]
+        report["observed_absence"] = [scope.to_dict() for scope in _quiet_absences(bundle)]
     return report
