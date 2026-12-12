@@ -18,9 +18,10 @@ from .cgroup_counters import (
     CgroupResourceError, _MAX_COUNTER, _MAX_PID, parse_cgroup_counter, parse_cgroup_membership, parse_cgroup_processes,
     parse_cgroup_stats, parse_memory_control,
 )
+from .cgroup_workload_evidence import verify_workload_sample
 from .controller import Budget, ContainmentRejected
 from .direct_log_storage import _read_mountinfo
-from .evidence_manifest import canonical_json
+from .evidence_manifest import EvidenceError, canonical_json
 from .host_link_identity import (
     PinnedNetworkNamespace, _boot_id, _descend, _identity, _namespace_fd_identity_at, _open_directory,
     _open_namespace_entry, _require_procfs,
@@ -217,7 +218,9 @@ class _CurrentCgroup:
         if final_processes != processes or any(tree[name] != final_tree[name] for name in _TREE_FIELDS):
             raise CgroupResourceError("The observed cgroup roster or descendants changed during the read")
         self._recheck(budget)
-        end = max(monotonic_ns(), start + 1)
+        end = monotonic_ns()
+        if end <= start:
+            raise CgroupResourceError("The cgroup observation clock did not advance")
         report: dict[str, object] = {
             "schema_version": 3 if retain_membership else 1, "scope": "current-cgroup-v2-counters", "scope_sha256": self.scope_sha256,
             "window_start_ns": start, "window_end_ns": end, "process_count": len(processes),
@@ -321,12 +324,9 @@ def observe_workload_cgroup(
         raise ContainmentRejected("The UDP workload cgroup scope changed")
     if snapshot.get("descendants") != 0 or snapshot.get("dying_descendants") != 0:
         raise ContainmentRejected("The UDP workload cgroup must have no live or dying descendants")
-    # Reject changes at paused admission before resume and at retirement before publication.
     try:
-        current = parse_memory_control(snapshot.get("raw"))
-        if previous is not None:
-            parse_memory_control(previous.get("raw")).require_successor(current)
-    except CgroupResourceError as exc:
+        current = verify_workload_sample(snapshot, expected_pids, previous=previous)
+    except EvidenceError as exc:
         raise ContainmentRejected(str(exc)) from exc
     if required_leaf_memory_bytes is not None and current.limit_bytes != required_leaf_memory_bytes:
         raise ContainmentRejected("The observed leaf memory.max differs from the required byte limit")

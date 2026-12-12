@@ -72,6 +72,20 @@ class _Observation:
     cpu: tuple[int, int, int]
     memory_control: MemoryControl | None
 
+    def require_successor(self, later: "_Observation") -> None:
+        if self.scope_sha256 != later.scope_sha256:
+            raise EvidenceError("The workload cgroup scope changed between counter observations")
+        if (
+            self.end_ns > later.start_ns or self.peak_bytes > later.peak_bytes
+            or any(first > last for first, last in zip(self.cpu, later.cpu, strict=True))
+        ):
+            raise EvidenceError("Cgroup workload observations overlap or cumulative counters decreased")
+        if self.memory_control is not None and later.memory_control is not None:
+            try:
+                self.memory_control.require_successor(later.memory_control)
+            except CgroupResourceError as exc:
+                raise EvidenceError(str(exc)) from exc
+
 
 def _require_boot_id(value: object) -> None:
     if type(value) is str and len(value) == 36:
@@ -137,7 +151,7 @@ def _verify_membership(value: object, expected: frozenset[int]) -> None:
             raise EvidenceError("The retained cgroup process membership differs from the expected phase roster")
 
 
-def _observation(value: object, expected_processes: frozenset[int], *, version: int) -> _Observation:
+def _counters(value: object, *, version: int) -> _Observation:
     fields = _OBSERVATION_FIELDS if version == 1 else _OBSERVATION_FIELDS | {"membership"}
     row = _fields(value, "cgroup observation", fields)
     if type(row["schema_version"]) is not int or row["schema_version"] != version or row["scope"] != _SNAPSHOT_SCOPE:
@@ -146,8 +160,6 @@ def _observation(value: object, expected_processes: frozenset[int], *, version: 
     start, end = _time(row["window_start_ns"]), _time(row["window_end_ns"])
     if start >= end:
         raise EvidenceError("The cgroup counter observation window is empty or reversed")
-    if version >= 2:
-        _verify_membership(row["membership"], expected_processes)
 
     raw_fields = _RAW_FIELDS | MEMORY_CONTROL_FIELDS if version == 3 else _RAW_FIELDS
     raw = _fields(row["raw"], "raw cgroup counters", raw_fields)
@@ -163,15 +175,38 @@ def _observation(value: object, expected_processes: frozenset[int], *, version: 
         raise EvidenceError("The cgroup workload requires a leaf and consistent current and peak memory")
 
     expected = {
-        "process_count": len(expected_processes),
         "descendants": tree["nr_descendants"], "dying_descendants": tree["nr_dying_descendants"],
         "memory_current_bytes": current, "lifetime_memory_peak_bytes": peak,
         "cpu_usage_usec": cpu["usage_usec"], "cpu_user_usec": cpu["user_usec"], "cpu_system_usec": cpu["system_usec"],
     }
     if any(_unsigned(row[key], "projected cgroup counter", _MAX_U64) != expected_value
            for key, expected_value in expected.items()):
-        raise EvidenceError("The cgroup observation counters or process count differ from their expected values")
+        raise EvidenceError("The cgroup observation counters differ from their expected values")
     return _Observation(scope, start, end, peak, (cpu["usage_usec"], cpu["user_usec"], cpu["system_usec"]), control)
+
+
+def _observation(value: object, expected_processes: frozenset[int], *, version: int) -> _Observation:
+    if not isinstance(value, dict):
+        raise EvidenceError("Invalid cgroup observation")
+    counters = _counters(value, version=version)
+    if _unsigned(value["process_count"], "cgroup process count", _MAX_U64) != len(expected_processes):
+        raise EvidenceError("The cgroup process count differs from the expected phase roster")
+    if version >= 2:
+        _verify_membership(value["membership"], expected_processes)
+    return counters
+
+
+def verify_workload_sample(
+    snapshot: dict[str, object], expected_pids: frozenset[int], *, previous: dict[str, object] | None,
+) -> MemoryControl:
+    """Apply the packet checks before proceeding past each live measurement."""
+    current = _observation(snapshot, expected_pids, version=3)
+    if current.memory_control is None:
+        raise EvidenceError("The workload sample lacks memory controls")
+    if previous is not None:
+        # The previous phase checked its own roster, which differs from the current one.
+        _counters(previous, version=3).require_successor(current)
+    return current.memory_control
 
 
 def _phases(
@@ -182,19 +217,8 @@ def _phases(
     before = _observation(document["before"], controller, version=version)
     admitted = _observation(document["admitted"], workload, version=version)
     retired = _observation(document["retired"], controller, version=version)
-    if before.scope_sha256 != admitted.scope_sha256 or before.scope_sha256 != retired.scope_sha256:
-        raise EvidenceError("The workload cgroup scope changed between counter observations")
-    for earlier, later in ((before, admitted), (admitted, retired)):
-        if (
-            earlier.end_ns > later.start_ns or earlier.peak_bytes > later.peak_bytes
-            or any(first > last for first, last in zip(earlier.cpu, later.cpu, strict=True))
-        ):
-            raise EvidenceError("Cgroup workload observations overlap or cumulative counters decreased")
-        if earlier.memory_control is not None and later.memory_control is not None:
-            try:
-                earlier.memory_control.require_successor(later.memory_control)
-            except CgroupResourceError as exc:
-                raise EvidenceError(str(exc)) from exc
+    before.require_successor(admitted)
+    admitted.require_successor(retired)
     return before, admitted, retired
 
 

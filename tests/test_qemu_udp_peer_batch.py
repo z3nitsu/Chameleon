@@ -251,7 +251,7 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         return probes.run_native_udp_peer_probe_batch(self.state, options.pop("pairs", self.pairs), **options)
 
     def scripted_workload_cgroup(self, *, fail_at=None, boot_id=NAMESPACE.boot_id, legacy_at=None, missing_at=None,
-                                 change_limit_at=None):
+                                 change_limit_at=None, rollback_at=None):
         self.policy = replace(self.policy, firmware=parse_native_qemu_firmware(_firmware_document()))
         group = Mock(boot_id=boot_id, pid=_CONTROLLER_PID, scope_sha256=_CGROUP_SCOPE)
         phase_names = iter(("before", "admitted", "retired"))
@@ -285,6 +285,8 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
             if phase == fail_at == "retired":
                 raise CgroupResourceError("scripted unavailable final counters")
             cpu = len(expected) + (10 if phase == "retired" else 0)
+            if phase == rollback_at:
+                cpu = 0
             snapshot = {
                 "schema_version": 1 if phase == legacy_at else 2,
                 "scope": "current-cgroup-v2-counters", "scope_sha256": _CGROUP_SCOPE,
@@ -647,6 +649,18 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         publish.assert_not_called()
         self.batch.stop.assert_called_once()
         self.assertIsNone(self.active)
+
+    def test_decreasing_cpu_while_paused_prevents_resume_and_retires_the_batch(self):
+        group = self.scripted_workload_cgroup(rollback_at="admitted")
+        publish = Mock()
+        with self.assertRaisesRegex(ContainmentRejected, "cumulative counters decreased"):
+            self.run_probe(measure_workload_cgroup=True, publish_retired=publish)
+        self.assertEqual(group.observe.call_count, 2)
+        self.assertEqual(self.resumed, [])
+        publish.assert_not_called()
+        self.batch.stop.assert_called_once()
+        self.assertIsNone(self.active)
+        self.assertEqual(self.events[-3:], ["retired", "lease released", "cgroup closed"])
 
     def test_workload_cgroup_final_read_failure_preserves_verified_retirement(self):
         group = self.scripted_workload_cgroup(fail_at="retired")

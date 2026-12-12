@@ -269,7 +269,9 @@ class NativeIsolationStudyTests(unittest.TestCase):
                                                 budget=budget or Budget(RUN, monotonic() + 12), cleanup_seconds=5,
                                                 operator_authorized=True, reserve_output=reserve, **options)
 
-    def script_cgroup(self, execution_budget, *, limit=1048576, changed_final_scope=False, changed_final_limit=False):
+    def script_cgroup(
+        self, execution_budget, *, limit=1048576, changed_final_scope=False, changed_final_limit=False, peak_rollback_at=None,
+    ):
         observations = []
         phases = iter(("before", "admitted", "retired"))
         group = Mock(boot_id=self.namespace.identity.boot_id, pid=3001, scope_sha256="c" * 64)
@@ -305,6 +307,8 @@ class NativeIsolationStudyTests(unittest.TestCase):
             self.assertEqual(expected_pids, frozenset(pids))
             start = monotonic_ns()
             usage, peak = {"before": (11, 200), "admitted": (21, 400), "retired": (31, 800)}[phase]
+            if phase == peak_rollback_at:
+                peak = 150
             raw = {"memory.current": "100\n", "memory.peak": f"{peak}\n",
                    "cpu.stat": f"usage_usec {usage}\nuser_usec {usage - 1}\nsystem_usec 1\n",
                    "cgroup.stat": "nr_descendants 0\nnr_dying_descendants 0\n"}
@@ -531,6 +535,27 @@ class NativeIsolationStudyTests(unittest.TestCase):
         self.assert_retired()
         self.assertEqual(observations, ["open", "before", "admitted", "retired", "close"])
         self.assertFalse((self.packet_root / RUN / "complete.json").exists())
+
+    def test_decreasing_peak_while_paused_retires_all_guests_without_resume(self):
+        budget = Budget(RUN, monotonic() + 12, Event())
+        observations = self.script_cgroup(budget, peak_rollback_at="admitted")
+        publish = Mock()
+        with self.assertRaisesRegex(ContainmentRejected, "cumulative counters decreased"):
+            self.run_study(Mock(), budget=budget, measure_workload_cgroup=True, publish_retired=publish)
+        self.provider.resume.assert_not_called()
+        publish.assert_not_called()
+        self.assert_retired()
+        self.assertEqual(observations, ["open", "before", "admitted", "close"])
+
+    def test_decreasing_peak_after_retirement_withholds_publication(self):
+        budget = Budget(RUN, monotonic() + 12, Event())
+        observations = self.script_cgroup(budget, peak_rollback_at="retired")
+        publish = Mock()
+        with self.assertRaisesRegex(ContainmentRejected, "cumulative counters decreased"):
+            self.run_study(Mock(), budget=budget, measure_workload_cgroup=True, publish_retired=publish)
+        publish.assert_not_called()
+        self.assert_retired()
+        self.assertEqual(observations, ["open", "before", "admitted", "retired", "close"])
 
     def test_changed_final_cgroup_scope_withholds_publication_after_verified_retirement(self):
         budget = Budget(RUN, monotonic() + 12, Event())

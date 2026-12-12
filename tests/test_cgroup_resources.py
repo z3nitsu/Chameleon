@@ -133,6 +133,8 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
             chain=(), entries=self.entries, scope_sha256="d" * 64,
         )
         self.recheck = self.enterContext(patch.object(_CurrentCgroup, "_recheck"))
+        # Scripted reads can finish within one tick of a coarse host clock.
+        self.enterContext(patch("chameleon.cgroup_resources.monotonic_ns", side_effect=range(1, 101)))
 
     def test_retains_the_original_membership_bytes_even_when_kernel_order_changes(self):
         report = self.group.observe(self.budget, expected_pids=self.pids, retain_membership=True)
@@ -183,6 +185,10 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
             ("floating point version", {"schema_version": 3.0}),
             ("missing controls", {"raw": old_raw}),
             ("inconsistent bounds", {"raw": snapshot["raw"] | {"memory.max.before": "max\n"}}),
+            ("different process", {"membership": snapshot["membership"] | {"after": "27\n19\n3\n"}}),
+            ("misreported peak", {"lifetime_memory_peak_bytes": 19}),
+            ("misreported CPU", {"cpu_usage_usec": 6}),
+            ("different raw CPU", {"raw": snapshot["raw"] | {"cpu.stat": "usage_usec 6\nuser_usec 4\nsystem_usec 2\n"}}),
         ):
             with (
                 self.subTest(label=label),
@@ -205,6 +211,53 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
             self.entries["memory.events.local"].read.return_value = counters
             with self.subTest(limit=limit, events=counters), self.assertRaises(ContainmentRejected):
                 observe_workload_cgroup(self.group, namespace, self.budget, self.pids, previous=previous)
+
+    def test_paused_sample_refuses_cumulative_rollbacks_and_overlapping_windows(self):
+        namespace = SimpleNamespace(identity=SimpleNamespace(boot_id=self.group.boot_id))
+        self.processes.side_effect = b"27\n", b"27\n"
+        # Leave a microsecond of rounding so usage can drop independently of its components.
+        self.entries["cpu.stat"].read.return_value = b"usage_usec 6\nuser_usec 3\nsystem_usec 2\n"
+        with patch("chameleon.cgroup_resources.monotonic_ns", side_effect=(10, 20)):
+            previous = observe_workload_cgroup(self.group, namespace, self.budget, frozenset({27}))
+        for label, start, peak, usage, user, system in (
+            ("peak", 20, 17, 6, 3, 2),
+            ("usage", 20, 18, 5, 3, 2),
+            ("user", 20, 18, 6, 2, 4),
+            ("system", 20, 18, 6, 5, 1),
+            ("overlap", 19, 18, 6, 3, 2),
+        ):
+            self.processes.side_effect = self.before, self.after
+            self.entries["memory.peak"].read.return_value = f"{peak}\n".encode("ascii")
+            self.entries["cpu.stat"].read.return_value = (
+                f"usage_usec {usage}\nuser_usec {user}\nsystem_usec {system}\n".encode("ascii")
+            )
+            with (
+                self.subTest(field=label),
+                patch("chameleon.cgroup_resources.monotonic_ns", side_effect=(start, 30)),
+                self.assertRaises(ContainmentRejected),
+            ):
+                observe_workload_cgroup(self.group, namespace, self.budget, self.pids, previous=previous)
+
+    def test_retirement_accepts_lower_current_memory_with_unchanged_cumulative_counters(self):
+        namespace = SimpleNamespace(identity=SimpleNamespace(boot_id=self.group.boot_id))
+        self.processes.side_effect = self.before, self.after, b"27\n", b"27\n"
+        with patch("chameleon.cgroup_resources.monotonic_ns", side_effect=(10, 20, 20, 30)):
+            admitted = observe_workload_cgroup(self.group, namespace, self.budget, self.pids)
+            self.entries["memory.current"].read.return_value = b"8\n"
+            retired = observe_workload_cgroup(self.group, namespace, self.budget, frozenset({27}), previous=admitted)
+        self.assertEqual((admitted["memory_current_bytes"], retired["memory_current_bytes"]), (12, 8))
+        self.assertEqual(retired["window_start_ns"], admitted["window_end_ns"])
+        self.assertEqual(retired["raw"], admitted["raw"] | {"memory.current": "8\n"})
+
+    def test_observation_refuses_a_stalled_or_reversed_clock(self):
+        for end in (10, 9):
+            self.processes.side_effect = self.before, self.after
+            with (
+                self.subTest(end=end),
+                patch("chameleon.cgroup_resources.monotonic_ns", side_effect=(10, end)),
+                self.assertRaises(CgroupResourceError),
+            ):
+                self.group.observe(self.budget, expected_pids=self.pids, retain_membership=True)
 
     def test_refuses_a_different_pid_at_the_same_roster_size(self):
         self.processes.side_effect = (self.before, b"2\n27\n29\n")
