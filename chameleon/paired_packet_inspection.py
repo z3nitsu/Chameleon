@@ -21,6 +21,10 @@ _HEX_MARKER = b'"packet_auxdata_hex":"'
 _HEX_WIDTH = PACKET_AUXDATA_BYTES * 2
 
 
+class PacketRecordNotFound(EvidenceError):
+    """A verified paired capture has no packet at the requested position."""
+
+
 def _packet_fields(frame: bytes) -> dict[str, object]:
     """Extract the fixed IPv4 endpoint and protocol fields after enrolled peer verification."""
     _, _, _, _, _, _, protocol, _, source, destination = _IPV4.unpack_from(frame, ETHERNET_HEADER_BYTES)
@@ -62,7 +66,7 @@ def inspect_paired_packets(
     include_tcp = (collector.id, collector.version) in manifest.run.collectors
     capture = read_paired_dns_capture_evidence(bundle, expected_scope=expected_scope, include_tcp=include_tcp)
     if record is not None and record > capture.packet_records:
-        raise EvidenceError("The requested record is outside the retained paired capture")
+        raise PacketRecordNotFound("The requested record is outside the retained paired capture")
     pcap_id, receipt_id = _pcap_artifacts(include_tcp)
     auxiliary = capture.packet_auxdata
     # The decoder has already required exact canonical bytes for the sealed receipt.

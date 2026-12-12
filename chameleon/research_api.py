@@ -41,6 +41,8 @@ from .network_attribution import _LOGICAL_ID
 from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
 from .network_smoke_store import TRANSPORT_PCAP_ARTIFACT, verify_paired_packet_events
 from .normalization import NormalizationError
+from .packet_capture_pcap import MAX_MANAGED_PCAP_RECORDS
+from .paired_packet_inspection import PacketRecordNotFound, inspect_paired_packets
 from .replay import ReplayError, ReplayPlan, prepare_bundle_replay
 from .replay_verification import replay_source_pin, verify_replay_bundles
 from .udp_peer_probe_batch_packet import (
@@ -779,6 +781,34 @@ class ResearchAPI:
         root.check()
         return RecordedWorld(run_id, world)
 
+    def _pinned_bundle(
+        self, run_id: str, *, manifest_sha256: str, source: str,
+    ) -> tuple[_EvidenceRoot, EvidenceBundle]:
+        run_id = _run_id(run_id)
+        if manifest_sha256 is None:
+            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "An exact lowercase manifest SHA-256 digest is required.")
+        root = self._source(source)
+        return root, root.open(run_id, manifest_sha256=manifest_sha256)
+
+    def paired_packets(
+        self, run_id: str, *, manifest_sha256: str, source: str = "primary", record: int | None = None,
+    ) -> dict[str, object]:
+        """Verify the sealed TAP capture and expose original bytes only for a selected record."""
+        if record is not None:
+            _bounded_integer(record, 1, MAX_MANAGED_PCAP_RECORDS, "PCAP record number")
+        root, bundle = self._pinned_bundle(run_id, manifest_sha256=manifest_sha256, source=source)
+        try:
+            report = inspect_paired_packets(
+                bundle, manifest_sha256=manifest_sha256, record=record, include_raw=record is not None,
+            )
+        except PacketRecordNotFound:
+            root.check()
+            raise ResearchAPIError(ResearchProblem.NOT_FOUND, "PCAP record was not found in this capture.") from None
+        except (OSError, ValueError):
+            raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Paired packet evidence could not be verified.") from None
+        root.check()
+        return {**report, "source": source}
+
     def network_corroboration(self, run_id: str, *, manifest_sha256: str, source: str = "primary") -> dict[str, object]:
         """Corroborate one pinned run using the independently retained capture scope."""
         _, _, report = self._verified_network(run_id, manifest_sha256=manifest_sha256, source=source)
@@ -787,11 +817,7 @@ class ResearchAPI:
     def _verified_network(
         self, run_id: str, *, manifest_sha256: str, source: str,
     ) -> tuple[_EvidenceRoot, EvidenceBundle, dict[str, object]]:
-        run_id = _run_id(run_id)
-        if manifest_sha256 is None:
-            raise ResearchAPIError(ResearchProblem.INVALID_REQUEST, "An exact lowercase manifest SHA-256 digest is required.")
-        root = self._source(source)
-        bundle = root.open(run_id, manifest_sha256=manifest_sha256)
+        root, bundle = self._pinned_bundle(run_id, manifest_sha256=manifest_sha256, source=source)
         try:
             report = corroborate_fixture_network(bundle, manifest_sha256=manifest_sha256)
         except (FixtureNetworkCorroborationError, EvidenceError, OSError) as exc:

@@ -51,6 +51,7 @@ _CURSOR = re.compile(r"(?:0|[1-9][0-9]{0,4})")
 _EVENTS = re.compile(rb"/api/v1/runs/([^/]+)/events")
 _EVENT_WINDOW = re.compile(rb"/api/v1/runs/([^/]+)/event-window")
 _RECORDED_WORLD = re.compile(rb"/api/v1/runs/([^/]+)/world")
+_PAIRED_PACKETS = re.compile(rb"/api/v1/runs/([^/]+)/paired-packets")
 _NETWORK_CORROBORATION = re.compile(rb"/api/v1/runs/([^/]+)/network-corroboration(/syn-ack/raw)?")
 _RAW = re.compile(rb"/api/v1/runs/([^/]+)/events/([^/]+)/raw")
 _RECEIPT_RAW = re.compile(rb"/api/v1/runs/([^/]+)/fixture-receipts/([^/]+)/raw")
@@ -122,7 +123,7 @@ def _integer(values: dict[str, str], field: str, default: int) -> int:
     if value is None:
         return default
     if _CURSOR.fullmatch(value) is None:
-        raise _invalid("Page limits and offsets must be canonical decimal integers.")
+        raise _invalid("Numeric query values must be canonical decimal integers.")
     return int(value)
 
 
@@ -474,13 +475,14 @@ class _ResearchHandler(BaseRequestHandler):
         events = _EVENTS.fullmatch(path)
         window = _EVENT_WINDOW.fullmatch(path)
         world = _RECORDED_WORLD.fullmatch(path)
+        packets = _PAIRED_PACKETS.fullmatch(path)
         corroboration = _NETWORK_CORROBORATION.fullmatch(path)
         raw = _RAW.fullmatch(path)
         receipt = _RECEIPT_RAW.fullmatch(path)
         udp_probe = _UDP_PROBES.fullmatch(path)
         dns_study = _DNS_STUDIES.fullmatch(path)
         isolation_study = _ISOLATION_STUDIES.fullmatch(path)
-        if not any((events, window, world, corroboration, raw, receipt, udp_probe, dns_study, isolation_study)):
+        if not any((events, window, world, packets, corroboration, raw, receipt, udp_probe, dns_study, isolation_study)):
             raise _HTTPProblem(HTTPStatus.NOT_FOUND, "not_found", "Research resource was not found.")
         _method(method, b"GET")
         if length or prefix:
@@ -538,6 +540,14 @@ class _ResearchHandler(BaseRequestHandler):
         if world is not None:
             values = _query(query, ("source",))
             return api.recorded_world(world[1].decode("ascii"), source=values.get("source", "primary")).to_dict()
+        if packets is not None:
+            values = _query(query, ("manifest_sha256", "source", "record"))
+            if "manifest_sha256" not in values:
+                raise _invalid("An exact lowercase manifest SHA-256 digest is required.")
+            return api.paired_packets(
+                packets[1].decode("ascii"), manifest_sha256=values["manifest_sha256"], source=values.get("source", "primary"),
+                record=_integer(values, "record", 0) if "record" in values else None,
+            )
         if corroboration is not None:
             values = _query(query, ("manifest_sha256", "source"))
             if "manifest_sha256" not in values:
