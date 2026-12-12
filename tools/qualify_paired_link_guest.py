@@ -176,7 +176,7 @@ def _configure_link(deadline: float) -> None:
         "stp_state", "0", "vlan_filtering", "0", "vlan_default_pvid", "0", "group_fwd_mask", "0", "mcast_querier", "0",
     ), deadline=deadline)
     for tap in _TAPS:
-        _run((_IP, "tuntap", "add", "dev", tap, "mode", "tap", "vnet_hdr"), deadline=deadline)
+        _run((_IP, "tuntap", "add", "dev", tap, "mode", "tap", "user", "0", "vnet_hdr"), deadline=deadline)
         _run((_IP, "link", "set", "dev", tap, "master", _BRIDGE), deadline=deadline)
 
     proxies = (("ipv4", "proxy_arp", b"0\n"), ("ipv4", "proxy_arp_pvlan", b"0\n"), ("ipv6", "proxy_ndp", b"0\n"))

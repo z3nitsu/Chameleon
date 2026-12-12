@@ -241,11 +241,15 @@ In that authorized namespace, set `BRIDGE`, `ANALYSIS_TAP`, and `SIMULATOR_TAP` 
 ```sh
 ip link add name "$BRIDGE" numtxqueues 1 numrxqueues 1 type bridge \
   stp_state 0 vlan_filtering 0 vlan_default_pvid 0 group_fwd_mask 0 mcast_querier 0
-ip tuntap add dev "$ANALYSIS_TAP" mode tap vnet_hdr
-ip tuntap add dev "$SIMULATOR_TAP" mode tap vnet_hdr
+ip tuntap add dev "$ANALYSIS_TAP" mode tap user 0 vnet_hdr
+ip tuntap add dev "$SIMULATOR_TAP" mode tap user 0 vnet_hdr
 ip link set dev "$ANALYSIS_TAP" master "$BRIDGE"
 ip link set dev "$SIMULATOR_TAP" master "$BRIDGE"
 ```
+
+Set the TAP owner explicitly to UID 0 with no group assignment. Have the authorized system libvirt provider open the TAPs and pass the descriptors to the unprivileged QEMU processes. Exclude other users and competing privileged writers from this namespace. [Linux TAP access checks](https://github.com/torvalds/linux/blob/v7.0/drivers/net/tun.c#L482-L490) · [iproute2 owner setup](https://github.com/iproute2/iproute2/blob/v6.19.0/ip/iptuntap.c#L51-L70)
+
+Earlier recipes left the owner unset. Fresh inspections refuse these ports. Before upgrading an existing deployment, finish any pending recovery under its original configuration. With both guests off, have the operator provision compliant ports, repeat link preparation and review the new enrollment and all dependent pins before launch. Preserve the old evidence and its original enrollment.
 
 Set PVID `0` before attaching ports. Linux defaults to PVID `1` even when VLAN filtering is off. The kernel must support bridge VLAN inventories so the checker can verify an empty VLAN group on the bridge and each TAP. Both TAPs use one queue, with virtio headers and no packet-info header. Keep the IPv6 sysctl interface available so the checker can verify that IPv6 is disabled on the three experiment devices. The namespace's `all` and per-device proxy settings must be off. [Linux bridge PVID](https://github.com/torvalds/linux/blob/v7.0/net/bridge/br_vlan.c#L1033-L1047) · [Linux VLAN inventory](https://github.com/torvalds/linux/blob/v7.0/net/bridge/br_vlan.c#L1875-L1987) · [iproute2 TAP flags](https://github.com/iproute2/iproute2/blob/v6.19.0/ip/iptuntap.c#L150-L163) · [Link control checks](../chameleon/host_link_identity.py)
 

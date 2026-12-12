@@ -71,10 +71,16 @@ def loopback(attrs: bytes = b"", **overrides) -> bytes:
 
 def member(
     index: int = INDEX, name: str = NAME, *, master: int = BRIDGE_INDEX, flags: int = MULTI | FILTERED,
+    paired: bool = False,
 ) -> bytes:
     slave = attribute(4, b"bridge\0") + attribute(5, attribute(27, b"\0"))
-    info = attribute(18, TUN_KIND + attribute(2, TAP_MODE + PERSISTENT) + slave)
+    settings = TAP_MODE + PERSISTENT
+    if paired:
+        settings += attribute(1, pack("=I", 0)) + attribute(4, b"\0") + attribute(5, b"\1") + attribute(7, b"\0")
+    info = attribute(18, TUN_KIND + attribute(2, settings) + slave)
     attrs = attribute(3, name.encode("ascii") + b"\0") + attribute(10, pack("=I", master)) + info
+    if paired:
+        attrs += attribute(31, pack("=I", 1)) + XDP_DISABLED
     return packet(attrs, index=index, flags=flags)
 
 
@@ -88,12 +94,12 @@ XDP_DISABLED = attribute(43, attribute(2, b"\0"))
 def paired_namespace_rows() -> tuple[tuple[LinkIdentity, ...], tuple[bytes, ...]]:
     expected = (
         LinkIdentity(BRIDGE_INDEX, "chamb0", True, None, "bridge", None, None, xdp_attached=False),
-        LinkIdentity(INDEX, NAME, True, BRIDGE_INDEX, "tun", "tap", True),
-        LinkIdentity(6, "chans0", True, BRIDGE_INDEX, "tun", "tap", True),
+        LinkIdentity(INDEX, NAME, True, BRIDGE_INDEX, "tun", "tap", True, False, 1, False),
+        LinkIdentity(6, "chans0", True, BRIDGE_INDEX, "tun", "tap", True, False, 1, False),
     )
     bridge_attrs = attribute(3, b"chamb0\0") + attribute(18, attribute(1, b"bridge\0")) + XDP_DISABLED
     rows = (loopback(XDP_DISABLED), packet(bridge_attrs, index=BRIDGE_INDEX, flags=MULTI),
-            member(flags=MULTI), member(6, "chans0", flags=MULTI))
+            member(flags=MULTI, paired=True), member(6, "chans0", flags=MULTI, paired=True))
     return expected, rows
 
 
@@ -492,6 +498,19 @@ class SyntheticLinkTests(unittest.TestCase):
         self.client.sendto.assert_called_once_with(request, (0, 0))
         self.client.recvmsg.assert_has_calls([call(MAX_REPLY), call(MAX_REPLY)])
 
+    def test_paired_inventory_rechecks_tap_settings_outside_the_identity_projection(self) -> None:
+        expected, rows = paired_namespace_rows()
+        for position in (2, 3):
+            for key, before, after in ((1, bytes(4), pack("=I", 1000)), (5, b"\1", b"\0"), (7, b"\0", b"\1")):
+                changed = list(rows)
+                self.assertEqual(changed[position].count(attribute(key, before)), 1)
+                changed[position] = changed[position].replace(attribute(key, before), attribute(key, after))
+                # A generic link read alone does not capture the altered setting.
+                self.assertEqual(_link_identity(changed[position][HEADER.size:]), expected[position - 1])
+                with self.subTest(position=position, key=key), self.assertRaises(RouteNetlinkError):
+                    self.reply(b"".join(changed) + done())
+                    require_paired_link_inventory(expected)
+
     def test_paired_inventory_rejects_extra_down_links_duplicates_and_identity_changes(self) -> None:
         expected, rows = paired_namespace_rows()
         loop, bridge, analysis, simulator = rows
@@ -500,8 +519,8 @@ class SyntheticLinkTests(unittest.TestCase):
             ("extra down link", (*rows, extra_down)),
             ("omitted TAP", rows[:-1]),
             ("duplicate index", (loopback(XDP_DISABLED, index=INDEX), bridge, analysis, simulator)),
-            ("duplicate name", (loop, bridge, analysis, member(6, NAME, flags=MULTI))),
-            ("wrong TAP master", (loop, bridge, member(master=BRIDGE_INDEX + 1, flags=MULTI), simulator)),
+            ("duplicate name", (loop, bridge, analysis, member(6, NAME, flags=MULTI, paired=True))),
+            ("wrong TAP master", (loop, bridge, member(master=BRIDGE_INDEX + 1, flags=MULTI, paired=True), simulator)),
             ("unproved loopback XDP", (loopback(), bridge, analysis, simulator)),
             ("foreign link instead of loopback", (extra_down, bridge, analysis, simulator)),
         ):
@@ -512,7 +531,7 @@ class SyntheticLinkTests(unittest.TestCase):
     def test_paired_inventory_refuses_filtered_data_or_unsuccessful_completion(self) -> None:
         expected, rows = paired_namespace_rows()
         for reply in (
-            b"".join((*rows[:-1], member(6, "chans0"), done())),
+            b"".join((*rows[:-1], member(6, "chans0", paired=True), done())),
             b"".join(rows) + done(flags=MULTI | FILTERED),
             b"".join(rows) + done(flags=MULTI | 0x10),
             b"".join(rows) + done(status=-ENOBUFS),

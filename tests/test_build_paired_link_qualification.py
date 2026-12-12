@@ -23,6 +23,7 @@ from test_netem_module import INFO, module, signed
 from test_runtime_elf_dependencies import dependency_elf
 from tools import build_paired_link_qualification as image
 from tools import build_package as package
+from tools import qualify_paired_link_guest as paired_guest
 
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +39,17 @@ _MODULES = (
 _GUEST = "tools/qualify_paired_link_guest.py"
 _FRAME_GUEST = "tools/qualify_link_guest.py"
 _INIT = "fixtures/paired_link_qualification_init.sh"
+
+
+class PairedLinkSetupTests(unittest.TestCase):
+    def test_both_persistent_taps_request_explicit_uid_zero_and_virtio_headers(self):
+        with patch.object(paired_guest, "_run") as run, patch.object(paired_guest, "_set_guest_controls"):
+            paired_guest._configure_link(30.0)
+        requests = [call.args[0] for call in run.call_args_list if call.args[0][1] == "tuntap"]
+        self.assertEqual(requests, [
+            ("/usr/sbin/ip", "tuntap", "add", "dev", name, "mode", "tap", "user", "0", "vnet_hdr")
+            for name in ("chana0", "chsim0")
+        ])
 
 
 @unittest.skipUnless(sys.platform == "linux", "Requires a POSIX shell and Linux symlink behavior")

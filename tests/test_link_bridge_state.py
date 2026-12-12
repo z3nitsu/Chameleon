@@ -20,6 +20,9 @@ TOPOLOGY = LinkTopologyPolicy(
 BRIDGE_INDEX = POLICY.bridge.ifindex
 XDP_DETACHED = attr(43, attr(2, b"\0"))
 XDP_ATTACHED = attr(43, attr(2, b"\1") + integer(4, 13) + integer(5, 13))
+# IFLA_TUN_TYPE, OWNER, PI, VNET_HDR, PERSIST and MULTI_QUEUE.
+TAP_FIELDS = attr(3, b"\2") + integer(1, 0) + attr(4, b"\0") + attr(5, b"\1") + attr(6, b"\1") + attr(7, b"\0")
+ONE_TX_QUEUE = integer(31, 1)
 
 
 def info_link(index: int, name: str, *info: bytes, master: bytes = b"", xdp: bytes = XDP_DETACHED) -> bytes:
@@ -33,10 +36,14 @@ def bridge(*extra: bytes, xdp: bytes = XDP_DETACHED) -> bytes:
     return info_link(BRIDGE_INDEX, POLICY.bridge.name, attr(1, b"bridge\0"), attr(2, b"".join(fields)), xdp=xdp)
 
 
-def tap(index: int, name: str, *extra: bytes, tun_mode: int = 2, xdp: bytes = XDP_DETACHED) -> bytes:
-    fields = b"".join(attr(kind, b"\0") for kind in (4, 10, 12, 29, 32, 33, 43)) + attr(31, b"\0\0")
-    return info_link(index, name, attr(1, b"tun\0"), attr(2, attr(3, bytes([tun_mode])) + attr(6, b"\1")),
-                     attr(4, b"bridge\0"), attr(5, fields + b"".join(extra)), master=integer(10, BRIDGE_INDEX), xdp=xdp)
+def tap(
+    index: int, name: str, *extra: bytes, tun: bytes = TAP_FIELDS, queues: bytes = ONE_TX_QUEUE,
+    proxy_flag: int | None = None, xdp: bytes = XDP_DETACHED,
+) -> bytes:
+    fields = b"".join(attr(kind, bytes([kind == proxy_flag])) for kind in (4, 10, 12, 29, 32, 33, 43))
+    return info_link(index, name, attr(1, b"tun\0"), attr(2, tun), attr(4, b"bridge\0"),
+                     attr(5, fields + attr(31, b"\0\0") + b"".join(extra)),
+                     master=integer(10, BRIDGE_INDEX), xdp=xdp) + queues
 
 
 ANALYSIS = tap(21, POLICY.analysis.tap_name)
@@ -57,6 +64,9 @@ class BridgeLinkStateTests(unittest.TestCase):
         self.assertEqual((result.vlan_filtering, result.vlan_default_pvid, result.group_forward_mask), (False, 0, 0))
         self.assertEqual(result.analysis.link.name, POLICY.analysis.tap_name)
         self.assertEqual(result.simulator.link.name, POLICY.simulator.tap_name)
+        for port in (result.analysis, result.simulator):
+            self.assertEqual(port.link.num_tx_queues, 1)
+            self.assertIs(port.link.tun_packet_info, False)
         for link in (result.bridge, result.analysis.link, result.simulator.link):
             self.assertIs(link.xdp_attached, False)
         self.assertEqual(result.analysis.backup_ifindex, None)
@@ -73,13 +83,48 @@ class BridgeLinkStateTests(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaisesRegex(RouteNetlinkError, "empty VLAN database"):
                 read_bridge_link_state(TOPOLOGY)
 
-    def test_refuses_unenrolled_and_nonpersistent_tap_members(self) -> None:
-        for rows in ((ANALYSIS,), (ANALYSIS, ANALYSIS, SIMULATOR), (ANALYSIS, tap(22, "foreign")),
-                     (ANALYSIS, tap(22, POLICY.simulator.tap_name, tun_mode=1))):
+    def test_refuses_unenrolled_tap_members(self) -> None:
+        for rows in ((ANALYSIS,), (ANALYSIS, ANALYSIS, SIMULATOR), (ANALYSIS, tap(22, "foreign"))):
             self.members.return_value = rows
             with self.subTest(rows=rows), self.assertRaises(RouteNetlinkError):
                 read_bridge_link_state(TOPOLOGY)
         self.vlans.assert_not_called()
+
+    def assert_tap_refused(self, *, tun: bytes = TAP_FIELDS, queues: bytes = ONE_TX_QUEUE) -> None:
+        cases = (
+            (tap(21, POLICY.analysis.tap_name, tun=tun, queues=queues), SIMULATOR),
+            (ANALYSIS, tap(22, POLICY.simulator.tap_name, tun=tun, queues=queues)),
+        )
+        for role, rows in zip(("analysis", "simulator"), cases, strict=True):
+            self.members.return_value = rows
+            self.vlans.reset_mock()
+            with self.subTest(role=role):
+                with self.assertRaises(RouteNetlinkError):
+                    read_bridge_link_state(TOPOLOGY)
+                self.vlans.assert_not_called()
+
+    def test_requires_explicit_root_owner_and_no_group_on_each_tap(self) -> None:
+        owner = integer(1, 0)
+        for field in (b"", integer(1, 1000), attr(1, b"\0"), owner * 2, integer(1 | 0x8000, 0),
+                      owner + integer(2, 0), owner + integer(2, 1000)):
+            with self.subTest(owner_and_group=field):
+                self.assert_tap_refused(tun=TAP_FIELDS.replace(owner, field))
+
+    def test_requires_complete_single_queue_tap_framing_on_each_port(self) -> None:
+        for kind, expected, wrong in ((3, 2, 1), (4, 0, 1), (5, 1, 0), (6, 1, 0), (7, 0, 1)):
+            field = attr(kind, bytes([expected]))
+            for replacement in (b"", field * 2, attr(kind, bytes([wrong])), attr(kind, b"\xff"),
+                                integer(kind, expected), attr(kind | 0x8000, bytes([expected]))):
+                with self.subTest(kind=kind, replacement=replacement):
+                    self.assert_tap_refused(tun=TAP_FIELDS.replace(field, replacement))
+        for extra in (integer(8, 1), integer(9, 0), attr(10, b"\0")):
+            with self.subTest(extra=extra):
+                self.assert_tap_refused(tun=TAP_FIELDS + extra)
+
+    def test_requires_one_explicit_tx_queue_on_each_tap(self) -> None:
+        for queues in (b"", integer(31, 0), integer(31, 2), attr(31, b"\1"), ONE_TX_QUEUE * 2):
+            with self.subTest(queues=queues):
+                self.assert_tap_refused(queues=queues)
 
     def test_refuses_missing_or_attached_xdp_on_each_enrolled_interface(self) -> None:
         for state in (b"", XDP_ATTACHED):
@@ -101,7 +146,7 @@ class BridgeLinkStateTests(unittest.TestCase):
             with self.subTest(option=option), self.assertRaises(RouteNetlinkError):
                 read_bridge_link_state(TOPOLOGY)
         for flag in (10, 12, 32, 43):
-            self.members.return_value = ANALYSIS, SIMULATOR.replace(attr(flag, b"\0"), attr(flag, b"\1"))
+            self.members.return_value = ANALYSIS, tap(22, POLICY.simulator.tap_name, proxy_flag=flag)
             with self.subTest(flag=flag), self.assertRaisesRegex(RouteNetlinkError, "proxying or neighbor suppression"):
                 read_bridge_link_state(TOPOLOGY)
         self.members.return_value = ANALYSIS, SIMULATOR

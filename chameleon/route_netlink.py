@@ -68,9 +68,12 @@ _XDP_ATTACHED_NONE = 0
 _XDP_ATTACHED_MULTI = 4
 _IFLA_INFO_KIND = 1
 _IFLA_INFO_DATA = 2
+_IFLA_TUN_OWNER = 1
 _IFLA_TUN_TYPE = 3
 _IFLA_TUN_PI = 4
+_IFLA_TUN_VNET_HDR = 5
 _IFLA_TUN_PERSIST = 6
+_IFLA_TUN_MULTI_QUEUE = 7
 _IFF_TUN = 1
 _IFF_TAP = 2
 _TCA_DUMP_INVISIBLE = 10
@@ -175,8 +178,26 @@ def _ascii_attribute(data: memoryview | None, pattern: re.Pattern[bytes], maximu
     raise RouteNetlinkError("Linux returned a missing or noncanonical link name or kind.")
 
 
+def _require_paired_tap(data: memoryview) -> None:
+    # Linux omits an unset owner. Without either owner or group the TUN
+    # attachment check imposes no credential restriction on an existing TAP.
+    # Accept only the provisioned UID and single-queue framing. A group or
+    # multi-queue counters would be additional attributes outside this profile.
+    fields = _attributes(data, scalars=(
+        _IFLA_TUN_OWNER, _IFLA_TUN_TYPE, _IFLA_TUN_PI, _IFLA_TUN_VNET_HDR, _IFLA_TUN_PERSIST, _IFLA_TUN_MULTI_QUEUE,
+    ), reject_unknown=True)
+    if fields.get(_IFLA_TUN_OWNER) != _U32.pack(0):
+        raise RouteNetlinkError("Each paired TAP requires an explicit owner UID of zero.")
+    if (
+        fields.get(_IFLA_TUN_TYPE) != bytes((_IFF_TAP,)) or fields.get(_IFLA_TUN_PERSIST) != b"\1"
+        or fields.get(_IFLA_TUN_PI) != b"\0" or fields.get(_IFLA_TUN_VNET_HDR) != b"\1"
+        or fields.get(_IFLA_TUN_MULTI_QUEUE) != b"\0"
+    ):
+        raise RouteNetlinkError("The paired TAP lacks the required persistent single-queue virtio framing.")
+
+
 def _kind_and_tun_fields(
-    data: memoryview | None,
+    data: memoryview | None, *, paired: bool,
 ) -> tuple[str | None, Literal["tun", "tap"] | None, bool | None, bool | None]:
     if data is None:
         return None, None, None, None
@@ -190,6 +211,9 @@ def _kind_and_tun_fields(
         return kind, None, None, None
     if tun_data is None:
         raise RouteNetlinkError("Linux did not report TUN/TAP attributes.")
+    if paired:
+        _require_paired_tap(tun_data)
+        return kind, "tap", True, False
     tun = _attributes(tun_data, scalars=(_IFLA_TUN_TYPE, _IFLA_TUN_PERSIST, _IFLA_TUN_PI))
     mode = tun.get(_IFLA_TUN_TYPE)
     persistent = tun.get(_IFLA_TUN_PERSIST)
@@ -244,7 +268,9 @@ def _link_header(payload: bytes, ifindex: int | None) -> tuple[int, bool]:
     return observed_index, bool(observed_flags & _IFF_UP)
 
 
-def _link_identity(payload: bytes, ifindex: int | None = None, expected_name: str | None = None) -> LinkIdentity:
+def _link_identity(
+    payload: bytes, ifindex: int | None = None, expected_name: str | None = None, *, paired: bool = False,
+) -> LinkIdentity:
     observed_index, admin_up = _link_header(payload, ifindex)
     attributes = _attributes(
         memoryview(payload)[_IFINFO.size:], scalars=(_IFLA_IFNAME, _IFLA_MASTER, _IFLA_NUM_TX_QUEUES),
@@ -262,7 +288,7 @@ def _link_identity(payload: bytes, ifindex: int | None = None, expected_name: st
         if not 0 < master_index <= _MAX_IFINDEX or master_index == observed_index:
             raise RouteNetlinkError("Linux returned an invalid interface master index.")
 
-    kind, tun_mode, persistent, packet_info = _kind_and_tun_fields(attributes.get(_IFLA_LINKINFO))
+    kind, tun_mode, persistent, packet_info = _kind_and_tun_fields(attributes.get(_IFLA_LINKINFO), paired=paired)
     xdp = _xdp_attachment(attributes.get(_IFLA_XDP))
     queues = attributes.get(_IFLA_NUM_TX_QUEUES)
     num_tx_queues = None
@@ -272,6 +298,8 @@ def _link_identity(payload: bytes, ifindex: int | None = None, expected_name: st
         num_tx_queues = _U32.unpack(queues)[0]
         if num_tx_queues == 0:
             raise RouteNetlinkError("Linux returned an invalid TX queue count.")
+    if paired and kind == "tun" and num_tx_queues != 1:
+        raise RouteNetlinkError("Each paired TAP must report exactly one TX queue.")
     return LinkIdentity(
         observed_index, name, admin_up, master_index, kind, tun_mode, persistent, xdp, num_tx_queues, packet_info,
     )
@@ -477,7 +505,7 @@ def require_paired_link_inventory(links: tuple[LinkIdentity, ...], *, deadline: 
     indices: set[int] = set()
     names: set[str] = set()
     for payload in records:
-        link = _link_identity(payload)
+        link = _link_identity(payload, paired=True)
         if link.ifindex in indices or link.name in names:
             raise RouteNetlinkError("Linux returned a duplicate link in the paired namespace inventory.")
         indices.add(link.ifindex)

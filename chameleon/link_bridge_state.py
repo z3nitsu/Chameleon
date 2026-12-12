@@ -134,7 +134,7 @@ def read_bridge_link_state(policy: LinkTopologyPolicy) -> BridgeLinkState:
                 policy.simulator_ifindex: policy.link.simulator.tap_name}
     ports: dict[int, BridgePortState] = {}
     for row in _bridge_member_payloads(enrolled.ifindex):
-        link = _link_identity(row)
+        link = _link_identity(row, paired=True)
         if expected.get(link.ifindex) != link.name or link.ifindex in ports:
             raise RouteNetlinkError("Linux bridge membership differs from the enrolled TAP pair")
         ports[link.ifindex] = _port(link, row, enrolled.ifindex)
