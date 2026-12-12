@@ -9,7 +9,7 @@ from .events import Event
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import CoverageRecord
 from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
-from .network_smoke_store import verify_paired_http_events, verify_paired_packet_events
+from .network_smoke_store import verify_paired_http_events, verify_paired_packet_events, verify_paired_raw_collectors
 from .resource_qualification import ResourceQualificationError, verify_qemu_resource_events
 
 
@@ -21,6 +21,7 @@ class VerifiedTimeline:
 
 def verify_recorded_collectors(bundle: EvidenceBundle, events: tuple[Event, ...]) -> tuple[CoverageRecord, ...]:
     """Rebuild claimed observations from verified files, including unavailable capture states."""
+    verify_paired_raw_collectors(bundle, events)
     verify_paired_packet_events(bundle, verified_events=events)
     verify_paired_http_events(bundle, verified_events=events)
     if claims_managed_blackout_observations(bundle.manifest.run):

@@ -23,7 +23,7 @@ from .events import ClockBasis, Event, EventType, ResourceSample
 from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .network_smoke_evidence import NetworkSmokeTraceLimitError, network_smoke_collection_profile, verify_network_smoke_trace
-from .network_smoke_store import verify_paired_http_events, verify_paired_packet_events
+from .network_smoke_store import verify_paired_http_events, verify_paired_packet_events, verify_paired_raw_collectors
 from .normalization import BLACKOUT_NORMALIZATION_VERSION, NORMALIZATION_VERSION, NormalizationError, normalize_events
 from .paired_dns_measurement_evidence import claims_paired_dns_measurement, verify_paired_dns_measurement_evidence
 from .resource_qualification import ResourceQualificationError, verify_qemu_resource_events
@@ -284,6 +284,7 @@ def _read_run(bundle: EvidenceBundle, *, include_broker_measurements: bool = Tru
         if claims_paired_dns_measurement(manifest.run):
             verify_paired_dns_measurement_evidence(bundle, events)
         else:
+            verify_paired_raw_collectors(bundle, events)
             verify_paired_packet_events(bundle, verified_events=events)
         verify_paired_http_events(bundle, verified_events=events)
     except EvidenceError as exc:

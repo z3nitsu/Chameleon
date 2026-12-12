@@ -821,6 +821,18 @@ def claims_zero_nic_resource_evidence(bundle: EvidenceBundle) -> bool:
     )
 
 
+def verify_paired_raw_collectors(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
+    """Enrollment, startup and queue records cannot supply normalized events or scopes."""
+    raw_sources = {PAIRED_ENROLLMENT_COLLECTOR.id, PAIRED_STARTUP_COLLECTOR.id, PAIRED_QDISC_COLLECTOR.id}
+    manifest = bundle.manifest
+    if (
+        any(event.collector.id in raw_sources for event in events)
+        or any(scope.collector_id in raw_sources for scope in manifest.coverage)
+        or any(source in raw_sources for source, _ in manifest.run.required_coverage)
+    ):
+        raise NetworkSmokeStoreError("Raw-only paired collectors cannot report events or coverage")
+
+
 def _require_paired_packet_sources(coverage: tuple[CoverageRecord, ...], events: tuple[Event, ...]) -> None:
     kinds = (*_DNS_TYPES, *_TCP_TYPES)
     source = PCAP_COLLECTOR.id

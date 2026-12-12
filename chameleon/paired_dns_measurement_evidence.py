@@ -19,7 +19,7 @@ from .network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, PA
 from .network_smoke_evidence import _STDOUT_ID, network_smoke_collection_profile
 from .network_smoke_store import (
     DNS_PCAP_ARTIFACT, _read_verified_paired_packets, read_paired_qdisc_evidence, read_paired_resource_events,
-    verify_paired_http_events,
+    verify_paired_http_events, verify_paired_raw_collectors,
 )
 from .network_smoke_trace import COLLECTOR_ID, DNS_QDISC_COLLECTOR_VERSION, MEASUREMENT_COLLECTOR_VERSION
 from .packet_capture_pcap import iter_managed_pcap
@@ -101,14 +101,13 @@ def _verify_auxiliary_collectors(bundle: EvidenceBundle, events: tuple[Event, ..
     enrolled = set(run.collectors)
     if not required <= enrolled <= (required | optional) or (enrolled & resources) not in (set(), resources):
         raise PairedDnsMeasurementEvidenceError("The bundle requires the reviewed DNS measurement collector roster")
-    raw_sources = {PAIRED_ENROLLMENT_COLLECTOR.id, PAIRED_STARTUP_COLLECTOR.id, PAIRED_QDISC_COLLECTOR.id}
-    if (
-        any(event.collector.id in raw_sources for event in events)
-        or any(scope.collector_id in raw_sources for scope in manifest.coverage)
-        or {item.artifact_id for item in manifest.artifacts if item.collector_id == PAIRED_ENROLLMENT_COLLECTOR.id}
-        != {PAIRED_ENROLLMENT_ARTIFACT}
-    ):
-        raise PairedDnsMeasurementEvidenceError("The raw-only paired collectors have unexpected observations or artifacts")
+    try:
+        verify_paired_raw_collectors(bundle, events)
+    except EvidenceError as exc:
+        raise PairedDnsMeasurementEvidenceError(str(exc)) from exc
+    enrollment = {item.artifact_id for item in manifest.artifacts if item.collector_id == PAIRED_ENROLLMENT_COLLECTOR.id}
+    if enrollment != {PAIRED_ENROLLMENT_ARTIFACT}:
+        raise PairedDnsMeasurementEvidenceError("Unexpected paired enrollment artifacts")
     if http in enrolled:
         verify_paired_http_events(bundle, verified_events=events)
     if resources <= enrolled:
