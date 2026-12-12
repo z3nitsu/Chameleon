@@ -110,6 +110,10 @@ The verifier rechecks the original supervisor frames, exact analysis exit and pr
 
 The report links each guest receipt to its original TAP records and separates datagrams observed before the cutoff, elapsed receive cutoffs, and late datagrams. Guest elapsed bounds include endpoint processing and scheduling. Use separate controls to establish device-specific loss or a shaping effect. Replay and strict comparison verify the same retained analysis and capture scope. Replay can reproduce the reviewed inputs even when the recorded measurements were inconclusive. [Collection scope](COLLECTION.md#paired-network-smoke-startup)
 
+For a DNS queue run, add `--include-query-checksums` to the verification command to request a version 3 report. The `query_checksums` section lists the eight scheduled queries and the terminal query separately. It checks every original TAP query, including attempts with no retained simulator ingress observation. Each observation gives the SHA-256 of the complete frame and a reference to the containing PCAP or simulator queue record. A missing simulator observation appears as `null`.
+
+The verifier accepts a valid full checksum or the exact partial sum for the enrolled UDP pseudo-header. It checks the rest of the frame against the enrolled query. An invalid checksum prevents the extended report. The recorded form alone cannot identify which component performed checksum completion or prove delivery. This check excludes replies and does not change the default study report.
+
 For a queue run using [100% simulator egress loss](../examples/dns-full-loss.v1.json), the full-loss report checks permanent neighbors, eight receive cutoffs, eight matched simulator ingress observations, zero DNS replies recorded at the TAP, and a positive aggregate queue drop count. It distinguishes a partial ingress record from a legacy run for which per-attempt ingress is unavailable. Attributing a particular dropped reply also requires evidence that the simulator offered it to the queue.
 
 ### Compare paired DNS measurement cohorts

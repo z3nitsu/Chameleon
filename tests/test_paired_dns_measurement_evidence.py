@@ -4,6 +4,7 @@
 from base64 import b64encode
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+from hashlib import sha256
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
@@ -134,7 +135,7 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
 
     def seal_queue(
         self, run_id=_BASELINE, *, change_ingress=False, permanent=True, full_loss=False, no_replies=False,
-        ingress_indices=None, changed_attempt=None,
+        ingress_indices=None, changed_attempt=None, first_tap_checksum=None,
     ):
         staged = self.staged
         provenance = staged.provenance
@@ -198,6 +199,9 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
         )
         staged.store.stage_simulator_readiness(run_id, staged.prefix, host_admission=admission)
         captured, packets = self.transcript(queue=True, no_replies=no_replies)
+        if first_tap_checksum is not None:
+            first_query = packets[0]
+            packets = (first_query[:40] + first_tap_checksum + first_query[42:], *packets[1:])
         staged.store.stage_capture(run_id, captured)
         staged.store.stage_dns_capture(run_id, envelope(capture(*packets, tap), run_id=run_id, kernel_packets=len(packets) + 1))
         console = staged.prefix + b"\n" + after
@@ -216,6 +220,72 @@ class PairedDnsMeasurementEvidenceTests(unittest.TestCase):
         self.assertNotEqual(window["terminal_query"]["tap_frame_sha256"], window["terminal_query"]["simulator_frame_sha256"])
         record = bundle.inspect(RawReference.from_mapping(window["after"]["record"]))
         self.assertTrue(record.startswith(b"CHAMELEON_PAIRED_QDISC_V2 "))
+
+    def _checksums(self, bundle):
+        return verify_paired_dns_measurement(bundle, manifest_sha256=bundle.manifest.sha256, include_query_checksums=True)
+
+    def test_query_checksum_cli_preserves_sparse_ingress_and_exact_frame_references(self):
+        indices = (0, 2, 7)
+        bundle = self.seal_queue(ingress_indices=indices)
+        original = self.read(bundle)
+        self.assertEqual(original["schema_version"], 2)
+        self.assertNotIn("query_checksums", original)
+        report = self._checksums(bundle)
+        self.assertEqual(report["schema_version"], 3)
+        self.assertEqual(report["queue_window"], original["queue_window"])
+        self.assertEqual(report["attempts"], original["attempts"])
+        checksums = report["query_checksums"]
+        self.assertEqual([row["index"] for row in checksums["attempts"]], list(range(ATTEMPT_COUNT)))
+        window = original["queue_window"]
+        for row in [*checksums["attempts"], checksums["terminal"]]:
+            index = row.get("index")
+            if index is None:
+                expected = self.query_frame(TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID)
+                reference = window["terminal_query"]["tap_record"]
+            else:
+                expected = self.query_frame(*attempt_identity(index))
+                reference = original["attempts"][index]["tap_query"]
+            point = row["tap"]
+            self.assertEqual(point["record"], reference)
+            self.assertEqual(bundle.inspect(RawReference.from_mapping(point["record"]))[16:], expected)
+            self.assertEqual((point["form"], point["frame_sha256"]), ("full", sha256(expected).hexdigest()))
+            if index is not None and index not in indices:
+                self.assertIsNone(row["simulator"])
+                continue
+            point = row["simulator"]
+            self.assertEqual(point["record"], window["after"]["record"])
+            partial = expected[:40] + PARTIAL[40:42] + expected[42:]
+            self.assertIn(b64encode(partial), bundle.inspect(RawReference.from_mapping(point["record"])))
+            self.assertEqual((point["form"], point["frame_sha256"]), ("partial", sha256(partial).hexdigest()))
+
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            code = main(["evidence", "verify-paired-dns-measurement", str(self.staged.root), _BASELINE,
+                         "--manifest-sha256", bundle.manifest.sha256, "--include-query-checksums"])
+        self.assertEqual((code, err.getvalue()), (0, ""))
+        self.assertEqual(json.loads(out.getvalue()), {"ok": True, **json.loads(json.dumps(report))})
+        self.assertEqual(self.read(bundle), original)
+
+    def test_legacy_query_checksums_keep_partial_tap_and_unobserved_simulator_attempts(self):
+        report = self._checksums(self.seal_queue(first_tap_checksum=PARTIAL[40:42]))
+        checksums = report["query_checksums"]
+        self.assertNotIn("attempt_ingress", report["queue_window"])
+        self.assertEqual([row["tap"]["form"] for row in checksums["attempts"]], ["partial"] + ["full"] * (ATTEMPT_COUNT - 1))
+        self.assertTrue(all(row["simulator"] is None for row in checksums["attempts"]))
+        self.assertEqual(checksums["terminal"]["simulator"]["form"], "partial")
+
+    def test_query_checksums_reject_invalid_tap_even_without_a_simulator_observation(self):
+        bundle = self.seal_queue(ingress_indices=(1, 7), first_tap_checksum=b"\0\0")
+        self.assertEqual(self.read(bundle)["queue_window"]["attempt_ingress"]["observed_count"], 2)
+        with self.assertRaisesRegex(PairedDnsMeasurementEvidenceError, "UDP checksum"):
+            self._checksums(bundle)
+
+    def test_query_checksums_require_queue_profile(self):
+        bundle = self.seal()
+        self.assertEqual(self.read(bundle)["schema_version"], 1)
+        with self.assertRaisesRegex(PairedDnsMeasurementEvidenceError, "queue measurement"):
+            self._checksums(bundle)
+        with self.assertRaisesRegex(PairedDnsMeasurementEvidenceError, "boolean"):
+            verify_paired_dns_measurement(bundle, manifest_sha256=bundle.manifest.sha256, include_query_checksums=1)
 
     def test_full_loss_queue_report_requires_cutoffs_and_preserves_aggregate_drops(self):
         bundle = self.seal_queue(full_loss=True, no_replies=True, ingress_indices=tuple(range(ATTEMPT_COUNT)))

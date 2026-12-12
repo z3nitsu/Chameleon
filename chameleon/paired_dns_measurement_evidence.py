@@ -13,6 +13,7 @@ from .evidence_manifest import EvidenceError, RunMetadata, _SHA256
 from .events import Event, RawReference
 from .fixture_receipts import FixtureId
 from .http_log import HTTP_LOG_COLLECTOR
+from .network_frames import UdpFrame
 from .network_smoke_analysis_evidence import NetworkSmokeAnalysisEvidenceError, verify_completed_network_smoke_analysis
 from .network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS
 from .network_smoke_evidence import _STDOUT_ID, network_smoke_collection_profile
@@ -35,7 +36,10 @@ from .paired_qdisc_console import PairedQdiscObservation
 from .paired_qdisc_evidence import PAIRED_QDISC_COLLECTOR
 from .paired_resource_evidence import PAIRED_RESOURCE_COLLECTORS
 from .pcap import PCAP_COLLECTOR
-from .simulator_dns_terminal import SimulatorDnsTerminalError, scheduled_dns_frame_identity, terminal_dns_frame_identity
+from .simulator_dns_terminal import (
+    SimulatorDnsTerminalError, _expected_attempt, _expected_terminal, _query_wire_form,
+    scheduled_dns_frame_identity, terminal_dns_frame_identity,
+)
 from .simulator_paired_console import PairedSimulatorConsoleReadiness
 
 
@@ -288,7 +292,54 @@ def _queue_report(window: _MeasuredQueueWindow) -> dict[str, object]:
     return report
 
 
-def verify_paired_dns_measurement(bundle: EvidenceBundle, *, manifest_sha256: str) -> dict[str, object]:
+def _checksum_point(frame: bytes, expected: UdpFrame, reference: RawReference) -> dict[str, object]:
+    form = _query_wire_form(frame, expected)
+    if form is None:
+        raise PairedDnsMeasurementEvidenceError("The enrolled DNS query has an invalid frame or UDP checksum")
+    return {"form": form, "frame_sha256": sha256(frame).hexdigest(), "record": reference.to_dict()}
+
+
+def _query_checksum_report(measured: _MeasuredRun) -> dict[str, object]:
+    """Classify the original query bytes at each available observation point."""
+    window = measured.window
+    if window is None:
+        raise PairedDnsMeasurementEvidenceError("Query checksum verification requires a paired DNS queue measurement")
+    after = window.counters.after
+    assert after.terminal is not None
+    packets = window.packets
+    expected = _expected_terminal(measured.provenance.analysis_peer, measured.provenance.simulator_peer)
+    observations = {item.index: item.frame for item in after.ingress or ()}
+    attempts = []
+    for match, tap in zip(packets.attempts, packets.attempt_query_frames, strict=True):
+        index = match.receipt.index
+        query = _expected_attempt(expected, index)
+        simulator = observations.get(index)
+        attempts.append({
+            "index": index, "tap": _checksum_point(tap, query, match.query),
+            "simulator": None if simulator is None else _checksum_point(simulator, query, after.raw_ref),
+        })
+    return {
+        "attempts": attempts,
+        "terminal": {
+            "tap": _checksum_point(packets.terminal_frame, expected, packets.terminal_query),
+            "simulator": _checksum_point(after.terminal.frame, expected, after.raw_ref),
+        },
+        "limitations": [
+            "Partial denotes the exact folded UDP pseudo-header sum in the original query bytes.",
+            "The checksum field alone cannot identify an offload setting, subsequent completion or delivery.",
+            "A missing simulator record leaves the checksum at ingress unknown. Replies are outside this check.",
+        ],
+    }
+
+
+def verify_paired_dns_measurement(
+    bundle: EvidenceBundle, *, manifest_sha256: str, include_query_checksums: bool = False,
+) -> dict[str, object]:
     """Report guest cutoff outcomes and original peer records from one pinned run."""
+    if type(include_query_checksums) is not bool:
+        raise PairedDnsMeasurementEvidenceError("Query checksum selection requires a boolean")
     measured, matches = _match_measurement_bundle(bundle, manifest_sha256=manifest_sha256)
-    return _measurement_report(bundle, measured, matches)
+    report = _measurement_report(bundle, measured, matches)
+    if include_query_checksums:
+        report.update(schema_version=3, query_checksums=_query_checksum_report(measured))
+    return report
