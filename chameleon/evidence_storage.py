@@ -49,6 +49,16 @@ class EvidenceStoragePolicy:
         ):
             raise ConfigurationError("Independent evidence requires a bounded device, inode and positive capacity limits")
 
+    def claim_name(self, *, state_root: Path, state_identity: LogIdentity, deployment_sha256: str) -> str:
+        """Derive the original claim marker without opening the enrolled mount."""
+        return sha256(canonical_json({
+            "schema_version": 1,
+            "deployment_sha256": deployment_sha256,
+            "state_root": state_root.as_posix(),
+            "state_identity": asdict(state_identity),
+            "evidence_storage": asdict(self),
+        })).hexdigest()
+
     @classmethod
     def from_mapping(cls, value: object) -> EvidenceStoragePolicy:
         fields = {"directory", "directory_identity", "capacity_bytes", "inode_capacity"}
@@ -172,13 +182,9 @@ class EvidenceStorageBinding:
 
     @property
     def _claim_name(self) -> str:
-        return sha256(canonical_json({
-            "schema_version": 1,
-            "deployment_sha256": self.deployment_sha256,
-            "state_root": self.state_root.as_posix(),
-            "state_identity": asdict(self.state_identity),
-            "evidence_storage": asdict(self.policy),
-        })).hexdigest()
+        return self.policy.claim_name(
+            state_root=self.state_root, state_identity=self.state_identity, deployment_sha256=self.deployment_sha256,
+        )
 
     def _claim(self, *, create: bool, require_empty: bool) -> None:
         expected = self._claim_name

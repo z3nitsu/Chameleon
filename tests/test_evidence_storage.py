@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from dataclasses import asdict, replace
+from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import stat
@@ -22,6 +24,18 @@ BLOCKS, BLOCK_BYTES, INODES = 64, 4096, 80
 
 
 class PolicyTests(unittest.TestCase):
+    def test_claim_name_preserves_the_original_registration_format_offline(self):
+        policy = EvidenceStoragePolicy(EVIDENCE_PATH, LogIdentity(EVIDENCE_DEVICE, 4), BLOCKS * BLOCK_BYTES, INODES)
+        state = Path("control").absolute()
+        identity = LogIdentity(STATE_DEVICE, 6)
+        expected = json.dumps({
+            "schema_version": 1, "deployment_sha256": DEPLOYMENT, "state_root": state.as_posix(),
+            "state_identity": asdict(identity), "evidence_storage": asdict(policy),
+        }, sort_keys=True, separators=(",", ":")).encode("ascii")
+        self.assertEqual(policy.claim_name(
+            state_root=state, state_identity=identity, deployment_sha256=DEPLOYMENT,
+        ), sha256(expected).hexdigest())
+
     def test_mapping_has_closed_shape_and_exact_types(self):
         policy = EvidenceStoragePolicy(EVIDENCE_PATH, LogIdentity(EVIDENCE_DEVICE, 4), BLOCKS * BLOCK_BYTES, INODES)
         self.assertEqual(EvidenceStoragePolicy.from_mapping(asdict(policy)), policy)
