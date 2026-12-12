@@ -40,12 +40,13 @@ def verify_link_qualification_console(path: Path, *, sha256: str, ruleset_sha256
     for line in lines:
         record = line.removesuffix(b"\r")
         length = len(line) + 1
-        if record.startswith(_STEM):
+        # Interleaved kernel text can precede a failure on the same line.
+        if _STEM in record:
             if len(offsets) >= len(expected) or record != expected[len(offsets)]:
                 raise ConfigurationError("Bridge console records differ from the expected order, ruleset, or hook counts")
             offsets.append({"offset": cursor, "length": length})
         cursor += length
-    if len(offsets) != len(expected) or (tail and (tail.startswith(_STEM) or _STEM.startswith(tail))):
+    if len(offsets) != len(expected) or (tail and (_STEM in tail or _STEM.startswith(tail))):
         raise ConfigurationError("The bridge qualification console has missing or truncated records")
 
     return {

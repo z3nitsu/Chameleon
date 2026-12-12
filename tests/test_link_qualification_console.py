@@ -57,6 +57,28 @@ class LinkQualificationConsoleTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigurationError, "ruleset"):
             self.verify(_CONSOLE, ruleset="d" * 64)
 
+    def test_rejects_embedded_markers_even_after_the_complete_sequence(self):
+        cases = {
+            "embedded duplicate": b"early notice: " + _RECORDS[0] + _CONSOLE,
+            "interleaved": _CONSOLE.replace(_RECORDS[3], b"kernel: " + _PREFIX + b"FAIL FRAME_CONTROLS\n" + _RECORDS[3]),
+            "duplicate": _CONSOLE + _RECORDS[-1],
+            "trailing failure": _CONSOLE + b"notice: " + _PREFIX + b"FAIL POWEROFF\r\n",
+            "unterminated failure": _CONSOLE + b"kernel noise " + _PREFIX + b"FAIL",
+            "partial marker": _CONSOLE + b"notice: CHAMELEON_LINK_QUALIF",
+            "partial stem": _CONSOLE + b"CHAMELEON_LI",
+        }
+        for case, raw in cases.items():
+            with self.subTest(case=case), self.assertRaises(ConfigurationError):
+                self.verify(raw)
+
+    def test_unrelated_console_noise_preserves_original_record_ranges(self):
+        noise = b"kernel: link ready\r\nother: CHAMELEON device ready\n"
+        raw = noise.join(_RECORDS) + b"reboot: Power down"
+        spans = self.verify(raw)["records"]
+        for status, original in zip(_STATUSES, _RECORDS, strict=True):
+            span = spans[status.partition(b" ")[0].decode("ascii")]
+            self.assertEqual(raw[span["offset"]:span["offset"] + span["length"]], original)
+
     def test_refuses_missing_reordered_malformed_or_failed_records_even_with_their_digest(self):
         cases = (
             b"".join(_RECORDS[:-1]),
