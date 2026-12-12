@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -162,9 +161,6 @@ def _project_argv(
                 ):
                     raise LinkRuntimeError("The QEMU root port differs from the enrolled XML projection")
                 port_seen = True
-                # The shared baseline allowlist does not include this connected-only value.
-                del props["hotplug"]
-                value = json.dumps(props, separators=(",", ":"))
             elif props.get("bus") == bus or props.get("id") in (_NIC_ALIAS, _NETDEV_ALIAS):
                 raise LinkRuntimeError("An extra QEMU device uses the dedicated PCI bus or connection alias")
         if option == "-chardev" and value.startswith("socket,"):

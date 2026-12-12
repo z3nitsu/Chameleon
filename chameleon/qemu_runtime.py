@@ -41,7 +41,7 @@ _GLOBALS = {
     "kvm-pit.lost_tick_policy=delay",
 }
 _DEVICE_KEYS = {
-    "pcie-root-port": {"id", "bus", "addr", "port", "chassis", "multifunction", "slot"},
+    "pcie-root-port": {"id", "bus", "addr", "port", "chassis", "multifunction", "slot", "hotplug"},
     "virtio-blk-pci": {"id", "bus", "addr", "drive", "bootindex", "write-cache"},
     "virtio-balloon-pci": {"id", "bus", "addr", "multifunction"},
     "isa-serial": {"id", "chardev", "index"},
@@ -196,6 +196,8 @@ def _check_devices(
             raise QemuRuntimeError("QEMU has an unsupported guest device or device property.")
         if active_id is None and driver != "isa-serial":
             raise QemuRuntimeError("The diskless direct QEMU profile allows only the enrolled serial device.")
+        if driver == "pcie-root-port" and attrs.get("hotplug", False) is not False:
+            raise QemuRuntimeError("QEMU PCIe root-port hotplug must be disabled when explicitly supplied.")
         if driver == "isa-serial":
             if serial_seen or attrs.get("id") != "serial0" or attrs.get("chardev") != "charserial0" or (
                 "index" in attrs and (type(attrs["index"]) is not int or attrs["index"] != 0)

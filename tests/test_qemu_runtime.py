@@ -75,6 +75,23 @@ class QemuRuntimeTests(unittest.TestCase):
         self.assertEqual(self.check_argv(argv_bytes(CMDLINE)), (0, 33))
         self.assertEqual(self.check_argv(argv_bytes((*CMDLINE, "-nic", "none"))), (0, 33))
 
+    def test_accepts_explicitly_disabled_hotplug_on_both_libvirt_root_ports(self):
+        args = tuple(
+            part.removesuffix("}") + ',"hotplug":false}' if part.startswith('{"driver":"pcie-root-port",') else part
+            for part in CMDLINE
+        )
+        second_port = '{"driver":"pcie-root-port","port":17,"chassis":2,"id":"pci.2","bus":"pcie.0","addr":"0x3","hotplug":false}'
+        self.assertEqual(self.check_argv(argv_bytes((*args, "-device", second_port))), (0, 33))
+
+    def test_rejects_enabled_or_non_boolean_root_port_hotplug(self):
+        for hotplug in ("true", "0", '"false"', "null"):
+            with self.subTest(hotplug=hotplug), self.assertRaisesRegex(runtime.QemuRuntimeError, "hotplug must be disabled"):
+                args = (*CMDLINE, "-device", '{"driver":"pcie-root-port","hotplug":' + hotplug + '}')
+                self.check_argv(argv_bytes(args))
+        with self.assertRaisesRegex(runtime.QemuRuntimeError, "unsupported guest device or device property"):
+            args = (*CMDLINE, "-device", '{"driver":"virtio-blk-pci","hotplug":false}')
+            self.check_argv(argv_bytes(args))
+
     def test_master_key_path_uses_only_the_bound_active_id_and_libvirt_short_name(self):
         name = DOMAIN + "-with-a-long-provider-identifier"
         args = tuple(part.replace(f"guest={DOMAIN},", f"guest={name},").replace(
