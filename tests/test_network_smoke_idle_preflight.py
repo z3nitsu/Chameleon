@@ -252,6 +252,12 @@ class NetworkSmokeIdlePreflightTests(TestCase):
             self.inspect()
         self.read_disk.assert_not_called()
 
+    def test_refuses_disk_change_time_drift_even_when_modification_time_matches(self):
+        changed = replace(STORAGE.revision, changed_ns=STORAGE.revision.changed_ns + 1)
+        self.read_disk.side_effect = (STORAGE, replace(STORAGE, revision=changed))
+        with self.assertRaisesRegex(PreflightError, "enrolled disk changed"):
+            self.inspect()
+
     def test_refuses_disk_provider_or_boot_drift_in_final_bracket(self):
         self.read_disk.side_effect = (STORAGE, replace(STORAGE, file_bytes=STORAGE.file_bytes + 1))
         with self.assertRaisesRegex(PreflightError, "enrolled disk changed"):

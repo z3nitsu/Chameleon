@@ -198,7 +198,7 @@ class BlackoutStorageTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "Requires Linux filesystem allocation counters")
 class LinuxBlackoutStorageTests(unittest.TestCase):
-    def test_readback_and_disk_growth_between_actual_filesystem_observations(self):
+    def _enrollment(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         disk = root / "offline.qcow2"
         disk.write_bytes(image(snapshot(SNAPSHOT_NAME)))
@@ -214,6 +214,31 @@ class LinuxBlackoutStorageTests(unittest.TestCase):
         )
         responses = dict(provider.current_domain(provider.static()))
         responses.update({provider.INACTIVE: domain, provider.SNAPSHOT: saved})
+        return disk, lab, responses
+
+    def test_refuses_a_timestamp_change_without_a_new_inode_length_or_allocation(self):
+        disk, lab, responses = self._enrollment()
+        initial = disk.stat()
+        observations = 0
+
+        def touch_disk(argv, *_):
+            nonlocal observations
+            if argv == provider.CURRENT:
+                observations += 1
+                if observations == 3:
+                    os.utime(disk, ns=(initial.st_atime_ns, initial.st_mtime_ns - 2_000_000_000))
+            return responses[argv]
+
+        with self.assertRaisesRegex(PreflightError, "disk changed"):
+            measure_blackout_storage(lab, Budget(RUN, monotonic() + 20), runner=touch_disk)
+        observed = disk.stat()
+        self.assertNotEqual(observed.st_mtime_ns, initial.st_mtime_ns)
+        self.assertEqual((initial.st_ino, initial.st_size, initial.st_blocks),
+                         (observed.st_ino, observed.st_size, observed.st_blocks))
+
+    def test_readback_and_disk_growth_between_actual_filesystem_observations(self):
+        disk, lab, responses = self._enrollment()
+        root = disk.parent
         budget = Budget(RUN, monotonic() + 20)
         report = measure_blackout_storage(lab, budget, runner=lambda argv, *_: responses[argv])
         self.assertEqual(report["storage"]["total_allocated_bytes"], sum(p.stat().st_blocks * 512 for p in root.iterdir()))

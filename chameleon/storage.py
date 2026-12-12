@@ -84,6 +84,20 @@ class Qcow2Metadata:
 
 
 @dataclass(frozen=True, slots=True)
+class DiskRevision:
+    """Host fields compared only during a quiescent inspection."""
+
+    group_gid: int
+    mode: int
+    modified_ns: int
+    changed_ns: int
+
+    @classmethod
+    def from_stat(cls, info: os.stat_result) -> DiskRevision:
+        return cls(info.st_gid, info.st_mode, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@dataclass(frozen=True, slots=True)
 class StorageReceipt:
     lab_binding_sha256: str
     disk_path: str
@@ -94,11 +108,15 @@ class StorageReceipt:
     allocated_bytes: int
     qcow2: Qcow2Metadata
     checked_at_utc: str
+    revision: DiskRevision = field(kw_only=True, repr=False)
     scope: str = field(default="offline-qcow2-metadata", init=False)
     live_containment_verified: bool = field(default=False, init=False)
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        # Keep transient filesystem metadata out of the public receipt.
+        report = asdict(self)
+        del report["revision"]
+        return report
 
 
 def _read_at(stream: BinaryIO, offset: int, count: int, file_size: int) -> bytes:
@@ -210,13 +228,12 @@ def _open_disk(path: PurePosixPath, owner: int) -> int:
         os.close(descriptor)
 
 
-def _disk_facts(info: os.stat_result) -> tuple[int, ...]:
+def _disk_facts(info: os.stat_result) -> tuple[int | DiskRevision, ...]:
     blocks = getattr(info, "st_blocks", None)
     if type(blocks) is not int or blocks < 0:
         raise StorageError("The bound disk has no valid filesystem allocation counter")
     return (
-        info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
-        info.st_size, info.st_ctime_ns, info.st_mtime_ns, blocks,
+        info.st_dev, info.st_ino, info.st_uid, info.st_nlink, info.st_size, blocks, DiskRevision.from_stat(info),
     )
 
 
@@ -283,5 +300,5 @@ def inspect_storage(binding: LabBinding, policy: StoragePolicy) -> StorageReceip
         raise StorageError("The enrolled disk could not be safely opened or read") from exc
     return StorageReceipt(
         binding.sha256, binding.disk_path, info.st_dev, info.st_ino, info.st_uid, info.st_size,
-        info.st_blocks * 512, image, datetime.now(UTC).isoformat(),
+        info.st_blocks * 512, image, datetime.now(UTC).isoformat(), revision=DiskRevision.from_stat(info),
     )

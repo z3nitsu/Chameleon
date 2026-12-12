@@ -188,7 +188,12 @@ class StoragePolicyObservationTests(unittest.TestCase):
             ):
                 storage_os.fstat.side_effect = fixture_stat
                 initial = reopened = 48
-                self.assertEqual(inspect_storage(_BINDING, policy).allocated_bytes, 48 * 512)
+                receipt = inspect_storage(_BINDING, policy)
+                self.assertEqual(receipt.allocated_bytes, 48 * 512)
+                self.assertEqual(receipt.revision.modified_ns, info.st_mtime_ns)
+                self.assertEqual(receipt.revision.mode, info.st_mode)
+                self.assertEqual(receipt.revision.group_gid, info.st_gid)
+                self.assertNotIn("revision", receipt.to_dict())
                 open_disk.reset_mock()
                 self.assertEqual(observe_storage_policy(_BINDING, **limits), policy)
                 for initial, reopened in ((48, 49), (-1, -1), (True, True), (48.0, 48.0), (None, None)):

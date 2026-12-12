@@ -533,6 +533,23 @@ class PairedIdlePreflightTests(TestCase):
         self.assertFalse(self.held)
         self.close_executable.assert_called_once()
 
+    def test_both_roles_refuse_disk_revision_changes_after_the_link_check(self):
+        for role in (self.lab.analysis, self.lab.simulator):
+            for field in ("group_gid", "mode", "modified_ns", "changed_ns"):
+                first = self.storage[role.binding]
+                revision = replace(first.revision, **{field: getattr(first.revision, field) ^ 1})
+                self.link.reset_mock()
+
+                def inspect_disk(binding, _policy):
+                    if binding == role.binding and self.link.called:
+                        return replace(first, revision=revision)
+                    return self.storage[binding]
+
+                self.disks.side_effect = inspect_disk
+                with self.subTest(role=role.lab_id, field=field), self.assertRaisesRegex(PreflightError, "paired disk changed"):
+                    self.inspect()
+                self.assertFalse(self.held)
+
     def test_refuses_disk_extent_change_after_first_valid_offline_sample(self):
         target = self.lab.simulator.binding
         read_once = False

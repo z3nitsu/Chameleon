@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 from chameleon.controller import Budget, RunCancelled
 from chameleon.libvirt_control import BoundLibvirtControl, LibvirtControlError, _run_virsh
 from chameleon.smoke_cli import load_smoke_lab
-from chameleon.storage import Qcow2Metadata, StorageError, StoragePolicy, StorageReceipt
+from chameleon.storage import DiskRevision, Qcow2Metadata, StorageError, StoragePolicy, StorageReceipt
 from chameleon.virtualization import LabBinding, PreflightError, StaticPreflight
 from test_virtualization import ACTIVE_XML, DOMAIN_INFO, DOMAIN_XML, PAUSED_INFO, PAUSED_REASON, SNAPSHOT_XML, binding_data
 
@@ -25,6 +25,7 @@ POLICY = StoragePolicy(BINDING.sha256, 9, 10, 107, 2**31, 2**31)
 STORAGE = StorageReceipt(
     BINDING.sha256, BINDING.disk_path, 9, 10, 107, 65536, 32768,
     Qcow2Metadata(65536, 4096, 1, "1"), "2026-12-08T15:00:00+00:00",
+    revision=DiskRevision(group_gid=107, mode=0o100600, modified_ns=100, changed_ns=101),
 )
 DOMAIN_ARGS = ("--domain", BINDING.domain_uuid)
 INFO = (*_READ, "dominfo", *DOMAIN_ARGS)
