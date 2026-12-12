@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from base64 import b64encode
 from collections.abc import Callable
-import ipaddress
 import os
 import select
 import signal
@@ -27,7 +26,11 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack
-from typing import BinaryIO, NoReturn
+from typing import TYPE_CHECKING, BinaryIO, NoReturn
+
+if TYPE_CHECKING:
+    from chameleon.link_hook_inventory import LinkHookInventoryFacts
+    from chameleon.simulator_link import SimulatorLinkPolicy
 
 
 _IP = "/usr/sbin/ip"
@@ -37,7 +40,6 @@ _ENV = {"LANG": "C", "LC_ALL": "C"}
 _BRIDGE = "chqualbr0"
 _TAPS = ("chqualta0", "chqualtb0")
 _HOST_TAP_MACS = ("02:00:00:00:77:02", "02:00:00:00:77:03")
-_FRAME_MACS = ("02:00:00:00:78:01", "02:00:00:00:78:02")
 _DOMAIN_UUIDS = ("00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002")
 _TUNSETIFF = 0x400454CA  # Linux x86-64 _IOW('T', 202, int).
 _IFF_TAP = 0x0002
@@ -45,7 +47,6 @@ _IFF_NO_PI = 0x1000
 _IFF_TUN_EXCL = 0x8000
 _IFREQ = struct.Struct("=16sH22x")
 _COMMAND_TIMEOUT = 3.0
-_BLOCK_SECONDS = 0.4
 _DELIVERY_SECONDS = 1.0
 _RULESET_EVIDENCE_LIMIT = 48 * 1024
 
@@ -55,7 +56,7 @@ class QualificationError(RuntimeError):
 
 
 def _report(status: str) -> None:
-    print(f"CHAMELEON_LINK_QUALIFICATION_V1 {status}", flush=True)
+    print(f"CHAMELEON_LINK_QUALIFICATION_V2 {status}", flush=True)
 
 
 def _visible(message: str) -> str:
@@ -158,50 +159,57 @@ def _open_tap(stack: ExitStack, name: str) -> int:
     return fd
 
 
-def _ethernet(source: bytes, peer: bytes, ether_type: int, payload: bytes) -> bytes:
-    return (peer + source + struct.pack("!H", ether_type) + payload).ljust(60, b"\0")
+def _tap_counts(indices: tuple[int, int], bridge: int) -> dict[str, dict[str, int]]:
+    from dataclasses import asdict
+    from chameleon.route_netlink import inspect_link_counters
+
+    counts = {}
+    for role, index, tap in zip(("analysis", "simulator"), indices, _TAPS, strict=True):
+        link, counters = inspect_link_counters(index, expected_name=tap)
+        if (
+            not link.admin_up or link.master_ifindex != bridge or link.kind != "tun" or link.tun_mode != "tap"
+            or link.persistent is not False or link.tun_packet_info is not False or link.xdp_attached is not False
+        ):
+            raise QualificationError("The dedicated guest TAP settings changed during the controls")
+        counts[role] = asdict(counters)
+    return counts
 
 
-def _ipv4(source: bytes, peer: bytes) -> bytes:
-    payload = b"CHAMELEON FIXED LINK IPV4 CONTROL"
-    header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 0, 0, 64, 253, 0, source, peer)
-    total = sum(struct.unpack("!10H", header))
-    total = (total & 0xFFFF) + (total >> 16)
-    checksum = ~(total + (total >> 16)) & 0xFFFF
-    return header[:10] + struct.pack("!H", checksum) + header[12:] + payload
+def _exercise_controls(taps: tuple[int, int], bridge: int, indices: tuple[int, int]) -> None:
+    from chameleon.evidence_manifest import canonical_json
+    from chameleon.link_control_evidence import QUIET_WINDOW_NS, link_controls, verify_link_control
+
+    previous = None
+    for index, direction in enumerate(("analysis", "simulator")):
+        sender, receiver = taps[index], taps[1 - index]
+        for control in link_controls(direction):
+            before = _tap_counts(indices, bridge)
+            if select.select(taps, [], [], 0)[0]:
+                raise QualificationError("A guest TAP already has a queued frame")
+            start = time.monotonic_ns()
+            if os.write(sender, control.frame) != len(control.frame):
+                raise QualificationError("Incomplete guest TAP frame write")
+            sent = time.monotonic_ns()
+            timeout = _DELIVERY_SECONDS if control.allowed else QUIET_WINDOW_NS / 1_000_000_000
+            ready = select.select(taps, [], [], timeout)[0]
+            if ready != ([receiver] if control.allowed else []):
+                raise QualificationError("The guest TAP delivery differs from the fixed frame control")
+            received = os.read(receiver, 2048).hex() if ready else None
+            end = time.monotonic_ns()
+            after = _tap_counts(indices, bridge)
+            if select.select(taps, [], [], 0)[0]:
+                raise QualificationError("Unexpected trailing guest TAP traffic")
+            payload = canonical_json({
+                "direction": direction, "control": control.name, "sent": control.frame.hex(), "received": received,
+                "before_ns": start, "sent_ns": sent, "after_ns": end, "before": before, "after": after,
+                "analysis_ifindex": indices[0], "simulator_ifindex": indices[1], "bridge_ifindex": bridge,
+            })
+            previous = verify_link_control(payload, direction, control, previous)
+            _report("FRAME " + payload.decode("ascii"))
+        _report(("ANALYSIS_TO_SIMULATOR_PASS", "SIMULATOR_TO_ANALYSIS_PASS")[index])
 
 
-def _check_frame(sender: int, receiver: int, frame: bytes, *, allow: bool) -> None:
-    if os.write(sender, frame) != len(frame):
-        raise QualificationError("Incomplete guest TAP frame write")
-    timeout = _DELIVERY_SECONDS if allow else _BLOCK_SECONDS
-    if not select.select([receiver], [], [], timeout)[0]:
-        if allow:
-            raise QualificationError("Expected control frame was unavailable")
-        return
-    observed = os.read(receiver, 2048)
-    if not allow or observed != frame:
-        raise QualificationError("Unexpected frame was observed on the peer TAP")
-
-
-def _exercise_direction(sender: int, receiver: int, source: tuple[bytes, bytes], peer: tuple[bytes, bytes]) -> None:
-    source_mac, source_ip = source
-    peer_mac, peer_ip = peer
-    ipv4 = _ipv4(source_ip, peer_ip)
-    arp = struct.pack("!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, 1, source_mac, source_ip, b"\0" * 6, peer_ip)
-    ipv6 = struct.pack(
-        "!IHBB16s16s", 6 << 28, 0, 59, 64, ipaddress.IPv6Address("2001:db8::1").packed,
-        ipaddress.IPv6Address("2001:db8::2").packed,
-    )
-    allowed_ipv4 = _ethernet(source_mac, peer_mac, 0x0800, ipv4)
-    _check_frame(sender, receiver, _ethernet(source_mac, b"\xff" * 6, 0x0806, arp), allow=True)
-    _check_frame(sender, receiver, allowed_ipv4, allow=True)
-    _check_frame(sender, receiver, _ethernet(bytes.fromhex("020000007803"), peer_mac, 0x0800, ipv4), allow=False)
-    _check_frame(sender, receiver, _ethernet(source_mac, peer_mac, 0x86DD, ipv6), allow=False)
-    _check_frame(sender, receiver, allowed_ipv4, allow=True)
-
-
-def _inspect_hooks(link, ruleset_sha256: str) -> None:
+def _inspect_hooks(link: SimulatorLinkPolicy, ruleset_sha256: str) -> LinkHookInventoryFacts:
     from chameleon.host_link_identity import pin_network_namespace
     from chameleon.link_firewall import MAX_FIREWALL_JSON_BYTES, inspect_link_firewall
     from chameleon.link_hook_inventory import inspect_link_hook_inventory
@@ -220,27 +228,41 @@ def _inspect_hooks(link, ruleset_sha256: str) -> None:
         namespace.recheck()
         if dict(socket.if_nameindex()) != interfaces or after.ruleset_sha256 != ruleset_sha256:
             raise QualificationError("The enrolled guest link or ruleset changed during inspection")
-        _report(f"HOOKS_MATCHED {facts.query_count} {facts.matched_registrations}")
+        expected = {**dict(facts.enrolled_devices), "lo": 1}
+        if {name: index for index, name in interfaces.items()} != expected:
+            raise QualificationError("The guest bridge and TAP indices differ from the checked hook inventory")
+        return facts
+
+
+def _checked_transfers(taps: tuple[int, int], policy: SimulatorLinkPolicy, ruleset_sha256: str) -> None:
+    initial = _inspect_hooks(policy, ruleset_sha256)
+    _report(f"HOOKS_READY {initial.query_count} {initial.matched_registrations}")
+    devices = dict(initial.enrolled_devices)
+    _exercise_controls(taps, policy.bridge.ifindex, (devices[_TAPS[0]], devices[_TAPS[1]]))
+    final = _inspect_hooks(policy, ruleset_sha256)
+    if final != initial:
+        raise QualificationError("The namespace, TAP identities or firewall observations changed across the controls")
+    _report(f"HOOKS_MATCHED {final.query_count} {final.matched_registrations}")
 
 
 def _qualify() -> None:
     from chameleon.link_firewall import (
-        ANALYSIS_ADDRESS, MAX_FIREWALL_JSON_BYTES, LinkFirewallError, inspect_link_firewall, render_link_firewall,
+        MAX_FIREWALL_JSON_BYTES, LinkFirewallError, inspect_link_firewall, render_link_firewall,
     )
-    from chameleon.simulation import SIMULATOR_ADDRESS
+    from chameleon.link_control_evidence import BRIDGE_MAC, FRAME_MACS
     from chameleon.simulator_link import LinkBridge, LinkEndpoint, SimulatorLinkPolicy
 
     stage = "LINK_SETUP"
     try:
         with ExitStack() as stack:
             taps = tuple(_open_tap(stack, name) for name in _TAPS)
-            _run((_IP, "link", "add", "name", _BRIDGE, "address", "02:00:00:00:77:01",
+            _run((_IP, "link", "add", "name", _BRIDGE, "address", BRIDGE_MAC,
                   "type", "bridge", "stp_state", "0", "vlan_filtering", "0"))
             for tap, mac in zip(_TAPS, _HOST_TAP_MACS, strict=True):
                 _run((_IP, "link", "set", "dev", tap, "address", mac, "master", _BRIDGE))
             analysis, simulator = (
                 LinkEndpoint(uuid, tap, mac, pci_bus=1)
-                for uuid, tap, mac in zip(_DOMAIN_UUIDS, _TAPS, _FRAME_MACS, strict=True)
+                for uuid, tap, mac in zip(_DOMAIN_UUIDS, _TAPS, FRAME_MACS, strict=True)
             )
             policy = SimulatorLinkPolicy(analysis, simulator, LinkBridge(_BRIDGE, socket.if_nametoindex(_BRIDGE)))
 
@@ -270,17 +292,7 @@ def _qualify() -> None:
                 raise QualificationError("The bridge membership differs from the owned TAP pair")
 
             stage = "FRAME_CONTROLS"
-            endpoints = [
-                (bytes.fromhex(mac.replace(":", "")), ipaddress.IPv4Address(ip).packed)
-                for mac, ip in zip(_FRAME_MACS, (ANALYSIS_ADDRESS, SIMULATOR_ADDRESS), strict=True)
-            ]
-            _exercise_direction(taps[0], taps[1], endpoints[0], endpoints[1])
-            _report("ANALYSIS_TO_SIMULATOR_PASS")
-            _exercise_direction(taps[1], taps[0], endpoints[1], endpoints[0])
-            _report("SIMULATOR_TO_ANALYSIS_PASS")
-
-            stage = "HOOK_INVENTORY"
-            _inspect_hooks(policy, firewall.ruleset_sha256)
+            _checked_transfers(taps, policy, firewall.ruleset_sha256)
     except (OSError, subprocess.SubprocessError, ValueError, QualificationError) as exc:
         _report(f"FAIL {stage} {type(exc).__name__} {_visible(str(exc))[:100]}")
     else:
