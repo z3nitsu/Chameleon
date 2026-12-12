@@ -19,11 +19,12 @@ from chameleon.paired_interruption_evidence import (
     interruption_report, verify_interruption_reference as _verify_reference, verify_interruption_run as _verify_run,
 )
 from chameleon.paired_interruption_prefix import require_interruption_profile, verify_interrupted_exchange
+from chameleon.paired_interruption_taps import tap_report as _tap_report
 from chameleon.paired_lab_config import load_paired_lab
 from chameleon.paired_network_smoke_backend import PairedNetworkSmokeLab
 from chameleon.paired_network_smoke_session import PairedNetworkSmokeSession
 from chameleon.paired_tap_features import (
-    TAP_FEATURE_NAMES, LiveTapSample, PairedTapFeatures, TapFeatures, inspect_paired_tap_features,
+    LiveTapSample, PairedTapFeatures, TapFeatures, inspect_paired_tap_features,
 )
 from chameleon.run_cancellation import cancellation_signals
 
@@ -73,48 +74,6 @@ def _check_restored(initial: PairedIdlePreflight, final: PairedIdlePreflight, la
 
 def _idle_features(lab: PairedNetworkSmokeLab) -> PairedTapFeatures:
     return inspect_paired_tap_features(lab.analysis.topology, Budget(uuid4().hex, monotonic() + 5))
-
-
-def _tap_report(
-    lab: PairedNetworkSmokeLab, prefix: PairedPacketPrefix, before: PairedTapFeatures,
-    samples: list[LiveTapSample], after: PairedTapFeatures,
-) -> dict[str, object]:
-    topology = lab.analysis.topology
-
-    def device(row: TapFeatures) -> dict[str, object]:
-        return {
-            "ifindex": row.ifindex, "active": row.active, "available": row.available,
-            "requested": row.requested, "never_changed": row.fixed,
-        }
-
-    def pair(reading: PairedTapFeatures) -> dict[str, object]:
-        if (reading.namespace, reading.analysis.ifindex, reading.simulator.ifindex) != (
-            topology.namespace, topology.analysis_ifindex, topology.simulator_ifindex,
-        ):
-            raise ConfigurationError("TAP feature samples require the enrolled namespace and both device indices")
-        return {"analysis": device(reading.analysis), "simulator": device(reading.simulator)}
-
-    if not 1 <= len(samples) <= 2 or (len(samples) == 2 and samples[0].drained_records != 0):
-        raise ConfigurationError("Expected a running TAP observation and at most one later traffic observation")
-    live = []
-    previous_end = prefix.before.after_ns
-    for index, row in enumerate(samples):
-        if (
-            row.run_id != prefix.run_id or not previous_end <= row.before_ns < row.after_ns
-            or type(row.drained_records) is not int or not index <= row.drained_records <= prefix.packet_records
-            or (row.drained_records < prefix.packet_records and row.after_ns > prefix.after.before_ns)
-            or (row.drained_records == prefix.packet_records and row.before_ns < prefix.after.after_ns)
-        ):
-            raise ConfigurationError("TAP sample order or scope differs from the interrupted packet collection")
-        live.append({
-            "before_ns": row.before_ns, "after_ns": row.after_ns, "drained_records": row.drained_records,
-            **pair(row.features),
-        })
-        previous_end = row.after_ns
-    return {
-        "scope": "host-tap-features", "selected_names": TAP_FEATURE_NAMES, "clock": "monotonic_ns",
-        "idle_before": pair(before), "live": live, "idle_after": pair(after),
-    }
 
 
 def qualify(
