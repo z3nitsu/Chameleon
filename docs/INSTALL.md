@@ -544,7 +544,7 @@ Check that `NativePairedIdleControlTests` ran. For each role it changes the expe
 
 The paired controller repeats the host link checks. Both topology observations use a complete kernel link inventory and reject an unexpected interface even when it is administratively down. [Link inspection](../chameleon/host_link_topology.py)
 
-Use `qualify-paused` for a bounded first live check of an authorized pair. It restores both enrolled domains, starts them in the paused state, and runs the normal joint admission checks on their generations, TAP attachments, host link, and output writers. The operation stops both domains and verifies the original baselines before returning `paused-verified`. It journals the check as `verify-paused`, and the role mutation gate refuses resume requests. The report covers paused host observations. Measure fixture execution, service delivery, and denied paths through the separate live qualification controls. [Scope and negative controls](THREAT_MODEL.md#admission-and-negative-controls)
+Use `qualify-paused` for a bounded first live check of an authorized pair. It restores both enrolled domains, starts them in the paused state, and runs the normal joint admission checks on their generations, TAP attachments, host link, and output writers. The operation stops both domains and verifies the original baselines before returning `paused-verified`. It journals the check as `verify-paused`, and the role mutation gate refuses resume requests. The report covers host observations across startup and cleanup. Measure fixture execution, service delivery, and denied paths through the separate live qualification controls. [Scope and negative controls](THREAT_MODEL.md#admission-and-negative-controls)
 
 ```sh
 chameleon paired qualify-paused --lab LAB.json --state STATE_DIRECTORY --operator-authorized
@@ -561,6 +561,16 @@ chameleon paired show-paused --state STATE_DIRECTORY --run RUN_ID
 
 On success, `qualify-paused` and `show-paused` report `status: "paused-verified"` with `record`, `paused_observation`, and `paused_report_sha256`. A lookup with no matching retained receipt reports `status: "no-paused-report"` and exits 1. That includes incomplete runs and runs recorded before receipt retention was introduced. Invalid or corrupt state is rejected.
 
+In version 3, `paused_observation.link_enrollment` describes the enrolled topology and sysfs view. Each row below contains four [TAP readings](#check-the-isolated-host-link) under `tap_channels`, one per role at both ends of the observation. Each role has a maximum of one queue.
+
+| Field in `paused_observation` | Observation | Expected `combined_count` per reading | Digest field |
+| --- | --- | --- | --- |
+| `before_start_link` | Both baselines restored, before starting either domain | 0 | `link_sha256` |
+| `paused_link` | Both domains paused | 1 | `paused_link_sha256` |
+| `cleanup.link` | Final idle check after both resets | 0 | `cleanup.link_sha256` |
+
+Use version 3 for the three-phase queue check. The controller freezes the first two observations before stopping the pair and uses the link already inspected during the final idle check. A failed idle check keeps the deployment pending. A reporting failure after a verified reset leaves the cleanup result intact and produces no successful receipt. Recovery cannot recreate a missing historical observation.
+
 ##### Verify a retained paused report
 
 On Linux, supply the original protected lab and sidecars, the protected state directory or a trusted backup of its controller journal, and the run ID and `paused_report_sha256` saved independently from the successful qualification.
@@ -572,6 +582,8 @@ chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
 
 Verification checks the exact retained digest and matches the selected enrollment to the historical controller run identity, world and fixture, and both role domain UUIDs. It uses protected local reads and returns the `paused-verified` report with `enrollment_verified: true` on success. Use `show-paused` to retrieve the historical journal report directly. Use a fresh live qualification to establish the current deployment's paused observations and cleanup. [Paused qualification scope](THREAT_MODEL.md#managed-paired-connected-worlds)
 
+For version 3, both read commands recompute the three link digests and validate the recorded driver replies, interface identities, monotonic timing, packet socket checks and stable network policy. `verify-paused` also matches the original link enrollment and reconstructs the pre-start digest from the reported host facts and the supplied lab. [Recorded link checks](../chameleon/paired_paused_links.py)
+
 To corroborate the qualification across journals, add `--corroborate-journals`. Use the original complete protected state directory or a trusted, consistent backup containing `controller.sqlite3`, `paired-runs.sqlite3`, `paired-analysis-mutations.sqlite3`, and `paired-simulator-mutations.sqlite3`.
 
 ```sh
@@ -581,7 +593,7 @@ chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
 
 This read-only check matches the pre-start record to the pinned report. The role journals supply the recorded host boot, distinct guest generations and console identities, and paused-only mutation histories with acknowledged resets. A resume or readiness record invalidates corroboration. Stop and blank-definition acknowledgments are optional when the original controller observed those steps were already satisfied. The `journal_corroboration` summary records acknowledged operations and each role's identity SHA-256. [Paired journal scope](THREAT_MODEL.md#managed-paired-connected-worlds)
 
-Version 2 paused observations include an `identity_sha256` for each role, covering the observed and journaled process generation, definition, and console identity. Corroboration checks both pins and reports `role_identities_pinned: true`. Earlier reports remain readable and their corroboration reports `role_identities_pinned: false`.
+Versions 2 and 3 of the paused observation include an `identity_sha256` for each role, covering the observed and journaled process generation, definition, and console identity. Corroboration checks both pins and reports `role_identities_pinned: true`. Original unversioned reports remain readable and their corroboration reports `role_identities_pinned: false`. Neither those reports nor version 2 includes the three link observations.
 
 ##### Verify a retained paired startup
 
