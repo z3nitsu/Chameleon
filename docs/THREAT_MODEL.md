@@ -261,6 +261,12 @@ The optional transport diagnostic exercises the same Unix socket and descriptor 
 
 The HTTP relay uses the existing output-only console. The host pins the simulator writer at admission and requires the same run's stopped console before reading the export. Guest log and serial bounds limit retained bytes and work. The verifier checks row framing, digest and order against the exact prior startup prefix. The simulator supplies these server-side records. Their source and exact bytes support attribution within the enrolled deployment, while coverage remains partial. [HTTP collection](COLLECTION.md#paired-simulator-http-access-rows)
 
+### Retained recovery inputs
+
+The [combined storage measurement](COLLECTION.md#measure-retained-controller-inputs) selects a fixed spool family from the pinned fixture and uses the same experiment ID under the original evidence root. It opens direct children relative to held directory descriptors, limits names and lengths, rejects linked or nonprivate inputs and checks for a second publication candidate. The reader checks the stage inventory and file metadata again before releasing the descriptors. These observations require exclusive custody during measurement.
+
+The [spool verifier](../chameleon/spool_evidence.py) decodes the original reservation and compares the reconstructed artifacts, events, coverage and limitations with the sealed evidence. For a Blackout lifecycle export it uses the original sealed rows. It cannot attest to a controller journal, a stopped process or every field in the staging headers. For example, the console file identity may have no corresponding sealed field. Keep the reported stage digests under independent custody to check whether those bytes change later.
+
 ## Residual risks and release gates
 
 World compilation fixes simulator addresses and ports and emits provider configuration as data. The analysis guest must still be constrained to an independently verified lab topology. For evidence reading, the operator must keep storage private and prevent concurrent modification by untrusted processes. The bundle validates normalized records and file digests and treats raw bytes as inert data. After a writer interruption, pending inspection tests the integrity of indexed raw files and identifies unindexed raw bytes for reconciliation. [World export](WORLDS.md) · [Evidence bundles](EVIDENCE.md)

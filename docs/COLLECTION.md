@@ -346,9 +346,24 @@ chameleon evidence measure-storage "$EVIDENCE_ROOT" "$RUN_ID" --manifest-sha256 
 
 The read-only command verifies the direct sealed layout. It covers `manifest.json`, `run.json`, `events.jsonl`, every raw artifact listed in the manifest, and any matching artifact index ledgers present. It refuses unexpected entries, linked files, files on another device, changes detected during inspection, and a mismatched manifest pin. The report gives the logical file bytes and filesystem-reported allocation by component, plus the directory allocation and total. It gives the SHA-256 of the original `manifest.json` file separately from the canonical digest used for the pin.
 
-Allocation is a point-in-time measurement calculated from `st_blocks` in 512-byte units. Sparse files, compression, and shared extents can affect these figures. The sum describes what the filesystem reports for the selected inodes. Separate measurements are required for quota charges, peak storage, and the rest of the deployment, including spools, journals, VM disks, and provider logs. Host and cgroup peaks and controller costs also require the dedicated release workload measurements. [Linux inode metadata](https://man7.org/linux/man-pages/man7/inode.7.html#DESCRIPTION) · [Resource budget](ROADMAP.md#resource-budgets)
+Allocation is a point-in-time measurement calculated from `st_blocks` in 512-byte units. Sparse files, compression, and shared extents can affect these figures. The sum describes what the filesystem reports for the selected inodes. The default report excludes the controller spool. Measure quota charges, peak storage, journals, VM disks and provider logs separately. Host and cgroup peaks and controller costs also require the dedicated release workload measurements. [Linux inode metadata](https://man7.org/linux/man-pages/man7/inode.7.html#DESCRIPTION) · [Resource budget](ROADMAP.md#resource-budgets)
 
 Use [study storage measurement](COMPARISON.md#measure-storage-across-a-repeatability-study) to include these counters across a portable five-world selection and compare the retained file sizes with the verified resource records.
+
+### Measure retained controller inputs
+
+Managed runs keep their original recovery inputs after publication. On the Linux controller, stop writes to the selected evidence root and use the original canonical manifest digest.
+
+```sh
+chameleon evidence measure-storage "$EVIDENCE_ROOT" "$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256" --include-spool
+```
+
+This selects a version 2 report. `components.spool` gives the number of staged files and their logical and allocated bytes. `directory_allocated_bytes` covers the bundle and the per-run spool directory. `total_allocated_bytes` includes both directories and both sets of files. The `spool` object lists the spool directory allocation and each input's length, allocation and SHA-256. Those numbers are already in the totals. Shared parent directories and other experiments are excluded.
+
+The Blackout smoke and quiet fixtures use `.blackout-smoke/RUN_ID`. The network fixture uses `.network-smoke/RUN_ID` in every world, including Blackout. The reader requires the original private directories (0700) and stage files (0600) on the evidence filesystem. It verifies the reservation and reconstructs the published observations from the retained inputs. The optional Blackout lifecycle export comes from the sealed bundle. The reader never opens a controller journal or runs recovery. [Verification limits](THREAT_MODEL.md#retained-recovery-inputs)
+
+A missing spool, an unfinished publication for the same run or an unexpected stage prevents a combined report. A run interrupted before console capture can still have a valid reservation and independently recorded observations. Use the default measurement for a portable copy that contains only sealed evidence.
 
 ### Measure native network packet storage
 

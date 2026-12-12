@@ -660,6 +660,46 @@ def _assess(
     return _Assessment(SmokeEvidenceObservation(exit_code, status, coverage, tuple(limitations)), trace, streams, resources)
 
 
+def _include_lifecycle(
+    assessment: _Assessment, raw: bytes | None, *, run_id: str, ended_at: str | None,
+) -> _Assessment:
+    observation = assessment.observation
+    if raw is None:
+        return replace(assessment, observation=replace(
+            observation, limitations=(*observation.limitations, _LIFECYCLE_UNAVAILABLE_LIMITATION),
+        ))
+    capture = _LifecycleCapture(raw, normalize_controller_lifecycle(raw, run_id=run_id))
+    check_controller_lifecycle_finish(capture.events, ended_at=ended_at)
+    status = observation.evidence_status
+    if status is EvidenceStatus.UNAVAILABLE:
+        status = EvidenceStatus.PARTIAL
+    return replace(assessment, lifecycle=capture, observation=replace(
+        observation, evidence_status=status,
+        limitations=(*observation.limitations, _LIFECYCLE_CAPTURE_LIMITATION),
+    ))
+
+
+def _published_sources(
+    metadata: RunMetadata, assessment: _Assessment, staged: _StagedCapture | None,
+) -> tuple[dict[str, tuple[str, bytes]], tuple[Event, ...]]:
+    trace_collector = QUIET_TRACE_COLLECTOR if metadata.fixture_id == BLACKOUT_QUIET_FIXTURE_ID else SMOKE_TRACE_COLLECTOR
+    collectors = {Stream.STDOUT: FIXTURE_STDOUT_COLLECTOR, Stream.TRACE: trace_collector,
+                  Stream.WAIT: SMOKE_WAIT_COLLECTOR}
+    artifacts = {
+        _STREAM_IDS[stream]: (collectors[stream].id, data) for stream, data in assessment.streams.items()
+    }
+    events = assessment.trace.events if assessment.trace is not None else ()
+    if staged is not None:
+        artifacts[_CONSOLE_ID] = (SMOKE_CONSOLE_COLLECTOR.id, staged.capture.data)
+    if assessment.resources is not None:
+        artifacts[_RESOURCE_ID] = (QEMU_RESOURCE_COLLECTOR.id, assessment.resources.capture)
+        events += assessment.resources.events
+    if assessment.lifecycle is not None:
+        artifacts[_LIFECYCLE_ID] = (_LIFECYCLE_ID, assessment.lifecycle.raw)
+        events += assessment.lifecycle.events
+    return artifacts, events
+
+
 class SmokeEvidenceStore:
     """Keep durable source bytes under the caller's exclusive controller lease."""
 
@@ -860,21 +900,8 @@ class SmokeEvidenceStore:
         if self._lifecycle_reader is None or record.cleanup is not CleanupStatus.VERIFIED:
             raise SmokeEvidenceError("Smoke lifecycle publication requires its enrolled journal and verified cleanup")
         rows = self._lifecycle_reader(record, check_budget)
-        observation = assessment.observation
-        if rows is None:
-            return replace(assessment, observation=replace(
-                observation, limitations=(*observation.limitations, _LIFECYCLE_UNAVAILABLE_LIMITATION),
-            ))
-        raw = encode_controller_lifecycle(rows, run_id=record.run_id)
-        capture = _LifecycleCapture(raw, normalize_controller_lifecycle(raw, run_id=record.run_id))
-        check_controller_lifecycle_finish(capture.events, ended_at=record.end_utc)
-        status = observation.evidence_status
-        if status is EvidenceStatus.UNAVAILABLE:
-            status = EvidenceStatus.PARTIAL
-        return replace(assessment, lifecycle=capture, observation=replace(
-            observation, evidence_status=status,
-            limitations=(*observation.limitations, _LIFECYCLE_CAPTURE_LIMITATION),
-        ))
+        raw = None if rows is None else encode_controller_lifecycle(rows, run_id=record.run_id)
+        return _include_lifecycle(assessment, raw, run_id=record.run_id, ended_at=record.end_utc)
 
     def _publish_bundle(
         self, directory: Path, metadata: RunMetadata, assessment: _Assessment,
@@ -931,21 +958,7 @@ class SmokeEvidenceStore:
         staged: _StagedCapture | None, record: RunRecord,
     ) -> None:
         manifest = bundle.manifest
-        trace_collector = QUIET_TRACE_COLLECTOR if metadata.fixture_id == BLACKOUT_QUIET_FIXTURE_ID else SMOKE_TRACE_COLLECTOR
-        collectors = {Stream.STDOUT: FIXTURE_STDOUT_COLLECTOR, Stream.TRACE: trace_collector,
-                      Stream.WAIT: SMOKE_WAIT_COLLECTOR}
-        artifacts = {
-            _STREAM_IDS[stream]: (collectors[stream].id, data) for stream, data in assessment.streams.items()
-        }
-        events = assessment.trace.events if assessment.trace is not None else ()
-        if staged is not None:
-            artifacts[_CONSOLE_ID] = (SMOKE_CONSOLE_COLLECTOR.id, staged.capture.data)
-        if assessment.resources is not None:
-            artifacts[_RESOURCE_ID] = (QEMU_RESOURCE_COLLECTOR.id, assessment.resources.capture)
-            events += assessment.resources.events
-        if assessment.lifecycle is not None:
-            artifacts[_LIFECYCLE_ID] = (_LIFECYCLE_ID, assessment.lifecycle.raw)
-            events += assessment.lifecycle.events
+        artifacts, events = _published_sources(metadata, assessment, staged)
         expected_artifacts = {
             name: (owner, len(data), sha256(data).hexdigest()) for name, (owner, data) in artifacts.items()
         }

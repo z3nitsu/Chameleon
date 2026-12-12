@@ -522,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
     allocation.add_argument("root", type=Path, help="Private evidence root directory")
     allocation.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
     allocation.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    allocation.add_argument("--include-spool", action="store_true", help="Verify and count retained controller inputs")
     idle_comparison = operations.add_parser(
         "compare-idle-storage", help="Compare two pinned idle guest storage reports", allow_abbrev=False,
     )
@@ -1164,7 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 try:
                     output = {"ok": True, **measure_evidence_allocation(
-                        args.root, args.experiment_id, manifest_sha256=args.manifest_sha256,
+                        args.root, args.experiment_id, manifest_sha256=args.manifest_sha256, include_spool=args.include_spool,
                     )}
                 except EvidenceAllocationError as exc:
                     raise ConfigurationError(str(exc)) from exc

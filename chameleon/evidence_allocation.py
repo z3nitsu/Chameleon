@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Measure Linux filesystem-reported allocation of one verified sealed bundle."""
+"""Measure one Linux evidence bundle and optionally its retained recovery inputs."""
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -13,6 +13,8 @@ import stat
 import sys
 from typing import BinaryIO
 
+from .controller_lifecycle_evidence import CONTROLLER_LIFECYCLE_COLLECTOR, MAX_CONTROLLER_LIFECYCLE_BYTES
+from .events import Event
 from .evidence import (
     EvidenceBundle, _EVENT_FILE, _MANIFEST_FILE, _MAX_ARTIFACT_INDEX_BYTES,
     _decode_metadata, _read_regular, _verify_file_content,
@@ -20,6 +22,8 @@ from .evidence import (
 from .evidence_manifest import (
     MAX_ARTIFACTS, MAX_MANIFEST_BYTES, EvidenceError, EvidenceManifest, RunMetadata, _SHA256, canonical_json, experiment_id,
 )
+from .managed_evidence import PUBLICATION_DIRECTORY, _local_owner
+from .spool_evidence import spool_profile, verify_spool
 
 
 _RUN_FILE = "run.json"
@@ -36,21 +40,47 @@ def _identity(info: os.stat_result) -> tuple[int, int, int]:
 
 
 @dataclass(frozen=True, slots=True)
+class _SpoolSelection:
+    kind: str
+    parent_identity: tuple[int, int, int]
+    directory_state: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _AllocationTarget:
-    """Bind the selected directories before opening the study's manifests."""
+    """Bind the selected directories before the study checks observations."""
 
     selected_root: Path
     root: Path
     run_id: str
     root_identity: tuple[int, int, int]
     directory_identity: tuple[int, int, int]
+    spool: _SpoolSelection | None = None
 
     @classmethod
-    def select(cls, root: Path, run_id: str) -> "_AllocationTarget":
+    def select(cls, root: Path, run_id: str, *, spool_manifest_sha256: str | None = None) -> "_AllocationTarget":
         try:
             run_id = experiment_id(run_id)
             resolved = root.resolve(strict=True)
-            return cls(root, resolved, run_id, _identity(resolved.lstat()), _identity((resolved / run_id).lstat()))
+            root_id = _identity(resolved.lstat())
+            bundle_id = _identity((resolved / run_id).lstat())
+            spool = None
+            if spool_manifest_sha256 is not None:
+                if sys.platform != "linux":
+                    raise EvidenceAllocationError("Managed spool measurement requires Linux")
+                manifest = EvidenceBundle.open(resolved, run_id).manifest
+                if manifest.sha256 != spool_manifest_sha256:
+                    raise EvidenceAllocationError("The sealed manifest does not match its recorded digest")
+                kind, _ = spool_profile(manifest.run)
+                with ExitStack() as stack:
+                    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+                    root_fd = os.open(resolved, flags)
+                    stack.callback(os.close, root_fd)
+                    if _identity(os.fstat(root_fd)) != root_id:
+                        raise EvidenceAllocationError("The selected evidence root changed")
+                    family, stages = _open_spool(stack, root_fd, kind, run_id, flags)
+                    spool = _SpoolSelection(kind, _identity(os.fstat(family)), _allocation_state(os.fstat(stages)))
+            return cls(root, resolved, run_id, root_id, bundle_id, spool)
         except (EvidenceError, OSError, RuntimeError) as exc:
             raise EvidenceAllocationError("Could not identify the selected evidence directory") from exc
 
@@ -99,6 +129,99 @@ def _component(names: tuple[str, ...], observed: dict[str, os.stat_result]) -> d
     }
 
 
+def _open_spool(stack: ExitStack, root_fd: int, kind: str, run_id: str, flags: int) -> tuple[int, int]:
+    root = os.fstat(root_fd)
+    if not _local_owner(root, directory=True):
+        raise EvidenceAllocationError("The managed evidence root requires its operator owner")
+    family = os.open(f".{kind}", flags, dir_fd=root_fd)
+    stack.callback(os.close, family)
+    stages = os.open(run_id, flags, dir_fd=family)
+    stack.callback(os.close, stages)
+    for descriptor in (family, stages):
+        info = os.fstat(descriptor)
+        if info.st_dev != root.st_dev or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise EvidenceAllocationError("Controller spool directories must be private and on the evidence device")
+    _require_no_candidate(family, run_id, root.st_dev, flags)
+    return family, stages
+
+
+def _require_no_candidate(family: int, run_id: str, device: int, flags: int) -> None:
+    try:
+        pending = os.open(PUBLICATION_DIRECTORY, flags, dir_fd=family)
+    except FileNotFoundError:
+        return
+    try:
+        info = os.fstat(pending)
+        if info.st_dev != device or not _local_owner(info, directory=True):
+            raise EvidenceAllocationError("Cannot verify the private publication directory")
+        try:
+            os.stat(run_id, dir_fd=pending, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        raise EvidenceAllocationError("The run has a second publication candidate")
+    finally:
+        os.close(pending)
+
+
+def _measure_spool(
+    stack: ExitStack, root_fd: int, selected: _SpoolSelection, flags: int,
+    manifest: EvidenceManifest, events: tuple[Event, ...], lifecycle: bytes | None,
+) -> tuple[dict[str, int], int, dict[str, object]]:
+    kind, limits = spool_profile(manifest.run)
+    run_id = manifest.run.experiment_id
+    if kind != selected.kind:
+        raise EvidenceAllocationError("The fixture spool family changed during measurement")
+    family, stages = _open_spool(stack, root_fd, kind, run_id, flags)
+    parent_info, stage_info = os.fstat(family), os.fstat(stages)
+    if _identity(parent_info) != selected.parent_identity or _allocation_state(stage_info) != selected.directory_state:
+        raise EvidenceAllocationError("The selected controller spool changed before measurement")
+    names = _members(stages, flags)
+    if not names <= limits.keys() or "reservation.json" not in names:
+        raise EvidenceAllocationError("The retained spool contains pending, unknown or missing inputs")
+    observed: dict[str, os.stat_result] = {}
+    files: dict[str, bytes] = {}
+    for name in sorted(names):
+        with _observed_file(stages, name, limits[name], stage_info.st_dev, observed) as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                raise EvidenceAllocationError("Controller spool files must be private and operator owned")
+            data = stream.read(limits[name] + 1)
+            if len(data) > limits[name] or len(data) != info.st_size:
+                raise EvidenceAllocationError("A controller spool input changed size while reading")
+            files[name] = data
+    verify_spool(manifest, events, files, lifecycle=lifecycle)
+
+    def recheck() -> None:
+        try:
+            _require_no_candidate(family, run_id, stage_info.st_dev, flags)
+            for name, previous in observed.items():
+                current = os.stat(name, dir_fd=stages, follow_symlinks=False)
+                if _allocation_state(current) != _allocation_state(previous):
+                    raise EvidenceAllocationError("A measured spool file changed before verification finished")
+            if (
+                _members(stages, flags) != names or _allocation_state(os.fstat(stages)) != selected.directory_state
+                or _allocation_state(os.stat(run_id, dir_fd=family, follow_symlinks=False)) != selected.directory_state
+                or _identity(os.stat(f".{kind}", dir_fd=root_fd, follow_symlinks=False)) != selected.parent_identity
+                or _allocation_state(os.fstat(family)) != _allocation_state(parent_info)
+                or not _local_owner(os.fstat(root_fd), directory=True)
+            ):
+                raise EvidenceAllocationError("The controller spool changed during measurement")
+        except OSError as exc:
+            raise EvidenceAllocationError("Could not recheck the controller spool") from exc
+
+    stack.callback(recheck)
+    directory_bytes = stage_info.st_blocks * _STAT_BLOCK_BYTES
+    report = {
+        "kind": kind, "directory_allocated_bytes": directory_bytes,
+        "files": {
+            name: {"logical_bytes": info.st_size, "allocated_bytes": info.st_blocks * _STAT_BLOCK_BYTES,
+                   "sha256": sha256(files[name]).hexdigest()}
+            for name, info in observed.items()
+        },
+    }
+    return _component(tuple(observed), observed), directory_bytes, report
+
+
 def _measure_bundle(
     target: _AllocationTarget, manifest_sha256: str, root_fd: int, directory: int, flags: int, stack: ExitStack,
 ) -> dict[str, object]:
@@ -133,10 +256,13 @@ def _measure_bundle(
     bundle = EvidenceBundle(root / run_id, manifest)
     with _observed_file(directory, _EVENT_FILE, manifest.events.size_bytes, device, observed) as stream:
         _verify_file_content(stream, manifest.events)
-        bundle._read_verified_events(stream)
+        events = bundle._read_verified_events(stream)
+    lifecycle = None
     for record, raw_name, index_name in zip(manifest.artifacts, raw_names, index_names, strict=True):
         with _observed_file(directory, raw_name, record.size_bytes, device, observed) as stream:
             _verify_file_content(stream, record)
+            if target.spool is not None and record.artifact_id == CONTROLLER_LIFECYCLE_COLLECTOR.id:
+                lifecycle = stream.read(MAX_CONTROLLER_LIFECYCLE_BYTES + 1)
         if index_name in names:
             with _observed_file(directory, index_name, _MAX_ARTIFACT_INDEX_BYTES, device, observed) as stream:
                 if stream.read(_MAX_ARTIFACT_INDEX_BYTES + 1) != canonical_json(record.to_dict()) + b"\n":
@@ -169,8 +295,16 @@ def _measure_bundle(
         "artifact_indexes": _component(tuple(name for name in index_names if name in observed), observed),
     }
     directory_allocated = directory_info.st_blocks * _STAT_BLOCK_BYTES
+    spool = None
+    if target.spool is not None:
+        components["spool"], spool_directory_bytes, spool = _measure_spool(
+            stack, root_fd, target.spool, flags, manifest, events, lifecycle,
+        )
+        directory_allocated += spool_directory_bytes
     return {
-        "schema_version": 1, "scope": "sealed-evidence-filesystem-allocation",
+        "schema_version": 2 if spool is not None else 1,
+        "scope": "managed-evidence-filesystem-allocation" if spool is not None else "sealed-evidence-filesystem-allocation",
+        **({"spool": spool} if spool is not None else {}),
         "experiment_id": run_id, "manifest_sha256": manifest_sha256, "manifest_file_sha256": sha256(manifest_raw).hexdigest(),
         "checked_at_utc": datetime.now(UTC).isoformat(), "stat_block_bytes": _STAT_BLOCK_BYTES,
         "components": components, "directory_allocated_bytes": directory_allocated,
@@ -197,14 +331,19 @@ def _hold_evidence_allocation(
         raise EvidenceAllocationError("Could not safely measure the sealed evidence directory") from exc
 
 
-def measure_evidence_allocation(root: Path, run_id: str, *, manifest_sha256: str) -> dict[str, object]:
-    """Verify one bundle on held descriptors and report its current Linux allocation."""
+def measure_evidence_allocation(
+    root: Path, run_id: str, *, manifest_sha256: str, include_spool: bool = False,
+) -> dict[str, object]:
+    """Verify a sealed bundle and any requested recovery spool on held descriptors."""
     if sys.platform != "linux":
         raise EvidenceAllocationError("Sealed evidence allocation measurement requires Linux")
+    if type(include_spool) is not bool:
+        raise EvidenceAllocationError("Spool measurement requires a boolean selection")
     if type(manifest_sha256) is not str or _SHA256.fullmatch(manifest_sha256) is None:
         raise EvidenceAllocationError("Supply a lowercase SHA-256 pin for the sealed manifest")
     try:
         with ExitStack() as stack:
-            return _hold_evidence_allocation(stack, _AllocationTarget.select(root, run_id), manifest_sha256=manifest_sha256)
+            target = _AllocationTarget.select(root, run_id, spool_manifest_sha256=manifest_sha256 if include_spool else None)
+            return _hold_evidence_allocation(stack, target, manifest_sha256=manifest_sha256)
     except OSError as exc:
         raise EvidenceAllocationError("Could not safely measure the sealed evidence directory") from exc
