@@ -26,6 +26,14 @@ From the matching checkout, verify the reviewed local wheel before installing it
 python -B -m tools.verify_package_install "$wheel" --workspace
 ```
 
+When checking a wheel from a different machine, obtain the complete wheel's SHA-256 through a trusted channel. Supply that digest before the temporary installation. Use the matching reviewed checkout and workspace assets. The verifier checks the digest against the exact bytes selected for installation, including package metadata.
+
+```sh
+python -B -m tools.verify_package_install "$wheel" --workspace --wheel-sha256 "$EXPECTED_WHEEL_SHA256"
+```
+
+The receipt reports `wheel_sha256_pinned` as true when the independent digest was supplied and matched. A digest calculated only from a newly received file cannot establish its origin.
+
 The verifier checks the archive inventory, `RECORD` hashes and sizes, tracked Python sources, package metadata, and licenses. For the workspace wheel it matches the exact HTML, CSS, and JavaScript bytes to the local build. It installs the verified bytes offline in a fresh temporary virtual environment outside the checkout and runs that environment's console launcher to validate the canonical Blackout configuration. Its report includes the wheel and world SHA-256 digests and, for the workspace variant, the digest of each bundled asset. The installed browser suite exercises the workspace. [Browser verification](RESEARCH.md#browser-workspace)
 
 On Windows, use `TMPDIR` to select a short private temporary directory outside the checkout if the default path exceeds pip's path limits or contains `#!`. Pip's Windows console launcher embeds the virtual environment's interpreter path, and `#!` in that path can prevent it from starting.

@@ -13,6 +13,7 @@ from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -121,6 +122,9 @@ def _verify_archive(
         if not required <= actual.keys():
             raise PackageVerificationError("The wheel is missing required distribution files or workspace assets")
         _check_record(archive, record, actual)
+        top_level = f"{dist}/top_level.txt"
+        if top_level in actual and archive.read(top_level).splitlines() != [b"chameleon"]:
+            raise PackageVerificationError("Wheel top-level module names differ from the Chameleon package")
         if any(actual[name][0] != _record_digest(digest) for name, digest in modules.items()):
             raise PackageVerificationError("Wheel Python sources differ from the tracked checkout files")
         _check_headers(archive.read(f"{dist}/METADATA"), {
@@ -206,8 +210,12 @@ def _checkout_workspace_assets() -> dict[str, bytes]:
         raise PackageVerificationError("Build all three regular workspace assets in web/dist before verifying the wheel") from exc
 
 
-def verify_package_install(wheel: Path, *, workspace: bool = False) -> dict[str, object]:
+def verify_package_install(
+    wheel: Path, *, workspace: bool = False, wheel_sha256: str | None = None,
+) -> dict[str, object]:
     """Verify bytes and install only a reviewed local wheel into a disposable environment."""
+    if wheel_sha256 is not None and (type(wheel_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", wheel_sha256)):
+        raise PackageVerificationError("Supply the wheel SHA-256 as 64 lowercase hexadecimal characters")
     try:
         project = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
         distribution, version = project["name"], project["version"]
@@ -215,6 +223,9 @@ def verify_package_install(wheel: Path, *, workspace: bool = False) -> dict[str,
         if wheel.name != name:
             raise PackageVerificationError("Select the current Chameleon py3-none-any wheel")
         raw = _read_wheel(wheel.absolute())
+        digest = sha256(raw).hexdigest()
+        if wheel_sha256 is not None and digest != wheel_sha256:
+            raise PackageVerificationError("The selected wheel does not match the recorded SHA-256")
         workspace_assets = _checkout_workspace_assets() if workspace else None
         _verify_archive(raw, distribution=distribution, version=version, workspace_assets=workspace_assets,
                         license_bytes=_read_input(_ROOT / "LICENSE", nonempty=True), modules=_checkout_modules())
@@ -246,7 +257,8 @@ def verify_package_install(wheel: Path, *, workspace: bool = False) -> dict[str,
             raise PackageVerificationError("Installed Chameleon returned a different Blackout configuration or digest")
         report: dict[str, object] = {
             "ok": True, "scope": "verified-local-wheel-install", "variant": "workspace" if workspace else "core",
-            "distribution": distribution, "version": version, "wheel_sha256": sha256(raw).hexdigest(),
+            "distribution": distribution, "version": version, "wheel_sha256": digest,
+            "wheel_sha256_pinned": wheel_sha256 is not None,
             "world_sha256": world.sha256,
         }
         if workspace_assets is not None:
@@ -261,10 +273,11 @@ def verify_package_install(wheel: Path, *, workspace: bool = False) -> dict[str,
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheel", type=Path, help="Operator-reviewed local wheel built with tools.build_package")
+    parser.add_argument("--wheel-sha256", help="Require the independently recorded SHA-256 of the complete wheel")
     parser.add_argument("--workspace", action="store_true", help="Match the three built workspace assets in web/dist")
     args = parser.parse_args(argv)
     try:
-        result = verify_package_install(args.wheel, workspace=args.workspace)
+        result = verify_package_install(args.wheel, workspace=args.workspace, wheel_sha256=args.wheel_sha256)
     except PackageVerificationError as exc:
         print(str(exc), file=sys.stderr)
         return 1

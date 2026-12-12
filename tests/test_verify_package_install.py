@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from base64 import urlsafe_b64encode
+from contextlib import redirect_stderr, redirect_stdout
 import csv
 from hashlib import sha256
 from io import BytesIO, StringIO
@@ -147,7 +148,9 @@ class VerifyPackageInstallTests(unittest.TestCase):
 
     def test_rejects_wrong_wheel_metadata_entry_point_and_gpl_bytes(self):
         members = _members()
+        self.check_archive(_wheel(members | {f"{_DIST}/top_level.txt": b"chameleon\n"}))
         for name, value in (
+            ("top_level.txt", b"chameleon\nother\n"),
             ("METADATA", members[f"{_DIST}/METADATA"].replace(b"\n\n", b"\nRequires-Dist: unexpected\n\n")),
             ("WHEEL", members[f"{_DIST}/WHEEL"].replace(b"py3-none-any", b"py3-none-linux_x86_64")),
             ("entry_points.txt", b"[console_scripts]\nchameleon = chameleon.other:main\n"),
@@ -155,6 +158,27 @@ class VerifyPackageInstallTests(unittest.TestCase):
         ):
             with self.subTest(name=name), self.assertRaises(verify.PackageVerificationError):
                 self.check_archive(_wheel(members | {f"{_DIST}/{name}": value}))
+
+    def test_wheel_pin_refuses_a_repacked_archive_before_install(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        path = root / _WHEEL
+        members = _members()
+        pin = sha256(_wheel(members)).hexdigest()
+        metadata = f"{_DIST}/METADATA"
+        replacement = _wheel(members | {metadata: members[metadata] + b"Changed description\n"})
+        self.check_archive(replacement)
+        path.write_bytes(replacement)
+        with patch.object(verify, "_run_step") as run, patch.object(verify, "_checkout_modules") as checkout:
+            for value in ("", pin.upper(), pin + "\n", pin[:-1], 0, b"0" * 64):
+                with self.subTest(value=value), self.assertRaisesRegex(verify.PackageVerificationError, "lowercase"):
+                    verify.verify_package_install(path, wheel_sha256=value)
+            with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+                self.assertEqual(verify.main([str(path), "--wheel-sha256", pin]), 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("does not match the recorded SHA-256", stderr.getvalue())
+            self.assertNotIn(str(root), stderr.getvalue())
+            checkout.assert_not_called()
+            run.assert_not_called()
 
     def test_application_control_refusal_keeps_launcher_check_mandatory_and_hides_paths(self):
         directory = Path("private-marker#!")
@@ -210,7 +234,8 @@ class VerifyPackageInstallTests(unittest.TestCase):
             patch.object(verify, "_run_step", side_effect=step),
             patch.object(verify.subprocess, "run", side_effect=validate) as launch,
         ):
-            report = verify.verify_package_install(path)
+            report = verify.verify_package_install(path, wheel_sha256=sha256(original).hexdigest())
+            self.assertIs(report["wheel_sha256_pinned"], True)
             self.assertEqual(len(calls), 2)
             launch.assert_called_once()
             launch.side_effect = OSError("The installed launcher exists but cannot execute")
