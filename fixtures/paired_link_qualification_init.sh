@@ -34,19 +34,40 @@ done
 case "$command_line" in
     *\"*|*\'*|*\\*) park ;;
 esac
+# The archive selects exactly one fixture. Boot arguments only confirm that selection.
+frames=/fixture/qualify_link_guest.py
+paired=/fixture/qualify_paired_link_guest.py
+if [ -f "$frames" ] && [ ! -L "$frames" ] && [ ! -e "$paired" ] && [ ! -L "$paired" ]; then
+    fixture=$frames
+    required_marker=chameleon.link_qualification=1
+    required_ipv6_disable=1
+    prefix=CHAMELEON_LINK_QUALIFICATION_V3
+elif [ -f "$paired" ] && [ ! -L "$paired" ] && [ ! -e "$frames" ] && [ ! -L "$frames" ]; then
+    fixture=$paired
+    required_marker=chameleon.paired_link_qualification=1
+    required_ipv6_disable=0
+    prefix=CHAMELEON_PAIRED_LINK_QUALIFICATION_V1
+else
+    park
+fi
 marker=0
+ipv6_disabled=0
 set -f
 for token in $command_line; do
     case "$token" in
-        chameleon.paired_link_qualification=1)
+        "$required_marker")
             [ "$marker" -eq 0 ] || park
             marker=1
+            ;;
+        ipv6.disable=1)
+            [ "$ipv6_disabled" -eq 0 ] || park
+            ipv6_disabled=1
             ;;
         --|chameleon.*|ipv6.disable|ipv6.disable=*) park ;;
     esac
 done
 set +f
-[ "$marker" -eq 1 ] || park
+[ "$marker" -eq 1 ] && [ "$ipv6_disabled" -eq "$required_ipv6_disable" ] || park
 
 release=/etc/chameleon/paired-link-kernel.release
 [ -f "$release" ] && [ ! -L "$release" ] || park
@@ -78,7 +99,7 @@ exec 3>/dev/ttyS0
 exec </dev/null >/dev/null 2>&1
 
 fail() {
-    printf 'CHAMELEON_PAIRED_LINK_QUALIFICATION_V1 FAIL BOOT_%s\n' "$1" >&3
+    printf '%s FAIL BOOT_%s\n' "$prefix" "$1" >&3
     /bin/busybox poweroff -f 0<&- 1>&- 2>&- 3>&-
     park
 }
@@ -90,7 +111,6 @@ fi
 /bin/busybox mount -t tmpfs -o mode=0700,size=1m,nr_inodes=64,nosuid,nodev,noexec tmpfs /run 0<&- 1>&- 2>&- 3>&- || fail WORKSPACE
 
 python=/usr/bin/python3.14
-fixture=/fixture/qualify_paired_link_guest.py
 [ -f "$python" ] && [ ! -L "$python" ] && [ -x "$python" ] || fail RUNTIME
 [ "$(/bin/busybox stat -c '%u:%g:%a' "$python" 2>&-)" = 0:0:755 ] || fail RUNTIME
 [ -f "$fixture" ] && [ ! -L "$fixture" ] || fail RUNTIME

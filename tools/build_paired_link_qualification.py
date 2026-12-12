@@ -8,6 +8,8 @@ from pathlib import Path, PurePosixPath
 
 from chameleon.boot_artifacts import MAX_BOOT_ARTIFACT_BYTES
 from chameleon.evidence_manifest import canonical_json
+from chameleon.link_control_evidence import bridge_frame_policy
+from chameleon.link_firewall import render_link_firewall
 from chameleon.netem_module import MAX_NETEM_MODULE_BYTES, read_kernel_module_identity
 
 from . import build_blackout_probe as probe
@@ -32,6 +34,7 @@ _KERNEL_FILE = "etc/chameleon/paired-link-kernel.release"
 _MODULE_DIRECTORY = "etc/chameleon/paired-link-modules"
 _MODULE_ORDER = ("llc", "stp", "bridge", "tun", "nfnetlink", "libcrc32c", "nf_tables", "nft_meta_bridge", "nfnetlink_hook")
 _GUEST = "fixture/qualify_paired_link_guest.py"
+_FRAME_GUEST = "fixture/qualify_link_guest.py"
 _MAX_SOURCE_FILES = 512
 _MAX_SOURCE_BYTES = 128 * 1024
 _MAX_ALL_SOURCE_BYTES = 8 * 1024 * 1024
@@ -53,9 +56,14 @@ class PairedLinkQualificationImageReceipt:
     runtime_bytes: int
     archive_sha256: str
     archive_bytes: int
+    rendered_sha256: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {"schema_version": 1, "scope": "paired-link-qualification-image", **asdict(self)}
+        fields = asdict(self)
+        if self.rendered_sha256 is not None:
+            return {"schema_version": 1, "scope": "bridge-frame-qualification-image", **fields}
+        del fields["rendered_sha256"]
+        return {"schema_version": 1, "scope": "paired-link-qualification-image", **fields}
 
 
 def _module_files(
@@ -89,7 +97,7 @@ def _module_files(
     return files, tuple(receipts)
 
 
-def _project_sources() -> dict[str, bytes]:
+def _project_sources(guest: str) -> dict[str, bytes]:
     paths = tuple(name for name in _tracked_files(_ROOT) if name.startswith("chameleon/"))
     if len(paths) > _MAX_SOURCE_FILES or len({name.casefold() for name in paths}) != len(paths):
         raise PairedLinkQualificationBuildError("The tracked Python source inventory exceeds its bounds or repeats a path")
@@ -101,7 +109,7 @@ def _project_sources() -> dict[str, bytes]:
         if len(content) > _MAX_SOURCE_BYTES or total > _MAX_ALL_SOURCE_BYTES:
             raise PairedLinkQualificationBuildError("The tracked Python sources exceed their byte bounds")
         files[str(_STDLIB / path)] = content
-    files[_GUEST] = probe._read_source(_ROOT / "tools" / PurePosixPath(_GUEST).name, _MAX_SOURCE_BYTES, "Qualification guest")
+    files[guest] = probe._read_source(_ROOT / "tools" / PurePosixPath(guest).name, _MAX_SOURCE_BYTES, "Qualification guest")
     return files
 
 
@@ -118,10 +126,13 @@ def _require_elf_closure(files: dict[str, bytes]) -> None:
 
 def build_paired_link_qualification(
     busybox: Path, busybox_sha256: str, runtime_root: Path, runtime_manifest: Path, runtime_manifest_sha256: str,
-    kernel_release: str, output: Path, *, modules: tuple[ModuleInput, ...] = (),
+    kernel_release: str, output: Path, *, modules: tuple[ModuleInput, ...] = (), frame_controls: bool = False,
 ) -> PairedLinkQualificationImageReceipt:
     """Build one exclusive image with a pinned runtime and guest-kernel module roster."""
     try:
+        if type(frame_controls) is not bool:
+            raise PairedLinkQualificationBuildError("Guest fixture selection requires an explicit boolean")
+        guest = _FRAME_GUEST if frame_controls else _GUEST
         if type(kernel_release) is not str or _KERNEL_RELEASE.fullmatch(kernel_release) is None:
             raise PairedLinkQualificationBuildError("Supply the exact canonical qualification kernel release")
         if output.resolve().is_relative_to(runtime_root.resolve(strict=True)):
@@ -153,7 +164,7 @@ def build_paired_link_qualification(
         if not init.startswith(b"#!/bin/busybox sh\n") or not init.endswith(b"\n") or b"\r" in init or b"\0" in init:
             raise PairedLinkQualificationBuildError("Qualification init requires the reviewed BusyBox shebang and LF line endings")
         module_files, module_receipts = _module_files(modules, kernel_release)
-        sources = _project_sources()
+        sources = _project_sources(guest)
         source_hashes = {name: runtime._sha256(data) for name, data in sources.items()}
         files.update(sources)
         files.update(module_files)
@@ -161,7 +172,7 @@ def build_paired_link_qualification(
         directories.update({"dev", "proc", "sys", "run", _MODULE_DIRECTORY})
         directories.update(str(parent) for file in (*files, _MODULE_DIRECTORY) for parent in PurePosixPath(file).parents if parent.parts)
         archive = runtime._archive(
-            files, directories, runtime_executables=_PROGRAMS, read_only=frozenset({_GUEST, _KERNEL_FILE, *module_files}),
+            files, directories, runtime_executables=_PROGRAMS, read_only=frozenset({guest, _KERNEL_FILE, *module_files}),
         )
         if len(archive) >= MAX_BOOT_ARTIFACT_BYTES:
             raise PairedLinkQualificationBuildError("The qualification image exceeds the boot artifact byte limit")
@@ -169,6 +180,8 @@ def build_paired_link_qualification(
             busybox_sha256, runtime_manifest_sha256, kernel_release, runtime._sha256(init),
             runtime._sha256(canonical_json(source_hashes)), module_receipts,
             len(expected), runtime_bytes, runtime._sha256(archive), len(archive),
+            # Firewall rendering uses interface names. The live fixture observes its own indices.
+            runtime._sha256(render_link_firewall(bridge_frame_policy(4))) if frame_controls else None,
         )
         probe._write_new(output, archive)
         return receipt
@@ -188,13 +201,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kernel-release", required=True)
     parser.add_argument("--module", action="append", nargs=3, metavar=("NAME", "FILE", "SHA256"), default=[],
                         help="Stage one reviewed uncompressed kernel module")
+    parser.add_argument("--frame-controls", action="store_true", help="Build the fixed two-way bridge frame test")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
         modules = tuple(ModuleInput(name, Path(path), digest) for name, path, digest in args.module)
         receipt = build_paired_link_qualification(
             args.busybox, args.busybox_sha256, args.runtime_root, args.runtime_manifest, args.runtime_manifest_sha256,
-            args.kernel_release, args.output, modules=modules,
+            args.kernel_release, args.output, modules=modules, frame_controls=args.frame_controls,
         )
     except PairedLinkQualificationBuildError as exc:
         parser.exit(1, f"{exc}\n")
