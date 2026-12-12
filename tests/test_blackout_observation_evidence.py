@@ -253,7 +253,12 @@ class BlackoutObservationEvidenceTests(unittest.TestCase):
     def test_resealed_semantically_wrong_trace_events_are_refused(self):
         bundle = self.seal()
         baseline = self.seal(run_id="b" * 32)
-        self.assertEqual(compare_bundles([baseline], [bundle]).to_dict()["findings"], [])
+        historical = compare_bundles([baseline], [bundle], normalization_version=1).to_dict()
+        self.assertEqual(historical["findings"], [])
+        current = compare_bundles([baseline], [bundle]).to_dict()
+        self.assertEqual(current["normalization_version"], 2)
+        self.assertEqual(len(current["findings"]), 7)
+        self.assertEqual({row["classification"] for row in current["findings"]}, {"observed-in-both"})
         self.assertEqual(prepare_bundle_replay(bundle).source_experiment_id, bundle.manifest.run.experiment_id)
         for mutation in ("locator", "payload"):
             records = [item.to_dict() for item in bundle.verify()]
@@ -265,8 +270,9 @@ class BlackoutObservationEvidenceTests(unittest.TestCase):
             with self.subTest(mutation=mutation):
                 resealed = self.reseal(bundle, mutation, events=records)
                 self.assert_reseal_refused(resealed)
-                with self.assertRaisesRegex(ComparisonError, "Blackout observation verification failed"):
-                    compare_bundles([baseline], [resealed])
+                for version in (1, 2):
+                    with self.assertRaisesRegex(ComparisonError, "Blackout observation verification failed"):
+                        compare_bundles([baseline], [resealed], normalization_version=version)
                 with self.assertRaisesRegex(ReplayError, "Replay source Blackout observations failed verification"):
                     prepare_bundle_replay(resealed)
 

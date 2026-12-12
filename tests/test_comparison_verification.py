@@ -14,12 +14,14 @@ from threading import Thread
 import unittest
 
 from chameleon.__main__ import main
-from chameleon.comparison_verification import MAX_SAVED_REPORT_BYTES
+from chameleon.comparison import compare_bundles
+from chameleon.comparison_verification import MAX_SAVED_REPORT_BYTES, ReportVerificationError, verify_comparison_report
 from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import canonical_json
 from chameleon.events import MAX_COUNTER
 from chameleon.research_api import ResearchAPI
 from chameleon.research_http import MAX_BODY_BYTES, create_research_server
+import test_blackout_observation_evidence as blackout_fixture
 import test_comparison as strict_fixture
 import test_fixture_profile_report as profile_fixture
 import test_research_http as http_fixture
@@ -168,6 +170,54 @@ class SavedComparisonVerificationTests(unittest.TestCase):
         self.assertEqual((code, errors), (0, ""))
         self.assertEqual(json.loads(output), self._expected(data, cohorts, "strict", candidate_root=self.candidate))
         self._assert_rejected(data)
+
+    def test_blackout_normalization_is_reproduced_independently_of_report_schema(self):
+        smoke = blackout_fixture.BlackoutObservationEvidenceTests()
+        self.addCleanup(smoke.doCleanups)
+        smoke.setUp()
+        baseline = smoke.seal(run_id="a" * 32)
+        candidate = smoke.seal(run_id="b" * 32)
+        root = smoke.fixture.root
+        api = ResearchAPI(root)
+        # Pin the canonical reports produced before reviewed Blackout roots were attributable.
+        for schema, historical_digest in (
+            (1, "c906a93732b6fbce34084292291827796375b8a0d0bba253d232f254995644c3"),
+            (2, "71af16f64b875756504544fc3c51466be208896e072a212d21260a4fcda01c8c"),
+        ):
+            for version, wrong_version in ((1, 2), (2, 1)):
+                with self.subTest(schema=schema, normalization=version):
+                    report = compare_bundles(
+                        [baseline], [candidate], report_schema_version=schema, normalization_version=version,
+                    ).to_dict()
+                    self.assertEqual((report["schema_version"], report["normalization_version"]), (schema, version))
+                    raw = canonical_json(report)
+                    if version == 1:
+                        self.assertEqual(sha256(raw).hexdigest(), historical_digest)
+                    else:
+                        self.assertTrue(report["findings"])
+                    self.saved.write_bytes(raw)
+                    verified = verify_comparison_report(self.saved, root)
+                    self.assertEqual(verified.report_sha256, sha256(raw).hexdigest())
+                    self.assertEqual(api.verify_saved_report(raw)["report"], report)
+                    self.saved.write_bytes(canonical_json(report | {"normalization_version": wrong_version}))
+                    with self.assertRaisesRegex(ReportVerificationError, "differs from the recomputed comparison"):
+                        verify_comparison_report(self.saved, root)
+
+    def test_normalization_requires_supported_integer_and_compatible_report_kind(self):
+        report = json.loads(self._api_report(self._strict_cohorts()))
+        for version in (None, True, False, 1.0, 2.0, "1", "2", [], {}, 0, 3):
+            with self.subTest(normalization=version):
+                self._assert_rejected(canonical_json(report | {"normalization_version": version}), reason="normalization version")
+        self._assert_rejected(canonical_json(report | {"normalization_version": 2}))
+        del report["normalization_version"]
+        self._assert_rejected(canonical_json(report), reason="normalization version")
+        profiles = json.loads(self._api_report(self._profile_cohorts(), profiles=True))
+        for version in (None, 1, 2):
+            with self.subTest(profile_normalization=version):
+                self._assert_rejected(
+                    canonical_json(profiles | {"normalization_version": version}),
+                    candidate_root=self.candidate, reason="normalization version",
+                )
 
     def test_fixture_profile_workspace_body_and_cli_envelope_require_candidate_root(self):
         cohorts = self._profile_cohorts()

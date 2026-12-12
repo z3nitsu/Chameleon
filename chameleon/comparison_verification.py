@@ -14,7 +14,7 @@ from .events import EventValidationError
 from .evidence import EvidenceBundle, _read_regular
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json, experiment_id
 from .fixture_profile_report import report_fixture_profiles
-from .normalization import NORMALIZATION_VERSION, NormalizationError
+from .normalization import BLACKOUT_NORMALIZATION_VERSION, NORMALIZATION_VERSION, NormalizationError
 if TYPE_CHECKING:
     from .research_api import _EvidenceRoot
 
@@ -56,6 +56,7 @@ class _SavedComparison:
     verification: ReportVerification
     canonical: bytes
     schema_version: int
+    normalization_version: int | None
 
 
 def _file_state(info: os.stat_result, *, exact: bool) -> tuple[int, ...]:
@@ -114,7 +115,8 @@ def _parse_saved_report(raw: bytes) -> _SavedComparison:
     if len(saved) > MAX_REPORT_BYTES:
         raise ReportVerificationError("Saved report exceeds the comparison byte limit.", reason="limit")
     return _SavedComparison(
-        ReportVerification(sha256(raw).hexdigest(), kind, baseline, candidate), saved, cast(int, report["schema_version"]),
+        ReportVerification(sha256(raw).hexdigest(), kind, baseline, candidate), saved,
+        cast(int, report["schema_version"]), cast(int | None, report.get("normalization_version")),
     )
 
 
@@ -124,8 +126,8 @@ def _report_kind(report: dict[str, object]) -> Literal["strict", "fixture-profil
         raise ReportVerificationError("Saved report has an unsupported comparison schema version.")
     normalization = report.get("normalization_version")
     if (
-        "scope" not in report and type(normalization) is type(NORMALIZATION_VERSION)
-        and normalization == NORMALIZATION_VERSION
+        "scope" not in report and type(normalization) is int
+        and normalization in (NORMALIZATION_VERSION, BLACKOUT_NORMALIZATION_VERSION)
     ):
         return "strict"
     if schema_version == 1 and "normalization_version" not in report and report.get("scope") == "descriptive-fixture-profiles":
@@ -185,7 +187,9 @@ def _recompute_saved_report(
         before = _open_pinned(primary, selection.baseline)
         after = _open_pinned(secondary, selection.candidate)
         if selection.kind == "strict":
-            expected = compare_bundles(before, after, report_schema_version=saved.schema_version).to_dict()
+            expected = compare_bundles(
+                before, after, report_schema_version=saved.schema_version, normalization_version=saved.normalization_version,
+            ).to_dict()
         else:
             expected = report_fixture_profiles(before, after)
         primary.check()

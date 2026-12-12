@@ -3,6 +3,7 @@
 import json
 import unittest
 
+from chameleon.blackout_profile import BLACKOUT_SMOKE_FIXTURE_ID, BLACKOUT_SMOKE_FIXTURE_SHA256
 from chameleon.events import Event
 from chameleon.normalization import (
     MAX_KEY_BYTES,
@@ -31,6 +32,18 @@ def normalize(*events, fixture_id="blackout-smoke"):
 
 
 class ProcessNormalizationTests(unittest.TestCase):
+    def test_blackout_root_requires_original_event_collector_and_fixture_scope(self):
+        launch = event("process-start", "start", 1, {"pid": 10, "executable": "/usr/bin/python3.14"},
+                       collector="blackout-smoke-strace")
+        other = Event.from_mapping(launch.to_dict())
+        self.assertEqual(launch, other)
+        unrelated = event("process-start", "other", 1, {"pid": 10, "executable": "/usr/bin/python3.14"})
+        digest = BLACKOUT_SMOKE_FIXTURE_SHA256
+        self.assertFalse(normalize_events((launch,), BLACKOUT_SMOKE_FIXTURE_ID, fixture_sha256=digest)[0].comparable)
+        for stream, root, pin in (((launch,), other, digest), ((unrelated,), unrelated, digest), ((launch,), launch, "0" * 64)):
+            with self.subTest(stream=stream, pin=pin), self.assertRaises(NormalizationError):
+                normalize_events(stream, BLACKOUT_SMOKE_FIXTURE_ID, fixture_sha256=pin, verified_blackout_root=root)
+
     def test_pid_and_scratch_names_vary_without_changing_comparison_keys(self):
         def observations(parent, child, run, scratch):
             return (

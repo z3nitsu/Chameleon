@@ -6,6 +6,8 @@ import json
 import re
 from typing import cast
 
+from .blackout_profile import BLACKOUT_FIXTURE_DIGESTS, BLACKOUT_QUIET_FIXTURE_ID
+from .collection import QUIET_TRACE_COLLECTOR, SMOKE_TRACE_COLLECTOR
 from .events import (
     ConnectionAttempt,
     ConnectionOutcome,
@@ -26,6 +28,7 @@ from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .network_smoke_trace import COLLECTOR_ID as NETWORK_TRACE_ID, FILES_COLLECTOR_VERSION
 
 NORMALIZATION_VERSION = 1
+BLACKOUT_NORMALIZATION_VERSION = 2
 MAX_KEY_BYTES = 32 * 1024
 MAX_LINEAGE_DEPTH = 16
 MAX_LINEAGE_BYTES = 4096
@@ -75,7 +78,7 @@ def _canonical(value: object) -> str:
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _start_identity(payload: ProcessStart, active: dict[int, _Process]) -> _Process:
+def _start_identity(payload: ProcessStart, active: dict[int, _Process], *, inherit_anchor: bool) -> _Process:
     if payload.pid in active:
         return _Process(limitation="Overlapping starts reuse one PID without an observed exit")
     if payload.executable is None:
@@ -90,13 +93,13 @@ def _start_identity(payload: ProcessStart, active: dict[int, _Process]) -> _Proc
     parent = active.get(payload.parent_pid, _NO_PROCESS)
     if not parent.lineage:
         return _Process(limitation="The process parent has no attributable active lineage in its collector stream")
-    return _bounded_lineage((*parent.lineage, payload.executable))
+    return _bounded_lineage((*parent.lineage, payload.executable), anchor=parent.anchor if inherit_anchor else None)
 
 
-def _bounded_lineage(lineage: tuple[str, ...]) -> _Process:
+def _bounded_lineage(lineage: tuple[str, ...], *, anchor: str | None = None) -> _Process:
     if len(lineage) > MAX_LINEAGE_DEPTH or len(_canonical(lineage)) > MAX_LINEAGE_BYTES:
         return _Process(limitation="The process lineage exceeds the normalization limit")
-    return _Process(lineage)
+    return _Process(lineage) if anchor is None else _Process(lineage, anchor=anchor)
 
 
 def _process_key(process: _Process, key: dict[str, object], limitations: list[str]) -> None:
@@ -125,7 +128,9 @@ def _link_prior(
     return link
 
 
-def _normalize_event(event: Event, fixture_id: str, source: _Source, fixture_sha256: str | None) -> NormalizedObservation:
+def _normalize_event(
+    event: Event, fixture_id: str, source: _Source, fixture_sha256: str | None, blackout_root: Event | None,
+) -> NormalizedObservation:
     payload = event.payload
     key_payload = cast(dict[str, object], event.to_dict()["payload"])
     limitations: list[str] = []
@@ -136,13 +141,15 @@ def _normalize_event(event: Event, fixture_id: str, source: _Source, fixture_sha
     )
 
     if isinstance(payload, ProcessStart):
-        if (
+        if event is blackout_root and payload.executable is not None:
+            process = _bounded_lineage((payload.executable,), anchor="reviewed-blackout-fixture-root")
+        elif (
             reviewed_network_source and event.source_sequence == 1
             and payload.parent_pid is None and payload.executable == "/usr/bin/python3.14"
         ):
             process = _Process((payload.executable,), anchor="reviewed-network-fixture-root")
         else:
-            process = _start_identity(payload, source.active)
+            process = _start_identity(payload, source.active, inherit_anchor=blackout_root is not None)
         source.active[payload.pid] = process
         if process.lineage:
             key_payload.pop("executable", None)
@@ -198,6 +205,7 @@ def _normalize_event(event: Event, fixture_id: str, source: _Source, fixture_sha
 
 def normalize_events(
     events: tuple[Event, ...], fixture_id: str, *, fixture_sha256: str | None = None,
+    verified_blackout_root: Event | None = None,
 ) -> tuple[NormalizedObservation, ...]:
     """Build canonical payload keys in verified stream order and retain every original event.
 
@@ -206,7 +214,18 @@ def normalize_events(
     instances across runs. Process relationships use one PID namespace per source.
     A sequence gap invalidates active PID lifetimes because a start or exit may
     be missing. Observation times and raw locators stay on the original event.
+    Only pass a Blackout root from verify_blackout_comparison_root on this exact stream.
     """
+    if verified_blackout_root is not None:
+        root = verified_blackout_root
+        expected = QUIET_TRACE_COLLECTOR if fixture_id == BLACKOUT_QUIET_FIXTURE_ID else SMOKE_TRACE_COLLECTOR
+        if (
+            not events or root is not events[0] or fixture_id not in BLACKOUT_FIXTURE_DIGESTS
+            or fixture_sha256 != BLACKOUT_FIXTURE_DIGESTS[fixture_id] or root.collector != expected
+            or root.source_sequence != 1 or not isinstance(root.payload, ProcessStart)
+            or root.payload.parent_pid is not None or root.payload.executable is None
+        ):
+            raise NormalizationError("The verified Blackout launch must belong to the original fixture and trace")
     sources: dict[tuple[str, str, str], _Source] = {}
     identities: set[tuple[str, str]] = set()
     normalized: list[NormalizedObservation] = []
@@ -225,5 +244,5 @@ def normalize_events(
         if source.sequence and event.source_sequence > source.sequence + 1:
             source.active.clear()
         source.sequence = event.source_sequence
-        normalized.append(_normalize_event(event, fixture_id, source, fixture_sha256))
+        normalized.append(_normalize_event(event, fixture_id, source, fixture_sha256, verified_blackout_root))
     return tuple(normalized)

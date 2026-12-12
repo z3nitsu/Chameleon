@@ -14,7 +14,7 @@ from .controller_lifecycle_evidence import (
 )
 from .evidence import EvidenceBundle
 from .evidence_manifest import ArtifactRecord, CoverageRecord, CoverageStatus, EvidenceError, RunMetadata
-from .events import Event, EventType
+from .events import Event, EventType, ProcessStart
 from .fixture_receipts import MAX_FIXTURE_STDOUT_BYTES
 from .qemu_resource_capture import MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BYTES, Stream
@@ -93,6 +93,27 @@ def verify_blackout_observation_events(
     """Check previously verified files and events against the console and return scoped absences."""
     _verified_console(bundle, events, _sources(bundle))
     return _quiet_absences(bundle)
+
+
+def verify_blackout_comparison_root(bundle: EvidenceBundle, events: tuple[Event, ...]) -> Event | None:
+    """Reconstruct the managed trace and return its unique reviewed fixture launch when complete."""
+    observed = _verified_console(bundle, events, _sources(bundle))
+    trace = observed.trace
+    if (
+        bundle.manifest.evidence_status is not EvidenceStatus.COMPLETE
+        or trace is None or trace.status is not TraceStatus.OBSERVED or not trace.events
+    ):
+        return None
+    # Both reviewed parsers distinguish the root exec from any child execs.
+    # _verified_console already matched the complete trace prefix to these events.
+    root = events[0]
+    if (
+        root.source_sequence != 1 or not isinstance(root.payload, ProcessStart)
+        or root.payload.pid != trace.root_pid or root.payload.parent_pid is not None
+        or root.payload.executable is None
+    ):
+        return None
+    return root
 
 
 def _verified_console(

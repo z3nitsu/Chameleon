@@ -11,7 +11,8 @@ from itertools import chain
 from typing import cast
 
 from .blackout_observation_evidence import (
-    BlackoutObservationEvidenceError, claims_managed_blackout_observations, verify_blackout_observation_events,
+    BlackoutObservationEvidenceError, claims_managed_blackout_observations, verify_blackout_comparison_root,
+    verify_blackout_observation_events,
 )
 from .broker_comparison_measurements import summarize_broker_measurements
 from .controller import Outcome
@@ -23,7 +24,7 @@ from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analy
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .network_smoke_evidence import NetworkSmokeTraceLimitError, network_smoke_collection_profile, verify_network_smoke_trace
 from .network_smoke_store import verify_paired_http_events, verify_paired_packet_events
-from .normalization import NORMALIZATION_VERSION, NormalizationError, normalize_events
+from .normalization import BLACKOUT_NORMALIZATION_VERSION, NORMALIZATION_VERSION, NormalizationError, normalize_events
 from .paired_dns_measurement_evidence import claims_paired_dns_measurement, verify_paired_dns_measurement_evidence
 from .resource_qualification import ResourceQualificationError, verify_qemu_resource_events
 
@@ -272,7 +273,7 @@ def _check_compatibility(
     return identity, world_hashes[0], world_hashes[1]
 
 
-def _read_run(bundle: EvidenceBundle, *, include_broker_measurements: bool = True) -> _Run:
+def _read_run(bundle: EvidenceBundle, *, include_broker_measurements: bool = True, use_blackout_root: bool = False) -> _Run:
     manifest = bundle.manifest
     try:
         events = bundle.verify()
@@ -287,8 +288,11 @@ def _read_run(bundle: EvidenceBundle, *, include_broker_measurements: bool = Tru
         verify_paired_http_events(bundle, verified_events=events)
     except EvidenceError as exc:
         raise ComparisonError(f"Evidence verification failed for experiment {manifest.run.experiment_id}") from exc
+    blackout_root = None
     try:
-        if claims_managed_blackout_observations(manifest.run):
+        if use_blackout_root:
+            blackout_root = verify_blackout_comparison_root(bundle, events)
+        elif claims_managed_blackout_observations(manifest.run):
             verify_blackout_observation_events(bundle, events)
         else:
             verify_qemu_resource_events(bundle, events)
@@ -312,7 +316,9 @@ def _read_run(bundle: EvidenceBundle, *, include_broker_measurements: bool = Tru
     except EvidenceError as exc:
         raise ComparisonError(f"Network smoke analysis verification failed for experiment {manifest.run.experiment_id}") from exc
     try:
-        observations = normalize_events(events, manifest.run.fixture_id, fixture_sha256=fixture["sha256"])
+        observations = normalize_events(
+            events, manifest.run.fixture_id, fixture_sha256=fixture["sha256"], verified_blackout_root=blackout_root,
+        )
     except NormalizationError as exc:
         raise ComparisonError(f"Evidence normalization failed for experiment {manifest.run.experiment_id}") from exc
     run = _Run(bundle, {(record.collector_id, record.event_type): record for record in manifest.coverage},
@@ -531,20 +537,39 @@ def _retain(
 
 def compare_bundles(
     baseline: Sequence[EvidenceBundle], candidate: Sequence[EvidenceBundle], *, report_schema_version: int | None = None,
+    normalization_version: int | None = None,
 ) -> ComparisonReport:
     """Produce a reproducible description from sealed local evidence."""
     if report_schema_version is not None and (type(report_schema_version) is not int or report_schema_version not in (1, 2)):
         raise ComparisonError("Unsupported strict comparison schema version")
     identity, baseline_world, candidate_world = _check_compatibility(baseline, candidate)
+    # Cohorts share their fixture and collector roster. Select the same key
+    # semantics for both sides, including a side with no retained trace.
+    managed_blackout = claims_managed_blackout_observations(baseline[0].manifest.run)
+    if normalization_version is None:
+        normalization_version = BLACKOUT_NORMALIZATION_VERSION if managed_blackout else NORMALIZATION_VERSION
+    if type(normalization_version) is not int or normalization_version not in (NORMALIZATION_VERSION, BLACKOUT_NORMALIZATION_VERSION):
+        raise ComparisonError("Unsupported comparison normalization version")
+    use_blackout_root = normalization_version == BLACKOUT_NORMALIZATION_VERSION
+    if use_blackout_root and not managed_blackout:
+        raise ComparisonError("Blackout normalization requires the managed Blackout fixture and collectors")
     include_broker_measurements = report_schema_version != 1
-    before = sorted((_read_run(bundle, include_broker_measurements=include_broker_measurements) for bundle in baseline),
-                    key=lambda run: run.experiment_id)
-    after = sorted((_read_run(bundle, include_broker_measurements=include_broker_measurements) for bundle in candidate),
-                   key=lambda run: run.experiment_id)
+
+    def cohort(bundles: Sequence[EvidenceBundle]) -> list[_Run]:
+        runs = (_read_run(bundle, include_broker_measurements=include_broker_measurements, use_blackout_root=use_blackout_root)
+                for bundle in bundles)
+        return sorted(runs, key=lambda run: run.experiment_id)
+
+    before, after = cohort(baseline), cohort(candidate)
     runs = before + after
     broker_measurement_count = sum(len(run.broker_measurements) for run in runs)
     version = report_schema_version if report_schema_version is not None else (2 if broker_measurement_count else 1)
     limitations = list(_REPORT_LIMITATIONS)
+    if use_blackout_root:
+        limitations.append(
+            "Complete verified Blackout traces use the reviewed fixture launch as the lineage root. "
+            "The process that launched the fixture remains unobserved."
+        )
     if version == 2:
         limitations.append("Broker counts and waits describe retained observations. Delivery requires receiver evidence.")
     groups = {group for run in runs for group in run.groups}
@@ -555,7 +580,7 @@ def compare_bundles(
     matched = {scope: _matched_window(before, after, scope) for scope in scopes}
     report = {
         "schema_version": version,
-        "normalization_version": NORMALIZATION_VERSION,
+        "normalization_version": normalization_version,
         "comparison_identity": identity,
         "baseline": {
             "world_sha256": baseline_world,
