@@ -165,6 +165,39 @@ class SmokeControlTests(unittest.TestCase):
         self.control.restore(self.budget)
         return self.control.prepare_start(self.budget)
 
+    def test_controller_rejects_noncurrent_baseline_before_any_restore(self):
+        world = load_world(WORLD)
+        root = self.path.parent / "evidence"
+        root.mkdir()
+        evidence = SmokeEvidenceStore(root)
+        run = self.provider.run
+
+        def noncurrent(argv, limit, budget):
+            return b"other" if argv == CURRENT else run(argv, limit, budget)
+
+        with patch.object(self.provider, "run", side_effect=noncurrent):
+            active = Controller(
+                self.path.parent / "controller.sqlite3", self.lab.lab_id, SmokeBackend(self.reopen(), evidence, world),
+                lab_binding_sha256=self.lab.sha256, publisher=evidence,
+            )
+            record = active.run(smoke_run_spec(world))
+        self.assertEqual((record.outcome, record.cleanup), (Outcome.REJECTED, CleanupStatus.FAILED))
+        self.assertTrue(record.recovery_required)
+        with self.assertRaises(RecoveryRequired):
+            active.run(smoke_run_spec(world))
+        self.assertTrue(active.recover().pending)
+        restarted = Controller(
+            self.path.parent / "controller.sqlite3", self.lab.lab_id, SmokeBackend(self.reopen(), evidence, world),
+            lab_binding_sha256=self.lab.sha256, publisher=evidence,
+        )
+        resolved = restarted.recover(expected_run_id=record.run_id)
+        self.assertEqual((resolved.outcome, resolved.cleanup), (Outcome.REJECTED, CleanupStatus.VERIFIED))
+        self.assertFalse(resolved.pending)
+        self.assertEqual(self.provider.writes, [])
+        self.assertEqual(self.journal.acknowledged_operations(record.run_id), ())
+        self.assertIsNone(self.journal.pending())
+        self.assertEqual(list(root.iterdir()), [])
+
     def test_prepare_requires_same_run_restore_persisted_across_controller_reopen(self):
         self.control.restore(self.other)
         self.assertTrue(self.journal.acknowledged(OTHER_RUN, Mutation.RESTORE))

@@ -245,6 +245,26 @@ class PairedDomainControlTests(unittest.TestCase):
         self.assertIsNone(self.journal.pending())
         return control.PairedResumeAuthorization(request)
 
+    def test_idle_and_restore_refuse_late_current_snapshot_drift_before_mutation(self):
+        provider = self.run_provider
+        for role in LinkRole:
+            self.configure(role)
+            for operation in ("verify_idle", "restore"):
+                with self.subTest(role=role, operation=operation):
+                    names = iter((self.lab.binding.snapshot_name.encode(), b"another"))
+
+                    def drift(argv, limit, budget):
+                        if "snapshot-current" in argv:
+                            return next(names)
+                        return provider(argv, limit, budget)
+
+                    with patch.object(self, "run_provider", side_effect=drift):
+                        with self.assertRaisesRegex(libvirt_control.LibvirtControlError, "bound snapshot as current"):
+                            getattr(self.reopen(), operation)(self.budget)
+                    self.assertEqual(self.gates, [])
+                    self.assertEqual(self.writes, [])
+                    self.assertIsNone(self.journal.pending())
+
     def test_both_roles_restore_pause_resume_stop_capture_and_reset_on_dedicated_route(self):
         for role in LinkRole:
             with self.subTest(role=role):

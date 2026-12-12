@@ -44,12 +44,12 @@ def static(*, first=DOMAIN_INFO, last=DOMAIN_INFO):
     return [(INFO, first), (INACTIVE, DOMAIN_XML), (SNAPSHOT, SNAPSHOT_XML), (INFO, last)]
 
 
-def offline(storage=STORAGE):
-    return [*static(), (None, storage), *static()]
+def offline(storage=STORAGE, *, last_current=EXPECTED_CURRENT):
+    return [(CURRENT, EXPECTED_CURRENT), *static(), (None, storage), *static(), (CURRENT, last_current)]
 
 
 def restore_cycle():
-    return [*offline(), (REVERT, b""), *offline(), (CURRENT, EXPECTED_CURRENT)]
+    return [*offline(), (REVERT, b""), *offline()]
 
 
 def paused(*, active=ACTIVE_XML):
@@ -92,7 +92,7 @@ class BoundControlTests(unittest.TestCase):
 
     def test_restore_checks_storage_and_pinned_domain_before_and_after_exact_command(self):
         after = replace(STORAGE, file_bytes=STORAGE.file_bytes + 4096)
-        control = self.control([*offline(), (REVERT, b""), *offline(after), (CURRENT, EXPECTED_CURRENT)])
+        control = self.control([*offline(), (REVERT, b""), *offline(after)])
         self.assertEqual(control.restore_offline(self.budget), after)
         self.assertFalse(control.requires_reconciliation)
 
@@ -104,15 +104,15 @@ class BoundControlTests(unittest.TestCase):
         self.assertFalse(control.requires_reconciliation)
 
     def test_current_snapshot_accepts_only_the_exact_name_with_optional_single_newline(self):
-        control = self.control([*offline(), (REVERT, b""), *offline(), (CURRENT, EXPECTED_CURRENT + b"\n")])
+        control = self.control([*offline(), (REVERT, b""), *offline(last_current=EXPECTED_CURRENT + b"\n")])
         self.assertEqual(control.restore_offline(self.budget), STORAGE)
-        control = self.control([*offline(), (REVERT, b""), *offline(), (CURRENT, EXPECTED_CURRENT + b"\nextra")])
+        control = self.control([*offline(), (REVERT, b""), *offline(last_current=EXPECTED_CURRENT + b"\nextra")])
         with self.assertRaisesRegex(LibvirtControlError, "bound snapshot as current"):
             control.restore_offline(self.budget)
         self.assertTrue(control.requires_reconciliation)
 
     def test_start_brackets_offline_checks_and_returns_only_a_paused_observation(self):
-        control = self.control([*restore_cycle(), *offline(), (CURRENT, EXPECTED_CURRENT), (START, b""), *paused()])
+        control = self.control([*restore_cycle(), *offline(), (START, b""), *paused()])
         control.restore_offline(self.budget)
         receipt = control.start_paused(self.budget)
         self.assertEqual(receipt.lab_binding_sha256, BINDING.sha256)
@@ -147,7 +147,7 @@ class BoundControlTests(unittest.TestCase):
             with self.subTest(action=action):
                 setup = restore_cycle() if action == "start_paused" else []
                 failed = StorageError("Cannot confirm disk")
-                control = self.control([*setup, *static(), (None, failed)])
+                control = self.control([*setup, (CURRENT, EXPECTED_CURRENT), *static(), (None, failed)])
                 if setup:
                     control.restore_offline(self.budget)
                 with self.assertRaises(StorageError) as caught:
@@ -155,7 +155,7 @@ class BoundControlTests(unittest.TestCase):
                 self.assertIs(caught.exception, failed)
                 self.assertFalse(control.requires_reconciliation)
 
-                control = self.control([*setup, *static(), (None, replace(STORAGE, inode=99))])
+                control = self.control([*setup, (CURRENT, EXPECTED_CURRENT), *static(), (None, replace(STORAGE, inode=99))])
                 if setup:
                     control.restore_offline(self.budget)
                 with self.assertRaisesRegex(LibvirtControlError, "enrolled disk identity"):
@@ -163,13 +163,13 @@ class BoundControlTests(unittest.TestCase):
                 self.assertFalse(control.requires_reconciliation)
 
     def test_failed_post_storage_bracket_prevents_restore(self):
-        control = self.control([*static(), (None, STORAGE), (INFO, PAUSED_INFO)])
+        control = self.control([(CURRENT, EXPECTED_CURRENT), *static(), (None, STORAGE), (INFO, PAUSED_INFO)])
         with self.assertRaisesRegex(PreflightError, "required State value"):
             control.restore_offline(self.budget)
         self.assertFalse(control.requires_reconciliation)
 
     def test_current_marker_mismatch_prevents_start_and_failed_restore_latches(self):
-        control = self.control([*restore_cycle(), *offline(), (CURRENT, b"unreviewed\n")])
+        control = self.control([*restore_cycle(), *offline(last_current=b"unreviewed\n")])
         control.restore_offline(self.budget)
         with self.assertRaisesRegex(LibvirtControlError, "bound snapshot as current"):
             control.start_paused(self.budget)
@@ -177,7 +177,7 @@ class BoundControlTests(unittest.TestCase):
         with self.assertRaisesRegex(LibvirtControlError, "verified restore for this run"):
             control.start_paused(self.budget)
 
-        control = self.control([*offline(), (REVERT, b""), *offline(), (CURRENT, b"unreviewed\n")])
+        control = self.control([*offline(), (REVERT, b""), *offline(last_current=b"unreviewed\n")])
         with self.assertRaisesRegex(LibvirtControlError, "bound snapshot as current"):
             control.restore_offline(self.budget)
         self.assertTrue(control.requires_reconciliation)
@@ -186,7 +186,7 @@ class BoundControlTests(unittest.TestCase):
 
     def test_restore_rejects_changed_internal_snapshot_identity(self):
         changed = replace(STORAGE, qcow2=replace(STORAGE.qcow2, snapshot_id="2"))
-        control = self.control([*offline(), (REVERT, b""), *offline(changed), (CURRENT, EXPECTED_CURRENT)])
+        control = self.control([*offline(), (REVERT, b""), *offline(changed)])
         with self.assertRaisesRegex(LibvirtControlError, "snapshot metadata changed"):
             control.restore_offline(self.budget)
         self.assertTrue(control.requires_reconciliation)
@@ -210,7 +210,7 @@ class BoundControlTests(unittest.TestCase):
         with self.assertRaisesRegex(LibvirtControlError, "verified restore for this run"):
             control.start_paused(self.budget)
 
-        control = self.control([*restore_cycle(), (INFO, PAUSED_INFO)])
+        control = self.control([*restore_cycle(), (CURRENT, EXPECTED_CURRENT), (INFO, PAUSED_INFO)])
         control.restore_offline(self.budget)
         with self.assertRaises(PreflightError):
             control.restore_offline(self.budget)
@@ -278,7 +278,7 @@ class BoundControlTests(unittest.TestCase):
     def test_start_and_stop_postcondition_failures_leave_adapter_latched(self):
         active = ACTIVE_XML.replace(b"<devices>", b"<devices><interface type='user'/>")
         control = self.control([
-            *restore_cycle(), *offline(), (CURRENT, EXPECTED_CURRENT), (START, b""), *paused(active=active)[:5],
+            *restore_cycle(), *offline(), (START, b""), *paused(active=active)[:5],
         ])
         control.restore_offline(self.budget)
         with self.assertRaises(PreflightError):

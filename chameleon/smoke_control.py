@@ -216,7 +216,7 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
 
     def verify_idle(self, budget: Budget) -> bool:
         self._journal.require_settled()
-        self._baseline()._offline_storage(budget)
+        self._baseline().inspect_idle(budget)
         return True
 
     def restore(self, budget: Budget) -> None:
@@ -281,13 +281,13 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
     def _prepare_start(self, budget: Budget, executable: PinnedQemuExecutable | None) -> FactsT:
         recheck = None if executable is None else executable.recheck
         blank = self._baseline()
-        before = blank._offline_storage(budget)
+        before = blank.inspect_idle(budget)
         snapshot = self._snapshot(budget)
         logger = self._inspect_logger(budget)
         prepared = self._prepare_definition(budget, snapshot)
         directory = LogIdentity(prepared.boot.directory_filesystem_device, prepared.boot.directory_inode)
         self._journal.enroll(budget.run_id, output=prepared.output_identity, directory=directory)
-        self._same_storage(before, blank._offline_storage(budget))
+        self._same_storage(before, blank.inspect_idle(budget))
         self._change(self._definition_operation, budget, lambda: self._define(prepared.submitted_xml, budget), recheck=recheck)
         reason, _, active = self._status(budget)
         if active is not None or not reason.startswith(b"shut off ("):

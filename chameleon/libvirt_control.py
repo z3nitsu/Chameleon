@@ -74,10 +74,7 @@ class BoundLibvirtControl:
     def inspect_idle(self, budget: Budget) -> StorageReceipt:
         """Read the enrolled off-domain definition, current snapshot and disk."""
         self._begin(budget)
-        self._check_current_snapshot(budget)
-        storage = self._offline_storage(budget)
-        self._check_current_snapshot(budget)
-        return storage
+        return self._offline_storage(budget)
 
     def restore_offline(self, budget: Budget, *, expected_qcow2: Qcow2Metadata | None = None) -> StorageReceipt:
         """Restore only the named internal snapshot of the verified off domain."""
@@ -89,7 +86,6 @@ class BoundLibvirtControl:
 
         def verify(current_budget: Budget) -> StorageReceipt:
             after = self._offline_storage(current_budget)
-            self._check_current_snapshot(current_budget)
             if after.qcow2 != prior.qcow2:
                 raise LibvirtControlError("The enrolled QCOW2 snapshot metadata changed during restore")
             return after
@@ -108,7 +104,6 @@ class BoundLibvirtControl:
             raise LibvirtControlError("Paused start requires a verified restore for this run on this adapter")
         if self._offline_storage(budget).qcow2 != restored[1]:
             raise LibvirtControlError("The enrolled QCOW2 metadata changed after the verified restore")
-        self._check_current_snapshot(budget)
         return self._change(("start", "--domain", self._binding.domain_uuid, "--paused"), budget, self._paused)
 
     def stop_paused(self, budget: Budget) -> PreflightReceipt:
@@ -151,6 +146,9 @@ class BoundLibvirtControl:
         return receipt
 
     def _offline_storage(self, budget: Budget) -> StorageReceipt:
+        # snapshot-dumpxml selects by name and can still return the enrolled
+        # bytes when the provider points at a different current snapshot.
+        self._check_current_snapshot(budget)
         self._static(budget)
         try:
             receipt = self._inspect_storage(self._binding, self._policy)
@@ -167,6 +165,7 @@ class BoundLibvirtControl:
         ):
             raise LibvirtControlError("Offline storage inspection did not confirm the enrolled disk identity")
         self._static(budget)
+        self._check_current_snapshot(budget)
         return receipt
 
     def _check_current_snapshot(self, budget: Budget) -> None:
