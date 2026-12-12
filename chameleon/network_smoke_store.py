@@ -35,7 +35,7 @@ from .network_smoke_evidence import (
 from .packet_capture_pcap import MAX_MANAGED_PCAP_BYTES
 from .paired_dns_capture_evidence import (
     MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES, PAIRED_TRANSPORT_PCAP_COLLECTOR, PairedDnsCaptureEvidence, PairedDnsCaptureEvidenceError,
-    decode_paired_dns_capture_evidence,
+    PairedPacketPrefix, decode_paired_packet_sample,
 )
 from .paired_host_admission import PairedHostAdmission
 from .paired_http_console import MAX_PAIRED_HTTP_BYTES
@@ -119,8 +119,15 @@ DNS_PCAP_ARTIFACT = "paired-dns-pcap"
 DNS_METADATA_ARTIFACT = "paired-dns-capture-metadata"
 TRANSPORT_PCAP_ARTIFACT = "paired-transport-pcap"
 TRANSPORT_METADATA_ARTIFACT = "paired-transport-metadata"
+PACKET_PREFIX_PCAP_ARTIFACT = "paired-packet-prefix-pcap"
+PACKET_PREFIX_METADATA_ARTIFACT = "paired-packet-prefix-metadata"
+_PREFIX_ARTIFACTS = {PACKET_PREFIX_PCAP_ARTIFACT, PACKET_PREFIX_METADATA_ARTIFACT}
+_PREFIX_LIMITATION = (
+    "Packet collection was interrupted. Only the last checked prefix is retained for diagnosis. "
+    "Final socket statistics, closure verification and packet coverage are unavailable."
+)
 _PACKET_METADATA_ARTIFACTS = {DNS_METADATA_ARTIFACT, TRANSPORT_METADATA_ARTIFACT}
-_PACKET_ARTIFACTS = _PACKET_METADATA_ARTIFACTS | {DNS_PCAP_ARTIFACT, TRANSPORT_PCAP_ARTIFACT}
+_PACKET_ARTIFACTS = _PACKET_METADATA_ARTIFACTS | _PREFIX_ARTIFACTS | {DNS_PCAP_ARTIFACT, TRANSPORT_PCAP_ARTIFACT}
 _DNS_TYPES = (EventType.DNS_QUERY, EventType.DNS_RESPONSE)
 _TCP_TYPES = (EventType.CONNECTION_ATTEMPT, EventType.CONNECTION_OUTCOME)
 _HTTP_TYPES = (EventType.HTTP_REQUEST, EventType.HTTP_RESPONSE)
@@ -375,9 +382,9 @@ def _startup(directory: Path, reservation: _Reservation) -> _StagedSimulatorStar
 def _decode_dns(
     metadata: bytes, raw: bytes, run_id: str, scope: tuple[NetworkNamespaceIdentity, int] | None,
     provenance: PairedNetworkSmokeProvenance, *, include_tcp: bool = False,
-) -> PairedDnsCaptureEvidence:
+) -> PairedDnsCaptureEvidence | PairedPacketPrefix:
     try:
-        evidence = decode_paired_dns_capture_evidence(metadata, raw, expected_run_id=run_id)
+        evidence = decode_paired_packet_sample(metadata, raw, expected_run_id=run_id)
         evidence.require_peer_frames(provenance.analysis_peer, provenance.simulator_peer)
     except PairedDnsCaptureEvidenceError as exc:
         raise NetworkSmokeStoreError("The paired DNS capture evidence is invalid") from exc
@@ -388,7 +395,13 @@ def _decode_dns(
     return evidence
 
 
-def _dns_capture(directory: Path, reservation: _Reservation) -> PairedDnsCaptureEvidence | None:
+def _require_prefix_admission(startup: _StagedSimulatorStartup, reservation: _Reservation) -> None:
+    admission = startup.host_admission
+    if admission is None or admission.capture_scope is None or admission.capture_scope != reservation.dns_scope:
+        raise NetworkSmokeStoreError("An interrupted packet prefix requires the original analysis TAP admission")
+
+
+def _dns_capture(directory: Path, reservation: _Reservation) -> PairedDnsCaptureEvidence | PairedPacketPrefix | None:
     path = directory / _DNS_STAGE
     if not _present(path):
         return None
@@ -558,7 +571,8 @@ def _positive_coverage(
 
 def _assessment(
     reservation: _Reservation, staged: _StagedCapture | None, startup: _StagedSimulatorStartup | None, *,
-    interrupted: bool, dns_capture: PairedDnsCaptureEvidence | None = None, http_capture: PairedHttpEvidence | None = None,
+    interrupted: bool, dns_capture: PairedDnsCaptureEvidence | PairedPacketPrefix | None = None,
+    http_capture: PairedHttpEvidence | None = None,
     http_rejected: bool = False, resource_capture: PairedResourceCapture | None = None,
     qdisc_capture: PairedQdiscEvidence | None = None,
 ) -> _NetworkCaptureAssessment:
@@ -603,8 +617,13 @@ def _assessment(
         else:
             if startup is None:
                 raise NetworkSmokeStoreError("Paired DNS capture lacks its earlier simulator startup evidence")
-            packet_events = _packet_events(dns_capture)
-            pcap_artifact, metadata_artifact = _pcap_artifacts(reservation.include_tcp)
+            if isinstance(dns_capture, PairedPacketPrefix):
+                _require_prefix_admission(startup, reservation)
+                limitations += (_PREFIX_LIMITATION,)
+                pcap_artifact, metadata_artifact = PACKET_PREFIX_PCAP_ARTIFACT, PACKET_PREFIX_METADATA_ARTIFACT
+            else:
+                packet_events = _packet_events(dns_capture)
+                pcap_artifact, metadata_artifact = _pcap_artifacts(reservation.include_tcp)
             artifacts += (
                 (pcap_artifact, PCAP_COLLECTOR.id, dns_capture.pcap),
                 (metadata_artifact, PCAP_COLLECTOR.id, dns_capture.metadata_bytes),
@@ -680,8 +699,36 @@ def read_paired_dns_capture_evidence(
 
 def _read_verified_paired_packets(
     bundle: EvidenceBundle, *, expected_scope: tuple[NetworkNamespaceIdentity, int] | None, include_tcp: bool,
-    verified_events: tuple[Event, ...], allow_unqualified_scope: bool = False,
+    verified_events: tuple[Event, ...],
 ) -> PairedDnsCaptureEvidence:
+    sample = _read_verified_packet_sample(
+        bundle, expected_scope=expected_scope, include_tcp=include_tcp, verified_events=verified_events,
+    )
+    if not isinstance(sample, PairedDnsCaptureEvidence):
+        raise NetworkSmokeStoreError("An interrupted packet prefix cannot establish a completed capture")
+    return sample
+
+
+def read_paired_packet_prefix(
+    bundle: EvidenceBundle, *, expected_scope: tuple[NetworkNamespaceIdentity, int] | None = None,
+) -> PairedPacketPrefix:
+    """Verify a diagnostic prefix under the same TAP admission and unavailable coverage."""
+    if expected_scope is not None:
+        expected_scope = _checked_dns_scope(expected_scope)
+    collector = PAIRED_TRANSPORT_PCAP_COLLECTOR
+    sample = _read_verified_packet_sample(
+        bundle, expected_scope=expected_scope, include_tcp=(collector.id, collector.version) in bundle.manifest.run.collectors,
+        verified_events=bundle.verify(),
+    )
+    if not isinstance(sample, PairedPacketPrefix):
+        raise NetworkSmokeStoreError("The paired capture is not an interrupted packet prefix")
+    return sample
+
+
+def _read_verified_packet_sample(
+    bundle: EvidenceBundle, *, expected_scope: tuple[NetworkNamespaceIdentity, int] | None, include_tcp: bool,
+    verified_events: tuple[Event, ...], allow_unqualified_scope: bool = False,
+) -> PairedDnsCaptureEvidence | PairedPacketPrefix:
     manifest = bundle.manifest
     _require_paired_packet_sources(manifest.coverage, verified_events)
     collector = PAIRED_TRANSPORT_PCAP_COLLECTOR if include_tcp else PCAP_COLLECTOR
@@ -691,13 +738,19 @@ def _read_verified_paired_packets(
     ):
         raise NetworkSmokeStoreError("The bundle does not enroll the reviewed optional DNS capture collector")
     artifacts = {item.artifact_id for item in manifest.artifacts if item.collector_id == collector.id}
-    pcap_artifact, metadata_artifact = _pcap_artifacts(include_tcp)
     names = {item.artifact_id for item in manifest.artifacts}
+    prefix = bool(names & _PREFIX_ARTIFACTS)
+    if prefix:
+        pcap_artifact, metadata_artifact = PACKET_PREFIX_PCAP_ARTIFACT, PACKET_PREFIX_METADATA_ARTIFACT
+    else:
+        pcap_artifact, metadata_artifact = _pcap_artifacts(include_tcp)
     if artifacts != {pcap_artifact, metadata_artifact} or names & _PACKET_ARTIFACTS != artifacts:
         raise NetworkSmokeStoreError("The bundle lacks the two reviewed paired DNS capture artifacts")
     provenance = read_paired_network_smoke_provenance(bundle)
     admission = read_paired_host_admission(bundle, provenance)
     retained_scope = admission.capture_scope if admission is not None else None
+    if prefix != (_PREFIX_LIMITATION in manifest.limitations) or (prefix and retained_scope is None):
+        raise NetworkSmokeStoreError("An interrupted packet prefix requires sealed TAP admission and a coverage limitation")
     if expected_scope is not None and retained_scope is not None and expected_scope != retained_scope:
         raise NetworkSmokeStoreError("The recorded capture scope differs from the independently supplied scope")
     scope = expected_scope if expected_scope is not None else retained_scope
@@ -710,7 +763,9 @@ def _read_verified_paired_packets(
     )
     if admission is not None and evidence.before.namespace.boot_id != admission.before_start.host_boot_id:
         raise NetworkSmokeStoreError("The paired capture boot identity differs from the recorded host admission")
-    events = _packet_events(evidence)
+    if prefix != isinstance(evidence, PairedPacketPrefix):
+        raise NetworkSmokeStoreError("The packet receipt type differs from its retained artifact names")
+    events = () if isinstance(evidence, PairedPacketPrefix) else _packet_events(evidence)
     if (
         tuple(event for event in verified_events if event.collector.id == collector.id) != events
         or tuple(item for item in manifest.coverage if item.collector_id == collector.id) != _packet_coverage(events, include_tcp=include_tcp)
@@ -753,13 +808,15 @@ def verify_paired_packet_events(bundle: EvidenceBundle, *, verified_events: tupl
     collectors = dict(manifest.run.collectors)
     names = {record.artifact_id for record in manifest.artifacts}
     source = PCAP_COLLECTOR.id
-    if not (_claims_paired_run(collectors, names) or names & _PACKET_METADATA_ARTIFACTS):
+    if _PREFIX_LIMITATION in manifest.limitations and not names & _PREFIX_ARTIFACTS:
+        raise NetworkSmokeStoreError("The interrupted packet prefix is missing from the bundle")
+    if not (_claims_paired_run(collectors, names) or names & (_PACKET_METADATA_ARTIFACTS | _PREFIX_ARTIFACTS)):
         return
     retained = bool(names & _PACKET_ARTIFACTS) or any(record.collector_id == source for record in manifest.artifacts)
     version = collectors.get(source)
     include_tcp = version == PAIRED_TRANSPORT_PCAP_COLLECTOR.version
     if retained:
-        _read_verified_paired_packets(
+        _read_verified_packet_sample(
             bundle, expected_scope=None, include_tcp=include_tcp, verified_events=verified_events, allow_unqualified_scope=True,
         )
         return
@@ -1044,17 +1101,34 @@ class NetworkSmokeEvidenceStore:
 
     def stage_dns_capture(self, run_id: str, evidence: PairedDnsCaptureEvidence) -> None:
         """Durably retain one completed capture after the pair's startup evidence."""
-        directory, reservation = self._reservation(run_id)
-        if reservation.dns_scope is None or reservation.paired is None or type(evidence) is not PairedDnsCaptureEvidence:
+        if type(evidence) is not PairedDnsCaptureEvidence:
             raise NetworkSmokeStoreError("Managed DNS staging requires its enrolled paired capture selection")
-        if _startup(directory, reservation) is None:
+        self._stage_packet_sample(run_id, evidence)
+
+    def stage_packet_prefix(self, run_id: str, prefix: PairedPacketPrefix) -> None:
+        """Use the same write-once slot so a diagnostic prefix can never replace a completed capture."""
+        if type(prefix) is not PairedPacketPrefix:
+            raise NetworkSmokeStoreError("Interrupted packet staging requires a diagnostic prefix")
+        self._stage_packet_sample(run_id, prefix)
+
+    def _stage_packet_sample(self, run_id: str, evidence: PairedDnsCaptureEvidence | PairedPacketPrefix) -> None:
+        directory, reservation = self._reservation(run_id)
+        if reservation.dns_scope is None or reservation.paired is None:
+            raise NetworkSmokeStoreError("Managed DNS staging requires its enrolled paired capture selection")
+        startup = _startup(directory, reservation)
+        if startup is None:
             raise NetworkSmokeStoreError("Managed DNS staging requires the earlier simulator startup evidence")
         path = directory / _DNS_STAGE
         if not _present(path) and _present(self._root / run_id):
             raise NetworkSmokeStoreError("A DNS capture cannot be added after paired evidence publication")
         metadata, pcap = evidence.metadata_bytes, evidence.pcap
         verified = _decode_dns(metadata, pcap, run_id, reservation.dns_scope, reservation.paired, include_tcp=reservation.include_tcp)
-        _packet_events(verified)
+        if verified != evidence:
+            raise NetworkSmokeStoreError("The supplied packet sample differs from its encoded evidence")
+        if isinstance(verified, PairedPacketPrefix):
+            _require_prefix_admission(startup, reservation)
+        else:
+            _packet_events(verified)
         _commit_once(path, metadata + pcap, _DNS_STAGE_BYTES)
         _confirm_directory(directory)
 

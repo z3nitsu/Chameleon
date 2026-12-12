@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Portable evidence from one completed, attributed paired packet socket sample."""
+"""Portable evidence from a closed paired packet socket or its last verified prefix."""
 
 from __future__ import annotations
 
@@ -39,14 +39,15 @@ _FRAMING_ISSUES = frozenset({
     *_LIMIT_REASONS, PcapIssue.UNSUPPORTED_FORMAT, PcapIssue.INVALID_FILE_HEADER, PcapIssue.TRUNCATED_FILE,
     PcapIssue.INVALID_RECORD, PcapIssue.RECORD_TRUNCATED, PcapIssue.INVALID_TIMESTAMP,
 })
-_FIELDS = {
-    "schema_version", "run_id", "namespace", "socket", "before", "after", "closed", "pcap_sha256", "pcap_bytes",
-    "packet_records", "kernel_packets", "kernel_drops", "limit", "limits", "capture_completeness",
+_SAMPLE_FIELDS = {
+    "schema_version", "run_id", "namespace", "socket", "before", "after", "pcap_sha256", "pcap_bytes",
+    "packet_records", "limit", "limits", "capture_completeness",
 }
+_CLOSED_FIELDS = _SAMPLE_FIELDS | {"closed", "kernel_packets", "kernel_drops"}
 
 
 class PairedDnsCaptureEvidenceError(ValueError):
-    """The completed capture envelope or its retained bytes differ from the closed profile."""
+    """The capture envelope or its retained bytes differ from the selected profile."""
 
 
 def paired_udp_checksum_form(frame: bytes) -> Literal["full", "partial", "omitted"] | None:
@@ -72,7 +73,7 @@ def paired_udp_checksum_form(frame: bytes) -> Literal["full", "partial", "omitte
     return "partial" if stored == (_checksum(pseudo) ^ 0xFFFF) else None
 
 
-class _CaptureResult(Protocol):
+class _CaptureCheckpoint(Protocol):
     """Read-only snapshot contract shared with the live transport."""
 
     @property
@@ -85,9 +86,6 @@ class _CaptureResult(Protocol):
     def after(self) -> PacketSocketExclusivity: ...
 
     @property
-    def closed(self) -> PacketSocketAbsence: ...
-
-    @property
     def pcap(self) -> bytes: ...
 
     @property
@@ -97,13 +95,18 @@ class _CaptureResult(Protocol):
     def packet_auxdata(self) -> tuple[bytes, ...]: ...
 
     @property
+    def limit(self) -> PcapIssue | None: ...
+
+
+class _CaptureResult(_CaptureCheckpoint, Protocol):
+    @property
+    def closed(self) -> PacketSocketAbsence: ...
+
+    @property
     def kernel_packets(self) -> int: ...
 
     @property
     def kernel_drops(self) -> int: ...
-
-    @property
-    def limit(self) -> PcapIssue | None: ...
 
 
 def _bounded_integer(value: object, maximum: int) -> bool:
@@ -119,22 +122,27 @@ def _require_run_id(run_id: str) -> str:
         raise PairedDnsCaptureEvidenceError("Paired DNS capture requires a canonical experiment ID") from exc
 
 
-def _check_brackets(before: PacketSocketExclusivity, after: PacketSocketExclusivity, closed: PacketSocketAbsence) -> None:
+def _check_brackets(
+    before: PacketSocketExclusivity, after: PacketSocketExclusivity, closed: PacketSocketAbsence | None,
+) -> None:
     if (
         type(before) is not PacketSocketExclusivity or type(after) is not PacketSocketExclusivity
-        or type(closed) is not PacketSocketAbsence or type(before.namespace) is not NetworkNamespaceIdentity
-        or type(after.namespace) is not NetworkNamespaceIdentity or type(closed.namespace) is not NetworkNamespaceIdentity
+        or type(before.namespace) is not NetworkNamespaceIdentity or type(after.namespace) is not NetworkNamespaceIdentity
         or type(before.identity) is not PacketSocketIdentity or type(after.identity) is not PacketSocketIdentity
-        or before.namespace != after.namespace or before.namespace != closed.namespace or before.identity != after.identity
+        or before.namespace != after.namespace or before.identity != after.identity
+        or (closed is not None and (
+            type(closed.namespace) is not NetworkNamespaceIdentity or before.namespace != closed.namespace
+        ))
     ):
         raise PairedDnsCaptureEvidenceError("Paired DNS capture observations do not share one enrolled socket and namespace")
-    for sample in (before, after, closed):
+    observations = (before, after) if closed is None else (before, after, closed)
+    for sample in observations:
         if (
             not _bounded_integer(sample.before_ns, MAX_COUNTER) or not _bounded_integer(sample.after_ns, MAX_COUNTER)
             or not 0 < sample.after_ns - sample.before_ns <= _MAX_OBSERVATION_NS
         ):
             raise PairedDnsCaptureEvidenceError("Paired DNS capture has an invalid monotonic observation bracket")
-    if before.after_ns > after.before_ns or after.after_ns > closed.before_ns:
+    if before.after_ns > after.before_ns or (closed is not None and after.after_ns > closed.before_ns):
         raise PairedDnsCaptureEvidenceError("Paired DNS capture observation brackets are out of order or overlap")
 
 
@@ -155,86 +163,55 @@ def _check_pcap(pcap: bytes, packet_records: int, packet_auxdata: tuple[bytes, .
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class PairedDnsCaptureEvidence:
-    """Exact PCAP and bounded socket metadata for an already closed capture.
-
-    Kernel statistics describe this socket sample. An empty capture or zero
-    recorded drops supplies no evidence of full delivery, absence or coverage.
-    """
+class _PairedPacketSample:
+    """Shared framing, socket identity and endpoint checks for retained packets."""
 
     run_id: str
     before: PacketSocketExclusivity
     after: PacketSocketExclusivity
-    closed: PacketSocketAbsence
     pcap: bytes = field(repr=False)
     packet_records: int
-    kernel_packets: int
-    kernel_drops: int
     limit: PcapIssue | None
-    include_tcp: bool = False
-    packet_auxdata: tuple[bytes, ...] | None = field(default=None, repr=False)
+    include_tcp: bool
+    packet_auxdata: tuple[bytes, ...] | None = field(repr=False)
     pcap_sha256: str = field(init=False)
 
-    def __post_init__(self) -> None:
+    def _validate_sample(self, closed: PacketSocketAbsence | None) -> None:
         _require_run_id(self.run_id)
         if type(self.include_tcp) is not bool:
             raise PairedDnsCaptureEvidenceError("Paired TCP control capture requires an explicit Boolean selection")
-        _check_brackets(self.before, self.after, self.closed)
-        if (
-            not _bounded_integer(self.packet_records, MAX_MANAGED_PCAP_RECORDS)
-            or not _bounded_integer(self.kernel_packets, _U32_MAX) or not _bounded_integer(self.kernel_drops, _U32_MAX)
-            or self.kernel_packets - self.kernel_drops < self.packet_records
-        ):
-            raise PairedDnsCaptureEvidenceError("Paired DNS capture counters disagree with the retained packet count")
+        _check_brackets(self.before, self.after, closed)
+        if not _bounded_integer(self.packet_records, MAX_MANAGED_PCAP_RECORDS):
+            raise PairedDnsCaptureEvidenceError("Paired DNS packet count lies outside its capture bound")
         _check_pcap(self.pcap, self.packet_records, self.packet_auxdata)
         if self.limit is not None and (
             type(self.limit) is not PcapIssue or self.limit not in _LIMIT_REASONS
-            or self.kernel_packets - self.kernel_drops <= self.packet_records
             or (self.limit is PcapIssue.RECORD_LIMIT and self.packet_records != MAX_MANAGED_PCAP_RECORDS)
             or (self.limit is PcapIssue.CAPTURE_LIMIT and (
                 self.packet_records == MAX_MANAGED_PCAP_RECORDS
                 or len(self.pcap) + _RECORD_HEADER.size + PCAP_SNAPLEN <= MAX_MANAGED_PCAP_BYTES
             ))
         ):
-            raise PairedDnsCaptureEvidenceError("Paired DNS capture capacity reason disagrees with its counters or extent")
+            raise PairedDnsCaptureEvidenceError("Paired DNS capture capacity reason disagrees with its extent")
         object.__setattr__(self, "pcap_sha256", sha256(self.pcap).hexdigest())
-
-    @classmethod
-    def from_capture(cls, result: _CaptureResult, *, include_tcp: bool = False) -> PairedDnsCaptureEvidence:
-        """Validate a transport's completed capture without using a native backend."""
-        auxiliary = getattr(result, "packet_auxdata", None)
-        if auxiliary is None:
-            raise PairedDnsCaptureEvidenceError("A new paired capture requires kernel auxiliary records")
-        return cls(
-            run_id=result.run_id, before=result.before, after=result.after, closed=result.closed, pcap=result.pcap,
-            packet_records=result.packet_records, kernel_packets=result.kernel_packets, kernel_drops=result.kernel_drops,
-            limit=result.limit, include_tcp=include_tcp,
-            packet_auxdata=auxiliary,
-        )
 
     @property
     def protocol_scope(self) -> tuple[str, ...]:
         return _COMBINED_PROTOCOL_SCOPE if self.include_tcp else _DNS_PROTOCOL_SCOPE
 
-    @property
-    def metadata_bytes(self) -> bytes:
-        """Serialize canonical metadata, excluding the separate raw PCAP."""
-        brackets = {name: {"before_ns": sample.before_ns, "after_ns": sample.after_ns} for name, sample in (
-            ("before", self.before), ("after", self.after), ("closed", self.closed),
-        )}
+    def _sample_metadata(self) -> dict[str, object]:
         metadata = {
-            "schema_version": 1, "run_id": self.run_id, "namespace": asdict(self.before.namespace),
-            "socket": asdict(self.before.identity), **brackets, "pcap_sha256": self.pcap_sha256, "pcap_bytes": len(self.pcap),
-            "packet_records": self.packet_records, "kernel_packets": self.kernel_packets, "kernel_drops": self.kernel_drops,
-            "limit": None if self.limit is None else self.limit.value, "limits": _LIMITS, "capture_completeness": "unknown",
+            "run_id": self.run_id, "namespace": asdict(self.before.namespace), "socket": asdict(self.before.identity),
+            "before": {"before_ns": self.before.before_ns, "after_ns": self.before.after_ns},
+            "after": {"before_ns": self.after.before_ns, "after_ns": self.after.after_ns},
+            "pcap_sha256": self.pcap_sha256, "pcap_bytes": len(self.pcap), "packet_records": self.packet_records,
+            "limit": None if self.limit is None else self.limit.value, "limits": _LIMITS,
         }
+        if self.include_tcp or self.packet_auxdata is not None:
+            metadata["protocol_scope"] = list(self.protocol_scope)
         if self.packet_auxdata is not None:
-            metadata.update(
-                schema_version=3, protocol_scope=list(self.protocol_scope), packet_auxdata_hex=b"".join(self.packet_auxdata).hex(),
-            )
-        elif self.include_tcp:
-            metadata.update(schema_version=2, protocol_scope=list(self.protocol_scope))
-        return canonical_json(metadata) + b"\n"
+            metadata["packet_auxdata_hex"] = b"".join(self.packet_auxdata).hex()
+        return metadata
 
     def require_peer_frames(self, analysis: AnalysisPeerEnrollment, simulator: SimulatorPeerEnrollment) -> None:
         """Verify every raw frame against the enrolled paired endpoints."""
@@ -255,6 +232,88 @@ class PairedDnsCaptureEvidence:
             raise PairedDnsCaptureEvidenceError(f"{profile} requires the original guest enrollments") from exc
         except PacketCapturePcapError as exc:
             raise PairedDnsCaptureEvidenceError(str(exc)) from exc
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PairedPacketPrefix(_PairedPacketSample):
+    """A nonempty, bracketed diagnostic prefix without closure or final statistics."""
+
+    packet_auxdata: tuple[bytes, ...] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if self.packet_auxdata is None:
+            raise PairedDnsCaptureEvidenceError("A paired packet prefix requires kernel auxiliary records")
+        self._validate_sample(None)
+        if self.packet_records == 0:
+            raise PairedDnsCaptureEvidenceError("A paired packet prefix requires at least one retained record")
+
+    @classmethod
+    def from_checkpoint(cls, checkpoint: _CaptureCheckpoint, *, include_tcp: bool) -> PairedPacketPrefix:
+        """Validate the last bracketed batch of an interrupted transport."""
+        try:
+            return cls(
+                run_id=checkpoint.run_id, before=checkpoint.before, after=checkpoint.after, pcap=checkpoint.pcap,
+                packet_records=checkpoint.packet_records, limit=checkpoint.limit, include_tcp=include_tcp,
+                packet_auxdata=checkpoint.packet_auxdata,
+            )
+        except AttributeError as exc:
+            raise PairedDnsCaptureEvidenceError("The paired packet checkpoint is missing required fields") from exc
+
+    @property
+    def metadata_bytes(self) -> bytes:
+        """Mark the retained packet sequence as incomplete, even at a capacity limit."""
+        return canonical_json(self._sample_metadata() | {
+            "schema_version": 4, "capture_completeness": "incomplete",
+        }) + b"\n"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PairedDnsCaptureEvidence(_PairedPacketSample):
+    """Exact PCAP and bounded socket metadata for an already closed capture.
+
+    Kernel statistics describe this socket sample. An empty capture or zero
+    recorded drops supplies no evidence of full delivery, absence or coverage.
+    """
+
+    closed: PacketSocketAbsence
+    kernel_packets: int
+    kernel_drops: int
+    include_tcp: bool = False
+    packet_auxdata: tuple[bytes, ...] | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.closed) is not PacketSocketAbsence:
+            raise PairedDnsCaptureEvidenceError("Paired DNS capture requires a socket absence observation")
+        self._validate_sample(self.closed)
+        if (
+            not _bounded_integer(self.kernel_packets, _U32_MAX) or not _bounded_integer(self.kernel_drops, _U32_MAX)
+            or self.kernel_packets - self.kernel_drops < self.packet_records
+        ):
+            raise PairedDnsCaptureEvidenceError("Paired DNS capture counters disagree with the retained packet count")
+        if self.limit is not None and self.kernel_packets - self.kernel_drops == self.packet_records:
+            raise PairedDnsCaptureEvidenceError("Paired DNS capture capacity reason disagrees with its counters")
+
+    @classmethod
+    def from_capture(cls, result: _CaptureResult, *, include_tcp: bool = False) -> PairedDnsCaptureEvidence:
+        """Validate a transport's completed capture without using a native backend."""
+        auxiliary = getattr(result, "packet_auxdata", None)
+        if auxiliary is None:
+            raise PairedDnsCaptureEvidenceError("A new paired capture requires kernel auxiliary records")
+        return cls(
+            run_id=result.run_id, before=result.before, after=result.after, closed=result.closed, pcap=result.pcap,
+            packet_records=result.packet_records, kernel_packets=result.kernel_packets, kernel_drops=result.kernel_drops,
+            limit=result.limit, include_tcp=include_tcp, packet_auxdata=auxiliary,
+        )
+
+    @property
+    def metadata_bytes(self) -> bytes:
+        """Serialize canonical metadata, excluding the separate raw PCAP."""
+        version = 3 if self.packet_auxdata is not None else 2 if self.include_tcp else 1
+        return canonical_json(self._sample_metadata() | {
+            "schema_version": version, "capture_completeness": "unknown",
+            "closed": {"before_ns": self.closed.before_ns, "after_ns": self.closed.after_ns},
+            "kernel_packets": self.kernel_packets, "kernel_drops": self.kernel_drops,
+        }) + b"\n"
 
     def normalize(self, *, artifact_id: str, source_sequence_start: int = 1) -> PcapResult:
         """Decode eligible DNS events and verify the parser saw every PCAP record."""
@@ -324,19 +383,22 @@ def _auxiliary_records(value: object, count: object) -> tuple[bytes, ...]:
     return tuple(raw[i:i + PACKET_AUXDATA_BYTES] for i in range(0, len(raw), PACKET_AUXDATA_BYTES))
 
 
-def decode_paired_dns_capture_evidence(metadata: bytes, pcap: bytes, *, expected_run_id: str) -> PairedDnsCaptureEvidence:
-    """Verify canonical run metadata and the exact accompanying PCAP bytes."""
+def decode_paired_packet_sample(
+    metadata: bytes, pcap: bytes, *, expected_run_id: str,
+) -> PairedDnsCaptureEvidence | PairedPacketPrefix:
+    """Verify an exact closed capture or incomplete packet prefix for one run."""
     run = _require_run_id(expected_run_id)
     if type(metadata) is not bytes or not 0 < len(metadata) <= MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES:
         raise PairedDnsCaptureEvidenceError("Paired DNS capture metadata exceeds its bounded extent")
     try:
         data = decode_json_object(metadata)
         version = data.get("schema_version")
-        if type(version) is not int or version not in (1, 2, 3) or data.get("run_id") != run:
+        if type(version) is not int or version not in (1, 2, 3, 4) or data.get("run_id") != run:
             raise PairedDnsCaptureEvidenceError("Paired DNS capture metadata belongs to another run or schema")
         auxiliary = None
-        if version == 3:
-            _fields(data, *_FIELDS, "protocol_scope", "packet_auxdata_hex")
+        if version in (3, 4):
+            fields = _CLOSED_FIELDS if version == 3 else _SAMPLE_FIELDS
+            _fields(data, *fields, "protocol_scope", "packet_auxdata_hex")
             if data["protocol_scope"] not in (list(_DNS_PROTOCOL_SCOPE), list(_COMBINED_PROTOCOL_SCOPE)):
                 raise PairedDnsCaptureEvidenceError("Paired capture metadata has an unsupported protocol scope")
             include_tcp = data["protocol_scope"] == list(_COMBINED_PROTOCOL_SCOPE)
@@ -345,7 +407,7 @@ def decode_paired_dns_capture_evidence(metadata: bytes, pcap: bytes, *, expected
             if len(metadata) > _LEGACY_METADATA_BYTES:
                 raise PairedDnsCaptureEvidenceError("Legacy paired capture metadata exceeds its bounded extent")
             include_tcp = version == 2
-            _fields(data, *(_FIELDS | {"protocol_scope"} if include_tcp else _FIELDS))
+            _fields(data, *(_CLOSED_FIELDS | {"protocol_scope"} if include_tcp else _CLOSED_FIELDS))
             if include_tcp and data["protocol_scope"] != list(_COMBINED_PROTOCOL_SCOPE):
                 raise PairedDnsCaptureEvidenceError("Paired transport capture metadata has an unsupported protocol scope")
         if (
@@ -357,17 +419,31 @@ def decode_paired_dns_capture_evidence(metadata: bytes, pcap: bytes, *, expected
         identity = PacketSocketIdentity(**_fields(data["socket"], "ifindex", "inode", "uid"))
         before = PacketSocketExclusivity(namespace=namespace, identity=identity, **_fields(data["before"], "before_ns", "after_ns"))
         after = PacketSocketExclusivity(namespace=namespace, identity=identity, **_fields(data["after"], "before_ns", "after_ns"))
-        closed = PacketSocketAbsence(namespace=namespace, **_fields(data["closed"], "before_ns", "after_ns"))
-        evidence = PairedDnsCaptureEvidence(
-            run_id=run, before=before, after=after, closed=closed, pcap=pcap, packet_records=data["packet_records"],
-            kernel_packets=data["kernel_packets"], kernel_drops=data["kernel_drops"],
-            limit=None if data["limit"] is None else PcapIssue(data["limit"]),
-            include_tcp=include_tcp, packet_auxdata=auxiliary,
-        )
+        limit = None if data["limit"] is None else PcapIssue(data["limit"])
+        if version == 4:
+            evidence = PairedPacketPrefix(
+                run_id=run, before=before, after=after, pcap=pcap, packet_records=data["packet_records"],
+                limit=limit, include_tcp=include_tcp, packet_auxdata=auxiliary,
+            )
+        else:
+            closed = PacketSocketAbsence(namespace=namespace, **_fields(data["closed"], "before_ns", "after_ns"))
+            evidence = PairedDnsCaptureEvidence(
+                run_id=run, before=before, after=after, closed=closed, pcap=pcap, packet_records=data["packet_records"],
+                kernel_packets=data["kernel_packets"], kernel_drops=data["kernel_drops"],
+                limit=limit, include_tcp=include_tcp, packet_auxdata=auxiliary,
+            )
     except PairedDnsCaptureEvidenceError:
         raise
     except (ConfigurationError, TypeError, ValueError) as exc:
         raise PairedDnsCaptureEvidenceError("The paired DNS capture metadata is invalid") from exc
     if metadata != evidence.metadata_bytes:
         raise PairedDnsCaptureEvidenceError("The paired DNS capture metadata is not in its canonical profile")
+    return evidence
+
+
+def decode_paired_dns_capture_evidence(metadata: bytes, pcap: bytes, *, expected_run_id: str) -> PairedDnsCaptureEvidence:
+    """Require a closed capture before decoding observations into events."""
+    evidence = decode_paired_packet_sample(metadata, pcap, expected_run_id=expected_run_id)
+    if not isinstance(evidence, PairedDnsCaptureEvidence):
+        raise PairedDnsCaptureEvidenceError("An incomplete packet prefix cannot establish a closed capture")
     return evidence

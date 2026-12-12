@@ -19,6 +19,10 @@ When following a saved report, pass its run digest to `evidence inspect --manife
 
 For a paired run, `evidence verify`, `evidence inspect` and the research timeline rebuild packet events and coverage from the original capture before returning results. They check the recorded analysis TAP scope when present. If a selected collector retained no capture, its coverage must be unavailable. Older runs without a sealed TAP identity remain readable. [Packet inspection](COLLECTION.md#inspect-paired-packets) requires an independent scope for those runs.
 
+An interrupted paired capture can retain two diagnostic artifacts, `paired-packet-prefix-pcap` and `paired-packet-prefix-metadata`. The version 4 receipt covers a nonempty sequence of complete records with the original per-frame kernel metadata, socket identity and observation brackets. It marks the sequence incomplete and omits final socket counters and closure. The [reader](../chameleon/network_smoke_store.py) checks both artifacts against the sealed analysis TAP admission and enrolled peers. It rejects packet events or available packet coverage alongside this prefix. A prefix alone leaves the evidence status unavailable.
+
+The completed capture and diagnostic prefix share one write-once staging file. An identical retry after a lost acknowledgement is safe. A different receipt or PCAP cannot replace the first commit. [Storage recovery tests](../tests/test_paired_packet_prefix_store.py)
+
 Use a digest recorded when the run was accepted to detect replacement of the entire bundle, including its manifest.
 
 ```sh
