@@ -18,7 +18,7 @@ from .network_smoke_store import (
     PairedDnsScopeRequired, read_paired_dns_capture_evidence, read_paired_http_evidence,
 )
 from .packet_capture_pcap import iter_managed_pcap
-from .paired_dns_capture_evidence import PAIRED_TRANSPORT_PCAP_COLLECTOR
+from .paired_dns_capture_evidence import PAIRED_TRANSPORT_PCAP_COLLECTOR, paired_udp_checksum_form
 from .pcap import PCAP_COLLECTOR, PcapIssue, _udp
 from .simulation import FIXTURE_ZONE, HTTP_TARGET
 from .simulator_dns import build_dns_readiness_query
@@ -123,7 +123,10 @@ def _matched_transport(
         if event is None:
             continue
         retained = stored.get(event.event_id)
-        if retained is None or retained.raw_ref != event.raw_ref or record.length != event.raw_ref.length:
+        if (
+            retained is None or retained.raw_ref != event.raw_ref or record.length != event.raw_ref.length
+            or paired_udp_checksum_form(record.frame) is None
+        ):
             return _Independent("invalid"), unavailable, None
         payload = _udp(memoryview(record.frame)).data
         timestamp_ns = record.seconds * 1_000_000_000 + record.nanoseconds

@@ -9,7 +9,7 @@ from .events import RawReference
 from .evidence_manifest import artifact_id as validate_artifact_id
 from .network_smoke_enrollment import AnalysisPeerEnrollment
 from .packet_capture_pcap import ManagedPcapRecord, iter_managed_pcap
-from .paired_dns_capture_evidence import PairedDnsCaptureEvidence
+from .paired_dns_capture_evidence import PairedDnsCaptureEvidence, paired_udp_checksum_form
 from .paired_dns_measurement_protocol import MAX_REPLY_BYTES, TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID, build_query
 from .paired_dns_measurement_receipts import PairedDnsMeasurementAttempt, decode_paired_dns_measurement_receipts
 from .pcap import _PacketIssue, _udp
@@ -113,6 +113,8 @@ def _match_paired_dns_measurement(
     queries: dict[int, ManagedPcapRecord] = {}
     responses: dict[int, tuple[ManagedPcapRecord, bytes]] = {}
     for record in iter_managed_pcap(capture.pcap):
+        if paired_udp_checksum_form(record.frame) is None:
+            raise PairedDnsMeasurementError("A retained DNS frame has an invalid IPv4 header, extent or UDP checksum")
         try:
             datagram = _udp(memoryview(record.frame))
         except _PacketIssue as exc:

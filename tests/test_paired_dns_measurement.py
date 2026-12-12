@@ -22,6 +22,26 @@ def peer_frame(payload: bytes, *, port: int, response: bool = False) -> bytes:
     return peer_macs + frame(payload, response=response, client_port=port)[12:]
 
 
+def _folded_sum(raw: bytes) -> int:
+    data = raw + b"\0" * (len(raw) % 2)
+    total = sum(int.from_bytes(data[i:i + 2], "big") for i in range(0, len(data), 2))
+    while total > 0xFFFF:
+        total = (total >> 16) + (total & 0xFFFF)
+    return total
+
+
+def udp_checksum_frame(packet: bytes, form: str) -> bytes:
+    """Set the checksum of an untagged IPv4 UDP fixture with a 20-byte IP header."""
+    pseudo = packet[26:34] + b"\x00\x11" + packet[38:40]
+    udp = packet[34:40] + b"\0\0" + packet[42:]
+    check = {
+        "omitted": 0,
+        "partial": _folded_sum(pseudo),
+        "full": 0xFFFF - _folded_sum(pseudo + udp) or 0xFFFF,
+    }[form]
+    return packet[:40] + check.to_bytes(2, "big") + packet[42:]
+
+
 class PairedDnsMeasurementTests(unittest.TestCase):
     def setUp(self):
         self.queries = []
@@ -104,6 +124,37 @@ class PairedDnsMeasurementTests(unittest.TestCase):
                 self.match(incomplete)
         with self.assertRaisesRegex(PairedDnsMeasurementError, "complete guest"):
             self.match(envelope(capture(*packets)), failure=True)
+
+    def test_accepted_udp_checksum_forms_keep_exact_tap_bytes(self):
+        self.rows[1][7:] = [self.rows[1][5], "deadline", None]
+        for form in ("full", "partial", "omitted"):
+            with self.subTest(form=form):
+                packets = [udp_checksum_frame(p, form) for p in (*self.frames(), self.terminal_query, self.terminal_response)]
+                evidence = envelope(capture(*packets))
+                window = self.match_window(evidence)
+                references = [ref for attempt in window.attempts for ref in (attempt.query, attempt.response)]
+                references.extend((window.terminal_query, window.terminal_response))
+                for ref, expected in zip(references, packets, strict=True):
+                    self.assertEqual(evidence.pcap[ref.offset + 16:ref.offset + ref.length], expected)
+
+    def test_rejects_damaged_headers_and_trailers_even_on_cutoff_and_terminal_records(self):
+        self.rows[1][7:] = [self.rows[1][5], "deadline", None]
+        packets = [*self.frames(), self.terminal_query, self.terminal_response]
+        for label, index in (("query", 0), ("reply", 1), ("cutoff reply", 3), ("terminal", -2), ("terminal reply", -1)):
+            original = packets[index]
+            expired = original[14:22] + b"\0\x11\0\0" + original[26:34]
+            ttl_zero = expired[:10] + (0xFFFF - _folded_sum(expired)).to_bytes(2, "big") + expired[12:]
+            for reason, damaged in (
+                ("IPv4 checksum", original[:24] + bytes([original[24] ^ 1]) + original[25:]),
+                ("zero TTL with valid IP checksum", original[:14] + ttl_zero + original[34:]),
+                ("UDP checksum", original[:40] + b"\xde\xad" + original[42:]),
+                ("excess padding", original + b"\0" * 6),
+                ("nonzero trailer", original + b"trailer"),
+            ):
+                altered = packets.copy()
+                altered[index] = damaged
+                with self.subTest(record=label, reason=reason), self.assertRaises(PairedDnsMeasurementError):
+                    self.match_window(envelope(capture(*altered)))
 
     def test_requires_all_queries_and_exact_nonduplicated_responses(self):
         packets = self.frames()

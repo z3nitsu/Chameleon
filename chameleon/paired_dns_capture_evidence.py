@@ -5,12 +5,15 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
-from typing import Protocol
+from typing import Literal, Protocol
 
 from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import EvidenceError, canonical_json, experiment_id
 from .events import MAX_COUNTER, Event
 from .link_topology import LinkTopologyError, NetworkNamespaceIdentity
+from .network_frames import (
+    _ETHERNET, _IPV4_PAYLOAD_OFFSET, _IPV4_PSEUDO, _IPV4_TYPE, _UDP, _UDP_PROTOCOL, _checksum, _ipv4_transport,
+)
 from .network_smoke_enrollment import AnalysisPeerEnrollment
 from .packet_capture_pcap import (
     MAX_MANAGED_PCAP_BYTES, MAX_MANAGED_PCAP_RECORDS, PCAP_SNAPLEN, PacketCapturePcapError, _RECORD_HEADER,
@@ -40,6 +43,29 @@ _FIELDS = {
 
 class PairedDnsCaptureEvidenceError(ValueError):
     """The completed capture envelope or its retained bytes differ from the closed profile."""
+
+
+def paired_udp_checksum_form(frame: bytes) -> Literal["full", "partial", "omitted"] | None:
+    """Classify a TAP observation after peer filtering, without changing the original frame."""
+    if type(frame) is not bytes or not _ETHERNET.size <= len(frame) <= PCAP_SNAPLEN:
+        return None
+    if _ETHERNET.unpack_from(frame)[2] != _IPV4_TYPE:
+        return None
+    transport = _ipv4_transport(frame, _UDP_PROTOCOL, _UDP.size)
+    if transport is None:
+        return None
+    source, destination, end = transport
+    source_port, destination_port, length, stored = _UDP.unpack_from(frame, _IPV4_PAYLOAD_OFFSET)
+    if not source_port or not destination_port or length != end - _IPV4_PAYLOAD_OFFSET:
+        return None
+    if stored == 0:
+        return "omitted"
+    pseudo = _IPV4_PSEUDO.pack(source, destination, 0, _UDP_PROTOCOL, length)
+    if _checksum(pseudo + frame[_IPV4_PAYLOAD_OFFSET:end]) == 0:
+        return "full"
+    # A packet captured before checksum completion can retain only the
+    # folded pseudo-header sum. This form does not cover the UDP payload.
+    return "partial" if stored == (_checksum(pseudo) ^ 0xFFFF) else None
 
 
 class _CaptureResult(Protocol):

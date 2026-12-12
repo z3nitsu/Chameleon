@@ -23,6 +23,7 @@ from test_network_smoke_evidence import result, transcript
 from test_network_smoke_store import RUN
 from test_paired_dns_capture_evidence import capture, envelope, tcp_control
 from test_paired_dns_capture_store import _SCOPE, _peer_frame
+from test_paired_dns_measurement import udp_checksum_frame
 from test_pcap import A_RECORD, QUESTION, dns
 import test_fixture_profile_report as profile_fixture
 import test_paired_http_store as paired_fixture
@@ -149,6 +150,32 @@ class FixtureNetworkCorroborationTests(unittest.TestCase):
                 if include_tcp:
                     self.assertIn({"code": "outside-scope", "count": 1}, report["dns"]["independent"]["issues"])
                 self.assert_references(bundle, report, frames)
+
+    def test_full_and_partial_dns_checksums_preserve_the_corroborated_records(self):
+        request, reply = exchange()
+        for first, second in (("full", "partial"), ("partial", "full")):
+            with self.subTest(request=first, reply=second):
+                frames = (udp_checksum_frame(request, first), udp_checksum_frame(reply, second))
+                bundle = self.paired(frames=frames, http_lines=(LINE,), kernel_drops=0)
+                report = self.corroborate(bundle)
+                self.assertEqual(report["dns"]["independent"]["status"], "matched")
+                self.assert_references(bundle, report, frames)
+
+    def test_invalid_tap_dns_frames_cannot_corroborate_a_matching_fixture_code(self):
+        request, reply = exchange()
+        for kind, frames in (
+            ("IPv4 query", (request[:24] + bytes([request[24] ^ 1]) + request[25:], reply)),
+            ("UDP reply", (request, reply[:40] + b"\xde\xad" + reply[42:])),
+            ("excess padding", (request, reply + b"\0" * 6)),
+        ):
+            for combined in (False, True):
+                with self.subTest(kind=kind, combined=combined):
+                    bundle = self.paired(frames=frames, http_lines=(LINE,), include_tcp=combined, kernel_drops=0)
+                    report = self.corroborate(bundle)
+                    self.assertEqual(report["dns"]["independent"]["status"], "invalid")
+                    self.assertEqual(report["dns"]["independent"]["pairs"], [])
+                    self.assertIsNone(report["dns"]["tap_observation"]["timestamp_delta_ns"])
+                    self.assertEqual(report["http"]["status"], "corroborated")
 
     def test_tap_observation_preserves_original_nanoseconds_across_second_boundary(self):
         query, reply = exchange()
