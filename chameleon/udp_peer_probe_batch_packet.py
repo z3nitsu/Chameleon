@@ -51,6 +51,7 @@ class _PairFacts:
     launch_ids: tuple[str, str]
     boot_id: str
     tag: str
+    broker_version: int
     window: tuple[int, int]
     first_completion_ns: int
     report: dict[str, object]
@@ -109,6 +110,7 @@ def _pair_facts(
         launch_ids=(cast(str, sender_owner["launch_id"]), cast(str, receiver_owner["launch_id"])),
         boot_id=cast(str, sender_owner["boot_id"]),
         tag=evidence.traffic_tag_sha256,
+        broker_version=cast(int, broker["version"]),
         window=(_time(broker["window_start_ns"]), _time(broker["window_end_ns"])),
         first_completion_ns=first_completion,
         report={**evidence.to_dict(), "receiver_started": asdict(started), "recorded_clean_exits": exits,
@@ -256,6 +258,8 @@ class _VerifiedUdpProbeBatchPacket:
     report: dict[str, object]
     pairs: dict[str, tuple[UdpPeerProbeEvidence, bytes]]
     workload: bytes | None
+    manifest: bytes
+    broker_versions: frozenset[int]
 
 
 def _read_batch_artifact(read: Callable[[str, int], bytes], name: str, maximum: int, value: object) -> bytes:
@@ -299,7 +303,9 @@ def _verify_udp_batch_packet_contents(
         name = CGROUP_WORKLOAD_ARTIFACT
         workload = _read_batch_artifact(read, name, limits[name], inventory[name])
     report = _batch_report(document, manifest, tuple(facts), workload=workload)
-    return _VerifiedUdpProbeBatchPacket(report, verified_pairs, workload)
+    return _VerifiedUdpProbeBatchPacket(
+        report, verified_pairs, workload, manifest, frozenset(pair.broker_version for pair in facts),
+    )
 
 
 def _read_verified_udp_probe_batch_packet(

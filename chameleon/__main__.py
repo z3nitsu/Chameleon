@@ -259,6 +259,10 @@ def main(argv: list[str] | None = None) -> int:
     packet_storage.add_argument("packet", type=Path, help="Completed native network packet directory")
     packet_storage.add_argument("--kind", required=True, choices=("udp-probe", "udp-batch", "dns-study", "isolation-study"))
     packet_storage.add_argument("--manifest-sha256", required=True, help="Previously recorded SHA-256 of the complete marker")
+    workloads = network_actions.add_parser("compare-workloads", help="Verify and compare repeated native cgroup measurements")
+    workloads.add_argument("--kind", required=True, choices=("udp-batch", "isolation-study"))
+    workloads.add_argument("--packet", required=True, nargs=2, action="append", metavar=("DIRECTORY", "MANIFEST_SHA256"),
+                           help="A completed packet and its recorded digest, repeated once per run")
 
     preflight = commands.add_parser("preflight", help="Inspect one dedicated Blackout VM without changing it")
     preflight.add_argument("binding", type=Path, help="Path to the operator's JSON lab binding")
@@ -777,6 +781,14 @@ def main(argv: list[str] | None = None) -> int:
                 except (OSError, ValueError) as exc:
                     raise ConfigurationError(str(exc)) from exc
                 output = {"ok": True, **report}
+            elif args.action == "compare-workloads":
+                from .native_workload_study import compare_native_workloads
+
+                try:
+                    packets = tuple((Path(path), pin) for path, pin in args.packet)
+                    output = {"ok": True, **compare_native_workloads(packets, kind=args.kind)}
+                except (OSError, ValueError) as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action == "measure-packet-storage":
                 from .native_packet_allocation import EvidenceAllocationError, measure_native_packet_allocation
 

@@ -183,6 +183,24 @@ The verifier compares both membership reads at each sample against the expected 
 
 Open a UDP batch packet in the browser workspace's UDP probes view to follow the resource summary to the original kernel counter record. Both the API and the workspace pin the displayed manifest before inspection. [Browser workspace](RESEARCH.md#browser-workspace)
 
+### Compare repeated native workloads
+
+Choose two to eight completed measurements of the same workload. Record the manifest SHA-256 separately at each publication. Use a fresh dedicated leaf with a unique cgroup path for each run on the same host boot and in the same time and PID namespaces. Keep the command output with the private evidence.
+
+```sh
+chameleon network compare-workloads --kind udp-batch \
+  --packet "$FIRST_DIRECTORY" "$FIRST_MANIFEST_SHA256" \
+  --packet "$SECOND_DIRECTORY" "$SECOND_MANIFEST_SHA256"
+```
+
+Use `--kind isolation-study` for a series of measured isolation packets. The command runs offline and verifies each full packet, including its broker observations, exit records and kernel counter text. It requires exact sampled PID sets, distinct run IDs, pins, cgroup scope digests, launches and process generations. The observation windows must be disjoint. The limit of eight applies to the number of packets read per comparison.
+
+All packets must agree on the recorded boot, packet version and ordered guest assignments. UDP batches also require one common broker version and matching per-environment topology and port digests. Isolation studies require the same enrollment digest, including the recorded image receipts. The `workload_inputs_sha256` field hashes the canonical JSON of `workload_inputs`. Guest command digests are recorded separately per domain because the arguments include a fresh launch ID and runtime file descriptors.
+
+The report sorts runs by the start of observation and names every run tied for each minimum and maximum. CPU deltas are in microseconds. The two durations in nanoseconds distinguish launch through retirement from the broker window. Check `peak_increased_during_observation` before interpreting a lifetime memory peak. The logical packet size counts the original marker and all inventoried artifact bytes. Use [native packet storage measurement](#measure-native-network-packet-storage) for current filesystem allocation.
+
+Check the controller build, guest kernel and image, resource settings, namespaces and cgroup placement separately. For example, UDP batch packets do not retain image receipts. Scope digests and membership samples alone cannot establish exclusive use throughout a run. The reported ranges describe the selected runs and cannot establish a cause or a deployment capacity limit.
+
 ### Measure sealed evidence storage
 
 On Linux, use the previously recorded canonical manifest SHA-256 to measure one retained bundle in its private evidence root.

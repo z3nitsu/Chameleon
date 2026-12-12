@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Compare independently verified, manifest-pinned isolation measurements."""
+
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from chameleon import isolation_study_packet as packet
+from chameleon.evidence_manifest import EvidenceError
+from chameleon.native_workload_study import compare_native_workloads
+from test_cgroup_workload_evidence import snapshot
+from test_isolation_study_packet import listener_observations, measured_observations
+from test_qemu_batch_journal import BOOT, RUN
+
+
+def _repeat(original, *, offset=1000, scope="e" * 64):
+    """Reuse guest PIDs on the same boot with fresh starts and launch IDs."""
+    run_id = "9" * 32
+    exits = tuple(replace(
+        entry, owner=replace(entry.owner, run_id=run_id, launch_id=f"{n:032x}"),
+        generation=replace(entry.generation, start_ticks=entry.generation.start_ticks + 100, argv_sha256=f"{n:064x}"),
+    ) for n, entry in enumerate(original.exits, 100))
+    captures = tuple(replace(
+        group, window_start_ns=group.window_start_ns + offset, window_end_ns=group.window_end_ns + offset,
+        captures=tuple(replace(port, completed_ns=tuple(t + offset for t in port.completed_ns))
+                       for port in group.captures),
+    ) for group in original.captures)
+    startup = original.listener_startup
+    if startup is not None:
+        startup = tuple(replace(sample, monotonic_ns=sample.monotonic_ns + offset) for sample in startup)
+    workload = original.workload
+    if workload is not None:
+        controller = frozenset({workload.controller_pid})
+        roster = controller.union(entry.generation.pid for entry in exits)
+
+        def sample(start, end, usage, pids):
+            row = snapshot(start + offset, end + offset, len(pids), peak=42, usage=usage, pids=pids)
+            return {**row, "scope_sha256": scope}
+
+        workload = replace(workload, run_id=run_id, guests=tuple(entry.generation for entry in exits),
+                           before=sample(1, 9, 5, controller), admitted=sample(10, 11, 7, roster),
+                           retired=sample(100, 115, 17, controller))
+    return replace(original, run_id=run_id, exits=exits, workload=workload, captures=captures,
+                   listener_startup=startup, listener_barrier_ns=original.listener_barrier_ns + offset,
+                   resume_ack_ns=tuple((member, t + offset) for member, t in original.resume_ack_ns))
+
+
+class IsolationWorkloadStudyTests(unittest.TestCase):
+    def setUp(self):
+        self.groups, self.original = listener_observations(measured=True)
+        self.first = self._write(self.groups, self.original)
+
+    def _write(self, groups, result):
+        payloads, marker = packet._prepare_packet(result.run_id, groups, result)
+        directory = Path(self.enterContext(TemporaryDirectory())).resolve() / result.run_id
+        directory.mkdir()
+        for name, raw in {**payloads, "complete.json": marker}.items():
+            (directory / name).write_bytes(raw)
+        pin = sha256(marker).hexdigest()
+        packet.verify_isolation_study_packet(directory, expected_manifest_sha256=pin)
+        return directory, pin
+
+    def _reject(self, result, *, groups=None):
+        second = self._write(self.groups if groups is None else groups, result)
+        with self.assertRaises(EvidenceError):
+            compare_native_workloads((self.first, second), kind="isolation-study")
+
+    def test_orders_reused_pids_by_observation_and_reports_whole_packet_sizes(self):
+        second = self._write(self.groups, _repeat(self.original))
+        report = compare_native_workloads((second, self.first), kind="isolation-study")
+        self.assertEqual(report["packet_kind"], "isolation-study")
+        self.assertEqual(report["boot_id"], BOOT)
+        self.assertEqual((report["packet_version"], report["guest_count"], report["run_count"]), (3, 6, 2))
+        runs = report["runs"]
+        self.assertEqual([row["run_id"] for row in runs], [RUN, second[0].name])
+        self.assertEqual([row["manifest_sha256"] for row in runs], [self.first[1], second[1]])
+        self.assertEqual([row["cpu_usage_delta_usec"] for row in runs], [9, 12])
+        self.assertEqual([row["observation_duration_ns"] for row in runs], [107, 114])
+        self.assertEqual([row["lifetime_memory_peak_bytes"] for row in runs], [33, 42])
+        self.assertEqual([row["peak_increased_during_observation"] for row in runs], [True, False])
+        for row, (directory, _) in zip(runs, (self.first, second), strict=True):
+            self.assertEqual(row["logical_packet_bytes"], sum(path.stat().st_size for path in directory.iterdir()))
+        self.assertEqual(report["extrema"]["cpu_usage_delta_usec"], {
+            "minimum": 9, "maximum": 12, "minimum_runs": [RUN], "maximum_runs": [second[0].name],
+        })
+        self.assertEqual(report["extrema"]["broker_duration_ns"], {
+            "minimum": 90, "maximum": 90,
+            "minimum_runs": [RUN, second[0].name], "maximum_runs": [RUN, second[0].name],
+        })
+
+    def test_rejects_changed_image_with_consistent_boot_pin(self):
+        group, *others = self.groups
+        first, *peers = group.guests
+        boot = first.guest.boot_artifacts
+        image = replace(first.image, archive_sha256="f" * 64)
+        boot = replace(boot, initrd=replace(boot.initrd, sha256=image.archive_sha256))
+        changed = replace(first, image=image, guest=replace(first.guest, boot_artifacts=boot))
+        groups = (replace(group, guests=(changed, *peers)), *others)
+        self._reject(_repeat(self.original), groups=groups)
+
+    def test_rejects_reassigned_sender_with_unchanged_image_and_ports(self):
+        group, *others = self.groups
+        sender, *listeners = group.guests
+        binding = replace(sender.guest.binding, domain_uuid="7bf533a1-51b8-4490-aa70-1a62f179c6f4")
+        changed = replace(sender, guest=replace(sender.guest, binding=binding))
+        groups = (replace(group, guests=(changed, *listeners)), *others)
+        repeat = _repeat(self.original)
+        first, *peers = repeat.exits
+        exits = (replace(first, owner=replace(first.owner, member=changed.member)), *peers)
+        acks = tuple((changed.member if member == sender.member else member, t) for member, t in repeat.resume_ack_ns)
+        self._reject(replace(repeat, exits=exits, resume_ack_ns=acks), groups=groups)
+
+    def test_rejects_reused_execution_identity_for_one_guest(self):
+        repeat = _repeat(self.original)
+        first, *others = repeat.exits
+        previous = self.original.exits[0]
+        for reason, entry in (
+            ("launch ID", replace(first, owner=replace(first.owner, launch_id=previous.owner.launch_id))),
+            ("process generation", replace(first, generation=replace(
+                first.generation, start_ticks=previous.generation.start_ticks,
+            ))),
+        ):
+            with self.subTest(reason=reason):
+                exits = (entry, *others)
+                workload = replace(repeat.workload, guests=tuple(item.generation for item in exits))
+                self._reject(replace(repeat, exits=exits, workload=workload))
+
+    def test_rejects_reused_cgroup(self):
+        self._reject(_repeat(self.original, scope=self.original.workload.before["scope_sha256"]))
+
+    def test_rejects_overlapping_observations_even_when_broker_windows_are_disjoint(self):
+        self._reject(_repeat(self.original, offset=103))
+
+    def test_rejects_mixed_startup_versions_and_missing_measurements(self):
+        self._reject(_repeat(measured_observations()[1]))
+        self._reject(_repeat(listener_observations(measured=False)[1]))
+
+    def test_rechecks_broker_bytes_even_when_measurements_are_intact(self):
+        second = self._write(self.groups, _repeat(self.original))
+        broker = second[0] / "broker.jsonl"
+        raw = broker.read_bytes()
+        broker.write_bytes(b"!" + raw[1:])
+        with self.assertRaises(EvidenceError):
+            compare_native_workloads((self.first, second), kind="isolation-study")

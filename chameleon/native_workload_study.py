@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Compare verified cgroup measurements from repeated native network experiments."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from hashlib import sha256
+from itertools import pairwise
+from pathlib import Path
+from typing import Any, cast
+
+from .config import decode_json_object
+from .evidence_manifest import EvidenceError, _SHA256, canonical_json, experiment_id
+from .isolation_study_packet import _read_verified_isolation_study
+from .udp_peer_probe_batch_packet import _read_verified_udp_probe_batch_packet
+
+
+MAX_WORKLOAD_RUNS = 8
+_METRICS = (
+    "cpu_usage_delta_usec", "observation_duration_ns", "broker_duration_ns",
+    "lifetime_memory_peak_bytes", "logical_packet_bytes",
+)
+_LIMITATIONS = (
+    "Matching recorded inputs does not establish equal guest software, resource settings or controller versions.",
+    "Guest argument digests include per-launch identifiers and file descriptors. Use them to locate the original launches.",
+    "Monotonic windows require the same host boot and time namespace. Membership was checked only at sampled boundaries.",
+    "Distinct scope digests do not prove exclusive use. Use a fresh dedicated cgroup for each run.",
+    "Memory peaks cover the cgroup lifetime. A previously reached peak can hide the workload's actual peak.",
+    "Logical packet bytes include the completion marker. Filesystem allocation and temporary storage require separate measurements.",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _Run:
+    boot_id: str
+    version: int
+    inputs: dict[str, Any]
+    launches: frozenset[str]
+    generations: frozenset[tuple[int, int]]
+    values: dict[str, Any]
+
+
+def _read_run(path: Path, pin: str, kind: str) -> _Run:
+    inputs: dict[str, Any] = {}
+    if kind == "udp-batch":
+        packet = _read_verified_udp_probe_batch_packet(path, expected_manifest_sha256=pin)
+        if len(packet.broker_versions) != 1:
+            raise EvidenceError("All environments in a measured batch must use the same UDP broker version")
+        inputs["broker_version"] = next(iter(packet.broker_versions))
+    else:
+        packet = _read_verified_isolation_study(path, expected_manifest_sha256=pin)
+    report: dict[str, Any] = packet.report
+    counters = report.get("workload_resources")
+    if not counters or counters["membership_verification"] != "exact-pid-set":
+        raise EvidenceError("Each workload requires a measured packet with exact process membership")
+
+    # Use the same marker bytes as the replay verifier. No directory rescan or
+    # second lookup of untrusted files is needed to recover the inventory.
+    inventory = cast(dict[str, dict[str, Any]], decode_json_object(packet.manifest)["artifacts"])
+    if kind == "udp-batch":
+        exits = [entry for pair in report["pairs"] for entry in pair["recorded_clean_exits"]]
+        static = [pair["artifacts"][key] for pair in report["pairs"] for key in ("ports.json", "topology.json")]
+    else:
+        exits = report["recorded_clean_exits"]
+        static = ["enrollment.json"]
+    inputs["resume_order"] = [
+        {key: row[key] for key in ("instance_id", "machine_id", "domain_uuid")} for row in report["resume_ack_ns"]
+    ]
+    inputs["artifact_digests"] = {name: inventory[name]["sha256"] for name in static}
+    return _Run(
+        boot_id=report["boot_id"], version=report["version"], inputs=inputs,
+        launches=frozenset(entry["owner"]["launch_id"] for entry in exits),
+        generations=frozenset((entry["generation"]["pid"], entry["generation"]["start_ticks"]) for entry in exits),
+        values={
+            **counters, "run_id": report["run_id"], "manifest_sha256": report["manifest_sha256"],
+            "guest_argv_sha256": {
+                entry["owner"]["member"]["domain_uuid"]: entry["generation"]["argv_sha256"] for entry in exits
+            },
+            "observation_duration_ns": counters["window_end_ns"] - counters["window_start_ns"],
+            "broker_duration_ns": report["window_end_ns"] - report["window_start_ns"],
+            "logical_packet_bytes": len(packet.manifest) + sum(item["size_bytes"] for item in inventory.values()),
+        },
+    )
+
+
+def _extrema(rows: list[dict[str, Any]], metric: str) -> dict[str, object]:
+    values = [row[metric] for row in rows]
+    low, high = min(values), max(values)
+    return {
+        "minimum": low, "maximum": high,
+        "minimum_runs": [row["run_id"] for row in rows if row[metric] == low],
+        "maximum_runs": [row["run_id"] for row in rows if row[metric] == high],
+    }
+
+
+def compare_native_workloads(packets: tuple[tuple[Path, str], ...], *, kind: str) -> dict[str, object]:
+    """Verify one bounded series and return exact counters in observation order."""
+    if type(kind) is not str or kind not in ("udp-batch", "isolation-study"):
+        raise EvidenceError("Choose one native UDP batch or isolation study packet kind")
+    if type(packets) is not tuple or not 2 <= len(packets) <= MAX_WORKLOAD_RUNS:
+        raise EvidenceError(f"A workload comparison requires 2 to {MAX_WORKLOAD_RUNS} packets")
+    identifiers: set[str] = set()
+    pins: set[str] = set()
+    for pair in packets:
+        if type(pair) is not tuple or len(pair) != 2 or not isinstance(pair[0], Path):
+            raise EvidenceError("Each workload requires a packet directory and manifest SHA-256")
+        path, pin = pair
+        if type(pin) is not str or not _SHA256.fullmatch(pin):
+            raise EvidenceError("Each workload requires an exact lowercase manifest SHA-256")
+        run_id = experiment_id(path.name)
+        if run_id in identifiers or pin in pins:
+            raise EvidenceError("Workload runs and manifest pins must be distinct")
+        identifiers.add(run_id)
+        pins.add(pin)
+
+    runs = [_read_run(path, pin, kind) for path, pin in packets]
+    runs.sort(key=lambda run: run.values["window_start_ns"])
+    first = runs[0]
+    scopes: set[str] = set()
+    launches: set[str] = set()
+    generations: set[tuple[int, int]] = set()
+    for run in runs:
+        if run.boot_id != first.boot_id or run.version != first.version or run.inputs != first.inputs:
+            raise EvidenceError("Workload packets differ in boot, format, broker version, guest assignment or enrolled inputs")
+        if run.values["scope_sha256"] in scopes:
+            raise EvidenceError("Measured runs must have distinct cgroup scopes")
+        if not launches.isdisjoint(run.launches) or not generations.isdisjoint(run.generations):
+            raise EvidenceError("A workload repeats a guest launch or process generation")
+        scopes.add(run.values["scope_sha256"])
+        launches.update(run.launches)
+        generations.update(run.generations)
+    rows = [run.values for run in runs]
+    if any(a["window_end_ns"] > b["window_start_ns"] for a, b in pairwise(rows)):
+        raise EvidenceError("Measured workload observation windows overlap")
+    return {
+        "schema_version": 1, "scope": "native-workload-comparison", "packet_kind": kind,
+        "packet_version": first.version, "boot_id": first.boot_id, "run_count": len(rows),
+        "guest_count": first.values["guest_count"], "workload_inputs": first.inputs,
+        "workload_inputs_sha256": sha256(canonical_json(first.inputs)).hexdigest(),
+        "runs": rows, "extrema": {metric: _extrema(rows, metric) for metric in _METRICS},
+        "limitations": list(_LIMITATIONS),
+    }

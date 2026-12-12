@@ -107,6 +107,7 @@ class _IsolationArtifactSelection:
 class _VerifiedIsolationStudy:
     report: dict[str, object]
     artifacts: dict[str, bytes]
+    manifest: bytes
 
     def inspect_artifact(self, selection: _IsolationArtifactSelection) -> dict[str, object]:
         if selection.manifest_sha256 != self.report["manifest_sha256"]:
@@ -398,7 +399,7 @@ def _verify_packet_contents(
             broker_window=(start, end), first_resume_ns=first_resume, expected_scope=ISOLATION_CGROUP_WORKLOAD_SCOPE,
         )
     report.update(manifest_sha256=sha256(manifest).hexdigest(), boot_id=boot_id, controls=controls, consoles=consoles)
-    return _VerifiedIsolationStudy(report, payloads)
+    return _VerifiedIsolationStudy(report, payloads, manifest)
 
 
 def _verify_packet(
