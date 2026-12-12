@@ -154,6 +154,16 @@ class NetworkSmokeDefinitionTests(unittest.TestCase):
             with self.subTest(case=index), self.assertRaises(definition.NetworkSmokeDefinitionError):
                 definition.build_network_smoke_definition(binding, **args)
 
+    def test_repinned_snapshot_cannot_change_the_reviewed_analysis_machine(self):
+        for paired in (False, True):
+            binding, args = inputs(paired=paired)
+            snapshot = args["snapshot_xml"].replace(b"pc-q35-8.2", b"pc-q35-8.1")
+            self.assertNotEqual(snapshot, args["snapshot_xml"])
+            args["snapshot_xml"] = snapshot
+            repinned = replace(binding, snapshot_xml_sha256=sha256(snapshot).hexdigest())
+            with self.subTest(paired=paired), self.assertRaises(definition.NetworkSmokeDefinitionError):
+                definition.build_network_smoke_definition(repinned, **args)
+
     def test_refuses_raw_pin_original_snapshot_and_active_identity_drift(self):
         for paired in (False, True):
             binding, args = inputs(paired=paired)

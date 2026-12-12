@@ -114,7 +114,9 @@ chameleon blackout recover --lab LAB.json --state STATE_DIRECTORY --world BLACKO
 
 Use the same enrollment, state directory, and Blackout world for recovery. It reconciles pending work and can retry publication after verified cleanup. New runs seal the controller lifecycle alongside the captured guest evidence. [Controller lifecycle](ARCHITECTURE.md#lifecycle-and-recovery) · [Retained lifecycle records](COLLECTION.md#controller-lifecycle-records)
 
-From a reviewed checkout, the enrolled operator can verify snapshot and disk refusal on the authorized powered-off guest. The opt-in test checks the original baseline before and after and submits only read-only libvirt queries. It changes the expected pins in memory.
+The domain embedded in the powered-off snapshot must match the inactive baseline, including its machine type, CPU and device configuration. Chameleon compares the parsed fields after checking both original XML digests. Indentation and attribute order may differ. A current snapshot mismatch blocks an offline restore and requires reconciliation. [Admission controls](THREAT_MODEL.md#admission-and-negative-controls)
+
+From a reviewed checkout, the enrolled operator can verify snapshot and disk refusal on the authorized powered-off guest. The opt-in test checks the original baseline before and after and submits only read-only libvirt queries. It changes the expected current snapshot name, XML digests and disk inode in memory.
 
 ```sh
 CHAMELEON_NATIVE_BLACKOUT_PREFLIGHT_LAB="$LAB" \
@@ -466,7 +468,7 @@ The prepared `logging` object contains `simulator_serial` and `provider`. It bin
 
 The controller account must own both enrolled boot and serial directories and have effective write and search access. Keep both directories protected from group and other listing and writes, and grant the enrolled QEMU processes the traversal and file access their profiles require. Preflight checks the original directory identities and permissions before checking the provider. Fresh runs, paused qualification, and replay repeat the directory checks before initializing controller state.
 
-Before opening a controller for a fresh execution or paused qualification, Chameleon verifies both saved baseline pins and confirms that each selected PCIe NIC bus is free and its root port has hotplug disabled. Use the original enrollment when reconciling an existing run.
+Before opening a controller for a fresh execution or paused qualification, Chameleon verifies both saved baseline pins and confirms that each selected PCIe NIC bus is free and its root port has hotplug disabled. Enrollment and preflight also compare each snapshot's embedded domain to that role's inactive baseline. Both must preserve the same dedicated port. Use the original enrollment when reconciling an existing run.
 
 To test an authorized pair while both guests are powered off, exclude other writers and run the following command in the enrolled provider namespace from the reviewed checkout.
 

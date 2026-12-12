@@ -216,7 +216,7 @@ def _pci_number(value: str) -> int:
     raise SimulatorLinkError("Another device declares an unsupported PCI domain or bus")
 
 
-def _check_dedicated_bus(devices: ET.Element, interface: ET.Element, pci_bus: int) -> None:
+def _check_dedicated_bus(devices: ET.Element, interface: ET.Element | None, pci_bus: int) -> None:
     assigned = []
     for controller in devices.findall("controller[@type='pci']"):
         index = controller.get("index", "")

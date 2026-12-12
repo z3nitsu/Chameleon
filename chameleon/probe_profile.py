@@ -77,7 +77,7 @@ def validate_probe_profile(
     _strip_probe_extensions(inactive, *paths, active=False)
     _check_domain(inactive, binding, name)
     _strip_probe_extensions(_element(snapshot, "domain"), *paths, active=False)
-    _check_snapshot(snapshot, binding, name)
+    _check_snapshot(snapshot, binding, name, baseline=inactive)
     _check_probe_active(binding, inactive, paths, active_xml, active_id)
 
 
@@ -144,7 +144,7 @@ def _validate_from_baseline(
     if not _IDENTIFIER.fullmatch(name):
         raise PreflightError("The blank baseline domain has an unsupported name.")
     _check_domain(baseline, binding, name)
-    _check_snapshot(snapshot, binding, name)
+    _check_snapshot(snapshot, binding, name, baseline=baseline)
     _strip_probe_extensions(inactive, *paths, active=False, command_line=command_line)
     _check_domain(inactive, binding, name)
     if _xml_shape(inactive) != _xml_shape(baseline):

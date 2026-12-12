@@ -292,6 +292,27 @@ class PreflightTests(unittest.TestCase):
             with self.subTest(new=new), self.assertRaises(PreflightError):
                 check(snapshot=SNAPSHOT_XML.replace(old, new))
 
+    def test_repinned_snapshot_requires_the_same_domain_in_idle_and_paused_checks(self):
+        for original, replacement in (
+            (b"placement='static'>2", b"placement='static'>1"),
+            (b"pc-q35-8.2", b"pc-q35-8.1"),
+            (b"port='0x10'", b"port='0x11'"),
+        ):
+            with self.subTest(replacement=replacement):
+                snapshot = SNAPSHOT_XML.replace(original, replacement)
+                binding = LabBinding.from_mapping(binding_data(snapshot=snapshot))
+                with self.assertRaisesRegex(PreflightError, "snapshot domain differs"):
+                    check(snapshot=snapshot)
+                with self.assertRaisesRegex(PreflightError, "snapshot domain differs"):
+                    paused_check(binding=binding, snapshot=snapshot)
+
+    def test_snapshot_domain_can_use_different_indentation_and_attribute_order(self):
+        snapshot = SNAPSHOT_XML.replace(b"  <devices>", b"\n       <devices>").replace(
+            b"type='file' device='disk'", b"device='disk' type='file'",
+        )
+        self.assertNotEqual(snapshot, SNAPSHOT_XML)
+        self.assertEqual(check(snapshot=snapshot).snapshot_xml_sha256, sha256(snapshot).hexdigest())
+
     def test_snapshot_parent_is_pinned_lineage_metadata_only(self):
         snapshot = SNAPSHOT_XML.replace(b"<disks>", b"<parent><name>prior-baseline</name></parent><disks>")
         self.assertEqual(check(snapshot=snapshot).snapshot_xml_sha256, sha256(snapshot).hexdigest())

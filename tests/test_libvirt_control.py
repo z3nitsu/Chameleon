@@ -364,7 +364,7 @@ class LocalVirshRunnerTests(unittest.TestCase):
     "set CHAMELEON_NATIVE_BLACKOUT_PREFLIGHT_LAB for an authorized powered-off Linux Blackout enrollment",
 )
 class NativeBlackoutIdleControlTests(unittest.TestCase):
-    def test_original_idle_enrollment_rejects_wrong_xml_digests_and_disk_inode(self):
+    def test_original_idle_enrollment_rejects_wrong_snapshot_xml_digests_and_disk_inode(self):
         lab = load_smoke_lab(Path(os.environ["CHAMELEON_NATIVE_BLACKOUT_PREFLIGHT_LAB"]))
         binding, storage_policy = lab.binding, lab.storage
         domain = ("--domain", binding.domain_uuid)
@@ -382,6 +382,11 @@ class NativeBlackoutIdleControlTests(unittest.TestCase):
         budget = Budget("a" * 32, monotonic() + 30)
         enrolled = BoundLibvirtControl(binding, storage_policy, runner=runner)
         before = enrolled.inspect_idle(budget)
+        other = "other" if binding.snapshot_name != "other" else "unselected"
+        wrong_snapshot = replace(binding, snapshot_name=other)
+        wrong_policy = replace(storage_policy, lab_binding_sha256=wrong_snapshot.sha256)
+        with self.assertRaisesRegex(LibvirtControlError, "bound snapshot as current"):
+            BoundLibvirtControl(wrong_snapshot, wrong_policy, runner=runner).inspect_idle(budget)
         for field, error in (
             ("snapshot_xml_sha256", "The snapshot XML differs from the reviewed digest."),
             ("domain_xml_sha256", "The domain XML differs from the reviewed digest."),

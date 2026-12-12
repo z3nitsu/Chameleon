@@ -157,7 +157,7 @@ class _ReadOnlyPreflight:
             _MAX_XML_BYTES,
         )
         snapshot = _parse_pinned_xml(snapshot_xml, binding.snapshot_xml_sha256, "snapshot")
-        _check_snapshot(snapshot, binding, domain_name)
+        _check_snapshot(snapshot, binding, domain_name, baseline=domain)
         return domain
 
     def _query(self, args: tuple[str, ...], limit: int) -> bytes:
@@ -623,7 +623,7 @@ _SNAPSHOT_XML_RULES = {
 }
 
 
-def _check_snapshot(snapshot: ET.Element, binding: LabBinding, name: str) -> None:
+def _check_snapshot(snapshot: ET.Element, binding: LabBinding, name: str, *, baseline: ET.Element) -> None:
     if snapshot.tag != "domainsnapshot":
         raise PreflightError("The baseline requires libvirt snapshot XML.")
     domain = _element(snapshot, "domain")
@@ -644,3 +644,5 @@ def _check_snapshot(snapshot: ET.Element, binding: LabBinding, name: str) -> Non
         if not _IDENTIFIER.fullmatch(parent_name) or parent_name == binding.snapshot_name:
             raise PreflightError("The baseline snapshot has an invalid lineage parent name.")
     _check_domain(domain, binding, name)
+    if _xml_shape(domain) != _xml_shape(baseline):
+        raise PreflightError("The snapshot domain differs from the reviewed inactive baseline.")

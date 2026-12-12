@@ -27,6 +27,7 @@ from chameleon.storage import StorageError
 from chameleon.virtualization import PreflightError
 from test_libvirt_control import POLICY as DISK_POLICY, STORAGE
 import test_paired_admission as fixture
+from test_simulator_link import DEDICATED_PORT
 from test_virtualization import DOMAIN_INFO, DOMAIN_UUID
 
 
@@ -326,6 +327,26 @@ class PairedIdlePreflightTests(TestCase):
                 with self.assertRaisesRegex(PreflightError, f"{name} PCIe root port must explicitly disable hotplug"):
                     self.inspect()
                 self.link.assert_not_called()
+
+    def test_rejects_a_repinned_snapshot_with_only_its_dedicated_port_changed(self):
+        lab = self.lab
+        for name in ("analysis", "simulator"):
+            binding = getattr(lab, name).binding
+            key = ("snapshot-dumpxml", "--domain", binding.domain_uuid, "--snapshotname", binding.snapshot_name)
+            original = self.responses[key]
+            self.assertEqual(original.count(DEDICATED_PORT), 1)
+            for fault, port in (("absent", b""), ("hotplug", DEDICATED_PORT.replace(b"hotplug='off'", b"hotplug='on'"))):
+                with self.subTest(role=name, fault=fault):
+                    snapshot = original.replace(DEDICATED_PORT, port)
+                    self.lab = _repin_role(lab, name, snapshot_xml_sha256=sha256(snapshot).hexdigest())
+                    repinned = getattr(self.lab, name).binding
+                    self.storage[repinned] = replace(self.storage[binding], lab_binding_sha256=repinned.sha256)
+                    self.runner.reset_mock()
+                    with patch.dict(self.responses, {key: snapshot}), self.assertRaises(PreflightError) as raised:
+                        self.inspect()
+                    self.assertIn(key, [call.args[0][6:] for call in self.runner.call_args_list])
+                    self.assertNotIn("differs from the reviewed digest", str(raised.exception))
+                    self.link.assert_not_called()
 
     def test_extra_provider_domain_stops_before_role_or_link_inspection(self):
         self.responses[("list", "--all", "--uuid")] += b"cccccccc-cccc-4ccc-8ccc-cccccccccccc\n"

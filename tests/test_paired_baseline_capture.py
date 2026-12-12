@@ -6,7 +6,7 @@ import unittest
 
 from chameleon.paired_baseline_capture import bind_paired_baseline, require_paired_baseline_domain
 from chameleon.virtualization import LabBinding, PreflightError, _MAX_XML_BYTES
-from test_simulator_link import ANALYSIS, ANALYSIS_BLANK, DEDICATED_PORT, SECOND_FREE_PORT
+from test_simulator_link import ANALYSIS, ANALYSIS_BLANK, DEDICATED_PORT, SECOND_FREE_PORT, SIMULATOR, SIMULATOR_BLANK
 from test_virtualization import DISK_PATH, DOMAIN_XML, SNAPSHOT_NAME, SNAPSHOT_XML
 
 
@@ -44,6 +44,16 @@ class PairedBaselineCaptureTests(unittest.TestCase):
     def test_other_available_enrolled_root_port_is_supported(self):
         baseline = ANALYSIS_BLANK.replace(DEDICATED_PORT, DEDICATED_PORT + SECOND_FREE_PORT)
         self.assertEqual(_bind(baseline=baseline, endpoint=replace(ANALYSIS, pci_bus=3)), _bind(baseline=baseline))
+
+    def test_snapshot_requires_the_enrolled_port_even_when_inactive_xml_is_valid(self):
+        for endpoint, baseline in ((ANALYSIS, ANALYSIS_BLANK), (SIMULATOR, SIMULATOR_BLANK)):
+            original = SNAPSHOT_XML.replace(DOMAIN_XML, baseline)
+            self.assertEqual(original.count(DEDICATED_PORT), 1)
+            self.assertEqual(_bind(endpoint=endpoint, baseline=baseline).snapshot_xml_sha256, sha256(original).hexdigest())
+            for fault, port in (("absent", b""), ("hotplug", DEDICATED_PORT.replace(b"hotplug='off'", b"hotplug='on'"))):
+                with self.subTest(endpoint=endpoint.tap_name, fault=fault):
+                    with self.assertRaises(PreflightError):
+                        _bind(endpoint=endpoint, baseline=baseline, snapshot=original.replace(DEDICATED_PORT, port))
 
     def test_rejects_missing_repeated_occupied_or_hotplug_root_port(self):
         cases = (

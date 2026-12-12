@@ -163,6 +163,12 @@ class PairedSimulatorDefinitionTests(unittest.TestCase):
         with self.assertRaisesRegex(PairedSimulatorDefinitionError, "disable hotplug"):
             build_paired_simulator_definition(bind(blank, snapshot), **enrollment(baseline_xml=blank, snapshot_xml=snapshot))
 
+    def test_rejects_repinned_snapshot_with_hotplug_on_the_simulator_port(self):
+        snapshot = SNAPSHOT.replace(b"hotplug='off'", b"hotplug='on'")
+        self.assertNotEqual(snapshot, SNAPSHOT)
+        with self.assertRaises(PairedSimulatorDefinitionError):
+            build_paired_simulator_definition(bind(snapshot=snapshot), **enrollment(snapshot_xml=snapshot))
+
     def test_rejects_baseline_snapshot_and_run_binding_drift(self):
         for args in ({"baseline_xml": BASELINE + b"\n"}, {"snapshot_xml": SNAPSHOT + b"\n"}, {"run_id": "a" * 32}):
             with self.subTest(args=tuple(args)), self.assertRaises(PairedSimulatorDefinitionError):
