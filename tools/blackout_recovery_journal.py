@@ -18,6 +18,7 @@ import stat
 from time import monotonic
 
 from chameleon import boot_artifacts
+from chameleon.blackout_profile import BLACKOUT_SMOKE_FIXTURE_ID, BLACKOUT_SMOKE_FIXTURE_SHA256
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import (
     CleanupStatus, EvidenceStatus, Outcome, Phase, RecoveryRequired, RunSpec, TerminalLifecycleRow, _is_journal_utc,
@@ -42,6 +43,17 @@ _RECOVERY_PHASES = (
 _MAX_DB_BYTES = 32 * 1024 * 1024
 _MAX_PHASES = len(_EXECUTION_PHASES) + len(_RECOVERY_PHASES)
 _UINT = re.compile(r"0|[1-9][0-9]{0,19}")
+_FAULT_TAILS = {
+    "console-overflow": (
+        (Phase.EXECUTE, "RuntimeError"), (Phase.STOP, None), (Phase.FINALIZE, None),
+        (Phase.RESET, None), (Phase.VERIFY_IDLE, None), (Phase.FINISH, None), (Phase.PUBLISH, None),
+    ),
+    "reset-contention": (
+        (Phase.STOP, None), (Phase.FINALIZE, None), (Phase.RESET, None), (Phase.RESET, "OperationalError"),
+        (Phase.FINISH, None), (Phase.RECOVER, None), (Phase.STOP, None), (Phase.RESET, None),
+        (Phase.VERIFY_IDLE, None), (Phase.FINISH, None), (Phase.PUBLISH, None),
+    ),
+}
 
 
 class BlackoutJournalError(ValueError):
@@ -63,6 +75,17 @@ class BlackoutResumeFacts:
 class BlackoutRecoveryFacts:
     stop_acknowledged: bool
     lifecycle_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class BlackoutFaultFacts:
+    run_id: str
+    started_utc: str
+    ended_utc: str
+    identity: SmokeRunIdentity
+    stop_acknowledged: bool
+    lifecycle_sha256: str
+    lifecycle_rows: tuple[TerminalLifecycleRow, ...]
 
 
 @contextmanager
@@ -159,21 +182,28 @@ def _pending_mutations(db: sqlite3.Connection) -> tuple[tuple, ...]:
     return _rows(db, "SELECT run_id,operation FROM mutations WHERE acknowledged_utc IS NULL LIMIT 2")
 
 
-def _lifecycle_rows(db: sqlite3.Connection, run_id: str) -> tuple[TerminalLifecycleRow, ...]:
+def _read_lifecycle(db: sqlite3.Connection, run_id: str, limit: int) -> tuple[TerminalLifecycleRow, ...]:
     events = _rows(
         db, "SELECT sequence,phase,timestamp_utc,error FROM events WHERE run_id = ? ORDER BY sequence LIMIT ?",
-        run_id, _MAX_PHASES + 1,
+        run_id, limit + 1,
     )
+    if len(events) > limit:
+        raise BlackoutJournalError("Qualification exceeds the expected lifecycle bound")
     rows = []
     previous = 0
     for sequence, phase, timestamp, error in events:
-        if len(rows) >= _MAX_PHASES or error is not None:
-            raise BlackoutJournalError("Qualification requires a bounded lifecycle without failed phases")
         if type(sequence) is not int or sequence <= previous or not _is_journal_utc(timestamp):
             raise BlackoutJournalError("Qualification requires exact lifecycle sequences and UTC timestamps")
-        rows.append(TerminalLifecycleRow(sequence, Phase(phase), timestamp, None))
+        rows.append(TerminalLifecycleRow(sequence, Phase(phase), timestamp, error))
         previous = sequence
     return tuple(rows)
+
+
+def _lifecycle_rows(db: sqlite3.Connection, run_id: str) -> tuple[TerminalLifecycleRow, ...]:
+    rows = _read_lifecycle(db, run_id, _MAX_PHASES)
+    if any(row.error is not None for row in rows):
+        raise BlackoutJournalError("Qualification requires a bounded lifecycle without failed phases")
+    return rows
 
 
 def _require_spec(row: sqlite3.Row, spec: RunSpec) -> None:
@@ -298,3 +328,70 @@ def verify_recovered_journals(
         # The publisher exports through FINISH. Its own PUBLISH entry remains journal-only.
         lifecycle = encode_controller_lifecycle(rows[:-1], run_id=run_id)
         return BlackoutRecoveryFacts(Mutation.STOP in operations, sha256(lifecycle).hexdigest())
+
+
+def verify_fault_journals(
+    state_root: Path, lab: SmokeLab, run_id: str, *, fault: str, spec: RunSpec, resume: BlackoutResumeFacts,
+) -> BlackoutFaultFacts:
+    """Check a naturally stopped smoke run against its pre-fault execution receipt and exact failure path."""
+    if type(fault) is not str or fault not in _FAULT_TAILS:
+        raise BlackoutJournalError("Unknown Blackout qualification fault")
+    if type(resume) is not BlackoutResumeFacts or type(run_id) is not str or resume.run_id != run_id:
+        raise BlackoutJournalError("Fault qualification requires the original resume receipt for this run")
+    with _journals(state_root, lab) as (controller, mutations, state_identity):
+        if (state_identity, lab.sha256) != (resume.state_identity, resume.lab_binding_sha256):
+            raise BlackoutJournalError("Fault qualification differs from the registered resume deployment")
+        if _pending_runs(controller) or _pending_mutations(mutations):
+            raise BlackoutJournalError("Fault qualification left pending controller or provider operations")
+        runs = tuple(controller.execute("SELECT * FROM runs WHERE run_id = ? LIMIT 2", (_run(run_id),)))
+        if len(runs) != 1:
+            raise BlackoutJournalError("Fault qualification requires the original run allocation")
+        run, = runs
+        _require_spec(run, spec)
+        if (
+            lab.fixture_id != BLACKOUT_SMOKE_FIXTURE_ID or spec.fixture_id != lab.fixture_id
+            or spec.fixture_sha256 != BLACKOUT_SMOKE_FIXTURE_SHA256
+        ):
+            raise BlackoutJournalError("Fault qualification requires the reviewed Blackout smoke fixture")
+        expected_result = (None, EvidenceStatus.PARTIAL) if fault == "console-overflow" else (0, EvidenceStatus.COMPLETE)
+        if (
+            run["start_utc"] != resume.started_utc or not _is_journal_utc(run["start_utc"])
+            or _utc(run["end_utc"]) < _utc(resume.started_utc)
+            or (run["outcome"], run["cleanup"]) != (Outcome.FAILED, CleanupStatus.VERIFIED)
+            or (run["exit_code"], run["evidence"]) != expected_result
+            or (run["reset_required"], run["collection_attempted"], run["pending"], run["publication_pending"]) != (1, 1, 0, 0)
+        ):
+            raise BlackoutJournalError("The terminal run does not match the selected Blackout fault")
+        identity = _run_identity(mutations, run_id, resume.host_boot_id)
+        if identity != resume.identity:
+            raise BlackoutJournalError("Fault qualification changed the original process or console enrollment")
+        expected_operations = _STARTUP + _RESET
+        calls = _rows(
+            mutations, """SELECT sequence,operation,started_utc,acknowledged_utc FROM mutations
+                          WHERE run_id = ? ORDER BY sequence LIMIT ?""",
+            run_id, len(expected_operations) + 1,
+        )
+        operations = tuple(call[1] for call in calls)
+        if operations != expected_operations:
+            raise BlackoutJournalError("The fault run requires natural shutdown and one acknowledged baseline reset")
+        if any(
+            type(sequence) is not int or sequence <= 0 or not _is_journal_utc(start) or not _is_journal_utc(ack)
+            for sequence, _, start, ack in calls
+        ):
+            raise BlackoutJournalError("The fault run requires valid mutation sequences and acknowledgment timestamps")
+
+        expected = tuple((phase, None) for phase in _EXECUTION_PHASES) + _FAULT_TAILS[fault]
+        rows = _read_lifecycle(controller, run_id, len(expected))
+        if tuple((row.phase, row.error) for row in rows) != expected:
+            raise BlackoutJournalError("The recorded lifecycle differs from the selected Blackout fault")
+        if rows[:len(_EXECUTION_PHASES)] != resume.execution_rows:
+            raise BlackoutJournalError("Fault qualification changed the original execution lifecycle prefix")
+        # A reset retry adds another FINISH but must preserve the first terminal timestamp.
+        first_finish = next(row for row in rows if row.phase is Phase.FINISH)
+        if first_finish.timestamp_utc != run["end_utc"]:
+            raise BlackoutJournalError("The first lifecycle finish differs from the terminal run timestamp")
+        lifecycle = encode_controller_lifecycle(rows[:-1], run_id=run_id)
+        return BlackoutFaultFacts(
+            run_id, run["start_utc"], run["end_utc"], identity, Mutation.STOP in operations,
+            sha256(lifecycle).hexdigest(), rows[:-1],
+        )
