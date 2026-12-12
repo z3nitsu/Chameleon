@@ -22,6 +22,7 @@ from .paired_dns_capture_evidence import PAIRED_TRANSPORT_PCAP_COLLECTOR
 from .pcap import PCAP_COLLECTOR, PcapIssue, _udp
 from .simulation import FIXTURE_ZONE, HTTP_TARGET
 from .simulator_dns import build_dns_readiness_query
+from .tcp_control_observation import describe_tcp_tap
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -94,9 +95,9 @@ def _artifact_status(
     return None if present == expected else "invalid"
 
 
-def _matched_dns(
+def _matched_transport(
     bundle: EvidenceBundle, events: tuple[Event, ...], expected_scope: tuple[NetworkNamespaceIdentity, int] | None,
-) -> tuple[_Independent, dict[str, object]]:
+) -> tuple[_Independent, dict[str, object], dict[str, object] | None]:
     combined = dict(bundle.manifest.run.collectors).get(PCAP_COLLECTOR.id) == PAIRED_TRANSPORT_PCAP_COLLECTOR.version
     collector = PAIRED_TRANSPORT_PCAP_COLLECTOR if combined else PCAP_COLLECTOR
     capture_id, expected = (TRANSPORT_PCAP_ARTIFACT, _TRANSPORT_ARTIFACTS) if combined else (DNS_PCAP_ARTIFACT, _DNS_ARTIFACTS)
@@ -104,14 +105,14 @@ def _matched_dns(
                                        expected=expected, reserved=_DNS_ARTIFACTS | _TRANSPORT_ARTIFACTS)
     unavailable = describe_dns_tap(None, None, match_status="unavailable")
     if artifact_status is not None:
-        return _Independent(artifact_status), unavailable
+        return _Independent(artifact_status), unavailable, None
     try:
         evidence = read_paired_dns_capture_evidence(bundle, expected_scope=expected_scope, include_tcp=combined)
         result = evidence.normalize(artifact_id=capture_id)
     except PairedDnsScopeRequired:
-        return _Independent("scope-required"), unavailable
+        return _Independent("scope-required"), unavailable, None
     except ValueError:
-        return _Independent("invalid"), unavailable
+        return _Independent("invalid"), unavailable, None
 
     stored = {event.event_id: event for event in events if event.collector == collector}
     candidates = {event.raw_ref.offset: event for event in result.events}
@@ -123,7 +124,7 @@ def _matched_dns(
             continue
         retained = stored.get(event.event_id)
         if retained is None or retained.raw_ref != event.raw_ref or record.length != event.raw_ref.length:
-            return _Independent("invalid"), unavailable
+            return _Independent("invalid"), unavailable, None
         payload = _udp(memoryview(record.frame)).data
         timestamp_ns = record.seconds * 1_000_000_000 + record.nanoseconds
         if isinstance(event.payload, DnsQuery):
@@ -162,7 +163,8 @@ def _matched_dns(
         "timestamp_resolution": result.health.timestamp_resolution,
         "capture_completeness": result.health.capture_completeness,
     }
-    return _Independent(state, tuple(pairs), issues, health), tap_observation
+    tcp_tap = describe_tcp_tap(evidence.pcap, artifact_id=capture_id, capture_gaps=capture_gaps) if combined else None
+    return _Independent(state, tuple(pairs), issues, health), tap_observation, tcp_tap
 
 
 def _matched_http(bundle: EvidenceBundle) -> _Independent:
@@ -247,7 +249,7 @@ def corroborate_fixture_network(
     if len(exits) > 1:
         raise FixtureNetworkCorroborationError("The fixture terminal receipt contradicts the trace or recorded run exit")
 
-    dns, tap_observation = _matched_dns(bundle, events, expected_dns_scope)
+    dns, tap_observation, tcp_tap = _matched_transport(bundle, events, expected_dns_scope)
     protocols = {}
     for kind, field, source in (
         ("dns", "rcode", dns), ("http", "status_code", _matched_http(bundle)),
@@ -258,10 +260,16 @@ def corroborate_fixture_network(
             "fixture_receipt": receipt, "independent": source.to_dict(),
         }
     protocols["dns"]["tap_observation"] = tap_observation
+    limitations = list(_LIMITATIONS)
+    if tcp_tap is not None:
+        limitations.append(
+            "The TCP interval spans the retained SYN and SYN-ACK at the analysis TAP. "
+            "It does not measure guest round-trip time or identify a specific HTTP request."
+        )
     return {
         "schema_version": 1, "scope": "fixture-network-corroboration", "experiment_id": manifest.run.experiment_id,
         "manifest_sha256": manifest_sha256, "fixture": identity["fixture"], "world_sha256": identity["world_sha256"],
         "outcome": manifest.outcome.value, "cleanup": manifest.cleanup.value, "evidence_status": manifest.evidence_status.value,
         "recorded_exit_code": manifest.exit_code,
-        "fixture_receipts": receipts, "trace_exit": trace_exit, **protocols, "limitations": list(_LIMITATIONS),
+        "fixture_receipts": receipts, "trace_exit": trace_exit, **protocols, "tcp_tap": tcp_tap, "limitations": limitations,
     }

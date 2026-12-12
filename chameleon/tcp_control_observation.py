@@ -10,7 +10,7 @@ from typing import Literal
 
 from .evidence_manifest import EvidenceError, artifact_id as check_artifact_id
 from .evidence_manifest import experiment_id as check_experiment_id
-from .events import MAX_COUNTER, Collector, Event, EventType
+from .events import MAX_COUNTER, Collector, Event, EventType, RawReference
 from .packet_capture_pcap import ManagedPcapRecord, iter_managed_pcap
 from .paired_dns_filter import TcpControlSegment, decode_tcp_control_frame
 from .pcap import PCAP_CLOCK_DOMAIN, PCAP_COLLECTOR, PcapError
@@ -65,8 +65,22 @@ class _Observation:
         return self.record.seconds, self.record.nanoseconds
 
     @property
+    def timestamp_ns(self) -> int:
+        return self.record.seconds * 1_000_000_000 + self.record.nanoseconds
+
+    @property
     def event_id(self) -> str:
         return f"pcap-tcp-{self.source_sequence}"
+
+    def tap_reference(self, artifact_id: str) -> dict[str, object]:
+        result: dict[str, object] = {
+            "raw_ref": RawReference(artifact_id, self.record.offset, self.record.length).to_dict(),
+            "timestamp_ns": str(self.timestamp_ns),
+        }
+        # The transport collector emits events for the attempt and outcome only.
+        if self.segment.flags != _SYN_ACK:
+            result["event_id"] = self.event_id
+        return result
 
 
 def _attempt(packet: _Observation) -> bool:
@@ -76,7 +90,7 @@ def _attempt(packet: _Observation) -> bool:
 
 def _correlate(
     packets: list[_Observation], issues: Counter[TcpControlIssue]
-) -> tuple[list[_Observation], _Observation | None]:
+) -> tuple[list[_Observation], _Observation | None, _Observation | None]:
     # The decoder has already fixed both endpoint IPs and the service port.
     # One peer port can carry multiple connection generations.
     unique: dict[TcpControlSegment, _Observation] = {}
@@ -88,11 +102,11 @@ def _correlate(
     issues[TcpControlIssue.CLOCK_ORDER] += reversed_clocks
     if not attempts:
         issues[TcpControlIssue.UNCORRELATED_CONTROL] += len(unique)
-        return attempts, None
+        return attempts, None, None
     if len(attempts) > 1 or packets[0] is not attempts[0]:
         issues[TcpControlIssue.AMBIGUOUS_TUPLE] += 1
         issues[TcpControlIssue.UNCORRELATED_CONTROL] += len(unique) - len(attempts)
-        return attempts, None
+        return attempts, None, None
 
     initial = attempts[0]
     client_next = (initial.segment.sequence + 1) & _SEQUENCE_MASK
@@ -132,7 +146,59 @@ def _correlate(
             ambiguous = True
 
     issues[TcpControlIssue.AMBIGUOUS_TUPLE] += ambiguous
-    return attempts, terminal if not (ambiguous or reversed_clocks) else None
+    if ambiguous or reversed_clocks:
+        return attempts, None, None
+    return attempts, syn_ack, terminal
+
+
+def describe_tcp_tap(raw: bytes, *, artifact_id: str, capture_gaps: bool) -> dict[str, object]:
+    """Describe one setup interval on an independently verified transport TAP.
+
+    The caller verifies the peer MACs, capture scope and normalized events.
+    Repeated setup controls can support an outcome while leaving the timing
+    ambiguous. Retain nanoseconds from the PCAP headers for all three packets.
+    """
+    try:
+        check_artifact_id(artifact_id)
+    except EvidenceError as exc:
+        raise PcapError("Invalid transport capture artifact identity") from exc
+    if type(capture_gaps) is not bool:
+        raise PcapError("TCP timing requires explicit capture gap information")
+    report: dict[str, object] = {
+        "status": "unavailable", "clock": "host-realtime", "capture_completeness": "unknown",
+        "syn": None, "syn_ack": None, "ack": None, "syn_to_syn_ack_ns": None,
+    }
+    packets = [
+        _Observation(segment, record, ordinal)
+        for ordinal, record in enumerate(iter_managed_pcap(raw), start=1)
+        if (segment := decode_tcp_control_frame(record.frame)) is not None
+    ]
+    if len({packet.segment.peer_port for packet in packets}) > 1:
+        report["status"] = "ambiguous"
+        return report
+    issues: Counter[TcpControlIssue] = Counter()
+    attempts, syn_ack, terminal = _correlate(packets, issues)
+    flags = Counter(packet.segment.flags for packet in packets)
+    if issues[TcpControlIssue.AMBIGUOUS_TUPLE] or flags[_SYN] > 1 or flags[_SYN_ACK] > 1:
+        report["status"] = "ambiguous"
+    elif issues[TcpControlIssue.CLOCK_ORDER]:
+        report["status"] = "timestamps-not-increasing"
+    elif syn_ack is not None and terminal is not None and terminal.segment.flags == _ACK:
+        initial, = attempts
+        if sum(packet.segment == terminal.segment for packet in packets) != 1:
+            report["status"] = "ambiguous"
+            return report
+        report.update(
+            syn=initial.tap_reference(artifact_id), syn_ack=syn_ack.tap_reference(artifact_id),
+            ack=terminal.tap_reference(artifact_id),
+        )
+        if capture_gaps:
+            report["status"] = "capture-gaps"
+        elif not initial.timestamp < syn_ack.timestamp < terminal.timestamp:
+            report["status"] = "timestamps-not-increasing"
+        else:
+            report.update(status="paired-timestamps", syn_to_syn_ack_ns=syn_ack.timestamp_ns - initial.timestamp_ns)
+    return report
 
 
 def _event(
@@ -199,7 +265,7 @@ def normalize_tcp_control_pcap(
     events: list[Event] = []
     unresolved = 0
     for packets in tuples.values():
-        attempts, terminal = _correlate(packets, issues)
+        attempts, _, terminal = _correlate(packets, issues)
         events.extend(_event(packet, experiment_id, artifact_id) for packet in attempts)
         unresolved += len(attempts)
         if terminal is not None:

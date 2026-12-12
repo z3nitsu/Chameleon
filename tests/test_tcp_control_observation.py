@@ -11,7 +11,7 @@ from chameleon.packet_capture_pcap import PacketCapturePcap, PacketCapturePcapEr
 from chameleon.pcap import PcapError
 from chameleon.simulation import ANALYSIS_ADDRESS, HTTP_PORT, SIMULATOR_ADDRESS
 from chameleon.tcp_control_observation import (
-    TCP_CONTROL_COLLECTOR, TcpControlIssue, TcpControlResult, normalize_tcp_control_pcap,
+    TCP_CONTROL_COLLECTOR, TcpControlIssue, TcpControlResult, describe_tcp_tap, normalize_tcp_control_pcap,
 )
 
 
@@ -56,6 +56,56 @@ def _observe(raw: bytes, source_sequence_start: int = 1) -> TcpControlResult:
 
 
 class TcpControlObservationTests(unittest.TestCase):
+    def test_interval_refuses_invalid_artifact_or_implicit_capture_health(self):
+        for name, gaps in (("../foreign", False), (ARTIFACT_ID, None), (ARTIFACT_ID, 0)):
+            with self.subTest(name=name, gaps=gaps), self.assertRaises(PcapError):
+                describe_tcp_tap(_capture(), artifact_id=name, capture_gaps=gaps)
+
+    def test_interval_requires_a_single_unambiguous_completed_setup(self):
+        syn, reply, ack = _frame(SYN, 10), _frame(SYN_ACK, 30, 11, response=True), _frame(ACK, 11, 31)
+        for packets, status in (
+            ((), "unavailable"),
+            ((syn,), "unavailable"),
+            ((syn, reply), "unavailable"),
+            ((syn, _frame(RST_ACK, 0, 11, response=True)), "unavailable"),
+            ((syn, reply, _frame(ACK, 11, 32)), "ambiguous"),
+            ((syn, _frame(SYN_ACK, 30, 12, response=True), ack), "ambiguous"),
+            ((syn, _frame(SYN_ACK, 30, 11, response=True, peer_port=49153), ack), "ambiguous"),
+            ((syn, ack, reply), "ambiguous"),
+            ((syn, reply, ack, _frame(SYN, 11)), "ambiguous"),
+            ((syn, reply, ack, _frame(SYN, 10, peer_port=49153)), "ambiguous"),
+            ((syn, syn, reply, ack), "ambiguous"),
+            ((syn, reply, reply, ack), "ambiguous"),
+            ((syn, reply, ack, ack), "ambiguous"),
+            ((syn, reply, ack, _frame(SYN_ACK, 31, 11, response=True)), "ambiguous"),
+        ):
+            with self.subTest(packets=packets):
+                report = describe_tcp_tap(_capture(*packets), artifact_id=ARTIFACT_ID, capture_gaps=False)
+                self.assertEqual(report["status"], status)
+                for key in ("syn", "syn_ack", "ack", "syn_to_syn_ack_ns"):
+                    self.assertIsNone(report[key])
+
+    def test_nonincreasing_timestamps_or_capture_gaps_withhold_setup_interval(self):
+        frames = (_frame(SYN, 10), _frame(SYN_ACK, 30, 11, response=True), _frame(ACK, 11, 31))
+        for stamps in ((3, 2, 4), (1, 2, 1), (1, 1, 2), (1, 2, 2)):
+            with self.subTest(stamps=stamps):
+                report = describe_tcp_tap(_capture(*frames, nanos=stamps), artifact_id=ARTIFACT_ID, capture_gaps=False)
+                self.assertEqual(report["status"], "timestamps-not-increasing")
+                self.assertIsNone(report["syn_to_syn_ack_ns"])
+        report = describe_tcp_tap(_capture(*frames), artifact_id=ARTIFACT_ID, capture_gaps=True)
+        self.assertEqual(report["status"], "capture-gaps")
+        self.assertIsNone(report["syn_to_syn_ack_ns"])
+        self.assertIsNotNone(report["syn_ack"])
+
+    def test_interval_uses_wrapped_sequences_and_ignores_later_unrelated_acknowledgments(self):
+        raw = _capture(
+            _frame(SYN, 0xFFFFFFFF), _frame(SYN_ACK, 0xFFFFFFFF, 0, response=True), _frame(ACK, 0, 0),
+            _frame(ACK, 19, 72), _frame(ACK, 19, 72), nanos=(12, 63, 64, 67, 71),
+        )
+        report = describe_tcp_tap(raw, artifact_id=ARTIFACT_ID, capture_gaps=False)
+        self.assertEqual(report["status"], "paired-timestamps")
+        self.assertEqual(report["syn_to_syn_ack_ns"], 51)
+
     def test_records_attempt_and_connected_with_exact_original_packet_references(self):
         raw = _capture(
             _frame(SYN, 10), _frame(SYN, 2, service_port=HTTP_PORT + 1),

@@ -158,6 +158,46 @@ class FixtureNetworkCorroborationTests(unittest.TestCase):
                 self.assertEqual(tap[role], {key: pair[role][key] for key in ("event_id", "raw_ref")} | {"timestamp_ns": timestamp})
                 self.assertEqual(bundle.inspect(RawReference.from_mapping(tap[role]["raw_ref"]))[16:], frame)
 
+    def test_transport_timing_uses_only_the_scoped_original_handshake_records(self):
+        query, response = exchange()
+        controls = (
+            query[:12] + tcp_control(0x02, 10)[12:],
+            response[:12] + tcp_control(0x12, 30, 11, reply=True)[12:],
+            query[:12] + tcp_control(0x10, 11, 31)[12:],
+        )
+        pcap = capture(query, response)
+        stamps = (1_800_000_000_999_999_831, 1_800_000_001_000_000_074, 1_800_000_001_000_000_086)
+        for stamp, frame in zip(stamps, controls, strict=True):
+            seconds, nanos = divmod(stamp, 1_000_000_000)
+            pcap.append(frame, seconds=seconds, nanoseconds=nanos)
+        bundle = self.paired(pcap=pcap, include_tcp=True, kernel_drops=0, retain_scope=True)
+        report = self.corroborate(bundle, scope=None)
+        tap = report["tcp_tap"]
+        self.assertEqual((tap["status"], tap["clock"], tap["syn_to_syn_ack_ns"]), ("paired-timestamps", "host-realtime", 243))
+        self.assertEqual(tap["capture_completeness"], "unknown")
+        self.assertEqual(report["http"]["status"], "missing-independent")
+        self.assertEqual(report["dns"]["status"], "corroborated")
+        events = {event.event_id: event for event in bundle.verify()}
+        for role, stamp, frame in zip(("syn", "syn_ack", "ack"), stamps, controls, strict=True):
+            with self.subTest(role=role):
+                self.assertEqual(tap[role]["timestamp_ns"], str(stamp))
+                ref = RawReference.from_mapping(tap[role]["raw_ref"])
+                self.assertEqual(bundle.inspect(ref)[16:], frame)
+                if role == "syn_ack":
+                    self.assertNotIn("event_id", tap[role])
+                else:
+                    self.assertEqual(events[tap[role]["event_id"]].raw_ref, ref)
+        self.assertIsNone(self.corroborate(bundle, scope=(_SCOPE[0], _SCOPE[1] + 1))["tcp_tap"])
+        unscoped = self.paired(pcap=pcap, include_tcp=True, kernel_drops=0)
+        self.assertIsNone(self.corroborate(unscoped, scope=None)["tcp_tap"])
+        self.assertEqual(self.corroborate(unscoped)["tcp_tap"], tap)
+        self.assertIsNone(self.corroborate(self.paired(frames=(query, response)))["tcp_tap"])
+        for drops, missing in ((1, 0), (0, 1)):
+            partial = self.paired(pcap=pcap, include_tcp=True, kernel_drops=drops, unretained=missing)
+            observation = self.corroborate(partial)["tcp_tap"]
+            self.assertEqual(observation["status"], "capture-gaps")
+            self.assertIsNone(observation["syn_to_syn_ack_ns"])
+
     def test_unique_query_remains_attributable_without_a_linked_reply(self):
         query, _ = exchange()
         for unretained, status in ((0, "query-observed"), (1, "capture-gaps")):
