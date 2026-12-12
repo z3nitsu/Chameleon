@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Account for the five tmpfs observations in a Blackout publication trial."""
+"""Account for the six tmpfs observations in a Blackout publication trial."""
 
 from dataclasses import asdict, dataclass
 import errno
@@ -20,9 +20,25 @@ STAGING_FILE_LIMITS = (
 )
 _SPOOL_INODES = 4  # One directory and the three retained inputs.
 _BUNDLE_INODES = 16  # Directory, run, events, manifest and six raw/index pairs.
+_FAILED_WRITE_INODES = 2  # Candidate directory and empty run.json.
 REQUIRED_INODES = _SPOOL_INODES + _BUNDLE_INODES
-_STAGES = ("baseline", "staged", "full", "released", "recovered")
-_COUNTERS = {"errno", "bytes_written", "capacity_bytes", "inode_capacity", "retained_growth_bytes", "retained_growth_inodes"}
+_STAGES = ("baseline", "staged", "filled", "full", "released", "recovered")
+_COUNTERS = {
+    "errno", "bytes_written", "capacity_bytes", "inode_capacity", "filler_inode_charge",
+    "retained_growth_bytes", "retained_growth_inodes",
+}
+
+
+def verify_filled_space(staged: QuotaSpace, filled: QuotaSpace, allocation: QuotaExhaustion) -> int:
+    """Measure the filler alone before publication creates its candidate."""
+    charge = staged.available_inodes - filled.available_inodes
+    if (
+        staged.block_bytes != filled.block_bytes or staged.available_bytes != allocation.bytes_written
+        or filled.available_bytes != 0 or charge <= 0
+        or filled.available_inodes < _INODES_AFTER_FILL + _FAILED_WRITE_INODES
+    ):
+        raise QualificationError("The filler did not account for the remaining blocks and expected inode allowance")
+    return charge
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,27 +48,29 @@ class QuotaPressure:
     allocation: QuotaExhaustion
     baseline: QuotaSpace
     staged: QuotaSpace
+    filled: QuotaSpace
     full: QuotaSpace
     released: QuotaSpace
 
-    def verify_release(self) -> None:
-        # Only the filler accounts for data pages between staging and release.
-        # The failed candidate directory and its empty run.json still use inodes.
+    def verify_release(self) -> int:
+        """Check that closing the filler returns its measured charge before retry."""
+        charge = verify_filled_space(self.staged, self.filled, self.allocation)
         if (
             not self.baseline.block_bytes == self.staged.block_bytes == self.full.block_bytes == self.released.block_bytes
-            or not self.baseline.available_bytes > self.staged.available_bytes == self.allocation.bytes_written
+            or self.baseline.available_bytes <= self.staged.available_bytes
             or self.full.available_bytes != 0 or self.released.available_bytes != self.staged.available_bytes
-            or not (
-                self.baseline.available_inodes > self.staged.available_inodes
-                > self.released.available_inodes > self.full.available_inodes > 0
-            )
+            or self.baseline.available_inodes - self.staged.available_inodes < _SPOOL_INODES
+            or self.filled.available_inodes - self.full.available_inodes < _FAILED_WRITE_INODES
+            or self.full.available_inodes < _INODES_AFTER_FILL
+            or self.released.available_inodes - self.full.available_inodes != charge
         ):
             raise QualificationError("The evidence volume did not account for the staged capture and released filler")
+        return charge
 
     def report(self, recovered: QuotaSpace, policy: DirectLogStoragePolicy) -> dict[str, object]:
-        self.verify_release()
+        charge = self.verify_release()
         block = self.baseline.block_bytes
-        samples = (self.baseline, self.staged, self.full, self.released, recovered)
+        samples = (self.baseline, self.staged, self.filled, self.full, self.released, recovered)
         if (
             type(policy) is not DirectLogStoragePolicy or policy.directory_owner_uid == 0
             or not 0 < policy.capacity_bytes <= MAX_QUALIFICATION_VOLUME_BYTES
@@ -65,9 +83,6 @@ class QuotaPressure:
                 for sample in samples
             )
             or self.baseline.available_inodes < REQUIRED_INODES
-            or self.baseline.available_inodes - self.staged.available_inodes < _SPOOL_INODES
-            or self.staged.available_inodes - self.released.available_inodes < 2
-            or self.full.available_inodes < _INODES_AFTER_FILL
             or self.baseline.available_bytes <= sum((limit + block - 1) // block * block for limit in STAGING_FILE_LIMITS)
         ):
             raise QualificationError("The quota measurements differ from the enrolled capacity or staging requirements")
@@ -80,6 +95,7 @@ class QuotaPressure:
             raise QualificationError("The recovered evidence bundle lacks a matching storage measurement")
         return {
             "kind": "tmpfs", "inode_capacity": policy.inode_capacity, **asdict(self.allocation),
+            "filler_inode_charge": charge,
             "samples": {stage: asdict(sample) for stage, sample in zip(_STAGES, samples, strict=True)},
             "retained_growth_bytes": self.baseline.available_bytes - recovered.available_bytes,
             "retained_growth_inodes": self.baseline.available_inodes - recovered.available_inodes,
@@ -105,8 +121,8 @@ def verify_pressure_report(value: object, policy: DirectLogStoragePolicy) -> dic
     ):
         raise QualificationError("Invalid Blackout quota pressure report")
     allocation = QuotaExhaustion(value["errno"], value["bytes_written"], value["capacity_bytes"])
-    baseline, staged, full, released, recovered = (_sample(value["samples"][stage]) for stage in _STAGES)
-    expected = QuotaPressure(allocation, baseline, staged, full, released).report(recovered, policy)
+    baseline, staged, filled, full, released, recovered = (_sample(value["samples"][stage]) for stage in _STAGES)
+    expected = QuotaPressure(allocation, baseline, staged, filled, full, released).report(recovered, policy)
     if value != expected:
         raise QualificationError("The saved quota report differs from the enrolled limits or measured growth")
     return expected

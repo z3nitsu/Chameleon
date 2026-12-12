@@ -15,10 +15,11 @@ from tools.qualify_blackout_recovery import QualificationError
 def _report():
     return {
         "kind": "tmpfs", "errno": errno.ENOSPC, "bytes_written": 2097152, "capacity_bytes": 4194304,
-        "inode_capacity": 256, "retained_growth_bytes": 196608, "retained_growth_inodes": 20,
+        "inode_capacity": 256, "filler_inode_charge": 1, "retained_growth_bytes": 196608, "retained_growth_inodes": 20,
         "samples": {
             "baseline": {"block_bytes": 4096, "available_bytes": 2162688, "available_inodes": 215},
             "staged": {"block_bytes": 4096, "available_bytes": 2097152, "available_inodes": 211},
+            "filled": {"block_bytes": 4096, "available_bytes": 0, "available_inodes": 210},
             "full": {"block_bytes": 4096, "available_bytes": 0, "available_inodes": 208},
             "released": {"block_bytes": 4096, "available_bytes": 2097152, "available_inodes": 209},
             "recovered": {"block_bytes": 4096, "available_bytes": 1966080, "available_inodes": 195},
@@ -36,11 +37,11 @@ def _recount(report):
 
 
 class BlackoutQuotaPressureTests(unittest.TestCase):
-    def test_reconstructs_the_live_report_including_all_five_samples(self):
+    def test_reconstructs_the_live_report_including_all_six_samples(self):
         pressure = QuotaPressure(
             QuotaExhaustion(errno.ENOSPC, 2097152, POLICY.capacity_bytes),
             QuotaSpace(4096, 2162688, 215), QuotaSpace(4096, 2097152, 211),
-            QuotaSpace(4096, 0, 208), QuotaSpace(4096, 2097152, 209),
+            QuotaSpace(4096, 0, 210), QuotaSpace(4096, 0, 208), QuotaSpace(4096, 2097152, 209),
         )
         pressure.verify_release()
         original = pressure.report(QuotaSpace(4096, 1966080, 195), POLICY)
@@ -48,6 +49,28 @@ class BlackoutQuotaPressureTests(unittest.TestCase):
         verified = verify_pressure_report(original, POLICY)
         original["samples"]["full"]["available_bytes"] = 1
         self.assertEqual(verified, _report())
+
+    def test_matches_the_measured_filler_charge_even_when_it_exceeds_one_inode(self):
+        report = _report()
+        report["samples"]["filled"]["available_inodes"] = 209
+        report["samples"]["full"]["available_inodes"] = 207
+        report["filler_inode_charge"] = 2
+        self.assertEqual(verify_pressure_report(report, POLICY), report)
+        for returned in (1, 3):
+            report["samples"]["full"]["available_inodes"] = 209 - returned
+            with self.subTest(returned=returned), self.assertRaisesRegex(QualificationError, "released filler"):
+                verify_pressure_report(report, POLICY)
+
+    def test_requires_candidate_inodes_and_residual_allowance_separate_from_the_filler(self):
+        for filled, full in ((210, 209), (6, 3), (5, 3)):
+            report = _report()
+            charge = report["samples"]["staged"]["available_inodes"] - filled
+            report["filler_inode_charge"] = charge
+            report["samples"]["filled"]["available_inodes"] = filled
+            report["samples"]["full"]["available_inodes"] = full
+            report["samples"]["released"]["available_inodes"] = full + charge
+            with self.subTest(filled=filled, full=full), self.assertRaises(QualificationError):
+                verify_pressure_report(report, POLICY)
 
     def test_rejects_missing_extra_and_mistyped_fields_at_every_level(self):
         report = _report()
@@ -78,7 +101,7 @@ class BlackoutQuotaPressureTests(unittest.TestCase):
     def test_rejects_changed_allocation_capacity_or_growth(self):
         for field, value in (
             ("kind", "ext4"), ("errno", errno.EIO), ("bytes_written", 0), ("bytes_written", 2093056),
-            ("capacity_bytes", 4198400), ("inode_capacity", 255),
+            ("capacity_bytes", 4198400), ("inode_capacity", 255), ("filler_inode_charge", 2),
             ("retained_growth_bytes", 192512), ("retained_growth_inodes", 19),
         ):
             with self.subTest(field=field, value=value), self.assertRaises(QualificationError):
@@ -94,7 +117,8 @@ class BlackoutQuotaPressureTests(unittest.TestCase):
         for stage, available, inodes in (
             ("baseline", 2097152, 215), ("baseline", 4194304, 215), ("baseline", 2162688, 256),
             ("baseline", 2162688, 214), ("staged", 2097152, 210), ("staged", 2097152, 212),
-            ("full", 4096, 208), ("full", 0, 209), ("full", 0, 0), ("full", 0, 3),
+            ("filled", 4096, 210), ("filled", 0, 211), ("filled", 0, 212),
+            ("full", 4096, 208), ("full", 0, 209), ("full", 0, 0), ("full", 0, 3), ("full", 0, 4),
             ("released", 2093056, 209), ("released", 2097152, 208), ("released", 2097152, 210),
             ("recovered", 2097152, 195), ("recovered", -4096, 195), ("recovered", 1966080, -1),
             ("recovered", 1966080, 196),

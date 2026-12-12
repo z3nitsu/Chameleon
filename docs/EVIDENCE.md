@@ -83,15 +83,18 @@ Before launch, the tool checks the baseline, available staging capacity and the 
 
 Require exit zero, `ok: true`, scope `native-blackout-evidence-quota`, two distinct run IDs, verified cleanup, zero additional provider mutations and no pending publication. Cancellation observed before allocation skips the filler. After exhaustion, the tool releases the filler and checks the original recovery inputs even if the operator cancels. A cancelled test cannot establish a passing result.
 
-The report's `filesystem.samples` records the block size, available data bytes and available inodes at five points. Each sample uses the open evidence directory and checks the mount identity before and after reading the counters.
+The report's `filesystem.samples` records the block size, available data bytes and available inodes at six points. Each sample uses the open evidence directory and checks the mount identity before and after reading the counters.
 
 | Sample | Expected observation |
 | --- | --- |
 | `baseline` | Only the control run is retained. The controller has checked staging capacity before dispatch. |
 | `staged` | The second capture is complete. Its staged inputs take space and the filler will consume the remaining data blocks. |
+| `filled` | The unnamed filler has consumed all remaining data blocks. The publisher has yet to create its candidate directory or file. |
 | `full` | The first attempt to write `run.json` failed. Zero data bytes and some inodes remain available. |
 | `released` | Closing the filler returned all its data blocks. The failed candidate directory and empty file still occupy inodes. |
 | `recovered` | The controller sealed the new bundle and verified both runs. |
+
+`filesystem.filler_inode_charge` is the decrease in available inodes from `staged` to `filled`. Closing the filler must return exactly that amount between `full` and `released`. A discrepancy stops automatic publication recovery and leaves the record pending for inspection.
 
 `filesystem.retained_growth_bytes` and `filesystem.retained_growth_inodes` measure the decrease in available capacity from `baseline` to `recovered`. They include the second run's staged inputs and sealed bundle. They exclude the temporary filler, journals, VM disks and storage elsewhere on the host. These point measurements cannot establish peak memory use.
 
@@ -99,7 +102,7 @@ On failure, keep the VM unavailable for scheduling. Check `chameleon status "$ST
 
 ## Verify an archived Blackout quota trial
 
-After a successful trial, record the SHA-256 of the original version 2 report immediately. Use `sha256sum -- "$REPORT"` and keep the lowercase digest as `REPORT_PIN` in a trusted record separate from the archive. The digest covers the exact stdout bytes including the final newline. Keep the original `CONTROL_PIN` from before the second boot. Computing either digest from an untrusted copy defeats the check.
+After a successful trial, record the SHA-256 of the original version 3 report immediately. Use `sha256sum -- "$REPORT"` and keep the lowercase digest as `REPORT_PIN` in a trusted record separate from the archive. The digest covers the exact stdout bytes including the final newline. Keep the original `CONTROL_PIN` from before the second boot. Computing either digest from an untrusted copy defeats the check.
 
 Choose a new absolute `ARCHIVE` path in a private parent on a **persistent filesystem separate from the temporary volume**. Keep it outside the controller state. Keep the report, enrollment, mount policy and other files outside the archive. With exclusive access, copy the entire evidence directory, including the hidden `.blackout-smoke` spool, `.chameleon-evidence` claim and empty directories. Preserve ownership and permissions, including mode `0700` on the archive root. Flush the copy and verify it before retiring the volume. A reboot or unmount can destroy the only copy of a pending capture.
 
@@ -122,7 +125,7 @@ python3 -B -m tools.verify_blackout_quota --lab "$LAB" --state "$STATE" \
   --sha256 "$REPORT_PIN" --manifest-sha256 "$CONTROL_PIN"
 ```
 
-Require exit zero, `ok: true` and scope `verified-blackout-quota-archive`. The verifier matches both captures to the sealed bundles and registered journals through the publication retry. It checks the five recorded capacity samples against the enrolled limits and the minimum space required by the retained files, using the original block size. Earlier reports lack the required bindings. The result labels the filesystem observations as recorded and leaves both live verification flags false. See the [trust limits](THREAT_MODEL.md#blackout-fault-qualification).
+Require exit zero, `ok: true` and scope `verified-blackout-quota-archive`. The verifier matches both captures to the sealed bundles and registered journals through the publication retry. It checks the six recorded capacity samples against the enrolled limits and the minimum space required by the retained files, using the original block size. Use the matching earlier checkout for version 2 reports. They lack a separate measurement of the filler before publication. The result labels the filesystem observations as recorded and leaves both live verification flags false. See the [trust limits](THREAT_MODEL.md#blackout-fault-qualification).
 
 Use the verified `recovered_run_id` and `recovered_manifest_sha256` as `RECOVERED_ID` and `RECOVERED_PIN` for individual bundle checks.
 

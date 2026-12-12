@@ -107,7 +107,7 @@ class BlackoutQuotaArchiveTests(unittest.TestCase):
     def test_repinned_report_must_match_both_original_runs_and_pressure_measurements(self):
         self.assertNotEqual(self.report["baseline_inputs"], self.report["inputs"])
         for field, value in (
-            ("ok", 1), ("schema_version", 2.0), ("extra", 0), ("scope", "other"),
+            ("ok", 1), ("schema_version", 3.0), ("schema_version", 2), ("extra", 0), ("scope", "other"),
             ("baseline_run_id", self.recovered), ("recovered_run_id", "../other"),
             ("baseline_manifest_sha256", self.report["recovered_manifest_sha256"]),
             ("recovered_manifest_sha256", self.case.pin), ("deployment_sha256", "0" * 64),
@@ -120,6 +120,20 @@ class BlackoutQuotaArchiveTests(unittest.TestCase):
         ):
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                 self.verify(_frame(self.report | {field: value}))
+
+    def test_cannot_reconstruct_the_filler_charge_from_a_five_sample_receipt(self):
+        report = json.loads(self.raw)
+        del report["filesystem"]["samples"]["filled"]
+        del report["filesystem"]["filler_inode_charge"]
+        for version in (2, 3):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                self.verify(_frame(report | {"schema_version": version}))
+
+    def test_repinned_report_must_account_for_inode_release_under_pressure(self):
+        report = json.loads(self.raw)
+        report["filesystem"]["samples"]["full"]["available_inodes"] = 4
+        with self.assertRaisesRegex(ValueError, "released filler"):
+            self.verify(_frame(report))
 
     def test_consistent_totals_must_cover_the_retained_data_at_each_phase(self):
         for phase in ("baseline", "staged", "recovered"):

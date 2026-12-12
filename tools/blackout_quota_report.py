@@ -19,6 +19,7 @@ from tools.qualify_blackout_recovery import QualificationError
 
 
 SCOPE = "native-blackout-evidence-quota"
+REPORT_VERSION = 3
 _VERSION = re.compile(r"[0-9][0-9A-Za-z.+_~-]{0,127}")
 
 
@@ -63,7 +64,8 @@ def quota_report(
     measured = verify_pressure_report(filesystem, policy)
     journal_pin = quota_journal_digest(state, lab, first.journals, final.journals)
     return {
-        "ok": True, "schema_version": 2, "scope": SCOPE, "kernel_release": kernel_release, "python_version": python_version,
+        "ok": True, "schema_version": REPORT_VERSION, "scope": SCOPE,
+        "kernel_release": kernel_release, "python_version": python_version,
         "deployment_sha256": lab.sha256, "mount_policy_sha256": mount_policy_digest(policy), "journal_sha256": journal_pin,
         "baseline_run_id": first.record.run_id, "baseline_manifest_sha256": first.manifest_sha256,
         "recovered_run_id": final.record.run_id, "recovered_manifest_sha256": final.manifest_sha256,

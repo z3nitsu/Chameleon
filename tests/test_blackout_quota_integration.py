@@ -77,7 +77,7 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         # Translate the operator's mount and libvirt handles to the private test directories.
         available = self.policy.capacity_bytes // 2
         self.space_samples = [
-            QuotaSpace(4096, available, 211), QuotaSpace(4096, 0, 208),
+            QuotaSpace(4096, available, 211), QuotaSpace(4096, 0, 210), QuotaSpace(4096, 0, 208),
             QuotaSpace(4096, available, 209), QuotaSpace(4096, available - 131072, 195),
         ]
         self.pressure_at_sample = []
@@ -137,6 +137,7 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         self.assertTrue(self.staged["console.stage"].endswith(self.scenario.transcript))
 
         def full(path, payload):
+            self.assertEqual(self.pressure_at_sample, [False, True])
             self.writes.append(path)
             self.assertEqual(path, self.spool / PUBLICATION_DIRECTORY / run_id / "run.json")
             self.assertTrue(payload)
@@ -340,12 +341,36 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         self.assertEqual(_files(self.root / self.first), self.original)
         self.assertEqual(self.provider_calls, (tuple(self.provider.writes), tuple(self.provider.read_calls)))
 
-    def test_unaccounted_blocks_after_release_leave_original_publication_pending(self):
-        released = self.space_samples[2]
-        self.space_samples[2] = replace(released, available_bytes=released.available_bytes - released.block_bytes)
+    def test_unverified_filler_charge_refuses_publication_before_the_first_write(self):
+        self.space_samples[1] = replace(self.space_samples[1], available_inodes=self.space_samples[0].available_inodes)
+        with self.assertRaisesRegex(QualificationError, "did not report ENOSPC"):
+            self._qualify()
+        self.assertEqual(self.pressure_at_sample, [False, True])
+        self.assertFalse(self.pressure)
+        self.assertEqual(self.writes, [])
+        run_id = self.provider.writes[-1][1]
+        record = controller_status.inspect_controller_status(self.job.state, run_id=run_id).record
+        self.assertTrue(record.publication_pending)
+        self.assertIsNone(record.storage_capacity_failure)
+        self.assertEqual(self.original, _files(self.root / self.first))
+
+    def test_unaccounted_inode_return_leaves_publication_pending_without_retry(self):
+        self.space_samples[2] = replace(self.space_samples[2], available_inodes=4)
         with self.assertRaisesRegex(QualificationError, "released filler"):
             self._qualify()
-        self.assertEqual(self.pressure_at_sample, [False, True, False])
+        self.assertEqual(self.pressure_at_sample, [False, True, True, False])
+        self.assertFalse(self.pressure)
+        current = controller_status.inspect_controller_status(self.job.state, run_id=self.pending.run_id)
+        self.assertEqual(current.record, self.pending)
+        self.assertEqual(current.latest_event.error, STORAGE_CAPACITY_EXHAUSTED)
+        self.assertEqual(self.provider_calls, (tuple(self.provider.writes), tuple(self.provider.read_calls)))
+
+    def test_unaccounted_blocks_after_release_leave_original_publication_pending(self):
+        released = self.space_samples[3]
+        self.space_samples[3] = replace(released, available_bytes=released.available_bytes - released.block_bytes)
+        with self.assertRaisesRegex(QualificationError, "released filler"):
+            self._qualify()
+        self.assertEqual(self.pressure_at_sample, [False, True, True, False])
         self.assertFalse(self.pressure)
         current = controller_status.inspect_controller_status(self.job.state, run_id=self.pending.run_id)
         self.assertEqual(current.record, self.pending)
@@ -353,7 +378,7 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         self.assertFalse((self.root / self.pending.run_id).exists())
 
     def test_missing_recovery_growth_cannot_establish_a_passing_measurement(self):
-        self.space_samples[-1] = self.space_samples[2]
+        self.space_samples[-1] = self.space_samples[3]
         with self.assertRaisesRegex(QualificationError, "storage measurement"):
             self._qualify()
         self.assertTrue(evidence.EvidenceBundle.open(self.root, self.pending.run_id).verify())
@@ -367,7 +392,7 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         self.assertFalse(self.writes[0].parent.exists())
         self.assertTrue(report["ok"])
         self.assertEqual(report["scope"], "native-blackout-evidence-quota")
-        self.assertEqual(report["schema_version"], 2)
+        self.assertEqual(report["schema_version"], 3)
         self.assertEqual(report["deployment_sha256"], self.lab.sha256)
         self.assertRegex(report["journal_sha256"], r"^[0-9a-f]{64}$")
         self.assertRegex(report["mount_policy_sha256"], r"^[0-9a-f]{64}$")
@@ -380,11 +405,13 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         self.assertIs(report["publication_pending"], False)
         self.assertEqual(report["provider_mutations_during_recovery"], 0)
         self.assertEqual(report["filesystem"]["errno"], errno.ENOSPC)
-        self.assertEqual(self.pressure_at_sample, [False, True, False, False])
+        self.assertEqual(self.pressure_at_sample, [False, True, True, False, False])
+        self.assertEqual(report["filesystem"]["filler_inode_charge"], 1)
         self.assertEqual(report["filesystem"]["retained_growth_bytes"], 196608)
         self.assertEqual(report["filesystem"]["retained_growth_inodes"], 20)
         samples = report["filesystem"]["samples"]
-        self.assertEqual(set(samples), {"baseline", "staged", "full", "released", "recovered"})
+        self.assertEqual(set(samples), {"baseline", "staged", "filled", "full", "released", "recovered"})
+        self.assertEqual(samples["filled"], {"block_bytes": 4096, "available_bytes": 0, "available_inodes": 210})
         self.assertEqual(samples["full"], {"block_bytes": 4096, "available_bytes": 0, "available_inodes": 208})
         self.assertEqual(samples["staged"]["available_bytes"], report["filesystem"]["bytes_written"])
         self.assertEqual(samples["released"]["available_bytes"], samples["staged"]["available_bytes"])

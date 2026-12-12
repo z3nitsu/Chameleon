@@ -22,7 +22,7 @@ from chameleon.smoke_cli import _record_result, run_blackout_command
 from chameleon.smoke_control import SmokeLab, SmokeLibvirtControl
 from chameleon.smoke_journal import SmokeJournal
 from tools.blackout_quota_evidence import verify_inputs, verify_inventory
-from tools.blackout_quota_pressure import REQUIRED_INODES, STAGING_FILE_LIMITS, QuotaPressure
+from tools.blackout_quota_pressure import REQUIRED_INODES, STAGING_FILE_LIMITS, QuotaPressure, verify_filled_space
 from tools.blackout_quota_report import SCOPE, QuotaObservation, quota_report, read_quota_record
 from tools.blackout_recovery_journal import require_quota_baseline, verify_quota_journals
 from tools.evidence_quota_scenario import _publisher_errno
@@ -67,6 +67,7 @@ class _Session:
         allocation: QuotaExhaustion | None = None
         baseline: QuotaSpace | None = None
         staged: QuotaSpace | None = None
+        filled: QuotaSpace | None = None
         publication_errno = None
         root = self.volume.directory
 
@@ -82,7 +83,7 @@ class _Session:
 
         @contextmanager
         def pressure(record: RunRecord, budget: Budget) -> Iterator[None]:
-            nonlocal starting, allocation, publication_errno, staged
+            nonlocal starting, allocation, publication_errno, staged, filled
             if starting is not None or record.run_id != budget.run_id:
                 raise QualificationError("The quota check requires one uninterrupted terminal publication")
             if (
@@ -104,11 +105,13 @@ class _Session:
                 yield
                 return
             allocation = held.enter_context(self.volume.exhausted())
+            filled = self.volume.space()
             if (
                 allocation.errno != errno.ENOSPC or allocation.capacity_bytes != self.policy.capacity_bytes
                 or type(allocation.bytes_written) is not int or not 0 < allocation.bytes_written < allocation.capacity_bytes
             ):
                 raise QualificationError("The enrolled volume did not supply the expected block exhaustion")
+            verify_filled_space(staged, filled, allocation)
             budget.check()
             try:
                 yield
@@ -123,7 +126,7 @@ class _Session:
             )
             if (
                 starting is None or allocation is None or publication_errno != errno.ENOSPC
-                or baseline is None or staged is None
+                or baseline is None or staged is None or filled is None
             ):
                 raise QualificationError("The original publisher did not report ENOSPC under verified pressure")
             run_id = starting.record.run_id
@@ -141,7 +144,7 @@ class _Session:
                 raise QualificationError("The original observations changed while storage was exhausted")
             self.check_baseline(first)
             full = self.volume.space()
-        measurement = QuotaPressure(allocation, baseline, staged, full, self.volume.space())
+        measurement = QuotaPressure(allocation, baseline, staged, filled, full, self.volume.space())
         measurement.verify_release()
         return pending, measurement
 

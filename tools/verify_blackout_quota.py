@@ -21,7 +21,9 @@ from chameleon.smoke_cli import _private_path, _read_operator_file, load_smoke_l
 from chameleon.smoke_control import SmokeLab
 from tools.blackout_quota_evidence import _inventory, verify_inputs, verify_inventory
 from tools.blackout_quota_pressure import verify_pressure_report
-from tools.blackout_quota_report import SCOPE, QuotaObservation, mount_policy_digest, quota_report, read_quota_record
+from tools.blackout_quota_report import (
+    REPORT_VERSION, SCOPE, QuotaObservation, mount_policy_digest, quota_report, read_quota_record,
+)
 from tools.blackout_recovery_journal import verify_quota_journals
 from tools.evidence_quota_volume import require_evidence_mount
 from tools.qualify_blackout_recovery import QualificationError
@@ -43,13 +45,13 @@ def _parse(raw: bytes, receipt_sha256: str, baseline_manifest_sha256: str) -> di
         raise QualificationError("The original quota report and its independent digest are required")
     report = decode_json_object(raw)
     if (
-        type(report.get("schema_version")) is not int or report["schema_version"] != 2
+        type(report.get("schema_version")) is not int or report["schema_version"] != REPORT_VERSION
         or report.get("scope") != SCOPE or report.get("ok") is not True
         or report.get("baseline_manifest_sha256") != _pin(baseline_manifest_sha256)
         or _pin(report.get("recovered_manifest_sha256")) == baseline_manifest_sha256
         or experiment_id(report.get("baseline_run_id")) == experiment_id(report.get("recovered_run_id"))
     ):
-        raise QualificationError("Expected a successful version 2 quota report for two distinct runs")
+        raise QualificationError(f"Expected a successful version {REPORT_VERSION} quota report for two distinct runs")
     return report
 
 
