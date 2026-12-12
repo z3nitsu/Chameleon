@@ -271,6 +271,21 @@ class BlackoutRecoveryJournalTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "requires anchored Linux filesystem reads")
 class BlackoutRecoveryJournalPathTests(unittest.TestCase):
+    def test_closed_wal_database_is_rejected_before_sqlite_can_create_sidecars(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / "controller.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+                db.execute("CREATE TABLE test(value INTEGER)")
+            original = path.read_bytes()
+            self.assertEqual(list(root.iterdir()), [path])
+            with self.assertRaisesRegex(journal_read.BlackoutJournalError, "rollback-journal SQLite header"):
+                with journal_read._protected_files(root, (path.name,), state_root=True):
+                    self.fail("opened a database that may create WAL sidecars")
+            self.assertEqual(list(root.iterdir()), [path])
+            self.assertEqual(path.read_bytes(), original)
+
     def test_protected_open_brackets_inode_and_rejects_sidecar_and_symlink(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()

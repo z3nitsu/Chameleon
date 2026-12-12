@@ -118,6 +118,11 @@ def _protected_files(directory: Path, names: tuple[str, ...], *, state_root: boo
             stack.callback(os.close, descriptor)
             if boot_artifacts._state(os.fstat(descriptor), exact=True) != saved[name]:
                 raise BlackoutJournalError("A qualification database changed while opening")
+            # Even a read-only SQLite connection can create sidecars for a WAL
+            # database. Check the pinned file before opening it through SQLite.
+            header = os.pread(descriptor, 100, 0)
+            if len(header) != 100 or not header.startswith(b"SQLite format 3\x00") or header[18:20] != b"\x01\x01":
+                raise BlackoutJournalError("Qualification requires a rollback-journal SQLite header")
         yield proc_path, identity
         if any(inspect(name) != saved[name] for name in names):
             raise BlackoutJournalError("A qualification database changed during the observation")
@@ -328,6 +333,34 @@ def verify_recovered_journals(
         # The publisher exports through FINISH. Its own PUBLISH entry remains journal-only.
         lifecycle = encode_controller_lifecycle(rows[:-1], run_id=run_id)
         return BlackoutRecoveryFacts(Mutation.STOP in operations, sha256(lifecycle).hexdigest())
+
+
+def verify_reset_ready(state: Path, *, lab: SmokeLab, spec: RunSpec, resume: BlackoutResumeFacts) -> None:
+    """Allow a single contention test only after complete collection and before the first reset intent."""
+    with _journals(state, lab) as (controller, mutations, state_identity):
+        pending = _pending_runs(controller)
+        if len(pending) != 1 or _pending_mutations(mutations):
+            raise BlackoutJournalError("Reset contention requires one run with settled provider calls")
+        run, = pending
+        _require_spec(run, spec)
+        run_id = _run(run["run_id"])
+        if (
+            (state_identity, lab.sha256, run_id, run["start_utc"]) != (
+                resume.state_identity, resume.lab_binding_sha256, resume.run_id, resume.started_utc,
+            )
+            or lab.fixture_id != BLACKOUT_SMOKE_FIXTURE_ID or spec.fixture_id != lab.fixture_id
+            or spec.fixture_sha256 != BLACKOUT_SMOKE_FIXTURE_SHA256
+            or (run["end_utc"], run["outcome"], run["cleanup"]) != (None, None, CleanupStatus.NOT_REQUIRED)
+            or (run["reset_required"], run["collection_attempted"], run["publication_pending"]) != (1, 1, 1)
+            or (run["exit_code"], run["evidence"]) != (0, EvidenceStatus.COMPLETE)
+            or _run_identity(mutations, run_id, resume.host_boot_id) != resume.identity
+            or _acknowledged_operations(mutations, run_id) != _STARTUP
+        ):
+            raise BlackoutJournalError("Reset contention requires the complete original smoke observation")
+        rows = _lifecycle_rows(controller, run_id)
+        expected = (*_EXECUTION_PHASES, Phase.STOP, Phase.FINALIZE, Phase.RESET)
+        if tuple(row.phase for row in rows) != expected or rows[:len(_EXECUTION_PHASES)] != resume.execution_rows:
+            raise BlackoutJournalError("Reset contention requires the first reset after normal shutdown and collection")
 
 
 def verify_fault_journals(

@@ -136,6 +136,30 @@ The verifier compares the journal entries recorded before interruption to the re
 
 If the test stops without verified cleanup, inspect `chameleon status` and use the original enrollment and state for recovery before scheduling any other run. Keep the interrupted run's evidence private. [Lifecycle records](COLLECTION.md#controller-lifecycle-records)
 
+#### Qualify Blackout console and reset failures
+
+Use the matching source checkout and the enrolled non-root Linux account. Reserve exclusive access to an idle, disposable zero-NIC Blackout deployment with a previous successful managed smoke run. Each command requires approval for one boot, the named fault and restoration of the original blank snapshot. The quiet profile is ineligible.
+
+To test an incomplete capture, authorize the console check separately.
+
+```sh
+python3 -B -m tools.qualify_blackout_fault --lab "$LAB" --state "$STATE" \
+  --world "$BLACKOUT_WORLD" --authorize-console-overflow
+```
+
+After natural shutdown the collector reads the enrolled log with a one-byte retention limit. The source log remains intact. The sealed run must have a one-byte prefix, an unknown exit code, partial evidence and unavailable guest coverage. No absence claim is possible.
+
+To test quarantine and recovery, authorize the reset check separately.
+
+```sh
+python3 -B -m tools.qualify_blackout_fault --lab "$LAB" --state "$STATE" \
+  --world "$BLACKOUT_WORLD" --authorize-reset-contention
+```
+
+After natural shutdown and complete collection, a second SQLite connection temporarily reserves the mutation journal for writing. The first reset intent must fail before any reset command reaches libvirt. The command checks for `recovery-required` with publication pending, then invokes ordinary recovery pinned to that experiment ID. Recovery must preserve the first finish time, complete evidence and exit code 0.
+
+Both checks require a **failed experiment** with verified cleanup. A successful qualification reports `ok: true` after checking the original disk, snapshot, sealed console digest, lifecycle history and replay refusal. Retain the returned manifest and journal digests separately. If qualification fails, inspect `chameleon status "$STATE" --history` and resolve any pending work using the original enrollment before another boot. [Recovery boundaries](THREAT_MODEL.md#blackout-fault-qualification)
+
 #### Enroll the quiet control
 
 Build the reviewed quiet initramfs from the same pinned BusyBox and Linux runtime inputs used for the Blackout smoke image.
