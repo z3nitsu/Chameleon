@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .config import ConfigurationError
 from .controller import CleanupStatus, EvidenceStatus, Outcome, Phase, RunRecord
-from .controller_status import inspect_controller_status
+from .controller_status import _controller_database, _read_database, inspect_controller_status
 from .evidence import EvidenceBundle
 from .evidence_manifest import CoverageStatus
 from .events import EventType
@@ -17,9 +17,11 @@ from .paired_dns_capture_evidence import PairedPacketPrefix
 from .paired_interruption_prefix import verify_interrupted_exchange, verify_reference_exchange
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
 from .paired_startup_journals import verify_paired_startup_journals
+from .paired_state import _ANALYSIS_DB, _SIMULATOR_DB
 from .pcap import PCAP_COLLECTOR
 from .replay import ReplayError, prepare_bundle_replay
 from .replay_verification import replay_source_pin, verify_replay_bundles
+from .smoke_journal import Mutation
 from .world_repeatability_observations import assess_world_repeatability_run
 
 
@@ -33,6 +35,31 @@ _PHASES = (
     Phase.VERIFY_LIVE, Phase.EXECUTE, Phase.EXECUTE, Phase.STOP, Phase.FINALIZE, Phase.RESET,
     Phase.VERIFY_IDLE, Phase.FINISH, Phase.PUBLISH,
 )
+
+
+def verify_interruption_role_order(state: Path, reference: str, run_id: str) -> None:
+    """Compare two verified operation histories within each role's own sequence space."""
+    for name in (_ANALYSIS_DB, _SIMULATOR_DB):
+        with (
+            _controller_database(state.absolute(), name=name, max_file_bytes=None) as path,
+            _read_database(path) as db,
+        ):
+            # The reference ends with reset, and the interruption starts with restore.
+            # Other runs can occupy any gap between those two operations.
+            last, first = db.execute(
+                "SELECT (SELECT MAX(sequence) FROM mutations WHERE run_id = ?), "
+                "(SELECT MIN(sequence) FROM mutations WHERE run_id = ?)",
+                (reference, run_id),
+            ).fetchone()
+            if type(last) is not int or type(first) is not int or not 0 < last < first:
+                raise ConfigurationError("The reference must precede the interruption in both role journals")
+
+
+def _require_natural_analysis_shutdown(startup: dict[str, object]) -> None:
+    # The checkpoint runs only after wait_for_shutdown confirmed the analysis guest was off.
+    # The simulator can still be active and need a provider stop during cleanup.
+    if Mutation.STOP in startup["roles"]["analysis"]["acknowledged_operations"]:
+        raise ConfigurationError("Both interruption controls require natural analysis shutdown")
 
 
 def verify_interruption_run(
@@ -55,6 +82,7 @@ def verify_interruption_run(
     startup = verify_paired_startup_journals(
         state, lab, run_id=record.run_id, manifest_sha256=manifest.sha256, evidence_root=root,
     )
+    _require_natural_analysis_shutdown(startup)
     if (
         manifest.run.to_dict()["replay_of"] is not None
         or [(row["phase"], row["error"]) for row in startup["diagnostics"]] != [(Phase.EXECUTE, "RunCancelled")]
@@ -101,7 +129,8 @@ def verify_interruption_run(
 
 def verify_interruption_reference(state: Path, root: Path, lab: PairedNetworkSmokeLab, run_id: str, pin: str) -> None:
     """Check the original journals and the expected DNS answer, including optional TCP captures."""
-    verify_paired_startup_journals(state, lab, run_id=run_id, manifest_sha256=pin, evidence_root=root)
+    startup = verify_paired_startup_journals(state, lab, run_id=run_id, manifest_sha256=pin, evidence_root=root)
+    _require_natural_analysis_shutdown(startup)
     bundle = EvidenceBundle.open(root, run_id)
     prepare_bundle_replay(bundle, manifest_sha256=pin, require_network_smoke_analysis=True)
     if bundle.manifest.run.to_dict()["replay_of"] is not None:

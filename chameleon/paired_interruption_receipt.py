@@ -14,7 +14,9 @@ from .controller_status import _controller_database, _identity, _operator_path, 
 from .evidence import EvidenceBundle, _read_regular
 from .evidence_manifest import experiment_id
 from .network_smoke_store import read_paired_packet_prefix
-from .paired_interruption_evidence import interruption_report, verify_interruption_reference, verify_interruption_run
+from .paired_interruption_evidence import (
+    interruption_report, verify_interruption_reference, verify_interruption_role_order, verify_interruption_run,
+)
 from .paired_interruption_prefix import require_interruption_profile
 from .paired_interruption_taps import verify_tap_report
 from .paired_network_smoke_backend import PairedNetworkSmokeLab
@@ -107,6 +109,7 @@ def _corroborate(
     topology = lab.analysis.topology
     prefix = read_paired_packet_prefix(bundle, expected_scope=(topology.namespace, topology.analysis_ifindex))
     facts = verify_interruption_run(state, root, lab, current.record, prefix)
+    verify_interruption_role_order(state, reference, run_id)
     if "tap_features" in report:
         facts["tap_features"] = verify_tap_report(report["tap_features"], lab, prefix)
     if _frame(interruption_report(lab, reference, ref_pin, facts)) != raw:

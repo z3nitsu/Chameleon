@@ -365,6 +365,80 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             self._verify_history(*receipt)
 
+    def test_forced_analysis_shutdown_contradicts_both_natural_shutdowns(self):
+        report = self._qualify()
+        receipt = self._receipt(report)
+        path = self.scenario.root / session._ANALYSIS_DB
+        original = path.read_bytes()
+        for key in ("reference", "run_id"):
+            with self.subTest(run=key):
+                try:
+                    with closing(sqlite3.connect(path)) as db, db:
+                        # Make room after resume without changing the order within or between runs.
+                        last = db.execute("SELECT MAX(sequence) FROM mutations").fetchone()[0]
+                        db.execute("UPDATE mutations SET sequence = 2 * sequence + ?", (last,))
+                        self.assertEqual(db.execute(
+                            "INSERT INTO mutations (sequence, run_id, operation, started_utc, acknowledged_utc) "
+                            "SELECT sequence + 1, run_id, 'stop', acknowledged_utc, acknowledged_utc FROM mutations "
+                            "WHERE run_id = ? AND operation = 'resume'", (report[key],),
+                        ).rowcount, 1)
+                    with self.assertRaisesRegex(ConfigurationError, "natural analysis shutdown"):
+                        self._verify_history(*receipt)
+                finally:
+                    path.write_bytes(original)
+
+    def test_historical_readback_requires_ordered_mutations_in_each_role_journal(self):
+        report = self._qualify()
+        receipt = self._receipt(report)
+        for name in (session._ANALYSIS_DB, session._SIMULATOR_DB):
+            path = self.scenario.root / name
+            original = path.read_bytes()
+            for order in ("reversed", "interleaved"):
+                with self.subTest(journal=name, order=order):
+                    try:
+                        with closing(sqlite3.connect(path)) as db, db:
+                            last = db.execute("SELECT MAX(sequence) FROM mutations").fetchone()[0]
+                            if order == "reversed":
+                                self.assertGreater(db.execute(
+                                    "UPDATE mutations SET sequence = sequence + ? WHERE run_id = ?",
+                                    (last, report["reference"]),
+                                ).rowcount, 0)
+                            else:
+                                # Put the reference reset after the next restore but before its definition.
+                                self.assertGreater(db.execute(
+                                    "UPDATE mutations SET sequence = sequence + ? WHERE run_id = ? AND operation != 'restore'",
+                                    (last, report["run_id"]),
+                                ).rowcount, 0)
+                                self.assertEqual(db.execute(
+                                    "UPDATE mutations SET sequence = sequence + ? WHERE run_id = ? AND operation = 'reset'",
+                                    (last, report["reference"]),
+                                ).rowcount, 1)
+                        # Each per-run sequence and the original receipt remain individually valid.
+                        qualification._verify_reference(
+                            self.scenario.root, self.scenario.evidence, self.scenario.lab,
+                            report["reference"], report["reference_manifest_sha256"],
+                        )
+                        verify_paired_startup_journals(
+                            self.scenario.root, self.scenario.lab, run_id=report["run_id"],
+                            manifest_sha256=report["manifest_sha256"],
+                        )
+                        with self.assertRaises(ConfigurationError):
+                            self._verify_history(*receipt)
+                    finally:
+                        path.write_bytes(original)
+
+    def test_role_mutation_sequences_can_have_gaps_and_independent_numbering(self):
+        report = self._qualify()
+        receipt = self._receipt(report)
+        with closing(sqlite3.connect(self.scenario.root / session._ANALYSIS_DB)) as db, db:
+            # Other runs can separate the two selected runs in a journal.
+            last = db.execute("SELECT MAX(sequence) FROM mutations").fetchone()[0]
+            for key, offset in (("run_id", 2 * last), ("reference", last)):
+                self.assertGreater(db.execute(
+                    "UPDATE mutations SET sequence = sequence + ? WHERE run_id = ?", (offset, report[key]),
+                ).rowcount, 0)
+        self.assertIs(self._verify_history(*receipt)["ok"], True)
+
     def test_request_alone_is_retained_without_triggering_qualification_cancellation(self):
         checkpoint = self.fixture.checkpoint()
         record, prefix, cancel = self._run_with_checkpoint(checkpoint)

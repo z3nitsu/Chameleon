@@ -57,6 +57,7 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         self.probe = self.enterContext(patch.object(tool, "inspect_idle_paired_lab", return_value=self.idle))
         self.tap = self.enterContext(patch.object(tool, "inspect_paired_tap_features", return_value=self.features))
         self.read = self.enterContext(patch.object(tool, "_verify_reference"))
+        self.order = self.enterContext(patch.object(tool, "verify_interruption_role_order"))
         self.verify = self.enterContext(patch.object(tool, "_verify_run", return_value={"run_id": self.record.run_id}))
 
     def dispatch(self, *, cancellation, on_packet_checkpoint, on_tap_sample=None):
@@ -84,6 +85,7 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         self.session.assert_called_once_with(self.lab, self.state, operator_authorized=True, capture_dns=True)
         self.active.run.assert_called_once()
         self.verify.assert_called_once_with(self.state, self.location.root, self.lab, self.record, self.prefix)
+        self.order.assert_called_once_with(self.state, self.reference, self.record.run_id)
         self.assertEqual(self.read.call_count, 2)
         for call in self.read.call_args_list:
             self.assertEqual(call.args, (self.state, self.location.root, self.lab, self.reference, self.pin))
@@ -219,6 +221,18 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         self.assertEqual((self.read.call_count, self.probe.call_count), (2, 2))
         self.verify.assert_not_called()
         self.active.run.assert_called_once()
+
+    def test_conflicting_role_history_blocks_a_live_success_receipt_without_retry(self):
+        self.order.side_effect = ConfigurationError("private journal details")
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(tool.main(self.cli), 1)
+        self.assertEqual(json.loads(output.getvalue()), {
+            "ok": False, "stage": "readback", "error": "ConfigurationError", "run_id": self.record.run_id,
+        })
+        self.active.run.assert_called_once()
+        self.verify.assert_called_once()
+        self.order.assert_called_once_with(self.state, self.reference, self.record.run_id)
 
     def test_readback_error_exposes_only_the_run_id_and_failure_category(self):
         self.read.side_effect = [None, ConfigurationError("private data")]
