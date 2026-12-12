@@ -2,7 +2,7 @@
 """Exercise paired host-link preparation and readback in a zero-NIC guest."""
 
 from contextlib import ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -12,20 +12,23 @@ import signal
 import stat
 import subprocess
 import sys
-from time import monotonic
+from time import monotonic, monotonic_ns
 from typing import NoReturn
 
+from chameleon.boot_artifacts import _state
 from chameleon.config import MAX_CONFIG_BYTES, decode_json_object
 from chameleon.evidence_manifest import canonical_json
 from chameleon.host_link_identity import _descend, _open_directory, _read_entry, _require_procfs, pin_network_namespace
 from chameleon.link_firewall import MAX_FIREWALL_JSON_BYTES, render_link_firewall
+from chameleon.link_topology import LinkTopologyPolicy, NetworkNamespaceIdentity
 from chameleon.link_upper_state import _require_sysfs
-from chameleon.paired_lab_config import load_paired_link
+from chameleon.paired_lab_config import load_paired_link, parse_paired_link_enrollment
 from chameleon.route_netlink import require_loopback_only
+from chameleon.tap_channels import validate_channel_report
 
 
 _MARKER = b"chameleon.paired_link_qualification=1"
-_PREFIX = b"CHAMELEON_PAIRED_LINK_QUALIFICATION_V1 "
+_PREFIX = b"CHAMELEON_PAIRED_LINK_QUALIFICATION_V2 "
 _SCOPE = "guest-paired-link-qualification"
 _BRIDGE = "chpaired0"
 _ANALYSIS_TAP, _SIMULATOR_TAP = "chana0", "chsim0"
@@ -194,7 +197,25 @@ def _write_new(path: Path, raw: bytes) -> None:
         stream.write(raw)
 
 
-def _stage_inputs(deadline: float) -> tuple[dict[str, object], str, str]:
+@dataclass(frozen=True, slots=True)
+class _PreparedLink:
+    enrollment: dict[str, object]
+    revision: tuple[int, ...]
+    firewall_sha256: str
+
+    def require_original(self) -> LinkTopologyPolicy:
+        # The image policy hash alone does not cover the TAP indices, namespace or sysfs view.
+        topology, view = parse_paired_link_enrollment(self.enrollment)
+        if (
+            _state(_ENROLLMENT_PATH.lstat(), exact=True) != self.revision
+            or load_paired_link(_ENROLLMENT_PATH) != (topology, view)
+            or _state(_ENROLLMENT_PATH.lstat(), exact=True) != self.revision
+        ):
+            raise QualificationError("The protected guest link enrollment changed")
+        return topology
+
+
+def _stage_inputs(deadline: float, namespace: NetworkNamespaceIdentity) -> _PreparedLink:
     _WORK_DIR.mkdir(mode=0o700)
     _write_new(_RECIPE_PATH, canonical_json(_RECIPE) + b"\n")
     raw = _run(
@@ -203,9 +224,11 @@ def _stage_inputs(deadline: float) -> tuple[dict[str, object], str, str]:
     )
     enrollment = decode_json_object(raw)
     _write_new(_ENROLLMENT_PATH, raw)
-    topology, _ = load_paired_link(_ENROLLMENT_PATH)
+    revision = _state(_ENROLLMENT_PATH.lstat(), exact=True)
+    topology, view = load_paired_link(_ENROLLMENT_PATH)
     if (
-        topology.link.bridge.name != _BRIDGE or asdict(topology.link.analysis) != _RECIPE["analysis"]
+        (topology, view) != parse_paired_link_enrollment(enrollment) or topology.namespace != namespace
+        or topology.link.bridge.name != _BRIDGE or asdict(topology.link.analysis) != _RECIPE["analysis"]
         or asdict(topology.link.simulator) != _RECIPE["simulator"]
     ):
         raise QualificationError("The prepared enrollment differs from the fixed guest recipe")
@@ -219,25 +242,35 @@ def _stage_inputs(deadline: float) -> tuple[dict[str, object], str, str]:
     if decode_json_object(raw_firewall) != decode_json_object(firewall):
         raise QualificationError("The rendered firewall differs from the enrolled policy")
     _write_new(_FIREWALL_PATH, raw_firewall)
-    return enrollment, topology.link.sha256, sha256(firewall).hexdigest()
+    return _PreparedLink(enrollment, revision, sha256(firewall).hexdigest())
 
 
-def _inspect_link(link_sha256: str, deadline: float) -> dict[str, object]:
+def _inspect_link(prepared: _PreparedLink, deadline: float) -> dict[str, object]:
+    topology = prepared.require_original()
     _run((_NFT, "--check", "--json", "--file", str(_FIREWALL_PATH)), deadline=deadline)
     _run((_NFT, "--json", "--file", str(_FIREWALL_PATH)), deadline=deadline)
+    started = monotonic_ns()
     raw = _run(
-        (*_CLI, "check-link", "--enrollment", str(_ENROLLMENT_PATH), "--operator-authorized"),
+        (*_CLI, "check-link", "--enrollment", str(_ENROLLMENT_PATH), "--operator-authorized", "--include-channels"),
         deadline=deadline, seconds=_CHECK_SECONDS, limit=MAX_CONFIG_BYTES,
     )
+    finished = monotonic_ns()
     checked = decode_json_object(raw)
     observation = checked.get("link_observation_sha256")
     if (
-        checked.keys() != {"ok", "scope", "link_policy_sha256", "link_observation_sha256", "live_containment_verified"}
+        checked.keys() != {
+            "ok", "scope", "link_policy_sha256", "link_observation_sha256", "live_containment_verified", "tap_channels",
+        }
         or checked["ok"] is not True or checked["scope"] != "paired-host-link"
-        or checked["link_policy_sha256"] != link_sha256 or checked["live_containment_verified"] is not False
+        or checked["link_policy_sha256"] != topology.link.sha256 or checked["live_containment_verified"] is not False
         or type(observation) is not str or _DIGEST.fullmatch(observation) is None
     ):
         raise QualificationError("The checked link report differs from its required scope")
+    channels = checked["tap_channels"]
+    validate_channel_report(channels, topology, attached=False)
+    if channels["before"]["analysis"]["observed_at_ns"] < started or channels["after_ns"] > finished:
+        raise QualificationError("The TAP observations fall outside the guest link check")
+    prepared.require_original()
     return checked
 
 
@@ -281,14 +314,14 @@ def main() -> int:
             stage = "LINK_SETUP"
             _configure_link(deadline)
             stage = "PREPARE_RENDER"
-            enrollment, link_sha256, firewall_sha256 = _stage_inputs(deadline)
+            prepared = _stage_inputs(deadline, pinned.identity)
             stage = "CHECK_LINK"
-            checked = _inspect_link(link_sha256, deadline)
+            checked = _inspect_link(prepared, deadline)
             pinned.recheck()
         stage = "REPORT"
         document = canonical_json({
-            "schema_version": 1, "scope": _SCOPE, "kernel_release": release,
-            "enrollment": enrollment, "rendered_firewall_sha256": firewall_sha256, "link_check": checked,
+            "schema_version": 2, "scope": _SCOPE, "kernel_release": release,
+            "enrollment": prepared.enrollment, "rendered_firewall_sha256": prepared.firewall_sha256, "link_check": checked,
         })
         if len(document) > _MAX_REPORT_BYTES:
             raise QualificationError("Guest receipt exceeds its output bound")

@@ -46,7 +46,7 @@ elif [ -f "$paired" ] && [ ! -L "$paired" ] && [ ! -e "$frames" ] && [ ! -L "$fr
     fixture=$paired
     required_marker=chameleon.paired_link_qualification=1
     required_ipv6_disable=0
-    prefix=CHAMELEON_PAIRED_LINK_QUALIFICATION_V1
+    prefix=CHAMELEON_PAIRED_LINK_QUALIFICATION_V2
 else
     park
 fi

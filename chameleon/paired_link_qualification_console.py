@@ -5,9 +5,11 @@ from hashlib import sha256 as digest_sha256
 from pathlib import Path
 import re
 
+from . import tap_channels
 from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import _SHA256, canonical_json
 from .link_firewall import render_link_firewall
+from .link_topology import LinkTopologyError
 from .paired_lab_config import parse_paired_link_enrollment
 from .simulator_link import LinkEndpoint
 from .udp_peer_probe_files import _read_file
@@ -15,7 +17,7 @@ from .udp_peer_probe_files import _read_file
 
 MAX_PAIRED_LINK_QUALIFICATION_CONSOLE_BYTES = 256 * 1024
 _STEM = b"CHAMELEON_PAIRED_LINK_"
-_PREFIX = _STEM + b"QUALIFICATION_V1 "
+_MARKERS = {_STEM + b"QUALIFICATION_V1": 1, _STEM + b"QUALIFICATION_V2": 2}
 _SCOPE = "guest-paired-link-qualification"
 _FIELDS = {"schema_version", "scope", "kernel_release", "enrollment", "rendered_firewall_sha256", "link_check"}
 _CHECK_FIELDS = {"ok", "scope", "link_policy_sha256", "link_observation_sha256", "live_containment_verified"}
@@ -24,10 +26,13 @@ _ANALYSIS = LinkEndpoint("11111111-1111-4111-8111-111111111111", "chana0", "02:0
 _SIMULATOR = LinkEndpoint("22222222-2222-4222-8222-222222222222", "chsim0", "02:00:00:00:77:02", 1)
 
 
-def _verify_record(payload: bytes) -> dict[str, object]:
-    document = decode_json_object(payload)
+def _verify_record(payload: bytes, version: int) -> dict[str, object]:
+    try:
+        document = decode_json_object(payload)
+    except ConfigurationError:
+        raise ConfigurationError("Invalid paired link qualification JSON") from None
     if (
-        document.keys() != _FIELDS or type(document["schema_version"]) is not int or document["schema_version"] != 1
+        document.keys() != _FIELDS or type(document["schema_version"]) is not int or document["schema_version"] != version
         or document["scope"] != _SCOPE or type(document["kernel_release"]) is not str
         or not _KERNEL_RELEASE.fullmatch(document["kernel_release"])
     ):
@@ -37,13 +42,19 @@ def _verify_record(payload: bytes) -> dict[str, object]:
     if (link.bridge.name, link.analysis, link.simulator) != ("chpaired0", _ANALYSIS, _SIMULATOR):
         raise ConfigurationError("The paired link qualification differs from the reviewed guest fixture")
     check = document["link_check"]
+    expected_fields = _CHECK_FIELDS | {"tap_channels"} if version == 2 else _CHECK_FIELDS
     if (
-        type(check) is not dict or check.keys() != _CHECK_FIELDS or check["ok"] is not True
+        type(check) is not dict or check.keys() != expected_fields or check["ok"] is not True
         or check["scope"] != "paired-host-link" or check["live_containment_verified"] is not False
         or check["link_policy_sha256"] != link.sha256 or type(check["link_observation_sha256"]) is not str
         or not _SHA256.fullmatch(check["link_observation_sha256"])
     ):
         raise ConfigurationError("The paired link check differs from the successful enrolled-policy observation")
+    if version == 2:
+        try:
+            tap_channels.validate_channel_report(check["tap_channels"], topology, attached=False)
+        except LinkTopologyError as exc:
+            raise ConfigurationError("Invalid idle TAP channel observations in the paired link qualification") from exc
     if document["rendered_firewall_sha256"] != digest_sha256(render_link_firewall(link)).hexdigest():
         raise ConfigurationError("The paired link qualification firewall digest differs from the rendered policy")
     if canonical_json(document) != payload:
@@ -61,17 +72,19 @@ def verify_paired_link_qualification_console(path: Path, *, sha256: str) -> dict
 
     lines = raw.split(b"\n")
     tail = lines.pop().removesuffix(b"\r")
-    payload = None
+    version = None
+    payload = b""
     offset = 0
     cursor = 0
     length = 0
     for line in lines:
         if _STEM in line:
-            if payload is not None or not line.startswith(_PREFIX):
+            marker, _, payload = line.removesuffix(b"\r").partition(b" ")
+            if version is not None or marker not in _MARKERS or _STEM in payload:
                 raise ConfigurationError("The paired link qualification console contains an unexpected record")
-            payload = line.removesuffix(b"\r")[len(_PREFIX):]
+            version = _MARKERS[marker]
             offset, length = cursor, len(line) + 1
         cursor += len(line) + 1
-    if not payload or (tail and (_STEM in tail or _STEM.startswith(tail))):
+    if version is None or not payload or (tail and (_STEM in tail or _STEM.startswith(tail))):
         raise ConfigurationError("The paired link qualification console has missing or truncated records")
-    return {**_verify_record(payload), "console_sha256": sha256, "record": {"offset": offset, "length": length}}
+    return {**_verify_record(payload, version), "console_sha256": sha256, "record": {"offset": offset, "length": length}}

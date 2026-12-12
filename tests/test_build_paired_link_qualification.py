@@ -93,7 +93,7 @@ class LinkQualificationSelectorTests(unittest.TestCase):
         self.check_selection(valid)
         self.check_selection(paired)
         self.frames.unlink()
-        self.check_selection(paired, "qualify_paired_link_guest.py CHAMELEON_PAIRED_LINK_QUALIFICATION_V1")
+        self.check_selection(paired, "qualify_paired_link_guest.py CHAMELEON_PAIRED_LINK_QUALIFICATION_V2")
         for invalid in ("", frames, valid, f"{paired} {paired}", f"{paired} {disable}", f"{paired} {frames}"):
             self.check_selection(invalid)
 

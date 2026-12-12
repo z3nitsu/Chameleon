@@ -6,6 +6,7 @@ from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
+from struct import pack
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -21,6 +22,7 @@ from chameleon.simulator_link import LinkBridge, LinkEndpoint, SimulatorLinkPoli
 
 
 PREFIX = b"CHAMELEON_PAIRED_LINK_QUALIFICATION_V1 "
+PREFIX_V2 = b"CHAMELEON_PAIRED_LINK_QUALIFICATION_V2 "
 LINK = SimulatorLinkPolicy(
     LinkEndpoint("11111111-1111-4111-8111-111111111111", "chana0", "02:00:00:00:77:01", 1),
     LinkEndpoint("22222222-2222-4222-8222-222222222222", "chsim0", "02:00:00:00:77:02", 1),
@@ -55,6 +57,25 @@ def receipt(topology: LinkTopologyPolicy = TOPOLOGY) -> dict:
     }
 
 
+def channel_receipt() -> dict:
+    def sample(index, timestamp):
+        return {
+            "ifindex": index, "observed_at_ns": timestamp, "max_combined": 1, "combined_count": 0,
+            "reply_hex": pack("<I12xI12xI", 0x3C, 1, 0).hex(),
+        }
+
+    def pair(start):
+        return {"analysis": sample(TOPOLOGY.analysis_ifindex, start),
+                "simulator": sample(TOPOLOGY.simulator_ifindex, start + 1)}
+
+    document = receipt()
+    document["schema_version"] = 2
+    document["link_check"]["tap_channels"] = {
+        "schema_version": 1, "before_ns": 200, "after_ns": 220, "before": pair(195), "after": pair(215),
+    }
+    return document
+
+
 class PairedLinkQualificationConsoleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.path = Path(self.enterContext(TemporaryDirectory())) / "serial.raw"
@@ -70,20 +91,75 @@ class PairedLinkQualificationConsoleTests(unittest.TestCase):
         return code, output.getvalue(), error.getvalue()
 
     def test_exact_original_record_range_with_lf_and_crlf(self) -> None:
-        document = receipt()
         boot = b"[    0.000000] Linux boot\r\n"
-        for ending in (b"\n", b"\r\n"):
-            with self.subTest(ending=ending):
-                record = PREFIX + canonical_json(document) + ending
-                raw = boot + record + b"[    2.000000] reboot: Power down\n"
-                observed = self.verify(raw)
-                self.assertEqual(observed, {
-                    **document, "console_sha256": sha256(raw).hexdigest(),
-                    "record": {"offset": len(boot), "length": len(record)},
-                })
-                code, output, error = self.invoke(sha256(raw).hexdigest())
-                self.assertEqual((code, error), (0, ""))
-                self.assertEqual(json.loads(output), {"ok": True, **observed})
+        for prefix, document in ((PREFIX, receipt()), (PREFIX_V2, channel_receipt())):
+            for ending in (b"\n", b"\r\n"):
+                with self.subTest(prefix=prefix, ending=ending):
+                    record = prefix + canonical_json(document) + ending
+                    raw = boot + record + b"[    2.000000] reboot: Power down\n"
+                    observed = self.verify(raw)
+                    self.assertEqual(observed, {
+                        **document, "console_sha256": sha256(raw).hexdigest(),
+                        "record": {"offset": len(boot), "length": len(record)},
+                    })
+                    code, output, error = self.invoke(sha256(raw).hexdigest())
+                    self.assertEqual((code, error), (0, ""))
+                    self.assertEqual(json.loads(output), {"ok": True, **observed})
+
+    def test_requires_matching_marker_schema_and_channel_fields(self) -> None:
+        for prefix, version, include_channels in (
+            (PREFIX, 2, True), (PREFIX_V2, 1, False), (PREFIX, 1, True), (PREFIX_V2, 2, False),
+            (PREFIX_V2, 2.0, True), (PREFIX, True, False), (PREFIX_V2, 3, True),
+        ):
+            document = channel_receipt() if include_channels else receipt()
+            document["schema_version"] = version
+            with self.subTest(prefix=prefix, version=version, channels=include_channels), self.assertRaises(ConfigurationError):
+                self.verify(prefix + canonical_json(document) + b"\n")
+
+    def test_refuses_mixed_records_embedded_markers_and_malformed_v2(self) -> None:
+        legacy = PREFIX + canonical_json(receipt()) + b"\n"
+        encoded = canonical_json(channel_receipt())
+        current = PREFIX_V2 + encoded + b"\r\n"
+        for raw in (
+            current + legacy, legacy + current, current * 2, b"boot: " + current, current[:-1],
+            current + PREFIX_V2 + b"FAIL\n", current + b"CHAMELEON_PAIRED_LINK_QUALIF",
+            PREFIX_V2 + b" " + encoded + b"\n", PREFIX_V2 + b"\xff\n",
+            PREFIX_V2 + encoded.replace(b'"before_ns":200', b'"before_ns":200,"before_ns":200') + b"\n",
+            b"CHAMELEON_PAIRED_LINK_QUALIFICATION_V3 " + encoded + b"\n",
+        ):
+            with self.subTest(raw=raw[-54:]), self.assertRaises(ConfigurationError):
+                self.verify(raw)
+
+    def test_v2_rejects_inconsistent_readings_at_both_ends_for_each_role(self) -> None:
+        attached = pack("<I12xI12xI", 0x3C, 1, 1).hex()
+        for end in ("before", "after"):
+            for role in ("analysis", "simulator"):
+                for change in (
+                    {"ifindex": 13}, {"observed_at_ns": 250}, {"extra": 0}, {"max_combined": 2},
+                    {"combined_count": False}, {"reply_hex": attached}, {"combined_count": 1, "reply_hex": attached},
+                ):
+                    document = channel_receipt()
+                    document["link_check"]["tap_channels"][end][role].update(change)
+                    with self.subTest(end=end, role=role, change=change), self.assertRaisesRegex(ConfigurationError, "TAP"):
+                        self.verify(PREFIX_V2 + canonical_json(document) + b"\n")
+
+    def test_v2_refuses_incomplete_or_reassigned_channel_samples(self) -> None:
+        for change in ("missing", "extra", "empty", "reordered", "wrong-index"):
+            document = channel_receipt()
+            check = document["link_check"]
+            samples = check["tap_channels"]
+            if change == "missing":
+                del samples["after"]["simulator"]
+            elif change == "extra":
+                check["extra"] = True
+            elif change == "empty":
+                check["tap_channels"] = None
+            elif change == "reordered":
+                samples["before"], samples["after"] = samples["after"], samples["before"]
+            else:
+                document["enrollment"]["topology"]["analysis_ifindex"] = 13
+            with self.subTest(change=change), self.assertRaises(ConfigurationError):
+                self.verify(PREFIX_V2 + canonical_json(document) + b"\n")
 
     def test_requires_original_digest_and_enforces_console_extent(self) -> None:
         raw = PREFIX + canonical_json(receipt()) + b"\n"
