@@ -2,7 +2,7 @@
 """Observe the enrolled paired network-smoke analysis domain while paused."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from math import isfinite
 from pathlib import Path
@@ -21,6 +21,14 @@ from .simulator_link import LinkEndpointProjection, LinkRole
 from .smoke_admission import _ProbeEnrollment, _ProbeObserver
 from .tap_descriptor import TapDescriptorFacts
 from .virtualization import PreflightError
+
+
+class PausedAnalysisSampleChanged(PreflightError):
+    """The samples bracketing the analysis boot and console checks disagree."""
+
+
+class PausedAnalysisSampleThreadsChanged(PausedAnalysisSampleChanged):
+    """Only the QEMU thread observations differ between the two samples."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +65,13 @@ class PausedPairedNetworkSmokeFacts[LogPolicyT, LogFactsT]:
     @property
     def directory_identity(self) -> LogIdentity:
         return LogIdentity(self.boot.directory_filesystem_device, self.boot.directory_inode)
+
+    def differs_only_in_threads(self, current: "PausedPairedNetworkSmokeFacts") -> bool:
+        """Classify a rejected observation without recording process details."""
+        if type(current) is not PausedPairedNetworkSmokeFacts or current.qemu.threads == self.qemu.threads:
+            return False
+        runtime = replace(current.qemu, threads=self.qemu.threads)
+        return replace(current, attachment=replace(current.attachment, runtime=runtime)) == self
 
 
 def _require_archive(image: NetworkSmokeBuildReceipt, boot: BootArtifactsReceipt) -> None:
@@ -126,8 +141,13 @@ class PairedNetworkSmokeObserver[LogFactsT]:
             )
         except ConsoleCaptureError as exc:
             raise PreflightError("The paired analysis output-only console could not be verified empty") from exc
-        if self._sample(enrolled, provider, budget) != first:
-            raise PreflightError("The paired analysis domain or QEMU TAP changed during paused observation")
+        last = self._sample(enrolled, provider, budget)
+        if last != first:
+            active, attachment, log = last
+            current = replace(paused, active=active, attachment=attachment, log=log)
+            if paused.differs_only_in_threads(current):
+                raise PausedAnalysisSampleThreadsChanged("The analysis QEMU threads changed during paused observation")
+            raise PausedAnalysisSampleChanged("The paired analysis domain or QEMU TAP changed during paused observation")
         return paused
 
     def _recheck_scope(self, budget: Budget) -> None:

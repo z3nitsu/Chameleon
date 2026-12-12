@@ -181,6 +181,25 @@ class PairedNetworkSmokeObservationTests(unittest.TestCase):
             self.observe()
         self.empty.assert_called_once()
 
+    def test_rejects_and_distinguishes_thread_only_changes_between_paused_samples(self):
+        worker = replace(_LEADER, tid=502)
+        with_worker = replace(_ATTACHMENT, runtime=replace(_RUNTIME, threads=(_LEADER, worker)))
+        replacement = replace(worker, start_ticks=worker.start_ticks + 1)
+        replaced = replace(_ATTACHMENT, runtime=replace(_RUNTIME, threads=(_LEADER, replacement)))
+        mixed = replace(with_worker, descriptor=replace(_TAP, native_flags=_TAP.native_flags ^ 1))
+        for case, first, last, expected in (
+            ("added", _ATTACHMENT, with_worker, observation.PausedAnalysisSampleThreadsChanged),
+            ("removed", with_worker, _ATTACHMENT, observation.PausedAnalysisSampleThreadsChanged),
+            ("replaced", with_worker, replaced, observation.PausedAnalysisSampleThreadsChanged),
+            ("mixed", _ATTACHMENT, mixed, observation.PausedAnalysisSampleChanged),
+        ):
+            with self.subTest(case=case):
+                self.runner.side_effect = _provider_sample() * 2
+                self.tap.side_effect = (first, last)
+                with self.assertRaises(PreflightError) as raised:
+                    self.observe()
+                self.assertIs(type(raised.exception), expected)
+
     def test_rejects_active_xml_drift_even_with_same_endpoint_and_live_tap(self):
         changed = _ACTIVE + b"\n"
         changed_runtime = replace(_RUNTIME, link=replace(_RUNTIME.link, arguments=replace(
@@ -188,8 +207,9 @@ class PairedNetworkSmokeObservationTests(unittest.TestCase):
         )))
         self.runner.side_effect = _provider_sample() + _provider_sample(active=changed)
         self.tap.side_effect = (_ATTACHMENT, replace(_ATTACHMENT, runtime=changed_runtime))
-        with self.assertRaisesRegex(PreflightError, "domain or QEMU TAP changed"):
+        with self.assertRaisesRegex(observation.PausedAnalysisSampleChanged, "domain or QEMU TAP changed") as raised:
             self.observe()
+        self.assertIs(type(raised.exception), observation.PausedAnalysisSampleChanged)
 
     def test_refuses_log_drift_at_either_sample(self):
         for ordinal, logs in enumerate(((_Log(724, _LOG.cap),), (_LOG, _Log(_LOG.pid, _LOG.cap // 2)))):

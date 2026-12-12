@@ -52,13 +52,9 @@ def _require_paused_analysis(
 ) -> None:
     if current == original:
         return
-    # The lifecycle journal stores the exception class only. Classify thread
-    # changes separately without recording process details or accepting drift.
     when = "after simulator readiness" if ready else "during simulator startup"
-    if type(current) is PausedPairedNetworkSmokeFacts and current.qemu.threads != original.qemu.threads:
-        runtime = replace(current.qemu, threads=original.qemu.threads)
-        if replace(current, attachment=replace(current.attachment, runtime=runtime)) == original:
-            raise PausedAnalysisThreadsChanged(f"The paused analysis thread observations changed {when}")
+    if original.differs_only_in_threads(current):
+        raise PausedAnalysisThreadsChanged(f"The paused analysis thread observations changed {when}")
     raise PausedAnalysisChanged(f"The analysis domain changed {when}")
 
 
