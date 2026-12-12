@@ -281,6 +281,7 @@ class PairedDomainControlTests(unittest.TestCase):
         self.assertTrue(self.driver.verify_idle(self.budget))
         self.prepare()
         self.driver.stop(self.budget)
+        self.assertIs(self.active_runtime.call_args.kwargs["after_resume"], False)
         self.driver.reset(self.budget)
         self.assertIn("list", self.queries)
         self.assertEqual(self.writes, [Mutation.RESTORE, self.definition_operation, Mutation.START_PAUSED,
@@ -292,12 +293,34 @@ class PairedDomainControlTests(unittest.TestCase):
         paused = self.prepare()
         self.driver.resume(self.budget, paused, authorize=self.authorize)
         self.active_runtime.reset_mock()
+        live_link = replace(self.runtime.link, fdinfo_sha256="a" * 64, zero_position_sha256=self.runtime.link.fdinfo_sha256)
+        self.active_runtime.return_value = replace(self.runtime, link=live_link)
         with patch.object(control, "sleep", side_effect=lambda _: setattr(self, "reason", b"shut off (shutdown)")):
             self.assertTrue(self.driver.wait_for_shutdown(self.budget, paused))
         self.assertEqual(self.active_runtime.call_count, 2)
+        self.assertTrue(all(sample.kwargs["after_resume"] is True for sample in self.active_runtime.call_args_list))
         self.assertEqual(self.driver.capture_admitted(self.budget, paused), self.capture)
         with self.assertRaises(ContainmentRejected):
             self.reopen().capture_admitted(self.budget, paused)
+
+    def test_recovery_accepts_packet_reads_only_after_journaled_resume_and_refuses_other_drift(self):
+        self.configure(LinkRole.SIMULATOR)
+        paused = self.prepare()
+        self.driver.resume(self.budget, paused, authorize=self.authorize)
+        first = self.runtime
+        last = replace(first, link=replace(first.link, fdinfo_sha256="c" * 64, zero_position_sha256=first.link.fdinfo_sha256))
+        for changed in (
+            replace(last, link=replace(last.link, zero_position_sha256="f" * 64)),
+            replace(last, threads=()),
+        ):
+            self.active_runtime.side_effect = [first, changed]
+            with self.assertRaises(RecoveryRequired):
+                self.reopen().stop(self.budget)
+            self.assertNotIn(Mutation.STOP, self.writes)
+        self.active_runtime.side_effect = [first, last]
+        self.reopen().stop(self.budget)
+        self.assertEqual(self.writes[-1], Mutation.STOP)
+        self.assertIs(self.active_runtime.call_args.kwargs["after_resume"], True)
 
     def test_wait_does_not_discard_a_foreign_generation_on_immediate_shutdown(self):
         self.configure()

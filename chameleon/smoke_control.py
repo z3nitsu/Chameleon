@@ -113,6 +113,12 @@ def _generation(runtime: QemuRuntimeFacts | ConnectedQemuRuntimeFacts) -> Proces
     return ProcessGeneration(active_id, runtime.pid, runtime.start_ticks)
 
 
+def _same_runtime(first: QemuRuntimeFacts | ConnectedQemuRuntimeFacts, last: QemuRuntimeFacts | ConnectedQemuRuntimeFacts) -> bool:
+    if isinstance(first, ConnectedQemuRuntimeFacts):
+        return isinstance(last, ConnectedQemuRuntimeFacts) and first.same_runtime(last)
+    return first == last
+
+
 class _DirectBootPaused(Protocol):
     @property
     def run_id(self) -> str: ...
@@ -443,7 +449,7 @@ class _DirectBootLibvirtControl[LabT: _DirectBootLab, EnrollmentT: _ProbeEnrollm
             final, last_name, last_active = self._status(budget)
             if last_active is not None and (
                 (final, last_name, last_active) != (reason, name, active)
-                or self._active_runtime(name, active, budget) != runtime
+                or not _same_runtime(runtime, self._active_runtime(name, active, budget))
             ):
                 raise RecoveryRequired("The probe domain changed during stop verification")
         except PreflightError:

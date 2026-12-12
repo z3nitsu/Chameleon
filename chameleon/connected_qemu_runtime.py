@@ -7,7 +7,7 @@ import os
 import re
 import sys
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import isfinite
 from threading import get_native_id
 
@@ -66,6 +66,13 @@ class ConnectedQemuRuntimeFacts:
     leader_seccomp_mode: int = field(default=2, init=False)
     executable_identity_verified: bool = field(default=False, init=False)
     live_containment_verified: bool = field(default=False, init=False)
+
+    def same_runtime(self, other: ConnectedQemuRuntimeFacts) -> bool:
+        """Require the same process, threads and TAP identity across live samples."""
+        return (
+            type(other) is ConnectedQemuRuntimeFacts and self.link.identity == other.link.identity
+            and replace(self, link=other.link) == other
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,29 +194,29 @@ def inspect_connected_qemu_runtime(
 
 def inspect_paired_simulator_qemu_runtime(
     endpoint: LinkEndpointProjection, binding: LabBinding, *, domain_name: str,
-    kernel_path: str, initrd_path: str, policy: QemuProcessPolicy,
+    kernel_path: str, initrd_path: str, policy: QemuProcessPolicy, after_resume: bool = False,
 ) -> ConnectedQemuRuntimeFacts:
     """Observe the paired simulator's fixed invocation and thread generations.
 
-    The caller verifies the simulator's active projection and pause state
+    The caller verifies the simulator's active projection and lifecycle state
     around this observation under its lab lease. Descriptor attachment and
     containment remain independent checks.
     """
     runtime, _ = _inspect_connected_qemu_runtime(
         endpoint, binding, domain_name=domain_name, kernel_path=kernel_path, initrd_path=initrd_path,
-        policy=policy, kernel_cmdline=SIMULATOR_PAIRED_KERNEL_COMMAND_LINE,
+        policy=policy, kernel_cmdline=SIMULATOR_PAIRED_KERNEL_COMMAND_LINE, after_resume=after_resume,
     )
     return runtime
 
 
 def inspect_network_smoke_paired_qemu_runtime(
     endpoint: LinkEndpointProjection, binding: LabBinding, *, domain_name: str,
-    kernel_path: str, initrd_path: str, policy: QemuProcessPolicy,
+    kernel_path: str, initrd_path: str, policy: QemuProcessPolicy, after_resume: bool = False,
 ) -> ConnectedQemuRuntimeFacts:
     """Observe the fixed paired analysis fixture with the caller's enrolled analysis projection."""
     runtime, _ = _inspect_connected_qemu_runtime(
         endpoint, binding, domain_name=domain_name, kernel_path=kernel_path, initrd_path=initrd_path,
-        policy=policy, kernel_cmdline=NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE,
+        policy=policy, kernel_cmdline=NETWORK_SMOKE_PAIRED_KERNEL_COMMAND_LINE, after_resume=after_resume,
     )
     return runtime
 
@@ -217,7 +224,7 @@ def inspect_network_smoke_paired_qemu_runtime(
 def inspect_enrolled_qemu_tap(
     endpoint: LinkEndpointProjection, binding: LabBinding, *, domain_name: str,
     kernel_path: str, initrd_path: str, policy: QemuProcessPolicy, topology: LinkTopologyPolicy,
-    pinned: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool,
+    pinned: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, after_resume: bool = False,
 ) -> ConnectedQemuTapFacts:
     """Attribute one enrolled QEMU TAP under the caller's deployment lease.
 
@@ -230,6 +237,7 @@ def inspect_enrolled_qemu_tap(
     return _inspect_enrolled_qemu_tap(
         endpoint, binding, domain_name=domain_name, kernel_path=kernel_path, initrd_path=initrd_path, policy=policy,
         topology=topology, pinned=pinned, budget=budget, operator_authorized=operator_authorized, network_smoke=False,
+        after_resume=after_resume,
     )
 
 
@@ -249,6 +257,7 @@ def _inspect_enrolled_qemu_tap(
     endpoint: LinkEndpointProjection, binding: LabBinding, *, domain_name: str,
     kernel_path: str, initrd_path: str, policy: QemuProcessPolicy, topology: LinkTopologyPolicy,
     pinned: PinnedNetworkNamespace, budget: Budget, operator_authorized: bool, network_smoke: bool,
+    after_resume: bool = False,
 ) -> ConnectedQemuTapFacts:
     if operator_authorized is not True:
         raise ConnectedQemuRuntimeError("QEMU TAP attribution requires explicit operator authorization.")
@@ -283,7 +292,7 @@ def _inspect_enrolled_qemu_tap(
         kernel_cmdline = SIMULATOR_PAIRED_KERNEL_COMMAND_LINE
     runtime, descriptor = _inspect_connected_qemu_runtime(
         endpoint, binding, domain_name=domain_name, kernel_path=kernel_path, initrd_path=initrd_path,
-        policy=policy, kernel_cmdline=kernel_cmdline, tap_scope=scope,
+        policy=policy, kernel_cmdline=kernel_cmdline, tap_scope=scope, after_resume=after_resume is True and paired_simulator,
     )
     if descriptor is None:
         raise ConnectedQemuRuntimeError("The enrolled TAP attachment observation is unavailable.")
@@ -294,7 +303,7 @@ def _inspect_enrolled_qemu_tap(
 def _inspect_connected_qemu_runtime(
     endpoint: LinkEndpointProjection, binding: LabBinding, *, domain_name: str,
     kernel_path: str, initrd_path: str, policy: QemuProcessPolicy, kernel_cmdline: str,
-    tap_scope: _TapObservationScope | None = None,
+    tap_scope: _TapObservationScope | None = None, after_resume: bool = False,
 ) -> tuple[ConnectedQemuRuntimeFacts, TapDescriptorFacts | None]:
     if sys.platform != "linux":
         raise ConnectedQemuRuntimeError("Connected QEMU inspection requires the supported Linux host.")
@@ -336,7 +345,7 @@ def _inspect_connected_qemu_runtime(
             descriptors = _proc_directory(stack, "fdinfo", parent=process)
             fd_name = str(arguments.tap_fd)
             fdinfo = _read_proc(descriptors, fd_name, _MAX_FDINFO)
-            link = _match_link_fdinfo(arguments, fdinfo_fd=arguments.tap_fd, fdinfo=fdinfo)
+            link = _match_link_fdinfo(arguments, fdinfo_fd=arguments.tap_fd, fdinfo=fdinfo, after_resume=after_resume)
             if tap_scope is not None:
                 tap_scope.budget.check()
                 tap = _inspect_qemu_tap_descriptor(
@@ -348,10 +357,14 @@ def _inspect_connected_qemu_runtime(
                     or tap.link.name != endpoint.tap_name or tap.link.master_ifindex != tap_scope.bridge_ifindex
                 ):
                     raise ConnectedQemuRuntimeError("The QEMU TAP is outside the enrolled bridge and namespace.")
-            if (
-                _read_proc(descriptors, fd_name, _MAX_FDINFO) != fdinfo
-                or _read_proc(process, "cmdline", _MAX_ARGV) != argv
+            final_fdinfo = _read_proc(descriptors, fd_name, _MAX_FDINFO)
+            if final_fdinfo != fdinfo and not (
+                after_resume is True and _match_link_fdinfo(
+                    arguments, fdinfo_fd=arguments.tap_fd, fdinfo=final_fdinfo, after_resume=True,
+                ).identity == link.identity
             ):
+                raise ConnectedQemuRuntimeError("The enrolled QEMU TAP fdinfo changed during inspection.")
+            if _read_proc(process, "cmdline", _MAX_ARGV) != argv:
                 raise ConnectedQemuRuntimeError("The enrolled QEMU argv or TAP fdinfo changed during inspection.")
             if _thread_ids(tasks, pid) != tids:
                 raise ConnectedQemuRuntimeError("The enrolled QEMU thread membership changed during inspection.")

@@ -193,13 +193,13 @@ class PairedSimulatorObserver:
         if self._pinned is None:
             qemu = inspect_paired_simulator_qemu_runtime(
                 active, enrolled.binding, domain_name=domain.name, kernel_path=kernel, initrd_path=initrd,
-                policy=enrolled.qemu_policy,
+                policy=enrolled.qemu_policy, after_resume=state == "running",
             )
         else:
             attached = inspect_enrolled_qemu_tap(
                 active, enrolled.binding, domain_name=domain.name, kernel_path=kernel, initrd_path=initrd,
                 policy=enrolled.qemu_policy, topology=enrolled.topology, pinned=self._pinned, budget=budget,
-                operator_authorized=True,
+                operator_authorized=True, after_resume=state == "running",
             )
             qemu, tap = attached.runtime, attached.descriptor
         budget.check()
@@ -223,9 +223,9 @@ class PairedSimulatorObserver:
         # Scheduling can create or retire workers after resume. Every sample
         # independently verifies the complete observed group and its leader.
         if active != paused.active or (
-            qemu.domain_name, qemu.pid, qemu.start_ticks, qemu.leader_uid, qemu.leader_apparmor_label, qemu.link,
+            qemu.domain_name, qemu.pid, qemu.start_ticks, qemu.leader_uid, qemu.leader_apparmor_label, qemu.link.identity,
         ) != (
             previous.domain_name, previous.pid, previous.start_ticks, previous.leader_uid,
-            previous.leader_apparmor_label, previous.link,
+            previous.leader_apparmor_label, previous.link.identity,
         ):
             raise PreflightError("The running paired simulator differs from its paused generation")

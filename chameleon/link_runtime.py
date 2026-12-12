@@ -53,8 +53,14 @@ class LinkRuntimeFacts:
 
     arguments: LinkRuntimeArguments
     fdinfo_sha256: str
+    zero_position_sha256: str | None = field(default=None, kw_only=True)
     scope: str = field(default="connected-link-runtime-bytes", init=False)
     live_containment_verified: bool = field(default=False, init=False)
+
+    @property
+    def identity(self) -> tuple[LinkRuntimeArguments, str]:
+        """Compare stable descriptor fields while retaining the exact sample digest."""
+        return self.arguments, self.zero_position_sha256 or self.fdinfo_sha256
 
 
 def _expected_port(endpoint: LinkEndpointProjection, domain_name: str, pci_bus: int) -> dict[str, object]:
@@ -259,16 +265,26 @@ def _inspect_link_argv(
     )
 
 
-def _check_fdinfo(raw: bytes, tap_name: str) -> None:
+def _check_fdinfo(raw: bytes, tap_name: str, *, after_resume: bool) -> str | None:
     if not isinstance(raw, bytes) or not 0 < len(raw) <= _MAX_FDINFO:
         raise LinkRuntimeError("TAP fdinfo must be bounded nonempty bytes")
     # Linux prints four generic headers before the tun driver's exact iff field.
-    pattern = rb"pos:\t0\nflags:\t(?P<flags>0[0-7]{1,11})\nmnt_id:\t[0-9]{1,10}\nino:\t[0-9]{1,20}\niff:\t"
+    pattern = (
+        rb"pos:\t(?P<position>0|[1-9][0-9]{0,9})\nflags:\t(?P<flags>0[0-7]{1,11})\n"
+        rb"mnt_id:\t[0-9]{1,10}\nino:\t[0-9]{1,20}\niff:\t"
+    )
     match = re.fullmatch(pattern + re.escape(tap_name.encode("ascii")) + rb"\n", raw)
     if match is None:
         raise LinkRuntimeError("The saved TAP fdinfo does not name the enrolled interface in the reviewed kernel format")
     if (int(match["flags"], 8) & _LINUX_O_ACCMODE) != _LINUX_O_RDWR:
         raise LinkRuntimeError("The saved TAP fdinfo must report read-write descriptor access")
+    if match["position"] == b"0":
+        return None
+    # Linux tun_chr_read_iter records the last successful packet read length
+    # in ki_pos. Only a resumed guest may have advanced this field.
+    if after_resume is not True or int(match["position"]) > _MAX_NUMBER:
+        raise LinkRuntimeError("The TAP position is outside the expected packet read profile")
+    return sha256(b"pos:\t0" + raw[match.end("position"):]).hexdigest()
 
 
 def inspect_link_runtime(
@@ -309,8 +325,10 @@ def inspect_network_smoke_paired_link_runtime(
     return _match_link_fdinfo(arguments, fdinfo_fd=fdinfo_fd, fdinfo=fdinfo)
 
 
-def _match_link_fdinfo(arguments: LinkRuntimeArguments, *, fdinfo_fd: int, fdinfo: bytes) -> LinkRuntimeFacts:
+def _match_link_fdinfo(
+    arguments: LinkRuntimeArguments, *, fdinfo_fd: int, fdinfo: bytes, after_resume: bool = False,
+) -> LinkRuntimeFacts:
     if type(fdinfo_fd) is not int or fdinfo_fd != arguments.tap_fd:
         raise LinkRuntimeError("The labelled fdinfo descriptor differs from the QEMU TAP argument")
-    _check_fdinfo(fdinfo, arguments.tap_name)
-    return LinkRuntimeFacts(arguments, sha256(fdinfo).hexdigest())
+    normalized = _check_fdinfo(fdinfo, arguments.tap_name, after_resume=after_resume)
+    return LinkRuntimeFacts(arguments, sha256(fdinfo).hexdigest(), zero_position_sha256=normalized)

@@ -457,7 +457,7 @@ class PairedDomainControl(_DirectBootLibvirtControl[PairedAnalysisLab | PairedSi
     def _require_running_runtime(
         runtime: ConnectedQemuRuntimeFacts, paused: PairedDomainPause, identity: SmokeRunIdentity,
     ) -> None:
-        if _generation(runtime) != identity.process or runtime.link != paused.qemu.link:
+        if _generation(runtime) != identity.process or runtime.link.identity != paused.qemu.link.identity:
             raise ContainmentRejected("The running paired process generation or invocation changed")
 
     @staticmethod
@@ -577,6 +577,7 @@ class PairedDomainControl(_DirectBootLibvirtControl[PairedAnalysisLab | PairedSi
         runtime = inspect(
             projection, self.lab.binding, domain_name=name, kernel_path=self.lab.boot.kernel.path,
             initrd_path=self.lab.boot.initrd.path, policy=self.lab.qemu,
+            after_resume=self._journal.acknowledged(budget.run_id, Mutation.RESUME),
         )
         budget.check()
         return runtime

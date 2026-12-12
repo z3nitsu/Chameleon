@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from chameleon import connected_qemu_runtime as runtime, qemu_runtime
+from chameleon import connected_qemu_runtime as runtime, link_runtime, qemu_runtime
 from chameleon.controller import Budget
 from chameleon.host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace
 from chameleon.link_topology import LinkTopologyPolicy, NetworkNamespaceIdentity
@@ -48,6 +48,10 @@ _TOPOLOGY = LinkTopologyPolicy(link=LINK_POLICY, namespace=_TAP_NAMESPACE, analy
 
 def _task_stat(tid, start):
     return proc_stat(start).replace(f"{PID} (".encode(), f"{tid} (".encode(), 1)
+
+
+def _position(fdinfo, value):
+    return fdinfo.replace(b"pos:\t0\n", b"pos:\t" + value + b"\n", 1)
 
 
 def _task_status(tid):
@@ -200,6 +204,52 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
             self.inspect_enrolled_tap(master=31)
         self.native_tap.assert_called_once()
 
+    def test_resumed_simulator_tap_retains_the_first_sample_across_native_inspection(self):
+        paused = self.inspect_enrolled_tap(role=LinkRole.SIMULATOR)
+        fdinfo = _FDINFO.replace(ANALYSIS.tap_name.encode(), SIMULATOR.tap_name.encode())
+        first, second = _position(fdinfo, b"70"), _position(fdinfo, b"147")
+        reads = {("fdinfo", _FD_NAME): (first, second)}
+        with self.assertRaises(runtime.ConnectedQemuRuntimeError):
+            self.inspect_enrolled_tap(role=LinkRole.SIMULATOR, reads=reads)
+        self.native_tap.assert_not_called()
+        live = self.inspect_enrolled_tap(role=LinkRole.SIMULATOR, reads=reads, after_resume=True)
+        self.native_tap.assert_called_once()
+        self.assertEqual(live.descriptor, paused.descriptor)
+        self.assertEqual(live.runtime.link.identity, paused.runtime.link.identity)
+        self.assertEqual(live.runtime.link.fdinfo_sha256, sha256(first).hexdigest())
+
+    def test_resumed_tap_policy_requires_explicit_simulator_selection(self):
+        for role, selected in ((LinkRole.ANALYSIS, True), (LinkRole.SIMULATOR, 1), (LinkRole.SIMULATOR, "false")):
+            name = LINK_POLICY.simulator.tap_name if role is LinkRole.SIMULATOR else LINK_POLICY.analysis.tap_name
+            fdinfo = _position(_FDINFO.replace(ANALYSIS.tap_name.encode(), name.encode()), b"70")
+            with self.subTest(role=role, selected=selected), self.assertRaises(runtime.ConnectedQemuRuntimeError):
+                self.inspect_enrolled_tap(role=role, reads={("fdinfo", _FD_NAME): (fdinfo, fdinfo)}, after_resume=selected)
+            self.native_tap.assert_not_called()
+
+    def test_resumed_tap_refuses_descriptor_drift_around_native_inspection(self):
+        fdinfo = _FDINFO.replace(ANALYSIS.tap_name.encode(), SIMULATOR.tap_name.encode())
+        first, second = _position(fdinfo, b"70"), _position(fdinfo, b"147")
+        for field, changed in (
+            (b"flags:\t02104002", b"flags:\t02100002"),
+            (b"mnt_id:\t42", b"mnt_id:\t43"),
+            (b"ino:\t281", b"ino:\t282"),
+            (SIMULATOR.tap_name.encode(), ANALYSIS.tap_name.encode()),
+        ):
+            reads = {("fdinfo", _FD_NAME): (first, second.replace(field, changed))}
+            with self.subTest(field=field), self.assertRaises(runtime.ConnectedQemuRuntimeError):
+                self.inspect_enrolled_tap(role=LinkRole.SIMULATOR, reads=reads, after_resume=True)
+            self.native_tap.assert_called_once()
+
+    def test_only_paired_boot_profiles_can_observe_a_nonzero_packet_position(self):
+        fdinfo = _position(_FDINFO, b"70")
+        with self.assertRaises(runtime.ConnectedQemuRuntimeError):
+            self.inspect(reads={("fdinfo", _FD_NAME): (fdinfo, fdinfo)})
+        with self.assertRaises(link_runtime.LinkRuntimeError):
+            link_runtime.inspect_link_runtime(
+                self.endpoint, BINDING, argv=self.argv, fdinfo_fd=_TAP_FD, fdinfo=fdinfo,
+                domain_name=DOMAIN, kernel_path=KERNEL, initrd_path=INITRD,
+            )
+
     def test_enrolled_tap_preserves_a_timeout_inside_the_native_observation(self):
         expired = TimeoutError("the TAP observation deadline elapsed")
         with self.assertRaises(TimeoutError) as caught:
@@ -282,6 +332,51 @@ class ConnectedQemuRuntimeTests(unittest.TestCase):
             self.pinned, PID, _TAP_FD, _TOPOLOGY.analysis_ifindex, expected_name=ANALYSIS.tap_name,
             budget=self.budget, process_dir=_PID_DIR, start_ticks=8413,
         )
+
+    def test_paired_runtime_accepts_packet_positions_only_after_resume(self):
+        for inspector, saved, endpoint, binding, name, argv in (
+            (runtime.inspect_paired_simulator_qemu_runtime, link_runtime.inspect_paired_simulator_link_runtime,
+             _endpoint_pair().simulator, _SIMULATOR_BINDING, _SIMULATOR_NAME, _simulator_argv()),
+            (runtime.inspect_network_smoke_paired_qemu_runtime, link_runtime.inspect_network_smoke_paired_link_runtime,
+             self.endpoint, BINDING, DOMAIN, _network_smoke_argv()),
+        ):
+            with self.subTest(name=name):
+                inputs = dict(inspector=inspector, endpoint=endpoint, binding=binding, domain_name=name)
+                label = LABEL.replace(UUID.encode(), binding.domain_uuid.encode())
+                reads = {(_PID_DIR, "cmdline"): (argv, argv)} | {
+                    (f"task/{tid}/attr/apparmor", "current"): (label, label) for tid in (PID, _WORKER)
+                }
+                fdinfo = _FDINFO.replace(ANALYSIS.tap_name.encode(), endpoint.tap_name.encode())
+                first, second = _position(fdinfo, b"70"), _position(fdinfo, b"147")
+                paused = self.inspect(**inputs, reads=reads | {("fdinfo", _FD_NAME): (fdinfo, fdinfo)})
+                for samples in ((first, first), (fdinfo, second)):
+                    with self.assertRaises(runtime.ConnectedQemuRuntimeError):
+                        self.inspect(**inputs, reads=reads | {("fdinfo", _FD_NAME): samples})
+                with self.assertRaises(link_runtime.LinkRuntimeError):
+                    saved(endpoint, binding, argv=argv, fdinfo_fd=_TAP_FD, fdinfo=first,
+                          domain_name=name, kernel_path=KERNEL, initrd_path=INITRD)
+                live = self.inspect(**inputs, after_resume=True, reads=reads | {("fdinfo", _FD_NAME): (first, second)})
+                self.assertEqual(paused.link.identity, (paused.link.arguments, sha256(fdinfo).hexdigest()))
+                self.assertEqual(live.link.identity, paused.link.identity)
+                self.assertEqual(live.link.fdinfo_sha256, sha256(first).hexdigest())
+                self.assertTrue(paused.same_runtime(live))
+                self.assertFalse(paused.same_runtime(replace(live, start_ticks=8414)))
+                self.assertFalse(paused.same_runtime(replace(live, threads=live.threads[:1])))
+                other = first.replace(b"ino:\t281", b"ino:\t282")
+                drift = self.inspect(**inputs, after_resume=True, reads=reads | {("fdinfo", _FD_NAME): (other, other)})
+                self.assertFalse(paused.same_runtime(drift))
+
+    def test_resumed_runtime_rechecks_canonical_bounded_positions_in_both_samples(self):
+        inputs = dict(inspector=runtime.inspect_network_smoke_paired_qemu_runtime, after_resume=True)
+        reads = {(_PID_DIR, "cmdline"): (_network_smoke_argv(),) * 2}
+        maximum = _position(_FDINFO, b"2147483647")
+        facts = self.inspect(**inputs, reads=reads | {("fdinfo", _FD_NAME): (_FDINFO, maximum)})
+        self.assertEqual(facts.link.fdinfo_sha256, sha256(_FDINFO).hexdigest())
+        for value in (b"", b"-1", b"+1", b"00", b"070", b" 70", b"70\npos:\t0", b"2147483648", b"1" * 11, b"\xff"):
+            invalid = _position(_FDINFO, value)
+            for index, samples in enumerate(((invalid, maximum), (maximum, invalid))):
+                with self.subTest(value=value, index=index), self.assertRaises(runtime.ConnectedQemuRuntimeError):
+                    self.inspect(**inputs, reads=reads | {("fdinfo", _FD_NAME): samples})
 
     def test_paired_network_smoke_rejects_wrong_markers_before_fdinfo_or_native_tap(self):
         for line in (

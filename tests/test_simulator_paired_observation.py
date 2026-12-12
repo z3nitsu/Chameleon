@@ -178,7 +178,7 @@ class PairedSimulatorObservationTests(unittest.TestCase):
             self.assertEqual(raw[record.offset:record.offset + record.length], line)
         self.assertEqual(self.runtime.call_args_list, [call(
             paused.active, BINDING, domain_name=NAME, kernel_path=BOOT_POLICY.kernel.path,
-            initrd_path=BOOT_POLICY.initrd.path, policy=self.enrolled.qemu_policy,
+            initrd_path=BOOT_POLICY.initrd.path, policy=self.enrolled.qemu_policy, after_resume=True,
         )] * 2)
         self.assertEqual(self.runner.call_args_list, read_only_queries(self.budget) * 2)
         self.assert_between_samples("console")
@@ -335,7 +335,7 @@ class PairedSimulatorObservationTests(unittest.TestCase):
             expected = call(
                 paused.active, BINDING, domain_name=NAME, kernel_path=BOOT_POLICY.kernel.path,
                 initrd_path=BOOT_POLICY.initrd.path, policy=self.enrolled.qemu_policy,
-                topology=topology, pinned=pinned, budget=self.budget, operator_authorized=True,
+                topology=topology, pinned=pinned, budget=self.budget, operator_authorized=True, after_resume=False,
             )
             self.assertEqual(tap_check.call_args_list, [expected] * 2)
 
@@ -345,11 +345,14 @@ class PairedSimulatorObservationTests(unittest.TestCase):
             self.assertEqual(self.effects.mock_calls, [])
 
             tap_check.reset_mock()
-            tap_check.side_effect = (replace(attached, runtime=RUNNING_QEMU), replace(attached, runtime=LATER_QEMU))
+            live_link = replace(LINK, fdinfo_sha256="d" * 64, zero_position_sha256=LINK.fdinfo_sha256)
+            tap_check.side_effect = (
+                replace(attached, runtime=replace(RUNNING_QEMU, link=live_link)), replace(attached, runtime=LATER_QEMU),
+            )
             self.stage_prefix(link_frame() + ready_frame())
             ready = self.read_startup(paused)
             self.assertIsNotNone(ready.ready)
-            self.assertEqual(tap_check.call_args_list, [expected] * 2)
+            self.assertEqual(tap_check.call_args_list, [call(*expected.args, **(expected.kwargs | {"after_resume": True}))] * 2)
             self.runtime.assert_not_called()
 
             self.arrange(running=True)
