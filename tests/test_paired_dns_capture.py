@@ -271,22 +271,39 @@ class PairedDnsCaptureTests(unittest.TestCase):
         self.assertTrue(result.pcap.startswith(checkpoint.pcap))
 
     def test_cancelled_batch_does_not_extend_the_last_bracketed_prefix(self):
+        self._interrupt_batch(RunCancelled)
+
+    def test_expired_batch_cannot_be_finished_with_a_fresh_cleanup_budget(self):
+        self._interrupt_batch(TimeoutError)
+
+    def _interrupt_batch(self, interruption):
         first = self.envelope()
         self.transport.frames.append(first)
         cancellation = Event()
         receive = self.transport.recvmsg
 
-        def cancel_after_read(*args):
+        def interrupt_after_read(*args):
             packet = receive(*args)
-            cancellation.set()
+            if interruption is RunCancelled:
+                cancellation.set()
+            else:
+                clock.return_value = self.budget.deadline
             return packet
 
         with self.capture() as opened:
             self.assertFalse(opened.drain(self.budget))
             prior = opened.checkpoint
             self.transport.frames.append(self.envelope(reply=True))
-            with patch.object(self.transport, "recvmsg", side_effect=cancel_after_read), self.assertRaises(RunCancelled):
+            with (
+                patch("chameleon.controller.monotonic", return_value=self.budget.deadline - 1) as clock,
+                patch.object(self.transport, "recvmsg", side_effect=interrupt_after_read),
+                self.assertRaises(interruption),
+            ):
                 opened.drain(replace(self.budget, cancellation=cancellation))
+            with self.assertRaises(capture.PairedDnsCaptureError):
+                opened.finish(self.budget)
+            self.assertTrue(self.transport.closed)
+            self.absence.assert_not_called()
             self.assertIs(opened.checkpoint, prior)
             self.assertEqual(prior.packet_auxdata, (_auxdata(first),))
             self.assertEqual(prior.pcap[40:], first[0])

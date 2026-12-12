@@ -14,7 +14,7 @@ import struct
 import sys
 
 from .connected_link_observation import inspect_connected_link_before_capture
-from .controller import Budget
+from .controller import Budget, RunCancelled
 from .host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from .link_topology import LinkTopologyError, LinkTopologyPolicy
 from .packet_auxdata import PACKET_AUXDATA_BYTES, validate_packet_auxdata
@@ -220,7 +220,9 @@ class PairedDnsCapture:
             self._observe()
             pending = self._receive(budget)
             after = self._observe()
-        except TimeoutError:
+        except (RunCancelled, TimeoutError):
+            # A later cleanup budget cannot supply the missing post-read check.
+            self._close()
             raise
         except (LinkTopologyError, OSError, PacketCapturePcapError) as exc:
             self._close()

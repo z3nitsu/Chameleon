@@ -95,6 +95,8 @@ The Blackout controller registers the private state root beside the bound disk a
 
 ### Managed paired connected worlds
 
+The paired packet collector checks its pinned namespace and exclusive socket before and after each receive batch. Cancellation or deadline expiry inside this interval closes the socket. A later cleanup deadline cannot validate frames from the interrupted batch. [Interruption checks](../tests/test_paired_dns_capture.py)
+
 A captured DNS packet can contain a partial or omitted UDP checksum. Before counting paired DNS corroboration or measurement outcomes, Chameleon checks the original IPv4 header and frame extent and rejects unrecognized nonzero UDP checksum values. The partial form provides no payload integrity. A successful exchange still requires the enrolled peers and matching DNS records. The sequential measurement fixture must observe any received datagram before issuing the next query. Conflicting capture order prevents a timing result. The original PCAP remains available for inspection. [DNS measurements](COMPARISON.md#verify-a-paired-dns-measurement)
 
 For new paired captures the host keeps the kernel's auxiliary record from the same receive operation as each retained frame. The collector and offline reader check the frame lengths, offsets, untagged framing and checksum status flags. A mismatched count or contradictory checksum flags invalidate the receipt. Equal-length records can be exchanged without changing their framing, so the association depends on the trusted collector and an independently retained manifest digest. A kernel flag never upgrades checksum evidence, coverage or delivery claims. [Packet metadata](../chameleon/packet_auxdata.py)
