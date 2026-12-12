@@ -324,6 +324,11 @@ def main(argv: list[str] | None = None) -> int:
     paired_prepare_baseline.add_argument("--owner-uid", required=True, type=int, help="Expected owner of the enrolled disk")
     paired_prepare_baseline.add_argument("--max-file-bytes", required=True, type=int)
     paired_prepare_baseline.add_argument("--max-virtual-bytes", required=True, type=int)
+    controls = paired_actions.add_parser("verify-link-controls", help="Verify retained paired host transfer controls offline")
+    controls.add_argument("--enrollment", required=True, type=Path, help="Original paired link enrollment")
+    controls.add_argument("--ruleset", required=True, type=Path, help="Original native nftables listing")
+    controls.add_argument("--report", required=True, type=Path, help="Retained paired link control report")
+    controls.add_argument("--report-sha256", required=True, help="Independently retained report SHA-256")
     paired_link = paired_actions.add_parser("check-link", help="Inspect the enrolled host network without libvirt")
     paired_link.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
     paired_link.add_argument("--operator-authorized", action="store_true", help="Confirm authority for the dedicated namespace queries")
@@ -1047,6 +1052,12 @@ def main(argv: list[str] | None = None) -> int:
                     baseline_path=args.baseline_xml, snapshot_path=args.snapshot_xml,
                     disk_path=args.disk, snapshot_name=args.snapshot_name, owner_uid=args.owner_uid,
                     max_file_bytes=args.max_file_bytes, max_virtual_bytes=args.max_virtual_bytes,
+                )
+            elif args.action == "verify-link-controls":
+                from .paired_link_controls import verify_control_files
+
+                output = verify_control_files(
+                    args.enrollment, ruleset=args.ruleset, report=args.report, report_sha256=args.report_sha256,
                 )
             elif args.action == "check-link":
                 output = run_paired_link_check(

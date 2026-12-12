@@ -315,6 +315,19 @@ In `tap_channels` version 1, `before` and `after` each contain an `analysis` and
 
 A successful `paired-host-link` report records the link policy and observation digests at inspection time. After building the images and enrolling the provider and domains, run `paired preflight` with the full lab enrollment. The controller's paused qualification checks the live QEMU and TAP ownership and verifies cleanup. [Host link checks](../chameleon/connected_link_observation.py) · [Paired preflight](#qualify-and-run-the-pair)
 
+##### Verify retained paired link controls
+
+For one host transfer series, keep the original report bytes and their SHA-256 digest separately. The offline reader also needs the reviewed link enrollment and the [native firewall listing](#check-the-saved-firewall-listing). It reads these three files without opening TAPs or contacting the provider.
+
+```sh
+chameleon paired verify-link-controls --enrollment "$LINK_ENROLLMENT" \
+  --ruleset "$RULESET" --report "$CONTROLS" --report-sha256 "$CONTROLS_SHA256"
+```
+
+The [reader](../chameleon/paired_link_controls.py) checks four observations in host monotonic order. Each TAP has zero attached queues before the series, one on both sides of the frame tests and zero after cleanup. The observations must describe one namespace, sysfs view, firewall generation, queue configuration and hook inventory. The series has a 60-second limit and a 128 KiB report limit.
+
+Each direction starts and ends with a different permitted IPv4 frame. Between them the receiver must stay quiet for at least 400 ms per negative control. These check an unexpected sender, the host bridge address, an unapproved peer, an unassigned address, a destination in a separate documentation prefix and IPv6. Every frame requires exact sender accounting. Permitted deliveries require the original peer bytes and matching counters. No bridge counter may change. The summary gives four deliveries and twelve observed non-deliveries. It does not identify a particular drop rule or establish current containment. See [observation limits](THREAT_MODEL.md#managed-paired-connected-worlds).
+
 #### Stage the runtime packages
 
 Prepare a reviewed amd64 Linux package filesystem with matching Python 3.14 interpreter and standard-library packages, iproute2, strace, glibc, and their shared libraries. Ubuntu's package layout uses `usr/lib/python3.14` and `usr/lib/x86_64-linux-gnu`. Use a pinned package snapshot or a reviewed installation, and keep the recorded package versions and checksums for reproduction. [Ubuntu snapshots](https://snapshot.ubuntu.com/) · [Python interpreter](https://packages.ubuntu.com/resolute-updates/amd64/python3.14-minimal/filelist) · [Python standard library](https://packages.ubuntu.com/ca/resolute-updates/amd64/libpython3.14-stdlib/filelist)

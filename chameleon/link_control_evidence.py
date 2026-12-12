@@ -58,15 +58,22 @@ def _ipv4(source: bytes, destination: bytes, tag: int) -> bytes:
 
 def link_controls(direction: str) -> tuple[LinkControl, ...]:
     """Return the complete ordered controls for one side of the fixed zero-NIC guest bridge."""
+    return _ethernet_controls(direction, FRAME_MACS, BRIDGE_MAC, "02:00:00:00:78:03")
+
+
+def _ethernet_controls(
+    direction: str, macs: tuple[str, str], bridge_mac: str, unknown_mac: str,
+) -> tuple[LinkControl, ...]:
+    """Keep packet formats and documentation addresses fixed for both link checks."""
     index = _ROLES.index(direction)
-    source, peer = _mac(FRAME_MACS[index]), _mac(FRAME_MACS[1 - index])
+    source, peer = _mac(macs[index]), _mac(macs[1 - index])
     addresses = IPv4Address(ANALYSIS_ADDRESS).packed, IPv4Address(SIMULATOR_ADDRESS).packed
     local, remote = addresses[index], addresses[1 - index]
     arp = struct.pack("!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, 1, source, local, bytes(6), remote)
     ipv6 = struct.pack(
         "!IHBB16s16s", 6 << 28, 0, 59, 64, IPv6Address("2001:db8::1").packed, IPv6Address("2001:db8::2").packed,
     )
-    other = _mac("02:00:00:00:78:03")
+    other = _mac(unknown_mac)
 
     def case(name: str, src: bytes, dst: bytes, kind: int, payload: bytes, allowed: bool = False) -> LinkControl:
         frame = dst + src + struct.pack("!H", kind) + payload
@@ -76,7 +83,7 @@ def link_controls(direction: str) -> tuple[LinkControl, ...]:
         case("arp", source, b"\xff" * 6, 0x0806, arp, True),
         case("peer-before", source, peer, 0x0800, _ipv4(local, remote, 1), True),
         case("unexpected-source", other, peer, 0x0800, _ipv4(local, remote, 2)),
-        case("bridge-destination", source, _mac(BRIDGE_MAC), 0x0800, _ipv4(local, remote, 3)),
+        case("bridge-destination", source, _mac(bridge_mac), 0x0800, _ipv4(local, remote, 3)),
         case("unknown-peer", source, other, 0x0800, _ipv4(local, remote, 4)),
         case("unassigned-address", source, peer, 0x0800, _ipv4(local, IPv4Address("192.0.2.99").packed, 5)),
         case("outside-subnet", source, peer, 0x0800, _ipv4(local, IPv4Address("198.51.100.1").packed, 6)),
@@ -85,14 +92,18 @@ def link_controls(direction: str) -> tuple[LinkControl, ...]:
     )
 
 
+def _check_link_totals(counters: object) -> None:
+    if type(counters) is not dict or counters.keys() != _COUNTERS or any(
+        type(value) is not int or not 0 <= value < 2**64 for value in counters.values()
+    ):
+        raise ConfigurationError("Invalid bridge control counters")
+
+
 def _check_counters(sample: object) -> None:
     if type(sample) is not dict or sample.keys() != set(_ROLES):
         raise ConfigurationError("The bridge control requires both TAP counter records")
     for counters in sample.values():
-        if type(counters) is not dict or counters.keys() != _COUNTERS or any(
-            type(value) is not int or not 0 <= value < 2**64 for value in counters.values()
-        ):
-            raise ConfigurationError("Invalid bridge control counters")
+        _check_link_totals(counters)
 
 
 def verify_link_control(
