@@ -315,6 +315,21 @@ In `tap_channels` version 1, `before` and `after` each contain an `analysis` and
 
 A successful `paired-host-link` report records the link policy and observation digests at inspection time. After building the images and enrolling the provider and domains, run `paired preflight` with the full lab enrollment. The controller's paused qualification checks the live QEMU and TAP ownership and verifies cleanup. [Host link checks](../chameleon/connected_link_observation.py) · [Paired preflight](#qualify-and-run-the-pair)
 
+##### Exercise an idle paired link
+
+`qualify-link-controls` is an **active, opt-in Linux maintenance operation**. It temporarily attaches one queue to each existing persistent TAP and sends sixteen fixed Ethernet frames on the enrolled bridge. Use only on an explicitly authorized, isolated x86-64 deployment. Keep both guests off. Stop scheduling, hold exclusive administrative control of the dedicated namespace, exclude link and firewall changes, and prevent competing attachments until verification ends. The command does not acquire a controller lease or inspect guest power state.
+
+Run the [idle link checks](#check-the-isolated-host-link) first. Keep the original native listing and enrollment. The operator needs permission to inspect the namespace, open its root-owned TAPs and verify their descriptors. Use an external watchdog with room for the 60-second operation and a separate 10-second cleanup inspection. Save stdout in a new protected file outside the journals and record its SHA-256 independently.
+
+```sh
+(umask 077; set -C; chameleon paired qualify-link-controls \
+  --enrollment "$LINK_ENROLLMENT" --operator-authorized --exclusive-idle-link > "$CONTROLS")
+```
+
+A successful [collection](../chameleon/paired_control_session.py) includes the idle checks before attachment and after both descriptors close. Each transfer checks interface identities, local MAC addresses, packet socket absence, the firewall generation and both TAP descriptors. The reader uses each TAP's reported 10- or 12-byte virtio header size. The saved frame bytes start at the Ethernet header. Permitted frames must arrive within the one-second read window. A missing, changed, extra or reflected frame, a short write or an incomplete quiet interval fails the series. The command has no option to choose arbitrary addresses, payloads or a different firewall.
+
+If the command fails or the watchdog intervenes, keep the deployment offline. Verify both queues are idle and the original topology and firewall are intact before any further use. Discard no prior reports. Never treat a partial output file as a successful qualification. For the [paused check](#match-host-controls-to-paused-admission), collect a fresh report before startup and another after cleanup. This procedure still needs live qualification on the enrollment.
+
 ##### Verify retained paired link controls
 
 For one host transfer series, keep the original report bytes and their SHA-256 digest separately. The offline reader also needs the reviewed link enrollment and the [native firewall listing](#check-the-saved-firewall-listing). It reads these three files without opening TAPs or contacting the provider.

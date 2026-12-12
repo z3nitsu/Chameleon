@@ -324,6 +324,10 @@ def main(argv: list[str] | None = None) -> int:
     paired_prepare_baseline.add_argument("--owner-uid", required=True, type=int, help="Expected owner of the enrolled disk")
     paired_prepare_baseline.add_argument("--max-file-bytes", required=True, type=int)
     paired_prepare_baseline.add_argument("--max-virtual-bytes", required=True, type=int)
+    transfers = paired_actions.add_parser("qualify-link-controls", help="Exercise an exclusively held paired link with both guests off")
+    transfers.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
+    transfers.add_argument("--operator-authorized", action="store_true", help="Authorize temporary TAP attachments and fixed local controls")
+    transfers.add_argument("--exclusive-idle-link", action="store_true", help="Confirm the isolated link is idle and reserved for this check")
     controls = paired_actions.add_parser("verify-link-controls", help="Verify retained paired host transfer controls offline")
     controls.add_argument("--enrollment", required=True, type=Path, help="Original paired link enrollment")
     controls.add_argument("--ruleset", required=True, type=Path, help="Original native nftables listing")
@@ -1056,6 +1060,12 @@ def main(argv: list[str] | None = None) -> int:
                     baseline_path=args.baseline_xml, snapshot_path=args.snapshot_xml,
                     disk_path=args.disk, snapshot_name=args.snapshot_name, owner_uid=args.owner_uid,
                     max_file_bytes=args.max_file_bytes, max_virtual_bytes=args.max_virtual_bytes,
+                )
+            elif args.action == "qualify-link-controls":
+                from .paired_control_session import qualify_host_link
+
+                output = qualify_host_link(
+                    args.enrollment, operator_authorized=args.operator_authorized, exclusive_idle_link=args.exclusive_idle_link,
                 )
             elif args.action == "verify-link-controls":
                 from .paired_link_controls import verify_control_files
