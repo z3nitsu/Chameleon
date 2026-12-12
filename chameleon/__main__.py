@@ -397,8 +397,10 @@ def main(argv: list[str] | None = None) -> int:
         if action == "run":
             operation.add_argument("--capture-resources", action="store_true", help="Sample the enrolled host QEMU process")
 
-    blackout = commands.add_parser("blackout", help="Run or recover the fixed Blackout smoke on an enrolled lab")
+    blackout = commands.add_parser("blackout", help="Inspect storage, run or recover an enrolled Blackout fixture")
     blackout_actions = blackout.add_subparsers(dest="action", required=True)
+    storage = blackout_actions.add_parser("measure-storage", help="Measure the offline disk and verified boot files")
+    storage.add_argument("--lab", required=True, type=Path, help="Private Blackout smoke or quiet enrollment JSON")
     for action, description in (
         ("run", "Run the reviewed Blackout smoke through the controller"),
         ("recover", "Recover the lab's pending controller record"),
@@ -617,7 +619,9 @@ def main(argv: list[str] | None = None) -> int:
                 controller_state=args.controller_state, udp_packet_root=args.udp_packet_root, dns_study_root=args.dns_study_root,
                 isolation_study_root=args.isolation_study_root,
             )
-        if args.command == "blackout" or (args.command == "replay" and args.action == "execute"):
+        if (args.command == "blackout" and args.action in ("run", "recover")) or (
+            args.command == "replay" and args.action == "execute"
+        ):
             from .smoke_cli import run_blackout_command
 
             if args.command == "blackout":
@@ -631,7 +635,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
             print(json.dumps(output, indent=2, sort_keys=True))
             return exit_code
-        if args.command == "world":
+        if args.command == "blackout" and args.action == "measure-storage":
+            output = _blackout_storage(args.lab)
+        elif args.command == "world":
             plan = load_world(args.config)
             if args.action == "compile":
                 from .simulation import compile_simulation
@@ -1284,6 +1290,26 @@ def _serve_research(
     except KeyboardInterrupt:
         pass
     return 0
+
+
+def _blackout_storage(path: Path) -> dict[str, object]:
+    from time import monotonic
+    from uuid import uuid4
+
+    from .blackout_storage import measure_blackout_storage
+    from .controller import Budget
+    from .smoke_cli import load_smoke_lab
+    from .virtualization import PreflightError
+
+    lab = load_smoke_lab(path)
+    try:
+        return {"ok": True, **measure_blackout_storage(lab, Budget(uuid4().hex, monotonic() + 60))}
+    except PreflightError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    except TimeoutError as exc:
+        raise ConfigurationError("The Blackout storage inspection deadline elapsed") from exc
+    except OSError as exc:
+        raise ConfigurationError("Could not inspect the enrolled Blackout guest files") from exc
 
 
 def _check_lab(path: Path, *, paused: bool, storage_policy: Path | None) -> dict[str, object]:
