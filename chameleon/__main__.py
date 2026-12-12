@@ -6,9 +6,13 @@ import base64
 import json
 import sys
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from .config import ConfigurationError, read_json_object
 from .worlds import DEFAULT_TIMEOUT_SECONDS, load_world
+
+if TYPE_CHECKING:
+    from .link_topology import NetworkNamespaceIdentity
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -402,6 +406,14 @@ def main(argv: list[str] | None = None) -> int:
     console.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
     console.add_argument("--offset", type=int, default=0, help="First byte in the retained console (default 0)")
     console.add_argument("--limit", type=int, default=4096, help="Maximum bytes to return (1 to 32768, default 4096)")
+    packets = operations.add_parser(
+        "inspect-paired-packets", help="Inspect verified paired TAP records, including frames without a normalized event",
+    )
+    packets.add_argument("root", type=Path, help="Private evidence root directory")
+    packets.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
+    packets.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    packets.add_argument("--record", type=int, help="One-based PCAP record number (default all retained records)")
+    packets.add_argument("--include-raw", action="store_true", help="Include the original PCAP record headers and frames in base64")
     pending = operations.add_parser("pending", help="Verify raw files indexed before a bundle was sealed")
     pending.add_argument("root", type=Path, help="Private evidence root directory")
     pending.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
@@ -411,10 +423,11 @@ def main(argv: list[str] | None = None) -> int:
     corroborate.add_argument("root", type=Path, help="Private evidence root directory")
     corroborate.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
     corroborate.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
-    corroborate.add_argument(
-        "--dns-scope", nargs=4, metavar=("BOOT_UUID", "DEVICE", "NAMESPACE_INODE", "ANALYSIS_IFINDEX"),
-        help="Independent analysis TAP and namespace identities from the original paired enrollment",
-    )
+    for operation in (corroborate, packets):
+        operation.add_argument(
+            "--dns-scope", nargs=4, metavar=("BOOT_UUID", "DEVICE", "NAMESPACE_INODE", "ANALYSIS_IFINDEX"),
+            help="Independent analysis TAP and namespace identities from the original paired enrollment",
+        )
     measurement = operations.add_parser(
         "verify-paired-dns-measurement", help="Match retained DNS measurement attempts to their original TAP records",
     )
@@ -986,6 +999,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "evidence":
             if args.action == "corroborate-network-smoke":
                 output = _corroborate_network_smoke(args.root, args.experiment_id, args.manifest_sha256, args.dns_scope)
+            elif args.action == "inspect-paired-packets":
+                from .evidence import EvidenceBundle, EvidenceError
+                from .paired_packet_inspection import inspect_paired_packets
+
+                try:
+                    output = {"ok": True, **inspect_paired_packets(
+                        EvidenceBundle.open(args.root, args.experiment_id), manifest_sha256=args.manifest_sha256,
+                        record=args.record, include_raw=args.include_raw, expected_scope=_parse_dns_scope(args.dns_scope),
+                    )}
+                except EvidenceError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             elif args.action in ("inspect-fixture-receipt", "inspect-tcp-syn-ack"):
                 from .research_api import ResearchAPI, ResearchAPIError
 
@@ -1229,21 +1253,26 @@ def _check_evidence(
         raise ConfigurationError(str(exc)) from exc
 
 
+def _parse_dns_scope(dns_scope: list[str] | None) -> "tuple[NetworkNamespaceIdentity, int] | None":
+    from .link_topology import LinkTopologyError, NetworkNamespaceIdentity
+
+    if dns_scope is None:
+        return None
+    boot_id, device, inode, ifindex = dns_scope
+    try:
+        namespace = NetworkNamespaceIdentity(boot_id=boot_id, device=int(device), inode=int(inode))
+        return namespace, int(ifindex)
+    except (ValueError, LinkTopologyError) as exc:
+        raise ConfigurationError("DNS scope requires a valid boot UUID and numeric namespace and interface identities") from exc
+
+
 def _corroborate_network_smoke(
     root: Path, experiment_id: str, manifest_sha256: str, dns_scope: list[str] | None,
 ) -> dict[str, object]:
     from .evidence import EvidenceBundle, EvidenceError
     from .fixture_network_corroboration import FixtureNetworkCorroborationError, corroborate_fixture_network
-    from .link_topology import LinkTopologyError, NetworkNamespaceIdentity
 
-    expected_scope = None
-    if dns_scope is not None:
-        boot_id, device, inode, ifindex = dns_scope
-        try:
-            namespace = NetworkNamespaceIdentity(boot_id=boot_id, device=int(device), inode=int(inode))
-            expected_scope = namespace, int(ifindex)
-        except (ValueError, LinkTopologyError) as exc:
-            raise ConfigurationError("DNS scope requires a valid boot UUID and numeric namespace and interface identities") from exc
+    expected_scope = _parse_dns_scope(dns_scope)
     try:
         bundle = EvidenceBundle.open(root, experiment_id)
         return {"ok": True, **corroborate_fixture_network(bundle, manifest_sha256=manifest_sha256, expected_dns_scope=expected_scope)}

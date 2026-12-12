@@ -213,6 +213,10 @@ class PairedDnsCaptureEvidence:
         )
 
     @property
+    def protocol_scope(self) -> tuple[str, ...]:
+        return _COMBINED_PROTOCOL_SCOPE if self.include_tcp else _DNS_PROTOCOL_SCOPE
+
+    @property
     def metadata_bytes(self) -> bytes:
         """Serialize canonical metadata, excluding the separate raw PCAP."""
         brackets = {name: {"before_ns": sample.before_ns, "after_ns": sample.after_ns} for name, sample in (
@@ -225,10 +229,11 @@ class PairedDnsCaptureEvidence:
             "limit": None if self.limit is None else self.limit.value, "limits": _LIMITS, "capture_completeness": "unknown",
         }
         if self.packet_auxdata is not None:
-            scope = _COMBINED_PROTOCOL_SCOPE if self.include_tcp else _DNS_PROTOCOL_SCOPE
-            metadata.update(schema_version=3, protocol_scope=list(scope), packet_auxdata_hex=b"".join(self.packet_auxdata).hex())
+            metadata.update(
+                schema_version=3, protocol_scope=list(self.protocol_scope), packet_auxdata_hex=b"".join(self.packet_auxdata).hex(),
+            )
         elif self.include_tcp:
-            metadata.update(schema_version=2, protocol_scope=list(_COMBINED_PROTOCOL_SCOPE))
+            metadata.update(schema_version=2, protocol_scope=list(self.protocol_scope))
         return canonical_json(metadata) + b"\n"
 
     def require_peer_frames(self, analysis: AnalysisPeerEnrollment, simulator: SimulatorPeerEnrollment) -> None:

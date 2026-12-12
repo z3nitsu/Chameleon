@@ -112,6 +112,28 @@ Set `capture_tcp=True` together with `capture_dns=True` to collect TCP setup for
 
 The combined profile records `host-pcap` version 2 and seals its own transport PCAP and capture metadata. Replay requires the original profile and verifies the reconstructed observations from the retained frames. Positive DNS and TCP observations carry partial coverage over their recorded timestamp extent. The [Ghost Internet run and replay](STATUS.md#worlds-and-evidence) recorded both parts of this profile on KVM.
 
+### Inspect paired packets
+
+Use the original manifest digest to inspect all retained analysis TAP packets, or choose one by its one-based PCAP record number. The second command also returns the original 16-byte record header and frame as `raw_base64`. Keep the output private if it includes sensitive packet contents.
+
+```sh
+chameleon evidence inspect-paired-packets "$EVIDENCE_ROOT" "$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256"
+chameleon evidence inspect-paired-packets "$EVIDENCE_ROOT" "$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256" --record 1 --include-raw
+```
+
+The command verifies the whole bundle, capture scope, paired endpoints, normalized packet events and coverage before selecting a record. For earlier admissions without a sealed TAP scope, supply the independently recorded `--dns-scope` values described under [corroboration](COMPARISON.md#corroborate-one-network-smoke-run). The result includes every retained record in capture order, even a SYN/ACK with no event of its own. Use the packet's `raw_ref` for the header and frame, and `frame_sha256` for the frame alone. Timestamps are decimal strings in host realtime nanoseconds.
+
+| Field | Interpretation |
+| --- | --- |
+| `udp_checksum_form` | `full` verifies over the datagram, `partial` matches the folded pseudo-header sum, `omitted` means a zero field and `unverified` means the byte checks failed. TCP records have `null`. |
+| `kernel.checksum_status` | `not-ready`, `valid` or `unreported` reflects the checksum flags in the original status word. Older receipts have `kernel: null`. |
+| `kernel.raw_ref` | The exact 40 ASCII bytes of the auxiliary record in the receipt. Compare this range with `kernel.raw_hex`. |
+| `packet_records` | Total records in the capture, even when selecting one. An empty capture yields zero records. A missing capture fails inspection. |
+
+Keep capture limits and kernel drops with the report. Completeness remains unknown even when the counters agree. Use [DNS measurement verification](COMPARISON.md#verify-a-paired-dns-measurement) for matching to independent observations.
+
 ### Inspect the retained analysis console
 
 A timed-out run can retain boot output even when no fixture events were recorded. Use the original manifest digest to inspect the sealed analysis console from a paired or zero-NIC network smoke run.
