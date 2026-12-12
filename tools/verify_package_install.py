@@ -10,6 +10,7 @@ import csv
 from email.parser import BytesParser
 from hashlib import sha256
 from io import BytesIO, StringIO
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import re
 import stat
 import subprocess
 import sys
+import sysconfig
 from tempfile import TemporaryDirectory, gettempdir
 import tomllib
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
@@ -210,6 +212,73 @@ def _checkout_workspace_assets() -> dict[str, bytes]:
         raise PackageVerificationError("Build all three regular workspace assets in web/dist before verifying the wheel") from exc
 
 
+def _package_root(virtualenv: Path) -> Path:
+    variables = {"base": str(virtualenv), "platbase": str(virtualenv)}
+    purelib = Path(sysconfig.get_path("purelib", scheme="venv", vars=variables))
+    if not purelib.is_relative_to(virtualenv) or ".." in purelib.parts:
+        raise PackageVerificationError("The Python package directory lies outside the verification environment")
+    return purelib / "chameleon"
+
+
+def _check_directory(path: Path, names: set[str]) -> None:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or not _unlinked(info) or path.resolve(strict=True) != path:
+        raise PackageVerificationError("An installed package directory is linked or invalid")
+    with os.scandir(path) as entries:
+        present = {entry.name for entry in islice(entries, len(names) + 1)}
+    if present != names:
+        raise PackageVerificationError("The installed package inventory differs from the reviewed wheel")
+
+
+def _check_installed_files(
+    package: Path, modules: dict[str, bytes], workspace_assets: dict[str, bytes] | None,
+) -> None:
+    """Check the fresh --no-compile install before importing any Chameleon modules."""
+    names = {Path(name).name for name in modules}
+    if workspace_assets is not None:
+        names.add("_workspace")
+    try:
+        _check_directory(package, names)
+        if workspace_assets is not None:
+            _check_directory(package / "_workspace", set(_WORKSPACE))
+        for name, expected in (modules | (workspace_assets or {})).items():
+            data = _read_input(package.parent / name)
+            if sha256(data).digest() != expected:
+                raise PackageVerificationError("The installed package bytes differ from the reviewed wheel")
+    except (OSError, RuntimeError, PackageBuildError) as exc:
+        raise PackageVerificationError("Could not verify the installed package files at their original paths") from exc
+
+
+_IMPORT_PROBE = """
+import hashlib, json, sys
+from pathlib import Path
+import chameleon
+if Path(chameleon.__file__).resolve(strict=True) != Path(sys.argv[1]) / "__init__.py":
+    sys.exit(1)
+expected = json.loads(sys.argv[2])
+if expected is not None:
+    from chameleon.research_http import _workspace_assets
+    loaded = {route.decode("ascii"): hashlib.sha256(data).hexdigest()
+              for route, (data, _) in _workspace_assets().items()}
+    if loaded != expected:
+        sys.exit(1)
+"""
+
+
+def _check_installed_import(
+    python: Path, package: Path, workspace_assets: dict[str, bytes] | None, directory: Path, environment: dict[str, str],
+) -> None:
+    routes = None
+    if workspace_assets is not None:
+        routes = {
+            "/workspace": workspace_assets["chameleon/_workspace/workspace.html"].hex(),
+            "/workspace/app": workspace_assets["chameleon/_workspace/workspace.js"].hex(),
+            "/workspace/style": workspace_assets["chameleon/_workspace/workspace.css"].hex(),
+        }
+    _run_step((str(python), "-I", "-B", "-c", _IMPORT_PROBE, str(package), json.dumps(routes)),
+              directory, environment, label="verify the installed Python import and selected workspace routes")
+
+
 def verify_package_install(
     wheel: Path, *, workspace: bool = False, wheel_sha256: str | None = None,
 ) -> dict[str, object]:
@@ -227,8 +296,9 @@ def verify_package_install(
         if wheel_sha256 is not None and digest != wheel_sha256:
             raise PackageVerificationError("The selected wheel does not match the recorded SHA-256")
         workspace_assets = _checkout_workspace_assets() if workspace else None
+        modules = _checkout_modules()
         _verify_archive(raw, distribution=distribution, version=version, workspace_assets=workspace_assets,
-                        license_bytes=_read_input(_ROOT / "LICENSE", nonempty=True), modules=_checkout_modules())
+                        license_bytes=_read_input(_ROOT / "LICENSE", nonempty=True), modules=modules)
         world = load_world(_ROOT / _WORLD_PATH)
         temporary_parent = Path(gettempdir()).resolve(strict=True)
         if temporary_parent.is_relative_to(_ROOT):
@@ -251,6 +321,12 @@ def verify_package_install(
             launcher = scripts / f"chameleon{suffix}"
             if not launcher.is_file():
                 raise PackageVerificationError("The installed wheel is missing the Chameleon console launcher")
+            info = launcher.lstat()
+            if not _unlinked(info) or info.st_nlink != 1 or not info.st_size or launcher.resolve(strict=True) != launcher:
+                raise PackageVerificationError("The installed Chameleon console launcher is linked or empty")
+            package = _package_root(virtualenv)
+            _check_installed_files(package, modules, workspace_assets)
+            _check_installed_import(python, package, workspace_assets, directory, environment)
             verified = json.loads(_run_installed_cli(launcher, config, directory, environment))
         expected = {"ok": True, "world_sha256": world.sha256, "world": world.settings()}
         if json.dumps(verified, sort_keys=True) != json.dumps(expected, sort_keys=True):
@@ -259,6 +335,7 @@ def verify_package_install(
             "ok": True, "scope": "verified-local-wheel-install", "variant": "workspace" if workspace else "core",
             "distribution": distribution, "version": version, "wheel_sha256": digest,
             "wheel_sha256_pinned": wheel_sha256 is not None,
+            "installed_module_count": len(modules),
             "world_sha256": world.sha256,
         }
         if workspace_assets is not None:

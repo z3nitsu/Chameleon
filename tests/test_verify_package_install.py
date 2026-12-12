@@ -75,6 +75,56 @@ def _wheel(members, *, record=None, linked=None):
 
 
 class VerifyPackageInstallTests(unittest.TestCase):
+    def installed_package(self, root, *, workspace=False):
+        package = verify._package_root(root)
+        assets = {} if workspace else None
+        for name, data in _members(workspace=workspace).items():
+            if not name.startswith("chameleon/"):
+                continue
+            path = package.parent / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(data)
+            if name.startswith("chameleon/_workspace/"):
+                assets[name] = sha256(data).digest()
+        return package, assets
+
+    def test_installed_files_detect_changes_missing_files_and_unreviewed_imports(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        package, assets = self.installed_package(root, workspace=True)
+        self.assertTrue(package.is_relative_to(root))
+        verify._check_installed_files(package, _MODULES, assets)
+        for name in (*_MODULES, *assets):
+            with self.subTest(name=name):
+                path = package.parent / name
+                data = path.read_bytes()
+                path.write_bytes(data + b"changed")
+                with self.assertRaisesRegex(verify.PackageVerificationError, "installed package bytes"):
+                    verify._check_installed_files(package, _MODULES, assets)
+                path.unlink()
+                with self.assertRaisesRegex(verify.PackageVerificationError, "inventory"):
+                    verify._check_installed_files(package, _MODULES, assets)
+                path.write_bytes(data)
+        for name in ("extra.py", "__main__.pyc", "_workspace/extra.html"):
+            with self.subTest(name=name):
+                path = package / name
+                path.touch()
+                with self.assertRaisesRegex(verify.PackageVerificationError, "inventory"):
+                    verify._check_installed_files(package, _MODULES, assets)
+                path.unlink()
+        with self.assertRaisesRegex(verify.PackageVerificationError, "inventory"):
+            verify._check_installed_files(package, _MODULES, None)
+        with patch.object(verify.sysconfig, "get_path", return_value=str(root.parent)):
+            with self.assertRaisesRegex(verify.PackageVerificationError, "outside"):
+                verify._package_root(root)
+
+    def test_installed_readback_refuses_hard_linked_module(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        package, _ = self.installed_package(root)
+        verify._check_installed_files(package, _MODULES, None)
+        (root / "other.py").hardlink_to(package / "__main__.py")
+        with self.assertRaisesRegex(verify.PackageVerificationError, "original paths"):
+            verify._check_installed_files(package, _MODULES, None)
+
     def check_archive(self, raw, *, workspace=False, built_assets=None):
         assets = None
         if workspace:
@@ -213,7 +263,12 @@ class VerifyPackageInstallTests(unittest.TestCase):
                 self.assertEqual(Path(argv[-1]), directory / _WHEEL)
                 scripts = Path(argv[0]).parent
                 scripts.mkdir(parents=True)
-                (scripts / ("chameleon.exe" if os.name == "nt" else "chameleon")).touch()
+                (scripts / ("chameleon.exe" if os.name == "nt" else "chameleon")).write_bytes(b"launcher")
+                self.installed_package(directory / "venv")
+            if "-c" in argv:
+                self.assertEqual(argv[1:5], ("-I", "-B", "-c", verify._IMPORT_PROBE))
+                self.assertEqual(Path(argv[5]), verify._package_root(directory / "venv"))
+                self.assertIsNone(json.loads(argv[6]))
 
         def validate(argv, *, cwd, env, stdin, stdout, stderr, timeout, check):
             scripts, name = ("Scripts", "chameleon.exe") if os.name == "nt" else ("bin", "chameleon")
@@ -236,7 +291,8 @@ class VerifyPackageInstallTests(unittest.TestCase):
         ):
             report = verify.verify_package_install(path, wheel_sha256=sha256(original).hexdigest())
             self.assertIs(report["wheel_sha256_pinned"], True)
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(report["installed_module_count"], len(_MODULES))
             launch.assert_called_once()
             launch.side_effect = OSError("The installed launcher exists but cannot execute")
             with self.assertRaisesRegex(verify.PackageVerificationError, "console launcher failed"):

@@ -34,7 +34,9 @@ python -B -m tools.verify_package_install "$wheel" --workspace --wheel-sha256 "$
 
 The receipt reports `wheel_sha256_pinned` as true when the independent digest was supplied and matched. A digest calculated only from a newly received file cannot establish its origin.
 
-The verifier checks the archive inventory, `RECORD` hashes and sizes, tracked Python sources, package metadata, and licenses. For the workspace wheel it matches the exact HTML, CSS, and JavaScript bytes to the local build. It installs the verified bytes offline in a fresh temporary virtual environment outside the checkout and runs that environment's console launcher to validate the canonical Blackout configuration. Its report includes the wheel and world SHA-256 digests and, for the workspace variant, the digest of each bundled asset. The installed browser suite exercises the workspace. [Browser verification](RESEARCH.md#browser-workspace)
+The verifier checks the archive inventory, `RECORD` hashes and sizes, tracked Python sources, package metadata and licenses. For a workspace wheel it matches the HTML, CSS and JavaScript bytes to the local build. It installs the verified bytes offline in a fresh temporary virtual environment outside the checkout.
+
+Before importing Chameleon, the verifier checks the installed package directories and each file against the reviewed inventory and digests. An isolated interpreter confirms the import location. For workspace builds it also loads all three browser routes and checks their bytes. Finally, the installed console launcher must validate the canonical Blackout configuration. The receipt includes the wheel and world digests, `installed_module_count` and the digest of each selected workspace asset. Run the [installed browser suite](RESEARCH.md#browser-workspace) to exercise the interactive features.
 
 On Windows, use `TMPDIR` to select a short private temporary directory outside the checkout if the default path exceeds pip's path limits or contains `#!`. Pip's Windows console launcher embeds the virtual environment's interpreter path, and `#!` in that path can prevent it from starting.
 
