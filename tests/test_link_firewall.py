@@ -22,10 +22,10 @@ POLICY = SimulatorLinkPolicy(
 )
 
 
-def _saved_fixture() -> list[dict]:
+def _saved_fixture(policy: SimulatorLinkPolicy | None = None) -> list[dict]:
     # Synthetic listing with the native metainfo and handle envelope.
     objects = [{"metainfo": {"version": "1.1.6", "release_name": "test fixture", "json_schema_version": 1}}]
-    for handle, command in enumerate(json.loads(render_link_firewall(POLICY))["nftables"], 10):
+    for handle, command in enumerate(json.loads(render_link_firewall(policy or POLICY))["nftables"], 10):
         entry = next(iter(command.values()))
         body = next(iter(entry.values()))
         body["handle"] = handle
@@ -160,6 +160,19 @@ class LinkFirewallTests(unittest.TestCase):
         self.assertFalse(facts.live_containment_verified)
         with self.assertRaises(LinkFirewallError):
             inspect_link_firewall(replace(POLICY, bridge=LinkBridge("other_bridge", 10)), ruleset_json=raw)
+
+    def test_exclusive_fixture_rejects_unrelated_tables_without_changing_host_inspection(self):
+        raw = _encode(_saved_fixture())
+        self.assertEqual(
+            inspect_link_firewall(POLICY, ruleset_json=raw, exclusive=True),
+            inspect_link_firewall(POLICY, ruleset_json=raw),
+        )
+        listing = _encode([*_saved_fixture(), {"table": {"family": "inet", "name": "other", "handle": 91}}])
+        inspect_link_firewall(POLICY, ruleset_json=listing)
+        with self.assertRaises(LinkFirewallError):
+            inspect_link_firewall(POLICY, ruleset_json=listing, exclusive=True)
+        with self.assertRaises(LinkFirewallError):
+            inspect_link_firewall(POLICY, ruleset_json=listing, exclusive=0)
 
     def test_native_dependency_elision(self):
         entries = _saved_fixture()

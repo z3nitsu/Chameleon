@@ -292,18 +292,25 @@ def _group_objects(objects: list[tuple[str, _Object]]) -> dict[tuple[object, ...
     return groups
 
 
-def inspect_link_firewall(policy: SimulatorLinkPolicy, *, ruleset_json: bytes) -> LinkFirewallFacts:
+def inspect_link_firewall(
+    policy: SimulatorLinkPolicy, *, ruleset_json: bytes, exclusive: bool = False,
+) -> LinkFirewallFacts:
     """Verify exact bridge and netdev rule semantics in a saved full ruleset.
 
     Supply native `nft --json --handle list ruleset` output with the standard
     symbolic protocol names and all objects, from the enrolled namespace.
     Kernel handles and object ordering across chains are immaterial. Other
     bridge or device hooks and all flowtables are rejected from the listing.
-    Ordinary IP-family hooks still require independent review.
+    Ordinary IP-family hooks still require independent review. In a dedicated
+    fixture namespace, exclusive inspection refuses all unrelated tables.
     """
+    if type(exclusive) is not bool:
+        raise LinkFirewallError("The firewall scope must be an explicit boolean")
     expected = _policy_objects(policy)
     version, entries = _read_entries(ruleset_json)
     actual = _scope_entries(entries)
+    if exclusive and len(actual) != len(entries):
+        raise LinkFirewallError("The dedicated fixture contains unrelated nftables objects")
     wanted = [next(iter(entry.items())) for entry in expected]
     if _group_objects(actual) != _group_objects(wanted):
         raise LinkFirewallError("Saved bridge or per-TAP ingress rules differ from the enrolled policy")

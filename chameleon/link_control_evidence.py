@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Fixed, non-routable bridge fixture frames and version 2 TAP observations."""
+"""Fixed bridge fixture policy, non-routable frames and TAP observations."""
 
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address
@@ -8,8 +8,13 @@ import struct
 from .config import ConfigurationError, decode_json_object
 from .evidence_manifest import canonical_json
 from .simulation import ANALYSIS_ADDRESS, SIMULATOR_ADDRESS
+from .simulator_link import LinkBridge, LinkEndpoint, SimulatorLinkPolicy
 
 
+FRAME_BRIDGE = "chqualbr0"
+FRAME_TAPS = ("chqualta0", "chqualtb0")
+MAX_LISTING_BYTES = 48 * 1024
+LISTING_CHUNK_BYTES = 1920
 FRAME_MACS = ("02:00:00:00:78:01", "02:00:00:00:78:02")
 BRIDGE_MAC = "02:00:00:00:77:01"
 QUIET_WINDOW_NS = 400_000_000
@@ -25,6 +30,15 @@ class LinkControl:
     name: str
     frame: bytes
     allowed: bool
+
+
+def bridge_frame_policy(bridge_ifindex: int) -> SimulatorLinkPolicy:
+    """Return the dedicated guest fixture policy at the observed bridge index."""
+    return SimulatorLinkPolicy(
+        LinkEndpoint("00000000-0000-4000-8000-000000000001", FRAME_TAPS[0], FRAME_MACS[0], pci_bus=1),
+        LinkEndpoint("00000000-0000-4000-8000-000000000002", FRAME_TAPS[1], FRAME_MACS[1], pci_bus=1),
+        LinkBridge(FRAME_BRIDGE, bridge_ifindex),
+    )
 
 
 def _mac(address: str) -> bytes:

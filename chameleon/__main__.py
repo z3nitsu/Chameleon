@@ -518,7 +518,9 @@ def main(argv: list[str] | None = None) -> int:
     link = operations.add_parser("verify-link-qualification", help="Verify retained guest bridge qualification records")
     link.add_argument("console", type=Path, help="Original console from the bridge qualification guest")
     link.add_argument("--sha256", required=True, help="Previously recorded SHA-256 of the console bytes")
-    link.add_argument("--ruleset-sha256", required=True, help="Previously recorded SHA-256 of the inspected ruleset")
+    link_pin = link.add_mutually_exclusive_group(required=True)
+    link_pin.add_argument("--ruleset-sha256", help="Version 1 or 2 digest of the inspected ruleset")
+    link_pin.add_argument("--rendered-sha256", help="Version 3 policy digest from the bridge frame image receipt")
     paired_link = operations.add_parser(
         "verify-paired-link-qualification", help="Verify the retained guest paired link qualification record",
     )
@@ -1151,6 +1153,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 output = {"ok": True, **verify_link_qualification_console(
                     args.console, sha256=args.sha256, ruleset_sha256=args.ruleset_sha256,
+                    rendered_sha256=args.rendered_sha256,
                 )}
             elif args.action == "verify-paired-link-qualification":
                 from .paired_link_qualification_console import verify_paired_link_qualification_console

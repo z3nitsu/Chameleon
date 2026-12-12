@@ -37,10 +37,7 @@ _IP = "/usr/sbin/ip"
 _NFT = "/usr/sbin/nft"
 _BUSYBOX = "/bin/busybox"
 _ENV = {"LANG": "C", "LC_ALL": "C"}
-_BRIDGE = "chqualbr0"
-_TAPS = ("chqualta0", "chqualtb0")
 _HOST_TAP_MACS = ("02:00:00:00:77:02", "02:00:00:00:77:03")
-_DOMAIN_UUIDS = ("00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002")
 _TUNSETIFF = 0x400454CA  # Linux x86-64 _IOW('T', 202, int).
 _IFF_TAP = 0x0002
 _IFF_NO_PI = 0x1000
@@ -48,7 +45,6 @@ _IFF_TUN_EXCL = 0x8000
 _IFREQ = struct.Struct("=16sH22x")
 _COMMAND_TIMEOUT = 3.0
 _DELIVERY_SECONDS = 1.0
-_RULESET_EVIDENCE_LIMIT = 48 * 1024
 
 
 class QualificationError(RuntimeError):
@@ -56,7 +52,54 @@ class QualificationError(RuntimeError):
 
 
 def _report(status: str) -> None:
-    print(f"CHAMELEON_LINK_QUALIFICATION_V2 {status}", flush=True)
+    print(f"CHAMELEON_LINK_QUALIFICATION_V3 {status}", flush=True)
+
+
+def _configure_frame_console(fd: int) -> None:
+    import fcntl
+    import termios
+
+    info = os.fstat(fd)
+    if (
+        not stat.S_ISCHR(info.st_mode) or (os.major(info.st_rdev), os.minor(info.st_rdev)) != (4, 64)
+        or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_WRONLY
+    ):
+        raise QualificationError("The fixture requires output-only ttyS0")
+    try:
+        attrs = termios.tcgetattr(fd)
+        attrs[0] &= ~(termios.IXON | termios.IXOFF | termios.IXANY)
+        attrs[1] &= ~termios.OPOST
+        attrs[2] &= ~(termios.CRTSCTS | termios.CSIZE | termios.PARENB | termios.CSTOPB)
+        attrs[2] |= termios.CLOCAL | termios.CS8
+        attrs[3] &= ~(termios.ECHO | termios.ECHONL)
+        attrs[4] = attrs[5] = termios.B115200
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        if termios.tcgetattr(fd)[5] != termios.B115200:
+            raise QualificationError("The fixture requires a 115200 baud console")
+    except termios.error as exc:
+        raise QualificationError("Could not configure the fixture console") from exc
+
+
+def _report_shutdown(status: str) -> None:
+    import termios
+
+    _report(status)
+    try:
+        # The provider's external deadline also bounds a stalled UART.
+        termios.tcdrain(sys.stdout.fileno())
+    except (OSError, termios.error):
+        _report("FAIL CONSOLE_DRAIN")
+
+
+def _report_listing(listing: bytes) -> None:
+    from chameleon.link_control_evidence import LISTING_CHUNK_BYTES, MAX_LISTING_BYTES
+
+    if not 0 < len(listing) <= MAX_LISTING_BYTES:
+        raise QualificationError("The guest firewall listing exceeds the console evidence budget")
+    _report(f"RULESET_SIZE {len(listing)}")
+    for offset in range(0, len(listing), LISTING_CHUNK_BYTES):
+        chunk = b64encode(listing[offset:offset + LISTING_CHUNK_BYTES]).decode("ascii")
+        _report(f"RULESET_BYTES {offset} {chunk}")
 
 
 def _visible(message: str) -> str:
@@ -72,8 +115,8 @@ def _check_guest(marker: bytes = b"chameleon.link_qualification=1") -> None:
         tokens = _read_entry(proc, "cmdline", 4096).split()
     finally:
         os.close(proc)
-    if b"--" in tokens:
-        raise QualificationError("Unexpected init argument separator")
+    if b"--" in tokens or [token for token in tokens if token.startswith(b"chameleon.")] != [marker]:
+        raise QualificationError("Unexpected qualification boot arguments")
     for expected in (marker, b"ipv6.disable=1"):
         key = expected.partition(b"=")[0] + b"="
         if [token for token in tokens if token.startswith(key)] != [expected]:
@@ -161,10 +204,11 @@ def _open_tap(stack: ExitStack, name: str) -> int:
 
 def _tap_counts(indices: tuple[int, int], bridge: int) -> dict[str, dict[str, int]]:
     from dataclasses import asdict
+    from chameleon.link_control_evidence import FRAME_TAPS
     from chameleon.route_netlink import inspect_link_counters
 
     counts = {}
-    for role, index, tap in zip(("analysis", "simulator"), indices, _TAPS, strict=True):
+    for role, index, tap in zip(("analysis", "simulator"), indices, FRAME_TAPS, strict=True):
         link, counters = inspect_link_counters(index, expected_name=tap)
         if (
             not link.admin_up or link.master_ifindex != bridge or link.kind != "tun" or link.tun_mode != "tap"
@@ -211,7 +255,8 @@ def _exercise_controls(taps: tuple[int, int], bridge: int, indices: tuple[int, i
 
 def _inspect_hooks(link: SimulatorLinkPolicy, ruleset_sha256: str) -> LinkHookInventoryFacts:
     from chameleon.host_link_identity import pin_network_namespace
-    from chameleon.link_firewall import MAX_FIREWALL_JSON_BYTES, inspect_link_firewall
+    from chameleon.link_control_evidence import MAX_LISTING_BYTES
+    from chameleon.link_firewall import inspect_link_firewall
     from chameleon.link_hook_inventory import inspect_link_hook_inventory
     from chameleon.link_topology import LinkTopologyPolicy
     from chameleon.netfilter_hook_reader import read_link_hook_inventory
@@ -220,11 +265,12 @@ def _inspect_hooks(link: SimulatorLinkPolicy, ruleset_sha256: str) -> LinkHookIn
         interfaces = dict(socket.if_nameindex())
         policy = LinkTopologyPolicy(
             link=link, namespace=namespace.identity,
-            analysis_ifindex=socket.if_nametoindex(_TAPS[0]), simulator_ifindex=socket.if_nametoindex(_TAPS[1]),
+            analysis_ifindex=socket.if_nametoindex(link.analysis.tap_name),
+            simulator_ifindex=socket.if_nametoindex(link.simulator.tap_name),
         )
         observation = read_link_hook_inventory(policy, namespace=namespace, operator_authorized=True)
         facts = inspect_link_hook_inventory(policy, observation=observation)
-        after = inspect_link_firewall(link, ruleset_json=_list_ruleset(MAX_FIREWALL_JSON_BYTES))
+        after = inspect_link_firewall(link, ruleset_json=_list_ruleset(MAX_LISTING_BYTES), exclusive=True)
         namespace.recheck()
         if dict(socket.if_nameindex()) != interfaces or after.ruleset_sha256 != ruleset_sha256:
             raise QualificationError("The enrolled guest link or ruleset changed during inspection")
@@ -238,7 +284,7 @@ def _checked_transfers(taps: tuple[int, int], policy: SimulatorLinkPolicy, rules
     initial = _inspect_hooks(policy, ruleset_sha256)
     _report(f"HOOKS_READY {initial.query_count} {initial.matched_registrations}")
     devices = dict(initial.enrolled_devices)
-    _exercise_controls(taps, policy.bridge.ifindex, (devices[_TAPS[0]], devices[_TAPS[1]]))
+    _exercise_controls(taps, policy.bridge.ifindex, (devices[policy.analysis.tap_name], devices[policy.simulator.tap_name]))
     final = _inspect_hooks(policy, ruleset_sha256)
     if final != initial:
         raise QualificationError("The namespace, TAP identities or firewall observations changed across the controls")
@@ -247,10 +293,11 @@ def _checked_transfers(taps: tuple[int, int], policy: SimulatorLinkPolicy, rules
 
 def _qualify() -> None:
     from chameleon.link_firewall import (
-        MAX_FIREWALL_JSON_BYTES, LinkFirewallError, inspect_link_firewall, render_link_firewall,
+        MAX_FIREWALL_JSON_BYTES, inspect_link_firewall, render_link_firewall,
     )
-    from chameleon.link_control_evidence import BRIDGE_MAC, FRAME_MACS
-    from chameleon.simulator_link import LinkBridge, LinkEndpoint, SimulatorLinkPolicy
+    from chameleon.link_control_evidence import (
+        BRIDGE_MAC, FRAME_BRIDGE as _BRIDGE, FRAME_TAPS as _TAPS, MAX_LISTING_BYTES, bridge_frame_policy,
+    )
 
     stage = "LINK_SETUP"
     try:
@@ -260,11 +307,7 @@ def _qualify() -> None:
                   "type", "bridge", "stp_state", "0", "vlan_filtering", "0"))
             for tap, mac in zip(_TAPS, _HOST_TAP_MACS, strict=True):
                 _run((_IP, "link", "set", "dev", tap, "address", mac, "master", _BRIDGE))
-            analysis, simulator = (
-                LinkEndpoint(uuid, tap, mac, pci_bus=1)
-                for uuid, tap, mac in zip(_DOMAIN_UUIDS, _TAPS, FRAME_MACS, strict=True)
-            )
-            policy = SimulatorLinkPolicy(analysis, simulator, LinkBridge(_BRIDGE, socket.if_nametoindex(_BRIDGE)))
+            policy = bridge_frame_policy(socket.if_nametoindex(_BRIDGE))
 
             stage = "RULESET_LOAD"
             rendered = render_link_firewall(policy)
@@ -272,15 +315,9 @@ def _qualify() -> None:
                 raise QualificationError("Rendered policy exceeds its byte limits")
             _load_ruleset(rendered)
             stage = "RULESET_INSPECT"
-            listing = _list_ruleset(MAX_FIREWALL_JSON_BYTES)
-            try:
-                firewall = inspect_link_firewall(policy, ruleset_json=listing)
-            except LinkFirewallError:
-                if len(listing) <= _RULESET_EVIDENCE_LIMIT:
-                    for offset in range(0, len(listing), 1920):
-                        chunk = b64encode(listing[offset:offset + 1920]).decode("ascii")
-                        _report(f"RULESET_BYTES {offset} {chunk}")
-                raise
+            listing = _list_ruleset(MAX_LISTING_BYTES)
+            _report_listing(listing)
+            firewall = inspect_link_firewall(policy, ruleset_json=listing, exclusive=True)
             _report(f"RULESET_MATCHED {firewall.ruleset_sha256}")
 
             stage = "LINK_ACTIVATION"
@@ -324,9 +361,15 @@ def main() -> int:
         _report("REFUSED INVOCATION")
         return 2
     try:
-        if os.geteuid() != 0 or os.uname().machine != "x86_64" or len(sys.argv) != 1:
+        if (
+            os.getresuid() != (0, 0, 0) or os.getresgid() != (0, 0, 0)
+            or os.uname().machine != "x86_64" or len(sys.argv) != 1
+            or sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 14)
+            or not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode)
+        ):
             raise QualificationError("Unsupported invocation")
         _check_guest()
+        _configure_frame_console(sys.stdout.fileno())
     except (ImportError, OSError, ValueError, QualificationError):
         _park_init("REFUSED GUEST_GUARD")
 
@@ -336,7 +379,7 @@ def main() -> int:
     except ImportError:
         _report("FAIL RUNTIME")
     finally:
-        _poweroff()
+        _poweroff(reporter=_report_shutdown)
 
 
 if __name__ == "__main__":
