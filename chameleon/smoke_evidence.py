@@ -478,12 +478,51 @@ class _StagedResources:
     events: tuple[Event, ...]
 
     @classmethod
-    def decode(cls, capture: bytes, run_id: str) -> _StagedResources:
+    def decode(
+        cls, capture: bytes, run_id: str, *, expected_generation: tuple[int, int] | None = None,
+    ) -> _StagedResources:
         try:
-            events = normalize_qemu_resource_capture(capture, experiment_id=run_id, artifact_id=_RESOURCE_ID)
+            events = normalize_qemu_resource_capture(
+                capture, experiment_id=run_id, artifact_id=_RESOURCE_ID, expected_generation=expected_generation,
+            )
         except QemuResourceCaptureError as exc:
             raise SmokeEvidenceError("Smoke resource capture failed its run or format checks") from exc
         return cls(capture, events)
+
+
+def _sample_coverage(events: tuple[Event, ...]) -> CoverageRecord:
+    """Bound the positive QEMU observations without claiming continuous coverage."""
+    if not events:
+        return CoverageRecord(_RESOURCE_ID, EventType.RESOURCE_SAMPLE, CoverageStatus.UNAVAILABLE, None, None, None)
+    first, last = events[0].observed_at, events[-1].observed_at
+    return CoverageRecord(
+        _RESOURCE_ID, EventType.RESOURCE_SAMPLE, CoverageStatus.PARTIAL,
+        first, replace(last, timestamp=int(last.timestamp) + 1), _RESOURCE_ID,
+    )
+
+
+def _stage_resource_prefix(
+    directory: Path, published: Path, staged: _StagedResources, previous: _StagedResources | None,
+) -> None:
+    path = directory / "resources.stage"
+    if previous is not None:
+        if previous.capture == staged.capture:
+            try:
+                _sync_directory(directory)
+            except OSError as exc:
+                raise SmokeResourceWriteError("Could not durably stage smoke resource evidence") from exc
+            return
+        # The snapshot header's count grows. Preserve every byte of each
+        # earlier record, including its timestamp and counter units.
+        start = staged.events[0].raw_ref.offset
+        previous_start = previous.events[0].raw_ref.offset
+        if len(staged.events) <= len(previous.events) or not staged.capture[start:].startswith(
+            previous.capture[previous_start:]
+        ):
+            raise SmokeEvidenceError("Smoke resource capture must preserve all earlier framed samples")
+    if _present(published):
+        raise SmokeEvidenceError("Smoke resource capture cannot change a published experiment")
+    _replace_resources(path, staged.capture)
 
 
 @dataclass(frozen=True, slots=True)
@@ -612,18 +651,7 @@ def _assess(
     coverage, complete = _coverage(trace, credible, limitations, fixture_id=fixture_id)
     if reservation.resource_capture:
         limitations.append("Host QEMU resource evidence consists of discrete cumulative CPU and approximate RSS samples.")
-        if resources is None:
-            resource_coverage = CoverageRecord(
-                QEMU_RESOURCE_COLLECTOR.id, EventType.RESOURCE_SAMPLE, CoverageStatus.UNAVAILABLE, None, None, None,
-            )
-        else:
-            first_time = resources.events[0].observed_at
-            last_time = resources.events[-1].observed_at
-            resource_coverage = CoverageRecord(
-                QEMU_RESOURCE_COLLECTOR.id, EventType.RESOURCE_SAMPLE, CoverageStatus.PARTIAL,
-                first_time, replace(last_time, timestamp=int(last_time.timestamp) + 1), _RESOURCE_ID,
-            )
-        coverage += (resource_coverage,)
+        coverage += (_sample_coverage(resources.events if resources is not None else ()),)
     status = EvidenceStatus.UNAVAILABLE
     if complete:
         status = EvidenceStatus.COMPLETE
@@ -714,25 +742,7 @@ class SmokeEvidenceStore:
             raise SmokeEvidenceError("Smoke reservation does not enroll resource capture")
         staged = _StagedResources.decode(capture, run_id)
         previous = self._resources(directory, reservation)
-        path = directory / "resources.stage"
-        if previous is not None:
-            if previous.capture == staged.capture:
-                try:
-                    _sync_directory(directory)
-                except OSError as exc:
-                    raise SmokeResourceWriteError("Could not durably stage smoke resource evidence") from exc
-                return
-            # The snapshot header's count grows. Preserve every byte of each
-            # earlier record, including its timestamp and counter units.
-            start = staged.events[0].raw_ref.offset
-            previous_start = previous.events[0].raw_ref.offset
-            if len(staged.events) <= len(previous.events) or not staged.capture[start:].startswith(
-                previous.capture[previous_start:]
-            ):
-                raise SmokeEvidenceError("Smoke resource capture must preserve all earlier framed samples")
-        if _present(self._root / run_id):
-            raise SmokeEvidenceError("Smoke resource capture cannot change a published experiment")
-        _replace_resources(path, staged.capture)
+        _stage_resource_prefix(directory, self._root / run_id, staged, previous)
 
     def stage_capture(
         self, run_id: str, capture: ConsoleCaptureResult, *, interrupted: bool = False

@@ -165,11 +165,13 @@ def _decode_resource_records(raw: bytes, run: bytes) -> tuple[_ResourceRecord, .
 
 def normalize_qemu_resource_capture(
     raw: bytes, *, experiment_id: str, artifact_id: str, source_sequence_start: int = 1,
+    expected_generation: tuple[int, int] | None = None,
 ) -> tuple[Event, ...]:
     """Normalize one complete frame series and retain each full record locator.
 
     The samples describe cumulative CPU and approximate sampled RSS for one
-    host QEMU process. Their clock is scoped to this capture. This codec makes
+    host QEMU process. Supply its admitted (PID, start ticks) to check identity.
+    Their clock is scoped to this capture. This codec makes
     no claim about collector readiness or coverage between samples.
     """
     run = _run_bytes(experiment_id)
@@ -178,6 +180,15 @@ def normalize_qemu_resource_capture(
     except EvidenceError as exc:
         raise QemuResourceCaptureError("Invalid resource capture artifact identity") from exc
     records = _decode_resource_records(raw, run)
+    if expected_generation is not None:
+        # The decoder has already checked that the whole series shares one generation.
+        first = records[0].observation
+        if (
+            type(expected_generation) is not tuple or len(expected_generation) != 2
+            or any(type(value) is not int for value in expected_generation)
+            or expected_generation != (first.pid, first.start_ticks)
+        ):
+            raise QemuResourceCaptureError("QEMU resource capture differs from the admitted process generation")
     if type(source_sequence_start) is not int or not 1 <= source_sequence_start <= MAX_COUNTER - len(records) + 1:
         raise QemuResourceCaptureError("Invalid resource capture source sequence")
     return tuple(Event.from_mapping({

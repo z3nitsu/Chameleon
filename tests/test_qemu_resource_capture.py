@@ -111,6 +111,13 @@ class QemuResourceCaptureTests(unittest.TestCase):
             with self.subTest(records=records), self.assertRaises(QemuResourceCaptureError):
                 encode_qemu_resource_capture(records, experiment_id=RUN)
 
+    def test_checks_external_generation_even_for_internally_consistent_samples(self):
+        data = capture((1, observation()), (2, observation()))
+        self.assertEqual(normalize(data, expected_generation=(PID, START)), normalize(data))
+        for changed in ((PID + 1, START), (PID, START + 1), (PID, float(START)), (PID,), [PID, START]):
+            with self.subTest(generation=changed), self.assertRaisesRegex(QemuResourceCaptureError, "admitted"):
+                normalize(data, expected_generation=changed)
+
     def test_enforces_sample_and_raw_size_caps(self):
         base = observation(comm=b"")
         record = observation(comm=b"x" * (MAX_QEMU_RESOURCE_STAT_BYTES - len(base.raw_stat)))

@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Reverify retained host QEMU resource observations from managed Blackout."""
 
-from dataclasses import replace
 from typing import cast
 
 from .blackout_profile import BLACKOUT_FIXTURE_DIGESTS, BLACKOUT_QUIET_FIXTURE_ID
 from .controller_lifecycle_evidence import CONTROLLER_LIFECYCLE_COLLECTOR, MAX_CONTROLLER_LIFECYCLE_BYTES
 from .evidence import EvidenceBundle
-from .evidence_manifest import CoverageRecord, CoverageStatus
 from .events import Event, EventType
 from .qemu_resource_capture import (
     MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR, QemuResourceCaptureError, normalize_qemu_resource_capture,
@@ -15,7 +13,7 @@ from .qemu_resource_capture import (
 from .smoke_capture import Stream
 from .smoke_evidence import (
     FIXTURE_STDOUT_COLLECTOR, QUIET_TRACE_COLLECTOR, SMOKE_CONSOLE_COLLECTOR, SMOKE_TRACE_COLLECTOR, SMOKE_WAIT_COLLECTOR,
-    _CONSOLE_ID, _STREAM_IDS, smoke_collector_profiles, smoke_required_coverage,
+    _CONSOLE_ID, _STREAM_IDS, _sample_coverage, smoke_collector_profiles, smoke_required_coverage,
 )
 
 
@@ -85,15 +83,7 @@ def read_blackout_resource_events(
         except QemuResourceCaptureError as exc:
             raise BlackoutResourceEvidenceError("The retained Blackout resource samples have invalid framing") from exc
 
-    coverage: tuple[CoverageRecord, ...] = ()
-    if expected:
-        first, last = expected[0].observed_at, expected[-1].observed_at
-        coverage = (CoverageRecord(
-            _RESOURCE_ID, EventType.RESOURCE_SAMPLE, CoverageStatus.PARTIAL,
-            first, replace(last, timestamp=int(last.timestamp) + 1), _RESOURCE_ID,
-        ),)
-    elif selected:
-        coverage = (CoverageRecord(_RESOURCE_ID, EventType.RESOURCE_SAMPLE, CoverageStatus.UNAVAILABLE, None, None, None),)
+    coverage = (_sample_coverage(expected),) if selected else ()
     recorded_coverage = tuple(
         scope for scope in manifest.coverage if (scope.collector_id, scope.event_type) not in required
     )
