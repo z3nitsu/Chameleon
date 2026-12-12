@@ -25,7 +25,7 @@ from chameleon.worlds import load_world
 from test_network_smoke_definition import BOOT as ANALYSIS_BOOT, PAIRED_IMAGE, PEER as ANALYSIS_PEER, inputs
 from test_network_smoke_evidence import result, transcript
 from test_network_smoke_store import DEPLOYMENT, EXAMPLES, RUN
-from test_paired_dns_capture_evidence import NAMESPACE, SOCKET, capture, envelope, tcp_control
+from test_paired_dns_capture_evidence import NAMESPACE, SOCKET, auxdata, capture, envelope, tcp_control
 import test_paired_network_smoke_store as startup_fixture
 from test_pcap import A_RECORD, dns, frame
 from test_simulator_paired_console import link_frame, ready_frame
@@ -123,6 +123,37 @@ class PairedDnsCaptureStoreTests(unittest.TestCase):
         reopened.stage_dns_capture(RUN, self.evidence)
         with self.assertRaisesRegex(EvidenceError, "differs"):
             reopened.stage_dns_capture(RUN, replace(self.evidence, kernel_packets=10))
+
+    def test_extended_receipt_survives_staging_restart_and_publication_for_both_profiles(self):
+        for tcp, run_id, _ in _PROFILE_RUNS:
+            with self.subTest(tcp=tcp):
+                self.prepare(run_id=run_id, include_tcp=tcp)
+                frames = (self.query, self.reply) * 32
+                observed = envelope(
+                    capture(*frames), run_id=run_id, include_tcp=tcp,
+                    packet_auxdata=(auxdata(self.query, 9), auxdata(self.reply, 129)) * 32,
+                )
+                self.assertGreater(len(observed.metadata_bytes), 2048)
+                self.store.stage_dns_capture(run_id, observed)
+                reopened = storage.NetworkSmokeEvidenceStore(self.root)
+                bundle = reopened.publish(self.terminal(run_id=run_id))
+                retained = storage.read_paired_dns_capture_evidence(bundle, expected_scope=_SCOPE, include_tcp=tcp)
+                self.assertEqual(retained, observed)
+                name = storage.TRANSPORT_METADATA_ARTIFACT if tcp else storage.DNS_METADATA_ARTIFACT
+                self.assertEqual(bundle.inspect(RawReference(name, 0, len(observed.metadata_bytes))), observed.metadata_bytes)
+
+    def test_resealed_receipt_with_swapped_auxiliary_frame_extents_fails_managed_verification(self):
+        self.prepare()
+        records = (auxdata(self.query, 9), auxdata(self.reply, 129))
+        observed = replace(self.evidence, packet_auxdata=records)
+        self.store.stage_dns_capture(RUN, observed)
+        bundle = self.store.publish(self.terminal())
+        changed = decode_json_object(observed.metadata_bytes)
+        changed["packet_auxdata_hex"] = b"".join(reversed(records)).hex()
+        altered = self._reseal(bundle, artifact_replacements={storage.DNS_METADATA_ARTIFACT: canonical_json(changed) + b"\n"})
+        events = altered.verify()
+        with self.assertRaisesRegex(EvidenceError, "DNS capture evidence is invalid"):
+            storage.verify_paired_packet_events(altered, verified_events=events)
 
     def test_selected_missing_is_unavailable_and_cannot_be_added_after_publication(self):
         self.prepare()

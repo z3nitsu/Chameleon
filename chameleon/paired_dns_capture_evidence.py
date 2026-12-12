@@ -15,6 +15,7 @@ from .network_frames import (
     _ETHERNET, _IPV4_PAYLOAD_OFFSET, _IPV4_PSEUDO, _IPV4_TYPE, _UDP, _UDP_PROTOCOL, _checksum, _ipv4_transport,
 )
 from .network_smoke_enrollment import AnalysisPeerEnrollment
+from .packet_auxdata import PACKET_AUXDATA_BYTES, validate_packet_auxdata
 from .packet_capture_pcap import (
     MAX_MANAGED_PCAP_BYTES, MAX_MANAGED_PCAP_RECORDS, PCAP_SNAPLEN, PacketCapturePcapError, _RECORD_HEADER,
     iter_managed_pcap,
@@ -26,7 +27,10 @@ from .simulator_peer_enrollment import SimulatorPeerEnrollment
 from .tcp_control_observation import TCP_CONTROL_COLLECTOR as PAIRED_TRANSPORT_PCAP_COLLECTOR
 from .tcp_control_observation import normalize_tcp_control_pcap
 
-MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES = 2048
+_LEGACY_METADATA_BYTES = 2048
+_AUXDATA_HEX_BYTES = 2 * PACKET_AUXDATA_BYTES
+MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES = _LEGACY_METADATA_BYTES + MAX_MANAGED_PCAP_RECORDS * _AUXDATA_HEX_BYTES
+_DNS_PROTOCOL_SCOPE = ("udp-dns",)
 _COMBINED_PROTOCOL_SCOPE = ("udp-dns", "tcp-http-control")
 _U32_MAX = 2**32 - 1
 _LIMITS = {"pcap_bytes": MAX_MANAGED_PCAP_BYTES, "packet_records": MAX_MANAGED_PCAP_RECORDS, "frame_bytes": PCAP_SNAPLEN}
@@ -90,6 +94,9 @@ class _CaptureResult(Protocol):
     def packet_records(self) -> int: ...
 
     @property
+    def packet_auxdata(self) -> tuple[bytes, ...]: ...
+
+    @property
     def kernel_packets(self) -> int: ...
 
     @property
@@ -131,11 +138,18 @@ def _check_brackets(before: PacketSocketExclusivity, after: PacketSocketExclusiv
         raise PairedDnsCaptureEvidenceError("Paired DNS capture observation brackets are out of order or overlap")
 
 
-def _check_pcap(pcap: bytes, packet_records: int) -> None:
+def _check_pcap(pcap: bytes, packet_records: int, packet_auxdata: tuple[bytes, ...] | None) -> None:
+    if packet_auxdata is not None and (type(packet_auxdata) is not tuple or len(packet_auxdata) != packet_records):
+        raise PairedDnsCaptureEvidenceError("Packet auxiliary records differ from the declared packet count")
+    actual = 0
     try:
-        actual = sum(1 for _ in iter_managed_pcap(pcap))
+        for actual, record in enumerate(iter_managed_pcap(pcap), start=1):
+            if packet_auxdata is not None and actual <= packet_records:
+                validate_packet_auxdata(packet_auxdata[actual - 1], record.frame)
     except PacketCapturePcapError as exc:
         raise PairedDnsCaptureEvidenceError(str(exc)) from exc
+    except ValueError as exc:
+        raise PairedDnsCaptureEvidenceError("Invalid auxiliary record for the retained PCAP frame") from exc
     if actual != packet_records:
         raise PairedDnsCaptureEvidenceError("The managed PCAP extent differs from its declared packet count")
 
@@ -158,6 +172,7 @@ class PairedDnsCaptureEvidence:
     kernel_drops: int
     limit: PcapIssue | None
     include_tcp: bool = False
+    packet_auxdata: tuple[bytes, ...] | None = field(default=None, repr=False)
     pcap_sha256: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -171,7 +186,7 @@ class PairedDnsCaptureEvidence:
             or self.kernel_packets - self.kernel_drops < self.packet_records
         ):
             raise PairedDnsCaptureEvidenceError("Paired DNS capture counters disagree with the retained packet count")
-        _check_pcap(self.pcap, self.packet_records)
+        _check_pcap(self.pcap, self.packet_records, self.packet_auxdata)
         if self.limit is not None and (
             type(self.limit) is not PcapIssue or self.limit not in _LIMIT_REASONS
             or self.kernel_packets - self.kernel_drops <= self.packet_records
@@ -187,10 +202,14 @@ class PairedDnsCaptureEvidence:
     @classmethod
     def from_capture(cls, result: _CaptureResult, *, include_tcp: bool = False) -> PairedDnsCaptureEvidence:
         """Validate a transport's completed capture without using a native backend."""
+        auxiliary = getattr(result, "packet_auxdata", None)
+        if auxiliary is None:
+            raise PairedDnsCaptureEvidenceError("A new paired capture requires kernel auxiliary records")
         return cls(
             run_id=result.run_id, before=result.before, after=result.after, closed=result.closed, pcap=result.pcap,
             packet_records=result.packet_records, kernel_packets=result.kernel_packets, kernel_drops=result.kernel_drops,
             limit=result.limit, include_tcp=include_tcp,
+            packet_auxdata=auxiliary,
         )
 
     @property
@@ -205,7 +224,10 @@ class PairedDnsCaptureEvidence:
             "packet_records": self.packet_records, "kernel_packets": self.kernel_packets, "kernel_drops": self.kernel_drops,
             "limit": None if self.limit is None else self.limit.value, "limits": _LIMITS, "capture_completeness": "unknown",
         }
-        if self.include_tcp:
+        if self.packet_auxdata is not None:
+            scope = _COMBINED_PROTOCOL_SCOPE if self.include_tcp else _DNS_PROTOCOL_SCOPE
+            metadata.update(schema_version=3, protocol_scope=list(scope), packet_auxdata_hex=b"".join(self.packet_auxdata).hex())
+        elif self.include_tcp:
             metadata.update(schema_version=2, protocol_scope=list(_COMBINED_PROTOCOL_SCOPE))
         return canonical_json(metadata) + b"\n"
 
@@ -285,6 +307,18 @@ def _fields(value: object, *names: str) -> dict[str, object]:
     return value
 
 
+def _auxiliary_records(value: object, count: object) -> tuple[bytes, ...]:
+    if (
+        type(value) is not str or type(count) is not int or not 0 <= count <= MAX_MANAGED_PCAP_RECORDS
+        or len(value) != count * _AUXDATA_HEX_BYTES
+    ):
+        raise PairedDnsCaptureEvidenceError("Packet auxiliary metadata has an invalid extent")
+    raw = bytes.fromhex(value)
+    if raw.hex() != value:
+        raise PairedDnsCaptureEvidenceError("Packet auxiliary metadata requires canonical lowercase hex")
+    return tuple(raw[i:i + PACKET_AUXDATA_BYTES] for i in range(0, len(raw), PACKET_AUXDATA_BYTES))
+
+
 def decode_paired_dns_capture_evidence(metadata: bytes, pcap: bytes, *, expected_run_id: str) -> PairedDnsCaptureEvidence:
     """Verify canonical run metadata and the exact accompanying PCAP bytes."""
     run = _require_run_id(expected_run_id)
@@ -293,12 +327,22 @@ def decode_paired_dns_capture_evidence(metadata: bytes, pcap: bytes, *, expected
     try:
         data = decode_json_object(metadata)
         version = data.get("schema_version")
-        if type(version) is not int or version not in (1, 2) or data.get("run_id") != run:
+        if type(version) is not int or version not in (1, 2, 3) or data.get("run_id") != run:
             raise PairedDnsCaptureEvidenceError("Paired DNS capture metadata belongs to another run or schema")
-        include_tcp = version == 2
-        _fields(data, *(_FIELDS | {"protocol_scope"} if include_tcp else _FIELDS))
-        if include_tcp and data["protocol_scope"] != list(_COMBINED_PROTOCOL_SCOPE):
-            raise PairedDnsCaptureEvidenceError("Paired transport capture metadata has an unsupported protocol scope")
+        auxiliary = None
+        if version == 3:
+            _fields(data, *_FIELDS, "protocol_scope", "packet_auxdata_hex")
+            if data["protocol_scope"] not in (list(_DNS_PROTOCOL_SCOPE), list(_COMBINED_PROTOCOL_SCOPE)):
+                raise PairedDnsCaptureEvidenceError("Paired capture metadata has an unsupported protocol scope")
+            include_tcp = data["protocol_scope"] == list(_COMBINED_PROTOCOL_SCOPE)
+            auxiliary = _auxiliary_records(data["packet_auxdata_hex"], data["packet_records"])
+        else:
+            if len(metadata) > _LEGACY_METADATA_BYTES:
+                raise PairedDnsCaptureEvidenceError("Legacy paired capture metadata exceeds its bounded extent")
+            include_tcp = version == 2
+            _fields(data, *(_FIELDS | {"protocol_scope"} if include_tcp else _FIELDS))
+            if include_tcp and data["protocol_scope"] != list(_COMBINED_PROTOCOL_SCOPE):
+                raise PairedDnsCaptureEvidenceError("Paired transport capture metadata has an unsupported protocol scope")
         if (
             type(pcap) is not bytes or len(pcap) > MAX_MANAGED_PCAP_BYTES or type(data["pcap_bytes"]) is not int
             or data["pcap_bytes"] != len(pcap) or data["pcap_sha256"] != sha256(pcap).hexdigest()
@@ -313,7 +357,7 @@ def decode_paired_dns_capture_evidence(metadata: bytes, pcap: bytes, *, expected
             run_id=run, before=before, after=after, closed=closed, pcap=pcap, packet_records=data["packet_records"],
             kernel_packets=data["kernel_packets"], kernel_drops=data["kernel_drops"],
             limit=None if data["limit"] is None else PcapIssue(data["limit"]),
-            include_tcp=include_tcp,
+            include_tcp=include_tcp, packet_auxdata=auxiliary,
         )
     except PairedDnsCaptureEvidenceError:
         raise

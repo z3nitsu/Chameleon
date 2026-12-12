@@ -7,16 +7,19 @@ import ctypes
 from dataclasses import replace
 import stat
 from struct import pack
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
 from chameleon import paired_dns_capture as capture
+from chameleon.controller import RunCancelled
+from chameleon.packet_capture_pcap import MAX_MANAGED_PCAP_BYTES, MAX_MANAGED_PCAP_RECORDS, iter_managed_pcap
 from chameleon.packet_socket_observation import (
     PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity, PacketSocketObservationError,
 )
 from chameleon.paired_dns_filter import PAIRED_DNS_CAPTURE_BYTES, compile_paired_dns_filter
-from chameleon.pcap import PcapStatus, normalize_pcap
+from chameleon.pcap import PcapIssue, PcapStatus, normalize_pcap
 import test_paired_admission as pair_fixture
 from test_paired_dns_filter import execute
 import test_paired_startup as startup_fixture
@@ -28,8 +31,14 @@ _AF_PACKET, _SOL_SOCKET, _SOL_PACKET = 17, 1, 263
 _SO_RCVBUF, _SO_ATTACH_FILTER, _SO_LOCK_FILTER, _SO_TIMESTAMPNS_NEW = 8, 26, 44, 64
 _SOCK_RAW, _SOCK_NONBLOCK, _SOCK_CLOEXEC = 3, 0x800, 0x80000
 _PACKET_STATISTICS, _PACKET_AUXDATA = 6, 8
+_USER, _CSUM_NOT_READY, _CSUM_VALID = 1, 1 << 3, 1 << 7
 _ETH_P_ALL, _ETH_P_IP = 0x0003, 0x0800
 _TIMESTAMPS = ((1_780_537_621, 456_123_001), (1_780_537_621, 456_123_007))
+
+
+def _auxdata(envelope):
+    raw, = (payload for level, kind, payload in envelope[1] if (level, kind) == (_SOL_PACKET, _PACKET_AUXDATA))
+    return raw
 
 
 class _Filter(ctypes.Structure):
@@ -188,7 +197,7 @@ class PairedDnsCaptureTests(unittest.TestCase):
         self.assertTrue(self.transport.closed)
         return self.closed
 
-    def envelope(self, *, reply=False, stamp=None, flags=0, packet_type=None, full_frame=None):
+    def envelope(self, *, reply=False, stamp=None, flags=0, packet_type=None, full_frame=None, status=_USER):
         link = self.policy.link
         source, destination = (link.simulator, link.analysis) if reply else (link.analysis, link.simulator)
         source_mac = bytes.fromhex(source.mac_address.replace(":", ""))
@@ -197,7 +206,7 @@ class PairedDnsCaptureTests(unittest.TestCase):
         transport = frame(message, response=reply) if full_frame is None else full_frame
         ethernet = destination_mac + source_mac + transport[12:]
         ancillary = [(_SOL_SOCKET, _SO_TIMESTAMPNS_NEW, pack("=qq", *(stamp or _TIMESTAMPS[reply]))),
-                     (_SOL_PACKET, _PACKET_AUXDATA, pack("=III4H", 1, len(ethernet), len(ethernet), 0, 14, 0, 0))]
+                     (_SOL_PACKET, _PACKET_AUXDATA, pack("=III4H", status, len(ethernet), len(ethernet), 0, 14, 0, 0))]
         if packet_type is None:
             packet_type = 4 if reply else 3
         return ethernet, ancillary, flags, (self.tap, _ETH_P_IP, packet_type, 1, source_mac)
@@ -207,7 +216,8 @@ class PairedDnsCaptureTests(unittest.TestCase):
         return capture.open_paired_dns_capture(self.startup, self.budget, operator_authorized=True, include_tcp=include_tcp)
 
     def test_filter_is_locked_before_tap_only_bind_and_pcap_preserves_both_directions(self):
-        query, response = self.envelope(), self.envelope(reply=True)
+        query = self.envelope(status=_USER | _CSUM_VALID)
+        response = self.envelope(reply=True, status=_USER | _CSUM_NOT_READY)
         response[1].reverse()
         self.transport.frames.extend((query, response))
         with self.capture() as opened:
@@ -228,12 +238,79 @@ class PairedDnsCaptureTests(unittest.TestCase):
         self.assertEqual((observed.run_id, observed.packet_records, observed.kernel_packets, observed.kernel_drops, observed.limit),
                          (self.budget.run_id, 2, 3, 1, None))
         self.assertEqual((observed.before, observed.after, observed.closed), (self.before, self.after, self.closed))
+        self.assertEqual(observed.packet_auxdata, (_auxdata(query), _auxdata(response)))
         records = tuple(pack("<4I", *stamp, len(item[0]), len(item[0])) + item[0]
                         for item, stamp in zip((query, response), _TIMESTAMPS, strict=True))
         self.assertEqual(observed.pcap, pack("<IHH4I", 0xA1B23C4D, 2, 4, 0, 0, 576, 1) + b"".join(records))
         decoded = normalize_pcap(observed.pcap, experiment_id=self.budget.run_id, artifact_id="analysis-tap-dns")
         self.assertEqual((decoded.health.status, decoded.health.submicrosecond_timestamps, len(decoded.matches)),
                          (PcapStatus.PARSED, 2, 1))
+
+    def test_empty_capture_reports_an_empty_auxiliary_tuple(self):
+        self.transport.statistics = pack("=II", 0, 0)
+        with self.capture() as opened:
+            result = opened.finish(self.budget)
+            self.assertIsNone(opened.checkpoint)
+        self.assertEqual((result.packet_records, result.packet_auxdata), (0, ()))
+
+    def test_later_batches_cannot_change_the_original_checkpoint(self):
+        # Identical frames can have different ancillary observations.
+        first = self.envelope(status=_USER | _CSUM_VALID)
+        second = self.envelope()
+        batch = capture._DRAIN_BATCH
+        self.transport.frames.extend([first] * batch + [second])
+        self.transport.statistics = pack("=II", batch + 1, 0)
+        with self.capture() as opened:
+            self.assertTrue(opened.drain(self.budget))
+            checkpoint = opened.checkpoint
+            self.assertEqual(checkpoint.packet_records, batch)
+            result = opened.finish(self.budget)
+            self.assertEqual(opened.checkpoint.packet_auxdata, result.packet_auxdata)
+        self.assertEqual(checkpoint.packet_auxdata, (_auxdata(first),) * batch)
+        self.assertEqual(result.packet_auxdata, checkpoint.packet_auxdata + (_auxdata(second),))
+        self.assertTrue(result.pcap.startswith(checkpoint.pcap))
+
+    def test_cancelled_batch_does_not_extend_the_last_bracketed_prefix(self):
+        first = self.envelope()
+        self.transport.frames.append(first)
+        cancellation = Event()
+        receive = self.transport.recvmsg
+
+        def cancel_after_read(*args):
+            packet = receive(*args)
+            cancellation.set()
+            return packet
+
+        with self.capture() as opened:
+            self.assertFalse(opened.drain(self.budget))
+            prior = opened.checkpoint
+            self.transport.frames.append(self.envelope(reply=True))
+            with patch.object(self.transport, "recvmsg", side_effect=cancel_after_read), self.assertRaises(RunCancelled):
+                opened.drain(replace(self.budget, cancellation=cancellation))
+            self.assertIs(opened.checkpoint, prior)
+            self.assertEqual(prior.packet_auxdata, (_auxdata(first),))
+            self.assertEqual(prior.pcap[40:], first[0])
+        self.assertEqual(self.transport.calls.count("receive"), 2)
+        self.assertEqual(self.transport.calls.count("close"), 1)
+
+    def test_packet_and_byte_limits_omit_auxiliary_data_for_the_first_unretained_frame(self):
+        for reason, packet in ((PcapIssue.RECORD_LIMIT, frame(dns())), (PcapIssue.CAPTURE_LIMIT, frame(bytes(512)))):
+            with self.subTest(reason=reason):
+                self.transport = _PacketSocket(self)
+                self.watch.reset_mock()
+                retained = self.envelope(full_frame=packet)
+                omitted = self.envelope(full_frame=packet, status=_USER | _CSUM_VALID)
+                count = min(MAX_MANAGED_PCAP_RECORDS, (MAX_MANAGED_PCAP_BYTES - 24) // (16 + len(packet)))
+                self.transport.frames.extend([retained] * count + [omitted])
+                self.transport.statistics = pack("=II", count + 1, 0)
+                with self.capture() as opened:
+                    result = opened.finish(self.budget)
+                    checkpoint = opened.checkpoint
+                self.assertEqual(self.transport.calls.count("receive"), count + 1)
+                for sample in (checkpoint, result):
+                    self.assertEqual((sample.limit, sample.packet_records), (reason, count))
+                    self.assertEqual(len(tuple(iter_managed_pcap(sample.pcap))), count)
+                    self.assertEqual(sample.packet_auxdata, (_auxdata(retained),) * count)
 
     def test_failed_filter_lock_closes_without_binding_or_observing_a_socket(self):
         self.transport.lock_succeeds = False
@@ -259,6 +336,7 @@ class PairedDnsCaptureTests(unittest.TestCase):
         records = [pack("<4I", *stamp, len(item[0]), len(item[0])) + item[0]
                    for stamp, item in zip(_TIMESTAMPS, (query, control), strict=True)]
         self.assertEqual(observed.pcap[24:], b"".join(records))
+        self.assertEqual(observed.packet_auxdata, (_auxdata(query), _auxdata(control)))
         self.assertEqual((observed.packet_records, observed.kernel_packets, observed.kernel_drops), (2, 2, 0))
 
     def test_out_of_scope_frame_direction_and_kernel_metadata_close_the_socket(self):
@@ -277,6 +355,9 @@ class PairedDnsCaptureTests(unittest.TestCase):
             "foreign sender metadata": (ethernet, ancillary, 0, (*address[:4], b"\xff" * 6)),
             "duplicate timestamp": (ethernet, [stamp, stamp], 0, address),
             "malformed timestamp": (ethernet, [(*stamp[:2], b"short"), aux], 0, address),
+            "short ancillary data": (ethernet, [stamp, (*aux[:2], aux[2][:-1])], 0, address),
+            "missing user flag": self.envelope(status=_CSUM_VALID),
+            "contradictory checksum status": self.envelope(status=_USER | _CSUM_NOT_READY | _CSUM_VALID),
             "unrepresentable nanoseconds": self.envelope(stamp=(1_780_537_621, 1_000_000_000)),
             "short native snapshot": (ethernet, [stamp, short_snapshot], 0, address),
             "accelerated VLAN": (ethernet, [stamp, vlan_metadata], 0, address),
@@ -306,6 +387,7 @@ class PairedDnsCaptureTests(unittest.TestCase):
             with self.assertRaises(capture.PairedDnsCaptureError) as caught:
                 opened.finish(self.budget)
             self.assertIs(opened.checkpoint, checkpoint)
+            self.assertEqual(checkpoint.packet_auxdata, (_auxdata(query),))
         self.assertIsInstance(caught.exception.__cause__, PacketSocketObservationError)
         self.assertEqual(self.transport.calls.count("receive"), 2)
         self.assertEqual(self.transport.calls.count("close"), 1)

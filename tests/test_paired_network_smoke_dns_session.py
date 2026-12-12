@@ -39,6 +39,7 @@ from chameleon.simulator_qdisc_sample import SimulatorQdiscSample
 from chameleon.smoke_journal import Mutation
 import test_paired_network_smoke_backend as fixture
 from test_network_smoke_measurement_evidence import _QDISC_SCRIPT, _console, _trace
+from test_paired_dns_capture_evidence import auxdata
 from test_paired_qdisc_console import BASELINE, _listing, _NAMESPACE, _OBSERVATION
 from test_pcap import A_RECORD, dns, frame
 from test_simulator_paired_console import link_frame, ready_frame
@@ -108,6 +109,7 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
             writer.append(packet, seconds=1_780_537_621, nanoseconds=456_123_001 + ordinal)
         self.result = PairedDnsCaptureResult(
             self.scenario.run_id, self.before, after, closed, writer.to_bytes(), writer.record_count, writer.record_count + 1, 1, None,
+            packet_auxdata=tuple(auxdata(packet, 129 if reply else 9) for packet, (_, reply) in zip(self.frames, packets, strict=True)),
         )
         self.dns_evidence = PairedDnsCaptureEvidence.from_capture(self.result, include_tcp=include_tcp)
 
@@ -219,8 +221,11 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
                          start + 200, start + 300, "datagram", b64encode(reply).decode("ascii")])
         rows.append({"end_ns": rows[-1][7] + 1, "attempts": ATTEMPT_COUNT, "exit_code": 0, "error": None})
         terminal = query(TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID)
-        self.result = replace(self.result, pcap=writer.to_bytes(), packet_records=writer.record_count,
-                              kernel_packets=writer.record_count, kernel_drops=0)
+        pcap = writer.to_bytes()
+        self.result = replace(
+            self.result, pcap=pcap, packet_records=writer.record_count, kernel_packets=writer.record_count, kernel_drops=0,
+            packet_auxdata=tuple(auxdata(record.frame) for record in iter_managed_pcap(pcap)),
+        )
         analysis_raw = _console(b"".join(encode_line(row) for row in rows), _trace(0, script=_QDISC_SCRIPT))
 
         boot, peer = s.simulator_boot, s.peer_enrollment

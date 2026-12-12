@@ -17,6 +17,7 @@ from .connected_link_observation import inspect_connected_link_before_capture
 from .controller import Budget
 from .host_link_identity import PinnedNetworkNamespace, pin_network_namespace
 from .link_topology import LinkTopologyError, LinkTopologyPolicy
+from .packet_auxdata import PACKET_AUXDATA_BYTES, validate_packet_auxdata
 from .packet_capture_pcap import PacketCapturePcap, PacketCapturePcapError, PacketCapturePcapLimit
 from .packet_socket_observation import (
     PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity, inspect_packet_socket_absence, inspect_packet_socket_exclusive,
@@ -39,9 +40,7 @@ _PACKET_AUXDATA = 8
 _SO_ATTACH_FILTER = 26
 _SO_LOCK_FILTER = 44
 _SO_TIMESTAMPNS_NEW = 64
-_VLAN_STATUS = (1 << 4) | (1 << 6)
 _TIMESTAMP = struct.Struct("=qq")
-_AUXDATA = struct.Struct("=III4H")
 _STATISTICS = struct.Struct("=II")
 _RECEIVE_BUFFER = 256 * 1024
 _DRAIN_BATCH = 64
@@ -61,7 +60,7 @@ class _SockFprog(ctypes.Structure):
 
 @dataclass(frozen=True, slots=True)
 class PairedDnsCaptureResult:
-    """Original packet bytes and counters from one attributed socket window."""
+    """Original packets, per-record kernel metadata and counters from one attributed socket window."""
 
     run_id: str
     before: PacketSocketExclusivity
@@ -72,6 +71,7 @@ class PairedDnsCaptureResult:
     kernel_packets: int
     kernel_drops: int
     limit: PcapIssue | None
+    packet_auxdata: tuple[bytes, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +84,7 @@ class PairedDnsCaptureCheckpoint:
     pcap: bytes
     packet_records: int
     limit: PcapIssue | None
+    packet_auxdata: tuple[bytes, ...]
 
 
 def _attach_filter(transport: socket.socket, policy: LinkTopologyPolicy, *, include_tcp: bool) -> None:
@@ -140,7 +141,7 @@ def _configure_socket(transport: socket.socket, policy: LinkTopologyPolicy, *, i
 def _packet_metadata(
     frame: bytes, metadata: list[tuple[int, int, bytes]], flags: int, address: tuple, policy: LinkTopologyPolicy,
     *, include_tcp: bool,
-) -> tuple[int, int]:
+) -> tuple[int, int, bytes]:
     if flags or not matches_paired_dns_frame(policy, frame, include_tcp=include_tcp):
         raise PairedDnsCaptureError("The packet socket returned a truncated or out-of-scope DNS frame")
     simulator_mac = bytes.fromhex(policy.link.simulator.mac_address.replace(":", ""))
@@ -152,14 +153,15 @@ def _packet_metadata(
         raise PairedDnsCaptureError("The DNS packet's interface or direction differs from its frame")
     fields = {(level, kind): raw for level, kind, raw in metadata}
     keys = (socket.SOL_SOCKET, _SO_TIMESTAMPNS_NEW), (_SOL_PACKET, _PACKET_AUXDATA)
-    if len(metadata) != 2 or fields.keys() != set(keys) or (
-        len(fields[keys[0]]) != _TIMESTAMP.size or len(fields[keys[1]]) != _AUXDATA.size
-    ):
+    if len(metadata) != 2 or fields.keys() != set(keys) or len(fields[keys[0]]) != _TIMESTAMP.size:
         raise PairedDnsCaptureError("The DNS packet lacks unambiguous kernel timestamp and framing metadata")
-    status, original, snapshot, mac, _net, vlan, tpid = _AUXDATA.unpack(fields[keys[1]])
-    if status & _VLAN_STATUS or mac or vlan or tpid or len(frame) != original or original != snapshot:
-        raise PairedDnsCaptureError("The DNS packet has a VLAN tag or differs from its original extent")
-    return _TIMESTAMP.unpack(fields[keys[0]])
+    auxdata = fields[keys[1]]
+    try:
+        validate_packet_auxdata(auxdata, frame)
+    except ValueError as exc:
+        raise PairedDnsCaptureError("The DNS packet has invalid kernel auxiliary data") from exc
+    seconds, nanoseconds = _TIMESTAMP.unpack(fields[keys[0]])
+    return seconds, nanoseconds, auxdata
 
 
 class PairedDnsCapture:
@@ -176,6 +178,7 @@ class PairedDnsCapture:
         self._run_id = run_id
         self._include_tcp = include_tcp
         self._pcap = PacketCapturePcap()
+        self._packet_auxdata: list[bytes] = []
         self._checkpoint: PairedDnsCaptureCheckpoint | None = None
         self._closed = False
 
@@ -226,23 +229,28 @@ class PairedDnsCapture:
         if records and (self._checkpoint is None or (self._checkpoint.packet_records, self._checkpoint.limit) != (records, limit)):
             self._checkpoint = PairedDnsCaptureCheckpoint(
                 self._run_id, self._before, after, self._pcap.to_bytes(), records, limit,
+                packet_auxdata=tuple(self._packet_auxdata),
             )
         budget.check()
         return pending
 
     def _receive(self, budget: Budget) -> bool:
-        ancillary_bytes = socket.CMSG_SPACE(_TIMESTAMP.size) + socket.CMSG_SPACE(_AUXDATA.size)
+        ancillary_bytes = socket.CMSG_SPACE(_TIMESTAMP.size) + socket.CMSG_SPACE(PACKET_AUXDATA_BYTES)
         for _ in range(_DRAIN_BATCH):
             budget.check()
             try:
                 frame, metadata, flags, address = self._transport.recvmsg(PAIRED_DNS_CAPTURE_BYTES, ancillary_bytes)
             except BlockingIOError:
                 return False
-            seconds, nanoseconds = _packet_metadata(frame, metadata, flags, address, self._policy, include_tcp=self._include_tcp)
+            seconds, nanoseconds, auxdata = _packet_metadata(
+                frame, metadata, flags, address, self._policy, include_tcp=self._include_tcp,
+            )
             try:
                 self._pcap.append(frame, seconds=seconds, nanoseconds=nanoseconds)
             except PacketCapturePcapLimit:
                 return False
+            # A frame omitted at a capture limit has no PCAP ordinal.
+            self._packet_auxdata.append(auxdata)
         return True
 
     def finish(self, budget: Budget) -> PairedDnsCaptureResult:
@@ -265,6 +273,7 @@ class PairedDnsCapture:
         budget.check()
         return PairedDnsCaptureResult(
             self._run_id, self._before, after, closed, self._pcap.to_bytes(), self._pcap.record_count, packets, drops, self._pcap.limit,
+            packet_auxdata=tuple(self._packet_auxdata),
         )
 
 
