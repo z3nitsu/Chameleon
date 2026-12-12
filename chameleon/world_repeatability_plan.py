@@ -129,6 +129,11 @@ def decode_world_repeatability_plan(value: object) -> WorldRepeatabilityPlan:
     return WorldRepeatabilityPlan(selected, digest)
 
 
-def load_world_repeatability_plan(path: Path) -> WorldRepeatabilityPlan:
-    """Read one bounded, strict UTF-8 JSON selection from an operator file."""
-    return decode_world_repeatability_plan(read_json_object(path))
+def load_world_repeatability_plan(path: Path, *, expected_sha256: str | None = None) -> WorldRepeatabilityPlan:
+    """Read a bounded UTF-8 selection and optionally verify its canonical version 1 digest."""
+    if expected_sha256 is not None:
+        _digest(expected_sha256, "Repeatability plan digest")
+    plan = decode_world_repeatability_plan(read_json_object(path))
+    if expected_sha256 is not None and plan.sha256 != expected_sha256:
+        raise ConfigurationError("Repeatability plan does not match the pinned SHA-256 digest")
+    return plan

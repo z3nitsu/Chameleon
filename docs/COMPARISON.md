@@ -179,18 +179,23 @@ chameleon evidence prepare-world-repeatability \
   --run custom "$CUSTOM_RUN" > "$PLAN"
 ```
 
+The preparation command emits canonical compact JSON with one trailing LF. When you first review the selection, run `sha256sum "$PLAN"` on Linux and save the digest in a trusted record separate from the evidence. Recomputing it from a replacement file at verification time would accept the replacement.
+
 For a legacy capture with independently recorded scope, supply `--dns-scope RUN_ID BOOT_UUID DEVICE NAMESPACE_INODE ANALYSIS_IFINDEX` during preparation. A scope omitted at preparation is read from the sealed paired admission when the verifier checks the run.
 
 The plan is a version 1 JSON object with `version` and `worlds`. The `worlds` object has exactly the keys `blackout`, `ghost-internet`, `broken-internet`, `slow-internet`, and `custom`. Each entry has `world_sha256` and a `runs` array. Each run has `experiment_id`, `manifest_sha256`, and `dns_scope`. Use `null` to read the scope from the sealed paired admission or for a run without DNS capture. For an independently retained DNS scope, use the enrolled `boot_id`, `device`, `inode`, and `analysis_ifindex` in the `dns_scope` object. The plan supports up to eight runs per world and sixteen across the study. The command reads the evidence roots separately, so the plan carries no local paths.
 
 ```sh
 chameleon evidence verify-world-repeatability "$PLAN" \
+  --plan-sha256 "$PLAN_SHA256" \
   --root blackout "$BLACKOUT_EVIDENCE" \
   --root ghost-internet "$GHOST_EVIDENCE" \
   --root broken-internet "$BROKEN_EVIDENCE" \
   --root slow-internet "$SLOW_EVIDENCE" \
   --root custom "$CUSTOM_EVIDENCE"
 ```
+
+Set `PLAN_SHA256` to the independently saved lowercase digest. The optional `--plan-sha256` check compares the canonical selection before opening any run. Reformatting JSON and reordering the same runs preserve the digest. A different world, run, manifest pin or DNS scope changes it. Without this option, the plan itself defines which runs to trust.
 
 The report checks the recorded run completion, cleanup, fixture receipts, and independently retained protocol results. It replays the reviewed process and filesystem trace and checks the original console frames that supplied the fixture stdout, trace, and supervisor wait. Enabled services require at least one corroborated response with the enrolled code in each world. In DNS address mode, that response must contain exactly one A answer for the enrolled simulator address `192.0.2.2`. The report can keep an explicit fixture timeout in a shaped world with independently verified collection. Any linked reply in that capture must agree with the enrolled code and, in DNS address mode, the enrolled A answer. The report distinguishes those timeouts from matched replies and retains the original locators. The study exits 0 when `recorded_outcomes_met` is true. Unmet observations produce a report on standard output and exit 1. An invalid plan, manifest mismatch, or unverifiable retained artifact produces an error on standard error and exit 1. Keep the plan with the report and sealed bundles to reproduce it.
 
@@ -273,10 +278,11 @@ Add `--include-resources` for sampled QEMU usage or `--include-storage` on Linux
 
 ### Compare two studies with one replaced cohort
 
-Prepare two [repeatability plans](#verify-recorded-repeatability-across-worlds) that keep the same five effective world hashes. Replace all runs in one world with distinct runs. Keep the IDs, manifest pins and DNS scopes in the other four worlds unchanged. The command identifies the replaced world from the two selections. Supply the five original roots and one root containing its replacement runs.
+Prepare two [repeatability plans](#verify-recorded-repeatability-across-worlds) that keep the same five effective world hashes. Replace all runs in one world with distinct runs. Keep the IDs, manifest pins and DNS scopes in the other four worlds unchanged. The command identifies the replaced world from the two selections. Supply the five original roots and one root containing its replacement runs. Set `BASELINE_SHA256` and `CANDIDATE_SHA256` to the independently saved digests from preparation. Here the optional `--plan-sha256` flag takes both digests in the same order as the plans. Neither study is opened for evidence verification until both plans match.
 
 ```sh
 chameleon evidence compare-world-repeatability "$BASELINE_PLAN" "$CANDIDATE_PLAN" \
+  --plan-sha256 "$BASELINE_SHA256" "$CANDIDATE_SHA256" \
   --root blackout "$BLACKOUT_EVIDENCE" \
   --root ghost-internet "$GHOST_EVIDENCE" \
   --root broken-internet "$BROKEN_EVIDENCE" \

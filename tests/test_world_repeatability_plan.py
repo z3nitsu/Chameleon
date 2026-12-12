@@ -114,6 +114,33 @@ class WorldRepeatabilityPlanTests(unittest.TestCase):
             with self.subTest(scope=scope), self.assertRaises(ConfigurationError):
                 decode_world_repeatability_plan(data)
 
+    def test_file_pin_accepts_reordered_selection_and_refuses_a_different_valid_study(self):
+        document = _document()
+        expected = decode_world_repeatability_plan(document)
+        document["worlds"] = dict(reversed(tuple(document["worlds"].items())))
+        document["worlds"]["blackout"]["runs"].reverse()
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "plan.json"
+            path.write_text(json.dumps(document, indent=2), encoding="utf-8")
+            self.assertEqual(load_world_repeatability_plan(path, expected_sha256=expected.sha256), expected)
+
+            document["worlds"]["custom"]["runs"][0]["manifest_sha256"] = "a" * 64
+            path.write_text(json.dumps(document), encoding="utf-8")
+            replacement = load_world_repeatability_plan(path)
+            self.assertNotEqual(replacement.sha256, expected.sha256)
+            self.assertEqual(load_world_repeatability_plan(path, expected_sha256=None), replacement)
+            with self.assertRaisesRegex(ConfigurationError, "does not match the pinned SHA-256"):
+                load_world_repeatability_plan(path, expected_sha256=expected.sha256)
+
+    def test_file_pin_requires_an_exact_lowercase_digest(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "plan.json"
+            path.write_text(json.dumps(_document()), encoding="utf-8")
+            pin = load_world_repeatability_plan(path).sha256
+            for invalid in ("", pin.upper(), pin[:-1], pin + "\n", "g" * 64, pin.encode("ascii"), False, 0):
+                with self.subTest(pin=invalid), self.assertRaisesRegex(ConfigurationError, "lowercase SHA-256"):
+                    load_world_repeatability_plan(path, expected_sha256=invalid)
+
     def test_file_loader_uses_shared_utf8_duplicate_and_byte_guards(self):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "plan.json"

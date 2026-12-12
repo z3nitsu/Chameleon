@@ -268,6 +268,26 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                 self.assertEqual(measured, verify_qemu_resources(bundle, manifest_sha256=manifest.sha256))
         self.assertEqual(summary["retained_bytes"], totals)
 
+    def test_plan_pin_precedes_run_access_and_rejects_changed_selection_or_repeated_pins(self):
+        plan = self.plan()
+        expected = decode_world_repeatability_plan(plan).sha256
+        code, out, err = self.invoke(plan)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self._verify_prepared(self.roots, "--plan-sha256", expected), (code, out, err))
+        plan["worlds"]["blackout"]["runs"][0]["manifest_sha256"] = "a" * 64
+        replacement = decode_world_repeatability_plan(plan).sha256
+        self.plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        with patch.object(EvidenceBundle, "open", side_effect=AssertionError("Opened an unpinned selection")):
+            for args, message in (
+                (("--plan-sha256", expected), "pinned SHA-256"),
+                (("--plan-sha256", ""), "lowercase SHA-256"),
+                (("--plan-sha256", expected, "--plan-sha256", replacement), "only once"),
+            ):
+                with self.subTest(args=args):
+                    code, out, err = self._verify_prepared(self.roots, *args, "--include-timing", "--include-storage")
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertIn(message, json.loads(err)["error"])
+
     def test_timing_preserves_pinned_timestamps_and_keeps_run_order_separate_from_chronology(self):
         self.bundles["blackout"] = [
             self.seal(

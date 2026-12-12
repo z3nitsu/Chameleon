@@ -572,6 +572,8 @@ def main(argv: list[str] | None = None) -> int:
         "verify-world-repeatability", help="Check the recorded outcomes of a sealed network smoke study across worlds",
     )
     repeatability.add_argument("plan", type=Path, help="Versioned JSON plan pinning each world and sealed run")
+    repeatability.add_argument("--plan-sha256", action="append", metavar="SHA256",
+                               help="Require the independently recorded canonical plan digest before opening runs")
     repeatability.add_argument("--include-timing", action="store_true",
                                help="Report recorded controller durations, gaps and overlaps across the selected runs")
     repeatability.add_argument("--include-resources", action="store_true",
@@ -589,6 +591,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     study_comparison.add_argument("baseline_plan", type=Path, help="Original repeatability plan")
     study_comparison.add_argument("candidate_plan", type=Path, help="Plan retaining the same controls and world hashes")
+    study_comparison.add_argument(
+        "--plan-sha256", action="append", nargs=2, metavar=("BASELINE_SHA256", "CANDIDATE_SHA256"),
+        help="Require both independent canonical plan digests in baseline and candidate order",
+    )
     study_comparison.add_argument("--candidate-root", type=Path, required=True, help="Root of the replacement cohort only")
     for operation in (prepare_repeatability, repeatability, study_comparison):
         operation.add_argument(
@@ -1238,6 +1244,7 @@ def main(argv: list[str] | None = None) -> int:
                 output = _verify_world_repeatability(
                     args.plan, args.root, include_resources=args.include_resources, include_storage=args.include_storage,
                     include_spool=args.include_spool, idle_storage=args.idle_storage, include_timing=args.include_timing,
+                    plan_sha256=_study_pin(args.plan_sha256),
                 )
                 met = output["recorded_outcomes_met"] is True
                 print(json.dumps({"ok": met, **output}, indent=2, sort_keys=True))
@@ -1247,9 +1254,11 @@ def main(argv: list[str] | None = None) -> int:
                 from .world_repeatability_plan import load_world_repeatability_plan
                 from .world_study_comparison import compare_world_repeatability
 
+                baseline_pin, candidate_pin = _study_pin(args.plan_sha256) or (None, None)
                 try:
                     output = {"ok": True, **compare_world_repeatability(
-                        load_world_repeatability_plan(args.baseline_plan), load_world_repeatability_plan(args.candidate_plan),
+                        load_world_repeatability_plan(args.baseline_plan, expected_sha256=baseline_pin),
+                        load_world_repeatability_plan(args.candidate_plan, expected_sha256=candidate_pin),
                         _repeatability_roots(args.root), candidate_root=args.candidate_root,
                     )}
                 except WorldRepeatabilityError as exc:
@@ -1570,9 +1579,18 @@ def _prepare_world_repeatability(
         raise ConfigurationError(str(exc)) from exc
 
 
+def _study_pin[T](values: list[T] | None) -> T | None:
+    if values is None:
+        return None
+    if len(values) != 1:
+        raise ConfigurationError("Supply --plan-sha256 only once")
+    return values[0]
+
+
 def _verify_world_repeatability(
     plan_path: Path, world_roots: list[list[str]], *, include_resources: bool, include_storage: bool,
     include_spool: bool = False, idle_storage: list[list[str]] | None = None, include_timing: bool = False,
+    plan_sha256: str | None = None,
 ) -> dict[str, object]:
     from .world_repeatability import IdleStoragePair, WorldRepeatabilityError, verify_world_repeatability
     from .world_repeatability_plan import load_world_repeatability_plan
@@ -1589,7 +1607,8 @@ def _verify_world_repeatability(
             )
     try:
         return verify_world_repeatability(
-            load_world_repeatability_plan(plan_path), roots, include_resources=include_resources, include_storage=include_storage,
+            load_world_repeatability_plan(plan_path, expected_sha256=plan_sha256), roots,
+            include_resources=include_resources, include_storage=include_storage,
             include_spool=include_spool, idle_storage=pairs, include_timing=include_timing,
         )
     except WorldRepeatabilityError as exc:

@@ -51,17 +51,18 @@ The repository includes the fixture sources and world configurations. The origin
 1. Build the [zero-NIC](INSTALL.md#zero-nic-network-fixture) and [paired](INSTALL.md#build-and-verify-the-paired-images) fixture images with `--fixture-version v2`. Use dynamic neighbor resolution for the first Slow Internet deployment. Use the five world files linked above.
 2. Run three Blackout controls, one Broken Internet run and one Custom run. For Ghost Internet and the original Slow Internet pair, retain a source and a [manifest-pinned replay](COMPARISON.md#execute-a-paired-replay). Use `--capture-dns --capture-tcp --capture-http --capture-resources` for each paired run and its replay. Custom disables the DNS service while keeping the transport collector.
 3. Build and enroll a separate Slow Internet pair with `--permanent-neighbors`. Use the same capture settings. Retain a source and its replay. [Verify each replay](COMPARISON.md#verifying-a-completed-replay) against the recorded source digest. Record all refusals and exclusions alongside the study.
-4. [Prepare the two plans](COMPARISON.md#verify-recorded-repeatability-across-worlds). For each plan, include both Ghost IDs and both applicable Slow IDs by repeating the corresponding `--run` options. Keep the seven shared IDs, pins and any legacy DNS scopes identical. Check each plan against independently retained manifest pins.
+4. [Prepare the two plans](COMPARISON.md#verify-recorded-repeatability-across-worlds). For each plan, include both Ghost IDs and both applicable Slow IDs by repeating the corresponding `--run` options. Keep the seven shared IDs, pins and any legacy DNS scopes identical. Check each plan against independently retained manifest pins. Save each canonical plan digest separately.
 
-Run `chameleon evidence verify-world-repeatability` with [each plan and its five evidence roots](COMPARISON.md#verify-recorded-repeatability-across-worlds), adding `--include-timing --include-resources`. Retain the original report even when the protocol check exits 1. Compare each study's totals separately to avoid counting the shared controls twice.
+Run `chameleon evidence verify-world-repeatability` with [each plan and its five evidence roots](COMPARISON.md#verify-recorded-repeatability-across-worlds), adding `--plan-sha256 "$PLAN_SHA256" --include-timing --include-resources` with the matching saved digest. Retain the original report even when the protocol check exits 1. Compare each study's totals separately to avoid counting the shared controls twice.
 
-Set `BASELINE_PLAN` and `CANDIDATE_PLAN` to the two plan files. Supply the five original evidence roots and the replacement Slow evidence root. Choose a new private output path in `COMPARISON`.
+Set `BASELINE_PLAN` and `CANDIDATE_PLAN` to the two plan files and `BASELINE_SHA256` and `CANDIDATE_SHA256` to their saved digests. Supply the five original evidence roots and the replacement Slow evidence root. Choose a new private output path in `COMPARISON`.
 
 ```sh
 (
   umask 077
   set -C
   chameleon evidence compare-world-repeatability "$BASELINE_PLAN" "$CANDIDATE_PLAN" \
+    --plan-sha256 "$BASELINE_SHA256" "$CANDIDATE_SHA256" \
     --root blackout "$BLACKOUT_EVIDENCE" \
     --root ghost-internet "$GHOST_EVIDENCE" \
     --root broken-internet "$BROKEN_EVIDENCE" \

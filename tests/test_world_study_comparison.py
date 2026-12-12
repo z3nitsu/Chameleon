@@ -35,19 +35,39 @@ class WorldStudyComparisonTests(unittest.TestCase):
         case.bundles[SLOW] = [self.after]
         self.candidate = case.plan()
 
-    def compare(self, *, candidate=None, candidate_root=None):
+    def compare(self, *, candidate=None, candidate_root=None, options=()):
         other = self.case.root / "candidate.json"
         self.case.plan_path.write_text(json.dumps(self.baseline), encoding="utf-8")
         other.write_text(json.dumps(self.candidate if candidate is None else candidate), encoding="utf-8")
         return self.case._cli(
             "compare-world-repeatability", str(self.case.plan_path), str(other),
-            *self.case._root_args(self.roots), "--candidate-root", str(candidate_root or self.candidate_root),
+            *self.case._root_args(self.roots), "--candidate-root", str(candidate_root or self.candidate_root), *options,
         )
 
     def assert_refused(self, **kwargs):
         code, out, err = self.compare(**kwargs)
         self.assertEqual((code, out), (1, ""))
         self.assertIs(json.loads(err)["ok"], False)
+
+    def test_check_both_canonical_pins_in_order_before_opening_either_study(self):
+        baseline = decode_world_repeatability_plan(self.baseline).sha256
+        candidate = decode_world_repeatability_plan(self.candidate).sha256
+        pins = ("--plan-sha256", baseline, candidate)
+        original = self.compare()
+        self.assertEqual(original[0], 0)
+        self.candidate["worlds"]["blackout"]["runs"].reverse()
+        self.assertEqual(self.compare(options=pins), original)
+        with patch.object(EvidenceBundle, "open", side_effect=AssertionError("Opened an unpinned selection")):
+            for options, message in (
+                (("--plan-sha256", candidate, baseline), "pinned SHA-256"),
+                (("--plan-sha256", baseline, baseline), "pinned SHA-256"),
+                (("--plan-sha256", baseline, "bad"), "lowercase SHA-256"),
+                (pins + pins, "only once"),
+            ):
+                with self.subTest(options=options):
+                    code, out, err = self.compare(options=options)
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertIn(message, json.loads(err)["error"])
 
     def test_replacement_preserves_unmet_outcome_and_both_original_dns_records(self):
         self.candidate["worlds"]["blackout"]["runs"].reverse()
