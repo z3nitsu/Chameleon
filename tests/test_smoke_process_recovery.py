@@ -1,20 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import multiprocessing
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from multiprocessing.connection import Connection
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
 from unittest.mock import patch
 
 from chameleon import libvirt_control, smoke_admission, smoke_backend, smoke_control
+from chameleon.blackout_observation_evidence import verify_blackout_observations
 from chameleon.controller import (
-    CleanupStatus, Controller, EvidenceStatus, LabBusy, Outcome, Phase, RecoveryRequired,
+    CleanupStatus, Controller, EvidenceStatus, LabBusy, Outcome, Phase, RecoveryRequired, TerminalLifecycleRow,
 )
+from chameleon.controller_lifecycle_evidence import CONTROLLER_LIFECYCLE_COLLECTOR, encode_controller_lifecycle
 from chameleon.events import EventType
 from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import CoverageStatus
@@ -51,9 +54,19 @@ def _sample():
     return observation(pid=GENERATION.pid, start=GENERATION.start_ticks)
 
 
+def _journal_rows(root: Path, run_id: str) -> tuple[TerminalLifecycleRow, ...]:
+    uri = (root / "controller.sqlite3").resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        rows = db.execute(
+            "SELECT sequence, phase, timestamp_utc, error FROM events WHERE run_id = ? ORDER BY sequence", (run_id,),
+        )
+        return tuple(TerminalLifecycleRow(seq, Phase(phase), stamp, error) for seq, phase, stamp, error in rows)
+
+
 @contextmanager
 def _scripted_controller(
     root: Path, *, barrier: Connection | None = None, resource_available: bool = False, host_boot: str = HOST_BOOT,
+    lifecycle_capture: bool = False,
 ):
     lab = smoke_control.SmokeLab(
         "blackout-lab", BINDING, POLICY, DOMAIN_XML, BOOT_POLICY, ENROLLED.qemu_policy, ENROLLED.log_policy,
@@ -61,7 +74,9 @@ def _scripted_controller(
     journal = SmokeJournal(root / "mutations.sqlite3", deployment_sha256=lab.sha256)
     provider = _ScriptedProvider(unittest.TestCase(), journal)
     world = load_world(WORLD)
-    evidence = SmokeEvidenceStore(root / "evidence")
+    evidence = SmokeEvidenceStore(
+        root / "evidence", lifecycle_reader=lambda record, check: controller.terminal_lifecycle(record, check),
+    )
 
     running_polls = 0
 
@@ -79,7 +94,10 @@ def _scripted_controller(
         return result
 
     control = smoke_control.SmokeLibvirtControl(lab, journal, runner=run, define=provider.define)
-    backend = smoke_backend.SmokeBackend(control, evidence, world, resource_capture=True)
+    # Like the CLI, reopen recovery with the collector choices from the durable reservation.
+    backend = smoke_backend.SmokeBackend(
+        control, evidence, world, resource_capture=barrier is not None, lifecycle_capture=lifecycle_capture,
+    )
     controller = Controller(
         root / "controller.sqlite3", lab.lab_id, backend, lab_binding_sha256=lab.sha256, publisher=evidence,
     )
@@ -103,8 +121,10 @@ def _scripted_controller(
         yield controller, provider, smoke_backend.smoke_run_spec(world), console_read
 
 
-def _start_until_running(root: Path, barrier: Connection, resource_available: bool) -> None:
-    with barrier, _scripted_controller(root, barrier=barrier, resource_available=resource_available) as (controller, _, spec, _):
+def _start_until_running(root: Path, barrier: Connection, resource_available: bool, lifecycle_capture: bool) -> None:
+    with barrier, _scripted_controller(
+        root, barrier=barrier, resource_available=resource_available, lifecycle_capture=lifecycle_capture,
+    ) as (controller, _, spec, _):
         controller.run(spec)
     raise AssertionError("the subprocess returned from a run that should have been killed")
 
@@ -119,15 +139,26 @@ class SmokeProcessRecoveryTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             self._recover_interrupted_run(Path(directory), resource_available=False, check_changed_boot=True)
 
+    def test_process_death_preserves_execution_and_recovery_rows_with_or_without_samples(self):
+        for available in (False, True):
+            with self.subTest(resource_available=available), TemporaryDirectory() as directory:
+                self._recover_interrupted_run(Path(directory), resource_available=available, lifecycle_capture=True)
+
+    def test_recovered_lifecycle_includes_failed_cleanup_and_original_finish_after_boot_mismatch(self):
+        with TemporaryDirectory() as directory:
+            self._recover_interrupted_run(
+                Path(directory), resource_available=False, check_changed_boot=True, lifecycle_capture=True,
+            )
+
     def _recover_interrupted_run(
-        self, root: Path, resource_available: bool, *, check_changed_boot: bool = False,
+        self, root: Path, resource_available: bool, *, check_changed_boot: bool = False, lifecycle_capture: bool = False,
     ) -> None:
         evidence_root = root / "evidence"
         evidence_root.mkdir()
         context = multiprocessing.get_context("spawn")
         receiver, sender = context.Pipe(duplex=False)
         with receiver, sender:
-            child = context.Process(target=_start_until_running, args=(root, sender, resource_available))
+            child = context.Process(target=_start_until_running, args=(root, sender, resource_available, lifecycle_capture))
             child.start()
             sender.close()
             try:
@@ -148,6 +179,7 @@ class SmokeProcessRecoveryTests(unittest.TestCase):
                     self.assertIsNone(provider.journal.pending())
                     provider.journal.require_host_boot(run_id, HOST_BOOT)
                     self.assertEqual(controller.events(run_id)[-1].phase, Phase.EXECUTE)
+                    execution = _journal_rows(root, run_id)
                     active = controller.get(run_id)
                     self.assertIsNotNone(active)
                     self.assertTrue(active.pending)
@@ -174,7 +206,8 @@ class SmokeProcessRecoveryTests(unittest.TestCase):
                     self.assertEqual((record.run_id, record.outcome, record.exit_code, record.cleanup),
                                      (run_id, Outcome.INTERRUPTED, None, CleanupStatus.VERIFIED))
                     self.assertFalse(record.pending or record.publication_pending)
-                    self.assertEqual(record.evidence, EvidenceStatus.PARTIAL if resource_available else EvidenceStatus.UNAVAILABLE)
+                    expected = EvidenceStatus.PARTIAL if resource_available or lifecycle_capture else EvidenceStatus.UNAVAILABLE
+                    self.assertEqual(record.evidence, expected)
                     self.assertEqual(provider.writes, [(operation, run_id) for operation in RECOVERY])
                     self.assertEqual(provider.journal.acknowledged_operations(run_id), STARTUP + RECOVERY)
                     self.assertIsNone(provider.journal.pending())
@@ -183,7 +216,17 @@ class SmokeProcessRecoveryTests(unittest.TestCase):
                     self.assertEqual(provider.writes, [(operation, run_id) for operation in RECOVERY])
                     console_read.assert_not_called()
                     self.assertFalse((stage / "console.stage").exists())
-                    self._verify_evidence(evidence_root, run_id, before_death)
+                    rows = _journal_rows(root, run_id)
+                    self.assertEqual(rows[:len(execution)], execution)
+                    self.assertEqual(rows[-1].phase, Phase.PUBLISH)
+                    self.assertEqual(rows[-2].phase, Phase.FINISH)
+                    if check_changed_boot:
+                        self.assertEqual([row.phase for row in rows if row.error], [Phase.STOP])
+                        self.assertEqual(sum(row.phase is Phase.FINISH for row in rows), 2)
+                    else:
+                        self.assertFalse(any(row.error for row in rows))
+                    self.assertEqual(record.end_utc, next(row.timestamp_utc for row in rows if row.phase is Phase.FINISH))
+                    self._verify_evidence(evidence_root, run_id, before_death, rows[:-1] if lifecycle_capture else ())
             finally:
                 if child.is_alive():
                     child.kill()
@@ -208,25 +251,33 @@ class SmokeProcessRecoveryTests(unittest.TestCase):
             with self.assertRaises(RecoveryRequired):
                 controller.run(spec)
 
-    def _verify_evidence(self, root: Path, run_id: str, resource_capture: bytes | None) -> None:
+    def _verify_evidence(
+        self, root: Path, run_id: str, resource_capture: bytes | None, lifecycle: tuple[TerminalLifecycleRow, ...],
+    ) -> None:
         bundle = EvidenceBundle.open(root, run_id)
         self.assertEqual((bundle.manifest.outcome, bundle.manifest.exit_code, bundle.manifest.cleanup),
                          (Outcome.INTERRUPTED, None, CleanupStatus.VERIFIED))
         self.assertTrue(all(scope.status is CoverageStatus.UNAVAILABLE for scope in bundle.manifest.coverage
                             if scope.collector_id != QEMU_RESOURCE_COLLECTOR.id))
-        events = bundle.verify()
-        if resource_capture is None:
-            self.assertEqual(events, ())
-            self.assertEqual(bundle.manifest.artifacts, ())
-        else:
-            event, = events
-            artifact, = bundle.manifest.artifacts
-            self.assertEqual(event.event_type, EventType.RESOURCE_SAMPLE)
+        report = verify_blackout_observations(bundle, manifest_sha256=bundle.manifest.sha256)
+        expected_counts = {}
+        expected_artifacts = set()
+        if lifecycle:
+            expected_artifacts.add(CONTROLLER_LIFECYCLE_COLLECTOR.id)
+            expected_counts[EventType.LIFECYCLE.value] = len(lifecycle)
+            with bundle.open_artifact(CONTROLLER_LIFECYCLE_COLLECTOR.id) as stream:
+                self.assertEqual(stream.read(), encode_controller_lifecycle(lifecycle, run_id=run_id))
+        if resource_capture is not None:
+            expected_artifacts.add(QEMU_RESOURCE_COLLECTOR.id)
+            expected_counts[EventType.RESOURCE_SAMPLE.value] = 1
+            event, = (event for event in bundle.verify() if event.event_type is EventType.RESOURCE_SAMPLE)
             self.assertEqual(event.raw_ref.artifact_id, QEMU_RESOURCE_COLLECTOR.id)
-            self.assertEqual(artifact.sha256, sha256(resource_capture).hexdigest())
+            self.assertEqual(report["sources"][QEMU_RESOURCE_COLLECTOR.id]["sha256"], sha256(resource_capture).hexdigest())
             original = resource_capture[event.raw_ref.offset:event.raw_ref.offset + event.raw_ref.length]
             self.assertEqual(bundle.inspect(event.raw_ref), original)
             self.assertTrue(original.endswith(_sample().raw_stat))
+        self.assertEqual(report["event_counts"], expected_counts)
+        self.assertCountEqual((artifact.artifact_id for artifact in bundle.manifest.artifacts), expected_artifacts)
 
 
 if __name__ == "__main__":
