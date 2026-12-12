@@ -111,6 +111,19 @@ def load_paired_link(path: Path) -> tuple[LinkTopologyPolicy, SysfsNetworkView]:
     return parse_paired_link_enrollment(decode_json_object(raw))
 
 
+def load_refusal_endpoint(path: Path) -> LinkEndpoint:
+    """Load one disposable domain's reviewed device identity without a host link enrollment."""
+    _require_linux()
+    if not isinstance(path, Path):
+        raise ConfigurationError("Device refusal requires an endpoint file path")
+    raw = _read_operator_file(path, limit=MAX_CONFIG_BYTES, label="device refusal endpoint")
+    data = _fields(decode_json_object(raw), _ENDPOINT_FIELDS, "device refusal endpoint")
+    try:
+        return LinkEndpoint(**data)
+    except (SimulatorLinkError, TypeError) as exc:
+        raise ConfigurationError(f"The device refusal endpoint is invalid. {exc}") from exc
+
+
 def load_paired_link_recipe(path: Path) -> tuple[str, LinkEndpoint, LinkEndpoint]:
     """Read the operator-selected link identities without sampling the host."""
     _require_linux()

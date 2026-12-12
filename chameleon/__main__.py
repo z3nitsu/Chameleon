@@ -309,8 +309,10 @@ def main(argv: list[str] | None = None) -> int:
     paired_render_baseline = paired_actions.add_parser("render-baseline", help="Render a blank domain template for one paired role")
     paired_prepare_baseline = paired_actions.add_parser("prepare-baseline", help="Derive role pins from saved XML and an offline disk")
     for baseline in (paired_render_baseline, paired_prepare_baseline):
-        baseline.add_argument("--enrollment", required=True, type=Path, help="Private paired topology and sysfs view JSON")
-        baseline.add_argument("--role", required=True, choices=("analysis", "simulator"))
+        selection = baseline.add_mutually_exclusive_group(required=True)
+        selection.add_argument("--enrollment", type=Path, help="Private paired topology and sysfs view JSON")
+        selection.add_argument("--refusal-endpoint", type=Path, help="Protected endpoint JSON for an offline device refusal test")
+        baseline.add_argument("--role", choices=("analysis", "simulator"), help="Required only with --enrollment")
         baseline.add_argument("--disk", required=True, help="Absolute canonical QCOW2 path for this role")
     paired_render_baseline.add_argument("--name", required=True, help="Name of the dedicated libvirt domain")
     paired_render_baseline.add_argument("--machine", required=True, help="Exact versioned QEMU Q35 machine type")
@@ -600,6 +602,9 @@ def main(argv: list[str] | None = None) -> int:
     verify_replay.add_argument("--manifest-sha256", help="Previously recorded manifest SHA-256 of the replay")
 
     args = parser.parse_args(argv)
+    if args.command == "paired" and args.action in ("render-baseline", "prepare-baseline"):
+        if (args.enrollment is None) != (args.role is None):
+            parser.error("Use --enrollment with --role, or --refusal-endpoint alone")
     try:
         if args.command == "research":
             return _serve_research(
@@ -1000,14 +1005,15 @@ def main(argv: list[str] | None = None) -> int:
                 output = render_paired_link(args.enrollment, args.format)
             elif args.action == "render-baseline":
                 xml = render_paired_role_baseline(
-                    args.enrollment, args.role, name=args.name, disk_path=args.disk, machine=args.machine,
-                    memory_mib=args.memory_mib, vcpus=args.vcpus,
+                    args.enrollment, args.role, refusal_endpoint=args.refusal_endpoint, name=args.name,
+                    disk_path=args.disk, machine=args.machine, memory_mib=args.memory_mib, vcpus=args.vcpus,
                 )
                 sys.stdout.write(xml.decode("utf-8"))
                 return 0
             elif args.action == "prepare-baseline":
                 output = prepare_paired_role_baseline(
-                    args.enrollment, args.role, baseline_path=args.baseline_xml, snapshot_path=args.snapshot_xml,
+                    args.enrollment, args.role, refusal_endpoint=args.refusal_endpoint,
+                    baseline_path=args.baseline_xml, snapshot_path=args.snapshot_xml,
                     disk_path=args.disk, snapshot_name=args.snapshot_name, owner_uid=args.owner_uid,
                     max_file_bytes=args.max_file_bytes, max_virtual_bytes=args.max_virtual_bytes,
                 )

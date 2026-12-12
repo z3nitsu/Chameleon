@@ -371,17 +371,31 @@ Admission checks the read-write, read-only, and admin listeners and their peer c
 
 Use a separate [monolithic provider](#dedicated-monolithic-provider) with exactly one disposable domain. Obtain authorization for the provider and every definition change. Keep the domain powered off, with autostart disabled, throughout the sequence. Exclude other writers. Use a clean [baseline fragment](#prepare-the-powered-off-baselines) for that domain, with its own disk, current snapshot and spare PCIe root port. Preserve the fragment and clean XML unchanged for every step. Never use the active experiment deployment for this test.
 
+The offline baseline commands can use a protected JSON file describing just this disposable domain. Save the four fields below as `ENDPOINT` with your own unique identities. Keep this file unchanged through the final clean check. The TAP name reserves a label only. These commands never create or inspect a TAP. Choose bus 1 or 2 for the supplied template.
+
+```json
+{
+  "domain_uuid": "80000000-0000-4000-8000-000000000001",
+  "tap_name": "refusal0",
+  "mac_address": "02:00:00:00:79:01",
+  "pci_bus": 2
+}
+```
+
+In the [powered-off baseline procedure](#prepare-the-powered-off-baselines), use `--refusal-endpoint "$ENDPOINT"` in place of `--enrollment "$LINK_ENROLLMENT" --role "$ROLE"` for both `paired render-baseline` and `paired prepare-baseline`. Prepare just the one disposable domain on its own daemon. The endpoint file cannot replace a link enrollment for live operations. Each extra device must explicitly use the reserved bus with PCI domain `0x0000`, slot `0x00` and function `0x0`. Bus 2 is written as `0x02` in the inactive XML. Keep the dedicated root port's hotplug setting off.
+
 Independently verify the daemon and record the device number and inode of its private [read-only socket](https://libvirt.org/daemons.html#monolithic-sockets) in decimal as `DEVICE:INODE`. Retain this value as `SOCKET_ID` for the entire sequence. Use the socket at `/run/libvirt/libvirt-sock-ro` and the quiet, read-only `dumpxml --inactive` command shown in the baseline procedure. For each case, review the exact returned bytes independently and set `EXPECTED_XML_SHA256` to their SHA-256.
 
 Run the [admission test](../tests/test_libvirt_device_refusal.py) once per case in order. The operator prepares each definition separately. The test performs read-only queries and uses temporary controller journals.
 
 1. Select `clean` with the original blank baseline and no devices added.
-2. Select `disabled-nic` with one extra Ethernet interface. Use a dedicated MAC, virtio model and [link state down](https://libvirt.org/formatdomain.html#modifying-virtual-link-state). Omit the source, target and scripts.
+2. Select `disabled-nic` with one extra Ethernet interface. Use the exact MAC in the endpoint file, virtio model and [link state down](https://libvirt.org/formatdomain.html#modifying-virtual-link-state). Omit the source, target and scripts.
 3. Return to the exact blank definition and repeat `clean`.
 4. Select `read-only-share` with one extra [filesystem](https://libvirt.org/formatdomain.html#filesystems) of type `mount`, access mode `squash`, target `chameleon-test` and an explicit `readonly` element. Use a new empty private directory. Export `CHAMELEON_NATIVE_DEVICE_SHARE` with its absolute path for this case only.
 5. Restore the blank definition, clear the share variable and repeat `clean`.
 
 ```sh
+CHAMELEON_NATIVE_DEVICE_ENDPOINT="$ENDPOINT" \
 CHAMELEON_NATIVE_DEVICE_BASELINE="$BASELINE_FIELDS" \
 CHAMELEON_NATIVE_DEVICE_SOCKET_ID="$SOCKET_ID" \
 CHAMELEON_NATIVE_DEVICE_CASE="$CASE" \

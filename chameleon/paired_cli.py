@@ -22,7 +22,7 @@ from .paired_admission import _require_host_scope
 from .paired_baseline_capture import bind_paired_baseline
 from .paired_baseline_template import render_paired_baseline
 from .paired_idle_preflight import inspect_idle_paired_lab
-from .paired_lab_config import _require_linux, load_paired_lab, load_paired_link, load_paired_link_recipe
+from .paired_lab_config import _require_linux, load_paired_lab, load_paired_link, load_paired_link_recipe, load_refusal_endpoint
 from .paired_link_enrollment import observe_paired_link
 from .paired_network_smoke_backend import PAIRED_PAUSED_REPORT_VERSION
 from .paired_network_smoke_session import PairedNetworkSmokeSession
@@ -219,7 +219,13 @@ def render_paired_link(enrollment_path: Path, output_format: str) -> dict[str, o
     raise ConfigurationError("Unsupported paired link output format")
 
 
-def _baseline_endpoint(enrollment_path: Path, role: str) -> LinkEndpoint:
+def _baseline_endpoint(enrollment_path: Path | None, role: str | None, refusal_endpoint: Path | None) -> LinkEndpoint:
+    if refusal_endpoint is not None:
+        if enrollment_path is not None or role is not None:
+            raise ConfigurationError("A device refusal endpoint cannot be combined with a paired enrollment or role")
+        return load_refusal_endpoint(refusal_endpoint)
+    if enrollment_path is None:
+        raise ConfigurationError("A baseline requires a paired enrollment and role or a device refusal endpoint")
     try:
         selected = LinkRole(role)
     except ValueError as exc:
@@ -229,10 +235,11 @@ def _baseline_endpoint(enrollment_path: Path, role: str) -> LinkEndpoint:
 
 
 def render_paired_role_baseline(
-    enrollment_path: Path, role: str, *, name: str, disk_path: str, machine: str, memory_mib: int, vcpus: int,
+    enrollment_path: Path | None = None, role: str | None = None, *, refusal_endpoint: Path | None = None,
+    name: str, disk_path: str, machine: str, memory_mib: int, vcpus: int,
 ) -> bytes:
-    """Render an inactive domain template for the selected link endpoint."""
-    endpoint = _baseline_endpoint(enrollment_path, role)
+    """Render an inactive template for a paired role or a single device refusal test."""
+    endpoint = _baseline_endpoint(enrollment_path, role, refusal_endpoint)
     try:
         return render_paired_baseline(
             endpoint, name=name, disk_path=disk_path, machine=machine, memory_mib=memory_mib, vcpus=vcpus,
@@ -242,11 +249,12 @@ def render_paired_role_baseline(
 
 
 def prepare_paired_role_baseline(
-    enrollment_path: Path, role: str, *, baseline_path: Path, snapshot_path: Path, disk_path: str, snapshot_name: str,
+    enrollment_path: Path | None = None, role: str | None = None, *, refusal_endpoint: Path | None = None,
+    baseline_path: Path, snapshot_path: Path, disk_path: str, snapshot_name: str,
     owner_uid: int, max_file_bytes: int, max_virtual_bytes: int,
 ) -> dict[str, object]:
     """Derive exact role pins from protected saved XML and an offline QCOW2."""
-    endpoint = _baseline_endpoint(enrollment_path, role)
+    endpoint = _baseline_endpoint(enrollment_path, role, refusal_endpoint)
     baseline_xml = _read_operator_file(baseline_path, limit=_MAX_XML_BYTES, label="paired inactive baseline XML")
     snapshot_xml = _read_operator_file(snapshot_path, limit=_MAX_XML_BYTES, label="paired snapshot XML")
     try:

@@ -9,7 +9,7 @@ from unittest.mock import Mock, call, patch
 from chameleon.virtualization import PreflightError
 from test_libvirt_control import BINDING, CURRENT, EXPECTED_CURRENT, INACTIVE, INFO, POLICY, SNAPSHOT, STORAGE
 from test_libvirt_device_refusal import _verify_device_case
-from test_simulator_link import ANALYSIS_BLANK
+from test_simulator_link import ANALYSIS, ANALYSIS_BLANK, DEDICATED_PORT, SECOND_FREE_PORT, SIMULATOR
 from test_virtualization import DOMAIN_INFO, DOMAIN_XML, SNAPSHOT_XML
 
 
@@ -24,28 +24,31 @@ _BINDING = replace(
     BINDING, domain_xml_sha256=sha256(ANALYSIS_BLANK).hexdigest(), snapshot_xml_sha256=sha256(_SAVED).hexdigest(),
 )
 _POLICY = replace(POLICY, lab_binding_sha256=_BINDING.sha256)
-_STORAGE = replace(STORAGE, lab_binding_sha256=_BINDING.sha256)
-_NIC = (
-    b"<interface type='ethernet'><mac address='52:54:00:aa:bb:cc'/><model type='virtio'/>"
-    b"<link state='down'/></interface>"
-)
 _ADDRESS = b"<address type='pci' domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>"
+_NIC = (
+    b"<interface type='ethernet'><mac address='02:00:00:00:00:01'/><model type='virtio'/>"
+    b"<link state='down'/>" + _ADDRESS + b"</interface>"
+)
 _PATH = "/var/lib/chameleon/lab/empty"
 _SHARE = (
     f"<filesystem type='mount' accessmode='squash'><source dir='{_PATH}'/>"
-    "<target dir='chameleon-test'/><readonly/></filesystem>"
-).encode()
+    "<target dir='chameleon-test'/><readonly/>"
+).encode() + _ADDRESS + b"</filesystem>"
 
 
-def _domain(device):
-    return ANALYSIS_BLANK.replace(b"</devices>", device + b"</devices>", 1)
+def _domain(device, baseline=ANALYSIS_BLANK):
+    return baseline.replace(b"</devices>", device + b"</devices>", 1)
 
 
 class DeviceRefusalControlTests(TestCase):
-    def verify(self, expected, domain, *, pin=None, overrides=None):
+    def verify(self, expected, domain, *, pin=None, overrides=None, baseline=ANALYSIS_BLANK, endpoint=ANALYSIS):
+        saved = SNAPSHOT_XML.replace(DOMAIN_XML, baseline)
+        binding = replace(BINDING, domain_xml_sha256=sha256(baseline).hexdigest(), snapshot_xml_sha256=sha256(saved).hexdigest())
+        policy = replace(POLICY, lab_binding_sha256=binding.sha256)
+        storage = replace(STORAGE, lab_binding_sha256=binding.sha256)
         replies = {
             _LIST: _UUID + b"\n", INFO[6:]: DOMAIN_INFO, INACTIVE[6:]: domain,
-            CURRENT[6:]: EXPECTED_CURRENT, SNAPSHOT[6:]: _SAVED,
+            CURRENT[6:]: EXPECTED_CURRENT, SNAPSHOT[6:]: saved,
         }
         replies.update(overrides or {})
         seen = []
@@ -62,34 +65,54 @@ class DeviceRefusalControlTests(TestCase):
                 raise RuntimeError("The scripted response exceeds the requested bound")
             return raw
 
-        with patch("chameleon.libvirt_control.inspect_storage", return_value=_STORAGE) as inspect:
+        with patch("chameleon.libvirt_control.inspect_storage", return_value=storage) as inspect:
             result = _verify_device_case(
-                self, binding=_BINDING, policy=_POLICY, baseline_xml=ANALYSIS_BLANK, expected=expected,
+                self, endpoint=endpoint, binding=binding, policy=policy, baseline_xml=baseline, expected=expected,
                 domain_sha256=sha256(domain).hexdigest() if pin is None else pin, query=query,
                 share_path=_PATH if expected == "read-only-share" else None,
             )
         return result, seen, inspect.call_args_list
 
     def test_clean_and_single_device_controls_use_the_bound_read_only_provider(self):
-        for expected, device in (
-            ("clean", b""), ("disabled-nic", _NIC), ("read-only-share", _SHARE),
-            ("disabled-nic", _NIC.replace(b"</interface>", _ADDRESS + b"</interface>")),
-            ("read-only-share", _SHARE.replace(b"</filesystem>", _ADDRESS + b"</filesystem>")),
-        ):
-            with self.subTest(expected=expected, pci=_ADDRESS in device):
+        for expected, device in (("clean", b""), ("disabled-nic", _NIC), ("read-only-share", _SHARE)):
+            with self.subTest(expected=expected):
                 result, seen, checks = self.verify(expected, _domain(device))
                 self.assertIsNone(result)
                 self.assertEqual(set(seen), {_LIST, INFO[6:], CURRENT[6:], SNAPSHOT[6:], INACTIVE[6:]})
                 self.assertGreaterEqual(seen.count(INACTIVE[6:]), 2)
                 self.assertEqual(checks, [call(_BINDING, _POLICY)] * (3 if expected == "clean" else 2))
 
+    def test_even_a_matching_domain_and_snapshot_must_have_the_reviewed_free_port(self):
+        for endpoint, baseline, reason in (
+            (SIMULATOR, ANALYSIS_BLANK, "exact reviewed endpoint"),
+            (ANALYSIS, DOMAIN_XML, "exactly one PCIe root port"),
+            (ANALYSIS, ANALYSIS_BLANK.replace(b"hotplug='off'", b"hotplug='on'"), "disable hotplug"),
+            (ANALYSIS, ANALYSIS_BLANK.replace(b" hotplug='off'", b""), "disable hotplug"),
+            (replace(ANALYSIS, pci_bus=1), ANALYSIS_BLANK, "occupies the dedicated interface PCI bus"),
+        ):
+            for expected, device in (("clean", b""), ("disabled-nic", _NIC), ("read-only-share", _SHARE)):
+                with self.subTest(reason=reason, expected=expected), self.assertRaisesRegex(PreflightError, reason):
+                    self.verify(expected, _domain(device, baseline), baseline=baseline, endpoint=endpoint)
+
+    def test_only_the_enrolled_port_qualifies_even_when_another_port_is_free(self):
+        baseline = ANALYSIS_BLANK.replace(DEDICATED_PORT, DEDICATED_PORT + SECOND_FREE_PORT)
+        for expected, device in (("disabled-nic", _NIC), ("read-only-share", _SHARE)):
+            other = _domain(device.replace(b"0x02", b"0x03"), baseline)
+            with self.subTest(expected=expected), self.assertRaises(AssertionError):
+                self.verify(expected, other, baseline=baseline)
+            self.verify(expected, other, baseline=baseline, endpoint=replace(ANALYSIS, pci_bus=3))
+
     def test_a_different_device_or_configuration_change_cannot_qualify(self):
         for expected, device in (
             ("clean", _NIC), ("disabled-nic", b""), ("disabled-nic", _SHARE),
             ("disabled-nic", _NIC.replace(b"down", b"up")), ("disabled-nic", _NIC + _SHARE),
             ("disabled-nic", _NIC.replace(b"ethernet", b"user")),
-            ("disabled-nic", _NIC.replace(b"</interface>", b"<address type='pci' bus='invalid'/></interface>")),
-            ("disabled-nic", _NIC.replace(b"</interface>", _ADDRESS.replace(b"0x02", b"0x01") + b"</interface>")),
+            ("disabled-nic", _NIC.replace(b"02:00:00:00:00:01", b"ff:ff:ff:ff:ff:ff")),
+            ("disabled-nic", _NIC.replace(b"02:00:00:00:00:01", b"02:00:00:00:00:02")),
+            ("disabled-nic", _NIC.replace(_ADDRESS, b"")),
+            ("disabled-nic", _NIC.replace(b"0x02", b"invalid")),
+            ("disabled-nic", _NIC.replace(b"0x02", b"0x01")),
+            ("read-only-share", _SHARE.replace(_ADDRESS, b"")),
             ("read-only-share", _SHARE.replace(b"<readonly/>", b"")),
             ("read-only-share", _SHARE.replace(b"/empty", b"/other")),
             ("read-only-share", _SHARE.replace(b"chameleon-test", b"other")),

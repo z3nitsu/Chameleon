@@ -17,9 +17,10 @@ from chameleon.controller import Budget, CleanupStatus, Controller, Outcome, Pha
 from chameleon.direct_log_provider import _private_monolithic_socket
 from chameleon.libvirt_control import BoundLibvirtControl, _READ_VIRSH
 from chameleon.paired_admission import _read_only_provider
+from chameleon.paired_baseline_capture import require_paired_baseline_domain
 from chameleon.paired_lab_assembly import _BASELINE_FIELDS, _fragment
-from chameleon.paired_lab_config import _read_reference
-from chameleon.simulator_link import _check_dedicated_bus
+from chameleon.paired_lab_config import _read_reference, load_refusal_endpoint
+from chameleon.simulator_link import _required_children
 from chameleon.smoke_backend import smoke_run_spec
 from chameleon.smoke_cli import _fields
 from chameleon.storage import StoragePolicy
@@ -36,9 +37,10 @@ _URI = f"qemu+unix:///system?mode=legacy&socket={_SOCKET.as_posix()}"
 _ADDRESS = ("type domain bus slot function", False)
 
 
-def _require_single_change(case, baseline, actual, expected, share_path):
+def _require_single_change(case, baseline, actual, expected, share_path, endpoint):
     """Remove the one reviewed fault from a parsed copy, never from a provider response."""
     devices = _element(actual, "devices")
+    enrolled = _required_children(endpoint)
     if expected == "disabled-nic":
         device = _element(devices, "interface")
         _check_elements(device, {
@@ -48,7 +50,7 @@ def _require_single_change(case, baseline, actual, expected, share_path):
         case.assertEqual(device.attrib, {"type": "ethernet"})
         case.assertEqual(_element(device, "model").attrib, {"type": "virtio"})
         case.assertEqual(_element(device, "link").attrib, {"state": "down"})
-        case.assertRegex(_element(device, "mac").get("address", ""), r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}\Z")
+        case.assertEqual(_element(device, "mac").attrib, enrolled["mac"])
     elif expected == "read-only-share":
         device = _element(devices, "filesystem")
         _check_elements(device, {
@@ -62,13 +64,8 @@ def _require_single_change(case, baseline, actual, expected, share_path):
         _element(device, "readonly")
     else:
         case.fail("Unknown device control")
-    if (address := device.find("address")) is not None:
-        bus = address.get("bus", "")
-        case.assertRegex(bus, r"^0x[0-9a-f]{2}\Z")
-        case.assertEqual(address.attrib, {
-            "type": "pci", "domain": "0x0000", "bus": bus, "slot": "0x00", "function": "0x0",
-        })
-        _check_dedicated_bus(devices, device, int(bus, 16))
+    # An implicit provider choice cannot establish which reserved port was exercised.
+    case.assertEqual(_element(device, "address").attrib, enrolled["address"])
     devices.remove(device)
     case.assertTrue(_xml_shape(actual) == _xml_shape(baseline), "Other inactive domain fields changed")
 
@@ -120,12 +117,13 @@ def _require_rejected(case, binding, policy, read, reason):
             controller.run(spec)
 
 
-def _verify_device_case(case, *, binding, policy, baseline_xml, expected, domain_sha256, query, share_path=None):
+def _verify_device_case(case, *, endpoint, binding, policy, baseline_xml, expected, domain_sha256, query, share_path=None):
     case.assertIn(expected, {"clean", "disabled-nic", "read-only-share"})
     case.assertEqual(policy.lab_binding_sha256, binding.sha256)
     case.assertEqual(expected == "clean", domain_sha256 == binding.domain_xml_sha256)
     case.assertEqual(expected == "read-only-share", share_path is not None)
     reviewed = replace(binding, domain_xml_sha256=domain_sha256)
+    baseline_name = require_paired_baseline_domain(endpoint, binding, baseline_xml)
     baseline = _parse_pinned_xml(baseline_xml, binding.domain_xml_sha256, "blank baseline")
     domain = ("--domain", binding.domain_uuid)
     inventory = (*_READ_VIRSH, "list", "--all", "--uuid")
@@ -148,12 +146,12 @@ def _verify_device_case(case, *, binding, policy, baseline_xml, expected, domain
         case.assertTrue(read(inventory, _MAX_INFO_BYTES, budget).split() == [binding.domain_uuid.encode("ascii")])
         name, _ = _check_domain_info(read(info, _MAX_INFO_BYTES, budget), binding.domain_uuid, state="shut off")
         case.assertTrue(_matches_current_snapshot(binding, read(current, _MAX_INFO_BYTES, budget)))
-        _check_domain(baseline, binding, name)
+        case.assertEqual(name, baseline_name)
         saved = _parse_pinned_xml(read(snapshot, _MAX_XML_BYTES, budget), binding.snapshot_xml_sha256, "snapshot")
         _check_snapshot(saved, binding, name, baseline=baseline)
         actual = _parse_pinned_xml(read(inactive, _MAX_XML_BYTES, budget), domain_sha256, "controlled domain")
         if expected != "clean":
-            _require_single_change(case, baseline, actual, expected, share_path)
+            _require_single_change(case, baseline, actual, expected, share_path, endpoint)
             _check_domain(actual, binding, name)
         storage = libvirt_control.inspect_storage(binding, policy)
         case.assertTrue(_matches_current_snapshot(binding, read(current, _MAX_INFO_BYTES, budget)))
@@ -182,6 +180,7 @@ class NativeDeviceRefusalTests(unittest.TestCase):
     def test_enrolled_device_case(self):
         label = "device control baseline"
         data = _fields(_fragment(os.environ["CHAMELEON_NATIVE_DEVICE_BASELINE"], label), _BASELINE_FIELDS, label)
+        endpoint = load_refusal_endpoint(Path(os.environ["CHAMELEON_NATIVE_DEVICE_ENDPOINT"]))
         self.assertIsInstance(data["binding"], dict)
         self.assertIsInstance(data["storage"], dict)
         expected_socket = os.environ["CHAMELEON_NATIVE_DEVICE_SOCKET_ID"]
@@ -201,7 +200,8 @@ class NativeDeviceRefusalTests(unittest.TestCase):
             return raw
 
         _verify_device_case(
-            self, binding=LabBinding.from_mapping(data["binding"]), policy=StoragePolicy.from_mapping(data["storage"]),
+            self, endpoint=endpoint, binding=LabBinding.from_mapping(data["binding"]),
+            policy=StoragePolicy.from_mapping(data["storage"]),
             baseline_xml=_read_reference(data["baseline_xml"], limit=_MAX_XML_BYTES, label=label),
             expected=os.environ["CHAMELEON_NATIVE_DEVICE_CASE"],
             domain_sha256=os.environ["CHAMELEON_NATIVE_DEVICE_XML_SHA256"], query=query,
