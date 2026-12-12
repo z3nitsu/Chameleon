@@ -959,7 +959,7 @@ function validNativeExits(exits: NativeExit[], runId: string, bootId: string): b
 function isUdpPair(pair: UdpProbePair): boolean {
   return isUdpEnvironment(pair) && Array.isArray(pair.recorded_clean_exits) && pair.recorded_clean_exits.length === 2
     && pair.recorded_clean_exits.every(exit => exit?.owner?.member?.instance_id === pair.instance_id)
-    && ['sender', 'receiver'].every(role => pair.recorded_clean_exits.some(exit => exit.role === role));
+    && pair.recorded_clean_exits[0].role === 'sender' && pair.recorded_clean_exits[1].role === 'receiver';
 }
 
 function isUdpSingle(packet: UdpProbeSinglePacket): boolean {
@@ -969,14 +969,24 @@ function isUdpSingle(packet: UdpProbeSinglePacket): boolean {
 
 function matchesUdpLaunchRoster(packet: UdpProbeBatchPacket): boolean {
   if (!validNativeExits(packet.pairs.flatMap(pair => pair.recorded_clean_exits), packet.run_id, packet.boot_id)) return false;
+  const count = packet.pairs.length;
+  const end = BigInt(packet.window_end_ns);
+  const barrier = BigInt(packet.receiver_barrier_ns);
+  let previous = BigInt(packet.window_start_ns);
+  // Each pair lists its sender first. All receivers resume before the first sender.
+  for (const [index, ack] of packet.resume_ack_ns.entries()) {
+    if (!isWorkloadCounter(ack?.monotonic_ns, MAX_MONOTONIC_NS)) return false;
+    const when = BigInt(ack.monotonic_ns);
+    const receiver = index < count;
+    const pair = packet.pairs[index % count];
+    const member = pair.recorded_clean_exits[receiver ? 1 : 0].owner.member;
+    if (ack.instance_id !== member.instance_id || ack.machine_id !== member.machine_id || ack.domain_uuid !== member.domain_uuid
+      || when < previous || when >= end || (receiver ? when > barrier : when < barrier)) return false;
+    previous = when;
+  }
   const profile = packet.workload_resources?.launch_profile;
-  if (profile !== undefined && (packet.workload_resources?.membership_verification !== 'exact-pid-set'
-    || !validLaunchProfile(profile, packet.resume_ack_ns))) return false;
-  return packet.pairs.every((pair, i) => pair.recorded_clean_exits.every(exit => {
-    const ack = packet.resume_ack_ns[i + (exit.role === 'receiver' ? 0 : packet.pairs.length)];
-    const member = exit.owner.member;
-    return ack.instance_id === member.instance_id && ack.machine_id === member.machine_id && ack.domain_uuid === member.domain_uuid;
-  }));
+  return profile === undefined || (packet.workload_resources?.membership_verification === 'exact-pid-set'
+    && validLaunchProfile(profile, packet.resume_ack_ns));
 }
 
 function isUdpWorkload(packet: UdpProbeBatchPacket): boolean {
@@ -1000,15 +1010,14 @@ function isUdpWorkload(packet: UdpProbeBatchPacket): boolean {
 }
 
 function isUdpBatch(packet: UdpProbeBatchPacket): boolean {
-  return typeof packet.boot_id === 'string' && isUdpCounter(packet.receiver_barrier_ns)
-    && isUdpCounter(packet.window_start_ns) && isUdpCounter(packet.window_end_ns)
+  return isWorkloadCounter(packet.receiver_barrier_ns, MAX_MONOTONIC_NS)
+    && isWorkloadCounter(packet.window_start_ns, MAX_MONOTONIC_NS) && isWorkloadCounter(packet.window_end_ns, MAX_MONOTONIC_NS)
     && Array.isArray(packet.pairs) && packet.pairs.length >= 2 && packet.pairs.length <= 32
     && packet.pairs.every(pair => isUdpPair(pair) && isDigest(pair.traffic_tag_sha256)
       && pair.artifacts?.['broker.jsonl'] === `${pair.instance_id}.broker.jsonl`)
     && new Set(packet.pairs.map(pair => pair.instance_id)).size === packet.pairs.length
+    && new Set(packet.pairs.map(pair => pair.traffic_tag_sha256)).size === packet.pairs.length
     && Array.isArray(packet.resume_ack_ns) && packet.resume_ack_ns.length === 2 * packet.pairs.length
-    && packet.resume_ack_ns.every(ack => ack && packet.pairs.some(pair => pair.instance_id === ack.instance_id)
-      && typeof ack.machine_id === 'string' && typeof ack.domain_uuid === 'string' && isUdpCounter(ack.monotonic_ns))
     && isUdpWorkload(packet) && matchesUdpLaunchRoster(packet);
 }
 
@@ -1276,16 +1285,16 @@ function isDnsStudy(packet: DnsStudyPacket): boolean {
   if (!Array.isArray(packet.resume_ack_ns) || packet.resume_ack_ns.length !== clients.size
     || !Array.isArray(packet.recorded_clean_exits) || packet.recorded_clean_exits.length !== clients.size
     || !validNativeExits(packet.recorded_clean_exits, packet.run_id, packet.boot_id)) return false;
-  const acknowledged = new Set<string>();
+  // Resume order follows the enrollment groups. Exchanges within each group can finish out of order.
+  const roster = packet.environments.flatMap(environment => environment.exchanges.map(() => environment.instance_id));
   for (const [index, ack] of packet.resume_ack_ns.entries()) {
     if (!isDnsClock(ack?.monotonic_ns)) return false;
     const member = packet.recorded_clean_exits[index].owner.member;
     const key = memberKey(member);
     const stamp = BigInt(ack.monotonic_ns);
-    if (!clients.has(key) || acknowledged.has(key) || stamp < previous || stamp >= end
+    if (!clients.has(key) || member.instance_id !== roster[index] || stamp < previous || stamp >= end
       || member.instance_id !== ack.instance_id || member.machine_id !== ack.machine_id
       || member.domain_uuid !== ack.domain_uuid) return false;
-    acknowledged.add(key);
     previous = stamp;
   }
   return [...clients.values()].every(exchange => {
