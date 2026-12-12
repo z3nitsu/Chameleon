@@ -27,7 +27,26 @@ Managed Blackout and paired command results add `diagnostic.code` with value `st
 
 Per-bundle limits bound an individual attempt. Native storage qualification must also measure aggregate retained evidence and guest disk usage and verify that an enforced evidence quota preserves journal capacity for stop, reset, and recovery. Host-wide quotas and retention policy remain pending. [Release resource budget](ROADMAP.md#resource-budgets)
 
-The Linux quota qualification tool exercises kernel ENOSPC during managed publication on an enrolled, disposable tmpfs. It uses real evidence storage and a scripted VM lifecycle, then verifies recovery in another process. [Quota qualification tool](../tools/qualify_evidence_quota.py)
+## Qualify recovery after storage exhaustion
+
+Use a disposable Linux mount namespace. The [qualification tool](../tools/qualify_evidence_quota.py) deliberately fills one dedicated tmpfs during publication. It runs the real evidence writer with a scripted Blackout lifecycle. Keep production storage, VM disks, journals and other writers off this volume.
+
+Have the operator prepare an empty, private, writable whole tmpfs with explicit block and inode limits. The maximum size is 16 MiB. The example uses 4 MiB and 256 inodes. Set `VOLUME` to its canonical absolute mount path and `STATE` to a new empty directory on a different device. Both directories must belong to the same nonroot operator with mode `0700`. That account needs read and search access through the protected parent directories. Set `POLICY` and `REPORT` to new private file paths outside both directories.
+
+Run both commands as that operator in the same mount namespace. [Preparation](../tools/prepare_evidence_quota.py) reads the existing mount, checks the two requested limits and records its identity. Qualification checks the mount and state again before writing.
+
+```sh
+(
+  set -euC
+  umask 077
+  python3 -B -m tools.prepare_evidence_quota --directory "$VOLUME" \
+    --capacity-bytes 4194304 --inode-capacity 256 > "$POLICY"
+  python3 -B -m tools.qualify_evidence_quota --mount-policy "$POLICY" \
+    --state "$STATE" > "$REPORT"
+)
+```
+
+Require a successful exit and `ok: true`. The report records `ENOSPC` for allocation and publication. Recovery in a separate process must publish the pending run under its original ID, preserve the baseline manifest and console, verify cleanup and leave no publication pending. Preserve the two sealed bundles from the qualification subdirectory and verify their manifest pins on durable storage before retiring the mount. Host-wide capacity and live guest fault handling require separate tests. [Recorded results](STATUS.md#worlds-and-evidence)
 
 ## Independent evidence storage
 
