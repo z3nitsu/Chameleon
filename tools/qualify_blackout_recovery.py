@@ -27,7 +27,7 @@ from chameleon.controller import Budget, CleanupStatus, EvidenceStatus, Outcome,
 from chameleon.controller_lifecycle_evidence import CONTROLLER_LIFECYCLE_COLLECTOR
 from chameleon.events import Event, Lifecycle
 from chameleon.evidence import EvidenceBundle, EvidenceError
-from chameleon.evidence_manifest import experiment_id
+from chameleon.evidence_manifest import _SHA256, experiment_id
 from chameleon.host_link_identity import HostLinkIdentityError, read_host_boot_id
 from chameleon.libvirt_control import BoundLibvirtControl
 from chameleon.qemu_resource_capture import (
@@ -212,22 +212,27 @@ def _verify_resources(bundle: EvidenceBundle, resume: BlackoutResumeFacts) -> No
         raise QualificationError("Retained QEMU samples do not belong to the admitted generation")
 
 
-def _verify_lifecycle(bundle: EvidenceBundle, events: tuple[Event, ...], *, selected: bool) -> dict[str, object]:
-    if not selected:
-        return {"status": "not-selected", "phases": []}
+def _verify_lifecycle(bundle: EvidenceBundle, events: tuple[Event, ...], *, lifecycle_sha256: str) -> dict[str, object]:
+    artifact = next(
+        (item for item in bundle.manifest.artifacts if item.artifact_id == CONTROLLER_LIFECYCLE_COLLECTOR.id), None,
+    )
     lifecycle = tuple(event for event in events if event.collector == CONTROLLER_LIFECYCLE_COLLECTOR)
     phases = (*_EXECUTION_PHASES, *_RECOVERY_PHASES[:-1])
     if (
-        tuple(event.payload for event in lifecycle) != tuple(Lifecycle(phase.value, None) for phase in phases)
+        artifact is None or artifact.sha256 != lifecycle_sha256
+        or tuple(event.payload for event in lifecycle) != tuple(Lifecycle(phase.value, None) for phase in phases)
         or lifecycle[-1].observed_at.timestamp != bundle.manifest.ended_at
     ):
         raise QualificationError("Retained lifecycle evidence does not match the original recovered cut")
-    return {"status": "retained", "phases": [phase.value for phase in phases]}
+    return {"status": "retained", "phases": [phase.value for phase in phases], "journal_export_sha256": lifecycle_sha256}
 
 
 def _verify_bundle(
     root: Path, lab: SmokeLab, spec: RunSpec, resume: BlackoutResumeFacts, response: dict[str, object],
+    *, lifecycle_sha256: str,
 ) -> dict[str, object]:
+    if type(lifecycle_sha256) is not str or not _SHA256.fullmatch(lifecycle_sha256):
+        raise QualificationError("Recovery qualification requires an exact lifecycle journal SHA-256")
     bundle = EvidenceBundle.open(root, resume.run_id)
     events = bundle.verify()
     manifest = bundle.manifest
@@ -235,34 +240,32 @@ def _verify_bundle(
     profile = SMOKE_COLLECTOR_PROFILES.get(manifest.run.collectors)
     record = response.get("record")
     if (
-        type(record) is not dict or record.get("run_id") != resume.run_id
+        type(record) is not dict or record.get("run_id") != resume.run_id or record.get("lab_id") != lab.lab_id
         or record.get("lab_binding_sha256") != lab.sha256 or record.get("outcome") != Outcome.INTERRUPTED
         or record.get("spec") != asdict(spec) or record.get("start_utc") != resume.started_utc
         or record.get("cleanup") != CleanupStatus.VERIFIED or record.get("exit_code") is not None
         or record.get("pending") is not False or record.get("publication_pending") is not False
         or record.get("evidence") != manifest.evidence_status
         or manifest.outcome is not Outcome.INTERRUPTED or manifest.cleanup is not CleanupStatus.VERIFIED
-        or manifest.exit_code is not None or manifest.evidence_status is EvidenceStatus.COMPLETE
+        or manifest.exit_code is not None or manifest.evidence_status is not EvidenceStatus.PARTIAL
         or manifest.run.started_at != resume.started_utc or manifest.ended_at != record.get("end_utc")
         or metadata["world_sha256"] != spec.world_sha256
         or metadata["fixture"] != {"id": spec.fixture_id, "sha256": spec.fixture_sha256}
         or metadata["lab"] != {"binding_sha256": lab.sha256, "vm_uuid": lab.binding.domain_uuid,
                               "snapshot_name": lab.binding.snapshot_name, "baseline_sha256": lab.binding.snapshot_xml_sha256}
         or metadata["replay_of"] is not None
-        or profile is None or not profile[0]
+        or profile != (True, True)
         or manifest.run.required_coverage != tuple(sorted(SMOKE_REQUIRED_COVERAGE))
     ):
         raise QualificationError("Sealed evidence did not match the recovered, interrupted Blackout run")
-    allowed = {QEMU_RESOURCE_COLLECTOR.id}
-    if profile[1]:
-        allowed.add(CONTROLLER_LIFECYCLE_COLLECTOR.id)
+    allowed = {QEMU_RESOURCE_COLLECTOR.id, CONTROLLER_LIFECYCLE_COLLECTOR.id}
     if any(artifact.artifact_id not in allowed or artifact.collector_id != artifact.artifact_id for artifact in manifest.artifacts):
         raise QualificationError("The interrupted run has unexpected raw evidence")
     if any(event.collector.id not in allowed for event in events):
         raise QualificationError("The interrupted run has unexpected observations")
     verify_blackout_observation_events(bundle, events)
     _verify_resources(bundle, resume)
-    lifecycle = _verify_lifecycle(bundle, events, selected=profile[1])
+    lifecycle = _verify_lifecycle(bundle, events, lifecycle_sha256=lifecycle_sha256)
     return {
         "status": manifest.evidence_status.value, "event_count": len(events),
         "canonical_manifest_sha256": manifest.sha256, "lifecycle": lifecycle,
@@ -301,7 +304,7 @@ def qualify(lab_path: Path, state: Path, world_path: Path, *, operator_authorize
 
     resume = _interrupt(job, lab)
     response = _recover(job, resume.run_id)
-    stop_acknowledged = verify_recovered_journals(state, lab=lab, spec=spec, resume=resume)
+    recovery = verify_recovered_journals(state, lab=lab, spec=spec, resume=resume)
     after = _inspect_baseline(lab, job.host_boot, resume.run_id)
     if (after.filesystem_device, after.inode, after.owner_uid, after.qcow2) != (
         before.filesystem_device, before.inode, before.owner_uid, before.qcow2,
@@ -313,11 +316,11 @@ def qualify(lab_path: Path, state: Path, world_path: Path, *, operator_authorize
         original_evidence.st_dev, original_evidence.st_ino,
     ):
         raise QualificationError("The enrolled evidence root changed during recovery")
-    evidence = _verify_bundle(evidence_root, lab, spec, resume, response)
+    evidence = _verify_bundle(evidence_root, lab, spec, resume, response, lifecycle_sha256=recovery.lifecycle_sha256)
     return {
         "ok": True, "scope": _SCOPE, "kernel_release": platform.release(), "python_version": platform.python_version(),
         "experiment_id": resume.run_id, "world_sha256": spec.world_sha256, "fixture_sha256": spec.fixture_sha256,
-        "fault": "owned-controller-sigkill-after-acknowledged-resume", "stop_acknowledged": stop_acknowledged,
+        "fault": "owned-controller-sigkill-after-acknowledged-resume", "stop_acknowledged": recovery.stop_acknowledged,
         "baseline": {"inactive_xml_sha256": lab.binding.domain_xml_sha256, "snapshot_xml_sha256": lab.binding.snapshot_xml_sha256,
                      "powered_off": True, "original_snapshot_current": True},
         "outcome": Outcome.INTERRUPTED.value, "cleanup": CleanupStatus.VERIFIED.value, "evidence": evidence,

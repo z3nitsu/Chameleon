@@ -83,6 +83,21 @@ CHAMELEON_NATIVE_BLACKOUT_PREFLIGHT_LAB="$LAB" \
   python3 -B -m unittest discover -s tests -p test_libvirt_control.py -v
 ```
 
+#### Qualify Blackout recovery after controller death
+
+Use a disposable zero-NIC Blackout smoke deployment that has already passed preflight and a managed run. Run the qualification from the matching source checkout as the enrolled non-root Linux operator. It requires separate authorization to terminate the test controller, recover the same run and restore the guest. Keep all other controllers away from this deployment during the test.
+
+```sh
+python3 -B -m tools.qualify_blackout_recovery --lab "$LAB" --state "$STATE" \
+  --world "$BLACKOUT_WORLD" --authorize-process-death
+```
+
+The supervisor checks the enrolled powered-off disk and snapshot first. It interrupts its own child only after the provider has acknowledged resume and the child has verified the running QEMU generation. Recovery must settle the original journals and return to the original powered-off baseline. A passing qualification reports an interrupted run with verified cleanup and partial evidence.
+
+The verifier compares the journal entries recorded before interruption to the recovered history, then reconstructs the lifecycle artifact from the protected controller rows through `finish`. The `publish` entry stays in the controller journal. Keep the returned manifest digest and `evidence.lifecycle.journal_export_sha256` independently. A fresh qualification requires both lifecycle and QEMU resource collection to be selected. If no resource sample was retained, the lifecycle still supplies partial evidence.
+
+If the test stops without verified cleanup, inspect `chameleon status` and use the original enrollment and state for recovery before scheduling any other run. Keep the interrupted run's evidence private. [Lifecycle records](COLLECTION.md#controller-lifecycle-records)
+
 #### Enroll the quiet control
 
 Build the reviewed quiet initramfs from the same pinned BusyBox and Linux runtime inputs used for the Blackout smoke image.

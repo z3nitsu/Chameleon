@@ -9,6 +9,7 @@ the current host boot, and evidence bytes are checked independently by the calle
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -18,7 +19,10 @@ from time import monotonic
 
 from chameleon import boot_artifacts
 from chameleon.console_capture import LogIdentity
-from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome, Phase, RecoveryRequired, RunSpec
+from chameleon.controller import (
+    CleanupStatus, EvidenceStatus, Outcome, Phase, RecoveryRequired, RunSpec, TerminalLifecycleRow, _is_journal_utc,
+)
+from chameleon.controller_lifecycle_evidence import encode_controller_lifecycle
 from chameleon.smoke_cli import _CONTROLLER_DB, _MUTATION_DB, _domain_registry_name, _entry_if_present, _private_database
 from chameleon.smoke_control import SmokeLab
 from chameleon.smoke_journal import (
@@ -52,6 +56,13 @@ class BlackoutResumeFacts:
     host_boot_id: str
     started_utc: str
     identity: SmokeRunIdentity
+    execution_rows: tuple[TerminalLifecycleRow, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BlackoutRecoveryFacts:
+    stop_acknowledged: bool
+    lifecycle_sha256: str
 
 
 @contextmanager
@@ -148,11 +159,21 @@ def _pending_mutations(db: sqlite3.Connection) -> tuple[tuple, ...]:
     return _rows(db, "SELECT run_id,operation FROM mutations WHERE acknowledged_utc IS NULL LIMIT 2")
 
 
-def _phases(db: sqlite3.Connection, run_id: str) -> tuple[Phase, ...]:
-    events = _rows(db, "SELECT phase,error FROM events WHERE run_id = ? ORDER BY sequence LIMIT ?", run_id, _MAX_PHASES + 1)
-    if len(events) > _MAX_PHASES or any(error is not None for _, error in events):
-        raise BlackoutJournalError("Qualification requires a bounded lifecycle without failed phases")
-    return tuple(Phase(phase) for phase, _ in events)
+def _lifecycle_rows(db: sqlite3.Connection, run_id: str) -> tuple[TerminalLifecycleRow, ...]:
+    events = _rows(
+        db, "SELECT sequence,phase,timestamp_utc,error FROM events WHERE run_id = ? ORDER BY sequence LIMIT ?",
+        run_id, _MAX_PHASES + 1,
+    )
+    rows = []
+    previous = 0
+    for sequence, phase, timestamp, error in events:
+        if len(rows) >= _MAX_PHASES or error is not None:
+            raise BlackoutJournalError("Qualification requires a bounded lifecycle without failed phases")
+        if type(sequence) is not int or sequence <= previous or not _is_journal_utc(timestamp):
+            raise BlackoutJournalError("Qualification requires exact lifecycle sequences and UTC timestamps")
+        rows.append(TerminalLifecycleRow(sequence, Phase(phase), timestamp, None))
+        previous = sequence
+    return tuple(rows)
 
 
 def _require_spec(row: sqlite3.Row, spec: RunSpec) -> None:
@@ -221,7 +242,8 @@ def observe_acknowledged_resume(
             or (run["pending"], run["cleanup"], run["evidence"]) != (1, CleanupStatus.NOT_REQUIRED, EvidenceStatus.UNAVAILABLE)
         ):
             raise BlackoutJournalError("The pending run no longer has an in-progress allocation")
-        phases = _phases(controller, run_id)
+        rows = _lifecycle_rows(controller, run_id)
+        phases = tuple(row.phase for row in rows)
         operations = _acknowledged_operations(mutations, run_id)
         if phases != _EXECUTION_PHASES[:len(phases)] or operations != _STARTUP[:len(operations)]:
             raise BlackoutJournalError("The pending run has an unexpected lifecycle or startup order")
@@ -234,11 +256,13 @@ def observe_acknowledged_resume(
         ) != (1, 1, 1):
             raise BlackoutJournalError("Acknowledged resume is missing its pending execution state")
         identity = _run_identity(mutations, run_id, host_boot_id)
-        return BlackoutResumeFacts(run_id, state_identity, lab.sha256, host_boot_id, run["start_utc"], identity)
+        return BlackoutResumeFacts(run_id, state_identity, lab.sha256, host_boot_id, run["start_utc"], identity, rows)
 
 
-def verify_recovered_journals(state: Path, *, lab: SmokeLab, spec: RunSpec, resume: BlackoutResumeFacts) -> bool:
-    """Verify this interruption reached terminal recovery, and return STOP acknowledgement."""
+def verify_recovered_journals(
+    state: Path, *, lab: SmokeLab, spec: RunSpec, resume: BlackoutResumeFacts,
+) -> BlackoutRecoveryFacts:
+    """Verify recovery and pin the journal rows that belong in the sealed lifecycle artifact."""
     if type(resume) is not BlackoutResumeFacts:
         raise BlackoutJournalError("Recovery qualification requires the original resume receipt")
     with _journals(state, lab) as (controller, mutations, state_identity):
@@ -255,17 +279,22 @@ def verify_recovered_journals(state: Path, *, lab: SmokeLab, spec: RunSpec, resu
         if (
             run["start_utc"] != resume.started_utc or _utc(run["end_utc"]) < _utc(resume.started_utc)
             or (run["outcome"], run["cleanup"], run["exit_code"]) != (Outcome.INTERRUPTED, CleanupStatus.VERIFIED, None)
-            or run["evidence"] not in (EvidenceStatus.UNAVAILABLE, EvidenceStatus.PARTIAL)
+            or run["evidence"] != EvidenceStatus.PARTIAL
             or (run["reset_required"], run["collection_attempted"], run["pending"], run["publication_pending"]) != (1, 1, 0, 0)
         ):
             raise BlackoutJournalError("Recovery did not finish the original run as a verified interruption")
         if _run_identity(mutations, run_id, resume.host_boot_id) != resume.identity:
             raise BlackoutJournalError("Recovery changed the original process or console enrollment")
-        if _phases(controller, run_id) != _EXECUTION_PHASES + _RECOVERY_PHASES:
+        rows = _lifecycle_rows(controller, run_id)
+        if tuple(row.phase for row in rows) != _EXECUTION_PHASES + _RECOVERY_PHASES:
             raise BlackoutJournalError("Recovery did not follow the required lifecycle")
+        if rows[:len(_EXECUTION_PHASES)] != resume.execution_rows:
+            raise BlackoutJournalError("Recovery changed the original execution lifecycle prefix")
+        if rows[-2].timestamp_utc != run["end_utc"]:
+            raise BlackoutJournalError("Recovery lifecycle finish differs from the terminal run timestamp")
         operations = _acknowledged_operations(mutations, run_id)
-        if operations == _STARTUP + _RESET:
-            return False
-        if operations == _STARTUP + (Mutation.STOP,) + _RESET:
-            return True
-        raise BlackoutJournalError("Recovery did not acknowledge the expected provider cleanup operations")
+        if operations not in (_STARTUP + _RESET, _STARTUP + (Mutation.STOP,) + _RESET):
+            raise BlackoutJournalError("Recovery did not acknowledge the expected provider cleanup operations")
+        # The publisher exports through FINISH. Its own PUBLISH entry remains journal-only.
+        lifecycle = encode_controller_lifecycle(rows[:-1], run_id=run_id)
+        return BlackoutRecoveryFacts(Mutation.STOP in operations, sha256(lifecycle).hexdigest())

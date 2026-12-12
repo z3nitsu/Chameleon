@@ -2,23 +2,29 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from chameleon.console_capture import LogIdentity
-from chameleon.controller import Controller, Phase
+from chameleon.controller import Controller, EvidenceStatus, Phase, TerminalLifecycleRow
+from chameleon.controller_lifecycle_evidence import CONTROLLER_LIFECYCLE_COLLECTOR
+from chameleon.evidence import EvidenceBundle
 from chameleon.smoke_backend import smoke_run_spec
-from chameleon.smoke_cli import _REGISTRY_SCHEMA, _domain_registry_name
+from chameleon.smoke_cli import _REGISTRY_SCHEMA, _domain_registry_name, _record_result
 from chameleon.smoke_control import SmokeLab
+from chameleon.smoke_evidence import SmokeEvidenceStore
 from chameleon.smoke_journal import Mutation, SmokeJournal
 from chameleon.worlds import load_world
 from test_smoke_control import BINDING, BOOT_POLICY, DOMAIN_XML, ENROLLED, GENERATION, POLICY
 from test_smoke_evidence import WORLD
 from tools import blackout_recovery_journal as journal_read
+from tools import qualify_blackout_recovery as qualification
 
 
 RUN = "a" * 32
@@ -70,7 +76,7 @@ class BlackoutRecoveryJournalTests(unittest.TestCase):
     def _phases(self, phases):
         for phase in phases:
             self._write(self.controller_path, "INSERT INTO events(run_id,phase,timestamp_utc) VALUES (?,?,?)",
-                        RUN, phase, STARTED)
+                        RUN, phase, ENDED if phase in (Phase.FINISH, Phase.PUBLISH) else STARTED)
 
     def _allocate(self, *, operations=STARTUP, phases=EXECUTION):
         spec = self.spec
@@ -88,7 +94,7 @@ class BlackoutRecoveryJournalTests(unittest.TestCase):
 
     def _complete(self, *, stop=True):
         self._phases(RECOVERY)
-        self._write(self.controller_path, """UPDATE runs SET outcome='interrupted',cleanup='verified',
+        self._write(self.controller_path, """UPDATE runs SET outcome='interrupted',cleanup='verified',evidence='partial',
                     pending=0,publication_pending=0,end_utc=? WHERE run_id=?""", ENDED, RUN)
         operations = (Mutation.STOP,) if stop else ()
         for operation in (*operations, Mutation.DEFINE_BLANK, Mutation.RESET):
@@ -112,6 +118,9 @@ class BlackoutRecoveryJournalTests(unittest.TestCase):
         self.assertEqual((resume.run_id, resume.started_utc, resume.host_boot_id), (RUN, STARTED, BOOT))
         self.assertEqual((resume.identity.process, resume.identity.output, resume.identity.directory),
                          (GENERATION, LogIdentity(7, 8), LogIdentity(7, 9)))
+        self.assertEqual(resume.execution_rows, tuple(
+            TerminalLifecycleRow(index, phase, STARTED, None) for index, phase in enumerate(EXECUTION, 1)
+        ))
         self.assertEqual(self._observe(), resume)
         self.assertEqual(tuple(path.read_bytes() for path in paths), original)
 
@@ -145,7 +154,7 @@ class BlackoutRecoveryJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(journal_read.BlackoutJournalError, "pending"):
             self._verify(resume)
         self._complete()
-        self.assertTrue(self._verify(resume))
+        self.assertIs(self._verify(resume).stop_acknowledged, True)
         with self.assertRaisesRegex(journal_read.BlackoutJournalError, "registered resume"):
             self._verify(replace(resume, state_identity=LogIdentity(9, 9)))
         self._write(self.mutations_path, "UPDATE enrollments SET pid=pid+1 WHERE run_id=?", RUN)
@@ -156,7 +165,7 @@ class BlackoutRecoveryJournalTests(unittest.TestCase):
         self._allocate()
         resume = self._observe()
         self._complete(stop=False)
-        self.assertFalse(self._verify(resume))
+        self.assertIs(self._verify(resume).stop_acknowledged, False)
         self._write(self.controller_path, "UPDATE runs SET publication_pending=1 WHERE run_id=?", RUN)
         with self.assertRaisesRegex(journal_read.BlackoutJournalError, "pending"):
             self._verify(resume)
@@ -164,6 +173,91 @@ class BlackoutRecoveryJournalTests(unittest.TestCase):
         self.mutations.acknowledge(self.mutations.begin(RUN, Mutation.RESET))
         with self.assertRaisesRegex(journal_read.BlackoutJournalError, "cleanup operations"):
             self._verify(resume)
+
+    def test_recovery_refuses_a_changed_execution_prefix_with_the_same_phases(self):
+        self._allocate()
+        self._write(self.controller_path, "UPDATE events SET sequence=sequence+100")
+        resume = self._observe()
+        self._complete()
+        self._verify(resume)
+        self._write(self.controller_path, "UPDATE events SET timestamp_utc=? WHERE phase='execute'", ENDED)
+        with self.assertRaisesRegex(journal_read.BlackoutJournalError, "execution lifecycle prefix"):
+            self._verify(resume)
+        self._write(self.controller_path, "UPDATE events SET timestamp_utc=? WHERE phase='execute'", STARTED)
+        self._write(self.controller_path, "UPDATE events SET sequence=sequence-1 WHERE phase='validate'")
+        with self.assertRaisesRegex(journal_read.BlackoutJournalError, "execution lifecycle prefix"):
+            self._verify(resume)
+
+    def test_resume_requires_exportable_sequence_numbers_and_original_utc_format(self):
+        self._allocate()
+        self._write(self.controller_path, "UPDATE events SET sequence=0 WHERE phase='validate'")
+        with self.assertRaisesRegex(journal_read.BlackoutJournalError, "lifecycle sequences"):
+            self._observe()
+        self._write(self.controller_path, "UPDATE events SET sequence=1 WHERE phase='validate'")
+        self._write(self.controller_path, "UPDATE events SET timestamp_utc=? WHERE phase='execute'", "2026-12-09T01:00:00Z")
+        with self.assertRaisesRegex(journal_read.BlackoutJournalError, "UTC timestamps"):
+            self._observe()
+
+    def test_recovery_refuses_missing_partial_status_and_changed_finish(self):
+        self._allocate()
+        resume = self._observe()
+        self._complete()
+        self._write(self.controller_path, "UPDATE runs SET evidence='unavailable'")
+        with self.assertRaisesRegex(journal_read.BlackoutJournalError, "verified interruption"):
+            self._verify(resume)
+        self._write(self.controller_path, "UPDATE runs SET evidence='partial'")
+        self._write(self.controller_path, "UPDATE events SET timestamp_utc=? WHERE phase='finish'", STARTED)
+        with self.assertRaisesRegex(journal_read.BlackoutJournalError, "lifecycle finish"):
+            self._verify(resume)
+
+    def test_recovery_pins_the_original_published_controller_rows_through_finish(self):
+        self._allocate()
+        resume = self._observe()
+        root = self.state / "evidence"
+        root.mkdir()
+        store = SmokeEvidenceStore(root, lifecycle_reader=lambda record, check: controller.terminal_lifecycle(record, check))
+        store.reserve(RUN, spec=self.spec, world=load_world(WORLD), lab_binding_sha256=self.lab.sha256,
+                      vm_uuid=BINDING.domain_uuid, snapshot_name=BINDING.snapshot_name,
+                      baseline_sha256=BINDING.snapshot_xml_sha256, resource_capture=True, lifecycle_capture=True)
+
+        def acknowledge(*operations):
+            for operation in operations:
+                self.mutations.acknowledge(self.mutations.begin(RUN, operation))
+
+        backend = SimpleNamespace(
+            stop=lambda spec, budget: acknowledge(Mutation.STOP),
+            finalize=lambda spec, budget, interrupted: EvidenceStatus.UNAVAILABLE,
+            reset=lambda spec, budget: acknowledge(Mutation.DEFINE_BLANK, Mutation.RESET),
+            verify_idle=lambda budget: True,
+        )
+        controller = Controller(
+            self.controller_path, self.lab.lab_id, backend, lab_binding_sha256=self.lab.sha256, publisher=store,
+        )
+        with patch("chameleon.controller._now", return_value=ENDED):
+            record = controller.recover(expected_spec=self.spec, expected_run_id=RUN)
+        self.assertFalse(record.pending)
+        self.assertEqual(record.evidence, EvidenceStatus.PARTIAL)
+        code, response = _record_result(record, recover=True)
+        self.assertEqual((code, response["status"]), (0, "recovered"))
+        self.assertEqual(tuple(row.phase for row in controller.events(RUN)), EXECUTION + RECOVERY)
+        facts = self._verify(resume)
+        bundle = EvidenceBundle.open(root, RUN)
+        with bundle.open_artifact(CONTROLLER_LIFECYCLE_COLLECTOR.id) as stream:
+            self.assertEqual(facts.lifecycle_sha256, sha256(stream.read()).hexdigest())
+
+        def verify(digest):
+            return qualification._verify_bundle(
+                root, self.lab, self.spec, resume, response, lifecycle_sha256=digest,
+            )
+
+        self.assertEqual(verify(facts.lifecycle_sha256)["lifecycle"]["phases"], list(EXECUTION + RECOVERY[:-1]))
+        self._write(self.controller_path, "UPDATE events SET timestamp_utc=? WHERE phase='publish'", "2026-12-09T01:00:11+00:00")
+        self.assertEqual(facts, self._verify(resume))
+        self._write(self.controller_path, "UPDATE events SET timestamp_utc=? WHERE phase='recover'", STARTED)
+        changed = self._verify(resume)
+        self.assertNotEqual(changed.lifecycle_sha256, facts.lifecycle_sha256)
+        with self.assertRaisesRegex(qualification.QualificationError, "original recovered cut"):
+            verify(changed.lifecycle_sha256)
 
     def test_sqlite_mode_refuses_writes_and_never_creates_missing_files(self):
         with journal_read._read_database(self.controller_path) as db:
