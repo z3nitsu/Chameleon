@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Durable launch ownership and provider mutation intents for an enrolled QEMU batch."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
@@ -184,6 +184,16 @@ class BatchGeneration:
         if type(self.start_ticks) is not int or not 1 <= self.start_ticks <= 2**64 - 1:
             raise ValueError("Invalid QEMU batch process start ticks")
         _require_format(self.argv_sha256, _SHA256, "argv digest")
+
+
+def distinct_native_arguments(generations: Iterable[BatchGeneration]) -> bool:
+    """Each direct QEMU command includes its unique launch ID in the guest name."""
+    seen = set()
+    for generation in generations:
+        if generation.argv_sha256 in seen:
+            return False
+        seen.add(generation.argv_sha256)
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1041,6 +1051,8 @@ class QemuBatchJournal:
                 raise RecoveryRequired(f"{kind} packet publication requires distinct original guest generations")
             pids.add(state.generation.pid)
             generations.append((state.owner, state.generation))
+        if not distinct_native_arguments(generation for _, generation in generations):
+            raise RecoveryRequired(f"{kind} packet publication requires distinct guest argument digests")
         return tuple(generations)
 
     @staticmethod

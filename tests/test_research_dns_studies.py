@@ -11,7 +11,7 @@ import unittest
 from chameleon.config import decode_json_object
 from chameleon.console_capture import LogIdentity
 from chameleon.dns_frontend_study_packet import _prepare_study, inspect_dns_frontend_study_artifact, verify_dns_frontend_study_packet
-from chameleon.evidence_manifest import canonical_json
+from chameleon.evidence_manifest import EvidenceError, canonical_json
 from chameleon.probe_profile import SCOPED_DNS_PROBE_KERNEL_COMMAND_LINE
 from chameleon.qemu_batch_journal import BatchGeneration, BatchOwner
 from chameleon.qemu_dns_frontend_study import (
@@ -162,6 +162,17 @@ class ResearchDnsStudyTests(unittest.TestCase):
         other_console.write_bytes(b"changed outside the manifest")
         self.assert_problem(ResearchProblem.UNAVAILABLE, self.api.dns_frontend_study, DNS_RUN)
         self.assert_problem(ResearchProblem.UNAVAILABLE, self.inspect_selected, "broker", manifest_sha256=updated)
+
+    def test_refuses_repeated_argument_digest_even_with_the_updated_manifest_pin(self):
+        marker = self.packet / "complete.json"
+        document = decode_json_object(marker.read_bytes())
+        exits = document["recorded_clean_exits"]
+        exits[-1]["generation"]["argv_sha256"] = exits[0]["generation"]["argv_sha256"]
+        raw = canonical_json(document) + b"\n"
+        marker.write_bytes(raw)
+        with self.assertRaisesRegex(EvidenceError, "argument digest"):
+            verify_dns_frontend_study_packet(self.packet)
+        self.assert_problem(ResearchProblem.UNAVAILABLE, self.inspect_selected, "broker", manifest_sha256=sha256(raw).hexdigest())
 
     def test_replaced_study_root_is_not_used(self):
         self.studies.rename(self.parent / "original-studies")

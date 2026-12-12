@@ -173,6 +173,15 @@ class IsolationStudyPacketTests(unittest.TestCase):
         with self.assertRaises(EvidenceError):
             packet.verify_isolation_study_packet(self.path)
 
+    def test_unmeasured_study_rejects_repeated_argument_digest_across_environments(self):
+        document = json.loads(self.marker)
+        exits = document["recorded_clean_exits"]
+        exits[-1]["generation"]["argv_sha256"] = exits[0]["generation"]["argv_sha256"]
+        marker = packet._json(document)
+        self.install_packet(marker=marker)
+        with self.assertRaisesRegex(EvidenceError, "argument digest"):
+            packet.verify_isolation_study_packet(self.path, expected_manifest_sha256=packet.sha256(marker).hexdigest())
+
     def test_measured_packet_keeps_original_bytes_and_matches_the_retired_roster(self):
         groups, result = measured_observations()
         measured, marker = packet._prepare_packet(RUN, groups, result)

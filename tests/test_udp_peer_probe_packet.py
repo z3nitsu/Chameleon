@@ -212,6 +212,15 @@ class UdpPeerProbePacketTests(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "exit assignments"):
             packets.verify_udp_probe_packet(directory)
 
+    def test_resealed_pair_rejects_one_argument_digest_shared_by_both_guests(self):
+        directory, _ = self.make_packet()
+        exits = decode_json_object((directory / "exits.json").read_bytes())
+        sender, receiver = exits["exits"]
+        receiver["generation"]["argv_sha256"] = sender["generation"]["argv_sha256"]
+        self.rewrite_artifact_with_new_manifest(directory, "exits.json", exits)
+        with self.assertRaisesRegex(EvidenceError, "argument digest"):
+            packets.verify_udp_probe_packet(directory)
+
     def test_resealed_non_udp_rows_must_match_complete_broker_decisions(self):
         directory, _ = self.make_packet()
         broker = "broker-observations.json"

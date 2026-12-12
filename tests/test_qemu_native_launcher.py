@@ -906,7 +906,8 @@ class NativeQemuLauncherTests(unittest.TestCase):
             contexts.enter_context(managed._prepare_launch(self.namespace, self.budget))
             owners = self.journal.reserve(RUN, NAMESPACE.boot_id)
             for index, owner in enumerate(owners):
-                generation = BatchGeneration(_PID + index, _START_TICKS + index, EXECUTABLE.sha256)
+                argv = f"qemu-system-x86_64\0-name\0chameleon-{owner.launch_id}\0".encode("ascii")
+                generation = BatchGeneration(_PID + index, _START_TICKS + index, sha256(argv).hexdigest())
                 child = _OwnedNativeQemuChild(NativeQemuExit(owner, generation), Mock(pid=generation.pid), _PIDFD + index)
                 child.child.wait.return_value = 0
                 children[owner] = child

@@ -168,6 +168,24 @@ class QemuBatchJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(RecoveryRequired, "idle QEMU batch journal"):
             journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT)
 
+    def test_publication_rejects_repeated_argument_digest_even_if_the_roster_and_receipt_agree(self):
+        generations = self.finish_packet_run()
+        digest = generations[0][1].argv_sha256
+        repeated = tuple((owner, replace(generation, argv_sha256=digest)) for owner, generation in generations)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE batch_members SET argv_sha256 = ? WHERE run_id = ?", (digest, RUN))
+
+        journal = self.open(existing_only=True)
+        with self.assertRaisesRegex(RecoveryRequired, "argument digest"):
+            journal.record_dns_packet_publication(
+                RUN, manifest_sha256="f" * 64, directory_device=0, directory_inode=22,
+                generations=repeated, enrollment_sha256=ENROLLMENT,
+            )
+        self.assertIsNone(journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT))
+        self.seed_legacy_dns_publication(repeated)
+        with self.assertRaisesRegex(RecoveryRequired, "argument digest"):
+            journal.dns_packet_publication(RUN, enrollment_sha256=ENROLLMENT, legacy_manifest_sha256="f" * 64)
+
     def test_dns_publication_refuses_a_finished_paused_only_run(self):
         owners = self.retire_paused()
         journal = self.open(existing_only=True)

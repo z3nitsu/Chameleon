@@ -25,6 +25,7 @@ from .dns_frontend_probe_evidence import (
 from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _fields, experiment_id
 from .native_packet_publication import _require_publication_budget, _resume_native_packet
+from .native_workload_profile import require_distinct_guest_arguments
 from .network_attribution import NetworkAttributor, NetworkEnvironmentBindings, _LOGICAL_ID, _MAX_ENVIRONMENTS
 from .network_environment import MAX_MACHINES, validate_network_environment
 from .network_ethernet import EthernetPort
@@ -134,6 +135,7 @@ def _check_shared_claims(document: dict[str, object], groups: tuple[_Environment
         raise EvidenceError("A DNS study packet requires one broker window and its complete lifecycle roster")
     previous = start
     boot_ids, launches, processes = set(), set(), set()
+    generations = []
     for member, ack, receipt in zip(roster, acknowledgements, exits, strict=True):
         resume = _fields(ack, "DNS study resume acknowledgment", _MEMBER | {"monotonic_ns"})
         stamp = _nanoseconds(resume["monotonic_ns"])
@@ -151,8 +153,10 @@ def _check_shared_claims(document: dict[str, object], groups: tuple[_Environment
         boot_ids.add(record.boot_id)
         launches.add(record.launch_id)
         processes.add(generation.pid)
+        generations.append(generation)
     if len(boot_ids) != 1 or len(launches) != len(roster) or len(processes) != len(roster):
         raise EvidenceError("DNS study exits require one boot and distinct launches and processes")
+    require_distinct_guest_arguments(generations)
     return start, end, previous, next(iter(boot_ids))
 
 

@@ -129,6 +129,18 @@ class CgroupWorkloadEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(EvidenceError, "expected phase roster"):
                     self.verify(canonical_json(document) + b"\n")
 
+    def test_distinct_guest_processes_cannot_share_one_launch_argument_digest(self):
+        first, second = self.exact_workload.guests
+        guests = (first, replace(second, argv_sha256=first.argv_sha256))
+        with self.assertRaisesRegex(EvidenceError, "argument digest"):
+            encode_cgroup_workload(replace(self.exact_workload, guests=guests))
+
+        document = decode_json_object(encode_cgroup_workload(self.exact_workload))
+        for row in document["guests"]:
+            row["argv_sha256"] = first.argv_sha256
+        with self.assertRaisesRegex(EvidenceError, "argument digest"):
+            self.verify(canonical_json(document) + b"\n", guests=guests)
+
     def test_exact_membership_rejects_unframed_duplicate_and_nonascii_pid_reads(self):
         raw = encode_cgroup_workload(self.exact_workload)
         for after in ("12\n7\n6", "12\n7\n6\n6\n", "12\r\n7\r\n6\r\n", "12\n７\n6\n"):

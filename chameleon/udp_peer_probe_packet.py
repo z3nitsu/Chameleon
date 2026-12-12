@@ -21,6 +21,7 @@ from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _fields, canonical_json, experiment_id
 from .guest_route_enrollment import compile_scoped_guest_routes
 from .linux_file_publication import rename_noreplace
+from .native_workload_profile import require_distinct_guest_arguments
 from .network_attribution import NetworkEnvironmentBindings
 from .network_dns_port import respond_to_dns_frame
 from .network_environment import validate_network_environment
@@ -188,6 +189,7 @@ def _exit_documents(
         or len({item.generation.pid for item in exits}) != len(_ROLES)
     ):
         raise EvidenceError("The native exit receipts differ from the enrolled run or guest identities")
+    require_distinct_guest_arguments(item.generation for item in exits)
     return {"version": 1, "run_id": run_id, "exit_status": 0,
             "exits": [{"role": role, **asdict(item)} for role, item in zip(ports, selected, strict=True)]}
 

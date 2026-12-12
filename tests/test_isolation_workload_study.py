@@ -166,12 +166,14 @@ class IsolationWorkloadStudyTests(unittest.TestCase):
 
     def test_rejects_duplicate_guest_argument_digests_with_distinct_launches(self):
         repeat = _repeat(self.original)
-        for label, source in (("same run", repeat), ("previous run", self.original)):
-            with self.subTest(source=label):
-                digest = source.exits[-1].generation.argv_sha256
-                second = self._write(self.groups, _change_first_generation(repeat, argv_sha256=digest))
-                with self.assertRaisesRegex(EvidenceError, "argument digest"):
-                    compare_native_workloads((second, self.first), kind="isolation-study")
+        duplicate = _change_first_generation(repeat, argv_sha256=repeat.exits[-1].generation.argv_sha256)
+        with self.assertRaisesRegex(EvidenceError, "argument digest"):
+            packet._prepare_packet(duplicate.run_id, self.groups, duplicate)
+
+        reused = _change_first_generation(repeat, argv_sha256=self.original.exits[-1].generation.argv_sha256)
+        second = self._write(self.groups, reused)
+        with self.assertRaisesRegex(EvidenceError, "argument digest"):
+            compare_native_workloads((second, self.first), kind="isolation-study")
 
     def test_compares_start_ticks_across_distinct_pids_in_observation_order(self):
         repeat = _repeat(self.original)

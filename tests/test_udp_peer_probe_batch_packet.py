@@ -256,6 +256,26 @@ class UdpPeerProbeBatchPacketTests(unittest.TestCase):
                 })
                 self.assertEqual(batch_packet.verify_udp_probe_batch_packet(self.directory), report)
 
+    def test_rehashed_batch_rejects_one_argument_digest_shared_across_environments(self):
+        for result in (self.result, self.measured_result(exact_membership=True)):
+            with self.subTest(measured=result.workload is not None):
+                marker, report = self.make_packet(result=result)
+                digest = report["pairs"][0]["recorded_clean_exits"][0]["generation"]["argv_sha256"]
+                exits = decode_json_object((self.directory / "beta.exits.json").read_bytes())
+                generation = exits["exits"][0]["generation"]
+                self.assertNotEqual(generation["argv_sha256"], digest)
+                generation["argv_sha256"] = digest
+                self.rewrite(marker, "beta.exits.json", _json(exits))
+                if result.workload is not None:
+                    workload = decode_json_object((self.directory / CGROUP_WORKLOAD_ARTIFACT).read_bytes())
+                    guest = next(row for row in workload["guests"] if row["pid"] == generation["pid"])
+                    guest["argv_sha256"] = digest
+                    self.rewrite(marker, CGROUP_WORKLOAD_ARTIFACT, _json(workload))
+                self.install_marker(marker)
+                pin = sha256(_json(marker)).hexdigest()
+                with self.assertRaisesRegex(EvidenceError, "argument digest"):
+                    batch_packet.verify_udp_probe_batch_packet(self.directory, expected_manifest_sha256=pin)
+
     def test_rehashed_same_count_workload_cannot_substitute_an_exited_guest_pid(self):
         marker, _ = self.make_packet(result=self.measured_result(exact_membership=True))
         workload = decode_json_object((self.directory / CGROUP_WORKLOAD_ARTIFACT).read_bytes())

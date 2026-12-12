@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Stable, path-free launch inputs for repeated native UDP measurements."""
+"""Native guest launch identities and path-free workload inputs."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from hashlib import sha256
 from typing import TYPE_CHECKING, cast
 
@@ -10,6 +11,7 @@ from .console_capture import MAX_CONSOLE_BYTES
 from .evidence_manifest import EvidenceError, _SHA256, _fields, _matching, _unsigned
 from .network_environment import MAX_MACHINES
 from .probe_profile import ISOLATION_PROBE_KERNEL_COMMAND_LINE, UDP_PEER_PROBE_KERNEL_COMMAND_LINE
+from .qemu_batch_journal import BatchGeneration, distinct_native_arguments
 from .qemu_native_firmware import NATIVE_QEMU_FIRMWARE_FILES
 from .qemu_stream_launch import NativeQemuBinding, QemuStreamLaunchError, _native_qemu_machine
 from .virtualization import _MAX_MEMORY_KIB, _MAX_VCPUS
@@ -25,6 +27,12 @@ _GUEST_FIELDS = {"vcpus", "memory_mib", "pci_slot", "kernel_sha256", "initrd_sha
 _MAX_MEMORY_MIB = _MAX_MEMORY_KIB // 1024
 _UDP_CMDLINE = sha256(UDP_PEER_PROBE_KERNEL_COMMAND_LINE.encode("ascii")).hexdigest()
 _ISOLATION_CMDLINE = sha256(ISOLATION_PROBE_KERNEL_COMMAND_LINE.encode("ascii")).hexdigest()
+
+
+def require_distinct_guest_arguments(generations: Iterable[BatchGeneration]) -> None:
+    """Check the whole native exit roster, including guests on separate segments."""
+    if not distinct_native_arguments(generations):
+        raise EvidenceError("Distinct guest launches must have distinct argument digests")
 
 
 def native_workload_profile(

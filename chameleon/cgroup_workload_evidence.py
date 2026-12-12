@@ -17,7 +17,7 @@ from .cgroup_counters import (
 from .config import ConfigurationError, decode_json_object
 from .events import MAX_COUNTER
 from .evidence_manifest import EvidenceError, _fields, _matching, _SHA256, _unsigned, canonical_json, experiment_id
-from .native_workload_profile import validate_workload_profile, verify_workload_profile_roster
+from .native_workload_profile import require_distinct_guest_arguments, validate_workload_profile, verify_workload_profile_roster
 from .network_environment import MAX_MACHINES
 from .qemu_batch_journal import BatchGeneration
 
@@ -86,6 +86,7 @@ def _ordered_guests(guests: tuple[BatchGeneration, ...]) -> tuple[BatchGeneratio
         or len({guest.pid for guest in guests}) != len(guests)
     ):
         raise EvidenceError("A cgroup workload requires a bounded roster of unique guest generations")
+    require_distinct_guest_arguments(guests)
     return tuple(sorted(guests, key=lambda guest: guest.pid))
 
 
