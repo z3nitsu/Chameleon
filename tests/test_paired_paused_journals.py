@@ -20,10 +20,12 @@ from chameleon.__main__ import main
 from chameleon.controller import CleanupStatus, Outcome
 from chameleon.controller_status import _CONTROLLER_DB
 from chameleon.evidence_manifest import canonical_json
+from chameleon.link_firewall import MAX_FIREWALL_JSON_BYTES, render_link_firewall
 from chameleon.paired_run_journal import PairedBeforeStart
 from chameleon.paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _SIMULATOR_DB
 from chameleon.paused_report import encode_paused_report
 from chameleon.simulator_link import LinkRole
+from test_link_firewall import _encode, _saved_fixture
 import test_paired_lab_config as scripted_enrollment
 import test_paired_network_smoke_backend as scripted_pair
 
@@ -33,6 +35,11 @@ _LINK_FIELDS = {"link_enrollment", "before_start_link", "paused_link", "cleanup"
 _TIME = "2026-12-09T14:00:00Z"
 
 
+def _with_listing(link, raw: bytes):
+    facts = replace(link.firewall.facts, ruleset_sha256=sha256(raw).hexdigest())
+    return replace(link, firewall=replace(link.firewall, facts=facts))
+
+
 class PairedPausedJournalTests(unittest.TestCase):
     def setUp(self) -> None:
         path_type = type(Path())
@@ -40,6 +47,12 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.scenario = scripted_pair.PairedNetworkSmokeBackendTests()
         self.addCleanup(self.scenario.doCleanups)
         self.scenario.setUp()
+        self.policy = self.scenario.lab.analysis.topology.link
+        self.listing = _encode(_saved_fixture(self.policy))
+        fixture = self.scenario.fixture
+        fixture.before = _with_listing(fixture.before, self.listing)
+        fixture.after = _with_listing(fixture.after, self.listing)
+        self.scenario.reset_link = _with_listing(self.scenario.reset_link, self.listing)
         record, self.observation = self.scenario.session().qualify_paused()
         self.assertEqual((record.outcome, record.cleanup), (Outcome.COMPLETED, CleanupStatus.VERIFIED))
         self.assertIsNotNone(self.observation)
@@ -56,6 +69,8 @@ class PairedPausedJournalTests(unittest.TestCase):
         enrollment.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         enrollment.reads = []
         enrollment._populate(lab=self.scenario.lab, native=sys.platform == "linux")
+        self.ruleset = enrollment.root / "private-listing.json"
+        enrollment._write(self.ruleset.name, self.listing)
         self.lab_path = Path(f"{enrollment.prefix}/pair.json")
         self.enterContext(patch.object(path_type, "lstat", real_lstat))
         self.enterContext(patch.object(
@@ -64,6 +79,11 @@ class PairedPausedJournalTests(unittest.TestCase):
         if sys.platform != "linux":
             self.enterContext(patch.object(paired_lab_config, "_require_linux"))
             self.enterContext(patch.object(paired_lab_config, "_read_operator_file", side_effect=enrollment._read))
+            self.enterContext(patch.object(paired_cli, "_read_operator_file", side_effect=self._read_listing))
+
+    def _read_listing(self, path: Path, *, limit: int, label: str) -> bytes:
+        self.assertEqual((path, limit), (self.ruleset, MAX_FIREWALL_JSON_BYTES))
+        return path.read_bytes()
 
     def backup(self, names: tuple[str, ...] = _DATABASES) -> Path:
         target = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -77,29 +97,41 @@ class PairedPausedJournalTests(unittest.TestCase):
     def files(state: Path) -> dict[str, bytes]:
         return {entry.name: entry.read_bytes() for entry in state.iterdir() if entry.is_file()}
 
-    def invoke(self, state: Path, *, corroborate: bool = True, report_digest: str | None = None) -> tuple[int, str, str]:
+    def invoke(
+        self, state: Path, *, corroborate: bool = True, report_digest: str | None = None, ruleset: bool = False,
+    ) -> tuple[int, str, str]:
         arguments = [
             "paired", "verify-paused", "--lab", str(self.lab_path), "--state", str(state),
             "--run", self.run_id, "--report-sha256", self.report_digest if report_digest is None else report_digest,
         ]
         if corroborate:
             arguments.append("--corroborate-journals")
+        if ruleset:
+            original = self.ruleset.read_bytes()
+            arguments.extend(("--ruleset", str(self.ruleset)))
         stdout, stderr = StringIO(), StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             code = main(arguments)
+        if ruleset:
+            self.assertEqual(self.ruleset.read_bytes(), original)
+            self.assertNotIn(self.ruleset.name, stdout.getvalue() + stderr.getvalue())
         return code, stdout.getvalue(), stderr.getvalue()
 
-    def verified(self, state: Path, *, corroborate: bool = True, report_digest: str | None = None) -> dict:
+    def verified(
+        self, state: Path, *, corroborate: bool = True, report_digest: str | None = None, ruleset: bool = False,
+    ) -> dict:
         before = self.files(state)
-        code, output, error = self.invoke(state, corroborate=corroborate, report_digest=report_digest)
+        code, output, error = self.invoke(state, corroborate=corroborate, report_digest=report_digest, ruleset=ruleset)
         self.assertEqual((code, error), (0, ""))
         self.assertEqual(self.files(state), before)
         self.assertEqual(tuple(self.scenario.mutations), self.mutations)
         return json.loads(output)
 
-    def refused(self, state: Path, *, corroborate: bool = True, report_digest: str | None = None) -> None:
+    def refused(
+        self, state: Path, *, corroborate: bool = True, report_digest: str | None = None, ruleset: bool = False,
+    ) -> None:
         before = self.files(state)
-        code, output, error = self.invoke(state, corroborate=corroborate, report_digest=report_digest)
+        code, output, error = self.invoke(state, corroborate=corroborate, report_digest=report_digest, ruleset=ruleset)
         self.assertEqual((code, output), (1, ""))
         result = json.loads(error)
         self.assertIs(result["ok"], False)
@@ -145,6 +177,73 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.change(backup, _SIMULATOR_DB, "UPDATE enrollments SET start_ticks = ? WHERE run_id = ?", ticks)
         self.assertTrue(self.verified(backup, corroborate=False)["enrollment_verified"])
         self.refused(backup)
+
+    def test_original_listing_matches_all_phases_with_or_without_journal_corroboration(self) -> None:
+        digest = sha256(self.listing).hexdigest()
+        for phase in (
+            self.observation["before_start_link"], self.observation["paused_link"], self.observation["cleanup"]["link"],
+        ):
+            self.assertEqual(phase["firewall"]["facts"]["ruleset_sha256"], digest)
+        for corroborate in (False, True):
+            with self.subTest(corroborate=corroborate):
+                state = self.backup(_DATABASES if corroborate else (_CONTROLLER_DB,))
+                original = self.verified(state, corroborate=corroborate)
+                self.assertNotIn("ruleset_verification", original)
+                report = self.verified(state, corroborate=corroborate, ruleset=True)
+                self.assertEqual(report.pop("ruleset_verification"), {
+                    "scope": "paired-paused-ruleset", "exclusive": True, "live_containment_verified": False,
+                    "ruleset_sha256": digest, "rendered_policy_sha256": sha256(render_link_firewall(self.policy)).hexdigest(),
+                    "nftables_version": "1.1.6", "ruleset_generation": self.observation["paused_link"]["ruleset_generation"],
+                })
+                self.assertEqual(report, original)
+                self.ruleset.write_bytes(self.listing + b"\n")
+                self.refused(state, corroborate=corroborate, ruleset=True)
+                self.ruleset.write_bytes(self.listing)
+
+    def test_fresh_link_and_report_digests_cannot_replace_exclusive_firewall_validation(self) -> None:
+        # Give the controller report and pre-start commitment the same listing
+        # digest. Only reading the original bytes reveals a policy mismatch.
+        state = self.backup((_CONTROLLER_DB,))
+        lab = self.scenario.lab
+        fixture = self.scenario.fixture
+        entries = _saved_fixture(self.policy)
+        different = replace(self.policy, analysis=replace(self.policy.analysis, tap_name="other_analysis"))
+        extra = {"table": {"family": "inet", "name": "other", "handle": 999}}
+        version = deepcopy(entries)
+        version[0]["metainfo"]["version"] = "1.1.7"
+        for name, raw in (
+            ("other-enrollment", _encode(_saved_fixture(different))),
+            ("incomplete", _encode(entries[:-1])), ("unrelated", _encode([*entries, extra])),
+            ("wrong-version", _encode(version)), ("malformed", self.listing[:-1]),
+        ):
+            with self.subTest(case=name):
+                self.ruleset.write_bytes(raw)
+                report = deepcopy(self.observation)
+                for parent, field, digest in (
+                    (report, "before_start_link", "link_sha256"),
+                    (report, "paused_link", "paused_link_sha256"),
+                    (report["cleanup"], "link", "link_sha256"),
+                ):
+                    parent[field]["firewall"]["facts"]["ruleset_sha256"] = sha256(raw).hexdigest()
+                    parent[digest] = sha256(canonical_json(parent[field])).hexdigest()
+                before = PairedBeforeStart.from_observations(
+                    self.run_id, deployment_sha256=lab.sha256, provider=fixture.provider,
+                    link=_with_listing(fixture.before, raw), boot=lab.simulator.simulator_boot,
+                    peer=lab.simulator.peer_enrollment,
+                )
+                report["before_start_sha256"] = before.sha256
+                pin = self.replace_report(state, report)
+                self.verified(state, corroborate=False, report_digest=pin)
+                self.refused(state, corroborate=False, report_digest=pin, ruleset=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires protected Linux operator file reads")
+    def test_ruleset_must_be_a_protected_regular_file_with_one_link(self) -> None:
+        state = self.backup()
+        self.ruleset.chmod(0o622)
+        self.refused(state, ruleset=True)
+        self.ruleset.chmod(0o600)
+        self.ruleset.with_suffix(".alias").hardlink_to(self.ruleset)
+        self.refused(state, ruleset=True)
 
     def test_retained_links_pin_both_taps_before_start_while_paused_and_after_reset(self) -> None:
         report = self.verified(self.backup())["paused_observation"]
@@ -282,6 +381,7 @@ class PairedPausedJournalTests(unittest.TestCase):
         result = self.verified(backup, report_digest=digest)
         self.assertEqual(result["paused_observation"], older)
         self.assertIs(result["journal_corroboration"]["role_identities_pinned"], True)
+        self.refused(backup, report_digest=digest, ruleset=True)
         ticks = str(self.identities["analysis"].process.start_ticks + 1)
         self.change(backup, _ANALYSIS_DB, "UPDATE enrollments SET start_ticks = ? WHERE run_id = ?", ticks)
         self.refused(backup, report_digest=digest)
@@ -295,6 +395,7 @@ class PairedPausedJournalTests(unittest.TestCase):
         }
         digest = self.replace_report(backup, legacy)
         self.assertIs(self.verified(backup, report_digest=digest)["journal_corroboration"]["role_identities_pinned"], False)
+        self.refused(backup, report_digest=digest, ruleset=True)
 
         for version in (2, 3):
             with self.subTest(version=version):

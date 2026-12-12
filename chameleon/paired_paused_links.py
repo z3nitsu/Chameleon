@@ -128,7 +128,9 @@ def verify_idle_link_observation(
     return facts
 
 
-def verify_paused_links(report: dict, policy: LinkTopologyPolicy, view: SysfsNetworkView) -> str:
+def verify_paused_links(
+    report: dict, policy: LinkTopologyPolicy, view: SysfsNetworkView, *, firewall: LinkFirewallFacts | None = None,
+) -> str:
     """Bind each phase to its recorded digest and return the stable host policy digest."""
     try:
         cleanup = report["cleanup"]
@@ -144,6 +146,9 @@ def verify_paused_links(report: dict, policy: LinkTopologyPolicy, view: SysfsNet
             raise ConfigurationError("The paired link observations differ from their recorded digests")
         _require_host_continuity(before, paused)
         _require_host_continuity(paused, after)
-        return _host_policy_sha256(before)
     except (KeyError, TypeError, ValueError) as exc:
         raise ConfigurationError("Invalid paired link observations across paused qualification") from exc
+    # Continuity already requires identical firewall facts in all three observations.
+    if firewall is not None and before.firewall.facts != firewall:
+        raise ConfigurationError("The supplied nftables listing differs from the recorded firewall")
+    return _host_policy_sha256(before)

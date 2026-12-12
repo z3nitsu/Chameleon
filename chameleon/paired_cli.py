@@ -14,7 +14,7 @@ from .connected_link_observation import inspect_connected_link_before_capture
 from .controller import Budget, CleanupStatus, EvidenceStatus, LabBusy, Outcome, RecoveryRequired, RunRecord
 from .controller_status import ControllerStatusError, RetainedPausedReport, inspect_paused_report
 from .evidence_manifest import experiment_id, validate_replay_source_manifest
-from .link_firewall import LinkFirewallError, render_link_firewall
+from .link_firewall import MAX_FIREWALL_JSON_BYTES, LinkFirewallError, inspect_link_firewall, render_link_firewall
 from .link_hook_inventory import LinkHookInventoryError
 from .link_qdisc_inventory import LinkQdiscInventoryError
 from .link_qdisc_reader import LinkQdiscReaderError
@@ -132,6 +132,7 @@ def show_paired_paused_report(state: Path, *, run_id: str | None = None) -> tupl
 
 def verify_paired_paused_report(
     lab_path: Path, state: Path, *, run_id: str, report_sha256: str, corroborate_journals: bool = False,
+    ruleset: Path | None = None,
 ) -> dict[str, object]:
     """Match a historical paused qualification to the selected lab and independent observation pin."""
     if type(run_id) is not str:
@@ -157,27 +158,45 @@ def verify_paired_paused_report(
         raise ConfigurationError("The retained paused qualification role UUIDs differ from the selected paired lab enrollment")
 
     observation = retained.observation
+    firewall = None
     if observation.get("schema_version") == PAIRED_PAUSED_REPORT_VERSION:
         policy = lab.analysis.topology
         if parse_paired_link_enrollment(observation["link_enrollment"]) != (policy, lab.view):
             raise ConfigurationError("The retained link differs from the selected paired lab enrollment")
+        if ruleset is not None:
+            if not isinstance(ruleset, Path):
+                raise ConfigurationError("Expected a path to the original nftables listing")
+            raw = _read_operator_file(ruleset, limit=MAX_FIREWALL_JSON_BYTES, label="paused nftables listing")
+            try:
+                firewall = inspect_link_firewall(policy.link, ruleset_json=raw, exclusive=True)
+            except LinkFirewallError:
+                raise ConfigurationError("The supplied listing differs from the dedicated nftables policy") from None
         before = PairedBeforeStart(
             run_id=run_id, deployment_sha256=lab.sha256, host_boot_id=policy.namespace.boot_id,
             world_sha256=record.spec.world_sha256, provider_sha256=cast(str, observation["provider_sha256"]),
             link_sha256=cast(str, observation["link_sha256"]),
-            host_policy_sha256=verify_paused_links(observation, policy, lab.view),
+            host_policy_sha256=verify_paused_links(observation, policy, lab.view, firewall=firewall),
             link_policy_sha256=policy.link.sha256, simulator_boot_sha256=lab.simulator.simulator_boot.sha256,
             simulator_peer_sha256=lab.simulator.peer_enrollment.sha256,
         )
         if before.sha256 != observation["before_start_sha256"]:
             raise ConfigurationError("The retained link differs from the pinned before-start observation")
+    elif ruleset is not None:
+        raise ConfigurationError("Ruleset verification requires a version 3 paired paused observation")
 
     _, result = _paired_pause_result(retained)
     result["enrollment_verified"] = True
+    if firewall is not None:
+        result["ruleset_verification"] = {
+            "scope": "paired-paused-ruleset", "ruleset_sha256": firewall.ruleset_sha256,
+            "rendered_policy_sha256": firewall.rendered_policy_sha256, "nftables_version": firewall.nftables_version,
+            "ruleset_generation": observation["before_start_link"]["ruleset_generation"],
+            "exclusive": True, "live_containment_verified": False,
+        }
     if corroborate_journals:
         result["journal_corroboration"] = corroborate_paused_journals(state, lab, retained)
-        if _retained_paired_pause(state, run_id) != retained:
-            raise ConfigurationError("The retained controller record changed across paired journal corroboration")
+    if (corroborate_journals or firewall is not None) and _retained_paired_pause(state, run_id) != retained:
+        raise ConfigurationError("The retained controller record changed across paired corroboration")
     return result
 
 

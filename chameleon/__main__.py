@@ -341,6 +341,9 @@ def main(argv: list[str] | None = None) -> int:
     paired_verify_paused.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
     paired_verify_paused.add_argument("--run", required=True, help="Run UUID as 32 lowercase hex characters")
     paired_verify_paused.add_argument("--report-sha256", required=True, help="Independently retained paused report SHA-256")
+    paired_verify_paused.add_argument(
+        "--ruleset", type=Path, help="Match a protected native nftables listing to all three version 3 link observations",
+    )
     paired_verify_paused.add_argument("--corroborate-journals", action="store_true", help="Cross-check the complete paired lifecycle journals")
     paired_startup = paired_actions.add_parser("verify-startup", help="Match sealed simulator startup to both role journals")
     paired_startup.add_argument("--lab", required=True, type=Path, help="Protected original paired operator enrollment JSON")
@@ -1054,7 +1057,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "verify-paused":
                 output = verify_paired_paused_report(
                     args.lab, args.state, run_id=args.run, report_sha256=args.report_sha256,
-                    corroborate_journals=args.corroborate_journals,
+                    corroborate_journals=args.corroborate_journals, ruleset=args.ruleset,
                 )
             elif args.action == "verify-interruption":
                 from .paired_interruption_receipt import verify_paired_interruption

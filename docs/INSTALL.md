@@ -546,6 +546,16 @@ Check that `NativePairedIdleControlTests` ran. For each role it changes the expe
 
 The paired controller repeats the host link checks. Both topology observations use a complete kernel link inventory and reject an unexpected interface even when it is administratively down. [Link inspection](../chameleon/host_link_topology.py)
 
+To retain the firewall rules for [later verification](#check-the-saved-firewall-listing), capture a listing in the authorized dedicated namespace under the same operator controls as `check-link`. Do this while the guests are off and the enrolled policy is stable. Set `RULESET` to a new private file path outside the state and evidence directories. The native listing may reveal deployment details. Preserve the exact bytes including the last newline.
+
+```sh
+(
+  set -euC
+  umask 077
+  LC_ALL=C PATH=/usr/bin:/bin /usr/sbin/nft --json --handle list ruleset > "$RULESET"
+)
+```
+
 Use `qualify-paused` for a bounded first live check of an authorized pair. It restores both enrolled domains, starts them in the paused state, and runs the normal joint admission checks on their generations, TAP attachments, host link, and output writers. The operation stops both domains and verifies the original baselines before returning `paused-verified`. It journals the check as `verify-paused`, and the role mutation gate refuses resume requests. The report covers host observations across startup and cleanup. Measure fixture execution, service delivery, and denied paths through the separate live qualification controls. [Scope and negative controls](THREAT_MODEL.md#admission-and-negative-controls)
 
 ```sh
@@ -596,6 +606,19 @@ chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
 This read-only check matches the pre-start record to the pinned report. The role journals supply the recorded host boot, distinct guest generations and console identities, and paused-only mutation histories with acknowledged resets. A resume or readiness record invalidates corroboration. Stop and blank-definition acknowledgments are optional when the original controller observed those steps were already satisfied. The `journal_corroboration` summary records acknowledged operations and each role's identity SHA-256. [Paired journal scope](THREAT_MODEL.md#managed-paired-connected-worlds)
 
 Versions 2 and 3 of the paused observation include an `identity_sha256` for each role, covering the observed and journaled process generation, definition, and console identity. Corroboration checks both pins and reports `role_identities_pinned: true`. Original unversioned reports remain readable and their corroboration reports `role_identities_pinned: false`. Neither those reports nor version 2 includes the three link observations.
+
+##### Check the saved firewall listing
+
+For a version 3 paused report, add `--ruleset` to [verify-paused](#verify-a-retained-paused-report) to check the saved native listing. The following example checks the original four journals as well.
+
+```sh
+chameleon paired verify-paused --lab "$LAB" --state "$STATE" --run "$RUN_ID" \
+  --report-sha256 "$REPORT_SHA256" --corroborate-journals --ruleset "$RULESET"
+```
+
+The reader requires a protected regular file up to 256 KiB. It checks the exclusive policy against the enrolled link, then matches the listing digest, nftables version and policy facts across pre-start, paused and cleanup observations. Formatting changes invalidate the digest. Use the original listing from `nft`. The commands produced by `render-link` cannot substitute for it.
+
+On success, `ruleset_verification` has scope `paired-paused-ruleset`, `exclusive: true` and `live_containment_verified: false`. The reported generation comes from the three host observations. The listing itself supplies no generation or time. Without `--ruleset`, the verifier checks the retained report as before and omits this field. Earlier reports lack the necessary observations. [Verification limits](THREAT_MODEL.md#managed-paired-connected-worlds)
 
 ##### Verify a retained paired startup
 
