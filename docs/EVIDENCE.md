@@ -17,6 +17,14 @@ Each bundle can retain up to 128 raw artifacts, 64 MiB per artifact, 256 MiB tot
 
 When following a saved report, pass its run digest to `evidence inspect --manifest-sha256` before reading the referenced event. `evidence inspect-fixture-receipt` requires the digest and resolves the original stdout span for the selected receipt kind. Both commands verify the selected bytes against the sealed manifest. [Inspect report references](COMPARISON.md#fixture-profile-reports)
 
+For a paired run, `evidence verify`, `evidence inspect` and the research timeline rebuild packet events and coverage from the original capture before returning results. They check the recorded analysis TAP scope when present. If a selected collector retained no capture, its coverage must be unavailable. Older runs without a sealed TAP identity remain readable. [Packet inspection](COLLECTION.md#inspect-paired-packets) requires an independent scope for those runs.
+
+Use a digest recorded when the run was accepted to detect replacement of the entire bundle, including its manifest.
+
+```sh
+chameleon evidence verify "$EVIDENCE_ROOT" "$RUN_ID" --manifest-sha256 "$MANIFEST_SHA256"
+```
+
 The writer publishes a checksummed artifact index entry after each raw file is flushed. `python -m chameleon evidence pending <root> <experiment_id>` verifies these committed raw artifacts without sealing the bundle. It lists orphan raw IDs separately for investigation, with no completeness or attribution claim for those bytes. The pending command preserves the original files and leaves the normalized event log alone.
 
 Managed Blackout and network-smoke runs stage their source captures before publication. Each run uses one private publication directory. A retry can rebuild an incomplete candidate from the retained captures or verify and publish a sealed candidate from an earlier attempt. If the bundle was already published before the acknowledgement failed, recovery verifies the existing bundle against the staged captures before clearing the pending state. A publication retry after verified cleanup only touches evidence and journals.

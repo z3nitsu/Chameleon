@@ -384,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
     verify = operations.add_parser("verify", help="Verify integrity and print the experiment manifest")
     verify.add_argument("root", type=Path, help="Private evidence root directory")
     verify.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    verify.add_argument("--manifest-sha256", help="Previously recorded digest of the sealed manifest")
     inspect = operations.add_parser("inspect", help="Print one event and its original bytes encoded as base64")
     inspect.add_argument("root", type=Path, help="Private evidence root directory")
     inspect.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
@@ -1223,6 +1224,7 @@ def _check_evidence(
     from .ethernet_broker_inventory import verify_ethernet_broker_observations
     from .evidence import EvidenceBundle, EvidenceError, inspect_pending
     from .evidence_manifest import _SHA256
+    from .network_smoke_store import verify_paired_packet_events
 
     try:
         if action == "pending":
@@ -1232,15 +1234,15 @@ def _check_evidence(
         bundle = EvidenceBundle.open(root, experiment_id)
         if manifest_sha256 is not None and bundle.manifest.sha256 != manifest_sha256:
             raise EvidenceError("The experiment manifest no longer matches the requested SHA-256")
+        events = bundle.verify() if action == "verify" else bundle.events()
+        verify_ethernet_broker_observations(bundle, events)
+        verify_paired_packet_events(bundle, verified_events=events)
         if action == "verify":
-            verify_ethernet_broker_observations(bundle, bundle.verify())
             return {
                 "ok": True,
                 "evidence_status": bundle.manifest.evidence_status.value,
                 "manifest": bundle.manifest.to_dict(),
             }
-        events = bundle.events()
-        verify_ethernet_broker_observations(bundle, events)
         for event in events:
             if event.event_id == event_id:
                 original = base64.b64encode(bundle.inspect(event.raw_ref)).decode("ascii")
