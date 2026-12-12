@@ -5,17 +5,19 @@ from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
 
 from .comparison import MAX_COMPARISON_EVENTS, MAX_COMPARISON_LOG_BYTES, MAX_COMPARISON_RAW_BYTES, MAX_REPORT_BYTES
 from .controller import CleanupStatus, Outcome
-from .controller_usage import ControllerReportPin, read_controller_usage, verify_controller_boot
+from .controller_usage import ControllerReportPin, admitted_host_boot, read_controller_usage, verify_controller_boot
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_allocation import EvidenceAllocationError, _AllocationTarget, _hold_evidence_allocation
 from .evidence_manifest import canonical_json
 from .fixture_profile_report import _cohort_identity
 from .idle_storage_comparison import _PAIRED, _ZERO_NIC, compare_idle_storage
+from .journal_storage_comparison import append_run_id, compare_journal_storage
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .paired_network_smoke_evidence import read_paired_network_smoke_provenance
 from .qemu_resource_capture import QEMU_RESOURCE_COLLECTOR
@@ -66,13 +68,17 @@ class WorldRepeatabilityError(ValueError):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class IdleStoragePair:
-    """The original preflight output on either side of a deployment's selected runs."""
+class StorageReportPair:
+    """Two independently pinned observations bracketing a deployment's selected runs."""
 
     before: Path
     before_sha256: str
     after: Path
     after_sha256: str
+
+
+# Preserve the original Python interface for idle preflight comparisons.
+IdleStoragePair = StorageReportPair
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,7 +416,14 @@ def _review_storage(
         raise WorldRepeatabilityError("Could not safely finish the study storage measurement") from exc
 
 
-def _review_idle_storage(cohort: _WorldEvidence, pair: IdleStoragePair) -> dict[str, object]:
+def _run_window(cohort: _WorldEvidence) -> tuple[datetime, datetime]:
+    return (
+        min(datetime.fromisoformat(bundle.manifest.run.started_at) for _, bundle in cohort.runs),
+        max(datetime.fromisoformat(bundle.manifest.ended_at) for _, bundle in cohort.runs),
+    )
+
+
+def _review_idle_storage(cohort: _WorldEvidence, pair: StorageReportPair) -> dict[str, object]:
     name = cohort.selection.name
     try:
         comparison = compare_idle_storage(
@@ -438,17 +451,98 @@ def _review_idle_storage(cohort: _WorldEvidence, pair: IdleStoragePair) -> dict[
                         or roles[role]["initrd"]["logical_bytes"]["before"] != image.archive_bytes
                     ):
                         raise EvidenceError(f"The {role} binding or boot image length differs from sealed enrollment")
-        start = min(datetime.fromisoformat(bundle.manifest.run.started_at) for _, bundle in cohort.runs)
-        end = max(datetime.fromisoformat(bundle.manifest.ended_at) for _, bundle in cohort.runs)
+        start, end = _run_window(cohort)
         for role in roles.values():
             times = role["disk_checked_at_utc"]
             if not datetime.fromisoformat(times["before"]) < start <= end < datetime.fromisoformat(times["after"]):
                 raise EvidenceError("The idle disk checks must strictly bracket every selected run")
     except EvidenceError as exc:
         raise WorldRepeatabilityError(f"{name} idle storage could not be verified: {exc}") from exc
+    return comparison
+
+
+def _review_journal_storage(cohort: _WorldEvidence, pair: StorageReportPair) -> dict[str, Any]:
+    name = cohort.selection.name
+    try:
+        comparison: dict[str, Any] = compare_journal_storage(
+            pair.before, pair.after, before_sha256=pair.before_sha256, after_sha256=pair.after_sha256,
+        )
+        if comparison["schema_version"] != 2:
+            raise EvidenceError("Study journals require version 2 reports with a host boot digest")
+        lab = cast(dict[str, str], cohort.identity["lab"])
+        profile = "single" if name == "blackout" else "paired"
+        if comparison["profile"] != profile or comparison["deployment_sha256"] != lab["binding_sha256"]:
+            raise EvidenceError("Journal profile or deployment differs from the selected runs")
+        start, end = _run_window(cohort)
+        before = datetime.fromisoformat(comparison["checked_until_utc"]["before"])
+        after = datetime.fromisoformat(comparison["checked_from_utc"]["after"])
+        if not before < start <= end < after:
+            raise EvidenceError("Journal measurements must strictly bracket every selected run")
+
+        # The portable plan can be reordered. The journal fingerprint follows
+        # reservation order, which must agree with the recorded start times.
+        ordered = sorted((datetime.fromisoformat(bundle.manifest.run.started_at), pin.experiment_id)
+                         for pin, bundle in cohort.runs)
+        if len({stamp for stamp, _ in ordered}) != len(ordered):
+            raise EvidenceError("Tied run starts cannot establish journal order")
+        digest = comparison["run_ids_sha256"]["before"]
+        for _, run_id in ordered:
+            digest = append_run_id(digest, run_id)
+        if comparison["run_count"]["delta"] != len(ordered) or comparison["run_ids_sha256"]["after"] != digest:
+            raise EvidenceError("Journal reservations differ from the selected experiments or their order")
+        for pin, bundle in cohort.runs:
+            admitted = admitted_host_boot(bundle)
+            scope = pin.dns_scope[0].boot_id if pin.dns_scope else None
+            for boot in (admitted, scope):
+                if boot is not None and sha256(boot.encode("ascii")).hexdigest() != comparison["host_boot_sha256"]:
+                    raise EvidenceError("Journal host boot differs from the paired admission or DNS scope")
+    except ValueError as exc:
+        raise WorldRepeatabilityError(f"{name} journal storage could not be verified: {exc}") from exc
+    return comparison
+
+
+def _check_journal_command_order(cohorts: tuple[_WorldEvidence, ...], windows: dict[str, Any]) -> None:
+    # A definite gap on one monotonic clock gives an independent ordering.
+    # Overlapping brackets and different clocks cannot establish a reversal.
+    starts = {
+        pin.experiment_id: (cohort.selection.name, datetime.fromisoformat(bundle.manifest.run.started_at))
+        for cohort in cohorts for pin, bundle in cohort.runs
+    }
+    for pair in windows["separated_pairs"]:
+        (name, first), (other, last) = (starts[run_id] for run_id in pair["experiment_ids"])
+        if name == other and first >= last:
+            raise WorldRepeatabilityError(f"{name} journal order differs from the measured controller commands")
+
+
+def _journal_summary(
+    journals: Mapping[str, dict[str, Any]], results: list[dict[str, object]],
+) -> dict[str, object]:
+    deployments: set[str] = set()
+    identities: set[tuple[str, str]] = set()
+    for result in results:
+        name = cast(str, result["name"])
+        journal = journals[name]
+        boot = journal["host_boot_sha256"]
+        deployment = journal["deployment_sha256"]
+        members = {(boot, journal["state_identity_sha256"])}
+        members.update((boot, item["identity_sha256"]) for item in journal["files"].values() if item is not None)
+        if deployment in deployments or identities.intersection(members):
+            raise WorldRepeatabilityError("Each world requires its own deployment, state directory and journal files")
+        deployments.add(deployment)
+        identities.update(members)
+        for run in cast(list[dict[str, Any]], result["runs"]):
+            usage = run.get("controller_usage")
+            if usage is not None and usage["schema_version"] == 2:
+                controller_boot = usage["start"]["clock"]["boot_id"]
+                if sha256(controller_boot.encode("ascii")).hexdigest() != boot:
+                    raise WorldRepeatabilityError(f"{name} journals and controller measurements require the same boot")
+        result["journal_storage"] = journal
     return {
-        "idle_storage": comparison,
-        "run_window_utc": {"earliest_start": start.isoformat(), "latest_end": end.isoformat()},
+        "deployment_count": len(deployments),
+        **{
+            key: {side: sum(row[key][side] for row in journals.values()) for side in ("before", "after", "delta")}
+            for key in ("run_count", "event_count", "total_logical_bytes", "total_allocated_bytes")
+        },
     }
 
 
@@ -465,7 +559,8 @@ def _require_canonical_plan(plan: WorldRepeatabilityPlan) -> None:
 
 def verify_world_repeatability(
     plan: WorldRepeatabilityPlan, roots: Mapping[str, Path], *, include_resources: bool = False, include_storage: bool = False,
-    include_spool: bool = False, idle_storage: Mapping[str, IdleStoragePair] | None = None,
+    include_spool: bool = False, idle_storage: Mapping[str, StorageReportPair] | None = None,
+    journal_storage: Mapping[str, StorageReportPair] | None = None,
     include_timing: bool = False, controller_reports: Mapping[str, ControllerReportPin] | None = None,
 ) -> dict[str, object]:
     """Open each selected run, check cohort compatibility, and review recorded outcomes."""
@@ -484,12 +579,13 @@ def verify_world_repeatability(
         ):
             raise WorldRepeatabilityError("Supply exactly one pinned controller report for every selected experiment")
         controller_reports = dict(controller_reports)
-    if idle_storage is not None and (
-        not isinstance(idle_storage, Mapping) or idle_storage.keys() != set(WORLD_NAMES)
-        or any(type(row) is not IdleStoragePair or not isinstance(row.before, Path) or not isinstance(row.after, Path)
-               for row in idle_storage.values())
-    ):
-        raise WorldRepeatabilityError("Supply one pinned idle storage pair for each reviewed world")
+    for label, pairs in (("idle", idle_storage), ("journal", journal_storage)):
+        if pairs is not None and (
+            not isinstance(pairs, Mapping) or pairs.keys() != set(WORLD_NAMES)
+            or any(type(row) is not StorageReportPair or not isinstance(row.before, Path) or not isinstance(row.after, Path)
+                   for row in pairs.values())
+        ):
+            raise WorldRepeatabilityError(f"Supply one pinned {label} storage pair for each reviewed world")
     targets: dict[str, _AllocationTarget] = {}
 
     def open_selected(name: str, pin: RepeatabilityRun) -> EvidenceBundle:
@@ -512,6 +608,9 @@ def verify_world_repeatability(
     idle = {} if idle_storage is None else {
         cohort.selection.name: _review_idle_storage(cohort, idle_storage[cohort.selection.name]) for cohort in cohorts
     }
+    journals = {} if journal_storage is None else {
+        cohort.selection.name: _review_journal_storage(cohort, journal_storage[cohort.selection.name]) for cohort in cohorts
+    }
     storage = None
     if include_storage:
         results, storage = _review_storage(cohorts, targets, controller_reports)
@@ -524,9 +623,13 @@ def verify_world_repeatability(
         ]
         limitations = _LIMITATIONS + (_resource_limitations(cohorts) if include_resources else ())
     version = 3 if include_storage else 2 if include_resources else 1
+    if idle or journals:
+        for cohort, result in zip(cohorts, results, strict=True):
+            start, end = _run_window(cohort)
+            result["run_window_utc"] = {"earliest_start": start.isoformat(), "latest_end": end.isoformat()}
+            if idle:
+                result["idle_storage"] = idle[cohort.selection.name]
     if idle:
-        for result in results:
-            result.update(idle[cast(str, result["name"])])
         limitations += _IDLE_LIMITATIONS
         version = 4
     if include_spool:
@@ -559,12 +662,25 @@ def verify_world_repeatability(
         )
         version = 7
         if any(usage["schema_version"] == 2 for usage in measurements):
-            controller_summary["command_windows"] = summarize_controller_windows(measurements)
+            windows_summary = summarize_controller_windows(measurements)
+            if journals:
+                _check_journal_command_order(cohorts, windows_summary)
+            controller_summary["command_windows"] = windows_summary
             limitations += (
                 "Command separation concerns only the selected reports. Different boots, time namespaces and "
                 "legacy reports cannot establish a common monotonic timeline.",
             )
             version = 8
+    journal_summary = None
+    if journals:
+        journal_summary = _journal_summary(journals, results)
+        limitations += (
+            "Journal reservation IDs match the selected run starts in UTC order. Checks rely on accurate clocks, "
+            "independently retained pins and quiescent local storage at each observation.",
+            "Journal totals count each deployment once, independently of bundles and spools. Shared extents can "
+            "count more than once. Changes cannot establish peak use or exclude other writes.",
+        )
+        version = 9
     report = {
         "schema_version": version,
         "scope": "recorded-world-repeatability",
@@ -576,6 +692,7 @@ def verify_world_repeatability(
         **({"timing_summary": timing} if timing is not None else {}),
         **({"controller_usage_summary": controller_summary} if controller_summary is not None else {}),
         **({"storage_summary": storage} if storage is not None else {}),
+        **({"journal_storage_summary": journal_summary} if journal_summary is not None else {}),
         "limitations": list(limitations),
     }
     if len(canonical_json(report)) > MAX_REPORT_BYTES:

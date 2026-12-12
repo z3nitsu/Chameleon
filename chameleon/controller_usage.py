@@ -218,15 +218,21 @@ def read_controller_usage(manifest: EvidenceManifest, report: ControllerReportPi
         raise ConfigurationError("Invalid controller measurement") from exc
 
 
+def admitted_host_boot(bundle: EvidenceBundle) -> str | None:
+    """Read the boot identity if the sealed paired startup carries a host admission."""
+    if not any(record.artifact_id in (PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX) for record in bundle.manifest.artifacts):
+        return None
+    provenance = read_paired_network_smoke_provenance(bundle)
+    admission = read_paired_host_admission(bundle, provenance)
+    return admission.before_start.host_boot_id if admission is not None else None
+
+
 def verify_controller_boot(bundle: EvidenceBundle, usage: dict[str, Any]) -> None:
     """Cross-check a verified v2 clock when sealed paired startup includes a host admission."""
     if usage["schema_version"] == 1:
         return
-    if not any(record.artifact_id in (PAIRED_STARTUP_ARTIFACT, PAIRED_STARTUP_INDEX) for record in bundle.manifest.artifacts):
-        return
-    provenance = read_paired_network_smoke_provenance(bundle)
-    admission = read_paired_host_admission(bundle, provenance)
-    if admission is not None and admission.before_start.host_boot_id != usage["start"]["clock"]["boot_id"]:
+    boot = admitted_host_boot(bundle)
+    if boot is not None and boot != usage["start"]["clock"]["boot_id"]:
         raise ConfigurationError("The controller clock differs from the admitted host boot")
 
 

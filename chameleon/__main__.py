@@ -637,10 +637,11 @@ def main(argv: list[str] | None = None) -> int:
                                help="Include resource observations and measure sealed Linux storage by run, world and study")
     repeatability.add_argument("--include-spool", action="store_true",
                                help="Include storage and verify retained recovery inputs for every selected run on Linux")
-    repeatability.add_argument(
-        "--idle-storage", action="append", nargs=5, metavar=("WORLD", "BEFORE", "BEFORE_SHA256", "AFTER", "AFTER_SHA256"),
-        help="Verify pinned idle preflights around the selected runs. Repeat once for each world.",
-    )
+    for option, label in (("--idle-storage", "idle preflights"), ("--journal-storage", "journal measurements")):
+        repeatability.add_argument(
+            option, action="append", nargs=5, metavar=("WORLD", "BEFORE", "BEFORE_SHA256", "AFTER", "AFTER_SHA256"),
+            help=f"Verify pinned {label} around the selected runs. Repeat once for each world.",
+        )
     study_comparison = operations.add_parser(
         "compare-world-repeatability", help="Compare two pinned studies with one replaced world cohort",
     )
@@ -1332,7 +1333,8 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "verify-world-repeatability":
                 output = _verify_world_repeatability(
                     args.plan, args.root, include_resources=args.include_resources, include_storage=args.include_storage,
-                    include_spool=args.include_spool, idle_storage=args.idle_storage, include_timing=args.include_timing,
+                    include_spool=args.include_spool, idle_storage=args.idle_storage, journal_storage=args.journal_storage,
+                    include_timing=args.include_timing,
                     plan_sha256=_study_pin(args.plan_sha256), controller_reports=args.controller_report,
                 )
                 met = output["recorded_outcomes_met"] is True
@@ -1682,11 +1684,12 @@ def _study_pin[T](values: list[T] | None) -> T | None:
 
 def _verify_world_repeatability(
     plan_path: Path, world_roots: list[list[str]], *, include_resources: bool, include_storage: bool,
-    include_spool: bool = False, idle_storage: list[list[str]] | None = None, include_timing: bool = False,
+    include_spool: bool = False, idle_storage: list[list[str]] | None = None, journal_storage: list[list[str]] | None = None,
+    include_timing: bool = False,
     plan_sha256: str | None = None, controller_reports: list[list[str]] | None = None,
 ) -> dict[str, object]:
     from .controller_usage import ControllerReportPin
-    from .world_repeatability import IdleStoragePair, WorldRepeatabilityError, verify_world_repeatability
+    from .world_repeatability import StorageReportPair, WorldRepeatabilityError, verify_world_repeatability
     from .world_repeatability_plan import load_world_repeatability_plan
 
     roots = _repeatability_roots(world_roots)
@@ -1697,20 +1700,26 @@ def _verify_world_repeatability(
             if run_id in reports:
                 raise ConfigurationError("Specify --controller-report only once per experiment")
             reports[run_id] = ControllerReportPin(path=Path(path), sha256=digest)
-    pairs = None
-    if idle_storage is not None:
+
+    def storage_pairs(rows: list[list[str]] | None, option: str) -> dict[str, StorageReportPair] | None:
+        if rows is None:
+            return None
         pairs = {}
-        for name, before, left_pin, after, right_pin in idle_storage:
+        for name, before, left_pin, after, right_pin in rows:
             if name not in roots or name in pairs:
-                raise ConfigurationError("Specify exactly one --idle-storage pair for each reviewed world")
-            pairs[name] = IdleStoragePair(
+                raise ConfigurationError(f"Specify exactly one {option} pair for each reviewed world")
+            pairs[name] = StorageReportPair(
                 before=Path(before), before_sha256=left_pin, after=Path(after), after_sha256=right_pin,
             )
+        return pairs
+
     try:
         return verify_world_repeatability(
             load_world_repeatability_plan(plan_path, expected_sha256=plan_sha256), roots,
             include_resources=include_resources, include_storage=include_storage,
-            include_spool=include_spool, idle_storage=pairs, include_timing=include_timing, controller_reports=reports,
+            include_spool=include_spool, include_timing=include_timing, controller_reports=reports,
+            idle_storage=storage_pairs(idle_storage, "--idle-storage"),
+            journal_storage=storage_pairs(journal_storage, "--journal-storage"),
         )
     except WorldRepeatabilityError as exc:
         raise ConfigurationError(str(exc)) from exc

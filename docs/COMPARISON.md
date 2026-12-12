@@ -205,6 +205,20 @@ Runs within one connected world must agree on the sealed paired enrollment, incl
 
 Each world's `dns_tap` summary draws from `completed_fixture_runs` with verified cleanup and matching fixture exit evidence. It counts corroborated `timestamp_pairs` and reports `minimum_timestamp_delta_ns` and `maximum_timestamp_delta_ns`, with `null` extrema when no pair qualifies. `fixture_timeouts`, `timeouts_with_retained_query`, and `timeouts_with_retained_reply` distinguish the fixture outcome from positive packet observations. The reply count is a subset of the query count. Repeatability acceptance continues to use the recorded outcomes and corroboration rules. Measuring a loss percentage requires a separate study.
 
+The report version reflects the selected checks. When combining options, the highest applicable version wins. The portable plan stays at version 1.
+
+| Version | Additional evidence |
+| --- | --- |
+| 1 | Sealed runs and recorded protocol observations |
+| 2 | QEMU resource samples |
+| 3 | Sealed bundle storage |
+| 4 | Idle guest storage |
+| 5 | Retained recovery inputs |
+| 6 | Controller UTC windows |
+| 7 | Controller process measurements without clock identities |
+| 8 | At least one controller measurement with clock identity |
+| 9 | Managed journal storage before and after the selected runs |
+
 ### Measure recorded study duration
 
 Add `--include-timing` to `chameleon evidence verify-world-repeatability`. The version 6 report keeps the same protocol decisions and exit codes. It includes every selected run, including timeouts and interruptions. Without the flag, the existing report versions are unchanged.
@@ -313,9 +327,33 @@ done
 chameleon evidence verify-world-repeatability "$PLAN" "${args[@]}"
 ```
 
-This selects version 4 unless combined with `--include-spool`, which selects version 5. Each world's `idle_storage` holds its [pinned allocation comparison](COLLECTION.md#compare-idle-guest-storage). The verifier checks that every role's first disk observation precedes `run_window_utc.earliest_start` and every final observation follows `run_window_utc.latest_end`. Equal timestamps fail. The verifier matches the deployment digest and fixture for Blackout. For each connected run it also checks the world digest, both role bindings and both initrd lengths against sealed enrollment. Missing or inconsistent records prevent a report.
+The idle option alone selects version 4. Each world's `idle_storage` holds its [pinned allocation comparison](COLLECTION.md#compare-idle-guest-storage). The verifier checks that every role's first disk observation precedes `run_window_utc.earliest_start` and every final observation follows `run_window_utc.latest_end`. Equal timestamps fail. The verifier matches the deployment digest and fixture for Blackout. For each connected run it also checks the world digest, both role bindings and both initrd lengths against sealed enrollment. Missing or inconsistent records prevent a report.
 
 Add `--include-resources` for sampled QEMU usage or `--include-storage` on Linux for both resources and sealed file allocation. The idle comparison itself works offline on Windows and Linux. Guest disk changes remain separate from both bundle and spool storage totals. UTC checks rely on the original clocks and cannot establish which operation caused a change or how much space was used at peak.
+
+### Verify journal storage across a study
+
+Use the [managed journal observer](COLLECTION.md#measure-managed-journal-storage) twice on each deployment, once before the first selected run and once after final publication. Keep the paired and zero-NIC journals in their original local filesystems. Record the ten report digests independently. Do not schedule unrelated experiments between readings on that deployment. Each pair must use version 2 observations taken during one Linux boot. Different deployments can run on different hosts.
+
+Add one `--journal-storage WORLD BEFORE BEFORE_SHA256 AFTER AFTER_SHA256` per world. For example, use Bash associative arrays indexed by world name.
+
+```bash
+# Set evidence, journal_before, before_pin, journal_after and after_pin for each world.
+args=()
+for world in blackout ghost-internet broken-internet slow-internet custom
+do
+  args+=(--root "$world" "${evidence[$world]}")
+  args+=(--journal-storage "$world" "${journal_before[$world]}" "${before_pin[$world]}" \
+         "${journal_after[$world]}" "${after_pin[$world]}")
+done
+chameleon evidence verify-world-repeatability "$PLAN" --plan-sha256 "$PLAN_SHA256" "${args[@]}"
+```
+
+The version 9 report keeps each pinned comparison in `worlds[].journal_storage`. The first read must finish before the earliest selected start and the second must begin after the latest selected end. Check `run_window_utc` for those bounds. The verifier matches each deployment binding and profile. It checks the recorded boot against any supplied DNS scope, sealed paired admission and version 2 controller measurement.
+
+The change in run count must equal the number of selected experiments. The verifier extends the first reservation digest with the selected IDs in order of UTC start and requires the final digest to match. Tied starts within one deployment prevent a result. When [controller measurements](#compare-controller-usage-across-worlds) prove a different order on the same clock, the verifier rejects the study. Overlapping or incomparable readings cannot establish a reversal.
+
+`journal_storage_summary` counts each deployment once. It reports before, after and signed changes for controller runs, lifecycle events, logical bytes and allocated bytes. Repeated deployments or a shared journal file or state directory on the same boot prevent a total. Totals include runs with unmet protocol checks. They stay separate from idle guest storage, evidence bundles and spools. A matching sequence cannot identify the writer responsible for every byte or establish peak usage. [Trust assumptions](THREAT_MODEL.md#journal-allocation)
 
 ### Compare two studies with one replaced cohort
 
