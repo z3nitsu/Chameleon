@@ -61,38 +61,21 @@ def _report(status: str) -> None:
 
 
 def _configure_frame_console(fd: int) -> None:
-    import fcntl
-    import termios
+    from chameleon.qualification_uart import QualificationUartError, configure_output_console
 
-    info = os.fstat(fd)
-    if (
-        not stat.S_ISCHR(info.st_mode) or (os.major(info.st_rdev), os.minor(info.st_rdev)) != (4, 64)
-        or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_WRONLY
-    ):
-        raise QualificationError("The fixture requires output-only ttyS0")
     try:
-        attrs = termios.tcgetattr(fd)
-        attrs[0] &= ~(termios.IXON | termios.IXOFF | termios.IXANY)
-        attrs[1] &= ~termios.OPOST
-        attrs[2] &= ~(termios.CRTSCTS | termios.CSIZE | termios.PARENB | termios.CSTOPB)
-        attrs[2] |= termios.CLOCAL | termios.CS8
-        attrs[3] &= ~(termios.ECHO | termios.ECHONL)
-        attrs[4] = attrs[5] = termios.B115200
-        termios.tcsetattr(fd, termios.TCSANOW, attrs)
-        if termios.tcgetattr(fd)[5] != termios.B115200:
-            raise QualificationError("The fixture requires a 115200 baud console")
-    except termios.error as exc:
-        raise QualificationError("Could not configure the fixture console") from exc
+        configure_output_console(fd)
+    except QualificationUartError as exc:
+        raise QualificationError(str(exc)) from exc
 
 
 def _report_shutdown(status: str) -> None:
-    import termios
+    from chameleon.qualification_uart import QualificationUartError, drain_output_console
 
     _report(status)
     try:
-        # The provider's external deadline also bounds a stalled UART.
-        termios.tcdrain(sys.stdout.fileno())
-    except (OSError, termios.error):
+        drain_output_console(sys.stdout.fileno())
+    except (OSError, QualificationUartError):
         _report("FAIL CONSOLE_DRAIN")
 
 
