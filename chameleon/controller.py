@@ -768,8 +768,18 @@ class Controller:
             encoded_report = None
         return record, decode_paused_report(*encoded_report) if encoded_report is not None else None
 
-    def recover(self, *, expected_spec: RunSpec | None = None, expected_run_id: str | None = None) -> RunRecord | None:
-        """Reconcile the pending run, optionally requiring its exact ID and enrolled inputs."""
+    def recover(
+        self, *, expected_spec: RunSpec | None = None, expected_run_id: str | None = None,
+        expected_publication: RunRecord | None = None,
+    ) -> RunRecord | None:
+        """Reconcile a pending run. A pinned publication can never dispatch VM cleanup."""
+        if expected_publication is not None and (
+            type(expected_publication) is not RunRecord or expected_publication.pending is not True
+            or expected_publication.publication_pending is not True
+            or expected_publication.cleanup is not CleanupStatus.VERIFIED
+            or expected_publication.end_utc is None or expected_publication.outcome is None
+        ):
+            raise ValueError("A publication retry requires a terminal pending record with verified cleanup")
         if expected_run_id is not None and (
             type(expected_run_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", expected_run_id)
         ):
@@ -784,6 +794,12 @@ class Controller:
             spec = self._spec(row)
             if expected_spec is not None and expected_spec != spec:
                 raise RecoveryRequired("Recovery requires the original run specification")
+            if expected_publication is not None:
+                # Recheck after acquiring the lease, before even recording a recovery
+                # attempt. A new diagnostic or cleanup requirement invalidates the pin.
+                with self._database() as db:
+                    if row["publication_pending"] != 1 or self._record(db, row) != expected_publication:
+                        raise RecoveryRequired("Recovery requires the original pending publication")
             self._record_event(run_id, Phase.RECOVER)
             if row["publication_pending"] and row["cleanup"] == CleanupStatus.VERIFIED:
                 with self._database() as db:

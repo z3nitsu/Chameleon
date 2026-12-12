@@ -497,6 +497,42 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(retried, replace(blocked, publication_pending=False, pending=False))
         self.assertIsNone(self.controller.recover())
 
+    def test_pinned_publication_rechecks_the_terminal_record_before_recovery(self) -> None:
+        def full(record, budget):
+            raise OSError(errno.ENOSPC, "test volume full")
+
+        self.publisher.hook = full
+        pending = self.controller.run(SPEC)
+        self.assertEqual(pending.storage_capacity_failure, Phase.PUBLISH)
+        events = self.controller.events(pending.run_id)
+        self.backend.calls.clear()
+        self.publisher.hook = None
+        for stale in (
+            replace(pending, run_id="0" * 32), replace(pending, end_utc=pending.start_utc + "1"),
+            replace(pending, storage_capacity_failure=None), replace(pending, evidence=EvidenceStatus.PARTIAL),
+        ):
+            with self.subTest(stale=stale), self.assertRaises(RecoveryRequired):
+                self.controller.recover(expected_publication=stale)
+        self.assertEqual(self.controller.events(pending.run_id), events)
+        self.assertEqual(len(self.publisher.records), 1)
+        finished = self.controller.recover(expected_publication=pending)
+        self.assertEqual(finished, replace(pending, pending=False, publication_pending=False, storage_capacity_failure=None))
+        self.assertEqual(self.backend.calls, [])
+        self.assertIsNone(self.controller.recover(expected_publication=pending))
+
+    def test_pinned_publication_cannot_enter_cleanup_on_a_changed_run(self) -> None:
+        self.backend.hooks["stop"] = _fail
+        pending = self.controller.run(SPEC)
+        before = self.controller.events(pending.run_id)
+        self.backend.calls.clear()
+        with self.assertRaises(ValueError):
+            self.controller.recover(expected_publication=pending)
+        with self.assertRaises(RecoveryRequired):
+            self.controller.recover(expected_publication=replace(pending, cleanup=CleanupStatus.VERIFIED))
+        self.assertEqual(self.controller.events(pending.run_id), before)
+        self.assertEqual(self.backend.calls, [])
+        self.assertEqual(self.publisher.records, [])
+
     def test_cleanup_failure_defers_publication_and_preserves_unsuccessful_outcome(self) -> None:
         self.backend.hooks["stop"] = _fail
         blocked = self.controller.run(SPEC)
