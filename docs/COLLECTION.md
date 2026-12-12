@@ -173,6 +173,36 @@ Set `capture_http=True` in the paired operator session for an HTTP-enabled world
 
 Each eligible access row contributes linked server-side request and response observations with partial coverage. An empty or interrupted export leaves unobserved scopes unavailable. A malformed stopped export records an HTTP collection diagnostic and preserves independently established analysis evidence. Replay checks the exact selected collector, console, source marker, original log, and reconstructed events. Compare the server record with the fixture receipt to check whether their status codes agree. The [paired KVM qualification](STATUS.md#worlds-and-evidence) verified this agreement. Capture completeness remains unknown.
 
+## Measure the controller process
+
+For a managed Linux experiment, append `--measure-controller` to `blackout run`, `replay execute`, `network-smoke run`, `network-smoke replay`, `paired run` or `paired replay`. This option is independent of the guest collector selection. Use a fresh CLI process for each operation. Save the entire standard output in a new private file outside the evidence and state directories. Keep its SHA-256 and the published manifest digest independently.
+
+The measurement brackets dispatch through enrollment, any replay source checks, execution, cleanup, publication and the controller's journal acknowledgement. It excludes argument parsing and final JSON output. A controller error can end the operation earlier. A run and its replay each need their own report and manifest pin.
+
+Read `controller_usage.status` alongside the normal command exit code, `status` and `record`.
+
+| Value | Meaning |
+| --- | --- |
+| `recorded` | The controller acknowledged one matching published manifest. Failed experiments with verified cleanup can also have valid measurements. |
+| `unbound` | Counter readings are available, but the operation lacks a single matching acknowledged publication. This includes pending recovery. |
+| `unavailable` | The final sample was unavailable or inconsistent. The original command result is preserved. |
+
+An unavailable initial reading stops the command before dispatch. A failed command can also return a diagnostic without a run record. Never retry an experiment solely because the measurement is missing. Check [controller status](RESEARCH.md#managed-run-status) first.
+
+### Verify a controller measurement
+
+Use the sealed experiment ID and the original report file. For a replay, select the successor's manifest. The verifier accepts a regular single-link report of up to 32 KiB. It checks the exact report bytes before decoding them, matches the settled record and lineage to the pinned bundle, recomputes the counter summary and verifies the retained evidence. Only recorded measurements qualify. Verification runs offline on Linux and Windows.
+
+```sh
+chameleon evidence verify-controller-usage "$EVIDENCE_ROOT" "$RUN_ID" \
+  --manifest-sha256 "$MANIFEST_SHA256" \
+  --report "$REPORT" --report-sha256 "$REPORT_SHA256"
+```
+
+Each sample keeps the two host monotonic timestamps surrounding the reads. `elapsed_ns` runs from the end of the first sample to the start of the second. `cpu_delta_ns` subtracts the two [process CPU clock](https://man7.org/linux/man-pages/man3/clock_gettime.3.html) readings across all controller threads. Its interval includes some sampling overhead. CPU time can exceed elapsed time with concurrent threads.
+
+The [Linux resource usage](https://man7.org/linux/man-pages/man2/getrusage.2.html) readings retain each `RUSAGE_SELF` maximum resident set size in KiB. `lifetime_peak_rss_bytes` converts the last reading to bytes. An earlier allocation can set this high-water mark before dispatch. It excludes child processes and separate VM and provider processes. Keep it separate from [QEMU samples](#host-qemu-resource-observations) and workload cgroup measurements. Adding individual peaks cannot establish a deployment peak.
+
 ## Host QEMU resource observations
 
 The Linux stat reader takes the enrolled QEMU leader PID and start ticks. It reads bounded records from one pinned process directory, verifies the leader and generation, and retains the final raw stat record with byte ranges for CPU counters and RSS. Keep raw stat private because privileged reads can include host process addresses. The caller establishes the observation window and checks the provider generation under its lease in the same boot and PID/time namespace.

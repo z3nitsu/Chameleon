@@ -5,15 +5,17 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from .evidence import (
     EvidenceBundle, _EVENT_FILE, _MANIFEST_FILE, _MAX_ARTIFACT_INDEX_BYTES, _MAX_PENDING_FILES, _read_regular, _sync_directory,
 )
 from .evidence_manifest import (
-    MAX_ARTIFACT_BYTES, MAX_ARTIFACTS, MAX_EVENT_LOG_BYTES, MAX_MANIFEST_BYTES, MAX_RAW_BYTES, EvidenceError, artifact_id,
-    canonical_json, experiment_id,
+    MAX_ARTIFACT_BYTES, MAX_ARTIFACTS, MAX_EVENT_LOG_BYTES, MAX_MANIFEST_BYTES, MAX_RAW_BYTES, EvidenceError,
+    EvidenceManifest, artifact_id, canonical_json, experiment_id,
 )
 
 
@@ -25,6 +27,18 @@ _BUNDLE_FILE_LIMITS = {
     "manifest.pending": MAX_MANIFEST_BYTES,
 }
 _ARTIFACT_FILE_LIMITS = {"raw": MAX_ARTIFACT_BYTES, "json": _MAX_ARTIFACT_INDEX_BYTES, "pending": _MAX_ARTIFACT_INDEX_BYTES}
+_PUBLICATIONS: ContextVar[list[EvidenceManifest] | None] = ContextVar("managed_publications", default=None)
+
+
+@contextmanager
+def observe_publications() -> Iterator[list[EvidenceManifest]]:
+    """Keep up to two finished publications so a caller can require exactly one."""
+    observed: list[EvidenceManifest] = []
+    token = _PUBLICATIONS.set(observed)
+    try:
+        yield observed
+    finally:
+        _PUBLICATIONS.reset(token)
 
 
 def _lstat(path: Path) -> os.stat_result | None:
@@ -210,4 +224,9 @@ def publish_managed_bundle(
         _sync_directory(staging)
         _sync_directory(staging.parent)
     check()
+    # Keep the verified manifest under the same lease. The caller still
+    # needs the controller's subsequent journal acknowledgement.
+    observed = _PUBLICATIONS.get()
+    if observed is not None and len(observed) < 2:
+        observed.append(bundle.manifest)
     return bundle

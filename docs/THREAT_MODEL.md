@@ -273,6 +273,12 @@ The optional transport diagnostic exercises the same Unix socket and descriptor 
 
 The HTTP relay uses the existing output-only console. The host pins the simulator writer at admission and requires the same run's stopped console before reading the export. Guest log and serial bounds limit retained bytes and work. The verifier checks row framing, digest and order against the exact prior startup prefix. The simulator supplies these server-side records. Their source and exact bytes support attribution within the enrolled deployment, while coverage remains partial. [HTTP collection](COLLECTION.md#paired-simulator-http-access-rows)
 
+### Controller measurements
+
+The [controller report](COLLECTION.md#measure-the-controller-process) records Linux process counters outside the sealed evidence. A command-local observer retains the manifest already returned by the managed publisher. Only a matching settled record permits attribution. A failed sample after dispatch cannot change the controller outcome or trigger a retry. A report without journal acknowledgement remains unbound even if the destination manifest exists.
+
+Preserve both digests separately. The verifier checks the report against the sealed record and recomputes the counter arithmetic. The lab name is local to the command. The manifest binds the deployment digest. A party that can replace the report and its trusted digest could invent compatible counter values. The verifier cannot recreate historical kernel readings, establish publication timing independently or attest to system-wide usage.
+
 ### Retained recovery inputs
 
 The [combined storage measurement](COLLECTION.md#measure-retained-controller-inputs) selects a fixed spool family from the pinned fixture and uses the same experiment ID under the original evidence root. It opens direct children relative to held directory descriptors, limits names and lengths, rejects linked or nonprivate inputs and checks for a second publication candidate. The reader checks the stage inventory and file metadata again before releasing the descriptors. These observations require exclusive custody during measurement.

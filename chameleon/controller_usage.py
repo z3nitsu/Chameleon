@@ -1,0 +1,188 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Measure a managed Linux CLI invocation and check its saved report offline."""
+
+import os
+import re
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+from .blackout_profile import BLACKOUT_FIXTURE_DIGESTS
+from .config import ConfigurationError, decode_json_object
+from .controller import CleanupStatus, EvidenceStatus, Outcome, _require_lab_id
+from .evidence import EvidenceBundle, _read_regular
+from .evidence_manifest import EvidenceManifest, canonical_json, experiment_id
+from .fixture_receipts import FixtureId
+from .managed_evidence import observe_publications
+from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS, PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS
+
+
+_MAX_REPORT_BYTES = 32 * 1024
+_MAX_COUNTER = (1 << 63) - 1
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_SCOPE = "linux-controller-process"
+type CommandResult = tuple[int, dict[str, object]]
+
+
+@dataclass(frozen=True, slots=True)
+class Sample:
+    before_ns: int
+    cpu_ns: int
+    max_rss_kib: int
+    after_ns: int
+
+    def __post_init__(self) -> None:
+        if (
+            any(type(v) is not int or not 0 <= v <= _MAX_COUNTER for v in (
+                self.before_ns, self.after_ns, self.cpu_ns, self.max_rss_kib,
+            ))
+            or self.before_ns > self.after_ns or not 0 < self.max_rss_kib <= _MAX_COUNTER // 1024
+        ):
+            raise ValueError("Invalid controller counter sample")
+
+    @classmethod
+    def decode(cls, value: object) -> "Sample":
+        if type(value) is not dict or value.keys() != {"before_ns", "cpu_ns", "max_rss_kib", "after_ns"}:
+            raise ValueError("Invalid controller sample fields")
+        return cls(**value)
+
+
+def _sample() -> Sample:
+    if sys.platform != "linux":
+        raise OSError("Controller measurement requires Linux")
+    import resource
+
+    before = time.monotonic_ns()
+    cpu = time.clock_gettime_ns(time.CLOCK_PROCESS_CPUTIME_ID)
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return Sample(before, cpu, peak, time.monotonic_ns())
+
+
+def _counters(start: Sample, end: Sample) -> dict[str, object]:
+    if end.before_ns < start.after_ns or end.cpu_ns < start.cpu_ns or end.max_rss_kib < start.max_rss_kib:
+        raise ValueError("Controller measurements moved backwards")
+    return {
+        "schema_version": 1, "scope": _SCOPE,
+        "start": asdict(start), "end": asdict(end),
+        "elapsed_ns": end.before_ns - start.after_ns,
+        "cpu_delta_ns": end.cpu_ns - start.cpu_ns,
+        "lifetime_peak_rss_bytes": end.max_rss_kib * 1024,
+    }
+
+
+def _require_result(manifest: EvidenceManifest, output: dict[str, Any]) -> None:
+    """Match the acknowledged CLI result, including replay lineage, to the sealed run."""
+    run = manifest.run.to_dict()
+    record = output.get("record")
+    if type(record) is not dict or manifest.cleanup is not CleanupStatus.VERIFIED:
+        raise ValueError("Controller measurement requires a settled run")
+    # The local lab name is only a display label. The manifest binds the deployment digest.
+    _require_lab_id(record.get("lab_id"))
+    fixture = manifest.run.fixture_id
+    completed = manifest.outcome is Outcome.COMPLETED
+    blackout = run["world"]["name"] == "blackout"
+    if fixture in BLACKOUT_FIXTURE_DIGESTS:
+        if not blackout or run["fixture"]["sha256"] != BLACKOUT_FIXTURE_DIGESTS[fixture]:
+            raise ValueError("Unexpected Blackout fixture or world")
+        ok = completed and manifest.exit_code == 0
+    elif fixture == FixtureId.NETWORK:
+        supported = NETWORK_SMOKE_FIXTURE_DIGESTS if blackout else PAIRED_NETWORK_SMOKE_FIXTURE_DIGESTS
+        if run["fixture"]["sha256"] not in supported:
+            raise ValueError("Unrecognized network fixture")
+        ok = completed and manifest.evidence_status is EvidenceStatus.COMPLETE
+        if blackout:
+            ok = ok and manifest.exit_code == 1
+    else:
+        raise ValueError("Unrecognized managed controller profile")
+    expected: dict[str, object] = {
+        "ok": ok, "status": "completed" if ok else "failed",
+        "record": {
+            "run_id": manifest.run.experiment_id, "lab_id": record["lab_id"],
+            "lab_binding_sha256": run["lab"]["binding_sha256"],
+            "spec": {
+                "fixture_id": fixture, "fixture_sha256": run["fixture"]["sha256"],
+                "world_sha256": run["world_sha256"], "timeout_seconds": run["world"]["experiment"]["timeout_seconds"],
+            },
+            "start_utc": manifest.run.started_at, "end_utc": manifest.ended_at,
+            "outcome": manifest.outcome, "exit_code": manifest.exit_code, "evidence": manifest.evidence_status,
+            "cleanup": manifest.cleanup, "pending": False, "publication_pending": False,
+        },
+    }
+    if run["replay_of"] is not None:
+        expected["replay_of"] = run["replay_of"]
+        if fixture in BLACKOUT_FIXTURE_DIGESTS:
+            expected["replay_source_manifest_sha256"] = manifest.run.replay_source_manifest_sha256
+    if canonical_json(output) != canonical_json(expected):
+        raise ValueError("Controller result differs from the sealed experiment")
+
+
+def _bind(manifest: EvidenceManifest, output: dict[str, object], counters: dict[str, object]) -> dict[str, object]:
+    _require_result(manifest, output)
+    return {
+        **counters, "status": "recorded", "experiment_id": manifest.run.experiment_id,
+        "manifest_sha256": manifest.sha256,
+    }
+
+
+def measure_controller(command: Callable[[], CommandResult]) -> CommandResult:
+    """Observe one invocation. Never retry or overwrite its result after dispatch."""
+    with observe_publications() as published:
+        try:
+            pid = os.getpid()
+            start = _sample()
+        except (ImportError, AttributeError, OSError, ValueError, OverflowError) as exc:
+            raise ConfigurationError("Linux controller counters unavailable before dispatch") from exc
+        code, output = command()
+        try:
+            end = _sample()
+            if os.getpid() != pid:
+                raise ValueError("Controller process changed")
+            counters = _counters(start, end)
+        except (ImportError, AttributeError, OSError, ValueError, OverflowError):
+            return code, {**output, "controller_usage": {"schema_version": 1, "scope": _SCOPE, "status": "unavailable"}}
+
+    usage = {**counters, "status": "unbound"}
+    if len(published) == 1:
+        try:
+            usage = _bind(published[0], output, counters)
+        except (TypeError, ValueError, RecursionError):
+            # A sealed bundle may still lack the final journal acknowledgement.
+            pass
+    return code, {**output, "controller_usage": usage}
+
+
+def verify_controller_usage(
+    root: Path, run_id: str, *, manifest_sha256: str, report: Path, report_sha256: str,
+) -> dict[str, object]:
+    """Recompute the receipt against one independently pinned command output and bundle."""
+    if any(type(pin) is not str or not _SHA256.fullmatch(pin) for pin in (manifest_sha256, report_sha256)):
+        raise ConfigurationError("Supply lowercase SHA-256 pins for the controller report and manifest")
+    try:
+        experiment_id(run_id)
+        with _read_regular(report, _MAX_REPORT_BYTES) as stream:
+            raw = stream.read(_MAX_REPORT_BYTES + 1)
+        if len(raw) > _MAX_REPORT_BYTES or sha256(raw).hexdigest() != report_sha256:
+            raise ConfigurationError("The controller report differs from the supplied digest")
+        result = decode_json_object(raw)
+        usage = result.pop("controller_usage", None)
+        if type(usage) is not dict or usage.get("status") != "recorded":
+            raise ConfigurationError("A recorded controller measurement is required")
+        if usage.get("experiment_id") != run_id or usage.get("manifest_sha256") != manifest_sha256:
+            raise ConfigurationError("The controller measurement belongs to another experiment or manifest")
+        counters = _counters(Sample.decode(usage.get("start")), Sample.decode(usage.get("end")))
+        bundle = EvidenceBundle.open(root, run_id)
+        if bundle.manifest.sha256 != manifest_sha256:
+            raise ConfigurationError("The experiment differs from the supplied manifest digest")
+        expected = _bind(bundle.manifest, result, counters)
+        if canonical_json(usage) != canonical_json(expected):
+            raise ConfigurationError("The recorded controller summary differs from its counters")
+        bundle.verify()
+    except ConfigurationError:
+        raise
+    except (OSError, RecursionError, ValueError, TypeError) as exc:
+        raise ConfigurationError("Invalid controller measurement or sealed evidence") from exc
+    return {"ok": True, "report_sha256": report_sha256, "controller_usage": expected}

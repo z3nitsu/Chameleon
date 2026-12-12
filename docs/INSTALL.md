@@ -66,6 +66,8 @@ For a workspace wheel, launch the authenticated loopback server with `chameleon-
 
 ## Live Linux operations
 
+Use [`--measure-controller`](COLLECTION.md#measure-the-controller-process) on a managed run or replay to record Linux process CPU time, elapsed time and lifetime peak RSS. Preserve stdout privately for [offline verification](COLLECTION.md#verify-a-controller-measurement). Select QEMU collection separately.
+
 On your Intel or AMD x86-64 Linux KVM host, check the kernel interface from the existing unprivileged KVM account before enrolling a lab.
 
 ```sh

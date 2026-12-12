@@ -5,6 +5,7 @@ import argparse
 import base64
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -13,6 +14,23 @@ from .worlds import DEFAULT_TIMEOUT_SECONDS, load_world
 
 if TYPE_CHECKING:
     from .link_topology import NetworkNamespaceIdentity
+
+
+def _controller_option(operation: argparse.ArgumentParser) -> None:
+    operation.add_argument(
+        "--measure-controller", action="store_true",
+        help="Record Linux controller CPU, elapsed time and process lifetime peak RSS through publication",
+    )
+
+
+def _managed_call[**P](
+    options: argparse.Namespace, command: Callable[P, tuple[int, dict[str, object]]], /, *args: P.args, **kwargs: P.kwargs,
+) -> tuple[int, dict[str, object]]:
+    if not getattr(options, "measure_controller", False):
+        return command(*args, **kwargs)
+    from .controller_usage import measure_controller
+
+    return measure_controller(lambda: command(*args, **kwargs))
 
 
 def _workload_options(operation: argparse.ArgumentParser) -> None:
@@ -389,6 +407,7 @@ def main(argv: list[str] | None = None) -> int:
         if action == "qualify-paused":
             operation.add_argument("--operator-authorized", action="store_true", help="Confirm authority to start and restore both enrolled guests")
         if action in ("run", "replay"):
+            _controller_option(operation)
             operation.add_argument("--capture-dns", action="store_true", help="Collect scoped IPv4 UDP DNS packets")
             operation.add_argument("--capture-tcp", action="store_true", help="Include TCP control evidence with DNS capture")
             operation.add_argument("--capture-http", action="store_true", help="Collect enrolled simulator HTTP access rows")
@@ -415,6 +434,8 @@ def main(argv: list[str] | None = None) -> int:
             operation.add_argument("--manifest-sha256", help="Expected source manifest SHA-256 from the replay plan")
         elif action != "preflight":
             operation.add_argument("--world", required=True, type=Path, help="Reviewed Blackout v1 world JSON")
+        if action in ("run", "replay"):
+            _controller_option(operation)
         if action == "run":
             operation.add_argument("--capture-resources", action="store_true", help="Sample the enrolled host QEMU process")
 
@@ -427,6 +448,8 @@ def main(argv: list[str] | None = None) -> int:
         ("recover", "Recover the lab's pending controller record"),
     ):
         operation = blackout_actions.add_parser(action, help=description)
+        if action == "run":
+            _controller_option(operation)
         operation.add_argument("--lab", required=True, type=Path, help="Private operator enrollment JSON")
         operation.add_argument("--state", required=True, type=Path, help="Existing private state directory")
         operation.add_argument("--world", required=True, type=Path, help="Reviewed Blackout v1 world JSON")
@@ -529,6 +552,15 @@ def main(argv: list[str] | None = None) -> int:
     blackout_observations.add_argument(
         "--include-collection", action="store_true", help="Show console frame references and collector diagnostics",
     )
+    usage = operations.add_parser(
+        "verify-controller-usage", help="Check a saved Linux controller measurement against sealed evidence",
+        allow_abbrev=False,
+    )
+    usage.add_argument("root", type=Path, help="Private evidence root directory")
+    usage.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
+    usage.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    usage.add_argument("--report", required=True, type=Path, help="Original JSON output from the run or replay")
+    usage.add_argument("--report-sha256", required=True, help="SHA-256 of the original report bytes")
     resources = operations.add_parser("verify-qemu-resources", help="Verify retained QEMU resource samples and their raw evidence")
     resources.add_argument("root", type=Path, help="Private evidence root directory")
     resources.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
@@ -647,6 +679,7 @@ def main(argv: list[str] | None = None) -> int:
     export_topology.add_argument("instance_id", help="Recorded broker environment instance ID")
     export_topology.add_argument("--manifest-sha256", help="Previously recorded source manifest SHA-256")
     execute = replay_actions.add_parser("execute", help="Replay an eligible source in its enrolled Blackout lab")
+    _controller_option(execute)
     execute.add_argument("experiment_id", help="Sealed source UUID as 32 lowercase hex characters")
     execute.add_argument("--lab", required=True, type=Path, help="Private operator enrollment JSON")
     execute.add_argument("--state", required=True, type=Path, help="Existing state directory containing source evidence")
@@ -674,13 +707,14 @@ def main(argv: list[str] | None = None) -> int:
             from .smoke_cli import run_blackout_command
 
             if args.command == "blackout":
-                exit_code, output = run_blackout_command(
-                    args.action, lab_path=args.lab, state_path=args.state, world_path=args.world,
+                exit_code, output = _managed_call(
+                    args, run_blackout_command, args.action, lab_path=args.lab, state_path=args.state, world_path=args.world,
                 )
             else:
                 pin = {} if args.manifest_sha256 is None else {"source_manifest_sha256": args.manifest_sha256}
-                exit_code, output = run_blackout_command(
-                    "replay", lab_path=args.lab, state_path=args.state, replay_source=args.experiment_id, **pin,
+                exit_code, output = _managed_call(
+                    args, run_blackout_command, "replay", lab_path=args.lab, state_path=args.state,
+                    replay_source=args.experiment_id, **pin,
                 )
             print(json.dumps(output, indent=2, sort_keys=True))
             return exit_code
@@ -1038,8 +1072,9 @@ def main(argv: list[str] | None = None) -> int:
 
             manifest_sha256 = getattr(args, "manifest_sha256", None)
             pin = {} if manifest_sha256 is None else {"source_manifest_sha256": manifest_sha256}
-            exit_code, output = run_network_smoke_command(
-                args.action, lab_path=args.lab, state_path=getattr(args, "state", None), operator_authorized=args.operator_authorized,
+            exit_code, output = _managed_call(
+                args, run_network_smoke_command, args.action, lab_path=args.lab, state_path=getattr(args, "state", None),
+                operator_authorized=args.operator_authorized,
                 include_storage=getattr(args, "include_storage", False),
                 capture_resources=getattr(args, "capture_resources", False),
                 world_path=getattr(args, "world", None), source_experiment_id=getattr(args, "experiment_id", None), **pin,
@@ -1129,8 +1164,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 manifest_sha256 = getattr(args, "manifest_sha256", None)
                 pin = {} if manifest_sha256 is None else {"source_manifest_sha256": manifest_sha256}
-                exit_code, output = run_paired_command(
-                    args.action, lab_path=args.lab, state_path=args.state,
+                exit_code, output = _managed_call(
+                    args, run_paired_command, args.action, lab_path=args.lab, state_path=args.state,
                     source_experiment_id=getattr(args, "experiment_id", None),
                     capture_dns=getattr(args, "capture_dns", False), capture_tcp=getattr(args, "capture_tcp", False),
                     capture_http=getattr(args, "capture_http", False),
@@ -1207,6 +1242,13 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "verify-blackout-observations":
                 output = _verify_blackout_observations(
                     args.root, args.experiment_id, args.manifest_sha256, include_collection=args.include_collection,
+                )
+            elif args.action == "verify-controller-usage":
+                from .controller_usage import verify_controller_usage
+
+                output = verify_controller_usage(
+                    args.root, args.experiment_id, manifest_sha256=args.manifest_sha256,
+                    report=args.report, report_sha256=args.report_sha256,
                 )
             elif args.action == "verify-qemu-resources":
                 output = _verify_qemu_resources(args.root, args.experiment_id, args.manifest_sha256)
