@@ -68,6 +68,28 @@ Run both commands as that operator in the same mount namespace. [Preparation](..
 
 Require a successful exit and `ok: true`. The report records `ENOSPC` for allocation and publication. Recovery in a separate process must publish the pending run under its original ID, preserve the baseline manifest and console, verify cleanup and leave no publication pending. The controller checks the run ID and pending terminal record under the recovery lease before recording a retry. A stale receipt cannot authorize a different pending run, changed terminal result or new VM cleanup. Preserve the two sealed bundles from the qualification subdirectory and verify their manifest pins on durable storage before retiring the mount. Host-wide capacity and live guest fault handling require separate tests. [Recorded results](STATUS.md#worlds-and-evidence)
 
+## Test Blackout storage with a scripted provider
+
+The [Linux integration test](../tests/blackout_quota_linux.py) exercises the managed Blackout publisher, SQLite journals, recovery and archive reader without a hypervisor. It fills a real disposable tmpfs. The provider, disk and guest observations are scripted. Run this test explicitly from a trusted checkout as the nonroot operator. Normal test discovery does not start it.
+
+Use a fresh dedicated volume with the [same preparation requirements](#qualify-recovery-after-storage-exhaustion). Set `SCRATCH` to a new empty private directory on a different device. Keep `POLICY` and `REPORT` outside both directories. Reserve the namespace and both directories for the test. With permission to exhaust this volume, run the following commands.
+
+```sh
+(
+  set -euC
+  umask 077
+  python3 -B -m tools.prepare_evidence_quota --directory "$VOLUME" \
+    --capacity-bytes 4194304 --inode-capacity 256 > "$POLICY"
+  mkdir -m 0700 "$VOLUME/evidence"
+  PYTHONPATH=tests python3 -B -m blackout_quota_linux --scratch "$SCRATCH" \
+    --mount-policy "$POLICY" --authorize-scripted-quota > "$REPORT"
+)
+```
+
+Require exit zero, scope `scripted-blackout-tmpfs`, `archive_verified: true`, `publication_pending: false` and `live_containment_verified: false`. Both `filesystem.errno` and `publication_errno` must be 28 on Linux. The six [capacity samples](#qualify-blackout-publication-on-a-full-volume) record the control, allocation failure and recovery.
+
+The test retains the two synthetic bundles on the disposable volume. Its separate copy and journals are temporary and close with the test. Use a new volume for another trial. A live deployment still needs its own evidence, original journals and durable archive.
+
 ## Qualify Blackout publication on a full volume
 
 This [operator test](../tools/qualify_blackout_quota.py) uses the reviewed smoke fixture on a disposable zero-NIC Blackout VM. It needs one baseline boot and one additional boot on the same Linux host boot. Reserve the deployment exclusively until verification and evidence export finish. The test deliberately exhausts the evidence filesystem after guest shutdown and verified reset.
