@@ -1,21 +1,25 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Reverify sealed Blackout evidence against its original supervisor records."""
 
-from base64 import b64decode
+from base64 import b64decode, b64encode
+from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, StringIO
+import json
 import unittest
 from unittest.mock import patch
 
+from chameleon.__main__ import main
 from chameleon.blackout_observation_evidence import BlackoutObservationEvidenceError, verify_blackout_observations
 from chameleon.comparison import ComparisonError, compare_bundles
 from chameleon.controller import EvidenceStatus, Outcome
 from chameleon.evidence import EvidenceBundle, EvidenceWriter
-from chameleon.events import EventType
+from chameleon.events import EventType, RawReference
 from chameleon.qemu_resource_capture import QEMU_RESOURCE_COLLECTOR, encode_qemu_resource_capture
 from chameleon.replay import ReplayError, prepare_bundle_replay
 from chameleon.research_api import ResearchAPI, ResearchAPIError, ResearchProblem
 from chameleon.smoke_capture import Stream, decode_smoke_capture
+from fixtures import blackout_smoke_supervisor as supervisor
 import test_smoke_evidence as smoke
 
 
@@ -84,6 +88,90 @@ class BlackoutObservationEvidenceTests(unittest.TestCase):
         # The candidate pin matches the resealed input, isolating source verification.
         with self.assertRaises(BlackoutObservationEvidenceError):
             self.readback(bundle)
+        with self.assertRaises(BlackoutObservationEvidenceError):
+            self.collection_report(bundle)
+
+    def collection_report(self, bundle):
+        return verify_blackout_observations(bundle, manifest_sha256=bundle.manifest.sha256, include_collection=True)
+
+    def test_collection_report_recovers_frame_ranges_and_preserves_the_original_cli_format(self):
+        original = b"boot\n" + smoke.console().replace(b"\n", b"\r\n") + b"shutdown\n"
+        bundle = self.seal(console_bytes=original)
+        basic = self.readback(bundle)
+        detailed = self.collection_report(bundle)
+        self.assertEqual(detailed["schema_version"], 2)
+        self.assertEqual({key: detailed[key] for key in basic}, basic | {"schema_version": 2})
+        self.assertEqual(detailed["fixture"], bundle.manifest.run.to_dict()["fixture"])
+        self.assertEqual((detailed["outcome"], detailed["cleanup"]), ("completed", "verified"))
+        self.assertFalse(detailed["prefix_limitation_recorded"] or detailed["interruption_limitation_recorded"])
+        data = detailed["collection"]
+        self.assertEqual(data["wait"], {
+            "outcome": "exited", "returncode": 0, "stderr_bytes": 0, "stderr_omission": None, "failure": None,
+        })
+        self.assertEqual((data["trace"]["root_exit_code"], data["fixture"]["reported_exit_code"]), (0, 0))
+        self.assertEqual([row["stream"] for row in data["frames"]], ["stdout", "trace", "wait"])
+        for row in data["frames"]:
+            raw = bundle.inspect(RawReference.from_mapping(row["console_ref"]))
+            self.assertTrue(raw.startswith(smoke.PREFIX + row["stream"].upper().encode() + b" "))
+            self.assertTrue(raw.endswith(b"\r\n"))
+            with bundle.open_artifact(row["artifact_id"]) as stream:
+                self.assertEqual(b64decode(raw.split()[-1], validate=True), stream.read())
+        for flags, expected in (([], basic), (["--include-collection"], detailed)):
+            with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
+                status = main(["evidence", "verify-blackout-observations", str(self.fixture.root), smoke.RUN,
+                               "--manifest-sha256", bundle.manifest.sha256, *flags])
+            self.assertEqual((status, stderr.getvalue()), (0, ""))
+            self.assertEqual(json.loads(stdout.getvalue()), expected | {"ok": True})
+
+    def test_missing_console_and_unavailable_or_invalid_wait_are_distinct(self):
+        missing = self.seal(evidence=EvidenceStatus.UNAVAILABLE)
+        self.assertIsNone(self.collection_report(missing)["collection"])
+        for character, raw, invalid, problem in (
+            ("b", smoke.console(wait_bytes=b"malformed private-data"), True, None),
+            ("c", smoke.console().split(smoke.PREFIX + b"WAIT")[0], False, "missing-end"),
+        ):
+            bundle = self.seal(run_id=character * 32, evidence=EvidenceStatus.PARTIAL, console_bytes=raw)
+            report = self.collection_report(bundle)
+            data = report["collection"]
+            self.assertEqual((data["invalid_wait"], data["wait"], data["framing_problem"]), (invalid, None, problem))
+            self.assertEqual(report["prefix_limitation_recorded"], bool(problem))
+            self.assertTrue(report["interruption_limitation_recorded"])
+            self.assertNotIn("private-data", json.dumps(report))
+            self.assertIsNone(report["exit_code"])
+
+    def test_collecting_a_partial_trace_exposes_sanitized_reasons_and_original_issue_offsets(self):
+        capture = supervisor._Capture(outcome="exited", returncode=0)
+        capture.trace.append(smoke.trace()[:-1])
+        capture.stdout.append(b"untrusted fixture bytes")
+        capture.stderr.append(b"private tracer message")
+        output = BytesIO()
+        supervisor._emit(output, capture)
+        bundle = self.seal(evidence=EvidenceStatus.PARTIAL, console_bytes=output.getvalue())
+        report = self.collection_report(bundle)
+        data = report["collection"]
+        self.assertEqual(data["wait"]["stderr_bytes"], len(capture.stderr.buffer))
+        for message in (b"private tracer message", b"untrusted fixture bytes"):
+            for value in (message, b64encode(message)):
+                self.assertNotIn(value.decode(), json.dumps(report))
+        for name, original in (("trace", smoke.trace().splitlines()[-1]), ("fixture", bytes(capture.stdout.buffer))):
+            self.assertGreater(data[name]["issue_count"], 0)
+            reference = RawReference.from_mapping(data[name]["first_issue"]["raw_ref"])
+            self.assertEqual(bundle.inspect(reference), original)
+        self.assertIsNone(report["exit_code"])
+
+    def test_unavailable_wait_keeps_bounded_error_and_omission_references(self):
+        output = BytesIO()
+        supervisor._emit(output, supervisor._Capture.unavailable(supervisor._Failure("launch", "os-error", 13)))
+        bundle = self.seal(evidence=EvidenceStatus.UNAVAILABLE, console_bytes=output.getvalue())
+        data = self.collection_report(bundle)["collection"]
+        self.assertEqual(data["wait"]["failure"], {"stage": "launch", "kind": "os-error", "errno": 13})
+        self.assertEqual((data["wait"]["returncode"], data["wait"]["stderr_bytes"]), (None, None))
+        self.assertFalse(data["invalid_wait"])
+        self.assertIsNone(data["fixture"])
+        self.assertIsNone(data["trace"])
+        for row in data["frames"][:2]:
+            self.assertEqual((row["artifact_id"], row["omission"]), (None, "unavailable"))
+            self.assertTrue(bundle.inspect(RawReference.from_mapping(row["console_ref"])).endswith(b"OMITTED unavailable\n"))
 
     def test_complete_managed_run_replays_exact_events_and_exit(self):
         bundle = self.seal()
@@ -157,6 +245,10 @@ class BlackoutObservationEvidenceTests(unittest.TestCase):
             for pin in ("0" * 64, "invalid-pin"):
                 with self.subTest(pin=pin), self.assertRaises(BlackoutObservationEvidenceError):
                     verify_blackout_observations(bundle, manifest_sha256=pin)
+                with self.assertRaises(BlackoutObservationEvidenceError):
+                    verify_blackout_observations(bundle, manifest_sha256=pin, include_collection=True)
+            with self.assertRaises(BlackoutObservationEvidenceError):
+                verify_blackout_observations(bundle, manifest_sha256=bundle.manifest.sha256, include_collection=1)
 
     def test_resealed_semantically_wrong_trace_events_are_refused(self):
         bundle = self.seal()

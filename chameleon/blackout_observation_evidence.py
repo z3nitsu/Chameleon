@@ -21,7 +21,7 @@ from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, MAX_TRACE_BYTES, MAX_WAIT_BY
 from .smoke_evidence import (
     _CAPTURE_PREFIX_LIMITATION, _CONSOLE_ID, _EXIT_UNVERIFIED_LIMITATION, _INTERRUPTED_LIMITATION,
     _LIFECYCLE_CAPTURE_LIMITATION, _LIFECYCLE_UNAVAILABLE_LIMITATION, _QUIET_TRACE_LIMITATION, _STREAM_IDS,
-    _coverage, _read_smoke_console, smoke_collector_profiles, smoke_required_coverage,
+    _SmokeConsoleObservation, _coverage, _read_smoke_console, smoke_collector_profiles, smoke_required_coverage,
 )
 from .smoke_trace import TraceStatus
 
@@ -76,7 +76,12 @@ def _read_source(bundle: EvidenceBundle, record: ArtifactRecord) -> bytes:
 
 def verify_blackout_observation_events(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
     """Check a managed bundle whose sealed files and events the caller has verified."""
-    artifacts = _sources(bundle)
+    _verified_console(bundle, events, _sources(bundle))
+
+
+def _verified_console(
+    bundle: EvidenceBundle, events: tuple[Event, ...], artifacts: dict[str, ArtifactRecord],
+) -> _SmokeConsoleObservation:
     manifest = bundle.manifest
     fixture_id = manifest.run.fixture_id
     try:
@@ -134,12 +139,52 @@ def verify_blackout_observation_events(bundle: EvidenceBundle, events: tuple[Eve
     ordered_coverage = tuple(sorted(expected_coverage, key=lambda scope: (scope.collector_id, scope.event_type)))
     if recorded_coverage != ordered_coverage:
         raise BlackoutObservationEvidenceError("Blackout trace coverage differs from the retained observations")
+    return observed
 
 
-def verify_blackout_observations(bundle: EvidenceBundle, *, manifest_sha256: str) -> dict[str, object]:
+def _collection_report(observed: _SmokeConsoleObservation, *, console_present: bool) -> dict[str, object] | None:
+    """Describe the verified streams without copying guest messages or stderr."""
+    if not console_present:
+        return None
+    capture, fixture, trace, wait = observed.capture, observed.fixture, observed.trace, observed.wait
+    return {
+        "framing_problem": capture.problem.value if capture.problem else None,
+        "frames": [
+            {
+                "stream": frame.stream.value, "console_ref": frame.raw_ref.to_dict(),
+                "artifact_id": _STREAM_IDS[frame.stream] if frame.data is not None else None,
+                "omission": frame.omission,
+            }
+            for frame in capture.frames
+        ],
+        "fixture": None if fixture is None else {
+            "status": fixture.status.value, "reported_exit_code": fixture.reported_exit_code,
+            "issue_count": len(fixture.issues), "first_issue": fixture.issues[0].to_dict() if fixture.issues else None,
+        },
+        "trace": None if trace is None else {
+            "status": trace.status.value, "root_exit_code": trace.root_exit_code, "root_signal": trace.root_signal,
+            "issue_count": len(trace.issues), "first_issue": trace.issues[0].to_dict() if trace.issues else None,
+        },
+        "invalid_wait": observed.invalid_wait,
+        "wait": None if wait is None else {
+            "outcome": wait.outcome.value, "returncode": wait.returncode,
+            "stderr_bytes": None if wait.stderr is None else len(wait.stderr),
+            "stderr_omission": wait.stderr_omission,
+            "failure": None if wait.failure is None else {
+                "stage": wait.failure.stage, "kind": wait.failure.kind, "errno": wait.failure.errno,
+            },
+        },
+    }
+
+
+def verify_blackout_observations(
+    bundle: EvidenceBundle, *, manifest_sha256: str, include_collection: bool = False,
+) -> dict[str, object]:
     """Report observations rederived from the original bytes of one pinned bundle."""
     if type(bundle) is not EvidenceBundle or type(manifest_sha256) is not str or not _SHA256.fullmatch(manifest_sha256):
         raise BlackoutObservationEvidenceError("Supply a sealed bundle and a lowercase SHA-256 pin for its manifest")
+    if type(include_collection) is not bool:
+        raise BlackoutObservationEvidenceError("Collection reporting requires a boolean selection")
     manifest = bundle.manifest
     if manifest.sha256 != manifest_sha256:
         raise BlackoutObservationEvidenceError("The sealed manifest does not match its recorded digest")
@@ -148,15 +193,23 @@ def verify_blackout_observations(bundle: EvidenceBundle, *, manifest_sha256: str
         events = bundle.verify()
     except EvidenceError as exc:
         raise BlackoutObservationEvidenceError(str(exc)) from exc
-    verify_blackout_observation_events(bundle, events)
+    observed = _verified_console(bundle, events, artifacts)
     report: dict[str, object] = {
-        "schema_version": 1, "scope": "retained-blackout-observations",
+        "schema_version": 2 if include_collection else 1, "scope": "retained-blackout-observations",
         "experiment_id": manifest.run.experiment_id, "manifest_sha256": manifest_sha256,
         "evidence_status": manifest.evidence_status.value, "exit_code": manifest.exit_code,
         "event_counts": dict(Counter(event.event_type.value for event in events)),
         "coverage": [scope.to_dict() for scope in manifest.coverage],
         "sources": {name: {"sha256": record.sha256, "size_bytes": record.size_bytes} for name, record in artifacts.items()},
     }
+    if include_collection:
+        report.update({
+            "fixture": manifest.run.to_dict()["fixture"],
+            "outcome": manifest.outcome.value, "cleanup": manifest.cleanup.value,
+            "prefix_limitation_recorded": _CAPTURE_PREFIX_LIMITATION in manifest.limitations,
+            "interruption_limitation_recorded": _INTERRUPTED_LIMITATION in manifest.limitations,
+            "collection": _collection_report(observed, console_present=_CONSOLE_ID in artifacts),
+        })
     if manifest.run.fixture_id == BLACKOUT_QUIET_FIXTURE_ID:
         file_kinds = {EventType.FILE_CREATE, EventType.FILE_MODIFY, EventType.FILE_DELETE}
         report["observed_absence"] = [

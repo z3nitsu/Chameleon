@@ -43,16 +43,16 @@ from .evidence import EvidenceBundle, EvidenceWriter, _read_regular, _sync_direc
 from .evidence_manifest import (
     CoverageRecord, CoverageStatus, EvidenceError, RunMetadata, canonical_json, experiment_id, validate_replay_source_manifest,
 )
-from .fixture_receipts import ReceiptStatus, decode_fixture_receipts
+from .fixture_receipts import FixtureReceiptReport, ReceiptStatus, decode_fixture_receipts
 from .managed_evidence import PUBLICATION_DIRECTORY, publish_managed_bundle
 from .qemu_resource_capture import (
     MAX_QEMU_RESOURCE_CAPTURE_BYTES, QEMU_RESOURCE_COLLECTOR, QemuResourceCaptureError,
     normalize_qemu_resource_capture,
 )
 from .quiet_blackout_trace import normalize_quiet_trace
-from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, Stream, decode_smoke_capture
+from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES, SmokeCapture, Stream, decode_smoke_capture
 from .smoke_trace import SmokeTraceReport, TraceStatus, normalize_smoke_trace
-from .smoke_wait import SmokeWaitError, WaitOutcome, decode_smoke_wait
+from .smoke_wait import SmokeWait, SmokeWaitError, WaitOutcome, decode_smoke_wait
 from .worlds import WorldPlan, validate_world
 
 
@@ -503,11 +503,16 @@ class _Assessment:
 
 @dataclass(frozen=True, slots=True)
 class _SmokeConsoleObservation:
+    capture: SmokeCapture
     streams: dict[Stream, bytes]
+    fixture: FixtureReceiptReport | None
     trace: SmokeTraceReport | None
-    framed: bool
+    wait: SmokeWait | None
     exit_code: int | None
-    invalid_wait: bool
+
+    @property
+    def invalid_wait(self) -> bool:
+        return Stream.WAIT in self.streams and self.wait is None
 
 
 def _read_smoke_console(
@@ -515,10 +520,8 @@ def _read_smoke_console(
 ) -> _SmokeConsoleObservation:
     """Reconstruct the pinned supervisor streams and check their exit agreement."""
     capture = decode_smoke_capture(data, artifact_id=_CONSOLE_ID)
-    framed = capture.problem is None
     streams = {frame.stream: frame.data for frame in capture.frames if frame.data is not None}
     trace, fixture, wait = None, None, None
-    invalid_wait = False
     quiet = fixture_id == BLACKOUT_QUIET_FIXTURE_ID
     if Stream.TRACE in streams:
         normalize = normalize_quiet_trace if quiet else normalize_smoke_trace
@@ -531,10 +534,11 @@ def _read_smoke_console(
         try:
             wait = decode_smoke_wait(streams[Stream.WAIT])
         except SmokeWaitError:
-            invalid_wait = True
+            # The retained frame distinguishes a malformed wait from an omitted one.
+            wait = None
     exit_code = None
     if (
-        framed and trace is not None and trace.root_exit_code in (0, 1)
+        capture.problem is None and trace is not None and trace.root_exit_code in (0, 1)
         and fixture is not None and fixture.status is ReceiptStatus.COMPLETE
         and (not quiet or streams.get(Stream.STDOUT) == QUIET_RECEIPT)
         and wait is not None and wait.outcome is WaitOutcome.EXITED and wait.failure is None
@@ -542,7 +546,7 @@ def _read_smoke_console(
         and trace.root_exit_code == fixture.reported_exit_code == wait.returncode
     ):
         exit_code = trace.root_exit_code
-    return _SmokeConsoleObservation(streams, trace, framed, exit_code, invalid_wait)
+    return _SmokeConsoleObservation(capture, streams, fixture, trace, wait, exit_code)
 
 
 def _coverage(
@@ -594,7 +598,7 @@ def _assess(
         result = staged.capture
         console = _read_smoke_console(result.data, reservation.run_id, fixture_id=fixture_id)
         streams, trace = console.streams, console.trace
-        if console.framed and result.end is CaptureEnd.EOF:
+        if console.capture.problem is None and result.end is CaptureEnd.EOF:
             exit_code = console.exit_code
         else:
             limitations.append(_CAPTURE_PREFIX_LIMITATION)

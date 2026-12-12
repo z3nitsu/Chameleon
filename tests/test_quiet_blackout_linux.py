@@ -95,7 +95,7 @@ class QuietLinuxCollectorTests(unittest.TestCase):
             exit_code=observation.exit_code,
         )
         bundle = store.publish(record)
-        report = verify_blackout_observations(bundle, manifest_sha256=bundle.manifest.sha256)
+        report = verify_blackout_observations(bundle, manifest_sha256=bundle.manifest.sha256, include_collection=True)
         self.assertEqual(report["evidence_status"], expected.value)
         with bundle.open_artifact("smoke-console") as console:
             self.assertEqual(console.read(), raw)
@@ -121,6 +121,8 @@ class QuietLinuxCollectorTests(unittest.TestCase):
         self.assertEqual(stdout.data, QUIET_RECEIPT)
         bundle, report = self.publish(raw, EvidenceStatus.COMPLETE)
         self.check_process(bundle, trace)
+        self.assertEqual(report["collection"]["wait"]["outcome"], "exited")
+        self.assertEqual(report["collection"]["trace"]["issue_count"], 0)
         self.assertCountEqual([row["event_type"] for row in report["observed_absence"]],
                               ["file-create", "file-modify", "file-delete"])
 
@@ -128,14 +130,20 @@ class QuietLinuxCollectorTests(unittest.TestCase):
         raw, _, trace, wait = self.collect(fail_trace_eof=True)
         self.assertEqual((wait.outcome, wait.returncode), (WaitOutcome.UNAVAILABLE, None))
         self.assertEqual((wait.failure.stage, wait.failure.errno), ("trace-read", errno.EIO))
-        bundle, _ = self.publish(raw, EvidenceStatus.PARTIAL)
+        bundle, report = self.publish(raw, EvidenceStatus.PARTIAL)
         self.check_process(bundle, trace)
+        self.assertEqual(report["collection"]["wait"]["failure"], {
+            "stage": "trace-read", "kind": "os-error", "errno": errno.EIO,
+        })
 
     def test_receiver_overflow_omits_trace_and_withholds_absence(self):
         raw, _, trace, wait = self.collect(trace_limit=1)
         self.assertIs(wait.outcome, WaitOutcome.CAPTURE_LIMIT)
         self.assertEqual((trace.data, trace.omission), (None, "limit"))
         bundle, report = self.publish(raw, EvidenceStatus.UNAVAILABLE)
+        self.assertEqual(report["collection"]["wait"]["outcome"], "capture-limit")
+        self.assertEqual(report["collection"]["frames"][1]["omission"], "limit")
+        self.assertIsNone(report["collection"]["trace"])
         self.assertEqual(bundle.verify(), ())
         self.assertNotIn("smoke-trace", report["sources"])
         self.assertIn("smoke-wait", report["sources"])

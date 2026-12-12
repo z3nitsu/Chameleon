@@ -442,6 +442,9 @@ def main(argv: list[str] | None = None) -> int:
     blackout_observations.add_argument(
         "--manifest-sha256", required=True, metavar="SHA256", help="Previously recorded digest of the sealed manifest",
     )
+    blackout_observations.add_argument(
+        "--include-collection", action="store_true", help="Show console frame references and collector diagnostics",
+    )
     resources = operations.add_parser("verify-qemu-resources", help="Verify retained QEMU resource samples and their raw evidence")
     resources.add_argument("root", type=Path, help="Private evidence root directory")
     resources.add_argument("experiment_id", help="Experiment UUID as 32 lowercase hex characters")
@@ -1011,7 +1014,9 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "compare-paired-dns-measurements":
                 output = _compare_paired_dns_measurements(args.plan, args.reference_root, args.shaped_root)
             elif args.action == "verify-blackout-observations":
-                output = _verify_blackout_observations(args.root, args.experiment_id, args.manifest_sha256)
+                output = _verify_blackout_observations(
+                    args.root, args.experiment_id, args.manifest_sha256, include_collection=args.include_collection,
+                )
             elif args.action == "verify-qemu-resources":
                 output = _verify_qemu_resources(args.root, args.experiment_id, args.manifest_sha256)
             elif args.action == "measure-storage":
@@ -1270,13 +1275,17 @@ def _compare_paired_dns_measurements(plan_path: Path, reference_root: Path, shap
         raise ConfigurationError(str(exc)) from exc
 
 
-def _verify_blackout_observations(root: Path, experiment_id: str, manifest_sha256: str) -> dict[str, object]:
+def _verify_blackout_observations(
+    root: Path, experiment_id: str, manifest_sha256: str, *, include_collection: bool,
+) -> dict[str, object]:
     from .blackout_observation_evidence import verify_blackout_observations
     from .evidence import EvidenceBundle, EvidenceError
 
     try:
         bundle = EvidenceBundle.open(root, experiment_id)
-        return {"ok": True, **verify_blackout_observations(bundle, manifest_sha256=manifest_sha256)}
+        return {"ok": True, **verify_blackout_observations(
+            bundle, manifest_sha256=manifest_sha256, include_collection=include_collection,
+        )}
     except EvidenceError as exc:
         raise ConfigurationError(str(exc)) from exc
 
