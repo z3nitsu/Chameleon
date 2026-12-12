@@ -91,6 +91,14 @@ class ConnectedWorldTests(unittest.TestCase):
                 self.assertEqual(validate_world(resolved), plan)
                 self.assertEqual(validate_connected_world_plan(plan), plan)
 
+    def test_full_loss_control_preserves_reference_services_and_experiment(self) -> None:
+        expected = load_world(EXAMPLES / "ghost-internet.v1.json").settings()
+        expected["name"] = "custom"
+        expected["network"].update(packet_loss_percent=100, loss_seed=1)
+        control = load_world(EXAMPLES / "dns-full-loss.v1.json")
+        self.assertEqual(control.settings(), expected)
+        self.assertEqual(validate_connected_world_plan(control), control)
+
     def test_paired_plan_requires_exact_canonical_bytes_and_timeout_type(self) -> None:
         settings = read_json_object(EXAMPLES / "ghost-internet.v1.json")
         settings["experiment"]["timeout_seconds"] = 1

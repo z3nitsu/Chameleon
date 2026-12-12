@@ -1,0 +1,16 @@
+{
+  "name": "custom",
+  "version": 1,
+  "network": {
+    "external_access": false,
+    "dns": { "mode": "simulated", "response": "address" },
+    "http": { "enabled": true, "status_code": 200 },
+    "latency_ms": 0,
+    "packet_loss_percent": 100,
+    "loss_seed": 1
+  },
+  "experiment": {
+    "timeout_seconds": 60,
+    "restore_snapshot": true
+  }
+}

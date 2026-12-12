@@ -18,6 +18,8 @@ A world is a versioned JSON object. Chameleon validates input, resolves defaults
 - Connected worlds accept integer `latency_ms` from 0 to 2000 and integer `packet_loss_percent` from 0 to 100. Both default to zero. `loss_seed` is an integer from 1 to 4294967295, applies only with nonzero loss, and defaults to 1 in that case. The paired Linux simulator uses netem. The private Ethernet adapter uses its per-machine seeded sequence. Wire timings and packet delivery still require measurement. [Ethernet impairment](../chameleon/network_ethernet_shaping.py)
 - `experiment.restore_snapshot` must be `true`. Execution `timeout_seconds` defaults to 60 and supports integers from 1 to 300. DNS and HTTP call deadlines belong to the reviewed fixture and form part of that fixture's reproducibility contract.
 
+The [DNS full-loss control](../examples/dns-full-loss.v1.json) is a custom world with the same services and timeout as Ghost Internet. It applies 100% loss to simulator egress with zero added delay. Use the [paired DNS queue profile](INSTALL.md#paired-dns-measurements) so the analysis guest can send each query without waiting for an ARP reply. Verify the guest deadlines, simulator ingress, DNS capture and queue counters together. [Control interpretation](COMPARISON.md#verify-a-paired-dns-measurement)
+
 ## Network environments
 
 An environment combines per-machine world profiles with named segments, shared simulated services, and explicit inter-machine permissions. Validate and share the example plan using the output's `environment` object and `environment_sha256`.
