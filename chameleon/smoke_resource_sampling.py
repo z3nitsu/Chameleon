@@ -17,17 +17,17 @@ _RESOURCE_SAMPLE_INTERVAL_NS = 1_000_000_000
 
 
 def resource_sampler(
-    budget: Budget, stage: Callable[[str, bytes], None], *, expected: ProcessGeneration | None = None,
+    budget: Budget, stage: Callable[[str, bytes], None], *, expected: ProcessGeneration,
 ) -> Callable[[ProcessGeneration], None]:
     """Stage growing capture prefixes from confirmed running polls of one admitted guest."""
-    if expected is not None and type(expected) is not ProcessGeneration:
+    if type(expected) is not ProcessGeneration:
         raise ContainmentRejected("QEMU resource sampling requires the admitted process generation")
     samples: list[tuple[int, QemuResourceObservation]] = []
     next_sample_ns: int | None = 0
 
     def sample(process: ProcessGeneration) -> None:
         nonlocal next_sample_ns
-        if expected is not None and (type(process) is not ProcessGeneration or process != expected):
+        if type(process) is not ProcessGeneration or process != expected:
             raise ContainmentRejected("The running QEMU generation differs from paused admission")
         if next_sample_ns is None or len(samples) >= MAX_QEMU_RESOURCE_SAMPLES:
             return

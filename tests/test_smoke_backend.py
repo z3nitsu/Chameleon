@@ -233,6 +233,40 @@ class SmokeBackendTests(unittest.TestCase):
             self.assertTrue(bundle.inspect(event.raw_ref).endswith(source.raw_stat))
         self.publisher.assert_called_once()
 
+    def test_running_pid_must_match_paused_admission_before_the_first_sample(self):
+        def poll(_budget, *, on_running):
+            on_running(replace(PROCESS, pid=PROCESS.pid + 1))
+            return True
+
+        self.control.wait_for_shutdown.side_effect = poll
+        with patch("chameleon.smoke_resource_sampling.inspect_qemu_resources") as reader:
+            record = self._resource_controller().run(smoke_run_spec(self.world))
+        reader.assert_not_called()
+        self.assertEqual((record.outcome, record.exit_code, record.cleanup, record.pending),
+                         (Outcome.REJECTED, None, CleanupStatus.VERIFIED, False))
+        bundle = EvidenceBundle.open(self.evidence_root, record.run_id)
+        self.assertNotIn(EventType.RESOURCE_SAMPLE, {event.event_type for event in bundle.verify()})
+
+    def test_changed_start_ticks_reject_even_a_poll_before_the_next_sample(self):
+        def poll(_budget, *, on_running):
+            on_running(PROCESS)
+            on_running(replace(PROCESS, start_ticks=PROCESS.start_ticks + 1))
+            return True
+
+        self.control.wait_for_shutdown.side_effect = poll
+        first = qemu_sample(pid=PROCESS.pid, start=PROCESS.start_ticks)
+        with (
+            patch("chameleon.smoke_resource_sampling.inspect_qemu_resources", return_value=first) as reader,
+            patch("chameleon.smoke_resource_sampling.monotonic_ns", side_effect=(1_000_000_000, 1_000_000_110, 1_250_000_000)),
+        ):
+            record = self._resource_controller().run(smoke_run_spec(self.world))
+        reader.assert_called_once_with(pid=PROCESS.pid, start_ticks=PROCESS.start_ticks)
+        self.assertEqual((record.outcome, record.exit_code, record.cleanup, record.pending),
+                         (Outcome.REJECTED, None, CleanupStatus.VERIFIED, False))
+        bundle = EvidenceBundle.open(self.evidence_root, record.run_id)
+        sample, = [event for event in bundle.verify() if event.event_type is EventType.RESOURCE_SAMPLE]
+        self.assertTrue(bundle.inspect(sample.raw_ref).endswith(first.raw_stat))
+
     def test_optional_host_sample_failure_retains_prior_sample_and_complete_guest_trace(self):
         first = qemu_sample(pid=PROCESS.pid, start=PROCESS.start_ticks)
         self._running_polls(2)

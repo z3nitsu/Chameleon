@@ -6,7 +6,7 @@ from .controller import Budget, ContainmentReceipt, ContainmentRejected, Evidenc
 from .evidence_manifest import validate_replay_source_manifest
 from .replay import ReplayError, ReplayLab, ReplayPlan
 from .smoke_admission import PausedSmokeFacts
-from .smoke_control import SmokeLab, SmokeLibvirtControl
+from .smoke_control import SmokeLab, SmokeLibvirtControl, _generation
 from .smoke_evidence import SmokeEvidenceStore, smoke_collector_profiles, smoke_required_coverage
 from .smoke_resource_sampling import resource_sampler
 from .worlds import WorldPlan, validate_world
@@ -126,12 +126,11 @@ class SmokeBackend:
         facts, self._paused = self._paused, None
         if facts is None or receipt != self._receipt(spec, facts) or facts.run_id != budget.run_id:
             raise ContainmentRejected("Execution requires the current same-run Blackout receipt")
-        self._control.resume(budget, facts)
+        sample = None
         if self._resource_capture:
-            sample = resource_sampler(budget, self._evidence.stage_resources)
-            graceful = self._control.wait_for_shutdown(budget, on_running=sample)
-        else:
-            graceful = self._control.wait_for_shutdown(budget)
+            sample = resource_sampler(budget, self._evidence.stage_resources, expected=_generation(facts.qemu))
+        self._control.resume(budget, facts)
+        graceful = self._control.wait_for_shutdown(budget, on_running=sample)
         capture = self._control.capture(budget, expected_log=facts.log)
         if capture is None:
             raise RuntimeError("The enrolled Blackout console is unavailable after shutdown")

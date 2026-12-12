@@ -30,6 +30,10 @@ class SmokeResourceSamplingTests(unittest.TestCase):
         self.stage = Mock()
         self.sample = sampling.resource_sampler(self.budget, self.stage, expected=PROCESS)
 
+    def test_requires_a_paused_process_pin(self):
+        with self.assertRaises(ContainmentRejected):
+            sampling.resource_sampler(self.budget, self.stage, expected=None)
+
     def test_rejects_foreign_generation_before_first_read_and_while_throttled(self):
         with (
             patch.object(sampling, "inspect_qemu_resources", return_value=observation()) as reader,
