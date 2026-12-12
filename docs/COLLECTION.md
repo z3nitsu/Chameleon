@@ -271,7 +271,19 @@ The publication journal and packet readers require distinct argument digests acr
 
 The comparison also rejects repeated argument digests across runs and compares guest process start ticks in observation order. The earliest guest in each later run must start at or after the last guest start in the preceding run. Distinct PIDs can share a clock tick. This check keeps kernel start ticks separate from the host monotonic timestamps used for the measurement windows. [Workload checks](../chameleon/native_workload_study.py)
 
-The report sorts runs by the start of observation and names every run tied for each minimum and maximum. CPU deltas are in microseconds. The two durations in nanoseconds distinguish launch through retirement from the broker window. Check `peak_increased_during_observation` before interpreting a lifetime memory peak. The logical packet size counts the original marker and all inventoried artifact bytes. Use [native packet storage measurement](#measure-native-network-packet-storage) for current filesystem allocation.
+The report sorts runs by the start of observation and names every run tied for each minimum and maximum. CPU deltas are in microseconds. The two durations in nanoseconds distinguish launch through retirement from the broker window. Check `peak_increased_during_observation` before interpreting a lifetime memory peak. The logical packet size counts the original marker and all inventoried artifact bytes. Use [native packet storage measurement](#measure-native-network-packet-storage) for one packet's current filesystem allocation.
+
+On Linux, add `--include-storage` to measure the files used for the whole comparison. For example, to check a pair of measured UDP batches, run
+
+```sh
+chameleon network compare-workloads --kind udp-batch --include-storage \
+  --packet "$FIRST_DIRECTORY" "$FIRST_MANIFEST_SHA256" \
+  --packet "$SECOND_DIRECTORY" "$SECOND_MANIFEST_SHA256"
+```
+
+The version 2 report includes each file's logical and allocated bytes in `runs[].storage.files`, including `complete.json`. Each `allocated_packet_bytes` value also counts the packet directory. The top-level `storage` totals cover all packets, and `extrema.allocated_packet_bytes` identifies the smallest and largest allocations with ties. The measurement uses the same verified packets as the CPU, memory and timing comparison. The default version 1 report remains portable.
+
+Keep all selected packets idle for the entire check. The timestamps in `runs[].storage.checked_at_utc` identify when the filesystem was inspected. Copying a packet can change its allocation. A sum can count shared blocks more than once, and it excludes transient files, parent directories, provider storage and journals. Measure peak disk use and quota consumption separately.
 
 Check the controller build, host load, namespaces, cgroup placement and kernel-enforced limits separately. The profile describes enrolled settings. UDP batch packets retain initrd digests without separate image receipts. Scope digests and membership samples alone cannot establish exclusive use throughout a run. The reported ranges describe the selected runs and cannot establish a cause or a deployment capacity limit.
 

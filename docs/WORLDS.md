@@ -586,7 +586,7 @@ chameleon evidence verify-link-qualification "$CONSOLE" \
   --sha256 "$CONSOLE_SHA256" --ruleset-sha256 "$RULESET_SHA256"
 ```
 
-The verifier checks the complete recorded sequence for initial loopback, ruleset identity, TAP traffic controls in both directions, eleven hook queries with five matched registrations, pass, and the poweroff request. The report gives the original byte range for each record. The report covers the guest fixture's observations. The provider's evidence establishes shutdown and restored state, and connected analysis guests require their own qualification. [Network scope](THREAT_MODEL.md#admission-and-negative-controls)
+The verifier checks the complete recorded sequence for initial loopback, ruleset identity, TAP traffic controls in both directions, eleven hook queries with five matched registrations, pass, and the poweroff request. The verifier rejects records embedded in other console lines, including a failure after the poweroff request. It returns the original byte range for each accepted record. The report covers the guest fixture's observations. The provider's evidence establishes shutdown and restored state, and connected analysis guests require their own qualification. [Network scope](THREAT_MODEL.md#admission-and-negative-controls)
 
 ### Qualify the paired link commands in a disposable guest
 
