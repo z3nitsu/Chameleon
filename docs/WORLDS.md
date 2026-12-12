@@ -608,7 +608,7 @@ These observations establish a bounded peer-delivery check. They cannot identify
 
 ### Qualify the paired link commands in a disposable guest
 
-This fixture prepares one bridge and two persistent TAPs in a guest that boots with loopback as its sole interface. It runs the documented `paired prepare-link`, renders the image policy and the firewall from the saved enrollment, checks and installs that firewall, then runs `paired check-link`. Before boot, independently confirm that the disposable VM has zero NICs, disks, shared filesystems, and passed-through devices. Use direct boot and a bounded output-only console. [Paired link setup](INSTALL.md#check-the-isolated-host-link) · [Guest fixture](../tools/qualify_paired_link_guest.py)
+This fixture prepares one bridge and two persistent TAPs in a guest that boots with loopback as its sole interface. It runs the documented `paired prepare-link`, renders the image policy and the firewall from the saved enrollment, checks and installs that firewall, then runs `paired check-link --include-channels`. Before boot, independently confirm that the disposable VM has zero NICs, disks, shared filesystems, and passed-through devices. Use direct boot and a bounded output-only console. [Paired link setup](INSTALL.md#check-the-isolated-host-link) · [Guest fixture](../tools/qualify_paired_link_guest.py)
 
 Stage the reviewed Linux package filesystem with Python 3.14, iproute2, nftables, the matching standard library with ctypes and SQLite, and their shared libraries. The stager resolves the declared ELF dependencies from the reviewed package tree. Choose a new output directory under a protected parent. Retain the `manifest_sha256` from the completed stage before building the image.
 
@@ -628,6 +628,8 @@ Supply `chameleon.paired_link_qualification=1` and enable the output-only serial
 ```sh
 chameleon evidence verify-paired-link-qualification "$CONSOLE" --sha256 "$CONSOLE_SHA256"
 ```
+
+The current fixture emits `CHAMELEON_PAIRED_LINK_QUALIFICATION_V2` with `schema_version` 2. The [console verifier](../chameleon/paired_link_qualification_console.py) checks all four idle readings in `link_check.tap_channels` against the enrolled interface indices, collection order and expected driver bytes. It still accepts an original version 1 record, which contains no queue readings. Require version 2 when qualifying idle queue counts. The [bridge frame tests](#verify-a-retained-guest-bridge-qualification) use a separate fixture and record format.
 
 ### Guest-local netem calibration
 

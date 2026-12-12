@@ -304,8 +304,12 @@ Review the rendered firewall and load it only inside the prepared namespace. It 
 ```sh
 nft --check --json --file "$FIREWALL"
 nft --json --file "$FIREWALL"
-chameleon paired check-link --enrollment "$LINK_ENROLLMENT" --operator-authorized
+chameleon paired check-link --enrollment "$LINK_ENROLLMENT" --operator-authorized --include-channels
 ```
+
+The optional `--include-channels` flag adds `tap_channels` to the report. The controller checks both TAPs even when you omit the flag. Save the output and its digest if you need to inspect the original queue readings later.
+
+In `tap_channels` version 1, `before` and `after` each contain an `analysis` and a `simulator` reading. Each reading includes the enrolled interface index, the host monotonic read completion time in nanoseconds, `max_combined`, `combined_count` and the 36-byte `ETHTOOL_GCHANNELS` reply as lowercase `reply_hex`. At idle, the expected maximum is one and the active count is zero. `before_ns` and `after_ns` mark the completion of each topology snapshot, after its two reads. [Channel reader](../chameleon/tap_channels.py)
 
 A successful `paired-host-link` report records the link policy and observation digests at inspection time. After building the images and enrolling the provider and domains, run `paired preflight` with the full lab enrollment. The controller's paused qualification checks the live QEMU and TAP ownership and verifies cleanup. [Host link checks](../chameleon/connected_link_observation.py) · [Paired preflight](#qualify-and-run-the-pair)
 
