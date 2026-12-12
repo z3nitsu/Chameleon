@@ -226,7 +226,10 @@ class PairedDomainControl(_DirectBootLibvirtControl[PairedAnalysisLab | PairedSi
 
     def _inspect_logger(self, budget: Budget) -> NetworkSmokeDirectProvider:
         self._host_boot(budget)
-        provider = inspect_paired_direct_provider(self.lab.log, *self.lab.boot_policies, budget, operator_authorized=True)
+        provider = inspect_paired_direct_provider(
+            self.lab.log, *self.lab.boot_policies, budget,
+            expected_network_namespace=self.lab.topology.namespace, operator_authorized=True,
+        )
         if provider.endpoint.uri != self.lab.log.provider.uri or (
             self._expected_provider is not None and provider != self._expected_provider
         ):

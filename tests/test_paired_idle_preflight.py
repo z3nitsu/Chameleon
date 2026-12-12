@@ -6,9 +6,10 @@ from dataclasses import replace
 from hashlib import sha256
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from chameleon import libvirt_control, paired_idle_preflight as preflight, paired_network_smoke_backend as backend
+from chameleon.direct_log_provider import DirectLogProviderError
 from chameleon.link_topology import LinkTopologyError
 from chameleon.paired_domain_control import PairedAnalysisLab, PairedSimulatorLab
 from chameleon.paired_network_smoke_backend import PairedNetworkSmokeLab
@@ -146,7 +147,10 @@ class PairedIdlePreflightTests(TestCase):
             (lab.analysis.boot, lab.analysis.log.provider.logs.serial.directory_identity),
             (lab.simulator.boot, lab.analysis.log.simulator_serial.directory_identity),
         ])
-        self.assertEqual(self.provider.call_count, 2)
+        self.assertEqual(self.provider.call_args_list, [call(
+            lab.analysis.log, lab.analysis.boot, lab.simulator.boot, self.budget,
+            expected_network_namespace=lab.analysis.topology.namespace, operator_authorized=True,
+        )] * 2)
         self.link.assert_called_once_with(lab.analysis.topology, lab.view, self.budget, operator_authorized=True)
         calls = [call.args[0][6:] for call in self.runner.call_args_list]
         self.assertEqual(set(calls), set(self.responses))
@@ -169,6 +173,14 @@ class PairedIdlePreflightTests(TestCase):
         self.provider.assert_not_called()
         self.runner.assert_not_called()
         self.link.assert_not_called()
+
+    def test_refuses_provider_network_mismatch_before_any_libvirt_query(self):
+        self.provider.side_effect = DirectLogProviderError("The paired daemon network namespace differs from the enrolled link")
+        with self.assertRaisesRegex(DirectLogProviderError, "network namespace differs"):
+            self.inspect()
+        self.runner.assert_not_called()
+        self.link.assert_not_called()
+        self.close_executable.assert_called_once()
 
     def test_refuses_executable_path_drift_after_the_final_provider_observation(self):
         self.recheck_executable.side_effect = QemuExecutableError("The enrolled QEMU executable changed during inspection.")

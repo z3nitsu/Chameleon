@@ -14,6 +14,7 @@ from .direct_log_provider import (
     inspect_direct_log_provider,
 )
 from .direct_log_storage import DirectLogStorageFacts, DirectLogStoragePolicy, inspect_direct_log_storage
+from .link_topology import NetworkNamespaceIdentity
 from .qemu_console_attachment import NetworkSmokeDirectConsoleAttachment, inspect_network_smoke_zero_nic_direct_console
 from .qemu_diagnostic_log import QemuDiagnosticLog, inspect_qemu_diagnostic_log
 from .qemu_runtime import QemuProcessPolicy
@@ -123,16 +124,20 @@ def _require_boot_directory(policy: NetworkSmokeDirectLogPolicy, boot: BootArtif
 def inspect_network_smoke_direct_provider(
     policy: NetworkSmokeDirectProviderPolicy, boot: BootArtifactsPolicy, budget: Budget, *, operator_authorized: bool,
     peer_serial_storage: DirectLogStoragePolicy | None = None,
+    expected_network_namespace: NetworkNamespaceIdentity | None = None,
 ) -> NetworkSmokeDirectProvider:
     """Check the dedicated provider's endpoint, launch provenance and log path view."""
     if operator_authorized is not True or type(policy) is not NetworkSmokeDirectProviderPolicy:
         raise NetworkSmokeDirectLogsError("Direct provider observation requires its authorized enrollment")
     _require_boot_directory(policy.logs, boot)
-    return _inspect_enrolled_direct_provider(policy, budget, peer_serial_storage=peer_serial_storage)
+    return _inspect_enrolled_direct_provider(
+        policy, budget, peer_serial_storage=peer_serial_storage, expected_network_namespace=expected_network_namespace,
+    )
 
 
 def _inspect_enrolled_direct_provider(
     policy: NetworkSmokeDirectProviderPolicy, budget: Budget, *, peer_serial_storage: DirectLogStoragePolicy | None = None,
+    expected_network_namespace: NetworkNamespaceIdentity | None = None,
 ) -> NetworkSmokeDirectProvider:
     daemon = policy.daemon
     monolithic = type(daemon) is MonolithicDirectLogProviderPolicy
@@ -146,7 +151,7 @@ def _inspect_enrolled_direct_provider(
     before = read_config()
     endpoint = inspect_direct_log_provider(
         daemon, serial_storage=policy.logs.serial, diagnostics_storage=policy.logs.diagnostics, budget=budget,
-        peer_serial_storage=peer_serial_storage,
+        peer_serial_storage=peer_serial_storage, expected_network_namespace=expected_network_namespace,
     )
     endpoint_type = MonolithicDirectLogProviderFacts if monolithic else DirectLogProviderFacts
     if type(endpoint) is not endpoint_type or endpoint.uri != policy.uri or read_config() != before:

@@ -6,7 +6,8 @@ privileged provider, socket, mount and FD changes during admission and use.
 One bounded probe sends no application bytes. Its kernel credentials describe
 the listener at listen time. The receipt also checks the daemon still holds a
 matching listener. It covers the daemon leader's root and mount namespace, its
-main executable and argv, and the two observed tmpfs caps. Loaded code and
+main executable and argv, and the enrolled tmpfs caps. Paired admission also
+holds and verifies the daemon leader's enrolled network namespace. Loaded code and
 configuration, exclusive access to the daemon, and the actual QEMU log writers
 require independent checks. A bare qemu:///system URI may select another route.
 """
@@ -32,7 +33,10 @@ from .console_capture import LogIdentity
 from .controller import Budget
 from .direct_log_config import DirectLogConfigFacts, MONOLITHIC_DAEMON_CONFIG_PATH, inspect_monolithic_daemon_config
 from .direct_log_storage import DirectLogStorageFacts, DirectLogStoragePolicy, _pin_mount_namespace, inspect_direct_log_storage
-from .host_link_identity import _boot_id, _descend, _identity, _open_directory, _read_entry, _require_procfs
+from .host_link_identity import (
+    HostLinkIdentityError, _boot_id, _descend, _identity, _open_directory, _open_namespace_entry, _read_entry, _require_procfs,
+)
+from .link_topology import NetworkNamespaceIdentity
 from .link_upper_state import _mount_id
 from .qemu_executable import _check_file, _hash_executable, _native_abi
 from .qemu_runtime import _MAX_ARGV, _MAX_STAT, _MAX_STATUS, _start_ticks
@@ -411,6 +415,7 @@ def _check_peer(policy: DirectLogProviderPolicy, budget: Budget, *, socket_path:
 def inspect_direct_log_provider(
     policy: DirectLogProviderPolicy, *, serial_storage: DirectLogStoragePolicy, diagnostics_storage: DirectLogStoragePolicy,
     budget: Budget, peer_serial_storage: DirectLogStoragePolicy | None = None,
+    expected_network_namespace: NetworkNamespaceIdentity | None = None,
 ) -> DirectLogProviderFacts:
     """Check the exact provider and supplied log mounts before controller traffic."""
     if not _native_abi() or type(policy) not in (DirectLogProviderPolicy, MonolithicDirectLogProviderPolicy):
@@ -423,6 +428,11 @@ def inspect_direct_log_provider(
         storage_policies += (peer_serial_storage,)
     if any(type(item) is not DirectLogStoragePolicy for item in storage_policies) or diagnostics_storage.directory != _DIAGNOSTIC_DIRECTORY:
         raise DirectLogProviderError("Provider verification requires exact enrolled storage caps")
+    if expected_network_namespace is not None and (
+        type(expected_network_namespace) is not NetworkNamespaceIdentity
+        or expected_network_namespace.boot_id != serial_storage.host_boot_id
+    ):
+        raise DirectLogProviderError("The provider requires an exact enrolled network namespace on the same host boot")
     if (
         len({item.host_boot_id for item in storage_policies}) != 1
         or len({item.mount_namespace_identity for item in storage_policies}) != 1
@@ -450,7 +460,12 @@ def inspect_direct_log_provider(
             daemon_fd = _open_directory(stack, "fd", parent=process)
             daemon_net = _open_directory(stack, "net", parent=process)
             proc_mount = _mount_id(fdinfo, proc, os.fstat(proc).st_ino)
-            for fd in (process, thread, fdinfo, caller_ns, provider_ns, daemon_fd, daemon_net):
+            proc_dirs = (process, thread, fdinfo, caller_ns, provider_ns, daemon_fd, daemon_net)
+            descriptors = None
+            if expected_network_namespace is not None:
+                descriptors = _open_directory(stack, "fd", parent=thread)
+                proc_dirs += (descriptors,)
+            for fd in proc_dirs:
                 if _mount_id(fdinfo, fd, os.fstat(fd).st_ino) != proc_mount:
                     raise DirectLogProviderError("The delegated daemon proc paths cross the pinned proc mount")
             _pin_mount_namespace(stack, caller_ns, namespace)
@@ -475,6 +490,15 @@ def inspect_direct_log_provider(
                 _require_generation(process, policy)
                 _pin_mount_namespace(holder, caller_ns, namespace)
                 _pin_mount_namespace(holder, provider_ns, namespace)
+                if expected_network_namespace is not None and descriptors is not None:
+                    try:
+                        _, identity = _open_namespace_entry(
+                            holder, provider_ns, "net", fdinfo=fdinfo, descriptors=descriptors,
+                        )
+                    except (HostLinkIdentityError, OSError) as exc:
+                        raise DirectLogProviderError("Could not establish the paired daemon network namespace") from exc
+                    if identity != (expected_network_namespace.device, expected_network_namespace.inode):
+                        raise DirectLogProviderError("The paired daemon network namespace differs from the enrolled link")
                 _require_root(process, fdinfo, root, root_mount)
 
             def require_listener() -> tuple[int, tuple[tuple[LogIdentity, int], ...]]:
@@ -498,9 +522,10 @@ def inspect_direct_log_provider(
                             companions.append((identity, inode))
                     return current, tuple(companions)
 
-            with ExitStack() as sample:
-                require_current_daemon(sample)
-                executable = _measure_executable(stack, process, policy, budget)
+            # Hold the original network namespace while bracketing the sampled
+            # daemon, so a departing namespace cannot recycle the identity.
+            require_current_daemon(stack)
+            executable = _measure_executable(stack, process, policy, budget)
             daemon_config = None
             if monolithic is not None:
                 config_inputs = {

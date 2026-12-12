@@ -171,7 +171,7 @@ class NetworkSmokeIdlePreflightTests(TestCase):
             self.assertIsNone(admitted.provider.endpoint.peer_serial_storage)
             self.assertEqual(observe.call_args_list, [call(
                 log.daemon, serial_storage=log.logs.serial, diagnostics_storage=log.logs.diagnostics,
-                budget=self.budget, peer_serial_storage=None,
+                budget=self.budget, peer_serial_storage=None, expected_network_namespace=None,
             )] * 2)
             queries = [args[0] for args, _ in self.runner.call_args_list]
             self.assertTrue(all(argv[2:4] == (laboratory._MONOLITHIC_URI, "--readonly") for argv in queries))

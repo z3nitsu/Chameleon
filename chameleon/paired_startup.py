@@ -66,7 +66,8 @@ def _observe_startup(
 
     def observe_provider(current_budget: Budget) -> NetworkSmokeDirectProvider:
         observed = inspect_paired_direct_provider(
-            policy, a.boot_policy, s.boot_policy, current_budget, operator_authorized=True,
+            policy, a.boot_policy, s.boot_policy, current_budget,
+            expected_network_namespace=topology.namespace, operator_authorized=True,
         )
         if observed != provider or observed.endpoint.uri != policy.provider.uri:
             raise PairedAdmissionError("The paired provider changed after simulator resume")

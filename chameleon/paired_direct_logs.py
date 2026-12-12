@@ -8,6 +8,7 @@ from .boot_artifacts import BootArtifactsPolicy
 from .connected_qemu_runtime import ConnectedQemuRuntimeFacts
 from .controller import Budget
 from .direct_log_storage import DirectLogStoragePolicy
+from .link_topology import NetworkNamespaceIdentity
 from .network_smoke_direct_logs import (
     NetworkSmokeDirectProvider, NetworkSmokeDirectProviderPolicy, _MAX_LOG_INODES, _SERIAL_CAPACITY,
     inspect_network_smoke_direct_provider,
@@ -52,16 +53,22 @@ class PairedDirectLogPolicy:
 
 def inspect_paired_direct_provider(
     policy: PairedDirectLogPolicy, analysis_boot: BootArtifactsPolicy, simulator_boot: BootArtifactsPolicy,
-    budget: Budget, *, operator_authorized: bool,
+    budget: Budget, *, expected_network_namespace: NetworkNamespaceIdentity, operator_authorized: bool,
 ) -> NetworkSmokeDirectProvider:
     """Check the provider and all three caps before preparing the paired domains."""
     if operator_authorized is not True or type(policy) is not PairedDirectLogPolicy or type(simulator_boot) is not BootArtifactsPolicy:
         raise PairedDirectLogError("Paired direct provider checks require an authorized deployment and boot policies")
+    if (
+        type(expected_network_namespace) is not NetworkNamespaceIdentity
+        or expected_network_namespace.boot_id != policy.provider.logs.serial.host_boot_id
+    ):
+        raise PairedDirectLogError("Paired direct provider checks require the enrolled link namespace on the same host boot")
     serial = policy.simulator_serial
     if (serial.directory, serial.directory_owner_uid) != (simulator_boot.directory, simulator_boot.directory_owner_uid):
         raise PairedDirectLogError("The simulator storage cap differs from its reviewed boot directory")
     observed = inspect_network_smoke_direct_provider(
         policy.provider, analysis_boot, budget, operator_authorized=True, peer_serial_storage=serial,
+        expected_network_namespace=expected_network_namespace,
     )
     if observed.endpoint.peer_serial_storage is None:
         raise PairedDirectLogError("The direct provider observation lacks the simulator storage cap")
@@ -121,7 +128,10 @@ def inspect_paired_direct_logs(
             raise PairedDirectLogError("A paired TAP observation differs from its enrolled role or bridge")
 
     def observe_provider() -> NetworkSmokeDirectProvider:
-        return inspect_paired_direct_provider(policy, a.boot_policy, s.boot_policy, budget, operator_authorized=True)
+        return inspect_paired_direct_provider(
+            policy, a.boot_policy, s.boot_policy, budget,
+            expected_network_namespace=topology.namespace, operator_authorized=True,
+        )
 
     if observe_provider() != provider:
         raise PairedDirectLogError("The paired provider or log mounts changed before writer inspection")

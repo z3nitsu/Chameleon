@@ -61,7 +61,10 @@ def inspect_idle_paired_lab(
     read_provider = _read_only_provider(uri, runner)
 
     def observe_provider() -> NetworkSmokeDirectProvider:
-        observed = inspect_paired_direct_provider(log, analysis.boot, simulator.boot, budget, operator_authorized=True)
+        observed = inspect_paired_direct_provider(
+            log, analysis.boot, simulator.boot, budget,
+            expected_network_namespace=analysis.topology.namespace, operator_authorized=True,
+        )
         if observed.endpoint.uri != uri:
             raise PreflightError("Idle paired preflight observed a different provider endpoint")
         _require_visible_pair(read_provider, analysis.topology, budget)

@@ -15,6 +15,7 @@ from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget, RunCancelled
 from chameleon.direct_log_config import DirectLogConfigFacts
 from chameleon.direct_log_storage import DirectLogStorageFacts, DirectLogStoragePolicy
+from chameleon.link_topology import NetworkNamespaceIdentity
 
 BOOT = "aaaaaaaa-0000-4000-8000-000000000001"
 NAMESPACE = LogIdentity(4, 4026531840)
@@ -320,7 +321,9 @@ class ProviderObservationTests(unittest.TestCase):
         self.storage = self.enterContext(patch.object(provider, "inspect_direct_log_storage", side_effect=measured_storage))
         self.enterContext(patch.object(provider, "_require_procfs"))
         self.enterContext(patch.object(provider, "_require_caller_pid_namespace"))
-        self.enterContext(patch.object(provider, "_open_directory", side_effect=[11, 12, 14, 15, 16, 17, 18]))
+        self.open_directory = self.enterContext(patch.object(
+            provider, "_open_directory", side_effect=[11, 12, 14, 15, 16, 17, 18],
+        ))
         self.enterContext(patch.object(provider, "_descend", return_value=13))
         self.pin = self.enterContext(patch.object(provider, "_pin_mount_namespace"))
         self.enterContext(patch.object(provider, "_linux_flags", return_value=(1, 2)))
@@ -341,9 +344,11 @@ class ProviderObservationTests(unittest.TestCase):
         self.exe_end = self.enterContext(patch.object(provider, "_executable_at"))
         self.peer = self.enterContext(patch.object(provider, "_check_peer"))
 
-    def observe(self, budget=None, diagnostics=DIAGNOSTICS, peer=None, policy=POLICY):
-        return provider.inspect_direct_log_provider(policy, serial_storage=SERIAL, diagnostics_storage=diagnostics,
-                                                    budget=budget or stage(), peer_serial_storage=peer)
+    def observe(self, budget=None, diagnostics=DIAGNOSTICS, peer=None, policy=POLICY, network_namespace=None):
+        return provider.inspect_direct_log_provider(
+            policy, serial_storage=SERIAL, diagnostics_storage=diagnostics,
+            budget=budget or stage(), peer_serial_storage=peer, expected_network_namespace=network_namespace,
+        )
 
     def test_success_brackets_explicit_endpoint_with_root_generation_listener_and_caps(self):
         launch = stage()
@@ -364,6 +369,58 @@ class ProviderObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(provider.DirectLogProviderError, "namespace differs"):
             self.observe()
         self.peer.assert_not_called()
+
+    def test_paired_provider_holds_and_brackets_original_network_namespace(self):
+        self.open_directory.side_effect = [11, 12, 14, 15, 16, 17, 18, 19]
+        scope = NetworkNamespaceIdentity(boot_id=BOOT, device=4, inode=4026532010)
+        held = set()
+        opened = []
+
+        def open_network_namespace(holder, entries, name, *, fdinfo, descriptors):
+            self.assertEqual((entries, name, fdinfo, descriptors), (16, "net", 14, 19))
+            fd = 100 + len(opened)
+            opened.append(fd)
+            held.add(fd)
+            holder.callback(held.remove, fd)
+            return fd, (scope.device, scope.inode)
+
+        self.peer.side_effect = lambda *_args: self.assertEqual(held, {100})
+        with patch.object(provider, "_open_namespace_entry", side_effect=open_network_namespace):
+            self.observe(peer=PEER_SERIAL, network_namespace=scope)
+        self.assertEqual(opened, [100, 101, 102, 103])
+        self.assertEqual(held, set())
+
+    def test_paired_provider_rejects_wrong_network_namespace_before_endpoint(self):
+        self.open_directory.side_effect = [11, 12, 14, 15, 16, 17, 18, 19]
+        scope = NetworkNamespaceIdentity(boot_id=BOOT, device=4, inode=4026532010)
+        with (
+            patch.object(provider, "_open_namespace_entry", return_value=(100, (scope.device, scope.inode + 1))),
+            self.assertRaisesRegex(provider.DirectLogProviderError, "network namespace differs from the enrolled link"),
+        ):
+            self.observe(peer=PEER_SERIAL, network_namespace=scope)
+        self.listener.assert_not_called()
+        self.peer.assert_not_called()
+
+    def test_paired_provider_rejects_network_namespace_drift_after_endpoint(self):
+        self.open_directory.side_effect = [11, 12, 14, 15, 16, 17, 18, 19]
+        scope = NetworkNamespaceIdentity(boot_id=BOOT, device=4, inode=4026532010)
+        original = (100, (scope.device, scope.inode))
+        moved = (101, (scope.device, scope.inode + 1))
+        with (
+            patch.object(provider, "_open_namespace_entry", side_effect=(original, original, moved)),
+            self.assertRaisesRegex(provider.DirectLogProviderError, "network namespace differs from the enrolled link"),
+        ):
+            self.observe(peer=PEER_SERIAL, network_namespace=scope)
+        self.peer.assert_called_once()
+
+    def test_paired_provider_rejects_a_network_namespace_from_another_boot_before_io(self):
+        scope = NetworkNamespaceIdentity(
+            boot_id="aaaaaaaa-0000-4000-8000-000000000002", device=4, inode=4026532010,
+        )
+        with self.assertRaisesRegex(provider.DirectLogProviderError, "same host boot"):
+            self.observe(peer=PEER_SERIAL, network_namespace=scope)
+        self.storage.assert_not_called()
+        self.open_directory.assert_not_called()
 
     def test_brackets_both_serial_mounts_and_shared_diagnostics_with_one_endpoint(self):
         launch = stage()

@@ -106,8 +106,11 @@ class PairedProviderEnrollmentTests(unittest.TestCase):
         self.require_pin()
         return CONFIG
 
-    def observe_endpoint(self, daemon, *, serial_storage, diagnostics_storage, budget, peer_serial_storage):
+    def observe_endpoint(
+        self, daemon, *, serial_storage, diagnostics_storage, budget, peer_serial_storage, expected_network_namespace,
+    ):
         self.require_pin()
+        self.assertIsNone(expected_network_namespace)
         fields = dict(
             uri=daemon.uri, pid=daemon.pid, start_ticks=daemon.start_ticks, root_identity=LogIdentity(7, 1),
             root_mount_id=19, mount_namespace_identity=MOUNT_NAMESPACE, executable_identity=LogIdentity(7, 83),
@@ -155,7 +158,7 @@ class PairedProviderEnrollmentTests(unittest.TestCase):
         self.assertEqual(daemon, logging.provider.daemon)
         self.endpoint.assert_called_once_with(
             daemon, serial_storage=logging.provider.logs.serial, diagnostics_storage=logging.provider.logs.diagnostics,
-            peer_serial_storage=logging.simulator_serial, budget=budget,
+            peer_serial_storage=logging.simulator_serial, expected_network_namespace=None, budget=budget,
         )
         selected_daemon = self.selected["daemon"]
         self.daemon.assert_called_once_with(

@@ -221,7 +221,9 @@ class PairedNetworkSmokeBackend:
 
     def _provider(self, budget: Budget) -> NetworkSmokeDirectProvider:
         a, s = self.lab.analysis, self.lab.simulator
-        provider = inspect_paired_direct_provider(a.log, a.boot, s.boot, budget, operator_authorized=True)
+        provider = inspect_paired_direct_provider(
+            a.log, a.boot, s.boot, budget, expected_network_namespace=a.topology.namespace, operator_authorized=True,
+        )
         if provider.endpoint.uri != a.log.provider.uri:
             raise ContainmentRejected("Paired execution requires the enrolled direct provider endpoint")
         _require_visible_pair(_read_only_provider(provider.endpoint.uri, self._runner), a.topology, budget)

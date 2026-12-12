@@ -121,7 +121,7 @@ class NetworkSmokeDirectLogsTests(unittest.TestCase):
             self.assertEqual(read_config.call_count, 2)
             read_daemon.assert_called_once_with(daemon, serial_storage=self.policy.serial,
                                                 diagnostics_storage=self.policy.diagnostics, budget=self.budget,
-                                                peer_serial_storage=None)
+                                                peer_serial_storage=None, expected_network_namespace=None)
             read_config.side_effect = (config, replace(config, config_ctime_ns=32))
             with self.assertRaisesRegex(direct.NetworkSmokeDirectLogsError, "URI or launch configuration"):
                 direct.inspect_network_smoke_direct_provider(policy, BOOT_POLICY, self.budget, operator_authorized=True)
@@ -154,5 +154,5 @@ class NetworkSmokeDirectLogsTests(unittest.TestCase):
         )] * 2)
         read_daemon.assert_called_once_with(
             daemon, serial_storage=self.policy.serial, diagnostics_storage=self.policy.diagnostics,
-            budget=self.budget, peer_serial_storage=None,
+            budget=self.budget, peer_serial_storage=None, expected_network_namespace=None,
         )

@@ -136,7 +136,8 @@ def observe_paused_pair(
 
     def observe_provider(current_budget: Budget) -> NetworkSmokeDirectProvider:
         observed = inspect_paired_direct_provider(
-            policy, analysis.boot_policy, simulator.boot_policy, current_budget, operator_authorized=True,
+            policy, analysis.boot_policy, simulator.boot_policy, current_budget,
+            expected_network_namespace=topology.namespace, operator_authorized=True,
         )
         if observed != provider or observed.endpoint.uri != policy.provider.uri:
             raise PairedAdmissionError("The paired direct provider differs from the enrolled pre-start observation")
