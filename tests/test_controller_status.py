@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from chameleon.__main__ import main
-from chameleon.controller import CleanupStatus, Controller, Outcome, Phase
+from chameleon.controller import MAX_TERMINAL_LIFECYCLE_ROWS, CleanupStatus, Controller, Outcome, Phase
 import test_controller as fixture
 
 
@@ -31,10 +31,12 @@ class ControllerStatusTests(unittest.TestCase):
                                      lab_binding_sha256=fixture.LAB_BINDING_SHA256, publisher=self.publisher)
 
     @staticmethod
-    def _command(state, *, run_id=None):
+    def _command(state, *, run_id=None, history=False):
         argv = ["status", str(state)]
         if run_id is not None:
             argv.extend(("--run", run_id))
+        if history:
+            argv.append("--history")
         output, errors = io.StringIO(), io.StringIO()
         with redirect_stdout(output), redirect_stderr(errors):
             code = main(argv)
@@ -49,15 +51,40 @@ class ControllerStatusTests(unittest.TestCase):
             snapshot[path.name] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, contents)
         return snapshot
 
-    def _status(self, *, run_id=None):
+    def _status(self, *, run_id=None, history=False):
         before = self._files(), self.backend.calls.copy(), self.publisher.records.copy()
-        code, output, errors = self._command(self.root, run_id=run_id)
+        code, output, errors = self._command(self.root, run_id=run_id, history=history)
         self.assertEqual((code, errors), (0, ""))
         self.assertEqual((self._files(), self.backend.calls, self.publisher.records), before)
         result = json.loads(output)
-        self.assertEqual(set(result), {"ok", "status", "lease", "record", "latest_event"})
+        keys = {"ok", "status", "lease", "record", "latest_event"}
+        self.assertEqual(set(result), keys | {"history"} if history else keys)
         self.assertIs(result["ok"], True)
         return result
+
+    def _history(self, record, *, pending=False):
+        result = self._status(run_id=None if pending else record.run_id, history=True)
+        self.assertEqual(result["record"], asdict(record))
+        with closing(sqlite3.connect(f"{self.journal.as_uri()}?mode=ro", uri=True)) as reader:
+            reader.row_factory = sqlite3.Row
+            rows = reader.execute(
+                "SELECT sequence, phase, timestamp_utc, error FROM events WHERE run_id = ? ORDER BY sequence",
+                (record.run_id,),
+            )
+            self.assertEqual(result["history"], [dict(row) for row in rows])
+        latest = result["history"][-1].copy()
+        latest.pop("sequence")
+        self.assertEqual(latest, result["latest_event"])
+        return result["history"]
+
+    def _assert_history_refused(self, run_id):
+        before = self._files(), self.backend.calls.copy(), self.publisher.records.copy()
+        code, output, errors = self._command(self.root, run_id=run_id, history=True)
+        self.assertEqual((code, output), (1, ""))
+        self.assertIs(json.loads(errors)["ok"], False)
+        self.assertNotIn("private-marker", errors)
+        self.assertNotIn(str(self.root), errors)
+        self.assertEqual((self._files(), self.backend.calls, self.publisher.records), before)
 
     def _assert_record(self, result, record, status, phase):
         self.assertEqual(result["status"], status)
@@ -165,6 +192,82 @@ class ControllerStatusTests(unittest.TestCase):
         result = self._status(run_id=older.run_id)
         self._assert_record(result, older, "finished", Phase.PUBLISH)
         self.assertEqual(result["record"]["exit_code"], 7)
+
+    def test_history_retains_admission_failure_cleanup_and_publication_retry_for_one_run(self):
+        older = self.controller.run(fixture.SPEC)
+        self.backend.hooks["prepare_start"] = fixture._fail
+
+        def fail_publication(_record, _budget):
+            raise ValueError("private-marker")
+
+        self.publisher.hook = fail_publication
+        pending = self.controller.run(fixture.SPEC)
+        self.assertEqual((pending.outcome, pending.cleanup), (Outcome.FAILED, CleanupStatus.VERIFIED))
+        self.assertTrue(pending.publication_pending)
+        initial = self._history(pending, pending=True)
+        self.assertEqual([(row["phase"], row["error"]) for row in initial if row["error"]], [
+            (Phase.VERIFY_LIVE, "RuntimeError"), (Phase.PUBLISH, "ValueError"),
+        ])
+        self.assertNotIn(Phase.EXECUTE, [row["phase"] for row in initial])
+        self.assertEqual([row["phase"] for row in initial[-7:]], [
+            Phase.STOP, Phase.FINALIZE, Phase.RESET, Phase.VERIFY_IDLE, Phase.FINISH, Phase.PUBLISH, Phase.PUBLISH,
+        ])
+        self._history(older)
+        self.publisher.hook = None
+        final = self.controller.recover(expected_run_id=pending.run_id)
+        self.assertFalse(final.pending)
+        complete = self._history(final)
+        self.assertEqual(complete[:-2], initial)
+        self.assertEqual([row["phase"] for row in complete[-2:]], [Phase.RECOVER, Phase.PUBLISH])
+        idle = self._status(history=True)
+        self.assertEqual((idle["status"], idle["history"], idle["latest_event"]), ("no-pending-run", [], None))
+
+    def test_history_keeps_original_sequence_numbers_across_gaps(self):
+        record = self.controller.run(fixture.SPEC)
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.execute("UPDATE events SET sequence = sequence + 1000 WHERE sequence > 1")
+        self.controller.run(fixture.SPEC)
+        history = self._history(record)
+        self.assertEqual([row["sequence"] for row in history[:2]], [1, 1002])
+
+    def test_history_refuses_invalid_earlier_rows_even_with_valid_latest_event_and_diagnostic(self):
+        self.backend.hooks["prepare_start"] = fixture._fail
+        record = self.controller.run(fixture.SPEC)
+        with closing(sqlite3.connect(self.journal)) as db:
+            cols = ("sequence", "phase", "timestamp_utc", "error")
+            first = db.execute(
+                "SELECT sequence, phase, timestamp_utc, error FROM events ORDER BY sequence LIMIT 1"
+            ).fetchone()
+            update = "UPDATE events SET sequence = ?, phase = ?, timestamp_utc = ?, error = ? WHERE sequence = ?"
+            for field, bad in (
+                ("phase", "private-marker"), ("timestamp_utc", "private-marker"),
+                ("timestamp_utc", "2026-01-01T00:00:00+03:00"),
+                ("error", "private-marker"), ("error", b"private-marker"), ("error", "A" * 129),
+                ("sequence", 0), ("sequence", -1),
+            ):
+                with self.subTest(field=field, bad=bad):
+                    changed = list(first)
+                    changed[cols.index(field)] = bad
+                    with db:
+                        db.execute(update, (*changed, first[0]))
+                    try:
+                        self._assert_history_refused(record.run_id)
+                    finally:
+                        with db:
+                            db.execute(update, (*first, changed[0]))
+
+    def test_history_accepts_the_row_limit_and_refuses_truncation(self):
+        record = self.controller.run(fixture.SPEC)
+        entry = (record.run_id, Phase.PUBLISH, record.end_utc)
+        insert = "INSERT INTO events (run_id, phase, timestamp_utc) VALUES (?, ?, ?)"
+        remaining = MAX_TERMINAL_LIFECYCLE_ROWS - len(self.controller.events(record.run_id))
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.executemany(insert, [entry] * remaining)
+        self.assertEqual(len(self._history(record)), MAX_TERMINAL_LIFECYCLE_ROWS)
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.execute(insert, entry)
+        self._assert_history_refused(record.run_id)
+        self._assert_record(self._status(run_id=record.run_id), record, "finished", Phase.PUBLISH)
 
     def test_legacy_run_without_publication_column_can_be_read_without_migration(self):
         record = self.controller.run(fixture.SPEC)

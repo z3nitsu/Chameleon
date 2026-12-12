@@ -17,8 +17,8 @@ from time import monotonic
 from typing import Literal
 
 from .controller import (
-    STORAGE_CAPACITY_EXHAUSTED, CleanupStatus, EvidenceStatus, LifecycleEvent, Outcome, Phase, RunRecord, RunSpec,
-    _SHA256, _require_lab_id,
+    MAX_TERMINAL_LIFECYCLE_ROWS, STORAGE_CAPACITY_EXHAUSTED, CleanupStatus, EvidenceStatus, LifecycleEvent, Outcome,
+    Phase, RunRecord, RunSpec, _SHA256, _is_journal_utc, _require_lab_id,
 )
 from .controller_lease_observation import observe_controller_lease
 from .evidence import _read_regular
@@ -67,19 +67,29 @@ class ControllerStatusError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class JournalEntry:
+    sequence: int
+    event: LifecycleEvent
+
+
+@dataclass(frozen=True, slots=True)
 class ControllerStatus:
     status: StatusLabel
     lease: LeaseLabel
     record: RunRecord | None
     latest_event: LifecycleEvent | None
+    history: tuple[JournalEntry, ...] | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        result: dict[str, object] = {
             "status": self.status,
             "lease": self.lease,
             "record": None if self.record is None else asdict(self.record),
             "latest_event": None if self.latest_event is None else asdict(self.latest_event),
         }
+        if self.history is not None:
+            result["history"] = [{"sequence": entry.sequence, **asdict(entry.event)} for entry in self.history]
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,14 +227,38 @@ def _flag(value: object) -> bool:
 
 
 def _event(row: sqlite3.Row | None) -> LifecycleEvent | None:
-    if row is None:
-        return None
+    return None if row is None else _decode_event(row)
+
+
+def _decode_event(row: sqlite3.Row) -> LifecycleEvent:
     error = row["error"]
     if error is not None and (type(error) is not str or (
         error != STORAGE_CAPACITY_EXHAUSTED and _ERROR_TYPE.fullmatch(error) is None
     )):
         raise ControllerStatusError("Controller journal has an invalid lifecycle diagnostic.")
     return LifecycleEvent(Phase(row["phase"]), _utc(row["timestamp_utc"]), error)
+
+
+def _history(db: sqlite3.Connection, run_id: str) -> tuple[JournalEntry, ...]:
+    """Return all retained rows for one run, including publication and recovery attempts."""
+    rows = db.execute(
+        "SELECT sequence, run_id, phase, timestamp_utc, error FROM events WHERE run_id = ? ORDER BY sequence LIMIT ?",
+        (run_id, MAX_TERMINAL_LIFECYCLE_ROWS + 1),
+    )
+    entries: list[JournalEntry] = []
+    previous = 0
+    for row in rows:
+        if len(entries) == MAX_TERMINAL_LIFECYCLE_ROWS:
+            raise ControllerStatusError("Controller history exceeds the lifecycle row limit.")
+        sequence = row["sequence"]
+        if (
+            type(sequence) is not int or sequence <= previous or row["run_id"] != run_id
+            or not _is_journal_utc(row["timestamp_utc"])
+        ):
+            raise ControllerStatusError("Controller journal has an invalid lifecycle history.")
+        entries.append(JournalEntry(sequence, _decode_event(row)))
+        previous = sequence
+    return tuple(entries)
 
 
 def _record(db: sqlite3.Connection, row: sqlite3.Row, lab: tuple[str, str]) -> RunRecord:
@@ -273,8 +307,12 @@ def _status(record: RunRecord | None, lease: LeaseLabel) -> StatusLabel:
     return "recovery-required"
 
 
-def inspect_controller_status(state: Path, *, run_id: str | None = None) -> ControllerStatus:
+def inspect_controller_status(
+    state: Path, *, run_id: str | None = None, include_history: bool = False,
+) -> ControllerStatus:
     """Read one journal snapshot and bracket it with read-only lease observations."""
+    if type(include_history) is not bool:
+        raise ControllerStatusError("Controller history selection must be boolean.")
     if run_id is not None:
         try:
             run_id = experiment_id(run_id)
@@ -288,10 +326,17 @@ def inspect_controller_status(state: Path, *, run_id: str | None = None) -> Cont
                 lab = _lab(db)
                 row = _run(db, run_id)
                 record = None if row is None else _record(db, row, lab)
-                event = None if record is None else _event(db.execute(
-                    "SELECT phase, timestamp_utc, error FROM events WHERE run_id = ? ORDER BY sequence DESC LIMIT 1",
-                    (record.run_id,),
-                ).fetchone())
+                history = None
+                event = None
+                if include_history:
+                    history = () if record is None else _history(db, record.run_id)
+                    if history:
+                        event = history[-1].event
+                elif record is not None:
+                    event = _event(db.execute(
+                        "SELECT phase, timestamp_utc, error FROM events WHERE run_id = ? ORDER BY sequence DESC LIMIT 1",
+                        (record.run_id,),
+                    ).fetchone())
             after = observe_controller_lease(lease_path)
     except ControllerStatusError:
         raise
@@ -303,7 +348,7 @@ def inspect_controller_status(state: Path, *, run_id: str | None = None) -> Cont
             lease = "observed"
         elif before == ("not-observed", None):
             lease = "not-observed"
-    return ControllerStatus(_status(record, lease), lease, record, event)
+    return ControllerStatus(_status(record, lease), lease, record, event, history)
 
 
 def _paused_row(db: sqlite3.Connection, run_id: str | None) -> tuple[str, bytes, str] | None:

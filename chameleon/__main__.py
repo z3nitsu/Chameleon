@@ -367,6 +367,7 @@ def main(argv: list[str] | None = None) -> int:
     status = commands.add_parser("status", help="Read an existing managed controller journal")
     status.add_argument("state", type=Path, help="Private Blackout or paired controller state directory")
     status.add_argument("--run", metavar="EXPERIMENT_ID", help="Inspect an exact recorded experiment instead of the pending run")
+    status.add_argument("--history", action="store_true", help="Include the selected run's recorded phases and error identifiers")
 
     evidence = commands.add_parser("evidence", help="Verify and inspect local evidence bundles")
     operations = evidence.add_subparsers(dest="action", required=True)
@@ -1076,7 +1077,7 @@ def main(argv: list[str] | None = None) -> int:
             from .controller_status import ControllerStatusError, inspect_controller_status
 
             try:
-                observed = inspect_controller_status(args.state, run_id=args.run)
+                observed = inspect_controller_status(args.state, run_id=args.run, include_history=args.history)
             except ControllerStatusError as exc:
                 raise ConfigurationError(str(exc)) from exc
             output = {"ok": True, **observed.to_dict()}
