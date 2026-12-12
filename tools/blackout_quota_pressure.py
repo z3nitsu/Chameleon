@@ -24,10 +24,10 @@ _FAILED_WRITE_INODES = 2  # Candidate directory and empty run.json.
 REQUIRED_INODES = _SPOOL_INODES + _BUNDLE_INODES
 # Two claim directories, the spool root and the publication staging root.
 FRESH_INODES = 4 + 2 * REQUIRED_INODES
-# Each retained control file occupies at least one page. Account for both
-# per-run directories separately through the inode budget.
-_CONTROL_FILES = (_SPOOL_INODES - 1) + (_BUNDLE_INODES - 1)
-FRESH_FILE_LIMITS = (1,) * _CONTROL_FILES + STAGING_FILE_LIMITS
+# The reference smoke control uses up to 9 KiB for events and 5 KiB for
+# the manifest. Each remaining file fits in a single 4 KiB page. Exclude
+# the two per-run directories, which only draw from the inode budget.
+_REFERENCE_FILES = (9 * 1024, 5 * 1024) + (4096,) * (REQUIRED_INODES - 4)
 _STAGES = ("baseline", "staged", "filled", "full", "released", "recovered")
 _COUNTERS = {
     "errno", "bytes_written", "capacity_bytes", "inode_capacity", "filler_inode_charge",
@@ -38,6 +38,21 @@ _COUNTERS = {
 def supported_block_size(block: int) -> bool:
     """Require page sizes the saved pressure report can represent."""
     return 4096 <= block <= 65536 and block & (block - 1) == 0
+
+
+def _rounded_files(block: int, sizes: tuple[int, ...]) -> int:
+    return sum((size + block - 1) // block * block for size in sizes)
+
+
+def fresh_volume_budget(block: int) -> int:
+    """Size for a retained reference control and the larger of staging and recovery."""
+    if not supported_block_size(block):
+        raise QualificationError("Unsupported Blackout quota page size")
+    retained = _rounded_files(block, _REFERENCE_FILES)
+    # The filler requires a free page during staging. It closes before
+    # recovery, when both complete controls must fit on the same volume.
+    staging = _rounded_files(block, STAGING_FILE_LIMITS) + block
+    return retained + max(staging, retained)
 
 
 def verify_filled_space(staged: QuotaSpace, filled: QuotaSpace, allocation: QuotaExhaustion) -> int:
@@ -94,7 +109,7 @@ class QuotaPressure:
                 for sample in samples
             )
             or self.baseline.available_inodes < REQUIRED_INODES
-            or self.baseline.available_bytes <= sum((limit + block - 1) // block * block for limit in STAGING_FILE_LIMITS)
+            or self.baseline.available_bytes <= _rounded_files(block, STAGING_FILE_LIMITS)
         ):
             raise QualificationError("The quota measurements differ from the enrolled capacity or staging requirements")
         if (

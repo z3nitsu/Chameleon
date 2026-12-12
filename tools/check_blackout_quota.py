@@ -23,7 +23,7 @@ from chameleon.smoke_cli import (
 )
 from chameleon.smoke_control import SmokeLab
 from chameleon.worlds import validate_world
-from tools.blackout_quota_pressure import FRESH_FILE_LIMITS, FRESH_INODES, supported_block_size
+from tools.blackout_quota_pressure import FRESH_INODES, fresh_volume_budget
 from tools.blackout_quota_report import mount_policy_digest
 from tools.evidence_quota_volume import QualificationVolumeError, enrolled_qualification_volume, require_evidence_mount
 from tools.qualify_evidence_quota import _load_mount_policy
@@ -84,16 +84,17 @@ def check(lab_path: Path, state: Path, world_path: Path, *, mount_policy_path: P
             stage = "registration"
             _check_registration(lab)
             stage = "capacity"
-            space = volume.require_staging_space(FRESH_FILE_LIMITS, inodes=FRESH_INODES)
-            if not supported_block_size(space.block_bytes) or space.available_bytes != policy.capacity_bytes:
-                raise QualificationVolumeError("The fresh tmpfs requires supported pages and all data blocks free")
+            space = volume.space(required_inodes=FRESH_INODES)
+            required = fresh_volume_budget(space.block_bytes)
+            if space.available_bytes != policy.capacity_bytes or space.available_bytes < required:
+                raise QualificationVolumeError("The fresh tmpfs must be empty with room for staging and both controls")
             stage = "fresh-volume"
     except (OSError, ValueError, ContainmentRejected) as exc:
         raise PreflightError(stage) from exc
     return {
         "schema_version": 1, "scope": SCOPE, "ok": True, "provider_checked": False,
         "deployment_sha256": lab.sha256, "world_sha256": spec.world_sha256,
-        "mount_policy_sha256": mount_policy_digest(policy), "space": asdict(space),
+        "mount_policy_sha256": mount_policy_digest(policy), "space": asdict(space), "reference_budget_bytes": required,
     }
 
 

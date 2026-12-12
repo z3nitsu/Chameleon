@@ -29,6 +29,7 @@ from test_evidence_quota_volume import POLICY
 from test_libvirt_control import STORAGE
 from test_smoke_evidence import console
 from tools import qualify_blackout_quota as quota
+from tools.blackout_quota_pressure import STAGING_FILE_LIMITS, fresh_volume_budget
 from tools.evidence_quota_volume import QuotaExhaustion, QuotaSpace
 from tools.qualify_blackout_recovery import QualificationError, _Baseline
 
@@ -166,6 +167,15 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
             self.job.lab_path, self.job.state, self.job.world_path, mount_policy_path=self.job.state / "mount.json",
             baseline_run_id=self.first, manifest_sha256=self.pin, operator_authorized=True,
         )
+
+    def test_preflight_covers_the_reference_control_and_both_space_peaks(self):
+        lengths = [len(data) for data in (*self.original.values(), *_files(self.spool / self.first).values())]
+        self.assertEqual(len(lengths), 18)
+        for block in (4096, 8192, 16384, 32768, 65536):
+            with self.subTest(block=block):
+                retained = sum((size + block - 1) // block * block for size in lengths)
+                staged = sum((size + block - 1) // block * block for size in STAGING_FILE_LIMITS)
+                self.assertEqual(fresh_volume_budget(block), retained + max(retained, staged + block))
 
     def test_pin_mismatch_and_unrelated_workspace_data_refuse_dispatch(self):
         with patch.object(quota, "run_blackout_command") as command:

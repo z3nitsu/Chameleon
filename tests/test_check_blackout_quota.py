@@ -22,7 +22,7 @@ from chameleon.virtualization import LabBinding
 from chameleon.evidence_manifest import canonical_json
 from chameleon.evidence_storage import EvidenceStorageBinding, EvidenceStoragePolicy
 from tools import check_blackout_quota as quota, evidence_quota_volume as volume, qualify_evidence_quota
-from tools.blackout_quota_pressure import FRESH_FILE_LIMITS, FRESH_INODES
+from tools.blackout_quota_pressure import FRESH_INODES
 
 
 _STATE = Path(Path.cwd().anchor) / "private-state"
@@ -165,14 +165,21 @@ class CheckBlackoutQuotaTests(unittest.TestCase):
                 self.check()
         self.observe.assert_not_called()
 
-    def test_even_an_empty_mount_must_hold_both_runs_and_a_filler(self):
-        pages = sum((limit + 4095) // 4096 for limit in FRESH_FILE_LIMITS)
-        policy = replace(POLICY, capacity_bytes=pages * 4096)
-        self.lab["evidence_storage"]["capacity_bytes"] = policy.capacity_bytes
-        self.files[_POLICY_PATH] = canonical_json({"schema_version": 1, "mount": asdict(policy)})
-        self.script_mount(policy)
-        with self.assertRaisesRegex(quota.PreflightError, "^capacity$"):
-            self.check()
+    def test_budgets_for_staging_and_for_both_sealed_controls_on_large_pages(self):
+        for block, pages in ((4096, 219), (8192, 120), (16384, 71), (32768, 47), (65536, 36)):
+            for available in (pages - 1, pages):
+                with self.subTest(block=block, available=available):
+                    policy = replace(POLICY, capacity_bytes=available * block)
+                    self.lab["evidence_storage"]["capacity_bytes"] = policy.capacity_bytes
+                    self.files[_POLICY_PATH] = canonical_json({"schema_version": 1, "mount": asdict(policy)})
+                    self.script_mount(policy)
+                    self.info.f_frsize = self.info.f_bsize = block
+                    self.info.f_blocks = self.info.f_bavail = available
+                    if available == pages:
+                        self.assertEqual(self.check()["reference_budget_bytes"], pages * block)
+                    else:
+                        with self.assertRaisesRegex(quota.PreflightError, "^capacity$"):
+                            self.check()
 
     def test_used_blocks_or_insufficient_free_inodes_fail_the_cli(self):
         self.script_mount()
