@@ -150,6 +150,25 @@ class PairedDnsMeasurementTests(unittest.TestCase):
             self.assertEqual(ref.artifact_id, "paired-dns-pcap")
             self.assertEqual(evidence.pcap[ref.offset + 16:ref.offset + ref.length], frame_bytes)
 
+    def test_reported_datagrams_must_precede_the_next_recorded_query(self):
+        packets = self.frames()
+        packets[1], packets[2] = packets[2], packets[1]
+        for outcome in ("datagram", "late"):
+            if outcome == "late":
+                self.rows[0][7:9] = [self.rows[0][5] + 50, "late"]
+            with self.subTest(outcome=outcome), self.assertRaisesRegex(PairedDnsMeasurementError, "next query"):
+                self.match(envelope(capture(*packets)))
+
+    def test_terminal_query_closes_the_last_reported_receive_window(self):
+        packets = self.frames()
+        last = packets.pop()
+        for index, observations in enumerate((
+            [*packets, self.terminal_query, last],
+            [*self.queries, self.terminal_query, *self.response_frames],
+        )):
+            with self.subTest(index=index), self.assertRaisesRegex(PairedDnsMeasurementError, "next query"):
+                self.match_window(envelope(capture(*observations)))
+
     def test_window_allows_no_terminal_response_but_legacy_refuses_the_extra_query(self):
         evidence = envelope(capture(*self.frames(), self.terminal_query))
         window = self.match_window(evidence)

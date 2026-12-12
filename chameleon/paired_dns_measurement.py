@@ -125,6 +125,10 @@ def _match_paired_dns_measurement(
         if datagram.response:
             if port not in queries or port in responses or len(datagram.data) > MAX_REPLY_BYTES:
                 raise PairedDnsMeasurementError("A retained DNS response is unpaired, repeated or oversized")
+            # The fixture completes each receive before issuing the next query.
+            # A cutoff without a received datagram leaves later TAP replies possible.
+            if port in attempts and attempts[port].reply is not None and len(queries) > index + 1:
+                raise PairedDnsMeasurementError("The TAP recorded a guest-reported DNS reply after the next query")
             try:
                 verify_dns_readiness_reply(datagram.data, transaction=transaction, expected=expected_response)
             except SimulatorDnsError as exc:
