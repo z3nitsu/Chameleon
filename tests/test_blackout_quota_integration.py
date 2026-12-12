@@ -66,6 +66,10 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         self.job = scenario.job
         self.provider = scenario.provider
         self.lab = scenario.case.lab
+        marker = storage.claim_name(
+            state_root=self.job.state, state_identity=self.job.state_identity, deployment_sha256=self.lab.sha256,
+        )
+        (self.root / ".chameleon-evidence" / marker).mkdir(mode=0o700)
         self.writes = []
         self.pending = None
         self.pressure = False
@@ -184,6 +188,14 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
             with self.assertRaisesRegex(QualificationError, "registered Blackout evidence"):
                 self._qualify()
             command.assert_not_called()
+
+    def test_unrelated_journal_history_prevents_dispatch_before_the_second_run(self):
+        case = self.scenario.case
+        case._write(case.mutations_path, "INSERT INTO simulator_host_boots VALUES (?, ?)", fixtures.OTHER, fixtures.BOOT)
+        with patch.object(quota, "run_blackout_command") as command, self.assertRaisesRegex(ValueError, "settled enrolled"):
+            self._qualify()
+        command.assert_not_called()
+        self.volume.require_staging_space.assert_not_called()
 
     def test_staging_shortage_rejects_the_run_before_provider_operations(self):
         before = tuple(self.provider.writes)
@@ -355,6 +367,13 @@ class BlackoutQuotaIntegrationTests(unittest.TestCase):
         self.assertFalse(self.writes[0].parent.exists())
         self.assertTrue(report["ok"])
         self.assertEqual(report["scope"], "native-blackout-evidence-quota")
+        self.assertEqual(report["schema_version"], 2)
+        self.assertEqual(report["deployment_sha256"], self.lab.sha256)
+        self.assertRegex(report["journal_sha256"], r"^[0-9a-f]{64}$")
+        self.assertRegex(report["mount_policy_sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(
+            report["baseline_inputs"]["console_sha256"], sha256(self.original["artifact-smoke-console.raw"]).hexdigest(),
+        )
         self.assertEqual(report["publication_errno"], errno.ENOSPC)
         self.assertEqual(report["baseline_run_id"], self.first)
         self.assertEqual(report["baseline_manifest_sha256"], self.pin)

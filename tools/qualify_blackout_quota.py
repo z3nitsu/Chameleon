@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 import errno
 import json
 from pathlib import Path
@@ -15,44 +15,24 @@ import sqlite3
 from threading import Event
 
 from chameleon.controller import Budget, EvidenceStatus, Outcome, Phase, RunRecord, RunSpec
-from chameleon.controller_status import inspect_controller_status
 from chameleon.direct_log_storage import DirectLogStoragePolicy
 from chameleon.evidence_manifest import _SHA256, experiment_id
 from chameleon.run_cancellation import cancellation_signals
 from chameleon.smoke_cli import _record_result, run_blackout_command
 from chameleon.smoke_control import SmokeLab, SmokeLibvirtControl
 from chameleon.smoke_journal import SmokeJournal
-from tools.blackout_quota_evidence import QuotaInputs, verify_inputs, verify_inventory
+from tools.blackout_quota_evidence import verify_inputs, verify_inventory
 from tools.blackout_quota_pressure import REQUIRED_INODES, STAGING_FILE_LIMITS, QuotaPressure
-from tools.blackout_recovery_journal import BlackoutQuotaFacts, verify_quota_journals
+from tools.blackout_quota_report import SCOPE, QuotaObservation, quota_report, read_quota_record
+from tools.blackout_recovery_journal import require_quota_baseline, verify_quota_journals
 from tools.evidence_quota_scenario import _publisher_errno
 from tools.evidence_quota_volume import QuotaExhaustion, QuotaSpace, _QualificationVolume, enrolled_qualification_volume
 from tools.qualify_blackout_recovery import QualificationError, _Baseline, _Job, _check_launch, _prepare_job, _verify_restored
 from tools.qualify_evidence_quota import _load_mount_policy
 
 
-_SCOPE = "native-blackout-evidence-quota"
-
-
-@dataclass(frozen=True, slots=True)
-class _Observation:
-    record: RunRecord
-    journals: BlackoutQuotaFacts
-    inputs: QuotaInputs
-    manifest_sha256: str | None
-
-
 def _record(job: _Job, run_id: str, *, pending: bool) -> RunRecord:
-    snapshot = inspect_controller_status(job.state, run_id=run_id)
-    status = "publication-pending" if pending else "finished"
-    record = snapshot.record
-    if (
-        snapshot.status != status or snapshot.lease != "not-observed" or record is None
-        or record.run_id != run_id or record.spec != job.spec
-        or record.storage_capacity_failure is not (Phase.PUBLISH if pending else None)
-    ):
-        raise QualificationError("The Blackout journal lacks the required settled publication state")
-    return record
+    return read_quota_record(job.state, run_id, pending=pending, spec=job.spec)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +43,7 @@ class _Session:
     policy: DirectLogStoragePolicy
     cancellation: Event
 
-    def observe(self, record: RunRecord, stage: str) -> _Observation:
+    def observe(self, record: RunRecord, stage: str) -> QuotaObservation:
         _check_launch(self.job, self.lab, record.spec)
         self.volume.verify()
         facts = verify_quota_journals(
@@ -75,15 +55,15 @@ class _Session:
             self.volume.directory, self.lab, record, facts, sealed=stage in ("baseline", "recovered"),
         )
         self.volume.verify()
-        return _Observation(record, facts, sources, digest)
+        return QuotaObservation(record, facts, sources, digest)
 
-    def check_baseline(self, first: _Observation) -> None:
+    def check_baseline(self, first: QuotaObservation) -> None:
         if self.observe(first.record, "baseline") != first:
             raise QualificationError("The previously sealed Blackout control changed during qualification")
 
-    def run(self, first: _Observation) -> tuple[_Observation, QuotaPressure]:
+    def run(self, first: QuotaObservation) -> tuple[QuotaObservation, QuotaPressure]:
         """Hold pressure beyond the failed write until the journal and both runs have been reread."""
-        starting: _Observation | None = None
+        starting: QuotaObservation | None = None
         allocation: QuotaExhaustion | None = None
         baseline: QuotaSpace | None = None
         staged: QuotaSpace | None = None
@@ -165,7 +145,7 @@ class _Session:
         measurement.verify_release()
         return pending, measurement
 
-    def recover(self, first: _Observation, pending: _Observation) -> _Observation:
+    def recover(self, first: QuotaObservation, pending: QuotaObservation) -> QuotaObservation:
         # Release the unnamed file before requesting a new controller. An
         # inconsistent spool stays pending for operator inspection.
         job = self.job
@@ -224,23 +204,18 @@ def qualify(
         first = session.observe(_record(job, baseline_run_id, pending=False), "baseline")
         if first.manifest_sha256 != manifest_sha256 or cancelled.is_set():
             raise QualificationError("The control pin changed or qualification was cancelled")
+        require_quota_baseline(job.state, lab, first.journals)
         pending, pressure = session.run(first)
         final = session.recover(first, pending)
         _verify_restored(lab, job, baseline, final.record.run_id)
         filesystem = pressure.report(volume.space(), policy)
+        result = quota_report(
+            job.state, lab, policy, first, final, filesystem=filesystem,
+            kernel_release=platform.release(), python_version=platform.python_version(),
+        )
     if cancelled.is_set():
         raise QualificationError("Qualification was cancelled during the publication check")
-    return {
-        "ok": True, "scope": _SCOPE, "kernel_release": platform.release(), "python_version": platform.python_version(),
-        "baseline_run_id": baseline_run_id, "baseline_manifest_sha256": manifest_sha256,
-        "recovered_run_id": final.record.run_id, "recovered_manifest_sha256": final.manifest_sha256,
-        "world_sha256": job.spec.world_sha256, "fixture_sha256": job.spec.fixture_sha256,
-        "snapshot_xml_sha256": lab.binding.snapshot_xml_sha256, "inputs": asdict(final.inputs),
-        "filesystem": filesystem,
-        "publication_errno": errno.ENOSPC, "publication_pending": final.record.publication_pending,
-        "cleanup": final.record.cleanup.value, "outcome": final.record.outcome.value,
-        "provider_mutations_during_recovery": 0,
-    }
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -260,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
             manifest_sha256=args.manifest_sha256, operator_authorized=args.authorize_publication_quota,
         )
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
-        result = {"ok": False, "scope": _SCOPE, "error": type(exc).__name__}
+        result = {"ok": False, "scope": SCOPE, "error": type(exc).__name__}
     print(json.dumps(result, sort_keys=True, indent=2))
     return 0 if result["ok"] else 1
 
