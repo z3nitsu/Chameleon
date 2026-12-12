@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, cast
@@ -19,7 +19,10 @@ from . import boot_artifacts
 from .blackout_profile import BLACKOUT_QUIET_FIXTURE_ID, BLACKOUT_SMOKE_FIXTURE_ID
 from .config import MAX_CONFIG_BYTES, ConfigurationError, decode_json_object
 from .console_capture import LogIdentity
-from .controller import STORAGE_CAPACITY_EXHAUSTED, LabBusy, Outcome, RecoveryRequired, RunRecord, RunSpec, TerminalLifecycleRow
+from .controller import (
+    STORAGE_CAPACITY_EXHAUSTED, Budget, EvidenceStatus, LabBusy, Outcome, RecoveryRequired,
+    RunRecord, RunSpec, TerminalEvidencePublisher, TerminalLifecycleRow,
+)
 from .evidence_storage import EvidenceStorageBinding, EvidenceStoragePolicy
 from .qemu_runtime import QemuProcessPolicy
 from .run_cancellation import cancellation_signals as _cancellation_signals
@@ -547,17 +550,41 @@ def _run_cancellable(controller: Controller, spec: RunSpec) -> RunRecord:
         return controller.run(spec, cancellation=cancellation)
 
 
+type _PublicationScope = Callable[[RunRecord, Budget], AbstractContextManager[None]]
+
+
+class _ObservedPublisher:
+    """Bracket the enrolled publisher during a storage qualification run."""
+
+    def __init__(self, publisher: TerminalEvidencePublisher, scope: _PublicationScope) -> None:
+        self._publisher = publisher
+        self._scope = scope
+
+    def publish_terminal(self, record: RunRecord, budget: Budget) -> Literal[EvidenceStatus.PARTIAL] | None:
+        with self._scope(record, budget):
+            return self._publisher.publish_terminal(record, budget)
+        # Even a defective observer must never turn a failed write into an acknowledgement.
+        raise ConfigurationError("The publication observer suppressed a storage failure")
+
+
 def run_blackout_command(
     action: str, *, lab_path: Path, state_path: Path, world_path: Path | None = None,
     replay_source: str | None = None, source_manifest_sha256: str | None = None,
     control_factory: Callable[[SmokeLab, SmokeJournal, RunSpec], SmokeLibvirtControl] | None = None,
-    expected_run_id: str | None = None,
+    expected_run_id: str | None = None, expected_publication: RunRecord | None = None,
+    publication_scope: _PublicationScope | None = None,
 ) -> tuple[int, dict[str, object]]:
     """Manage the enrolled fixture, with an optional internal qualification factory for a run."""
     if action not in ("run", "recover", "replay"):
         raise ConfigurationError("Unsupported Blackout controller action")
     if control_factory is not None and (action != "run" or not callable(control_factory)):
         raise ConfigurationError("A Blackout qualification factory requires an original run")
+    if publication_scope is not None and (not callable(publication_scope) or control_factory is None):
+        raise ConfigurationError("A publication observer requires an enrolled qualification run")
+    if expected_publication is not None and (
+        action != "recover" or type(expected_publication) is not RunRecord or expected_run_id != expected_publication.run_id
+    ):
+        raise ConfigurationError("A pinned publication requires recovery of the same run")
     if expected_run_id is not None and action != "recover":
         raise ConfigurationError("An expected pending run ID requires Blackout recovery")
     replaying = action == "replay"
@@ -569,6 +596,8 @@ def run_blackout_command(
     recover = action == "recover"
     try:
         lab = load_smoke_lab(lab_path)
+        if (publication_scope is not None or expected_publication is not None) and lab.evidence_storage is None:
+            raise ConfigurationError("Storage qualification requires independent Blackout evidence")
         from .replay import prepare_replay
         from .smoke_backend import SmokeBackend, smoke_replay_lifecycle, smoke_replay_resources, smoke_replay_spec, smoke_run_spec
 
@@ -594,7 +623,7 @@ def run_blackout_command(
                     raise ConfigurationError("Replay requires an existing state root with the sealed source experiment")
                 return 0, {"ok": True, "status": "no-pending-run", "record": None}
         else:
-            storage_binding = _bind_blackout_evidence(lab, state, allow_new=action == "run")
+            storage_binding = _bind_blackout_evidence(lab, state, allow_new=action == "run" and publication_scope is None)
 
         with storage_binding as storage:
             evidence_root = state / "evidence" if storage is None else storage.root
@@ -635,12 +664,17 @@ def run_blackout_command(
                 control, evidence, world, replay_of=replay_source, resource_capture=resource_capture,
                 lifecycle_capture=lifecycle_capture, replay_source_manifest_sha256=replay_source_manifest_sha256,
             )
+            publisher = evidence if publication_scope is None else _ObservedPublisher(evidence, publication_scope)
             controller = Controller(
-                state / _CONTROLLER_DB, lab.lab_id, backend, lab_binding_sha256=lab.sha256, publisher=evidence,
+                state / _CONTROLLER_DB, lab.lab_id, backend, lab_binding_sha256=lab.sha256, publisher=publisher,
             )
         if recover:
             # Reconciliation uses the controller's independent recovery budgets.
-            if expected_run_id is None:
+            if expected_publication is not None:
+                result = controller.recover(
+                    expected_spec=spec, expected_run_id=expected_run_id, expected_publication=expected_publication,
+                )
+            elif expected_run_id is None:
                 result = controller.recover(expected_spec=spec)
             else:
                 result = controller.recover(expected_spec=spec, expected_run_id=expected_run_id)

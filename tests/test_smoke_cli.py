@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -385,6 +385,60 @@ class SmokeCommandTests(unittest.TestCase):
             replay_source_manifest_sha256=None,
         )
         self.controller.return_value.run.assert_called_once()
+
+    def test_publication_observer_requires_existing_external_storage_and_an_original_run(self) -> None:
+        scope = Mock(return_value=nullcontext())
+        options = dict(lab_path=LAB_PATH, state_path=STATE_PATH, world_path=WORLD_PATH)
+        with self.assertRaisesRegex(ConfigurationError, "qualification run"):
+            smoke_cli.run_blackout_command("run", **options, publication_scope=scope)
+        with self.assertRaisesRegex(ConfigurationError, "original run"):
+            smoke_cli.run_blackout_command("recover", **options, control_factory=Mock(), publication_scope=scope)
+        with self.assertRaisesRegex(ConfigurationError, "independent Blackout evidence"):
+            smoke_cli.run_blackout_command("run", **options, control_factory=Mock(), publication_scope=scope)
+        self.controller.assert_not_called()
+        scope.assert_not_called()
+
+        lab = self.load_lab.return_value
+        lab.evidence_storage = smoke_cli.EvidenceStoragePolicy.from_mapping(evidence_storage_data())
+        self.journal.return_value.deployment_sha256 = lab.sha256
+        binding = Mock(root=Path(lab.evidence_storage.directory))
+        factory = Mock(return_value=SmokeLibvirtControl(lab, self.journal.return_value))
+        with (patch.object(smoke_cli, "_bind_blackout_evidence", return_value=nullcontext(binding)) as bound,
+              patch("chameleon.smoke_control.SmokeLibvirtControl", SmokeLibvirtControl)):
+            smoke_cli.run_blackout_command("run", **options, control_factory=factory, publication_scope=scope)
+        bound.assert_called_once_with(lab, self.state, allow_new=False)
+        publisher = self.controller.call_args.kwargs["publisher"]
+        original = self.evidence.return_value.publish_terminal
+        original.return_value = EvidenceStatus.PARTIAL
+        budget = Mock()
+        self.assertIs(publisher.publish_terminal(self.record, budget), EvidenceStatus.PARTIAL)
+        scope.assert_called_once_with(self.record, budget)
+        original.assert_called_once_with(self.record, budget)
+        original.side_effect = OSError("failed write")
+        with self.assertRaises(OSError):
+            publisher.publish_terminal(self.record, budget)
+        scope.return_value = suppress(OSError)
+        with self.assertRaisesRegex(ConfigurationError, "suppressed"):
+            publisher.publish_terminal(self.record, budget)
+
+    def test_pinned_recovery_passes_the_original_publication_to_the_controller(self) -> None:
+        lab = self.load_lab.return_value
+        lab.evidence_storage = smoke_cli.EvidenceStoragePolicy.from_mapping(evidence_storage_data())
+        prior = replace(self.record, pending=True, publication_pending=True)
+        options = dict(lab_path=LAB_PATH, state_path=STATE_PATH, world_path=WORLD_PATH, expected_publication=prior)
+        for action, run_id in (("run", prior.run_id), ("recover", "b" * 32), ("recover", None)):
+            with self.subTest(action=action, run_id=run_id), self.assertRaisesRegex(ConfigurationError, "same run"):
+                smoke_cli.run_blackout_command(action, **options, expected_run_id=run_id)
+        self.load_lab.assert_not_called()
+        self.controller.return_value.recover.return_value = self.record
+        binding = Mock(root=Path(lab.evidence_storage.directory))
+        with patch.object(smoke_cli, "_bind_blackout_evidence", return_value=nullcontext(binding)) as bound:
+            code, result = smoke_cli.run_blackout_command("recover", **options, expected_run_id=prior.run_id)
+        self.assertEqual((code, result["status"]), (0, "recovered"))
+        bound.assert_called_once_with(lab, self.state, allow_new=False)
+        self.controller.return_value.recover.assert_called_once_with(
+            expected_spec=prior.spec, expected_run_id=prior.run_id, expected_publication=prior,
+        )
 
     def test_qualification_factory_cannot_change_replay_or_recovery(self) -> None:
         factory = Mock()
