@@ -341,6 +341,14 @@ def main(argv: list[str] | None = None) -> int:
     paired_startup.add_argument("--run", required=True, help="Recorded run UUID as 32 lowercase hex characters")
     paired_startup.add_argument("--manifest-sha256", required=True, help="Independently retained evidence manifest SHA-256")
     paired_startup.add_argument("--evidence-root", type=Path, help="Private evidence root for separate storage or a backup")
+    interruption = paired_actions.add_parser(
+        "verify-interruption", allow_abbrev=False, help="Check a pinned interruption receipt against both runs and journals",
+    )
+    interruption.add_argument("--lab", required=True, type=Path, help="Protected original paired operator enrollment JSON")
+    interruption.add_argument("--state", required=True, type=Path, help="Existing private paired state directory")
+    interruption.add_argument("--receipt", required=True, type=Path, help="Original saved interruption qualification output")
+    interruption.add_argument("--receipt-sha256", required=True, help="Independently retained SHA-256 of the receipt bytes")
+    interruption.add_argument("--evidence-root", type=Path, help="Private evidence root for separate storage or a backup")
     for action, description in (
         ("run", "Run the reviewed paired network fixture"),
         ("recover", "Recover the paired lab's pending controller record"),
@@ -1009,6 +1017,14 @@ def main(argv: list[str] | None = None) -> int:
                 output = verify_paired_paused_report(
                     args.lab, args.state, run_id=args.run, report_sha256=args.report_sha256,
                     corroborate_journals=args.corroborate_journals,
+                )
+            elif args.action == "verify-interruption":
+                from .paired_interruption_receipt import verify_paired_interruption
+                from .paired_lab_config import load_paired_lab
+
+                output = verify_paired_interruption(
+                    args.state, load_paired_lab(args.lab), receipt=args.receipt, receipt_sha256=args.receipt_sha256,
+                    evidence_root=args.evidence_root,
                 )
             elif args.action == "verify-startup":
                 from .paired_lab_config import load_paired_lab

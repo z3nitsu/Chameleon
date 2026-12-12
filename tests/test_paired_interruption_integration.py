@@ -4,10 +4,14 @@
 from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
+import json
+from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
 from unittest.mock import patch
+from uuid import UUID
 
 from chameleon import paired_network_smoke_session as session, paired_tap_features as features
 from chameleon.config import ConfigurationError, decode_json_object
@@ -16,13 +20,15 @@ from chameleon.events import EventType
 from chameleon.evidence_manifest import canonical_json
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from chameleon.network_smoke_evidence import _CONSOLE_ID, _INTERRUPTED_LIMITATION
-from chameleon.network_smoke_store import read_paired_packet_prefix
+from chameleon.network_smoke_store import PACKET_PREFIX_PCAP_ARTIFACT, TRANSPORT_PCAP_ARTIFACT, read_paired_packet_prefix
 from chameleon.packet_capture_pcap import PacketCapturePcap, iter_managed_pcap
 from chameleon.paired_dns_capture import PairedDnsCaptureCheckpoint
 from chameleon.paired_dns_capture_evidence import PairedPacketPrefix
+from chameleon.paired_interruption_receipt import verify_paired_interruption
 from chameleon.paired_startup_journals import verify_paired_startup_journals
 from tools import qualify_paired_interruption as qualification
 from test_network_smoke_files_evidence import _transcript
+import test_paired_admission as admission
 from test_paired_dns_measurement import udp_checksum_frame
 import test_paired_network_smoke_backend as provider
 import test_paired_packet_prefix_session as fixture
@@ -51,6 +57,7 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
                                     simulator=replace(lab.simulator, peer_boot=policy))
 
     def _run_with_checkpoint(self, checkpoint, *, on_tap_sample=None):
+        completed_captures = len(self.dns.finish_budgets)
         active = self.dns.session()
         active._controller(allow_new=True)
         self.fixture._observe_drain(checkpoint)
@@ -58,7 +65,7 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         observer = qualification._InterruptAfterExchange(self.scenario.lab, cancel)
         with patch.object(provider, "transcript", return_value=_transcript(0)[:3]):
             record = active.run(on_packet_checkpoint=observer, cancellation=cancel, on_tap_sample=on_tap_sample)
-        self.assertEqual(self.dns.finish_budgets, [])
+        self.assertEqual(len(self.dns.finish_budgets), completed_captures)
         self.assertFalse(self.dns.handle_open)
         self.assertEqual(self.scenario.states, {fixture.ANALYSIS: "blank", fixture.SIMULATOR: "blank"})
         # Verify the real temporary journal owner outside the scripted provider's UID mapping.
@@ -84,7 +91,7 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
     def _verify(self, record, prefix):
         return qualification._verify_run(self.scenario.root, self.scenario.evidence, self.scenario.lab, record, prefix)
 
-    def test_completed_source_with_tcp_and_dns_is_an_eligible_reference_only_at_its_pin(self):
+    def _complete_reference(self):
         self.dns.configure_capture(include_tcp=True)
         result = self.dns.result
         writer = PacketCapturePcap()
@@ -95,12 +102,74 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         with patch.object(provider, "transcript", return_value=_transcript(0)[:3]):
             record = self.dns.session(capture_tcp=True).run()
         self.assertEqual((record.outcome, record.exit_code), (Outcome.COMPLETED, 0))
+        self.assertEqual(len(self.dns.finish_budgets), 1)
+        with patch.object(type(self.scenario.root), "lstat", self.dns.real_lstat):
+            digest = self.scenario.bundle().manifest.sha256
+            qualification._verify_reference(
+                self.scenario.root, self.scenario.evidence, self.scenario.lab, record.run_id, digest,
+            )
+        return record.run_id, digest
+
+    def test_completed_source_with_tcp_and_dns_is_an_eligible_reference_only_at_its_pin(self):
+        reference, _ = self._complete_reference()
         self.enterContext(patch.object(type(self.scenario.root), "lstat", self.dns.real_lstat))
-        bundle = self.scenario.bundle()
-        args = self.scenario.root, self.scenario.evidence, self.scenario.lab, record.run_id
-        qualification._verify_reference(*args, bundle.manifest.sha256)
         with self.assertRaisesRegex(ConfigurationError, "digest"):
-            qualification._verify_reference(*args, "0" * 64)
+            qualification._verify_reference(
+                self.scenario.root, self.scenario.evidence, self.scenario.lab, reference, "0" * 64,
+            )
+
+    def _next_run(self):
+        # Rebind the scripted provider's console paths and domain definitions. Both
+        # sessions use the original state, enrollment, controller and role journals.
+        scenario = self.scenario
+        pair = scenario.fixture
+        previous = scenario.run_id
+        run_id = scenario.run_id = "2" * 32
+        self.enterContext(patch.object(provider.controller, "uuid4", return_value=UUID(run_id)))
+        self.enterContext(patch.object(admission, "_RUN", run_id))
+        pair.before, pair.after = admission.host_facts(100, 120), admission.host_facts(140, 170)
+        provider.backend.inspect_connected_link_before_capture.return_value = pair.before
+
+        def rebind(xml):
+            return xml.replace(previous.encode(), run_id.encode())
+
+        for role, inactive, active in (
+            (fixture.ANALYSIS, admission.a._INACTIVE, admission.a._ACTIVE),
+            (fixture.SIMULATOR, admission.s.INACTIVE, admission.s.ACTIVE),
+        ):
+            paused = scenario.paused[role]
+            output = paused.enrollment.output_identity
+            enrolled = replace(
+                paused.enrollment, run_id=run_id, inactive_sha256=sha256(rebind(inactive)).hexdigest(),
+                output_path=paused.enrollment.output_path.replace(previous, run_id),
+                output_identity=replace(output, inode=output.inode + 100),
+            )
+            projection = replace(
+                paused.active, domain_xml_sha256=sha256(rebind(active)).hexdigest(),
+                domain_without_interface=rebind(paused.active.domain_without_interface),
+            )
+            process = paused.qemu
+            arguments = replace(process.link.arguments, domain_xml_sha256=projection.domain_xml_sha256)
+            runtime = replace(
+                process, start_ticks=process.start_ticks + 100, link=replace(process.link, arguments=arguments),
+                threads=tuple(replace(thread, start_ticks=thread.start_ticks + 100) for thread in process.threads),
+            )
+            serial, diagnostics = scenario.writers[role]
+            serial = replace(serial, run_id=run_id, runtime=runtime, output=enrolled.output_identity)
+            diagnostics = replace(diagnostics, run_id=run_id, runtime=runtime)
+            paused = replace(paused, enrollment=enrolled, active=projection)
+            if role is fixture.ANALYSIS:
+                serial = replace(serial, active_xml_sha256=projection.domain_xml_sha256)
+                paused = replace(paused, attachment=replace(paused.attachment, run_id=run_id, runtime=runtime))
+                pair.analysis, pair.a_paused = enrolled, paused
+            else:
+                paused = replace(paused, qemu=runtime)
+                pair.simulator, pair.s_paused = enrolled, paused
+            scenario.writers[role] = serial, diagnostics
+            scenario.paused[role] = paused
+        analysis, simulator = scenario.writers[fixture.ANALYSIS], scenario.writers[fixture.SIMULATOR]
+        scenario.logs = provider.PairedDirectLogFacts(pair.provider, analysis[0], simulator[0], analysis[1], simulator[1])
+        self.dns.configure_capture()
 
     def test_interruption_retains_the_triggering_exchange_and_both_reset_acknowledgments(self):
         record, prefix = self._interrupt()
@@ -128,7 +197,7 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         self.assertEqual(report["guest_events"], len(events))
         self.assertIs(report["replay_refused"], True)
 
-    def test_tap_samples_are_limited_to_live_polls_before_interruption_and_cleanup(self):
+    def _interrupt_with_tap_samples(self):
         roster = self.scenario.paused
         topology = self.scenario.lab.analysis.topology
         device = features.TapFeatures(topology.analysis_ifindex, (), (), (), ())
@@ -163,9 +232,138 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         self.assertEqual(read.call_count, 2)
         self.assertEqual([row.drained_records for row in observed], [0, 1])
         self.assertEqual({row.run_id for row in observed}, {record.run_id})
-        self.assertEqual(self._verify(record, prefix)["packet_coverage"], "unavailable")
         report = qualification._tap_report(self.scenario.lab, prefix, reading, observed, reading)
         self.assertEqual([row["drained_records"] for row in report["live"]], [0, 1])
+        return record, prefix, report
+
+    def test_tap_samples_are_limited_to_live_polls_before_interruption_and_cleanup(self):
+        record, prefix, _ = self._interrupt_with_tap_samples()
+        self.assertEqual(self._verify(record, prefix)["packet_coverage"], "unavailable")
+
+    def _qualify(self, *, observe_taps=False):
+        reference, digest = self._complete_reference()
+        self._next_run()
+        if observe_taps:
+            record, prefix, taps = self._interrupt_with_tap_samples()
+        else:
+            record, prefix = self._interrupt()
+        self.assertNotEqual(record.run_id, reference)
+        state, evidence, lab = self.scenario.root, self.scenario.evidence, self.scenario.lab
+        qualification._verify_reference(state, evidence, lab, reference, digest)
+        result = self._verify(record, prefix)
+        if observe_taps:
+            result["tap_features"] = taps
+        self.scenario.registration.reset_mock()
+        self.scenario.bootstrap.reset_mock()
+        provider.backend.inspect_paired_direct_provider.reset_mock()
+        provider.backend.inspect_connected_link_before_capture.reset_mock()
+        return qualification.interruption_report(lab, reference, digest, result)
+
+    def _receipt(self, report):
+        path = Path(self.enterContext(TemporaryDirectory())).resolve() / "receipt.json"
+        raw = (json.dumps(report, sort_keys=True) + "\n").encode()
+        path.touch(mode=0o600)
+        path.write_bytes(raw)
+        return path, sha256(raw).hexdigest()
+
+    def _verify_history(self, receipt, digest, **options):
+        scenario = self.scenario
+
+        def snapshot():
+            return {path: (path.stat().st_mtime_ns, path.read_bytes())
+                    for path in (*scenario.root.rglob("*"), receipt) if path.is_file()}
+
+        files, mutations = snapshot(), tuple(scenario.mutations)
+        try:
+            return verify_paired_interruption(
+                scenario.root, scenario.lab, receipt=receipt, receipt_sha256=digest, **options,
+            )
+        finally:
+            self.assertEqual(snapshot(), files)
+            self.assertEqual(tuple(scenario.mutations), mutations)
+            scenario.registration.assert_not_called()
+            scenario.bootstrap.assert_not_called()
+            provider.backend.inspect_paired_direct_provider.assert_not_called()
+            provider.backend.inspect_connected_link_before_capture.assert_not_called()
+
+    def test_historical_readback_preserves_both_runs_and_checks_the_exact_receipt(self):
+        report = self._qualify()
+        path, digest = self._receipt(report)
+        result = self._verify_history(path, digest)
+        self.assertIs(result["ok"], True)
+        self.assertEqual(result["scope"], "paired-interruption-journals")
+        self.assertEqual(result["receipt_sha256"], digest)
+        self.assertIs(result["live_provider_checked"], False)
+        self.assertLess(result["reference_last_sequence"], result["interruption_first_sequence"])
+        self.assertIs(result["tap_features_recorded"], False)
+        for key in ("run_id", "reference", "manifest_sha256", "reference_manifest_sha256", "guest_events", "pcap_sha256"):
+            self.assertEqual(result[key], report[key])
+        with self.assertRaises(ConfigurationError):
+            self._verify_history(path, report["manifest_sha256"])
+        path.write_bytes(path.read_bytes() + b"\n")
+        with self.assertRaises(ConfigurationError):
+            self._verify_history(path, digest)
+        swapped = report | {
+            "manifest_sha256": report["reference_manifest_sha256"],
+            "reference_manifest_sha256": report["manifest_sha256"],
+        }
+        with self.assertRaises(ConfigurationError):
+            self._verify_history(*self._receipt(swapped))
+        altered = report | {"guest_events": report["guest_events"] + 1}
+        with self.assertRaises(ConfigurationError):
+            self._verify_history(*self._receipt(altered))
+
+    def test_historical_readback_checks_live_tap_samples_against_the_sealed_prefix(self):
+        report = self._qualify(observe_taps=True)
+        result = self._verify_history(*self._receipt(report), evidence_root=self.scenario.evidence)
+        self.assertIs(result["tap_features_recorded"], True)
+        report["tap_features"]["live"][-1]["drained_records"] = report["packet_records"]
+        with self.assertRaises(ConfigurationError):
+            self._verify_history(*self._receipt(report))
+
+    def test_historical_readback_rejects_changed_evidence_or_lost_resets_in_either_run(self):
+        report = self._qualify()
+        receipt = self._receipt(report)
+        self.assertIs(self._verify_history(*receipt)["ok"], True)
+        for key, artifact in (("reference", TRANSPORT_PCAP_ARTIFACT), ("run_id", PACKET_PREFIX_PCAP_ARTIFACT)):
+            run_id = report[key]
+            with self.subTest(run=key, change="pcap"):
+                path = self.scenario.evidence / run_id / f"artifact-{artifact}.raw"
+                original = path.read_bytes()
+                try:
+                    path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                    with self.assertRaises(ConfigurationError):
+                        self._verify_history(*receipt)
+                finally:
+                    path.write_bytes(original)
+            with self.subTest(run=key, change="reset"):
+                path = self.scenario.root / session._SIMULATOR_DB
+                original = path.read_bytes()
+                try:
+                    with closing(sqlite3.connect(path)) as db, db:
+                        self.assertEqual(db.execute(
+                            "UPDATE mutations SET acknowledged_utc = NULL WHERE operation = 'reset' AND run_id = ?",
+                            (run_id,),
+                        ).rowcount, 1)
+                    with self.assertRaises(ConfigurationError):
+                        self._verify_history(*receipt)
+                finally:
+                    path.write_bytes(original)
+
+    def test_historical_readback_requires_the_reference_to_precede_the_interruption(self):
+        report = self._qualify()
+        receipt = self._receipt(report)
+        with closing(sqlite3.connect(self.scenario.root / session._CONTROLLER_DB)) as db, db:
+            last = db.execute("SELECT MAX(sequence) FROM events").fetchone()[0]
+            self.assertGreater(db.execute(
+                "UPDATE events SET sequence = sequence + ? WHERE run_id = ?", (last, report["reference"]),
+            ).rowcount, 0)
+        qualification._verify_reference(
+            self.scenario.root, self.scenario.evidence, self.scenario.lab,
+            report["reference"], report["reference_manifest_sha256"],
+        )
+        with self.assertRaises(ConfigurationError):
+            self._verify_history(*receipt)
 
     def test_request_alone_is_retained_without_triggering_qualification_cancellation(self):
         checkpoint = self.fixture.checkpoint()
