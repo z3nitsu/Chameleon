@@ -14,10 +14,14 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from chameleon import network_smoke_init as init
+from chameleon.blackout_profile import BLACKOUT_QUIET_FIXTURE_ID, QUIET_RECEIPT
+from chameleon.events import EventType
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_DNS_QDISC_FIXTURE_SHA256, NETWORK_SMOKE_MEASUREMENT_FIXTURE_SHA256
 from chameleon.smoke_capture import decode_network_smoke_capture, decode_smoke_capture
+from chameleon.smoke_evidence import _read_smoke_console
 from chameleon.smoke_wait import WaitOutcome, decode_smoke_wait
 from fixtures import blackout_smoke_supervisor as supervisor
+import test_quiet_blackout_trace as quiet
 
 
 class _SelectedReads:
@@ -282,6 +286,53 @@ class TestBlackoutSmokeSupervisor(unittest.TestCase):
         restrict.assert_called_once_with(12, 0o600)
         stop.assert_not_called()
 
+    def test_drain_read_error_keeps_only_observed_bytes_and_withholds_exit(self):
+        prefix = quiet.START + quiet.WRITE[:16]
+        for descriptors, chunks, stdout_bytes, trace_bytes, kinds in (
+            ([12], [], None, None, ()),
+            ([10, 12], [QUIET_RECEIPT], QUIET_RECEIPT, None, ()),
+            ([12, 12], [quiet.START], None, quiet.START, (EventType.PROCESS_START,)),
+            ([12, 10, 10], [prefix, QUIET_RECEIPT[:20]], QUIET_RECEIPT[:20], prefix, (EventType.PROCESS_START,)),
+            ([12, 10, 12, 11], [quiet.START, QUIET_RECEIPT, quiet.CLEAN[len(quiet.START):]],
+             QUIET_RECEIPT, quiet.CLEAN, (EventType.PROCESS_START, EventType.PROCESS_EXIT)),
+        ):
+            with self.subTest(descriptors=descriptors), BytesIO() as hold:
+                selected = MagicMock()
+                selected.__enter__.return_value = _SelectedReads([descriptors])
+                process = SimpleNamespace(stdout=10, stderr=11, returncode=None)
+                error = OSError(errno.EIO, "/private/" + "x" * supervisor.WAIT_LIMIT)
+                with (
+                    patch.object(supervisor.selectors, "DefaultSelector", return_value=selected),
+                    patch.object(supervisor, "monotonic", return_value=0),
+                    patch.object(supervisor, "_wrapper_exited", return_value=False),
+                    patch.object(supervisor.os, "read", side_effect=[*chunks, error]),
+                    patch.object(supervisor.os, "fchmod", create=True),
+                    patch.object(supervisor, "_stop_wrapper", return_value=0) as stop,
+                ):
+                    result = supervisor._drain(process, 12, hold, 1)
+                stop.assert_called_once_with(process)
+                console = BytesIO()
+                supervisor._emit(console, result)
+                raw = console.getvalue()
+                decoded = decode_smoke_capture(raw, artifact_id="console")
+                self.assertIsNone(decoded.problem)
+                stdout, trace, wait = decoded.frames
+                for frame, expected in ((stdout, stdout_bytes), (trace, trace_bytes)):
+                    self.assertEqual(frame.data, expected)
+                    self.assertEqual(frame.omission, "unavailable" if expected is None else None)
+                self.assertLessEqual(len(wait.data), supervisor.WAIT_LIMIT)
+                self.assertNotIn(b"/private", wait.data)
+                record = decode_smoke_wait(wait.data)
+                self.assertEqual((record.outcome, record.returncode), (WaitOutcome.UNAVAILABLE, None))
+                self.assertEqual((record.stderr, record.stderr_omission), (None, "unavailable"))
+                self.assertEqual(json.loads(wait.data)["failure"], {
+                    "stage": "trace-read", "kind": "os-error", "errno": errno.EIO,
+                })
+                observed = _read_smoke_console(raw, quiet.RUN, fixture_id=BLACKOUT_QUIET_FIXTURE_ID)
+                self.assertIsNone(observed.exit_code)
+                events = observed.trace.events if observed.trace is not None else ()
+                self.assertEqual(tuple(event.event_type for event in events), kinds)
+
     def test_timeout_and_overflow_preserve_distinct_wait_outcomes(self):
         for overflowing in (False, True):
             with self.subTest(overflowing=overflowing):
@@ -305,6 +356,25 @@ class TestBlackoutSmokeSupervisor(unittest.TestCase):
                 else:
                     read.assert_not_called()
                 stop.assert_called_once_with(process)
+
+    def test_pipe_restriction_failure_keeps_bytes_read_before_the_error(self):
+        selected = MagicMock()
+        selected.__enter__.return_value = _SelectedReads([[12]])
+        process = SimpleNamespace(stdout=10, stderr=11, returncode=None)
+        with (
+            patch.object(supervisor.selectors, "DefaultSelector", return_value=selected),
+            patch.object(supervisor, "monotonic", return_value=0),
+            patch.object(supervisor, "_wrapper_exited", return_value=False),
+            patch.object(supervisor.os, "read", return_value=quiet.START),
+            patch.object(supervisor.os, "fchmod", side_effect=OSError(errno.EPERM, "private"), create=True),
+            patch.object(supervisor, "_stop_wrapper", return_value=-9) as stop,
+            BytesIO() as hold,
+        ):
+            result = supervisor._drain(process, 12, hold, 1)
+        stop.assert_called_once_with(process)
+        self.assertEqual((result.outcome, result.returncode), ("unavailable", None))
+        self.assertEqual(result.failure, supervisor._Failure("trace-read", "os-error", errno.EPERM))
+        self.assertEqual((result.trace.buffer, result.trace.omission), (quiet.START, None))
 
     def test_cleanup_wait_is_bounded_even_when_wrapper_does_not_reap(self):
         process = SimpleNamespace(pid=2468, wait=Mock(side_effect=subprocess.TimeoutExpired("strace", 1)))

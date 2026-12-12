@@ -149,6 +149,22 @@ class NetworkSmokeEvidenceTests(unittest.TestCase):
                 self.assertTrue(all(row.status is CoverageStatus.PARTIAL for row in observed.coverage))
                 self.seal(writer, observed, outcome="interrupted")
 
+    def test_failed_supervisor_retains_network_process_bytes_without_confirming_exit(self):
+        _, trace, stdout = transcript(0)
+        received = supervisor._Capture()
+        received.trace.append(trace)
+        received.stdout.append(stdout)
+        failed = supervisor._Capture.unavailable(supervisor._Failure("trace-read", "os-error", 5), retained=received)
+        output = BytesIO()
+        supervisor._emit(output, failed, prefix=supervisor._NETWORK_PREFIX)
+        writer, observed = self.observe("a", output.getvalue())
+        self.assertIsNone(observed.exit_code)
+        self.assertIsNone(observed.exit_event)
+        self.assertIs(observed.evidence, EvidenceStatus.PARTIAL)
+        self.assertTrue(all(row.status is CoverageStatus.PARTIAL for row in observed.coverage))
+        bundle = self.seal(writer, observed, outcome="failed")
+        self.assertEqual(b"".join(bundle.inspect(event.raw_ref) for event in bundle.verify()), trace)
+
     def test_reversed_guest_clock_keeps_positives_without_coverage(self):
         raw, _, _ = transcript(0, end_time=b"1760000999.900000")
         writer, observed = self.observe("a", raw)

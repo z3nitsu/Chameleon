@@ -107,10 +107,16 @@ class _Capture:
     failure: _Failure | None = None
 
     @classmethod
-    def unavailable(cls, failure: _Failure) -> "_Capture":
+    def unavailable(cls, failure: _Failure, *, retained: "_Capture | None" = None) -> "_Capture":
+        # A failed wait cannot certify an exit. Preserve bounded bytes already
+        # read from the two observation streams, including an explicit overflow.
         capture = cls(failure=failure)
-        for stream in (capture.stdout, capture.trace, capture.stderr):
-            stream.omission = "unavailable"
+        if retained is not None:
+            capture.stdout, capture.trace = retained.stdout, retained.trace
+        for stream in (capture.stdout, capture.trace):
+            if not stream.buffer and stream.omission is None:
+                stream.omission = "unavailable"
+        capture.stderr.omission = "unavailable"
         return capture
 
 
@@ -174,16 +180,20 @@ def _apply_guest_limits() -> None:
         resource.setrlimit(limit, (cap, cap))
 
 
-def _launch(trace_path: Path, fixture_path: str = FIXTURE) -> subprocess.Popen:
+def _trace_command(trace_path: Path, fixture_path: str) -> list[str]:
     syscalls = _FIXTURE_SYSCALLS.get(fixture_path)
     if syscalls is None:
         raise SupervisionError("Fixture path is outside the reviewed launch roster")
+    return [
+        STRACE, "-f", "-ttt", "-y", "-s", "128", "-q", "--kill-on-exit",
+        "-e", f"trace={syscalls}", "-o", str(trace_path), "--",
+        PYTHON, "-I", "-S", "-B", fixture_path,
+    ]
+
+
+def _launch(trace_path: Path, fixture_path: str = FIXTURE) -> subprocess.Popen:
     return subprocess.Popen(
-        [
-            STRACE, "-f", "-ttt", "-y", "-s", "128", "-q", "--kill-on-exit",
-            "-e", f"trace={syscalls}", "-o", str(trace_path), "--",
-            PYTHON, "-I", "-S", "-B", fixture_path,
-        ],
+        _trace_command(trace_path, fixture_path),
         cwd="/",
         env={"LC_ALL": "C"},
         stdin=subprocess.DEVNULL,
@@ -237,6 +247,15 @@ def _drain(
 ) -> _Capture:
     capture = _Capture()
     try:
+        return _collect_streams(process, trace, hold, deadline, capture)
+    except (OSError, subprocess.SubprocessError) as error:
+        return _Capture.unavailable(_Failure.from_error("trace-read", error), retained=capture)
+
+
+def _collect_streams(
+    process: subprocess.Popen, trace: BinaryIO, hold: BinaryIO, deadline: float, capture: _Capture,
+) -> _Capture:
+    try:
         with selectors.DefaultSelector() as selected:
             selected.register(process.stdout, selectors.EVENT_READ, capture.stdout)
             selected.register(process.stderr, selectors.EVENT_READ, capture.stderr)
@@ -254,11 +273,11 @@ def _drain(
                     if not data:
                         selected.unregister(key.fileobj)
                         continue
+                    stream.append(data)
                     if stream is capture.trace and not hold.closed:
                         # Preserve the existing writer and prevent subsequent opens.
                         os.fchmod(key.fd, 0o600)
                         hold.close()
-                    stream.append(data)
                     if stream.omission:
                         capture.outcome = "capture-limit"
                         return capture
@@ -271,6 +290,7 @@ def _drain(
 
 def _capture(fixture_path: str = FIXTURE, digest: str = FIXTURE_SHA256) -> _Capture:
     stage = "invocation"
+    capture = None
     try:
         if (
             sys.platform != "linux"
@@ -294,9 +314,10 @@ def _capture(fixture_path: str = FIXTURE, digest: str = FIXTURE_SHA256) -> _Capt
             stack.enter_context(process.stdout)
             stack.enter_context(process.stderr)
             stage = "trace-read"
-            return _drain(process, trace, hold, deadline)
+            capture = _drain(process, trace, hold, deadline)
+        return capture
     except (SupervisionError, ImportError, OSError, subprocess.SubprocessError) as error:
-        return _Capture.unavailable(_Failure.from_error(stage, error))
+        return _Capture.unavailable(_Failure.from_error(stage, error), retained=capture)
 
 
 def _frame(console: BinaryIO, tag: bytes, data: bytes, omission: str | None = None, *, prefix: bytes = _PREFIX) -> None:

@@ -26,6 +26,8 @@ Read the enrolled console after independently confirming guest shutdown. Set the
 
 The decoder retains earlier validated frames when later framing fails and reports an incomplete or overflowing console explicitly. The digest checks transport consistency. The console report records framing and stream presence independently of coverage, containment, or experiment outcome. Interpret stdout, trace observations and launcher status under their respective source and clock limitations.
 
+If a supervisor read fails, it keeps the bounded stdout and trace prefixes it already received. An unread stream is unavailable. An overflowing stream is omitted in full with the reason `limit`. The unavailable wait record carries a bounded failure stage, kind and optional error number. Even a retained terminal trace line cannot establish the fixture exit or complete coverage without a valid wait record. The same rule applies to network smoke captures. Existing guest images retain their original supervisor. Rebuild and enroll a new image to use the updated receiver.
+
 The trace parser supports the fixed launch paths and arguments and the reviewed `activity.txt` scratch path. It requires successful calls for file effects, terminal wait markers for process exits, and matching fork and exec records for parent links. It leaves unsupported and ambiguous observations explicit. Event locators refer to the retained strace bytes, including the original fork and exec span for an attributed child. Wait receipts describe the supervisor's direct child, strace. Observed tracee exit and fixture self-report are recorded separately. [Fixture contract](../fixtures/README.md)
 
 ### Verify retained Blackout observations
@@ -44,6 +46,17 @@ The `retained-blackout-observations` report gives the recorded evidence status a
 The `blackout-quiet` fixture prints one completion receipt. Its trace collector verifies a single reviewed process lifetime, the exact stdout pipe write, read-only opens, and normal exit. Complete coverage requires the original supervisor framing, matching receipt and exit evidence, and uninterrupted capture. An unexpected traced syscall, extra process, malformed trace, or incomplete capture keeps any verified positive observations and withholds file absence. [Enrolling the quiet control](INSTALL.md#enroll-the-quiet-control) · [Trace profile](../chameleon/blackout_profile.py)
 
 For a complete quiet run, `verify-blackout-observations` returns three `observed_absence` coverage records for file creation, modification, and deletion in the retained guest trace. Each record gives the guest-clock window and supporting trace artifact. Partial and unavailable quiet runs return an empty `observed_absence` list. The research timeline verifies quiet observations before showing their coverage. Strict cross-run comparison retains its controller-clock and fixture-identity requirements. [Comparison policy](COMPARISON.md)
+
+#### Exercise the quiet collector on Linux
+
+Run the opt-in test in an isolated unprivileged worker with only loopback, `NoNewPrivileges`, private temporary storage and permission to trace its own child. Provide the root-owned, read-only [quiet fixture](../fixtures/blackout_quiet.py) at `/fixture/blackout_quiet.py` inside the worker and the reviewed programs at `/usr/bin/python3.14` and `/usr/bin/strace`. From the repository root run
+
+```sh
+CHAMELEON_NATIVE_QUIET_TRACE=1 /usr/bin/python3.14 -B -m unittest discover \
+  -s tests -p 'test_quiet_blackout_linux.py' -v
+```
+
+The test runs the original tracer command and FIFO receiver. The positive case verifies both process events and all three scoped file absences. A second case injects a read error at trace EOF and checks the original trace bytes. A third lowers the receiver's trace budget to one byte to exercise overflow. Both fault cases must withhold absence, exit confirmation and replay. The private test store uses synthetic deployment metadata. Guest boot, credential changes and snapshot recovery require separate VM qualification.
 
 ### Controller lifecycle records
 
