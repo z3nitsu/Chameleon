@@ -3,18 +3,17 @@
 
 from dataclasses import asdict, dataclass
 from hashlib import sha256
-import os
 from pathlib import Path
-import stat
 from typing import TYPE_CHECKING, Literal, cast
 
 from .comparison import MAX_REPORT_BYTES, MAX_RUNS_PER_COHORT, ComparisonError, ComparisonLimitError, compare_bundles
 from .config import ConfigurationError, decode_json_object
 from .events import EventValidationError
-from .evidence import EvidenceBundle, _read_regular
+from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json, experiment_id
 from .fixture_profile_report import report_fixture_profiles
 from .normalization import BLACKOUT_NORMALIZATION_VERSION, NORMALIZATION_VERSION, NormalizationError
+from .saved_report import SavedReportTooLarge, read_saved_report
 if TYPE_CHECKING:
     from .research_api import _EvidenceRoot
 
@@ -59,38 +58,13 @@ class _SavedComparison:
     normalization_version: int | None
 
 
-def _file_state(info: os.stat_result, *, exact: bool) -> tuple[int, ...]:
-    identity = (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), info.st_nlink, info.st_size)
-    if exact:
-        attributes = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        return (*identity, info.st_mode, info.st_mtime_ns, info.st_ctime_ns, attributes)
-    return identity
-
-
 def _read_report(path: Path) -> bytes:
     try:
-        initial = path.lstat()
-        if getattr(initial, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ReportVerificationError("Saved report must be a bounded regular, unlinked file.")
-        if initial.st_size > MAX_SAVED_REPORT_BYTES:
-            raise ReportVerificationError("Saved report exceeds the comparison byte limit.", reason="limit")
-        with _read_regular(path, MAX_SAVED_REPORT_BYTES) as stream:
-            opened = os.fstat(stream.fileno())
-            if _file_state(opened, exact=False) != _file_state(initial, exact=False):
-                raise ReportVerificationError("Saved report changed while opening.")
-            raw = stream.read(MAX_SAVED_REPORT_BYTES + 1)
-            # Windows path and descriptor timestamps need separate brackets.
-            if (
-                len(raw) != initial.st_size
-                or _file_state(os.fstat(stream.fileno()), exact=True) != _file_state(opened, exact=True)
-                or _file_state(path.lstat(), exact=True) != _file_state(initial, exact=True)
-            ):
-                raise ReportVerificationError("Saved report changed during reading.")
-    except ReportVerificationError:
-        raise
-    except (OSError, ValueError):
-        raise ReportVerificationError("Saved report must be a bounded regular, unlinked file.") from None
-    return raw
+        return read_saved_report(path, MAX_SAVED_REPORT_BYTES)
+    except SavedReportTooLarge:
+        raise ReportVerificationError("Saved report exceeds the comparison byte limit.", reason="limit") from None
+    except EvidenceError as exc:
+        raise ReportVerificationError(str(exc)) from None
 
 
 def _parse_saved_report(raw: bytes) -> _SavedComparison:
