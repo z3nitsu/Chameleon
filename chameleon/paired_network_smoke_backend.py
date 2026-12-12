@@ -27,7 +27,7 @@ from .network_smoke_store import NetworkSmokeEvidenceStore
 from .paired_admission import PairedPausedObservation, _read_only_provider, _require_visible_pair, observe_paused_pair
 from .paired_direct_logs import inspect_paired_direct_provider
 from .paired_dns_capture import PairedDnsCapture, open_paired_dns_capture
-from .paired_dns_capture_evidence import PairedDnsCaptureEvidence
+from .paired_dns_capture_evidence import PairedDnsCaptureEvidence, PairedPacketPrefix
 from .paired_host_admission import PairedHostAdmission
 from .paired_http_evidence import PairedHttpEvidence, PairedHttpEvidenceError, require_paired_http_startup_source
 from .paired_domain_control import (
@@ -201,7 +201,7 @@ class PairedNetworkSmokeBackend:
         self._capture_tcp = capture_tcp
         self._dns_stack = ExitStack()
         self._dns: PairedDnsCapture | None = None
-        self._dns_result: PairedDnsCaptureEvidence | None = None
+        self._dns_result: PairedDnsCaptureEvidence | PairedPacketPrefix | None = None
         self._capture_http = capture_http
         self._http_simulator: PausedPairedSimulatorFacts | None = None
         self._http_result: PairedHttpEvidence | None = None
@@ -593,28 +593,55 @@ class PairedNetworkSmokeBackend:
                 remaining = max(0.0, budget.deadline - monotonic())
                 sleep(min(_HTTP_RELAY_GRACE_SECONDS, remaining / 2))
             self._simulator.stop(budget)
-        except BaseException:
-            with suppress(Exception):
+        except BaseException as stop_error:
+            capture = self._dns
+            try:
                 self._close_dns()
+            except Exception as close_error:
+                stop_error.add_note(f"Packet collector close failed ({type(close_error).__name__})")
+            # Recovery may start in a new process. Preserve only bytes already
+            # checked during an admitted run, without reading another frame.
+            try:
+                if capture is not None and self._resumed is not None and (
+                    self._analysis.has_admitted_resume(budget.run_id, self._resumed)
+                ):
+                    self._retain_packet_prefix(capture)
+                self._stage_dns(budget)
+            except Exception as stage_error:
+                raise stop_error from stage_error
             raise
 
     def _close_dns(self) -> None:
         self._dns = None
         self._dns_stack.close()
 
+    def _retain_packet_prefix(self, capture: PairedDnsCapture) -> None:
+        checkpoint = capture.checkpoint
+        if checkpoint is not None and self._dns_result is None:
+            self._dns_result = PairedPacketPrefix.from_checkpoint(checkpoint, include_tcp=self._capture_tcp)
+
     def _finish_dns(self, budget: Budget) -> None:
-        if self._dns is None:
+        capture = self._dns
+        if capture is None:
             return
         try:
-            result = self._dns.finish(budget)
-        finally:
-            self._close_dns()
-        self._dns_result = PairedDnsCaptureEvidence.from_capture(result, include_tcp=self._capture_tcp)
+            try:
+                result = capture.finish(budget)
+            finally:
+                # Exiting the namespace pin performs the final identity check.
+                self._close_dns()
+            self._dns_result = PairedDnsCaptureEvidence.from_capture(result, include_tcp=self._capture_tcp)
+        except Exception:
+            self._retain_packet_prefix(capture)
+            raise
 
     def _stage_dns(self, budget: Budget) -> None:
         if self._dns_result is not None:
             budget.check()
-            self._evidence.stage_dns_capture(budget.run_id, self._dns_result)
+            if isinstance(self._dns_result, PairedPacketPrefix):
+                self._evidence.stage_packet_prefix(budget.run_id, self._dns_result)
+            else:
+                self._evidence.stage_dns_capture(budget.run_id, self._dns_result)
             self._dns_result = None
 
     def _stage_readiness(self, budget: Budget) -> PairedSimulatorReady | None:
@@ -690,30 +717,41 @@ class PairedNetworkSmokeBackend:
             self._evidence.stage_qdisc_capture(budget.run_id, self._qdisc_result)
             self._qdisc_result = None
 
-    def finalize(self, spec: RunSpec, budget: Budget, *, interrupted: bool) -> EvidenceStatus:
-        self.validate(spec, budget)
+    def _finish_packet_socket(self, budget: Budget) -> None:
         analysis = self._resumed
         try:
             if self._dns is not None and analysis is not None and self._analysis.has_admitted_resume(budget.run_id, analysis):
                 self._finish_dns(budget)
         finally:
             self._close_dns()
-            ready = self._stage_readiness(budget)
-            staged = self._evidence.has_capture(budget.run_id)
-            admitted = analysis is not None and (not staged or self._http_simulator is not None) and (
-                self._analysis.has_admitted_resume(budget.run_id, analysis)
-            )
+
+    def _finish_consoles(self, budget: Budget, ready: PairedSimulatorReady | None) -> None:
+        analysis = self._resumed
+        staged = self._evidence.has_capture(budget.run_id)
+        if analysis is None or (staged and self._http_simulator is None):
+            return
+        if self._analysis.has_admitted_resume(budget.run_id, analysis):
             try:
-                if admitted:
-                    self._finish_http(budget, ready)
+                self._finish_http(budget, ready)
             finally:
-                if analysis is not None and admitted and not staged:
+                if not staged:
                     capture = self._analysis.capture_admitted(budget, analysis)
                     self._evidence.stage_capture(budget.run_id, capture, interrupted=True)
-                self._stage_dns(budget)
-                self._stage_http(budget)
-            self._finish_qdisc(budget, ready)
-            self._stage_qdisc(budget)
+
+    def finalize(self, spec: RunSpec, budget: Budget, *, interrupted: bool) -> EvidenceStatus:
+        self.validate(spec, budget)
+        # Attempt each independent commit even if a sibling read or write fails.
+        # The controller records the error and still owns the reset decision.
+        with ExitStack() as pending:
+            pending.callback(self._stage_qdisc, budget)
+            pending.callback(self._stage_http, budget)
+            pending.callback(self._stage_dns, budget)
+            try:
+                self._finish_packet_socket(budget)
+            finally:
+                ready = self._stage_readiness(budget)
+                pending.callback(self._finish_qdisc, budget, ready)
+                self._finish_consoles(budget, ready)
         return self._evidence.observation(budget.run_id, interrupted=interrupted).evidence_status
 
     def reset(self, spec: RunSpec, budget: Budget) -> None:

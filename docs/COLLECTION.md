@@ -112,6 +112,12 @@ Set `capture_tcp=True` together with `capture_dns=True` to collect TCP setup for
 
 The combined profile records `host-pcap` version 2 and seals its own transport PCAP and capture metadata. Replay requires the original profile and verifies the reconstructed observations from the retained frames. Positive DNS and TCP observations carry partial coverage over their recorded timestamp extent. The [Ghost Internet run and replay](STATUS.md#worlds-and-evidence) recorded both parts of this profile on KVM.
 
+### Interrupted packet collection
+
+If the socket fails after analysis resumes, the controller can retain the sequence of batches for which the namespace and exclusive socket checks succeeded before and after each batch. An interrupted batch contributes no frames. Failure of the final namespace check also withholds the completed capture. The [diagnostic prefix](EVIDENCE.md#integrity-and-limits) supplies no packet events, timing results, corroboration or replay eligibility. The analysis trace and simulator HTTP log are collected independently.
+
+The prefix stays in memory during normal collection. On a handled failure, the controller attempts to stage it under the run's original admission before reset. If stop fails, the run remains pending and the prefix can be published only after verified recovery. Process death before the staging commit, an exhausted cleanup deadline or a failed write can leave no prefix.
+
 ### Inspect paired packets
 
 Use the original manifest digest to inspect all retained analysis TAP packets, or choose one by its one-based PCAP record number. The second command also returns the original 16-byte record header and frame as `raw_base64`. Keep the output private if it includes sensitive packet contents.

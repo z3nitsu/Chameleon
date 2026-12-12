@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise interrupted packet collection through paired journals, cleanup and publication."""
+
+from contextlib import contextmanager
+from dataclasses import replace
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+from chameleon import network_smoke_store as storage
+from chameleon import paired_network_smoke_backend as backend, paired_network_smoke_session as session
+from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome
+from chameleon.evidence_manifest import CoverageStatus
+from chameleon.events import EventType
+from chameleon.network_smoke_evidence import NETWORK_SMOKE_TRACE_COLLECTOR
+from chameleon.packet_capture_pcap import iter_managed_pcap
+from chameleon.paired_dns_capture import PairedDnsCaptureCheckpoint, PairedDnsCaptureError
+from chameleon.pcap import PCAP_COLLECTOR
+from chameleon.smoke_journal import Mutation
+from chameleon.virtualization import PreflightError
+import test_paired_network_smoke_dns_session as dns_fixture
+import test_paired_network_smoke_http_session as http_fixture
+
+
+ANALYSIS, SIMULATOR = dns_fixture.ANALYSIS, dns_fixture.SIMULATOR
+
+
+class PairedPacketPrefixSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.dns = dns_fixture.PairedNetworkSmokeDnsSessionTests()
+        self.addCleanup(self.dns.doCleanups)
+        self.dns.setUp()
+        self.scenario = self.dns.scenario
+        self.dns.checkpoint = None
+
+    def checkpoint(self):
+        # The final frame arrived after the last successful socket recheck.
+        result = self.dns.result
+        last = tuple(iter_managed_pcap(result.pcap))[-1]
+        return PairedDnsCaptureCheckpoint(
+            run_id=result.run_id, before=result.before, after=replace(result.after, before_ns=320, after_ns=321),
+            pcap=result.pcap[:last.offset], packet_records=result.packet_records - 1, limit=None,
+            packet_auxdata=result.packet_auxdata[:-1],
+        )
+
+    def assert_interrupted(self, record, outcome, *, prefix, analysis=True):
+        self.assertEqual((record.outcome, record.cleanup, record.exit_code, record.pending),
+                         (outcome, CleanupStatus.VERIFIED, None, False))
+        self.assertFalse(self.dns.handle_open)
+        self.assertEqual(self.scenario.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        bundle = self.scenario.bundle()
+        self.scenario.assert_retained_host_admission(bundle, capture_scope=self.dns.scope)
+        events = bundle.verify()
+        self.assertEqual(bundle.manifest.outcome, outcome)
+        self.assertEqual(bundle.manifest.evidence_status, record.evidence)
+        self.assertEqual(any(event.collector == NETWORK_SMOKE_TRACE_COLLECTOR for event in events), analysis)
+        if analysis:
+            self.assertEqual(record.evidence, EvidenceStatus.PARTIAL)
+        self.assertFalse(any(event.collector.id == PCAP_COLLECTOR.id for event in events))
+        scopes = [scope for scope in bundle.manifest.coverage if scope.collector_id == PCAP_COLLECTOR.id]
+        expected = {EventType.DNS_QUERY, EventType.DNS_RESPONSE}
+        if self.dns.include_tcp:
+            expected.update((EventType.CONNECTION_ATTEMPT, EventType.CONNECTION_OUTCOME))
+        self.assertEqual({scope.event_type for scope in scopes}, expected)
+        self.assertEqual({scope.status for scope in scopes}, {CoverageStatus.UNAVAILABLE})
+        storage.verify_paired_packet_events(bundle, verified_events=events)
+        artifacts = {item.artifact_id for item in bundle.manifest.artifacts}
+        self.assertTrue(artifacts.isdisjoint({
+            storage.DNS_PCAP_ARTIFACT, storage.DNS_METADATA_ARTIFACT,
+            storage.TRANSPORT_PCAP_ARTIFACT, storage.TRANSPORT_METADATA_ARTIFACT,
+        }))
+        pair = {storage.PACKET_PREFIX_PCAP_ARTIFACT, storage.PACKET_PREFIX_METADATA_ARTIFACT}
+        if prefix is None:
+            self.assertTrue(artifacts.isdisjoint(pair))
+        else:
+            self.assertTrue(pair <= artifacts)
+            retained = storage.read_paired_packet_prefix(bundle)
+            self.assertEqual(retained.pcap, prefix.pcap)
+            self.assertEqual(retained.packet_auxdata, prefix.packet_auxdata)
+            self.assertEqual((retained.before, retained.after), (prefix.before, prefix.after))
+            self.assertEqual((retained.packet_records, retained.include_tcp), (prefix.packet_records, self.dns.include_tcp))
+            self.assertNotEqual(retained.pcap, self.dns.result.pcap)
+
+    def test_failed_finish_retains_only_the_last_verified_batch(self):
+        self.dns.checkpoint = checked = self.checkpoint()
+        with patch.object(self.dns, "finish", side_effect=PairedDnsCaptureError("final statistics unavailable")) as finish:
+            record = self.dns.session().run()
+        finish.assert_called_once()
+        self.assert_interrupted(record, Outcome.FAILED, prefix=checked)
+
+    def test_failed_context_exit_never_promotes_the_returned_mixed_capture(self):
+        self.dns.configure_capture(include_tcp=True)
+        self.dns.checkpoint = checked = self.checkpoint()
+
+        @contextmanager
+        def fail_exit(*args, **kwargs):
+            with self.dns.open_capture(*args, **kwargs) as capture:
+                yield capture
+            raise PairedDnsCaptureError("scripted final namespace recheck failure")
+
+        with patch.object(backend, "open_paired_dns_capture", side_effect=fail_exit):
+            record = self.dns.session(capture_tcp=True).run()
+        self.assertEqual(len(self.dns.finish_budgets), 1)
+        self.assert_interrupted(record, Outcome.FAILED, prefix=checked)
+
+    def cancel_with_http(self, checked):
+        http = http_fixture.PairedNetworkSmokeHttpSessionTests()
+        http.scenario = self.scenario
+        http.timeline, http.simulator_capture_budgets = [], []
+        simulator = self.scenario.lab.simulator
+        http.boot, http.peer = simulator.simulator_boot, simulator.peer_enrollment
+        http.base_prefix = self.scenario.prefix
+        http.rows = (http_fixture.LINE, http_fixture.line(msec="1735689600.125"))
+        http.configure_console()
+        self.scenario.cancel_analysis_after_ack = True
+        finish = self.dns.finish
+
+        def interrupted_finish(budget):
+            finish(budget)
+            self.dns.checkpoint = checked
+            raise PairedDnsCaptureError("scripted failure during cleanup")
+
+        with (
+            patch.object(session, "PairedDomainControl", side_effect=http.role_control),
+            patch.object(backend, "sleep", side_effect=http.relay_grace),
+            patch.object(self.dns, "finish", side_effect=interrupted_finish),
+        ):
+            active = session.PairedNetworkSmokeSession(
+                self.scenario.lab, self.scenario.root, operator_authorized=True, capture_dns=True, capture_http=True,
+            )
+            record = active.run(cancellation=Event())
+        self.assertEqual(len(self.dns.finish_budgets), 1)
+        self.assertIsNone(self.dns.finish_budgets[0].cancellation)
+        return record, http
+
+    def test_cancelled_finish_preserves_independent_http_and_analysis_evidence(self):
+        checked = self.checkpoint()
+        record, http = self.cancel_with_http(checked)
+        self.assert_interrupted(record, Outcome.CANCELLED, prefix=checked)
+        http.assert_http_bundle()
+
+    def test_lost_prefix_acknowledgement_does_not_block_independent_http_staging(self):
+        checked = self.checkpoint()
+        stage = storage.NetworkSmokeEvidenceStore.stage_packet_prefix
+
+        def lose_acknowledgement(store, run_id, prefix):
+            stage(store, run_id, prefix)
+            raise OSError("scripted lost acknowledgement after durable prefix commit")
+
+        with patch.object(storage.NetworkSmokeEvidenceStore, "stage_packet_prefix", new=lose_acknowledgement):
+            pending, http = self.cancel_with_http(checked)
+        self.assertEqual((pending.cleanup, pending.publication_pending, pending.pending), (CleanupStatus.VERIFIED, True, True))
+        self.assertFalse((self.scenario.evidence / pending.run_id).exists())
+        mutations = list(self.scenario.mutations)
+        self.dns.checkpoint = None
+        recovered = self.scenario.session().recover()
+        self.assertEqual(self.scenario.mutations, mutations)
+        self.assertEqual(recovered.run_id, pending.run_id)
+        self.assert_interrupted(recovered, Outcome.CANCELLED, prefix=checked)
+        http.assert_http_bundle()
+
+    def test_failed_stop_leaves_prefix_for_fresh_recovery_without_reopening_capture(self):
+        checked = self.checkpoint()
+        stop = dns_fixture._PollingRole.stop
+
+        def cancel_after_batch(budget):
+            self.dns.checkpoint = checked
+            budget.cancellation.set()
+            budget.check()
+
+        def fail_after_stop(role, budget):
+            stop(role, budget)
+            if role.role is SIMULATOR:
+                raise PreflightError("scripted readback failure after acknowledged simulator stop")
+
+        with (
+            patch.object(self.dns, "drain", side_effect=cancel_after_batch),
+            patch.object(dns_fixture._PollingRole, "stop", new=fail_after_stop),
+        ):
+            pending = self.dns.session().run(cancellation=Event())
+        self.assertEqual((pending.outcome, pending.cleanup, pending.pending), (Outcome.CANCELLED, CleanupStatus.FAILED, True))
+        self.assertFalse(self.dns.handle_open)
+        self.assertFalse((self.scenario.evidence / pending.run_id).exists())
+        self.dns.checkpoint = None
+        recovered = self.scenario.session().recover()
+        self.assertEqual(recovered.run_id, pending.run_id)
+        self.assertEqual(self.dns.open_profiles, [False])
+        self.assertEqual(self.dns.finish_budgets, [])
+        self.assert_interrupted(recovered, Outcome.CANCELLED, prefix=checked, analysis=False)
+
+    def test_unadmitted_resume_discards_even_a_well_formed_checkpoint(self):
+        self.scenario.cancel_analysis_before_intent = True
+        self.dns.checkpoint = self.checkpoint()
+        record = self.dns.session().run(cancellation=Event())
+        self.assertNotIn((ANALYSIS, Mutation.RESUME), self.scenario.mutations)
+        self.assertEqual(self.dns.finish_budgets, [])
+        self.assert_interrupted(record, Outcome.CANCELLED, prefix=None, analysis=False)
+
+    def test_failed_finish_without_a_checkpoint_does_not_invent_a_prefix(self):
+        with patch.object(self.dns, "finish", side_effect=PairedDnsCaptureError("no verified batch")) as finish:
+            record = self.dns.session().run()
+        finish.assert_called_once()
+        self.assert_interrupted(record, Outcome.FAILED, prefix=None)
