@@ -10,6 +10,7 @@ import unittest
 from chameleon import isolation_study_packet as packet
 from chameleon.evidence_manifest import EvidenceError
 from chameleon.native_workload_study import compare_native_workloads
+from cgroup_fixtures import with_memory_control
 from test_cgroup_workload_evidence import snapshot
 from test_isolation_study_packet import listener_observations, measured_observations
 from test_native_workload_study import extend_console, launch_profile
@@ -118,6 +119,27 @@ class IsolationWorkloadStudyTests(unittest.TestCase):
         a["initrd_sha256"], b["initrd_sha256"] = b["initrd_sha256"], a["initrd_sha256"]
         with self.assertRaisesRegex(EvidenceError, "boot inputs"):
             self._write(self.groups, result)
+
+    def test_compares_local_memory_events_only_under_matching_sampled_limits(self):
+        profile = launch_profile(tuple(entry.guest for group in self.groups for entry in group.guests))
+        original = replace(self.original, workload=replace(self.original.workload, launch_profile=profile))
+        repeat = _repeat(original)
+
+        def measured(result, limit, high=0):
+            workload = with_memory_control(result.workload, limit=limit, events=(0, high, 0, 0, 0))
+            return self._write(self.groups, replace(result, workload=workload))
+
+        first = measured(original, None)
+        second = measured(repeat, None, high=7)
+        report = compare_native_workloads((second, first), kind="isolation-study")
+        self.assertIsNone(report["workload_inputs"]["leaf_memory_limit_bytes"])
+        self.assertEqual([row["memory_control"]["events_delta"]["high"] for row in report["runs"]], [0, 7])
+        self.assertEqual([row["manifest_sha256"] for row in report["runs"]], [first[1], second[1]])
+        changed = measured(repeat, 2 << 30)
+        legacy = self._write(self.groups, original)
+        for series in ((first, changed), (legacy, second)):
+            with self.assertRaisesRegex(EvidenceError, r"memory\.max"):
+                compare_native_workloads(series, kind="isolation-study")
 
     def test_profile_serial_limit_bounds_every_stopped_console_in_the_last_environment(self):
         profile = launch_profile(tuple(entry.guest for group in self.groups for entry in group.guests))

@@ -21,7 +21,7 @@ _METRICS = (
     "lifetime_memory_peak_bytes", "logical_packet_bytes",
 )
 _LIMITATIONS = (
-    "Matching recorded inputs does not establish equal controller versions, host load or cgroup limits.",
+    "Verify controller versions, host load and effective cgroup limits separately.",
     "Guest argument digests include per-launch identifiers and file descriptors. Use them to locate the original launches.",
     "Monotonic windows require the same host boot and time namespace. Membership was checked only at sampled boundaries.",
     "Distinct scope digests do not prove exclusive use. Use a fresh dedicated cgroup for each run.",
@@ -55,6 +55,8 @@ def _read_run(path: Path, pin: str, kind: str) -> _Run:
         raise EvidenceError("Each workload requires a measured packet with exact process membership")
     if "launch_profile" in counters:
         inputs["launch_profile"] = counters["launch_profile"]
+    if "memory_control" in counters:
+        inputs["leaf_memory_limit_bytes"] = counters["memory_control"]["limit_bytes"]
 
     # Use the same marker bytes as the replay verifier. No directory rescan or
     # second lookup of untrusted files is needed to recover the inventory.
@@ -119,11 +121,16 @@ def compare_native_workloads(packets: tuple[tuple[Path, str], ...], *, kind: str
     runs = [_read_run(path, pin, kind) for path, pin in packets]
     runs.sort(key=lambda run: run.values["window_start_ns"])
     first = runs[0]
+    # A recorded null means the kernel returned "max". Older measurements omit the key.
+    unrecorded = object()
+    limit = first.inputs.get("leaf_memory_limit_bytes", unrecorded)
     scopes: set[str] = set()
     launches: set[str] = set()
     generations: set[tuple[int, int]] = set()
     argument_digests: set[str] = set()
     for run in runs:
+        if run.inputs.get("leaf_memory_limit_bytes", unrecorded) != limit:
+            raise EvidenceError("The leaf memory.max setting differs or was recorded for only some workloads")
         if run.boot_id != first.boot_id or run.version != first.version or run.inputs != first.inputs:
             raise EvidenceError("Workload packets differ in boot, format, broker version, guest assignment or enrolled inputs")
         if run.values["scope_sha256"] in scopes:
@@ -147,6 +154,12 @@ def compare_native_workloads(packets: tuple[tuple[Path, str], ...], *, kind: str
             raise EvidenceError("Guest start ticks contradict the workload observation order")
     rows = [run.values for run in runs]
     limitations = list(_LIMITATIONS)
+    if limit is unrecorded:
+        limitations.insert(0, "These measurements lack leaf memory.max readings and local memory event counters.")
+    else:
+        limitations.insert(0, "Leaf memory.max readings exclude ancestor limits and changes between samples.")
+        if limit is None:
+            limitations.insert(0, "A null leaf limit means the kernel reported max at each sample.")
     if "launch_profile" not in first.inputs:
         limitations.insert(0, "Legacy measurements lack a launch profile. Verify guest software and resource settings separately.")
     return {

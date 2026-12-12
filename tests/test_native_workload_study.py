@@ -19,6 +19,7 @@ from chameleon.qemu_native_firmware import parse_native_qemu_firmware
 from chameleon.qemu_native_launcher import NativeQemuLaunchPolicy
 from chameleon.qemu_udp_peer_batch import NativeUdpProbeBatchResult
 from chameleon.udp_peer_probe_batch_packet import _prepare_batch, verify_udp_probe_batch_packet
+from cgroup_fixtures import with_memory_control
 from test_cgroup_workload_evidence import snapshot
 from test_qemu_udp_probe_config import _firmware_document
 from test_udp_peer_probe_batch_packet import BOOT, _json, _pair, _retained
@@ -67,7 +68,7 @@ class NativeWorkloadStudyTests(unittest.TestCase):
         self.first = self._write(1)
 
     def _write(self, number, *, boot=BOOT, membership="exact", segment="alpha", legacy=(), first_generation=None,
-               profile=None):
+               profile=None, memory=None):
         run_id = f"{number:032x}"
         offset = 1000 * number
         pairs = (_pair("alpha", 1, physical_instance=segment), _pair("beta", 3))
@@ -92,6 +93,8 @@ class NativeWorkloadStudyTests(unittest.TestCase):
             before=sample(2, 4, 100, controller), admitted=sample(12, 14, 111, roster),
             retired=sample(101, 106, 180 + number, controller), launch_profile=profile,
         ) if membership else None
+        if memory is not None:
+            workload = with_memory_control(workload, **memory)
         resumes = tuple((member, t + offset) for member, t in zip(members, (16, 20, 28, 30), strict=True))
         result = NativeUdpProbeBatchResult(run_id, results, resumes, 22 + offset, workload)
         payloads, marker, _ = _prepare_batch(run_id, pairs, result)
@@ -162,6 +165,9 @@ class NativeWorkloadStudyTests(unittest.TestCase):
         self.assertEqual(report["workload_inputs_sha256"], sha256(canonical_json(inputs)).hexdigest())
         self.assertNotIn("/private/", out)
         self.assertNotIn("lack a launch profile", out)
+        self.assertNotIn("leaf_memory_limit_bytes", inputs)
+        self.assertIn("lack leaf memory.max", out)
+        self.assertTrue(all("memory_control" not in row for row in report["runs"]))
         self.assertTrue(all("launch_profile" not in row for row in report["runs"]))
         raw = json.loads((packets[0][0] / "workload-resources.json").read_bytes())
         self.assertEqual(raw["schema_version"], 3)
@@ -170,6 +176,40 @@ class NativeWorkloadStudyTests(unittest.TestCase):
             compare_native_workloads((self.first, packets[0]), kind="udp-batch")
         with self.assertRaisesRegex(EvidenceError, "exact process membership"):
             self._write(4, profile=profile, membership="count-only")
+
+    def test_cli_binds_the_sampled_leaf_limit_and_preserves_independent_event_deltas(self):
+        profile = self._profile()
+        for index, limit in enumerate((1 << 30, None)):
+            with self.subTest(limit=limit):
+                first = self._write(2 + 2 * index, profile=profile, memory={"limit": limit})
+                second = self._write(3 + 2 * index, profile=profile, memory={"limit": limit, "events": (2, 5, 1, 0, 0)})
+                code, out, err = self._cli(second, first)
+                self.assertEqual((code, err), (0, ""))
+                report = json.loads(out)
+                inputs = report["workload_inputs"]
+                self.assertEqual(inputs["leaf_memory_limit_bytes"], limit)
+                self.assertEqual(report["workload_inputs_sha256"], sha256(canonical_json(inputs)).hexdigest())
+                self.assertIn("ancestor", out)
+                self.assertEqual("kernel reported max" in out, limit is None)
+                self.assertNotIn("lack leaf memory.max", out)
+                before, after = report["runs"]
+                self.assertEqual([before["manifest_sha256"], after["manifest_sha256"]], [first[1], second[1]])
+                self.assertEqual(before["memory_control"]["events_delta"]["high"], 0)
+                self.assertEqual(after["memory_control"], {
+                    "limit_bytes": limit, "events_delta": {"low": 2, "high": 5, "max": 1, "oom": 0, "oom_kill": 0},
+                })
+
+    def test_cli_distinguishes_changed_unbounded_and_unrecorded_leaf_limits(self):
+        profile = self._profile()
+        finite = self._write(2, profile=profile, memory={"limit": 1 << 30})
+        changed = self._write(3, profile=profile, memory={"limit": 2 << 30})
+        unbounded = self._write(4, profile=profile, memory={"limit": None})
+        legacy = self._write(5, profile=profile)
+        for a, b in ((finite, changed), (finite, unbounded), (finite, legacy), (unbounded, legacy)):
+            with self.subTest(first=a[0].name, second=b[0].name):
+                code, out, err = self._cli(b, a)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("memory.max", json.loads(err)["error"])
 
     def test_rejects_one_changed_launch_setting_at_a_time(self):
         baseline = self._write(2, profile=self._profile())
