@@ -61,7 +61,7 @@ interface UdpProbeSinglePacket extends UdpProbePacketIdentity, UdpProbeEnvironme
 interface UdpProbeBatchEnvironment extends UdpProbeEnvironment {
   traffic_tag_sha256: string;
   artifacts: { 'broker.jsonl': string };
-  recorded_clean_exits: { role: 'sender' | 'receiver' }[];
+  recorded_clean_exits: { role: 'sender' | 'receiver'; owner: { member: DnsStudyMember } }[];
 }
 
 interface UdpProbeResumeAcknowledgment {
@@ -71,7 +71,27 @@ interface UdpProbeResumeAcknowledgment {
   monotonic_ns: RecordedInteger;
 }
 
+export interface NativeWorkloadGuest {
+  vcpus: number;
+  memory_mib: number;
+  pci_slot: number;
+  kernel_sha256: string;
+  initrd_sha256: string;
+  kernel_cmdline_sha256: string;
+}
+
+export interface NativeWorkloadProfile {
+  qemu_version: number[];
+  executable_sha256: string;
+  firmware: Record<string, string>;
+  serial_limit_bytes: number;
+  max_vcpus: number;
+  max_memory_mib: number;
+  guests: Record<string, NativeWorkloadGuest>;
+}
+
 export interface UdpProbeWorkloadResources {
+  launch_profile?: NativeWorkloadProfile;
   scope: 'native-udp-batch-cgroup-v2';
   scope_sha256: string;
   window_start_ns: RecordedInteger;
@@ -879,6 +899,48 @@ function isWorkloadCounter(value: unknown, maximum: bigint): value is RecordedIn
     : typeof value === 'string' && /^(?:0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value) <= maximum;
 }
 
+function validLaunchProfile(profile: NativeWorkloadProfile, members: DnsStudyMember[]): boolean {
+  const inRange = (value: number, low: number, high: number) => Number.isSafeInteger(value) && value >= low && value <= high;
+  if (!profile || Object.keys(profile).length !== 7 || !isDigest(profile.executable_sha256)
+    || !Array.isArray(profile.qemu_version) || profile.qemu_version.length !== 3
+    || !profile.qemu_version.every(Number.isSafeInteger) || !['10.2.1', '11.0.0'].includes(profile.qemu_version.join('.'))
+    || !inRange(profile.serial_limit_bytes, 1, 1024 * 1024) || !inRange(profile.max_vcpus, 1, 128 * 2)
+    || !inRange(profile.max_memory_mib, 128, 128 * 3072)
+    || !profile.firmware || Object.keys(profile.firmware).length !== 3
+    || !['bios-256k.bin', 'kvmvapic.bin', 'linuxboot_dma.bin'].every(name => isDigest(profile.firmware[name]))
+    || !profile.guests || Object.keys(profile.guests).length !== members.length) return false;
+  const images = new Set<string>();
+  const commands = new Set<string>();
+  let memory = 0;
+  let cpus = 0;
+  for (const member of members) {
+    if (!isUuid(member?.domain_uuid)) return false;
+    const guest = profile.guests[member.domain_uuid];
+    if (!guest || Object.keys(guest).length !== 6 || !inRange(guest.vcpus, 1, 2)
+      || !inRange(guest.memory_mib, 128, 3072) || !inRange(guest.pci_slot, 1, 30)
+      || !isDigest(guest.kernel_sha256) || !isDigest(guest.initrd_sha256) || !isDigest(guest.kernel_cmdline_sha256)) return false;
+    memory += guest.memory_mib;
+    cpus += guest.vcpus;
+    images.add(guest.initrd_sha256);
+    commands.add(guest.kernel_cmdline_sha256);
+  }
+  return cpus <= profile.max_vcpus && memory <= profile.max_memory_mib && images.size === members.length && commands.size === 1;
+}
+
+function matchesUdpLaunchRoster(packet: UdpProbeBatchPacket): boolean {
+  const profile = packet.workload_resources?.launch_profile;
+  if (profile === undefined) return true;
+  if (packet.workload_resources?.membership_verification !== 'exact-pid-set'
+    || !validLaunchProfile(profile, packet.resume_ack_ns)) return false;
+  return packet.pairs.every((pair, i) => pair.recorded_clean_exits.length === 2
+    && ['receiver', 'sender'].every((role, index) => {
+      const member = pair.recorded_clean_exits.find(exit => exit?.role === role)?.owner?.member;
+      const ack = packet.resume_ack_ns[i + index * packet.pairs.length];
+      return member?.instance_id === pair.instance_id && member.machine_id === role
+        && ack.instance_id === pair.instance_id && ack.machine_id === role && ack.domain_uuid === member.domain_uuid;
+    }));
+}
+
 function isUdpWorkload(packet: UdpProbeBatchPacket): boolean {
   const workload = packet.workload_resources;
   if (packet.version === 1) return workload === undefined;
@@ -910,7 +972,7 @@ function isUdpBatch(packet: UdpProbeBatchPacket): boolean {
     && Array.isArray(packet.resume_ack_ns) && packet.resume_ack_ns.length === 2 * packet.pairs.length
     && packet.resume_ack_ns.every(ack => ack && packet.pairs.some(pair => pair.instance_id === ack.instance_id)
       && typeof ack.machine_id === 'string' && typeof ack.domain_uuid === 'string' && isUdpCounter(ack.monotonic_ns))
-    && isUdpWorkload(packet);
+    && isUdpWorkload(packet) && matchesUdpLaunchRoster(packet);
 }
 
 function isRunId(value: unknown): value is string {
@@ -1304,7 +1366,10 @@ function isIsolationStudy(packet: IsolationStudyPacket): boolean {
     offset += control.broker.length;
   }
 
+  const profile = packet.workload_resources?.launch_profile;
+  if (profile !== undefined && !validLaunchProfile(profile, packet.resume_ack_ns)) return false;
   return packet.consoles.every((console, index) => console && `${console.instance_id}/${console.role}` === ISOLATION_PORTS[index]
+    && (!profile || profile.guests[packet.recorded_clean_exits[index].owner.member.domain_uuid].initrd_sha256 === console.image_sha256)
     && console.artifact === `${console.instance_id}.${console.role}.console`
     && isDigest(console.sha256) && isDigest(console.image_sha256) && isDigest(console.topology_sha256)
     && isDnsRange(console.routes, ISOLATION_MAX_CONSOLE_BYTES) && isDnsRange(console.started, ISOLATION_MAX_CONSOLE_BYTES)
@@ -1432,13 +1497,22 @@ function responseError(response: Response, data: unknown): ResearchError {
   return new ResearchError(detail?.code ?? 'response', detail?.message ?? `Request failed (${response.status}).`);
 }
 
-export function canonicalConfigJson(config: WorldConfig | NetworkTopology): string {
+export function canonicalConfigJson(config: WorldConfig | NetworkTopology | NativeWorkloadProfile): string {
   // Validated v1 configuration uses ASCII values and lexicographically sorted keys.
   return JSON.stringify(config, (_, value: unknown) => {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
     const entries = Object.entries(value) as [string, unknown][];
     return Object.fromEntries(entries.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
   });
+}
+
+function verifyWorkloadProfileBytes(bytes: Uint8Array<ArrayBuffer>, expected?: NativeWorkloadProfile): void {
+  const record = decodeJsonBytes(bytes) as { schema_version?: number; launch_profile?: NativeWorkloadProfile } | null;
+  if (expected === undefined
+    ? (record?.schema_version === 1 || record?.schema_version === 2) && record.launch_profile === undefined
+    : record?.schema_version === 3 && record.launch_profile
+      && canonicalConfigJson(record.launch_profile) === canonicalConfigJson(expected)) return;
+  throw new ResearchError('response', 'The launch profile differs from the original workload record.');
 }
 
 async function sha256Hex(bytes: Uint8Array<ArrayBuffer>, message: string, signal?: AbortSignal): Promise<string> {
@@ -1637,6 +1711,7 @@ export class ResearchClient {
     if (digest !== workload.artifact_sha256) {
       throw new ResearchError('response', 'The kernel counter record failed its SHA-256 check.');
     }
+    verifyWorkloadProfileBytes(bytes, workload.launch_profile);
     return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   }
 
@@ -1752,6 +1827,7 @@ export class ResearchClient {
     const bytes = Uint8Array.from(atob(raw.data), character => character.charCodeAt(0));
     const digest = await sha256Hex(bytes, 'This browser cannot hash the original isolation bytes.', signal);
     if (digest !== raw.sha256) throw new ResearchError('response', 'The original isolation bytes failed their SHA-256 check.');
+    if (kind === 'workload') verifyWorkloadProfileBytes(bytes, packet.workload_resources?.launch_profile);
     return raw;
   }
 

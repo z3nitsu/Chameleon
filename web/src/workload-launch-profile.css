@@ -1,0 +1,17 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+.workload-launch { min-width: 0; container-type: inline-size; }
+.workload-launch summary { padding: 9px 12px; color: var(--accent); font-weight: 600; cursor: pointer; }
+.workload-launch summary:hover { text-decoration: underline; }
+.workload-launch-content { display: grid; gap: 10px; padding: 0 12px 12px; }
+.workload-launch .field { min-width: 0; justify-self: start; max-width: 100%; }
+.workload-launch select { max-width: 100%; }
+.workload-launch h3 { border-top: 1px solid var(--line); padding-top: 10px; }
+.workload-launch dl { display: grid; grid-template-columns: 14rem minmax(0, 1fr); gap: 4px 12px; margin: 0; }
+.workload-launch dt { color: var(--muted); }
+.workload-launch dd { margin: 0; overflow-wrap: anywhere; font: .92rem/1.6 var(--mono); }
+
+@container (max-width: 34rem) {
+  .workload-launch dl { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .workload-launch dd + dt { margin-top: 6px; }
+}

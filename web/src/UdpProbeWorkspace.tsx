@@ -5,6 +5,7 @@ import type {
   RawUdpProbeExchange, ResearchClient, UdpProbeBatchPacket, UdpProbeEnvironment, UdpProbeExchange, UdpProbePacket, UdpProbePage,
 } from './api';
 import { BrokerIsolationStudy } from './BrokerIsolationStudy';
+import { WorkloadLaunchProfile } from './WorkloadLaunchProfile';
 import './udp-probe-workspace.css';
 
 function requestError(reason: unknown): string {
@@ -182,6 +183,7 @@ function WorkloadResources({ client, packet, reverify }: {
         <dt>Cgroup scope SHA-256</dt><dd className="mono">{workload.scope_sha256}</dd>
         <dt>Counter record SHA-256</dt><dd className="mono">{workload.artifact_sha256}</dd>
       </dl>
+      {record?.status !== 'error' && <WorkloadLaunchProfile profile={workload.launch_profile} members={packet.resume_ack_ns} />}
       {!record && <div><button type="button" className="button" onClick={() => void openRecord()}>Open kernel counter record</button></div>}
       {record?.status === 'loading' && <p className="status" role="status">Verifying kernel counter record…</p>}
       {record?.status === 'error' && <>

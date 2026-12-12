@@ -75,6 +75,7 @@ from test_evidence import coverage, metadata, observed, seal
 from test_fixture_network_corroboration import exchange, fixture_console, handshake
 from test_fixture_profile_report import FixtureProfileReportTests
 from test_http_log import LINE as HTTP_ACCESS_LINE
+from test_native_workload_study import launch_profile
 from test_isolation_study_packet import listener_observations, measured_observations, original_observations
 from test_network_dns_port import arp_request, udp_query
 from test_network_environment import grant
@@ -385,7 +386,8 @@ try:
     batch.directory.mkdir(mode=0o700)
     measured = batch.measured_result(exact_membership=True)
     retired = snapshot(101, 106, 1, peak=workload_peak, usage=183, pids=frozenset({measured.workload.controller_pid}))
-    workload = replace(measured.workload, retired=retired)
+    profile = launch_profile(tuple(role.guest for pair in batch.pairs for role in (pair.sender, pair.receiver)))
+    workload = replace(measured.workload, retired=retired, launch_profile=profile)
     _, batch_report = batch.make_packet(result=replace(measured, workload=workload))
 finally:
     batch.doCleanups()
@@ -440,13 +442,15 @@ isolation_studies = {}
 isolation_study_root = Path(sys.argv[6])
 for label, run_id, generate in (('measured', '1' * 32, measured_observations),
                                 ('unmeasured', '2' * 32, original_observations),
+                                ('legacy', '4' * 32, measured_observations),
                                 ('startup', '3' * 32, listener_observations)):
     groups, result = generate()
     exits = tuple(replace(exit, owner=replace(exit.owner, run_id=run_id)) for exit in result.exits)
     workload = result.workload
     if workload is not None:
         retired = snapshot(100, 108, 1, peak=workload_peak, usage=14, pids=frozenset({workload.controller_pid}))
-        workload = replace(workload, run_id=run_id, retired=retired)
+        profile = launch_profile(tuple(item.guest for group in groups for item in group.guests)) if label == 'measured' else None
+        workload = replace(workload, run_id=run_id, retired=retired, launch_profile=profile)
     result = replace(result, run_id=run_id, exits=exits, workload=workload)
     if result.listener_startup is not None:
         first, second, *other = result.listener_startup
@@ -499,6 +503,37 @@ function readIsolationDocument(text) {
 function readExactStudyJson(text) {
   return JSON.parse(text, (_key, value, context) =>
     typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value) ? context.source : value);
+}
+
+async function checkLaunchProfile(page, packet) {
+  const summary = page.getByText('Recorded launch profile', { exact: true });
+  await summary.click();
+  const panel = page.locator('.workload-launch');
+  const guests = panel.getByRole('combobox', { name: 'Guest', exact: true });
+  const profile = packet.workload_resources.launch_profile;
+  assert.deepEqual(await guests.locator('option').allTextContents(),
+    packet.resume_ack_ns.map(member => `${member.instance_id} / ${member.machine_id}`));
+  for (const member of packet.resume_ack_ns) {
+    await guests.selectOption(member.domain_uuid);
+    const guest = profile.guests[member.domain_uuid];
+    await panel.getByText(member.domain_uuid, { exact: true }).waitFor();
+    await panel.getByText(`${guest.memory_mib} MiB`, { exact: true }).waitFor();
+    for (const pin of [guest.kernel_sha256, guest.initrd_sha256, guest.kernel_cmdline_sha256]) {
+      await panel.getByText(pin, { exact: true }).waitFor();
+    }
+  }
+  await panel.getByText(profile.qemu_version.join('.'), { exact: true }).waitFor();
+  for (const digest of [profile.executable_sha256, ...Object.values(profile.firmware)]) {
+    await panel.getByText(digest, { exact: true }).waitFor();
+  }
+  const desktop = page.viewportSize();
+  try {
+    await page.setViewportSize({ width: 390, height: 860 });
+    assert.ok(await panel.evaluate(element => element.scrollWidth <= element.clientWidth + 1));
+  } finally {
+    await page.setViewportSize(desktop);
+  }
+  await summary.click();
 }
 
 async function checkManagedIsolationCli(studies, workloadPeak, options) {
@@ -725,7 +760,29 @@ try {
   await reverified.waitFor();
   assert.equal(await reverified.textContent(), brokerBytes.subarray(control.offset, control.offset + control.length).toString('utf8'));
 
+  const batchUrl = url => url.origin === session.origin && url.pathname === `/api/v1/udp-probes/${udpBatch.run_id}`;
+  await page.route(batchUrl, async route => {
+    const response = await route.fetch();
+    const json = readExactStudyJson(await response.text());
+    const [a, b] = json.resume_ack_ns;
+    [a.domain_uuid, b.domain_uuid] = [b.domain_uuid, a.domain_uuid];
+    await route.fulfill({ response, json });
+  }, { times: 1 });
   await page.getByRole('combobox', { name: 'Packet run ID' }).selectOption(udpBatch.run_id);
+  await page.getByRole('alert').filter({ hasText: 'invalid evidence layout' }).waitFor();
+  assert.equal(await page.locator('.workload-launch').count(), 0);
+  await page.route(batchUrl, async route => {
+    const response = await route.fetch();
+    const json = readExactStudyJson(await response.text());
+    json.workload_resources.launch_profile.guests[json.resume_ack_ns[0].domain_uuid].memory_mib = 192;
+    await route.fulfill({ response, json });
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Retry packet', exact: true }).click();
+  await page.getByRole('button', { name: 'Open kernel counter record', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'launch profile differs' }).waitFor();
+  assert.equal(await page.getByLabel('Kernel counter record', { exact: true }).count(), 0);
+  assert.equal(await page.locator('.workload-launch').count(), 0);
+  await page.getByRole('button', { name: 'Verify packet again', exact: true }).click();
   await page.getByRole('heading', { name: 'Concurrent UDP probe batch', exact: true }).waitFor();
   await page.getByText('Receiver barrier', { exact: true }).waitFor();
   await page.getByText(`${udpBatch.receiver_barrier_ns} ns`, { exact: true }).waitFor();
@@ -740,7 +797,9 @@ try {
   const matchesWorkload = url => url.origin === session.origin && url.pathname === workloadPath;
   const workloadBytes = await readFile(join(udpPacketRoot, udpBatch.run_id, workload.artifact));
   const workloadArtifact = JSON.parse(workloadBytes.toString('utf8'));
-  assert.equal(workloadArtifact.schema_version, 2);
+  assert.equal(workloadArtifact.schema_version, 3);
+  assert.deepEqual(workloadArtifact.launch_profile, workload.launch_profile);
+  await checkLaunchProfile(page, udpBatch);
   const admittedPids = [workloadArtifact.controller_pid, ...workloadArtifact.guests.map(guest => guest.pid)].sort((a, b) => a - b);
   const membershipPids = text => text.trimEnd().split('\n').map(Number).sort((a, b) => a - b);
   assert.deepEqual(membershipPids(workloadArtifact.admitted.membership.before), admittedPids);
@@ -1087,8 +1146,32 @@ try {
   assert.equal(await page.getByRole('button', { name: /^Inspect startup sample for / }).count(), 0);
 
   const studyDetailPath = `/api/v1/isolation-studies/${measuredStudy.run_id}`;
-  const studyDetail = page.waitForResponse(response => new URL(response.url()).pathname === studyDetailPath);
+  await studyRun.selectOption(isolationStudies.legacy.run_id);
+  await page.getByText(/This measurement has no launch profile/).waitFor();
+  assert.equal(await page.locator('.workload-launch').count(), 0);
+  await page.route(url => url.origin === session.origin && url.pathname === studyDetailPath, async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    const [a, b] = Object.values(json.workload_resources.launch_profile.guests);
+    [a.initrd_sha256, b.initrd_sha256] = [b.initrd_sha256, a.initrd_sha256];
+    await route.fulfill({ response, json });
+  }, { times: 1 });
   await studyRun.selectOption(measuredStudy.run_id);
+  await page.getByRole('alert').filter({ hasText: 'selected run and evidence layout' }).waitFor();
+  assert.equal(await page.locator('.workload-launch').count(), 0);
+  await page.route(url => url.origin === session.origin && url.pathname === studyDetailPath, async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.workload_resources.launch_profile.firmware['bios-256k.bin'] = '0'.repeat(64);
+    await route.fulfill({ response, json });
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Retry packet', exact: true }).click();
+  await page.getByRole('button', { name: 'Inspect workload counters', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'launch profile differs' }).waitFor();
+  assert.equal(await page.locator('.workload-launch').count(), 0);
+  assert.equal(await studyRaw.count(), 0);
+  const studyDetail = page.waitForResponse(response => new URL(response.url()).pathname === studyDetailPath);
+  await page.getByRole('button', { name: 'Retry packet', exact: true }).click();
   const studyDetailResponse = await studyDetail;
   assert.equal(studyDetailResponse.status(), 200, await studyDetailResponse.text());
   const studyReport = await studyDetailResponse.json();
@@ -1101,6 +1184,7 @@ try {
   assert.equal(studyReport.workload_resources.membership_verification, 'exact-pid-set');
   assert.equal(studyReport.workload_resources.lifetime_memory_peak_bytes, workloadPeak);
   await studyWorkload.waitFor();
+  await checkLaunchProfile(page, studyReport);
 
   const studyDirectory = join(isolationStudyRoot, measuredStudy.run_id);
   const openStudyArtifact = async (kind, selectors, button) => {

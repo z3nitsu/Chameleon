@@ -5,6 +5,7 @@ import type {
   IsolationArtifactSelection, IsolationConsolePhase, IsolationInstance, IsolationStudyPacket,
   IsolationStudyPage, RawIsolationStudyArtifact, ResearchClient,
 } from './api';
+import { WorkloadLaunchProfile } from './WorkloadLaunchProfile';
 import './dns-study-workspace.css';
 
 function requestError(reason: unknown): string {
@@ -102,7 +103,9 @@ function StudyDetail({ client, runId }: { client: ResearchClient; runId: string 
       const raw = await client.inspectIsolationStudyArtifact(packet, selection, controller.signal);
       if (!controller.signal.aborted) setInspection({ selection, raw });
     } catch (reason) {
-      if (!controller.signal.aborted) setInspection({ selection, error: requestError(reason) });
+      if (controller.signal.aborted) return;
+      if (selection.kind === 'workload') setError(requestError(reason));
+      else setInspection({ selection, error: requestError(reason) });
     }
   }
 
@@ -202,6 +205,7 @@ function StudyDetail({ client, runId }: { client: ResearchClient; runId: string 
           <dt>Memory peak before study</dt><dd className="mono">{workload.memory_peak_before_bytes} bytes</dd>
           <dt>Observation window</dt><dd className="mono">{workload.window_start_ns}–{workload.window_end_ns} ns</dd>
         </dl>
+        <WorkloadLaunchProfile profile={workload.launch_profile} members={packet.resume_ack_ns} />
         <div><button type="button" className="button" aria-pressed={selected?.kind === 'workload'}
           onClick={() => void inspect({ kind: 'workload' })}>Inspect workload counters</button></div>
       </section>}
