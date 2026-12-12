@@ -4,6 +4,7 @@
 from base64 import b64encode
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from pathlib import Path
 from threading import Event
 import unittest
 from unittest.mock import Mock, patch, sentinel
@@ -22,6 +23,7 @@ from chameleon.network_smoke_store import (
 )
 from chameleon.packet_capture_pcap import PacketCapturePcap, iter_managed_pcap
 from chameleon.packet_socket_observation import PacketSocketAbsence, PacketSocketExclusivity, PacketSocketIdentity
+from chameleon.paired_admission import _require_visible_pair
 from chameleon.paired_dns_capture import PairedDnsCaptureError, PairedDnsCaptureResult
 from chameleon.paired_dns_capture_evidence import PAIRED_TRANSPORT_PCAP_COLLECTOR, PairedDnsCaptureEvidence
 from chameleon.paired_dns_filter import matches_paired_dns_frame
@@ -30,6 +32,7 @@ from chameleon.paired_dns_measurement_protocol import (
     ATTEMPT_COUNT, ATTEMPT_WINDOW_NS, PROFILE, TERMINAL_CLIENT_PORT, TERMINAL_TRANSACTION_ID, attempt_identity, build_query, encode_line,
 )
 from chameleon.paired_qdisc_console import encode_paired_qdisc_sample
+from chameleon.paired_startup_journals import verify_paired_startup_journals
 from chameleon.pcap import PCAP_COLLECTOR
 from chameleon.replay import ReplayError
 from chameleon.simulation import ANALYSIS_ADDRESS, DNS_PORT, HTTP_PORT, SIMULATOR_ADDRESS
@@ -68,6 +71,7 @@ class _PollingRole(fixture._ScriptedRole):
 
 class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
     def setUp(self):
+        self.real_lstat = type(Path()).lstat
         self.scenario = fixture.PairedNetworkSmokeBackendTests()
         self.addCleanup(self.scenario.doCleanups)
         self.scenario.setUp()
@@ -318,6 +322,38 @@ class PairedNetworkSmokeDnsSessionTests(unittest.TestCase):
         self.assertFalse({DNS_PCAP_ARTIFACT, DNS_METADATA_ARTIFACT} & {item.artifact_id for item in bundle.manifest.artifacts})
         self.assertEqual({item.status for item in bundle.manifest.coverage if item.collector_id == PCAP_COLLECTOR.id},
                          {CoverageStatus.UNAVAILABLE})
+
+    def test_inventory_change_with_socket_open_preserves_only_the_admitted_startup(self):
+        def recheck(policy, paused, view, budget, **options):
+            observed = self.observe_startup(policy, paused, view, budget, **options)
+            if options.get("socket_identity") is not None:
+                inventory = self.scenario.fixture.inventory + b"private-marker\n"
+                _require_visible_pair(Mock(return_value=inventory), self.scenario.lab.analysis.topology, budget)
+            return observed
+
+        with patch.object(backend, "observe_paired_startup", side_effect=recheck):
+            record = self.session().run()
+        self.assertEqual((record.outcome, record.cleanup, record.evidence, record.exit_code, record.pending),
+                         (Outcome.FAILED, CleanupStatus.VERIFIED, EvidenceStatus.UNAVAILABLE, None, False))
+        self.assertEqual(self.timeline, [
+            ("startup", None), ("startup", None), ("open",), ("verify",), ("startup", self.identity),
+            ("stop", ANALYSIS, True), ("stop", SIMULATOR, True), ("close",),
+        ])
+        self.assertFalse(self.handle_open)
+        self.assertEqual(self.scenario.captures, [])
+        self.assertEqual(self.scenario.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        bundle = self.scenario.bundle()
+        self.scenario.assert_retained_host_admission(bundle, capture_scope=self.scope)
+        # Read the real temporary journals outside the scripted provider's owner check.
+        with patch.object(type(self.scenario.root), "lstat", self.real_lstat):
+            report = verify_paired_startup_journals(
+                self.scenario.root, self.scenario.lab, run_id=record.run_id, manifest_sha256=bundle.manifest.sha256,
+            )
+        self.assertIs(report["roles"]["simulator"]["resume_acknowledged"], True)
+        self.assertIs(report["roles"]["analysis"]["resume_acknowledged"], False)
+        self.assertEqual([(row["phase"], row["error"]) for row in report["diagnostics"]],
+                         [("execute", "PairedInventoryMismatch")])
+        self.assertNotIn("private-marker", repr(report))
 
     def test_qdisc_record_observed_after_capture_close_and_reread_after_original_stop(self):
         self.configure_qdisc(scheduled_ingress=True)

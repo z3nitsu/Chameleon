@@ -23,6 +23,18 @@ from .tap_descriptor import TapDescriptorFacts
 from .virtualization import PreflightError
 
 
+class PausedAnalysisConsoleRejected(PreflightError):
+    """The reserved output could not be verified empty before analysis resume."""
+
+
+class AnalysisTapMismatch(PreflightError):
+    """The observed QEMU TAP does not match the enrolled analysis endpoint."""
+
+
+class AnalysisLoggerChanged(PreflightError):
+    """The observed logger differs from the enrolled analysis logger."""
+
+
 class PausedAnalysisSampleChanged(PreflightError):
     """The samples bracketing the analysis boot and console checks disagree."""
 
@@ -140,7 +152,7 @@ class PairedNetworkSmokeObserver[LogFactsT]:
                 qemu_uid=attachment.runtime.leader_uid if type(log) is NetworkSmokeDirectProvider else None,
             )
         except ConsoleCaptureError as exc:
-            raise PreflightError("The paired analysis output-only console could not be verified empty") from exc
+            raise PausedAnalysisConsoleRejected("The paired analysis output-only console could not be verified empty") from exc
         last = self._sample(enrolled, provider, budget)
         if last != first:
             active, attachment, log = last
@@ -187,10 +199,10 @@ class PairedNetworkSmokeObserver[LogFactsT]:
             or attachment.descriptor.namespace != enrolled.topology.namespace
             or attachment.descriptor.link.ifindex != enrolled.topology.analysis_ifindex
         ):
-            raise PreflightError("The observed QEMU TAP does not belong to the enrolled analysis endpoint")
+            raise AnalysisTapMismatch("The observed QEMU TAP does not belong to the enrolled analysis endpoint")
         budget.check()
         log = self._inspect_log(budget)
         if type(log) is not type(enrolled.log) or log != enrolled.log:
-            raise PreflightError("The paired analysis logging identity or bounds changed after run preparation")
+            raise AnalysisLoggerChanged("The paired analysis logging identity or bounds changed after run preparation")
         self._recheck_scope(budget)
         return active, attachment, log

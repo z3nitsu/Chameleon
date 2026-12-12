@@ -27,6 +27,14 @@ class PairedAdmissionError(PreflightError):
     """Paired observations could not establish one consistent paused state."""
 
 
+class PairedProviderResponseRejected(PairedAdmissionError):
+    """A read-only provider result failed the byte type or size checks."""
+
+
+class PairedInventoryMismatch(PairedAdmissionError):
+    """The provider did not list exactly the enrolled domain UUIDs."""
+
+
 class PairedHostLinkChanged(PairedAdmissionError):
     """Successive host policy observations differ or overlap."""
 
@@ -96,7 +104,7 @@ def _read_only_provider(uri: str, runner: CommandRunner) -> CommandRunner:
         raw = runner((*argv[:2], uri, *argv[3:]), limit, budget)
         budget.check()
         if type(raw) is not bytes or not 0 < len(raw) <= limit:
-            raise PairedAdmissionError("The enrolled provider response was empty or exceeded its bound")
+            raise PairedProviderResponseRejected("The enrolled provider response was empty or exceeded its bound")
         return raw
 
     return read_provider
@@ -106,7 +114,7 @@ def _require_visible_pair(read_provider: CommandRunner, topology: LinkTopologyPo
     raw = read_provider((*_READ_VIRSH, "list", "--all", "--uuid"), _MAX_INFO_BYTES, budget)
     expected = sorted(role.domain_uuid.encode("ascii") for role in (topology.link.analysis, topology.link.simulator))
     if sorted(raw.split()) != expected:
-        raise PairedAdmissionError("The visible libvirt inventory differs from the two enrolled domains")
+        raise PairedInventoryMismatch("The visible libvirt inventory differs from the two enrolled domains")
 
 
 def observe_paused_pair(

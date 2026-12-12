@@ -171,8 +171,10 @@ class PairedNetworkSmokeObservationTests(unittest.TestCase):
                       replace(_ATTACHMENT, descriptor=replace(_TAP, link=replace(_TAP.link, ifindex=14)))):
             self.runner.side_effect = _provider_sample()
             self.tap.return_value = wrong
-            with self.subTest(wrong=wrong), self.assertRaisesRegex(PreflightError, "enrolled analysis endpoint"):
-                self.observe()
+            with self.subTest(wrong=wrong):
+                with self.assertRaisesRegex(PreflightError, "enrolled analysis endpoint") as raised:
+                    self.observe()
+                self.assertIs(type(raised.exception), observation.AnalysisTapMismatch)
         self.log.assert_not_called()
         self.empty.assert_not_called()
         self.runner.side_effect = _provider_sample() * 2
@@ -216,9 +218,11 @@ class PairedNetworkSmokeObservationTests(unittest.TestCase):
             self.runner.side_effect = _provider_sample() * 2
             self.log.side_effect = logs
             self.empty.reset_mock()
-            with self.subTest(ordinal=ordinal), self.assertRaisesRegex(PreflightError, "logging identity or bounds changed"):
-                self.observe()
-            self.assertEqual(self.empty.call_count, ordinal)
+            with self.subTest(ordinal=ordinal):
+                with self.assertRaisesRegex(PreflightError, "logging identity or bounds changed") as raised:
+                    self.observe()
+                self.assertIs(type(raised.exception), observation.AnalysisLoggerChanged)
+                self.assertEqual(self.empty.call_count, ordinal)
 
     def test_namespace_drift_refuses_the_final_sample(self):
         self.pin.recheck.side_effect = (None, None, None, HostLinkIdentityError("host boot changed"))
@@ -234,8 +238,10 @@ class PairedNetworkSmokeObservationTests(unittest.TestCase):
         self.boot.return_value = self.paused_boot
         self.runner.side_effect = _provider_sample()
         self.empty.side_effect = ConsoleCaptureError("nonempty")
-        with self.assertRaisesRegex(PreflightError, "could not be verified empty"):
+        with self.assertRaisesRegex(PreflightError, "could not be verified empty") as raised:
             self.observe()
+        self.assertIs(type(raised.exception), observation.PausedAnalysisConsoleRejected)
+        self.assertIs(raised.exception.__cause__, self.empty.side_effect)
 
     def test_cancellation_during_console_check_stops_before_reinspection(self):
         cancelled = Event()

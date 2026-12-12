@@ -497,7 +497,19 @@ This read-only check never opens a provider session. A missing host admission, i
 
 Use `chameleon status "$STATE" --run "$RUN_ID" --history` to see earlier refusal identifiers even after cleanup. The simulator observer distinguishes failure to verify an empty paused console (`PausedSimulatorConsoleRejected`), disagreement across paused samples (`PausedSimulatorSampleChanged`) and disagreement limited to QEMU threads (`PausedSimulatorSampleThreadsChanged`). After resume, `SimulatorStartupConsoleRejected` identifies an unreadable or inconsistent prefix and `SimulatorStartupRecordsRejected` identifies rejected startup records. `SimulatorLoggerChanged`, `SimulatorTapChanged` and `SimulatorGenerationChanged` identify different logging, attachment and process checks. Earlier journals can contain only the broader `PreflightError` identifier for these checks. [Managed run status](RESEARCH.md#managed-run-status)
 
-If startup fails after the simulator resumes, check the controller phase and error class alongside both mutation journals. `PausedAnalysisSampleThreadsChanged` identifies a thread-only difference between the samples taken before and after checking the analysis boot files and console. `PausedAnalysisSampleChanged` covers other differences within that check. When a completed check differs from the original paused admission, `PausedAnalysisThreadsChanged` identifies a thread-only difference and `PausedAnalysisChanged` covers other changes. The journal separately identifies changes to the provider, simulator writers, readiness prefix, host policy or packet socket scope. These checks stop admission. Verify cleanup and current enrollment before another run. [Startup checks](../chameleon/paired_startup.py)
+If startup fails after the simulator resumes, check the controller phase and error class alongside both mutation journals. The following identifiers locate the failed check without recording provider output.
+
+| Identifier | Check that refused admission |
+| --- | --- |
+| `PairedProviderResponseRejected` | A read-only provider result was empty, too large or returned in the wrong type. |
+| `PairedInventoryMismatch` | The visible domain UUIDs differed from the enrolled pair. |
+| `PausedAnalysisConsoleRejected` | The paused analysis console could not be verified empty. |
+| `AnalysisTapMismatch` | The observed TAP did not match the analysis endpoint. |
+| `AnalysisLoggerChanged` | The analysis logger identity or bounds changed. |
+| `PausedAnalysisSampleThreadsChanged`, `PausedAnalysisSampleChanged` | The samples bracketing the analysis boot and console checks differed in threads alone or in other fields, respectively. |
+| `PausedAnalysisThreadsChanged`, `PausedAnalysisChanged` | The completed check differed from the original paused admission in threads alone or in other fields, respectively. |
+
+Earlier records with only `PreflightError` or `PairedAdmissionError` cannot distinguish these cases. The journal separately identifies changes to the provider, simulator writers, readiness prefix, host policy or packet socket scope. Verify cleanup and current enrollment before another run. [Startup checks](../chameleon/paired_startup.py)
 
 ```sh
 chameleon paired run --lab LAB.json --state STATE_DIRECTORY

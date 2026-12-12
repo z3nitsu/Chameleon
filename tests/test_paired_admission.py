@@ -149,10 +149,24 @@ class PairedAdmissionTests(unittest.TestCase):
 
     def test_rejects_extra_visible_domain_before_inspecting_either_guest(self):
         self.inventory += b"12345678-1234-4234-8234-123456789abc\n"
-        with self.assertRaisesRegex(admission.PairedAdmissionError, "visible libvirt inventory"):
+        with self.assertRaisesRegex(admission.PairedAdmissionError, "visible libvirt inventory") as raised:
             self.observe()
+        self.assertIs(type(raised.exception), admission.PairedInventoryMismatch)
         self.runner.assert_called_once()
         self.a_reader.assert_not_called()
+
+    def test_invalid_provider_output_is_distinct_from_a_different_inventory(self):
+        for case, raw in (
+            ("empty", b""), ("oversized", b"x" * (admission._MAX_INFO_BYTES + 1)), ("text", "private-marker"),
+        ):
+            with self.subTest(case=case):
+                self.inventory = raw
+                with self.assertRaises(admission.PairedAdmissionError) as raised:
+                    self.observe()
+                self.assertIs(type(raised.exception), admission.PairedProviderResponseRejected)
+                self.assertNotIn("private-marker", str(raised.exception))
+        self.a_reader.assert_not_called()
+        self.s_reader.assert_not_called()
 
     def test_rejects_a_foreign_run_or_changed_host_rule_generation(self):
         with self.assertRaisesRegex(admission.PairedAdmissionError, "same run"):
