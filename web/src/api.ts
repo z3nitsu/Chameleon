@@ -55,20 +55,32 @@ export interface UdpProbeEnvironment {
   exchanges: UdpProbeExchange[];
 }
 
-interface UdpProbeSinglePacket extends UdpProbePacketIdentity, UdpProbeEnvironment {
-  scope: 'retained-native-udp-peer-probe';
-}
-
-interface UdpProbeBatchEnvironment extends UdpProbeEnvironment {
-  traffic_tag_sha256: string;
-  artifacts: { 'broker.jsonl': string };
-  recorded_clean_exits: { role: 'sender' | 'receiver'; owner: { member: DnsStudyMember } }[];
-}
-
-interface UdpProbeResumeAcknowledgment {
+interface NativeGuest {
   instance_id: string;
   machine_id: string;
   domain_uuid: string;
+}
+
+interface NativeExit {
+  owner: { run_id: string; boot_id: string; member: NativeGuest; launch_id: string };
+  generation: { pid: number; start_ticks: RecordedInteger; argv_sha256: string };
+}
+
+interface UdpProbePair extends UdpProbeEnvironment {
+  recorded_clean_exits: (NativeExit & { role: 'sender' | 'receiver' })[];
+}
+
+interface UdpProbeSinglePacket extends UdpProbePacketIdentity, UdpProbePair {
+  version: 1;
+  scope: 'retained-native-udp-peer-probe';
+}
+
+interface UdpProbeBatchEnvironment extends UdpProbePair {
+  traffic_tag_sha256: string;
+  artifacts: { 'broker.jsonl': string };
+}
+
+interface UdpProbeResumeAcknowledgment extends NativeGuest {
   monotonic_ns: RecordedInteger;
 }
 
@@ -163,12 +175,6 @@ export interface DnsStudyEnvironment {
   exchanges: DnsStudyExchange[];
 }
 
-interface DnsStudyMember {
-  instance_id: string;
-  machine_id: string;
-  domain_uuid: string;
-}
-
 export interface DnsStudyPacket {
   version: 1;
   scope: 'retained-native-dns-frontend-study';
@@ -177,11 +183,8 @@ export interface DnsStudyPacket {
   boot_id: string;
   window_start_ns: string;
   window_end_ns: string;
-  resume_ack_ns: (DnsStudyMember & { monotonic_ns: string })[];
-  recorded_clean_exits: {
-    owner: { run_id: string; boot_id: string; member: DnsStudyMember; launch_id: string };
-    generation: { pid: number; start_ticks: RecordedInteger; argv_sha256: string };
-  }[];
+  resume_ack_ns: (NativeGuest & { monotonic_ns: string })[];
+  recorded_clean_exits: NativeExit[];
   environments: DnsStudyEnvironment[];
 }
 
@@ -223,7 +226,7 @@ export interface IsolationStudyConsole extends Record<Exclude<IsolationConsolePh
   topology_sha256: string;
 }
 
-interface IsolationListenerStartup extends DnsStudyMember {
+interface IsolationListenerStartup extends NativeGuest {
   instance_id: IsolationInstance;
   machine_id: Exclude<IsolationRole, 'sender'>;
   monotonic_ns: string;
@@ -250,9 +253,9 @@ export interface IsolationStudyPacket {
   window_start_ns: string;
   window_end_ns: string;
   listener_barrier_ns: string;
-  resume_ack_ns: (DnsStudyMember & { monotonic_ns: string })[];
+  resume_ack_ns: (NativeGuest & { monotonic_ns: string })[];
   listener_startup?: IsolationListenerStartup[];
-  recorded_clean_exits: DnsStudyPacket['recorded_clean_exits'];
+  recorded_clean_exits: NativeExit[];
   controls: IsolationStudyControl[];
   consoles: IsolationStudyConsole[];
   workload_resources?: IsolationStudyWorkload;
@@ -900,7 +903,7 @@ function isWorkloadCounter(value: unknown, maximum: bigint): value is RecordedIn
     : typeof value === 'string' && /^(?:0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value) <= maximum;
 }
 
-function validLaunchProfile(profile: NativeWorkloadProfile, members: DnsStudyMember[]): boolean {
+function validLaunchProfile(profile: NativeWorkloadProfile, members: NativeGuest[]): boolean {
   const inRange = (value: number, low: number, high: number) => Number.isSafeInteger(value) && value >= low && value <= high;
   if (!profile || Object.keys(profile).length !== 7 || !isDigest(profile.executable_sha256)
     || !Array.isArray(profile.qemu_version) || profile.qemu_version.length !== 3
@@ -928,18 +931,52 @@ function validLaunchProfile(profile: NativeWorkloadProfile, members: DnsStudyMem
   return cpus <= profile.max_vcpus && memory <= profile.max_memory_mib && images.size === members.length && commands.size === 1;
 }
 
+function validNativeExits(exits: NativeExit[], runId: string, bootId: string): boolean {
+  if (!isRunId(runId) || !isUuid(bootId)) return false;
+  const members = new Set<string>();
+  const domains = new Set<string>();
+  const launches = new Set<string>();
+  const pids = new Set<number>();
+  const digests = new Set<string>();
+  for (const exit of exits) {
+    const owner = exit?.owner;
+    const generation = exit?.generation;
+    const member = owner?.member;
+    if (owner?.run_id !== runId || owner.boot_id !== bootId || !isRunId(owner.launch_id)
+      || !isLogicalId(member?.instance_id) || !isLogicalId(member.machine_id) || !isUuid(member.domain_uuid)
+      || !isDigest(generation?.argv_sha256) || !isPositiveUint64(generation.start_ticks)
+      || !Number.isSafeInteger(generation.pid) || generation.pid < 1 || generation.pid > 2_147_483_647) return false;
+    members.add(memberKey(member));
+    domains.add(member.domain_uuid);
+    launches.add(owner.launch_id);
+    pids.add(generation.pid);
+    digests.add(generation.argv_sha256);
+  }
+  // The native launcher includes a unique launch ID in every QEMU command.
+  return [members, domains, launches, pids, digests].every(set => set.size === exits.length);
+}
+
+function isUdpPair(pair: UdpProbePair): boolean {
+  return isUdpEnvironment(pair) && Array.isArray(pair.recorded_clean_exits) && pair.recorded_clean_exits.length === 2
+    && pair.recorded_clean_exits.every(exit => exit?.owner?.member?.instance_id === pair.instance_id)
+    && ['sender', 'receiver'].every(role => pair.recorded_clean_exits.some(exit => exit.role === role));
+}
+
+function isUdpSingle(packet: UdpProbeSinglePacket): boolean {
+  return packet.version === 1 && isUdpPair(packet)
+    && validNativeExits(packet.recorded_clean_exits, packet.run_id, packet.recorded_clean_exits[0].owner.boot_id);
+}
+
 function matchesUdpLaunchRoster(packet: UdpProbeBatchPacket): boolean {
+  if (!validNativeExits(packet.pairs.flatMap(pair => pair.recorded_clean_exits), packet.run_id, packet.boot_id)) return false;
   const profile = packet.workload_resources?.launch_profile;
-  if (profile === undefined) return true;
-  if (packet.workload_resources?.membership_verification !== 'exact-pid-set'
-    || !validLaunchProfile(profile, packet.resume_ack_ns)) return false;
-  return packet.pairs.every((pair, i) => pair.recorded_clean_exits.length === 2
-    && ['receiver', 'sender'].every((role, index) => {
-      const member = pair.recorded_clean_exits.find(exit => exit?.role === role)?.owner?.member;
-      const ack = packet.resume_ack_ns[i + index * packet.pairs.length];
-      return member?.instance_id === pair.instance_id && member.machine_id === role
-        && ack.instance_id === pair.instance_id && ack.machine_id === role && ack.domain_uuid === member.domain_uuid;
-    }));
+  if (profile !== undefined && (packet.workload_resources?.membership_verification !== 'exact-pid-set'
+    || !validLaunchProfile(profile, packet.resume_ack_ns))) return false;
+  return packet.pairs.every((pair, i) => pair.recorded_clean_exits.every(exit => {
+    const ack = packet.resume_ack_ns[i + (exit.role === 'receiver' ? 0 : packet.pairs.length)];
+    const member = exit.owner.member;
+    return ack.instance_id === member.instance_id && ack.machine_id === member.machine_id && ack.domain_uuid === member.domain_uuid;
+  }));
 }
 
 function isUdpWorkload(packet: UdpProbeBatchPacket): boolean {
@@ -966,9 +1003,8 @@ function isUdpBatch(packet: UdpProbeBatchPacket): boolean {
   return typeof packet.boot_id === 'string' && isUdpCounter(packet.receiver_barrier_ns)
     && isUdpCounter(packet.window_start_ns) && isUdpCounter(packet.window_end_ns)
     && Array.isArray(packet.pairs) && packet.pairs.length >= 2 && packet.pairs.length <= 32
-    && packet.pairs.every(pair => isUdpEnvironment(pair) && isDigest(pair.traffic_tag_sha256)
-      && pair.artifacts?.['broker.jsonl'] === `${pair.instance_id}.broker.jsonl`
-      && Array.isArray(pair.recorded_clean_exits))
+    && packet.pairs.every(pair => isUdpPair(pair) && isDigest(pair.traffic_tag_sha256)
+      && pair.artifacts?.['broker.jsonl'] === `${pair.instance_id}.broker.jsonl`)
     && new Set(packet.pairs.map(pair => pair.instance_id)).size === packet.pairs.length
     && Array.isArray(packet.resume_ack_ns) && packet.resume_ack_ns.length === 2 * packet.pairs.length
     && packet.resume_ack_ns.every(ack => ack && packet.pairs.some(pair => pair.instance_id === ack.instance_id)
@@ -1205,7 +1241,7 @@ function isDnsExchange(exchange: DnsStudyExchange, environment: DnsStudyEnvironm
     && exchange.console.routes.offset + exchange.console.routes.length <= exchange.console.offset;
 }
 
-function dnsMemberKey(member: DnsStudyMember): string {
+function memberKey(member: NativeGuest): string {
   return `${member.instance_id}/${member.machine_id}`;
 }
 
@@ -1238,25 +1274,18 @@ function isDnsStudy(packet: DnsStudyPacket): boolean {
   }
 
   if (!Array.isArray(packet.resume_ack_ns) || packet.resume_ack_ns.length !== clients.size
-    || !Array.isArray(packet.recorded_clean_exits) || packet.recorded_clean_exits.length !== clients.size) return false;
+    || !Array.isArray(packet.recorded_clean_exits) || packet.recorded_clean_exits.length !== clients.size
+    || !validNativeExits(packet.recorded_clean_exits, packet.run_id, packet.boot_id)) return false;
   const acknowledged = new Set<string>();
-  const domains = new Set<string>();
   for (const [index, ack] of packet.resume_ack_ns.entries()) {
-    if (!isLogicalId(ack?.instance_id) || !isLogicalId(ack.machine_id) || !isUuid(ack.domain_uuid)
-      || domains.has(ack.domain_uuid) || !isDnsClock(ack.monotonic_ns)) return false;
-    const key = dnsMemberKey(ack);
+    if (!isDnsClock(ack?.monotonic_ns)) return false;
+    const member = packet.recorded_clean_exits[index].owner.member;
+    const key = memberKey(member);
     const stamp = BigInt(ack.monotonic_ns);
-    const exit = packet.recorded_clean_exits[index];
-    const owner = exit?.owner;
-    const generation = exit?.generation;
     if (!clients.has(key) || acknowledged.has(key) || stamp < previous || stamp >= end
-      || owner?.run_id !== packet.run_id || owner.boot_id !== packet.boot_id || !isRunId(owner.launch_id)
-      || owner.member?.instance_id !== ack.instance_id || owner.member.machine_id !== ack.machine_id
-      || owner.member.domain_uuid !== ack.domain_uuid || !generation || !isDigest(generation.argv_sha256)
-      || !Number.isSafeInteger(generation.pid) || generation.pid < 1 || generation.pid > 2_147_483_647
-      || !isPositiveUint64(generation.start_ticks)) return false;
+      || member.instance_id !== ack.instance_id || member.machine_id !== ack.machine_id
+      || member.domain_uuid !== ack.domain_uuid) return false;
     acknowledged.add(key);
-    domains.add(ack.domain_uuid);
     previous = stamp;
   }
   return [...clients.values()].every(exchange => {
@@ -1298,7 +1327,7 @@ function isIsolationListenerStartup(packet: IsolationStudyPacket, members: Map<s
   const lastListenerAck = BigInt(packet.resume_ack_ns[ISOLATION_LISTENER_ORDER.length - 1].monotonic_ns);
   for (const [index, sample] of samples.entries()) {
     const key = ISOLATION_LISTENER_ORDER[index];
-    if (!sample || dnsMemberKey(sample) !== key || sample.domain_uuid !== members.get(key)
+    if (!sample || memberKey(sample) !== key || sample.domain_uuid !== members.get(key)
       || Object.keys(sample).length !== 6 || !isDnsClock(sample.monotonic_ns) || !isDigest(sample.sha256)
       || !Number.isSafeInteger(sample.length) || sample.length <= 0 || sample.length > ISOLATION_MAX_CONSOLE_BYTES) return false;
     const when = BigInt(sample.monotonic_ns);
@@ -1312,6 +1341,7 @@ function isIsolationStudy(packet: IsolationStudyPacket): boolean {
     || packet.scope !== 'retained-native-udp-isolation-study' || !isUuid(packet.boot_id)
     || !isDnsClock(packet.window_start_ns) || !isDnsClock(packet.window_end_ns) || !isDnsClock(packet.listener_barrier_ns)
     || !Array.isArray(packet.recorded_clean_exits) || packet.recorded_clean_exits.length !== ISOLATION_PORTS.length
+    || !validNativeExits(packet.recorded_clean_exits, packet.run_id, packet.boot_id)
     || !Array.isArray(packet.resume_ack_ns) || packet.resume_ack_ns.length !== ISOLATION_PORTS.length
     || !Array.isArray(packet.consoles) || packet.consoles.length !== ISOLATION_PORTS.length
     || !Array.isArray(packet.controls) || packet.controls.length !== 2 * Object.keys(ISOLATION_CASE_ROUTES).length) return false;
@@ -1321,29 +1351,16 @@ function isIsolationStudy(packet: IsolationStudyPacket): boolean {
   const barrier = BigInt(packet.listener_barrier_ns);
   if (start >= end || barrier < start || barrier >= end || !isIsolationWorkload(packet, start, end)) return false;
   const members = new Map<string, string>();
-  const domains = new Set<string>();
-  const launches = new Set<string>();
-  const pids = new Set<number>();
   for (const [index, exit] of packet.recorded_clean_exits.entries()) {
-    const owner = exit?.owner;
-    const generation = exit?.generation;
-    const member = owner?.member;
-    if (!member || !isUuid(member.domain_uuid) || dnsMemberKey(member) !== ISOLATION_PORTS[index]
-      || owner.run_id !== packet.run_id || owner.boot_id !== packet.boot_id || !isRunId(owner.launch_id)
-      || !generation || !isDigest(generation.argv_sha256)
-      || typeof generation.start_ticks !== 'string' || !isPositiveUint64(generation.start_ticks)
-      || !Number.isSafeInteger(generation.pid) || generation.pid < 1 || generation.pid > 2_147_483_647
-      || domains.has(member.domain_uuid) || launches.has(owner.launch_id) || pids.has(generation.pid)) return false;
+    const member = exit.owner.member;
+    if (memberKey(member) !== ISOLATION_PORTS[index] || typeof exit.generation.start_ticks !== 'string') return false;
     members.set(ISOLATION_PORTS[index], member.domain_uuid);
-    domains.add(member.domain_uuid);
-    launches.add(owner.launch_id);
-    pids.add(generation.pid);
   }
 
   let previous = start;
   for (const [index, acknowledgment] of packet.resume_ack_ns.entries()) {
     const key = ISOLATION_RESUME_ORDER[index];
-    if (!acknowledgment || dnsMemberKey(acknowledgment) !== key || acknowledgment.domain_uuid !== members.get(key)
+    if (!acknowledgment || memberKey(acknowledgment) !== key || acknowledgment.domain_uuid !== members.get(key)
       || !isDnsClock(acknowledgment.monotonic_ns)) return false;
     const when = BigInt(acknowledgment.monotonic_ns);
     if (when < previous || when >= end || (acknowledgment.machine_id === 'sender' ? when < barrier : when > barrier)) return false;
@@ -1651,7 +1668,7 @@ export class ResearchClient {
       throw new ResearchError('response', 'The packet response does not match the selected run.');
     }
     if (packet.scope === 'retained-native-udp-peer-probe-batch' ? !isUdpBatch(packet)
-      : packet.scope !== 'retained-native-udp-peer-probe' || !isUdpEnvironment(packet)) {
+      : packet.scope !== 'retained-native-udp-peer-probe' || !isUdpSingle(packet)) {
       throw new ResearchError('response', 'The packet response has an invalid evidence layout.');
     }
     return packet;

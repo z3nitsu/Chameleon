@@ -531,6 +531,44 @@ function readExactStudyJson(text) {
     typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value) ? context.source : value);
 }
 
+async function checkDuplicateGuestIdentities(page, origin, endpoint, packet) {
+  const match = url => url.origin === origin && url.pathname === `/api/v1/${endpoint}/${packet.run_id}`;
+  const rejected = page.getByRole('alert').filter({ hasText: 'evidence layout' });
+  const manifest = page.getByText(packet.manifest_sha256, { exact: true });
+  const retry = page.getByRole('button', { name: 'Retry packet', exact: true });
+  const fields = [['generation', 'argv_sha256'], ['owner', 'launch_id'], ['generation', 'pid']];
+  for (const [index, [section, field]] of fields.entries()) {
+    await page.route(match, async route => {
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      const wire = await response.text();
+      const report = readExactStudyJson(wire);
+      const exits = report.pairs?.flatMap(pair => pair.recorded_clean_exits) ?? report.recorded_clean_exits;
+      const first = exits[0];
+      const last = exits.at(-1);
+      assert.notEqual(first.owner.member.domain_uuid, last.owner.member.domain_uuid);
+      if (report.pairs || report.environments || endpoint === 'isolation-studies') {
+        assert.notEqual(first.owner.member.instance_id, last.owner.member.instance_id);
+      }
+      assert.notEqual(first[section][field], last[section][field]);
+      // Replace only the selected identity token, preserving exact clock and counter bytes.
+      const token = new RegExp(`"${field}":${JSON.stringify(last[section][field])}(?=[,}])`, 'g');
+      assert.equal(wire.match(token)?.length, 1);
+      const body = wire.replace(token, `"${field}":${JSON.stringify(first[section][field])}`);
+      await route.fulfill({ response, body });
+    }, { times: 1 });
+    const received = page.waitForResponse(response => match(new URL(response.url())));
+    if (index === 0) await page.getByRole('combobox', { name: 'Packet run ID' }).selectOption(packet.run_id);
+    else await retry.click();
+    assert.equal((await received).status(), 200);
+    await rejected.or(manifest).first().waitFor();
+    assert.equal(await rejected.count(), 1, `${endpoint} accepted a duplicate ${field}`);
+    assert.equal(await manifest.count(), 0);
+    assert.equal(await page.getByRole('combobox', { name: 'Environment instance', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Inspect control-forwarded', exact: true }).count(), 0);
+  }
+}
+
 async function checkLaunchProfile(page, packet) {
   const summary = page.getByText('Recorded launch profile', { exact: true });
   await summary.click();
@@ -755,8 +793,9 @@ try {
 
   await page.getByRole('button', { name: 'UDP probes', exact: true }).click();
   await page.getByRole('heading', { name: 'UDP probe packets', exact: true }).waitFor();
+  await checkDuplicateGuestIdentities(page, session.origin, 'udp-probes', udpPacket);
   const udpDetail = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/udp-probes/${udpPacket.run_id}`);
-  await page.getByRole('combobox', { name: 'Packet run ID' }).selectOption(udpPacket.run_id);
+  await page.getByRole('button', { name: 'Retry packet', exact: true }).click();
   const udpDetailResponse = await udpDetail;
   assert.equal(udpDetailResponse.status(), 200, await udpDetailResponse.text());
   assert.equal(await page.getByRole('heading', { name: 'Workload resources', exact: true }).count(), 0);
@@ -787,6 +826,7 @@ try {
   await reverified.waitFor();
   assert.equal(await reverified.textContent(), brokerBytes.subarray(control.offset, control.offset + control.length).toString('utf8'));
 
+  await checkDuplicateGuestIdentities(page, session.origin, 'udp-probes', udpBatch);
   const batchUrl = url => url.origin === session.origin && url.pathname === `/api/v1/udp-probes/${udpBatch.run_id}`;
   await page.route(batchUrl, async route => {
     const response = await route.fetch();
@@ -795,7 +835,7 @@ try {
     [a.domain_uuid, b.domain_uuid] = [b.domain_uuid, a.domain_uuid];
     await route.fulfill({ response, json });
   }, { times: 1 });
-  await page.getByRole('combobox', { name: 'Packet run ID' }).selectOption(udpBatch.run_id);
+  await page.getByRole('button', { name: 'Retry packet', exact: true }).click();
   await page.getByRole('alert').filter({ hasText: 'invalid evidence layout' }).waitFor();
   assert.equal(await page.locator('.workload-launch').count(), 0);
   await page.route(batchUrl, async route => {
@@ -1080,8 +1120,8 @@ try {
 
   await page.getByRole('button', { name: 'DNS studies', exact: true }).click();
   await page.getByRole('heading', { name: 'DNS study packets', exact: true }).waitFor();
-  const dnsRun = page.getByRole('combobox', { name: 'Packet run ID' });
-  await dnsRun.selectOption(dnsStudy.run_id);
+  await checkDuplicateGuestIdentities(page, session.origin, 'dns-studies', dnsStudy);
+  await page.getByRole('button', { name: 'Retry packet', exact: true }).click();
   await page.getByText(`${dnsClock.start}–${dnsClock.end} ns`, { exact: true }).waitFor();
   await page.getByText('Resume acknowledgments', { exact: true }).click();
   const dnsResumes = page.getByRole('table', { name: 'Recorded resume acknowledgments', exact: true });
@@ -1163,8 +1203,9 @@ try {
   const studyRaw = page.getByLabel('Original isolation bytes (base64)', { exact: true });
   const studyWorkload = page.getByRole('heading', { name: 'Workload resources', exact: true });
   const { unmeasured: plainStudy, measured: measuredStudy, startup: startupStudy } = isolationStudies;
+  await checkDuplicateGuestIdentities(page, session.origin, 'isolation-studies', plainStudy);
   const plainDetail = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/isolation-studies/${plainStudy.run_id}`);
-  await studyRun.selectOption(plainStudy.run_id);
+  await page.getByRole('button', { name: 'Retry packet', exact: true }).click();
   const plainResponse = await plainDetail;
   assert.equal(plainResponse.status(), 200, await plainResponse.text());
   assert.equal((await plainResponse.json()).manifest_sha256, plainStudy.manifest_sha256);
