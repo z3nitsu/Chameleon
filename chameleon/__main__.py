@@ -512,7 +512,13 @@ def main(argv: list[str] | None = None) -> int:
                                help="Verify per-role QEMU samples and report retained bytes for each world")
     repeatability.add_argument("--include-storage", action="store_true",
                                help="Include resource observations and measure sealed Linux storage by run, world and study")
-    for operation in (prepare_repeatability, repeatability):
+    study_comparison = operations.add_parser(
+        "compare-world-repeatability", help="Compare two pinned studies with one replaced world cohort",
+    )
+    study_comparison.add_argument("baseline_plan", type=Path, help="Original repeatability plan")
+    study_comparison.add_argument("candidate_plan", type=Path, help="Plan retaining the same controls and world hashes")
+    study_comparison.add_argument("--candidate-root", type=Path, required=True, help="Root of the replacement cohort only")
+    for operation in (prepare_repeatability, repeatability, study_comparison):
         operation.add_argument(
             "--root", required=True, action="append", nargs=2, metavar=("WORLD", "DIRECTORY"),
             help="Private evidence root for a reviewed world. Repeat once for each world.",
@@ -1114,6 +1120,18 @@ def main(argv: list[str] | None = None) -> int:
                 met = output["recorded_outcomes_met"] is True
                 print(json.dumps({"ok": met, **output}, indent=2, sort_keys=True))
                 return 0 if met else 1
+            elif args.action == "compare-world-repeatability":
+                from .world_repeatability import WorldRepeatabilityError
+                from .world_repeatability_plan import load_world_repeatability_plan
+                from .world_study_comparison import compare_world_repeatability
+
+                try:
+                    output = {"ok": True, **compare_world_repeatability(
+                        load_world_repeatability_plan(args.baseline_plan), load_world_repeatability_plan(args.candidate_plan),
+                        _repeatability_roots(args.root), candidate_root=args.candidate_root,
+                    )}
+                except WorldRepeatabilityError as exc:
+                    raise ConfigurationError(str(exc)) from exc
             else:
                 output = _check_evidence(
                     args.root, args.experiment_id, args.action, getattr(args, "event_id", None),

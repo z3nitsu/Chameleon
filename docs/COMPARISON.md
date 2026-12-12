@@ -220,6 +220,26 @@ Each world's `storage_summary` and the top-level summary count the selected bund
 
 Allocation can change when bundles move or when the filesystem shares extents. These observations describe the inspected copies. Measure spools, logs, journals, VM disks and peak usage separately. If two study plans share control runs, adding their totals counts those controls twice.
 
+### Compare two studies with one replaced cohort
+
+Prepare two [repeatability plans](#verify-recorded-repeatability-across-worlds) that keep the same five effective world hashes. Replace all runs in one world with distinct runs. Keep the IDs, manifest pins and DNS scopes in the other four worlds unchanged. The command identifies the replaced world from the two selections. Supply the five original roots and one root containing its replacement runs.
+
+```sh
+chameleon evidence compare-world-repeatability "$BASELINE_PLAN" "$CANDIDATE_PLAN" \
+  --root blackout "$BLACKOUT_EVIDENCE" \
+  --root ghost-internet "$GHOST_EVIDENCE" \
+  --root broken-internet "$BROKEN_EVIDENCE" \
+  --root slow-internet "$SLOW_EVIDENCE" \
+  --root custom "$CUSTOM_EVIDENCE" \
+  --candidate-root "$REPLACEMENT_EVIDENCE"
+```
+
+The verifier opens the original sealed runs and checks the combined event, log and artifact budgets across the distinct selection. It verifies the shared controls once, including resource records. The `controls` array contains these results. Each side's `cohort` contains the observations, original evidence references and outcome checks for the replaced world. `run_count` is that cohort's denominator. `shared_run_count` counts reused controls and `distinct_run_count` counts every experiment once.
+
+The `observations` rows group values by field and list the contributing experiment IDs on each side. `fraction_changed` compares the counts divided by their respective denominators. Incomplete runs contribute to the denominator. Null values represent missing or inapplicable observations. A zero count describes the supplied records and cannot establish absence of activity. Compare the enrollment digests and neighbor modes alongside `configuration_differences` before interpreting outcomes.
+
+Exit zero and `ok: true` mean the comparison verified. Check `baseline.recorded_outcomes_met` and `candidate.recorded_outcomes_met` separately. An unmet shared control makes both false. A changed pin, incompatible selection, malformed artifact or exceeded budget prevents a comparison. Preserve the private plans and sealed bundles to reproduce the result.
+
 ## Verifying a saved report
 
 Verify a workspace export or a successful CLI comparison with per-run manifest digests. Supply the original baseline evidence directory and the candidate evidence directory if they differ.

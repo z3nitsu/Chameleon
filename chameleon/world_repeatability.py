@@ -313,13 +313,7 @@ def _review_storage(
         raise WorldRepeatabilityError("Could not safely finish the study storage measurement") from exc
 
 
-def verify_world_repeatability(
-    plan: WorldRepeatabilityPlan, roots: Mapping[str, Path], *, include_resources: bool = False, include_storage: bool = False,
-) -> dict[str, object]:
-    """Open each selected run, check cohort compatibility, and review recorded outcomes."""
-    _require_study_roots(roots)
-    if type(include_resources) is not bool or type(include_storage) is not bool:
-        raise WorldRepeatabilityError("Resource and storage selection require boolean flags")
+def _require_canonical_plan(plan: WorldRepeatabilityPlan) -> None:
     if type(plan) is not WorldRepeatabilityPlan:
         raise WorldRepeatabilityError("Supply a validated version 1 repeatability plan")
     try:
@@ -328,6 +322,16 @@ def verify_world_repeatability(
         raise WorldRepeatabilityError("The repeatability plan has an invalid selection") from exc
     if checked != plan:
         raise WorldRepeatabilityError("The repeatability plan selection or digest differs from its canonical form")
+
+
+def verify_world_repeatability(
+    plan: WorldRepeatabilityPlan, roots: Mapping[str, Path], *, include_resources: bool = False, include_storage: bool = False,
+) -> dict[str, object]:
+    """Open each selected run, check cohort compatibility, and review recorded outcomes."""
+    _require_study_roots(roots)
+    if type(include_resources) is not bool or type(include_storage) is not bool:
+        raise WorldRepeatabilityError("Resource and storage selection require boolean flags")
+    _require_canonical_plan(plan)
     targets: dict[str, _AllocationTarget] = {}
 
     def open_selected(name: str, run_id: str) -> EvidenceBundle:
