@@ -110,6 +110,7 @@ def _verify_stage(case: CalibrationCase, value: object, previous_observed: int) 
     after = _read_qdisc(case, stage["qdisc_after"])
     first = None
     latencies: list[int] = []
+    timeout_ordinals: list[int] = []
     for index, entry in enumerate(samples):
         sample = _fields(entry, _SAMPLE_FIELDS, "sample")
         sent_before, sent_after, observed = (sample[key] for key in ("sent_before_ns", "sent_after_ns", "observed_ns"))
@@ -126,6 +127,7 @@ def _verify_stage(case: CalibrationCase, value: object, previous_observed: int) 
         if frame is None:
             if not case.wait_ns <= elapsed <= case.wait_ns + TIMEOUT_SCHEDULER_OVERHANG_NS:
                 raise NetemCalibrationError("Calibration timeout falls outside its bounded observation window")
+            timeout_ordinals.append(index + 1)
             continue
         if type(frame) is not str or frame != calibration_frame(case, index).hex():
             raise NetemCalibrationError("Calibration received bytes differ from the exact enrolled frame")
@@ -138,7 +140,7 @@ def _verify_stage(case: CalibrationCase, value: object, previous_observed: int) 
         latencies.append(elapsed)
 
     received = len(latencies)
-    timed_out = case.count - received
+    timed_out = len(timeout_ordinals)
     packets = after.packets - before.packets
     drops = after.drops - before.drops
     if before.seed != after.seed or (packets, drops) != (received, timed_out) or after.bytes_count < before.bytes_count:
@@ -155,6 +157,7 @@ def _verify_stage(case: CalibrationCase, value: object, previous_observed: int) 
     assert first is not None  # Every fixed case has at least one sample.
     return {
         "name": case.name, "sent": case.count, "received": received, "timed_out": timed_out,
+        "timeout_ordinals": timeout_ordinals,
         "qdisc_packet_delta": packets, "qdisc_drop_delta": drops,
         "min_send_completion_to_receive_ns": min(latencies, default=None),
         "max_send_completion_to_receive_ns": max(latencies, default=None),

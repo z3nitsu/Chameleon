@@ -30,17 +30,21 @@ def _listing(case, *, packets=3, drops=1, seed=8241):
     }], separators=(",", ":")) + "\n"
 
 
-def _observations(*, slow_timeouts=3):
+def _observations(*, slow_timeouts=3, slow_expired=None):
     now = 1_000_000_000
     stages = []
     for case in CALIBRATION_CASES:
-        lost = case.count if case.name == "loss" else slow_timeouts if case.name == "slow" else 0
+        if case.name == "slow":
+            expired = range(case.count - slow_timeouts + 1, case.count + 1) if slow_expired is None else slow_expired
+        else:
+            expired = range(1, case.count + 1) if case.name == "loss" else ()
+        lost = len(expired)
         received = case.count - lost
         samples = []
         for index in range(case.count):
             sent_before = now
             sent_after = now + 50_000
-            if index < received:
+            if index + 1 not in expired:
                 elapsed = 149_999_999 if case.plan is not None else 5_123_456
                 frame = calibration_frame(case, index).hex()
             else:
@@ -82,8 +86,19 @@ class NetemCalibrationTests(unittest.TestCase):
                 self.assertEqual([stage["name"] for stage in stages], [case.name for case in CALIBRATION_CASES])
                 self.assertEqual([stage["received"] for stage in stages], [8, 8, 0, 32 - slow_timeouts, 8])
                 self.assertEqual([stage["qdisc_drop_delta"] for stage in stages], [0, 0, 8, slow_timeouts, 0])
+                self.assertEqual(stages[0]["timeout_ordinals"], [])
+                self.assertEqual(stages[2]["timeout_ordinals"], list(range(1, 9)))
+                self.assertEqual(stages[3]["timeout_ordinals"], list(range(33 - slow_timeouts, 33)))
                 self.assertEqual(stages[1]["min_send_completion_to_receive_ns"], 149_999_999)
                 self.assertIsNone(stages[2]["max_send_completion_to_receive_ns"])
+
+    def test_equal_drop_totals_preserve_the_order_of_expired_receive_windows(self):
+        for expired in ([1, 7, 32], [2, 4, 9]):
+            with self.subTest(expired=expired):
+                source = _observations(slow_expired=expired)
+                stage = verify_netem_calibration(canonical_json(source))["stages"][3]
+                self.assertEqual(stage["qdisc_drop_delta"], len(expired))
+                self.assertEqual(stage["timeout_ordinals"], expired)
 
     def test_slow_requires_the_measured_delay_even_with_correct_qdisc_and_counters(self):
         source = _observations(slow_timeouts=0)

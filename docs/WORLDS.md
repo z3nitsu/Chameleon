@@ -632,7 +632,9 @@ Verify a stopped guest's retained console against its previously recorded SHA-25
 chameleon evidence verify-netem-calibration "$CONSOLE" --sha256 "$DIGEST"
 ```
 
-The offline report gives stage counts and timing bounds from send completion to receipt on the guest's monotonic clock. Those intervals include guest scheduling and processing. The finite seeded Slow sample describes the recorded run. A population loss rate and end-to-end effects on the paired link require separate measurements. [Calibration verifier](../chameleon/netem_calibration.py) · [Release gates](ROADMAP.md#release-gates)
+The offline report gives stage counts and timing bounds from send completion to receipt on the guest's monotonic clock. Those intervals include guest scheduling and processing. Each stage lists the one-based positions of expired receive windows in `timeout_ordinals`. Numbering starts at 1 for each stage. An empty list indicates that all expected frames arrived within their windows. Compare the positions as well as the totals across repeated boots. The queue counters apply to a whole stage and cannot identify which DNS or HTTP packets another experiment lost.
+
+The finite seeded Slow sample describes the recorded run. A population loss rate and end-to-end effects on the paired link require separate measurements. [Calibration verifier](../chameleon/netem_calibration.py) · [Release gates](ROADMAP.md#release-gates)
 
 ### Loopback HTTP qualification
 
