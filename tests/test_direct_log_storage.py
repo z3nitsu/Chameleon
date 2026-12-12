@@ -27,6 +27,7 @@ POLICY = storage.DirectLogStoragePolicy(
 )
 ROOT = b"1 1 8:1 / / rw,relatime - ext4 /dev/reviewed rw\n"
 TMPFS = b"31 1 0:42 / /var/tmp/chameleon-boot rw,relatime - tmpfs tmpfs rw,size=65536k,nr_inodes=64\n"
+NSFS = b"26 1 0:4 net:[4026532278] /run/netns/reviewed rw - nsfs nsfs rw\n"
 CAPACITY = {"f_bsize": 4096, "f_frsize": 4096, "f_blocks": 16384, "f_files": 64, "f_bavail": 0, "f_ffree": 0}
 
 
@@ -43,6 +44,34 @@ class MountRecordTests(unittest.TestCase):
         unrelated = b"32 1 0:43 / /var/tmp/chameleon-boot2 rw shared:5 - tmpfs tmpfs rw\n"
         for record in (TMPFS, TMPFS.replace(b" - tmpfs", b" unbindable - tmpfs")):
             storage._require_mount_record(ROOT + unrelated + record, POLICY)
+
+    def test_allows_independent_namespace_bind_mounts(self):
+        for kind in (b"net", b"mnt", b"pid_for_children", b"time_for_children"):
+            with self.subTest(kind=kind):
+                record = NSFS.replace(b"net:[", kind + b":[")
+                storage._require_mount_record(ROOT + record + TMPFS, POLICY)
+
+    def test_rejects_malformed_namespace_roots_and_special_roots_on_other_filesystems(self):
+        for record in (
+            NSFS.replace(b"net:", b"unknown:"),
+            NSFS.replace(b"4026532278", b"04026532278"),
+            NSFS.replace(b"4026532278", b"18446744073709551616"),
+            NSFS.replace(b"2278]", b"2278]/additional"),
+            NSFS.replace(b"nsfs nsfs", b"tmpfs tmpfs"),
+            NSFS.replace(b" /run/", b" run/"),
+        ):
+            with self.subTest(record=record), self.assertRaisesRegex(storage.DirectLogStorageError, "unsupported record"):
+                storage._require_mount_record(ROOT + record + TMPFS, POLICY)
+
+    def test_namespace_bind_mount_still_cannot_alias_cover_or_nest_under_enrolled_storage(self):
+        mountpoint = b"/run/netns/reviewed"
+        for record in (
+            NSFS.replace(b"0:4 ", b"0:42 "),
+            NSFS.replace(mountpoint, b"/var/tmp/chameleon-boot"),
+            NSFS.replace(mountpoint, b"/var/tmp/chameleon-boot/nested"),
+        ):
+            with self.subTest(record=record), self.assertRaisesRegex(storage.DirectLogStorageError, "mount alias, cover or child"):
+                storage._require_mount_record(ROOT + TMPFS + record, POLICY)
 
     def test_unsupported_target_mounts(self):
         for previous, substitute in (
@@ -187,7 +216,7 @@ class DirectLogStorageTests(unittest.TestCase):
         self.enterContext(patch.object(storage, "get_native_id", return_value=202))
         self.thread = self.enterContext(patch.object(storage.os, "readlink", return_value="201/task/202"))
         self.mount = self.enterContext(patch.object(storage, "_mount_id", side_effect=lambda _, fd, _ino: 31 if fd == 10 else 3))
-        self.read = self.enterContext(patch.object(storage, "_read_mountinfo", return_value=ROOT + TMPFS))
+        self.read = self.enterContext(patch.object(storage, "_read_mountinfo", return_value=ROOT + NSFS + TMPFS))
         self.capacity = self.enterContext(patch.object(storage.os, "fstatvfs", return_value=SimpleNamespace(**CAPACITY), create=True))
         for name, value in (("major", 0), ("minor", 42)):
             self.enterContext(patch.object(storage.os, name, return_value=value, create=True))

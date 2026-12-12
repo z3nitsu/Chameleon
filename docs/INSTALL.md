@@ -264,6 +264,8 @@ Admission checks the read-write, read-only, and admin listeners and their peer c
 
 Use the dedicated, already running daemon in the intended controller's mount namespace. Prepare three distinct, non-nested, private writable tmpfs mounts with enforced byte and inode limits. Each serial directory also holds its role's boot artifacts. Both serial directories use the same enrolled controller UID. Diagnostics have the fixed path `/var/log/libvirt/qemu` and owner UID `0`.
 
+Check every ancestor of the diagnostics directory for root ownership and group or other write access. If the distribution gives the logging group write access to `/var/log`, use a root-owned protected `/var/log` view inside the dedicated mount namespace. Create the diagnostics tmpfs after that view is in place. A second mount at the diagnostics path is rejected even if the active mount has the expected limits.
+
 Save the version 1 recipe as a protected, single-link JSON file owned by root or the operator, under a protected directory. Use the PID from the daemon supervisor and review the exact local serial paths, controller UID and actual enforced mount limits. Replace the example values below with the values for your deployment. Supply the independently reviewed lowercase SHA-256 digests of the exact file bytes.
 
 ```json
@@ -308,12 +310,12 @@ Reserve a new domain name and private QCOW2 path for each role on the dedicated 
   --memory-mib "$MEMORY_MIB" --vcpus "$VCPUS" > "$TEMPLATE")
 ```
 
-Repeat for `analysis` and `simulator`. On the authorized dedicated daemon, define each new domain against its own newly provisioned blank QCOW2 file. Keep both domains powered off. For each, create a powered-off internal snapshot of the blank storage and make it current. Review the inactive domain and snapshot that libvirt returns. Use those exact bytes for the enrollment because libvirt can add defaults and normalize the template. Use the explicit enrolled `PAIRED_URI` for the dedicated daemon.
+Repeat for `analysis` and `simulator`. On the authorized dedicated daemon, define each new domain against its own newly provisioned blank QCOW2 file. Keep both domains powered off. For each, create a powered-off internal snapshot of the blank storage and make it current. Review the inactive domain and snapshot that libvirt returns. The commands below use the same quiet output mode as the controller so the saved XML has the same exact bytes. Use the explicit enrolled `PAIRED_URI` for the dedicated daemon.
 
 ```sh
-(umask 077; set -C; virsh --readonly --connect "$PAIRED_URI" dumpxml \
+(umask 077; set -C; virsh --connect "$PAIRED_URI" --readonly --no-pkttyagent --quiet dumpxml \
   --domain "$DOMAIN_UUID" --inactive > "$BASELINE_XML")
-(umask 077; set -C; virsh --readonly --connect "$PAIRED_URI" snapshot-dumpxml \
+(umask 077; set -C; virsh --connect "$PAIRED_URI" --readonly --no-pkttyagent --quiet snapshot-dumpxml \
   --domain "$DOMAIN_UUID" --snapshotname "$SNAPSHOT" > "$SNAPSHOT_XML")
 (umask 077; set -C; chameleon paired prepare-baseline --enrollment "$LINK_ENROLLMENT" \
   --role "$ROLE" --disk "$DISK" --baseline-xml "$BASELINE_XML" --snapshot-xml "$SNAPSHOT_XML" \

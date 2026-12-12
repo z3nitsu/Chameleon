@@ -12,6 +12,7 @@ writer's observed filesystem device and mount ID to these facts.
 from __future__ import annotations
 
 import os
+import re
 import stat
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ _MAX_MOUNTINFO_BYTES = 512 * 1024
 _MAX_MOUNTINFO_LINE = 8192
 _MAX_CAPACITY = 2**63 - 1
 _READ_CHUNK = 64 * 1024
+_NSFS_ROOT = re.compile(rb"(?:cgroup|ipc|mnt|net|pid(?:_for_children)?|time(?:_for_children)?|user|uts):\[([1-9][0-9]{0,19})\]")
 
 
 class DirectLogStorageError(PreflightError):
@@ -124,6 +126,14 @@ def _read_mountinfo(thread: int, fdinfo: int, proc_mount: int, flags: int, budge
         os.close(fd)
 
 
+def _valid_mount_root(root: bytes, filesystem: bytes) -> bool:
+    if root.startswith(b"/"):
+        return True
+    # Linux prints the namespace object name for an nsfs bind mount's root.
+    namespace = _NSFS_ROOT.fullmatch(root) if filesystem == b"nsfs" else None
+    return namespace is not None and int(namespace[1]) <= 2**64 - 1
+
+
 def _require_mount_record(raw: bytes, policy: DirectLogStoragePolicy) -> None:
     if len(raw) > _MAX_MOUNTINFO_BYTES or not raw.endswith(b"\n") or b"\x00" in raw:
         raise DirectLogStorageError("The Linux mount table has invalid framing")
@@ -138,7 +148,7 @@ def _require_mount_record(raw: bytes, policy: DirectLogStoragePolicy) -> None:
         fields, fs = before.split(b" "), after.split(b" ")
         if (
             len(line) > _MAX_MOUNTINFO_LINE or not separator or len(fields) < 6 or len(fs) != 3
-            or not all(fields) or not all(fs) or not fields[3].startswith(b"/") or not fields[4].startswith(b"/")
+            or not all(fields) or not all(fs) or not _valid_mount_root(fields[3], fs[0]) or not fields[4].startswith(b"/")
         ):
             raise DirectLogStorageError("The Linux mount table contains an unsupported record")
         if fields[0] != mount_id:
