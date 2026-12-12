@@ -16,7 +16,7 @@ from time import monotonic
 from typing import Literal, Protocol, TypeVar
 from uuid import uuid4
 
-from .paused_report import decode_paused_report, encode_paused_report
+from .paused_report import PausedReportError, decode_paused_report, encode_paused_report
 from .storage_capacity import is_storage_capacity_error
 
 STORAGE_CAPACITY_EXHAUSTED = "storage-capacity-exhausted"
@@ -207,6 +207,16 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _failure_outcome(error: Exception, *, default: Outcome = Outcome.FAILED) -> Outcome:
+    if isinstance(error, RunCancelled):
+        return Outcome.CANCELLED
+    if isinstance(error, TimeoutError):
+        return Outcome.TIMED_OUT
+    if isinstance(error, ContainmentRejected):
+        return Outcome.REJECTED
+    return default
+
+
 def _is_journal_utc(value: object) -> bool:
     if type(value) is not str or not 25 <= len(value) <= 32 or not value.endswith("+00:00"):
         return False
@@ -278,6 +288,7 @@ class Controller:
         cleanup_timeout_seconds: float = 30,
         publisher: TerminalEvidencePublisher | None = None,
         paused_observer: Callable[[RunSpec, Budget], dict[str, object]] | None = None,
+        paused_cleanup_observer: Callable[[RunSpec, Budget], dict[str, object]] | None = None,
     ) -> None:
         _require_lab_id(lab_id)
         if not isinstance(lab_binding_sha256, str) or not _SHA256.fullmatch(lab_binding_sha256):
@@ -287,6 +298,8 @@ class Controller:
                 raise ValueError("operation and cleanup budgets must be between 0 and 3600 seconds")
         if paused_observer is not None and not callable(paused_observer):
             raise ValueError("paused qualification requires a callable observer")
+        if paused_cleanup_observer is not None and (paused_observer is None or not callable(paused_cleanup_observer)):
+            raise ValueError("paused cleanup reporting requires both a paused observer and a callable cleanup observer")
         self._journal = Path(journal_path).resolve()
         self._lock_path = self._journal.with_name(f"{self._journal.name}.lease")
         self._lab_id = lab_id
@@ -296,6 +309,7 @@ class Controller:
         self._cleanup_timeout = cleanup_timeout_seconds
         self._publisher = publisher
         self._paused_observer = paused_observer
+        self._paused_cleanup_observer = paused_cleanup_observer
         with self._database() as db:
             db.executescript(_SCHEMA)
             db.execute("BEGIN IMMEDIATE")
@@ -346,6 +360,9 @@ class Controller:
 
     def _stage(self, phase: Phase, budget: Budget, operation: Callable[[Budget], T]) -> T:
         self._record_event(budget.run_id, phase)
+        return self._checked_operation(phase, budget, operation)
+
+    def _checked_operation(self, phase: Phase, budget: Budget, operation: Callable[[Budget], T]) -> T:
         try:
             budget.check()
             result = operation(budget)
@@ -682,12 +699,35 @@ class Controller:
 
         The trusted observer starts the enrolled guests paused and must never
         resume them. Stop and reset use the ordinary durable recovery path.
-        Only successful observations are committed with the terminal run record.
+        An optional read-only cleanup observer supplies the reserved cleanup
+        object after verified reset. Both observations commit together with
+        the successful terminal run record.
         """
         if self._paused_observer is None:
             raise ValueError("paused qualification requires a configured observer")
         with self._lease():
             return self._run(spec, self._reserve(spec), cancellation)
+
+    def _complete_paused_report(
+        self, spec: RunSpec, run_id: str, cancellation: Event | None, original: tuple[bytes, str],
+    ) -> tuple[bytes, str]:
+        observer = self._paused_cleanup_observer
+        if observer is None:
+            return original
+
+        def complete(current: Budget) -> tuple[bytes, str]:
+            report = decode_paused_report(*original)
+            if "cleanup" in report:
+                raise PausedReportError("Paused observation already contains a cleanup field")
+            cleanup = observer(spec, current)
+            if type(cleanup) is not dict:
+                raise PausedReportError("Paused cleanup observation must be a JSON object")
+            report["cleanup"] = cleanup
+            return encode_paused_report(report)
+
+        # Keep reporting diagnostics with the final idle inspection. Its cleanup
+        # result stands even if the read-only report cannot be completed.
+        return self._checked_operation(Phase.VERIFY_IDLE, self._budget(run_id, cancellation), complete)
 
     def _run(
         self, spec: RunSpec, run_id: str, cancellation: Event | None,
@@ -742,15 +782,9 @@ class Controller:
                 with self._database() as db:
                     db.execute("UPDATE runs SET exit_code = ? WHERE run_id = ?", (exit_code, run_id))
             outcome = Outcome.COMPLETED
-        except RunCancelled:
-            outcome = Outcome.CANCELLED
-        except TimeoutError:
-            outcome = Outcome.TIMED_OUT
-        except ContainmentRejected:
-            outcome = Outcome.REJECTED
-        except Exception:
-            if phase in (Phase.VALIDATE, Phase.VERIFY_IDLE):
-                outcome = Outcome.REJECTED
+        except Exception as exc:
+            fallback = Outcome.REJECTED if phase in (Phase.VALIDATE, Phase.VERIFY_IDLE) else Outcome.FAILED
+            outcome = _failure_outcome(exc, default=fallback)
 
         if reset_required:
             cleanup, evidence = self._cleanup(
@@ -763,6 +797,11 @@ class Controller:
         elif phase is Phase.VERIFY_IDLE:
             # An idle result never arrived. Require explicit reconciliation.
             cleanup = CleanupStatus.FAILED
+        if encoded_report is not None and outcome is Outcome.COMPLETED and cleanup is CleanupStatus.VERIFIED:
+            try:
+                encoded_report = self._complete_paused_report(spec, run_id, cancellation, encoded_report)
+            except Exception as exc:
+                outcome = _failure_outcome(exc)
         record = self._finish(run_id, outcome, cleanup, evidence=evidence, paused_report=encoded_report)
         if record.pending or record.outcome is not Outcome.COMPLETED or record.cleanup is not CleanupStatus.VERIFIED:
             encoded_report = None

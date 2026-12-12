@@ -10,7 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from chameleon.controller import (
     Budget, CleanupStatus, ContainmentRejected, Controller, EvidenceStatus, LabBusy, Outcome, Phase, RecoveryRequired,
@@ -36,10 +36,10 @@ class PausedControllerTests(unittest.TestCase):
         self.publisher = RecordingPublisher()
         self.observer = Mock(return_value={"scope": "qualification", "roles": ["analysis", "simulator"]})
 
-    def controller(self, *, paused=True):
+    def controller(self, *, paused=True, cleanup_observer=None):
         return Controller(
             self.path, LAB_ID, self.backend, lab_binding_sha256=LAB_BINDING_SHA256, publisher=self.publisher,
-            paused_observer=self.observer if paused else None,
+            paused_observer=self.observer if paused else None, paused_cleanup_observer=cleanup_observer,
         )
 
     def stored_reports(self):
@@ -89,6 +89,125 @@ class PausedControllerTests(unittest.TestCase):
         self.assertEqual(digest, sha256(payload).hexdigest())
         self.assertEqual(decode_paused_report(payload, digest), facts)
         self.assertIsNone(peer.recover(expected_spec=SPEC))
+
+    def test_cleanup_observer_requires_both_callbacks_before_creating_state(self):
+        with self.assertRaisesRegex(ValueError, "cleanup observer"):
+            self.controller(paused=False, cleanup_observer=Mock())
+        with self.assertRaisesRegex(ValueError, "cleanup observer"):
+            self.controller(cleanup_observer=True)
+        self.assertFalse(self.path.exists())
+
+    def test_adds_cleanup_to_the_frozen_observation_under_the_original_lease(self):
+        peer = self.controller()
+        cleanup = {"tap_channels": {"count": 0}}
+        cancellation = Event()
+
+        def observe(spec, budget):
+            self.assertEqual(spec, SPEC)
+            self.assertIs(type(budget), Budget)
+            self.assertIs(budget.cancellation, cancellation)
+            self.assertEqual(budget.run_id, self.observer.call_args.args[1].run_id)
+            self.assertEqual(self.backend.calls[-3:], ["stop", "reset", "verify_idle"])
+            self.assertTrue(peer.get(budget.run_id).pending)
+            self.assertEqual(self.stored_reports(), [])
+            with self.assertRaises(LabBusy):
+                peer.qualify_paused(SPEC)
+            return cleanup
+
+        self.backend.hooks["reset"] = lambda _budget: self.observer.return_value["roles"].clear()
+        observer = Mock(side_effect=observe)
+        controller = self.controller(cleanup_observer=observer)
+        record, facts = controller.qualify_paused(SPEC, cancellation=cancellation)
+        observer.assert_called_once()
+        cleanup["tap_channels"]["count"] = 1
+        self.assertEqual(facts, {
+            "scope": "qualification", "roles": ["analysis", "simulator"], "cleanup": {"tap_channels": {"count": 0}},
+        })
+        self.assertEqual((record.outcome, record.cleanup), (Outcome.COMPLETED, CleanupStatus.VERIFIED))
+        self.assertEqual(self.stored_reports(), [(record.run_id, *encode_paused_report(facts))])
+        self.assertEqual([event.phase for event in controller.events(record.run_id)][-4:], [
+            Phase.STOP, Phase.RESET, Phase.VERIFY_IDLE, Phase.FINISH,
+        ])
+
+    def test_cleanup_reporting_refuses_overwrite_invalid_and_oversize_combined_reports(self):
+        observer = Mock()
+        controller = self.controller(cleanup_observer=observer)
+        self.observer.return_value["cleanup"] = None
+        record, facts = controller.qualify_paused(SPEC)
+        self.assertEqual((record.outcome, record.cleanup, facts), (Outcome.FAILED, CleanupStatus.VERIFIED, None))
+        observer.assert_not_called()
+        del self.observer.return_value["cleanup"]
+        at_limit = {"a": "x" * (MAX_PAUSED_REPORT_BYTES - len(b'{"a":""}'))}
+        self.assertEqual(len(encode_paused_report(at_limit)[0]), MAX_PAUSED_REPORT_BYTES)
+        for value in (None, [], {"a": object()}, at_limit):
+            with self.subTest(value_type=type(value)):
+                observer.return_value = value
+                record, facts = controller.qualify_paused(SPEC)
+                self.assertEqual((record.outcome, record.cleanup, facts), (Outcome.FAILED, CleanupStatus.VERIFIED, None))
+                self.assertFalse(record.pending)
+                failure, = [event for event in controller.events(record.run_id) if event.error is not None]
+                self.assertEqual((failure.phase, failure.error), (Phase.VERIFY_IDLE, "PausedReportError"))
+                with closing(sqlite3.connect(self.path)) as db:
+                    rows = controller._terminal_lifecycle_rows(db, record.run_id, lambda: None)
+                self.assertEqual((rows[-1].phase, rows[-1].error), (Phase.FINISH, None))
+        self.assertEqual(self.stored_reports(), [])
+        self.assertEqual(self.publisher.records, [])
+
+    def test_cleanup_reporting_honors_cancellation_deadline_and_callback_errors_after_verified_reset(self):
+        observer = Mock()
+        controller = self.controller(cleanup_observer=observer)
+        cancellation = Event()
+
+        def cancel(_spec, _budget):
+            cancellation.set()
+            return {}
+
+        with patch("chameleon.controller.monotonic", return_value=100) as clock:
+            def expire(_spec, budget):
+                clock.return_value = budget.deadline
+                return {}
+
+            for effect, expected in (
+                (cancel, Outcome.CANCELLED), (expire, Outcome.TIMED_OUT),
+                (ContainmentRejected("wrong interface"), Outcome.REJECTED), (RuntimeError("failed"), Outcome.FAILED),
+            ):
+                with self.subTest(outcome=expected):
+                    cancellation.clear()
+                    observer.side_effect = effect
+                    record, facts = controller.qualify_paused(SPEC, cancellation=cancellation)
+                    self.assertEqual((record.outcome, record.cleanup, facts), (expected, CleanupStatus.VERIFIED, None))
+                    self.assertFalse(record.pending)
+                    self.assertEqual(inspect_controller_status(self.root, run_id=record.run_id).record, record)
+        self.assertEqual(observer.call_count, 4)
+        self.assertEqual(self.stored_reports(), [])
+
+    def test_cancellation_during_mandatory_cleanup_skips_optional_reporting(self):
+        observer = Mock()
+        controller = self.controller(cleanup_observer=observer)
+        cancellation = Event()
+        self.backend.hooks["stop"] = lambda _budget: cancellation.set()
+        record, facts = controller.qualify_paused(SPEC, cancellation=cancellation)
+        self.assertEqual((record.outcome, record.cleanup, facts), (Outcome.CANCELLED, CleanupStatus.VERIFIED, None))
+        self.assertEqual(self.backend.calls[-3:], ["stop", "reset", "verify_idle"])
+        observer.assert_not_called()
+        self.assertEqual(self.stored_reports(), [])
+
+    def test_cleanup_observer_never_runs_after_failed_observation_failed_idle_check_or_recovery(self):
+        observer = Mock()
+        controller = self.controller(cleanup_observer=observer)
+        self.observer.side_effect = RuntimeError("no admission")
+        record, _ = controller.qualify_paused(SPEC)
+        self.assertEqual((record.outcome, record.cleanup), (Outcome.FAILED, CleanupStatus.VERIFIED))
+        self.observer.side_effect = None
+        self.backend.hooks["reset"] = lambda _budget: setattr(self.backend, "idle", False)
+        record, _ = controller.qualify_paused(SPEC)
+        self.assertEqual((record.outcome, record.cleanup), (Outcome.FAILED, CleanupStatus.FAILED))
+        self.backend.hooks.clear()
+        self.backend.idle = True
+        recovered = controller.recover(expected_spec=SPEC, expected_run_id=record.run_id)
+        self.assertEqual(recovered.cleanup, CleanupStatus.VERIFIED)
+        observer.assert_not_called()
+        self.assertEqual(self.stored_reports(), [])
 
     def test_modes_reject_wrong_entry_before_reservation(self):
         with self.assertRaisesRegex(ValueError, "configured observer"):
