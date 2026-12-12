@@ -198,6 +198,27 @@ Runs within one connected world must agree on the sealed paired enrollment, incl
 
 Each world's `dns_tap` summary draws from `completed_fixture_runs` with verified cleanup and matching fixture exit evidence. It counts corroborated `timestamp_pairs` and reports `minimum_timestamp_delta_ns` and `maximum_timestamp_delta_ns`, with `null` extrema when no pair qualifies. `fixture_timeouts`, `timeouts_with_retained_query`, and `timeouts_with_retained_reply` distinguish the fixture outcome from positive packet observations. The reply count is a subset of the query count. Repeatability acceptance continues to use the recorded outcomes and corroboration rules. Measuring a loss percentage requires a separate study.
 
+### Measure recorded study duration
+
+Add `--include-timing` to `chameleon evidence verify-world-repeatability`. The version 6 report keeps the same protocol decisions and exit codes. It includes every selected run, including timeouts and interruptions. Without the flag, the existing report versions are unchanged.
+
+Each run's `timing` preserves the manifest's `started_at` and `ended_at` and gives their difference as `recorded_wall_duration_us`. These are controller UTC readings from reservation to the first recorded finish. They include preparation, exclude subsequent publication and may omit later recovery work. Use the fixture evidence to study application timeouts.
+
+Read `timing_summary` at study or world level. The run list keeps its canonical order. `chronological_experiment_ids` orders starts by time and breaks ties by experiment ID.
+
+| Field | Meaning |
+| --- | --- |
+| `sum_duration_us` | Sum of individual durations, including any overlap. |
+| `span_us` | Earliest selected start to latest selected end. |
+| `covered_us` and `uncovered_us` | Time inside the span with at least one selected interval and time with none. |
+| `concurrent_us` and `peak_active` | Time with two or more active intervals, counted once, and the highest number active together. |
+| `overlapping_pairs` and `touching_pairs` | IDs of intersecting positive intervals with their overlap in microseconds, or IDs with an exactly shared endpoint. `same_deployment` compares the recorded lab binding digests. |
+| `strictly_separated` | True only when every interval has positive duration and successive intervals have a positive gap. `zero_duration_ids` lists indeterminate windows. |
+
+Intervals include the start and exclude the end. An empty window contributes no active time. A gap can include other work or unselected runs. Clock adjustments or skew between deployments can change ordering. Use the controller journal and independent exclusion checks to establish exclusive operation.
+
+With `--include-resources` or an option that implies it, `paired_sample_overlap_ns` measures the intersection of two first-to-last QEMU sample intervals within one run on the host monotonic clock. Follow each role's first and last sample references to the original bytes. A zero means the intervals touch or are disjoint. A null means the run lacks two admission-bound roles with at least two samples each. The reads occur separately. Their overlap cannot establish a simultaneous memory peak, a common CPU delta or continuous observation. Keep these nanoseconds separate from the UTC intervals. [Recorded example](CASE_STUDY.md#how-long-did-the-studies-take)
+
 ### Include resource observations in a repeatability study
 
 Add `--include-resources` to `chameleon evidence verify-world-repeatability` with the same plan and roots. The default report remains version 1. The option selects a version 2 report with the same outcome rules. A failed protocol observation remains in the report. Resource records that disagree with their original bytes prevent a report.

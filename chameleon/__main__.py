@@ -572,6 +572,8 @@ def main(argv: list[str] | None = None) -> int:
         "verify-world-repeatability", help="Check the recorded outcomes of a sealed network smoke study across worlds",
     )
     repeatability.add_argument("plan", type=Path, help="Versioned JSON plan pinning each world and sealed run")
+    repeatability.add_argument("--include-timing", action="store_true",
+                               help="Report recorded controller durations, gaps and overlaps across the selected runs")
     repeatability.add_argument("--include-resources", action="store_true",
                                help="Verify per-role QEMU samples and report retained bytes for each world")
     repeatability.add_argument("--include-storage", action="store_true",
@@ -1235,7 +1237,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "verify-world-repeatability":
                 output = _verify_world_repeatability(
                     args.plan, args.root, include_resources=args.include_resources, include_storage=args.include_storage,
-                    include_spool=args.include_spool, idle_storage=args.idle_storage,
+                    include_spool=args.include_spool, idle_storage=args.idle_storage, include_timing=args.include_timing,
                 )
                 met = output["recorded_outcomes_met"] is True
                 print(json.dumps({"ok": met, **output}, indent=2, sort_keys=True))
@@ -1570,7 +1572,7 @@ def _prepare_world_repeatability(
 
 def _verify_world_repeatability(
     plan_path: Path, world_roots: list[list[str]], *, include_resources: bool, include_storage: bool,
-    include_spool: bool = False, idle_storage: list[list[str]] | None = None,
+    include_spool: bool = False, idle_storage: list[list[str]] | None = None, include_timing: bool = False,
 ) -> dict[str, object]:
     from .world_repeatability import IdleStoragePair, WorldRepeatabilityError, verify_world_repeatability
     from .world_repeatability_plan import load_world_repeatability_plan
@@ -1588,7 +1590,7 @@ def _verify_world_repeatability(
     try:
         return verify_world_repeatability(
             load_world_repeatability_plan(plan_path), roots, include_resources=include_resources, include_storage=include_storage,
-            include_spool=include_spool, idle_storage=pairs,
+            include_spool=include_spool, idle_storage=pairs, include_timing=include_timing,
         )
     except WorldRepeatabilityError as exc:
         raise ConfigurationError(str(exc)) from exc

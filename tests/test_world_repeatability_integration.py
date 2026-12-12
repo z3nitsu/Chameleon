@@ -268,6 +268,104 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                 self.assertEqual(measured, verify_qemu_resources(bundle, manifest_sha256=manifest.sha256))
         self.assertEqual(summary["retained_bytes"], totals)
 
+    def test_timing_preserves_pinned_timestamps_and_keeps_run_order_separate_from_chronology(self):
+        self.bundles["blackout"] = [
+            self.seal(
+                "blackout", 8, started_at="2026-12-08T00:00:22.125+00:00", ended_at="2026-12-08T00:00:24.125023Z",
+            ),
+            self.seal("blackout", 9, started_at="2026-12-08T00:00:12Z", ended_at="2026-12-08T00:00:15+00:00"),
+            self.seal("blackout", 10, started_at="2026-12-08T00:00:05Z", ended_at="2026-12-08T00:00:07Z"),
+        ]
+        plan = self.plan()
+        code, out, err = self.invoke(plan)
+        self.assertEqual((code, err), (0, ""))
+        original = json.loads(out)
+        code, out, err = self._verify_prepared(self.roots, "--include-timing")
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn(self.root.name, out)
+        report = json.loads(out)
+        typed = decode_world_repeatability_plan(plan)
+        review = repeatability.verify_world_repeatability(typed, self.roots, include_timing=True)
+        self.assertEqual(report, {**review, "ok": True})
+        self.assertEqual((original.pop("schema_version"), report.pop("schema_version")), (1, 6))
+        limits = original.pop("limitations")
+        self.assertEqual(report.pop("limitations")[:len(limits)], limits)
+
+        study = report.pop("timing_summary")
+        self.assertEqual((study["run_count"], study["peak_active"]), (7, 4))
+        self.assertIs(study["strictly_separated"], False)
+        self.assertEqual([pair["same_deployment"] for pair in study["overlapping_pairs"]], [False] * 6)
+        for world in report["worlds"]:
+            name = world["name"]
+            bundles = self.bundles[name]
+            summary = world.pop("timing_summary")
+            self.assertEqual(summary["run_count"], len(bundles))
+            self.assertIs(summary["strictly_separated"], True)
+            if name == "blackout":
+                expected = [bundle.manifest.run.experiment_id for bundle in reversed(bundles)]
+                self.assertEqual(summary["chronological_experiment_ids"], expected)
+                self.assertEqual(study["chronological_experiment_ids"][-3:], expected)
+            durations = [2_000_023, 3_000_000, 2_000_000] if name == "blackout" else [2_000_000]
+            for run, bundle, duration in zip(world["runs"], bundles, durations, strict=True):
+                self.assertEqual(run["experiment_id"], bundle.manifest.run.experiment_id)
+                self.assertEqual(run.pop("timing"), {
+                    "started_at": bundle.manifest.run.started_at, "ended_at": bundle.manifest.ended_at,
+                    "recorded_wall_duration_us": duration,
+                })
+        self.assertEqual(report, original)
+
+    def test_timing_with_resource_and_storage_reviews_keeps_mismatches_and_interrupted_runs(self):
+        self.bundles["ghost-internet"] = [self.seal("ghost-internet", 8, crossed_dns=True)]
+        self.bundles["slow-internet"] = [self.seal("slow-internet", 9, interrupted=True)]
+        self.plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        options = ["--include-resources"]
+        if sys.platform == "linux":
+            options.extend(("--include-storage", "--include-spool"))
+        for option in options:
+            with self.subTest(option=option):
+                code, out, err = self._verify_prepared(self.roots, option, "--include-timing")
+                self.assertEqual((code, err), (1, ""))
+                report = json.loads(out)
+                self.assertEqual(report["schema_version"], 6)
+                self.assertIs(report["recorded_outcomes_met"], False)
+                self.assertEqual(report["timing_summary"]["run_count"], 7)
+                if option != "--include-resources":
+                    self.assertEqual(report["storage_summary"]["bundles"], 7)
+                for world in report["worlds"]:
+                    self.assertIn("resource_summary", world)
+                    expected = [bundle.manifest.run.experiment_id for bundle in self.bundles[world["name"]]]
+                    self.assertEqual(world["timing_summary"]["chronological_experiment_ids"], expected)
+                    for run in world["runs"]:
+                        self.assertEqual(run["timing"]["recorded_wall_duration_us"], 2_000_000)
+                        self.assertIn("qemu_resources", run)
+                        if option == "--include-spool":
+                            self.assertEqual(run["storage"]["spool"]["kind"], "network-smoke")
+
+    def test_paired_overlap_requires_two_admitted_sample_intervals_in_the_same_run(self):
+        def samples(pid, *timestamps):
+            return tuple((ns, observation(pid=pid, start=pid + 100, rss=300)) for ns in timestamps)
+
+        name = "ghost-internet"
+        analysis = samples(100, 100, 500)
+        self.bundles[name] = [
+            self.seal(name, i, retain_dns_scope=True, resource_samples=(analysis, samples(101, *times)))
+            for i, times in enumerate(((125, 600), (500, 700), (501, 800), (200,), ()), 8)
+        ]
+        self.bundles["broken-internet"] = [
+            self.seal("broken-internet", 13, resource_samples=(analysis, samples(101, 200, 300))),
+        ]
+        self.plan_path.write_text(json.dumps(self.plan()), encoding="utf-8")
+        code, out, err = self._verify_prepared(self.roots, "--include-resources", "--include-timing")
+        self.assertEqual((code, err), (0, ""))
+        worlds = {world["name"]: world["runs"] for world in json.loads(out)["worlds"]}
+        self.assertEqual([run["paired_sample_overlap_ns"] for run in worlds[name]], [375, 0, 0, None, None])
+        self.assertEqual(worlds["broken-internet"][0]["qemu_resources"]["paired_generation_verification"], "legacy-unbound")
+        for other in set(WORLD_NAMES) - {name}:
+            for run in worlds[other]:
+                self.assertIsNone(run["paired_sample_overlap_ns"])
+        for run, bundle in zip(worlds[name], self.bundles[name], strict=True):
+            self.assertEqual(run["qemu_resources"], verify_qemu_resources(bundle, manifest_sha256=bundle.manifest.sha256))
+
     def test_optional_resource_review_keeps_tied_peaks_and_per_role_sample_windows(self):
         name = "ghost-internet"
         peak = (100_000_000, observation(pid=100, start=200, rss=900))
@@ -560,6 +658,9 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         )
         self.assertEqual((code, out), (1, ""))
         self.assertIn("resource observations", json.loads(err)["error"])
+        code, out, err = self._verify_prepared(self.roots, "--include-resources", "--include-timing")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("resource observations", json.loads(err)["error"])
 
     def test_cli_prepares_exact_portable_plan_for_sealed_scope_and_relocated_roots(self):
         for index, name in enumerate(("ghost-internet", "broken-internet", "slow-internet"), 8):
@@ -791,6 +892,9 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
         self.assertEqual((code, stdout), (1, ""))
         self.assertIs(json.loads(stderr)["ok"], False)
         self.assertIn("pinned manifest", json.loads(stderr)["error"])
+        code, stdout, stderr = self._verify_prepared(self.roots, "--include-timing")
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("pinned manifest", json.loads(stderr)["error"])
 
         original = self.bundles["blackout"][-1]
         self.bundles["blackout"][-1] = self.seal("blackout", 8, baseline="9" * 64)
@@ -856,6 +960,8 @@ class WorldRepeatabilityIntegrationTests(unittest.TestCase):
                 repeatability.verify_world_repeatability(typed, self.roots, include_storage=1)
             with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "boolean"):
                 repeatability.verify_world_repeatability(typed, self.roots, include_spool=1)
+            with self.assertRaisesRegex(repeatability.WorldRepeatabilityError, "boolean"):
+                repeatability.verify_world_repeatability(typed, self.roots, include_timing=1)
             for forged in (replace(typed, worlds=typed.worlds[:1]), replace(typed, sha256="0" * 64)):
                 with self.subTest(worlds=len(forged.worlds)), self.assertRaises(repeatability.WorldRepeatabilityError):
                     repeatability.verify_world_repeatability(forged, self.roots)

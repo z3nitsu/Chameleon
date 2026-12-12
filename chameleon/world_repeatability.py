@@ -18,6 +18,7 @@ from .idle_storage_comparison import _PAIRED, _ZERO_NIC, compare_idle_storage
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .paired_network_smoke_evidence import read_paired_network_smoke_provenance
 from .qemu_resource_capture import QEMU_RESOURCE_COLLECTOR
+from .study_timing import RunWindow, paired_sample_overlap_ns, summarize_windows
 from .world_repeatability_observations import assess_world_repeatability_run
 from .world_repeatability_plan import (
     RepeatabilityRun, RepeatabilityWorld, WorldRepeatabilityPlan, _require_cohort_size, _run_identifier,
@@ -35,6 +36,11 @@ _RESOURCE_LIMITATIONS = (
     "Resource summaries include every selected run, including runs with unmet outcomes. Check per-run generation binding.",
     "CPU deltas span each role's sample window. Sampled RSS can include shared pages and can miss a higher peak.",
     "Retained bytes cover raw artifacts and normalized events. They exclude metadata and filesystem allocation.",
+)
+_TIMING_LIMITATIONS = (
+    "Controller UTC intervals cover only the selected manifests. They include preparation and can exclude publication "
+    "or later recovery. They do not measure fixture runtime or QEMU sample coverage.",
+    "Ordering depends on clock accuracy across deployments. Recorded gaps do not establish idle time or exclusion.",
 )
 _STORAGE_LIMITATIONS = (
     "Storage covers the selected sealed bundles and their directories, including runs with unmet outcomes.",
@@ -300,6 +306,28 @@ def _review_world(cohort: _WorldEvidence, *, include_resources: bool) -> dict[st
     }
 
 
+def _add_timing(cohort: _WorldEvidence, result: dict[str, object]) -> list[RunWindow]:
+    lab = cast(dict[str, str], cohort.identity["lab"])
+    runs = cast(list[dict[str, object]], result["runs"])
+    windows = []
+    for (_, bundle), row in zip(cohort.runs, runs, strict=True):
+        manifest = bundle.manifest
+        window = RunWindow.from_manifest(manifest, lab["binding_sha256"])
+        row["timing"] = {
+            "started_at": manifest.run.started_at,
+            "ended_at": manifest.ended_at,
+            "recorded_wall_duration_us": window.duration_us,
+        }
+        if "qemu_resources" in row:
+            resources = cast(dict[str, Any], row["qemu_resources"])
+            row["paired_sample_overlap_ns"] = paired_sample_overlap_ns(
+                manifest, generation_verification=resources.get("paired_generation_verification"),
+            )
+        windows.append(window)
+    result["timing_summary"] = summarize_windows(windows)
+    return windows
+
+
 def _storage_summary(measurements: list[dict[str, Any]]) -> dict[str, object]:
     components = {
         name: {
@@ -411,11 +439,14 @@ def _require_canonical_plan(plan: WorldRepeatabilityPlan) -> None:
 def verify_world_repeatability(
     plan: WorldRepeatabilityPlan, roots: Mapping[str, Path], *, include_resources: bool = False, include_storage: bool = False,
     include_spool: bool = False, idle_storage: Mapping[str, IdleStoragePair] | None = None,
+    include_timing: bool = False,
 ) -> dict[str, object]:
     """Open each selected run, check cohort compatibility, and review recorded outcomes."""
     _require_study_roots(roots)
     if any(type(flag) is not bool for flag in (include_resources, include_storage, include_spool)):
         raise WorldRepeatabilityError("Resource, storage and spool selection require boolean flags")
+    if type(include_timing) is not bool:
+        raise WorldRepeatabilityError("Timing selection requires a boolean flag")
     include_storage = include_storage or include_spool
     _require_canonical_plan(plan)
     if idle_storage is not None and (
@@ -462,6 +493,19 @@ def verify_world_repeatability(
         version = 4
     if include_spool:
         version = 5
+    timing = None
+    if include_timing:
+        windows = []
+        for cohort, result in zip(cohorts, results, strict=True):
+            windows.extend(_add_timing(cohort, result))
+        timing = summarize_windows(windows)
+        limitations += _TIMING_LIMITATIONS
+        if include_resources or include_storage:
+            limitations += (
+                "Paired sample overlap uses host monotonic first-to-last intervals for admitted roles. "
+                "Reads are discrete and asynchronous. No deployment peak or common CPU delta is measured.",
+            )
+        version = 6
     report = {
         "schema_version": version,
         "scope": "recorded-world-repeatability",
@@ -470,6 +514,7 @@ def verify_world_repeatability(
         "timeout_seconds": timeout,
         "recorded_outcomes_met": all(result["recorded_outcomes_met"] is True for result in results),
         "worlds": results,
+        **({"timing_summary": timing} if timing is not None else {}),
         **({"storage_summary": storage} if storage is not None else {}),
         "limitations": list(limitations),
     }

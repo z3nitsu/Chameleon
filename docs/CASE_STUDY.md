@@ -23,6 +23,19 @@ The fixture exits zero when it observes both responses, including expected error
 
 **Follow-up.** A separately enrolled pair used permanent neighbor entries in both directions. The TAP captured matching address replies after 150.905 and 150.921 ms, rounded to the nearest microsecond. HTTP returned 200 both times. The follow-up study met all five recorded outcome checks. The original study still fails its DNS criterion.
 
+## How long did the studies take?
+
+The longest interval between selected runs in the follow-up was over 73 minutes. Seven controls were reused from the original study. The time between the earliest and latest selected timestamps therefore gives a misleading estimate of how long the new pair took to run.
+
+| Selection | Sum of controller intervals | Earliest start to latest end | Time outside selected intervals |
+| --- | ---: | ---: | ---: |
+| Original | 138.188 s | 802.944 s | 664.756 s |
+| Follow-up | 137.996 s | 5,282.689 s | 5,144.694 s |
+
+These [recorded windows](COMPARISON.md#measure-recorded-study-duration) come from the original manifest timestamps. Each row rounds independently to milliseconds. Neither selection had overlapping or touching windows. The shortest gap in each was 2.186 seconds. The gaps say nothing about host idleness.
+
+Each selection included six paired runs. The two QEMU sample intervals overlapped by 2.257 to 5.425 seconds in the original and 2.257 to 4.501 seconds in the follow-up. These are discrete host observations with independently verified process identities. The three shared Blackout controls had no resource samples. Neither study measures whole-deployment peak memory.
+
 ## What the evidence can establish
 
 The recorded Slow Internet policy specified 150 ms simulator egress delay, 5% packet loss and seed 1. The TAP intervals measure time between two observations at one interface. They do not measure loss rate. Neither transport capture recorded ARP, and TCP setup timing was ambiguous in both permanent-neighbor runs.
@@ -39,6 +52,8 @@ The repository includes the fixture sources and world configurations. The origin
 2. Run three Blackout controls, one Broken Internet run and one Custom run. For Ghost Internet and the original Slow Internet pair, retain a source and a [manifest-pinned replay](COMPARISON.md#execute-a-paired-replay). Use `--capture-dns --capture-tcp --capture-http --capture-resources` for each paired run and its replay. Custom disables the DNS service while keeping the transport collector.
 3. Build and enroll a separate Slow Internet pair with `--permanent-neighbors`. Use the same capture settings. Retain a source and its replay. [Verify each replay](COMPARISON.md#verifying-a-completed-replay) against the recorded source digest. Record all refusals and exclusions alongside the study.
 4. [Prepare the two plans](COMPARISON.md#verify-recorded-repeatability-across-worlds). For each plan, include both Ghost IDs and both applicable Slow IDs by repeating the corresponding `--run` options. Keep the seven shared IDs, pins and any legacy DNS scopes identical. Check each plan against independently retained manifest pins.
+
+Run `chameleon evidence verify-world-repeatability` with [each plan and its five evidence roots](COMPARISON.md#verify-recorded-repeatability-across-worlds), adding `--include-timing --include-resources`. Retain the original report even when the protocol check exits 1. Compare each study's totals separately to avoid counting the shared controls twice.
 
 Set `BASELINE_PLAN` and `CANDIDATE_PLAN` to the two plan files. Supply the five original evidence roots and the replacement Slow evidence root. Choose a new private output path in `COMPARISON`.
 
