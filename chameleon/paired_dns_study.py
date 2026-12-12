@@ -10,7 +10,10 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import EvidenceError, canonical_json
 from .network_smoke_enrollment import PAIRED_DNS_MEASUREMENT_FIXTURE_DIGESTS
 from .paired_dns_measurement_evidence import _match_measurement_bundle, _measurement_report
-from .paired_dns_study_plan import PairedDnsStudyCohort, PairedDnsStudyPlan, decode_paired_dns_study_plan
+from .paired_dns_study_plan import (
+    PairedDnsStudyCohort, PairedDnsStudyPlan, _require_cohort_size, _require_distinct_runs, _run_identifier,
+    decode_paired_dns_study_plan,
+)
 from .paired_dns_study_summary import compare_paired_dns_summaries, summarize_paired_dns_attempts
 from .paired_network_smoke_evidence import PairedNetworkSmokeProvenance
 
@@ -41,13 +44,17 @@ class _VerifiedCohort:
         }
 
 
+def _open_run(name: str, root: Path, identifier: str) -> EvidenceBundle:
+    try:
+        return EvidenceBundle.open(root, identifier)
+    except EvidenceError as exc:
+        raise PairedDnsStudyError(f"{name} run {identifier} could not be opened: {exc}") from exc
+
+
 def _open_cohort(name: str, selection: PairedDnsStudyCohort, root: Path) -> tuple[EvidenceBundle, ...]:
     bundles = []
     for pin in selection.runs:
-        try:
-            bundle = EvidenceBundle.open(root, pin.experiment_id)
-        except EvidenceError as exc:
-            raise PairedDnsStudyError(f"{name} run {pin.experiment_id} could not be opened: {exc}") from exc
+        bundle = _open_run(name, root, pin.experiment_id)
         if bundle.manifest.sha256 != pin.manifest_sha256:
             raise PairedDnsStudyError(f"{name} run {pin.experiment_id} differs from its pinned manifest")
         metadata = bundle.manifest.run.to_dict()
@@ -143,6 +150,36 @@ def _compare_input_pins(reference: _VerifiedCohort, shaped: _VerifiedCohort) -> 
             "unavailable" if value is None or after[name] is None else "matched" if value == after[name] else "different"
         )} for name, value in before.items()
     }
+
+
+def _pin_cohort(name: str, root: Path, identifiers: tuple[str, ...]) -> dict[str, object]:
+    manifests = tuple(_open_run(name, root, identifier).manifest for identifier in identifiers)
+    return {
+        "world_sha256": manifests[0].run.to_dict()["world_sha256"],
+        "runs": [{"experiment_id": item.run.experiment_id, "manifest_sha256": item.sha256} for item in manifests],
+    }
+
+
+def prepare_paired_dns_study(
+    *, reference_root: Path, shaped_root: Path, reference_runs: list[str] | tuple[str, ...],
+    shaped_runs: list[str] | tuple[str, ...],
+) -> PairedDnsStudyPlan:
+    """Pin explicit runs and verify the complete study before returning its portable plan."""
+    if not isinstance(reference_root, Path) or not isinstance(shaped_root, Path):
+        raise PairedDnsStudyError("Supply private evidence roots for the reference and shaped cohorts")
+    for label, runs in (("Reference cohort", reference_runs), ("Shaped cohort", shaped_runs)):
+        _require_cohort_size(label, len(runs) if type(runs) in (list, tuple) else 0)
+    reference = tuple(_run_identifier(value) for value in reference_runs)
+    shaped = tuple(_run_identifier(value) for value in shaped_runs)
+    _require_distinct_runs(reference + shaped)
+    plan = decode_paired_dns_study_plan({
+        "version": 1,
+        "reference": _pin_cohort("reference", reference_root, reference),
+        "shaped": _pin_cohort("shaped", shaped_root, shaped),
+    })
+    # Reopen against the selected pins so replacements during preparation fail the same checks as later readback.
+    compare_paired_dns_study(plan, reference_root=reference_root, shaped_root=shaped_root)
+    return plan
 
 
 def compare_paired_dns_study(plan: PairedDnsStudyPlan, *, reference_root: Path, shaped_root: Path) -> dict[str, object]:

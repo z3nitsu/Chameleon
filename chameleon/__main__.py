@@ -405,12 +405,21 @@ def main(argv: list[str] | None = None) -> int:
     measurement.add_argument("root", type=Path, help="Private evidence root directory")
     measurement.add_argument("experiment_id", metavar="RUN_ID", help="Experiment UUID as 32 lowercase hex characters")
     measurement.add_argument("--manifest-sha256", required=True, help="Previously recorded digest of the sealed manifest")
+    prepare_measurements = operations.add_parser(
+        "prepare-paired-dns-measurements", help="Verify sealed DNS measurement cohorts and emit their portable study plan",
+    )
+    for cohort in ("reference", "shaped"):
+        prepare_measurements.add_argument(
+            f"--{cohort}-run", required=True, action="append", metavar="RUN_ID",
+            help=f"Select one {cohort} experiment. Repeat for each run in the cohort.",
+        )
     measurement_study = operations.add_parser(
         "compare-paired-dns-measurements", help="Compare pinned reference and shaped DNS measurement runs",
     )
     measurement_study.add_argument("plan", type=Path, help="Versioned JSON plan pinning both worlds and their sealed runs")
-    measurement_study.add_argument("--reference-root", required=True, type=Path, help="Private evidence root for the unshaped runs")
-    measurement_study.add_argument("--shaped-root", required=True, type=Path, help="Private evidence root for the shaped runs")
+    for operation in (prepare_measurements, measurement_study):
+        operation.add_argument("--reference-root", required=True, type=Path, help="Private evidence root for the unshaped runs")
+        operation.add_argument("--shaped-root", required=True, type=Path, help="Private evidence root for the shaped runs")
     blackout_observations = operations.add_parser(
         "verify-blackout-observations", help="Verify retained Blackout observations against their original evidence",
     )
@@ -954,6 +963,18 @@ def main(argv: list[str] | None = None) -> int:
                     raise ConfigurationError(str(exc)) from exc
             elif args.action == "verify-paired-dns-measurement":
                 output = _verify_paired_dns_measurement(args.root, args.experiment_id, args.manifest_sha256)
+            elif args.action == "prepare-paired-dns-measurements":
+                from .paired_dns_study import PairedDnsStudyError, prepare_paired_dns_study
+
+                try:
+                    plan = prepare_paired_dns_study(
+                        reference_root=args.reference_root, shaped_root=args.shaped_root,
+                        reference_runs=args.reference_run, shaped_runs=args.shaped_run,
+                    )
+                except PairedDnsStudyError as exc:
+                    raise ConfigurationError(str(exc)) from exc
+                _write_study_plan(plan.to_dict())
+                return 0
             elif args.action == "compare-paired-dns-measurements":
                 output = _compare_paired_dns_measurements(args.plan, args.reference_root, args.shaped_root)
             elif args.action == "verify-blackout-observations":
@@ -989,15 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 output = {"ok": True, **verify_paired_link_qualification_console(args.console, sha256=args.sha256)}
             elif args.action == "prepare-world-repeatability":
-                from .evidence_manifest import canonical_json
-
-                document = _prepare_world_repeatability(args.root, args.run, args.dns_scope)
-                encoded = canonical_json(document) + b"\n"
-                stream = getattr(sys.stdout, "buffer", None)
-                if stream is None:
-                    sys.stdout.write(encoded.decode("ascii"))
-                else:
-                    stream.write(encoded)
+                _write_study_plan(_prepare_world_repeatability(args.root, args.run, args.dns_scope))
                 return 0
             elif args.action == "verify-world-repeatability":
                 output = _verify_world_repeatability(args.plan, args.root)
@@ -1194,6 +1207,17 @@ def _verify_paired_dns_measurement(root: Path, experiment_id: str, manifest_sha2
         return {"ok": True, **verify_paired_dns_measurement(bundle, manifest_sha256=manifest_sha256)}
     except EvidenceError as exc:
         raise ConfigurationError(str(exc)) from exc
+
+
+def _write_study_plan(document: dict[str, object]) -> None:
+    from .evidence_manifest import canonical_json
+
+    encoded = canonical_json(document) + b"\n"
+    stream = getattr(sys.stdout, "buffer", None)
+    if stream is None:
+        sys.stdout.write(encoded.decode("ascii"))
+    else:
+        stream.write(encoded)
 
 
 def _compare_paired_dns_measurements(plan_path: Path, reference_root: Path, shaped_root: Path) -> dict[str, object]:

@@ -107,7 +107,12 @@ For a queue run configured with 100% simulator egress loss, the full-loss report
 
 Select unshaped reference runs and shaped runs with the same effective services, timeout, DNS neighbor mode, and remaining world settings. Each cohort uses one exact paired enrollment and collector configuration. The version 1 plan has `reference` and `shaped` objects. Each pins a `world_sha256` and a list of one to eight `runs` with distinct `experiment_id` and `manifest_sha256` pairs. The evidence roots are supplied separately, so the same plan can be reopened after moving the bundles.
 
+Prepare the plan from the sealed run IDs. Repeat `--reference-run` or `--shaped-run` for each additional observation. Preparation pins the manifests and verifies the complete comparison before writing canonical JSON to standard output. A failure returns a nonzero exit status without a plan. Choose a new private output path and retain the plan with the original bundles.
+
 ```sh
+(umask 077; set -C; chameleon evidence prepare-paired-dns-measurements \
+  --reference-root "$REFERENCE_EVIDENCE" --shaped-root "$SHAPED_EVIDENCE" \
+  --reference-run "$REFERENCE_ID" --shaped-run "$SHAPED_ID" > "$PLAN") &&
 chameleon evidence compare-paired-dns-measurements "$PLAN" \
   --reference-root "$REFERENCE_EVIDENCE" --shaped-root "$SHAPED_EVIDENCE"
 ```

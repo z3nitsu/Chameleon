@@ -56,19 +56,33 @@ def _digest(value: object, label: str) -> str:
     return value
 
 
-def _run(value: object) -> PairedDnsStudyRun:
-    fields = _fields(value, {"experiment_id", "manifest_sha256"}, "DNS study run")
-    identifier = fields["experiment_id"]
+def _run_identifier(identifier: object) -> str:
     if type(identifier) is not str or _RUN_ID.fullmatch(identifier) is None:
         raise ConfigurationError("DNS study runs require canonical lowercase experiment IDs")
-    return PairedDnsStudyRun(identifier, _digest(fields["manifest_sha256"], "Manifest pin"))
+    return identifier
+
+
+def _require_cohort_size(label: str, count: int) -> None:
+    if not 1 <= count <= MAX_DNS_STUDY_RUNS_PER_COHORT:
+        raise ConfigurationError(f"{label} requires one through {MAX_DNS_STUDY_RUNS_PER_COHORT} runs")
+
+
+def _require_distinct_runs(identifiers: tuple[str, ...]) -> None:
+    if len(set(identifiers)) != len(identifiers):
+        raise ConfigurationError("Paired DNS study runs require globally distinct experiment IDs")
+
+
+def _run(value: object) -> PairedDnsStudyRun:
+    fields = _fields(value, {"experiment_id", "manifest_sha256"}, "DNS study run")
+    return PairedDnsStudyRun(_run_identifier(fields["experiment_id"]), _digest(fields["manifest_sha256"], "Manifest pin"))
 
 
 def _cohort(value: object, label: str) -> PairedDnsStudyCohort:
     fields = _fields(value, {"world_sha256", "runs"}, label)
     records = fields["runs"]
-    if type(records) is not list or not 1 <= len(records) <= MAX_DNS_STUDY_RUNS_PER_COHORT:
-        raise ConfigurationError(f"{label} requires one through {MAX_DNS_STUDY_RUNS_PER_COHORT} runs")
+    if type(records) is not list:
+        raise ConfigurationError(f"{label} runs must be a JSON array")
+    _require_cohort_size(label, len(records))
     world = _digest(fields["world_sha256"], f"{label} world pin")
     runs = tuple(sorted((_run(record) for record in records), key=lambda run: run.experiment_id))
     return PairedDnsStudyCohort(world, runs)
@@ -84,8 +98,7 @@ def decode_paired_dns_study_plan(value: object) -> PairedDnsStudyPlan:
     if reference.world_sha256 == shaped.world_sha256:
         raise ConfigurationError("Reference and shaped cohorts require distinct world digests")
     runs = (*reference.runs, *shaped.runs)
-    if len({run.experiment_id for run in runs}) != len(runs):
-        raise ConfigurationError("Paired DNS study runs require globally distinct experiment IDs")
+    _require_distinct_runs(tuple(run.experiment_id for run in runs))
     document = _plan_document(reference, shaped)
     return PairedDnsStudyPlan(reference, shaped, sha256(canonical_json(document) + b"\n").hexdigest())
 

@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from chameleon.__main__ import main
 from chameleon.controller import EvidenceStatus
+from chameleon.evidence import EvidenceBundle
 from chameleon.evidence_manifest import canonical_json
 from chameleon.events import RawReference
 from chameleon.network_smoke_store import NetworkSmokeEvidenceStore
@@ -100,16 +101,102 @@ class PairedDnsStudyTests(unittest.TestCase):
             "shaped": self.cohort(self.slow, (self.shaped,)),
         }
 
-    def invoke(self, plan):
-        path = self.root / "study.json"
-        path.write_bytes(canonical_json(plan) + b"\n")
+    def cli(self, action, *args):
         argv = [
-            "evidence", "compare-paired-dns-measurements", str(path),
+            "evidence", action, *args,
             "--reference-root", str(self.reference_root), "--shaped-root", str(self.shaped_root),
         ]
         with redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()) as stderr:
             code = main(argv)
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def invoke(self, plan):
+        path = self.root / "study.json"
+        path.write_bytes(canonical_json(plan) + b"\n")
+        return self.cli("compare-paired-dns-measurements", str(path))
+
+    def prepare(self, reference=("1" * 32, "2" * 32), shaped=("3" * 32,)):
+        args = []
+        for cohort, runs in (("reference", reference), ("shaped", shaped)):
+            for identifier in runs:
+                args.extend((f"--{cohort}-run", identifier))
+        return self.cli("prepare-paired-dns-measurements", *args)
+
+    def test_preparation_emits_only_the_canonical_plan_and_leaves_bundles_intact(self):
+        def inventory():
+            return {path: sha256(path.read_bytes()).digest() for root in (self.reference_root, self.shaped_root)
+                    for path in root.rglob("*") if path.is_file()}
+
+        before = inventory()
+        code, stdout, stderr = self.prepare(reference=("2" * 32, "1" * 32))
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(inventory(), before)
+        raw = stdout.encode("ascii")
+        self.assertEqual(raw, canonical_json(self.plan()) + b"\n")
+        path = self.root / "prepared.json"
+        path.write_bytes(raw)
+        code, stdout, stderr = self.cli("compare-paired-dns-measurements", str(path))
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(json.loads(stdout)["plan_sha256"], sha256(raw).hexdigest())
+
+    def test_preparation_rejects_bad_rosters_before_opening_evidence(self):
+        with patch("chameleon.paired_dns_study.EvidenceBundle.open") as opened:
+            for reference, shaped, message in (
+                (("1" * 32,), ("../invalid",), "canonical lowercase"),
+                (("A" * 32,), ("3" * 32,), "canonical lowercase"),
+                (("1" * 32,), ("1" * 32,), "globally distinct"),
+                (("1" * 32, "1" * 32), ("3" * 32,), "globally distinct"),
+                (("1" * 32,), tuple(f"{n:032x}" for n in range(2, 11)), "one through 8"),
+            ):
+                with self.subTest(message=message):
+                    code, stdout, stderr = self.prepare(reference, shaped)
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertIn(message, json.loads(stderr)["error"])
+            opened.assert_not_called()
+
+    def test_preparation_requires_the_original_measurement_evidence(self):
+        code, stdout, stderr = self.prepare(shaped=("f" * 32,))
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("could not be opened", json.loads(stderr)["error"])
+        capture = self.shaped_root / self.shaped.manifest.run.experiment_id / "artifact-paired-dns-pcap.raw"
+        original = capture.read_bytes()
+        capture.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        code, stdout, stderr = self.prepare()
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("lacks verified measurements", json.loads(stderr)["error"])
+
+    def test_preparation_refuses_a_replacement_between_selection_and_verification(self):
+        original = self.shaped_root
+        self.shaped_root = self.root / "alternate"
+        self.shaped_root.mkdir()
+        replacement = self.seal_shaped(self.slow, "3" * 32, deployment="b" * 64)
+        self.shaped_root = original
+        self.assertNotEqual(replacement.manifest.sha256, self.shaped.manifest.sha256)
+        open_bundle = EvidenceBundle.open
+        revisions = iter((self.shaped, replacement))
+
+        def open_revision(root, identifier):
+            return next(revisions) if root == original else open_bundle(root, identifier)
+
+        with patch.object(EvidenceBundle, "open", side_effect=open_revision):
+            code, stdout, stderr = self.prepare()
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("pinned manifest", json.loads(stderr)["error"])
+
+    def test_preparation_checks_scheduled_ingress_against_the_tap(self):
+        candidate = measurement_fixture.PairedDnsMeasurementEvidenceTests()
+        self.addCleanup(candidate.doCleanups)
+        candidate.setUp()
+        self.shaped_root = candidate.staged.root
+        self.measurement.seal_queue("4" * 32, ingress_indices=range(8))
+        candidate.seal_queue("5" * 32, full_loss=True, no_replies=True, ingress_indices=range(8))
+        code, stdout, stderr = self.prepare(("4" * 32,), ("5" * 32,))
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(json.loads(stdout)["shaped"]["world_sha256"], candidate.staged.world.sha256)
+        candidate.seal_queue("6" * 32, full_loss=True, no_replies=True, ingress_indices=range(8), changed_attempt=2)
+        code, stdout, stderr = self.prepare(("4" * 32,), ("6" * 32,))
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("DNS attempt 2 differs", json.loads(stderr)["error"])
 
     def test_cli_compares_sealed_reference_and_shaped_runs(self):
         code, stdout, stderr = self.invoke(self.plan())
@@ -170,23 +257,23 @@ class PairedDnsStudyTests(unittest.TestCase):
         different = validate_world(settings)
         bundle = self.seal_shaped(different, "4" * 32)
         plan = self.plan() | {"shaped": self.cohort(different, (bundle,))}
-        code, stdout, stderr = self.invoke(plan)
-        self.assertEqual((code, stdout), (1, ""))
-        self.assertIn("shaping", stderr.lower())
+        for code, stdout, stderr in (self.invoke(plan), self.prepare(shaped=("4" * 32,))):
+            self.assertEqual((code, stdout), (1, ""))
+            self.assertIn("shaping", stderr.lower())
 
     def test_cli_rejects_mixed_enrollment_inside_one_cohort(self):
         other = self.seal_shaped(self.slow, "4" * 32, deployment="b" * 64)
         plan = self.plan() | {"shaped": self.cohort(self.slow, (self.shaped, other))}
-        code, stdout, stderr = self.invoke(plan)
-        self.assertEqual((code, stdout), (1, ""))
-        self.assertIn("exact paired enrollment", stderr.lower())
+        for code, stdout, stderr in (self.invoke(plan), self.prepare(shaped=("3" * 32, "4" * 32))):
+            self.assertEqual((code, stdout), (1, ""))
+            self.assertIn("exact paired enrollment", stderr.lower())
 
     def test_combined_study_budget_is_checked_before_reading_measurements(self):
         with (
             patch("chameleon.paired_dns_study.MAX_COMPARISON_EVENTS", 1),
             patch("chameleon.paired_dns_study._match_measurement_bundle") as rederive,
         ):
-            code, stdout, stderr = self.invoke(self.plan())
-        self.assertEqual((code, stdout), (1, ""))
-        self.assertIn("combined evidence verification budget", stderr.lower())
+            for code, stdout, stderr in (self.invoke(self.plan()), self.prepare()):
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("combined evidence verification budget", stderr.lower())
         rederive.assert_not_called()
