@@ -139,6 +139,18 @@ class JournalStorageComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "digest change"):
             self.compare(first, last | {"run_ids_sha256": "c" * 64, "run_count": 2})
 
+    def test_settled_reservations_require_corresponding_finish_events(self):
+        first, last = _report(), _report(after=True)
+        first["files"]["lease"] = _file("3", 0, 0)
+        for wrong in (first | {"event_count": 1}, last | {"event_count": 0}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(EvidenceError, "event count"):
+                validate_journal_storage(wrong)
+        first.update(run_count=1, event_count=11, run_ids_sha256="c" * 64)
+        last.update(run_count=3)
+        with self.assertRaisesRegex(EvidenceError, "event growth"):
+            self.compare(first, last)
+        self.assertEqual(self.compare(first, last | {"event_count": 13})["event_count"]["delta"], 2)
+
     def test_shared_validator_requires_closed_schema_and_exact_types(self):
         for path, bad in (
             ("scope", "idle-guest-storage"), ("schema_version", True), ("schema_version", 1.0), ("profile", []),

@@ -59,6 +59,9 @@ def validate_journal_storage(report: dict[str, object]) -> None:
     for key in _COUNTS:
         _unsigned(report[key], "journal row count", _MAX_COUNTER)
 
+    # Every settled reservation commits its finish event and end time together.
+    if report["event_count"] < report["run_count"] or (report["run_count"] == 0 and report["event_count"] != 0):
+        raise EvidenceError("Journal event count is inconsistent with the settled reservations")
     fingerprint = _matching(report["run_ids_sha256"], "journal run ID digest", _SHA256)
     if (report["run_count"] == 0) != (fingerprint == _EMPTY_IDS):
         raise EvidenceError("Journal run count and ID digest disagree")
@@ -126,6 +129,8 @@ def compare_journal_storage(
 
     if (first["run_count"] == last["run_count"]) != (first["run_ids_sha256"] == last["run_ids_sha256"]):
         raise EvidenceError("Journal run count change and ID digest change disagree")
+    if last["event_count"] - first["event_count"] < last["run_count"] - first["run_count"]:
+        raise EvidenceError("Journal event growth cannot account for the new settled reservations")
 
     files: dict[str, object] = {}
     for name, left in first["files"].items():

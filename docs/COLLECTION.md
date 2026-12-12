@@ -408,7 +408,7 @@ chameleon evidence compare-journal-storage \
   --after "$AFTER" --after-sha256 "$AFTER_SHA256"
 ```
 
-The verifier requires strictly ordered UTC windows and the same deployment, layout, state directory and existing file identities. It checks the totals and reports signed changes per file. A lease first seen after the baseline is marked `created`. Counts can stay unchanged as file allocation changes. The comparison cannot attribute growth to one operation or establish that no other writers were present. [Observation limits](THREAT_MODEL.md#journal-allocation)
+The verifier requires strictly ordered UTC windows and the same deployment, layout, state directory and existing file identities. It checks the totals and reports signed changes per file. A lease first seen after the baseline is marked `created`. Counts can stay unchanged as file allocation changes. Each settled run adds at least its finish event. The verifier rejects fewer events than runs, events in a journal with no runs and increases too small to account for newly settled runs. The comparison cannot attribute growth to one operation or establish that no other writers were present. [Observation limits](THREAT_MODEL.md#journal-allocation)
 
 ### Measure sealed evidence storage
 
