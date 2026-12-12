@@ -10,10 +10,12 @@ import unittest
 from unittest.mock import patch
 
 from chameleon import paired_network_smoke_session as session, paired_tap_features as features
-from chameleon.config import ConfigurationError
+from chameleon.config import ConfigurationError, decode_json_object
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome
 from chameleon.events import EventType
+from chameleon.evidence_manifest import canonical_json
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
+from chameleon.network_smoke_evidence import _CONSOLE_ID, _INTERRUPTED_LIMITATION
 from chameleon.network_smoke_store import read_paired_packet_prefix
 from chameleon.packet_capture_pcap import PacketCapturePcap, iter_managed_pcap
 from chameleon.paired_dns_capture import PairedDnsCaptureCheckpoint
@@ -179,6 +181,31 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         changed = replace(prefix, after=replace(prefix.after, after_ns=prefix.after.after_ns + 1))
         with self.assertRaisesRegex(ConfigurationError, "differs from the triggering batch"):
             self._verify(record, changed)
+
+    def test_resealed_guest_events_without_the_analysis_console_cannot_qualify(self):
+        record, prefix = self._interrupt()
+        events = self.scenario.bundle().verify()
+        directory = self.scenario.evidence / record.run_id
+        path = directory / "manifest.json"
+        manifest = decode_json_object(path.read_bytes())
+        manifest["artifacts"] = [item for item in manifest["artifacts"] if item["artifact_id"] != _CONSOLE_ID]
+        for suffix in ("raw", "json"):
+            (directory / f"artifact-{_CONSOLE_ID}.{suffix}").unlink()
+        path.write_bytes(canonical_json(manifest) + b"\n")
+        self.assertEqual(self.scenario.bundle().verify(), events)
+        with self.assertRaises(ConfigurationError):
+            self._verify(record, prefix)
+
+    def test_resealed_guest_console_requires_the_original_interruption_marker(self):
+        record, prefix = self._interrupt()
+        events = self.scenario.bundle().verify()
+        path = self.scenario.evidence / record.run_id / "manifest.json"
+        manifest = decode_json_object(path.read_bytes())
+        manifest["limitations"].remove(_INTERRUPTED_LIMITATION)
+        path.write_bytes(canonical_json(manifest) + b"\n")
+        self.assertEqual(self.scenario.bundle().verify(), events)
+        with self.assertRaises(ConfigurationError):
+            self._verify(record, prefix)
 
     def test_interruption_requires_both_durable_resets_even_with_a_verified_bundle(self):
         record, prefix = self._interrupt()

@@ -11,6 +11,7 @@ from .evidence import EvidenceBundle
 from .evidence_manifest import CoverageStatus
 from .events import EventType
 from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
+from .network_smoke_evidence import _CONSOLE_ID, _INTERRUPTED_LIMITATION
 from .network_smoke_store import read_paired_packet_prefix, read_paired_packet_sample
 from .paired_dns_capture_evidence import PairedPacketPrefix
 from .paired_interruption_prefix import verify_interrupted_exchange, verify_reference_exchange
@@ -69,6 +70,12 @@ def verify_interruption_run(
     if retained != checkpoint:
         raise ConfigurationError("The retained packet prefix differs from the triggering batch")
     events = bundle.verify()
+    # Standalone partial imports may omit the console. A managed interruption must
+    # reconstruct its guest events from the original interrupted console frames.
+    if _INTERRUPTED_LIMITATION not in manifest.limitations or not any(
+        item.artifact_id == _CONSOLE_ID for item in manifest.artifacts
+    ):
+        raise ConfigurationError("Interruption requires the original analysis console and interruption marker")
     verify_ordinary_network_smoke_analysis(bundle, events)
     scopes = [item for item in manifest.coverage if item.collector_id == PCAP_COLLECTOR.id]
     if (
