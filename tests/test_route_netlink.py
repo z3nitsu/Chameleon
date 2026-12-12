@@ -20,6 +20,7 @@ from chameleon.route_netlink import (
     _link_identity,
     _read_link,
     dump_bridge_members,
+    inspect_ethernet_counters,
     inspect_link,
     inspect_link_counters,
     require_loopback_only,
@@ -190,6 +191,66 @@ class SyntheticLinkTests(unittest.TestCase):
                 self.reply(packet(attrs, index=index))
                 inspect_link_counters(INDEX, expected_name=name)
 
+    def test_ethernet_identity_current_mac_and_unsigned_counters_come_from_one_reply(self) -> None:
+        stats = (2**64 - 1, 2**33, *range(2, 26))
+        attrs = NAME_ATTRIBUTE + attribute(18, TUN_KIND + attribute(2, TAP_MODE + PERSISTENT))
+        attrs += attribute(1, bytes.fromhex("02abcdef0001")) + attribute(23, pack("=26Q", *stats))
+        self.reply(packet(attrs + attribute(2, b"\xff" * 6) + attribute(54, bytes.fromhex("001122334455"))))
+        identity, address, counters = inspect_ethernet_counters(INDEX, expected_name=NAME)
+        self.assertEqual(identity, LinkIdentity(INDEX, NAME, True, None, "tun", "tap", True))
+        self.assertEqual(address, "02:ab:cd:ef:00:01")
+        self.assertEqual(counters, LinkCounters(*stats[:8]))
+        self.client.sendto.assert_called_once_with(
+            HEADER.pack(32, 18, 1, 1, PORT) + IFINFO.pack(0, 0, 0, INDEX, 0, 0), (0, 0),
+        )
+        self.client.recvmsg.assert_called_once_with(MAX_REPLY)
+
+    def test_ethernet_counters_require_one_current_unicast_mac(self) -> None:
+        mac = bytes.fromhex("001122334455")
+        attrs = NAME_ATTRIBUTE + attribute(23, bytes(25 * 8))
+        self.reply(packet(attrs + attribute(18, attribute(1, b"bridge\0")) + attribute(1, mac)))
+        identity, address, _ = inspect_ethernet_counters(INDEX, expected_name=NAME)
+        self.assertEqual((identity.kind, address), ("bridge", "00:11:22:33:44:55"))
+        cases = {
+            "missing": b"",
+            "permanent only": attribute(54, mac),
+            "empty": attribute(1, b""),
+            "short": attribute(1, mac[:-1]),
+            "long": attribute(1, mac + b"\0"),
+            "zero": attribute(1, bytes(6)),
+            "multicast": attribute(1, b"\x01" + mac[1:]),
+            "broadcast": attribute(1, b"\xff" * 6),
+            "duplicate": attribute(1, mac) * 2,
+            "nested": attribute(1 | 0x8000, mac),
+            "network order": attribute(1 | 0x4000, mac),
+        }
+        for label, address in cases.items():
+            with self.subTest(label=label), self.assertRaises(RouteNetlinkError):
+                self.reply(packet(attrs + address))
+                inspect_ethernet_counters(INDEX, expected_name=NAME)
+
+    def test_ethernet_counters_reject_inconsistent_interfaces_and_statistics(self) -> None:
+        address = attribute(1, bytes.fromhex("001122334455"))
+        base = NAME_ATTRIBUTE + address
+        stats = attribute(23, bytes(25 * 8))
+        attrs = base + stats
+        tun = attribute(18, TUN_KIND + attribute(2, attribute(3, b"\x01") + PERSISTENT))
+        cases = {
+            "wrong index": packet(attrs, index=INDEX + 1),
+            "wrong name": packet(attribute(3, b"other\0") + address + stats),
+            "non-Ethernet": packet(attrs, hardware_type=772),
+            "loopback flag": packet(attrs, link_flags=9),
+            "TUN mode": packet(attrs + tun),
+            "missing statistics": packet(base),
+            "short statistics": packet(base + attribute(23, bytes(24 * 8))),
+            "repeated statistics": packet(attrs + stats),
+            "invalid flags": packet(base + attribute(23 | 0x8000, bytes(25 * 8))),
+        }
+        for label, reply in cases.items():
+            with self.subTest(label=label), self.assertRaises(RouteNetlinkError):
+                self.reply(reply)
+                inspect_ethernet_counters(INDEX, expected_name=NAME)
+
     def test_reads_explicit_tx_queue_count_without_inferring_a_missing_value(self) -> None:
         self.reply(packet(NAME_ATTRIBUTE))
         self.assertIsNone(self.inspect().num_tx_queues)
@@ -349,7 +410,7 @@ class SyntheticLinkTests(unittest.TestCase):
     def test_validates_enrolled_inputs_before_opening_socket(self) -> None:
         for index, name in ((0, NAME), (True, NAME), (-1, NAME), (2**31, NAME), (INDEX, "../tap"),
                             (INDEX, "x" * 16), (INDEX, "tap\0"), (INDEX, "tapé")):
-            for query in (inspect_link, inspect_link_counters):
+            for query in (inspect_link, inspect_link_counters, inspect_ethernet_counters):
                 with self.subTest(index=index, name=name, query=query.__name__), self.assertRaises(RouteNetlinkError):
                     query(index, expected_name=name)
         self.socket_factory.assert_not_called()
@@ -645,6 +706,11 @@ class SyntheticLinkTests(unittest.TestCase):
 
 
 class NativeLinuxLinkTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "requires native Linux NETLINK_ROUTE")
+    def test_ethernet_counter_reader_rejects_loopback(self) -> None:
+        with self.assertRaisesRegex(RouteNetlinkError, "non-loopback Ethernet"):
+            inspect_ethernet_counters(socket.if_nametoindex("lo"), expected_name="lo")
+
     @unittest.skipUnless(sys.platform == "linux", "requires native Linux NETLINK_ROUTE and sysfs")
     def test_loopback_counters_fall_between_independent_sysfs_reads(self) -> None:
         link = Path("/sys/class/net/lo")

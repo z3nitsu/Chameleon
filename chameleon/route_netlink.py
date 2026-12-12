@@ -55,6 +55,7 @@ _IFF_UP = 1
 _IFF_LOOPBACK = 0x8
 _ARPHRD_ETHER = 1
 _ARPHRD_LOOPBACK = 772
+_IFLA_ADDRESS = 1
 _IFLA_IFNAME = 3
 _IFLA_MASTER = 10
 _IFLA_LINKINFO = 18
@@ -491,6 +492,11 @@ def _is_plain_loopback(payload: bytes, link: LinkIdentity) -> bool:
     )
 
 
+def _is_ethernet(payload: bytes) -> bool:
+    _, _, hardware_type, _, flags, _ = _IFINFO.unpack_from(payload)
+    return hardware_type == _ARPHRD_ETHER and not flags & _IFF_LOOPBACK
+
+
 def require_paired_link_inventory(links: tuple[LinkIdentity, ...], *, deadline: float | None = None) -> None:
     """Require the current namespace to contain only loopback and the exact observed pair link."""
     if type(links) is not tuple or len(links) != 3 or any(type(link) is not LinkIdentity for link in links):
@@ -513,10 +519,8 @@ def require_paired_link_inventory(links: tuple[LinkIdentity, ...], *, deadline: 
         if link.name == "lo":
             if not _is_plain_loopback(payload, link):
                 raise RouteNetlinkError("The paired namespace loopback has unexpected identity or XDP state.")
-        else:
-            _, _, hardware_type, _, flags, _ = _IFINFO.unpack_from(payload)
-            if hardware_type != _ARPHRD_ETHER or flags & _IFF_LOOPBACK or expected.get(link.name) != link:
-                raise RouteNetlinkError("The paired namespace inventory differs from the observed bridge and TAPs.")
+        elif not _is_ethernet(payload) or expected.get(link.name) != link:
+            raise RouteNetlinkError("The paired namespace inventory differs from the observed bridge and TAPs.")
 
 
 def require_loopback_only(*, deadline: float | None = None) -> None:
@@ -556,6 +560,14 @@ def inspect_link(ifindex: int, *, expected_name: str) -> LinkIdentity:
     return identity
 
 
+def _link_counters(stats: memoryview | None) -> LinkCounters:
+    # New kernels can append counters. Require the entire supported layout
+    # and whole native-endian u64 fields, even beyond the prefix we consume.
+    if stats is None or len(stats) < _STATS64_MIN_BYTES or len(stats) % 8:
+        raise RouteNetlinkError("Linux omitted or truncated the 64-bit link statistics.")
+    return LinkCounters(*_LINK_COUNTERS.unpack_from(stats))
+
+
 def inspect_link_counters(ifindex: int, *, expected_name: str) -> tuple[LinkIdentity, LinkCounters]:
     """Read identity and 64-bit counters from one direct kernel reply.
 
@@ -564,9 +576,20 @@ def inspect_link_counters(ifindex: int, *, expected_name: str) -> tuple[LinkIden
     """
     identity, payload = _enrolled_link_reply(ifindex, expected_name)
     attributes = _attributes(memoryview(payload)[_IFINFO.size:], scalars=(_IFLA_STATS64,))
-    stats = attributes.get(_IFLA_STATS64)
-    # New kernels can append counters. Require the entire supported layout
-    # and whole native-endian u64 fields, even beyond the prefix we consume.
-    if stats is None or len(stats) < _STATS64_MIN_BYTES or len(stats) % 8:
-        raise RouteNetlinkError("Linux omitted or truncated the 64-bit link statistics.")
-    return identity, LinkCounters(*_LINK_COUNTERS.unpack_from(stats))
+    return identity, _link_counters(attributes.get(_IFLA_STATS64))
+
+
+def inspect_ethernet_counters(ifindex: int, *, expected_name: str) -> tuple[LinkIdentity, str, LinkCounters]:
+    """Read the enrolled host interface, its current MAC and counters in one reply.
+
+    The caller pins the namespace and excludes link changes. A TAP's host MAC
+    and its guest endpoint MAC are separate identities.
+    """
+    identity, payload = _enrolled_link_reply(ifindex, expected_name)
+    if not _is_ethernet(payload) or identity.tun_mode == "tun":
+        raise RouteNetlinkError("The enrolled link must be a non-loopback Ethernet interface.")
+    attributes = _attributes(memoryview(payload)[_IFINFO.size:], scalars=(_IFLA_ADDRESS, _IFLA_STATS64))
+    address = attributes.get(_IFLA_ADDRESS)
+    if address is None or len(address) != 6 or address[0] & 1 or not any(address):
+        raise RouteNetlinkError("Linux did not report a nonzero unicast Ethernet address.")
+    return identity, address.hex(":"), _link_counters(attributes.get(_IFLA_STATS64))
