@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Durably stage and publish evidence for the enrolled network smoke profiles."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -351,9 +351,28 @@ def _confirm_directory(path: Path) -> None:
         raise NetworkSmokeStoreError("Could not confirm durable network smoke evidence") from exc
 
 
-def _capture(directory: Path) -> _StagedCapture | None:
-    path = directory / "console.stage"
-    return _StagedCapture.decode(_bounded_file(path, _CAPTURE_BYTES)) if _present(path) else None
+# A read-only verifier supplies files read through pinned directory descriptors.
+# Keep the stage decoders identical to the ones used during publication.
+_StageSource = Path | Mapping[str, bytes]
+
+
+def _has_stage(directory: _StageSource, name: str) -> bool:
+    return _present(directory / name) if isinstance(directory, Path) else name in directory
+
+
+def _read_stage(directory: _StageSource, name: str, maximum: int) -> bytes:
+    if isinstance(directory, Path):
+        return _bounded_file(directory / name, maximum)
+    data = directory[name]
+    if len(data) > maximum:
+        raise NetworkSmokeStoreError("A retained network stage exceeds its format bound")
+    return data
+
+
+def _capture(directory: _StageSource) -> _StagedCapture | None:
+    if not _has_stage(directory, "console.stage"):
+        return None
+    return _StagedCapture.decode(_read_stage(directory, "console.stage", _CAPTURE_BYTES))
 
 
 def _require_startup_capture_scope(startup: _StagedSimulatorStartup, reservation: _Reservation) -> None:
@@ -374,14 +393,15 @@ def _require_startup_capture_scope(startup: _StagedSimulatorStartup, reservation
             raise NetworkSmokeStoreError("Scheduled simulator DNS ingress requires the permanent-neighbor profile")
 
 
-def _startup(directory: Path, reservation: _Reservation) -> _StagedSimulatorStartup | None:
-    path = directory / _STARTUP_STAGE
-    if not _present(path):
+def _startup(directory: _StageSource, reservation: _Reservation) -> _StagedSimulatorStartup | None:
+    if not _has_stage(directory, _STARTUP_STAGE):
         return None
     if reservation.paired is None:
         raise NetworkSmokeStoreError("Unexpected simulator startup evidence for a zero-NIC run")
     try:
-        startup = _StagedSimulatorStartup.decode(reservation.run_id, reservation.paired, _bounded_file(path, MAX_STAGED_STARTUP_BYTES))
+        startup = _StagedSimulatorStartup.decode(
+            reservation.run_id, reservation.paired, _read_stage(directory, _STARTUP_STAGE, MAX_STAGED_STARTUP_BYTES),
+        )
     except (EvidenceError, SimulatorPairedConsoleError) as exc:
         raise NetworkSmokeStoreError("The staged paired simulator startup is invalid") from exc
     _require_startup_capture_scope(startup, reservation)
@@ -410,13 +430,12 @@ def _require_prefix_admission(startup: _StagedSimulatorStartup, reservation: _Re
         raise NetworkSmokeStoreError("An interrupted packet prefix requires the original analysis TAP admission")
 
 
-def _dns_capture(directory: Path, reservation: _Reservation) -> PairedDnsCaptureEvidence | PairedPacketPrefix | None:
-    path = directory / _DNS_STAGE
-    if not _present(path):
+def _dns_capture(directory: _StageSource, reservation: _Reservation) -> PairedDnsCaptureEvidence | PairedPacketPrefix | None:
+    if not _has_stage(directory, _DNS_STAGE):
         return None
     if reservation.dns_scope is None or reservation.paired is None:
         raise NetworkSmokeStoreError("Unexpected DNS capture evidence for a reservation without DNS selection")
-    staged = _bounded_file(path, _DNS_STAGE_BYTES)
+    staged = _read_stage(directory, _DNS_STAGE, _DNS_STAGE_BYTES)
     separator = staged.find(b"\n", 0, MAX_PAIRED_DNS_CAPTURE_METADATA_BYTES)
     if separator < 0:
         raise NetworkSmokeStoreError("The staged paired DNS capture metadata is incomplete")
@@ -427,14 +446,13 @@ def _dns_capture(directory: Path, reservation: _Reservation) -> PairedDnsCapture
 
 
 def _http_capture(
-    directory: Path, reservation: _Reservation, startup: _StagedSimulatorStartup | None,
+    directory: _StageSource, reservation: _Reservation, startup: _StagedSimulatorStartup | None,
 ) -> PairedHttpEvidence | None:
-    path = directory / _HTTP_STAGE
-    if not _present(path):
+    if not _has_stage(directory, _HTTP_STAGE):
         return None
     if not reservation.capture_http or reservation.paired is None or startup is None:
         raise NetworkSmokeStoreError("Staged HTTP access evidence requires its paired reservation and startup prefix")
-    staged = _bounded_file(path, _HTTP_STAGE_BYTES)
+    staged = _read_stage(directory, _HTTP_STAGE, _HTTP_STAGE_BYTES)
     separator = staged.find(b"\n", 0, MAX_PAIRED_HTTP_INDEX_BYTES)
     if separator < 0 or len(staged) < separator + 5:
         raise NetworkSmokeStoreError("The staged HTTP access evidence has incomplete framing")
@@ -452,27 +470,25 @@ def _http_capture(
         raise NetworkSmokeStoreError("The staged HTTP access evidence is invalid") from exc
 
 
-def _http_rejected(directory: Path, reservation: _Reservation, startup: _StagedSimulatorStartup | None) -> bool:
-    marker = directory / _HTTP_REJECTION
-    if not _present(marker):
+def _http_rejected(directory: _StageSource, reservation: _Reservation, startup: _StagedSimulatorStartup | None) -> bool:
+    if not _has_stage(directory, _HTTP_REJECTION):
         return False
     if (
-        not reservation.capture_http or startup is None or _present(directory / _HTTP_STAGE)
-        or _bounded_file(marker, len(_INVALID_HTTP_EXPORT)) != _INVALID_HTTP_EXPORT
+        not reservation.capture_http or startup is None or _has_stage(directory, _HTTP_STAGE)
+        or _read_stage(directory, _HTTP_REJECTION, len(_INVALID_HTTP_EXPORT)) != _INVALID_HTTP_EXPORT
     ):
         raise NetworkSmokeStoreError("The HTTP export rejection disagrees with its reservation or retained state")
     return True
 
 
 def _qdisc_capture(
-    directory: Path, reservation: _Reservation, startup: _StagedSimulatorStartup | None,
+    directory: _StageSource, reservation: _Reservation, startup: _StagedSimulatorStartup | None,
 ) -> PairedQdiscEvidence | None:
-    path = directory / _QDISC_STAGE
-    if not _present(path):
+    if not _has_stage(directory, _QDISC_STAGE):
         return None
     if not reservation.capture_qdisc or reservation.paired is None or startup is None:
         raise NetworkSmokeStoreError("Staged qdisc evidence requires the paired reservation and admitted startup")
-    staged = _bounded_file(path, _QDISC_STAGE_BYTES)
+    staged = _read_stage(directory, _QDISC_STAGE, _QDISC_STAGE_BYTES)
     index, newline, console = staged.partition(b"\n")
     if not newline:
         raise NetworkSmokeStoreError("The staged qdisc evidence index is incomplete")
@@ -483,19 +499,41 @@ def _qdisc_capture(
 
 
 def _resource_capture(
-    directory: Path, reservation: _Reservation, startup: _StagedSimulatorStartup | None,
+    directory: _StageSource, reservation: _Reservation, startup: _StagedSimulatorStartup | None,
 ) -> PairedResourceCapture | None:
-    path = directory / _RESOURCE_STAGE
-    if not _present(path):
+    if not _has_stage(directory, _RESOURCE_STAGE):
         return None
     if not reservation.capture_resources or reservation.paired is None or startup is None:
         raise NetworkSmokeStoreError("Staged QEMU resource evidence requires its paired reservation and startup prefix")
     capture = _decode_resources(
-        _bounded_file(path, MAX_PAIRED_RESOURCE_BYTES),
+        _read_stage(directory, _RESOURCE_STAGE, MAX_PAIRED_RESOURCE_BYTES),
         run_id=reservation.run_id, deployment_sha256=reservation.lab_binding_sha256,
     )
     _verify_admitted_resource_generations(capture, startup.host_admission)
     return capture
+
+
+def _decode_zero_nic_stages(
+    directory: _StageSource, reservation: _Reservation, *,
+    check_identity: Callable[[str, ProcessGeneration], None] | None = None,
+) -> ZeroNicResources | None:
+    if not reservation.capture_resources or reservation.paired is not None:
+        if _has_stage(directory, _ZERO_NIC_ADMISSION_STAGE) or _has_stage(directory, _ZERO_NIC_RESOURCE_STAGE):
+            raise NetworkSmokeStoreError("Unselected zero-NIC resource evidence in the private spool")
+        return None
+    if not _has_stage(directory, _ZERO_NIC_ADMISSION_STAGE):
+        if _has_stage(directory, _ZERO_NIC_RESOURCE_STAGE):
+            raise NetworkSmokeStoreError("Zero-NIC resource samples require their original paused admission")
+        return ZeroNicResources(None, None)
+    scope = ZeroNicResourceScope(reservation.run_id, reservation.lab_binding_sha256, reservation.vm_uuid)
+    raw = _read_stage(directory, _ZERO_NIC_ADMISSION_STAGE, MAX_ZERO_NIC_ADMISSION_BYTES)
+    process = scope.process(raw)
+    if check_identity is not None:
+        check_identity(reservation.run_id, process)
+    samples = None
+    if _has_stage(directory, _ZERO_NIC_RESOURCE_STAGE):
+        samples = scope.samples(_read_stage(directory, _ZERO_NIC_RESOURCE_STAGE, MAX_QEMU_RESOURCE_CAPTURE_BYTES), process)
+    return ZeroNicResources(raw, samples)
 
 
 def _decode_resources(raw: bytes, *, run_id: str, deployment_sha256: str) -> PairedResourceCapture:
@@ -689,6 +727,23 @@ def _assessment(
     return replace(
         assessment, observation=replace(assessment.observation, limitations=limitations, coverage=coverage, evidence=evidence),
         artifacts=artifacts, additional_events=packet_events + http_events + resource_events,
+    )
+
+
+def _staged_assessment(
+    directory: _StageSource, reservation: _Reservation, *, interrupted: bool,
+    check_identity: Callable[[str, ProcessGeneration], None] | None = None,
+) -> _NetworkCaptureAssessment:
+    staged = _capture(directory)
+    startup = _startup(directory, reservation)
+    return _assessment(
+        reservation, staged, startup, interrupted=interrupted,
+        zero_nic=_decode_zero_nic_stages(directory, reservation, check_identity=check_identity),
+        dns_capture=_dns_capture(directory, reservation),
+        http_capture=_http_capture(directory, reservation, startup),
+        http_rejected=_http_rejected(directory, reservation, startup),
+        resource_capture=_resource_capture(directory, reservation, startup),
+        qdisc_capture=_qdisc_capture(directory, reservation, startup),
     )
 
 
@@ -1276,24 +1331,7 @@ class NetworkSmokeEvidenceStore:
         _commit_once(path, raw, MAX_ZERO_NIC_ADMISSION_BYTES)
 
     def _zero_nic_resources(self, directory: Path, reservation: _Reservation) -> ZeroNicResources | None:
-        admission = directory / _ZERO_NIC_ADMISSION_STAGE
-        capture = directory / _ZERO_NIC_RESOURCE_STAGE
-        if not reservation.capture_resources or reservation.paired is not None:
-            if _present(admission) or _present(capture):
-                raise NetworkSmokeStoreError("Unselected zero-NIC resource evidence in the private spool")
-            return None
-        if not _present(admission):
-            if _present(capture):
-                raise NetworkSmokeStoreError("Zero-NIC resource samples require their original paused admission")
-            return ZeroNicResources(None, None)
-        scope = ZeroNicResourceScope(reservation.run_id, reservation.lab_binding_sha256, reservation.vm_uuid)
-        raw = _bounded_file(admission, MAX_ZERO_NIC_ADMISSION_BYTES)
-        process = scope.process(raw)
-        self._check_zero_nic_identity(reservation.run_id, process)
-        samples = None
-        if _present(capture):
-            samples = scope.samples(_bounded_file(capture, MAX_QEMU_RESOURCE_CAPTURE_BYTES), process)
-        return ZeroNicResources(raw, samples)
+        return _decode_zero_nic_stages(directory, reservation, check_identity=self._check_zero_nic_identity)
 
     def stage_zero_nic_resources(self, run_id: str, capture: bytes) -> None:
         """Validate the full sample series and extend its immutable prefix under the lab lease."""
@@ -1366,14 +1404,8 @@ class NetworkSmokeEvidenceStore:
 
     def observation(self, run_id: str, *, interrupted: bool = False) -> SmokeEvidenceObservation:
         directory, reservation = self._reservation(run_id)
-        startup = _startup(directory, reservation)
-        return _observation(_assessment(
-            reservation, _capture(directory), startup, zero_nic=self._zero_nic_resources(directory, reservation),
-            interrupted=interrupted, dns_capture=_dns_capture(directory, reservation),
-            http_capture=_http_capture(directory, reservation, startup),
-            http_rejected=_http_rejected(directory, reservation, startup),
-            resource_capture=_resource_capture(directory, reservation, startup),
-            qdisc_capture=_qdisc_capture(directory, reservation, startup),
+        return _observation(_staged_assessment(
+            directory, reservation, interrupted=interrupted, check_identity=self._check_zero_nic_identity,
         ))
 
     def has_capture(self, run_id: str) -> bool:
@@ -1432,16 +1464,9 @@ class NetworkSmokeEvidenceStore:
         if record.spec != reservation.spec or record.lab_binding_sha256 != reservation.lab_binding_sha256:
             raise NetworkSmokeStoreError("Terminal controller record differs from the network smoke reservation")
         metadata = RunMetadata.from_mapping({**reservation.initial(), "started_at": record.start_utc})
-        staged = _capture(directory)
-        startup = _startup(directory, reservation)
-        assessment = _assessment(
-            reservation, staged, startup, zero_nic=self._zero_nic_resources(directory, reservation),
+        assessment = _staged_assessment(
+            directory, reservation, check_identity=self._check_zero_nic_identity,
             interrupted=record.evidence is not EvidenceStatus.COMPLETE or record.outcome not in (Outcome.COMPLETED, Outcome.FAILED),
-            dns_capture=_dns_capture(directory, reservation),
-            http_capture=_http_capture(directory, reservation, startup),
-            http_rejected=_http_rejected(directory, reservation, startup),
-            resource_capture=_resource_capture(directory, reservation, startup),
-            qdisc_capture=_qdisc_capture(directory, reservation, startup),
         )
         observed = assessment.observation
         if record.evidence is EvidenceStatus.UNAVAILABLE and observed.evidence is EvidenceStatus.PARTIAL:

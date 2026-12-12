@@ -131,6 +131,21 @@ class PairedNetworkSmokeStoreTests(unittest.TestCase):
         bundle.verify()
         return bundle
 
+    def test_staged_assessment_matches_retained_bytes_without_reopening_the_spool(self):
+        self.store.reserve(RUN, **self.reservation)
+        self.store.stage_simulator_readiness(RUN, self.prefix)
+        self.store.stage_capture(RUN, result(transcript(0)[0]))
+        files = {path.name: path.read_bytes() for path in self.stage.iterdir()}
+        reservation = storage._decode_reservation(files["reservation.json"])
+        expected = storage._staged_assessment(self.stage, reservation, interrupted=False)
+        with patch.object(storage, "_bounded_file", side_effect=AssertionError("reopened stage")):
+            observed = storage._staged_assessment(files, reservation, interrupted=False)
+            self.assertEqual(observed, expected)
+            for name in ("console.stage", "simulator-startup.stage"):
+                with self.subTest(name=name), self.assertRaises(EvidenceError):
+                    storage._staged_assessment(files | {name: files[name] + b"x"}, reservation, interrupted=False)
+        self.assertEqual(self.store.publish(self.terminal()).verify(), observed.events)
+
     def test_replay_source_pin_survives_paired_spool_reopen_and_publication(self):
         source_id = "1" * 32
         source_digest = "2" * 64
