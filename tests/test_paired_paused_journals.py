@@ -18,7 +18,7 @@ from unittest.mock import patch
 from chameleon import paired_cli, paired_lab_config
 from chameleon.__main__ import main
 from chameleon.config import ConfigurationError
-from chameleon.controller import CleanupStatus, Outcome
+from chameleon.controller import CleanupStatus, Outcome, Phase
 from chameleon.controller_status import _CONTROLLER_DB
 from chameleon.evidence_manifest import canonical_json
 from chameleon.link_firewall import MAX_FIREWALL_JSON_BYTES, inspect_link_firewall, render_link_firewall
@@ -27,6 +27,7 @@ from chameleon.paired_run_journal import PairedBeforeStart
 from chameleon.paired_state import _ANALYSIS_DB, _PAIRED_RUN_DB, _SIMULATOR_DB
 from chameleon.paused_report import encode_paused_report
 from chameleon.simulator_link import LinkRole
+from test_controller_status import append_validation_refusal, place_validation_refusal
 from test_link_firewall import _encode, _saved_fixture
 from test_paired_admission import host_facts
 import test_paired_lab_config as scripted_enrollment
@@ -590,6 +591,66 @@ class PairedPausedJournalTests(unittest.TestCase):
         self.assertEqual(roles["simulator"]["acknowledged_operations"], [
             "restore", "define-simulator-probe", "start-paused", "stop", "reset",
         ])
+
+    def test_paused_controller_allows_gaps_and_refuses_interleaved_runs(self) -> None:
+        backup = self.backup()
+        journal = backup / _CONTROLLER_DB
+        other = append_validation_refusal(journal)
+        self.verified(backup)
+        place_validation_refusal(journal, other, self.run_id, Phase.VERIFY_PAUSED)
+        self.refused(backup, corroborate=False)
+        self.refused(backup)
+
+    def test_paused_controller_refuses_an_enclosing_reservation(self) -> None:
+        backup = self.backup()
+        append_validation_refusal(backup / _CONTROLLER_DB, enclosing=True)
+        self.refused(backup, corroborate=False)
+        self.refused(backup)
+
+    def test_role_refuses_an_enclosing_run_or_an_earlier_outstanding_call(self) -> None:
+        other = "1" * 32
+        for name in (_ANALYSIS_DB, _SIMULATOR_DB):
+            with self.subTest(journal=name):
+                backup = self.backup()
+                path = backup / name
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("UPDATE mutations SET sequence = sequence + 100")
+                    db.execute(
+                        "INSERT INTO mutations SELECT sequence - 100, ?, operation, started_utc, acknowledged_utc "
+                        "FROM mutations WHERE run_id = ?", (other, self.run_id),
+                    )
+                self.verified(backup)
+                with closing(sqlite3.connect(path)) as db, db:
+                    self.assertEqual(db.execute(
+                        "UPDATE mutations SET acknowledged_utc = NULL WHERE run_id = ? AND operation = 'reset'",
+                        (other,),
+                    ).rowcount, 1)
+                self.refused(backup)
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("UPDATE mutations SET acknowledged_utc = started_utc WHERE acknowledged_utc IS NULL")
+                    self.assertGreater(db.execute(
+                        "UPDATE mutations SET sequence = sequence + 200 WHERE run_id = ? AND sequence > 3", (other,),
+                    ).rowcount, 0)
+                self.refused(backup)
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute(
+                        "UPDATE mutations SET sequence = sequence + 200 WHERE run_id = ? AND sequence <= 3", (other,),
+                    )
+                    db.execute(
+                        "UPDATE mutations SET acknowledged_utc = NULL WHERE run_id = ? AND operation = 'reset'", (other,),
+                    )
+                self.verified(backup)
+
+    def test_role_history_bounds_keys_for_the_overlap_check(self) -> None:
+        backup = self.backup()
+        with closing(sqlite3.connect(backup / _ANALYSIS_DB)) as db, db:
+            db.execute("UPDATE mutations SET sequence = sequence + 100")
+            db.execute("INSERT INTO mutations VALUES (1, ?, 'reset', ?, ?)", ("1" * 32, _TIME, _TIME))
+            db.execute("INSERT INTO mutations VALUES (200, ?, 'restore', ?, ?)", ("2" * 32, _TIME, _TIME))
+        with patch("chameleon.paired_run_journal._MUTATION_KEY_BUDGET", 64):
+            self.verified(backup)
+        with patch("chameleon.paired_run_journal._MUTATION_KEY_BUDGET", 63):
+            self.refused(backup)
 
     def test_role_journals_allow_sequence_gaps_and_refuse_interleaved_runs(self) -> None:
         earlier, other = "1" * 32, "2" * 32

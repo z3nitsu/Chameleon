@@ -15,7 +15,7 @@ from uuid import UUID
 
 from chameleon import paired_network_smoke_session as session, paired_tap_features as features
 from chameleon.config import ConfigurationError, decode_json_object
-from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome
+from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome, Phase
 from chameleon.events import EventType
 from chameleon.evidence_manifest import canonical_json
 from chameleon.network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
@@ -27,6 +27,7 @@ from chameleon.paired_dns_capture_evidence import PairedPacketPrefix
 from chameleon.paired_interruption_receipt import verify_paired_interruption
 from chameleon.paired_startup_journals import verify_paired_startup_journals
 from tools import qualify_paired_interruption as qualification
+from test_controller_status import append_validation_refusal, place_validation_refusal
 from test_network_smoke_files_evidence import _transcript
 import test_paired_admission as admission
 from test_paired_dns_measurement import udp_checksum_frame
@@ -365,6 +366,25 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             self._verify_history(*receipt)
 
+    def test_unrelated_controller_events_between_runs_but_not_during_publication(self):
+        report = self._qualify()
+        receipt = self._receipt(report)
+        path = self.scenario.root / session._CONTROLLER_DB
+        other = append_validation_refusal(path)
+        place_validation_refusal(path, other, report["reference"], Phase.PUBLISH)
+        self.assertTrue(self._verify_history(*receipt)["ok"])
+        for key in ("reference", "run_id"):
+            with self.subTest(run=key):
+                place_validation_refusal(path, other, report[key], Phase.FINISH)
+                with self.assertRaises(ConfigurationError):
+                    self._verify_history(*receipt)
+
+    def test_controller_reservation_cannot_enclose_the_reference_and_interruption(self):
+        receipt = self._receipt(self._qualify())
+        append_validation_refusal(self.scenario.root / session._CONTROLLER_DB, enclosing=True)
+        with self.assertRaises(ConfigurationError):
+            self._verify_history(*receipt)
+
     def test_forced_analysis_shutdown_contradicts_both_natural_shutdowns(self):
         report = self._qualify()
         receipt = self._receipt(report)
@@ -393,7 +413,7 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         for name in (session._ANALYSIS_DB, session._SIMULATOR_DB):
             path = self.scenario.root / name
             original = path.read_bytes()
-            for order in ("reversed", "interleaved"):
+            for order in ("reversed", "interleaved", "enclosing"):
                 with self.subTest(journal=name, order=order):
                     try:
                         with closing(sqlite3.connect(path)) as db, db:
@@ -403,6 +423,12 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
                                     "UPDATE mutations SET sequence = sequence + ? WHERE run_id = ?",
                                     (last, report["reference"]),
                                 ).rowcount, 0)
+                            elif order == "enclosing":
+                                # Move only the reference reset past the entire second run.
+                                self.assertEqual(db.execute(
+                                    "UPDATE mutations SET sequence = sequence + ? WHERE run_id = ? AND operation = 'reset'",
+                                    (last, report["reference"]),
+                                ).rowcount, 1)
                             else:
                                 # Put the reference reset after the next restore but before its definition.
                                 self.assertGreater(db.execute(
@@ -414,13 +440,13 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
                                     (last, report["reference"]),
                                 ).rowcount, 1)
                         # Reversing two intact histories preserves each individual run.
-                        # Interleaving them contradicts the exclusive lease of both runs.
-                        with self.assertRaises(ConfigurationError) if order == "interleaved" else nullcontext():
+                        # Both kinds of overlap contradict the exclusive lease of both runs.
+                        with self.assertRaises(ConfigurationError) if order != "reversed" else nullcontext():
                             qualification._verify_reference(
                                 self.scenario.root, self.scenario.evidence, self.scenario.lab,
                                 report["reference"], report["reference_manifest_sha256"],
                             )
-                        with self.assertRaises(ConfigurationError) if order == "interleaved" else nullcontext():
+                        with self.assertRaises(ConfigurationError) if order != "reversed" else nullcontext():
                             verify_paired_startup_journals(
                                 self.scenario.root, self.scenario.lab, run_id=report["run_id"],
                                 manifest_sha256=report["manifest_sha256"],

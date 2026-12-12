@@ -18,7 +18,7 @@ from typing import Literal
 
 from .controller import (
     MAX_TERMINAL_LIFECYCLE_ROWS, STORAGE_CAPACITY_EXHAUSTED, CleanupStatus, EvidenceStatus, LifecycleEvent, Outcome,
-    Phase, RunRecord, RunSpec, _SHA256, _is_journal_utc, _require_lab_id,
+    Phase, RunRecord, RunSpec, _SHA256, _exclusive_event_span, _is_journal_utc, _require_lab_id,
 )
 from .controller_lease_observation import observe_controller_lease
 from .evidence import _read_regular
@@ -182,6 +182,7 @@ def _read_database(database: Path) -> Iterator[sqlite3.Connection]:
         db.row_factory = sqlite3.Row
         db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _ROW_LIMIT)
         db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA temp_store=MEMORY")
         db.execute("PRAGMA query_only=ON")
         deadline = monotonic() + _QUERY_SECONDS
         db.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
@@ -239,25 +240,29 @@ def _decode_event(row: sqlite3.Row) -> LifecycleEvent:
     return LifecycleEvent(Phase(row["phase"]), _utc(row["timestamp_utc"]), error)
 
 
-def _history(db: sqlite3.Connection, run_id: str) -> tuple[JournalEntry, ...]:
+def _history(
+    db: sqlite3.Connection, record: RunRecord, *, limit: int = MAX_TERMINAL_LIFECYCLE_ROWS,
+) -> tuple[JournalEntry, ...]:
     """Return all retained rows for one run, including publication and recovery attempts."""
     rows = db.execute(
         "SELECT sequence, run_id, phase, timestamp_utc, error FROM events WHERE run_id = ? ORDER BY sequence LIMIT ?",
-        (run_id, MAX_TERMINAL_LIFECYCLE_ROWS + 1),
+        (record.run_id, limit + 1),
     )
     entries: list[JournalEntry] = []
     previous = 0
     for row in rows:
-        if len(entries) == MAX_TERMINAL_LIFECYCLE_ROWS:
+        if len(entries) == limit:
             raise ControllerStatusError("Controller history exceeds the lifecycle row limit.")
         sequence = row["sequence"]
         if (
-            type(sequence) is not int or sequence <= previous or row["run_id"] != run_id
+            type(sequence) is not int or sequence <= previous or row["run_id"] != record.run_id
             or not _is_journal_utc(row["timestamp_utc"])
         ):
             raise ControllerStatusError("Controller journal has an invalid lifecycle history.")
         entries.append(JournalEntry(sequence, _decode_event(row)))
         previous = sequence
+    if entries and not _exclusive_event_span(db, record.run_id, entries[0].sequence, None if record.pending else previous):
+        raise ControllerStatusError("Another run overlaps the selected controller history.")
     return tuple(entries)
 
 
@@ -329,7 +334,7 @@ def inspect_controller_status(
                 history = None
                 event = None
                 if include_history:
-                    history = () if record is None else _history(db, record.run_id)
+                    history = () if record is None else _history(db, record)
                     if history:
                         event = history[-1].event
                 elif record is not None:
@@ -386,17 +391,13 @@ def _require_completed_pause(db: sqlite3.Connection, row: sqlite3.Row, record: R
         or not _flag(row["reset_required"])
     ):
         raise ControllerStatusError("The retained report does not belong to a completed paused qualification.")
-    history = tuple(_event(event) for event in db.execute(
-        "SELECT phase, timestamp_utc, error FROM events WHERE run_id = ? ORDER BY sequence LIMIT ?",
-        (record.run_id, len(_PAUSED_PHASES) + 1),
-    ))
+    history = _history(db, record, limit=len(_PAUSED_PHASES))
     if len(history) != len(_PAUSED_PHASES) or any(
-        event is None or event.phase is not phase or event.error is not None
-        for event, phase in zip(history, _PAUSED_PHASES, strict=True)
+        entry.event.phase is not phase or entry.event.error is not None
+        for entry, phase in zip(history, _PAUSED_PHASES, strict=True)
     ):
         raise ControllerStatusError("The retained report lacks a successful paused qualification lifecycle.")
-    terminal = history[-1]
-    if terminal is None or terminal.timestamp_utc != record.end_utc:
+    if history[-1].event.timestamp_utc != record.end_utc:
         raise ControllerStatusError("The retained report lacks a successful paused qualification lifecycle.")
 
 

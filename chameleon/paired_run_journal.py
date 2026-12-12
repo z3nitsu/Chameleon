@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .connected_link_observation import ConnectedLinkPreCaptureFacts
 from .console_capture import ActiveConsolePrefix, LogIdentity
-from .controller import RecoveryRequired
+from .controller import RecoveryRequired, _require_memory_temp_store
 from .evidence_manifest import _utc, canonical_json
 from .network_smoke_direct_logs import NetworkSmokeDirectProvider
 from .network_smoke_paired_observation import PairedNetworkSmokeEnrollment, PausedPairedNetworkSmokeFacts
@@ -32,6 +32,7 @@ from .smoke_journal import (
     Mutation, ProcessGeneration, SmokeJournal, SmokeRunIdentity, _digest, _host_boot_id, _read_retained_run_identity, _run,
 )
 
+_MUTATION_KEY_BUDGET = 64 * 1024 * 1024
 _ANALYSIS_PAUSED = (Mutation.RESTORE, Mutation.DEFINE_NETWORK_SMOKE, Mutation.START_PAUSED)
 _SIMULATOR_PAUSED = (Mutation.RESTORE, Mutation.DEFINE_SIMULATOR_PROBE, Mutation.START_PAUSED)
 _SIMULATOR_RUNNING = (*_SIMULATOR_PAUSED, Mutation.RESUME)
@@ -220,6 +221,38 @@ def read_paused_before_start(
     return before
 
 
+def _require_exclusive_mutations(db: sqlite3.Connection, run_id: str, first: int, last: int) -> None:
+    """Check both directions of overlap in one role's independent sequence space."""
+    if db.execute(
+        "SELECT 1 FROM mutations WHERE sequence BETWEEN ? AND ? AND run_id IS NOT ? LIMIT 1",
+        (first, last, run_id),
+    ).fetchone() is not None:
+        raise RecoveryRequired("The paired role journal contains another run between restore and reset")
+    if db.execute(
+        "SELECT 1 FROM mutations WHERE acknowledged_utc IS NULL AND sequence < ? LIMIT 1", (first,),
+    ).fetchone() is not None:
+        raise RecoveryRequired("The paired role has an unacknowledged operation before restore")
+    if db.execute("SELECT 1 FROM mutations WHERE sequence < ? LIMIT 1", (first,)).fetchone() is None:
+        return
+
+    # Role databases may contain large readiness blobs. Bound only the keys
+    # going into the in-memory membership check, including a per-row allowance.
+    key_bytes = db.execute(
+        "SELECT SUM(32 + length(CAST(run_id AS BLOB))) FROM mutations WHERE sequence > ?", (last,),
+    ).fetchone()[0]
+    if key_bytes is None:
+        return
+    if key_bytes > _MUTATION_KEY_BUDGET:
+        raise RecoveryRequired("The paired role exceeds the mutation history inspection budget")
+    _require_memory_temp_store(db)
+    if db.execute(
+        "SELECT 1 FROM mutations WHERE sequence < ? "
+        "AND run_id IN (SELECT run_id FROM mutations WHERE sequence > ?) LIMIT 1",
+        (first, last),
+    ).fetchone() is not None:
+        raise RecoveryRequired("Another run spans the paired role's restore and reset")
+
+
 def read_retained_role_journal(
     db: sqlite3.Connection, run_id: str, *, role: LinkRole, deployment_sha256: str, host_boot_id: str,
     directory: LogIdentity,
@@ -265,13 +298,7 @@ def read_retained_role_journal(
             or history[-1:] != (Mutation.RESET,)
         ):
             raise RecoveryRequired("The paused role lacks its exact paused start and acknowledged reset sequence")
-        # A single lease covers restore through reset. Inspect occupied slots
-        # in this role's interval so gaps in the sequence remain valid.
-        if db.execute(
-            "SELECT 1 FROM mutations WHERE sequence BETWEEN ? AND ? AND run_id IS NOT ? LIMIT 1",
-            (rows[0][1], rows[-1][1], run_id),
-        ).fetchone() is not None:
-            raise RecoveryRequired("The paired role journal contains another run between restore and reset")
+        _require_exclusive_mutations(db, run_id, rows[0][1], rows[-1][1])
         if db.execute("SELECT 1 FROM simulator_ready_records WHERE run_id = ? LIMIT 1", (run_id,)).fetchone() is not None:
             raise RecoveryRequired("The paused role unexpectedly contains simulator readiness")
         identity = _read_retained_run_identity(db, run_id, directory=directory)

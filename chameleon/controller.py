@@ -226,6 +226,39 @@ def _is_journal_utc(value: object) -> bool:
         return False
 
 
+def _require_memory_temp_store(db: sqlite3.Connection) -> None:
+    """Refuse transient indexes that could spill retained journal data to disk."""
+    # A build with TEMP_STORE=0 ignores the connection's temp_store setting.
+    if (
+        db.execute("PRAGMA temp_store").fetchone()[0] != 2
+        or db.execute("SELECT sqlite_compileoption_used('TEMP_STORE=0')").fetchone()[0]
+    ):
+        raise sqlite3.OperationalError("Journal inspection requires memory-only temporary storage")
+
+
+def _exclusive_event_span(db: sqlite3.Connection, run_id: str, first: int, last: int | None) -> bool:
+    """Allow numbering gaps, but no other run while this reservation owns the journal."""
+    # A pending run owns the tail across lease releases, including recovery
+    # and publication retries. A settled run ends with its last recorded row.
+    end = (1 << 63) - 1 if last is None else last
+    if db.execute(
+        "SELECT 1 FROM events WHERE sequence BETWEEN ? AND ? AND run_id IS NOT ? LIMIT 1",
+        (first, end, run_id),
+    ).fetchone() is not None:
+        return False
+    if last is None:
+        return True
+    # A settled span can also sit entirely inside another run. Match earlier
+    # owners against later events and the indexed, still-open reservation.
+    _require_memory_temp_store(db)
+    return db.execute(
+        "SELECT 1 FROM events WHERE sequence < ? AND run_id IN ("
+        "SELECT run_id FROM events WHERE sequence > ? UNION ALL SELECT run_id FROM runs WHERE pending = 1"
+        ") LIMIT 1",
+        (first, last),
+    ).fetchone() is None
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS lab (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -538,6 +571,8 @@ class Controller:
             previous = sequence
         if not observed or previous != cutoff[0] or observed[-1].phase is not Phase.FINISH:
             raise RecoveryRequired("Terminal controller lifecycle did not reach the durable finish")
+        if not _exclusive_event_span(db, run_id, observed[0].sequence, None):
+            raise RecoveryRequired("Another run overlaps the pending controller lifecycle")
         return tuple(observed)
 
     def _require_idle(self, budget: Budget) -> None:

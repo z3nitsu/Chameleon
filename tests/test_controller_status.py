@@ -14,10 +14,47 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import unittest
 from unittest.mock import patch
+from uuid import UUID
 
 from chameleon.__main__ import main
 from chameleon.controller import MAX_TERMINAL_LIFECYCLE_ROWS, CleanupStatus, Controller, Outcome, Phase
 import test_controller as fixture
+
+
+def append_validation_refusal(journal: Path, *, enclosing: bool = False) -> str:
+    """Add an independent, settled run to a temporary journal with room to reorder it."""
+    with closing(sqlite3.connect(journal)) as db, db:
+        lab_id, binding = db.execute("SELECT lab_id, lab_binding_sha256 FROM lab").fetchone()
+        last = db.execute("SELECT MAX(sequence) FROM events").fetchone()[0]
+        db.execute("UPDATE events SET sequence = 4 * sequence + ?", (last,))
+    backend = fixture.RecordingBackend()
+    backend.hooks["validate"] = fixture._fail
+    controller = Controller(journal, lab_id, backend, lab_binding_sha256=binding)
+    with patch("chameleon.controller.uuid4", return_value=UUID("f" * 32)):
+        record = controller.run(fixture.SPEC)
+    if record.outcome is not Outcome.REJECTED or record.pending or len(controller.events(record.run_id)) != 3:
+        raise AssertionError("Expected a settled three-event validation refusal")
+    if enclosing:
+        with closing(sqlite3.connect(journal)) as db, db:
+            moved = db.execute(
+                "UPDATE events SET sequence = 1 WHERE run_id = ? AND phase = ? AND error IS NULL",
+                (record.run_id, Phase.VALIDATE),
+            )
+            if moved.rowcount != 1 or db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                raise AssertionError("Expected a valid enclosing validation refusal")
+    return record.run_id
+
+
+def place_validation_refusal(journal: Path, refusal: str, after: str, phase: Phase) -> None:
+    """Move the entire refusal after a specific phase without changing its own event order."""
+    with closing(sqlite3.connect(journal)) as db, db:
+        anchor = db.execute(
+            "SELECT sequence FROM events WHERE run_id = ? AND phase = ? AND error IS NULL", (after, phase),
+        ).fetchone()[0]
+        first = db.execute("SELECT MIN(sequence) FROM events WHERE run_id = ?", (refusal,)).fetchone()[0]
+        db.execute("UPDATE events SET sequence = sequence + ? WHERE run_id = ?", (anchor + 1 - first, refusal))
+        if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise AssertionError("The reordered controller journal has broken foreign keys")
 
 
 class ControllerStatusTests(unittest.TestCase):
@@ -226,9 +263,72 @@ class ControllerStatusTests(unittest.TestCase):
         record = self.controller.run(fixture.SPEC)
         with closing(sqlite3.connect(self.journal)) as db, db:
             db.execute("UPDATE events SET sequence = sequence + 1000 WHERE sequence > 1")
-        self.controller.run(fixture.SPEC)
+        later = self.controller.run(fixture.SPEC)
         history = self._history(record)
         self.assertEqual([row["sequence"] for row in history[:2]], [1, 1002])
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            self.assertEqual(db.execute(
+                "UPDATE events SET sequence = 2 WHERE run_id = ? AND phase = ?", (later.run_id, Phase.VALIDATE),
+            ).rowcount, 1)
+        self._assert_history_refused(record.run_id)
+        self._assert_history_refused(later.run_id)
+
+    def test_history_refuses_a_run_enclosed_by_a_different_reservation(self):
+        self.controller.run(fixture.SPEC)
+        middle = self.controller.run(fixture.SPEC)
+        self.controller.run(fixture.SPEC)
+        self._history(middle)
+        enclosing = append_validation_refusal(self.journal, enclosing=True)
+        self._assert_history_refused(middle.run_id)
+        self._assert_history_refused(enclosing)
+
+    def test_history_refuses_disk_backed_temporary_indexes(self):
+        record = self.controller.run(fixture.SPEC)
+        connect = sqlite3.connect
+
+        def forced_file_storage(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.create_function("sqlite_compileoption_used", 1, lambda option: int(option == "TEMP_STORE=0"))
+            return db
+
+        with patch("chameleon.controller_status.sqlite3.connect", side_effect=forced_file_storage):
+            self._assert_history_refused(record.run_id)
+            self._assert_record(self._status(run_id=record.run_id), record, "finished", Phase.PUBLISH)
+
+    def test_settled_history_cannot_follow_an_unresolved_run(self):
+        settled = self.controller.run(fixture.SPEC)
+        self.backend.hooks["stop"] = fixture._fail
+        blocked = self.controller.run(fixture.SPEC)
+        self.assertTrue(blocked.pending)
+        self._history(settled)
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.execute("UPDATE events SET sequence = sequence + 1000 WHERE run_id = ?", (settled.run_id,))
+            self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
+        self._assert_history_refused(settled.run_id)
+        self._assert_history_refused(blocked.run_id)
+
+    def test_pending_history_owns_the_tail_through_quarantine_and_recovery(self):
+        earlier = self.controller.run(fixture.SPEC)
+        self.backend.hooks["stop"] = fixture._fail
+        blocked = self.controller.run(fixture.SPEC)
+        self.assertIs(blocked.cleanup, CleanupStatus.FAILED)
+        initial = self._history(blocked, pending=True)
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            marker = db.execute(
+                "INSERT INTO events (run_id, phase, timestamp_utc) VALUES (?, ?, ?)",
+                (earlier.run_id, Phase.RECOVER, blocked.end_utc),
+            ).lastrowid
+        self._assert_history_refused(None)
+        self._assert_history_refused(blocked.run_id)
+        # Readback must not disable cleanup. The same foreign row now
+        # falls between the first finish and the legitimate recovery.
+        del self.backend.hooks["stop"]
+        final = self.controller.recover(expected_run_id=blocked.run_id)
+        self.assertFalse(final.pending)
+        self._assert_history_refused(final.run_id)
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.execute("DELETE FROM events WHERE sequence = ?", (marker,))
+        self.assertEqual(self._history(final)[:len(initial)], initial)
 
     def test_history_refuses_invalid_earlier_rows_even_with_valid_latest_event_and_diagnostic(self):
         self.backend.hooks["prepare_start"] = fixture._fail

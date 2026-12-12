@@ -76,6 +76,32 @@ class TerminalLifecycleTests(unittest.TestCase):
         self.assertEqual(tuple(row.phase for row in raw[-4:]), (Phase.PUBLISH, Phase.PUBLISH, Phase.RECOVER, Phase.PUBLISH))
         self.assertEqual(raw[-3].error, "TimeoutError")
 
+    def test_publication_rejects_a_foreign_event_after_the_export_cutoff(self):
+        older = self.controller.run(SPEC)
+
+        def interleave(record, budget):
+            with closing(sqlite3.connect(self.journal)) as db, db:
+                db.execute(
+                    "INSERT INTO events (run_id, phase, timestamp_utc) VALUES (?, ?, ?)",
+                    (older.run_id, Phase.RECOVER, record.end_utc),
+                )
+            self.capture(record, budget)
+
+        self.publisher.hook = interleave
+        blocked = self.controller.run(SPEC)
+        self.assertTrue(blocked.publication_pending)
+        self.assertEqual(self.captures, [])
+        self.assertEqual(self.raw_rows(blocked.run_id)[-1].error, "RecoveryRequired")
+        self.publisher.hook = self.capture
+        self.backend.calls.clear()
+        self.assertTrue(self.controller.recover(expected_run_id=blocked.run_id).publication_pending)
+        self.assertEqual(self.captures, [])
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.execute("DELETE FROM events WHERE run_id = ? AND phase = ?", (older.run_id, Phase.RECOVER))
+        self.assertFalse(self.controller.recover(expected_run_id=blocked.run_id).pending)
+        self.assertEqual(self.backend.calls, [])
+        self.assertEqual(self.captures[0][-1].phase, Phase.FINISH)
+
     def test_verified_recovery_uses_its_finish_even_when_record_keeps_earlier_end(self):
         self.backend.hooks["stop"] = _fail
         self.publisher.hook = self.capture

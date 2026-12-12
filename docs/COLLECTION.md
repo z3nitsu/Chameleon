@@ -66,6 +66,8 @@ The test runs the original tracer command and FIFO receiver. The positive case v
 
 New managed Blackout runs enroll `controller-lifecycle` version 1. After verified cleanup, the controller exports up to 256 records from SQLite through the finish that opened publication. Each retained JSON line records the original run ID, journal sequence, UTC timestamp, phase, and error identifier. A normalized `lifecycle` event links to that exact line. Journal sequence preserves record order through wall-clock adjustments.
 
+A pending run reserves the journal from its first event through publication and recovery. Before exporting a lifecycle, the controller checks this whole interval for another run's events, including entries after the export's finish boundary. A conflict leaves publication pending. Unused sequence numbers are allowed. The exported lines alone cannot show which other runs occupied the journal. Keep the protected journal for [history checks](RESEARCH.md#managed-run-status).
+
 The export describes discrete phase entries and recorded controller errors. Use the separate mutation journal and provider observations to establish when libvirt operations took effect. An export that exceeds its bounds is unavailable in full. Publication and acknowledgement retries reuse the same finish boundary. The pinned Blackout verifier replays the lifecycle events alongside the guest observations and any QEMU samples. Replays keep the collector roster from their original experiment. [Evidence bundles](EVIDENCE.md) · [Lifecycle codec](../chameleon/controller_lifecycle_evidence.py)
 
 ## Private Ethernet broker
