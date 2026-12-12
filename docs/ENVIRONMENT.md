@@ -17,6 +17,12 @@ The native provider defaults to `/usr/bin/qemu-system-x86_64` and accepts an exp
 
 Ubuntu 26.04's stock amd64 libvirt daemon package supplies monolithic `libvirtd`. The zero-NIC network-smoke schema version 2 and paired schema version 3 enroll dedicated instances through the explicit local monolithic profile. Zero-NIC version 1 retains the modular profile. Use a matching QEMU driver, libraries, helpers, and AppArmor support for either daemon model. Use a separate host or outer VM for each monolithic deployment. The enrolled daemon must create its own private local listeners for peer verification. The nested lab exercised both monolithic profiles in separate private mount and network namespaces. These deployments shared the outer kernel. Their results do not establish isolation between mutually untrusted operators. Operators can qualify the prepared host link before provisioning either paired provider. [Ubuntu daemon package files](https://packages.ubuntu.com/resolute-updates/amd64/libvirt-daemon/filelist) · [Zero-NIC enrollment](INSTALL.md#zero-nic-network-fixture) · [Monolithic provider](INSTALL.md#dedicated-monolithic-provider)
 
+### Record both layers of a nested deployment
+
+Record the hypervisor running the outer VM separately from the provider inside it. A preflight inside the VM can inspect the inner QEMU processes only. Keep the outer VM's identity, launch configuration and original executable digest with the private deployment record. Before attributing a result to a new host package, compare the original process generation and its mapped executable with the currently installed binary.
+
+A running outer VM can retain the original executable after the installed path changes. If the original digest still matches, keep the result tied to that build. Treat the replacement as a separate qualification target. Before a planned restart, check for pending recovery, preserve the journals and evidence on persistent storage, and account for temporary mounts and boot-specific enrollments. [Provider identity checks](INSTALL.md#live-linux-operations)
+
 ### Check your own deployment
 
 1. Run `python -m chameleon network check-kvm` on the system that will run QEMU, as the intended unprivileged KVM account. This checks the registered device and API version without creating a VM. For a nested deployment, run it inside the Linux VM where Chameleon and QEMU will run. [KVM check](INSTALL.md#live-linux-operations)
