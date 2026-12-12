@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Rebuild the completed analysis capture of a reviewed network smoke fixture."""
+"""Rebuild the analysis capture of a reviewed network smoke fixture."""
 
 from .controller import CleanupStatus, EvidenceStatus, Outcome
 from .evidence import EvidenceBundle, EvidenceError
@@ -8,7 +8,7 @@ from .fixture_receipts import FixtureId
 from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS
 from .network_smoke_evidence import (
     _CAPTURE_INCOMPLETE_LIMITATION, _CONSOLE_ID, _EXIT_UNVERIFIED_LIMITATION, _INTERRUPTED_LIMITATION, _STDOUT_ID,
-    _assess_network_smoke_console, network_smoke_collection_profile,
+    NETWORK_SMOKE_CONSOLE_COLLECTOR, _assess_network_smoke_console, network_smoke_collection_profile,
 )
 from .network_smoke_store import _claims_paired_run, _retained_bytes
 from .smoke_capture import MAX_SMOKE_CONSOLE_BYTES
@@ -20,6 +20,13 @@ class NetworkSmokeAnalysisEvidenceError(EvidenceError):
 
 def verify_completed_network_smoke_analysis(bundle: EvidenceBundle, events: tuple[Event, ...]) -> bytes:
     """Verify the full analysis projection and return the original framed stdout."""
+    streams = _verified_analysis_streams(bundle, events, require_completed=True)
+    return streams[_STDOUT_ID][1]
+
+
+def _verified_analysis_streams(
+    bundle: EvidenceBundle, events: tuple[Event, ...], *, require_completed: bool,
+) -> dict[str, tuple[str, bytes]]:
     manifest = bundle.manifest
     run = manifest.run
     fixture_sha256 = run.to_dict()["fixture"]["sha256"]
@@ -29,7 +36,7 @@ def verify_completed_network_smoke_analysis(bundle: EvidenceBundle, events: tupl
         or not {(collector.id, collector.version) for collector in profile.collectors}.issubset(run.collectors)
     ):
         raise NetworkSmokeAnalysisEvidenceError("The retained bundle lacks the reviewed network smoke analysis profile")
-    if (
+    if require_completed and (
         manifest.outcome is not Outcome.COMPLETED or manifest.cleanup is not CleanupStatus.VERIFIED
         or manifest.evidence_status is not EvidenceStatus.COMPLETE or manifest.exit_code not in (0, 1)
         or {_CAPTURE_INCOMPLETE_LIMITATION, _EXIT_UNVERIFIED_LIMITATION, _INTERRUPTED_LIMITATION}.intersection(manifest.limitations)
@@ -37,12 +44,18 @@ def verify_completed_network_smoke_analysis(bundle: EvidenceBundle, events: tupl
         raise NetworkSmokeAnalysisEvidenceError("Analysis readback requires completed observations and verified cleanup")
 
     console = _retained_bytes(bundle, _CONSOLE_ID, MAX_SMOKE_CONSOLE_BYTES)
-    # Use the sealed extent and require agreement with every derived observation below.
+    # A retained prefix can contain a full set of frames. Preserve the original
+    # capture disposition when reconstructing a noncompleted experiment.
     observed = _assess_network_smoke_console(
-        run.experiment_id, console, console_eof=True, interrupted=False, fixture_sha256=fixture_sha256,
+        run.experiment_id, console, console_eof=_CAPTURE_INCOMPLETE_LIMITATION not in manifest.limitations,
+        interrupted=_INTERRUPTED_LIMITATION in manifest.limitations, fixture_sha256=fixture_sha256,
     )
     observation = observed.observation
-    if observation.evidence is not EvidenceStatus.COMPLETE or observation.exit_code != manifest.exit_code:
+    if (
+        (require_completed and observation.evidence is not EvidenceStatus.COMPLETE)
+        or (manifest.exit_code is not None and observation.exit_code != manifest.exit_code)
+        or (observation.exit_code is not None and _EXIT_UNVERIFIED_LIMITATION in manifest.limitations)
+    ):
         raise NetworkSmokeAnalysisEvidenceError("The original analysis console disagrees with the recorded exit or coverage")
     if profile.measurement and (
         observation.measurement is None or not set(observation.limitations).issubset(manifest.limitations)
@@ -63,15 +76,23 @@ def verify_completed_network_smoke_analysis(bundle: EvidenceBundle, events: tupl
         {item for item in manifest.coverage if item.collector_id in sources} != set(observation.coverage)
     ):
         raise NetworkSmokeAnalysisEvidenceError("The sealed analysis events or coverage differ from their original observations")
-    return expected[_STDOUT_ID][1]
+    return expected
 
 
-def verify_ordinary_paired_replay_analysis(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
-    """Check replay-eligible analysis for the ordinary paired v1 and files profiles."""
+def verify_ordinary_network_smoke_analysis(bundle: EvidenceBundle, events: tuple[Event, ...]) -> None:
+    """Check the ordinary v1 and files profiles for both zero-NIC and paired runs."""
     manifest = bundle.manifest
     run = manifest.run
     digest = run.to_dict()["fixture"]["sha256"]
-    if digest in NETWORK_SMOKE_FIXTURE_DIGESTS and _claims_paired_run(
-        dict(run.collectors), {record.artifact_id for record in manifest.artifacts},
+    if digest not in NETWORK_SMOKE_FIXTURE_DIGESTS:
+        return
+    names = {record.artifact_id for record in manifest.artifacts}
+    collectors = dict(run.collectors)
+    if _CONSOLE_ID in names:
+        _verified_analysis_streams(bundle, events, require_completed=manifest.outcome is Outcome.COMPLETED)
+    elif (manifest.outcome is Outcome.COMPLETED or manifest.evidence_status is EvidenceStatus.COMPLETE) and (
+        NETWORK_SMOKE_CONSOLE_COLLECTOR.id in collectors or _claims_paired_run(collectors, names)
     ):
+        # A completed managed capture requires the console. Standalone partial
+        # trace or receipt imports can have no console to reconstruct.
         verify_completed_network_smoke_analysis(bundle, events)

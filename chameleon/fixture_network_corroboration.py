@@ -12,6 +12,7 @@ from .events import DnsQuery, DnsResponse, Event, HttpRequest, HttpResponse
 from .fixture_profile_report import _fixture_receipts, _identity, _trace_references
 from .http_log import HTTP_LOG_COLLECTOR, HttpLogIssue
 from .link_topology import NetworkNamespaceIdentity
+from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
 from .network_smoke_store import (
     DNS_METADATA_ARTIFACT, DNS_PCAP_ARTIFACT, PAIRED_HTTP_CONSOLE_ARTIFACT, PAIRED_HTTP_INDEX,
     PAIRED_HTTP_LOG_ARTIFACT, TRANSPORT_METADATA_ARTIFACT, TRANSPORT_PCAP_ARTIFACT,
@@ -224,9 +225,13 @@ def corroborate_fixture_network(
     bundle: EvidenceBundle, *, manifest_sha256: str, expected_dns_scope: tuple[NetworkNamespaceIdentity, int] | None = None,
 ) -> dict[str, object]:
     """Compare named protocol observations within one manifest-pinned local run."""
-    report, _ = _corroborate_with_events(
+    report, events = _corroborate_with_events(
         bundle, manifest_sha256=manifest_sha256, expected_dns_scope=expected_dns_scope,
     )
+    try:
+        verify_ordinary_network_smoke_analysis(bundle, events)
+    except EvidenceError as exc:
+        raise FixtureNetworkCorroborationError(str(exc)) from exc
     return report
 
 

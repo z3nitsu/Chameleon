@@ -15,7 +15,7 @@ from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import _SHA256
 from .network_environment import NetworkEnvironmentPlan
 from .network_smoke_analysis_evidence import (
-    verify_completed_network_smoke_analysis, verify_ordinary_paired_replay_analysis,
+    verify_completed_network_smoke_analysis, verify_ordinary_network_smoke_analysis,
 )
 from .paired_dns_measurement_evidence import claims_paired_dns_measurement, verify_paired_dns_measurement_evidence
 from .worlds import WorldPlan, validate_world
@@ -126,9 +126,9 @@ def prepare_bundle_replay(
             raise ReplayError("Replay source zero-NIC analysis evidence failed verification") from exc
     else:
         try:
-            verify_ordinary_paired_replay_analysis(bundle, events)
+            verify_ordinary_network_smoke_analysis(bundle, events)
         except EvidenceError as exc:
-            raise ReplayError("Replay source paired analysis evidence failed verification") from exc
+            raise ReplayError("Replay source zero-NIC or paired analysis evidence failed verification") from exc
 
     metadata = run.to_dict()
     fixture = cast(dict[str, str], metadata["fixture"])

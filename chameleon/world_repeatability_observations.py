@@ -12,6 +12,7 @@ from .events import Event, EventType, RawReference
 from .fixture_receipts import MAX_FIXTURE_STDOUT_BYTES
 from .fixture_network_corroboration import _corroborate_with_events
 from .host_link_identity import NetworkNamespaceIdentity
+from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .network_smoke_evidence import (
     NETWORK_SMOKE_CONSOLE_COLLECTOR, NETWORK_SMOKE_WAIT_COLLECTOR, _CONSOLE_ID, _STDOUT_ID, _TRACE_ID, _WAIT_ID,
@@ -199,6 +200,7 @@ def assess_world_repeatability_run(
         enrollment_sha256, readiness = _paired_observations(bundle) if connected else (None, None)
         if include_resources:
             retained["qemu_resources"] = _resource_report(bundle, events) if connected else _unpaired_resources(bundle, events)
+        verify_ordinary_network_smoke_analysis(bundle, events)
     except WorldRepeatabilityObservationError:
         raise
     except ValueError as exc:

@@ -38,6 +38,7 @@ from .isolation_study_packet import (
     _IsolationArtifactSelection, _VerifiedIsolationStudy, _read_verified_isolation_study,
 )
 from .network_attribution import _LOGICAL_ID
+from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
 from .network_smoke_store import TRANSPORT_PCAP_ARTIFACT
 from .normalization import NormalizationError
 from .replay import ReplayError, ReplayPlan, prepare_bundle_replay
@@ -264,6 +265,7 @@ def _verified_events(bundle: EvidenceBundle) -> tuple[Event, ...]:
         verify_ethernet_broker_observations(bundle, events)
         if claims_managed_blackout_observations(bundle.manifest.run):
             verify_blackout_observation_events(bundle, events)
+        verify_ordinary_network_smoke_analysis(bundle, events)
         return events
     except EvidenceError:
         raise ResearchAPIError(ResearchProblem.UNAVAILABLE, "Experiment evidence failed verification.") from None

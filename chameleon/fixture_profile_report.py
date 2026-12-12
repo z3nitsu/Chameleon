@@ -12,6 +12,7 @@ from .events import Event, EventType, FixtureExit, RawReference
 from .fixture_receipts import (
     MAX_FIXTURE_STDOUT_BYTES, FixtureId, FixtureReceipt, FixtureReceiptReport, ReceiptEvent, decode_fixture_receipts,
 )
+from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
 from .network_smoke_enrollment import NETWORK_SMOKE_FIXTURE_DIGESTS
 from .network_smoke_evidence import NetworkSmokeTraceLimitError, network_smoke_collection_profile, verify_network_smoke_trace
 
@@ -136,6 +137,7 @@ def _cohort_report(bundles: Sequence[EvidenceBundle], identity: dict[str, object
     for bundle in sorted(bundles, key=lambda item: item.manifest.run.experiment_id):
         manifest = bundle.manifest
         events = bundle.verify()
+        verify_ordinary_network_smoke_analysis(bundle, events)
         receipts = _fixture_receipts(bundle)
         for probe, categories in counts.items():
             receipt = cast(dict[str, object] | None, receipts[probe])

@@ -19,6 +19,7 @@ from .ethernet_broker_inventory import verify_ethernet_broker_observations
 from .evidence import EvidenceBundle, EvidenceError
 from .evidence_manifest import CoverageRecord, CoverageStatus, EvidenceManifest, canonical_json
 from .events import ClockBasis, Event, EventType, ResourceSample
+from .network_smoke_analysis_evidence import verify_ordinary_network_smoke_analysis
 from .network_smoke_enrollment import NETWORK_SMOKE_FILES_FIXTURE_SHA256
 from .network_smoke_evidence import NetworkSmokeTraceLimitError, network_smoke_collection_profile, verify_network_smoke_trace
 from .network_smoke_store import verify_paired_http_events, verify_paired_packet_events
@@ -306,6 +307,10 @@ def _read_run(bundle: EvidenceBundle, *, include_broker_measurements: bool = Tru
                 raise ComparisonLimitError(str(exc)) from exc
             except EvidenceError as exc:
                 raise ComparisonError(f"Trace verification failed for experiment {manifest.run.experiment_id}") from exc
+    try:
+        verify_ordinary_network_smoke_analysis(bundle, events)
+    except EvidenceError as exc:
+        raise ComparisonError(f"Network smoke analysis verification failed for experiment {manifest.run.experiment_id}") from exc
     try:
         observations = normalize_events(events, manifest.run.fixture_id, fixture_sha256=fixture["sha256"])
     except NormalizationError as exc:
