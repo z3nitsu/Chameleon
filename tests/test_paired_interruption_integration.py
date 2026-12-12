@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise paired interruption qualification with a scripted provider and durable evidence."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -413,15 +413,18 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
                                     "UPDATE mutations SET sequence = sequence + ? WHERE run_id = ? AND operation = 'reset'",
                                     (last, report["reference"]),
                                 ).rowcount, 1)
-                        # Each per-run sequence and the original receipt remain individually valid.
-                        qualification._verify_reference(
-                            self.scenario.root, self.scenario.evidence, self.scenario.lab,
-                            report["reference"], report["reference_manifest_sha256"],
-                        )
-                        verify_paired_startup_journals(
-                            self.scenario.root, self.scenario.lab, run_id=report["run_id"],
-                            manifest_sha256=report["manifest_sha256"],
-                        )
+                        # Reversing two intact histories preserves each individual run.
+                        # Interleaving them contradicts the exclusive lease of both runs.
+                        with self.assertRaises(ConfigurationError) if order == "interleaved" else nullcontext():
+                            qualification._verify_reference(
+                                self.scenario.root, self.scenario.evidence, self.scenario.lab,
+                                report["reference"], report["reference_manifest_sha256"],
+                            )
+                        with self.assertRaises(ConfigurationError) if order == "interleaved" else nullcontext():
+                            verify_paired_startup_journals(
+                                self.scenario.root, self.scenario.lab, run_id=report["run_id"],
+                                manifest_sha256=report["manifest_sha256"],
+                            )
                         with self.assertRaises(ConfigurationError):
                             self._verify_history(*receipt)
                     finally:

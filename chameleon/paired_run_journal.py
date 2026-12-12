@@ -265,6 +265,13 @@ def read_retained_role_journal(
             or history[-1:] != (Mutation.RESET,)
         ):
             raise RecoveryRequired("The paused role lacks its exact paused start and acknowledged reset sequence")
+        # A single lease covers restore through reset. Inspect occupied slots
+        # in this role's interval so gaps in the sequence remain valid.
+        if db.execute(
+            "SELECT 1 FROM mutations WHERE sequence BETWEEN ? AND ? AND run_id IS NOT ? LIMIT 1",
+            (rows[0][1], rows[-1][1], run_id),
+        ).fetchone() is not None:
+            raise RecoveryRequired("The paired role journal contains another run between restore and reset")
         if db.execute("SELECT 1 FROM simulator_ready_records WHERE run_id = ? LIMIT 1", (run_id,)).fetchone() is not None:
             raise RecoveryRequired("The paused role unexpectedly contains simulator readiness")
         identity = _read_retained_run_identity(db, run_id, directory=directory)

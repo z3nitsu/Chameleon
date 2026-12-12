@@ -427,6 +427,30 @@ class PairedPausedJournalTests(unittest.TestCase):
             "restore", "define-simulator-probe", "start-paused", "stop", "reset",
         ])
 
+    def test_role_journals_allow_sequence_gaps_and_refuse_interleaved_runs(self) -> None:
+        earlier, other = "1" * 32, "2" * 32
+        for name in (_ANALYSIS_DB, _SIMULATOR_DB):
+            with self.subTest(journal=name):
+                backup = self.backup()
+                with closing(sqlite3.connect(backup / name)) as db, db:
+                    last = db.execute("SELECT MAX(sequence) FROM mutations").fetchone()[0]
+                    db.execute("UPDATE mutations SET sequence = 2 * sequence + ?", (last,))
+                    db.execute("INSERT INTO mutations VALUES (1, ?, 'reset', ?, ?)", (earlier, _TIME, _TIME))
+                self.verified(backup)
+
+                with closing(sqlite3.connect(backup / name)) as db, db:
+                    self.assertEqual(db.execute(
+                        "INSERT INTO mutations (sequence, run_id, operation, started_utc, acknowledged_utc) "
+                        "SELECT sequence + 1, ?, 'restore', acknowledged_utc, acknowledged_utc FROM mutations "
+                        "WHERE run_id = ? AND operation = 'start-paused'", (other, self.run_id),
+                    ).rowcount, 1)
+                self.refused(backup)
+                with closing(sqlite3.connect(backup / name)) as db, db:
+                    self.assertEqual(db.execute(
+                        "UPDATE mutations SET acknowledged_utc = NULL WHERE run_id = ?", (other,),
+                    ).rowcount, 1)
+                self.refused(backup)
+
     def test_refuses_unacknowledged_rpc_resume_readiness_and_missing_reset_for_selected_run(self) -> None:
         for case, journal, statement, params in (
             ("pending", _ANALYSIS_DB,
