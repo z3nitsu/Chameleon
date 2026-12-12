@@ -30,7 +30,7 @@ The digest above describes the current source bytes. The image builder and super
 | Source | [`network_smoke.py`](network_smoke.py) |
 | Source format | UTF-8 with LF line endings |
 | Candidate SHA-256 | `123c5139036b523dd4801eebf775ccafd42703a6519178bae40b5a9f4283091c` |
-| Guest integration | Offline zero-NIC and paired images built with synthetic runtime inputs. KVM qualification pending. |
+| Guest integration | The v2 filesystem fixture invokes this probe. Its zero-NIC and paired KVM runs are documented in the [five-world case study](../docs/CASE_STUDY.md). |
 
 Launch the candidate through the reviewed guest inventory after the dedicated simulator topology passes containment qualification. The fixture accepts zero command-line arguments. It sends one direct IPv4 UDP query for the `fixture.test.` A record to `192.0.2.2:53`. It then opens a separate IPv4 TCP connection to `192.0.2.2:8080` and requests `GET /fixture` with `Host: fixture.test`, regardless of the DNS outcome. Each probe has its own two-second monotonic deadline. The request uses the connected literal-address socket and closes after inspecting the first HTTP status line.
 
@@ -52,4 +52,4 @@ Pass `--fixture-version v2` to add the filesystem control in [`network_smoke_fil
 
 The host loads the build receipt and checks it against the enrolled boot artifact policy. Under the deployment lease, host preparation validates the original blank snapshot and reserves the run-specific output file. Read-only runtime checks verify the matching boot profile and, for paired analysis, the enrolled TAP slot. Execution requires separate lifecycle, console attribution, and containment checks. [Analysis definition](../chameleon/network_smoke_definition.py)
 
-Both images retain independent stdout, trace, and wrapper wait records. The host evidence reader records fixture exit only when the terminal trace, fixture receipt, and wrapper wait agree. Its comparison record links to the original trace bytes. In Blackout, fixture exit `1` is expected when neither service can be reached. Packet and HTTP coverage require independent collectors. Native KVM tests still require managed admission, collector qualification, and cleanup verification. [Evidence reader](../chameleon/network_smoke_evidence.py) · [Threat model](../docs/THREAT_MODEL.md)
+Both images retain independent stdout, trace, and wrapper wait records. The host evidence reader records fixture exit only when the terminal trace, fixture receipt, and wrapper wait agree. Its comparison record links to the original trace bytes. In Blackout, fixture exit `1` is expected when neither service can be reached. Packet and HTTP coverage require independent collectors. Each deployment requires managed admission, collector qualification and cleanup verification. [Evidence reader](../chameleon/network_smoke_evidence.py) · [Threat model](../docs/THREAT_MODEL.md)

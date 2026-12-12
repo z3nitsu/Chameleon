@@ -1,6 +1,8 @@
 # Chameleon
 
-Chameleon is a differential software behaviour research project. Its goal is to run reviewed test programs in controlled, offline virtual worlds and compare what was observed across repeatable experiments. Reports will link observations to raw evidence and identify where telemetry was incomplete.
+Chameleon runs reviewed test programs in controlled, offline virtual worlds and compares their behaviour across experiments. Reports link observations to raw evidence and identify where telemetry was incomplete.
+
+**[Why did HTTP succeed when DNS timed out?](docs/CASE_STUDY.md)** Follow a five-world KVM study from application receipts to packet records and server logs. Compare two sets of Slow Internet runs while keeping seven control runs fixed.
 
 Start on your own computer with the offline tools. Live v0.1 experiments target Intel and AMD x86-64 Linux systems with KVM/QEMU. Each operator enrolls and qualifies their own dedicated environment. Ubuntu 26.04 LTS is the reference distribution for release testing. [Installation](docs/INSTALL.md) · [Host requirements and test coverage](docs/ENVIRONMENT.md) · [Release gates](docs/ROADMAP.md#release-gates)
 
