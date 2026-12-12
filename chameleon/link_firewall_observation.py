@@ -142,7 +142,8 @@ def read_link_firewall_observation(
     except OSError:
         raise LinkFirewallObservationError("The native nftables listing is unavailable") from None
     try:
-        facts = inspect_link_firewall(policy.link, ruleset_json=raw)
+        # The enrolled pair owns the whole namespace, including IP-family tables.
+        facts = inspect_link_firewall(policy.link, ruleset_json=raw, exclusive=True)
     except LinkFirewallError as exc:
         raise LinkFirewallObservationError(str(exc)) from None
     return LinkFirewallObservation(namespace.identity, facts)

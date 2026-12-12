@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
 from chameleon.host_link_identity import HostLinkIdentityError, PinnedNetworkNamespace
-from chameleon.link_firewall import MAX_FIREWALL_JSON_BYTES
+from chameleon.link_firewall import MAX_FIREWALL_JSON_BYTES, inspect_link_firewall
 from chameleon.link_firewall_observation import (
     LinkFirewallObservationError,
     _nft_identity,
@@ -98,6 +98,7 @@ class LinkFirewallObservationTests(unittest.TestCase):
         calls.attach_mock(self.popen, "spawn")
         observation = self._read()
         self.assertEqual(observation.namespace, NAMESPACE)
+        self.assertEqual(observation.facts, inspect_link_firewall(LINK, ruleset_json=LISTING))
         self.assertEqual(observation.facts.link_policy_sha256, LINK.sha256)
         self.assertEqual(observation.facts.ruleset_sha256, sha256(LISTING).hexdigest())
         self.assertFalse(observation.facts.live_containment_verified)
@@ -110,6 +111,25 @@ class LinkFirewallObservationTests(unittest.TestCase):
         ])
         self.command.process.kill.assert_not_called()
         self._assert_closed()
+
+    def _reject_unrelated_table(self, *objects: dict) -> None:
+        raw = _encode([*_saved_fixture(), {"table": {"family": "inet", "name": "other", "handle": 1000}}, *objects])
+        # The scoped parser accepts this listing for offline review.
+        self.assertEqual(inspect_link_firewall(LINK, ruleset_json=raw).ruleset_sha256, sha256(raw).hexdigest())
+        self.command.data[41] = raw
+        with self.assertRaisesRegex(LinkFirewallObservationError, "unrelated nftables objects"):
+            self._read()
+        self.command.process.kill.assert_not_called()
+        self._assert_closed()
+
+    def test_dedicated_namespace_rejects_an_unrelated_empty_table(self) -> None:
+        self._reject_unrelated_table()
+
+    def test_dedicated_namespace_rejects_an_unrelated_ip_input_hook(self) -> None:
+        self._reject_unrelated_table({"chain": {
+            "family": "inet", "table": "other", "name": "outside", "handle": 1001,
+            "type": "filter", "hook": "input", "prio": 0, "policy": "accept",
+        }})
 
     def test_requires_explicit_authorization_and_enrollment_before_tool_checks(self) -> None:
         for value in (False, None, 1, "yes"):

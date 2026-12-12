@@ -299,7 +299,7 @@ Save a protected version 1 recipe with the prepared names and the exact intended
   --format image-policy > "$LINK")
 ```
 
-Review the rendered firewall and load it only inside the prepared namespace. It creates the two experiment tables. `check-link` requires authority to read Netfilter, including any authorized module activation, and kernel support for the base-hook dump and TCX queries. For TCX, Linux requires `CAP_NET_ADMIN` or `CAP_SYS_ADMIN` in the initial user namespace. The check also verifies an empty packet socket table before any collector starts. [Firewall renderer](../chameleon/link_firewall.py) · [Netfilter hook support](https://github.com/torvalds/linux/blob/v7.0/net/netfilter/Kconfig#L33-L41) · [TCX checks](../chameleon/tcx_observation.py)
+Review the rendered firewall and load it only inside the prepared namespace. It creates the two experiment tables. Every native paired firewall observation requires the full listing to contain only the enrolled objects. Even an empty unrelated IP-family table prevents admission. Use a dedicated namespace and leave any unrelated firewall policy in place outside it. `check-link` requires authority to read Netfilter, including any authorized module activation, and kernel support for the base-hook dump and TCX queries. For TCX, Linux requires `CAP_NET_ADMIN` or `CAP_SYS_ADMIN` in the initial user namespace. The check also verifies an empty packet socket table before any collector starts. [Firewall renderer](../chameleon/link_firewall.py) · [Netfilter hook support](https://github.com/torvalds/linux/blob/v7.0/net/netfilter/Kconfig#L33-L41) · [TCX checks](../chameleon/tcx_observation.py)
 
 ```sh
 nft --check --json --file "$FIREWALL"
