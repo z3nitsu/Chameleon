@@ -2,16 +2,19 @@
 
 from dataclasses import replace
 import errno
+import os
 from pathlib import Path
 import stat
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from chameleon.boot_artifacts import _Directory
+from chameleon.boot_artifacts import BootArtifactError, _Directory
 from chameleon.console_capture import LogIdentity
 from chameleon.direct_log_storage import DirectLogStoragePolicy
+from chameleon.evidence_storage import EvidenceStoragePolicy
 from tools import evidence_quota_volume as volume
 
 
@@ -25,6 +28,7 @@ POLICY = DirectLogStoragePolicy(
     host_boot_id="12345678-1234-4234-8234-123456789abc", mount_namespace_identity=LogIdentity(2, 10),
     mount_id=29, capacity_bytes=CAPACITY, inode_capacity=100,
 )
+EVIDENCE = EvidenceStoragePolicy((MOUNT / "evidence").as_posix(), LogIdentity(17, 6), CAPACITY, POLICY.inode_capacity)
 
 
 def info(device, inode, *, mode=stat.S_IFDIR | 0o700, size=0, links=2):
@@ -137,7 +141,7 @@ class WorkspaceScopeTests(unittest.TestCase):
         self.enterContext(patch.object(volume, "_directory_chain", side_effect=lambda name, *_: [
             self.state if name == self.state.name else self.mount,
         ]))
-        self.enterContext(patch.object(volume, "_entry_stat", return_value=self.work_info))
+        self.entry = self.enterContext(patch.object(volume, "_entry_stat", return_value=self.work_info))
         self.enterContext(patch.object(volume, "_refresh_leaf"))
         self.enterContext(patch.object(volume, "_names", self.names))
         self.enterContext(patch.object(volume, "uuid4", return_value=SimpleNamespace(hex="a" * 32)))
@@ -174,3 +178,108 @@ class WorkspaceScopeTests(unittest.TestCase):
         with volume.qualification_volume(POLICY, STATE):
             pass
         self.calls.rmdir.assert_not_called()
+
+    def test_pins_the_enrolled_child_and_never_creates_or_removes_it(self):
+        self.names.side_effect = None
+        self.names.return_value = ("evidence",)
+        with volume.enrolled_qualification_volume(POLICY, STATE, EVIDENCE) as work:
+            self.assertEqual(work.directory, MOUNT / "evidence")
+            self.assertEqual(work.directory_identity, EVIDENCE.directory_identity)
+            work.verify()
+        self.calls.open.assert_called_once_with("evidence", 1, dir_fd=3)
+        self.calls.close.assert_called_once_with(6)
+        self.assertTrue(all(call.args == (3, 1) for call in self.names.call_args_list))
+        self.calls.mkdir.assert_not_called()
+        self.calls.rmdir.assert_not_called()
+        with self.assertRaisesRegex(volume.QualificationVolumeError, "closed"):
+            work.verify()
+
+    def test_missing_or_mismatched_enrollment_never_selects_a_fresh_workspace(self):
+        for evidence in (
+            None, replace(EVIDENCE, directory=MOUNT.as_posix()), replace(EVIDENCE, directory="/elsewhere/evidence"),
+            replace(EVIDENCE, directory=(MOUNT / "nested" / "evidence").as_posix()),
+            replace(EVIDENCE, directory_identity=LogIdentity(18, 6)),
+            replace(EVIDENCE, directory_identity=POLICY.directory_identity),
+            replace(EVIDENCE, capacity_bytes=CAPACITY + 1), replace(EVIDENCE, inode_capacity=POLICY.inode_capacity - 1),
+        ):
+            with self.subTest(evidence=evidence), self.assertRaises(volume.QualificationVolumeError):
+                with volume.enrolled_qualification_volume(POLICY, STATE, evidence):
+                    self.fail("mismatched enrollment accepted")
+        self.observe.assert_not_called()
+        self.calls.open.assert_not_called()
+        self.calls.mkdir.assert_not_called()
+
+    def test_refuses_foreign_mount_contents_and_untrusted_directory_entries(self):
+        foreign = info(17, 6)
+        foreign.st_uid += 1
+        for names, entry in (
+            ((), self.work_info), (("other",), self.work_info), (("evidence", "other"), self.work_info),
+            (("evidence",), foreign), (("evidence",), info(17, 6, mode=stat.S_IFLNK | 0o700)),
+            (("evidence",), info(17, 6, mode=stat.S_IFDIR | 0o750)),
+            (("evidence",), info(17, 7)), (("evidence",), info(18, 6)),
+        ):
+            self.names.side_effect = (names,)
+            self.entry.return_value = entry
+            with self.subTest(names=names, entry=entry), self.assertRaises(volume.QualificationVolumeError):
+                with volume.enrolled_qualification_volume(POLICY, STATE, EVIDENCE):
+                    self.fail("untrusted directory accepted")
+        self.calls.open.assert_not_called()
+        self.calls.mkdir.assert_not_called()
+        self.calls.rmdir.assert_not_called()
+
+    def test_detects_a_changed_child_on_open_and_an_extra_mount_entry_on_exit(self):
+        self.names.side_effect = (("evidence",),)
+        self.calls.fstat.return_value = info(17, 99)
+        with self.assertRaisesRegex(volume.QualificationVolumeError, "changed while opening"):
+            with volume.enrolled_qualification_volume(POLICY, STATE, EVIDENCE):
+                self.fail("changed workspace opened")
+        self.calls.close.assert_called_once_with(6)
+        self.calls.fstat.return_value = self.work_info
+        self.names.side_effect = (("evidence",), ("evidence",), ("other", "evidence"))
+        with self.assertRaisesRegex(volume.QualificationVolumeError, "outside"):
+            with volume.enrolled_qualification_volume(POLICY, STATE, EVIDENCE):
+                pass
+        self.calls.rmdir.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "requires anchored Linux reads as a nonroot operator")
+class EnrolledDirectoryTests(unittest.TestCase):
+    def test_real_directory_lock_and_path_replacement_without_allocating_a_filler(self):
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            mount, state = root / "volume", root / "state"
+            child = mount / "evidence"
+            for directory in (mount, state, child):
+                directory.mkdir(mode=0o700)
+            owner = os.geteuid()
+            private = volume._private_directory
+            state_id = private(state.stat(), owner)
+            policy = replace(
+                POLICY, directory=str(mount), directory_owner_uid=owner, directory_identity=private(mount.stat(), owner),
+            )
+            evidence = replace(EVIDENCE, directory=str(child), directory_identity=private(child.stat(), owner))
+
+            # Simulate only the independent state device and the tmpfs observation.
+            def observed_identity(info, uid):
+                identity = private(info, uid)
+                return replace(identity, device=identity.device + 1) if identity == state_id else identity
+
+            with (
+                patch.object(volume, "_private_directory", side_effect=observed_identity),
+                patch.object(volume, "inspect_direct_log_storage"),
+            ):
+                with volume.enrolled_qualification_volume(policy, state, evidence) as work:
+                    with self.assertRaises(BlockingIOError):
+                        with volume.enrolled_qualification_volume(policy, state, evidence):
+                            self.fail("another qualification held the same mount")
+                    (child / "control").write_bytes(b"preserved")
+                    work.verify()
+                    original = child.rename(root / "original")
+                    child.mkdir(mode=0o700)
+                    try:
+                        with self.assertRaisesRegex(BootArtifactError, "path changed"):
+                            work.verify()
+                    finally:
+                        child.rename(root / "replacement")
+                        original.rename(child)
+                self.assertEqual((child / "control").read_bytes(), b"preserved")

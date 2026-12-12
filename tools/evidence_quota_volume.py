@@ -20,6 +20,7 @@ from chameleon.boot_artifacts import (
 from chameleon.console_capture import LogIdentity
 from chameleon.controller import Budget
 from chameleon.direct_log_storage import DirectLogStoragePolicy, inspect_direct_log_storage
+from chameleon.evidence_storage import EvidenceStoragePolicy
 
 
 MAX_QUALIFICATION_VOLUME_BYTES = 16 * 1024 * 1024
@@ -169,6 +170,29 @@ def qualification_volume(policy: DirectLogStoragePolicy, state_root: Path) -> It
     changes for the qualification. State is on a separate device. The filler
     is released on exit, and any evidence produced by the caller is retained.
     """
+    with _qualification_volume(policy, state_root, None) as volume:
+        yield volume
+
+
+@contextmanager
+def enrolled_qualification_volume(
+    policy: DirectLogStoragePolicy, state_root: Path, evidence: EvidenceStoragePolicy,
+) -> Iterator[_QualificationVolume]:
+    """Pin the existing evidence child of a dedicated disposable tmpfs.
+
+    The caller verifies the managed evidence claim and retained baseline
+    before introducing pressure. Never create or remove the enrolled root.
+    """
+    if type(evidence) is not EvidenceStoragePolicy:
+        raise QualificationVolumeError("Quota qualification requires the independent evidence enrollment")
+    with _qualification_volume(policy, state_root, evidence) as volume:
+        yield volume
+
+
+@contextmanager
+def _qualification_volume(
+    policy: DirectLogStoragePolicy, state_root: Path, evidence: EvidenceStoragePolicy | None,
+) -> Iterator[_QualificationVolume]:
     if (
         type(policy) is not DirectLogStoragePolicy or not 0 < policy.capacity_bytes <= MAX_QUALIFICATION_VOLUME_BYTES
         or not isinstance(state_root, Path) or not _canonical_path(state_root.as_posix())
@@ -177,6 +201,13 @@ def qualification_volume(policy: DirectLogStoragePolicy, state_root: Path) -> It
     root = Path(policy.directory)
     if state_root.is_relative_to(root) or root.is_relative_to(state_root):
         raise QualificationVolumeError("Quota qualification requires state and evidence paths on separate devices")
+    if evidence is not None and (
+        evidence.directory != (root / "evidence").as_posix()
+        or evidence.directory_identity.device != policy.directory_identity.device
+        or evidence.directory_identity == policy.directory_identity
+        or evidence.capacity_bytes != policy.capacity_bytes or evidence.inode_capacity != policy.inode_capacity
+    ):
+        raise QualificationVolumeError("The evidence enrollment must match the dedicated tmpfs child and exact limits")
     directory_flags, _ = _linux_flags()
     if not hasattr(os, "O_TMPFILE"):
         raise QualificationVolumeError("Quota qualification requires unnamed Linux temporary-file support")
@@ -198,22 +229,26 @@ def qualification_volume(policy: DirectLogStoragePolicy, state_root: Path) -> It
         inspect_direct_log_storage(policy, _budget())
         _refresh_leaf(state_chain)
         _refresh_leaf(mount_chain)
-        if _names(mount.fd, directory_flags):
-            raise QualificationVolumeError("Quota qualification requires an empty dedicated mount")
-
-        name = f"quota-qualification-{uuid4().hex}"
-        os.mkdir(name, mode=0o700, dir_fd=mount.fd)
+        if evidence is None:
+            if _names(mount.fd, directory_flags):
+                raise QualificationVolumeError("Quota qualification requires an empty dedicated mount")
+            name = f"quota-qualification-{uuid4().hex}"
+            os.mkdir(name, mode=0o700, dir_fd=mount.fd)
+        else:
+            name = "evidence"
+            if _names(mount.fd, directory_flags) != (name,):
+                raise QualificationVolumeError("The dedicated mount must contain only the enrolled evidence directory")
         workspace_info = _entry_stat(name, mount.fd)
         workspace_identity = _private_directory(workspace_info, owner)
         if workspace_identity.device != mount_identity.device:
             raise QualificationVolumeError("The qualification workspace is outside the enrolled tmpfs")
+        if evidence is not None and workspace_identity != evidence.directory_identity:
+            raise QualificationVolumeError("The evidence directory differs from the enrolled identity")
         directory = os.open(name, directory_flags, dir_fd=mount.fd)
         stack.callback(os.close, directory)
         if _state(os.fstat(directory), exact=True) != _state(workspace_info, exact=True):
             raise QualificationVolumeError("The qualification workspace changed while opening")
         workspace_chain = [_Directory(name, mount.fd, directory, workspace_info, True)]
-        _refresh_leaf(mount_chain)
-        os.fsync(mount.fd)
 
         def recheck(budget: Budget) -> None:
             inspect_direct_log_storage(policy, budget)
@@ -224,13 +259,20 @@ def qualification_volume(policy: DirectLogStoragePolicy, state_root: Path) -> It
                 raise QualificationVolumeError("The dedicated mount contains entries outside the qualification workspace")
 
         volume = _QualificationVolume(root / name, workspace_identity, directory, policy, recheck)
+        if evidence is None:
+            _refresh_leaf(mount_chain)
+            os.fsync(mount.fd)
+        else:
+            volume.verify()
         try:
             yield volume
+            if evidence is not None:
+                volume.verify()
         finally:
             volume._active = False
             volume._release()
             _refresh_leaf(mount_chain)
             _refresh_leaf(workspace_chain)
-            if not _names(directory, directory_flags):
+            if evidence is None and not _names(directory, directory_flags):
                 os.rmdir(name, dir_fd=mount.fd)
                 os.fsync(mount.fd)
