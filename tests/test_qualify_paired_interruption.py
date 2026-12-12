@@ -34,6 +34,13 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         self.cli = ["--lab", str(self.path), "--state", str(self.state), "--reference", self.reference,
                     "--manifest-sha256", self.pin, "--authorize-packet-interruption"]
         self.record = SimpleNamespace(run_id=self.prefix.run_id)
+        topology = self.lab.analysis.topology
+        feature = ("tx-checksum-ip-generic",)
+        self.features = tool.PairedTapFeatures(
+            topology.namespace, tool.TapFeatures(topology.analysis_ifindex, (), feature, (), ()),
+            tool.TapFeatures(topology.simulator_ifindex, feature, feature, feature, ()),
+        )
+        self.sample = tool.LiveTapSample(self.record.run_id, 112, 115, 0, self.features)
         self.location = PairedEvidenceLocation(self.state / "evidence", sentinel.state, sentinel.directory)
         self.idle = PairedIdlePreflight(
             self.lab.sha256, sentinel.provider, sentinel.link, STORAGE, replace(STORAGE, inode=STORAGE.inode + 1),
@@ -48,10 +55,15 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         self.active.run.side_effect = self.dispatch
         self.inspect = self.enterContext(patch.object(tool, "inspect_controller_status", return_value=self.settled))
         self.probe = self.enterContext(patch.object(tool, "inspect_idle_paired_lab", return_value=self.idle))
+        self.tap = self.enterContext(patch.object(tool, "inspect_paired_tap_features", return_value=self.features))
         self.read = self.enterContext(patch.object(tool, "_verify_reference"))
         self.verify = self.enterContext(patch.object(tool, "_verify_run", return_value={"run_id": self.record.run_id}))
 
-    def dispatch(self, *, cancellation, on_packet_checkpoint):
+    def dispatch(self, *, cancellation, on_packet_checkpoint, on_tap_sample=None):
+        if on_tap_sample is not None:
+            self.assertEqual(self.tap.call_count, 1)
+            on_tap_sample(self.sample)
+            on_tap_sample(replace(self.sample, before_ns=132, after_ns=135, drained_records=2))
         with self.assertRaises(RunCancelled):
             on_packet_checkpoint(self.prefix, Budget(self.prefix.run_id, monotonic() + 60, cancellation))
         return self.record
@@ -65,6 +77,9 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
         self.probe.side_effect = [self.idle, replace(self.idle, analysis_storage=final)]
         report = self.qualify()
         self.assertTrue(report["ok"])
+        self.assertEqual(report["schema_version"], 1)
+        self.assertNotIn("tap_features", report)
+        self.tap.assert_not_called()
         self.assertEqual(report["reference_manifest_sha256"], self.pin)
         self.session.assert_called_once_with(self.lab, self.state, operator_authorized=True, capture_dns=True)
         self.active.run.assert_called_once()
@@ -77,9 +92,53 @@ class PairedInterruptionQualificationTests(unittest.TestCase):
             self.assertIs(call.kwargs["operator_authorized"], True)
             call.args[1].check()
 
+    def test_opt_in_cli_preserves_role_masks_and_both_live_windows(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(tool.main(self.cli + ["--observe-tap-features"]), 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["schema_version"], 2)
+        taps = report["tap_features"]
+        self.assertEqual(taps["scope"], "host-tap-features")
+        self.assertEqual([row["drained_records"] for row in taps["live"]], [0, 2])
+        self.assertEqual(taps["live"][0]["analysis"]["active"], [])
+        self.assertEqual(taps["idle_before"]["simulator"]["active"], ["tx-checksum-ip-generic"])
+        self.assertEqual(taps["idle_after"], taps["idle_before"])
+        self.assertNotIn(self.features.namespace.boot_id, output.getvalue())
+        self.assertEqual(self.tap.call_count, 2)
+        self.active.run.assert_called_once()
+
+    def test_unavailable_early_or_late_idle_features_never_retry(self):
+        self.tap.side_effect = [OSError("unavailable"), self.features, OSError("unavailable")]
+        with self.assertRaises(OSError):
+            self.qualify(observe_tap_features=True)
+        self.active.run.assert_not_called()
+        self.tap.reset_mock()
+        with self.assertRaises(tool._ReadbackFailure):
+            self.qualify(observe_tap_features=True)
+        self.active.run.assert_called_once()
+
+    def test_live_report_requires_original_capture_order_scope_and_both_devices(self):
+        feature = self.features
+        other = replace(feature, analysis=feature.simulator)
+        changed = replace(feature, namespace=replace(feature.namespace, inode=feature.namespace.inode + 1))
+        sample = self.sample
+        for series in (
+            [], [sample, sample], [sample] * 3, [replace(sample, run_id=self.reference)],
+            [replace(sample, before_ns=109)], [replace(sample, after_ns=112)], [replace(sample, after_ns=121)],
+            [replace(sample, drained_records=2)], [replace(sample, drained_records=True)],
+            [replace(sample, features=other)], [replace(sample, features=changed)],
+            [replace(sample, drained_records=1), replace(sample, before_ns=131, after_ns=132, drained_records=2)],
+            [sample, replace(sample, before_ns=114, after_ns=116, drained_records=1)],
+        ):
+            with self.subTest(samples=len(series)), self.assertRaises(ConfigurationError):
+                tool._tap_report(self.lab, self.prefix, feature, series, feature)
+        with self.assertRaises(ConfigurationError):
+            tool._tap_report(self.lab, self.prefix, feature, [sample], changed)
+
     def test_authorization_platform_and_pin_checked_before_reading_enrollment(self):
         for options in ({"operator_authorized": False}, {"operator_authorized": 1}, {"reference": "../run"},
-                        {"manifest_sha256": None}, {"manifest_sha256": "C" * 64}):
+                        {"manifest_sha256": None}, {"manifest_sha256": "C" * 64}, {"observe_tap_features": 1}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.qualify(**options)
         with patch.object(tool.sys, "platform", "win32"), self.assertRaises(ConfigurationError):

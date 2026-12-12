@@ -42,6 +42,7 @@ from .paired_resource_evidence import PairedResourceCapture, QemuResourceSample
 from .paired_run_journal import PairedBeforeStart, PairedRunJournal, PairedSimulatorReady, _facts_sha256
 from .paired_startup import PairedStartupObservation, observe_paired_startup
 from .paired_state import PairedStateEnrollment
+from .paired_tap_features import LiveTapSample, observe_live_tap_features
 from .qemu_resource_capture import MAX_QEMU_RESOURCE_SAMPLES, QemuResourceCaptureError, encode_qemu_resource_capture
 from .qemu_resources import QemuResourceError, inspect_qemu_resources
 from .simulator_link import LinkRole
@@ -55,6 +56,7 @@ from .worlds import WorldPlan, validate_connected_world_plan
 
 PAIRED_PAUSED_REPORT_VERSION = 2
 PacketCheckpointObserver = Callable[[PairedPacketPrefix, Budget], None]
+TapSampleObserver = Callable[[LiveTapSample], None]
 _HTTP_RELAY_GRACE_SECONDS = 0.5
 _QDISC_FINAL_WAIT_SECONDS = 12.0
 _QDISC_POLL_SECONDS = 0.05
@@ -174,6 +176,7 @@ class PairedNetworkSmokeBackend:
         runner: CommandRunner = _run_virsh, replay_of: str | None = None, capture_dns: bool = False, capture_tcp: bool = False,
         capture_http: bool = False, capture_resources: bool = False, replay_source_manifest_sha256: str | None = None,
         on_packet_checkpoint: PacketCheckpointObserver | None = None,
+        on_tap_sample: TapSampleObserver | None = None,
     ) -> None:
         if (
             operator_authorized is not True or type(capture_dns) is not bool
@@ -190,7 +193,10 @@ class PairedNetworkSmokeBackend:
             raise ContainmentRejected("Paired HTTP access collection requires an enabled HTTP simulator")
         if on_packet_checkpoint is not None and (not callable(on_packet_checkpoint) or not capture_dns or replay_of is not None):
             raise ContainmentRejected("A packet checkpoint observer requires an original run with packet capture")
+        if on_tap_sample is not None and (not callable(on_tap_sample) or on_packet_checkpoint is None):
+            raise ContainmentRejected("Live TAP sampling requires a packet checkpoint observer")
         self._on_packet_checkpoint = on_packet_checkpoint
+        self._on_tap_sample = on_tap_sample
         self.lab = lab
         self._analysis = analysis
         self._simulator = simulator
@@ -514,7 +520,10 @@ class PairedNetworkSmokeBackend:
 
     def _wait_for_analysis(self, budget: Budget, paused: PairedPausedObservation) -> bool:
         dns = self._dns
-        if not self._capture_resources:
+        tap_observer = self._on_tap_sample
+        if tap_observer is not None and dns is None:
+            raise ContainmentRejected("Live TAP sampling requires the admitted packet collector")
+        if not self._capture_resources and tap_observer is None:
             if dns is None:
                 return self._analysis.wait_for_shutdown(budget, paused.analysis)
             return self._analysis.wait_for_shutdown(budget, paused.analysis, poll=dns.drain)
@@ -524,12 +533,28 @@ class PairedNetworkSmokeBackend:
         pins = ((analysis.pid, analysis.start_ticks), (simulator.pid, simulator.start_ticks))
         samples: tuple[tuple[QemuResourceSample, ...], tuple[QemuResourceSample, ...]] = ((), ())
         next_sample_ns: int | None = 0
+        sampled_records: int | None = None
 
         def poll(current: Budget) -> None:
-            nonlocal samples, next_sample_ns
+            nonlocal samples, next_sample_ns, sampled_records
             if dns is not None:
                 dns.drain(current)
-            if next_sample_ns is None or monotonic_ns() < next_sample_ns:
+                if tap_observer is not None:
+                    # The final checkpoint runs after shutdown. Sample on the
+                    # first running poll and once more if traffic arrives later.
+                    checkpoint = dns.checkpoint
+                    count = 0 if checkpoint is None else checkpoint.packet_records
+                    if sampled_records is None or (sampled_records == 0 and count):
+                        if (
+                            not self._analysis.has_admitted_resume(current.run_id, paused.analysis)
+                            or not self._simulator.has_admitted_resume(current.run_id, paused.simulator)
+                        ):
+                            raise ContainmentRejected("Live TAP sampling requires both acknowledged resumes")
+                        sample = observe_live_tap_features(paused, current, drained_records=count)
+                        tap_observer(sample)
+                        current.check()
+                        sampled_records = count
+            if not self._capture_resources or next_sample_ns is None or monotonic_ns() < next_sample_ns:
                 return
             prior = samples[0] or samples[1]
             units = (prior[0][1].clock_ticks_per_second, prior[0][1].page_size_bytes) if prior else None

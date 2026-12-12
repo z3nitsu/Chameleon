@@ -576,6 +576,22 @@ The new run selects DNS capture only. After the analysis guest shuts down, the c
 
 Success requires both resumes and resets in the role journals, a cancelled experiment with verified cleanup, an unknown controller exit code, partial evidence and replay refusal. The tool checks both powered-off baselines, the original deployment and reference, and byte equality between the triggering batch and the sealed diagnostic prefix. Retain the result and manifest digest outside the evidence store. The prefix supports [packet inspection](COLLECTION.md#inspect-paired-packets). Both DNS scopes remain unavailable and there are zero normalized packet events.
 
+##### Observe host TAP offload settings
+
+To collect device settings during the same interruption test, append `--observe-tap-features` to the command above. Select this option before dispatch. Running the command again would start another experiment. The check uses the Linux ethtool read interface on the two enrolled TAPs. It needs no additional service or external endpoint. Keep the provider and network configuration under exclusive control and retain an external watchdog for blocking kernel calls.
+
+Version 2 of the qualification report adds `tap_features`. The ordinary command retains version 1. Each observation reads both interfaces twice and requires matching results for all eight selected names. Missing features or conflicting reads fail qualification. The three phases have different meanings.
+
+| Field | Observation |
+| --- | --- |
+| `idle_before` | After the original idle preflight and before dispatch |
+| `live` | On the first post-resume analysis poll with both original QEMU processes present. If that poll has no records, a second sample can follow the first nonempty packet drain before shutdown. |
+| `idle_after` | After both resets and verification of the idle deployment and retained evidence |
+
+Each live row includes a host monotonic time interval and the number of records already drained. A zero count means that the collector had no retained frames at that poll. It does not establish an absence of traffic. If the last packets arrive only during the final drain after shutdown, the report has no live reading for that batch.
+
+For each role, `active` lists the enabled features among `selected_names`. The other lists describe changeable features (`available`), the requested settings (`requested`) and features the kernel marks unchangeable across all devices (`never_changed`). Keep the report private with the run ID and manifest pin. Device settings are supplemental observations outside the sealed packet bundle. [Observation limits](THREAT_MODEL.md#managed-paired-connected-worlds) · [Linux ethtool feature fields](https://codebrowser.dev/linux/linux/include/uapi/linux/ethtool.h.html#1654)
+
 #### Paired DNS measurements
 
 Build the analysis image with `python -m tools.build_network_smoke --fixture-version dns-measurement` using the paired peer enrollment and reviewed runtime manifest. Include `usr/lib/python3.14/ipaddress.py` in that manifest. Enroll the new image receipt and archive digest in a connected world with simulated DNS enabled. The image contains only the reviewed DNS measurement workload. Keep the original artifacts and the matching source revision for replay. [Image builder](../tools/build_network_smoke.py) · [Verify a paired DNS measurement](COMPARISON.md#verify-a-paired-dns-measurement)

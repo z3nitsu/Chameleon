@@ -9,7 +9,7 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
-from chameleon import paired_network_smoke_session as session
+from chameleon import paired_network_smoke_session as session, paired_tap_features as features
 from chameleon.config import ConfigurationError
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome
 from chameleon.events import EventType
@@ -48,14 +48,14 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         self.scenario.lab = replace(lab, analysis=replace(lab.analysis, image=image, boot=policy),
                                     simulator=replace(lab.simulator, peer_boot=policy))
 
-    def _run_with_checkpoint(self, checkpoint):
+    def _run_with_checkpoint(self, checkpoint, *, on_tap_sample=None):
         active = self.dns.session()
         active._controller(allow_new=True)
         self.fixture._observe_drain(checkpoint)
         cancel = Event()
         observer = qualification._InterruptAfterExchange(self.scenario.lab, cancel)
         with patch.object(provider, "transcript", return_value=_transcript(0)[:3]):
-            record = active.run(on_packet_checkpoint=observer, cancellation=cancel)
+            record = active.run(on_packet_checkpoint=observer, cancellation=cancel, on_tap_sample=on_tap_sample)
         self.assertEqual(self.dns.finish_budgets, [])
         self.assertFalse(self.dns.handle_open)
         self.assertEqual(self.scenario.states, {fixture.ANALYSIS: "blank", fixture.SIMULATOR: "blank"})
@@ -63,7 +63,7 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         self.enterContext(patch.object(type(self.scenario.root), "lstat", self.dns.real_lstat))
         return record, observer.prefix, cancel
 
-    def _interrupt(self):
+    def _interrupt(self, *, on_tap_sample=None):
         result = self.dns.result
         writer = PacketCapturePcap()
         for row, form in zip(iter_managed_pcap(result.pcap), ("partial", "full"), strict=True):
@@ -72,7 +72,7 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
             run_id=result.run_id, before=result.before, after=result.after, pcap=writer.to_bytes(),
             packet_records=writer.record_count, limit=writer.limit, packet_auxdata=result.packet_auxdata,
         )
-        record, prefix, cancel = self._run_with_checkpoint(checkpoint)
+        record, prefix, cancel = self._run_with_checkpoint(checkpoint, on_tap_sample=on_tap_sample)
         self.assertFalse(cancel.is_set())
         self.assertEqual(prefix, PairedPacketPrefix.from_checkpoint(checkpoint, include_tcp=False))
         self.assertEqual((record.outcome, record.cleanup, record.evidence, record.pending, record.exit_code),
@@ -125,6 +125,45 @@ class PairedInterruptionIntegrationTests(unittest.TestCase):
         self.assertEqual((report["packet_coverage"], report["packet_events"]), ("unavailable", 0))
         self.assertEqual(report["guest_events"], len(events))
         self.assertIs(report["replay_refused"], True)
+
+    def test_tap_samples_are_limited_to_live_polls_before_interruption_and_cleanup(self):
+        roster = self.scenario.paused
+        topology = self.scenario.lab.analysis.topology
+        device = features.TapFeatures(topology.analysis_ifindex, (), (), (), ())
+        reading = features.PairedTapFeatures(
+            topology.namespace, device, replace(device, ifindex=topology.simulator_ifindex),
+        )
+        observed = []
+
+        def receive(sample):
+            self.assertEqual(self.scenario.states, {fixture.ANALYSIS: "running", fixture.SIMULATOR: "running"})
+            self.assertTrue(self.dns.handle_open)
+            observed.append(sample)
+
+        role = fixture.dns_fixture._PollingRole
+        wait = role.wait_for_shutdown
+
+        def polls(driver, budget, paused, *, poll):
+            poll(budget)
+            poll(budget)
+            self.dns.checkpoint = self.fixture.checkpoint()
+            poll(budget)
+            return wait(driver, budget, paused, poll=poll)
+
+        with (
+            patch.object(role, "wait_for_shutdown", polls),
+            patch.object(features, "monotonic_ns", side_effect=[309, 310, 328, 329]),
+            patch.object(features, "inspect_paired_tap_features", return_value=reading) as read,
+            patch.object(features, "inspect_network_smoke_paired_qemu_runtime", return_value=roster[fixture.ANALYSIS].qemu),
+            patch.object(features, "inspect_paired_simulator_qemu_runtime", return_value=roster[fixture.SIMULATOR].qemu),
+        ):
+            record, prefix = self._interrupt(on_tap_sample=receive)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual([row.drained_records for row in observed], [0, 1])
+        self.assertEqual({row.run_id for row in observed}, {record.run_id})
+        self.assertEqual(self._verify(record, prefix)["packet_coverage"], "unavailable")
+        report = qualification._tap_report(self.scenario.lab, prefix, reading, observed, reading)
+        self.assertEqual([row["drained_records"] for row in report["live"]], [0, 1])
 
     def test_request_alone_is_retained_without_triggering_qualification_cancellation(self):
         checkpoint = self.fixture.checkpoint()

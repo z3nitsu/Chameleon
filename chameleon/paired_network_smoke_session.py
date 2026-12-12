@@ -23,7 +23,9 @@ from .network_smoke_store import (
 )
 from .paired_baseline_capture import require_paired_baseline_domain
 from .paired_domain_control import PairedDomainControl
-from .paired_network_smoke_backend import PacketCheckpointObserver, PairedNetworkSmokeBackend, PairedNetworkSmokeLab
+from .paired_network_smoke_backend import (
+    PacketCheckpointObserver, PairedNetworkSmokeBackend, PairedNetworkSmokeLab, TapSampleObserver,
+)
 from .paired_network_smoke_evidence import (
     PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR, read_paired_network_smoke_provenance,
     verify_paired_network_smoke_readiness,
@@ -157,6 +159,7 @@ class PairedNetworkSmokeSession:
         self, *, allow_new: bool, replay_of: str | None = None, paused_only: bool = False,
         replay_source_manifest_sha256: str | None = None,
         on_packet_checkpoint: PacketCheckpointObserver | None = None,
+        on_tap_sample: TapSampleObserver | None = None,
     ) -> Controller:
         state, lab = self._state, self._lab
         account = os.geteuid()
@@ -235,7 +238,7 @@ class PairedNetworkSmokeSession:
                                                 operator_authorized=True, replay_of=replay_of, capture_dns=self._capture_dns,
                                                 capture_tcp=self._capture_tcp, capture_http=self._capture_http,
                                                 capture_resources=self._capture_resources,
-                                                on_packet_checkpoint=on_packet_checkpoint,
+                                                on_packet_checkpoint=on_packet_checkpoint, on_tap_sample=on_tap_sample,
                                                 replay_source_manifest_sha256=replay_source_manifest_sha256)
             operation = {"paused_observer": backend.qualify_paused} if paused_only else {"publisher": backend}
             controller = Controller(state / _CONTROLLER_DB, lab.lab_id, backend,
@@ -247,16 +250,19 @@ class PairedNetworkSmokeSession:
 
     def run(
         self, *, cancellation: Event | None = None, on_packet_checkpoint: PacketCheckpointObserver | None = None,
+        on_tap_sample: TapSampleObserver | None = None,
     ) -> RunRecord:
-        """Run the fixture, optionally observing an existing deployment's last packet batch before statistics."""
+        """Optionally observe an existing deployment's running TAPs and last packet batch before statistics."""
         if on_packet_checkpoint is not None and (not callable(on_packet_checkpoint) or not self._capture_dns):
             raise ConfigurationError("The checkpoint observer requires packet capture and a callable")
+        if on_tap_sample is not None and (not callable(on_tap_sample) or on_packet_checkpoint is None):
+            raise ConfigurationError("Live TAP sampling requires a packet checkpoint observer")
         spec = self._lab.run_spec
         _require_paired_measurement_capture(
             spec.fixture_sha256, capture_dns=self._capture_dns, capture_tcp=self._capture_tcp,
         )
         if on_packet_checkpoint is not None:
-            controller = self._controller(allow_new=False, on_packet_checkpoint=on_packet_checkpoint)
+            controller = self._controller(allow_new=False, on_packet_checkpoint=on_packet_checkpoint, on_tap_sample=on_tap_sample)
         else:
             controller = self._controller(allow_new=True)
         return controller.run(spec, cancellation=cancellation)

@@ -24,6 +24,9 @@ from chameleon.paired_lab_config import load_paired_lab
 from chameleon.paired_network_smoke_backend import PairedNetworkSmokeLab
 from chameleon.paired_network_smoke_session import PairedNetworkSmokeSession
 from chameleon.paired_startup_journals import verify_paired_startup_journals
+from chameleon.paired_tap_features import (
+    TAP_FEATURE_NAMES, LiveTapSample, PairedTapFeatures, TapFeatures, inspect_paired_tap_features,
+)
 from chameleon.pcap import PCAP_COLLECTOR
 from chameleon.replay import ReplayError, prepare_bundle_replay
 from chameleon.replay_verification import replay_source_pin, verify_replay_bundles
@@ -163,12 +166,61 @@ def _check_restored(initial: PairedIdlePreflight, final: PairedIdlePreflight, la
             raise ConfigurationError("A paired disk or its original snapshot changed during qualification")
 
 
+def _idle_features(lab: PairedNetworkSmokeLab) -> PairedTapFeatures:
+    return inspect_paired_tap_features(lab.analysis.topology, Budget(uuid4().hex, monotonic() + 5))
+
+
+def _tap_report(
+    lab: PairedNetworkSmokeLab, prefix: PairedPacketPrefix, before: PairedTapFeatures,
+    samples: list[LiveTapSample], after: PairedTapFeatures,
+) -> dict[str, object]:
+    topology = lab.analysis.topology
+
+    def device(row: TapFeatures) -> dict[str, object]:
+        return {
+            "ifindex": row.ifindex, "active": row.active, "available": row.available,
+            "requested": row.requested, "never_changed": row.fixed,
+        }
+
+    def pair(reading: PairedTapFeatures) -> dict[str, object]:
+        if (reading.namespace, reading.analysis.ifindex, reading.simulator.ifindex) != (
+            topology.namespace, topology.analysis_ifindex, topology.simulator_ifindex,
+        ):
+            raise ConfigurationError("TAP feature samples require the enrolled namespace and both device indices")
+        return {"analysis": device(reading.analysis), "simulator": device(reading.simulator)}
+
+    if not 1 <= len(samples) <= 2 or (len(samples) == 2 and samples[0].drained_records != 0):
+        raise ConfigurationError("Expected a running TAP observation and at most one later traffic observation")
+    live = []
+    previous_end = prefix.before.after_ns
+    for index, row in enumerate(samples):
+        if (
+            row.run_id != prefix.run_id or not previous_end <= row.before_ns < row.after_ns
+            or type(row.drained_records) is not int or not index <= row.drained_records <= prefix.packet_records
+            or (row.drained_records < prefix.packet_records and row.after_ns > prefix.after.before_ns)
+            or (row.drained_records == prefix.packet_records and row.before_ns < prefix.after.after_ns)
+        ):
+            raise ConfigurationError("TAP sample order or scope differs from the interrupted packet collection")
+        live.append({
+            "before_ns": row.before_ns, "after_ns": row.after_ns, "drained_records": row.drained_records,
+            **pair(row.features),
+        })
+        previous_end = row.after_ns
+    return {
+        "scope": "host-tap-features", "selected_names": TAP_FEATURE_NAMES, "clock": "monotonic_ns",
+        "idle_before": pair(before), "live": live, "idle_after": pair(after),
+    }
+
+
 def qualify(
     lab_path: Path, state: Path, *, reference: str, manifest_sha256: str, operator_authorized: bool,
+    observe_tap_features: bool = False,
 ) -> dict[str, object]:
     """Run at most one new experiment. Never retry or recover automatically."""
     if operator_authorized is not True or sys.platform != "linux":
         raise ConfigurationError("Paired packet interruption requires explicit authorization on Linux")
+    if type(observe_tap_features) is not bool:
+        raise ConfigurationError("TAP feature observation requires an explicit Boolean selection")
     reference = experiment_id(reference)
     if manifest_sha256 is None:
         raise ConfigurationError("The original reference manifest digest is required")
@@ -180,12 +232,17 @@ def qualify(
     _require_settled(state)
     _verify_reference(state, location.root, lab, reference, manifest_sha256)
     before = _idle(lab)
+    idle_features = _idle_features(lab) if observe_tap_features else None
+    samples: list[LiveTapSample] = []
     if before.deployment_sha256 != lab.sha256 or session.existing_evidence() != location:
         raise ConfigurationError("The deployment or evidence enrollment changed before dispatch")
     _require_settled(state)
     with cancellation_signals() as cancellation:
         observer = _InterruptAfterExchange(lab, cancellation)
-        record = session.run(cancellation=cancellation, on_packet_checkpoint=observer)
+        if observe_tap_features:
+            record = session.run(cancellation=cancellation, on_packet_checkpoint=observer, on_tap_sample=samples.append)
+        else:
+            record = session.run(cancellation=cancellation, on_packet_checkpoint=observer)
     try:
         _require_settled(state)
         _check_restored(before, _idle(lab), lab)
@@ -195,13 +252,15 @@ def qualify(
         if observer.prefix is None or cancellation.is_set() or record.run_id == reference:
             raise ConfigurationError("The run did not reach an independent interruption point")
         report = _verify_run(state, location.root, lab, record, observer.prefix)
+        if idle_features is not None:
+            report["tap_features"] = _tap_report(lab, observer.prefix, idle_features, samples, _idle_features(lab))
         if session.existing_evidence() != location:
             raise ConfigurationError("The paired evidence enrollment changed during readback")
         _require_settled(state)
     except Exception as exc:
         raise _ReadbackFailure(record.run_id, type(exc).__name__) from exc
     return {
-        "schema_version": 1, "scope": "paired-packet-interruption", "ok": True,
+        "schema_version": 2 if observe_tap_features else 1, "scope": "paired-packet-interruption", "ok": True,
         "deployment_sha256": lab.sha256, "fixture_sha256": lab.run_spec.fixture_sha256,
         "world_sha256": lab.world.sha256, "reference": reference, "reference_manifest_sha256": manifest_sha256,
         "reference_verified_after_cleanup": True, "idle_verified_after_cleanup": True, **report,
@@ -222,11 +281,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reference", required=True)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--authorize-packet-interruption", action="store_true", required=True)
+    parser.add_argument("--observe-tap-features", action="store_true", help="Read host TAP features before, during and after execution")
     args = parser.parse_args(argv)
     try:
         report = qualify(
             args.lab, args.state, reference=args.reference, manifest_sha256=args.manifest_sha256,
             operator_authorized=args.authorize_packet_interruption,
+            observe_tap_features=args.observe_tap_features,
         )
     except _ReadbackFailure as exc:
         report = {"ok": False, "run_id": exc.run_id, "error": exc.cause, "stage": "readback"}

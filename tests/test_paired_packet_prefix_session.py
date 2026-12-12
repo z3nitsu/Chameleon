@@ -159,14 +159,36 @@ class PairedPacketPrefixSessionTests(unittest.TestCase):
         self.scenario.cancel_analysis_after_ack = True
         self.dns.checkpoint = self.checkpoint()
         observer = Mock()
-        record = registered.run(cancellation=Event(), on_packet_checkpoint=observer)
+        tap = Mock()
+        record = registered.run(cancellation=Event(), on_packet_checkpoint=observer, on_tap_sample=tap)
         observer.assert_not_called()
+        tap.assert_not_called()
         self.assertEqual((record.outcome, record.cleanup), (Outcome.CANCELLED, CleanupStatus.VERIFIED))
         self.assertEqual(len(self.dns.finish_budgets), 1)
         self.assertIsNone(self.dns.finish_budgets[0].cancellation)
 
+    def test_live_feature_refusal_prevents_trigger_and_still_retires_the_pair(self):
+        registered = self.dns.session()
+        registered._controller(allow_new=True)
+        sample, checkpoint = Mock(), Mock()
+        with patch.object(backend, "observe_live_tap_features", side_effect=PreflightError("unavailable")) as probe:
+            record = registered.run(on_tap_sample=sample, on_packet_checkpoint=checkpoint)
+        probe.assert_called_once()
+        sample.assert_not_called()
+        checkpoint.assert_not_called()
+        self.assertEqual((record.outcome, record.cleanup, record.pending), (Outcome.FAILED, CleanupStatus.VERIFIED, False))
+        self.assertFalse(self.dns.handle_open)
+        self.assertEqual(self.scenario.states, {ANALYSIS: "blank", SIMULATOR: "blank"})
+        self.scenario.bundle().verify()
+
     def test_observer_cannot_initialize_a_new_deployment_or_select_a_missing_collector(self):
         observed = Mock()
+        with self.assertRaises(ConfigurationError):
+            self.dns.session().run(on_tap_sample=observed)
+        with self.assertRaises(ConfigurationError):
+            self.dns.session().run(on_tap_sample=True, on_packet_checkpoint=observed)
+        with self.assertRaises(ConfigurationError):
+            self.dns.session().run(on_tap_sample=observed, on_packet_checkpoint=observed)
         for active, observer in (
             (self.scenario.session(), observed), (self.dns.session(), True), (self.dns.session(), observed),
         ):
