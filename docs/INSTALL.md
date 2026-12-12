@@ -30,6 +30,8 @@ The verifier checks the archive inventory, `RECORD` hashes and sizes, tracked Py
 
 On Windows, use `TMPDIR` to select a short private temporary directory outside the checkout if the default path exceeds pip's path limits or contains `#!`. Pip's Windows console launcher embeds the virtual environment's interpreter path, and `#!` in that path can prevent it from starting.
 
+If the verifier reports Windows Application Control error 4551, the host policy blocked the installed console launcher. Keep the policy in effect and record the launcher check as blocked. Running the installed Python module can check other package functions separately. Launcher qualification requires a successful run of the verifier on an approved system.
+
 Install the explicit wheel into a fresh virtual environment outside the source checkout. The example uses the absolute wheel and checkout paths saved above. [Offline wheel installation](https://pip.pypa.io/en/stable/topics/repeatable-installs/#using-a-wheelhouse-aka-installation-bundles)
 
 ```sh

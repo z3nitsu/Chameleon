@@ -156,6 +156,18 @@ class VerifyPackageInstallTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(verify.PackageVerificationError):
                 self.check_archive(_wheel(members | {f"{_DIST}/{name}": value}))
 
+    def test_application_control_refusal_keeps_launcher_check_mandatory_and_hides_paths(self):
+        directory = Path("private-marker#!")
+        denied = OSError("private-marker")
+        denied.winerror = 4551
+        with patch.object(verify.subprocess, "run", side_effect=denied) as launch:
+            with self.assertRaisesRegex(verify.PackageVerificationError, "Application Control.*4551") as refusal:
+                verify._run_installed_cli(directory / "chameleon.exe", directory / "blackout.json", directory, {})
+        launch.assert_called_once()
+        self.assertIs(refusal.exception.__cause__, denied)
+        self.assertNotIn("private-marker", str(refusal.exception))
+        self.assertNotIn("TMPDIR", str(refusal.exception))
+
     def test_installs_only_verified_bytes_and_checks_the_isolated_installed_cli(self):
         original = _wheel(_members())
         root = Path(self.enterContext(TemporaryDirectory())).resolve()

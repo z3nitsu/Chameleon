@@ -175,7 +175,9 @@ def _run_installed_cli(launcher: Path, config: Path, directory: Path, environmen
         )
     except (OSError, subprocess.SubprocessError) as exc:
         message = "World validation through the installed Chameleon console launcher failed"
-        if os.name == "nt" and "#!" in str(launcher):
+        if isinstance(exc, OSError) and getattr(exc, "winerror", None) == 4551:
+            message += ". Windows Application Control blocked the console launcher (WinError 4551)"
+        elif os.name == "nt" and "#!" in str(launcher):
             message += ". Set TMPDIR to a private Windows temporary directory outside the checkout without '#!' in its path"
         raise PackageVerificationError(message) from exc
     if len(completed.stdout) > _MAX_CLI_BYTES:
