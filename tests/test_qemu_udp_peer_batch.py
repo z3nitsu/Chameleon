@@ -55,6 +55,7 @@ from chameleon.udp_peer_probe_evidence import UdpPeerProbeEvidenceError
 from chameleon.udp_peer_probe_packet import open_udp_probe_packet_output
 from chameleon.unix_stream_diag import UnixSocketIdentity
 from chameleon.unix_stream_peer import UnixStreamPair
+from cgroup_fixtures import memory_sample
 from test_boot_artifacts import UID, policy as boot_policy
 from test_network_dns_port import frame_with_length, recv_exact
 from test_qemu_batch_journal import DEPLOYMENT, RUN
@@ -249,7 +250,8 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
                        cleanup_seconds=5, operator_authorized=True) | changes
         return probes.run_native_udp_peer_probe_batch(self.state, options.pop("pairs", self.pairs), **options)
 
-    def scripted_workload_cgroup(self, *, fail_at=None, boot_id=NAMESPACE.boot_id, legacy_at=None, missing_at=None):
+    def scripted_workload_cgroup(self, *, fail_at=None, boot_id=NAMESPACE.boot_id, legacy_at=None, missing_at=None,
+                                 change_limit_at=None):
         self.policy = replace(self.policy, firmware=parse_native_qemu_firmware(_firmware_document()))
         group = Mock(boot_id=boot_id, pid=_CONTROLLER_PID, scope_sha256=_CGROUP_SCOPE)
         phase_names = iter(("before", "admitted", "retired"))
@@ -298,7 +300,10 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
                     "before": "".join(f"{pid}\n" for pid in sorted(expected)),
                     "after": "".join(f"{pid}\n" for pid in sorted(expected, reverse=True)),
                 }
-            return snapshot
+            if phase == legacy_at:
+                return snapshot
+            return memory_sample(snapshot, limit=None if phase == change_limit_at else 1048576,
+                                 events=(0, int(phase == "retired"), 0, 0, 0))
 
         @contextmanager
         def open_group(*, budget):
@@ -536,7 +541,7 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         guests = tuple(entry.generation for entry in self.exits)
         self.assertEqual(workload.guests, guests)
         self.assertEqual(group.observe.call_count, 3)
-        self.assertTrue(all(row["schema_version"] == 2 for row in (workload.before, workload.admitted, workload.retired)))
+        self.assertTrue(all(row["schema_version"] == 3 for row in (workload.before, workload.admitted, workload.retired)))
         self.assertEqual(workload.before["membership"], {"before": "500\n", "after": "500\n"})
         self.assertEqual(workload.retired["membership"], workload.before["membership"])
         self.assertNotEqual(workload.admitted["membership"]["before"], workload.admitted["membership"]["after"])
@@ -548,6 +553,9 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
             domain_initrds={entry.owner.member.domain_uuid: None for entry in self.exits},
         )
         self.assertEqual(summary["membership_verification"], "exact-pid-set")
+        self.assertEqual(summary["memory_control"], {
+            "limit_bytes": 1048576, "events_delta": {"low": 0, "high": 1, "max": 0, "oom": 0, "oom_kill": 0},
+        })
         self.assertEqual(summary["launch_profile"]["executable_sha256"], self.policy.executable_sha256)
         self.assertEqual(len(summary["launch_profile"]["guests"]), len(self.exits))
 
@@ -594,6 +602,17 @@ class NativeUdpPeerBatchTests(unittest.TestCase):
         self.batch.stop.assert_called_once()
         self.assertIsNone(self.active)
         self.assertEqual(self.events[-3:], ["retired", "lease released", "cgroup closed"])
+
+    def test_limit_removed_while_paused_blocks_resume_and_retires_the_batch(self):
+        group = self.scripted_workload_cgroup(change_limit_at="admitted")
+        publish = Mock()
+        with self.assertRaisesRegex(ContainmentRejected, "memory.max limit changed"):
+            self.run_probe(measure_workload_cgroup=True, publish_retired=publish)
+        self.assertEqual(group.observe.call_count, 2)
+        self.assertEqual(self.resumed, [])
+        publish.assert_not_called()
+        self.batch.stop.assert_called_once()
+        self.assertIsNone(self.active)
 
     def test_workload_cgroup_final_read_failure_preserves_verified_retirement(self):
         group = self.scripted_workload_cgroup(fail_at="retired")

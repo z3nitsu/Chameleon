@@ -10,9 +10,12 @@ from .cgroup_counters import (
     MAX_CGROUP_COUNTER_BYTES,
     MAX_CGROUP_PROCESSES_BYTES,
     MAX_CGROUP_STATS_BYTES,
+    MEMORY_CONTROL_FIELDS,
+    MemoryControl,
     parse_cgroup_counter,
     parse_cgroup_processes,
     parse_cgroup_stats,
+    parse_memory_control,
 )
 from .config import ConfigurationError, decode_json_object
 from .events import MAX_COUNTER
@@ -43,6 +46,8 @@ _OBSERVATION_FIELDS = {
     "cpu_usage_usec", "cpu_user_usec", "cpu_system_usec", "raw",
 }
 _MEMBERSHIP_FIELDS = {"before", "after"}
+# Envelopes 2 and 3 share the same kernel records. Version 3 added the launch profile.
+_SAMPLE_VERSION = {1: 1, 2: 2, 3: 2, 4: 3}
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -65,6 +70,7 @@ class _Observation:
     end_ns: int
     peak_bytes: int
     cpu: tuple[int, int, int]
+    memory_control: MemoryControl | None
 
 
 def _require_boot_id(value: object) -> None:
@@ -140,15 +146,17 @@ def _observation(value: object, expected_processes: frozenset[int], *, version: 
     start, end = _time(row["window_start_ns"]), _time(row["window_end_ns"])
     if start >= end:
         raise EvidenceError("The cgroup counter observation window is empty or reversed")
-    if version == 2:
+    if version >= 2:
         _verify_membership(row["membership"], expected_processes)
 
-    raw = _fields(row["raw"], "raw cgroup counters", _RAW_FIELDS)
+    raw_fields = _RAW_FIELDS | MEMORY_CONTROL_FIELDS if version == 3 else _RAW_FIELDS
+    raw = _fields(row["raw"], "raw cgroup counters", raw_fields)
     try:
         current = parse_cgroup_counter(_ascii_bytes(raw["memory.current"], MAX_CGROUP_COUNTER_BYTES))
         peak = parse_cgroup_counter(_ascii_bytes(raw["memory.peak"], MAX_CGROUP_COUNTER_BYTES))
         cpu = parse_cgroup_stats(_ascii_bytes(raw["cpu.stat"], MAX_CGROUP_STATS_BYTES), _CPU_FIELDS)
         tree = parse_cgroup_stats(_ascii_bytes(raw["cgroup.stat"], MAX_CGROUP_STATS_BYTES), _TREE_FIELDS)
+        control = parse_memory_control(raw) if version == 3 else None
     except CgroupResourceError as exc:
         raise EvidenceError("Invalid raw cgroup workload counters") from exc
     if current > peak or any(tree[field] for field in _TREE_FIELDS):
@@ -163,7 +171,7 @@ def _observation(value: object, expected_processes: frozenset[int], *, version: 
     if any(_unsigned(row[key], "projected cgroup counter", _MAX_U64) != expected_value
            for key, expected_value in expected.items()):
         raise EvidenceError("The cgroup observation counters or process count differ from their expected values")
-    return _Observation(scope, start, end, peak, (cpu["usage_usec"], cpu["user_usec"], cpu["system_usec"]))
+    return _Observation(scope, start, end, peak, (cpu["usage_usec"], cpu["user_usec"], cpu["system_usec"]), control)
 
 
 def _phases(
@@ -182,6 +190,11 @@ def _phases(
             or any(first > last for first, last in zip(earlier.cpu, later.cpu, strict=True))
         ):
             raise EvidenceError("Cgroup workload observations overlap or cumulative counters decreased")
+        if earlier.memory_control is not None and later.memory_control is not None:
+            try:
+                earlier.memory_control.require_successor(later.memory_control)
+            except CgroupResourceError as exc:
+                raise EvidenceError(str(exc)) from exc
     return before, admitted, retired
 
 
@@ -196,10 +209,12 @@ def encode_cgroup_workload(workload: NativeCgroupWorkload) -> bytes:
     guests = _ordered_guests(workload.guests)
     controller_pid = _require_controller(workload.controller_pid, guests)
     version = workload.before.get("schema_version") if type(workload.before) is dict else None
-    if type(version) is not int or version not in (1, 2):
+    if type(version) is not int or version not in (1, 2, 3):
         raise EvidenceError("Invalid cgroup counter observation version")
-    if workload.scope == ISOLATION_CGROUP_WORKLOAD_SCOPE and version != 2:
+    if workload.scope == ISOLATION_CGROUP_WORKLOAD_SCOPE and version == 1:
         raise EvidenceError("The isolation cgroup workload requires exact process membership")
+    if version == 3 and workload.launch_profile is None:
+        raise EvidenceError("Cgroup memory controls require a launch profile")
     document = {
         "schema_version": version, "scope": workload.scope, "run_id": run_id, "boot_id": workload.boot_id,
         "controller_pid": controller_pid, "guests": [asdict(guest) for guest in guests],
@@ -207,9 +222,9 @@ def encode_cgroup_workload(workload: NativeCgroupWorkload) -> bytes:
     }
     _phases(document, controller_pid, guests, version=version)
     if workload.launch_profile is not None:
-        if version != 2:
+        if version == 1:
             raise EvidenceError("A launch profile requires exact process membership")
-        document["schema_version"] = 3
+        document["schema_version"] = 4 if version == 3 else 3
         document["launch_profile"] = validate_workload_profile(workload.launch_profile, guest_count=len(guests))
     raw = canonical_json(document) + b"\n"
     if len(raw) > MAX_CGROUP_WORKLOAD_BYTES:
@@ -240,9 +255,9 @@ def verify_cgroup_workload(
     except ConfigurationError as exc:
         raise EvidenceError("Invalid cgroup workload JSON") from exc
     version = document.get("schema_version")
-    _fields(document, "cgroup workload artifact", _DOCUMENT_FIELDS | ({"launch_profile"} if version == 3 else set()))
+    _fields(document, "cgroup workload artifact", _DOCUMENT_FIELDS | ({"launch_profile"} if version in (3, 4) else set()))
     if (
-        type(version) is not int or version not in (1, 2, 3) or document["scope"] != expected_scope
+        type(version) is not int or version not in _SAMPLE_VERSION or document["scope"] != expected_scope
         or document["run_id"] != expected_run or document["boot_id"] != boot_id
     ):
         raise EvidenceError("The cgroup workload differs from the native batch version, run, boot or scope")
@@ -251,20 +266,19 @@ def verify_cgroup_workload(
     controller_pid = _require_controller(document["controller_pid"], ordered)
     _check_guest_rows(document["guests"], ordered)
     profile = None
-    if version == 3:
+    if version >= 3:
         if type(domain_initrds) is not dict or len(domain_initrds) != len(ordered) or any(
             (digest is None) != (expected_scope == _SCOPE) for digest in domain_initrds.values()
         ):
             raise EvidenceError("The launch profile requires the original domain roster for this workload")
         profile = verify_workload_profile_roster(document["launch_profile"], domain_initrds)
-    # Version 3 adds stable inputs to the envelope. Each kernel sample still uses the v2 PID roster.
-    before, admitted, retired = _phases(document, controller_pid, ordered, version=1 if version == 1 else 2)
+    before, admitted, retired = _phases(document, controller_pid, ordered, version=_SAMPLE_VERSION[version])
     if not before.end_ns <= broker_start <= admitted.start_ns < admitted.end_ns <= first_resume < broker_end <= retired.start_ns:
         raise EvidenceError("Cgroup workload observations do not bracket native broker admission and retirement")
     if canonical_json(document) + b"\n" != raw:
         raise EvidenceError("The cgroup workload artifact is not canonical JSON")
 
-    return {
+    summary = {
         "scope": expected_scope, "scope_sha256": before.scope_sha256,
         "membership_verification": "count-only" if version == 1 else "exact-pid-set",
         **({"launch_profile": profile} if profile is not None else {}),
@@ -274,3 +288,6 @@ def verify_cgroup_workload(
         "peak_increased_during_observation": retired.peak_bytes > before.peak_bytes,
         "artifact": CGROUP_WORKLOAD_ARTIFACT, "artifact_sha256": sha256(raw).hexdigest(),
     }
+    if before.memory_control is not None and retired.memory_control is not None:
+        summary["memory_control"] = before.memory_control.summary_through(retired.memory_control)
+    return summary

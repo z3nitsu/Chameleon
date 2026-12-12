@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Parse bounded bytes from the reviewed Linux cgroup v2 interfaces."""
 
+from dataclasses import dataclass
 import re
 
 
@@ -8,6 +9,8 @@ MAX_CGROUP_MEMBERSHIP_BYTES = 4100
 MAX_CGROUP_PROCESSES_BYTES = 32 * 1024
 MAX_CGROUP_COUNTER_BYTES = 21
 MAX_CGROUP_STATS_BYTES = 8 * 1024
+MEMORY_CONTROL_FIELDS = frozenset({"memory.max.before", "memory.max.after", "memory.events.local"})
+_MEMORY_EVENTS = ("low", "high", "max", "oom", "oom_kill")
 
 _MAX_PID = 2**31 - 1
 _MAX_COUNTER = 2**64 - 1
@@ -88,3 +91,42 @@ def parse_cgroup_stats(raw: bytes, required: tuple[str, ...]) -> dict[str, int]:
     if not stats or not all(key in stats for key in required):
         raise CgroupResourceError("Required cgroup counters are missing")
     return stats
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryControl:
+    """Observed leaf memory.max and the full local counter set at one sample."""
+
+    limit_bytes: int | None
+    events: dict[str, int]
+
+    def require_successor(self, later: "MemoryControl") -> None:
+        if self.limit_bytes != later.limit_bytes:
+            raise CgroupResourceError("The cgroup memory.max limit changed between observations")
+        if self.events.keys() != later.events.keys() or any(
+            later.events[key] < value for key, value in self.events.items()
+        ):
+            raise CgroupResourceError("The cgroup local memory event fields changed or counters decreased")
+
+    def summary_through(self, later: "MemoryControl") -> dict[str, object]:
+        self.require_successor(later)
+        return {
+            "limit_bytes": self.limit_bytes,
+            "events_delta": {key: later.events[key] - self.events[key] for key in _MEMORY_EVENTS},
+        }
+
+
+def parse_memory_control(raw: object) -> MemoryControl:
+    """Verify a bracketed leaf limit. Only the literal kernel 'max' denotes no leaf limit."""
+    if type(raw) is not dict or not MEMORY_CONTROL_FIELDS.issubset(raw):
+        raise CgroupResourceError("The cgroup memory control records are incomplete")
+    for name in MEMORY_CONTROL_FIELDS:
+        limit = MAX_CGROUP_STATS_BYTES if name == "memory.events.local" else MAX_CGROUP_COUNTER_BYTES
+        if type(raw[name]) is not str or len(raw[name]) > limit or not raw[name].isascii():
+            raise CgroupResourceError("Invalid cgroup memory control text")
+    before = raw["memory.max.before"]
+    if before != raw["memory.max.after"]:
+        raise CgroupResourceError("The cgroup memory.max limit changed during the observation")
+    maximum = None if before == "max\n" else parse_cgroup_counter(before.encode("ascii"))
+    events = parse_cgroup_stats(raw["memory.events.local"].encode("ascii"), _MEMORY_EVENTS)
+    return MemoryControl(maximum, events)

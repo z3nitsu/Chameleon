@@ -23,8 +23,8 @@ from chameleon.cgroup_counters import (
     parse_cgroup_processes,
     parse_cgroup_stats,
 )
-from chameleon.cgroup_resources import _CurrentCgroup, _require_mount, open_current_cgroup
-from chameleon.controller import Budget
+from chameleon.cgroup_resources import _CurrentCgroup, _require_mount, observe_workload_cgroup, open_current_cgroup
+from chameleon.controller import Budget, ContainmentRejected
 from chameleon.evidence_manifest import canonical_json
 from chameleon.network_environment import MAX_MACHINES
 
@@ -120,6 +120,8 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
             name: Mock(read=Mock(return_value=raw)) for name, raw in {
                 "cgroup.type": b"domain\n", "cgroup.stat": b"nr_descendants 0\nnr_dying_descendants 0\n",
                 "memory.current": b"12\n", "memory.peak": b"18\n",
+                "memory.max": b"1048576\n",
+                "memory.events.local": b"low 1\nhigh 2\nmax 5\noom 3\noom_kill 1\noom_group_kill 0\n",
                 "cpu.stat": b"usage_usec 5\nuser_usec 3\nsystem_usec 2\n",
             }.items()
         }
@@ -135,11 +137,74 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
     def test_retains_the_original_membership_bytes_even_when_kernel_order_changes(self):
         report = self.group.observe(self.budget, expected_pids=self.pids, retain_membership=True)
         self.assertEqual((report["schema_version"], report["scope"], report["process_count"]),
-                         (2, "current-cgroup-v2-counters", len(self.pids)))
+                         (3, "current-cgroup-v2-counters", len(self.pids)))
         self.assertEqual(report["membership"], {"before": self.before.decode("ascii"), "after": self.after.decode("ascii")})
         self.assertNotIn("cgroup.procs", report["raw"])
         self.assertEqual(self.processes.call_args_list, [call(self.budget), call(self.budget)])
         self.assertEqual(self.recheck.call_args_list, [call(self.budget), call(self.budget)])
+
+    def test_retained_counters_are_bracketed_by_two_leaf_limit_reads(self):
+        reads = Mock()
+        for name, entry in self.entries.items():
+            reads.attach_mock(entry.read, name)
+        self.entries["memory.max"].read.return_value = b"max\n"
+        raw = self.group.observe(self.budget, expected_pids=self.pids, retain_membership=True)["raw"]
+        order = [name for name, _, _ in reads.mock_calls]
+        self.assertEqual(order.count("memory.max"), 2)
+        first, last = (i for i, name in enumerate(order) if name == "memory.max")
+        for name in ("memory.current", "memory.peak", "cpu.stat", "memory.events.local"):
+            with self.subTest(name=name):
+                self.assertEqual(order.count(name), 1)
+                self.assertTrue(first < order.index(name) < last)
+                self.assertEqual(raw[name].encode("ascii"), self.entries[name].read.return_value)
+        self.assertEqual((raw["memory.max.before"], raw["memory.max.after"]), ("max\n", "max\n"))
+
+    def test_drift_and_malformed_leaf_controls_fail_during_sampling(self):
+        events = self.entries["memory.events.local"].read.return_value
+        for start, end, counters in (
+            (b"4096\n", b"8192\n", events), (b"max\n", b"4096\n", events),
+            (b"max", b"max", events), (b"004096\n", b"004096\n", events),
+            (b"4096\n", b"4096\n", events + b"max 3\n"),
+            (b"4096\n", b"4096\n", events.replace(b"oom_kill 1\n", b"")),
+            (b"4096\n", b"4096\n", events + b"\xff\n"),
+        ):
+            self.processes.side_effect = self.before, self.after
+            self.entries["memory.max"].read.side_effect = start, end
+            self.entries["memory.events.local"].read.return_value = counters
+            with self.subTest(start=start, end=end, events=counters), self.assertRaises(CgroupResourceError):
+                self.group.observe(self.budget, expected_pids=self.pids, retain_membership=True)
+
+    def test_first_workload_sample_requires_exact_version_and_valid_memory_controls(self):
+        snapshot = self.group.observe(self.budget, expected_pids=self.pids, retain_membership=True)
+        old_raw = {name: snapshot["raw"][name] for name in ("memory.current", "memory.peak", "cpu.stat", "cgroup.stat")}
+        namespace = SimpleNamespace(identity=SimpleNamespace(boot_id=self.group.boot_id))
+        for label, change in (
+            ("older sample", {"schema_version": 2, "raw": old_raw}),
+            ("floating point version", {"schema_version": 3.0}),
+            ("missing controls", {"raw": old_raw}),
+            ("inconsistent bounds", {"raw": snapshot["raw"] | {"memory.max.before": "max\n"}}),
+        ):
+            with (
+                self.subTest(label=label),
+                patch.object(_CurrentCgroup, "observe", return_value=snapshot | change),
+                self.assertRaises(ContainmentRejected),
+            ):
+                observe_workload_cgroup(self.group, namespace, self.budget, self.pids)
+
+    def test_following_sample_refuses_limit_and_local_event_drift(self):
+        namespace = SimpleNamespace(identity=SimpleNamespace(boot_id=self.group.boot_id))
+        previous = observe_workload_cgroup(self.group, namespace, self.budget, self.pids)
+        events = self.entries["memory.events.local"].read.return_value
+        for limit, counters in (
+            (b"max\n", events),
+            (b"1048576\n", events.replace(b"oom 3\n", b"oom 2\n")),
+            (b"1048576\n", events.replace(b"oom_group_kill 0\n", b"")),
+        ):
+            self.processes.side_effect = self.before, self.after
+            self.entries["memory.max"].read.return_value = limit
+            self.entries["memory.events.local"].read.return_value = counters
+            with self.subTest(limit=limit, events=counters), self.assertRaises(ContainmentRejected):
+                observe_workload_cgroup(self.group, namespace, self.budget, self.pids, previous=previous)
 
     def test_refuses_a_different_pid_at_the_same_roster_size(self):
         self.processes.side_effect = (self.before, b"2\n27\n29\n")
@@ -170,6 +235,8 @@ class CgroupMembershipSnapshotTests(unittest.TestCase):
         self.assertNotIn("membership", report)
         self.assertEqual(set(report["raw"]), {"cpu.stat", "cgroup.stat", "memory.current", "memory.peak"})
         self.assertEqual(self.processes.call_count, 2)
+        self.entries["memory.max"].read.assert_not_called()
+        self.entries["memory.events.local"].read.assert_not_called()
 
 
 class CgroupNamespaceRecheckTests(unittest.TestCase):
@@ -321,11 +388,22 @@ class CgroupResourceCliTests(unittest.TestCase):
             with self.assertRaisesRegex(CgroupResourceError, "roster differs"):
                 group.observe(budget, expected_pids=frozenset())
             if len(processes_after) <= MAX_MACHINES + 1:
+                limit = _read_bounded(directory / "memory.max").decode("ascii")
+                events_before = _kernel_stats(_read_bounded(directory / "memory.events.local").decode("ascii"))
                 retained = group.observe(budget, expected_pids=processes_after, retain_membership=True)
-                self.assertEqual(retained["schema_version"], 2)
+                events_after = _kernel_stats(_read_bounded(directory / "memory.events.local").decode("ascii"))
+                self.assertEqual(_read_bounded(directory / "memory.max").decode("ascii"), limit)
+                self.assertEqual(retained["schema_version"], 3)
                 for boundary in ("before", "after"):
                     observed = parse_cgroup_processes(retained["membership"][boundary].encode("ascii"))
                     self.assertTrue(observed == processes_after, "The retained kernel roster differs from the independent read")
+                    self.assertEqual(retained["raw"][f"memory.max.{boundary}"], limit)
+                events = _kernel_stats(retained["raw"]["memory.events.local"])
+                self.assertEqual(events_before.keys(), events.keys())
+                self.assertEqual(events.keys(), events_after.keys())
+                for name, value in events.items():
+                    self.assertLessEqual(events_before[name], value)
+                    self.assertLessEqual(value, events_after[name])
             first = group.observe(budget)
             child = (
                 "import sys; from pathlib import Path; "

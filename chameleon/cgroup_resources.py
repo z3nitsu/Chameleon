@@ -16,6 +16,7 @@ from .boot_artifacts import _linux_flags
 from .cgroup_counters import (
     MAX_CGROUP_COUNTER_BYTES, MAX_CGROUP_MEMBERSHIP_BYTES, MAX_CGROUP_PROCESSES_BYTES, MAX_CGROUP_STATS_BYTES,
     CgroupResourceError, _MAX_PID, parse_cgroup_counter, parse_cgroup_membership, parse_cgroup_processes, parse_cgroup_stats,
+    parse_memory_control,
 )
 from .controller import Budget, ContainmentRejected
 from .direct_log_storage import _read_mountinfo
@@ -35,6 +36,7 @@ _CPU_FIELDS = ("usage_usec", "user_usec", "system_usec")
 _TREE_FIELDS = ("nr_descendants", "nr_dying_descendants")
 _COUNTER_LIMITS = {
     "memory.current": MAX_CGROUP_COUNTER_BYTES, "memory.peak": MAX_CGROUP_COUNTER_BYTES,
+    "memory.max": MAX_CGROUP_COUNTER_BYTES, "memory.events.local": MAX_CGROUP_STATS_BYTES,
     "cpu.stat": MAX_CGROUP_STATS_BYTES, "cgroup.stat": MAX_CGROUP_STATS_BYTES,
     "cgroup.procs": MAX_CGROUP_PROCESSES_BYTES, "cgroup.type": 64,
 }
@@ -175,7 +177,7 @@ class _CurrentCgroup:
     def observe(
         self, budget: Budget, *, expected_pids: frozenset[int] | None = None, retain_membership: bool = False,
     ) -> dict[str, object]:
-        """Read counters with a stable roster, optionally retaining its two original reads."""
+        """Bracket workload counters with roster and leaf memory limit observations."""
         if type(retain_membership) is not bool:
             raise CgroupResourceError("Cgroup membership retention requires an explicit Boolean selection")
         if retain_membership and (
@@ -189,9 +191,22 @@ class _CurrentCgroup:
         processes, tree, tree_raw, process_text = self._roster(budget)
         if expected_pids is not None and processes != expected_pids:
             raise CgroupResourceError("The cgroup process roster differs from the expected workload")
+        maximum = self.entries["memory.max"].read(budget) if retain_membership else None
         memory = self.entries["memory.current"].read(budget)
         peak = self.entries["memory.peak"].read(budget)
         cpu = self.entries["cpu.stat"].read(budget)
+        controls: dict[str, str] = {}
+        if maximum is not None:
+            events = self.entries["memory.events.local"].read(budget)
+            final_maximum = self.entries["memory.max"].read(budget)
+            try:
+                controls = {
+                    "memory.max.before": maximum.decode("ascii"), "memory.max.after": final_maximum.decode("ascii"),
+                    "memory.events.local": events.decode("ascii"),
+                }
+            except UnicodeDecodeError as exc:
+                raise CgroupResourceError("Invalid cgroup memory control text") from exc
+            parse_memory_control(controls)
         current_bytes, peak_bytes = parse_cgroup_counter(memory), parse_cgroup_counter(peak)
         if current_bytes > peak_bytes:
             raise CgroupResourceError("The kernel memory counters are inconsistent within the observation window")
@@ -202,13 +217,13 @@ class _CurrentCgroup:
         self._recheck(budget)
         end = max(monotonic_ns(), start + 1)
         report: dict[str, object] = {
-            "schema_version": 2 if retain_membership else 1, "scope": "current-cgroup-v2-counters", "scope_sha256": self.scope_sha256,
+            "schema_version": 3 if retain_membership else 1, "scope": "current-cgroup-v2-counters", "scope_sha256": self.scope_sha256,
             "window_start_ns": start, "window_end_ns": end, "process_count": len(processes),
             "descendants": tree["nr_descendants"], "dying_descendants": tree["nr_dying_descendants"],
             "memory_current_bytes": current_bytes, "lifetime_memory_peak_bytes": peak_bytes,
             "cpu_usage_usec": counters["usage_usec"], "cpu_user_usec": counters["user_usec"], "cpu_system_usec": counters["system_usec"],
             "raw": {"memory.current": memory.decode("ascii"), "memory.peak": peak.decode("ascii"),
-                    "cpu.stat": cpu.decode("ascii"), "cgroup.stat": tree_raw.decode("ascii")},
+                    "cpu.stat": cpu.decode("ascii"), "cgroup.stat": tree_raw.decode("ascii"), **controls},
         }
         if retain_membership:
             report["membership"] = {"before": process_text.decode("ascii"), "after": final_process_text.decode("ascii")}
@@ -275,18 +290,27 @@ def open_current_cgroup(*, budget: Budget) -> Iterator[_CurrentCgroup]:
 
 def observe_workload_cgroup(
     group: _CurrentCgroup, namespace: PinnedNetworkNamespace, budget: Budget, expected_pids: frozenset[int],
+    *, previous: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Retain the exact process roster and counters of the pinned workload leaf."""
     budget.check()
     if group.boot_id != namespace.identity.boot_id:
         raise ContainmentRejected("The UDP workload cgroup belongs to a different host boot")
     snapshot = group.observe(budget, expected_pids=expected_pids, retain_membership=True)
-    if snapshot.get("schema_version") != 2 or type(snapshot.get("membership")) is not dict:
-        raise ContainmentRejected("The UDP workload requires retained cgroup membership at each sample")
+    version = snapshot.get("schema_version")
+    if type(version) is not int or version != 3 or type(snapshot.get("membership")) is not dict:
+        raise ContainmentRejected("The UDP workload requires retained cgroup membership and memory controls at each sample")
     if snapshot.get("scope_sha256") != group.scope_sha256:
         raise ContainmentRejected("The UDP workload cgroup scope changed")
     if snapshot.get("descendants") != 0 or snapshot.get("dying_descendants") != 0:
         raise ContainmentRejected("The UDP workload cgroup must have no live or dying descendants")
+    # Reject changes at paused admission before resume and at retirement before publication.
+    try:
+        current = parse_memory_control(snapshot.get("raw"))
+        if previous is not None:
+            parse_memory_control(previous.get("raw")).require_successor(current)
+    except CgroupResourceError as exc:
+        raise ContainmentRejected(str(exc)) from exc
     budget.check()
     return snapshot
 

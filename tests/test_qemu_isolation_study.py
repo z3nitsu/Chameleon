@@ -49,6 +49,7 @@ from chameleon.qemu_stream_network import QemuFrameStream
 from chameleon.qemu_udp_probe_consoles import observe_empty_udp_probe_console
 from chameleon.scoped_route_probe_console import expected_scoped_route_readiness
 from chameleon.scoped_route_probe_receipt import ScopedIsolationProbeReceipt
+from cgroup_fixtures import memory_sample
 from test_boot_artifacts import policy as boot_policy
 from test_qemu_batch_journal import DEPLOYMENT, RUN, _GUARD
 from test_qemu_dns_environment import EXECUTABLE, receipt
@@ -268,7 +269,7 @@ class NativeIsolationStudyTests(unittest.TestCase):
                                                 budget=budget or Budget(RUN, monotonic() + 12), cleanup_seconds=5,
                                                 operator_authorized=True, reserve_output=reserve, **options)
 
-    def script_cgroup(self, execution_budget, *, changed_final_scope=False):
+    def script_cgroup(self, execution_budget, *, changed_final_scope=False, changed_final_limit=False):
         observations = []
         phases = iter(("before", "admitted", "retired"))
         group = Mock(boot_id=self.namespace.identity.boot_id, pid=3001, scope_sha256="c" * 64)
@@ -311,11 +312,12 @@ class NativeIsolationStudyTests(unittest.TestCase):
                           "after": "".join(f"{pid}\n" for pid in sorted(pids, reverse=True))}
             scope = "d" * 64 if phase == "retired" and changed_final_scope else group.scope_sha256
             observations.append(phase)
-            return {"schema_version": 2, "scope": "current-cgroup-v2-counters", "scope_sha256": scope,
+            sample = {"schema_version": 2, "scope": "current-cgroup-v2-counters", "scope_sha256": scope,
                     "window_start_ns": start, "window_end_ns": monotonic_ns(), "process_count": len(pids),
                     "descendants": 0, "dying_descendants": 0, "memory_current_bytes": 100,
                     "lifetime_memory_peak_bytes": peak, "cpu_usage_usec": usage, "cpu_user_usec": usage - 1,
                     "cpu_system_usec": 1, "raw": raw, "membership": membership}
+            return memory_sample(sample, limit=2097152 if phase == "retired" and changed_final_limit else 1048576)
 
         @contextmanager
         def open_cgroup(*, budget):
@@ -479,6 +481,20 @@ class NativeIsolationStudyTests(unittest.TestCase):
         data = (directory / CGROUP_WORKLOAD_ARTIFACT).read_bytes()
         self.assertEqual(data, encode_cgroup_workload(workload))
         self.assertEqual(summary["artifact_sha256"], sha256(data).hexdigest())
+        self.assertEqual(summary["memory_control"]["limit_bytes"], 1048576)
+
+    def test_changed_final_limit_withholds_publication_after_verified_retirement(self):
+        budget = Budget(RUN, monotonic() + 12, Event())
+        observations = self.script_cgroup(budget, changed_final_limit=True)
+        with ExitStack() as publication:
+            def reserve():
+                publication.enter_context(open_isolation_study_output(self.packet_root, owner_uid=self.policy.uid, run_id=RUN))
+
+            with self.assertRaisesRegex(ContainmentRejected, "memory.max limit changed"):
+                self.run_study(reserve, budget=budget, measure_workload_cgroup=True)
+        self.assert_retired()
+        self.assertEqual(observations, ["open", "before", "admitted", "retired", "close"])
+        self.assertFalse((self.packet_root / RUN / "complete.json").exists())
 
     def test_changed_final_cgroup_scope_withholds_publication_after_verified_retirement(self):
         budget = Budget(RUN, monotonic() + 12, Event())

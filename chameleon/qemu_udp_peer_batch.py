@@ -316,7 +316,7 @@ def run_native_udp_peer_probe_batch(
             roster = frozenset(guest_pids | {group.pid})
             if len(roster) != len(order) + 1:
                 raise ContainmentRejected("The paused UDP workload requires distinct guest and controller PIDs")
-            admitted = _observe_workload_cgroup(group, namespace, stage_budget, roster)
+            admitted = _observe_workload_cgroup(group, namespace, stage_budget, roster, previous=before)
 
         def after_resume(port: EthernetPort, stage_budget: Budget) -> None:
             nonlocal ready, receiver_barrier_ns
@@ -386,7 +386,7 @@ def run_native_udp_peer_probe_batch(
         if group is not None:
             if before is None or admitted is None:
                 raise ContainmentRejected("The UDP workload lacks its before or paused cgroup observation")
-            retired = _observe_workload_cgroup(group, namespace, cleanup_budget, frozenset({group.pid}))
+            retired = _observe_workload_cgroup(group, namespace, cleanup_budget, frozenset({group.pid}), previous=admitted)
             workload = NativeCgroupWorkload(
                 run_id=budget.run_id, boot_id=group.boot_id, controller_pid=group.pid,
                 guests=tuple(sorted(generations.values(), key=lambda generation: generation.pid)),
