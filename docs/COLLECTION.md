@@ -116,6 +116,8 @@ The combined profile records `host-pcap` version 2 and seals its own transport P
 
 If the socket fails after analysis resumes, the controller can retain the sequence of batches for which the namespace and exclusive socket checks succeeded before and after each batch. An interrupted batch contributes no frames. Failure of the final namespace check also withholds the completed capture. The [diagnostic prefix](EVIDENCE.md#integrity-and-limits) supplies no packet events, timing results, corroboration or replay eligibility. The analysis trace and simulator HTTP log are collected independently.
 
+For an existing paired deployment, a controller test can observe the last verified packet batch after analysis shutdown and before the collector reads final kernel statistics. The observer runs under the execution deadline after the controller checks the run identity, admitted TAP and enrolled peers. Cancellation here retains only the diagnostic prefix. An observer that returns normally leaves the final statistics and namespace checks in force. Cleanup and replay never call the observer.
+
 The prefix stays in memory during normal collection. On a handled failure, the controller attempts to stage it under the run's original admission before reset. If stop fails, the run remains pending and the prefix can be published only after verified recovery. Process death before the staging commit, an exhausted cleanup deadline or a failed write can leave no prefix.
 
 ### Inspect paired packets

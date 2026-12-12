@@ -5,10 +5,11 @@ from contextlib import contextmanager
 from dataclasses import replace
 from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from chameleon import network_smoke_store as storage
 from chameleon import paired_network_smoke_backend as backend, paired_network_smoke_session as session
+from chameleon.config import ConfigurationError
 from chameleon.controller import CleanupStatus, EvidenceStatus, Outcome
 from chameleon.evidence_manifest import CoverageStatus
 from chameleon.events import EventType
@@ -87,6 +88,93 @@ class PairedPacketPrefixSessionTests(unittest.TestCase):
             record = self.dns.session().run()
         finish.assert_called_once()
         self.assert_interrupted(record, Outcome.FAILED, prefix=checked)
+
+    def _observe_drain(self, checked):
+        original = self.dns.drain
+
+        def drain(budget):
+            if self.scenario.states[ANALYSIS] == "running":
+                return original(budget)
+            budget.check()
+            self.assertTrue(self.dns.handle_open)
+            self.assertEqual(self.scenario.states[ANALYSIS], "off")
+            self.dns.checkpoint = checked
+            return False
+
+        self.enterContext(patch.object(self.dns, "drain", side_effect=drain))
+
+    def test_checkpoint_cancellation_preserves_exact_prefix_before_statistics(self):
+        registered = self.dns.session()
+        registered._controller(allow_new=True)
+        checked = self.checkpoint()
+        self._observe_drain(checked)
+        cancel = Event()
+        calls = []
+
+        def interrupt(prefix, budget):
+            calls.append((prefix, budget.cancellation, self.dns.handle_open, self.scenario.states[ANALYSIS]))
+            cancel.set()
+
+        record = registered.run(cancellation=cancel, on_packet_checkpoint=interrupt)
+        self.assert_interrupted(record, Outcome.CANCELLED, prefix=checked)
+        self.assertEqual(calls, [(storage.read_paired_packet_prefix(self.scenario.bundle()), cancel, True, "off")])
+        self.assertEqual(self.dns.finish_budgets, [])
+        self.assertTrue(self.scenario.registration.call_args.kwargs["existing_only"])
+
+    def test_observing_a_checkpoint_without_cancellation_still_requires_final_statistics(self):
+        registered = self.dns.session()
+        registered._controller(allow_new=True)
+        self._observe_drain(self.checkpoint())
+        observed = Mock()
+        record = registered.run(on_packet_checkpoint=observed)
+        observed.assert_called_once()
+        self.assertEqual(record.outcome, Outcome.COMPLETED)
+        self.assertEqual(len(self.dns.finish_budgets), 1)
+        retained = storage.read_paired_dns_capture_evidence(self.scenario.bundle(), expected_scope=self.dns.scope)
+        self.assertEqual(retained.pcap, self.dns.result.pcap)
+
+    def test_missing_checkpoint_cannot_trigger_interruption(self):
+        registered = self.dns.session()
+        registered._controller(allow_new=True)
+        self._observe_drain(None)
+        observed = Mock()
+        record = registered.run(on_packet_checkpoint=observed)
+        observed.assert_not_called()
+        self.assertEqual((record.outcome, record.cleanup), (Outcome.COMPLETED, CleanupStatus.VERIFIED))
+        self.assertEqual(len(self.dns.finish_budgets), 1)
+
+    def test_observer_failure_cannot_promote_a_prefix_or_retry_during_cleanup(self):
+        registered = self.dns.session()
+        registered._controller(allow_new=True)
+        self._observe_drain(checked := self.checkpoint())
+        observer = Mock(side_effect=ConfigurationError("Unexpected exchange"))
+        record = registered.run(on_packet_checkpoint=observer)
+        observer.assert_called_once()
+        self.assert_interrupted(record, Outcome.FAILED, prefix=checked)
+        self.assertEqual(self.dns.finish_budgets, [])
+
+    def test_cleanup_after_early_cancellation_never_calls_checkpoint_observer(self):
+        registered = self.dns.session()
+        registered._controller(allow_new=True)
+        self.scenario.cancel_analysis_after_ack = True
+        self.dns.checkpoint = self.checkpoint()
+        observer = Mock()
+        record = registered.run(cancellation=Event(), on_packet_checkpoint=observer)
+        observer.assert_not_called()
+        self.assertEqual((record.outcome, record.cleanup), (Outcome.CANCELLED, CleanupStatus.VERIFIED))
+        self.assertEqual(len(self.dns.finish_budgets), 1)
+        self.assertIsNone(self.dns.finish_budgets[0].cancellation)
+
+    def test_observer_cannot_initialize_a_new_deployment_or_select_a_missing_collector(self):
+        observed = Mock()
+        for active, observer in (
+            (self.scenario.session(), observed), (self.dns.session(), True), (self.dns.session(), observed),
+        ):
+            with self.subTest(observer=observer), self.assertRaises(ConfigurationError):
+                active.run(on_packet_checkpoint=observer)
+        observed.assert_not_called()
+        self.assertEqual(list(self.scenario.root.iterdir()), [])
+        self.assertEqual(self.scenario.mutations, [])
 
     def test_failed_context_exit_never_promotes_the_returned_mixed_capture(self):
         self.dns.configure_capture(include_tcp=True)

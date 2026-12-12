@@ -22,7 +22,7 @@ from .network_smoke_store import (
 )
 from .paired_baseline_capture import require_paired_baseline_domain
 from .paired_domain_control import PairedDomainControl
-from .paired_network_smoke_backend import PairedNetworkSmokeBackend, PairedNetworkSmokeLab
+from .paired_network_smoke_backend import PacketCheckpointObserver, PairedNetworkSmokeBackend, PairedNetworkSmokeLab
 from .paired_network_smoke_evidence import (
     PAIRED_ENROLLMENT_COLLECTOR, PAIRED_STARTUP_COLLECTOR, read_paired_network_smoke_provenance,
     verify_paired_network_smoke_readiness,
@@ -146,10 +146,11 @@ class PairedNetworkSmokeSession:
     def _controller(
         self, *, allow_new: bool, replay_of: str | None = None, paused_only: bool = False,
         replay_source_manifest_sha256: str | None = None,
+        on_packet_checkpoint: PacketCheckpointObserver | None = None,
     ) -> Controller:
         state, lab = self._state, self._lab
         account = os.geteuid()
-        if allow_new or replay_of is not None:
+        if allow_new or replay_of is not None or on_packet_checkpoint is not None:
             link = lab.analysis.topology.link
             for role, endpoint in ((lab.analysis, link.analysis), (lab.simulator, link.simulator)):
                 try:
@@ -224,6 +225,7 @@ class PairedNetworkSmokeSession:
                                                 operator_authorized=True, replay_of=replay_of, capture_dns=self._capture_dns,
                                                 capture_tcp=self._capture_tcp, capture_http=self._capture_http,
                                                 capture_resources=self._capture_resources,
+                                                on_packet_checkpoint=on_packet_checkpoint,
                                                 replay_source_manifest_sha256=replay_source_manifest_sha256)
             operation = {"paused_observer": backend.qualify_paused} if paused_only else {"publisher": backend}
             controller = Controller(state / _CONTROLLER_DB, lab.lab_id, backend,
@@ -233,13 +235,21 @@ class PairedNetworkSmokeSession:
                 paired_lifecycle_bootstrap(enrollment, state, identity, fd, phase="ready")
         return controller
 
-    def run(self, *, cancellation: Event | None = None) -> RunRecord:
-        """Start the reviewed fixture with any explicitly selected collectors."""
+    def run(
+        self, *, cancellation: Event | None = None, on_packet_checkpoint: PacketCheckpointObserver | None = None,
+    ) -> RunRecord:
+        """Run the fixture, optionally observing an existing deployment's last packet batch before statistics."""
+        if on_packet_checkpoint is not None and (not callable(on_packet_checkpoint) or not self._capture_dns):
+            raise ConfigurationError("The checkpoint observer requires packet capture and a callable")
         spec = self._lab.run_spec
         _require_paired_measurement_capture(
             spec.fixture_sha256, capture_dns=self._capture_dns, capture_tcp=self._capture_tcp,
         )
-        return self._controller(allow_new=True).run(spec, cancellation=cancellation)
+        if on_packet_checkpoint is not None:
+            controller = self._controller(allow_new=False, on_packet_checkpoint=on_packet_checkpoint)
+        else:
+            controller = self._controller(allow_new=True)
+        return controller.run(spec, cancellation=cancellation)
 
     def qualify_paused(self, *, cancellation: Event | None = None) -> tuple[RunRecord, dict[str, object] | None]:
         """Check the original pair while paused and return only after verified cleanup."""

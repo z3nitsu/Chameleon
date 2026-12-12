@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run the reviewed connected network fixture under one controller lease."""
 
+from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from dataclasses import asdict, dataclass
 from hashlib import sha256
@@ -53,6 +54,7 @@ from .worlds import WorldPlan, validate_connected_world_plan
 
 
 PAIRED_PAUSED_REPORT_VERSION = 2
+PacketCheckpointObserver = Callable[[PairedPacketPrefix, Budget], None]
 _HTTP_RELAY_GRACE_SECONDS = 0.5
 _QDISC_FINAL_WAIT_SECONDS = 12.0
 _QDISC_POLL_SECONDS = 0.05
@@ -171,6 +173,7 @@ class PairedNetworkSmokeBackend:
         journal: PairedRunJournal, evidence: NetworkSmokeEvidenceStore, *, operator_authorized: bool,
         runner: CommandRunner = _run_virsh, replay_of: str | None = None, capture_dns: bool = False, capture_tcp: bool = False,
         capture_http: bool = False, capture_resources: bool = False, replay_source_manifest_sha256: str | None = None,
+        on_packet_checkpoint: PacketCheckpointObserver | None = None,
     ) -> None:
         if (
             operator_authorized is not True or type(capture_dns) is not bool
@@ -185,6 +188,9 @@ class PairedNetworkSmokeBackend:
             raise ContainmentRejected("Paired QEMU resource collection requires an explicit selection")
         if capture_http and lab.world.settings()["network"]["http"]["enabled"] is not True:
             raise ContainmentRejected("Paired HTTP access collection requires an enabled HTTP simulator")
+        if on_packet_checkpoint is not None and (not callable(on_packet_checkpoint) or not capture_dns or replay_of is not None):
+            raise ContainmentRejected("A packet checkpoint observer requires an original run with packet capture")
+        self._on_packet_checkpoint = on_packet_checkpoint
         self.lab = lab
         self._analysis = analysis
         self._simulator = simulator
@@ -445,7 +451,7 @@ class PairedNetworkSmokeBackend:
         self._analysis.resume(budget, analysis, authorize=authorize_analysis)
         graceful = self._wait_for_analysis(budget, first.paused)
         if self._dns is not None:
-            self._finish_dns(budget)
+            self._finish_dns(budget, observer=self._on_packet_checkpoint if graceful else None)
             self._stage_dns(budget)
         capture = self._analysis.capture_admitted(budget, analysis)
         observed = self._evidence.stage_capture(budget.run_id, capture, interrupted=not graceful)
@@ -620,12 +626,28 @@ class PairedNetworkSmokeBackend:
         if checkpoint is not None and self._dns_result is None:
             self._dns_result = PairedPacketPrefix.from_checkpoint(checkpoint, include_tcp=self._capture_tcp)
 
-    def _finish_dns(self, budget: Budget) -> None:
+    def _finish_dns(self, budget: Budget, *, observer: PacketCheckpointObserver | None = None) -> None:
         capture = self._dns
         if capture is None:
             return
         try:
             try:
+                if observer is not None:
+                    # Only the original execution can observe a bracketed prefix
+                    # before final statistics. Cleanup never calls the observer.
+                    while capture.drain(budget):
+                        budget.check()
+                    checkpoint = capture.checkpoint
+                    if checkpoint is not None:
+                        prefix = PairedPacketPrefix.from_checkpoint(checkpoint, include_tcp=self._capture_tcp)
+                        if prefix.run_id != budget.run_id or (
+                            prefix.before.namespace, prefix.before.identity.ifindex
+                        ) != self._dns_scope:
+                            raise ContainmentRejected("The packet checkpoint differs from the admitted run or TAP")
+                        prefix.require_peer_frames(self.lab.analysis.peer_enrollment, self.lab.simulator.peer_enrollment)
+                        budget.check()
+                        observer(prefix, budget)
+                        budget.check()
                 result = capture.finish(budget)
             finally:
                 # Exiting the namespace pin performs the final identity check.
