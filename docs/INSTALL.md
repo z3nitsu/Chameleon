@@ -66,6 +66,32 @@ Enroll a dedicated KVM/QEMU deployment with reviewed guest boot artifacts. Use l
 
 ### Blackout
 
+#### Stage the Blackout runtime
+
+Use a reviewed amd64 Linux package tree containing Python 3.14, its standard library, strace, glibc and their shared libraries. The stager expects the Ubuntu layout under `usr/lib/python3.14` and `usr/lib/x86_64-linux-gnu`. Record the package versions and checksums. Set `SOURCE_ROOT` to the tree root or `/` on a reviewed installation. Choose a new `BLACKOUT_STAGE` directory under a private parent outside the package directories.
+
+```sh
+python -m tools.stage_paired_runtimes --blackout --source-root "$SOURCE_ROOT" \
+  --output "$BLACKOUT_STAGE"
+RUNTIME="$BLACKOUT_STAGE/runtime"
+RUNTIME_MANIFEST="$BLACKOUT_STAGE/manifest.json"
+```
+
+The stager reads the selected Python modules and ELF dependency records without running the staged programs. Both fixtures use this runtime. It requires no iproute2, simulator enrollment or service binaries. Review the file hashes in `manifest.json` and check that `complete.json` reports `blackout-runtime-stage`. Retain its `manifest_sha256` independently as `RUNTIME_MANIFEST_SHA256`. Reject an incomplete stage.
+
+Use an independently pinned static x86-64 BusyBox and a new output file for each image. Build the smoke control first.
+
+```sh
+python -m tools.build_blackout_smoke --fixture-profile smoke \
+  --busybox "$BUSYBOX" --busybox-sha256 "$BUSYBOX_SHA256" \
+  --runtime-root "$RUNTIME" --runtime-manifest "$RUNTIME_MANIFEST" \
+  --runtime-manifest-sha256 "$RUNTIME_MANIFEST_SHA256" --output "$SMOKE_INITRD"
+```
+
+Retain the image receipt with the reviewed kernel and initrd digests. A rebuilt image with changed bytes needs a new enrollment. Verify startup, tracing and isolation on the intended deployment. [Quiet image and enrollment](#enroll-the-quiet-control) · [Runtime stager](../tools/stage_paired_runtimes.py)
+
+#### Run and recover Blackout
+
 Use `chameleon preflight BINDING.json` for a read-only inspection of the enrolled inactive VM and snapshot. `--storage-policy STORAGE.json` adds the offline disk check. `--paused` inspects an already-paused VM. The preflight uses a dedicated binding. The managed commands use a protected operator enrollment and an existing 0700 state directory. [Binding template](../examples/lab-binding.example.json) · [Blackout enrollment loader](../chameleon/smoke_cli.py)
 
 ```sh

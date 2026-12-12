@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import gzip
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -12,9 +13,10 @@ import unittest
 from chameleon.simulator_boot import enroll_simulator_boot
 from chameleon.simulator_supervisor import SimulatorProviderPins
 from chameleon.worlds import load_world
-from test_blackout_probe_build import synthetic_elf
+from test_blackout_probe_build import archive_entries, synthetic_elf
 from test_runtime_elf_dependencies import dependency_elf
 from test_simulator_link import POLICY
+from tools.build_blackout_smoke import build_blackout_smoke
 from tools.build_network_smoke import _NETWORK_STDLIB
 from tools.build_paired_images import build_paired_images
 
@@ -193,6 +195,91 @@ class StagePairedRuntimesTests(unittest.TestCase):
         with self.assertRaisesRegex(self.stage_error, "libleaf"):
             self.assemble()
         self.assertFalse((self.output / "complete.json").exists())
+
+    def blackout_cli(self, output, *extra):
+        return subprocess.run(
+            [sys.executable, "-B", "-m", "tools.stage_paired_runtimes", "--source-root", str(self.source),
+             "--blackout", "--output", str(output), *extra],
+            cwd=REPO, capture_output=True, timeout=20,
+        )
+
+    def test_blackout_stages_only_the_standalone_closure_for_both_fixture_profiles(self):
+        from tools.stage_paired_runtimes import stage_blackout_runtime
+
+        # Each network program has an exclusive dependency in the source filesystem.
+        for program, library in ((IP, "libip.so.1"), (COREDNS, "libdns.so.1")):
+            self.write(self.source / program, dependency_elf((library.encode("ascii"),)))
+            self.write(self.source / MULTIARCH / library, dependency_elf(interpreter=False))
+        self.write(self.source / NGINX, self.nginx.read_bytes())
+        expected = self.expected["analysis"].copy()
+        del expected[IP]
+        receipt = stage_blackout_runtime(source_root=self.source, output=self.output)
+        self.assertEqual({path.name for path in self.output.iterdir()}, {"runtime", "manifest.json", "complete.json"})
+        manifest = self.output / "manifest.json"
+        raw = manifest.read_bytes()
+        self.assertEqual(json.loads(raw), {
+            "schema_version": 1, "files": {name: sha256(data).hexdigest() for name, data in expected.items()},
+        })
+        self.assertEqual(receipt, {
+            "schema_version": 1, "scope": "blackout-runtime-stage", "manifest_sha256": sha256(raw).hexdigest(),
+            "files": len(expected), "bytes": sum(map(len, expected.values())),
+        })
+        marker = (self.output / "complete.json").read_bytes()
+        self.assertEqual(json.loads(marker), receipt)
+        runtime = self.output / "runtime"
+        self.assertEqual({path.relative_to(runtime).as_posix() for path in runtime.rglob("*") if path.is_file()},
+                         expected.keys())
+        for name, data in expected.items():
+            self.assertEqual((runtime / name).read_bytes(), data, name)
+
+        for program in (IP, TC, COREDNS, NGINX):
+            (self.source / program).unlink()
+        second = self.root / "without-network-programs"
+        cli = self.blackout_cli(second)
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertEqual(cli.stdout, marker)
+        self.assertEqual((second / "complete.json").read_bytes(), marker)
+        self.assertEqual((second / "manifest.json").read_bytes(), raw)
+
+        busybox = self.root / "busybox"
+        self.write(busybox, synthetic_elf())
+        for profile in ("quiet", "smoke"):
+            with self.subTest(profile=profile):
+                output = self.root / f"{profile}.cpio.gz"
+                image = build_blackout_smoke(
+                    busybox, sha256(busybox.read_bytes()).hexdigest(), runtime, manifest,
+                    receipt["manifest_sha256"], output, fixture_profile=profile,
+                )
+                self.assertEqual(image.runtime_manifest_sha256, receipt["manifest_sha256"])
+                self.assertEqual((image.runtime_files, image.runtime_bytes), (receipt["files"], receipt["bytes"]))
+                entries = archive_entries(gzip.decompress(output.read_bytes()))
+                self.assertEqual({name for name in entries if name.startswith("fixture/")}, {
+                    f"fixture/blackout_{profile}.py", "fixture/blackout_smoke_supervisor.py",
+                })
+                self.assertEqual({name: entries[name][1] for name in expected}, expected)
+
+    def test_blackout_cli_rejects_other_profiles_and_provider_inputs(self):
+        for extra in (
+            ("--link-qualification",), ("--boot-enrollment", str(self.boot_path)),
+            ("--coredns", str(self.coredns)), ("--nginx", str(self.nginx)),
+        ):
+            with self.subTest(option=extra[0]):
+                cli = self.blackout_cli(self.output, *extra)
+                self.assertEqual(cli.returncode, 2, cli.stderr)
+                self.assertEqual(cli.stdout, b"")
+                self.assertFalse(self.output.exists())
+
+    def test_blackout_requires_tracer_and_transitive_program_and_extension_dependencies(self):
+        from tools.stage_paired_runtimes import stage_blackout_runtime
+
+        for name in (STRACE, f"{MULTIARCH}/libtracer.so.1", f"{MULTIARCH}/libleaf.so.1", f"{MULTIARCH}/libextension.so.1"):
+            with self.subTest(missing=name):
+                (self.source / name).unlink()
+                with self.assertRaises(self.stage_error) as failure:
+                    stage_blackout_runtime(source_root=self.source, output=self.output)
+                self.assertIn(name, str(failure.exception))
+                self.assertFalse(self.output.exists())
+                self.write(self.source / name, self.expected["analysis"][name])
 
     def test_link_qualification_stages_nftables_and_python_sqlite_without_providers(self):
         from tools.stage_paired_runtimes import stage_paired_link_runtime

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Stage reviewed Linux package inputs for paired images or link qualification."""
+"""Stage reviewed Linux package inputs for Blackout, paired images or link qualification."""
 
 from __future__ import annotations
 
@@ -281,27 +281,27 @@ def stage_paired_runtimes(
         raise PairedRuntimeStageError(str(exc)) from exc
 
 
-def stage_paired_link_runtime(*, source_root: Path, output: Path) -> dict[str, object]:
-    """Stage the Python, iproute2 and nftables closure without executing those binaries."""
-    from . import build_paired_link_qualification as qualification
-
+def _stage_single_runtime(
+    *, source_root: Path, output: Path, scope: str, programs: frozenset[str],
+    extra_programs: frozenset[str], required: frozenset[str],
+) -> dict[str, object]:
     try:
         source, output, owner_uid = _stage_paths(source_root, output)
         snapshots: dict[str, tuple[bytes, tuple[str, ...], str]] = {}
         files, size = _collect_runtime_sources(
             _python_sources(source, owner_uid), {}, source, owner_uid, snapshots,
-            executables=qualification._PROGRAMS, extra_programs=qualification._NETWORK_PROGRAMS,
+            executables=programs, extra_programs=extra_programs,
             max_file=runtime.MAX_RUNTIME_FILE_BYTES, max_total=runtime.MAX_RUNTIME_BYTES,
         )
         manifest = canonical_json({"schema_version": 1, "files": files}) + b"\n"
         if len(manifest) > runtime.MAX_MANIFEST_BYTES:
             raise PairedRuntimeStageError("The staged runtime manifest exceeds its byte limit")
-        runtime._manifest(manifest, extra_programs=qualification._NETWORK_PROGRAMS, required=qualification._REQUIRED)
+        runtime._manifest(manifest, extra_programs=extra_programs, required=required)
         directory = create_image_set_output(output)
         _write_runtime(directory / "runtime", files, snapshots)
         _write_new(directory / "manifest.json", manifest)
         result = {
-            "schema_version": 1, "scope": "paired-link-runtime-stage", "manifest_sha256": runtime._sha256(manifest),
+            "schema_version": 1, "scope": scope, "manifest_sha256": runtime._sha256(manifest),
             "files": len(files), "bytes": size,
         }
         publish_image_set_marker(directory, canonical_json(result) + b"\n")
@@ -312,10 +312,30 @@ def stage_paired_link_runtime(*, source_root: Path, output: Path) -> dict[str, o
         raise PairedRuntimeStageError(str(exc)) from exc
 
 
+def stage_blackout_runtime(*, source_root: Path, output: Path) -> dict[str, object]:
+    """Stage the Python and strace runtime shared by the Blackout smoke and quiet fixtures."""
+    return _stage_single_runtime(
+        source_root=source_root, output=output, scope="blackout-runtime-stage",
+        programs=runtime._EXECUTABLES, extra_programs=frozenset(), required=runtime._REQUIRED,
+    )
+
+
+def stage_paired_link_runtime(*, source_root: Path, output: Path) -> dict[str, object]:
+    """Stage the Python, iproute2 and nftables closure without executing those binaries."""
+    from . import build_paired_link_qualification as qualification
+
+    return _stage_single_runtime(
+        source_root=source_root, output=output, scope="paired-link-runtime-stage",
+        programs=qualification._PROGRAMS, extra_programs=qualification._NETWORK_PROGRAMS,
+        required=qualification._REQUIRED,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", required=True, type=Path, help="Reviewed x86-64 Linux package filesystem")
     profile = parser.add_mutually_exclusive_group(required=True)
+    profile.add_argument("--blackout", action="store_true", help="Stage the standalone Blackout smoke and quiet runtime")
     profile.add_argument("--boot-enrollment", type=Path, help="Canonical simulator boot enrollment")
     profile.add_argument("--link-qualification", action="store_true", help="Stage the diskless paired link fixture runtime")
     parser.add_argument("--coredns", type=Path, help="Reviewed CoreDNS binary when enrolled")
@@ -323,11 +343,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", required=True, type=Path, help="New directory beneath a protected parent")
     inputs = vars(parser.parse_args(argv))
     link_only = inputs.pop("link_qualification")
+    blackout = inputs.pop("blackout")
     try:
-        if link_only:
+        if link_only or blackout:
             if inputs["coredns"] is not None or inputs["nginx"] is not None:
-                parser.error("The link qualification runtime uses no simulator provider binaries")
-            result = stage_paired_link_runtime(source_root=inputs["source_root"], output=inputs["output"])
+                name = "Blackout" if blackout else "link qualification"
+                parser.error(f"The {name} runtime uses no simulator provider binaries")
+            stage = stage_blackout_runtime if blackout else stage_paired_link_runtime
+            result = stage(source_root=inputs["source_root"], output=inputs["output"])
         else:
             result = stage_paired_runtimes(**inputs)
     except PairedRuntimeStageError as exc:
