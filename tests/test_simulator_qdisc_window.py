@@ -75,9 +75,12 @@ class SimulatorQdiscWindowTests(unittest.TestCase):
         self.assertIs(self.open_ingress.call_args.kwargs["collect_attempts"], True)
         self.assertEqual(self.operations.encode.call_args_list[0].kwargs["ingress"], ())
         self.assertIs(self.operations.encode.call_args_list[1].kwargs["ingress"], self.attempts)
-        for neighbor, sampler in zip(self.operations.neighbor.call_args_list, self.operations.sampler.sample.call_args_list, strict=True):
-            self.assertEqual(neighbor.args, (self.neighbors,))
-            self.assertEqual(neighbor.kwargs, sampler.kwargs)
+        initial, final = self.operations.neighbor.call_args_list
+        first_sample, last_sample = self.operations.sampler.sample.call_args_list
+        self.assertEqual(initial.args, (self.neighbors,))
+        self.assertEqual(initial.kwargs, first_sample.kwargs)
+        self.assertEqual(final.args, (self.neighbors,))
+        self.assertEqual(final.kwargs, {**last_sample.kwargs, "after_services": True})
 
     def test_foreign_link_or_failed_terminal_neighbor_does_not_certify(self):
         with self.assertRaisesRegex(window.SimulatorQdiscWindowError, "admitted DNS queue link"):

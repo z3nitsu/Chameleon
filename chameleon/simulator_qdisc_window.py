@@ -124,7 +124,7 @@ def run_simulator_qdisc_window(
         work.check()
         final = Budget(run_id, min(work.deadline, monotonic() + _FINAL_OUTPUT_SECONDS), cancellation)
         if neighbors is not None:
-            require_simulator_peer_neighbor(neighbors, deadline=final.deadline)
+            require_simulator_peer_neighbor(neighbors, deadline=final.deadline, after_services=True)
         last = sampler.sample(deadline=final.deadline)
         emit(encode_paired_qdisc_sample(
             "after", boot=boot, peer=peer, observation=netem, sample=last, analysis=analysis, terminal=terminal,

@@ -174,12 +174,19 @@ def _decode_ip_rows(raw: bytes) -> list[dict[str, object]]:
 
 
 def _require_neighbors(
-    pinned: PinnedNetworkNamespace, deadline: float, expected: list[dict[str, object]],
+    pinned: PinnedNetworkNamespace, deadline: float, expected: list[dict[str, object]], *, after_services: bool = False,
 ) -> tuple[bytes, bytes]:
     _remaining(deadline)
     pinned.recheck()
     raw_neighbors = _run_ip(_NEIGHBORS4, deadline)
-    if _decode_ip_rows(raw_neighbors) != expected:
+    rows = _decode_ip_rows(raw_neighbors)
+    if after_services:
+        # Local readiness traffic can create one Linux loopback neighbor. Keep
+        # the original listing and still require the exact enrolled Ethernet peer.
+        loopback = {"dst": "0.0.0.0", "dev": "lo", "lladdr": _ZERO_MAC, "state": ["NOARP"]}
+        if loopback in rows:
+            rows.remove(loopback)
+    if rows != expected:
         raise SimulatorPeerError("The paired guest IPv4 neighbor inventory differs from enrollment")
     _remaining(deadline)
     pinned.recheck()
@@ -193,10 +200,11 @@ def _require_neighbors(
 
 def _observe_peer_neighbor(
     pinned: PinnedNetworkNamespace, deadline: float, *, ifindex: int, local_mac: str, peer_address: str, peer_mac: str,
+    after_services: bool = False,
 ) -> SimulatorPeerNeighborObservation:
     raw_neighbors, raw_proxy_neighbors = _require_neighbors(pinned, deadline, [
         {"dst": peer_address, "dev": "eth0", "lladdr": peer_mac, "state": ["PERMANENT"]},
-    ])
+    ], after_services=after_services)
     return SimulatorPeerNeighborObservation(
         pinned.identity, ifindex, peer_address, peer_mac, raw_neighbors, raw_proxy_neighbors, local_mac,
     )
@@ -371,12 +379,12 @@ def configure_analysis_peer(
 
 
 def require_simulator_peer_neighbor(
-    previous: SimulatorPeerNeighborObservation, *, deadline: float,
+    previous: SimulatorPeerNeighborObservation, *, deadline: float, after_services: bool = False,
 ) -> SimulatorPeerNeighborObservation:
     """Refresh the simulator's exact permanent neighbor in its original guest scope."""
     _require_guest_context(deadline)
     if (
-        type(previous) is not SimulatorPeerNeighborObservation
+        type(after_services) is not bool or type(previous) is not SimulatorPeerNeighborObservation
         or type(previous.namespace) is not NetworkNamespaceIdentity
         or type(previous.ifindex) is not int or not 1 < previous.ifindex < 2**31
         or previous.peer_address != ANALYSIS_ADDRESS
@@ -396,6 +404,7 @@ def require_simulator_peer_neighbor(
             observation = _observe_peer_neighbor(
                 pinned, deadline, ifindex=previous.ifindex, local_mac=previous.local_mac,
                 peer_address=ANALYSIS_ADDRESS, peer_mac=previous.peer_mac,
+                after_services=after_services,
             )
             _require_driver(sysfs, inventory)
             _require_controls(pinned._proc_fd, _SIMULATOR)

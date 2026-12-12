@@ -210,6 +210,35 @@ class SimulatorPeerSetupTests(unittest.TestCase):
         )])
         self.neighbor_add.assert_not_called()
 
+    def test_only_the_final_simulator_readback_accepts_one_exact_loopback_neighbor(self) -> None:
+        enrolled = {"dst": "192.0.2.1", "dev": "eth0", "lladdr": ANALYSIS_MAC, "state": ["PERMANENT"]}
+        loopback = {"dst": "0.0.0.0", "dev": "lo", "lladdr": "00:00:00:00:00:00", "state": ["NOARP"]}
+        self.script_neighbors(after=reply([enrolled]))
+        previous = peer.configure_simulator_peer(MAC, deadline=self.deadline, peer_mac=ANALYSIS_MAC)
+        self.neighbor_add.reset_mock()
+
+        def refresh(rows, *, after=True, proxies=()):
+            self.ip.side_effect = (reply(interfaces(linked=True)), b"[]", reply(routes(linked=True)), reply(rows), reply(proxies))
+            return peer.require_simulator_peer_neighbor(previous, deadline=self.deadline, after_services=after)
+
+        for rows in ([enrolled], [enrolled, loopback], [loopback, enrolled]):
+            with self.subTest(rows=rows):
+                self.assertEqual(refresh(rows).raw_neighbors, reply(rows))
+        for after in (False, 1):
+            with self.subTest(after=after), self.assertRaises(peer.SimulatorPeerError):
+                refresh([enrolled, loopback], after=after)
+        for rows in (
+            [loopback], [enrolled, loopback, loopback], [enrolled, enrolled, loopback],
+            [enrolled | {"lladdr": MAC}, loopback], [enrolled, loopback | {"dev": "eth0"}],
+            [enrolled, loopback | {"dst": "192.0.2.2"}], [enrolled, loopback | {"lladdr": ANALYSIS_MAC}],
+            [enrolled, loopback | {"state": ["PERMANENT"]}], [enrolled, loopback | {"proxy": True}],
+        ):
+            with self.subTest(rows=rows), self.assertRaisesRegex(peer.SimulatorPeerError, "neighbor inventory"):
+                refresh(rows)
+        with self.assertRaisesRegex(peer.SimulatorPeerError, "proxy neighbor"):
+            refresh([loopback, enrolled], proxies=[{"dst": "192.0.2.1", "dev": "eth0", "proxy": True}])
+        self.neighbor_add.assert_not_called()
+
     def test_simulator_neighbor_refresh_refuses_changed_link_scope_and_inventory(self) -> None:
         original = reply([{"dst": "192.0.2.1", "dev": "eth0", "lladdr": ANALYSIS_MAC, "state": ["PERMANENT"]}])
         self.script_neighbors(after=original)
