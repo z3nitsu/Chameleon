@@ -2,7 +2,7 @@
 """Verify the guest's idle link check and independent host transfer series together."""
 
 from base64 import b64decode
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 from io import StringIO
 import json
@@ -21,6 +21,7 @@ from chameleon.paired_link_qualification_console import (
 )
 from test_paired_link_controls import _shift, control_report
 from test_paired_link_observation_console import _refresh, _replace_listing, observation_receipt
+from test_paired_link_qualification_console import PREFIX, PREFIX_V2, channel_receipt, receipt
 
 
 _V3 = b"CHAMELEON_PAIRED_LINK_QUALIFICATION_V3 "
@@ -63,6 +64,74 @@ def _verify_controls(document):
     listing = b64decode(document["ruleset_base64"], validate=True)
     firewall = inspect_link_firewall(topology.link, ruleset_json=listing, exclusive=True)
     return verify_link_controls(controls, topology, view, firewall=firewall)
+
+
+class TransferClockRequirementTests(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(TemporaryDirectory())) / "link.raw"
+
+    def save(self, marker, document):
+        raw = marker + canonical_json(document) + b"\r\n"
+        self.path.write_bytes(raw)
+        self.digest = sha256(raw).hexdigest()
+        return {**document, "console_sha256": self.digest, "record": {"offset": 0, "length": len(raw)}}
+
+    def invoke_strict(self):
+        with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            code = main([
+                "evidence", "verify-paired-link-qualification", str(self.path),
+                "--sha256", self.digest, "--require-transfer-clock",
+            ])
+        return code, out.getvalue(), err.getvalue()
+
+    def refuse_strict(self):
+        with self.assertRaises(ConfigurationError):
+            verify_paired_link_qualification_console(self.path, sha256=self.digest, require_transfer_clock=True)
+        code, out, err = self.invoke_strict()
+        self.assertEqual((code, out), (1, ""))
+        self.assertIs(json.loads(err)["ok"], False)
+
+    def test_both_modes_preserve_the_complete_clocked_record(self):
+        expected = self.save(_V4, controls_receipt(version=3))
+        for required in (False, True):
+            result = verify_paired_link_qualification_console(
+                self.path, sha256=self.digest, require_transfer_clock=required,
+            )
+            self.assertEqual(result, expected)
+        code, out, err = self.invoke_strict()
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out), {"ok": True, **expected})
+        self.path.write_bytes(self.path.read_bytes() + b"\n")
+        self.refuse_strict()
+
+    def test_idle_or_unclocked_consoles_remain_readable_only_without_the_requirement(self):
+        for marker, document in (
+            (PREFIX, receipt()), (PREFIX_V2, channel_receipt()), (_V3, observation_receipt()), (_V4, controls_receipt()),
+        ):
+            with self.subTest(marker=marker):
+                expected = self.save(marker, document)
+                self.assertEqual(verify_paired_link_qualification_console(self.path, sha256=self.digest), expected)
+                self.refuse_strict()
+
+    def test_new_digest_cannot_validate_missing_or_mismatched_clock_samples(self):
+        for change in ("missing", "namespace", "order"):
+            with self.subTest(change=change):
+                document = controls_receipt(version=3)
+                controls = document["controls"]
+                if change == "missing":
+                    del controls["clock_before"]
+                elif change == "namespace":
+                    controls["clock_after"]["clock"]["time_namespace_inode"] += 1
+                else:
+                    controls["clock_after"]["observed_at_ns"] = controls["clock_before"]["observed_at_ns"]
+                self.save(_V4, document)
+                self.refuse_strict()
+
+    def test_requirement_must_be_boolean_even_for_valid_clocked_evidence(self):
+        self.save(_V4, controls_receipt(version=3))
+        for value in (0, 1, None, "", "false", [], {}):
+            with self.subTest(value=value), self.assertRaises(ConfigurationError):
+                verify_paired_link_qualification_console(self.path, sha256=self.digest, require_transfer_clock=value)
 
 
 class PairedLinkGuestControlTests(unittest.TestCase):

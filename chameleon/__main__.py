@@ -618,6 +618,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     paired_link.add_argument("console", type=Path, help="Original console from the paired link qualification guest")
     paired_link.add_argument("--sha256", required=True, help="Previously recorded SHA-256 of the console bytes")
+    paired_link.add_argument(
+        "--require-transfer-clock", action="store_true",
+        help="Require combined guest controls with matching boot and time namespace observations",
+    )
     prepare_repeatability = operations.add_parser(
         "prepare-world-repeatability", help="Pin explicit sealed run cohorts in a portable repeatability plan",
     )
@@ -1346,7 +1350,9 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "verify-paired-link-qualification":
                 from .paired_link_qualification_console import verify_paired_link_qualification_console
 
-                output = {"ok": True, **verify_paired_link_qualification_console(args.console, sha256=args.sha256)}
+                output = {"ok": True, **verify_paired_link_qualification_console(
+                    args.console, sha256=args.sha256, require_transfer_clock=args.require_transfer_clock,
+                )}
             elif args.action == "prepare-world-repeatability":
                 _write_canonical_json(_prepare_world_repeatability(args.root, args.run, args.dns_scope))
                 return 0

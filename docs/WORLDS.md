@@ -649,7 +649,16 @@ For a rehearsal of [the active maintenance check](INSTALL.md#exercise-an-idle-pa
 
 Keep the same external zero-NIC, diskless and output-only checks. Use a 180-second host deadline and a 256 KiB console limit. The guest retains the 60-second preparation and idle deadline. It runs `qualify-link-controls` only after the complete version 3 idle observation verifies. It checks the original enrollment and firewall listing again after both TAP descriptors close. A failed command, changed input or unconfirmed console drain invalidates the series.
 
-Verify the original console and its independently saved SHA-256 with the same `verify-paired-link-qualification` command. The combined fixture emits one `CHAMELEON_PAIRED_LINK_QUALIFICATION_V4` record of at most 224 KiB. New images require a version 3 transfer report in `controls`, including both observations of the guest's monotonic clock identity. The offline verifier also accepts original version 4 records with a version 2 transfer report. These records lack time namespace evidence. The two inspections must have distinct IDs and the same stable host policy. The 70-second transfer command interval must follow the idle command and cover the original host readings. The combined guest work has a 135-second deadline, leaving time for serial output and shutdown. This rehearsal measures the link built inside the guest. [Deployment qualification](INSTALL.md#match-host-controls-to-paused-admission) requires separate reports from the actual host namespace and its paused journals.
+Verify a current combined run with its independently retained console digest.
+
+```sh
+chameleon evidence verify-paired-link-qualification "$CONSOLE" --sha256 "$CONSOLE_SHA256" \
+  --require-transfer-clock
+```
+
+The combined fixture emits one `CHAMELEON_PAIRED_LINK_QUALIFICATION_V4` record of at most 224 KiB. The option requires a version 3 transfer report in `controls` with matching boot and time namespace identities before and after the transfers. It rejects idle-only records and earlier combined runs that lack clock observations. Omit the option to inspect archived evidence, including version 4 consoles with a version 2 transfer report. Both modes validate all evidence required by the recorded version.
+
+The transfer report covers the guest's monotonic clock. The two inspections must have distinct IDs and the same stable host policy. The 70-second transfer command interval must follow the idle command and cover the original host readings. The combined guest work has a 135-second deadline, leaving time for serial output and shutdown. This rehearsal measures the link built inside the guest. [Deployment qualification](INSTALL.md#match-host-controls-to-paused-admission) requires separate reports from the actual host namespace and its paused journals.
 
 ### Guest-local netem calibration
 

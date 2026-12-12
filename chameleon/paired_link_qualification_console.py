@@ -135,8 +135,12 @@ def verify_paired_link_record(payload: bytes, version: int) -> dict[str, object]
     return document
 
 
-def verify_paired_link_qualification_console(path: Path, *, sha256: str) -> dict[str, object]:
+def verify_paired_link_qualification_console(
+    path: Path, *, sha256: str, require_transfer_clock: bool = False,
+) -> dict[str, object]:
     """Verify one original guest observation. Independently confirm zero NICs and retirement."""
+    if type(require_transfer_clock) is not bool:
+        raise ConfigurationError("The transfer clock requirement must be a boolean")
     if type(sha256) is not str or not _SHA256.fullmatch(sha256):
         raise ConfigurationError("Supply the lowercase SHA-256 of the retained paired link qualification console")
     raw = _read_file(path, MAX_PAIRED_LINK_QUALIFICATION_CONSOLE_BYTES, "paired link qualification console")
@@ -160,4 +164,10 @@ def verify_paired_link_qualification_console(path: Path, *, sha256: str) -> dict
         cursor += len(line) + 1
     if version is None or not payload or (tail and (_STEM in tail or _STEM.startswith(tail))):
         raise ConfigurationError("The paired link qualification console has missing or truncated records")
-    return {**verify_paired_link_record(payload, version), "console_sha256": sha256, "record": {"offset": offset, "length": length}}
+    document = verify_paired_link_record(payload, version)
+    # An original combined console may predate the two validated host clock samples.
+    if require_transfer_clock and (
+        version != PAIRED_CONTROL_GUEST_VERSION or document["controls"]["schema_version"] != 3
+    ):
+        raise ConfigurationError("Expected a combined paired link observation with verified transfer clock samples")
+    return {**document, "console_sha256": sha256, "record": {"offset": offset, "length": length}}
