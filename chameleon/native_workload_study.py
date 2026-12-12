@@ -3,16 +3,20 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import pairwise
 from pathlib import Path
+import sys
 from typing import Any, cast
 
 from .config import decode_json_object
+from .evidence_allocation import EvidenceAllocationError, _AllocationTarget, _STAT_BLOCK_BYTES
 from .evidence_manifest import EvidenceError, _SHA256, canonical_json, experiment_id
-from .isolation_study_packet import _read_verified_isolation_study
-from .udp_peer_probe_batch_packet import _read_verified_udp_probe_batch_packet
+from .isolation_study_packet import _VerifiedIsolationStudy, _read_verified_isolation_study
+from .native_packet_allocation import observe_native_packet_allocation
+from .udp_peer_probe_batch_packet import _VerifiedUdpProbeBatchPacket, _read_verified_udp_probe_batch_packet
 
 
 MAX_WORKLOAD_RUNS = 8
@@ -26,7 +30,6 @@ _LIMITATIONS = (
     "Monotonic windows require the same host boot and time namespace. Membership was checked only at sampled boundaries.",
     "Distinct scope digests do not prove exclusive use. Use a fresh dedicated cgroup for each run.",
     "Memory peaks cover the cgroup lifetime. A previously reached peak can hide the workload's actual peak.",
-    "Logical packet bytes include the completion marker. Filesystem allocation and temporary storage require separate measurements.",
 )
 
 
@@ -41,14 +44,17 @@ class _Run:
 
 
 def _read_run(path: Path, pin: str, kind: str) -> _Run:
-    inputs: dict[str, Any] = {}
     if kind == "udp-batch":
-        packet = _read_verified_udp_probe_batch_packet(path, expected_manifest_sha256=pin)
+        return _run_from_packet(_read_verified_udp_probe_batch_packet(path, expected_manifest_sha256=pin))
+    return _run_from_packet(_read_verified_isolation_study(path, expected_manifest_sha256=pin))
+
+
+def _run_from_packet(packet: _VerifiedUdpProbeBatchPacket | _VerifiedIsolationStudy) -> _Run:
+    inputs: dict[str, Any] = {}
+    if isinstance(packet, _VerifiedUdpProbeBatchPacket):
         if len(packet.broker_versions) != 1:
             raise EvidenceError("All environments in a measured batch must use the same UDP broker version")
         inputs["broker_version"] = next(iter(packet.broker_versions))
-    else:
-        packet = _read_verified_isolation_study(path, expected_manifest_sha256=pin)
     report: dict[str, Any] = packet.report
     counters = report.get("workload_resources")
     if not counters or counters["membership_verification"] != "exact-pid-set":
@@ -61,7 +67,7 @@ def _read_run(path: Path, pin: str, kind: str) -> _Run:
     # Use the same marker bytes as the replay verifier. No directory rescan or
     # second lookup of untrusted files is needed to recover the inventory.
     inventory = cast(dict[str, dict[str, Any]], decode_json_object(packet.manifest)["artifacts"])
-    if kind == "udp-batch":
+    if isinstance(packet, _VerifiedUdpProbeBatchPacket):
         exits = [entry for pair in report["pairs"] for entry in pair["recorded_clean_exits"]]
         static = [pair["artifacts"][key] for pair in report["pairs"] for key in ("ports.json", "topology.json")]
     else:
@@ -98,8 +104,29 @@ def _extrema(rows: list[dict[str, Any]], metric: str) -> dict[str, object]:
     }
 
 
-def compare_native_workloads(packets: tuple[tuple[Path, str], ...], *, kind: str) -> dict[str, object]:
-    """Verify one bounded series and return exact counters in observation order."""
+def _measured_run(stack: ExitStack, target: _AllocationTarget, pin: str, kind: str) -> _Run:
+    packet, storage = stack.enter_context(observe_native_packet_allocation(
+        target.selected_root / target.run_id, kind=kind, manifest_sha256=pin, target=target,
+    ))
+    expected = _VerifiedUdpProbeBatchPacket if kind == "udp-batch" else _VerifiedIsolationStudy
+    if type(packet) is not expected:
+        raise EvidenceError("The measured packet differs from the requested workload kind")
+    run = _run_from_packet(packet)
+    if (
+        storage["run_id"] != run.values["run_id"] or storage["manifest_sha256"] != run.values["manifest_sha256"]
+        or storage["total_logical_bytes"] != run.values["logical_packet_bytes"]
+    ):
+        raise EvidenceError("Storage differs from the verified workload packet and its retained byte count")
+    run.values.update(storage=storage, allocated_packet_bytes=storage["total_allocated_bytes"])
+    return run
+
+
+def compare_native_workloads(
+    packets: tuple[tuple[Path, str], ...], *, kind: str, include_storage: bool = False,
+) -> dict[str, object]:
+    """Verify one bounded series and optionally measure the same files on Linux."""
+    if type(include_storage) is not bool:
+        raise EvidenceError("Storage selection must be a boolean")
     if type(kind) is not str or kind not in ("udp-batch", "isolation-study"):
         raise EvidenceError("Choose one native UDP batch or isolation study packet kind")
     if type(packets) is not tuple or not 2 <= len(packets) <= MAX_WORKLOAD_RUNS:
@@ -118,7 +145,24 @@ def compare_native_workloads(packets: tuple[tuple[Path, str], ...], *, kind: str
         identifiers.add(run_id)
         pins.add(pin)
 
-    runs = [_read_run(path, pin, kind) for path, pin in packets]
+    if not include_storage:
+        return _compare([_read_run(path, pin, kind) for path, pin in packets], kind, include_storage=False)
+    if sys.platform != "linux":
+        raise EvidenceError("Native workload allocation measurement requires Linux")
+    # Bind every directory before reading the first marker. Retain the handles
+    # until the comparison and the final file checks have both succeeded.
+    try:
+        targets = [(_AllocationTarget.select(path.absolute().parent, path.name), pin) for path, pin in packets]
+        with ExitStack() as stack:
+            runs = [_measured_run(stack, target, pin, kind) for target, pin in targets]
+            return _compare(runs, kind, include_storage=True)
+    except EvidenceAllocationError as exc:
+        raise EvidenceError(str(exc)) from exc
+    except OSError as exc:
+        raise EvidenceError("Could not finish measuring native workload storage") from exc
+
+
+def _compare(runs: list[_Run], kind: str, *, include_storage: bool) -> dict[str, object]:
     runs.sort(key=lambda run: run.values["window_start_ns"])
     first = runs[0]
     # A recorded null means the kernel returned "max". Older measurements omit the key.
@@ -162,11 +206,29 @@ def compare_native_workloads(packets: tuple[tuple[Path, str], ...], *, kind: str
             limitations.insert(0, "A null leaf limit means the kernel reported max at each sample.")
     if "launch_profile" not in first.inputs:
         limitations.insert(0, "Legacy measurements lack a launch profile. Verify guest software and resource settings separately.")
+    storage = {}
+    metrics = _METRICS
+    if include_storage:
+        metrics = (*metrics, "allocated_packet_bytes")
+        storage = {
+            "stat_block_bytes": _STAT_BLOCK_BYTES,
+            "total_logical_bytes": sum(row["logical_packet_bytes"] for row in rows),
+            "total_allocated_bytes": sum(row["allocated_packet_bytes"] for row in rows),
+        }
+        limitations.append(
+            "Allocation includes the packet directories and completion markers at inspection time. "
+            "Shared blocks can be counted more than once. Temporary and peak disk use are outside this measurement."
+        )
+    else:
+        limitations.append(
+            "Logical packet bytes include the completion marker. Filesystem allocation and temporary storage require separate measurements."
+        )
     return {
-        "schema_version": 1, "scope": "native-workload-comparison", "packet_kind": kind,
+        "schema_version": 2 if include_storage else 1, "scope": "native-workload-comparison", "packet_kind": kind,
         "packet_version": first.version, "boot_id": first.boot_id, "run_count": len(rows),
         "guest_count": first.values["guest_count"], "workload_inputs": first.inputs,
         "workload_inputs_sha256": sha256(canonical_json(first.inputs)).hexdigest(),
-        "runs": rows, "extrema": {metric: _extrema(rows, metric) for metric in _METRICS},
+        "runs": rows, "extrema": {metric: _extrema(rows, metric) for metric in metrics},
+        **({"storage": storage} if include_storage else {}),
         "limitations": limitations,
     }
