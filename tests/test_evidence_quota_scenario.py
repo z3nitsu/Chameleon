@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from chameleon import evidence
+from chameleon.controller import Controller, RecoveryRequired
 from chameleon.evidence_storage import EvidenceStoragePolicy
 from tools import evidence_quota_scenario as scenario
 
@@ -95,6 +96,50 @@ class EvidenceQuotaScenarioTests(unittest.TestCase):
             scenario.block_publication(self.state, self.evidence, exhaust=nullcontext)
         with self.assertRaisesRegex(scenario.QuotaScenarioError, "requires empty"):
             self.block()
+
+    def test_recovery_lease_refuses_a_replacement_pending_run_with_the_same_spec(self):
+        receipt = self.block()
+        store = scenario.SmokeEvidenceStore(self.evidence)
+        backend = scenario._ScriptedBackend(scenario.load_world(scenario._WORLD), store)
+        peer = Controller(
+            self.state / scenario._JOURNAL, scenario._LAB_ID, backend,
+            lab_binding_sha256=scenario._DEPLOYMENT, publisher=store,
+        )
+        original_get = Controller.get
+        replacement = events = marker = None
+
+        def read_then_advance(controller, run_id):
+            nonlocal replacement, events, marker
+            prior = original_get(controller, run_id)
+            self.assertEqual(run_id, receipt.pending_run_id)
+            # Another controller finishes the original publication and leaves a new one pending
+            # between the receipt check and acquisition of the recovery lease.
+            published = peer.recover(expected_run_id=run_id, expected_spec=backend.spec)
+            self.assertFalse(published.pending)
+            with self.full_during_publication():
+                replacement = peer.run(backend.spec)
+            self.assertTrue(replacement.publication_pending)
+            self.assertEqual(replacement.spec, prior.spec)
+            self.assertNotEqual(replacement.run_id, prior.run_id)
+            events = peer.events(replacement.run_id)
+            marker = self.attempts[-1].read_bytes()
+            return prior
+
+        with patch.object(Controller, "get", read_then_advance), self.assertRaises(RecoveryRequired):
+            scenario.recover_publication(self.state, self.evidence, receipt)
+        self.assertEqual(peer.get(replacement.run_id), replacement)
+        self.assertEqual(peer.events(replacement.run_id), events)
+        self.assertEqual(self.attempts[-1].read_bytes(), marker)
+        self.assertFalse((self.evidence / replacement.run_id).exists())
+
+        current = replace(
+            receipt, pending_run_id=replacement.run_id,
+            pending_capture_sha256=scenario._capture_hash(self.evidence, replacement.run_id),
+        )
+        report = scenario.recover_publication(self.state, self.evidence, current)
+        self.assertEqual(report["recovered_run_id"], replacement.run_id)
+        self.assertFalse(peer.get(replacement.run_id).pending)
+        self.assertTrue(evidence.EvidenceBundle.open(self.evidence, replacement.run_id).verify())
 
     def test_recovery_refuses_replaced_state_identity_and_changed_staged_bytes(self):
         receipt = self.block()

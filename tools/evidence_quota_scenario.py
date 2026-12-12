@@ -410,7 +410,9 @@ def recover_publication(
     backend = _ScriptedBackend(load_world(_WORLD), store, recovery=True)
     controller = Controller(path, _LAB_ID, backend, lab_binding_sha256=_DEPLOYMENT, publisher=store)
     prior = _require_terminal(controller.get(receipt.pending_run_id), pending=True)
-    recovered = _require_terminal(controller.recover(expected_spec=backend.spec), pending=False)
+    recovered = _require_terminal(
+        controller.recover(expected_spec=backend.spec, expected_run_id=receipt.pending_run_id), pending=False,
+    )
     if backend.calls or recovered.run_id != prior.run_id or recovered.end_utc != prior.end_utc:
         raise QuotaScenarioError("Recovery changed the terminal run or repeated scripted VM calls")
     manifest_hash, console_hash = _bundle_hashes(evidence, recovered.run_id)
